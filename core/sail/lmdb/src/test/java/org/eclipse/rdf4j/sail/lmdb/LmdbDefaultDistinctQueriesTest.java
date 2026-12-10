@@ -124,6 +124,37 @@ class LmdbDefaultDistinctQueriesTest {
 		}
 	}
 
+	@Test
+	void groupedCountsConsumeBatchesOfDistinctPairs() {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(false)
+				.setDirectAdjacencyEnabled(false);
+		repository = new SailRepository(new LmdbStore(dataDir.toFile(), config));
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			IRI firstGraph = iri("first-graph");
+			IRI secondGraph = iri("second-graph");
+			connection.begin();
+			for (int i = 0; i < 257; i++) {
+				// Three adjacent context keys per pair make some runs cross the raw buffer boundary.
+				connection.add(iri("person-" + i), RDF.TYPE, PERSON, null, firstGraph, secondGraph);
+			}
+			for (int i = 0; i < 13; i++) {
+				connection.add(iri("machine-" + i), RDF.TYPE, MACHINE);
+			}
+			connection.commit();
+
+			long cursors = LmdbPrefixRunPlan.OPENED.get();
+			long representatives = LmdbPrefixRunPlan.PREFIXES_EMITTED.get();
+			assertThat(counts(connection.prepareTupleQuery(TYPES)))
+					.containsExactlyInAnyOrderEntriesOf(Map.of(PERSON, 257L, MACHINE, 13L));
+			assertThat(LmdbPrefixRunPlan.OPENED.get() - cursors).isEqualTo(1);
+			assertThat(LmdbPrefixRunPlan.PREFIXES_EMITTED.get() - representatives)
+					.as("only group and batch boundaries need representative rows")
+					.isPositive()
+					.isLessThan(32);
+		}
+	}
+
 	@ParameterizedTest(name = "dataset and transaction visibility with native evaluation {0}")
 	@ValueSource(booleans = { false, true })
 	void respectsDatasetAndUncommittedAdditionsAndRemovals(boolean nativeEvaluation) {

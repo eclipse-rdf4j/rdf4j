@@ -11,10 +11,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  releaseGraphLayoutWorker,
   retainGraphLayoutWorker,
   startGraphLayout,
-  warmGraphLayoutWorker,
 } from "../../../main/frontend/graph-explorer/graph-layout-client.ts";
 
 const graph = { nodes: [], edges: [], revision: 1 };
@@ -22,7 +20,6 @@ const result = () => ({ positions: new Map(), bends: new Map() });
 const turn = () => new Promise(resolve => setTimeout(resolve, 0));
 
 async function withWorkers(run) {
-  releaseGraphLayoutWorker();
   const previous = globalThis.Worker;
   const created = [];
   const owners = [];
@@ -48,7 +45,6 @@ async function withWorkers(run) {
     } });
   } finally {
     for (const release of owners) release();
-    releaseGraphLayoutWorker();
     globalThis.Worker = previous;
   }
 }
@@ -124,7 +120,6 @@ test("one explorer leaving does not destroy another explorer's spare", async () 
     const releaseSecond = retain();
     releaseFirst();
     releaseFirst();
-    releaseGraphLayoutWorker();
     assert.equal(created[0].terminated, 0);
     releaseSecond();
     assert.equal(created[0].terminated, 1);
@@ -246,21 +241,6 @@ test("constructor and postMessage failures reject without leaving an active leas
     await assert.rejects(startGraphLayout(graph, {}, () => worker).promise, { name: "DataCloneError" });
     assert.equal(worker.terminated, 1);
     assert.equal(worker.onmessage, null);
-  });
-});
-
-test("explicit prewarm remains idempotent and release prevents a replacement after cancellation", async () => {
-  await withWorkers(async ({ created }) => {
-    warmGraphLayoutWorker();
-    warmGraphLayoutWorker();
-    const job = startGraphLayout(graph);
-    const rejection = assert.rejects(job.promise, { name: "AbortError" });
-    job.cancel();
-    releaseGraphLayoutWorker();
-    await rejection;
-    await turn();
-    assert.equal(created.length, 1);
-    assert.equal(created[0].terminated, 1);
   });
 });
 

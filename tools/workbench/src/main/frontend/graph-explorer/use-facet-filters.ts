@@ -215,7 +215,6 @@ export function useFacetFilters(input: {
   const generatedQuery = useMemo(
     () =>
       generatedFacetQuery(selection, {
-        wikidata: false,
         scope: input.scope,
         modes,
         ranges: new Map(

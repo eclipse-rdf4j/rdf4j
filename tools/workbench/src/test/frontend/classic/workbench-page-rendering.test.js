@@ -561,8 +561,11 @@ test('Export Download button contains its accessible label and shared icon', () 
     assert.ok(buttonStart >= 0, 'Export should keep a native Download submit button');
     assert.ok(buttonEnd > buttonStart, 'the Download button should have a complete template boundary');
     const buttonMarkup = markup.substring(buttonStart, buttonEnd);
-    // The button's visible text names the file it downloads (Export redesign), so it needs no aria-label.
-    assert.match(buttonMarkup, /Download <code[^>]*>export\.[a-z]+\.gz<\/code>/, 'the Download button should name its file');
+    // The button reads Download and is described by the file name beside it, which is too long for a button label.
+    assert.match(buttonMarkup, /<span>Download<\/span>$/, 'the Download button should keep a short label');
+    assert.match(buttonMarkup, /aria-describedby="export-file-name-note"/, 'the Download button should name its file');
+    assert.match(markup, /<p id="export-file-name-note"[^>]*>Saves as <code\s+class="export-file-name">export-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\.[a-z]+\.gz<\/code><\/p>/,
+        'the file name note should name the download');
     assert.match(buttonMarkup, /data-workbench-icon=?download/,
         'the Download button should contain the shared icon');
 });

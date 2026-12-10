@@ -814,7 +814,7 @@ export class CanvasGraph {
       text(group.name, (minX + maxX) / 2, minY - 28, palette.groupLabel);
     }
     for (const e of edgeDetails) {
-      const membership = Boolean(this.scene.graph.edges[e].collection);
+      const drawn = this.scene.graph.edges[e], membership = Boolean(drawn.collection && !drawn.collection.via);
       const a = this.scene.edges[2 * e],
         b = this.scene.edges[2 * e + 1],
         ax = x(a),

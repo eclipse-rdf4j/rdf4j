@@ -125,7 +125,11 @@ test.afterAll(async () => {
     if (server) await new Promise((resolve) => server.close(() => resolve(undefined)));
 });
 
-async function openGraph(page, bindings = complete) {
+/**
+ * `continuationHeld.held`: the stand-in has nothing beyond the loaded statements yet, as a server that has not stored the
+ * rest of a list. `continuationHeld.fails`: it answers the question about the rest of a list with an error.
+ */
+async function openGraph(page, bindings = complete, continuationHeld = { held: false }) {
     test.skip(!baseUrl, 'build the Workbench front end first (npm run build in tools/workbench)');
     const queries = [];
     const pageErrors = [];
@@ -141,8 +145,11 @@ async function openGraph(page, bindings = complete) {
             queries.push(query);
             if (query === DEFAULT_QUERY) {
                 body = results(['source', 'predicate', 'target'], bindings);
+            } else if (continuationHeld.fails && query.includes('<_:pending-tail>')) {
+                await route.fulfill({ status: 500, headers, contentType: 'text/plain', body: 'The repository is not available.' });
+                return;
             } else if (/SELECT\s+(?:DISTINCT\s+)?\?source\s+\?predicate\s+\?target\b/i.test(query)
-                    && query.includes('<_:pending-tail>')) {
+                    && query.includes('<_:pending-tail>') && !continuationHeld.held) {
                 body = results(['source', 'predicate', 'target'], continuation);
             } else if (query.includes('SELECT DISTINCT ?resource ?labelProperty ?label')) {
                 body = results(['resource', 'labelProperty', 'label'], bindings.filter(row => row.predicate.value === RDFS_LABEL).map((row) => ({
@@ -352,9 +359,12 @@ test('a linked resource shared by two lists keeps its own node, and both directi
         binding(blank('other-list'), RDF + 'first', uri(alice)), binding(blank('other-list'), RDF + 'rest', uri(RDF + 'nil'))]);
     const list = card(page), other = node(page, '<_:other-list>');
     const out = relation(page, alice, EX + 'worksOn', project), into = relation(page, review, EX + 'about', alice);
-    // Neither list owns Alice: her statements stay on her own node rather than on a row of one of the cards.
+    // Neither list owns Alice: her statements stay on her own node rather than on a row of one of the cards. Each
+    // list joins the row that names her to that node with a dashed link (once per list, from her first row), so the
+    // rows are not dead ends and the node is seen to be the resource they name.
     await expect(node(page, alice)).toHaveCount(1);
-    await expect(page.locator('.edge.collection-row-edge')).toHaveCount(0);
+    await expect(page.locator('.edge.collection-row-edge')).toHaveCount(2);
+    await expect(page.locator('.edge.collection-row-edge.collection-membership')).toHaveCount(2);
     await expect(out).toBeAttached();
     await expect(into).toBeAttached();
     await row(other, 1).focus();
@@ -436,13 +446,109 @@ test('the large canvas keeps linked members as resources and opens ordered rows 
     await expect(details).toContainText('Project');
 });
 
-test('partial lists load continuation by certified tail identity before acquiring an exact count', async ({ page }) => {
+const asksForTail = (query) => query.includes('<_:pending-tail>')
+    && /SELECT\s+(?:DISTINCT\s+)?\?source\s+\?predicate\s+\?target\b/i.test(query);
+
+test('a list that the loaded statements cut short is completed by its certified tail identity as it is loaded', async ({ page }) => {
+    // The loaded statements stop at <_:pending-tail>. A list is shown whole: the explorer asks for the rest by that
+    // tail without being told to.
     const { queries, pageErrors } = await openGraph(page, partial);
+    await expect.poll(() => queries.some(asksForTail)).toBe(true);
+    await expect(node(page, '<_:pending-head>')).toHaveClass(/\bcollection\b/);
+    await expect(node(page, '<_:pending-head>')).toContainText('2 items');
+    await expect(node(page, '<_:pending-head>')).toContainText('last');
+    const details = await inspect(page, '<_:pending-head>');
+    await expect(details).toContainText('Complete in this view');
+    await expect(details.getByRole('button', { name: 'Load continuation', exact: true })).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+});
+
+/**
+ * The path of an arrow once it no longer changes. A layout is computed before its cards start to move, and a re-route
+ * arrives a little after what asked for it, so the path has to stay the same for a while, not for one look.
+ */
+async function settledPath(edge) {
+    const read = () => edge.locator('path').first().getAttribute('d');
+    let last = await read(), same = 0;
+    await expect.poll(async () => {
+        const before = last;
+        last = await read();
+        same = last && before === last ? same + 1 : 0;
+        return same;
+    }, { intervals: [300], timeout: 20000 }).toBeGreaterThanOrEqual(6);
+    return last;
+}
+
+test('dragging one card of a list flow leaves the arrows of the other cards as they were drawn', async ({ page }) => {
+    const { pageErrors } = await openGraph(page, readingOrder([['b1', 'Book one', 'Ann Author'], ['b2', 'Book two', 'Ben Writer'],
+        ['b3', 'Book three', 'Cy Scribe']]));
+    const far = relation(page, EX + 'b1', EX + 'writtenBy', EX + 'b1-author');
+    const near = relation(page, EX + 'b3', EX + 'writtenBy', EX + 'b3-author');
+    const farBefore = await settledPath(far), nearBefore = await settledPath(near);
+    const dragged = node(page, EX + 'b3-author');
+    const box = await dragged.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 60, box.y + box.height / 2 + 90, { steps: 6 });
+    await page.mouse.up();
+    const nearAfter = await settledPath(near);
+    expect(nearAfter).not.toBe(nearBefore);
+    // The arrow of a card that did not move keeps the route the layout gave it: it is not swapped for another router's.
+    expect(await settledPath(far)).toBe(farBefore);
+    expect(pageErrors).toEqual([]);
+});
+
+async function drawListsAs(page, style) {
+    await page.getByRole('button', { name: 'Query editor', exact: true }).click();
+    const panel = page.locator('.list-preferences');
+    if (!(await panel.getByLabel('Draw lists as').isVisible())) await panel.locator('summary').click();
+    await panel.getByLabel('Draw lists as').selectOption(style);
+    await page.getByRole('button', { name: 'Close query editor' }).click();
+}
+
+test('choosing another way to draw lists places the cards it adds, and Undo brings the first way back', async ({ page }) => {
+    const { pageErrors } = await openGraph(page, readingOrder([['b1', 'Book one', 'Ann Author'], ['b2', 'Book two', 'Ben Writer'],
+        ['b3', 'Book three', 'Cy Scribe']]));
+    await settledPath(relation(page, EX + 'b1', EX + 'writtenBy', EX + 'b1-author'));
+    await expect(page.locator('.graph-node')).toHaveCount(5);
+    // As numbered links, every book is a card of its own. They were rows until now, so no layout has placed them.
+    await drawListsAs(page, 'fan');
+    await expect(page.locator('.graph-node')).toHaveCount(8);
+    // No two cards are left on top of each other. (Where a book stood before the layout placed it cannot be asked:
+    // the layout may be done before the question.)
+    await expect.poll(async () => {
+        const boxes = await page.locator('.graph-node').evaluateAll((cards) => cards.map((card) => card.getBoundingClientRect())
+            .map((box) => ({ left: box.left, right: box.right, top: box.top, bottom: box.bottom })));
+        return boxes.filter((a, i) => boxes.some((b, j) => j > i && a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1)).length;
+    }, { timeout: 15000 }).toBe(0);
+    // The way lists are drawn is part of the view: undoing the change draws them as before.
+    await page.getByRole('button', { name: 'Undo the last graph change' }).click();
+    await expect(page.locator('.graph-node')).toHaveCount(5);
+    await page.getByRole('button', { name: 'Query editor', exact: true }).click();
+    await expect(page.locator('.list-preferences').getByLabel('Draw lists as')).toHaveValue('card');
+    expect(pageErrors).toEqual([]);
+});
+
+test('a load whose question about the rest of a list fails says so, and keeps what it loaded', async ({ page }) => {
+    const { queries, pageErrors } = await openGraph(page, partial, { held: false, fails: true });
+    await expect.poll(() => queries.some(asksForTail)).toBe(true);
+    const status = page.locator('.status-text');
+    await expect(status).toContainText('Loaded 3 statements');
+    await expect(status).toContainText('The rest of the lists it touches could not be loaded.');
+    await expect(node(page, '<_:pending-head>')).toBeAttached();
+    expect(pageErrors).toEqual([]);
+});
+
+test('partial lists load continuation by certified tail identity before acquiring an exact count', async ({ page }) => {
+    // The rest of the list is not there when the graph is loaded, so the list stays partial and says so.
+    const continuationHeld = { held: true };
+    const { queries, pageErrors } = await openGraph(page, partial, continuationHeld);
     const details = await inspect(page, '<_:pending-head>');
     await expect(details).toContainText(/incomplete|continuation unknown/i);
+    const asked = queries.filter(asksForTail).length;
+    continuationHeld.held = false;
     await details.getByRole('button', { name: 'Load continuation', exact: true }).click();
-    await expect.poll(() => queries.some((query) => query.includes('<_:pending-tail>')
-        && /SELECT\s+(?:DISTINCT\s+)?\?source\s+\?predicate\s+\?target\b/i.test(query))).toBe(true);
+    await expect.poll(() => queries.filter(asksForTail).length).toBeGreaterThan(asked);
     await expect(node(page, '<_:pending-head>')).toHaveClass(/\bcollection\b/);
     await expect(node(page, '<_:pending-head>')).toContainText('2 items');
     await expect(node(page, '<_:pending-head>')).toContainText('last');

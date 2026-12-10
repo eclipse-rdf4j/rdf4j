@@ -9679,6 +9679,12 @@ class LmdbSailStore implements SailStore {
 	 */
 	CloseableIteration<? extends Statement> createStatementIterator(
 			LmdbSailDataset source, Resource subj, IRI pred, Value obj, Resource... contexts) throws IOException {
+		return createStatementIterator(source, subj, pred, obj, null, contexts);
+	}
+
+	private CloseableIteration<? extends Statement> createStatementIterator(
+			LmdbSailDataset source, Resource subj, IRI pred, Value obj, CursorCancellation countCancellation,
+			Resource... contexts) throws IOException {
 		if (!source.explicit && !mayHaveInferred) {
 			// there are no inferred statements and the iterator should only return inferred statements
 			return IterationConstants.EMPTY_STATEMENT_ITERATION;
@@ -9708,7 +9714,8 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
-		CursorCancellation cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+		CursorCancellation cancellation = countCancellation == null ? NativeLmdbQuerySource.captureCursorCancellation()
+				: countCancellation;
 		if (contexts.length <= 1) {
 			Resource context = contexts.length == 0 ? null : contexts[0];
 			long contextID = LmdbValue.UNKNOWN_ID;
@@ -9727,6 +9734,9 @@ class LmdbSailStore implements SailStore {
 		ArrayList<LmdbStatementIterator> perContextIterList = new ArrayList<>(contexts.length);
 		try {
 			for (Resource context : contexts) {
+				if (countCancellation != null) {
+					countCancellation.poll();
+				}
 				long contextID = statementContextId(source, context);
 				if (contextID == LmdbValue.UNKNOWN_ID) {
 					continue;
@@ -9914,9 +9924,13 @@ class LmdbSailStore implements SailStore {
 	long countStatementIterator(
 			LmdbSailDataset source, Resource subj, IRI pred, Value obj, Resource... contexts) throws IOException {
 		if (valueStore.getFormat().isLegacy()) {
+			CursorCancellation cancellation = NativeLmdbQuerySource.captureCountCancellation();
 			long count = 0L;
-			try (var statements = createStatementIterator(source, subj, pred, obj, contexts)) {
+			try (var statements = createStatementIterator(source, subj, pred, obj, cancellation, contexts)) {
 				while (statements.hasNext()) {
+					if (cancellation != null) {
+						cancellation.poll();
+					}
 					statements.next();
 					count++;
 				}
@@ -9953,14 +9967,19 @@ class LmdbSailStore implements SailStore {
 		}
 
 		// The scan opens and drains inside this call, so no caller holds a cursor to request cancellation on.
-		// Bind it to the owner entered on the calling thread, as the native count path does.
-		CursorCancellation cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+		CursorCancellation cancellation = NativeLmdbQuerySource.captureCountCancellation();
+		if (cancellation != null) {
+			cancellation.checkpointNow();
+		}
 		if (contexts.length == 0) {
 			return source.count(subjID, predID, objID, LmdbValue.UNKNOWN_ID, cancellation);
 		}
 
 		long count = 0;
 		for (Resource context : contexts) {
+			if (cancellation != null) {
+				cancellation.poll();
+			}
 			long contextID;
 			if (context == null) {
 				contextID = 0L;
@@ -15060,6 +15079,13 @@ class LmdbSailStore implements SailStore {
 				@Override
 				public NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
 						NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
+					return nodeDomainDatatypeSummary(bySubject, observer, null);
+				}
+
+				@Override
+				public NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
+						NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer,
+						LmdbQueryMemoryManager.QueryLedger ledger) throws IOException {
 					checkOpen();
 					if (!hasStatementsInSource()) {
 						return null;
@@ -15067,7 +15093,8 @@ class LmdbSailStore implements SailStore {
 					LmdbAdjacencyReadView view = variablePredicateView();
 					return view == null ? null
 							: directAdjacency.nodeDomainDatatypeSummary(view, bySubject, explicit,
-									ParallelSnapshotSource.this::literalDatatypeIds, observer);
+									lease.readView.valueSnapshot().completedRevision(),
+									ParallelSnapshotSource.this::literalDatatypeIds, observer, ledger);
 				}
 
 				@Override
@@ -17126,9 +17153,17 @@ class LmdbSailStore implements SailStore {
 			@Override
 			public NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
 					NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
+				return nodeDomainDatatypeSummary(bySubject, observer, null);
+			}
+
+			@Override
+			public NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
+					NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer,
+					LmdbQueryMemoryManager.QueryLedger ledger) throws IOException {
 				return variablePredicateEligible()
 						? directAdjacency.nodeDomainDatatypeSummary(adjacencyView, bySubject, explicit,
-								LmdbSailDataset.this::literalDatatypeIds, observer)
+								readView.valueSnapshot().completedRevision(),
+								LmdbSailDataset.this::literalDatatypeIds, observer, ledger)
 						: null;
 			}
 
@@ -17825,6 +17860,21 @@ class LmdbSailStore implements SailStore {
 					}
 					return hasNext;
 				} catch (RuntimeException | Error | IOException failure) {
+					closeAfterFailure(failure);
+					throw failure;
+				}
+			}
+
+			@Override
+			public synchronized int countBufferedDistinctRuns(int groupField, int distinctField) {
+				if (closed) {
+					return 0;
+				}
+				checkOwner();
+				try {
+					assertNativeSourceOpen();
+					return delegate.countBufferedDistinctRuns(groupField, distinctField);
+				} catch (RuntimeException | Error failure) {
 					closeAfterFailure(failure);
 					throw failure;
 				}

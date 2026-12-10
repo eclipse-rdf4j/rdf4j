@@ -35,6 +35,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.common.iteration.CancellationSignal;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
@@ -94,6 +95,7 @@ class LmdbRecordIterator implements RecordIterator {
 	// High bits identify the retained selection; a racing request cannot cross a reset.
 	private volatile long cancellationState = ACTIVE;
 	private CursorCancellation cancellation;
+	private final CancellationSignal countCancellation;
 
 	private final MDBVal keyData;
 
@@ -124,7 +126,15 @@ class LmdbRecordIterator implements RecordIterator {
 	private boolean exactKeyFound = false;
 
 	private static final int SKIP_MIN_RUN = 4;
+	private static final int CONTEXT_SEEK_RECHECK_INTERVAL = 64;
 	private int consecutiveFiltered;
+	private boolean onlyTrailingContextCanFilter;
+	private int contextRejects;
+	private int denseContextRuns;
+	private int eagerContextSeeksRemaining;
+	private long filteredSubj;
+	private long filteredPred;
+	private long filteredObj;
 	private long[] skipKeyValues;
 	private long[] skipTargetQuad;
 	private ByteBuffer skipKeyBuf;
@@ -168,7 +178,10 @@ class LmdbRecordIterator implements RecordIterator {
 			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose,
 			LmdbKeyRange range, ValueStore.ReadSnapshot readSnapshot, CursorCancellation cancellation)
 			throws IOException {
-		this.cancellation = cancellation == null ? null : cancellation.forWorker();
+		// A generic count uses the cursor's existing physical-key checkpoint without a second per-key poll.
+		CancellationSignal countSignal = cancellation == null ? null : cancellation.countOnlySignal();
+		this.countCancellation = countSignal == null ? CancellationSignal.NONE : countSignal;
+		this.cancellation = countSignal == null && cancellation != null ? cancellation.forWorker() : null;
 		this.retainOnClose = retainOnClose;
 		this.matchSubj = subj > 0 ? subj : -1;
 		this.matchPred = pred > 0 ? pred : -1;
@@ -225,6 +238,7 @@ class LmdbRecordIterator implements RecordIterator {
 					this.rangePrefixLength = 0;
 					this.exactKeySearch = false;
 				}
+				onlyTrailingContextCanFilter = onlyTrailingContextCanFilter();
 
 				if (range != null) {
 					if (exactKeySearch) {
@@ -482,6 +496,11 @@ class LmdbRecordIterator implements RecordIterator {
 		return fillAt(buffer, 0, maxRows, maxRows, null, -1);
 	}
 
+	/** Counts up to {@code maxRows} matches while holding the same read lock as a normal batch. */
+	int countBatch(int maxRows) {
+		return fillAt(null, 0, maxRows, maxRows, null, -1);
+	}
+
 	static int fillAt(LmdbRecordIterator iterator, long[] buffer, int rowOffset, int maxRows) {
 		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null, -1);
 	}
@@ -520,7 +539,9 @@ class LmdbRecordIterator implements RecordIterator {
 					if (stagedCapacity == 0) {
 						buffer = stagingBatch(maxRows);
 					}
-					System.arraycopy(record, 0, buffer, rowOffset * 4, 4);
+					if (buffer != null) {
+						System.arraycopy(record, 0, buffer, rowOffset * 4, 4);
+					}
 					return 1;
 				}
 
@@ -618,11 +639,13 @@ class LmdbRecordIterator implements RecordIterator {
 				resumeExclusive = null;
 				sourceRowsMatchedActual++;
 				consecutiveFiltered = 0;
-				if (rows == stagedCapacity) {
-					buffer = stagingBatch(maxRows);
-					stagedCapacity = maxRows;
+				if (buffer != null) {
+					if (rows == stagedCapacity) {
+						buffer = stagingBatch(maxRows);
+						stagedCapacity = maxRows;
+					}
+					System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
 				}
-				System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
 				rows++;
 				if (rows == maxRows) {
 					fetchNext = true;
@@ -682,7 +705,7 @@ class LmdbRecordIterator implements RecordIterator {
 				index.toKey(minKeyBuf, subj, pred, obj, context);
 				minKeyBuf.flip();
 				fetchNext = false;
-				consecutiveFiltered = 0;
+				resetSkipScan();
 				return true;
 			}
 		} catch (RuntimeException | Error failure) {
@@ -691,13 +714,19 @@ class LmdbRecordIterator implements RecordIterator {
 		}
 	}
 
+	private boolean onlyTrailingContextCanFilter() {
+		return index.getClass() == TripleIndex.class && matchContext >= 0 && index.getFieldSeq()[3] == 'c'
+				&& rangePrefixLength == (matchSubj >= 0 ? 1 : 0) + (matchPred >= 0 ? 1 : 0) + (matchObj >= 0 ? 1 : 0);
+	}
+
 	/**
 	 * Advances past a KEY_FILTERED key: plain MDB_NEXT for short mismatch runs, or a computed MDB_SET_RANGE seek past
 	 * the whole non-matching run once {@link #SKIP_MIN_RUN} consecutive keys were rejected (skip-scan). Returns the
 	 * cursor-get result code, or MDB_NOTFOUND when no later key in the range can match.
 	 */
 	private int advancePastFiltered(long keyAddress) {
-		if (!skipScanEnabled || ++consecutiveFiltered < SKIP_MIN_RUN) {
+		if (!skipScanEnabled
+				|| !(onlyTrailingContextCanFilter ? shouldSeekPastContext() : ++consecutiveFiltered >= SKIP_MIN_RUN)) {
 			return readCandidate(MDB_NEXT);
 		}
 		if (skipKeyBuf == null) {
@@ -705,7 +734,9 @@ class LmdbRecordIterator implements RecordIterator {
 			skipKeyBuf = txnRef.takeKeyBuffer();
 		}
 		int action;
-		if (index.getClass() == TripleIndex.class) {
+		if (onlyTrailingContextCanFilter) {
+			action = index.skipTargetFromTrailingContext(rangePrefixLength, matchContext, quad, skipTargetQuad);
+		} else if (index.getClass() == TripleIndex.class) {
 			action = index.skipTargetFromDecoded(rangePrefixLength, matchSubj, matchPred, matchObj, matchContext,
 					quad, skipTargetQuad);
 		} else {
@@ -733,6 +764,46 @@ class LmdbRecordIterator implements RecordIterator {
 			throw new SailException("LMDB error during skip-scan seek: " + rc);
 		}
 		return rc;
+	}
+
+	private boolean shouldSeekPastContext() {
+		if (eagerContextSeeksRemaining > 0) {
+			eagerContextSeeksRemaining--;
+			return true;
+		}
+
+		// A seek can only skip rejected contexts of the current statement. Sample runs of one statement at a time.
+		if (contextRejects == 0 || filteredSubj != quad[0] || filteredPred != quad[1] || filteredObj != quad[2]) {
+			if (contextRejects < SKIP_MIN_RUN) {
+				denseContextRuns = 0;
+			}
+			filteredSubj = quad[0];
+			filteredPred = quad[1];
+			filteredObj = quad[2];
+			contextRejects = 0;
+		}
+		if (contextRejects == SKIP_MIN_RUN) {
+			return true;
+		}
+		if (++contextRejects < SKIP_MIN_RUN) {
+			return false;
+		}
+
+		// Two dense runs let later statements seek immediately. Resample after a bounded number of seeks so
+		// isolated dense runs and transitions back to sparse data do not cause sustained unnecessary seeks.
+		if (++denseContextRuns == 2) {
+			eagerContextSeeksRemaining = CONTEXT_SEEK_RECHECK_INTERVAL;
+			contextRejects = 0;
+			denseContextRuns = 0;
+		}
+		return true;
+	}
+
+	private void resetSkipScan() {
+		consecutiveFiltered = 0;
+		contextRejects = 0;
+		denseContextRuns = 0;
+		eagerContextSeeksRemaining = 0;
 	}
 
 	private boolean isOutOfRange() {
@@ -873,7 +944,7 @@ class LmdbRecordIterator implements RecordIterator {
 				this.fetchNext = false;
 				this.resumeExclusive = null;
 				this.exactKeyFound = false;
-				this.consecutiveFiltered = 0;
+				resetSkipScan();
 				this.index = index;
 				// reset() re-derives the pattern's natural (inclusive) bounds; any injected exclusive bound is gone
 				this.upperExclusive = false;
@@ -910,6 +981,7 @@ class LmdbRecordIterator implements RecordIterator {
 					this.rangePrefixLength = 0;
 					this.exactKeySearch = false;
 				}
+				onlyTrailingContextCanFilter = onlyTrailingContextCanFilter();
 
 				int newDbi = index.getDB(explicit);
 
@@ -1008,7 +1080,9 @@ class LmdbRecordIterator implements RecordIterator {
 	}
 
 	private void checkLocalCancellation() {
-		if ((cancellationState & STATE_MASK) == CANCELLED) {
+		if ((cancellationState & STATE_MASK) == CANCELLED
+				|| countCancellation != CancellationSignal.NONE
+						&& (countCancellation.isCancelled() || Thread.currentThread().isInterrupted())) {
 			throw localCancellation();
 		}
 	}
