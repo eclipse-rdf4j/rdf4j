@@ -105,7 +105,7 @@ final class NativeResultReplay implements AutoCloseable {
 			if (!allowSpill || completedResult) {
 				throw new KernelRuntime.AllocationDeniedException();
 			}
-			throw new QueryEvaluationException("Result replay owner refused by query memory ledger");
+			throw new MemoryRefusal("Result replay owner refused by query memory ledger");
 		}
 	}
 
@@ -196,7 +196,7 @@ final class NativeResultReplay implements AutoCloseable {
 		boolean first = !firstReaderInUse;
 		long readerBytes = path != null ? READER_BYTES : first ? 0L : RESIDENT_READER_BYTES;
 		if (!memory.tryReserve(readerBytes)) {
-			throw new QueryEvaluationException("Independent result replay reader refused by query memory ledger");
+			throw new MemoryRefusal("Independent result replay reader refused by query memory ledger");
 		}
 		DataInputStream input = null;
 		try {
@@ -229,7 +229,7 @@ final class NativeResultReplay implements AutoCloseable {
 			return;
 		}
 		if (!memory.tryReserve(WRITER_BYTES)) {
-			throw new QueryEvaluationException("Result replay spill workspace refused by query memory ledger");
+			throw new MemoryRefusal("Result replay spill workspace refused by query memory ledger");
 		}
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("spill", cancellation)) {
 			blankNodeOrigins = new CompactSpillScope();
@@ -297,6 +297,14 @@ final class NativeResultReplay implements AutoCloseable {
 
 	private void fail(Throwable failure) {
 		NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));
+	}
+
+	static final class MemoryRefusal extends QueryEvaluationException {
+		private static final long serialVersionUID = 1L;
+
+		private MemoryRefusal(String message) {
+			super(message);
+		}
 	}
 
 	@Override

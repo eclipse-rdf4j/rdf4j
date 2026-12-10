@@ -952,8 +952,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	private void emit(NativeGroupIteration renderer, GroupKey key, AggState state, boolean sawRow, long ordinal,
 			long localOrdinal, NativeExecutionPhaseEvent.Coalesced render) throws IOException {
 		if (finalAggregate != null && finalAggregate.having != null
-				&& !havingHolds(state.count(finalAggregate.having.outputIndex), finalAggregate.having.op,
-						finalAggregate.having.threshold)) {
+				&& !finalAggregate.having.accepts(state.count(finalAggregate.having.outputIndex))) {
 			return;
 		}
 		render.start();
@@ -1015,17 +1014,6 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		return state % 256L == NativeResultCell.State.BOUND.ordinal()
 				? values.valueOf(encoded[offset + 3 + 2 * column])
 				: null;
-	}
-
-	private static boolean havingHolds(long count, int op, long threshold) {
-		return switch (op) {
-		case LmdbNativeKernelIr.OP_EQ -> count == threshold;
-		case LmdbNativeKernelIr.OP_NE -> count != threshold;
-		case LmdbNativeKernelIr.OP_LT -> count < threshold;
-		case LmdbNativeKernelIr.OP_LE -> count <= threshold;
-		case LmdbNativeKernelIr.OP_GT -> count > threshold;
-		default -> count >= threshold;
-		};
 	}
 
 	NativeResultCursor cursor(NativeGroupIteration renderer) {
