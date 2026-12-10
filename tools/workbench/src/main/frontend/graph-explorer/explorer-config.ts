@@ -79,7 +79,8 @@ export const SHADOW_NODE_LIMIT = 150;
 /**
  * From this many drawn nodes a graph is a large one, whichever way it is drawn (the zoom chooses between cards and
  * dots: `graph-canvas-mode.ts`). What costs per node or link in layout and data is left out: links are not routed
- * around cards, lists are summary cards without rows, links not yet loaded are not counted, and layouts are not
- * animated. A large graph that awaits its first layout is drawn as dots.
+ * around cards, lists are summary cards without rows, links not yet loaded are not counted, and the initial layout
+ * arrives in one update. Explicit layout switches animate in the renderer that started them. A large graph awaiting
+ * its first layout is drawn as dots.
  */
 export const LARGE_GRAPH_NODES = 500;

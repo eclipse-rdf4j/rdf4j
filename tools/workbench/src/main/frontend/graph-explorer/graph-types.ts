@@ -113,6 +113,8 @@ export type EdgeRoute = {
 };
 
 export type EdgeLabelPlacement = {
+  /** Parameter used to attach the leader to its shaft. */
+  progress: number;
   point: PointerPosition;
   anchor: PointerPosition;
 };
