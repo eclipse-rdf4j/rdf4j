@@ -53,30 +53,6 @@ export function normalizedLiteralLanguage(
   return language || NO_LANGUAGE_VALUE_ID;
 }
 
-export function intrinsicFacetValue(
-  node: FilterableGraphNode,
-  facetId: string,
-): string | null | undefined {
-  if (facetId === NODE_KIND_FACET_ID) return node.kind;
-  if (facetId === DATATYPE_FACET_ID) {
-    return normalizedLiteralDatatype(node);
-  }
-  if (facetId === LANGUAGE_FACET_ID) {
-    return normalizedLiteralLanguage(node);
-  }
-  return undefined;
-}
-
-export function matchesIntrinsicFacet(
-  node: FilterableGraphNode,
-  facetId: string,
-  selectedValues: ReadonlySet<string>,
-): boolean | undefined {
-  const value = intrinsicFacetValue(node, facetId);
-  if (value === undefined) return undefined;
-  return value !== null && selectedValues.has(value);
-}
-
 export function intrinsicFacetSparqlFilter(
   facetId: string,
   selectedValues: ReadonlySet<string>,

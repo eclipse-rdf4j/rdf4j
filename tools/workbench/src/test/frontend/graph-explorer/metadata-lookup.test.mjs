@@ -329,8 +329,8 @@ test("a reopened graph asks again only for nodes whose types may all be loaded s
   const typed = applyNodeTypes(graph, new Map([["urn:a", []], ["urn:b", [{ id: "urn:Agent", label: "Agent" }]]]));
   assert.equal(needsTypes(nodeOf(typed, "urn:a"), statedTypes(typed.edges)), false);
   const prepared = prepareWorkspaceSave({
-    graph: typed, transform: { x: 0, y: 0, k: 1 }, query: "CONSTRUCT WHERE { ?s ?p ?o }", endpointId: "rdf4j:repo",
-    customUrl: "", namedGroups: [], selectedNodeIds: [], focusedNodeId: null, scope: "default", savedAt: null,
+    graph: typed, transform: { x: 0, y: 0, k: 1 }, query: "CONSTRUCT WHERE { ?s ?p ?o }",
+    namedGroups: [], selectedNodeIds: [], focusedNodeId: null, scope: "default", savedAt: null,
     provenanceBatches: [{ id: "batch-0", label: "Query", endpoint: "/workbench/graph", query: "CONSTRUCT WHERE { ?s ?p ?o }",
       tripleCount: 2, loadedAt: "2026-10-20T00:00:00.000Z", limit: null, complete: true }],
   });

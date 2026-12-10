@@ -278,17 +278,13 @@ export function vocabularyQuery(properties: string[], scope: GraphScope) {
 export function discoveryQuery(
   ids: string[],
   scope: GraphScope,
-  wikidata = false,
   fence = false,
 ) {
-  const filter = wikidata
-    ? 'FILTER(STRSTARTS(STR(?predicate), "http://www.wikidata.org/prop/direct/"))'
-    : "";
   const parts = ids.flatMap((id) =>
     ["outgoing", "incoming"].map(
       (direction) => `{ SELECT DISTINCT ?selected ?predicate ?direction WHERE {
  ${anchoredScoped([id], "selected", direction === "outgoing" ? "?selected ?predicate ?neighbor ." : "?neighbor ?predicate ?selected .", scope, fence)}
- ${filter} BIND("${direction}" AS ?direction)
+  BIND("${direction}" AS ?direction)
  } LIMIT 512 }`,
     ),
   );
@@ -309,12 +305,9 @@ export const GENERIC_TYPES: readonly string[] = [
 export function typesQuery(
   ids: string[],
   scope: GraphScope,
-  wikidata = false,
   fence = false,
 ) {
-  const property = wikidata
-    ? "http://www.wikidata.org/prop/direct/P31"
-    : "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+  const property = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
   return `SELECT ?node ?type WHERE { ${ids.map((id) => `{ SELECT DISTINCT ?node ?type WHERE { ${anchoredScoped([id], "node", `?node <${property}> ?type .`, scope, fence)} FILTER(isIRI(?type)) } ORDER BY (IF(?type IN (${GENERIC_TYPES.map((type) => `<${type}>`).join(", ")}), 1, 0)) ?type LIMIT ${NODE_TYPE_LIMIT} }`).join(" UNION ")} }`;
 }
 /**

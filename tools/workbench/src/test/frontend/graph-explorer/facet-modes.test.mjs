@@ -15,10 +15,10 @@ import {
   facetCombinable,
   facetCounts,
   facetIndex,
-  facetModel,
   RANGE_VALUE,
   TYPE_FACET_ID,
 } from "../../../main/frontend/graph-explorer/graph-facets.ts";
+import { facetModel } from "./support/facet-model.mjs";
 import { NODE_KIND_FACET_ID } from "../../../main/frontend/graph-explorer/graph-filters.ts";
 import { UNTYPED_IRI_TYPE } from "../../../main/frontend/graph-explorer/graph-visuals.ts";
 import {
@@ -153,20 +153,20 @@ test("the server check asks once per value for an all filter and keeps the nodes
 
 test("the generated query asks for every value of an all filter, each on its own", () => {
   const selection = new Map([[SPEAKS, new Set(["urn:en", "urn:nb"])]]);
-  const any = generatedFacetQuery(selection, { wikidata: false });
-  assert.equal(generatedFacetQuery(selection, { wikidata: false, modes: new Map() }), any, "any is what it was");
+  const any = generatedFacetQuery(selection);
+  assert.equal(generatedFacetQuery(selection, { modes: new Map() }), any, "any is what it was");
   assert.match(any, /VALUES \?facetValue0 \{ <urn:en> <urn:nb> \}/);
-  const both = generatedFacetQuery(selection, { wikidata: false, modes: all(SPEAKS) });
+  const both = generatedFacetQuery(selection, { modes: all(SPEAKS) });
   assert.doesNotMatch(both, /VALUES \?facetValue0/);
   assert.match(both, /\?focus <urn:speaks> <urn:en> \./);
   assert.match(both, /\?focus <urn:speaks> <urn:nb> \./);
   const single = new Map([[SPEAKS, new Set(["urn:en"])]]);
-  assert.equal(generatedFacetQuery(single, { wikidata: false, modes: all(SPEAKS) }), generatedFacetQuery(single, { wikidata: false }),
+  assert.equal(generatedFacetQuery(single, { modes: all(SPEAKS) }), generatedFacetQuery(single),
     "one value is the same either way");
 });
 
 test("an all filter in one named graph asks for each value in that graph", () => {
-  const both = generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", "urn:nb"])]]), { wikidata: false, scope: "urn:graph", modes: all(SPEAKS) });
+  const both = generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", "urn:nb"])]]), { scope: "urn:graph", modes: all(SPEAKS) });
   assert.match(both, /GRAPH <urn:graph> \{ \?focus <urn:speaks> <urn:en> \. \}/);
   assert.match(both, /GRAPH <urn:graph> \{ \?focus <urn:speaks> <urn:nb> \. \}/);
   assert.doesNotMatch(both, /GRAPH \?/);
@@ -174,19 +174,19 @@ test("an all filter in one named graph asks for each value in that graph", () =>
 
 test("merged values of an all filter become conditions instead of being left out", () => {
   const selection = new Map([[SPEAKS, new Set(["urn:en", BLANK_VALUE_ID, LONG_LITERAL_VALUE_ID])]]);
-  const query = generatedFacetQuery(selection, { wikidata: false, modes: all(SPEAKS) });
+  const query = generatedFacetQuery(selection, { modes: all(SPEAKS) });
   assert.match(query, /\?focus <urn:speaks> \?facetValue0_1 \.\s+FILTER\(isBlank\(\?facetValue0_1\)\)/);
   assert.match(query, /FILTER\(isLiteral\(\?facetValue0_2\) && STRLEN\(STR\(\?facetValue0_2\)\) > 1024\)/);
-  const nothing = generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", NO_MATCH_VALUE])]]), { wikidata: false, modes: all(SPEAKS) });
+  const nothing = generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", NO_MATCH_VALUE])]]), { modes: all(SPEAKS) });
   assert.match(nothing, /FILTER\(false\)/);
 });
 
 test("the generated query needs every selected type of an all type filter", () => {
   const types = new Map([[TYPE_FACET_ID, new Set(["urn:Person", "urn:Author"])]]);
-  const query = generatedFacetQuery(types, { wikidata: false, modes: all(TYPE_FACET_ID) });
+  const query = generatedFacetQuery(types, { modes: all(TYPE_FACET_ID) });
   assert.match(query, /FILTER\(EXISTS \{ [^}]*<urn:Person> \. \} && EXISTS \{ [^}]*<urn:Author> \. \}\)/);
   const untyped = new Map([[TYPE_FACET_ID, new Set([UNTYPED_IRI_TYPE.id, "urn:Person"])]]);
-  assert.match(generatedFacetQuery(untyped, { wikidata: false, modes: all(TYPE_FACET_ID) }), /FILTER\(false\)/);
+  assert.match(generatedFacetQuery(untyped, { modes: all(TYPE_FACET_ID) }), /FILTER\(false\)/);
 });
 
 test("the server check matches the merged long text value next to the others", () => {
@@ -201,12 +201,12 @@ test("the server check matches the merged long text value next to the others", (
 });
 
 test("the generated query of an any filter keeps its merged values", () => {
-  const blank = generatedFacetQuery(new Map([[SPEAKS, new Set([BLANK_VALUE_ID])]]), { wikidata: false });
+  const blank = generatedFacetQuery(new Map([[SPEAKS, new Set([BLANK_VALUE_ID])]]));
   assert.doesNotMatch(blank, /FILTER\(false\)/);
   assert.match(blank, /FILTER\(isBlank\(\?facetValue0\)\)/);
-  const mixed = generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", BLANK_VALUE_ID, LONG_LITERAL_VALUE_ID])]]), { wikidata: false });
+  const mixed = generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", BLANK_VALUE_ID, LONG_LITERAL_VALUE_ID])]]));
   assert.match(mixed,
     /FILTER\(isBlank\(\?facetValue0\) \|\| \(isLiteral\(\?facetValue0\) && STRLEN\(STR\(\?facetValue0\)\) > 1024\) \|\| sameTerm\(\?facetValue0, <urn:en>\)\)/);
-  assert.match(generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", "urn:nb"])]]), { wikidata: false }),
+  assert.match(generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", "urn:nb"])]])),
     /VALUES \?facetValue0 \{ <urn:en> <urn:nb> \}/, "plain values stay a VALUES list");
 });

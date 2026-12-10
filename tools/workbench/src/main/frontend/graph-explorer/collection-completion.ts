@@ -31,17 +31,12 @@ export const LIST_COMPLETION_STARTS = 64;
  * the last loaded cell of a list that stops short of rdf:nil, the first loaded cell of a list nothing points at yet
  * (it may be the middle of a list), and a blank node without statements of its own, which may be a list.
  * Expanding rdf:nil (`expanded`) loads the last cell of many lists; none of those is followed.
+ * They come in the order they are found, each with whether it is a cell of a list (true) or only may be a list.
  */
-export function listCompletionStarts(
+export function completionStarts(
   graph: Graph, touched: Iterable<string>, asked: ReadonlySet<string> = new Set(), expanded: readonly string[] = [],
   limit = LIST_COMPLETION_STARTS,
-): string[] {
-  return [...completionStarts(graph, touched, asked, expanded, limit).keys()];
-}
-
-/** The starts in the order they are found, each with whether it is a cell of a list (true) or only may be a list. */
-function completionStarts(graph: Graph, touched: Iterable<string>, asked: ReadonlySet<string>, expanded: readonly string[],
-  limit: number): Map<string, boolean> {
+): Map<string, boolean> {
   if (expanded.includes(RDF_NIL)) return new Map();
   const analysis = analyzeCollections(graph);
   const kinds = new Map(graph.nodes.map((node) => [node.id, node.kind]));

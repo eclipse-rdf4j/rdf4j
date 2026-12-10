@@ -33,7 +33,7 @@ async function runFixture(raw, scope = "default", graph) {
     const explorer = new RdfExplorer("urn:blank-expansion-fixture", ["en"], async query => {
       if (query !== expansion) throw new Error("The public explorer must execute the query evaluated by the repository.");
       return graph.answer;
-    }, scope, false, true);
+    }, scope, true);
     try {
       expanded = { head: graph.answer.head,
         results: { bindings: await explorer.expand([id], 80, undefined, loaded) } };
@@ -51,7 +51,7 @@ async function runFixture(raw, scope = "default", graph) {
     connections:connectionQuery([id,other,"urn:incoming"],scope),
     seed:seedQuery([id],scope,true),
     annotations:statementAnnotationsQuery(statementTokens({source:id,predicate:"urn:p",target:other}),scope,true),
-    facets:generatedFacetQuery(new Map([["urn:p",new Set([other])],["http://www.w3.org/2000/01/rdf-schema#label",new Set([sparqlNodeId({type:"literal",value:"Blank resource","xml:lang":"en"})])]]),{wikidata:false,scope}),
+    facets:generatedFacetQuery(new Map([["urn:p",new Set([other])],["http://www.w3.org/2000/01/rdf-schema#label",new Set([sparqlNodeId({type:"literal",value:"Blank resource","xml:lang":"en"})])]]),{scope}),
     facetStatements:statementsQuery([id],scope),
     facetExact:exactMatchQuery([id],"urn:p",{values:[other]},scope),
     search:entitySearchQuery("Blank resource",[],scope),

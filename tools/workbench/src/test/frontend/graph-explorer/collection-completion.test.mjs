@@ -17,9 +17,12 @@ import {
   LIST_COMPLETION_STARTS,
   listCompletionNote,
   listCompletionQuery,
-  listCompletionStarts,
+  completionStarts,
   loadListClosure,
 } from "../../../main/frontend/graph-explorer/collection-completion.ts";
+
+/** The starts alone, in the order they are found. */
+const listCompletionStarts = (...input) => [...completionStarts(...input).keys()];
 import { analyzeCollections } from "../../../main/frontend/graph-explorer/graph-collections.ts";
 import { RdfExplorer } from "../../../main/frontend/graph-explorer/rdf-explorer.ts";
 import { sparqlNodeId } from "../../../main/frontend/graph-explorer/rdf-terms.ts";

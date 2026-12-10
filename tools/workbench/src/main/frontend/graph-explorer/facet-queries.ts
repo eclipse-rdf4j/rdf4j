@@ -118,7 +118,7 @@ export function formatRangeValue(kind: "number" | "date", value: number) {
 
 export function generatedFacetQuery(
   selectedFacetValues: Map<string, Set<string>>,
-  options: { wikidata: boolean; ranges?: ReadonlyMap<string, QueryRange>; scope?: GraphScope; modes?: FacetModes },
+  options: { ranges?: ReadonlyMap<string, QueryRange>; scope?: GraphScope; modes?: FacetModes } = {},
 ) {
   const scope = options.scope ?? "default";
   // A filter set to "all" with several values (not a range): the node needs each value, so each is asked on its own.
@@ -140,9 +140,7 @@ export function generatedFacetQuery(
     }
     const relation =
       facetId === TYPE_FACET_ID
-        ? options.wikidata
-          ? "<http://www.wikidata.org/prop/direct/P31>"
-          : "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"
+        ? "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"
         : iriToken(facetId);
     if (facetId === TYPE_FACET_ID) {
       const untypedSelected = values.has(UNTYPED_IRI_TYPE.id);
@@ -152,7 +150,7 @@ export function generatedFacetQuery(
         .filter((value): value is string => Boolean(value));
       if (needsAll(facetId, values)) {
         // Every type: "No type" next to a type, or a type that cannot be written, leaves nothing to match.
-        const each = typedTokens.map((token, position) =>
+        const each = typedTokens.map((token) =>
           `EXISTS { ${scoped(`?focus ${relation} ${token} .`, scope)} }`);
         lines.push(`  FILTER(${untypedSelected || typedTokens.length !== values.size ? "false" : each.join(" && ")})`);
         index += 1;

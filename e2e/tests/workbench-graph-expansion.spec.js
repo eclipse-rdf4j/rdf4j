@@ -161,7 +161,7 @@ async function importMap(page, repositoryId, scenario) {
     }));
     const workspace = JSON.stringify({
         version: 1, graph: { revision: 1, nodes, edges }, transform: { x: 390, y: 285, k: 0.75 },
-        query: DEFAULT_QUERY, endpointId: 'rdf4j:' + repositoryId, customUrl: '', provenanceBatches: [],
+        query: DEFAULT_QUERY, provenanceBatches: [],
         namedGroups: [], selectedNodeIds: [], focusedNodeId: scenario.id(0),
         scope: 'default', savedAt: null
     });

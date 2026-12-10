@@ -125,8 +125,8 @@ test("the same endpoint and RDF IDs resolve independent labels for each server",
   const resource={type:'uri',value:'urn:shared:server-identity-test'};
   const query=name=>async()=>({results:{bindings:[{resource,label:{type:'literal',value:name,'xml:lang':'en'},
     labelProperty:{type:'uri',value:'http://www.w3.org/2000/01/rdf-schema#label'}}]}});
-  const a=new RdfExplorer(endpoint,['en'],query('Server A label'),'default',false,false,repositoryScope('/wb','repo','server-a'));
-  const b=new RdfExplorer(endpoint,['en'],query('Server B label'),'default',false,false,repositoryScope('/wb','repo','server-b'));
+  const a=new RdfExplorer(endpoint,['en'],query('Server A label'),'default',false,repositoryScope('/wb','repo','server-a'));
+  const b=new RdfExplorer(endpoint,['en'],query('Server B label'),'default',false,repositoryScope('/wb','repo','server-b'));
   try {
     await a.resolve([resource.value]);
     assert.equal(a.label(resource.value),'Server A label');
