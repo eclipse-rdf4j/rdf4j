@@ -35,6 +35,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.common.iteration.CancellationSignal;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
@@ -94,6 +95,7 @@ class LmdbRecordIterator implements RecordIterator {
 	// High bits identify the retained selection; a racing request cannot cross a reset.
 	private volatile long cancellationState = ACTIVE;
 	private CursorCancellation cancellation;
+	private final CancellationSignal countCancellation;
 
 	private final MDBVal keyData;
 
@@ -168,7 +170,11 @@ class LmdbRecordIterator implements RecordIterator {
 			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose,
 			LmdbKeyRange range, ValueStore.ReadSnapshot readSnapshot, CursorCancellation cancellation)
 			throws IOException {
-		this.cancellation = cancellation == null ? null : cancellation.forWorker();
+		// A generic count uses the cursor's existing physical-key checkpoint without a second per-key poll.
+		this.cancellation = cancellation != null && cancellation.hasNativeWork() ? cancellation.forWorker() : null;
+		this.countCancellation = cancellation != null && this.cancellation == null
+				? cancellation.countCancellation()
+				: CancellationSignal.NONE;
 		this.retainOnClose = retainOnClose;
 		this.matchSubj = subj > 0 ? subj : -1;
 		this.matchPred = pred > 0 ? pred : -1;
@@ -1017,7 +1023,9 @@ class LmdbRecordIterator implements RecordIterator {
 	}
 
 	private void checkLocalCancellation() {
-		if ((cancellationState & STATE_MASK) == CANCELLED) {
+		if ((cancellationState & STATE_MASK) == CANCELLED
+				|| countCancellation != CancellationSignal.NONE
+						&& (countCancellation.isCancelled() || Thread.currentThread().isInterrupted())) {
 			throw localCancellation();
 		}
 	}

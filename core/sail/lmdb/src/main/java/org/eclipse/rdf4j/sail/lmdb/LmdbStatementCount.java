@@ -18,6 +18,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import org.eclipse.rdf4j.common.iteration.CancellationSignal;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.IRI;
@@ -93,6 +94,7 @@ final class LmdbStatementCount {
 			}
 			return new LookAheadIteration<>() {
 				private boolean counted;
+				private volatile CancellationSignal activeCountCancellation;
 
 				@Override
 				protected BindingSet getNextElement() {
@@ -106,7 +108,7 @@ final class LmdbStatementCount {
 					QueryExecutionContext.checkpoint(GROUP_BY + "_START");
 					long count = 0L;
 					if (contexts != null) {
-						count = source.getStatementCount((Resource) subject, (IRI) predicate, object, contexts);
+						count = countStatements();
 						if (group.isRuntimeTelemetryEnabled() || group.isExecutionSummaryEnabled()) {
 							group.incrementLongMetricActual(COUNT_CALLS_ACTUAL);
 						}
@@ -125,14 +127,33 @@ final class LmdbStatementCount {
 					return result;
 				}
 
+				private long countStatements() {
+					CancellationSignal signal = new CancellationSignal(CancellationSignal.current());
+					activeCountCancellation = signal;
+					CancellationSignal previous = CancellationSignal.swapCurrent(signal);
+					try {
+						// A request made before the signal was published still has to stop this count.
+						CancellationPoints.check(isClosed() || isCancellationRequested());
+						return source.getStatementCount((Resource) subject, (IRI) predicate, object, contexts);
+					} finally {
+						CancellationSignal.restoreCurrent(previous);
+						activeCountCancellation = null;
+					}
+				}
+
 				@Override
 				protected boolean forwardCancellation() {
+					CancellationSignal signal = activeCountCancellation;
+					if (signal != null) {
+						signal.cancel();
+					}
 					return true;
 				}
 
 				@Override
 				protected void handleClose() {
-					// The storage count closes its cursor before returning.
+					// The storage count closes its cursor as it unwinds.
+					forwardCancellation();
 				}
 			};
 		};

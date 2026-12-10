@@ -22,6 +22,7 @@ import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.iteration.CancellationSignal;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -63,8 +64,21 @@ public interface NativeLmdbQuerySource {
 	}
 
 	static CursorCancellation captureCursorCancellation(NativeCancellationToken token) {
+		return captureCursorCancellation(token, CancellationSignal.NONE);
+	}
+
+	/** A synchronous statement count must observe its caller even when no native evaluation is active. */
+	@InternalUseOnly
+	static CursorCancellation captureCountCancellation() {
+		return captureCursorCancellation(NativeCancellationToken.current(), CancellationSignal.current());
+	}
+
+	private static CursorCancellation captureCursorCancellation(NativeCancellationToken token,
+			CancellationSignal countCancellation) {
 		LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.currentOrNull();
-		return token == null && deadline == null ? null : new CursorCancellation(token, deadline);
+		return token == null && deadline == null && countCancellation == CancellationSignal.NONE
+				? null
+				: new CursorCancellation(token, deadline, countCancellation);
 	}
 
 	/** Delivers a wrapper's already-published local stop on the consuming thread. */
@@ -84,21 +98,35 @@ public interface NativeLmdbQuerySource {
 		return new KernelQueryCancelledException(token, token);
 	}
 
-	/** The terminal owner and optional probe attempt, both sharing their worker's work across cursors. */
+	/** Cancellation for native work and synchronous counts, including any private probe deadline. */
 	final class CursorCancellation {
 		private final NativeCancellationToken token;
 		private final Thread workThread;
 		private final NativeCancellationToken.CursorWork work;
 		private final LmdbNativeProbeDeadline deadline;
+		private final CancellationSignal countCancellation;
 		private final NativeCancellationToken.CursorWork deadlineWork;
 		private volatile Runnable graphContinuationPoll;
 
-		private CursorCancellation(NativeCancellationToken token, LmdbNativeProbeDeadline deadline) {
+		private CursorCancellation(NativeCancellationToken token, LmdbNativeProbeDeadline deadline,
+				CancellationSignal countCancellation) {
 			this.token = token;
 			this.workThread = Thread.currentThread();
-			this.work = token == null ? null : token.cursorWork(workThread);
+			this.countCancellation = countCancellation;
+			this.work = token != null ? token.cursorWork(workThread)
+					: countCancellation == CancellationSignal.NONE ? null : new NativeCancellationToken.CursorWork();
 			this.deadline = deadline;
 			this.deadlineWork = deadline == null ? null : deadline.cursorWork(workThread);
+		}
+
+		@InternalUseOnly
+		public boolean hasNativeWork() {
+			return token != null || deadline != null;
+		}
+
+		@InternalUseOnly
+		public CancellationSignal countCancellation() {
+			return countCancellation;
 		}
 
 		public void checkpoint() {
@@ -107,16 +135,28 @@ public interface NativeLmdbQuerySource {
 
 		/** Checks both owning signals at a boundary that already bounds the amount of work between calls. */
 		public void checkpointNow() {
+			checkpointQueryCancellation();
+			checkpointProbeDeadline();
+		}
+
+		private void checkpointQueryCancellation() {
 			if (token != null) {
 				token.check();
 			}
-			checkpointProbeDeadline();
+			if (countCancellation != CancellationSignal.NONE
+					&& (countCancellation.isCancelled() || Thread.currentThread().isInterrupted())) {
+				throw new QueryInterruptedException("LMDB statement count cancelled");
+			}
+		}
+
+		private boolean queryCancellationPublished() {
+			return token != null && token.cancellationPublished() || countCancellation.isCancelled();
 		}
 
 		/** Observe an already-published terminal stop before handing out prefetched rows. */
 		public void checkpointPublishedCancellation() {
-			if (token != null && token.cancellationPublished()) {
-				token.check();
+			if (queryCancellationPublished()) {
+				checkpointQueryCancellation();
 			}
 		}
 
@@ -134,8 +174,8 @@ public interface NativeLmdbQuerySource {
 		}
 
 		private void poll(boolean exactDeadline) {
-			if (work != null && (work.pollDue(token) || (exactDeadline && token.cancellationPublished()))) {
-				token.check();
+			if (work != null && (work.pollDue(token) || exactDeadline && queryCancellationPublished())) {
+				checkpointQueryCancellation();
 			}
 			// An unrelated attempt must never use up this deadline's opportunity to be checked.
 			if (deadlineWork != null && (deadlineWork.pollDue() || exactDeadline)) {
@@ -164,7 +204,8 @@ public interface NativeLmdbQuerySource {
 
 		/** The same signals, with a work budget belonging to the worker that opens this scan. */
 		public CursorCancellation forWorker() {
-			return workThread == Thread.currentThread() ? this : new CursorCancellation(token, deadline);
+			return workThread == Thread.currentThread() ? this
+					: new CursorCancellation(token, deadline, countCancellation);
 		}
 
 		/** Checks both signals on transfer of an already-open cursor, preserving both workers' countdowns. */
@@ -178,15 +219,13 @@ public interface NativeLmdbQuerySource {
 
 		/** Reads the owning signals without delivering either under the native transaction lease. */
 		public boolean checkpointSignalled() {
-			return (token != null && token.cancellationPublished()) || (deadline != null && deadline.expired());
+			return queryCancellationPublished() || deadline != null && deadline.expired();
 		}
 
 		public void checkpointProbeDeadline() {
 			if (deadline != null && deadline.expired()) {
 				// A terminal cancellation wins over speculative replay, including an unpublished interrupt.
-				if (token != null) {
-					token.check();
-				}
+				checkpointQueryCancellation();
 				throw LmdbNativeProbeDeadlineExceeded.INSTANCE;
 			}
 		}

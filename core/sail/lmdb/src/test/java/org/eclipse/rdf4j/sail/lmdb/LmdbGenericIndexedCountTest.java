@@ -12,13 +12,18 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mockStatic;
 
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -26,6 +31,7 @@ import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.lwjgl.util.lmdb.LMDB;
 
 class LmdbGenericIndexedCountTest {
 
@@ -50,6 +56,49 @@ class LmdbGenericIndexedCountTest {
 
 			assertThat(count(count)).isEqualTo(1);
 			assertThat(plan(count)).contains(STORAGE_COUNT_METRIC);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void cancelledCountStopsWhileScanningRejectedGraphKeys(@TempDir Path directory) {
+		int rejectedKeys = 4_096;
+		int cancelAt = 32;
+		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(),
+				new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(false)
+						.setDirectAdjacencyEnabled(false)));
+		try (var connection = repository.getConnection()) {
+			var values = connection.getValueFactory();
+			var type = values.createIRI("urn:example:Type");
+			var otherGraph = values.createIRI("urn:example:other-graph");
+			connection.begin();
+			for (int key = 0; key < rejectedKeys; key++) {
+				connection.add(values.createIRI("urn:example:subject:" + key), RDF.TYPE, type, otherGraph);
+			}
+			// Keep the default graph nonempty so the count must consult the predicate/object index range.
+			connection.add(values.createIRI("urn:example:other-subject"), RDF.TYPE,
+					values.createIRI("urn:example:Other"));
+			connection.commit();
+
+			TupleQuery count = connection.prepareTupleQuery(SELECT_COUNT + " FROM <" + RDF4J.NIL + ">" + TYPE_PATTERN);
+			count.setBinding("type", type);
+			count.setIncludeInferred(false);
+			assertThat(plan(count)).contains(STORAGE_COUNT_METRIC);
+
+			var cursorCalls = new AtomicInteger();
+			try (var rows = count.evaluate(); var reads = mockStatic(LMDB.class, invocation -> {
+				if (invocation.getMethod().getName().equals("mdb_cursor_get")
+						&& cursorCalls.incrementAndGet() == cancelAt) {
+					assertThat(CooperativeCancellation.forward(rows)).isTrue();
+				}
+				return invocation.callRealMethod();
+			})) {
+				assertThatThrownBy(rows::hasNext).isInstanceOf(QueryInterruptedException.class);
+			}
+			assertThat(cursorCalls.get()).as("a count must poll cancellation even without matching rows")
+					.isBetween(cancelAt, cancelAt + 64);
+			assertThat(count(count)).as("a fresh count remains usable").isZero();
 		} finally {
 			repository.shutDown();
 		}
