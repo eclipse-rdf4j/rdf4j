@@ -1815,8 +1815,8 @@ final class LmdbNativeParallelKernelAggregate {
 					cancellationPoll.run();
 					int base = row * width;
 					Having having = aggregate.having;
-					if (having != null && !havingHolds(batch.packed[base + aggregate.groupCols.length
-							+ having.outputIndex], having.op, having.threshold)) {
+					if (having != null && !having.accepts(batch.packed[base + aggregate.groupCols.length
+							+ having.outputIndex])) {
 						continue;
 					}
 					long local = Math.addExact(batch.localOrdinal, row);
@@ -1916,8 +1916,7 @@ final class LmdbNativeParallelKernelAggregate {
 				for (int index = 0; index < filled; index++) {
 					cancellationPoll.run();
 					int from = index * width;
-					if (havingHolds(packed[from + aggregate.groupCols.length + having.outputIndex], having.op,
-							having.threshold)) {
+					if (having.accepts(packed[from + aggregate.groupCols.length + having.outputIndex])) {
 						// The producer cannot reuse its fill buffer until this publication is acknowledged.
 						System.arraycopy(packed, from, packed, kept++ * width, width);
 					}
@@ -2627,8 +2626,7 @@ final class LmdbNativeParallelKernelAggregate {
 
 	private static boolean passesHaving(Partial group, Aggregate aggregate) {
 		Having having = aggregate.having;
-		return having == null || havingHolds(finalCount(group, having.outputIndex, aggregate), having.op,
-				having.threshold);
+		return having == null || having.accepts(finalCount(group, having.outputIndex, aggregate));
 	}
 
 	private static void packGroup(LongsKey key, Partial group, Aggregate aggregate, long[] packed, int base,
@@ -2726,24 +2724,6 @@ final class LmdbNativeParallelKernelAggregate {
 			return row.slots[bindings.entrySlotIds[operand.index]];
 		default:
 			throw new LmdbNativeKernelPartitions.ParallelKernelDecline("runtime-predicate-not-entry-bound");
-		}
-	}
-
-	/** The generated drain's HAVING test: keep the group when {@code count <op> threshold} holds. */
-	private static boolean havingHolds(long count, int op, long threshold) {
-		switch (op) {
-		case LmdbNativeKernelIr.OP_EQ:
-			return count == threshold;
-		case LmdbNativeKernelIr.OP_NE:
-			return count != threshold;
-		case LmdbNativeKernelIr.OP_LT:
-			return count < threshold;
-		case LmdbNativeKernelIr.OP_LE:
-			return count <= threshold;
-		case LmdbNativeKernelIr.OP_GT:
-			return count > threshold;
-		default: // OP_GE
-			return count >= threshold;
 		}
 	}
 

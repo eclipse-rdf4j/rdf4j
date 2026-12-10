@@ -77,7 +77,7 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 				: new NativeBindingSetExtensionStep(arg, assignments.toArray(Assignment[]::new));
 	}
 
-	private static boolean matchesGroupBinding(ExtensionElem extensionElem, Group group) {
+	static boolean matchesGroupBinding(ExtensionElem extensionElem, Group group) {
 		for (GroupElem groupElem : group.getGroupElements()) {
 			if (extensionElem.getName().equals(groupElem.getName())
 					&& extensionElem.getExpr().equals(groupElem.getOperator())) {

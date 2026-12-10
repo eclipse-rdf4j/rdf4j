@@ -65,6 +65,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private LmdbNativeParallelPipelines.TaskReservation parallelReservation;
 	private int mappedWorkers;
 	private LmdbNativeCostQuote costQuote;
+	LmdbNativeKernelIr.Having outputGuard;
 	private LmdbNativeCandidate.Completion completion = LmdbNativeCandidate.Completion.ROWS;
 	private Set<String> dominates = Set.of();
 
@@ -90,6 +91,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.coldAnchor = coldAnchor;
 		result.planningWork = planningWork;
 		result.costQuote = costQuote;
+		result.outputGuard = outputGuard;
 		result.completion = completion;
 		result.parallelShape = parallelShape;
 		result.dominates = dominates;
