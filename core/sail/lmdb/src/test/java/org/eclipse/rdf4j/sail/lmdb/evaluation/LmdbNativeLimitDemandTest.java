@@ -47,6 +47,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
@@ -252,6 +253,93 @@ class LmdbNativeLimitDemandTest {
 				assertThat(groupRows(plan)).as("the ordered input must hand off before scanning every rejected group")
 						.isPositive()
 						.isLessThan(2L * (groups - 1) + qualifyingDegree);
+				assertThat(sumMetric(plan, "nativeGroupPrefixFallbacksActual")).isEqualTo(1L);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void groupedLimitSurvivesReplayMemoryRefusal(@TempDir Path directory) throws InterruptedException {
+		var repository = skewedGroupFixture(directory, 32_768, Set.of(32_767), 32, true);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var connection = repository.getConnection()) {
+			for (String condition : List.of(SELECTIVE_HAVING, "HAVING(COUNT(*) * COUNT(*) > 4) ")) {
+				long bytes = condition.equals(SELECTIVE_HAVING) ? 2048L : 1L << 20;
+				var memory = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+				LmdbNativeHashJoin.queryMemoryOverride = memory;
+				var query = prepared(connection, SKEWED_GROUPS + condition + "LIMIT 1");
+				assertThat(groupSubjects(query, 32)).containsExactly("urn:subject:32767");
+				assertThat(memory.usedBytes()).isZero();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void pricesAllGroupsMaterializedBeforeResidualHaving(@TempDir Path directory) throws InterruptedException {
+		var repository = skewedGroupFixture(directory, 32_768, Set.of(32_767), 32, true);
+		try (var connection = repository.getConnection()) {
+			for (String condition : List.of("COUNT(*) + 1 > 3", "COUNT(*) * COUNT(*) > 4",
+					"COUNT(*) >= 2 && COUNT(*) + 1 > 3")) {
+				var query = prepared(connection, SKEWED_GROUPS + "HAVING (" + condition + ") LIMIT 1");
+				assertThat(groupSubjects(query, 32)).containsExactly("urn:subject:32767");
+				assertThat(sumMetric(query.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+						"nativeGroupPrefixFallbacksActual")).as(condition).isZero();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void outerFilterOnProjectedCountDeterminesFirstAcceptedGroup(@TempDir Path directory) throws InterruptedException {
+		var repository = skewedGroupFixture(directory, 32_768, Set.of(32_767), 32, true);
+		try (var connection = repository.getConnection()) {
+			for (String inner : List.of(SKEWED_GROUPS, SKEWED_GROUPS + "HAVING (COUNT(*) >= 2)")) {
+				var query = prepared(connection, "SELECT ?s ?n WHERE { { " + inner + " } FILTER(?n > 2) } LIMIT 1");
+				assertThat(groupSubjects(query, 32)).containsExactly("urn:subject:32767");
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(groupRows(plan)).isLessThan(65_566L);
+				assertThat(sumMetric(plan, "nativeGroupPrefixFallbacksActual")).isEqualTo(1L);
+			}
+			var sliced = prepared(connection, "SELECT ?s ?n WHERE { { " + SKEWED_GROUPS
+					+ " LIMIT 1 } FILTER(?n > 2) } LIMIT 1");
+			assertThat(groupSubjects(sliced, 32)).isEmpty();
+
+			String renamed = SKEWED_GROUPS.replace(" AS ?n", " AS ?total");
+			var aliased = prepared(connection, "SELECT ?s ?n WHERE { { SELECT ?s (?total AS ?n) WHERE { { "
+					+ renamed + " } } } FILTER(?n > 2) } LIMIT 1");
+			assertThat(groupSubjects(aliased, 32)).containsExactly("urn:subject:32767");
+			assertThat(groupRows(aliased.explain(Explanation.Level.Telemetry).toGenericPlanNode())).isLessThan(65_566L);
+
+			var unboundKey = prepared(connection, "SELECT ?s ?n WHERE { VALUES ?k { 3 } { "
+					+ SKEWED_GROUPS.replace("SELECT ?s", "SELECT ?k ?s").replace("GROUP BY ?s", "GROUP BY ?k ?s")
+					+ " } FILTER(?k > 2) } LIMIT 1");
+			try (var results = unboundKey.evaluate()) {
+				assertThat(results.hasNext()).as("a projected unbound key can be supplied by the outer mapping")
+						.isTrue();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void nestedCountGuardsRetainTheSelectiveKernelPredicate(@TempDir Path directory) throws InterruptedException {
+		var repository = skewedGroupFixture(directory, 32_768, Set.of(32_767), 32, true);
+		try (var connection = repository.getConnection()) {
+			for (String text : List.of("SELECT ?s ?n WHERE { { " + SKEWED_GROUPS
+					+ " HAVING (COUNT(*) > 2) } FILTER(?n > 1) } LIMIT 1",
+					SKEWED_GROUPS + " HAVING (COUNT(*) > 1 && COUNT(*) > 2) LIMIT 1",
+					SKEWED_GROUPS + " HAVING (COUNT(*) > 2 && COUNT(*) > 1) LIMIT 1")) {
+				var query = prepared(connection, text);
+				assertThat(groupSubjects(query, 32)).containsExactly("urn:subject:32767");
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(groupRows(plan)).as(text).isLessThan(65_566L);
 				assertThat(sumMetric(plan, "nativeGroupPrefixFallbacksActual")).isEqualTo(1L);
 			}
 		} finally {

@@ -16,9 +16,11 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.DoubleSupplier;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -42,6 +44,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	private Predicate<NativeResultRow> having;
 	private NativeResultRow firstResult;
 	private PrefixTrial prefixTrial;
+	private GroupingPlan orderedRecovery;
 	private RowState row;
 	private RowCursor input;
 	private NativeGroupTable table;
@@ -159,23 +162,30 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			}
 			LmdbNativeProbeDeadline.poll(0);
 			cancellation().check();
-			if (!initialized) {
-				initialize();
+			try {
+				result = nextAccepted();
+			} catch (NativeResultReplay.MemoryRefusal | KernelRuntime.AllocationDeniedException refusal) {
+				if (orderedRecovery == null || refusal.getSuppressed().length != 0) {
+					throw refusal;
+				}
+				// The replacement still owns the first advance. Release its result and reservations
+				// before reopening the exact ordered input that this invocation already admitted.
+				Throwable cleanup = closeAlternatives(KernelRuntime.closeResource(selectedResults, null));
+				selectedResults = null;
+				results = null;
+				if (cleanup != null) {
+					cleanup.addSuppressed(refusal);
+					NativeContextClosingIteration.throwFailure(cleanup);
+				}
+				cancellation().check();
+				selectedResults = openGroupingPlan(orderedRecovery, row, true, null);
+				if (selectedResults == null) {
+					throw refusal;
+				}
+				results = selectedResults;
+				result = results.next();
 			}
-			if (firstResult != null) {
-				result = firstResult;
-				firstResult = null;
-			} else {
-				do {
-					result = advanceResult();
-					if (result == null) {
-						break;
-					}
-					if (prefixTrial != null) {
-						prefixTrial.completeGroup();
-					}
-				} while (fixedPlan != null && having != null && !having.test(result));
-			}
+			orderedRecovery = null;
 			cancellation().check();
 			if (result == null) {
 				completed = true;
@@ -213,6 +223,28 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			retainTerminalFailure(failure);
 			NativeContextClosingIteration.throwFailure(failure);
 		}
+		return result;
+	}
+
+	private NativeResultRow nextAccepted() throws Exception {
+		if (!initialized) {
+			initialize();
+		}
+		if (firstResult != null) {
+			NativeResultRow result = firstResult;
+			firstResult = null;
+			return result;
+		}
+		NativeResultRow result;
+		do {
+			result = advanceResult();
+			if (result == null) {
+				return null;
+			}
+			if (prefixTrial != null) {
+				prefixTrial.completeGroup(result);
+			}
+		} while (fixedPlan != null && having != null && !having.test(result));
 		return result;
 	}
 
@@ -565,7 +597,8 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		}
 		GroupingPlan ordered = orderedPlan(iteration, row, demand);
 		PrefixTrial trial = !preview && ordered != null && (iteration.havingCondition == null || having != null)
-				&& canTrial(iteration, ordered, row, demand) ? new PrefixTrial(having != null) : null;
+				&& canTrial(iteration, ordered, row, demand) ? new PrefixTrial(having != null, iteration, demand)
+						: null;
 		if (ordered != null) {
 			offerGroupingPlan(offers, quotes, ordered, row, trial);
 		}
@@ -574,7 +607,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		if (full != null) {
 			fullAttempt = new FullAttempt(full, iteration);
 			ownAlternative(fullAttempt);
-			fullAttempt.offer(offers, telemetry);
+			fullAttempt.offer(offers, telemetry, trial);
 		}
 		offerPreparedAlternatives(offers, quotes, row);
 		boolean retryGroupMemory = fullAttempt != null && fullAttempt.iteration.canRetryParallelGroupMemory();
@@ -710,6 +743,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			cursor.firstResult = cursor.next();
 			iteration.cancellation.check();
 			if (trial.declined) {
+				orderedRecovery = plan;
 				LmdbNativeExplain.addRuntimeMetric(iteration.explainTarget, "nativeGroupPrefixFallbacksActual", 1L);
 				return null;
 			}
@@ -1003,10 +1037,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		failure = KernelRuntime.closeResource(results, failure);
 		failure = KernelRuntime.closeResource(input, failure);
 		failure = KernelRuntime.closeResource(table, failure);
-		for (AutoCloseable alternative : alternatives) {
-			failure = KernelRuntime.closeResource(alternative, failure);
-		}
-		alternatives.clear();
+		failure = closeAlternatives(failure);
 		if (closeAggregateContext) {
 			failure = KernelRuntime.closeResource(iteration.aggContext::close, failure);
 		}
@@ -1044,6 +1075,14 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		return failure;
 	}
 
+	private Throwable closeAlternatives(Throwable failure) {
+		for (AutoCloseable alternative : alternatives) {
+			failure = KernelRuntime.closeResource(alternative, failure);
+		}
+		alternatives.clear();
+		return failure;
+	}
+
 	/** Active leases and every accepted producer resource finish before a sample can be marked complete. */
 	private Throwable finishSelection(Throwable failure) {
 		if (selectedResults != null) {
@@ -1057,19 +1096,41 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	static final class PrefixTrial {
 		static final String DECLINE = "group prefix work reached the full-input alternative's price before a result";
 		private final boolean hasHaving;
-		private double expectedGroups;
+		private final LmdbNativeKernelIr.Having guard;
+		private final String guardName;
+		private final long requested;
+		private long observedGroups, passedGuard;
+		private double expectedGroups = Double.NaN;
 		private double budget;
+		private double drainPrice;
+		private DoubleSupplier replacementPrice;
 		private double inputPrice;
 		private double groupPrice;
 		private boolean started;
 		private boolean declined;
 
-		PrefixTrial(boolean hasHaving) {
+		PrefixTrial(boolean hasHaving, NativeGroupIteration iteration, NativeRowDemand demand) {
 			this.hasHaving = hasHaving;
+			guard = LmdbNativeKernelLowering.recognizeHaving(iteration.havingCondition, iteration.aggregates);
+			guardName = guard == null ? null : iteration.aggregates[guard.outputIndex].name;
+			requested = demand.rows();
+		}
+
+		LmdbNativeCandidate.Completion fullReplay(LmdbNativeKernelIr.Having applied) {
+			if (guard == null || applied == null || applied.outputIndex != guard.outputIndex
+					|| applied.op != guard.op || applied.threshold != guard.threshold) {
+				return LmdbNativeCandidate.Completion.fullReplay(() -> expectedGroups);
+			}
+			// Start with the requested prefix. At handoff, use the fraction of observed groups
+			// passing this producer's actual guard, including rows rejected by residual HAVING.
+			return LmdbNativeCandidate.Completion.fullReplay(() -> observedGroups == 0
+					? (started ? expectedGroups : Math.min(expectedGroups, requested))
+					: expectedGroups * ((double) passedGuard / observedGroups));
 		}
 
 		void price(LmdbNativeStaticPrior prior, LmdbNativeCandidate.Completion completion, double orderedPrice,
-				double alternativePrice) {
+				DoubleSupplier replacementPrice) {
+			double alternativePrice = replacementPrice.getAsDouble();
 			if (started || !(alternativePrice > 0D) || !Double.isFinite(orderedPrice)
 					|| !Double.isFinite(completion.inputs()) || !Double.isFinite(expectedGroups)) {
 				return;
@@ -1083,8 +1144,9 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 							hasHaving ? 1D : 0D)));
 			// Include both the disposable trial and the replacement in the break-even test.
 			// A single ordered scan can reuse seeks and other physical work the generic quote overestimates.
-			double drainPrice = completion.inputs() * inputPrice + expectedGroups * groupPrice;
-			budget = 2D * alternativePrice < Math.min(drainPrice, orderedPrice) ? alternativePrice : 0D;
+			drainPrice = Math.min(orderedPrice, completion.inputs() * inputPrice + expectedGroups * groupPrice);
+			this.replacementPrice = replacementPrice;
+			budget = 2D * alternativePrice < drainPrice ? alternativePrice : 0D;
 		}
 
 		boolean start() {
@@ -1105,13 +1167,25 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			charge(inputPrice);
 		}
 
-		private void completeGroup() {
+		private void completeGroup(NativeResultRow result) {
+			if (guard != null && budget != Double.POSITIVE_INFINITY) {
+				observedGroups++;
+				long count = ((Literal) result.cell(guardName).value()).longValue();
+				if (guard.accepts(count)) {
+					passedGuard++;
+				}
+			}
 			charge(groupPrice);
 		}
 
 		private void charge(double price) {
 			budget -= price;
 			if (budget < 0D) {
+				if (guard != null && 2D * replacementPrice.getAsDouble() >= drainPrice) {
+					// The kernel would publish too many of the groups rejected by the caller.
+					budget = Double.POSITIVE_INFINITY;
+					return;
+				}
 				throw BudgetExceeded.INSTANCE;
 			}
 		}
@@ -1179,7 +1253,8 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			}
 		}
 
-		void offer(LmdbNativeOffers<NativeResultCursor> arbiter, StringBuilder telemetry) throws IOException {
+		void offer(LmdbNativeOffers<NativeResultCursor> arbiter, StringBuilder telemetry, PrefixTrial trial)
+				throws IOException {
 			if (!seeded) {
 				return;
 			}
@@ -1188,21 +1263,22 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				@Override
 				LmdbNativeCandidateOffers<List<BindingSet>> offer(
 						LmdbNativeCandidateOffers.Proposer<List<BindingSet>> proposer) throws IOException {
-					arbiter.offer(() -> map(proposer.propose(), quotes));
+					arbiter.offer(() -> map(proposer.propose(), quotes, trial));
 					return this;
 				}
 
 				@Override
 				LmdbNativeCandidateOffers<List<BindingSet>> terminalFallback(
 						LmdbNativeCandidateOffers.Proposer<List<BindingSet>> proposer) {
-					arbiter.terminalFallback(() -> map(proposer.propose(), quotes));
+					arbiter.terminalFallback(() -> map(proposer.propose(), quotes, trial));
 					return this;
 				}
 			});
 		}
 
 		private LmdbNativeStrategyProposal<NativeResultCursor> map(
-				LmdbNativeStrategyProposal<List<BindingSet>> proposal, NativeAggregateCostQuotes quotes) {
+				LmdbNativeStrategyProposal<List<BindingSet>> proposal, NativeAggregateCostQuotes quotes,
+				PrefixTrial trial) {
 			if (proposal == null) {
 				return null;
 			}
@@ -1220,7 +1296,9 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				NativeResultCursor cursor = cursor(rows);
 				selected = true;
 				return cursor;
-			}, tag).withCompletion(LmdbNativeCandidate.Completion.FULL_INPUT);
+			}, tag)
+					.withCompletion(trial == null ? LmdbNativeCandidate.Completion.FULL_INPUT
+							: trial.fullReplay(proposal.outputGuard));
 		}
 
 		private NativeResultCursor cursor(List<BindingSet> rows) {

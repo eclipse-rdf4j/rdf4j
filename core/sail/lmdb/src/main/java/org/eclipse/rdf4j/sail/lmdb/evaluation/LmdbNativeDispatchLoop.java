@@ -575,11 +575,13 @@ final class LmdbNativeDispatchLoop<C, T> {
 				.filter(candidate -> !candidate.lastResort()
 						&& candidate.completion().boundary() == LmdbNativeCandidate.Boundary.FULL_INPUT)
 				.toList();
-		LmdbNativeSelector.Ranking alternatives = rank(full);
-		if (alternatives.winner() >= 0) {
+		if (!full.isEmpty()) {
 			double orderedPrice = prior.expected(chosen.consumed(-1D, false));
-			groupPrefixTrial.price(prior, chosen.completion(), orderedPrice,
-					alternatives.expectedNanos()[alternatives.winner()]);
+			groupPrefixTrial.price(prior, chosen.completion(), orderedPrice, () -> {
+				LmdbNativeSelector.Ranking alternatives = rank(full);
+				return alternatives.winner() < 0 ? Double.POSITIVE_INFINITY
+						: alternatives.expectedNanos()[alternatives.winner()];
+			});
 		}
 	}
 

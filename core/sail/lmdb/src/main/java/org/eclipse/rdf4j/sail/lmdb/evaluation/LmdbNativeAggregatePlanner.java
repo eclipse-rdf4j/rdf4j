@@ -2365,6 +2365,17 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						projectedFilterMask(filter, condition),
 						null);
 			}
+			if (filter.getArg() instanceof Projection projection && projection.isSubquery()) {
+				var grouped = NativeGroupedFilter.push(projection, filter.getCondition(), strategy);
+				if (grouped != null) {
+					String[] frames = subqueryFrameInputNames(projection);
+					SlotPlan child = strategy.withValuePositions(grouped.positions(), () -> compileNativeSubquery(
+							projection, frames, Set.of(), grouped.projection()));
+					if (child != null) {
+						return child;
+					}
+				}
+			}
 			SlotPlan joinedValuesSip = compileFilterOverJoinedValues(filter, duplicateInsensitive);
 			if (joinedValuesSip != null) {
 				return joinedValuesSip;
@@ -2578,6 +2589,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	private SlotPlan compileNativeSubquery(TupleExpr expr) {
+		return compileNativeSubquery(expr, subqueryFrameInputNames(expr), Set.of());
+	}
+
+	private String[] subqueryFrameInputNames(TupleExpr expr) {
 		LinkedHashSet<String> frameInputNames = new LinkedHashSet<>();
 		if (lexicalBindingAnalysis != null) {
 			// SELECT projects its output; its parent operator selects its invocation input. In particular an
@@ -2610,7 +2625,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			frameInputNames
 					.addAll(Arrays.asList(lateralSubqueryFrameInputNames(expr, inheritedLateralFrameInputNames)));
 		}
-		return compileNativeSubquery(expr, frameInputNames.toArray(String[]::new));
+		return frameInputNames.toArray(String[]::new);
 	}
 
 	private SlotPlan compileNativeGraph(Graph graph) {
@@ -2639,12 +2654,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				inheritedFrameInputNames, lateral);
 	}
 
-	private SlotPlan compileNativeSubquery(TupleExpr expr, String[] frameInputNames) {
-		return compileNativeSubquery(expr, frameInputNames, Set.of());
+	private SlotPlan compileNativeSubquery(TupleExpr expr, String[] frameInputNames,
+			Set<String> declaredLateralInputs) {
+		return compileNativeSubquery(expr, frameInputNames, declaredLateralInputs, expr);
 	}
 
 	private SlotPlan compileNativeSubquery(TupleExpr expr, String[] frameInputNames,
-			Set<String> declaredLateralInputs) {
+			Set<String> declaredLateralInputs, TupleExpr body) {
 		LinkedHashSet<GraphFrameMapping> mappings = new LinkedHashSet<>(Arrays.asList(subqueryGraphFrames(expr)));
 		LinkedHashSet<String> privateParameters = new LinkedHashSet<>();
 		for (GraphFrameMapping frame : mappings) {
@@ -2676,7 +2692,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			nestedLateralFrameInputNames = Collections.unmodifiableSet(lateralInputs);
 		}
-		NativeSubqueryPlan.BoundExecution prepared = prepareNativeSubquery(expr, context, strategy, source,
+		NativeSubqueryPlan.BoundExecution prepared = prepareNativeSubquery(body, context, strategy, source,
 				nestedFrameInputNames, nestedLateralFrameInputNames, declaredLateralInputs);
 		if (prepared == null) {
 			return null;
@@ -2700,10 +2716,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		requiresExecutionContext = true;
 		NativeSubqueryPlan.WorkerFactory workerFactory = null;
-		if (QueryEvaluationUtility.isRepeatable(expr)) {
-			TupleExpr recipe = expr.clone();
-			NativeGraphFusion.linkLogicalOrigins(expr, recipe);
-			NativeValuePositionAnalysis recipePositions = strategy.copyValuePositions(expr, recipe);
+		if (QueryEvaluationUtility.isRepeatable(body)) {
+			TupleExpr recipe = body.clone();
+			NativeGraphFusion.linkLogicalOrigins(body, recipe);
+			NativeValuePositionAnalysis recipePositions = strategy.copyValuePositions(body, recipe);
 			Set<String> recipeFrames = Set.copyOf(nestedFrameInputNames);
 			Set<String> recipeLateralFrames = Set.copyOf(nestedLateralFrameInputNames);
 			Set<String> recipeDeclaredInputs = Set.copyOf(declaredLateralInputs);

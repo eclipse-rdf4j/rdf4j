@@ -1422,9 +1422,19 @@ final class LmdbNativeKernelLowering {
 		if (condition == null || !havingSinkEnabled()) {
 			return null;
 		}
-		if (condition instanceof And) {
-			LmdbNativeKernelIr.Having left = recognizeHaving(((And) condition).getLeftArg(), aggregates);
-			return left != null ? left : recognizeHaving(((And) condition).getRightArg(), aggregates);
+		if (condition instanceof And and) {
+			var left = recognizeHaving(and.getLeftArg(), aggregates);
+			var right = recognizeHaving(and.getRightArg(), aggregates);
+			if (left == null || right == null) {
+				return left == null ? right : left;
+			}
+			var first = aggregates[left.outputIndex];
+			var second = aggregates[right.outputIndex];
+			boolean sameCount = first.kind == AggKind.COUNT && second.kind == AggKind.COUNT
+					&& first.slot == second.slot && first.constant == second.constant
+					&& first.distinct == second.distinct
+					&& Arrays.equals(first.rowSlots, second.rowSlots);
+			return sameCount && right.implies(left) ? right : left;
 		}
 		if (!(condition instanceof Compare)) {
 			return null;
