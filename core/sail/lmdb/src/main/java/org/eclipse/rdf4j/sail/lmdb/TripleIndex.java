@@ -515,6 +515,27 @@ public class TripleIndex {
 				indexMap, targetQuad);
 	}
 
+	/**
+	 * Computes a seek target when all bound statement fields are in the range prefix and only the final context field
+	 * rejects the key. If the context is too high, the field immediately before it is the only carry needed.
+	 */
+	int skipTargetFromTrailingContext(int rangePrefixLength, long matchContext, long[] decodedQuad, long[] targetQuad) {
+		System.arraycopy(decodedQuad, 0, targetQuad, 0, CONTEXT_IDX);
+		targetQuad[CONTEXT_IDX] = matchContext;
+		if (Long.compareUnsigned(decodedQuad[CONTEXT_IDX], matchContext) < 0) {
+			return SKIP_SEEK;
+		}
+		if (rangePrefixLength == 3) {
+			return SKIP_EXHAUSTED;
+		}
+		int carry = indexMap[2];
+		if (decodedQuad[carry] == -1L) {
+			return SKIP_NONE;
+		}
+		targetQuad[carry]++;
+		return SKIP_SEEK;
+	}
+
 	private int skipTargetFromValues(int rangePrefixLength, long matchSubj, long matchPred, long matchObj,
 			long matchContext, long[] keyValues, int[] valueOrder, long[] targetQuad) {
 		int pos = -1;

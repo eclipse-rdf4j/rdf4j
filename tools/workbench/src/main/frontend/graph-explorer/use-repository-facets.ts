@@ -32,8 +32,6 @@ const SETTLE_MS = 500;
 const PUBLISH_MS = 250;
 const CONFIRM_BATCH = 200;
 
-export type RepositoryFacets = ReturnType<typeof useRepositoryFacets>;
-
 function inferenceOn() {
   if (typeof document === "undefined") return true;
   return !/(?:^|;\s*)infer=false(?:;|$)/.test(document.cookie);

@@ -163,7 +163,7 @@ test('route templates preserve paging, saved-query streams, export selection, an
 			}))
 		};
 	});
-	// The Download button names its file since the Export redesign ("Download export.nq.gz").
+	// The Download button reads "Download" and is described by the "Saves as <repository>-<time>.<ext>" note beside it.
 	const exportDownloadIcon = exportButtonState.candidates.find(candidate => candidate.text.startsWith('Download'))?.icon || null;
 	console.log('EXPORT_DOWNLOAD_CONTROL_RED', JSON.stringify(exportButtonState));
 	expect.soft(await page.getByRole('button', { name: 'Download' }).count(),

@@ -16,9 +16,12 @@
  */
 import type { Direction } from "./explorer-types.ts";
 import { canvasGraph } from "./graph-canvas-scope.ts";
+import { mergeTriples } from "./graph-operations.ts";
+import { bindingsToTriples } from "./graph-terms.ts";
 import type { Graph } from "./graph-types.ts";
 import { isDocumentBlank, linkCountCap, loadedLinksOf } from "./link-counts.ts";
 import type { LoadedLinks } from "./rdf-vocabulary.ts";
+import { mergeStatementLinks, statementLinksOf } from "./statement-links.ts";
 
 /** More new links than this, across the selection, are only loaded once the user says how many. */
 export const RELATION_CONFIRM_LINKS = 100;
@@ -163,4 +166,28 @@ export function valuesRevealedBy(before: Graph, after: Graph): Set<string> | nul
   if (!drawnWith.some((node) => !previous.has(node.id) && !drawnWithout.has(node.id))) return null;
   const drawnBefore = new Set(canvasGraph(before, false).nodes.map((node) => node.id));
   return new Set(drawnWith.flatMap((node) => (drawnBefore.has(node.id) ? [] : [node.id])));
+}
+
+/**
+ * The graph after an expansion by relation: the relation's own answer (`bindings`), and on top of it the statements of
+ * the lists that answer touches (`listBindings`), which are loaded whole. What is reported is the relation's doing
+ * alone: `added` counts its new links, and `revealed` (see valuesRevealedBy) the values it brought. The items of a list
+ * are rows of its card with Values off too, so a list that came along neither counts nor turns Values on. `changed`
+ * says whether the graph gained anything at all.
+ */
+export function mergeRelationExpansion(
+  current: Graph, bindings: Parameters<typeof bindingsToTriples>[0], listBindings: Parameters<typeof bindingsToTriples>[0],
+  batchId: string, valuesShown: boolean,
+) {
+  const merge = (graph: Graph, rows: Parameters<typeof bindingsToTriples>[0]) =>
+    mergeStatementLinks(mergeTriples(graph, bindingsToTriples(rows), false, batchId), statementLinksOf(rows), batchId);
+  const size = (graph: Graph) => graph.edges.length + (graph.statementLinks?.length ?? 0);
+  const own = merge(current, bindings);
+  const merged = listBindings.length ? merge(own, listBindings) : own;
+  return {
+    merged,
+    added: size(own) - size(current),
+    changed: size(merged) > size(current),
+    revealed: valuesShown ? null : valuesRevealedBy(current, own),
+  };
 }

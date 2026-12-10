@@ -842,6 +842,16 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	@Override
+	protected long sizeInternal(Resource... contexts) throws SailException {
+		try {
+			return super.sizeInternal(contexts);
+		} catch (QueryInterruptedException cancelled) {
+			// Size exposes the shared statement count through the Sail API.
+			throw new SailException("The LMDB read operation was cancelled", cancelled);
+		}
+	}
+
+	@Override
 	protected String getNamespaceInternal(String prefix) throws SailException {
 		LmdbSailStore.CheckpointNamespaceSnapshot checkpointNamespaces = checkpointNamespaceSnapshot();
 		if (checkpointNamespaces != null && checkpointNamespaces.available()) {

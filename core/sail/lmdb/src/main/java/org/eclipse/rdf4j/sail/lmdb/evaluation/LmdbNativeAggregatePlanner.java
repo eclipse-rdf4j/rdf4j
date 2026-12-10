@@ -1159,9 +1159,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/**
-	 * Recognizes the literal datatype histogram shape — {@code GROUP BY DATATYPE(?o)} with a whole-row COUNT under
-	 * {@code FILTER(isLiteral(?o))} over one statement pattern — and collapses it into one prefix-run counting scan
-	 * with per-distinct-value datatype resolution (see {@link LmdbNativeDatatypeHistogram}).
+	 * Recognizes the literal datatype histogram shape — {@code GROUP BY DATATYPE(?o)} with a whole-row COUNT or
+	 * {@code COUNT(DISTINCT ?o)} under {@code FILTER(isLiteral(?o))} over one statement pattern — and collapses it into
+	 * one prefix-run counting scan with per-distinct-value datatype resolution (see
+	 * {@link LmdbNativeDatatypeHistogram}).
 	 */
 	private QueryEvaluationStep tryDatatypeHistogram(Group outer, TupleExpr originalExpr) {
 		if (outer.getGroupBindingNames().size() != 1 || outer.getGroupElements().size() != 1) {
@@ -1173,9 +1174,6 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return null;
 		}
 		Count count = (Count) countElem.getOperator();
-		if (count.isDistinct()) {
-			return null;
-		}
 		String literalVarName = null;
 		boolean sawIsLiteralGuard = false;
 		TupleExpr node = outer.getArg();
@@ -1251,6 +1249,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		NativeLmdbQuerySource stepSource = planValueCatalog.isEmpty() ? source
 				: new SyntheticValueSource(source, planValueCatalog.build(), strategy.getQueryExecutionPolicy());
+		if (count.isDistinct() && (literalField != TripleIndex.OBJ_IDX || !(count.getArg() instanceof Var)
+				|| !literalVarName.equals(((Var) count.getArg()).getName())
+				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(stepSource))) {
+			return null;
+		}
 		LmdbPrefixRunPlan plan = stepSource.prefixRunPlan(new int[] { literalField }, constants[0], constants[1],
 				constants[2], UNKNOWN);
 		if (plan == null) {
@@ -1258,7 +1261,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new LmdbNativeDatatypeHistogram(stepSource, plan, constants[0], constants[1], constants[2],
 				literalField, strategy.valuePositionMasks(node).getOrDefault(literalVarName, 0), keyName,
-				countElem.getName(), strategy, originalExpr, context);
+				countElem.getName(), count.isDistinct(), strategy, originalExpr, context);
 	}
 
 	/**

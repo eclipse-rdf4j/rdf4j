@@ -321,7 +321,14 @@ test('Labels and the graph scope come back after a reload, and a restored focus 
     await explorer.getByRole('button', { name: 'Show all relation labels' }).click();
     await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
     await explorer.locator('.label-preferences > summary').click();
-    await explorer.getByLabel('Graphs to explore').selectOption('all');
+    // Not the scope a new exploration starts on (the default graph, which holds the named graphs too): one named
+    // graph has to be restored.
+    await expect(explorer.getByLabel('Graphs to explore')).toHaveValue('default');
+    await expect(explorer.getByLabel('Graphs to explore').locator('option')).toHaveText(
+        ['Default graph and all named graphs', 'One named graph…']);
+    await explorer.getByLabel('Graphs to explore').selectOption('named');
+    await explorer.getByLabel('Named graph IRI').fill(`${EX}graph`);
+    await explorer.getByRole('button', { name: 'Use graph' }).click();
     await explorer.getByRole('button', { name: 'Close query editor' }).click();
     await node(page, 'Oslo').click();
     await expect(node(page, 'Oslo')).toHaveClass(/is-focused/);
@@ -329,7 +336,7 @@ test('Labels and the graph scope come back after a reload, and a restored focus 
     await expect.poll(async () => {
         const saved = JSON.parse(await storedGraph(page));
         return { scope: saved.scope, focusedNodeId: saved.focusedNodeId };
-    }, { timeout: 10000 }).toEqual({ scope: 'all', focusedNodeId: `${EX}oslo` });
+    }, { timeout: 10000 }).toEqual({ scope: `${EX}graph`, focusedNodeId: `${EX}oslo` });
     await page.reload();
     await waitForRoute(page, 'graph');
     await expect(node(page, 'Oslo')).toHaveClass(/is-focused/, { timeout: 30000 });
@@ -337,7 +344,8 @@ test('Labels and the graph scope come back after a reload, and a restored focus 
     await expect(explorer.getByRole('button', { name: 'Show all relation labels' })).toHaveAttribute('aria-pressed', 'true');
     await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
     await explorer.locator('.label-preferences > summary').click();
-    await expect(explorer.getByLabel('Graphs to explore')).toHaveValue('all');
+    await expect(explorer.getByLabel('Graphs to explore')).toHaveValue('named');
+    await expect(explorer.getByLabel('Named graph IRI')).toHaveValue(`${EX}graph`);
 });
 
 test('RDF 1.2 and blank nodes: badges count only drawable links, blank nodes have names, values have their types',

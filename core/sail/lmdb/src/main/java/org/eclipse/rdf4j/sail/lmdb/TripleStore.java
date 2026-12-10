@@ -252,6 +252,7 @@ class TripleStore implements Closeable {
 	private long indexRebuildSignal;
 	private volatile IndexRebuildWriter indexRebuildWriter = IndexRebuildWork::run;
 	private static final int INDEX_REBUILD_BATCH_SIZE = 256;
+	private static final int COUNT_BATCH_ROWS = 256;
 
 	@FunctionalInterface
 	interface IndexRebuildWork {
@@ -3910,11 +3911,11 @@ class TripleStore implements Closeable {
 			scanCancellation.checkpoint();
 		}
 		return withGeneration(txn, selectedGeneration -> {
-			List<TripleIndex> indexes = selectedGeneration.indexes;
-			if (subj < 0 && pred < 0 && obj < 0 && context < 0) {
-				return countAllTriples(txn, explicit);
-			}
-			if (subj < 0 && pred < 0 && obj < 0 && context >= 0) {
+			boolean contextOnly = subj < 0 && pred < 0 && obj < 0;
+			if (contextOnly) {
+				if (context < 0) {
+					return countAllTriples(txn, explicit);
+				}
 				long count = countContextIfAuthoritative(txn, context, explicit);
 				if (count >= 0) {
 					return count;
@@ -3931,13 +3932,19 @@ class TripleStore implements Closeable {
 			if (exact >= 0L) {
 				return exact;
 			}
+			// A zero in the snapshot's combined context catalog proves both statement planes are empty here.
+			if (context >= 0 && !contextOnly && txn.isReadOnly() && contextStatementCount(txn, context) == 0) {
+				return 0L;
+			}
 
 			long count = 0;
-			try (RecordIterator records = getTriplesUsingIndex(txn, subj, pred, obj, context, explicit, index,
+			try (LmdbRecordIterator records = getTriplesUsingIndex(txn, subj, pred, obj, context, explicit, index,
 					selectedGeneration.range[mask], scanCancellation)) {
-				while (records.next() != null) {
-					count++;
-				}
+				int batch;
+				do {
+					batch = records.countBatch(COUNT_BATCH_ROWS);
+					count += batch;
+				} while (batch == COUNT_BATCH_ROWS);
 			}
 			return count;
 
@@ -4717,7 +4724,7 @@ class TripleStore implements Closeable {
 		return getTriplesUsingIndex(txn, subj, pred, obj, context, explicit, index, rangeSearch, null);
 	}
 
-	private RecordIterator getTriplesUsingIndex(Txn txn, long subj, long pred, long obj, long context,
+	private LmdbRecordIterator getTriplesUsingIndex(Txn txn, long subj, long pred, long obj, long context,
 			boolean explicit, TripleIndex index, boolean rangeSearch, CursorCancellation cancellation)
 			throws IOException {
 		return new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txn, txn.recordCursors,
