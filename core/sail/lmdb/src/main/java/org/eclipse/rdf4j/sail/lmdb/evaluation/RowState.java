@@ -432,8 +432,11 @@ final class RowState implements LmdbNativeSlotReader {
 			return demand;
 		}
 		// A filtering or expanding consumer can ask for more after its planning estimate has been reached.
-		return demandRowsConsumed >= demand.rows() - 1L ? NativeRowDemand.FIRST
-				: new NativeRowDemand(demand.rows() - demandRowsConsumed);
+		long remaining = demand.rows() - demandRowsConsumed;
+		if (remaining <= 1L && demand.allowGroupPrefixTrial()) {
+			return NativeRowDemand.FIRST;
+		}
+		return new NativeRowDemand(Math.max(1L, remaining), demand.allowGroupPrefixTrial());
 	}
 
 	void consumedDemandRow() {

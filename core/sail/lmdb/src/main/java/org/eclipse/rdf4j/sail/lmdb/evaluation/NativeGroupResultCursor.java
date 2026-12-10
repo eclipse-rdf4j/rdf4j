@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -38,6 +39,9 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	private final boolean closeAggregateContext;
 	private final NativeExecutionPhaseEvent.InputOwner inputPhases;
 	private final NativeExecutionPhaseEvent.Coalesced renderPhase;
+	private Predicate<NativeResultRow> having;
+	private NativeResultRow firstResult;
+	private PrefixTrial prefixTrial;
 	private RowState row;
 	private RowCursor input;
 	private NativeGroupTable table;
@@ -116,6 +120,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		this.renderPhase = NativeExecutionPhaseEvent.coalesced("render", cancellation());
 	}
 
+	NativeGroupResultCursor withHaving(Predicate<NativeResultRow> predicate) {
+		having = predicate;
+		return this;
+	}
+
 	@Override
 	public NativeExecutionContext executionContext() {
 		return context;
@@ -145,10 +154,6 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		NativeExecutionContext.Lease activeLease = null;
 		try (NativeCancellationToken.Scope ignored = cancellation().enter();
 				NativeExecutionPhaseEvent.InputScope inputScope = inputPhases == null ? null : inputPhases.enter()) {
-			if (resultBytes != 0L) {
-				resultMemory.release(resultBytes);
-				resultBytes = 0L;
-			}
 			if (context != null && lease == null) {
 				activeLease = context.retainActiveLease();
 			}
@@ -157,18 +162,28 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			if (!initialized) {
 				initialize();
 			}
-			if (folded) {
-				result = foldedResult;
-				foldedResult = null;
-			} else if (prefixSlots != null) {
-				result = nextPrefix();
+			if (firstResult != null) {
+				result = firstResult;
+				firstResult = null;
 			} else {
-				result = streaming ? nextStreaming() : results.next();
+				do {
+					result = advanceResult();
+					if (result == null) {
+						break;
+					}
+					if (prefixTrial != null) {
+						prefixTrial.completeGroup();
+					}
+				} while (fixedPlan != null && having != null && !having.test(result));
 			}
 			cancellation().check();
 			if (result == null) {
 				completed = true;
 			}
+		} catch (PrefixTrial.BudgetExceeded exhausted) {
+			// No row has left the trial. Clean up normally so a release failure still becomes terminal.
+			prefixTrial.declined = true;
+			result = null;
 		} catch (Throwable problem) {
 			failure = problem;
 		}
@@ -199,6 +214,22 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			NativeContextClosingIteration.throwFailure(failure);
 		}
 		return result;
+	}
+
+	private NativeResultRow advanceResult() throws Exception {
+		if (resultBytes != 0L) {
+			resultMemory.release(resultBytes);
+			resultBytes = 0L;
+		}
+		if (folded) {
+			NativeResultRow result = foldedResult;
+			foldedResult = null;
+			return result;
+		}
+		if (prefixSlots != null) {
+			return nextPrefix();
+		}
+		return streaming ? nextStreaming() : results.next();
 	}
 
 	void ownAlternative(AutoCloseable resource) {
@@ -312,6 +343,14 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 
 		GroupingPlan withInput(SlotPlan selected) {
 			return new GroupingPlan(selected, channels, streaming, tag, lengthFold, prefixSlots);
+		}
+
+		double groupPopulationForTrial(int[] groups, RowState row, double fallback) {
+			if (input instanceof MergeOrderedJoinPlan merge) {
+				long varying = NativeSlotOrder.mask(groups) & input.producedMask() & ~row.boundMask();
+				return keyPopulation(merge.orderedFallback, varying, row, fallback);
+			}
+			return fallback;
 		}
 
 		GroupingPlan withTag(String selected) {
@@ -475,7 +514,9 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 						demand.rows());
 			}
 			input = openInput(plan);
-			LmdbNativeExplain.recordExecutionPath(iteration.explainTarget, plan.tag());
+			if (prefixTrial == null) {
+				LmdbNativeExplain.recordExecutionPath(iteration.explainTarget, plan.tag());
+			}
 			return;
 		}
 		if (table == null) {
@@ -514,17 +555,19 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 						.inputSpread(LmdbNativeCostVectors.rowSpread(iteration.arg, row, row.boundMask()));
 		// A streaming producer must never be drained merely to choose its representation.
 		GroupingPlan table = tablePlan(iteration);
-		offerGroupingPlan(offers, quotes, table, row);
+		offerGroupingPlan(offers, quotes, table, row, null);
 		if (allowsReorderedGrouping(iteration)) {
 			SlotPlan inlined = LmdbNativeOrderPlanner.inlineTransparentPatterns(table.input(), row);
 			if (inlined != table.input()) {
 				offerGroupingPlan(offers, quotes, table.withInput(inlined).withTag(table.tag() + "(inlineProjection)"),
-						row);
+						row, null);
 			}
 		}
 		GroupingPlan ordered = orderedPlan(iteration, row, demand);
+		PrefixTrial trial = !preview && ordered != null && (iteration.havingCondition == null || having != null)
+				&& canTrial(iteration, ordered, row, demand) ? new PrefixTrial(having != null) : null;
 		if (ordered != null) {
-			offerGroupingPlan(offers, quotes, ordered, row);
+			offerGroupingPlan(offers, quotes, ordered, row, trial);
 		}
 		NativeGroupStep full = owner.requiresPhysicalResults() ? owner.fullValueAlternative() : owner;
 		FullAttempt fullAttempt = null;
@@ -542,6 +585,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 						.sharedRow(retryGroupMemory ? fullAttempt.row : null)
 						.parallelGroupMemoryRefusals(retryGroupMemory)
 						.forcing(iteration.forcedExecutionStrategy)
+						.groupPrefixTrial(trial)
 						.advice(LmdbNativeAdvisoryLearner.scope(row, iteration.arg));
 		if (preview) {
 			loop.preview(null);
@@ -559,23 +603,56 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			if (fullAttempt == null) {
 				throw fallback;
 			}
-			return fullAttempt.replay(fallback);
+			return filterHaving(fullAttempt.replay(fallback));
 		}
 		iteration.cancellation.check();
 		if (selected == null) {
 			throw new QueryEvaluationException("No legal native physical aggregate candidate could open");
 		}
 		LmdbNativeCostObservation observation = selected.observation();
-		return observation == null ? selected.value() : observation.observed(selected.value());
+		NativeResultCursor results = filterHaving(selected.value());
+		return observation == null ? results : observation.observed(results);
+	}
+
+	static boolean canTrial(NativeGroupIteration iteration, GroupingPlan plan, RowState row, NativeRowDemand demand) {
+		return demand.allowGroupPrefixTrial() && !demand.empty() && demand.bounded()
+				&& iteration.forcedExecutionStrategy == null
+				&& LmdbNativeProbeDeadline.currentOrNull() == null
+				&& NativeGroupTable.pureCounts(iteration.aggregates)
+				&& replayablePrefixInput(iteration.arg) && replayablePrefixInput(plan.input())
+				&& LmdbNativeCostVectors.rowBounds(iteration.arg, row, row.boundMask()).high() < 0x1p63;
+	}
+
+	private static boolean replayablePrefixInput(SlotPlan input) {
+		// A blocking replacement may evaluate input the slice would never have requested.
+		// This also rules out cursor-owned filter state in a disposable prefix.
+		boolean discardable = input instanceof MergeOrderedJoinPlan merge
+				? SlotPlan.discardable(merge.join) && SlotPlan.discardable(merge.orderedFallback)
+				: SlotPlan.discardable(input);
+		return discardable && SlotPlan.encounterOrderReplaySafe(input);
+	}
+
+	private NativeResultCursor filterHaving(NativeResultCursor cursor) {
+		// Fixed typed cursors apply this predicate themselves, including during a prefix trial.
+		return having == null || cursor instanceof NativeGroupResultCursor
+				? cursor
+				: NativeResultSteps.filter(cursor, having);
 	}
 
 	private void offerGroupingPlan(LmdbNativeOffers<NativeResultCursor> offers, NativeAggregateCostQuotes quotes,
-			GroupingPlan plan, RowState row) throws IOException {
+			GroupingPlan plan, RowState row, PrefixTrial trial) throws IOException {
 		GroupingPlan bounded = bindBoundedConsumer(plan, row);
 		SlotPlan quotedInput = NativeAggregatePhysicalPlan.bindLexicalInputs(plan.input(), row);
 		SlotPlan ordinary = quotedInput == null ? plan.input() : quotedInput;
 		GroupingPlan actual = bounded == null ? plan.withInput(ordinary) : bounded;
-		offers.offer(actual.tag(), () -> groupingProposal(quotes, actual, row, true));
+		PrefixTrial available = bounded == null && trial != null && replayablePrefixInput(actual.input()) ? trial
+				: null;
+		offers.offer(actual.tag(), () -> groupingProposal(quotes, actual, row, true, available));
+		if (available != null) {
+			// Keep the exact ordered route reachable if the admitted alternatives later refuse to open.
+			GroupingPlan fallback = actual.withTag(actual.tag() + "(afterPrefixTrial)");
+			offers.terminalFallback(() -> groupingProposal(quotes, fallback, row, true, null));
+		}
 
 		boolean deferredTypedTable = !plan.streaming()
 				&& NativeGroupTable.usesTypedEvents(iteration.groupSlots, iteration.aggregates);
@@ -584,22 +661,26 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			// exact lazy group route so an optional reservation cannot veto an empty result.
 			String suffix = bounded == null ? "(deferredWorkspace)" : "(replayChild)";
 			GroupingPlan fallback = plan.withInput(ordinary).withTag(plan.tag() + suffix);
-			offers.terminalFallback(() -> groupingProposal(quotes, fallback, row, !deferredTypedTable));
+			offers.terminalFallback(() -> groupingProposal(quotes, fallback, row, !deferredTypedTable, null));
 		}
 	}
 
 	private LmdbNativeStrategyProposal<NativeResultCursor> groupingProposal(NativeAggregateCostQuotes quotes,
-			GroupingPlan plan, RowState row, boolean reserveStartup) {
+			GroupingPlan plan, RowState row, boolean reserveStartup, PrefixTrial trial) {
 		NativeAggregatePhysicalPlan physical = NativeAggregatePhysicalPlan.typed(plan, iteration);
 		LmdbNativeStrategyProposal<NativeResultCursor> proposal = new LmdbNativeStrategyProposal<>(
-				() -> plan.open(iteration, executionContext(), row, reserveStartup, demand),
+				() -> openGroupingPlan(plan, row, reserveStartup, trial),
 				plan.input().estimateWork(row, row.boundMask()), LmdbNativeWork.ZERO,
 				iteration.groupSlots.length == 0 && iteration.havingCondition == null ? 1D : Double.NaN,
 				plan.tag(), () -> {
 				});
 		quotes.attach(proposal.withAggregatePhysicalPlan(physical));
 		if (demand.bounded()) {
-			proposal.withCompletion(plan.completion(iteration.groupSlots, row));
+			LmdbNativeCandidate.Completion completion = plan.completion(iteration.groupSlots, row);
+			proposal.withCompletion(completion);
+			if (trial != null) {
+				trial.expectedGroups = plan.groupPopulationForTrial(iteration.groupSlots, row, completion.outputs());
+			}
 		}
 		if (proposal.coldAnchor() == null && physical.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING) {
 			NativeAggregatePhysicalPlan.ColdAnchor child = NativeLogicalResultTransferPlan
@@ -611,6 +692,35 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			}
 		}
 		return proposal;
+	}
+
+	private NativeResultCursor openGroupingPlan(GroupingPlan plan, RowState row, boolean reserveStartup,
+			PrefixTrial trial) {
+		NativeGroupResultCursor cursor = plan.open(iteration, executionContext(), row, reserveStartup, demand);
+		if (cursor == null) {
+			return null;
+		}
+		cursor.withHaving(having);
+		if (trial == null || !trial.start()) {
+			return cursor;
+		}
+		cursor.prefixTrial = trial;
+		LmdbNativeExplain.addRuntimeMetric(iteration.explainTarget, "nativeGroupPrefixTrialsActual", 1L);
+		try {
+			cursor.firstResult = cursor.next();
+			iteration.cancellation.check();
+			if (trial.declined) {
+				LmdbNativeExplain.addRuntimeMetric(iteration.explainTarget, "nativeGroupPrefixFallbacksActual", 1L);
+				return null;
+			}
+			LmdbNativeExplain.recordExecutionPath(iteration.explainTarget, plan.tag());
+			return cursor;
+		} catch (RuntimeException | Error failure) {
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(cursor, failure), failure);
+			throw failure;
+		} finally {
+			cursor.prefixTrial = null;
+		}
 	}
 
 	private void offerPreparedAlternatives(LmdbNativeOffers<NativeResultCursor> offers,
@@ -784,6 +894,9 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		if (measureInput) {
 			inputRows++;
 		}
+		if (prefixTrial != null) {
+			prefixTrial.acceptInput();
+		}
 		return true;
 	}
 
@@ -874,6 +987,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		if (measureInput && inputRows != 0L) {
 			LmdbNativeExplain.addRuntimeMetric(iteration.explainTarget, "nativeGroupInputRowsActual", inputRows);
 		}
+		firstResult = null;
 		foldedResult = null;
 		failure = KernelRuntime.closeResource(foldMemory, failure);
 		foldMemory = null;
@@ -937,6 +1051,78 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			selectedResults = null;
 		}
 		return failure;
+	}
+
+	/** The disposable work before any group row can escape uses the same price model as dispatch. */
+	static final class PrefixTrial {
+		static final String DECLINE = "group prefix work reached the full-input alternative's price before a result";
+		private final boolean hasHaving;
+		private double expectedGroups;
+		private double budget;
+		private double inputPrice;
+		private double groupPrice;
+		private boolean started;
+		private boolean declined;
+
+		PrefixTrial(boolean hasHaving) {
+			this.hasHaving = hasHaving;
+		}
+
+		void price(LmdbNativeStaticPrior prior, LmdbNativeCandidate.Completion completion, double orderedPrice,
+				double alternativePrice) {
+			if (started || !(alternativePrice > 0D) || !Double.isFinite(orderedPrice)
+					|| !Double.isFinite(completion.inputs()) || !Double.isFinite(expectedGroups)) {
+				return;
+			}
+			inputPrice = prior.expected(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.INTERPRETED_ROW, 1D)
+					.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE, 1D)));
+			groupPrice = prior.expected(LmdbNativeCostVectors
+					.perRow(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
+							1D)
+					.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.INTERPRETED_ROW,
+							hasHaving ? 1D : 0D)));
+			// Include both the disposable trial and the replacement in the break-even test.
+			// A single ordered scan can reuse seeks and other physical work the generic quote overestimates.
+			double drainPrice = completion.inputs() * inputPrice + expectedGroups * groupPrice;
+			budget = 2D * alternativePrice < Math.min(drainPrice, orderedPrice) ? alternativePrice : 0D;
+		}
+
+		boolean start() {
+			if (started || budget <= 0D) {
+				return false;
+			}
+			started = true;
+			return true;
+		}
+
+		boolean takeDecline() {
+			boolean exhausted = declined;
+			declined = false;
+			return exhausted;
+		}
+
+		private void acceptInput() {
+			charge(inputPrice);
+		}
+
+		private void completeGroup() {
+			charge(groupPrice);
+		}
+
+		private void charge(double price) {
+			budget -= price;
+			if (budget < 0D) {
+				throw BudgetExceeded.INSTANCE;
+			}
+		}
+
+		private static final class BudgetExceeded extends RuntimeException {
+			private static final BudgetExceeded INSTANCE = new BudgetExceeded();
+
+			private BudgetExceeded() {
+				super(DECLINE, null, false, false);
+			}
+		}
 	}
 
 	/** Mutable attempt state never belongs to the cached FULL compilation or its demand environment. */

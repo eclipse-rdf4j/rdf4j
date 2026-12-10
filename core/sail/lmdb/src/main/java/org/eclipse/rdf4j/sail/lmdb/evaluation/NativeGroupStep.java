@@ -197,8 +197,21 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		return evaluateNative(bindings, null, null, demand);
 	}
 
+	NativeResultCursor evaluateBoundedHaving(BindingSet bindings, NativeRowDemand demand,
+			Predicate<NativeResultRow> predicate) {
+		return demand.allowGroupPrefixTrial() && !demand.empty() && usePrefixArbitration(bindings, demand)
+				&& !requiresPhysicalResults()
+						? evaluateNative(bindings, null, null, demand, predicate)
+						: null;
+	}
+
 	private NativeResultCursor evaluateNative(BindingSet bindings, NativeGroupResultCursor.GroupingPlan fixedPlan,
 			Set<String> observedColumns, NativeRowDemand demand) {
+		return evaluateNative(bindings, fixedPlan, observedColumns, demand, null);
+	}
+
+	private NativeResultCursor evaluateNative(BindingSet bindings, NativeGroupResultCursor.GroupingPlan fixedPlan,
+			Set<String> observedColumns, NativeRowDemand demand, Predicate<NativeResultRow> predicate) {
 		if (fixedPlan == null && !requiresPhysicalResults()
 				&& !usePrefixArbitration(bindings, demand)
 				&& (!hasExclusiveInput() || !NativeRowSeeder.supports(bindings, layout, source))) {
@@ -266,7 +279,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			}
 		}
 		return new NativeGroupResultCursor(this, iteration, evaluation.executionContext(), closeContext,
-				null, true, observedColumns, demand);
+				null, true, observedColumns, demand).withHaving(predicate);
 	}
 
 	@Override
@@ -320,6 +333,12 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 					LmdbNativeDecisionPoint.GROUP_PHYSICAL).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
 							.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 			NativeGroupResultCursor.GroupingPlan ordered = NativeGroupResultCursor.orderedPlan(iteration, row, demand);
+			if (!requiresPhysicalResults() && ordered != null
+					&& NativeGroupResultCursor.canTrial(iteration, ordered, row, demand)) {
+				// Ordinary subquery consumers can read an adaptive GROUP. A fixed recipe advertises
+				// the ordering and work of just one producer and cannot carry that choice.
+				return null;
+			}
 			NativeGroupResultCursor.GroupingPlan table = NativeGroupResultCursor.tablePlan(iteration);
 			for (NativeGroupResultCursor.GroupingPlan candidate : ordered == null ? List.of(table)
 					: List.of(ordered, table)) {

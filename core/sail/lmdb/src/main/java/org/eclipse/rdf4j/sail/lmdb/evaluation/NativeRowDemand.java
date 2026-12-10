@@ -12,10 +12,19 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 /** Planning target for one cursor open. The consumer, rather than the producer, enforces its semantic window. */
-record NativeRowDemand(long rows) {
+record NativeRowDemand(long rows, boolean allowGroupPrefixTrial) {
 	static final NativeRowDemand ALL = new NativeRowDemand(-1L);
 	static final NativeRowDemand NONE = new NativeRowDemand(0L);
 	static final NativeRowDemand FIRST = new NativeRowDemand(1L);
+
+	NativeRowDemand(long rows) {
+		this(rows, true);
+	}
+
+	/** Keep the planning window when a filter cannot report acceptance to the grouping producer. */
+	NativeRowDemand withoutGroupPrefixTrial() {
+		return allowGroupPrefixTrial ? new NativeRowDemand(rows, false) : this;
+	}
 
 	boolean bounded() {
 		return rows >= 0L;
@@ -31,8 +40,8 @@ record NativeRowDemand(long rows) {
 		}
 		long take = !bounded() ? limit : limit < 0L ? rows : Math.min(rows, limit);
 		if (take < 0L) {
-			return ALL;
+			return allowGroupPrefixTrial ? ALL : ALL.withoutGroupPrefixTrial();
 		}
-		return new NativeRowDemand(NativeSliceMath.saturatingAdd(Math.max(0L, offset), take));
+		return new NativeRowDemand(NativeSliceMath.saturatingAdd(Math.max(0L, offset), take), allowGroupPrefixTrial);
 	}
 }

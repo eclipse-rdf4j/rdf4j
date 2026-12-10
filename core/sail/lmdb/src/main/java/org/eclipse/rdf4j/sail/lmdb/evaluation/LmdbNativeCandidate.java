@@ -40,16 +40,16 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 	}
 
 	/** Grouped prefixes round up to complete key runs, plus one input row to prove the boundary. */
-	record Completion(Boundary boundary, double outputs, double outputsPerRun, double lookahead,
+	record Completion(Boundary boundary, double inputs, double outputs, double outputsPerRun, double lookahead,
 			double rowWorkFraction) {
-		static final Completion ROWS = new Completion(Boundary.ROW, Double.NaN, 1D, 0D, 1D);
-		static final Completion FULL_INPUT = new Completion(Boundary.FULL_INPUT, Double.NaN, 1D, 0D, 1D);
+		static final Completion ROWS = new Completion(Boundary.ROW, Double.NaN, Double.NaN, 1D, 0D, 1D);
+		static final Completion FULL_INPUT = new Completion(Boundary.FULL_INPUT, Double.NaN, Double.NaN, 1D, 0D, 1D);
 
 		static Completion groupPrefix(double inputRows, double groups, double runs, double rowWorkFraction) {
 			double outputs = groups > 0D && Double.isFinite(groups) ? groups : Double.NaN;
 			double unit = runs > 0D && Double.isFinite(outputs) ? Math.max(1D, outputs / runs) : 1D;
 			double lookahead = inputRows > 0D && Double.isFinite(outputs) ? Math.min(1D, outputs / inputRows) : 0D;
-			return new Completion(Boundary.GROUP_PREFIX, outputs, unit, lookahead, rowWorkFraction);
+			return new Completion(Boundary.GROUP_PREFIX, inputRows, outputs, unit, lookahead, rowWorkFraction);
 		}
 	}
 
