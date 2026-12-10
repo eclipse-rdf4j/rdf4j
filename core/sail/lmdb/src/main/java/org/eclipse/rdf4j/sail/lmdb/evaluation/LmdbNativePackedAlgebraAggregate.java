@@ -28,22 +28,42 @@ final class LmdbNativePackedAlgebraAggregate {
 
 	static List<BindingSet> evaluate(SlotPlan plan, RowState row, int[] groupSlots, AggregateSpec[] aggregates,
 			NativeGroupIteration owner, TupleExpr explainTarget) throws IOException {
+		return evaluate(plan, row, groupSlots, aggregates, owner, explainTarget, true);
+	}
+
+	static List<BindingSet> evaluateSerial(SlotPlan plan, RowState row, int[] groupSlots, AggregateSpec[] aggregates,
+			NativeGroupIteration owner, TupleExpr explainTarget) throws IOException {
+		return evaluate(plan, row, groupSlots, aggregates, owner, explainTarget, false);
+	}
+
+	static boolean requiresOrderedInput(SlotPlan plan, RowState row, AggregateSpec[] aggregates) {
+		// A selected exclusive cursor cannot be published to workers or reopened after speculative reduction.
+		if (row.encounterOrderRequired || NativeLogicalResultTransferPlan.hasSelectedExclusiveInput(plan)
+				|| !SlotPlan.encounterOrderReplaySafe(plan)) {
+			return true;
+		}
+		for (AggregateSpec aggregate : aggregates) {
+			if (aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static List<BindingSet> evaluate(SlotPlan plan, RowState row, int[] groupSlots, AggregateSpec[] aggregates,
+			NativeGroupIteration owner, TupleExpr explainTarget, boolean allowParallel) throws IOException {
 		if (!LmdbNativeFactorAlgebra.candidate(plan))
 			return null;
-		boolean ordered = row.encounterOrderRequired || !SlotPlan.encounterOrderReplaySafe(plan);
-		for (AggregateSpec aggregate : aggregates)
-			ordered |= aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE;
 		List<BindingSet> results;
-		if (ordered) {
-			// Never speculatively evaluate, then replay, a volatile BIND or a custom aggregate. Its input is
-			// expanded and replayed one logical mapping at a time from the outset.
+		if (requiresOrderedInput(plan, row, aggregates)) {
+			// Use the original mapping order from the first advance. Only this cursor owns a selected child.
 			results = collect(plan, row, groupSlots, aggregates, owner, true);
 		} else {
 			NativeFilterLease lease = new NativeFilterLease();
 			try {
 				SlotPlan attempt = lease.borrow(plan);
-				results = LmdbNativePackedMorsels.tryAggregate(attempt, row, groupSlots, aggregates, owner,
-						explainTarget);
+				results = allowParallel ? LmdbNativePackedMorsels.tryAggregate(attempt, row, groupSlots, aggregates,
+						owner, explainTarget) : null;
 				if (results == null)
 					results = collect(attempt, row, groupSlots, aggregates, owner,
 							Arrays.stream(aggregates)
@@ -69,9 +89,11 @@ final class LmdbNativePackedAlgebraAggregate {
 				throw failure;
 			}
 		}
+		String tag = allowParallel ? LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE
+				: LmdbNativePackedFtree.AGGREGATE_SERIAL;
 		if (row.runtimePlan != null)
-			row.runtimePlan.activate(LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE, new SlotPlan[] { plan });
-		LmdbNativeExplain.recordExecutionPath(explainTarget, LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE);
+			row.runtimePlan.activate(tag, new SlotPlan[] { plan });
+		LmdbNativeExplain.recordExecutionPath(explainTarget, tag);
 		return results;
 	}
 

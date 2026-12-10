@@ -11,6 +11,33 @@
 	<name>RDF4J: Assembly</name>
 	<description>Distribution bundle assembly</description>
 	<dependencies>
+		<!-- Order both WAR producers before the SDK. The descriptor packages them separately from lib/. -->
+		<dependency>
+			<groupId>org.eclipse.rdf4j</groupId>
+			<artifactId>rdf4j-http-server</artifactId>
+			<version>${project.version}</version>
+			<type>war</type>
+			<scope>provided</scope>
+			<exclusions>
+				<exclusion>
+					<groupId>*</groupId>
+					<artifactId>*</artifactId>
+				</exclusion>
+			</exclusions>
+		</dependency>
+		<dependency>
+			<groupId>org.eclipse.rdf4j</groupId>
+			<artifactId>rdf4j-http-workbench</artifactId>
+			<version>${project.version}</version>
+			<type>war</type>
+			<scope>provided</scope>
+			<exclusions>
+				<exclusion>
+					<groupId>*</groupId>
+					<artifactId>*</artifactId>
+				</exclusion>
+			</exclusions>
+		</dependency>
 		<dependency>
 			<groupId>org.eclipse.rdf4j</groupId>
 			<artifactId>rdf4j-console</artifactId>
@@ -96,13 +123,24 @@
 					<shadedArtifactAttached>false</shadedArtifactAttached>
 					<transformers>
 						<transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer" />
+						<!-- Project JARs already contain these files. Include one canonical copy below. -->
+						<transformer implementation="org.apache.maven.plugins.shade.resource.DontIncludeResourceTransformer">
+							<resources>
+								<resource>META-INF/LICENSE</resource>
+								<resource>META-INF/NOTICE.md</resource>
+							</resources>
+						</transformer>
+						<transformer implementation="org.apache.maven.plugins.shade.resource.IncludeResourceTransformer">
+							<resource>META-INF/LICENSE</resource>
+							<file>../LICENSE</file>
+						</transformer>
 						<transformer implementation="org.apache.maven.plugins.shade.resource.IncludeResourceTransformer">
 							<resource>edl-v1.0.txt</resource>
 							<file>../edl-v1.0.txt</file>
 						</transformer>
 						<transformer implementation="org.apache.maven.plugins.shade.resource.IncludeResourceTransformer">
-							<resource>notice.md</resource>
-							<file>../notice.md</file>
+							<resource>META-INF/NOTICE.md</resource>
+							<file>../NOTICE.md</file>
 						</transformer>
 						<transformer implementation="org.apache.maven.plugins.shade.resource.IncludeResourceTransformer">
 							<resource>about.md</resource>

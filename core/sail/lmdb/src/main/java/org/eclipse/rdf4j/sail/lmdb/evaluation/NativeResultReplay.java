@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.impl.RemoteBNode.CompactSpillScope;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -45,7 +46,9 @@ final class NativeResultReplay implements AutoCloseable {
 	private final NativeCancellationToken cancellation;
 	private final KernelRuntime.AggregateMemory memory;
 	private final long maxBytes;
+	private final boolean allowSpill;
 	private NativeSpillValueCodec writerCodec;
+	private CompactSpillScope blankNodeOrigins;
 	/** Dictionary authority for spilling store-backed terms as IDs; null keeps the exact lexical codec only. */
 	private NativeLmdbQuerySource termSource;
 	private List<NativeResultRow> resident = new ArrayList<>();
@@ -71,6 +74,18 @@ final class NativeResultReplay implements AutoCloseable {
 	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
 			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
 			boolean retainContext) {
+		this(schema, context, cancellation, ledger, maxBytes, retainContext, true);
+	}
+
+	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
+			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
+			boolean retainContext, boolean allowSpill) {
+		this(schema, context, cancellation, ledger, maxBytes, retainContext, allowSpill, false);
+	}
+
+	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
+			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
+			boolean retainContext, boolean allowSpill, boolean completedResult) {
 		if (maxBytes < WORKSPACE_BYTES) {
 			throw new IllegalArgumentException(
 					"Result replay budget must include " + WORKSPACE_BYTES + " bytes of workspace");
@@ -79,11 +94,16 @@ final class NativeResultReplay implements AutoCloseable {
 		this.context = context;
 		this.cancellation = cancellation;
 		this.maxBytes = maxBytes;
+		this.allowSpill = allowSpill;
 		this.lease = context == null || !retainContext ? null : context.retainLease();
-		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
+		this.memory = completedResult ? KernelRuntime.AggregateMemory.forCompletedResult(ledger)
+				: KernelRuntime.AggregateMemory.forLedger(ledger);
 		if (!memory.tryReserve(OWNER_BYTES)) {
 			if (lease != null) {
 				lease.close();
+			}
+			if (!allowSpill || completedResult) {
+				throw new KernelRuntime.AllocationDeniedException();
 			}
 			throw new QueryEvaluationException("Result replay owner refused by query memory ledger");
 		}
@@ -125,11 +145,15 @@ final class NativeResultReplay implements AutoCloseable {
 			long retained = retainedBytes(row);
 			// Keep room for the writer while resident rows are still being encoded. The runway belongs to the
 			// operator's bound but is charged to the shared ledger only if a spill actually opens.
-			if (path == null && retained <= maxBytes - OWNER_BYTES - WRITER_BYTES - residentBytes
+			long writerBytes = allowSpill ? WRITER_BYTES : 0L;
+			if (path == null && retained <= maxBytes - OWNER_BYTES - writerBytes - residentBytes
 					&& memory.tryReserve(retained)) {
 				resident.add(row);
 				residentBytes += retained;
 			} else {
+				if (!allowSpill) {
+					throw new KernelRuntime.AllocationDeniedException();
+				}
 				ensureSpill();
 				write(row);
 			}
@@ -208,8 +232,10 @@ final class NativeResultReplay implements AutoCloseable {
 			throw new QueryEvaluationException("Result replay spill workspace refused by query memory ledger");
 		}
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("spill", cancellation)) {
+			blankNodeOrigins = new CompactSpillScope();
 			writerCodec = new NativeSpillValueCodec(cancellation,
-					context == null ? null : context::authoritativeQueryScopedValue, null, termSource);
+					context == null ? null : context::authoritativeQueryScopedValue, null, termSource,
+					blankNodeOrigins);
 			path = Files.createTempFile("rdf4j-lmdb-result-", ".spill");
 			output = new DataOutputStream(
 					new BufferedOutputStream(Files.newOutputStream(path), NativeSpillValueCodec.BUFFER_BYTES));
@@ -290,6 +316,10 @@ final class NativeResultReplay implements AutoCloseable {
 		Throwable failure = KernelRuntime.closeResource(output, null);
 		output = null;
 		writerCodec = null;
+		if (blankNodeOrigins != null) {
+			blankNodeOrigins.clear();
+			blankNodeOrigins = null;
+		}
 		failure = KernelRuntime.closeResource(() -> {
 			if (path != null) {
 				Files.deleteIfExists(path);
@@ -318,7 +348,8 @@ final class NativeResultReplay implements AutoCloseable {
 			this.reservedBytes = reservedBytes;
 			this.codec = input == null ? null
 					: new NativeSpillValueCodec(localCancellation,
-							context == null ? null : context::authoritativeQueryScopedValue, null, termSource);
+							context == null ? null : context::authoritativeQueryScopedValue, null, termSource,
+							blankNodeOrigins);
 		}
 
 		@Override

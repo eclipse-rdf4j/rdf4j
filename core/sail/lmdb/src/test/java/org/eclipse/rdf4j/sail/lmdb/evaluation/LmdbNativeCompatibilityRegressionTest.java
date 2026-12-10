@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess.mockScanSource;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
@@ -21,13 +22,16 @@ import java.io.File;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -36,6 +40,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
@@ -69,11 +74,13 @@ class LmdbNativeCompatibilityRegressionTest {
 			IRI graph = VF.createIRI(NS, "graph");
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				connection.begin();
+				Set<Statement> statements = LinkedHashSet.newLinkedHashSet(6_000);
 				for (int i = 0; i < 3000; i++) {
 					IRI subject = VF.createIRI(NS, "s" + i);
-					connection.add(subject, number, VF.createLiteral(i % 100), graph);
-					connection.add(subject, number, VF.createLiteral(i % 7));
+					statements.add(VF.createStatement(subject, number, VF.createLiteral(i % 100), graph));
+					statements.add(VF.createStatement(subject, number, VF.createLiteral(i % 7)));
 				}
+				connection.add(statements);
 				connection.commit();
 			}
 			for (String body : List.of("GRAPH c:graph { ?s c:number ?n }",
@@ -119,7 +126,7 @@ class LmdbNativeCompatibilityRegressionTest {
 	}
 
 	private NativeLmdbQuerySource rawScanSource() throws Exception {
-		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		NativeLmdbQuerySource source = mockScanSource(NativeLmdbQuerySource.class);
 		when(source.statements(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong(), any()))
 				.thenAnswer(invocation -> new RecordIterator() {
 					final long[][] rows = { { 11, 7, 30, 4 }, { 11, 7, 10, 4 } };
@@ -177,7 +184,7 @@ class LmdbNativeCompatibilityRegressionTest {
 
 	@Test
 	void orderedDistinctPlanningRetainsTheSemanticRangeWhenTheIndexChanges() {
-		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		NativeLmdbQuerySource source = mockScanSource(NativeLmdbQuerySource.class);
 		when(source.indexName(anyLong(), anyLong(), anyLong(), anyLong())).thenReturn("posc");
 		when(source.indexName(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong()))
 				.thenAnswer(invocation -> invocation.getArgument(0) == StatementOrder.S ? "spoc" : "posc");
@@ -207,17 +214,20 @@ class LmdbNativeCompatibilityRegressionTest {
 			IRI graph = VF.createIRI(NS, "graph");
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				connection.begin();
+				Set<Statement> statements = LinkedHashSet.newLinkedHashSet(6_030);
 				for (int i = 0; i < 3000; i++) {
 					IRI subject = VF.createIRI(NS, "s" + i);
-					connection.add(subject, number,
-							VF.createLiteral(Integer.toString(i % 100), XSD.INTEGER), graph);
-					connection.add(subject, VF.createIRI(NS, "edge"), VF.createIRI(NS, "s" + (i + 1) % 3000),
-							graph);
+					statements.add(VF.createStatement(subject, number,
+							VF.createLiteral(Integer.toString(i % 100), XSD.INTEGER), graph));
+					statements.add(VF.createStatement(subject, VF.createIRI(NS, "edge"),
+							VF.createIRI(NS, "s" + (i + 1) % 3000),
+							graph));
 					if (i % 100 == 0) {
-						connection.add(subject, number, VF.createLiteral("999", XSD.INTEGER),
-								VF.createIRI(NS, "otherGraph"));
+						statements.add(VF.createStatement(subject, number, VF.createLiteral("999", XSD.INTEGER),
+								VF.createIRI(NS, "otherGraph")));
 					}
 				}
+				connection.add(statements);
 				connection.commit();
 			}
 			String construct = PREFIX
@@ -324,7 +334,6 @@ class LmdbNativeCompatibilityRegressionTest {
 				Map.entry("rdf4j.lmdb.janinoCodegen.thresholdRows", "0"),
 				Map.entry("rdf4j.lmdb.janinoCodegen.synchronous", "true"),
 				Map.entry("rdf4j.lmdb.janinoCodegen.scanSources", "true"),
-				Map.entry("rdf4j.lmdb.costCalibration.enabled", "false"),
 				Map.entry("rdf4j.lmdb.wcoj.enabled", "false"),
 				Map.entry("rdf4j.lmdb.packedFtree.enabled", "false"),
 				Map.entry("rdf4j.lmdb.factorizedRows.enabled", "false"),
@@ -352,8 +361,12 @@ class LmdbNativeCompatibilityRegressionTest {
 					+ "BIND(TZ(?date) AS ?tz) }";
 			List<BindingSet> expected = rows(repository, query, false);
 			assertThat(expected).hasSize(8).allSatisfy(binding -> assertThat(binding.getBindingNames()).hasSize(4));
-			KernelExecutionTestAccess.resetMetrics();
 			assertThat(rows(repository, query, true)).containsExactlyInAnyOrderElementsOf(expected);
+			// The measured selector prices the generated kernel above the nested loop on eight rows; the generated
+			// row kernel is the operator under test, so force it for the engagement assertion.
+			KernelExecutionTestAccess.resetMetrics();
+			assertThat(rows(repository, query, true, LmdbNativeAttemptMetrics.PATH_IR_KERNEL))
+					.containsExactlyInAnyOrderElementsOf(expected);
 			assertThat(KernelExecutionTestAccess.opened())
 					.as("computed calendar bindings must execute through the generated row kernel")
 					.isPositive();
@@ -386,10 +399,19 @@ class LmdbNativeCompatibilityRegressionTest {
 	}
 
 	private List<BindingSet> rows(SailRepository repository, String query, boolean nativeEnabled) {
+		return rows(repository, query, nativeEnabled, null);
+	}
+
+	private List<BindingSet> rows(SailRepository repository, String query, boolean nativeEnabled,
+			String forcedStrategy) {
 		String previous = System.getProperty(NATIVE_PROPERTY);
 		System.setProperty(NATIVE_PROPERTY, Boolean.toString(nativeEnabled));
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			return QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			if (forcedStrategy != null) {
+				prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+			}
+			return QueryResults.asList(prepared.evaluate());
 		} finally {
 			restoreNativeProperty(previous);
 		}

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess.mockScanSource;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -252,7 +253,7 @@ class LmdbNativeAggregateExplanationRouteTest {
 			if (parallelWorkers != null) {
 				assertThat(parallelWorkers).as("the effectful route must not engage parallel workers").isEqualTo(0L);
 			}
-			String decision = findMetric(telemetry, LmdbNativeExplain.ADAPTIVE_COST_DECISION);
+			String decision = findMetric(telemetry, LmdbNativeExplain.DECISION_OUTCOME);
 			if (decision != null) {
 				String winner = decision.split(";", 2)[0];
 				assertThat(winner).startsWith("winner=").doesNotContain("Wildcard").doesNotContain("Parallel");
@@ -349,13 +350,13 @@ class LmdbNativeAggregateExplanationRouteTest {
 						.contains(LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE);
 		assertThat(eligible(explain(query, null, Explanation.Level.Optimized)))
 				.as("automatic applicability must retain a complete legal composed packed algorithm")
-				.contains(LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE);
+				.contains(LmdbNativePackedFtree.AGGREGATE_SERIAL);
 	}
 
 	@Test
 	void adjacencyQuotesUseActualMetadataLookupsAndChargeEveryGroupedRoot() throws Exception {
 		set("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
-		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		NativeLmdbQuerySource source = mockScanSource(NativeLmdbQuerySource.class);
 		when(source.adjacencyKeyDomainCardinality(9L, true)).thenReturn(OptionalLong.of(1000L));
 		when(source.lazyValue(anyLong(), anyInt())).thenAnswer(call -> SimpleValueFactory.getInstance()
 				.createIRI(EX, "root" + (long) call.getArgument(0)));
@@ -403,7 +404,7 @@ class LmdbNativeAggregateExplanationRouteTest {
 		set("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
 		layout.freeze(List.of("s", "o"));
-		RowState row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		RowState row = new RowState(mockScanSource(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
 		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, layout)).isTrue();
 		PatternPlan pattern = new PatternPlan(Term.slot(0), Term.constant(9L), Term.slot(1), Term.unbound(),
 				ContextConstraint.UNRESTRICTED, false, 1_000_000D);
@@ -455,9 +456,11 @@ class LmdbNativeAggregateExplanationRouteTest {
 				.isEqualTo(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE);
 
 		GenericPlanNode unforcedTelemetry = explain(PURE_WILDCARD_QUERY, null, Explanation.Level.Telemetry);
+		// disabling wildcard codegen does not touch the unforced selection: an exact COUNT(*) over one pattern is
+		// answered by the index cardinality, which structurally dominates every row-producing count
 		assertThat(findMetric(unforcedTelemetry, LmdbNativeExplain.EXECUTION_PATH))
-				.as("the unforced query may still select the interpreter's wildcard specialization")
-				.isEqualTo(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED);
+				.as("the unforced exact count selects the indexed count regardless of wildcard codegen")
+				.isEqualTo(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
 	}
 
 	@Test

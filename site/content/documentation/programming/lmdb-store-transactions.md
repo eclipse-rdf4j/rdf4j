@@ -64,9 +64,11 @@ The corresponding RDF configuration property is
 `<http://rdf4j.org/config/sail/lmdb#legacyReferenceCountRepairEnabled> true`.
 
 While repair is disabled, RDF additions, removals, commits, and rollbacks retain their normal semantics. Dictionary
-reclamation is deferred because historical counts are unverified. Removed-value candidates remain in the durable
-retirement queue; enabling repair reconstructs counts from live dictionary owners before checking statement liveness
-and reclaiming those candidates. Deferred dictionary records can consume additional disk space.
+reclamation is deferred because historical counts are unverified. With explicit `asyncValueCleanup=false`, removed-value
+candidates remain in the durable retirement queue. With the default asynchronous cleanup enabled, newly collected candidates retain
+its best-effort policy, and bounded producer capacity can fill while reclamation is disabled. Enabling repair reconstructs
+counts from live dictionary owners before checking statement liveness and reclaiming candidates. Deferred dictionary
+records can consume additional disk space.
 
 Enabled repair uses integrity metadata that earlier reference-count readers cannot read. Before downgrading, close the
 store and reopen it once with `setLegacyReferenceCountRepairEnabled(false)`, then close it normally. Disabled mode
@@ -74,8 +76,8 @@ preserves an absent or historical one-byte marker. If a previous opener wrote re
 disabled mode removes that metadata without declaring the counts repaired, so an earlier repair reader sees an absent
 marker and performs its own atomic reconstruction. Unknown metadata schemas are rejected.
 
-Format-6 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
-this setting. This option does not change a store's persisted format or make format 6 readable by earlier versions.
+Format-7 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
+this setting. This option does not change the persisted format or let RDF4J 6.1.0 open a format-7 store.
 
 ## Map sizing and reader lifetime
 
@@ -211,12 +213,22 @@ applies because they are separate LMDB environments.
 ## Durability and uncertain outcomes
 
 `forceSync` remains `false` by default. In that mode the LMDB environments use `MDB_NOSYNC` and `MDB_NOMETASYNC`, so
-an acknowledged commit has weaker power-loss durability. Set `forceSync=true` when the application requires LMDB's
-synchronous commit behavior, and ensure the filesystem and storage stack honor flushes. Even with `forceSync=true`,
-the ValueStore and TripleStore are separate environments: dictionary additions and retirement intents are committed
-before the authoritative triple/namespace transaction. An interrupted write can therefore leave unreferenced
-dictionary entries for later cleanup. Retirement and recovery recheck committed triple liveness before an ID can be
-reused.
+ordinary acknowledged commits have weaker power-loss durability. Backup journaling is disabled by default; full
+snapshots remain available. Take a fresh full backup before relying on incrementals after first enabling
+`backupJournalEnabled=true` or re-enabling it after a disabled interval. See [Backup and restore](../lmdb-store/#backup-and-restore)
+for upgrade and retention requirements.
+Journaled backup commits additionally force
+dictionary state before the authoritative triples commit and force both environments before external publication can
+acknowledge the change, even with `forceSync=false`. Set `forceSync=true` when synchronous commit behavior is required
+for all native writes, and ensure the filesystem and storage stack honor flushes.
+
+The ValueStore and TripleStore are separate environments: dictionary additions are committed before the authoritative
+triple/namespace transaction. With explicit `asyncValueCleanup=false`, durable retirement intents are committed in
+that dictionary transaction too. The default [asynchronous value cleanup](/documentation/programming/lmdb-store/#dictionary-value-cleanup)
+instead releases bounded cleanup work to its worker after successful publication and may lose that work in a crash.
+Older configurations omitting `asyncValueCleanup` also select this new default; set it explicitly to false to retain the
+durable-retirement policy. An interrupted write can leave unreferenced dictionary entries for later cleanup.
+Retirement and recovery recheck committed triple liveness before an ID can be reused.
 
 If an I/O failure leaves the namespace commit outcome uncertain, the store refuses further use with:
 

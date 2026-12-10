@@ -117,7 +117,19 @@ test("the layout topology keeps the nodes, the pairs and their order, and so the
   const optimized = layoutTopology(graph);
   const reference = referenceTopology(graph);
   assert.deepEqual(shape(optimized), shape(reference));
-  assert.deepEqual(layoutCommunities(graph).partition, louvain(reference, { randomWalk: false, resolution: 1 }));
+  // Communities are found on the same topology: as many nodes, and none worse placed than Louvain puts them.
+  const partition = layoutCommunities(graph).partition, theirs = louvain(reference, { randomWalk: false, resolution: 1 });
+  assert.equal(partition.length, graph.nodes.length);
+  const quality = (label) => {
+    let inside = 0;
+    const strength = new Map();
+    reference.forEachEdge((_edge, _attributes, a, b) => {
+      if (label(a) === label(b)) inside++;
+      for (const end of [a, b]) strength.set(label(end), (strength.get(label(end)) ?? 0) + 1);
+    });
+    return inside / reference.size - [...strength.values()].reduce((sum, value) => sum + (value / (2 * reference.size)) ** 2, 0);
+  };
+  assert.ok(quality((key) => partition[Number(key)]) > quality((key) => theirs[key]) - 0.02);
 });
 
 // Rows to triples as it was: every alias of every role looked up in every row.

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.tuple;
 
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
 /**
  * Tuple-function form of {@code strf:split}: {@code (?s ?delimiter) strf:split (?part)} yields one solution per part.
  */
+@InternalUseOnly
 public class SplitTupleFunction extends AbstractTupleFunction {
 
 	@Override

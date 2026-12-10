@@ -16,6 +16,7 @@ import java.lang.invoke.VarHandle;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -25,6 +26,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
@@ -33,9 +35,12 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
@@ -48,6 +53,7 @@ import org.eclipse.rdf4j.query.impl.RemoteBNode;
 public interface QueryEvaluationContext {
 
 	/** A selected graph's public name and storage context; null physical graph denotes the default graph. */
+	@InternalUseOnly
 	record ActiveGraph(Resource logicalGraph, Resource physicalGraph) {
 		public ActiveGraph {
 			Objects.requireNonNull(logicalGraph, "logicalGraph");
@@ -55,15 +61,33 @@ public interface QueryEvaluationContext {
 	}
 
 	/** Returns null when no GRAPH operator overrides the active default graph. */
+	@InternalUseOnly
 	default ActiveGraph getActiveGraph() {
 		return null;
 	}
 
+	/** Carries an invocation's catalog through nested GRAPH evaluation contexts. */
+	@InternalUseOnly
+	interface GraphCatalog {
+	}
+
+	@InternalUseOnly
+	default GraphCatalog getGraphCatalog() {
+		return null;
+	}
+
 	/**
-	 * Variables substituted by the current EXISTS invocation. The immutable domain is captured at invocation entry;
-	 * bindings subsequently produced inside the body are ordinary variables rather than substituted query terms.
+	 * Variables eligible for term semantics during path evaluation. Includes certified physical path parameters and the
+	 * captures supported by legacy EXISTS evaluation.
 	 */
+	@InternalUseOnly
 	default Set<String> getSubstitutionBindingNames() {
+		return Set.of();
+	}
+
+	/** Binding names captured at the current EXISTS invocation, separate from certified path term parameters. */
+	@InternalUseOnly
+	default Set<String> getCorrelatedPathBindingNames() {
 		return Set.of();
 	}
 
@@ -71,6 +95,7 @@ public interface QueryEvaluationContext {
 	 * Whether the evaluated subtree was detached from an enclosing projection. Projections in that subtree must retain
 	 * parent bindings just as they did before detachment; their own live algebra ancestry still applies as well.
 	 */
+	@InternalUseOnly
 	default boolean hasEnclosingProjection() {
 		return false;
 	}
@@ -83,6 +108,24 @@ public interface QueryEvaluationContext {
 	class Minimal implements QueryEvaluationContext {
 
 		private static final VarHandle NOW;
+		// Subclasses that specialize the dataset, clock or value capture still inherit direct binding reads.
+		// Inspect public SPI dispatch once per subclass, without invoking user callbacks to test their behavior.
+		private static final ClassValue<Boolean> INHERITS_DIRECT_READS = new ClassValue<>() {
+			@Override
+			protected Boolean computeValue(Class<?> type) {
+				try {
+					return type.getMethod("getValue", String.class).getDeclaringClass() == QueryEvaluationContext.class
+							&& type.getMethod("getBinding", String.class)
+									.getDeclaringClass() == QueryEvaluationContext.class
+							&& type.getMethod("hasBinding", String.class)
+									.getDeclaringClass() == QueryEvaluationContext.class
+							&& type.getMethod("prepareValueAccessor", String.class, ValueFactory.class)
+									.getDeclaringClass() == QueryEvaluationContext.class;
+				} catch (NoSuchMethodException e) {
+					throw new IllegalStateException("Missing query context binding accessor", e);
+				}
+			}
+		};
 
 		static {
 			try {
@@ -164,6 +207,17 @@ public interface QueryEvaluationContext {
 			this(dataset, valueFactory, null);
 		}
 
+		@InternalUseOnly
+		@Override
+		public boolean canOmitUnusedStatementBindings() {
+			return getClass() == Minimal.class;
+		}
+
+		@Override
+		public boolean hasTransparentBinding(String name) {
+			return getClass() == Minimal.class;
+		}
+
 		@Override
 		public Comparator<Value> getComparator() {
 			return comparator;
@@ -186,6 +240,7 @@ public interface QueryEvaluationContext {
 			return now;
 		}
 
+		@InternalUseOnly
 		@Override
 		public synchronized Value captureConstant(Value value, Function<Value, Value> capturer) {
 			Map<Value, Value> captured = constantValues.computeIfAbsent(capturer, ignored -> new IdentityHashMap<>());
@@ -202,6 +257,7 @@ public interface QueryEvaluationContext {
 			return dataset;
 		}
 
+		@InternalUseOnly
 		@Override
 		public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 			return blankNodes;
@@ -219,6 +275,7 @@ public interface QueryEvaluationContext {
 	 * identity and capturer identity. Ordinary produced values must be captured directly so mutable caller inputs can
 	 * change independently of any constant expression that references the same object.
 	 */
+	@InternalUseOnly
 	default Value captureConstant(Value value, Function<Value, Value> capturer) {
 		return RemoteBNode.preserveProvenance(value, capturer.apply(value));
 	}
@@ -228,8 +285,40 @@ public interface QueryEvaluationContext {
 	 */
 	Dataset getDataset();
 
+	/** Identity of the prepared execution, shared by its explicit context decorators. */
+	@InternalUseOnly
+	default Object getExecutionIdentity() {
+		return this;
+	}
+
+	@InternalUseOnly
 	default BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return BlankNodeAllocationScope.forOwner(this);
+	}
+
+	/** Selects the factory to supply to a prepared extension that declares blank-node construction. */
+	default ValueFactory blankNodeValueFactory(ValueFactory factory, BlankNodeEffects effects) {
+		return effects.allocatesFresh() || effects.usesSolutionOccurrence()
+				? new ScopedBlankNodeValueFactory(factory, getBlankNodeAllocationScope(), effects)
+				: factory;
+	}
+
+	/** Binds a value accessor and its blank-node effects without changing unbound-value handling. */
+	default QueryValueEvaluationStep prepareValueAccessor(String name, ValueFactory factory) {
+		Function<BindingSet, Value> accessor = getValue(name);
+		if (accessor == null) {
+			return null;
+		}
+		BlankNodeEffects effects = BlankNodeEffects.of(accessor);
+		if (!effects.importsForeign()) {
+			return QueryValueEvaluationStep.withBlankNodeEffects(accessor::apply, effects);
+		}
+		var mapper = PreparedBlankNodeExecution.bind(getBlankNodeAllocationScope(), factory, effects.foreignScope());
+		return QueryValueEvaluationStep.withBlankNodeEffects(row -> {
+			Value original = row.getValue(name);
+			return mapper.forExecution()
+					.mapPreservingInputs(accessor.apply(row), original == null ? List.of() : List.of(original));
+		}, effects);
 	}
 
 	default BNode getOrCreateBNode(String nodeLabel, BindingSet bindings, ValueFactory valueFactory) {
@@ -238,6 +327,70 @@ public interface QueryEvaluationContext {
 
 	default MutableBindingSet createBindingSet() {
 		return new QueryBindingSet();
+	}
+
+	/**
+	 * Whether a backend can read binding values directly in place of executing this context's prepared variable
+	 * accessors. Contexts with custom or effectful accessors use the ordinary evaluator.
+	 */
+	@InternalUseOnly
+	default boolean allowsDirectVariableReads() {
+		return getClass() == Minimal.class || this instanceof Minimal && Minimal.INHERITS_DIRECT_READS.get(getClass());
+	}
+
+	/**
+	 * Certifies that GRAPH evaluation can speculatively evaluate a body and move compatible binding writes into its
+	 * input. Binding accessors, row construction, and binding writes must have their standard mapping semantics without
+	 * observable callbacks tied to the original operator, order, or number of invocations.
+	 */
+	@InternalUseOnly
+	default boolean allowsGraphBodySpeculation() {
+		return getClass() == Minimal.class;
+	}
+
+	/**
+	 * Whether the read dataset, active graph, path substitutions, and execution ownership stay fixed for prepared path
+	 * steps. The ordinary implicit dataset is stable. Contexts backed by a caller-mutable dataset or scope retain
+	 * per-invocation preparation.
+	 */
+	@InternalUseOnly
+	default boolean allowsPathStepReuse() {
+		return getClass() == Minimal.class && getDataset() == null;
+	}
+
+	/**
+	 * Certifies that omitting writes for unobserved statement bindings has no effect on the other bindings or on query
+	 * execution. Contexts with custom binding callbacks retain the complete statement conversion by default.
+	 */
+	@InternalUseOnly
+	default boolean canOmitUnusedStatementBindings() {
+		return false;
+	}
+
+	/**
+	 * Identifies a factory that creates independent mutable rows and copies its own rows without changing their
+	 * bindings. The factory and its prepared accessors must neither expose nor retain the row. Consuming a row in place
+	 * also requires a producer that hands off an unexposed row from this factory.
+	 */
+	@InternalUseOnly
+	default QueryEvaluationContext freshBindingSetFactory() {
+		return null;
+	}
+
+	/**
+	 * Certifies direct reads and writes of this binding. Writes preserve the RDF term and boundness, and omitting
+	 * intermediate writes has no observable side effects. Contexts with custom binding policy remain on the ordinary
+	 * path unless they can make the same guarantee for this name.
+	 */
+	@InternalUseOnly
+	default boolean hasTransparentBinding(String name) {
+		return false;
+	}
+
+	/** Opts in to bulk indexed writes that reproduce the context's ordinary binding access and write policy. */
+	@InternalUseOnly
+	default IndexedLayout indexedBindingLayout() {
+		return null;
 	}
 
 	default Predicate<BindingSet> hasBinding(String variableName) {
@@ -250,14 +403,12 @@ public interface QueryEvaluationContext {
 
 	default Function<BindingSet, Value> getValue(String variableName) {
 		Function<BindingSet, Binding> getBinding = getBinding(variableName);
-		return bs -> {
+		Function<BindingSet, Value> accessor = bs -> {
 			Binding binding = getBinding.apply(bs);
-			if (binding == null) {
-				return null;
-			} else {
-				return binding.getValue();
-			}
+			return binding == null ? null : binding.getValue();
 		};
+		var effects = BlankNodeEffects.of(getBinding);
+		return effects.isEmpty() ? accessor : new DeclaredValueAccessor(accessor, effects);
 	}
 
 	default BiConsumer<Value, MutableBindingSet> setBinding(String variableName) {

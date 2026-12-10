@@ -63,6 +63,10 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 
 	private final boolean allowRevisionAdvance;
 
+	/** Progress totals shared only with sibling scanners from the same repository build. */
+	private final LongAdder scannedIn;
+	private final LongAdder scannedOut;
+
 	private long[] quadBatch;
 	private long cursorRowsScanned;
 	private long cursorRowsMatched;
@@ -89,12 +93,19 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	 */
 	LmdbAdjacencyTripleStoreScanner(TripleStore tripleStore, Txn txn, long snapshotRevision,
 			boolean allowRevisionAdvance) {
+		this(tripleStore, txn, snapshotRevision, allowRevisionAdvance, new LongAdder(), new LongAdder());
+	}
+
+	LmdbAdjacencyTripleStoreScanner(TripleStore tripleStore, Txn txn, long snapshotRevision,
+			boolean allowRevisionAdvance, LongAdder scannedIn, LongAdder scannedOut) {
 		this.tripleStore = tripleStore;
 		this.txn = txn;
 		this.snapshotRevision = snapshotRevision;
 		this.snapshotId = mdb_txn_id(txn.get());
 		this.initialTxnVersion = txn.version();
 		this.allowRevisionAdvance = allowRevisionAdvance;
+		this.scannedIn = scannedIn;
+		this.scannedOut = scannedOut;
 	}
 
 	@Override
@@ -426,6 +437,13 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	}
 
 	@Override
+	public long[] approximateRangeStatementCounts(int plane, ScanRange[] ranges) {
+		boolean explicit = plane == LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT
+				|| plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		return tripleStore.approximateAdjacencyRangeCounts(snapshotId, explicit, ranges);
+	}
+
+	@Override
 	public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range, GroupConsumer consumer)
 			throws IOException {
 		if (range == null) {
@@ -643,7 +661,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			while ((quad = it.next()) != null) {
 				cursorRowsScanned++;
 				if (++scanned % 100_000_000 == 0 && logger.isInfoEnabled()) {
-					logger.info("scanSelectedOutgoing: {}", scanned);
+					logger.info("scanSelectedOutgoing: repository={}, scanned={}", tripleStore.repositoryId(), scanned);
 				}
 				long subject = quad[TripleIndex.SUBJ_IDX];
 				long predicate = quad[TripleIndex.PRED_IDX];
@@ -685,9 +703,6 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		}
 	}
 
-	static LongAdder scannedIn = new LongAdder();
-	static LongAdder scannedOut = new LongAdder();
-
 	long scanned = 0;
 
 	private void scanBatched(RecordIterator it, boolean outgoing, boolean explicit, GroupConsumer consumer) {
@@ -709,8 +724,10 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 				if (++scanned % 10_000_000 == 0 && logger.isInfoEnabled()) {
 					if (Thread.currentThread().isInterrupted())
 						throw new SailException("Adjacency index building was interrupted");
-					logger.info(outgoing ? "scanOutgoing: {}" : "scanIncoming: {}",
-							outgoing ? scannedOut.sum() : scannedIn.sum());
+					logger.info(
+							outgoing ? "scanOutgoing: repository={}, scanned={}"
+									: "scanIncoming: repository={}, scanned={}",
+							tripleStore.repositoryId(), outgoing ? scannedOut.sum() : scannedIn.sum());
 				}
 				long key = batch[offset + (outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX)];
 				long predicate = batch[offset + TripleIndex.PRED_IDX];
@@ -817,7 +834,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	@Override
 	public void ensureSnapshotValid() throws IOException {
 		if (txn.version() != initialTxnVersion) {
-			throw new IOException("build snapshot invalidated by a map resize");
+			throw new LmdbAdjacencyBuildInvalidatedException();
 		}
 		if (!allowRevisionAdvance) {
 			long currentRevision = tripleStore.getDataRevision();

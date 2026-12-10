@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.workbench.proxy.CacheFilter;
 import org.eclipse.rdf4j.workbench.proxy.CookieCacheControlFilter;
 import org.eclipse.rdf4j.workbench.proxy.RedirectFilter;
 import org.eclipse.rdf4j.workbench.proxy.WorkbenchGateway;
+import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchFallbackNamespacesServlet;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy;
 import org.eclipse.rdf4j.workbench.security.WorkbenchCsrfFilter;
 import org.eclipse.rdf4j.workbench.security.WorkbenchSessionCookieInitializer;
@@ -141,7 +142,11 @@ public class Rdf4jServerWorkbenchApplication {
 	}
 
 	private TomcatContextCustomizer workbenchResourcesCustomizer(WebappResourceExtractor extractor) {
-		return (Context context) -> context.setDocBase(extractor.getServerDocBase().toFile().getAbsolutePath());
+		return (Context context) -> {
+			context.setDocBase(extractor.getServerDocBase().toFile().getAbsolutePath());
+			// The embedded server does not apply Workbench's web.xml MIME mappings.
+			context.addMimeMapping("md", "text/plain");
+		};
 	}
 
 	@Bean
@@ -222,11 +227,22 @@ public class Rdf4jServerWorkbenchApplication {
 		return registration;
 	}
 
+	/** Mirrors web.xml: the namespaces the Workbench query editor falls back on for prefixes that are not defined. */
+	@Bean
+	ServletRegistrationBean<WorkbenchFallbackNamespacesServlet> rdf4jWorkbenchFallbackNamespacesServlet() {
+		ServletRegistrationBean<WorkbenchFallbackNamespacesServlet> registration = new ServletRegistrationBean<>(
+				new WorkbenchFallbackNamespacesServlet(), "/rdf4j-workbench/fallback-namespaces");
+		registration.setName("rdf4jWorkbenchFallbackNamespaces");
+		return registration;
+	}
+
 	@Bean
 	FilterRegistrationBean<RequestIntegrityFilter> requestIntegrityFilter() {
 		FilterRegistrationBean<RequestIntegrityFilter> registration = new FilterRegistrationBean<>(
 				new RequestIntegrityFilter());
-		registration.addUrlPatterns("/rdf4j-server/repositories", "/rdf4j-server/repositories/*");
+		// The server servlet is also mapped at the root (see serverServletUrlMappings), so cover both paths.
+		registration.addUrlPatterns("/repositories", "/repositories/*", "/rdf4j-server/repositories",
+				"/rdf4j-server/repositories/*");
 		registration.setName("RequestIntegrityFilter");
 		registration.setOrder(REQUEST_INTEGRITY_FILTER_ORDER);
 		registration.setAsyncSupported(true);
@@ -431,15 +447,15 @@ public class Rdf4jServerWorkbenchApplication {
 	}
 
 	/**
-	 * Mirrors web.xml: the graph explorer's unhashed entry and stylesheet are revalidated (they load hashed chunks).
+	 * Mirrors web.xml: scripts, stylesheets and notices keep their names across releases, so they are revalidated and
+	 * an upgrade never leaves a browser using the previous release's scripts or legal notices.
 	 */
 	@Bean
-	FilterRegistrationBean<CacheFilter> revalidatedEntryFilter() {
+	FilterRegistrationBean<CacheFilter> revalidatedAssetFilter() {
 		FilterRegistrationBean<CacheFilter> registration = new FilterRegistrationBean<>(new CacheFilter());
-		registration.addUrlPatterns("/rdf4j-workbench/scripts/graph-explorer/graph-explorer.mjs",
-				"/rdf4j-workbench/scripts/graph-explorer/query-graph-renderer.mjs",
-				"/rdf4j-workbench/styles/graph-explorer.css");
-		registration.setName("RevalidatedEntryFilter");
+		registration.addUrlPatterns("/rdf4j-workbench/scripts/*", "/rdf4j-workbench/styles/*",
+				"/rdf4j-workbench/legal/*");
+		registration.setName("RevalidatedAssetFilter");
 		registration.setOrder(3);
 		registration.setAsyncSupported(true);
 		registration.addInitParameter("Cache-Control", "0");

@@ -94,12 +94,7 @@ class LmdbNodePredicateLifetimeTest {
 	@AfterEach
 	void tearDown() throws Exception {
 		System.clearProperty(LmdbDirectAdjacencyStore.NODE_PREDICATE_SERVE_PROPERTY);
-		if (store != null) {
-			store.close();
-		}
-		if (tripleStore != null) {
-			tripleStore.close();
-		}
+		LmdbTestUtil.cleanup(null, store, tripleStore);
 	}
 
 	// ------------------------------------------------------------------
@@ -207,6 +202,7 @@ class LmdbNodePredicateLifetimeTest {
 
 	@Test
 	void completedOverlaysRemainEligibleForExactNodePredicateViews() throws Exception {
+		store.eagerFoldingForTest(false); // this view must resolve completed overlays before they are folded
 		commit(() -> tripleStore.storeTriple(S1, P_LATE, O1, 0, true));
 		commit(() -> tripleStore.removeTriplesByContext(S1, P_A, O1, 0, true, removed -> {
 		}));
@@ -336,16 +332,13 @@ class LmdbNodePredicateLifetimeTest {
 		store.pauseApplierForTest(false);
 	}
 
-	/** Folds every live overlay generation into a new base, adding a second generation if one is needed to merge. */
+	/** Folds every live overlay generation into a new base through the applier's fold task. */
 	private void foldDown() throws IOException {
-		if (store.publishedStateForTest().overlays() == null) {
-			return;
-		}
-		if (store.publishedStateForTest().overlays().generationCount() < 2) {
-			commit(() -> tripleStore.storeTriple(S2, P_B, O1, 0, true));
-		}
+		// Even an eager fold that already published must finish releasing its holds before accounting assertions.
 		store.consolidateNowForTest();
-		assertThat(store.publishedStateForTest().overlays()).isNull();
+		assertThat(store.publishedStateForTest().overlays())
+				.as("the fold must have absorbed every generation: %s", store.publicationDiagnostics())
+				.isNull();
 	}
 
 	private List<long[]> rows(LmdbAdjacencyReadView view, long node) throws IOException {

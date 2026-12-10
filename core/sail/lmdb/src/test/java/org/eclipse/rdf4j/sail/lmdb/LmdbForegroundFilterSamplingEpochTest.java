@@ -69,10 +69,14 @@ import org.eclipse.rdf4j.sail.base.StreamingPreflightBranchFactory;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbForegroundFilterSamplingEpochTest {
+
+	@TempDir
+	Path temporaryRoot;
 
 	private static final int ROW_COUNT = 256;
 	private static final IRI NAME = SimpleValueFactory.getInstance().createIRI("urn:test:name");
@@ -89,7 +93,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void foregroundFilterSamplingMustResolveTermsFromTheTripleSnapshot() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-snapshot");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-foreground-filter-snapshot");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(),
 				samplingConfig().setTripleIndexes("spoc,posc,ospc"),
@@ -175,9 +179,12 @@ class LmdbForegroundFilterSamplingEpochTest {
 				awaitRevisionCollection(subjectRevisionCollected);
 				awaitRevisionCollection(nameRevisionCollected);
 			}
-			sail.valueStore().forceEvictionOfValues();
-			sail.valueStore().startTransaction(true);
-			sail.valueStore().commit();
+			// Direct dictionary maintenance must share publication ownership with the async cleanup worker.
+			try (SailClosable publication = sail.getBackingStore().getExplicitSailSource().beginPublication()) {
+				sail.valueStore().forceEvictionOfValues();
+				sail.valueStore().startTransaction(true);
+				sail.valueStore().commit();
+			}
 
 			IRI replacementSubject = valueFactory.createIRI("urn:test:replacement-subject");
 			Literal replacementName = valueFactory.createLiteral("replacement-value-" + "y".repeat(32));
@@ -232,15 +239,21 @@ class LmdbForegroundFilterSamplingEpochTest {
 				connection.remove(replacementSubject, NAME, replacementName);
 				connection.commit();
 			}
+			// The paired sample has closed; hand queued hints to the durable drain before checking retirement.
+			assertTrue(sail.getBackingStore().asyncValueCleanupCoordinator().awaitEmpty(10, TimeUnit.SECONDS));
+			LmdbGcTestMaintenance.drainRetirements(sail.getBackingStore());
 			assertEquals(LmdbValue.UNKNOWN_ID, sail.valueStore().getId(sampledSubject),
 					"After the paired sample closes and a later write advances the epoch, the deleted subject is retired");
 			assertEquals(LmdbValue.UNKNOWN_ID, sail.valueStore().getId(sampledName),
 					"After the paired sample closes and a later write advances the epoch, the deleted literal is retired");
 			awaitRevisionCollection(subjectRevisionCollected);
 			awaitRevisionCollection(nameRevisionCollected);
-			sail.valueStore().forceEvictionOfValues();
-			sail.valueStore().startTransaction(true);
-			sail.valueStore().commit();
+			// Direct dictionary maintenance must share publication ownership with the async cleanup worker.
+			try (SailClosable publication = sail.getBackingStore().getExplicitSailSource().beginPublication()) {
+				sail.valueStore().forceEvictionOfValues();
+				sail.valueStore().startTransaction(true);
+				sail.valueStore().commit();
+			}
 		} finally {
 			pause.release.countDown();
 			if (estimateFuture != null && !estimateFuture.isDone()) {
@@ -256,7 +269,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void unrelatedReadersMustNotClaimTheSamplingPause(boolean samplerSnapshotReserved) throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-pause-owner");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-foreground-filter-pause-owner");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -314,7 +327,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void samplingWithoutPairedViewProviderKeepsOtherStatisticsAvailable() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-no-provider");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-foreground-filter-no-provider");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -352,7 +365,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void inFlightForegroundSampleMustNotRepublishAStaleRatioAfterMutation() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-stale-sample-cache");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-foreground-filter-stale-sample-cache");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -438,7 +451,8 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void sampleFromAlreadyAdmittedOldViewMustNotPopulateCurrentCache() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-old-view-cache-authority");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot,
+				"lmdb-foreground-filter-old-view-cache-authority");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -577,7 +591,8 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void oldViewSampleCannotPopulateCacheAfterNativeCommitWhilePublicationRemainsOpen() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-open-publication-cache-authority");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot,
+				"lmdb-foreground-filter-open-publication-cache-authority");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -608,8 +623,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 					assertFalse(publicationOpen.get(),
 							"A fresh current-view estimate must run after publication closes");
 				}
-				LmdbSailStore.DatasetAdmission admission = backing.beginDatasetAdmission(
-						IsolationLevels.SNAPSHOT_READ, null);
+				LmdbSailStore.DatasetAdmission admission = pause.admitSamplingView(backing);
 				nestedView.set(admission.view());
 				return admission;
 			});
@@ -689,23 +703,22 @@ class LmdbForegroundFilterSamplingEpochTest {
 			LmdbFilterSelectivityStats freshStats = new LmdbFilterSelectivityStats(
 					dataDirectory.resolve("open-publication-fresh-filter-estimator.rjes"), sail.tripleStore(),
 					sail.valueStore(), true, 20_000L, ROW_COUNT, false);
-			freshStats.setSamplingViewSupplier(
-					() -> backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null));
+			freshStats.setSamplingViewSupplier(() -> pause.admitSamplingView(backing));
 			double currentRatio = (ROW_COUNT - 1.0d) / ROW_COUNT;
-			int beforeFreshAdmission = pause.readSnapshotReservationCount();
+			int beforeFreshAdmission = pause.samplingViewAdmissionCount();
 			SketchBasedJoinEstimator.PatternFilterSampleEstimate freshEstimate = freshStats.estimateFilterPass(filter,
 					pattern);
 			assertEquals(currentRatio, freshEstimate.passRatio(), 0.0d,
 					"After publication closes, a fresh estimator sees the committed nonmatching replacement");
-			assertEquals(1, pause.readSnapshotReservationCount() - beforeFreshAdmission,
+			assertEquals(1, pause.samplingViewAdmissionCount() - beforeFreshAdmission,
 					"The independent current-data control must admit a new paired view");
 
-			int beforeCurrentAdmission = pause.readSnapshotReservationCount();
+			int beforeCurrentAdmission = pause.samplingViewAdmissionCount();
 			SketchBasedJoinEstimator.PatternFilterSampleEstimate currentEstimate = stats.estimateFilterPass(filter,
 					pattern);
 			assertEquals(currentRatio, currentEstimate.passRatio(), 0.0d,
 					"The old-view result must not have replaced current-cache authority");
-			assertEquals(1, pause.readSnapshotReservationCount() - beforeCurrentAdmission,
+			assertEquals(1, pause.samplingViewAdmissionCount() - beforeCurrentAdmission,
 					"The original stats object must resample the current view after the scope closes");
 		} finally {
 			startEstimate.countDown();
@@ -722,8 +735,45 @@ class LmdbForegroundFilterSamplingEpochTest {
 	}
 
 	@Test
+	void publicationDuringReservationRetriesWithoutAnotherSamplingAdmission() throws Exception {
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-filter-sampling-admission-retry");
+		SamplingPause pause = new SamplingPause();
+		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(), pause);
+		SailRepository repository = new SailRepository(sail);
+		try {
+			repository.init();
+			awaitSamplingInitialization(sail);
+			seedMatchedRows(repository, sail, ROW_COUNT);
+			LmdbSailStore backing = sail.getBackingStore();
+			LmdbFilterSelectivityStats stats = sail.filterStats();
+			stats.setSamplingViewSupplier(() -> pause.admitSamplingView(backing));
+			Filter filter = filter(FILTER_QUERY);
+			int beforeReservations = pause.readSnapshotReservationCount();
+			int beforeAdmissions = pause.samplingViewAdmissionCount();
+			// Publish between reservation and validation, without changing the sampled statement data.
+			pause.afterSnapshotReservation.set(() -> {
+				try (SailSource source = backing.getExplicitSailSource(new Object());
+						SailSink sink = source.sink(IsolationLevels.SNAPSHOT_READ)) {
+					sink.setNamespace("admission-retry", "urn:test:admission-retry:");
+					sink.flush();
+				}
+			});
+			var estimate = stats.estimateFilterPass(filter, (StatementPattern) filter.getArg());
+			assertEquals(1.0d, estimate.passRatio(), 0.0d);
+			assertEquals(ROW_COUNT, estimate.sampleSize());
+			assertTrue(pause.readSnapshotReservationCount() - beforeReservations >= 2,
+					"A publication during reservation must force the paired-view admission to retry");
+			assertEquals(1, pause.samplingViewAdmissionCount() - beforeAdmissions,
+					"Retried reservations must still produce exactly one admitted sampling view");
+		} finally {
+			repository.shutDown();
+			LmdbTestUtil.deleteDir(dataDirectory.toFile());
+		}
+	}
+
+	@Test
 	void nestedForegroundSamplingUsesItsAlreadyAdmittedReadView() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-nested-view");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-foreground-filter-nested-view");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -824,7 +874,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void backgroundSamplingDoesNotHoldWriterAdmissionWhilePaused() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-background-filter-writer-progress");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-background-filter-writer-progress");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), backgroundSamplingConfig(), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -931,7 +981,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void queuedBackgroundPredicateIsResolvedInTheSamplingView() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-background-filter-current-predicate");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-background-filter-current-predicate");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(),
 				backgroundSamplingConfig().setTripleIndexes("spoc,posc,ospc"), pause);
@@ -1001,9 +1051,14 @@ class LmdbForegroundFilterSamplingEpochTest {
 				}
 				connection.commit();
 			}
-			sail.valueStore().forceEvictionOfValues();
-			sail.valueStore().startTransaction(true);
-			sail.valueStore().commit();
+			// The sampler is paused before read-view admission, so no native pin prevents queue progress.
+			assertTrue(backing.asyncValueCleanupCoordinator().awaitEmpty(3, TimeUnit.SECONDS));
+			// Direct dictionary maintenance must share publication ownership with the async cleanup worker.
+			try (SailClosable publication = sail.getBackingStore().getExplicitSailSource().beginPublication()) {
+				sail.valueStore().forceEvictionOfValues();
+				sail.valueStore().startTransaction(true);
+				sail.valueStore().commit();
+			}
 			LmdbGcTestMaintenance.drainRetirements(backing);
 			assertEquals(LmdbValue.UNKNOWN_ID, sail.valueStore().getId(NAME),
 					"The old predicate is absent from the dictionary before the drained request acquires a view");
@@ -1058,8 +1113,26 @@ class LmdbForegroundFilterSamplingEpochTest {
 	}
 
 	@Test
+	void samplingReservationCountsExcludeOtherThreads() throws Exception {
+		SamplingPause pause = new SamplingPause();
+		ExecutorService background = Executors.newSingleThreadExecutor();
+		try {
+			int before = pause.readSnapshotReservationCount();
+			background.submit(pause::valueSnapshotReserved).get(10, TimeUnit.SECONDS);
+			assertEquals(before, pause.readSnapshotReservationCount(),
+					"A background admission must not be counted as the calling sampler's admission");
+			pause.valueSnapshotReserved();
+			assertEquals(before + 1, pause.readSnapshotReservationCount(),
+					"The calling sampler's own admission must still be counted");
+		} finally {
+			background.shutdownNow();
+			assertTrue(background.awaitTermination(10, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
 	void foregroundSamplingAdmissionRespectsItsLocalBudgetAndLeavesNoInterrupt() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-admission-budget");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-foreground-filter-admission-budget");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(100L, true, false, 0L), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -1162,7 +1235,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	private void assertSamplingCancellationPropagates(boolean foregroundSampling, SamplingCancellation cancellation)
 			throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-filter-sampling-cancellation");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-filter-sampling-cancellation");
 		long samplingMillis = 20_000L;
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(),
@@ -1209,7 +1282,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void earlierCallerTimeLimitStillInterruptsSamplingAdmission() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-foreground-filter-query-deadline");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-foreground-filter-query-deadline");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), samplingConfig(1_000L, true, false, 0L),
 				pause);
@@ -1275,7 +1348,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void backgroundSamplingAdmissionRespectsItsCycleBudget() throws Exception {
-		Path dataDirectory = Files.createTempDirectory("lmdb-background-filter-admission-budget");
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-background-filter-admission-budget");
 		SamplingPause pause = new SamplingPause();
 		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), backgroundSamplingConfig(), pause);
 		SailRepository repository = new SailRepository(sail);
@@ -1437,8 +1510,10 @@ class LmdbForegroundFilterSamplingEpochTest {
 		private final AtomicLong subjectId = new AtomicLong(Long.MIN_VALUE);
 		private final AtomicLong objectId = new AtomicLong(Long.MIN_VALUE);
 		private final AtomicInteger pairedLookupCount = new AtomicInteger();
-		private final AtomicInteger readSnapshotReservationCount = new AtomicInteger();
+		private final ThreadLocal<Integer> readSnapshotReservationCount = ThreadLocal.withInitial(() -> 0);
+		private final ThreadLocal<Integer> samplingViewAdmissionCount = ThreadLocal.withInitial(() -> 0);
 		private final AtomicBoolean valueSnapshotReserved = new AtomicBoolean();
+		private final ThreadLocal<Runnable> afterSnapshotReservation = new ThreadLocal<>();
 		private final Map<Long, String> resolvedValues = new ConcurrentHashMap<>();
 		private final CountDownLatch rowRead = new CountDownLatch(1);
 		private final CountDownLatch release = new CountDownLatch(1);
@@ -1452,7 +1527,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 		}
 
 		private void valueSnapshotReserved() {
-			readSnapshotReservationCount.incrementAndGet();
+			readSnapshotReservationCount.set(readSnapshotReservationCount.get() + 1);
 			if (Thread.currentThread() == samplingThread.get()) {
 				valueSnapshotReserved.set(true);
 			}
@@ -1460,6 +1535,17 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 		private int readSnapshotReservationCount() {
 			return readSnapshotReservationCount.get();
+		}
+
+		private LmdbSailStore.DatasetAdmission admitSamplingView(LmdbSailStore backing) {
+			LmdbSailStore.DatasetAdmission admission = backing.beginDatasetAdmission(
+					IsolationLevels.SNAPSHOT_READ, null);
+			samplingViewAdmissionCount.set(samplingViewAdmissionCount.get() + 1);
+			return admission;
+		}
+
+		private int samplingViewAdmissionCount() {
+			return samplingViewAdmissionCount.get();
 		}
 
 		private boolean isSamplingThread() {
@@ -1621,7 +1707,18 @@ class LmdbForegroundFilterSamplingEpochTest {
 		@Override
 		ReadSnapshotReservation reserveReadSnapshot() throws IOException {
 			pause.valueSnapshotReserved();
-			return super.reserveReadSnapshot();
+			ReadSnapshotReservation reservation = super.reserveReadSnapshot();
+			try {
+				Runnable afterReservation = pause.afterSnapshotReservation.get();
+				pause.afterSnapshotReservation.remove();
+				if (afterReservation != null) {
+					afterReservation.run();
+				}
+				return reservation;
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
+			}
 		}
 
 		@Override

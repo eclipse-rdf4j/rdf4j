@@ -33,6 +33,16 @@ public final class LmdbNativeEvaluationStrategyFactory extends StrictEvaluationS
 		super(resolver);
 	}
 
+	/**
+	 * @deprecated This compatibility hook will be removed in the next major release, when explicit Graph algebra is
+	 *             required.
+	 */
+	@Override
+	@Deprecated(since = "6.2.0", forRemoval = true)
+	public boolean supportsGraphAlgebra() {
+		return getOptimizerPipeline().isEmpty();
+	}
+
 	@Override
 	public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource tripleSource,
 			EvaluationStatistics evaluationStatistics) {
@@ -51,8 +61,8 @@ public final class LmdbNativeEvaluationStrategyFactory extends StrictEvaluationS
 	private QueryOptimizerPipeline automaticPipeline(StrictEvaluationStrategy strategy, TripleSource tripleSource,
 			EvaluationStatistics evaluationStatistics) {
 		if (evaluationStatistics.supportsJoinEstimation()) {
-			return new LmdbQueryOptimizerPipeline(strategy, tripleSource, evaluationStatistics);
+			return new LmdbQueryOptimizerPipeline(strategy, tripleSource, evaluationStatistics, true);
 		}
-		return new LmdbStandardQueryOptimizerPipeline(strategy, tripleSource, evaluationStatistics);
+		return new LmdbStandardQueryOptimizerPipeline(strategy, tripleSource, evaluationStatistics, true);
 	}
 }

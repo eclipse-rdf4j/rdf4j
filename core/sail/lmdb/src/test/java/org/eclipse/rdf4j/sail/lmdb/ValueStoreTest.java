@@ -55,13 +55,17 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.foreign.Arena;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
 import java.lang.ref.Reference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.ReadOnlyBufferException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -82,6 +86,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -155,6 +160,12 @@ public class ValueStoreTest {
 
 	private ValueStore createValueStore(LmdbStoreConfig config) throws IOException {
 		return new ValueStore(new File(dataDir, "values"), config);
+	}
+
+	/** These focused cases require the durable policy's automatic reclamation on writer admission. */
+	private void useWriterDrivenReclamation() throws IOException {
+		valueStore.close();
+		valueStore = createValueStore(new LmdbStoreConfig().setAsyncValueCleanup(false));
 	}
 
 	private LmdbStoreConfig hashCacheEnabledConfig() {
@@ -338,6 +349,89 @@ public class ValueStoreTest {
 
 		for (int i = 0; i < values.size(); i++) {
 			assertEquals(values.get(i), valueStore.getValue(ids.get(i)));
+		}
+	}
+
+	@Test
+	public void autoGrowWaitsForEnvironmentCopy() throws Exception {
+		CountDownLatch copyStarted = new CountDownLatch(1);
+		CountDownLatch allowCopyToComplete = new CountDownLatch(1);
+		CountDownLatch resizeAttempted = new CountDownLatch(1);
+		CountDownLatch resizeEntered = new CountDownLatch(1);
+		IRI value = Values.iri("urn:copy:committed-value");
+		valueStore.startTransaction(true);
+		long id = valueStore.storeValue(value);
+		valueStore.commit();
+		Path snapshot = dataDir.toPath().resolve("snapshot");
+		ExecutorService executor = Executors.newFixedThreadPool(2);
+		try {
+			Future<?> copy = executor.submit(() -> {
+				try {
+					valueStore.withEnvironmentCopyLock(() -> {
+						copyStarted.countDown();
+						try {
+							if (!allowCopyToComplete.await(10, TimeUnit.SECONDS)) {
+								throw new AssertionError("Timed out waiting to complete the environment copy");
+							}
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							throw new AssertionError(e);
+						}
+						valueStore.copyEnvironment(snapshot, true);
+					});
+				} catch (IOException e) {
+					throw new AssertionError(e);
+				}
+			});
+			assertTrue(copyStarted.await(10, TimeUnit.SECONDS));
+
+			Future<?> resize = executor.submit(() -> {
+				try {
+					resizeAttempted.countDown();
+					valueStore.withMapResizeLock(() -> {
+						resizeEntered.countDown();
+					});
+				} catch (IOException e) {
+					throw new AssertionError(e);
+				}
+			});
+			assertTrue(resizeAttempted.await(10, TimeUnit.SECONDS));
+			assertFalse("resize admission must wait until the guarded native copy completes",
+					resizeEntered.await(200, TimeUnit.MILLISECONDS));
+
+			allowCopyToComplete.countDown();
+			copy.get(10, TimeUnit.SECONDS);
+			resize.get(10, TimeUnit.SECONDS);
+			assertEquals(0L, resizeEntered.getCount());
+			ValueStore restored = new ValueStore(snapshot.toFile(), new LmdbStoreConfig());
+			try {
+				assertEquals(value, restored.getValue(id));
+			} finally {
+				restored.close();
+			}
+		} finally {
+			allowCopyToComplete.countDown();
+			executor.shutdownNow();
+			assertTrue("copy and resize workers must terminate before fixture teardown",
+					executor.awaitTermination(10, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
+	public void failedEnvironmentCopyReleasesResizeBarrier() throws Exception {
+		Path snapshot = Files.createDirectory(dataDir.toPath().resolve("failed-snapshot"));
+		Files.createFile(snapshot.resolve("data.mdb"));
+		assertThrows(IOException.class, () -> valueStore.copyEnvironment(snapshot, true));
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		try {
+			executor.submit(() -> {
+				valueStore.withMapResizeLock(() -> {
+				});
+				return null;
+			}).get(5, TimeUnit.SECONDS);
+		} finally {
+			executor.shutdownNow();
+			assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
 		}
 	}
 
@@ -527,6 +621,7 @@ public class ValueStoreTest {
 
 	@Test
 	public void testGcValues() throws Exception {
+		useWriterDrivenReclamation();
 		Value[] values = new Value[] {
 				RDF.TYPE, RDFS.CLASS,
 				Values.iri("some:iri"),
@@ -657,6 +752,7 @@ public class ValueStoreTest {
 
 	@Test
 	public void testRetiredIdsBecomeReusableAfterAllLazyValuesAreCollected() throws Exception {
+		useWriterDrivenReclamation();
 		long id = storeBNodes("collectable-held")[0];
 		LmdbValue held = valueStore.getLazyValue(id);
 		RevisionCollection revisionCollected = trackRevisionCollection(held);
@@ -675,6 +771,7 @@ public class ValueStoreTest {
 
 	@Test
 	public void testRolledBackEvictionKeepsRetiredIdsEligibleForReclamation() throws Exception {
+		useWriterDrivenReclamation();
 		long id = storeBNodes("eviction-rollback")[0];
 		RevisionCollection revisionCollected = trackRevisionCollection(valueStore.getLazyValue(id));
 		retireValues(Set.of(id));
@@ -693,6 +790,7 @@ public class ValueStoreTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	public void testDirectDictionarySnapshotKeepsRetiredAndReusedIdSemantics(boolean rollbackFirst) throws Exception {
+		useWriterDrivenReclamation();
 		long id = storeBNodes("strict-original")[0];
 		Value original = Values.bnode("strict-original");
 		Value replacement = Values.bnode("strict-replacement");
@@ -1431,7 +1529,7 @@ public class ValueStoreTest {
 		CountDownLatch nativeAbortStarted = new CountDownLatch(1);
 		AtomicBoolean pauseMaintenance = new AtomicBoolean();
 		AtomicInteger environmentsClosed = new AtomicInteger();
-		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig()) {
+		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig().setAsyncValueCleanup(false)) {
 			@Override
 			protected void freeUnusedIdsAndValues(MemoryStack stack, long txn, Set<Long> revisionIds)
 					throws IOException {
@@ -1525,7 +1623,7 @@ public class ValueStoreTest {
 		CountDownLatch releaseMaintenance = new CountDownLatch(1);
 		CountDownLatch clearStarted = new CountDownLatch(1);
 		AtomicBoolean armed = new AtomicBoolean();
-		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig()) {
+		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig().setAsyncValueCleanup(false)) {
 			@Override
 			protected void freeUnusedIdsAndValues(MemoryStack stack, long txn, Set<Long> revisionIds)
 					throws IOException {
@@ -1592,7 +1690,7 @@ public class ValueStoreTest {
 		valueStore.close();
 		AtomicBoolean restartArmed = new AtomicBoolean();
 		AtomicBoolean checkpointed = new AtomicBoolean();
-		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig()) {
+		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig().setAsyncValueCleanup(false)) {
 			@Override
 			protected void freeUnusedIdsAndValues(MemoryStack stack, long txn, Set<Long> revisionIds)
 					throws IOException {
@@ -1634,7 +1732,7 @@ public class ValueStoreTest {
 		CountDownLatch nativeCommitted = new CountDownLatch(1);
 		CountDownLatch releaseSettlement = new CountDownLatch(1);
 		AtomicBoolean pauseCommit = new AtomicBoolean();
-		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig()) {
+		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig().setAsyncValueCleanup(false)) {
 			@Override
 			int commitWriteTransaction(long transaction) {
 				int result = super.commitWriteTransaction(transaction);
@@ -2016,12 +2114,14 @@ public class ValueStoreTest {
 					while (!readerCompleted.get() && System.nanoTime() < deadline) {
 						ThreadInfo state = threadInfo(reader);
 						boolean unsafeNativeAdmission = state != null
-								&& state.getLockOwnerId() == writerThread.threadId()
+								&& state.getThreadState() == Thread.State.WAITING
+								&& hasFrame(state, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(state, ValueStore.class.getName(), "acquireAssociationGate")
 								&& hasFrame(state, ValueStore.class.getName() + "$ValueReadScope", "open")
 								&& hasFrame(state, TxnManager.class.getName(), "doWithScoped");
 						boolean safeOutOfLockAdmission = state != null
-								&& state.getLockOwnerId() == writerThread.threadId()
+								&& state.getThreadState() == Thread.State.WAITING
+								&& hasFrame(state, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(state, ValueStore.class.getName(), "awaitValueReaderAdmission")
 								&& hasFrame(state, ValueStore.class.getName(), "acquireAssociationGate");
 						if (unsafeNativeAdmission || safeOutOfLockAdmission) {
@@ -2043,7 +2143,8 @@ public class ValueStoreTest {
 						ThreadInfo readerState = threadInfo(reader);
 						ThreadInfo writerState = threadInfo(writerThread);
 						boolean readerWaitingForGate = readerState != null
-								&& readerState.getLockOwnerId() == writerThread.threadId()
+								&& readerState.getThreadState() == Thread.State.WAITING
+								&& hasFrame(readerState, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(readerState, ValueStore.class.getName(), "acquireAssociationGate")
 								&& hasFrame(readerState, ValueStore.class.getName() + "$ValueReadScope", "open")
 								&& hasFrame(readerState, TxnManager.class.getName(), "doWithScoped");
@@ -2451,7 +2552,7 @@ public class ValueStoreTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	public void testLazyBorrowDoesNotReadReusedIdFromOlderDictionary(boolean rollback) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig();
+		LmdbStoreConfig config = new LmdbStoreConfig().setAsyncValueCleanup(false);
 		valueStore.close();
 		CountingValueStore observed = new CountingValueStore(new File(dataDir, "values"), config);
 		valueStore = observed;
@@ -2503,7 +2604,7 @@ public class ValueStoreTest {
 	@Test
 	public void testLateValueCompletionDoesNotRestoreRetiredCacheAssociation() throws Exception {
 		valueStore.close();
-		valueStore = createValueStore(hashCacheEnabledConfig());
+		valueStore = createValueStore(hashCacheEnabledConfig().setAsyncValueCleanup(false));
 		long id = storeBNodes("late-completion-original")[0];
 		LmdbValue original = valueStore.getLazyValue(id);
 		RevisionCollection collected = trackRevisionCollection(original);
@@ -2537,7 +2638,7 @@ public class ValueStoreTest {
 		CountDownLatch releaseHashAccess = new CountDownLatch(1);
 		AtomicReference<Thread> hashThread = new AtomicReference<>();
 		AtomicBoolean pauseHash = new AtomicBoolean();
-		valueStore = new ValueStore(new File(dataDir, "values"), hashCacheEnabledConfig()) {
+		valueStore = new ValueStore(new File(dataDir, "values"), hashCacheEnabledConfig().setAsyncValueCleanup(false)) {
 			private void pauseRevisionHash(String operation) {
 				if (operation.equals(hashOperation) && Thread.currentThread() == hashThread.get()
 						&& pauseHash.compareAndSet(true, false)) {
@@ -2678,6 +2779,7 @@ public class ValueStoreTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	public void testEscapedValuesResolveWithOnlyOlderPairedReadersAtCapacity(boolean nested) throws Exception {
+		useWriterDrivenReclamation();
 		LmdbStoreConfig config = new LmdbStoreConfig();
 		List<ValueStore.ReadSnapshot> snapshots = new ArrayList<>();
 		ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -2739,9 +2841,15 @@ public class ValueStoreTest {
 			"false,false,checkpoint", "false,true,checkpoint", "true,false,checkpoint", "true,true,checkpoint" })
 	public void testWriterLazyAssociationSettlesWithItsNativeTransaction(boolean reclaim, boolean nested,
 			String settlement) throws Exception {
+		// Only the reuse cases require automatic writer-side reclamation; other settlement cases keep defaults.
+		LmdbStoreConfig config = new LmdbStoreConfig();
+		if (reclaim) {
+			config.setAsyncValueCleanup(false);
+		}
+
 		valueStore.close();
 		AtomicBoolean failCommit = new AtomicBoolean();
-		valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig()) {
+		valueStore = new ValueStore(new File(dataDir, "values"), config) {
 			@Override
 			int commitWriteTransaction(long transaction) {
 				if (failCommit.compareAndSet(true, false)) {
@@ -3161,6 +3269,7 @@ public class ValueStoreTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	public void testUncommittedWriterLazyDoesNotBorrowCommittedAssociation(boolean nested) throws Exception {
+		useWriterDrivenReclamation();
 		long id = storeBNodes("uncommitted-retired")[0];
 		try (ValueResolutionScope scope = valueStore.openValueResolutionScope();
 				SailClosable ignored = scope.activate()) {
@@ -3391,7 +3500,8 @@ public class ValueStoreTest {
 	public void testRetiredIdsRemainReclaimableWhenGrowthCheckpointsBeforeFreeingThem(
 			boolean rollbackReclamationBeforeRetry) throws Exception {
 		valueStore.close();
-		LmdbStoreConfig config = new LmdbStoreConfig().setValueDBSize(8L * 1024 * 1024)
+		LmdbStoreConfig config = new LmdbStoreConfig().setAsyncValueCleanup(false)
+				.setValueDBSize(8L * 1024 * 1024)
 				.setAutoGrow(true)
 				.setInlineLiterals(false);
 		valueStore = createValueStore(config);
@@ -3926,6 +4036,7 @@ public class ValueStoreTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	public void testRepeatedRetirementCannotDeleteReusedId(boolean tripleTerm) throws Exception {
+		useWriterDrivenReclamation();
 		Value original = tripleTerm ? Values.tripleTerm(RDF.TYPE, RDF.TYPE, Values.literal(1))
 				: Values.bnode("original");
 		Value replacement = tripleTerm ? Values.tripleTerm(RDF.TYPE, RDF.TYPE, Values.literal(2))
@@ -4006,6 +4117,79 @@ public class ValueStoreTest {
 		assertEquals("Inlined components do not require a dictionary record", 1L, persistedRefCount(inlineId));
 		reclaimUnusedAfterExplicitMaintenance();
 		assertNull(valueStore.getValue(retiredId));
+	}
+
+	@Test
+	public void dictionaryIdEncodingKeepsCallerBufferContract() {
+		long[] ids = { 0, 240, 241, 2287, 2288, 67823, 67824, (1L << 24) - 1, 1L << 24,
+				(1L << 32) - 1, 1L << 32, (1L << 40) - 1, 1L << 40, (1L << 48) - 1, 1L << 48,
+				(1L << 56) - 1, 1L << 56, Long.MAX_VALUE };
+		ByteBuffer[] destinations = { ByteBuffer.allocate(16), ByteBuffer.allocateDirect(16) };
+		for (ByteBuffer destination : destinations) {
+			for (ByteOrder order : List.of(ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN)) {
+				for (long id : ids) {
+					ByteBuffer encoded = ByteBuffer.allocate(1 + Varint.calcLengthUnsigned(id));
+					encoded.put(ValueStoreRecordCodec.ID_KEY);
+					Varint.writeUnsigned(encoded, id);
+					byte[] expected = encoded.array();
+					assertArrayEquals(expected, ValueStoreRecordCodec.idKey(id));
+					int start = 2;
+					int end = start + expected.length;
+					destination.clear().order(order).limit(end + 1).position(start).mark();
+					destination.put(start - 1, (byte) 17).put(end, (byte) 31);
+					assertSame(destination, valueStore.id2data(destination, id));
+					assertEquals(end, destination.position());
+					assertEquals(end + 1, destination.limit());
+					assertEquals(order, destination.order());
+					assertEquals((byte) 17, destination.get(start - 1));
+					assertEquals((byte) 31, destination.get(end));
+					byte[] written = new byte[expected.length];
+					destination.get(start, written);
+					assertArrayEquals(expected, written);
+					assertEquals(start, destination.reset().position());
+				}
+			}
+		}
+
+		ByteBuffer shortDestination = ByteBuffer.allocateDirect(3).order(ByteOrder.LITTLE_ENDIAN);
+		shortDestination.put(new byte[] { 11, 23, 41 }).position(1).mark();
+		assertThrows(BufferOverflowException.class, () -> valueStore.id2data(shortDestination, Long.MAX_VALUE));
+		ByteBuffer readOnly = shortDestination.asReadOnlyBuffer();
+		assertThrows(ReadOnlyBufferException.class, () -> valueStore.id2data(readOnly, Long.MAX_VALUE));
+		assertThrows(IllegalArgumentException.class, () -> valueStore.id2data(readOnly, -1));
+		assertThrows(IllegalArgumentException.class, () -> valueStore.id2data(shortDestination, Long.MIN_VALUE));
+		assertEquals(1, shortDestination.position());
+		assertEquals(1, shortDestination.reset().position());
+		assertEquals(3, shortDestination.limit());
+		assertEquals(ByteOrder.LITTLE_ENDIAN, shortDestination.order());
+		byte[] untouched = new byte[3];
+		shortDestination.get(0, untouched);
+		assertArrayEquals(new byte[] { 11, 23, 41 }, untouched);
+	}
+
+	@Test
+	public void dictionaryIdEncodingKeepsPositionOnUnavailableForeignBuffer() throws Exception {
+		ByteBuffer closed;
+		try (Arena arena = Arena.ofConfined()) {
+			closed = arena.allocate(16).asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+			closed.position(2).mark().limit(15);
+		}
+		assertThrows(IllegalStateException.class, () -> valueStore.id2data(closed, 1L << 24));
+		assertEquals(2, closed.position());
+		assertEquals(2, closed.reset().position());
+		assertEquals(15, closed.limit());
+		assertEquals(ByteOrder.LITTLE_ENDIAN, closed.order());
+
+		try (Arena arena = Arena.ofConfined()) {
+			ByteBuffer confined = arena.allocate(16).asByteBuffer();
+			confined.position(2).mark();
+			var check = new FutureTask<>(() -> assertThrows(WrongThreadException.class,
+					() -> valueStore.id2data(confined, 1L << 24)));
+			Thread.ofPlatform().start(check);
+			check.get();
+			assertEquals(2, confined.position());
+			assertEquals(2, confined.reset().position());
+		}
 	}
 
 	private long persistedRefCount(long id) throws IOException {
@@ -4510,8 +4694,11 @@ public class ValueStoreTest {
 			Value v = valueStore.getValue(values[i].getInternalID());
 			IRI datatype = ((Literal) v).getDatatype();
 			assertEquals(types[i], datatype);
-			assertNotNull(valueStore.getValue(((LmdbValue) datatype).getInternalID()));
-			datatypeIds.remove(((LmdbValue) datatype).getInternalID());
+			// A core datatype decodes to its shared constant, which carries no id; look the dictionary entry up.
+			Long datatypeId = valueStore.getId(datatype);
+			assertNotEquals(LmdbValue.UNKNOWN_ID, datatypeId.longValue());
+			assertNotNull(valueStore.getValue(datatypeId));
+			datatypeIds.remove(datatypeId);
 		}
 
 		assertTrue("Datatype IDs should not have been deleted", datatypeIds.isEmpty());
@@ -4801,7 +4988,7 @@ public class ValueStoreTest {
 	@Test
 	public void testStaleBNodeHashCodeIgnoresReusedIdAfterClear() throws Exception {
 		valueStore.close();
-		valueStore = createValueStore(hashCacheEnabledConfig());
+		valueStore = createValueStore(hashCacheEnabledConfig().setAsyncValueCleanup(false));
 
 		LmdbBNode first = valueStore.createBNode("hash-first");
 		int firstHash = first.hashCode();

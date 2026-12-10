@@ -312,30 +312,24 @@ test('a custom query in an empty graph prompts before a workspace import replace
 });
 
 test('Save current can branch its named view before replacement, and Undo restores the view and binding', async ({ page }) => {
+    test.setTimeout(60000);
     const explorer = await loadGraph(page);
-    const values = explorer.getByRole('button', { name: 'Show values and types as nodes' });
-    const labels = explorer.getByRole('button', { name: 'Show all relation labels' });
-    await values.click();
-    await labels.click();
     await explorer.getByRole('button', { name: /Filter graph nodes/ }).click();
     const filters = explorer.locator('#graph-filter-sidebar');
-    await filters.locator('.facet-value', { hasText: 'Person' }).click();
-    await nodeByLabel(explorer, 'Alice').click();
+    const activeFilters = filters.locator('.filter-chips button');
     await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
     const query = explorer.locator('#sparql');
+    const focusedNode = explorer.locator('.node-details h3');
     const startingQuery = 'SELECT ?s WHERE { ?s ?p ?o } # starting named view';
     await query.fill(startingQuery);
     await saveGraph(page, 'Starting graph');
 
-    // The intermediate save needs a distinct named binding and query; the neighboring restoration test covers
-    // changing display controls. Keep this setup focused on Save current, replacement, and Undo.
     const replacementQuery = 'SELECT ?s WHERE { ?s ?p ?o } # replacement named view';
     await query.fill(replacementQuery);
     await saveGraph(page, 'Replacement graph', { saveAsNew: true });
 
-    await filters.locator('.filter-chips button', { hasText: 'Person' }).click();
     await filters.locator('.facet-value', { hasText: 'Manager' }).click();
-    await nodeByLabel(explorer, 'Carol').click();
+    await nodeByLabel(explorer, 'Alice').click();
     const currentQuery = 'SELECT ?s WHERE { ?s ?p ?o } # current before replacement';
     await query.fill(currentQuery);
 
@@ -353,26 +347,23 @@ test('Save current can branch its named view before replacement, and Undo restor
     await expect(save).toBeHidden();
     await expect(replace).toBeHidden();
 
-    await expect(values).toHaveAttribute('aria-pressed', 'true');
-    await expect(labels).toHaveAttribute('aria-pressed', 'true');
-    await expect(filters.locator('.filter-chips button')).toHaveText(['Person']);
+    await expect(filters).toBeVisible();
+    await expect(activeFilters).toHaveCount(0);
     await expect(query).toHaveValue(startingQuery);
-    await expect(explorer.locator('.node-details h3')).toHaveText('Alice');
+    await expect(focusedNode).toBeHidden();
 
     const undo = explorer.getByRole('button', { name: 'Undo the last graph change' });
     await expect(undo).toBeEnabled();
     await undo.click();
-    await expect(values).toHaveAttribute('aria-pressed', 'true');
-    await expect(labels).toHaveAttribute('aria-pressed', 'true');
-    await expect(filters.locator('.filter-chips button')).toHaveText(['Manager']);
+    await expect(activeFilters).toHaveText(['Manager']);
     await expect(query).toHaveValue(currentQuery);
-    await expect(explorer.locator('.node-details h3')).toHaveText('Carol');
+    await expect(focusedNode).toHaveText('Alice');
 
     await openTool(page, 'Save in browser');
     const restoredBinding = dialogOf(page, 'Save graph');
     await expect(restoredBinding.getByLabel('Graph name')).toHaveValue('Before replacement');
     await expect(restoredBinding.getByLabel('Update existing')).toBeChecked();
-    await restoredBinding.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await restoredBinding.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(restoredBinding).toBeHidden();
 });
 

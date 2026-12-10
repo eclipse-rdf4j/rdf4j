@@ -18,9 +18,11 @@ import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -33,6 +35,8 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -176,6 +180,9 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 		if (expr instanceof FunctionCall) {
 			FunctionCall call = (FunctionCall) expr;
+			if (LmdbNativeFunctionLibrary.entry(call) == null) {
+				return null;
+			}
 			String uri = call.getURI();
 			if (FN.STRING_LENGTH.stringValue().equals(uri) || numericBuiltin(uri)) {
 				LmdbNativeCompiledNumeric numeric = compileNumeric(expr);
@@ -200,7 +207,7 @@ final class LmdbNativeScalarExpressionCompiler {
 			return value(0L, row -> {
 				SyntheticValueSource scope = row.evaluationScope();
 				return scope == null ? LmdbNativeValueCodec.DecodedValue.ERROR
-						: LmdbNativeValueCodec.fromValue(scope.executionContext().createBNode());
+						: LmdbNativeValueCodec.fromValue(scope.executionContext().createBNode(compileContext));
 			});
 		}
 		if (labelExpression instanceof ValueConstant
@@ -214,11 +221,12 @@ final class LmdbNativeScalarExpressionCompiler {
 		return value(label.requiredMask, row -> {
 			LmdbNativeValueCodec.DecodedValue decoded = label.evaluator.eval(row);
 			SyntheticValueSource scope = row.evaluationScope();
-			if (decoded.error() || scope == null || row.logicalSolutionIdentity() == 0L) {
+			if (!decoded.literal() || decoded.coreDatatype() != CoreDatatype.XSD.STRING
+					|| scope == null || row.logicalSolutionIdentity() == 0L) {
 				return LmdbNativeValueCodec.DecodedValue.ERROR;
 			}
 			return LmdbNativeValueCodec.fromValue(scope.executionContext()
-					.getOrCreateBNode(row.logicalSolutionIdentity(), decoded.stringValue()));
+					.getOrCreateBNode(row.logicalSolutionIdentity(), decoded.stringValue(), compileContext));
 		});
 	}
 
@@ -228,7 +236,7 @@ final class LmdbNativeScalarExpressionCompiler {
 	 * library's single normative evaluator.
 	 */
 	private LmdbNativeCompiledValue compileLibraryFunction(FunctionCall call) {
-		LmdbNativeFunctionLibrary.Entry entry = LmdbNativeFunctionLibrary.entry(call.getURI());
+		LmdbNativeFunctionLibrary.Entry entry = LmdbNativeFunctionLibrary.entry(call);
 		if (entry == null) {
 			return null;
 		}
@@ -246,6 +254,15 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 		if (entry.evaluator == null) {
 			return null;
+		}
+		if (FN.REPLACE.stringValue().equals(entry.uri)) {
+			Value flags = args.size() == 4 ? constantOperand(args.get(3)) : null;
+			if (args.size() == 3 || flags != null) {
+				Replace.Prepared prepared = Replace.prepare(constantOperand(args.get(1)), flags);
+				if (prepared != null) {
+					return compilePreparedReplace(prepared, args.get(0), args.get(2));
+				}
+			}
 		}
 		LmdbNativeFunctionLibrary.FunctionEvaluator evaluator = entry.evaluator;
 		if (entry.inlineFastPath != null && LmdbNativeFunctionLibrary.inlineFastPathEnabled() && args.size() == 1
@@ -283,6 +300,36 @@ final class LmdbNativeScalarExpressionCompiler {
 				decoded[i] = compiled[i].evaluator.eval(row);
 			}
 			return evaluator.apply(decoded);
+		});
+	}
+
+	private static Value constantOperand(ValueExpr expr) {
+		return switch (expr) {
+		case ValueConstant constant -> constant.getValue();
+		case Var var -> var.getValue();
+		default -> null;
+		};
+	}
+
+	private LmdbNativeCompiledValue compilePreparedReplace(Replace.Prepared prepared, ValueExpr textExpr,
+			ValueExpr replacementExpr) {
+		LmdbNativeCompiledValue text = compileChildValue(textExpr);
+		LmdbNativeCompiledValue replacement = compileChildValue(replacementExpr);
+		if (text == null || replacement == null) {
+			return null;
+		}
+		return value(text.requiredMask | replacement.requiredMask, row -> {
+			Value arg = LmdbNativeValueCodec.toValue(text.evaluator.eval(row));
+			Value substitute = LmdbNativeValueCodec.toValue(replacement.evaluator.eval(row));
+			if (arg == null || substitute == null) {
+				return LmdbNativeValueCodec.DecodedValue.ERROR;
+			}
+			try {
+				return LmdbNativeValueCodec
+						.fromValue(prepared.evaluate(SimpleValueFactory.getInstance(), arg, substitute));
+			} catch (ValueExprEvaluationException typeError) {
+				return LmdbNativeValueCodec.DecodedValue.ERROR;
+			}
 		});
 	}
 
@@ -334,15 +381,17 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 		if (expr instanceof Lang) {
 			LmdbNativeCompiledValue value = compileChildValue(((Lang) expr).getArg());
+			LangTagCase tagCase = source.queryExecutionPolicy().langTagCase();
 			return value == null ? null : string(value.requiredMask, row -> {
 				LmdbNativeValueCodec.DecodedValue decoded = value.evaluator.eval(row);
 				if (!decoded.literal()) {
 					return null;
 				}
-				return decoded.language().orElse("");
+				return tagCase.format(decoded.language().orElse(""));
 			});
 		}
-		if (expr instanceof FunctionCall call && call.getArgs().size() == 1
+		if (expr instanceof FunctionCall call && LmdbNativeFunctionLibrary.entry(call) != null
+				&& call.getArgs().size() == 1
 				&& (FN.LOWER_CASE.stringValue().equals(call.getURI())
 						|| FN.UPPER_CASE.stringValue().equals(call.getURI()))) {
 			List<ValueExpr> args = call.getArgs();
@@ -401,6 +450,9 @@ final class LmdbNativeScalarExpressionCompiler {
 	}
 
 	LmdbNativeCompiledNumeric compileNumeric(ValueExpr expr) {
+		if (expr instanceof FunctionCall call && LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
 		if (expr instanceof MathExpr) {
 			MathExpr math = (MathExpr) expr;
 			LmdbNativeCompiledNumeric left = compileNumeric(math.getLeftArg());

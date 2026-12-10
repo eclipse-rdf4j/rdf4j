@@ -16,7 +16,7 @@ import test from "node:test";
 import { encodeWorkspace } from "../../../main/frontend/graph-explorer/workspace-format.ts";
 import { parseWorkspacePayload, recoverWorkspacePayload } from "../../../main/frontend/graph-explorer/workspace.ts";
 import { VIEW_MODES } from "../../../main/frontend/graph-explorer/explorer-types.ts";
-import { readDisplayPreferences, SHOW_LABELS_STORAGE_KEY, SHOW_VALUES_STORAGE_KEY } from "../../../main/frontend/graph-explorer/explorer-config.ts";
+import { readDisplayPreferences, SHOW_LABELS_STORAGE_KEY,SHOW_COMMUNITIES_STORAGE_KEY, SHOW_VALUES_STORAGE_KEY } from "../../../main/frontend/graph-explorer/explorer-config.ts";
 
 const view=()=>({version:1,showValues:false,showAllEdgeLabels:true,viewMode:"table",selectedFacetValues:[["urn:p",["urn:a"]]],
   facetModes:[["urn:p","all"]],rangeDrafts:[["urn:p",{from:"1",to:"2"}]],
@@ -28,6 +28,35 @@ const payload=(extra={})=>({graph:{nodes:[{id:"urn:a",label:"A",kind:"iri"}],edg
 test("workspace view choices survive the compact workspace roundtrip",()=>{
   const raw=encodeWorkspace(payload({view:view()}));
   assert.deepEqual(parseWorkspacePayload(raw,{repositoryReferences:true}).view,view());
+});
+
+test("per-collection structure and connection choices survive a saved view",()=>{
+  const collectionView={...view(),expandedCollectionIds:["urn:head","<_:stored-head>"],connectedCollectionIds:["urn:head"]};
+  const original=payload({view:collectionView});
+  original.graph.nodes.push({id:"urn:head",label:"List",kind:"iri"},{id:"<_:stored-head>",label:"List",kind:"blank"});
+  const opened=parseWorkspacePayload(encodeWorkspace(original),{repositoryReferences:true});
+  assert.deepEqual(opened.view,collectionView);
+});
+
+test("restored collection choices follow migrated blank nodes and drop missing heads",()=>{
+  const original=payload({view:{...view(),expandedCollectionIds:["_:head","<_:fixed>","urn:gone"],
+    connectedCollectionIds:["<_:fixed>","urn:gone"]}});
+  original.graph.nodes.push({id:"_:head",label:"Legacy list",kind:"blank"},{id:"<_:fixed>",label:"Fixed list",kind:"blank"});
+  for(const repositoryReferences of [true,false]){
+    const restored=parseWorkspacePayload(JSON.stringify(original),{repositoryReferences});
+    const [legacy,fixed]=restored.graph.nodes.slice(1).map(node=>node.id);
+    assert.notEqual(legacy,"_:head");
+    assert.deepEqual(restored.view.expandedCollectionIds,[legacy,fixed]);
+    assert.deepEqual(restored.view.connectedCollectionIds,[fixed]);
+  }
+});
+
+test("invalid collection view choices do not invalidate the saved RDF",()=>{
+  for(const choices of [{expandedCollectionIds:[42]},{connectedCollectionIds:"urn:head"}]){
+    const opened=parseWorkspacePayload(encodeWorkspace(payload({view:{...view(),...choices}})),{repositoryReferences:true});
+    assert.equal(opened.view,undefined);
+    assert.equal(opened.graph.nodes.length,1);
+  }
 });
 
 test("every view mode the page has survives a save",()=>{
@@ -68,7 +97,32 @@ test("a named group none of whose nodes is in the graph is dropped when opened; 
 
 test("old workspaces show the stored display preferences",()=>{
   const stored=new Map([[SHOW_VALUES_STORAGE_KEY,"true"],[SHOW_LABELS_STORAGE_KEY,"false"]]);
-  assert.deepEqual(readDisplayPreferences({getItem:key=>stored.get(key)??null}),{showValues:true,showAllEdgeLabels:false});
-  assert.deepEqual(readDisplayPreferences({getItem(){throw new Error("blocked");}}),{showValues:false,showAllEdgeLabels:false});
-  assert.deepEqual(readDisplayPreferences(undefined),{showValues:false,showAllEdgeLabels:false});
+  // Communities are shown once someone has turned them on.
+  assert.deepEqual(readDisplayPreferences({getItem:key=>stored.get(key)??null}),{showValues:true,showAllEdgeLabels:false,showCommunities:false});
+  assert.deepEqual(readDisplayPreferences({getItem(){throw new Error("blocked");}}),{showValues:false,showAllEdgeLabels:false,showCommunities:false});
+  assert.deepEqual(readDisplayPreferences(undefined),{showValues:false,showAllEdgeLabels:false,showCommunities:false});
+  stored.set(SHOW_COMMUNITIES_STORAGE_KEY,"true");
+  assert.equal(readDisplayPreferences({getItem:key=>stored.get(key)??null}).showCommunities,true);
+});
+
+test("the list style a view was drawn in survives a saved view, and an unknown one is left out",()=>{
+  for(const listStyle of ["card","linked","fan","direct","raw"]){
+    const opened=parseWorkspacePayload(encodeWorkspace(payload({view:{...view(),listStyle}})),{repositoryReferences:true});
+    assert.equal(opened.view.listStyle,listStyle);
+  }
+  // A style this page does not know says nothing: the rest of the view stands, and the saved RDF with it.
+  const unknown=parseWorkspacePayload(encodeWorkspace(payload({view:{...view(),listStyle:"spiral"}})),{repositoryReferences:true});
+  assert.deepEqual(unknown.view,view());
+  assert.equal(parseWorkspacePayload(encodeWorkspace(payload({view:view()})),{repositoryReferences:true}).view.listStyle,undefined);
+});
+
+test("a restored view decides how lists are drawn only when it brings cards that were placed that way", async () => {
+  const { restoredListStyle } = await import("../../../main/frontend/graph-explorer/workspace.ts");
+  // Cards stand where they were placed for one way of drawing lists: the view's, or cards before there was a choice.
+  assert.equal(restoredListStyle({ listStyle: "fan" }, true, "linked"), "fan");
+  assert.equal(restoredListStyle({}, true, "linked"), "card");
+  assert.equal(restoredListStyle(undefined, true, "linked"), "card");
+  // An empty graph has nothing placed: what is loaded next is drawn the way the person chose for this browser.
+  assert.equal(restoredListStyle({ listStyle: "fan" }, false, "linked"), "linked");
+  assert.equal(restoredListStyle(undefined, false, "linked"), "linked");
 });

@@ -14,14 +14,20 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphRestrictionMode;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
@@ -29,8 +35,124 @@ import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class QueryExecutionPolicyTest {
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void defaultLangTagCasePreservesLiteralSpelling() {
+		withLangTagCaseProperty("", () -> {
+			String literalTag = "ZH-hANS-x-Private";
+			var casing = QueryExecutionPolicy.DEFAULT.langTagCase();
+			assertEquals("PRESERVE", casing.name());
+			assertEquals(literalTag, casing.format(literalTag));
+			assertEquals("PRESERVE", QueryExecutionPolicy.EXPERIMENTAL.langTagCase().name());
+		});
+	}
+
+	@Test
+	void langTagCaseIsIndependentOfTheOptimizationProfile() {
+		for (QueryExecutionPolicy profile : List.of(QueryExecutionPolicy.DEFAULT, QueryExecutionPolicy.EXPERIMENTAL)) {
+			var bcp47 = profile.withLangTagCase(LangTagCase.BCP47);
+			assertSame(LangTagCase.BCP47, bcp47.withGraphJoinOptimization(GraphJoinOptimization.OFF).langTagCase());
+			var independent = profile.withGraphJoinOptimization(GraphJoinOptimization.FORCE_INDEPENDENT)
+					.withLangTagCase(LangTagCase.BCP47);
+			assertSame(GraphJoinOptimization.FORCE_INDEPENDENT, independent.graphJoinOptimization());
+			assertEquals(profile.experimentalQueryOptimizations(), independent.experimentalQueryOptimizations());
+			assertSame(profile, bcp47.withLangTagCase(LangTagCase.PRESERVE));
+			assertSame(LangTagCase.LOWERCASE, bcp47.withLangTagCase(LangTagCase.LOWERCASE).langTagCase());
+		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void systemPropertyOverridesTheConfiguredLangTagCase() {
+		QueryExecutionPolicy bcp47 = QueryExecutionPolicy.DEFAULT.withLangTagCase(LangTagCase.BCP47);
+		withLangTagCaseProperty("BCP47", () -> {
+			assertSame(LangTagCase.BCP47, QueryExecutionPolicy.DEFAULT.langTagCase());
+			assertSame(LangTagCase.BCP47, QueryExecutionPolicy.EXPERIMENTAL.langTagCase());
+		});
+		withLangTagCaseProperty(" lowercase ", () -> assertSame(LangTagCase.LOWERCASE, bcp47.langTagCase()));
+		withLangTagCaseProperty("preserve", () -> assertSame(LangTagCase.PRESERVE, bcp47.langTagCase()));
+		withLangTagCaseProperty("", () -> assertSame(LangTagCase.BCP47, bcp47.langTagCase()));
+		// the override is not stored in the policy
+		assertSame(LangTagCase.PRESERVE, QueryExecutionPolicy.DEFAULT.langTagCase());
+		assertSame(LangTagCase.BCP47, bcp47.langTagCase());
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void unknownLangTagCasePropertyValueIsRejected() {
+		withLangTagCaseProperty("uppercase", () -> {
+			var exception = assertThrows(IllegalArgumentException.class, QueryExecutionPolicy.DEFAULT::langTagCase);
+			assertTrue(exception.getMessage().contains("org.eclipse.rdf4j.query.langTagCase"), exception.getMessage());
+			assertTrue(exception.getMessage().contains("uppercase"), exception.getMessage());
+		});
+	}
+
+	private static void withLangTagCaseProperty(String value, Runnable assertions) {
+		String previous = System.setProperty("org.eclipse.rdf4j.query.langTagCase", value);
+		try {
+			assertions.run();
+		} finally {
+			if (previous == null) {
+				System.clearProperty("org.eclipse.rdf4j.query.langTagCase");
+			} else {
+				System.setProperty("org.eclipse.rdf4j.query.langTagCase", previous);
+			}
+		}
+	}
+
+	@Test
+	void customStrategyMustHonorTheSelectedLangTagCase() {
+		var strategy = mock(EvaluationStrategy.class, CALLS_REAL_METHODS);
+		assertThrows(UnsupportedOperationException.class,
+				() -> strategy
+						.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withLangTagCase(LangTagCase.BCP47)));
+	}
+
+	@ParameterizedTest
+	@EnumSource(GraphRestrictionMode.class)
+	void graphRestrictionModePreservesPolicyProfiles(GraphRestrictionMode mode) {
+		for (QueryExecutionPolicy profile : List.of(QueryExecutionPolicy.DEFAULT, QueryExecutionPolicy.EXPERIMENTAL)) {
+			QueryExecutionPolicy configured = profile.withGraphRestrictionMode(mode);
+			assertSame(mode, configured.graphRestrictionMode());
+			assertEquals(profile.experimentalQueryOptimizations(), configured.experimentalQueryOptimizations());
+			assertSame(configured, configured.withGraphRestrictionMode(mode));
+			assertSame(profile, configured.withGraphRestrictionMode(GraphRestrictionMode.AUTO));
+		}
+	}
+
+	@Test
+	void graphRestrictionModeRejectsNull() {
+		assertThrows(NullPointerException.class, () -> QueryExecutionPolicy.DEFAULT.withGraphRestrictionMode(null));
+	}
+
+	@ParameterizedTest
+	@EnumSource(GraphJoinOptimization.class)
+	void graphJoinOptimizationPreservesPolicyProfilesAndCompatibility(GraphJoinOptimization optimization) {
+		GraphRestrictionMode legacyMode = GraphRestrictionMode.valueOf(optimization.name());
+		for (QueryExecutionPolicy profile : List.of(QueryExecutionPolicy.DEFAULT, QueryExecutionPolicy.EXPERIMENTAL)) {
+			QueryExecutionPolicy configured = profile.withGraphJoinOptimization(optimization);
+			assertSame(optimization, configured.graphJoinOptimization());
+			assertSame(legacyMode, configured.graphRestrictionMode());
+			assertEquals(profile.experimentalQueryOptimizations(), configured.experimentalQueryOptimizations());
+
+			assertSame(configured, configured.withGraphJoinOptimization(optimization));
+			assertSame(configured, configured.withGraphRestrictionMode(legacyMode));
+			assertSame(profile, configured.withGraphJoinOptimization(GraphJoinOptimization.AUTO));
+			assertSame(optimization, profile.withGraphRestrictionMode(legacyMode).graphJoinOptimization());
+		}
+	}
+
+	@Test
+	void graphJoinOptimizationRejectsNull() {
+		assertThrows(NullPointerException.class, () -> QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(null));
+	}
 
 	@Test
 	void directScalarPreparationFreezesPolicy() {
@@ -80,5 +202,32 @@ class QueryExecutionPolicyTest {
 		assertSame(QueryExecutionPolicy.DEFAULT, strategy.getQueryExecutionPolicy());
 		assertThrows(UnsupportedOperationException.class,
 				() -> strategy.setQueryExecutionPolicy(QueryExecutionPolicy.EXPERIMENTAL));
+	}
+
+	@Test
+	void factoryAllowsAutomaticFallbackForACustomStrategyWithRestrictionsOff() {
+		QueryExecutionPolicy off = QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(GraphJoinOptimization.OFF);
+		EvaluationStrategy strategy = mock(EvaluationStrategy.class, CALLS_REAL_METHODS);
+		doReturn(off).when(strategy).getQueryExecutionPolicy();
+		DefaultEvaluationStrategyFactory factory = new DefaultEvaluationStrategyFactory() {
+			@Override
+			public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource source,
+					EvaluationStatistics statistics) {
+				return strategy;
+			}
+		};
+		assertSame(strategy, factory.createEvaluationStrategy(null, new EmptyTripleSource(),
+				new EvaluationStatistics(), off));
+		assertSame(strategy, factory.createEvaluationStrategy(null, new EmptyTripleSource(),
+				new EvaluationStatistics(), QueryExecutionPolicy.DEFAULT));
+		assertSame(off, strategy.getQueryExecutionPolicy());
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = GraphJoinOptimization.class, names = { "OFF", "REQUIRE_RESTRICTED", "FORCE_INDEPENDENT" })
+	void unsupportedCustomStrategiesRejectNonDefaultGraphModes(GraphJoinOptimization mode) {
+		EvaluationStrategy strategy = mock(EvaluationStrategy.class, CALLS_REAL_METHODS);
+		assertThrows(UnsupportedOperationException.class,
+				() -> strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode)));
 	}
 }

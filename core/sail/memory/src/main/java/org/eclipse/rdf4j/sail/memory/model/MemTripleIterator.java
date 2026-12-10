@@ -52,9 +52,10 @@ public class MemTripleIterator<X extends Exception> extends LookAheadIteration<M
 	private final int statementListSize;
 
 	/**
-	 * The index of the last statement that has been returned.
+	 * The index of the next statement to inspect.
 	 */
 	private int statementIndex;
+	private MemTripleTerm nextTerm;
 
 	/*--------------*
 	 * Constructors *
@@ -72,8 +73,8 @@ public class MemTripleIterator<X extends Exception> extends LookAheadIteration<M
 	 */
 	public MemTripleIterator(MemStatementList statementList, MemResource subject, MemIRI predicate, MemValue object,
 			int snapshot) throws InterruptedException {
-		this.statementList = statementList.getStatements();
 		this.statementListSize = statementList.getGuaranteedLastIndexInUse() + 1;
+		this.statementList = statementList.getStatements();
 		assert this.statementListSize <= this.statementList.length;
 
 		this.subject = subject;
@@ -81,43 +82,29 @@ public class MemTripleIterator<X extends Exception> extends LookAheadIteration<M
 		this.object = object;
 		this.snapshot = snapshot;
 
-		this.statementIndex = -1;
 	}
 
 	/*---------*
 	 * Methods *
 	 *---------*/
 
-	/**
-	 * Searches through statementList, starting from index <var>_nextStatementIdx + 1</var>, for triples that match the
-	 * constraints that have been set for this iterator.
-	 */
 	@Override
 	protected MemTripleTerm getNextElement() {
-		statementIndex++;
-
-		for (; statementIndex < statementListSize; statementIndex++) {
-			MemStatement statement = statementList[statementIndex];
-			if (statement == null) {
-				continue;
-			}
-
-			if (isInSnapshot(statement)) {
-				if (statement.getObject().isTripleTerm() && statement.getObject() instanceof MemTripleTerm triple) {
-					if (triple.getObject().isTripleTerm()) {
-						MemTripleTerm tripleTerm = (MemTripleTerm) triple.getObject();
-						if (tripleTerm.matchesSPO(subject, predicate, object)) {
-							return tripleTerm;
-						}
-					}
-					if (triple.matchesSPO(subject, predicate, object)) {
-						return triple;
-					}
+		while (nextTerm != null || statementIndex < statementListSize) {
+			if (nextTerm != null) {
+				MemTripleTerm current = nextTerm;
+				nextTerm = current.getObject() instanceof MemTripleTerm nested ? nested : null;
+				if (current.matchesSPO(subject, predicate, object)) {
+					return current;
+				}
+			} else {
+				MemStatement statement = statementList[statementIndex++];
+				if (statement != null && isInSnapshot(statement)
+						&& statement.getObject() instanceof MemTripleTerm triple) {
+					nextTerm = triple;
 				}
 			}
 		}
-
-		// No more matching statements.
 		return null;
 	}
 
@@ -127,6 +114,6 @@ public class MemTripleIterator<X extends Exception> extends LookAheadIteration<M
 
 	@Override
 	protected void handleClose() {
-
+		nextTerm = null;
 	}
 }

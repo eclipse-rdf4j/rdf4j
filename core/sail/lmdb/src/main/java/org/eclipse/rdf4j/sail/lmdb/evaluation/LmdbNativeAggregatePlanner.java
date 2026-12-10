@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -66,6 +67,7 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -85,6 +87,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.BindingSetQueryEvaluation
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LateralQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.TupleFunctionGroupQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.GraphFrameMapping;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
@@ -95,6 +98,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbSubqueryKeyShapes;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
@@ -122,6 +126,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 * is therefore evaluated per distinct outer value) even though this scope binds nothing for it.
 	 */
 	Set<String> inheritedLateralFrameInputNames = Set.of();
+	/** Identity of the aggregate that feeds the outer result without buffering another operator's input. */
+	Group terminalResultGroup;
 
 	LmdbNativeAggregatePlanner(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
 			NativeLmdbQuerySource source) {
@@ -155,11 +161,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			NativeGroupStep nativeGroupStep = (NativeGroupStep) groupStep;
 			return new NativeHavingStep(groupStep,
-					bindings -> nativeGroupStep.evaluateWithScopedHaving(bindings, descriptor));
+					(bindings, demand) -> nativeGroupStep.evaluateWithScopedHaving(bindings, descriptor, demand));
 		}
-		Predicate<BindingSet> predicate = strategy.precompile(filter.getCondition(), context).asPredicate();
-		return new NativeHavingStep(groupStep,
-				bindings -> new FilteringIteration(groupStep.evaluate(bindings), predicate));
+		Predicate<BindingSet> predicate = descriptor.precompileValue(strategy, context).asPredicate();
+		return NativeHavingStep.pure(groupStep, descriptor.pinnedExpr(), predicate);
 	}
 
 	QueryEvaluationStep compile(Group group) {
@@ -182,6 +187,15 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		AggregateRootStack aggregate = compileAggregateRootStack(projection.getArg());
 		return aggregate == null ? null : new NativeBindingSetProjectionStep(aggregate.step, projection);
+	}
+
+	/** A modifier can consume a complete group directly, including when a boolean query has no projection. */
+	QueryEvaluationStep compileAggregateModifierInput(TupleExpr node) {
+		if (node instanceof Projection) {
+			return compileAggregateRoot(node);
+		}
+		AggregateRootStack aggregate = compileAggregateRootStack(node);
+		return aggregate == null ? null : aggregate.step;
 	}
 
 	/**
@@ -231,12 +245,12 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						strategy,
 						descriptor.pinnedExpr(), context);
 				QueryEvaluationStep step = new NativeHavingStep(arg.step,
-						bindings -> new FilteringIteration(arg.step.evaluate(bindings), evaluator));
+						(bindings, demand) -> new FilteringIteration(
+								NativeResultSteps.evaluate(arg.step, bindings, demand), evaluator));
 				return new AggregateRootStack(step, arg.group);
 			}
-			Predicate<BindingSet> predicate = strategy.precompile(filter.getCondition(), context).asPredicate();
-			QueryEvaluationStep step = new NativeHavingStep(arg.step,
-					bindings -> new FilteringIteration(arg.step.evaluate(bindings), predicate));
+			Predicate<BindingSet> predicate = descriptor.precompileValue(strategy, context).asPredicate();
+			QueryEvaluationStep step = NativeHavingStep.pure(arg.step, descriptor.pinnedExpr(), predicate);
 			return new AggregateRootStack(step, arg.group);
 		}
 		if (node instanceof Order order) {
@@ -254,16 +268,126 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/** HAVING changes the row observer, while the same native child still owns its physical alternatives. */
-	private record NativeHavingStep(QueryEvaluationStep arg, QueryEvaluationStep evaluator)
-			implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+	record NativeHavingStep(QueryEvaluationStep arg,
+			BiFunction<BindingSet, NativeRowDemand, CloseableIteration<BindingSet>> evaluator,
+			ValueExpr condition, Set<String> inputs, Predicate<BindingSet> predicate)
+			implements NativeResultStep, LmdbNativePhysicalPlan {
+
+		NativeHavingStep(QueryEvaluationStep arg,
+				BiFunction<BindingSet, NativeRowDemand, CloseableIteration<BindingSet>> evaluator) {
+			this(arg, evaluator, null, Set.of(), null);
+		}
+
+		static NativeHavingStep pure(QueryEvaluationStep arg, ValueExpr condition, Predicate<BindingSet> predicate) {
+			return new NativeHavingStep(arg, null, condition, Set.copyOf(VarNameCollector.process(condition)),
+					predicate);
+		}
+
+		Set<String> rankedInputs() {
+			return predicate == null ? null : NativeRootPipeline.rankedScalarInputs(condition);
+		}
+
+		NativeHavingStep withRankInput(QueryEvaluationStep child) {
+			return new NativeHavingStep(child, null, condition, inputs, predicate);
+		}
+
+		boolean acceptsRankRow(NativeResultRow row) {
+			return predicate.test(row.rdfBindings(inputs));
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return evaluateNative(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+			if (predicate == null) {
+				return NativeResultSteps.open(input -> evaluator.apply(input, demand), bindings);
+			}
+			return NativeResultSteps.filter(NativeResultSteps.open(arg, bindings, demand), this::acceptsRankRow);
+		}
+
+		@Override
+		public boolean requiresPhysicalResults() {
+			return predicate != null && arg instanceof NativeResultStep nativeStep
+					&& nativeStep.requiresPhysicalResults();
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+			return physicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return physicalPlan(bindings, false, demand);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+			return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return physicalPlan(bindings, true, demand);
+		}
+
+		private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean once, NativeRowDemand demand) {
+			if (predicate == null || !(arg instanceof NativeResultStep nativeStep)) {
+				return null;
+			}
+			NativePhysicalResultPlan child = once ? nativeStep.boundedLexicalPlan(bindings, demand)
+					: nativeStep.physicalPlan(bindings, demand);
+			return child == null ? null : physicalResult(child);
+		}
+
+		private NativePhysicalResultPlan physicalResult(NativePhysicalResultPlan child) {
+			NativePhysicalOutputEvidence evidence = child.outputEvidence();
+			if (evidence == null) {
+				return null;
+			}
+			for (String input : inputs) {
+				NativePhysicalOutputEvidence.Column column = evidence.column(input);
+				if (column != null && column.kind() != NativeResultCell.Kind.RDF_TERM) {
+					return null;
+				}
+			}
+			var operations = LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.INTERPRETED_ROW,
+					1D, 1D, LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			NativeAggregateCostQuotes.Input quote = child.input().filtered(operations);
+			return new NativePhysicalResultPlan(new NativeHavingStep(child.step(), evaluator, condition, inputs,
+					predicate), quote,
+					child.rebindRecipe() == null ? null : (prepared, worker, bindings) -> {
+						if (!(prepared instanceof NativeHavingStep actual)
+								|| !condition.equals(actual.condition)) {
+							return null;
+						}
+						NativePhysicalResultPlan rebound = child.rebind(actual.arg, worker, bindings);
+						return rebound == null ? null : actual.physicalResult(rebound);
+					}, "HAVING[" + child.physicalProperties() + "]", evidence.withColumns(quote, evidence.columns()));
+		}
+
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-			return evaluator.evaluate(bindings);
+			return evaluate(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			return predicate == null ? evaluator.apply(bindings, demand)
+					: new FilteringIteration(NativeResultSteps.evaluate(arg, bindings, demand), predicate);
 		}
 
 		@Override
 		public void explainStrategies() {
 			LmdbNativeStrategyPreview.inspect(arg);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
+			LmdbNativeStrategyPreview.inspect(arg, demand);
 		}
 
 		@Override
@@ -281,7 +405,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		NativeBindingSetValueEvaluator projected = compileProjectedValue(strategy, descriptor.pinnedExpr(), context,
 				scope);
 		return new NativeHavingStep(argument,
-				bindings -> new FilteringIteration(argument.evaluate(bindings), projected));
+				(bindings, demand) -> new FilteringIteration(
+						NativeResultSteps.evaluate(argument, bindings, demand), projected));
 	}
 
 	/** Compiles a root MultiProjection over any tuple argument admitted by the semantic native row floor. */
@@ -384,6 +509,14 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (arg == null) {
 			return alternatives.isEmpty() ? null : alternatives.getFirst().step();
 		}
+		if (havingCondition == null && inheritedFrameInputNames.isEmpty() && inheritedLateralFrameInputNames.isEmpty()
+				&& lateralFrameInputNames.isEmpty()) {
+			var groupedFold = LmdbNativeGroupedFold.tryCreate(group,
+					pattern -> compileContextConstraint(pattern, context.getDataset()));
+			if (groupedFold != null) {
+				alternatives.add(groupedFold);
+			}
+		}
 		boolean strictCompare = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		// Every semantic row/group evaluation owns one term authority, even when this particular plan has no synthetic
 		// constants. Store ids are normally canonical, but legacy dictionaries can preserve term-equal language-tag
@@ -425,6 +558,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		groupStep.typeMatrix = typeMatrix;
 		groupStep.alternatives = List.copyOf(alternatives);
 		groupStep.rootEvaluationScoped = rootEvaluationScoped;
+		groupStep.terminalResultHandoff = group == terminalResultGroup;
 		NativeValuePositionAnalysis positions = strategy.valuePositionSnapshot();
 		if (groupStep.requiresPhysicalResults()
 				&& (positions == null || !positions.requiresFullAggregateValues())) {
@@ -469,8 +603,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		long limit = -1L;
 		long offset = 0L;
-		if (node instanceof Slice) {
-			Slice slice = (Slice) node;
+		if (node instanceof Slice slice) {
+			if (NativeRootPipeline.requiresEagerSliceInput(slice)) {
+				return null;
+			}
 			limit = slice.hasLimit() ? slice.getLimit() : -1L;
 			offset = slice.hasOffset() ? slice.getOffset() : 0L;
 			node = slice.getArg();
@@ -663,6 +799,19 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		for (int i = 0; i < orderElems.size(); i++) {
 			orderSlots[i] = slot(orderSourceNames[i]);
 			orderAscending[i] = orderElems.get(i).isAscending();
+		}
+		if (distinct && !reduced && projection != null && orderSlots.length == 0
+				&& SlotPlan.encounterOrderReplaySafe(arg) && QueryEvaluationUtility.isRepeatableWithinPreparation(node)
+				&& canDiscardWithoutEvaluation(node)) {
+			long retained = NativeSlotOrder.mask(sourceSlots);
+			// Prepared bindings for OPTIONAL-only slots are applied by an entry compatibility check after evaluation.
+			for (String name : optionalOnlyNames) {
+				Integer optional = slots.get(name);
+				if (optional != null) {
+					retained |= 1L << optional;
+				}
+			}
+			arg = LmdbNativeDistinctOptionalWitnesses.rewrite(arg, retained);
 		}
 		boolean strictCompare = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		// Row roots use the same evaluation-scoped term authority as grouped roots. This keeps DISTINCT, ORDER key
@@ -1010,9 +1159,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/**
-	 * Recognizes the literal datatype histogram shape — {@code GROUP BY DATATYPE(?o)} with a whole-row COUNT under
-	 * {@code FILTER(isLiteral(?o))} over one statement pattern — and collapses it into one prefix-run counting scan
-	 * with per-distinct-value datatype resolution (see {@link LmdbNativeDatatypeHistogram}).
+	 * Recognizes the literal datatype histogram shape — {@code GROUP BY DATATYPE(?o)} with a whole-row COUNT or
+	 * {@code COUNT(DISTINCT ?o)} under {@code FILTER(isLiteral(?o))} over one statement pattern — and collapses it into
+	 * one prefix-run counting scan with per-distinct-value datatype resolution (see
+	 * {@link LmdbNativeDatatypeHistogram}).
 	 */
 	private QueryEvaluationStep tryDatatypeHistogram(Group outer, TupleExpr originalExpr) {
 		if (outer.getGroupBindingNames().size() != 1 || outer.getGroupElements().size() != 1) {
@@ -1024,9 +1174,6 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return null;
 		}
 		Count count = (Count) countElem.getOperator();
-		if (count.isDistinct()) {
-			return null;
-		}
 		String literalVarName = null;
 		boolean sawIsLiteralGuard = false;
 		TupleExpr node = outer.getArg();
@@ -1102,6 +1249,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		NativeLmdbQuerySource stepSource = planValueCatalog.isEmpty() ? source
 				: new SyntheticValueSource(source, planValueCatalog.build(), strategy.getQueryExecutionPolicy());
+		if (count.isDistinct() && (literalField != TripleIndex.OBJ_IDX || !(count.getArg() instanceof Var)
+				|| !literalVarName.equals(((Var) count.getArg()).getName())
+				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(stepSource))) {
+			return null;
+		}
 		LmdbPrefixRunPlan plan = stepSource.prefixRunPlan(new int[] { literalField }, constants[0], constants[1],
 				constants[2], UNKNOWN);
 		if (plan == null) {
@@ -1109,7 +1261,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new LmdbNativeDatatypeHistogram(stepSource, plan, constants[0], constants[1], constants[2],
 				literalField, strategy.valuePositionMasks(node).getOrDefault(literalVarName, 0), keyName,
-				countElem.getName(), strategy, originalExpr, context);
+				countElem.getName(), count.isDistinct(), strategy, originalExpr, context);
 	}
 
 	/**
@@ -1187,7 +1339,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return false;
 		}
 		FunctionCall call = (FunctionCall) expression;
-		if (!FN.REPLACE.stringValue().equals(call.getURI()) || call.getArgs().size() != 3
+		if (LmdbNativeFunctionLibrary.entry(call) == null || !FN.REPLACE.stringValue().equals(call.getURI())
+				|| call.getArgs().size() != 3
 				|| !(call.getArgs().get(0) instanceof Str)
 				|| !(((Str) call.getArgs().get(0)).getArg() instanceof Var)
 				|| !((Var) ((Str) call.getArgs().get(0)).getArg()).getName().equals(predicateName)) {
@@ -1402,7 +1555,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	private LmdbPrefixRunPlan tryPrefixRunPlan(NativeLmdbQuerySource stepSource, PatternPlan pattern, int[] slots) {
-		if (!prefixSafePattern(pattern)) {
+		// A run representative can fail a range while a later member matches. These plans do not carry the range
+		// into their run cursor, so the ordinary pattern cursor must perform the exact filtering before DISTINCT.
+		if (pattern.range != null || !prefixSafePattern(pattern)) {
 			return null;
 		}
 		int[] prefixFields = prefixFields(pattern, slots);
@@ -1624,6 +1779,101 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/**
+	 * Replaces the join of a one-row-per-key subquery with another operand by a keyed lookup: the subquery is evaluated
+	 * and indexed once and its non-key columns are attached to each probe row by key, instead of replaying every
+	 * subquery solution for every probe row. Both operands have already been compiled exactly as the ordinary join
+	 * compiles them, so declining (returning null) leaves today's plan untouched.
+	 *
+	 * <p>
+	 * Applies when exactly one operand is a plain subquery with at most one row per value of a single key variable, the
+	 * operands share only that key, the key is assured in the other operand, the subquery compiled to an independent
+	 * native boundary (no outer-row or GRAPH frame input), neither side is empty or needs physical cells, and neither a
+	 * GRAPH frame, a merge join, forced interior islands nor the kill switch
+	 * {@code rdf4j.lmdb.keyedSubqueryJoin.enabled=false} is involved.
+	 * </p>
+	 */
+	private SlotPlan compileKeyedSubqueryJoin(Join join, TupleExpr leftArg, TupleExpr rightArg, SlotPlan left,
+			SlotPlan right, boolean usesGraphFrame) {
+		KeyedSubqueryJoinShape shape = keyedSubqueryJoinShape(join, leftArg, rightArg, usesGraphFrame,
+				forceInteriorIslands);
+		if (shape == null) {
+			return null;
+		}
+		boolean subIsLeft = shape.subIsLeft();
+		String key = shape.key();
+		TupleExpr subArg = subIsLeft ? leftArg : rightArg;
+		SlotPlan compiledSub = subIsLeft ? left : right;
+		SlotPlan compiledProbe = subIsLeft ? right : left;
+		if (!(compiledSub instanceof NativeSubqueryPlan subPlan) || !subPlan.independentOfOuterRow()
+				|| compiledProbe == EmptyPlan.INSTANCE || compiledProbe == SingletonPlan.INSTANCE
+				|| SlotPlan.requiresPhysicalCells(compiledSub) || SlotPlan.requiresPhysicalCells(compiledProbe)) {
+			return null;
+		}
+		long assured = SlotPlan.assuredMask(compiledProbe);
+		for (String name : subArg.getAssuredBindingNames()) {
+			assured |= 1L << slot(name);
+		}
+		return new NativeKeyedSubqueryJoinPlan(compiledProbe, subPlan, keyedProvider(subArg, key, subPlan), slot(key),
+				assured, join, subIsLeft);
+	}
+
+	/** Lets the native compiler validate the physical operands of an eligible keyed join before choosing a host. */
+	static boolean mayCompileKeyedSubqueryJoin(Join join) {
+		TupleExpr left = join.getLeftArg();
+		TupleExpr right = join.getRightArg();
+		boolean usesGraphFrame = GraphFrameMapping.forSubqueries(right, left).length > 0
+				|| GraphFrameMapping.forSubqueries(left, right).length > 0;
+		return keyedSubqueryJoinShape(join, left, right, usesGraphFrame,
+				Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands")) != null;
+	}
+
+	private static KeyedSubqueryJoinShape keyedSubqueryJoinShape(Join join, TupleExpr left, TupleExpr right,
+			boolean usesGraphFrame, boolean forceIslands) {
+		if (usesGraphFrame || forceIslands || join.isMergeJoin()
+				|| "false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.keyedSubqueryJoin.enabled"))) {
+			return null;
+		}
+		String leftKey = LmdbSubqueryKeyShapes.oneRowPerKeyVariable(left);
+		String rightKey = LmdbSubqueryKeyShapes.oneRowPerKeyVariable(right);
+		if ((leftKey == null) == (rightKey == null)) {
+			return null;
+		}
+		boolean subIsLeft = leftKey != null;
+		String key = subIsLeft ? leftKey : rightKey;
+		TupleExpr subquery = subIsLeft ? left : right;
+		TupleExpr probe = subIsLeft ? right : left;
+		Set<String> shared = new HashSet<>(subquery.getBindingNames());
+		shared.retainAll(probe.getBindingNames());
+		return shared.size() == 1 && shared.contains(key) && probe.getAssuredBindingNames().contains(key)
+				? new KeyedSubqueryJoinShape(key, subIsLeft)
+				: null;
+	}
+
+	private record KeyedSubqueryJoinShape(String key, boolean subIsLeft) {
+	}
+
+	/**
+	 * The adjacency count provider when the subquery is a single-pattern {@code COUNT(DISTINCT)} over an unrestricted
+	 * dataset with a known predicate, otherwise the generic index.
+	 */
+	private NativeKeyedSubqueryProvider keyedProvider(TupleExpr subArg, String key, NativeSubqueryPlan subPlan) {
+		NativeKeyedSubqueryIndex generic = new NativeKeyedSubqueryIndex(subPlan);
+		if (!LmdbKeyedAdjacencyCountProvider.enabled()) {
+			return generic;
+		}
+		LmdbKeyedAdjacencyCountProvider.Shape shape = LmdbKeyedAdjacencyCountProvider.recognize(subArg, key);
+		if (shape == null
+				|| compileContextConstraint(shape.pattern(), context.getDataset()) != ContextConstraint.UNRESTRICTED) {
+			return generic;
+		}
+		long predicate = idOf(shape.predicate(), ValuePosition.PREDICATE);
+		if (predicate == UNKNOWN) {
+			return generic;
+		}
+		return new LmdbKeyedAdjacencyCountProvider(predicate, shape.keyIsSubject(), generic);
+	}
+
+	/**
 	 * The first facts-gated movement across an island barrier (M-A1c). An island in the middle of a left-deep join
 	 * chain — {@code Join(Join(a, island), b)} — pins the native operands {@code a} and {@code b} on opposite sides of
 	 * an opaque barrier, so they can never flatten into one reorderable MultiJoin bag (islands are deliberately not
@@ -1652,6 +1902,28 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 		}
 		return SlotPlan.join(left, right);
+	}
+
+	private static boolean hasUnresolvedServiceEndpoint(TupleExpr operand) {
+		class Finder extends AbstractQueryModelVisitor<RuntimeException> {
+			boolean found;
+
+			@Override
+			public void meet(Service service) {
+				found |= !service.isSilent() && !service.getServiceRef().hasValue();
+				// The SERVICE body is evaluated by the remote endpoint.
+			}
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (!found) {
+					super.meetNode(node);
+				}
+			}
+		}
+		Finder finder = new Finder();
+		operand.visit(finder);
+		return finder.found;
 	}
 
 	/** Whether the island's facts prove hoisting past operands binding the given slots is unobservable. */
@@ -1779,8 +2051,6 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return visibleInputs.toArray(String[]::new);
 	}
 
-	private QueryAlgebraBindingAnalysis lexicalBindingAnalysis;
-
 	private SlotPlan compileTupleRoot(TupleExpr expr, boolean duplicateInsensitive) {
 		// The caller already selected this operand's lexical entry frame. Re-entering a semantic subquery for the
 		// operand itself would recurse into the same boundary; only descendant boundaries need new frames.
@@ -1800,6 +2070,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	SlotPlan compileTuple(TupleExpr expr, boolean duplicateInsensitive) {
+		if (OrderedEvaluation.isRequired(expr)) {
+			return null;
+		}
 		Set<String> demotedVisible = demotedIslands.get(expr);
 		if (demotedVisible != null) {
 			// M-A4 wide-query demotion: this subtree's internal-only variables must not claim slots
@@ -1863,12 +2136,27 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			TupleExpr rightArg = join.getRightArg();
 			boolean rightUsesGraph = GraphFrameMapping.forSubqueries(rightArg, leftArg).length > 0;
 			boolean leftUsesGraph = GraphFrameMapping.forSubqueries(leftArg, rightArg).length > 0;
-			boolean independentSubqueryRight = !rightUsesGraph && !leftUsesGraph
+			boolean lexicalGraphFrame = rightUsesGraph || leftUsesGraph;
+			boolean independentSubqueryRight = !lexicalGraphFrame
 					&& TupleExprs.subqueryObservesInjectedBindings(rightArg, leftArg.getBindingNames());
+			if (leftUsesGraph && !rightUsesGraph) {
+				// Compile the graph carrier before its lexical dependent, independent of textual operand order.
+				leftArg = join.getRightArg();
+				rightArg = join.getLeftArg();
+			}
+			boolean rightDiscardable = canDiscardWithoutEvaluation(rightArg);
+			Service directService = !lexicalGraphFrame && rightArg instanceof Service service ? service : null;
+			if (!rightDiscardable && directService == null
+					&& (lexicalGraphFrame || hasUnresolvedServiceEndpoint(rightArg))) {
+				// The ordinary join owns reachability for a compound right operand, including variable SERVICE
+				// endpoints and the input frame used when no left row supplies one.
+				return null;
+			}
 			if (independentSubqueryRight && forceInteriorIslands) {
 				return island(join);
 			}
-			if (!rightUsesGraph && !leftUsesGraph && !independentSubqueryRight) {
+			if (!lexicalGraphFrame && !independentSubqueryRight && rightDiscardable
+					&& canDiscardWithoutEvaluation(leftArg)) {
 				SlotPlan optimizerExactValues = compileJoinWithOptimizerExactValues(join, duplicateInsensitive);
 				if (optimizerExactValues != null) {
 					return optimizerExactValues;
@@ -1881,10 +2169,6 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				if (observedBelow != null) {
 					return observedBelow;
 				}
-			} else if (leftUsesGraph && !rightUsesGraph) {
-				// Compile the graph carrier before its lexical dependent, independent of textual operand order.
-				leftArg = join.getRightArg();
-				rightArg = join.getLeftArg();
 			}
 			Set<String> shared = observedAcrossNames(leftArg, rightArg);
 			Set<String> previousRequired = requiredAggregateNames;
@@ -1894,7 +2178,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				requiredAggregateNames = withRequired(previousRequired, shared);
 				left = compileTupleOrIsland(leftArg, duplicateInsensitive);
 				requiredAggregateNames = withRequired(previousRequired, shared);
-				if (independentSubqueryRight) {
+				if (directService != null) {
+					right = islandForServiceJoinOperand(directService);
+				} else if (independentSubqueryRight) {
 					// The complete right operand receives the join-entry frame, exactly as the generic hash join.
 					// Its bounded lexical replay then joins output mappings without exposing the mutable left row.
 					right = compileNativeSubquery(rightArg);
@@ -1912,7 +2198,21 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 					&& !canDiscardWithoutEvaluation(leftArg)) {
 				// Empty-join elimination would discard an operand the generic engine evaluates before probing the
 				// empty side; its query-fatal effects (e.g. a non-silent SERVICE) must still surface.
-				return new DrainGuardPlan(SlotPlan.empty(), left, true);
+				return new DrainGuardPlan(SlotPlan.empty(), left, DrainGuardPlan.Trigger.BEFORE_FIRST_PULL);
+			}
+			if (!rightDiscardable && (directService == null || directService.getServiceRef().hasValue())) {
+				// These operands can evaluate with the join-entry bindings even when the driver supplies no row.
+				// A direct variable SERVICE uses the ordinary per-row native join.
+				if (left == EmptyPlan.INSTANCE) {
+					return null;
+				}
+				if (left != SingletonPlan.INSTANCE) {
+					return new JoinPlan(new DrainGuardPlan(left, right, DrainGuardPlan.Trigger.ON_EMPTY), right);
+				}
+			}
+			SlotPlan keyed = compileKeyedSubqueryJoin(join, leftArg, rightArg, left, right, lexicalGraphFrame);
+			if (keyed != null) {
+				return keyed;
 			}
 			return joinWithIslandHoist(left, right);
 		}
@@ -2203,6 +2503,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (plan instanceof NativeSubqueryPlan subquery) {
 			return subquery.frameInputMask();
 		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return subqueryFrameInputMask(keyed.probe) | keyed.subPlan.frameInputMask();
+		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			long mask = 0L;
 			for (SlotPlan child : multiJoin.children) {
@@ -2405,7 +2708,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new NativeSubqueryPlan(prepared.step(), outSlots, outNames, frameInputSlots, sourceNames, parameterNames,
 				privateParameters.toArray(String[]::new), boundary, prepared.context(), workerFactory,
-				prepared.lateralStepFactory());
+				prepared.lateralStepFactory(), canDiscardWithoutEvaluation(expr),
+				LmdbNativeCostVectors.algebraRowLimit(expr));
 	}
 
 	/** One lexical preparation recipe, bound independently to the coordinator or an actual worker authority. */
@@ -2479,9 +2783,16 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		TupleFunction function = TupleFunctionRegistry.getInstance()
 				.get(call.getURI())
 				.orElseThrow(() -> new QueryEvaluationException("Unknown tuple function '" + call.getURI() + "'"));
+		if (!BlankNodeEffects.of(function).isEmpty()) {
+			return null;
+		}
 		QueryValueEvaluationStep[] arguments = new QueryValueEvaluationStep[call.getArgs().size()];
 		for (int i = 0; i < arguments.length; i++) {
 			arguments[i] = strategy.precompile(call.getArgs().get(i), slotAwareContext());
+			if (arguments[i].blankNodeEffects().usesSolutionOccurrence()) {
+				// The generic tuple evaluator opens one occurrence for all arguments before invoking the callback.
+				return null;
+			}
 		}
 		int[] resultSlots = new int[call.getResultVars().size()];
 		Value[] resultConstants = new Value[resultSlots.length];
@@ -2526,7 +2837,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return new ZeroLengthPathPlan((int) subj[0], subj[1], (int) obj[0], obj[1], enumerationContexts,
 				subject.isConstant() || object.isConstant(),
 				context.getSubstitutionBindingNames().contains(subject.getName()),
-				context.getSubstitutionBindingNames().contains(object.getName()));
+				context.getSubstitutionBindingNames().contains(object.getName()),
+				zeroLength.rejectsExplicitNullEndpoints());
 	}
 
 	/** Sentinel: an unbound graph variable declines the whole plan (never a valid context list). */

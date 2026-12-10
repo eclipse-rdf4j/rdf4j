@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 
 import java.io.File;
@@ -22,6 +21,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -45,6 +45,8 @@ import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.Graph;
@@ -59,6 +61,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.explanation.StrategyDecision;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.ParsedQuery;
 import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
@@ -95,6 +98,9 @@ class LmdbNativeGeneratedQueryCoverageTest {
 	private static final int ENABLED_CATEGORY_COUNT = 17;
 	private static final int QUERY_TIMEOUT_SECONDS = 3;
 	private static final int KERNEL_WARMUP_RUNS = 6;
+	private static final String KERNEL_FAMILY_PREFERENCE = String.join(",", LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
+			LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+			LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED);
 	private static final Pattern KERNEL_DECLINE = Pattern.compile("([A-Za-z][A-Za-z0-9]*):([^ ,)|]+)");
 	private static final Set<String> NON_CAPABILITY_REASONS = Set.of("below-threshold-or-pending",
 			"no-fusion-opportunity", "higher-cost", "outranked", "probe-trial-lost", "adaptive-higher-cost",
@@ -297,6 +303,8 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			""";
 
 	private final Map<String, String> savedProperties = new TreeMap<>();
+	// Both corpus gates need the same syntax facts; keep no parsed algebra or evaluator result in this cache.
+	private final Map<String, ParsedQueryShape> parsedCorpusShapes = new HashMap<>();
 
 	@TempDir
 	File dataDir;
@@ -317,6 +325,9 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,ospc,psoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyBuildOnStart(false));
+		// This class measures kernel eligibility; keep GRAPH join routing from replacing that candidate.
+		store.setQueryExecutionPolicy(
+				QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(GraphJoinOptimization.OFF));
 		repository = new SailRepository(store);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			connection.begin();
@@ -440,7 +451,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				total++;
 				counts.merge(query.category(), 1, Integer::sum);
 				try {
-					QueryParserUtil.parseQuery(QueryLanguage.SPARQL, query.sparql(), null);
+					parsedQueryShape(query.sparql());
 				} catch (RuntimeException problem) {
 					failures.add(query.category() + ": " + problem.getMessage() + "\n" + query.sparql());
 				}
@@ -475,12 +486,12 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				total++;
 				CoverageCounts counts = coverage.computeIfAbsent(query.category(), ignored -> new CoverageCounts());
 				counts.total++;
-				ParsedQuery parsed = QueryParserUtil.parseQuery(QueryLanguage.SPARQL, query.sparql(), null);
-				if (!(parsed instanceof ParsedTupleQuery)) {
+				ParsedQueryShape shape = parsedQueryShape(query.sparql());
+				if (!shape.tuple()) {
 					counts.nonTuple++;
 					continue;
 				}
-				if (containsService(parsed.getTupleExpr())) {
+				if (shape.externalService()) {
 					counts.externalService++;
 					continue;
 				}
@@ -494,7 +505,8 @@ class LmdbNativeGeneratedQueryCoverageTest {
 						expected = genericRows(query.sparql(), unordered);
 					}
 					resetMetricsOnly();
-					List<String> actual = nativeRowsUntilClassified(query.sparql(), unordered);
+					List<String> actual = nativeRowsUntilClassified(query.sparql(), unordered,
+							KERNEL_FAMILY_PREFERENCE);
 					if (nondeterministic) {
 						counts.nondeterministic++;
 					} else if (!actual.equals(expected)) {
@@ -722,40 +734,37 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			prepared.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 			prepared.setMaxExecutionTime(QUERY_TIMEOUT_SECONDS);
 			optimizedPlan = prepared.explain(Explanation.Level.Optimized).toString();
-			try (MockedStatic<NativeResultSteps> resultSteps = mockStatic(NativeResultSteps.class)) {
-				resultSteps.when(() -> NativeResultSteps.open(any(QueryEvaluationStep.class), any(BindingSet.class)))
-						.thenAnswer(invocation -> {
-							QueryEvaluationStep step = invocation.getArgument(0);
-							BindingSet input = invocation.getArgument(1);
-							NativeResultCursor cursor = (NativeResultCursor) invocation.callRealMethod();
-							NativeExecutionContext context = cursor.executionContext();
-							String contextIdentity;
-							String queryBase;
-							if (context == null) {
-								contextIdentity = "<none>";
-								queryBase = "<unavailable:no execution context>";
-							} else {
-								contextIdentity = context.getClass().getName() + "@"
-										+ Integer.toHexString(System.identityHashCode(context));
-								try {
-									queryBase = "initialized:" + describeBindings(context.queryBase());
-								} catch (IllegalStateException uninitialized) {
-									queryBase = "unavailable:" + uninitialized.getMessage();
-								}
-							}
-							frameObservations.add("call=" + frameCall.incrementAndGet()
-									+ " thread=" + Thread.currentThread().getName()
-									+ " step=" + step.getClass().getName() + "@"
-									+ Integer.toHexString(System.identityHashCode(step))
-									+ " input=" + describeBindings(input)
-									+ " executionContext=" + contextIdentity
-									+ " queryBase=" + queryBase);
-							return cursor;
-						});
-				resultSteps.when(() -> NativeResultSteps.map(any(NativeResultCursor.class), any()))
-						.thenCallRealMethod();
-				resultSteps.when(() -> NativeResultSteps.rdf(any(NativeResultCursor.class)))
-						.thenCallRealMethod();
+			try (MockedStatic<NativeResultSteps> resultSteps = mockStatic(NativeResultSteps.class, invocation -> {
+				Object result = invocation.callRealMethod();
+				if (invocation.getMethod().getName().equals("open") && invocation.getArguments().length == 3) {
+					QueryEvaluationStep step = invocation.getArgument(0);
+					BindingSet input = invocation.getArgument(1);
+					NativeResultCursor cursor = (NativeResultCursor) result;
+					NativeExecutionContext context = cursor.executionContext();
+					String contextIdentity;
+					String queryBase;
+					if (context == null) {
+						contextIdentity = "<none>";
+						queryBase = "<unavailable:no execution context>";
+					} else {
+						contextIdentity = context.getClass().getName() + "@"
+								+ Integer.toHexString(System.identityHashCode(context));
+						try {
+							queryBase = "initialized:" + describeBindings(context.queryBase());
+						} catch (IllegalStateException uninitialized) {
+							queryBase = "unavailable:" + uninitialized.getMessage();
+						}
+					}
+					frameObservations.add("call=" + frameCall.incrementAndGet()
+							+ " thread=" + Thread.currentThread().getName()
+							+ " step=" + step.getClass().getName() + "@"
+							+ Integer.toHexString(System.identityHashCode(step))
+							+ " input=" + describeBindings(input)
+							+ " executionContext=" + contextIdentity
+							+ " queryBase=" + queryBase);
+				}
+				return result;
+			})) {
 				try (TupleQueryResult tupleResult = prepared.evaluate()) {
 					while (tupleResult.hasNext()) {
 						BindingSet row = tupleResult.next();
@@ -799,6 +808,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				+ "; nestedLoop planned/opened/declined=" + planned + "/" + opened + "/" + declined
 				+ "; generic/native rows=" + expected.size() + "/" + actualRows.size());
 		assertThat(evaluationFailure).as("the forced nestedLoop evaluation completes").isNull();
+		assertThat(frameObservations).as("the native cursors exposed their lexical frames").isNotEmpty();
 		assertThat(rowBag(actualRows)).as("forced nestedLoop preserves the exact canonical result bag")
 				.isEqualTo(rowBag(expected));
 	}
@@ -1422,7 +1432,17 @@ class LmdbNativeGeneratedQueryCoverageTest {
 	}
 
 	private List<String> nativeRowsUntilClassified(String query, boolean unordered) {
-		List<String> result = rows(query, unordered);
+		return nativeRowsUntilClassified(query, unordered, null);
+	}
+
+	/**
+	 * The census corpus prefers the kernel family at every decision point where a tier is a candidate (a soft
+	 * preference list: a pending compilation moves on to the interpreted tier, a point without a kernel candidate is
+	 * left to the selector). The measured selector prices every kernel above the sequential path on this fixture, so an
+	 * unforced census would never open a kernel and could not tell capability from cost.
+	 */
+	private List<String> nativeRowsUntilClassified(String query, boolean unordered, String forcedStrategy) {
+		List<String> result = rows(query, unordered, forcedStrategy);
 		for (int round = 1; round < KERNEL_WARMUP_RUNS && openedKernels() == 0L
 				&& (plannedKernels() > 0L || declinedKernels() > 0L); round++) {
 			try {
@@ -1433,7 +1453,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				Thread.currentThread().interrupt();
 				throw new AssertionError("interrupted while waiting for Janino compilation", interrupted);
 			}
-			result = rows(query, unordered);
+			result = rows(query, unordered, forcedStrategy);
 		}
 		return result;
 	}
@@ -1584,8 +1604,40 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			org.eclipse.rdf4j.query.TupleQuery prepared = connection.prepareTupleQuery(QueryLanguage.SPARQL, query);
 			prepared.setMaxExecutionTime(QUERY_TIMEOUT_SECONDS);
 			collectDeclineReasons(prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode(), declines);
+			collectOutrankedKernels(prepared.explain(Explanation.Level.Optimized).toGenericPlanNode(), declines);
 		}
 		return declines;
+	}
+
+	/**
+	 * The dispatch loop records only admission-time declines in the telemetry metric. A kernel tier that was admitted
+	 * and priced but lost to a cheaper candidate is not a decline there; it appears in the Optimized strategy decision
+	 * as a candidate that can attempt and was not selected, which is the non-capability "outranked" state of the
+	 * coverage classification.
+	 */
+	private void collectOutrankedKernels(GenericPlanNode node, Set<StrategyDecline> declines) {
+		List<StrategyDecision> decisions = node.getStrategyDecisions();
+		if (decisions != null) {
+			for (StrategyDecision decision : decisions) {
+				for (StrategyDecision.Candidate candidate : decision.candidates()) {
+					String strategy = candidate.strategy();
+					if (!(strategy.startsWith("irKernel") || strategy.startsWith("irAggregate"))
+							|| strategy.equals(decision.wouldSelect())) {
+						continue;
+					}
+					if (!Boolean.FALSE.equals(candidate.canAttempt())) {
+						// admission-time declines are already in the telemetry metric; only the priced loser is new
+						declines.add(new StrategyDecline(strategy, "outranked"));
+					}
+				}
+			}
+		}
+		List<GenericPlanNode> children = node.getPlans();
+		if (children != null) {
+			for (GenericPlanNode child : children) {
+				collectOutrankedKernels(child, declines);
+			}
+		}
 	}
 
 	private void collectDeclineReasons(GenericPlanNode node, Set<StrategyDecline> declines) {
@@ -1665,6 +1717,15 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		return selected;
 	}
 
+	/** Parse each corpus input once for classification; evaluation still prepares every query independently. */
+	private ParsedQueryShape parsedQueryShape(String query) {
+		return parsedCorpusShapes.computeIfAbsent(query, sparql -> {
+			ParsedQuery parsed = QueryParserUtil.parseQuery(QueryLanguage.SPARQL, sparql, null);
+			boolean tuple = parsed instanceof ParsedTupleQuery;
+			return new ParsedQueryShape(tuple, tuple && containsService(parsed.getTupleExpr()));
+		});
+	}
+
 	private static boolean containsService(TupleExpr expression) {
 		boolean[] found = { false };
 		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
@@ -1734,6 +1795,9 @@ class LmdbNativeGeneratedQueryCoverageTest {
 	private void save(String key, String value) {
 		savedProperties.putIfAbsent(key, System.getProperty(key));
 		System.setProperty(key, value);
+	}
+
+	private record ParsedQueryShape(boolean tuple, boolean externalService) {
 	}
 
 	private static final class CoverageCounts {

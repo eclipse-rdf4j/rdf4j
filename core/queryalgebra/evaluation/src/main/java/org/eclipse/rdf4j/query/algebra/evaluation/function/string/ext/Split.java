@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
  * available as a tuple function (magic property) that yields one solution per part:
  * {@code (?s ",") strf:split (?part)}.
  */
+@InternalUseOnly
 public class Split extends StringFunction {
 
 	@Override

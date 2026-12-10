@@ -20,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -33,6 +34,8 @@ final class NativeBoundedConcat implements AutoCloseable {
 	private final AggregateSpec spec;
 	private final NativeCancellationToken cancellation;
 	private final KernelRuntime.AggregateMemory memory;
+	private final boolean allowSpill;
+	private final long residentLimit;
 	private long[] ids, weights;
 	private int size;
 	private long segments, characters;
@@ -41,12 +44,19 @@ final class NativeBoundedConcat implements AutoCloseable {
 
 	NativeBoundedConcat(AggContext context, AggregateSpec spec, NativeCancellationToken cancellation,
 			LmdbQueryMemoryManager.QueryLedger ledger) {
+		this(context, spec, cancellation, ledger, true);
+	}
+
+	NativeBoundedConcat(AggContext context, AggregateSpec spec, NativeCancellationToken cancellation,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
 		this.context = context;
 		this.spec = spec;
 		this.cancellation = cancellation;
+		this.allowSpill = allowSpill;
+		this.residentLimit = allowSpill ? 0L : NativeCountGroupStore.configuredMaxBytes();
 		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
 		try {
-			memory.reserve(4096L + 2L * PAIRS * Long.BYTES);
+			memory.reserve((allowSpill ? 4096L : 256L) + 2L * PAIRS * Long.BYTES);
 			ids = new long[PAIRS];
 			weights = new long[PAIRS];
 		} catch (Throwable failure) {
@@ -74,8 +84,12 @@ final class NativeBoundedConcat implements AutoCloseable {
 			if (nextLength > Integer.MAX_VALUE - 8L) {
 				throw new QueryEvaluationException("GROUP_CONCAT exceeds the JVM string length");
 			}
-			if (size == PAIRS) {
-				flushPage();
+			if (size == ids.length) {
+				if (allowSpill) {
+					flushPage();
+				} else {
+					growResident();
+				}
 			}
 			ids[size] = id;
 			weights[size++] = copies;
@@ -87,6 +101,20 @@ final class NativeBoundedConcat implements AutoCloseable {
 		} catch (ArithmeticException failure) {
 			throw new QueryEvaluationException("GROUP_CONCAT exceeds the JVM string length", failure);
 		}
+	}
+
+	private void growResident() {
+		long originalBytes = 2L * ids.length * Long.BYTES;
+		long maxPairs = Math.min(Integer.MAX_VALUE - 8L,
+				(residentLimit - 256L - originalBytes) / (2L * Long.BYTES));
+		int capacity = (int) Math.min(2L * ids.length, maxPairs);
+		if (capacity <= ids.length) {
+			throw new KernelRuntime.AllocationDeniedException();
+		}
+		memory.reserve(2L * capacity * Long.BYTES);
+		ids = Arrays.copyOf(ids, capacity);
+		weights = Arrays.copyOf(weights, capacity);
+		memory.release(originalBytes);
 	}
 
 	/** Retain the bounded page after spilling: idle groups own paths, never open descriptors. */
@@ -129,6 +157,8 @@ final class NativeBoundedConcat implements AutoCloseable {
 			StringBuilder result = new StringBuilder((int) characters);
 			if (path == null) {
 				for (int index = 0; index < size; index++) {
+					cancellation.poll(index);
+					LmdbNativeProbeDeadline.poll(index);
 					append(result, ids[index], weights[index]);
 				}
 			} else {

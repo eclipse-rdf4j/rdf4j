@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,16 +27,19 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.util.Values;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -61,7 +65,6 @@ public class LmdbNativeChunkPipelineTest {
 		setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "false");
 		setProperty("rdf4j.lmdb.packedFtree.enabled", "false");
 		setProperty("rdf4j.lmdb.parallel.enabled", "false");
-		setProperty("rdf4j.lmdb.costCalibration.enabled", "false");
 	}
 
 	@org.junit.jupiter.api.AfterAll
@@ -81,9 +84,16 @@ public class LmdbNativeChunkPipelineTest {
 
 	private SailRepository repository;
 
-	@BeforeEach
-	public void setUp() {
-		repository = new SailRepository(new LmdbStore(dataDir, chunkPipelineConfig()));
+	/** Each test gets its own store, created only when it uses the default query fixture. */
+	private SailRepository repository() {
+		if (repository == null) {
+			initializeRepository();
+		}
+		return repository;
+	}
+
+	private void initializeRepository() {
+		repository = new SailRepository(chunkPipelineStore(dataDir));
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			ValueFactory vf = conn.getValueFactory();
 			IRI p1 = vf.createIRI(EX, "p1");
@@ -116,12 +126,22 @@ public class LmdbNativeChunkPipelineTest {
 
 	@AfterEach
 	public void tearDown() {
-		repository.shutDown();
+		if (repository != null) {
+			repository.shutDown();
+		}
 	}
 
 	private static LmdbStoreConfig chunkPipelineConfig() {
 		return new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.DISABLED);
+	}
+
+	private static LmdbStore chunkPipelineStore(File directory) {
+		LmdbStore store = new LmdbStore(directory, chunkPipelineConfig());
+		// These tests assert the chunk pipeline's physical route, so isolate it from GRAPH restriction routing.
+		store.setQueryExecutionPolicy(
+				QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(GraphJoinOptimization.OFF));
+		return store;
 	}
 
 	@Test
@@ -148,7 +168,7 @@ public class LmdbNativeChunkPipelineTest {
 		assertSameAsGeneric("PREFIX ex: <" + EX + ">\n"
 				+ "SELECT DISTINCT ?y WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . ?y ex:p3 ?z }");
 		// LIMIT without ORDER BY is not row-deterministic across engines: check the count only
-		try (SailRepositoryConnection conn = repository.getConnection()) {
+		try (SailRepositoryConnection conn = repository().getConnection()) {
 			List<?> rows = QueryResults.asList(conn.prepareTupleQuery("PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?y WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . ?y ex:p3 ?z } LIMIT 17").evaluate());
 			assertThat(rows).hasSize(17);
@@ -216,7 +236,7 @@ public class LmdbNativeChunkPipelineTest {
 		// every live probe key is separated by a run of dead keys longer than the sequential threshold:
 		// the walk must seek (MDB_SET_RANGE) across the dead runs instead of scanning them
 		File seekDir = new File(dataDir, "merge-seek");
-		SailRepository sparse = new SailRepository(new LmdbStore(seekDir, chunkPipelineConfig()));
+		SailRepository sparse = new SailRepository(chunkPipelineStore(seekDir));
 		try {
 			try (SailRepositoryConnection conn = sparse.getConnection()) {
 				ValueFactory vf = conn.getValueFactory();
@@ -259,7 +279,7 @@ public class LmdbNativeChunkPipelineTest {
 					System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", previous);
 				}
 			}
-			assertThat(nativeRows).containsExactlyInAnyOrderElementsOf(genericRows);
+			assertThat(rowBag(nativeRows)).containsExactlyInAnyOrderEntriesOf(rowBag(genericRows));
 			assertThat(LmdbNativeChunkPipeline.MERGE_WALKS.get())
 					.as("the order-aligned depth-1 stage should run as a merge walk")
 					.isGreaterThan(walksBefore);
@@ -279,7 +299,7 @@ public class LmdbNativeChunkPipelineTest {
 		String previousParallel = System.getProperty("rdf4j.lmdb.parallel.enabled");
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
 		File sipDir = new File(dataDir, "sip-filter");
-		SailRepository star = new SailRepository(new LmdbStore(sipDir, chunkPipelineConfig()));
+		SailRepository star = new SailRepository(chunkPipelineStore(sipDir));
 		try {
 			try (SailRepositoryConnection conn = star.getConnection()) {
 				ValueFactory vf = conn.getValueFactory();
@@ -324,7 +344,7 @@ public class LmdbNativeChunkPipelineTest {
 					System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", previous);
 				}
 			}
-			assertThat(nativeRows).containsExactlyInAnyOrderElementsOf(genericRows);
+			assertThat(rowBag(nativeRows)).containsExactlyInAnyOrderEntriesOf(rowBag(genericRows));
 			assertThat(LmdbNativeChunkPipeline.ENGAGED.get())
 					.as("the chunk pipeline should have driven the star's flat prefix")
 					.isGreaterThan(engagedBefore);
@@ -356,7 +376,7 @@ public class LmdbNativeChunkPipelineTest {
 		String previousParallel = System.getProperty("rdf4j.lmdb.parallel.enabled");
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
 		File multiDir = new File(dataDir, "sip-multikey");
-		SailRepository multi = new SailRepository(new LmdbStore(multiDir, chunkPipelineConfig()));
+		SailRepository multi = new SailRepository(chunkPipelineStore(multiDir));
 		try {
 			try (SailRepositoryConnection conn = multi.getConnection()) {
 				ValueFactory vf = conn.getValueFactory();
@@ -388,7 +408,7 @@ public class LmdbNativeChunkPipelineTest {
 			long masksBefore = LmdbNativeChunkPipeline.SIP_MASKS.get();
 			long maskedBefore = LmdbNativeChunkPipeline.SIP_MASKED_ROWS.get();
 
-			List<String> nativeRows = rows(multi, query);
+			List<String> nativeRows = rows(multi, "factorizedRows", query);
 			String previous = System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
 			List<String> genericRows;
 			try {
@@ -401,7 +421,7 @@ public class LmdbNativeChunkPipelineTest {
 					System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", previous);
 				}
 			}
-			assertThat(nativeRows).containsExactlyInAnyOrderElementsOf(genericRows);
+			assertThat(rowBag(nativeRows)).containsExactlyInAnyOrderEntriesOf(rowBag(genericRows));
 			assertThat(LmdbNativeChunkPipeline.ENGAGED.get())
 					.as("the chunk pipeline should have driven the flat prefix")
 					.isGreaterThan(engagedBefore);
@@ -433,7 +453,7 @@ public class LmdbNativeChunkPipelineTest {
 		String previousParallel = System.getProperty("rdf4j.lmdb.parallel.enabled");
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
 		File sipDir = new File(dataDir, "sip-seek");
-		SailRepository sparse = new SailRepository(new LmdbStore(sipDir, chunkPipelineConfig()));
+		SailRepository sparse = new SailRepository(chunkPipelineStore(sipDir));
 		try {
 			try (SailRepositoryConnection conn = sparse.getConnection()) {
 				ValueFactory vf = conn.getValueFactory();
@@ -478,7 +498,7 @@ public class LmdbNativeChunkPipelineTest {
 					System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", previous);
 				}
 			}
-			assertThat(nativeRows).containsExactlyInAnyOrderElementsOf(genericRows);
+			assertThat(rowBag(nativeRows)).containsExactlyInAnyOrderEntriesOf(rowBag(genericRows));
 			assertThat(LmdbNativeChunkPipeline.SIP_MASKS.get())
 					.as("the completed hash build should publish its key set to the root scan")
 					.isGreaterThan(masksBefore);
@@ -511,7 +531,7 @@ public class LmdbNativeChunkPipelineTest {
 		String previousParallel = System.getProperty("rdf4j.lmdb.parallel.enabled");
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
 		File hashDir = new File(dataDir, "hash-build");
-		SailRepository flood = new SailRepository(new LmdbStore(hashDir, chunkPipelineConfig()));
+		SailRepository flood = new SailRepository(chunkPipelineStore(hashDir));
 		try {
 			try (SailRepositoryConnection conn = flood.getConnection()) {
 				ValueFactory vf = conn.getValueFactory();
@@ -556,7 +576,7 @@ public class LmdbNativeChunkPipelineTest {
 					System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", previous);
 				}
 			}
-			assertThat(nativeRows).containsExactlyInAnyOrderElementsOf(genericRows);
+			assertThat(rowBag(nativeRows)).containsExactlyInAnyOrderEntriesOf(rowBag(genericRows));
 			assertThat(LmdbNativeChunkPipeline.HASH_BUILDS.get())
 					.as("a distinct-key flood over a small pattern range should flip to a hash build")
 					.isGreaterThan(buildsBefore);
@@ -637,6 +657,9 @@ public class LmdbNativeChunkPipelineTest {
 			}
 			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
 
+			// the test pins the chunk pipeline's adjacency key-domain mask, not the selection: every run forces the
+			// factorized-rows strategy that drives it (the measured selector prefers the generic chain on this store
+			// under four workers)
 			String query = "PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?leaf WHERE { ?s ex:maskRoot ?middle . "
 					+ "?middle ex:maskSelective ?value . ?value ex:maskLeaf ?leaf }";
@@ -646,8 +669,8 @@ public class LmdbNativeChunkPipelineTest {
 			long maskedBefore = LmdbNativeChunkPipeline.SIP_MASKED_ROWS.get();
 			long engagedBefore = LmdbNativeChunkPipeline.ENGAGED.get();
 			assertThat(LmdbNativeChunkPipeline.mergeEnabled()).isFalse();
-			List<String> disabledRows = snapshotRows(selective, query);
-			String disabledTelemetry = telemetry(selective, query);
+			List<String> disabledRows = snapshotRows(selective, "factorizedRows", query);
+			String disabledTelemetry = telemetry(selective, "factorizedRows", query);
 			assertThat(disabledRows).hasSize(32 * 200);
 			assertThat(AdjacencyEngagementTestAccess.lookupHits(store))
 					.as("covered probe predicates should remain adjacency-served")
@@ -664,10 +687,10 @@ public class LmdbNativeChunkPipelineTest {
 
 			System.setProperty(adjacencyMaskProperty, "true");
 			assertThat(LmdbNativeChunkPipeline.adjacencySipMasksEnabled()).isTrue();
-			List<String> enabledRows = snapshotRows(selective, query);
-			String enabledTelemetry = telemetry(selective, query);
+			List<String> enabledRows = snapshotRows(selective, "factorizedRows", query);
+			String enabledTelemetry = telemetry(selective, "factorizedRows", query);
 
-			assertThat(enabledRows).containsExactlyInAnyOrderElementsOf(disabledRows);
+			assertThat(rowBag(enabledRows)).containsExactlyInAnyOrderEntriesOf(rowBag(disabledRows));
 			assertThat(LmdbNativeChunkPipeline.ENGAGED.get()).isGreaterThan(engagedAfterDisabled);
 			assertThat(LmdbNativeChunkPipeline.SIP_MASKS.get())
 					.as("the selective probe's exact adjacency key domain should mask the root scan%n%s",
@@ -686,8 +709,8 @@ public class LmdbNativeChunkPipelineTest {
 			String denseQuery = "PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?leaf WHERE { ?s ex:maskRoot ?middle . "
 					+ "?middle ex:maskDense ?value . ?value ex:maskDenseLeaf ?leaf }";
-			assertThat(snapshotRows(selective, denseQuery)).hasSize(2048 * 2);
-			String denseTelemetry = telemetry(selective, denseQuery);
+			assertThat(snapshotRows(selective, "factorizedRows", denseQuery)).hasSize(2048 * 2);
+			String denseTelemetry = telemetry(selective, "factorizedRows", denseQuery);
 			assertThat(LmdbNativeChunkPipeline.SIP_MASKS.get())
 					.as("a domain covering every root key cannot repay installation and membership checks")
 					.isEqualTo(masksAfterSelective);
@@ -710,12 +733,12 @@ public class LmdbNativeChunkPipelineTest {
 	}
 
 	private void assertSameAsGeneric(String query) {
-		List<String> nativeRows = rows(repository, query);
+		List<String> nativeRows = rows(repository(), query);
 		String previous = System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
 		List<String> genericRows;
 		try {
 			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
-			genericRows = rows(repository, query);
+			genericRows = rows(repository(), query);
 		} finally {
 			if (previous == null) {
 				System.clearProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
@@ -723,9 +746,18 @@ public class LmdbNativeChunkPipelineTest {
 				System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", previous);
 			}
 		}
-		assertThat(nativeRows)
+		assertThat(rowBag(nativeRows))
 				.as("native vs generic for:\n" + query)
-				.containsExactlyInAnyOrderElementsOf(genericRows);
+				.containsExactlyInAnyOrderEntriesOf(rowBag(genericRows));
+	}
+
+	/** Counts every occurrence without changing the existing canonical row representation. */
+	private static Map<String, Integer> rowBag(List<String> rows) {
+		Map<String, Integer> counts = new HashMap<>();
+		for (String row : rows) {
+			counts.merge(row, 1, Integer::sum);
+		}
+		return counts;
 	}
 
 	private static void restoreProperty(String property, String previous) {
@@ -740,6 +772,14 @@ public class LmdbNativeChunkPipelineTest {
 	private static List<String> rows(SailRepository repo, String query) {
 		try (SailRepositoryConnection conn = repo.getConnection()) {
 			return canonicalRows(conn, query);
+		}
+	}
+
+	private static List<String> rows(SailRepository repo, String forcedStrategy, String query) {
+		try (SailRepositoryConnection conn = repo.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+			return canonicalRows(prepared);
 		}
 	}
 
@@ -760,8 +800,31 @@ public class LmdbNativeChunkPipelineTest {
 		}
 	}
 
+	private static String telemetry(SailRepository repo, String forcedStrategy, String query) {
+		try (SailRepositoryConnection conn = repo.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+			return prepared.explain(org.eclipse.rdf4j.query.explanation.Explanation.Level.Telemetry).toString();
+		}
+	}
+
+	private static List<String> snapshotRows(SailRepository repo, String forcedStrategy, String query) {
+		try (SailRepositoryConnection conn = repo.getConnection()) {
+			conn.begin(IsolationLevels.SNAPSHOT_READ);
+			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+			List<String> rows = canonicalRows(prepared);
+			conn.commit();
+			return rows;
+		}
+	}
+
 	private static List<String> canonicalRows(SailRepositoryConnection conn, String query) {
-		return QueryResults.asList(conn.prepareTupleQuery(query).evaluate())
+		return canonicalRows(conn.prepareTupleQuery(query));
+	}
+
+	private static List<String> canonicalRows(TupleQuery query) {
+		return QueryResults.asList(query.evaluate())
 				.stream()
 				.map(bs -> bs.getBindingNames()
 						.stream()

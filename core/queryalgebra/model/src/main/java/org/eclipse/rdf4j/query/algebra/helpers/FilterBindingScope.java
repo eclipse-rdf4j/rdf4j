@@ -15,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
@@ -65,6 +66,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /** Structural FILTER condition visibility shared by binding analysis, optimizers and evaluators. */
+@InternalUseOnly
 public final class FilterBindingScope {
 	private static final Set<Class<?>> SCALAR_READS_ARE_EXPLICIT = Set.of(Var.class, ValueConstant.class, Bound.class,
 			And.class, Or.class, Not.class, Compare.class, SameTerm.class, MathExpr.class, If.class, Coalesce.class,
@@ -109,7 +111,9 @@ public final class FilterBindingScope {
 		condition.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			protected void meetNode(QueryModelNode node) {
-				if (node instanceof ValueExpr
+				// Every function call is evaluated from its argument list, including the pinned subclass that query
+				// preparation installs, so it stays explicit whatever its concrete class.
+				if (node instanceof ValueExpr && !(node instanceof FunctionCall)
 						&& !SCALAR_READS_ARE_EXPLICIT.contains(node.getClass())) {
 					// Unknown expressions own their input contract, including reads not represented by Var children.
 					complete[0] = false;
@@ -158,7 +162,7 @@ public final class FilterBindingScope {
 	}
 
 	/** Resolves a prospective gate without adding it to the tree or changing any parent links. */
-	public static ConditionBindingScope forGate(Filter filter, TupleExpr argument, boolean scopeChange,
+	private static ConditionBindingScope forGate(Filter filter, TupleExpr argument, boolean scopeChange,
 			Function<TupleExpr, Set<String>> bindingNames) {
 		ConditionBindingScope explicit = filter.getConditionBindingScope();
 		if (!explicit.isAuto()) {

@@ -40,6 +40,7 @@ public class MinusQueryEvaluationStep implements QueryEvaluationStep {
 		this.comparisonBindingNames = null;
 	}
 
+	@InternalUseOnly
 	public MinusQueryEvaluationStep(QueryEvaluationStep leftQes, QueryEvaluationStep rightQes,
 			TupleExpr leftArg, TupleExpr rightArg) {
 		this.leftQes = leftQes;

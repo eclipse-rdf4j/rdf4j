@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -21,15 +22,12 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 
-import org.eclipse.rdf4j.common.concurrent.locks.diagnostics.ConcurrentCleaner;
 import org.eclipse.rdf4j.model.IRI;
-import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
@@ -46,8 +44,6 @@ class LmdbReferenceCountContractTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI SHARED = VF.createIRI("urn:reference-contract:shared");
 	private static final String NAMESPACE_PREFIX = "urn:reference-contract:namespace:";
-	private static final long FIXTURE_TIMEOUT_SECONDS = 10;
-	private final ConcurrentCleaner cleaner = new ConcurrentCleaner();
 
 	@TempDir
 	Path directory;
@@ -190,6 +186,11 @@ class LmdbReferenceCountContractTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void duplicateRetirementPreservesReusedAssociation(boolean tripleTerm) throws Exception {
+		// This case requires old-cohort recycling while a newer lazy epoch remains pinned.
+		// Async cleanup deliberately defers physical reclamation behind any such protection.
+		store.close();
+		store = new ValueStore(directory.resolve("values").toFile(),
+				new LmdbStoreConfig().setAsyncValueCleanup(false));
 		Value anchor = VF.createBNode("later-retirement-cohort-anchor");
 		Value original = tripleTerm ? VF.createTripleTerm(SHARED, SHARED, VF.createLiteral("original object"))
 				: VF.createBNode("original owner");
@@ -205,30 +206,37 @@ class LmdbReferenceCountContractTest {
 		}
 		long originalId = store.storeValue(original);
 		store.commit();
-		LmdbValue originalReady = store.getLazyValue(originalId);
-		CountDownLatch firstCollected = trackCollection(originalReady.getValueStoreRevision());
-		readFully(originalReady);
+		long replacementId;
+		try (ValueResolutionScope firstCohort = store.openValueResolutionScope()) {
+			retire(Set.of(originalId));
+			try (ValueResolutionScope laterCohort = store.openValueResolutionScope()) {
+				// Both attempts target the original association. Retiring the anchor populates the later cohort
+				// even if the duplicate is discarded.
+				retire(Set.of(originalId, anchorId));
+				evictRetiredValues();
+				try (SailClosable activation = firstCohort.activate()) {
+					assertEquals(original, store.getValue(originalId),
+							"The first scope must protect the retired value");
+				}
 
-		retireOnly(originalId);
-		LmdbValue laterAnchor = store.getLazyValue(anchorId);
-		CountDownLatch laterCollected = trackCollection(laterAnchor.getValueStoreRevision());
-		// Both retirement intents precede ID reuse; the second still addresses the original association.
-		retireOnly(originalId);
-		awaitCollectionAndCleanup(firstCollected);
+				firstCohort.close();
+				evictRetiredValues();
+				try (SailClosable activation = laterCohort.activate()) {
+					assertEquals(anchor, store.getValue(anchorId),
+							"The later scope must protect its own retired value");
+				}
+				store.startTransaction(true);
+				replacementId = store.storeValue(replacement);
+				assertEquals(originalId, replacementId,
+						"The first retirement cohort must actually free the original ID");
+				store.commit();
+			}
+		}
 		evictRetiredValues();
-		store.startTransaction(true);
-		long replacementId = store.storeValue(replacement);
-		assertEquals(originalId, replacementId, "The first retirement cohort must actually free this compound ID");
-		store.commit();
-		assertEquals(replacement, store.getValue(replacementId));
-		Reference.reachabilityFence(laterAnchor);
-		laterAnchor.init();
-		awaitCollectionAndCleanup(laterCollected);
-		evictRetiredValues();
+		assertNull(store.getValue(anchorId), "The later cohort must reclaim the anchor after its scope closes");
 		assertEquals(replacementId, store.getId(replacement), "A later duplicate intent must preserve the new owner");
 		assertEquals(replacement, store.getValue(replacementId),
 				"Reclaiming the later cohort must not delete a replacement's native record");
-		Reference.reachabilityFence(originalReady);
 	}
 
 	private void assertProtectedDependency(Dependency dependency, Set<Long> nextIds) throws IOException {
@@ -247,9 +255,9 @@ class LmdbReferenceCountContractTest {
 		}
 	}
 
-	private void retireOnly(long id) throws IOException {
+	private void retire(Set<Long> ids) throws IOException {
 		store.startTransaction(true);
-		store.gcIds(Set.of(id), new HashSet<>());
+		store.gcIds(ids, new HashSet<>());
 		store.commit();
 	}
 
@@ -257,38 +265,6 @@ class LmdbReferenceCountContractTest {
 		store.forceEvictionOfValues();
 		store.startTransaction(true);
 		store.commit();
-	}
-
-	private CountDownLatch trackCollection(Object referent) {
-		CountDownLatch collected = new CountDownLatch(1);
-		cleaner.register(referent, collected::countDown);
-		return collected;
-	}
-
-	private void awaitCollectionAndCleanup(CountDownLatch collected) throws InterruptedException {
-		awaitCollection(collected);
-		// A subsequent action on the same ConcurrentCleaner drains the store's epoch-retirement action too.
-		awaitCollection(trackCollection(new Object()));
-	}
-
-	private void awaitCollection(CountDownLatch collected) throws InterruptedException {
-		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(FIXTURE_TIMEOUT_SECONDS);
-		while (collected.getCount() != 0 && System.nanoTime() < deadline) {
-			System.gc();
-			collected.await(100, TimeUnit.MILLISECONDS);
-		}
-		assertEquals(0, collected.getCount(), "The released Lazy cohort must complete its actual cleaner action");
-	}
-
-	private static void readFully(Value value) {
-		value.stringValue();
-		if (value instanceof TripleTerm term) {
-			readFully(term.getSubject());
-			readFully(term.getPredicate());
-			readFully(term.getObject());
-		} else if (value instanceof Literal literal) {
-			readFully(literal.getDatatype());
-		}
 	}
 
 	private enum Dependency {

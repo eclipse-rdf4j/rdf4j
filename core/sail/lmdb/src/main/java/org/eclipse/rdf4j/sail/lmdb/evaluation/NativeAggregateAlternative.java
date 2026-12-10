@@ -27,6 +27,34 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 		return null;
 	}
 
+	/** The prepared recipe emits complete RDF aggregate rows and can be opened by the physical group dispatcher. */
+	default boolean supportsPhysicalResult() {
+		return false;
+	}
+
+	/** An algorithm that is offered only when its exact invocation can be prepared and quoted. */
+	interface PreparedOnly extends NativeAggregateAlternative {
+		@Override
+		default boolean supportsPhysicalResult() {
+			return true;
+		}
+
+		@Override
+		default LmdbNativeWork estimateWork(NativeLmdbQuerySource source) {
+			return LmdbNativeWork.UNKNOWN;
+		}
+
+		@Override
+		default CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			throw new IllegalStateException("A prepared native aggregate invocation is required");
+		}
+
+		@Override
+		default CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeCancellationToken owner) {
+			return evaluate(bindings);
+		}
+	}
+
 	interface Prepared extends NativeAggregatePhysicalPlan.Producer {
 		LmdbNativeWork estimateWork();
 
@@ -44,6 +72,11 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 
 	/** Exact execution does not imply a complete physical cost or bounded-retention proof. */
 	static Prepared unpriced(RowState row, LmdbNativeWork work, TupleExpr target, String tag, ExactOpener opener) {
+		return prepared(row, work, target, tag, opener, null, null);
+	}
+
+	static Prepared prepared(RowState row, LmdbNativeWork work, TupleExpr target, String tag, ExactOpener opener,
+			NativeAggregatePhysicalPlan.Retention retention, NativeAggregatePhysicalPlan.Work physicalWork) {
 		long evaluationId = row.cancellation.evaluationId();
 		return new Prepared() {
 			@Override
@@ -53,17 +86,17 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 
 			@Override
 			public NativeAggregatePhysicalPlan.Retention retention() {
-				return null;
+				return retention;
 			}
 
 			@Override
 			public NativeAggregatePhysicalPlan.Work quote(RowState row) {
-				return null;
+				return physicalWork;
 			}
 
 			@Override
 			public String properties() {
-				return "EXACT_NATIVE[physicalFeatures=UNKNOWN]";
+				return physicalWork == null ? "EXACT_NATIVE[physicalFeatures=UNKNOWN]" : "EXACT_NATIVE[" + tag + ']';
 			}
 
 			@Override

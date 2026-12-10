@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.algebra.AbstractQueryModelNode;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
@@ -75,13 +76,19 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Contains;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinOrderPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeJoinOrdering;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
+import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
@@ -106,10 +113,19 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 	private static final String LMDB_PHYSICAL_REFINEMENT = "costModel=lmdb, accessPathSelection=per-step";
 	private final EvaluationStatistics statistics;
 	private final boolean trackResultSize;
+	private final TripleSource tripleSource;
+	private final GraphJoinOptimization scopeJoinMode;
 
 	LmdbSketchJoinOptimizer(EvaluationStatistics statistics, boolean trackResultSize) {
+		this(statistics, trackResultSize, null, GraphJoinOptimization.OFF);
+	}
+
+	LmdbSketchJoinOptimizer(EvaluationStatistics statistics, boolean trackResultSize, TripleSource tripleSource,
+			GraphJoinOptimization scopeJoinMode) {
 		this.statistics = statistics;
 		this.trackResultSize = trackResultSize;
+		this.tripleSource = tripleSource;
+		this.scopeJoinMode = scopeJoinMode;
 	}
 
 	@Override
@@ -117,7 +133,11 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 		QueryEvaluationUtility.pinFunctions(tupleExpr);
 		try (QueryOptimizationScopeProvider.QueryOptimizationScope scope = beginQueryOptimizationScope()) {
 			Set<String> initiallyBoundVars = bindings == null ? Set.of() : bindings.getBindingNames();
-			tupleExpr.visit(new JoinVisitor(initiallyBoundVars, dataset));
+			ScopeJoinOrdering scopeOrdering = ScopeJoinOrdering.classify(tupleExpr, tripleSource, scopeJoinMode);
+			QueryAlgebraBindingAnalysis scopeBindings = scopeOrdering == null ? null
+					: QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr, bindings, dataset);
+			tupleExpr.visit(new JoinVisitor(initiallyBoundVars, dataset, scopeOrdering, scopeBindings,
+					QueryEvaluationUtility.observesPreservedLanguageTags(tupleExpr)));
 			new LmdbTupleExprEstimateAnnotator(statistics).annotate(tupleExpr);
 		}
 	}
@@ -132,6 +152,9 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 	private final class JoinVisitor extends AbstractSimpleQueryModelVisitor<RuntimeException> {
 
 		private final Dataset dataset;
+		private final ScopeJoinOrdering scopeOrdering;
+		private final QueryAlgebraBindingAnalysis scopeBindings;
+		private final boolean preserveLanguageSpelling;
 		private Set<String> boundVars;
 		private List<Filter> contextualCostingFilters = List.of();
 		private double repeatedSubplanInvocations = 1.0d;
@@ -140,9 +163,13 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 		private Map<String, String> selectedPlanSummaryStringMetrics = Map.of();
 		private Map<String, Double> selectedPlanSummaryDoubleMetrics = Map.of();
 
-		private JoinVisitor(Set<String> initiallyBoundVars, Dataset dataset) {
+		private JoinVisitor(Set<String> initiallyBoundVars, Dataset dataset, ScopeJoinOrdering scopeOrdering,
+				QueryAlgebraBindingAnalysis scopeBindings, boolean preserveLanguageSpelling) {
 			super(trackResultSize);
 			this.dataset = dataset;
+			this.scopeOrdering = scopeOrdering;
+			this.scopeBindings = scopeBindings;
+			this.preserveLanguageSpelling = preserveLanguageSpelling;
 			this.boundVars = new HashSet<>(initiallyBoundVars);
 		}
 
@@ -1941,6 +1968,9 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 			}
 			if (condition instanceof FunctionCall functionCall) {
 				return FN.CONTAINS.stringValue().equals(functionCall.getURI()) && functionCall.getArgs().size() == 2
+						&& QueryEvaluationUtility.resolveFunction(functionCall)
+								.filter(function -> function.getClass() == Contains.class)
+								.isPresent()
 						&& isSafeStringExpression(functionCall.getArgs().get(0), assuredConditionVars)
 						&& isSafeStringExpression(functionCall.getArgs().get(1), assuredConditionVars);
 			}
@@ -1964,6 +1994,13 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 			Set<String> originalBoundVars = boundVars;
 			try {
 				boundVars = new HashSet<>(boundVars);
+				if (placeScopeJoin(join)) {
+					for (Filter filter : additionalFilters) {
+						optimizeConditionSubqueries(filter.getCondition(), filter.getArg(),
+								estimatedSubplanInvocationRows(filter.getArg()), filter.getArg());
+					}
+					return;
+				}
 				CollectedJoinArgs collected = collectJoinArgs(join);
 				collected.deferredFilters.addAll(additionalFilters);
 				collected.costingOnlyFilters.addAll(contextualCostingFilters);
@@ -1976,6 +2013,55 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 				}
 			} finally {
 				boundVars = originalBoundVars;
+			}
+		}
+
+		private boolean placeScopeJoin(Join join) {
+			if (scopeOrdering == null) {
+				return false;
+			}
+			List<TupleExpr> operands = new ArrayList<>();
+			collectScopeJoinOperands(join, operands, true);
+			if (operands.size() < 2) {
+				return false;
+			}
+			scopeBindings.invalidate();
+			if (scopeOrdering.order(join, operands, scopeBindings, statistics).isEmpty()) {
+				return false;
+			}
+			Set<String> entryBoundVars = boundVars;
+			try {
+				for (TupleExpr operand : operands) {
+					// Expose the original operand's bindings to its own planner. The supplier keys narrow the
+					// prepared seek and must not be visible as ordinary lexical input inside the operand.
+					boundVars = new HashSet<>(scopeBindings.contextAt(operand).guaranteedNames());
+					operand.visit(this);
+					scopeBindings.invalidate();
+				}
+			} finally {
+				boundVars = entryBoundVars;
+			}
+			operands.clear();
+			collectScopeJoinOperands(join, operands, true);
+			List<TupleExpr> ordered = scopeOrdering.order(join, operands, scopeBindings, statistics);
+			if (ordered.isEmpty()) {
+				return false;
+			}
+			Join replacement = ScopeJoinOrdering.build(join, ordered, scopeBindings, statistics);
+			replacement.setVariableScopeChange(join.isVariableScopeChange());
+			join.replaceWith(replacement);
+			scopeBindings.invalidate();
+			return true;
+		}
+
+		private void collectScopeJoinOperands(TupleExpr operand, List<TupleExpr> operands, boolean regionRoot) {
+			if (operand.getClass() == Join.class && operand instanceof Join join && !join.isMergeJoin()
+					&& (regionRoot || !join.isVariableScopeChange()) && !OrderedEvaluation.isRequired(join)
+					&& OriginalPathDescriptor.forRegion(join) == null) {
+				collectScopeJoinOperands(join.getLeftArg(), operands, false);
+				collectScopeJoinOperands(join.getRightArg(), operands, false);
+			} else {
+				operands.add(operand);
 			}
 		}
 
@@ -2072,7 +2158,7 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 			if (distributedUnion != null) {
 				return distributedUnion;
 			}
-			LmdbSmallLiteralFilterAnchors.add(collected.joinArgs, filters, outerBoundVars);
+			LmdbSmallLiteralFilterAnchors.add(collected.joinArgs, filters, outerBoundVars, preserveLanguageSpelling);
 			deduplicateEquivalentBindingSetAssignments(collected.joinArgs);
 			splitCartesianBindingSetAssignments(collected.joinArgs);
 			moveUnionIndependentFiniteSuffixAfterScopedUnion(collected.joinArgs, outerBoundVars);
@@ -2288,7 +2374,8 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 				}
 				List<ValueExpr> remainingConditions = new ArrayList<>();
 				for (ValueExpr condition : LmdbJoinPlanSupport.splitConjuncts(filter.getCondition())) {
-					BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(condition);
+					BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(condition,
+							preserveLanguageSpelling);
 					if (LmdbJoinPlanSupport.isSelectiveSmallLiteralFilterAnchor(statistics, filter, condition)
 							&& LmdbJoinPlanSupport.canMaterializeSmallLiteralFilterAnchor(filter, condition, anchor)) {
 						insertSmallLiteralFilterAnchor(collected.joinArgs, filter.getArg(), anchor);

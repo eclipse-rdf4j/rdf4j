@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.http.client.query.AbstractHTTPQuery;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
@@ -79,10 +80,10 @@ final class BrowseList {
 
 	static final int COUNT_BUDGET_SECONDS = (int) TimeUnit.MILLISECONDS.toSeconds(COUNT_BUDGET_MILLIS);
 
-	/** The budget of every operation of the Types, Named Graphs and Explore pages: five minutes. */
-	static final long BROWSE_BUDGET_MILLIS = TimeUnit.MINUTES.toMillis(5);
+	/** The budget of every operation of the Types, Named Graphs and Explore pages: 60 seconds. */
+	static final int BROWSE_BUDGET_SECONDS = 60;
 
-	static final int BROWSE_BUDGET_SECONDS = (int) TimeUnit.MILLISECONDS.toSeconds(BROWSE_BUDGET_MILLIS);
+	static final long BROWSE_BUDGET_MILLIS = TimeUnit.SECONDS.toMillis(BROWSE_BUDGET_SECONDS);
 
 	static final Comparator<Value> BY_NAME = Comparator.comparing(BrowseList::shownName);
 
@@ -182,7 +183,7 @@ final class BrowseList {
 	}
 
 	static String timedOutMessage(String what) {
-		return what + " took longer than five minutes.";
+		return what + " took longer than " + BROWSE_BUDGET_SECONDS + " seconds.";
 	}
 
 	static boolean countsRequested(WorkbenchRequest req) {
@@ -486,7 +487,7 @@ final class BrowseList {
 	}
 
 	/** A complete graph list, or an explicit indication that discovery stopped before the list was complete. */
-	record ContextDiscovery(List<Resource> contexts, boolean complete, boolean timedOut) {
+	record ContextDiscovery(List<Resource> contexts, boolean complete, boolean timedOut, ValueFactory origins) {
 	}
 
 	/** Statement counts that finished, and whether counting stopped before all of them did. */
@@ -496,9 +497,12 @@ final class BrowseList {
 	/** Discovers and sorts graph names using a connection owned by the bounded worker. */
 	ContextDiscovery discoverContexts(Repository repository, long budgetMillis) throws Exception {
 		Deadline deadline = new Deadline(budgetMillis);
-		Optional<List<Resource>> found = withinBudget(() -> {
+		Optional<ContextDiscovery> found = withinBudget(() -> {
 			List<Resource> contexts = new ArrayList<>();
+			ValueFactory origins;
 			try (RepositoryConnection connection = repository.getConnection()) {
+				TupleResultBuilder.enableRepositoryOrigins(connection);
+				origins = connection.getValueFactory();
 				deadline.checkActive();
 				try (RepositoryResult<Resource> contextIDs = connection.getContextIDs()) {
 					while (true) {
@@ -515,10 +519,9 @@ final class BrowseList {
 			deadline.checkActive();
 			contexts.sort(BY_NAME);
 			deadline.checkActive();
-			return List.copyOf(contexts);
+			return new ContextDiscovery(List.copyOf(contexts), true, false, origins);
 		}, deadline);
-		return found.map(contexts -> new ContextDiscovery(contexts, true, false))
-				.orElseGet(() -> new ContextDiscovery(List.of(), false, true));
+		return found.orElseGet(() -> new ContextDiscovery(List.of(), false, true, null));
 	}
 
 	/**
@@ -533,6 +536,7 @@ final class BrowseList {
 		Deadline deadline = new Deadline(budgetMillis);
 		Optional<Boolean> finished = withinBudget(() -> {
 			try (RepositoryConnection connection = repository.getConnection()) {
+				TupleResultBuilder.enableRepositoryOrigins(connection);
 				deadline.checkActive();
 				long repositorySize = connection.size();
 				keep(counts, REPOSITORY, repositorySize, deadline);

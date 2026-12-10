@@ -441,8 +441,11 @@ final class LmdbNativeFactorizedRows {
 			return null;
 		}
 		PatternPlan root = (PatternPlan) order[0];
-		if (!root.p.isConstant() || root.hasRepeatedSlot() || root.namedContextScope || root.contexts.isFixed()
-				|| root.c.isConstant() || root.c.hasSlot() || root.rejectsNullContextAtBind()) {
+		// Enumerating adjacency keys bypasses the root's exact range filter and cannot prove that a run has an
+		// accepted edge. Keep ranged roots on the ordinary prefix cursor.
+		if (root.range != null || !root.p.isConstant() || root.hasRepeatedSlot() || root.namedContextScope
+				|| root.contexts.isFixed() || root.c.isConstant() || root.c.hasSlot()
+				|| root.rejectsNullContextAtBind()) {
 			return null;
 		}
 		if (!root.s.hasSlot() || !root.o.hasSlot()) {
@@ -511,7 +514,7 @@ final class LmdbNativeFactorizedRows {
 		 */
 		RowCursor open(RowState row) throws IOException {
 			long predicate = pattern.p.lookup(row.slots);
-			NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe();
+			NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation());
 			boolean transferred = false;
 			try {
 				NativeLmdbQuerySource.NativeAdjacency view = probe.adjacency(predicate, bySubject);
@@ -753,10 +756,38 @@ final class LmdbNativeFactorizedRows {
 	 * Proposal price: the ordinary factorized cost, with depth 0 capped by the distinct-key estimate when the keys-only
 	 * root applies.
 	 */
+	/** The executor's own work: prefix chain, memoised branches per distinct key, a batch row per emitted row. */
+	LmdbNativeCostVector costVector(RowState row) {
+		return physicalProfile(row).vector();
+	}
+
+	/** COUNT changes logical multiplicity, not the number of RDF BindingSets the row consumer constructs. */
+	LmdbNativeCostVectors.FactorizedRowsProfile physicalProfile(RowState row) {
+		return LmdbNativeCostVectors.factorizedRowsProfile(derived.order, flatCount, branchRoles(),
+				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask());
+	}
+
+	/** The ordered consumer's quote: the access, a packed and sorted prefix row each, the emitted rows expanded. */
+	LmdbNativeCostVector orderedCostVector(RowState row, long emitCap, double outputRows) {
+		return LmdbNativeCostVectors.orderedFactorized(derived.order, flatCount, branchRoles(),
+				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
+				emitCap, outputRows);
+	}
+
+	private LmdbNativeCostVectors.BranchRole[] branchRoles() {
+		LmdbNativeCostVectors.BranchRole[] roles = new LmdbNativeCostVectors.BranchRole[branches.length];
+		for (int b = 0; b < branches.length; b++) {
+			roles[b] = branches[b].role == ROLE_ENUM ? LmdbNativeCostVectors.BranchRole.ENUM
+					: branches[b].role == ROLE_EXISTS ? LmdbNativeCostVectors.BranchRole.EXISTS
+							: LmdbNativeCostVectors.BranchRole.COUNT;
+		}
+		return roles;
+	}
+
 	double proposalCost(RowState row) {
 		return keysOnlyRoot == null
-				? LmdbNativeStrategyProposal.factorizedCost(derived, flatCount, row)
-				: LmdbNativeStrategyProposal.factorizedCost(derived, flatCount, row,
+				? LmdbNativeWork.factorizedCost(derived, flatCount, row)
+				: LmdbNativeWork.factorizedCost(derived, flatCount, row,
 						keysOnlyRoot.distinctKeyEstimate(row));
 	}
 
@@ -1293,6 +1324,11 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		TailResult result(RowState row, LmdbNativeFactorizedRows owner) throws IOException {
+			if (pattern != null && !Term.boundConstantsAgree(pattern, row)) {
+				// The prefix bound a slot this pattern probes through a bound-entry constant; the probe cannot
+				// observe that disagreement, so the row-at-a-time bind() rejection is reproduced here.
+				return TailResult.EMPTY;
+			}
 			probeKey.refill(row.slots, keySlots);
 			long enumKeyHash = role == ROLE_ENUM ? enumKeyHash() : 0L;
 			if (role == ROLE_ENUM && enumRefusedKeyHashes != null && enumRefusedKeyHashes.contains(enumKeyHash)) {
@@ -1380,7 +1416,7 @@ final class LmdbNativeFactorizedRows {
 				return TailResult.REFUSED;
 			}
 			if (probe == null) {
-				probe = row.source.newProbe();
+				probe = row.source.newProbe(row.cursorCancellation());
 			}
 			long count = 0L;
 			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
@@ -1608,7 +1644,7 @@ final class LmdbNativeFactorizedRows {
 				return collectLexical(row);
 			}
 			if (probe == null) {
-				probe = row.source.newProbe();
+				probe = row.source.newProbe(row.cursorCancellation());
 			}
 			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
 				boolean existsOnly = role == ROLE_EXISTS;
@@ -2026,7 +2062,7 @@ final class LmdbNativeFactorizedRows {
 
 		void openCursor(int d, PrefixDepth pd) throws IOException {
 			if (pd.probe == null) {
-				pd.probe = row.source.newProbe();
+				pd.probe = row.source.newProbe(row.cursorCancellation());
 			}
 			cursors[d] = pd.pattern.openRaw(row, pd.probe);
 		}

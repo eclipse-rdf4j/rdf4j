@@ -40,6 +40,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -206,7 +207,11 @@ public class TripleStoreTest {
 
 			preparedStore.startTransaction();
 			try {
-				preparedStore.storeGloballyOrderedFreshTriples(quads, valueIds, subjects.length, task, executor);
+				List<Integer> additions = new ArrayList<>();
+				assertEquals(8, preparedStore.storeGloballyOrderedFreshTriples(quads, valueIds, subjects.length, task,
+						executor, additions::add));
+				assertEquals("Backup callbacks must report only newly added rows in input order",
+						List.of(0, 1, 2, 3, 5, 6, 7, 8), additions);
 				preparedStore.commit();
 			} catch (Throwable e) {
 				preparedStore.rollback();
@@ -221,7 +226,7 @@ public class TripleStoreTest {
 	}
 
 	@Test
-	public void pooledCursorsSurviveTxnVersionBump() throws Exception {
+	public void repeatedScansSeeTheRenewedSnapshot() throws Exception {
 		tripleStore.startTransaction();
 		tripleStore.storeTriple(1, 2, 3, 1, true);
 		tripleStore.commit();
@@ -229,8 +234,7 @@ public class TripleStoreTest {
 		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
 			assertEquals(1, count(tripleStore.getTriples(txn, -1, 2, -1, -1, true)));
 
-			// a write commit resets and renews the read txn, bumping its version; the parked cursor
-			// must be renewed onto the new snapshot instead of reading freed pages
+			// Resetting the reader drops its parked cursor before the next scan opens on the new snapshot.
 			tripleStore.startTransaction();
 			tripleStore.storeTriple(4, 2, 6, 1, true);
 			tripleStore.commit();
@@ -240,9 +244,31 @@ public class TripleStoreTest {
 			assertEquals(2, count(tripleStore.getTriples(txn, -1, 2, -1, -1, true)));
 		}
 
-		// a fresh Txn wrapper may receive a recycled handle; the owner-identity check must force a renew
+		// A new reader lease starts without any cursors left over from the previous lease.
 		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
 			assertEquals(2, count(tripleStore.getTriples(txn, -1, 2, -1, -1, true)));
+		}
+	}
+
+	@Test
+	public void lateIteratorCloseLeavesRecycledReaderCursorUsable() throws Exception {
+		tripleStore.startTransaction();
+		tripleStore.storeTriple(1, 2, 3, 1, true);
+		tripleStore.storeTriple(4, 2, 6, 1, true);
+		tripleStore.commit();
+
+		TxnManager manager = tripleStore.getTxnManager();
+		try (Txn first = manager.createReadTxn();
+				RecordIterator oldScan = tripleStore.getTriples(first, -1, 2, -1, -1, true)) {
+			assertTrue(oldScan.next() != null);
+			first.close();
+			try (Txn next = manager.createReadTxn();
+					RecordIterator newScan = tripleStore.getTriples(next, -1, 2, -1, -1, true)) {
+				assertTrue(newScan.next() != null);
+				assertThrows(SailException.class, oldScan::next);
+				oldScan.close();
+				assertEquals(1, count(newScan));
+			}
 		}
 	}
 

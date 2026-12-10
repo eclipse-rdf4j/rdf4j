@@ -43,7 +43,6 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 					LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
 							LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, workers, null,
 							LmdbNodePredicateOptions.ALL_PLANES)) {
-				index.retain();
 				LmdbAdjacencyPublishedState state = new LmdbAdjacencyPublishedState(1, index, 7, Long.MAX_VALUE,
 						LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT);
 				AtomicInteger inconsistencies = new AtomicInteger();
@@ -184,8 +183,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 4, null)) {
 			assertThat(index.statementCount()).isEqualTo(2);
 			assertThat(index.incidenceCount()).isEqualTo(4);
-			assertThat(family.sizing.maximumConcurrent()).isEqualTo(4);
-			assertThat(family.materialization.maximumConcurrent()).isEqualTo(4);
+			assertThat(family.streaming.maximumConcurrent()).isEqualTo(4);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -272,14 +270,14 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
-	void sizingMaterializationMismatchPublishesNothingAndReleasesAllMemory() {
+	void invalidatedSnapshotPublishesNothingAndReleasesAllMemory() {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
-		ChangingSecondPassScanner scanner = new ChangingSecondPassScanner();
+		InvalidatingScanner scanner = new InvalidatingScanner();
 
 		assertThatThrownBy(() -> LmdbPagedCsfBaseBuilder.build(scanner, LmdbAdjacencyCoverage.full(), account,
 				1L << 20, 1L << 16))
-						.isInstanceOf(IllegalStateException.class)
-						.hasMessageContaining("sizing/materialization mismatch");
+						.isInstanceOf(IOException.class)
+						.hasMessageContaining("injected snapshot invalidation");
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
@@ -347,7 +345,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			assertThat(longField(snapshot, "lastBuildThreads")).isEqualTo(8);
 			assertThat(longField(snapshot, "maximumBuildConcurrency")).isGreaterThan(4);
 			assertThat(longField(snapshot, "plannedBuildRanges")).isEqualTo(32);
-			assertThat(longField(snapshot, "completedBuildRanges")).isEqualTo(64);
+			assertThat(longField(snapshot, "completedBuildRanges")).isEqualTo(32);
 			assertThat(longField(snapshot, "buildScratchHighWaterBytes")).isPositive();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
@@ -369,7 +367,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 						1L << 16, 1, null)) {
 			assertThat(index.statementCount()).isEqualTo(2);
 			assertThat(family.scanner.fullScanGroups).hasValue(0);
-			assertThat(family.scanner.selectedScanGroups).hasValue(8);
+			assertThat(family.scanner.selectedScanGroups).hasValue(4);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -486,13 +484,12 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 
 	private static final class OverlapFamily implements AdjacencySourceFamily {
 
-		private final ConcurrentPassGate sizing = new ConcurrentPassGate();
-		private final ConcurrentPassGate materialization = new ConcurrentPassGate();
+		private final ConcurrentScanGate streaming = new ConcurrentScanGate();
 		private final PlaneScanner[] scanners = {
-				new PlaneScanner(sizing, materialization),
-				new PlaneScanner(sizing, materialization),
-				new PlaneScanner(sizing, materialization),
-				new PlaneScanner(sizing, materialization)
+				new PlaneScanner(streaming),
+				new PlaneScanner(streaming),
+				new PlaneScanner(streaming),
+				new PlaneScanner(streaming)
 		};
 
 		@Override
@@ -936,9 +933,9 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 	}
 
-	private static final class ChangingSecondPassScanner implements AdjacencySourceScanner {
+	private static final class InvalidatingScanner implements AdjacencySourceScanner {
 
-		private final AtomicInteger scans = new AtomicInteger();
+		private boolean invalidated;
 
 		@Override
 		public void scanPredicates(PredicateConsumer consumer) {
@@ -960,13 +957,10 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 
 		private void emit(int plane, GroupConsumer consumer) {
-			int scan = scans.getAndIncrement();
 			consumer.begin(SUBJECT, PREDICATE, plane);
 			consumer.pair(OBJECT, 0);
-			if (scan >= LmdbAdjacencyPlane.PLANE_COUNT) {
-				consumer.pair(ValueIds.createId(ValueIds.T_URI, 30), 0);
-			}
 			consumer.end();
+			invalidated = true;
 		}
 
 		@Override
@@ -980,7 +974,10 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 
 		@Override
-		public void ensureSnapshotValid() {
+		public void ensureSnapshotValid() throws IOException {
+			if (invalidated) {
+				throw new IOException("injected snapshot invalidation");
+			}
 		}
 
 		@Override
@@ -1001,13 +998,10 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 
 	private static final class PlaneScanner implements AdjacencySourceScanner {
 
-		private final ConcurrentPassGate sizing;
-		private final ConcurrentPassGate materialization;
-		private final AtomicInteger scans = new AtomicInteger();
+		private final ConcurrentScanGate streaming;
 
-		private PlaneScanner(ConcurrentPassGate sizing, ConcurrentPassGate materialization) {
-			this.sizing = sizing;
-			this.materialization = materialization;
+		private PlaneScanner(ConcurrentScanGate streaming) {
+			this.streaming = streaming;
 		}
 
 		@Override
@@ -1030,7 +1024,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 
 		private void scan(int plane, GroupConsumer consumer) {
-			(scans.getAndIncrement() == 0 ? sizing : materialization).enter();
+			streaming.enter();
 			consumer.begin(SUBJECT, PREDICATE, plane);
 			consumer.pair(OBJECT, 0);
 			consumer.end();
@@ -1055,7 +1049,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 	}
 
-	private static final class ConcurrentPassGate {
+	private static final class ConcurrentScanGate {
 
 		private final CountDownLatch entered = new CountDownLatch(4);
 		private final AtomicInteger concurrent = new AtomicInteger();

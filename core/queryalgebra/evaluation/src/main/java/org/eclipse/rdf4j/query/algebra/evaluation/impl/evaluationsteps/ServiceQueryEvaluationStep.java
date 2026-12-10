@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
@@ -58,6 +59,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 				SimpleValueFactory.getInstance());
 	}
 
+	@InternalUseOnly
 	public ServiceQueryEvaluationStep(Service service, Var serviceRef, FederatedServiceResolver serviceResolver,
 			QueryEvaluationContext context, ValueFactory localFactory) {
 		this.allocation = context.getBlankNodeAllocationScope();
@@ -156,18 +158,21 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 					results = fs.select(service, freeVars, bindings, baseUri);
 				}
 				QueryExecutionContext.checkpointReplaySafepoint();
+				boolean admitted = results instanceof FederatedServiceIdentity.AdmittedResults;
 				if (runtimeTelemetryEnabled) {
 					results = trackResponseBytes(service, results);
 				}
-				RemoteBNode.ResponseScope response = RemoteBNode.newResponseScope(allocation, localFactory,
-						receivingScope, canonicalIDs);
-				response.seedOriginalBindings(invocationBindings);
-				results = new ConvertingIteration<BindingSet, BindingSet>(results) {
-					@Override
-					protected BindingSet convert(BindingSet row) {
-						return response.map(row, invocationBindings);
-					}
-				};
+				if (!admitted) {
+					RemoteBNode.ResponseScope response = RemoteBNode.newResponseScope(allocation, localFactory,
+							receivingScope, canonicalIDs);
+					response.seedOriginalBindings(invocationBindings);
+					results = new ConvertingIteration<BindingSet, BindingSet>(results) {
+						@Override
+						protected BindingSet convert(BindingSet row) {
+							return response.map(row, invocationBindings);
+						}
+					};
+				}
 				CloseableIteration<BindingSet> checked = ExternalValuePreparation.checkReplayAfterCalls(results);
 				if (service.isSilent()) {
 					results = null;
@@ -216,6 +221,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 	}
 
 	/** Shared validation for scalar and vectored SERVICE inputs; lexical constants remain receiving-service owned. */
+	@InternalUseOnly
 	public static BindingSet prepareOutgoingBindings(Service service, BindingSet bindings, Object receivingScope,
 			boolean referenceSupport, boolean canonicalIDs) {
 		return FederatedServiceIdentity.prepareBindings(service, bindings, receivingScope, referenceSupport,

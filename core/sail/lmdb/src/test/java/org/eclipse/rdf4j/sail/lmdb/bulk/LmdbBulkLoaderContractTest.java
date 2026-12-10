@@ -238,12 +238,12 @@ class LmdbBulkLoaderContractTest {
 		Files.write(artifact, artifactBytes);
 
 		Properties marker = new Properties();
-		marker.setProperty("version", "2");
+		marker.setProperty("version", "3");
 		marker.setProperty("generation", generationName);
 		storeProperties(target.resolve(LmdbBulkLoadGeneration.MARKER_FILE_NAME), marker);
 
 		Properties manifest = new Properties();
-		manifest.setProperty("version", "2");
+		manifest.setProperty("version", "3");
 		manifest.setProperty("generation", generationName);
 		manifest.setProperty("artifact.count", "1");
 		manifest.setProperty("artifact.0", "values");
@@ -510,12 +510,15 @@ class LmdbBulkLoaderContractTest {
 		Path fastTarget = temporaryDirectory.resolve("fast-store");
 		Path rioTarget = temporaryDirectory.resolve("rio-store");
 
+		// Parser parity uses the full fixture with fewer empty dictionary partitions.
 		LmdbBulkLoader.builder(fastTarget, new LmdbStoreConfig("spoc,psoc"))
+				.partitionCount(4)
 				.parserMode(LmdbBulkLoader.ParserMode.FAST)
 				.build()
 				.load(new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)), "urn:bulk-test:",
 						RDFFormat.NQUADS);
 		LmdbBulkLoader.builder(rioTarget, new LmdbStoreConfig("spoc,psoc"))
+				.partitionCount(4)
 				.parserMode(LmdbBulkLoader.ParserMode.RIO)
 				.build()
 				.load(new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)), "urn:bulk-test:",

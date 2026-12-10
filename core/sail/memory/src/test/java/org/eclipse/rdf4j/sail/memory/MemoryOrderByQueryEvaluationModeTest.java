@@ -20,9 +20,23 @@ import java.util.List;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.WINF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.Window;
+import org.eclipse.rdf4j.query.algebra.WindowElem;
+import org.eclipse.rdf4j.query.algebra.WindowFunctionCall;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.junit.jupiter.api.Test;
@@ -163,6 +177,41 @@ public class MemoryOrderByQueryEvaluationModeTest {
 	public void strictModeSortsAllCalendarDatatypesAndBoundaries() {
 		assertThat(evaluate(QueryEvaluationMode.STRICT, ALL_CALENDAR_ORDER_QUERY, "d"))
 				.containsExactlyElementsOf(ALL_CALENDAR_STRICT_ORDER);
+	}
+
+	@Test
+	public void standardModeKeepsStrictWindowPartitionsThroughSailEvaluation() {
+		MemoryStore store = new MemoryStore();
+		store.setDefaultQueryEvaluationMode(QueryEvaluationMode.STANDARD);
+		store.init();
+		try (var connection = store.getConnection()) {
+			var vf = store.getValueFactory();
+			var time = vf.createLiteral("2000-01-01T00:00:00Z", XSD.DATETIME);
+			var stamp = vf.createLiteral(time.getLabel(), XSD.DATETIMESTAMP);
+			var values = new BindingSetAssignment();
+			values.setBindingSets(List.of(1, 2, 3).stream().<BindingSet>map(index -> {
+				var row = new MapBindingSet();
+				row.addBinding("i", vf.createLiteral(index));
+				row.addBinding("p", index == 2 ? stamp : time);
+				return row;
+			}).toList());
+			var window = new Window(new Order(values, new OrderElem(Var.of("p")), new OrderElem(Var.of("i"))));
+			var count = new WindowFunctionCall(WINF.NAMESPACE + "count");
+			count.addPartitionBy(Var.of("p"));
+			count.addArg(Var.of("i"));
+			window.addElement(new WindowElem("n", count));
+			var projection = new Projection(window, new ProjectionElemList(new ProjectionElem("i"),
+					new ProjectionElem("n")));
+			try (var rows = connection.evaluate(projection, null, EmptyBindingSet.getInstance(), false)) {
+				var results = rows.stream().toList();
+				assertThat(results).extracting(row -> ((Literal) row.getValue("i")).intValue())
+						.containsExactly(1, 2, 3);
+				assertThat(results).extracting(row -> ((Literal) row.getValue("n")).intValue())
+						.containsExactly(2, 1, 2);
+			}
+		} finally {
+			store.shutDown();
+		}
 	}
 
 	private List<String> evaluate(QueryEvaluationMode mode, String query, String... bindingNames) {

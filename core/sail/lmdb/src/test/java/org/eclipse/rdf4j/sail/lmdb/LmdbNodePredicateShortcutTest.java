@@ -94,12 +94,7 @@ class LmdbNodePredicateShortcutTest {
 		} else {
 			System.setProperty(LmdbDirectAdjacencyStore.NODE_PREDICATE_SERVE_PROPERTY, previousServingProperty);
 		}
-		if (store != null) {
-			store.close();
-		}
-		if (tripleStore != null) {
-			tripleStore.close();
-		}
+		LmdbTestUtil.cleanup(null, store, tripleStore);
 	}
 
 	private long count(long subject, long object, long context) throws IOException {
@@ -222,6 +217,7 @@ class LmdbNodePredicateShortcutTest {
 	 */
 	@Test
 	void liveOverlaysAreMergedRatherThanIgnored() throws Exception {
+		store.eagerFoldingForTest(false); // keep the overlay rows whose contribution the shortcut must count
 		commit(() -> tripleStore.storeTriple(S1, P_ADDED_LATER, O1, 0, true));
 		assertThat(store.publishedStateForTest().overlays()).isNotNull();
 		assertThat(count(S1, -1, -1)).as("a predicate added by an overlay must be counted").isEqualTo(6);

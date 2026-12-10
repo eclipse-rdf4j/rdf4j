@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.common.iteration.TimeLimitIteration;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleTripleTerm;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -58,7 +59,8 @@ class RepositoryValueIterationTest {
 				var workers = Executors.newSingleThreadExecutor()) {
 			ValueResolutionScope creator = store.openValueResolutionScope();
 			List<Value> values = seed(store, creator, 1);
-			long earlier = ((LmdbValue) values.getFirst()).getValueStoreRevision().getRevisionId();
+			ValueStoreRevision.Lazy earlier = (ValueStoreRevision.Lazy) ((LmdbValue) values.getFirst())
+					.getValueStoreRevision();
 			rotate(store, creator);
 			CountDownLatch entered = new CountDownLatch(1);
 			CountDownLatch released = new CountDownLatch(1);
@@ -104,7 +106,7 @@ class RepositoryValueIterationTest {
 				try {
 					assertTrue(cancelled.await(2, TimeUnit.SECONDS), "the timeout escalation must close the source");
 					assertEquals(0, drains.get(), "The active callback must retain its native value horizon");
-					assertFalse(store.unusedRevisionIds.contains(earlier));
+					assertTrue(isEpochProtected(store, earlier));
 				} finally {
 					released.countDown();
 				}
@@ -112,7 +114,7 @@ class RepositoryValueIterationTest {
 						() -> pulling.get(5, TimeUnit.SECONDS));
 				assertInstanceOf(QueryInterruptedException.class, failure.getCause());
 				assertEquals(1, drains.get());
-				assertTrue(store.unusedRevisionIds.contains(earlier));
+				assertFalse(isEpochProtected(store, earlier));
 			}
 		}
 	}
@@ -122,7 +124,8 @@ class RepositoryValueIterationTest {
 		try (ObservedValues store = new ObservedValues(directory); var workers = Executors.newFixedThreadPool(2)) {
 			ValueResolutionScope creator = store.openValueResolutionScope();
 			List<Value> values = seed(store, creator, 1);
-			long earlier = ((LmdbValue) values.getFirst()).getValueStoreRevision().getRevisionId();
+			ValueStoreRevision.Lazy earlier = (ValueStoreRevision.Lazy) ((LmdbValue) values.getFirst())
+					.getValueStoreRevision();
 			rotate(store, creator);
 			CountDownLatch entered = new CountDownLatch(1);
 			CountDownLatch released = new CountDownLatch(1);
@@ -160,13 +163,13 @@ class RepositoryValueIterationTest {
 					workers.submit(result::close).get(5, TimeUnit.SECONDS);
 					assertEquals(1, closes.get(), "Close must immediately cancel its source exactly once");
 					assertEquals(0, drains.get(), "An admitted callback still owns the outward epoch horizon");
-					assertFalse(store.unusedRevisionIds.contains(earlier));
+					assertTrue(isEpochProtected(store, earlier));
 				} finally {
 					released.countDown();
 				}
 				assertFalse(pulling.get(5, TimeUnit.SECONDS));
 				assertEquals(1, drains.get(), "The final admitted exit must drain once without a background task");
-				assertTrue(store.unusedRevisionIds.contains(earlier));
+				assertFalse(isEpochProtected(store, earlier));
 			}
 		}
 	}
@@ -217,6 +220,35 @@ class RepositoryValueIterationTest {
 				assertFalse(pulling.get(5, TimeUnit.SECONDS));
 				closing.get(5, TimeUnit.SECONDS);
 				assertEquals(1, closes.get(), "The wrapper must claim source close exactly once");
+			}
+		}
+	}
+
+	@Test
+	void closeAfterPartialReadDrainsWhenTheReadHasReturned(@TempDir File directory) throws Exception {
+		try (ObservedValues store = new ObservedValues(directory); var workers = Executors.newSingleThreadExecutor()) {
+			Value value = SimpleValueFactory.getInstance().createIRI("urn:ready");
+			AtomicInteger closes = new AtomicInteger();
+			AtomicInteger drains = new AtomicInteger();
+			var source = new IterationWrapper<Value>(
+					new CloseableIteratorIteration<>(List.of(value, value).iterator())) {
+				@Override
+				protected void handleClose() {
+					closes.incrementAndGet();
+					super.handleClose();
+				}
+			};
+			try (var result = new RepositoryValueIteration<>(source, SailResultValueExtractor.VALUES, store, null,
+					ignored -> drains.incrementAndGet())) {
+				assertTrue(result.hasNext());
+				assertSame(value, result.next());
+				assertEquals(0, closes.get());
+				assertEquals(0, drains.get());
+				workers.submit(result::close).get(5, TimeUnit.SECONDS);
+				assertFalse(result.hasNext());
+				result.close();
+				assertEquals(1, closes.get());
+				assertEquals(1, drains.get());
 			}
 		}
 	}
@@ -288,11 +320,71 @@ class RepositoryValueIterationTest {
 	}
 
 	@Test
+	void capturesSortKeysAfterReadingVisibleChildren(@TempDir File directory) throws Exception {
+		try (ObservedValues store = new ObservedValues(directory);
+				ValueResolutionScope creator = store.openValueResolutionScope()) {
+			List<Value> values = seed(store, creator, 3);
+			var first = ((LmdbValue) values.get(0)).getInternalIdentity();
+			var middle = ((LmdbValue) values.get(1)).getInternalIdentity();
+			var last = ((LmdbValue) values.get(2)).getInternalIdentity();
+			LmdbBNode rebound = new LmdbBNode(first.revision(), first.id());
+			var factory = SimpleValueFactory.getInstance();
+			var predicate = factory.createIRI("urn:repository-wave:predicate");
+			var later = new SimpleTripleTerm(predicate, predicate, factory.createLiteral("ready")) {
+				@Override
+				public Value getObject() {
+					rebound.setInternalID(last.id(), last.revision());
+					return super.getObject();
+				}
+			};
+			List<Value> row = List.of(rebound, values.get(1), later);
+			try (var result = exposeRoots(store, new CloseableIteratorIteration<>(List.of(row).iterator()), null)) {
+				assertSame(row, result.next());
+				assertEquals(List.of(middle.id(), last.id()), store.decoded);
+			}
+		}
+	}
+
+	@Test
+	void reservesNestedForeignOwnerBeforeReadingLaterRoot(@TempDir File directory) throws Exception {
+		try (ObservedValues store = new ObservedValues(new File(directory, "local"));
+				ObservedValues foreign = new ObservedValues(new File(directory, "foreign"));
+				ValueResolutionScope creator = foreign.openValueResolutionScope()) {
+			LmdbValue foreignValue = (LmdbValue) seed(foreign, creator, 1).getFirst();
+			var identity = foreignValue.getInternalIdentity();
+			var epoch = assertInstanceOf(ValueStoreRevision.Lazy.class, identity.revision());
+			rotate(foreign, creator);
+			var factory = SimpleValueFactory.getInstance();
+			var subject = factory.createIRI("urn:repository-wave:subject");
+			var predicate = factory.createIRI("urn:repository-wave:predicate");
+			var nested = factory.createTripleTerm(subject, predicate,
+					factory.createTripleTerm(subject, predicate, foreignValue));
+			var later = new SimpleTripleTerm(subject, predicate, factory.createLiteral("ready")) {
+				@Override
+				public Value getObject() {
+					creator.close();
+					return super.getObject();
+				}
+			};
+			List<Value> row = List.of(nested, later, nested);
+			try (var result = exposeRoots(store, new CloseableIteratorIteration<>(List.of(row).iterator()), null)) {
+				assertSame(row, result.next());
+				assertFalse(creator.isOpen());
+				assertTrue(isEpochProtected(foreign, epoch));
+				assertTrue(foreignValue.isInitialized());
+				assertEquals(List.of(identity.id()), foreign.decoded);
+			}
+			assertFalse(isEpochProtected(foreign, epoch));
+		}
+	}
+
+	@Test
 	void sourceClosingDuringNextCannotReleaseTheRowsOlderEpoch(@TempDir File directory) throws Exception {
 		try (ObservedValues store = new ObservedValues(directory)) {
 			ValueResolutionScope creator = store.openValueResolutionScope();
 			List<Value> values = seed(store, creator, 2);
-			long earlier = ((LmdbValue) values.getFirst()).getValueStoreRevision().getRevisionId();
+			ValueStoreRevision.Lazy earlier = (ValueStoreRevision.Lazy) ((LmdbValue) values.getFirst())
+					.getValueStoreRevision();
 			rotate(store, creator);
 			var source = new IterationWrapper<List<Value>>(
 					new CloseableIteratorIteration<>(List.of(values).iterator())) {
@@ -315,13 +407,13 @@ class RepositoryValueIterationTest {
 			try (var result = exposeRoots(store, source, null)) {
 				assertSame(values, result.next());
 				assertFalse(creator.isOpen(), "The source next must really close its inner owner before preparation");
-				assertFalse(store.unusedRevisionIds.contains(earlier),
+				assertTrue(isEpochProtected(store, earlier),
 						"The outward owner retains the original horizon");
 				for (Value value : values) {
 					assertInstanceOf(ValueStoreRevision.Default.class, ((LmdbValue) value).getValueStoreRevision());
 				}
 				assertFalse(result.hasNext());
-				assertTrue(store.unusedRevisionIds.contains(earlier),
+				assertFalse(isEpochProtected(store, earlier),
 						"Observed exhaustion releases the outward owner's horizon");
 			}
 		}
@@ -363,6 +455,7 @@ class RepositoryValueIterationTest {
 			List<Value> values = seed(store, creator, 3);
 			Collections.reverse(values);
 			SailException injected = new SailException("injected later row decode failure");
+			IllegalStateException drainFailure = new IllegalStateException("injected drain failure");
 			store.failureId = ((LmdbValue) values.getLast()).getInternalID();
 			store.failure = injected;
 			AtomicInteger closes = new AtomicInteger();
@@ -373,10 +466,15 @@ class RepositoryValueIterationTest {
 					super.handleClose();
 				}
 			};
-			try (var result = expose(store, source, null)) {
+			try (var result = new RepositoryValueIteration<>(source, SailResultValueExtractor.VALUES, store, null,
+					ignored -> {
+						throw drainFailure;
+					})) {
 				assertSame(values.get(0), result.next());
 				assertSame(values.get(1), result.next());
 				assertSame(injected, assertThrows(SailException.class, result::next));
+				assertEquals(1, injected.getSuppressed().length);
+				assertSame(drainFailure, injected.getSuppressed()[0]);
 				assertEquals(1, closes.get());
 			}
 		}
@@ -481,6 +579,16 @@ class RepositoryValueIterationTest {
 			}
 		}
 		return values;
+	}
+
+	/** Probe the actual epoch capability; async cleanup intentionally does not retain timed-eviction hint sets. */
+	private static boolean isEpochProtected(ValueStore store, ValueStoreRevision.Lazy revision) {
+		try (ValueStore.EpochReservation ignored = store.reserveValueEpoch(revision)) {
+			return true;
+		} catch (SailException released) {
+			assertEquals("The lazy dictionary epoch was already released", released.getMessage());
+			return false;
+		}
 	}
 
 	private static void rotate(ObservedValues store, ValueResolutionScope creator) throws IOException {

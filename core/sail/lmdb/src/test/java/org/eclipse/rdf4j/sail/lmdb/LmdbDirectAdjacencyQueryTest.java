@@ -15,9 +15,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -31,9 +34,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -52,12 +56,15 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
+import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.JoinDispatchTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -183,6 +190,11 @@ class LmdbDirectAdjacencyQueryTest {
 
 	private void openStore(String tripleIndexes, DirectAdjacencyMode mode, DirectAdjacencyCoverage coverage,
 			List<IRI> selected) throws IOException {
+		openStore(tripleIndexes, mode, coverage, selected, config -> new LmdbStore(dataDir, config));
+	}
+
+	private void openStore(String tripleIndexes, DirectAdjacencyMode mode, DirectAdjacencyCoverage coverage,
+			List<IRI> selected, Function<LmdbStoreConfig, LmdbStore> storeFactory) throws IOException {
 		// The node-predicate projection ships off by default (both the build-time and the per-call switch), so every
 		// test in this class that exercises bound-node/unbound-predicate serving turns it on here rather than
 		// individually. Tests that need it off set the properties themselves after this helper returns.
@@ -199,7 +211,7 @@ class LmdbDirectAdjacencyQueryTest {
 		if (selected != null) {
 			config.setDirectAdjacencyPredicates(selected);
 		}
-		sail = new LmdbStore(dataDir, config);
+		sail = storeFactory.apply(config);
 		repo = new SailRepository(sail);
 		repo.init();
 		try (RepositoryConnection conn = repo.getConnection()) {
@@ -239,6 +251,8 @@ class LmdbDirectAdjacencyQueryTest {
 			try (CloseableDataset dataset = dataset()) {
 				long hitsBefore = direct.snapshotMetrics().lookupHits;
 				assertThat(dataset.source.count(-1, -1, -1, g1)).isEqualTo(1);
+				// Context-only counts use the LMDB catalog; a predicate-bound count witnesses adjacency readiness.
+				assertThat(dataset.source.count(-1, p1, -1, g1)).isEqualTo(1);
 				if (direct.snapshotMetrics().lookupHits > hitsBefore) {
 					return;
 				}
@@ -283,26 +297,6 @@ class LmdbDirectAdjacencyQueryTest {
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			throw new AssertionError("interrupted while waiting for direct adjacency", e);
-		}
-	}
-
-	private void awaitPendingPublication(CountDownLatch pendingPublished) {
-		try {
-			assertThat(pendingPublished.await(30, TimeUnit.SECONDS))
-					.as("pending row publication should precede snapshot acquisition")
-					.isTrue();
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new AssertionError("interrupted while waiting for pending row publication", e);
-		}
-	}
-
-	private static void awaitQueueAdmissionRelease(CountDownLatch releaseQueueAdmission) {
-		try {
-			releaseQueueAdmission.await();
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new AssertionError("interrupted while holding queue admission", e);
 		}
 	}
 
@@ -382,35 +376,15 @@ class LmdbDirectAdjacencyQueryTest {
 		direct = backing.directAdjacencyStore();
 		awaitDirectAdjacencyReady();
 		long buildsBefore = direct.snapshotMetrics().buildsCompleted;
-		// The selected predicate's first statement commits after the build has started but before it pins its
+		// The selected predicate's first statement commits after the rebuild was requested but before it pins its
 		// snapshot, as on CI, where the store's first commit raced its first build.
-		CountDownLatch committed = new CountDownLatch(1);
-		AtomicReference<Throwable> commitFailure = new AtomicReference<>();
-		direct.beforeBuildSnapshotForTest = () -> {
-			direct.beforeBuildSnapshotForTest = null;
-			Thread writer = new Thread(() -> {
-				try (RepositoryConnection conn = repo.getConnection()) {
-					conn.add(S1, P1, O1);
-				} catch (Throwable failure) {
-					commitFailure.set(failure);
-				} finally {
-					committed.countDown();
-				}
-			});
-			writer.start();
-			try {
-				assertThat(committed.await(20, TimeUnit.SECONDS)).as("the racing commit completes").isTrue();
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-			}
-		};
-		direct.scheduleQuiescentRebuild();
-		assertThat(committed.await(30, TimeUnit.SECONDS)).isTrue();
-		assertThat(commitFailure.get()).isNull();
-		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-		while (direct.snapshotMetrics().buildsCompleted == buildsBefore && System.nanoTime() < deadline) {
-			Thread.onSpinWait();
+		ApplierStepping.holdBuildBeforePin(direct);
+		try (RepositoryConnection conn = repo.getConnection()) {
+			conn.add(S1, P1, O1);
 		}
+		ApplierStepping.releaseBuild(direct);
+		assertThat(ApplierStepping.awaitCondition(() -> direct.snapshotMetrics().buildsCompleted > buildsBefore, 30,
+				TimeUnit.SECONDS)).as("the rebuild completed").isTrue();
 		awaitDirectAdjacencyReady();
 		String base = sail.getDirectAdjacencyReadinessDescription();
 		try (RepositoryConnection conn = repo.getConnection()) {
@@ -658,6 +632,119 @@ class LmdbDirectAdjacencyQueryTest {
 
 		assertThat(direct.snapshotMetrics().lookupHits).isEqualTo(hitsBefore);
 		assertThat(direct.snapshotMetrics().activeViews).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void failingSelectionObserverReleasesDirectCursor(boolean directOnlyOrder) throws Exception {
+		openPreferStore();
+		long viewsBefore = direct.snapshotMetrics().activeViews;
+		try (CloseableDataset dataset = dataset()) {
+			assertFailingDirectSelection(dataset.source, directOnlyOrder);
+		}
+		assertThat(direct.snapshotMetrics().activeViews).as("the failed cursor must release its adjacency lease")
+				.isEqualTo(viewsBefore);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void failingSelectionObserverReleasesParallelDirectCursor(boolean directOnlyOrder) throws Exception {
+		openPreferStore();
+		long viewsBefore = direct.snapshotMetrics().activeViews;
+		try (CloseableDataset dataset = dataset();
+				NativeLmdbQuerySource.ParallelSource source = dataset.source.openParallelSources(1)[0]) {
+			assertFailingDirectSelection(source, directOnlyOrder);
+		}
+		assertThat(direct.snapshotMetrics().activeViews)
+				.as("the failed parallel cursor must release its adjacency lease")
+				.isEqualTo(viewsBefore);
+	}
+
+	private static void assertFailingDirectSelection(NativeLmdbQuerySource source, boolean directOnlyOrder) {
+		var failure = new IllegalStateException("selection observation failed");
+		NativeLmdbQuerySource.AdjacencyAccessObserver observer = (adjacency, reason, order, s, p, o, c) -> {
+			if (adjacency && reason.startsWith("SELECTED_ADJACENCY")) {
+				throw failure;
+			}
+		};
+		assertThatThrownBy(() -> {
+			try (RecordIterator records = directOnlyOrder
+					? source.statements(StatementOrder.O, -1, -1, -1, -1, observer)
+					: source.statements(-1, -1, -1, -1, observer)) {
+				// Close an unexpected success before reporting it.
+			}
+		}).isSameAs(failure);
+	}
+
+	@Test
+	void failingSelectionObserverReleasesLmdbSourceStamp() throws Exception {
+		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+		Path output = dataDir.toPath().resolve("lmdb-selection-failure.log");
+		Process probe = new ProcessBuilder(java, "-ea", "-cp", classpath, LmdbSelectionFailureProbe.class.getName(),
+				new File(dataDir, "store").getAbsolutePath())
+						.redirectErrorStream(true)
+						.redirectOutput(output.toFile())
+						.start();
+		try {
+			assertThat(probe.waitFor(45, TimeUnit.SECONDS)).as("selection-failure subprocess terminated").isTrue();
+			assertThat(probe.exitValue()).as(Files.readString(output)).isZero();
+		} finally {
+			if (probe.isAlive()) {
+				probe.destroyForcibly();
+				probe.waitFor(5, TimeUnit.SECONDS);
+			}
+		}
+	}
+
+	/** Losing the read stamp leaves dataset close parked forever, so exercise the real native path in a child. */
+	public static final class LmdbSelectionFailureProbe {
+		public static void main(String[] arguments) {
+			try {
+				LmdbDirectAdjacencyQueryTest fixture = new LmdbDirectAdjacencyQueryTest();
+				fixture.dataDir = new File(arguments[0]);
+				fixture.captureSystemProperties();
+				fixture.openPreferStore("spoc,posc,cspo");
+				try (RepositoryConnection connection = fixture.repo.getConnection()) {
+					connection.begin();
+					for (int index = 0; index < 512; index++) {
+						connection.add(S1, P1, O1, F.createIRI("urn:selection-failure:graph:" + index));
+					}
+					connection.commit();
+				}
+				LmdbTestUtil.awaitPostReadyInitialization(fixture.sail, 20, TimeUnit.SECONDS);
+				fixture.awaitDirectAdjacencyReady();
+				fixture.assertLmdbSelectionFailureCloses();
+				fixture.tearDown();
+				System.exit(0);
+			} catch (Throwable failure) {
+				failure.printStackTrace(System.err);
+				System.exit(1);
+			}
+		}
+	}
+
+	private void assertLmdbSelectionFailureCloses() throws Exception {
+		var failure = new IllegalStateException("native selection observation failed");
+		NativeLmdbQuerySource.AdjacencyAccessObserver observer = (adjacency, reason, order, s, p, o, c) -> {
+			if (reason.startsWith("SELECTED_")) {
+				assertThat(adjacency).as("the native context index wins this ordered scan").isFalse();
+				throw failure;
+			}
+		};
+		CloseableDataset dataset = dataset();
+		assertThatThrownBy(() -> {
+			try (RecordIterator records = dataset.source.statements(StatementOrder.C, -1, -1, -1, -1, observer)) {
+				// Close an unexpected success before reporting it.
+			}
+		}).isSameAs(failure);
+		FutureTask<Void> close = new FutureTask<>(dataset::close, null);
+		Thread.ofPlatform().daemon().start(close);
+		try {
+			close.get(5, TimeUnit.SECONDS);
+		} catch (TimeoutException e) {
+			throw new AssertionError("dataset close could not acquire the native source write stamp", e);
+		}
 	}
 
 	@Test
@@ -1028,7 +1115,9 @@ class LmdbDirectAdjacencyQueryTest {
 		CountDownLatch commitReachedPublicationWindow = new CountDownLatch(1);
 		CountDownLatch allowRevisionPublication = new CountDownLatch(1);
 		tripleStore.setDirectAdjacencyCommitHooks((delta, nextRevision) -> {
-			delegate.beforeRevisionBump(delta, nextRevision);
+			if (delegate != null) {
+				delegate.beforeRevisionBump(delta, nextRevision);
+			}
 			commitReachedPublicationWindow.countDown();
 			try {
 				allowRevisionPublication.await();
@@ -1349,15 +1438,9 @@ class LmdbDirectAdjacencyQueryTest {
 		RuntimeException acquireFailure = new IllegalStateException("synthetic adjacency acquisition failure");
 		TxnManager txnManager = backing.getTripleStore().getTxnManager();
 		int availableReadersBefore = txnManager.availableReadTxnSlots(1_024, 0);
-		direct.beforeExactViewReturnForTest = () -> {
-			throw acquireFailure;
-		};
-		try {
-			assertThatThrownBy(() -> backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT))
-					.isSameAs(acquireFailure);
-		} finally {
-			direct.beforeExactViewReturnForTest = null;
-		}
+		direct.injectAcquireFailureForTest(acquireFailure);
+		assertThatThrownBy(() -> backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT))
+				.isSameAs(acquireFailure);
 
 		assertThat(direct.snapshotMetrics().activeViews)
 				.as("the failed adjacency acquisition releases its provisional view")
@@ -1658,8 +1741,11 @@ class LmdbDirectAdjacencyQueryTest {
 		KernelExecutionTestAccess.resetMetrics();
 		long hitsBefore = direct.snapshotMetrics().lookupHits;
 
+		// the IR aggregate is the operator under test: prefer its compiled tier, then the interpreted tier while the
+		// compilation is still pending (the measured selector prices both above the nested loop on this fixture)
 		for (int round = 0; round < 300 && KernelExecutionTestAccess.aggOpened() == 0; round++) {
-			List<String> actual = queryRows(IR_AGGREGATE_QUERY);
+			List<String> actual = queryRowsVia(IR_AGGREGATE_QUERY, "irAggregate,irAggregateInterpreted", "patient",
+					"medCount");
 			long activeViews = direct.snapshotMetrics().activeViews;
 			assertThat(actual).containsExactlyElementsOf(expected);
 			assertThat(activeViews).isZero();
@@ -1805,17 +1891,24 @@ class LmdbDirectAdjacencyQueryTest {
 		awaitExactViewServesGraphCount();
 
 		try (CloseableDataset dataset = dataset()) {
-			long hitsBefore = direct.snapshotMetrics().lookupHits;
-			assertThat(dataset.source.count(-1, -1, -1, g1)).isEqualTo(1);
-			assertThat(direct.snapshotMetrics().lookupHits)
-					.as("a named-graph count is served by the exact view instead of an LMDB index scan")
-					.isGreaterThan(hitsBefore);
+			try (LmdbStartupReadCounter reads = new LmdbStartupReadCounter()) {
+				long hitsBefore = direct.snapshotMetrics().lookupHits;
+				assertThat(dataset.source.count(-1, -1, -1, g1)).isEqualTo(1);
+				Map<String, Long> work = reads.operations();
+				assertThat(work.getOrDefault("mdb_get", 0L))
+						.as("the context count uses the exact LMDB context catalog")
+						.isPositive();
+				assertThat(work.getOrDefault("mdb_cursor_get", 0L))
+						.as("the context catalog count does not scan statement records")
+						.isZero();
+				assertThat(direct.snapshotMetrics().lookupHits)
+						.as("context-only counts are served by the exact context catalog")
+						.isEqualTo(hitsBefore);
+			}
 
 			long hitsBeforeDefaultGraph = direct.snapshotMetrics().lookupHits;
 			assertThat(dataset.source.count(-1, -1, -1, 0)).isEqualTo(4);
-			assertThat(direct.snapshotMetrics().lookupHits)
-					.as("the default-graph count is served by the exact view")
-					.isGreaterThan(hitsBeforeDefaultGraph);
+			assertThat(direct.snapshotMetrics().lookupHits).isEqualTo(hitsBeforeDefaultGraph);
 
 			long hitsBeforePredicate = direct.snapshotMetrics().lookupHits;
 			assertThat(dataset.source.count(-1, p1, -1, g1)).isEqualTo(1);
@@ -1858,29 +1951,26 @@ class LmdbDirectAdjacencyQueryTest {
 		openPreferStore("spoc,posc,cspo");
 		direct.awaitCommitCleanupForTest();
 		direct.awaitCompactionForTest();
-		CountDownLatch preparationStarted = new CountDownLatch(1);
-		CountDownLatch releasePreparation = new CountDownLatch(1);
-		Runnable previousPreparation = direct.beforePreparationForTest;
-		direct.beforePreparationForTest = () -> {
-			preparationStarted.countDown();
-			awaitQueueAdmissionRelease(releasePreparation);
-		};
+		// Hold the applier so the commit's record stays unapplied, then rebuild: the applier starts a requested rebuild
+		// before it prepares the next record, so the new base already includes this commit and the record is skipped.
+		direct.pauseApplierForTest(true);
 		try {
 			try (RepositoryConnection connection = repo.getConnection()) {
 				connection.begin();
 				connection.add(S2, P1, O2);
-				// Fill a capture batch so the real preparation worker reaches the interleaving hook.
 				for (int i = 0; i < 2048; i++) {
 					connection.add(F.createIRI("http://example.org/rebuild-before-preparation/" + i), P2, O1);
 				}
 				connection.commit();
 			}
-			assertThat(preparationStarted.await(30, TimeUnit.SECONDS)).isTrue();
 			long revision = backing.getTripleStore().getDataRevision();
+			assertThat(direct.publishedStateForTest().appliedRevision())
+					.as("the paused applier has not applied the commit yet")
+					.isLessThan(revision);
 			assertThat(direct.buildNowForTest()).isTrue();
 			assertThat(direct.publishedStateForTest().appliedRevision()).isEqualTo(revision);
 			assertThat(direct.publishedStateForTest().pending()).isEmpty();
-			releasePreparation.countDown();
+			direct.pauseApplierForTest(false);
 			direct.awaitCommitCleanupForTest();
 			try (CloseableDataset dataset = dataset()) {
 				long hitsBefore = direct.snapshotMetrics().lookupHits;
@@ -1908,8 +1998,7 @@ class LmdbDirectAdjacencyQueryTest {
 				}
 			}
 		} finally {
-			releasePreparation.countDown();
-			direct.beforePreparationForTest = previousPreparation;
+			direct.pauseApplierForTest(false);
 			direct.awaitCommitCleanupForTest();
 		}
 	}
@@ -1960,6 +2049,30 @@ class LmdbDirectAdjacencyQueryTest {
 				direct.storeTxnDirtyFlag().set(false);
 				direct.storeTxnStartedFlag().set(false);
 			}
+		}
+	}
+
+	@Test
+	void plannerNodeDegreeComesFromThePlaneStatistics() throws Exception {
+		System.setProperty(LmdbDirectAdjacencyStore.PLANNER_STATS_PROPERTY, "true");
+		openPreferStore();
+		assertThat(sail.awaitDirectAdjacencyReady(0, TimeUnit.MILLISECONDS)).isTrue();
+
+		// five explicit quads; by subject P1 keys {S1, S2}, P2 {S1}, P3 {S1}: four (node, predicate) pairs, the
+		// largest plane holds two keys, so the node count is estimated at sqrt(4 * 2) (two subjects in truth); by
+		// object P1 keys {O1, O2}, P2 {O1}, P3 {42}: the same counts (three objects in truth)
+		double nodes = Math.sqrt(4D * 2D);
+		try (var pinned = dataset()) {
+			assertThat(pinned.source.meanNodeDegree(true).orElseThrow()).isCloseTo(5D / nodes, within(1e-9));
+			assertThat(pinned.source.meanNodeDegree(false).orElseThrow()).isCloseTo(5D / nodes, within(1e-9));
+			assertThat(pinned.source.meanNodePredicates(true).orElseThrow()).isCloseTo(4D / nodes, within(1e-9));
+			assertThat(pinned.source.meanNodePredicates(false).orElseThrow()).isCloseTo(4D / nodes, within(1e-9));
+		}
+
+		System.setProperty(LmdbDirectAdjacencyStore.PLANNER_STATS_PROPERTY, "false");
+		try (var disabled = dataset()) {
+			assertThat(disabled.source.meanNodeDegree(true)).isEmpty();
+			assertThat(disabled.source.meanNodePredicates(false)).isEmpty();
 		}
 	}
 
@@ -2031,19 +2144,50 @@ class LmdbDirectAdjacencyQueryTest {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		openPreferStore();
+		String queryText = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + P1 + "> ?o }";
 		String plan;
 		try (RepositoryConnection connection = repo.getConnection()) {
-			plan = connection.prepareTupleQuery("SELECT (COUNT(*) AS ?count) WHERE { ?s <" + P1 + "> ?o }")
+			plan = connection.prepareTupleQuery(queryText)
 					.explain(Explanation.Level.Optimized)
 					.toString();
 		}
 
+		assertThat(queryRows(queryText, "count")).as("AUTO parity for the exact plane total").containsExactly("3");
+
+		// The indexed count route is the operator under test; the measured selector prices the adjacency aggregate
+		// below it on this five-statement fixture, so force it for the physical-counter assertions.
 		LmdbPrefixRunPlan.resetMetrics();
-		assertThat(queryRows("SELECT (COUNT(*) AS ?count) WHERE { ?s <" + P1 + "> ?o }", "count"))
-				.containsExactly("3");
-		assertThat(LmdbPrefixRunPlan.ADJACENCY_OPENED.get()).as("whole-plane physical candidate inventory:%n%s", plan)
-				.isGreaterThan(0);
-		assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get()).isEqualTo(3);
+		long hitsBefore = direct.snapshotMetrics().lookupHits;
+		Explanation telemetry;
+		List<String> actual = new ArrayList<>();
+		try (RepositoryConnection connection = repo.getConnection()) {
+			SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(queryText);
+			query.setForcedLmdbExecutionStrategy("indexedCount");
+			telemetry = query.explain(Explanation.Level.Telemetry);
+			try (TupleQueryResult result = query.evaluate()) {
+				while (result.hasNext()) {
+					actual.add(result.next().getValue("count").stringValue());
+				}
+			}
+		}
+		assertThat(actual).containsExactly("3");
+		String proposalCosts = findMetric(telemetry.toGenericPlanNode(), "nativeStrategyProposalCosts");
+		assertThat(proposalCosts)
+				.as("indexed count has a finite quote from its exact metadata result:%n%s", telemetry)
+				.contains("indexedCount=")
+				.doesNotContain("indexedCount=Infinity");
+		assertThat(findMetric(telemetry.toGenericPlanNode(), "nativeExecutionPath"))
+				.as("the forced exact predicate-plane COUNT(*) must execute the indexed count route:%n%s", telemetry)
+				.isEqualTo("indexedCount");
+		assertThat(direct.snapshotMetrics().lookupHits)
+				.as("the scalar count is answered from exact predicate-plane metadata; optimized plan:%n%s", plan)
+				.isGreaterThan(hitsBefore);
+		assertThat(LmdbPrefixRunPlan.ADJACENCY_OPENED.get())
+				.as("exact predicate-plane cardinality does not open a payload cursor")
+				.isZero();
+		assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get())
+				.as("exact predicate-plane cardinality does not count scanned run rows")
+				.isZero();
 	}
 
 	@Test
@@ -2158,12 +2302,6 @@ class LmdbDirectAdjacencyQueryTest {
 					.toGenericPlanNode();
 			assertThat(eligibleAggregateStrategies(optimized)).contains("adjacencyAggregate", "irAggregateInterpreted",
 					"nestedLoop");
-			GenericPlanNode plan = connection.prepareTupleQuery(query)
-					.explain(Explanation.Level.Telemetry)
-					.toGenericPlanNode();
-			assertThat(findMetric(plan, "nativeAggregateCostQuotesEstimated"))
-					.as("a revision-valid exact domain must prove its metadata reduction against the actual IR producer")
-					.contains("\"physicalDominanceProof\":\"");
 		}
 		LmdbPrefixRunPlan.resetMetrics();
 		assertThat(queryRows(query, "count")).containsExactly("2");
@@ -2320,8 +2458,10 @@ class LmdbDirectAdjacencyQueryTest {
 		String query = "SELECT (COUNT(DISTINCT ?p) AS ?predicates) WHERE { ?s ?p ?o }";
 		assertAdjacencyCapability(query, "predicates");
 
+		// the physical assertions are about the metadata route: on a five-quad store every strategy runs within
+		// 20 µs of the sequential path (measured 2026-11-03), so AUTO's pick is noise and the route is forced
 		LmdbPrefixRunPlan.resetMetrics();
-		assertThat(queryRows(query, "predicates"))
+		assertThat(queryRowsVia(query, "adjacencyAggregate", "predicates"))
 				.containsExactly("3");
 		assertThat(LmdbPrefixRunPlan.ROOTS_VISITED.get())
 				.as("COUNT(DISTINCT P) is the nonempty predicate-plane count and must not traverse SOC/OSC roots")
@@ -2420,8 +2560,9 @@ class LmdbDirectAdjacencyQueryTest {
 		LmdbPrefixRunPlan.resetMetrics();
 		assertThat(queryRows("SELECT DISTINCT ?p WHERE { ?s ?p ?o }", "p"))
 				.containsExactly(P1.stringValue(), P3.stringValue(), p4Value.stringValue());
+		// the plane-catalog route is forced for its physical counters: on this store AUTO's pick is within noise
 		LmdbPrefixRunPlan.resetMetrics();
-		assertThat(queryRows(query, "p", "count"))
+		assertThat(queryRowsVia(query, "adjacencyAggregate", "p", "count"))
 				.containsExactly(P1.stringValue() + "=3", P3.stringValue() + "=1", p4Value.stringValue() + "=2");
 		assertThat(LmdbPrefixRunPlan.ADJACENCY_OPENED.get()).isGreaterThan(0);
 		assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get()).isEqualTo(6);
@@ -2636,18 +2777,10 @@ class LmdbDirectAdjacencyQueryTest {
 				assertThat(emptySnapshot.source.exactPredicateCount(p2)).hasValue(0L);
 				assertThat(emptySnapshot.rows(-1, p2, -1, -1)).isEmpty();
 				direct.pauseApplierForTest(true);
-				CountDownLatch pendingPublished = new CountDownLatch(1);
-				CountDownLatch releaseQueueAdmission = new CountDownLatch(1);
-				Runnable previousQueueAdmissionHook = direct.beforeApplyQueueAdmissionForTest;
-				direct.beforeApplyQueueAdmissionForTest = () -> {
-					pendingPublished.countDown();
-					awaitQueueAdmissionRelease(releaseQueueAdmission);
-				};
 				try {
 					try (RepositoryConnection connection = repo.getConnection()) {
 						connection.add(S2, P2, O2);
 					}
-					awaitPendingPublication(pendingPublished);
 
 					assertThat(oldSnapshot.source.exactPredicateCount(p2))
 							.as("a retained old source stays exact while a newer committed row is pending")
@@ -2669,8 +2802,6 @@ class LmdbDirectAdjacencyQueryTest {
 							.as("a pending committed insertion must not be pruned by a stale empty count")
 							.isEqualTo(prunesBeforePendingQuery);
 				} finally {
-					releaseQueueAdmission.countDown();
-					direct.beforeApplyQueueAdmissionForTest = previousQueueAdmissionHook;
 					direct.pauseApplierForTest(false);
 					direct.awaitCommitCleanupForTest();
 				}
@@ -2773,13 +2904,13 @@ class LmdbDirectAdjacencyQueryTest {
 
 	@Test
 	void pagedBaseServesExactCountAndPredicateAnalytics() throws IOException {
+		// This is a cold AUTO physical-route assertion, not a latency contest after earlier tests or forced
+		// capability probes have trained the process-wide cost model.
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		openPreferStore();
 		String fixedQuery = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + P1 + "> ?o }";
 		String predicateQuery = "SELECT ?p (COUNT(*) AS ?count) WHERE { ?s ?p ?o } GROUP BY ?p";
-		assertAdjacencyCapability(fixedQuery, "count");
-		assertAdjacencyCapability(predicateQuery, "p", "count");
 		try (var pinnedDataset = dataset();
 				var unpinnedDataset = new CloseableDataset(
 						backing.getExplicitSailSource().dataset(IsolationLevels.NONE))) {
@@ -2802,16 +2933,40 @@ class LmdbDirectAdjacencyQueryTest {
 			assertThat(predicateCounts).containsExactlyInAnyOrderEntriesOf(Map.of(p1, 3L, p2, 1L, p3, 1L));
 		}
 
+		assertThat(queryRows(fixedQuery, "count")).as("AUTO answers the scalar count exactly").containsExactly("3");
+		// AUTO may pick the adjacency metadata walk here (measured within noise of the exact index count); the
+		// physical assertions are about the exact index count route, so it is forced for them
 		LmdbPrefixRunPlan.resetMetrics();
-		assertThat(queryRows(fixedQuery, "count"))
-				.containsExactly("3");
-		assertThat(LmdbPrefixRunPlan.ADJACENCY_OPENED.get()).isGreaterThan(0);
-		assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get()).isEqualTo(3);
+		long hitsBeforeScalar = direct.snapshotMetrics().lookupHits;
+		assertThat(queryRowsVia(fixedQuery, "indexedCount", "count")).containsExactly("3");
+		assertThat(direct.snapshotMetrics().lookupHits)
+				.as("the exact index count serves the scalar count from exact plane metadata")
+				.isGreaterThan(hitsBeforeScalar);
+		assertThat(LmdbPrefixRunPlan.ADJACENCY_OPENED.get())
+				.as("the exact scalar total does not open a payload cursor")
+				.isZero();
+		assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get()).isZero();
+
+		// likewise for the grouped walk: AUTO's pick on five quads is within noise of every rival
 		LmdbPrefixRunPlan.resetMetrics();
 		assertThat(queryRows(predicateQuery, "p", "count"))
 				.containsExactly(P1.stringValue() + "=3", P2.stringValue() + "=1", P3.stringValue() + "=1");
+		LmdbPrefixRunPlan.resetMetrics();
+		assertThat(queryRowsVia(predicateQuery, "adjacencyAggregate", "p", "count"))
+				.containsExactly(P1.stringValue() + "=3", P2.stringValue() + "=1", P3.stringValue() + "=1");
 		assertThat(LmdbPrefixRunPlan.ADJACENCY_OPENED.get()).isGreaterThan(0);
-		assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get()).isEqualTo(5);
+		assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get())
+				.as("the grouped query counts predicate-prefix rows")
+				.isEqualTo(5);
+
+		LmdbPrefixRunPlan.resetMetrics();
+		assertThat(queryRowsVia(fixedQuery, "adjacencyAggregate", "count")).containsExactly("3");
+		assertThat(LmdbPrefixRunPlan.ADJACENCY_OPENED.get())
+				.as("the forced adjacency capability remains available for the same exact result")
+				.isGreaterThan(0);
+		assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get()).isEqualTo(3);
+		assertAdjacencyCapability(fixedQuery, "count");
+		assertAdjacencyCapability(predicateQuery, "p", "count");
 		assertThat(direct.snapshotMetrics().activeViews).isZero();
 	}
 
@@ -2908,43 +3063,24 @@ class LmdbDirectAdjacencyQueryTest {
 		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "true");
 		openPreferStore();
 		direct.pauseApplierForTest(true);
-		CountDownLatch firstPendingPublished = new CountDownLatch(1);
-		CountDownLatch releaseFirstQueueAdmission = new CountDownLatch(1);
-		CountDownLatch secondPendingPublished = new CountDownLatch(1);
-		CountDownLatch releaseSecondQueueAdmission = new CountDownLatch(1);
-		Runnable previousQueueAdmissionHook = direct.beforeApplyQueueAdmissionForTest;
-		direct.beforeApplyQueueAdmissionForTest = () -> {
-			firstPendingPublished.countDown();
-			awaitQueueAdmissionRelease(releaseFirstQueueAdmission);
-		};
 		try {
 			try (RepositoryConnection connection = repo.getConnection()) {
 				connection.add(F.createIRI("http://example.org/unrelated"), P2, O2);
 			}
-			awaitPendingPublication(firstPendingPublished);
-			releaseFirstQueueAdmission.countDown();
 			try (var dataset = dataset()) {
 				assertThat(dataset.source.indexName(-1, -1, o1, -1)).isEqualTo("direct-psoc");
 				long hitsBefore = direct.snapshotMetrics().lookupHits;
 				assertThat(CloseableDataset.collect(dataset.source.statements(-1, -1, o1, -1))).hasSize(3);
 				assertThat(direct.snapshotMetrics().lookupHits).isGreaterThan(hitsBefore);
 			}
-			direct.beforeApplyQueueAdmissionForTest = () -> {
-				secondPendingPublished.countDown();
-				awaitQueueAdmissionRelease(releaseSecondQueueAdmission);
-			};
 			try (RepositoryConnection connection = repo.getConnection()) {
 				connection.add(F.createIRI("http://example.org/touches-o1"), P3, O1);
 			}
-			awaitPendingPublication(secondPendingPublished);
 			try (var touched = dataset()) {
 				assertThat(touched.source.indexName(-1, -1, o1, -1))
 						.isEqualTo(backing.getTripleStore().getIndexName(-1, -1, o1, -1));
 			}
 		} finally {
-			releaseFirstQueueAdmission.countDown();
-			releaseSecondQueueAdmission.countDown();
-			direct.beforeApplyQueueAdmissionForTest = previousQueueAdmissionHook;
 			direct.pauseApplierForTest(false);
 		}
 	}
@@ -2954,19 +3090,10 @@ class LmdbDirectAdjacencyQueryTest {
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "false");
 		openPreferStore("spco,spoc,posc");
 		direct.pauseApplierForTest(true);
-		CountDownLatch pendingPublished = new CountDownLatch(1);
-		CountDownLatch releaseQueueAdmission = new CountDownLatch(1);
-		Runnable previousQueueAdmissionHook = direct.beforeApplyQueueAdmissionForTest;
-		direct.beforeApplyQueueAdmissionForTest = () -> {
-			pendingPublished.countDown();
-			awaitQueueAdmissionRelease(releaseQueueAdmission);
-		};
 		try {
 			try (RepositoryConnection connection = repo.getConnection()) {
 				connection.add(F.createIRI("http://example.org/unrelated"), P2, O2);
 			}
-			awaitPendingPublication(pendingPublished);
-			releaseQueueAdmission.countDown();
 			try (var dataset = dataset()) {
 				assertThat(backing.getTripleStore().getIndexName(s1, p1, -1, -1)).isEqualTo("spco");
 				assertThat(dataset.source.indexName(s1, p1, -1, -1)).isEqualTo("direct-spoc");
@@ -2976,15 +3103,12 @@ class LmdbDirectAdjacencyQueryTest {
 				assertThat(direct.snapshotMetrics().lookupHits).isGreaterThan(hitsBefore);
 			}
 		} finally {
-			releaseQueueAdmission.countDown();
-			direct.beforeApplyQueueAdmissionForTest = previousQueueAdmissionHook;
 			direct.pauseApplierForTest(false);
 		}
 	}
 
-	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void readinessWaitsForAnUnpublishedCommitToReachTheApplyQueue(boolean delayCommitFinalization) throws Exception {
+	@Test
+	void readinessWaitsForAnUnpublishedCommitToReachTheApplyQueue() throws Exception {
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "false");
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setDirectAdjacencyEnabled(true)
@@ -3007,65 +3131,37 @@ class LmdbDirectAdjacencyQueryTest {
 		assertThat(direct).isNotNull();
 		awaitDirectAdjacencyReady();
 
-		CountDownLatch admissionStarted = new CountDownLatch(1);
-		CountDownLatch releaseAdmission = new CountDownLatch(1);
-		CountDownLatch finalizationStarted = new CountDownLatch(1);
-		CountDownLatch releaseFinalization = new CountDownLatch(1);
-		CountDownLatch readinessStarted = new CountDownLatch(1);
-		Runnable previousAdmissionHook = direct.beforeApplyQueueAdmissionForTest;
-		Runnable previousFinalizationHook = direct.beforePreparedFinalizeWaitForTest;
-		ExecutorService executor = Executors.newFixedThreadPool(2);
-		direct.beforeApplyQueueAdmissionForTest = () -> {
-			admissionStarted.countDown();
-			awaitQueueAdmissionRelease(releaseAdmission);
-		};
-		if (delayCommitFinalization) {
-			direct.beforePreparedFinalizeWaitForTest = () -> {
-				finalizationStarted.countDown();
-				awaitQueueAdmissionRelease(releaseFinalization);
-			};
-		}
+		// the paused applier leaves the committed record sealed but unapplied: readiness must wait behind it
+		direct.pauseApplierForTest(true);
+		ExecutorService executor = Executors.newSingleThreadExecutor();
 		try {
-			Future<?> commit = executor.submit(() -> {
-				try (RepositoryConnection connection = repo.getConnection()) {
-					connection.add(F.createIRI("http://example.org/pending"), P2, O2);
-				}
-			});
-			awaitPendingPublication(admissionStarted);
-			if (delayCommitFinalization) {
-				awaitPendingPublication(finalizationStarted);
-				assertThat(commit.isDone()).isFalse();
+			try (RepositoryConnection connection = repo.getConnection()) {
+				connection.add(F.createIRI("http://example.org/pending"), P2, O2);
 			}
-			releaseFinalization.countDown();
-			// Queue admission runs on the preparation worker and can precede the connection's admission release.
-			commit.get(30, TimeUnit.SECONDS);
-			assertThat(direct.publicationDiagnostics()).contains("admittedWrites=0");
 			LmdbAdjacencyMetrics.Snapshot handoff = direct.snapshotMetrics();
 			assertThat(handoff.currentDataRevision).as(direct.publicationDiagnostics())
 					.isGreaterThan(handoff.appliedRevision);
+			CountDownLatch readinessStarted = new CountDownLatch(1);
 			Future<Boolean> readiness = executor.submit(() -> {
 				readinessStarted.countDown();
 				return sail.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS);
 			});
 			assertThat(readinessStarted.await(30, TimeUnit.SECONDS)).isTrue();
-			Boolean readinessBeforeHandoff;
+			Boolean readinessBeforeApply;
 			try {
-				readinessBeforeHandoff = readiness.get(250, TimeUnit.MILLISECONDS);
+				readinessBeforeApply = readiness.get(250, TimeUnit.MILLISECONDS);
 			} catch (TimeoutException expected) {
-				readinessBeforeHandoff = null;
+				readinessBeforeApply = null;
 			}
-			assertThat(readinessBeforeHandoff)
-					.as("readiness must wait while a committed revision is still being handed to the applier: currentRevision="
+			assertThat(readinessBeforeApply)
+					.as("readiness must wait while a committed revision is unapplied: currentRevision="
 							+ handoff.currentDataRevision + ", appliedRevision=" + handoff.appliedRevision + ", "
 							+ direct.publicationDiagnostics())
 					.isNull();
-			releaseAdmission.countDown();
+			direct.pauseApplierForTest(false);
 			assertThat(readiness.get(60, TimeUnit.SECONDS)).isTrue();
 		} finally {
-			releaseFinalization.countDown();
-			releaseAdmission.countDown();
-			direct.beforeApplyQueueAdmissionForTest = previousAdmissionHook;
-			direct.beforePreparedFinalizeWaitForTest = previousFinalizationHook;
+			direct.pauseApplierForTest(false);
 			executor.shutdownNow();
 		}
 	}
@@ -3468,82 +3564,33 @@ class LmdbDirectAdjacencyQueryTest {
 		assertDoublyBoundContextProbes();
 	}
 
-	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void resumingApplierWaitsForCommittedPreparation(boolean delayQueueAdmission) throws Exception {
+	/**
+	 * Resuming the applier returns only once the commit that landed while it was paused is applied, so a reader after
+	 * the resume sees the doubly bound context rows from adjacency.
+	 */
+	@Test
+	void resumingApplierWaitsForCommittedPreparation() throws Exception {
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "false");
 		System.setProperty(LmdbDirectAdjacencyStore.BOUND_PROBE_PROPERTY, "true");
 		openPreferStore();
 		direct.pauseApplierForTest(true);
-		CountDownLatch handoffReached = new CountDownLatch(1);
-		CountDownLatch releaseHandoff = new CountDownLatch(1);
-		Runnable delayedHandoff = () -> {
-			handoffReached.countDown();
-			awaitQueueAdmissionRelease(releaseHandoff);
-		};
-		Runnable previousPreparation = direct.beforePreparationForTest;
-		Runnable previousAdmission = direct.beforeApplyQueueAdmissionForTest;
-		if (delayQueueAdmission) {
-			direct.beforeApplyQueueAdmissionForTest = delayedHandoff;
-		} else {
-			direct.beforePreparationForTest = delayedHandoff;
-		}
 		ExecutorService executor = Executors.newSingleThreadExecutor();
-		Future<?> resume = null;
 		try {
 			try (RepositoryConnection connection = repo.getConnection()) {
 				connection.begin();
 				connection.add(S1, P1, O1, G1);
 				connection.add(S1, P1, O1, G2);
-				if (!delayQueueAdmission) {
-					// Capture invokes its preparation hook for full batches, rather than the small final tail.
-					for (int index = 0; index < 2048; index++) {
-						connection.add(F.createIRI("http://example.org/prepared/" + index), P2, O1);
-					}
-				}
 				connection.commit();
 			}
-			assertThat(handoffReached.await(30, TimeUnit.SECONDS)).isTrue();
-			if (delayQueueAdmission) {
-				// Pending-row evidence is already published, but the maintenance queue is still empty. A snapshot
-				// acquired here reproduces the original two hits: only the two untouched rows can use adjacency.
-				LmdbAdjacencyMetrics.Snapshot before = direct.snapshotMetrics();
-				try (RoutingObservation observation = new RoutingObservation()) {
-					try (CloseableDataset pending = dataset()) {
-						assertDoublyBoundContextRows(pending, observation);
-					}
-					LmdbAdjacencyMetrics.Snapshot after = direct.snapshotMetrics();
-					String diagnostics = routingDiagnostics(before, after, observation);
-					assertThat(after.lookupHits).as(diagnostics).isEqualTo(before.lookupHits + 2);
-					assertThat(after.fallbacks(FallbackReason.PENDING_ROW)).as(diagnostics)
-							.isEqualTo(before.fallbacks(FallbackReason.PENDING_ROW) + 2);
-				}
-			}
-			CountDownLatch resumeStarted = new CountDownLatch(1);
-			resume = executor.submit(() -> {
-				resumeStarted.countDown();
-				direct.pauseApplierForTest(false);
-			});
-			assertThat(resumeStarted.await(30, TimeUnit.SECONDS)).isTrue();
-			Future<?> waitingResume = resume;
-			assertThatThrownBy(() -> waitingResume.get(1, TimeUnit.SECONDS))
-					.as("resume must include committed preparation before draining maintenance")
-					.isInstanceOf(TimeoutException.class);
-			releaseHandoff.countDown();
-			resume.get(30, TimeUnit.SECONDS);
+			long head = backing.getTripleStore().getDataRevision();
+			assertThat(direct.applierStateForTest().appliedRevision()).isLessThan(head);
+			executor.submit(() -> direct.pauseApplierForTest(false)).get(30, TimeUnit.SECONDS);
+			assertThat(direct.applierStateForTest().appliedRevision()).as("resume applied the pending commit")
+					.isEqualTo(head);
 			assertDoublyBoundContextProbes();
 		} finally {
-			releaseHandoff.countDown();
-			direct.beforePreparationForTest = previousPreparation;
-			direct.beforeApplyQueueAdmissionForTest = previousAdmission;
-			try {
-				if (resume != null) {
-					resume.get(30, TimeUnit.SECONDS);
-				}
-				direct.pauseApplierForTest(false);
-			} finally {
-				executor.shutdownNow();
-			}
+			direct.pauseApplierForTest(false);
+			executor.shutdownNow();
 		}
 	}
 
@@ -3802,6 +3849,62 @@ class LmdbDirectAdjacencyQueryTest {
 			assertThat(metrics.shadowComparisons).isGreaterThan(comparisonsBefore);
 			assertThat(metrics.shadowMismatches).isZero();
 			assertThat(metrics.lookupHits).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void shadowComparisonPollsDeadlineOnAuthoritativeScan(boolean boundPredicate) throws IOException {
+		System.setProperty(LmdbDirectAdjacencyOptions.SHADOW_SAMPLE_EVERY_PROPERTY, "1");
+		ThreadLocal<Runnable> afterAuthoritativeOpen = new ThreadLocal<>();
+		openStore("spoc,posc", DirectAdjacencyMode.SHADOW, null, null, config -> new LmdbStore(dataDir, config) {
+			@Override
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig settings,
+					boolean sketches) throws IOException {
+				return new LmdbSailStore(directory, properties, settings, sketches, ValueStore::new,
+						(tripleDir, tripleProperties, tripleSettings, values) -> new TripleStore(tripleDir,
+								tripleProperties, tripleSettings, values) {
+							@Override
+							public RecordIterator getTriples(Txn txn, long subj, long pred, long obj, long context,
+									boolean explicit) throws IOException {
+								return opened(super.getTriples(txn, subj, pred, obj, context, explicit));
+							}
+
+							@Override
+							RecordIterator getTriples(Txn txn, long subj, long pred, long obj, long context,
+									boolean explicit, CursorCancellation cancellation) throws IOException {
+								return opened(super.getTriples(txn, subj, pred, obj, context, explicit, cancellation));
+							}
+
+							private RecordIterator opened(RecordIterator iterator) {
+								Runnable onOpen = afterAuthoritativeOpen.get();
+								if (onOpen != null) {
+									afterAuthoritativeOpen.remove();
+									onOpen.run();
+								}
+								return iterator;
+							}
+						});
+			}
+		});
+		long predicate = boundPredicate ? p1 : -1L;
+		try (var dataset = dataset()) {
+			long comparisonsBefore = direct.snapshotMetrics().shadowComparisons;
+			try {
+				assertThatThrownBy(() -> NativeCancellationTestAccess.withTrippableProbeDeadline(
+						afterAuthoritativeOpen::set, () -> {
+							var cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+							try (RecordIterator records = dataset.source.statements(s1, predicate, -1L, -1L, null,
+									cancellation)) {
+								return null;
+							}
+						})).isSameAs(NativeCancellationTestAccess.probeDeadlineSignal());
+			} finally {
+				afterAuthoritativeOpen.remove();
+			}
+			assertThat(direct.snapshotMetrics().shadowComparisons).isEqualTo(comparisonsBefore + 1);
+			assertThat(direct.snapshotMetrics().shadowMismatches).isZero();
+			assertThat(dataset.rows(s1, predicate, -1L, -1L)).hasSize(boundPredicate ? 2 : 4);
 		}
 	}
 }

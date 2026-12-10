@@ -17,7 +17,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -26,6 +28,14 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
+
+import jdk.jfr.Category;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Label;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
 
 /**
  * Shared primitive data structures used by runtime-generated kernels. Keeping these as ordinary reviewed Java (instead
@@ -82,22 +92,55 @@ public final class KernelRuntime {
 	}
 
 	/**
+	 * Marker for stackless evaluation signals whose shared singleton instance cannot retain suppressed cleanup errors.
+	 * Implementations are classified narrowly so ordinary suppression-disabled failures are not treated as clean
+	 * controls.
+	 */
+	@Experimental
+	@InternalUseOnly
+	public interface SuppressionDisabledControl {
+	}
+
+	/**
 	 * Query-ledger-backed owner for one kernel activation's retained aggregate state. The owner deliberately keeps one
 	 * reservation and never closes the query ledger itself; the enclosing query still owns that ledger. Contexts
 	 * created by legacy callers without a ledger remain unbounded and therefore retain the historical behavior.
 	 */
 	@Experimental
 	public static final class AggregateMemory implements MemoryAccount, AutoCloseable {
+		private static final EventType USAGE = EventType.getEventType(AggregateMemoryUsage.class);
 		private final LmdbQueryMemoryManager.QueryLedger ledger;
+		private final boolean completedResult;
+		private final String owner;
+		private final boolean observeUsage;
 		private LmdbQueryMemoryManager.Reservation reservation;
+		private long peakBytes;
 		private boolean closed;
 
-		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger) {
+		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger, boolean completedResult, String owner) {
 			this.ledger = ledger;
+			this.completedResult = completedResult;
+			this.owner = owner;
+			this.observeUsage = ledger != null && USAGE.isEnabled();
 		}
 
 		public static AggregateMemory forLedger(LmdbQueryMemoryManager.QueryLedger ledger) {
-			return new AggregateMemory(ledger);
+			return forLedger(ledger, "aggregate");
+		}
+
+		@InternalUseOnly
+		public static AggregateMemory forLedger(LmdbQueryMemoryManager.QueryLedger ledger, String owner) {
+			return new AggregateMemory(ledger, false, owner);
+		}
+
+		@InternalUseOnly
+		public static AggregateMemory forCompletedResult(LmdbQueryMemoryManager.QueryLedger ledger) {
+			return new AggregateMemory(ledger, true, "completed-result");
+		}
+
+		@InternalUseOnly
+		public long regularBudgetBytes() {
+			return ledger == null ? Long.MAX_VALUE : ledger.maxBytes();
 		}
 
 		@Override
@@ -117,11 +160,33 @@ public final class KernelRuntime {
 			if (reservation != null && reservation.bytes() == 0L) {
 				reservation = null;
 			}
+			boolean admitted;
 			if (reservation == null) {
-				reservation = ledger.reserve(bytes, null);
-				return reservation != null;
+				reservation = completedResult ? ledger.reserveCompletedResult(bytes) : ledger.reserve(bytes, null);
+				admitted = reservation != null;
+			} else {
+				admitted = reservation.tryGrow(bytes);
 			}
-			return reservation.tryGrow(bytes);
+			if (admitted) {
+				if (observeUsage) {
+					peakBytes = Math.max(peakBytes, reservation.bytes());
+				}
+			} else {
+				recordRefusal(bytes);
+			}
+			return admitted;
+		}
+
+		private void recordRefusal(long bytes) {
+			AggregateMemoryRefusal event = new AggregateMemoryRefusal();
+			if (event.isEnabled()) {
+				event.owner = owner;
+				event.requestedBytes = bytes;
+				event.ownerBytes = reservation == null ? 0L : reservation.bytes();
+				event.queryBytes = ledger.usedBytes();
+				event.regularRemainingBytes = ledger.regularRemainingBytes();
+				event.commit();
+			}
 		}
 
 		@Override
@@ -145,10 +210,44 @@ public final class KernelRuntime {
 			closed = true;
 			LmdbQueryMemoryManager.Reservation owned = reservation;
 			reservation = null;
-			if (owned != null) {
-				owned.close();
+			try {
+				if (peakBytes != 0L) {
+					AggregateMemoryUsage event = new AggregateMemoryUsage();
+					event.owner = owner;
+					event.liveBytes = owned == null ? 0L : owned.bytes();
+					event.peakBytes = peakBytes;
+					event.commit();
+				}
+			} finally {
+				if (owned != null) {
+					owned.close();
+				}
 			}
 		}
+	}
+
+	@Name("org.eclipse.rdf4j.lmdb.NativeAggregateMemoryUsage")
+	@Label("LMDB native aggregate memory usage")
+	@Category({ "RDF4J", "LMDB" })
+	@StackTrace(false)
+	@Enabled(false)
+	private static final class AggregateMemoryUsage extends Event {
+		public String owner;
+		public long liveBytes;
+		public long peakBytes;
+	}
+
+	@Name("org.eclipse.rdf4j.lmdb.NativeAggregateMemoryRefusal")
+	@Label("LMDB native aggregate memory refusal")
+	@Category({ "RDF4J", "LMDB" })
+	@StackTrace(false)
+	@Enabled(false)
+	private static final class AggregateMemoryRefusal extends Event {
+		public String owner;
+		public long requestedBytes;
+		public long ownerBytes;
+		public long queryBytes;
+		public long regularRemainingBytes;
 	}
 
 	/** Stackless signal used when an optional kernel allocation cannot be admitted. */
@@ -161,13 +260,52 @@ public final class KernelRuntime {
 		}
 	}
 
+	/** A private hash build could not be completed before any of its probe rows were published. */
+	@Experimental
+	public static final class HashBuildRefusedException extends IllegalStateException {
+		private static final long serialVersionUID = 1L;
+
+		HashBuildRefusedException(String message) {
+			super(message);
+		}
+	}
+
+	/** Covers one serial kernel hash table using its existing preflight reservation. */
+	@Experimental
+	public static final class HashBuildMemory {
+		private final LmdbQueryMemoryManager.Reservation reservation;
+
+		public HashBuildMemory(LmdbQueryMemoryManager.Reservation reservation) {
+			this.reservation = Objects.requireNonNull(reservation);
+		}
+
+		void cover(long bytes) {
+			long reserved = reservation.bytes();
+			if (bytes > reserved && !reservation.tryGrow(bytes - reserved)) {
+				throw new HashBuildRefusedException("kernel hash build exceeded its memory reservation");
+			}
+		}
+	}
+
 	/** Closes all resources without letting one failed release skip subsequent releases. */
 	public static Throwable closeResource(AutoCloseable resource, Throwable failure) {
+		return closeResource(resource, failure, null);
+	}
+
+	/**
+	 * Closes a resource and reports its retained cleanup contribution to an owner before returning or rethrowing it.
+	 */
+	public static Throwable closeResource(AutoCloseable resource, Throwable failure,
+			Consumer<Throwable> closeFailureObserver) {
 		if (resource != null) {
 			try {
 				resource.close();
 			} catch (Throwable cleanup) {
-				return retainCloseFailure(failure, cleanup);
+				Throwable retained = retainCloseFailure(failure, cleanup);
+				if (closeFailureObserver != null) {
+					closeFailureObserver.accept(retained == failure ? cleanup : retained);
+				}
+				return retained;
 			}
 		}
 		return failure;
@@ -257,7 +395,7 @@ public final class KernelRuntime {
 
 	private static boolean isSuppressionDisabledControl(Throwable problem) {
 		return problem instanceof KernelCancelledException || problem == KernelQueryCancelledException.INSTANCE
-				|| problem instanceof KernelPeerCancelledException;
+				|| problem instanceof KernelPeerCancelledException || problem instanceof SuppressionDisabledControl;
 	}
 
 	private static boolean isControlWrapper(Throwable problem) {
@@ -359,7 +497,9 @@ public final class KernelRuntime {
 
 	private static boolean isControlSignal(Throwable problem) {
 		return problem instanceof KernelCancelledException || problem instanceof KernelQueryCancelledException
-				|| problem instanceof KernelPeerCancelledException || problem instanceof AllocationDeniedException;
+				|| problem instanceof KernelPeerCancelledException || problem instanceof AllocationDeniedException
+				|| problem instanceof HashBuildRefusedException
+				|| problem instanceof SuppressionDisabledControl;
 	}
 
 	public static void rethrowCloseFailure(Throwable failure) {
@@ -387,6 +527,13 @@ public final class KernelRuntime {
 		throw new IllegalStateException("kernel resource close failed", failure);
 	}
 
+	/** Rethrows a changed close outcome or a real cleanup failure retained on the unchanged primary control. */
+	public static void rethrowCloseFailureIfNotPrimary(Throwable failure, Throwable primary) {
+		if (failure != null && (failure != primary || realFailureAttachedToControl(failure) != null)) {
+			rethrowCloseFailure(failure);
+		}
+	}
+
 	/** An exceptional fill cannot be resumed; drain owned cursors, preserving the evaluation failure. */
 	public static void closeAfterFailure(JaninoKernel kernel, Throwable primary) {
 		Throwable failure = primary;
@@ -397,33 +544,31 @@ public final class KernelRuntime {
 				failure = retainCloseFailure(failure, cleanup);
 			}
 		}
-		if (primary == null || failure != primary || realFailureAttachedToControl(failure) != null) {
-			rethrowCloseFailure(failure);
-		}
+		rethrowCloseFailureIfNotPrimary(failure, primary);
 	}
 
 	/** Releases an activation-local owner without replacing a primary evaluation failure. */
 	public static void closeCursor(AutoCloseable cursor, Throwable primary) {
-		Throwable failure = closeResource(cursor, primary);
-		if (primary == null || failure != primary || realFailureAttachedToControl(failure) != null) {
-			rethrowCloseFailure(failure);
-		}
+		closeCursor(cursor, primary, null);
+	}
+
+	/** Releases an activation-local owner and reports retained cleanup failures before they escape. */
+	public static void closeCursor(AutoCloseable cursor, Throwable primary,
+			Consumer<Throwable> closeFailureObserver) {
+		Throwable failure = closeResource(cursor, primary, closeFailureObserver);
+		rethrowCloseFailureIfNotPrimary(failure, primary);
 	}
 
 	/** Close a scoped scan while preserving a primary evaluation failure. No per-row allocation or dispatch. */
 	public static void closeScanCursor(KernelQuadCursor cursor, Throwable primary) {
 		Throwable failure = closeResource(cursor, primary);
-		if (primary == null || failure != primary || realFailureAttachedToControl(failure) != null) {
-			rethrowCloseFailure(failure);
-		}
+		rethrowCloseFailureIfNotPrimary(failure, primary);
 	}
 
 	/** The plan-cursor equivalent of {@link #closeScanCursor}. */
 	public static void closePlanCursor(KernelPlan.Cursor cursor, Throwable primary) {
 		Throwable failure = closeResource(cursor, primary);
-		if (primary == null || failure != primary || realFailureAttachedToControl(failure) != null) {
-			rethrowCloseFailure(failure);
-		}
+		rethrowCloseFailureIfNotPrimary(failure, primary);
 	}
 
 	/**
@@ -580,14 +725,13 @@ public final class KernelRuntime {
 		return checkedAdd(16L, checkedMultiply(elements, elementBytes, memory), memory);
 	}
 
-	private static int checkedArrayLength(long elements, MemoryAccount memory) {
+	private static void checkArrayLength(long elements, MemoryAccount memory) {
 		if (elements < 0L || elements > Integer.MAX_VALUE) {
 			if (memory != null) {
 				throw new AllocationDeniedException();
 			}
 			throw new ArithmeticException("array length overflow");
 		}
-		return (int) elements;
 	}
 
 	/**
@@ -729,6 +873,7 @@ public final class KernelRuntime {
 		private final int keyWidth;
 		private final int payloadWidth;
 		private final int maxRows;
+		private final HashBuildMemory memory;
 		private long[] keys;
 		/** Full hash in the low word, head payload ordinal + 1 in the high word; zero is empty. */
 		private long[] entries;
@@ -740,13 +885,19 @@ public final class KernelRuntime {
 		private int distinctKeys;
 
 		public LongRowMap(int keyWidth, int payloadWidth, int maxRows) {
+			this(keyWidth, payloadWidth, maxRows, null);
+		}
+
+		public LongRowMap(int keyWidth, int payloadWidth, int maxRows, HashBuildMemory memory) {
 			if (keyWidth < 0 || payloadWidth < 0 || maxRows < 0) {
 				throw new IllegalArgumentException("negative hash build dimension");
 			}
 			this.keyWidth = keyWidth;
 			this.payloadWidth = payloadWidth;
 			this.maxRows = maxRows;
+			this.memory = memory;
 			int capacity = 32;
+			cover(capacity, capacity);
 			this.keys = new long[Math.multiplyExact(keyWidth, capacity)];
 			this.entries = new long[capacity];
 			this.controls = new byte[capacity];
@@ -758,7 +909,7 @@ public final class KernelRuntime {
 		/** Inserts one build row; duplicate keys chain. Aborts the kernel when the build exceeds its row cap. */
 		public void add(long[] key, long[] payload) {
 			if (payloadCount >= maxRows) {
-				throw new IllegalStateException("kernel hash build exceeded its row cap of " + maxRows);
+				throw new HashBuildRefusedException("kernel hash build exceeded its row cap of " + maxRows);
 			}
 			int hash = hash(key);
 			int bucket = find(key, hash);
@@ -886,6 +1037,7 @@ public final class KernelRuntime {
 
 		private void growBuckets() {
 			int capacity = Math.multiplyExact(entries.length, 2);
+			cover(capacity, next.length);
 			long[] newKeys = new long[Math.multiplyExact(keyWidth, capacity)];
 			long[] newEntries = new long[capacity];
 			byte[] newControls = new byte[capacity];
@@ -913,11 +1065,20 @@ public final class KernelRuntime {
 
 		private void growPayloads() {
 			int capacity = Math.multiplyExact(next.length, 2);
+			cover(entries.length, capacity);
 			long[] newPayloads = payloadWidth == 0 ? payloads
 					: java.util.Arrays.copyOf(payloads, Math.multiplyExact(payloadWidth, capacity));
 			int[] newNext = java.util.Arrays.copyOf(next, capacity);
 			payloads = newPayloads;
 			next = newNext;
+		}
+
+		private void cover(int buckets, int payloadRows) {
+			if (memory != null) {
+				long bucketBytes = Math.multiplyExact((long) buckets, 8L * keyWidth + 8L + 1L + 4L);
+				long payloadBytes = Math.multiplyExact((long) payloadRows, 8L * payloadWidth + 4L);
+				memory.cover(Math.addExact(bucketBytes, payloadBytes));
+			}
 		}
 	}
 
@@ -1454,7 +1615,7 @@ public final class KernelRuntime {
 
 	/** Primitive insertion-ordered pair-to-count map used by structural type-matrix terminals. */
 	@Experimental
-	public static final class LongPairCounts {
+	public static final class LongPairCounts implements AutoCloseable {
 		private long[] firstKeys;
 		private long[] secondKeys;
 		private int[] ordinals;
@@ -1466,10 +1627,18 @@ public final class KernelRuntime {
 		private int threshold;
 		private int size;
 		private int lastSlot = -1;
+		private final MemoryAccount memory;
+		private long retained;
 
 		public LongPairCounts(int expected) {
+			this(expected, null);
+		}
+
+		public LongPairCounts(int expected, MemoryAccount memory) {
+			this.memory = memory;
 			int orderedCapacity = Math.max(4, expected);
 			int tableCapacity = tableSizeFor(Math.max(2, expected));
+			reserve(64L + tableBytes(tableCapacity) + orderedBytes(orderedCapacity));
 			firstKeys = new long[tableCapacity];
 			secondKeys = new long[tableCapacity];
 			ordinals = new int[tableCapacity];
@@ -1493,10 +1662,13 @@ public final class KernelRuntime {
 			int slot = findSlot(left, right);
 			if (!used[slot]) {
 				if (size == orderedFirst.length) {
-					int capacity = orderedFirst.length << 1;
+					int previous = orderedFirst.length;
+					int capacity = Math.multiplyExact(previous, 2);
+					reserve(orderedBytes(capacity));
 					orderedFirst = java.util.Arrays.copyOf(orderedFirst, capacity);
 					orderedSecond = java.util.Arrays.copyOf(orderedSecond, capacity);
 					orderedCounts = java.util.Arrays.copyOf(orderedCounts, capacity);
+					release(orderedBytes(previous));
 				}
 				used[slot] = true;
 				firstKeys[slot] = left;
@@ -1544,7 +1716,8 @@ public final class KernelRuntime {
 			long[] oldSecond = secondKeys;
 			int[] oldOrdinals = ordinals;
 			boolean[] oldUsed = used;
-			int capacity = oldFirst.length << 1;
+			int capacity = Math.multiplyExact(oldFirst.length, 2);
+			reserve(tableBytes(capacity));
 			firstKeys = new long[capacity];
 			secondKeys = new long[capacity];
 			ordinals = new int[capacity];
@@ -1562,6 +1735,41 @@ public final class KernelRuntime {
 				secondKeys[slot] = oldSecond[old];
 				ordinals[slot] = oldOrdinals[old];
 			}
+			release(tableBytes(oldFirst.length));
+		}
+
+		public void reset() {
+			Arrays.fill(used, false);
+			Arrays.fill(orderedCounts, 0, size, 0L);
+			size = 0;
+			lastSlot = -1;
+		}
+
+		private static long tableBytes(int capacity) {
+			return 64L + 21L * capacity;
+		}
+
+		private static long orderedBytes(int capacity) {
+			return 48L + 24L * capacity;
+		}
+
+		private void reserve(long bytes) {
+			if (memory != null) {
+				memory.reserve(bytes);
+				retained += bytes;
+			}
+		}
+
+		private void release(long bytes) {
+			if (memory != null) {
+				memory.release(bytes);
+				retained -= bytes;
+			}
+		}
+
+		@Override
+		public void close() {
+			release(retained);
 		}
 
 		private static long mix(long value) {
@@ -1573,9 +1781,173 @@ public final class KernelRuntime {
 		}
 	}
 
+	/** Fixed-stride storage addressed by row ordinal. A row occupies one block and never spans two. */
+	@InternalUseOnly
+	public static final class PackedRowBlocks {
+		private static final int BLOCK_LONGS = 1 << 15;
+		private static final long OBJECT_BYTES = 64L;
+		private final int width;
+		private final int blockShift;
+		private final int blockMask;
+		private final int blockLength;
+		private final MemoryAccount memory;
+		private final Runnable cancellationPoll;
+		private long[][] blocks;
+		private long accountedBytes;
+
+		/** Allocates row blocks on demand, starting with up to four rows. */
+		public PackedRowBlocks(int width) {
+			this(width, 0, null, null, 0L);
+		}
+
+		/** The caller has already reserved {@code initialBytes} when an account is present. */
+		private PackedRowBlocks(int width, int initialRows, MemoryAccount memory, Runnable cancellationPoll,
+				long initialBytes) {
+			if (width < 1) {
+				throw new IllegalArgumentException("width must be positive: " + width);
+			}
+			this.width = width;
+			int rowsPerBlock = rowsPerBlock(width);
+			this.blockShift = Integer.numberOfTrailingZeros(rowsPerBlock);
+			this.blockMask = rowsPerBlock - 1;
+			this.blockLength = rowsPerBlock * width;
+			this.memory = memory;
+			this.cancellationPoll = cancellationPoll;
+			this.accountedBytes = initialBytes;
+			int blockCount = blockCount(initialRows, blockShift);
+			blocks = new long[Math.max(1, blockCount)][];
+			for (int i = 0, remaining = initialRows; i < blockCount; i++) {
+				if (i != 0) {
+					checkCancellation(cancellationPoll);
+				}
+				int blockRows = Math.min(remaining, rowsPerBlock);
+				blocks[i] = new long[blockRows * width];
+				remaining -= blockRows;
+			}
+		}
+
+		private static long initialBytes(int width, int initialRows, MemoryAccount memory) {
+			int blockCount = blockCount(initialRows, Integer.numberOfTrailingZeros(rowsPerBlock(width)));
+			long elements = checkedMultiply((long) initialRows, width, memory);
+			checkArrayLength(elements, memory);
+			long rowBytes = checkedAdd(checkedMultiply(blockCount, 16L, memory),
+					checkedMultiply(elements, Long.BYTES, memory), memory);
+			return checkedAdd(OBJECT_BYTES + checkedArrayBytes(Math.max(1, blockCount), Long.BYTES, memory), rowBytes,
+					memory);
+		}
+
+		private static int rowsPerBlock(int width) {
+			return Integer.highestOneBit(Math.max(1, BLOCK_LONGS / width));
+		}
+
+		private static int blockCount(int rows, int shift) {
+			return rows == 0 ? 0 : ((rows - 1) >>> shift) + 1;
+		}
+
+		/** Copies an input row into the next sequential slot, starting at zero after a reset. */
+		public void append(int ordinal, long[] input, int inputOffset) {
+			int blockIndex = ordinal >>> blockShift;
+			int offset = offset(ordinal);
+			long[] block = blockIndex < blocks.length ? blocks[blockIndex] : null;
+			if (block == null || offset == block.length) {
+				block = grow(blockIndex, block);
+			}
+			System.arraycopy(input, inputOffset, block, offset, width);
+		}
+
+		/** Compares the row to a normalized key without allocating or consulting RDF term semantics. */
+		public boolean matches(int ordinal, long[] key) {
+			int start = offset(ordinal);
+			return Arrays.equals(block(ordinal), start, start + width, key, 0, width);
+		}
+
+		private long[] block(int ordinal) {
+			return blocks[ordinal >>> blockShift];
+		}
+
+		private int offset(int ordinal) {
+			return (ordinal & blockMask) * width;
+		}
+
+		/** Drops blocks after a DISTINCT partition, retaining the first block and, where small enough, one spare. */
+		public void releasePartitionBlocks(int rows) {
+			assert memory == null;
+			int usedBlocks = blockCount(rows, blockShift);
+			if (usedBlocks > 1) {
+				int firstReleasedBlock = blockLength <= BLOCK_LONGS ? 2 : 1;
+				Arrays.fill(blocks, firstReleasedBlock, usedBlocks, null);
+			} else if (blocks.length > 1) {
+				blocks[1] = null;
+			}
+		}
+
+		private long[] grow(int blockIndex, long[] previous) {
+			checkCancellation(cancellationPoll);
+			long[][] directory = blocks;
+			boolean growDirectory = blockIndex == directory.length;
+			int capacity = growDirectory ? checkedDoubleCapacity(directory.length) : directory.length;
+			int length;
+			if (previous != null) {
+				length = (int) Math.min(blockLength, 2L * previous.length);
+			} else {
+				length = blockIndex == 0 ? (int) Math.min(4L * width, blockLength) : blockLength;
+			}
+			long reserved = 0L;
+			long released = 0L;
+			long retained = accountedBytes;
+			if (memory != null) {
+				reserved = checkedArrayBytes(length, Long.BYTES, memory);
+				released = previous == null ? 0L : checkedArrayBytes(previous.length, Long.BYTES, memory);
+				if (growDirectory) {
+					reserved += checkedArrayBytes(capacity, Long.BYTES, memory);
+					released += checkedArrayBytes(directory.length, Long.BYTES, memory);
+				}
+				retained = checkedAdd(accountedBytes, reserved - released, memory);
+				memory.reserve(reserved);
+			}
+			long[] replacement;
+			try {
+				replacement = new long[length];
+				if (previous != null) {
+					copyForGrowth(previous, replacement, previous.length);
+				}
+				if (growDirectory) {
+					directory = new long[capacity][];
+					copyForGrowth(blocks, directory, blocks.length);
+				}
+				checkCancellation(cancellationPoll);
+			} catch (RuntimeException | Error problem) {
+				if (memory != null) {
+					memory.release(reserved);
+				}
+				throw problem;
+			}
+			directory[blockIndex] = replacement;
+			blocks = directory;
+			accountedBytes = retained;
+			if (memory != null && released > 0L) {
+				memory.release(released);
+			}
+			return replacement;
+		}
+
+		private void copyForGrowth(Object source, Object destination, int length) {
+			if (cancellationPoll == null) {
+				System.arraycopy(source, 0, destination, 0, length);
+				return;
+			}
+			for (int from = 0; from < length;) {
+				checkCancellation(cancellationPoll);
+				int count = Math.min(1_024, length - from);
+				System.arraycopy(source, from, destination, from, count);
+				from += count;
+			}
+		}
+	}
+
 	/**
-	 * Interns fixed-stride packed rows (used for DISTINCT and for multi-column group keys). Rows are stored
-	 * contiguously in insertion order; an open-addressing index maps row content to its ordinal.
+	 * Interns fixed-stride packed rows for DISTINCT and multi-column group keys. An open-addressing index maps row
+	 * content to its ordinal in insertion order.
 	 */
 	@Experimental
 	public static final class RowSet implements AutoCloseable {
@@ -1585,13 +1957,11 @@ public final class KernelRuntime {
 		private KernelHooks semantics;
 		private MemoryAccount memory;
 		private final Runnable cancellationPoll;
-		private long[] rows;
+		private PackedRowBlocks rows;
 		private int count;
 		private int[] table;
 		private int mask;
 		private int threshold;
-		private long accountedBytes;
-		private long rowBytes;
 		private long tableBytes;
 		private boolean closed;
 
@@ -1631,16 +2001,14 @@ public final class KernelRuntime {
 			this.cancellationPoll = cancellationPoll;
 			int capacity = tableSizeFor(Math.max(expectedRows, 2));
 			int rowCapacity = Math.max(expectedRows, 4);
-			long rowElements = checkedMultiply((long) rowCapacity, stride, memory);
-			int rowLength = checkedArrayLength(rowElements, memory);
-			long newRowBytes = checkedArrayBytes(rowElements, Long.BYTES, memory);
+			long newRowBytes = PackedRowBlocks.initialBytes(stride, rowCapacity, memory);
 			long newTableBytes = checkedArrayBytes(capacity, Integer.BYTES, memory);
 			long bytes = checkedAdd(ROW_SET_OBJECT_BYTES, checkedAdd(newRowBytes, newTableBytes, memory), memory);
 			if (memory != null) {
 				memory.reserve(bytes);
 			}
 			try {
-				rows = new long[rowLength];
+				rows = new PackedRowBlocks(stride, rowCapacity, memory, cancellationPoll, newRowBytes);
 				table = new int[capacity];
 			} catch (RuntimeException | Error problem) {
 				if (memory != null) {
@@ -1648,11 +2016,9 @@ public final class KernelRuntime {
 				}
 				throw problem;
 			}
-			java.util.Arrays.fill(table, -1);
+			Arrays.fill(table, -1);
 			mask = capacity - 1;
 			threshold = capacity - (capacity >> 2);
-			accountedBytes = bytes;
-			rowBytes = newRowBytes;
 			tableBytes = newTableBytes;
 		}
 
@@ -1666,9 +2032,8 @@ public final class KernelRuntime {
 				pollCancellation(cancellationPoll, ++ticks);
 				int ordinal = table[slot];
 				if (ordinal < 0) {
-					// Stage replacements before publishing the new row or table entry. A refused growth therefore
-					// leaves
-					// this set without a half-inserted grouping key.
+					// Stage replacements before publishing the row or index entry so refusal leaves existing keys
+					// valid.
 					if ((long) count + 1L >= threshold) {
 						growTable();
 						slot = hash(buf, offset) & mask;
@@ -1677,10 +2042,8 @@ public final class KernelRuntime {
 							slot = slot + 1 & mask;
 						}
 					}
-					if ((long) count + 1L > rows.length / stride) {
-						growRows();
-					}
-					int fresh = append(buf, offset);
+					rows.append(count, buf, offset);
+					int fresh = count++;
 					table[slot] = fresh;
 					return fresh;
 				}
@@ -1714,19 +2077,15 @@ public final class KernelRuntime {
 
 		public long value(int ordinal, int column) {
 			checkOpen();
-			return rows[ordinal * stride + column];
-		}
-
-		private int append(long[] buf, int offset) {
-			System.arraycopy(buf, offset, rows, count * stride, stride);
-			return count++;
+			return rows.block(ordinal)[rows.offset(ordinal) + column];
 		}
 
 		private boolean rowEquals(int ordinal, long[] buf, int offset) {
-			int base = ordinal * stride;
+			long[] block = rows.block(ordinal);
+			int base = rows.offset(ordinal);
 			for (int i = 0; i < stride; i++) {
 				pollCancellation(cancellationPoll, i);
-				long stored = rows[base + i];
+				long stored = block[base + i];
 				long candidate = buf[offset + i];
 				if (stored != candidate && (semantics == null || !semantics.sameRdfTerm(stored, candidate))) {
 					return false;
@@ -1760,7 +2119,7 @@ public final class KernelRuntime {
 				int ticks = 0;
 				for (int ordinal = 0; ordinal < count; ordinal++) {
 					pollCancellation(cancellationPoll, ++ticks);
-					int slot = hash(rows, ordinal * stride) & replacementMask;
+					int slot = hash(rows.block(ordinal), rows.offset(ordinal)) & replacementMask;
 					while (replacement[slot] >= 0) {
 						pollCancellation(cancellationPoll, ++ticks);
 						slot = slot + 1 & replacementMask;
@@ -1780,39 +2139,7 @@ public final class KernelRuntime {
 			if (memory != null) {
 				memory.release(tableBytes);
 			}
-			accountedBytes = checkedAdd(accountedBytes, replacementBytes - tableBytes, memory);
 			tableBytes = replacementBytes;
-		}
-
-		private void growRows() {
-			checkCancellation(cancellationPoll);
-			int capacity = checkedDoubleCapacity(rows.length);
-			long replacementBytes = checkedArrayBytes(capacity, Long.BYTES, memory);
-			if (memory != null) {
-				memory.reserve(replacementBytes);
-			}
-			long[] replacement;
-			try {
-				replacement = new long[capacity];
-				for (int from = 0; from < rows.length;) {
-					checkCancellation(cancellationPoll);
-					int length = Math.min(1_024, rows.length - from);
-					System.arraycopy(rows, from, replacement, from, length);
-					from += length;
-				}
-				checkCancellation(cancellationPoll);
-			} catch (RuntimeException | Error problem) {
-				if (memory != null) {
-					memory.release(replacementBytes);
-				}
-				throw problem;
-			}
-			rows = replacement;
-			if (memory != null) {
-				memory.release(rowBytes);
-			}
-			accountedBytes = checkedAdd(accountedBytes, replacementBytes - rowBytes, memory);
-			rowBytes = replacementBytes;
 		}
 
 		private void fillEmpty(int[] destination) {
@@ -1831,13 +2158,11 @@ public final class KernelRuntime {
 			}
 			closed = true;
 			MemoryAccount owner = memory;
-			long bytes = accountedBytes;
+			long bytes = owner == null ? 0L : checkedAdd(ROW_SET_OBJECT_BYTES + tableBytes, rows.accountedBytes, owner);
 			rows = null;
 			table = null;
 			semantics = null;
 			memory = null;
-			accountedBytes = 0L;
-			rowBytes = 0L;
 			tableBytes = 0L;
 			if (owner != null && bytes > 0L) {
 				owner.release(bytes);
@@ -1891,8 +2216,8 @@ public final class KernelRuntime {
 	}
 
 	/**
-	 * Keeps only the first {@code limit} rows of the sorted order (bounded-heap selection), leaves them sorted at the
-	 * front of {@code rows}, and returns the retained row count.
+	 * Keeps only the first {@code limit} rows of the stable sorted order, leaves them sorted at the front of
+	 * {@code rows}, and returns the retained row count.
 	 */
 	public static int topKRows(long[] rows, int rowCount, int stride, int[] keyColumns, boolean[] descending,
 			KernelHooks hooks, int limit) {
@@ -1999,7 +2324,8 @@ public final class KernelRuntime {
 				return cmp;
 			}
 		}
-		return 0;
+		// A later equal-key row must be evicted before an earlier one at the top-K boundary.
+		return Integer.compare(leftRow, rightRow);
 	}
 
 	private static void siftDown(int[] heap, int slot, int heapSize, long[] rows, int stride, int[] keyColumns,

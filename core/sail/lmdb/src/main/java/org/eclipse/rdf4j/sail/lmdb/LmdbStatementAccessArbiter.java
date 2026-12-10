@@ -15,6 +15,7 @@ import java.io.IOException;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** Fixed-size, two-arm statement-access arbitration with adjacency as the structural preference. */
 final class LmdbStatementAccessArbiter {
@@ -122,9 +123,33 @@ final class LmdbStatementAccessArbiter {
 				adjacency);
 	}
 
+	/** Records actual source work without teaching the arbiter from a route that did not arbitrate. */
+	static RecordIterator observed(RecordIterator iterator, AdjacencyAccessObserver observer, boolean adjacency) {
+		return observer == null ? iterator
+				: new MeasuredRecordIterator(iterator, null, 0L, 0, 0L, Double.NaN, observer, adjacency);
+	}
+
+	/** The physical reporter of a newly opened cursor, including after the measurement wrapper closes. */
+	static RecordIterator physicalSource(RecordIterator iterator) {
+		return iterator instanceof MeasuredRecordIterator measured ? measured.delegate : iterator;
+	}
+
+	/** Consume one fully bound SPO match, keeping both the adjacency range shortcut and access measurements. */
+	static boolean nextBoundMatch(RecordIterator iterator) {
+		if (iterator instanceof MeasuredRecordIterator measured) {
+			return measured.nextBoundMatch();
+		}
+		return iterator instanceof LmdbDirectAdjacencyIterator direct ? direct.nextBoundMatch()
+				: iterator.next() != null;
+	}
+
 	/** Probe-owned measurement wrapper that preserves iterator reuse across repeated retained-probe opens. */
 	static final class ReusableMeasurement {
 		private final MeasuredRecordIterator measured = new MeasuredRecordIterator();
+
+		RecordIterator observe(RecordIterator iterator, AdjacencyAccessObserver observer, boolean adjacency) {
+			return observer == null ? iterator : wrap(iterator, null, 0L, 0, 0L, Double.NaN, observer, adjacency);
+		}
 
 		RecordIterator wrap(RecordIterator iterator, RuntimeEvidence evidence, int variantKey,
 				long openNanos, double estimatedWork) {
@@ -272,7 +297,9 @@ final class LmdbStatementAccessArbiter {
 	}
 
 	private static final class MeasuredRecordIterator implements RecordIterator {
-		private RecordIterator delegate;
+		private volatile RecordIterator delegate;
+		private long delegateGeneration;
+		private final RecordCursorCancellation selection = new RecordCursorCancellation();
 		private RuntimeEvidence evidence;
 		private long regime;
 		private int variantKey;
@@ -296,7 +323,6 @@ final class LmdbStatementAccessArbiter {
 			if (this.delegate != null) {
 				throw new IllegalStateException("measurement iterator is still open");
 			}
-			this.delegate = delegate;
 			this.evidence = evidence;
 			this.regime = regime;
 			this.variantKey = variantKey;
@@ -306,6 +332,26 @@ final class LmdbStatementAccessArbiter {
 			this.exhausted = false;
 			this.observer = observer;
 			this.adjacency = adjacency;
+			this.delegateGeneration = delegate.cancellationGeneration();
+			this.delegate = delegate;
+			selection.open();
+		}
+
+		@Override
+		public boolean requestCancellation() {
+			return requestCancellation(selection.generation());
+		}
+
+		@Override
+		public long cancellationGeneration() {
+			return selection.generation();
+		}
+
+		@Override
+		public boolean requestCancellation(long generation) {
+			RecordIterator current = delegate;
+			long childSelection = delegateGeneration;
+			return selection.isActive(generation) && RecordIterator.forwardCancellation(current, childSelection);
 		}
 
 		@Override
@@ -313,18 +359,41 @@ final class LmdbStatementAccessArbiter {
 			if (delegate == null) {
 				return null;
 			}
-			long started = System.nanoTime();
+			long started = startTiming();
 			try {
 				long[] row = delegate.next();
-				if (row == null) {
-					exhausted = true;
-				} else {
-					rows++;
-				}
+				recordPull(row != null, started);
 				return row;
-			} finally {
-				activeNanos += System.nanoTime() - started;
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
 			}
+		}
+
+		private boolean nextBoundMatch() {
+			if (!(delegate instanceof LmdbDirectAdjacencyIterator direct)) {
+				return next() != null;
+			}
+			long started = startTiming();
+			try {
+				boolean matched = direct.nextBoundMatch();
+				recordPull(matched, started);
+				return matched;
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
+			}
+		}
+
+		private void recordPull(boolean matched, long started) {
+			if (matched) {
+				rows++;
+			} else {
+				exhausted = true;
+			}
+			finishTiming(started);
 		}
 
 		@Override
@@ -332,16 +401,19 @@ final class LmdbStatementAccessArbiter {
 			if (delegate == null) {
 				return 0;
 			}
-			long started = System.nanoTime();
+			long started = startTiming();
 			try {
 				int filled = delegate.fill(buffer, maxRows);
 				rows += filled;
 				if (filled < maxRows) {
 					exhausted = true;
 				}
+				finishTiming(started);
 				return filled;
-			} finally {
-				activeNanos += System.nanoTime() - started;
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
 			}
 		}
 
@@ -350,10 +422,24 @@ final class LmdbStatementAccessArbiter {
 			if (delegate == null) {
 				return false;
 			}
-			long started = System.nanoTime();
+			long started = startTiming();
 			try {
-				return delegate.seekForward(subj, pred, obj, context);
-			} finally {
+				boolean positioned = delegate.seekForward(subj, pred, obj, context);
+				finishTiming(started);
+				return positioned;
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
+			}
+		}
+
+		private long startTiming() {
+			return evidence == null ? 0L : System.nanoTime();
+		}
+
+		private void finishTiming(long started) {
+			if (evidence != null) {
 				activeNanos += System.nanoTime() - started;
 			}
 		}
@@ -380,38 +466,58 @@ final class LmdbStatementAccessArbiter {
 
 		@Override
 		public void close() {
+			selection.close();
 			RecordIterator owned = delegate;
 			delegate = null;
 			if (owned == null) {
 				return;
 			}
-			long scanned = owned.getSourceRowsScannedActual();
-			long matched = owned.getSourceRowsMatchedActual();
-			long filtered = owned.getSourceRowsFilteredActual();
-			long started = System.nanoTime();
+			AdjacencyAccessObserver completedObserver = observer;
+			observer = null;
+			long scanned;
+			long matched;
+			long filtered;
+			try {
+				scanned = owned.getSourceRowsScannedActual();
+				matched = owned.getSourceRowsMatchedActual();
+				filtered = owned.getSourceRowsFilteredActual();
+			} catch (RuntimeException | Error failure) {
+				KernelRuntime.closeCursor(owned, failure);
+				throw failure;
+			}
+
+			long started = startTiming();
 			try {
 				owned.close();
-			} finally {
-				activeNanos += System.nanoTime() - started;
-				long actualScanned = scanned >= 0L ? scanned : rows;
-				long actualMatched = matched >= 0L ? matched : rows;
-				long actualFiltered = filtered >= 0L ? filtered : Math.max(0L, actualScanned - actualMatched);
-				if (exhausted) {
-					// Calibrate the same work units used by choose(). Actual scan counts remain telemetry: using
-					// them here would penalize a selective index whenever the shared cardinality estimate is high,
-					// while an iterator without scan telemetry would be calibrated against the estimate instead.
-					double calibrationWork = Double.isFinite(estimatedWork) && estimatedWork > 0D
-							? Math.max(1D, estimatedWork)
-							: Math.max(1L, actualScanned);
-					evidence.completed(regime, variantKey, activeNanos, calibrationWork);
-				} else {
-					evidence.censored(regime, variantKey);
-				}
-				AdjacencyAccessObserver completedObserver = observer;
-				observer = null;
-				if (completedObserver != null) {
-					completedObserver.measurement(adjacency, actualScanned, actualMatched, actualFiltered, !exhausted);
-				}
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(() -> reportMeasurement(completedObserver, scanned, matched, filtered),
+						failure);
+				throw failure;
+			}
+			finishTiming(started);
+			reportMeasurement(completedObserver, scanned, matched, filtered);
+		}
+
+		private void reportMeasurement(AdjacencyAccessObserver completedObserver, long scanned, long matched,
+				long filtered) {
+			long actualScanned = scanned >= 0L ? scanned : rows;
+			long actualMatched = matched >= 0L ? matched : rows;
+			long actualFiltered = filtered >= 0L ? filtered : Math.max(0L, actualScanned - actualMatched);
+			if (evidence != null && exhausted) {
+				// Calibrate the same work units used by choose(). Actual scan counts remain telemetry: using
+				// them here would penalize a selective index whenever the shared cardinality estimate is high,
+				// while an iterator without scan telemetry would be calibrated against the estimate instead.
+				double calibrationWork = Double.isFinite(estimatedWork) && estimatedWork > 0D
+						? Math.max(1D, estimatedWork)
+						: Math.max(1L, actualScanned);
+				evidence.completed(regime, variantKey, activeNanos, calibrationWork);
+			} else if (evidence != null) {
+				evidence.censored(regime, variantKey);
+			}
+			if (completedObserver != null) {
+				completedObserver.measurement(adjacency, actualScanned, actualMatched, actualFiltered, !exhausted,
+						scanned >= 0L);
 			}
 		}
 	}

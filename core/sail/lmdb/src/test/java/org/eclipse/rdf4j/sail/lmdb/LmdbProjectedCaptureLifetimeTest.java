@@ -19,49 +19,159 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The live connection wrapper owns source handles through capture, even when its public result is closed. */
 @Timeout(30)
 class LmdbProjectedCaptureLifetimeTest {
 
-	@Test
-	void resultCloseDefersNativeSourceRetirementUntilCurrentRowCaptureCompletes(@TempDir Path directory)
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void consecutiveRowsAvoidSharedLookupForUnchangedProjectedLeaf(boolean includeInferred, @TempDir Path directory) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true);
+		var store = new ObservedStore(directory.toFile(), config);
+		var repository = new SailRepository(store);
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:capture:p");
+		var repeated = vf.createIRI("urn:capture:shared");
+		try {
+			try (var writer = repository.getConnection()) {
+				for (int i = 0; i < 3; i++) {
+					writer.add(vf.createIRI("urn:capture:s:" + i), predicate, repeated);
+				}
+			}
+			var query = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+					"SELECT ?s ?value WHERE { ?s <urn:capture:p> ?value }", null);
+			try (var connection = store.getConnection();
+					var rows = connection.evaluate(query.getTupleExpr(), null, EmptyBindingSet.getInstance(),
+							includeInferred)) {
+				store.values.armed = true;
+				var first = assertInstanceOf(NativeProjectedBindingSet.class, rows.next());
+				var second = assertInstanceOf(NativeProjectedBindingSet.class, rows.next());
+				assertEquals(repeated, first.getValue("value"));
+				assertEquals(repeated, second.getValue("value"));
+				assertEquals(3, store.values.captures.get(), "two subjects and one shared leaf require lookup");
+
+				var secondValue = assertInstanceOf(LmdbIRI.class, second.getValue("value"));
+				secondValue.stringValue();
+				var originalIdentity = secondValue.getInternalIdentity();
+				secondValue.setFromInitializedValue(new LmdbIRI(secondValue.getValueStoreRevision(),
+						"urn:capture:changed"));
+				secondValue.setInternalID(originalIdentity.id(), originalIdentity.revision());
+				var third = assertInstanceOf(NativeProjectedBindingSet.class, rows.next());
+				assertEquals(repeated, third.getValue("value"));
+				assertEquals(5, store.values.captures.get(), "a mutated leaf must use the shared lookup again");
+				assertFalse(rows.hasNext());
+				assertEquals(3, List.of(first.getValue("s"), second.getValue("s"), third.getValue("s"))
+						.stream()
+						.distinct()
+						.count());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void resultCloseDefersNativeSourceRetirementUntilCurrentRowCaptureCompletes(boolean batchCapture,
+			@TempDir Path directory) throws Exception {
+		long started = System.nanoTime();
+		List<String> phases = new CopyOnWriteArrayList<>();
+		var watchdog = Executors.newSingleThreadScheduledExecutor(task -> {
+			Thread thread = new Thread(task, "lmdb-capture-fixture-watchdog");
+			thread.setDaemon(true);
+			return thread;
+		});
+		ScheduledFuture<?> stalled = null;
+		try {
+			stalled = watchdog.schedule(() -> dumpFixtureDiagnostics(phases, started), 20, TimeUnit.SECONDS);
+			runCaptureScenario(directory, started, phases, batchCapture);
+		} catch (Exception | Error failure) {
+			try {
+				failure.addSuppressed(new AssertionError("Capture fixture phases: " + phases
+						+ "; failure interrupted=" + Thread.currentThread().isInterrupted()));
+				dumpFixtureDiagnostics(phases, started);
+			} catch (Throwable diagnosticFailure) {
+				// Diagnostic allocation or output must never replace the original test failure.
+			}
+			throw failure;
+		} finally {
+			try {
+				if (stalled != null) {
+					stalled.cancel(false);
+				}
+			} catch (Throwable diagnosticFailure) {
+				// Best-effort diagnostic cleanup must not replace the test outcome.
+			} finally {
+				try {
+					watchdog.shutdownNow();
+				} catch (Throwable diagnosticFailure) {
+					// The diagnostic worker is a daemon and must not change the test outcome.
+				}
+			}
+		}
+	}
+
+	private static void runCaptureScenario(Path directory, long started, List<String> phases, boolean batchCapture)
 			throws Exception {
+		recordPhase(directory, started, phases, "seed creation");
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setInlineLiterals(false);
 		var seed = new SailRepository(new LmdbStore(directory.toFile(), config));
 		var vf = SimpleValueFactory.getInstance();
+		recordPhase(directory, started, phases, "seed connection begins");
 		try (var connection = seed.getConnection()) {
+			recordPhase(directory, started, phases, "seed connection opened");
 			for (int i = 0; i < 8; i++) {
 				connection.add(vf.createIRI("urn:capture:s:" + i), vf.createIRI("urn:capture:p"),
 						vf.createLiteral("uninitialized payload " + i));
 			}
+			recordPhase(directory, started, phases, "seed writes complete; closing connection");
 		} finally {
+			recordPhase(directory, started, phases, "seed shutdown begins");
 			seed.shutDown();
+			recordPhase(directory, started, phases, "seed shutdown complete");
 		}
 		var store = new ObservedStore(directory.toFile(), config);
+		recordPhase(directory, started, phases, "observed store reopen begins");
 		store.init();
+		store.values.batchCapture = batchCapture;
+		recordPhase(directory, started, phases, "observed store reopen complete");
 		try (var workers = Executors.newVirtualThreadPerTaskExecutor(); var connection = store.getConnection()) {
 			var query = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
 					"SELECT ?s ?value WHERE { ?s <urn:capture:p> ?value }", null);
 			try (var rows = connection.evaluate(query.getTupleExpr(), null, EmptyBindingSet.getInstance(), false)) {
+				recordPhase(directory, started, phases, "query opened; arming row capture");
+				store.values.pauseFirstCapture = true;
 				store.values.armed = true;
 				var reading = workers.submit(rows::next);
 				try {
@@ -76,6 +186,8 @@ class LmdbProjectedCaptureLifetimeTest {
 				var row = reading.get(10, TimeUnit.SECONDS);
 				assertInstanceOf(NativeProjectedBindingSet.class, row);
 				assertEquals(2, store.values.captures.get(), "closing cannot pull another row speculatively");
+				assertEquals(batchCapture ? 1 : 0, store.values.batchLookupAttempts.get(),
+						"a paused batch must hand off to scalar capture once its value scope closes");
 				for (var binding : row) {
 					assertInstanceOf(ValueStoreRevision.Lazy.class,
 							((LmdbValue) binding.getValue()).getValueStoreRevision());
@@ -88,7 +200,33 @@ class LmdbProjectedCaptureLifetimeTest {
 			}
 		} finally {
 			store.values.releaseCapture.countDown();
+			recordPhase(directory, started, phases, "observed store shutdown begins");
 			store.shutDown();
+			recordPhase(directory, started, phases, "observed store shutdown complete");
+		}
+	}
+
+	private static void dumpFixtureDiagnostics(List<String> phases, long started) {
+		try {
+			System.err.println("Capture fixture diagnostic elapsedMs="
+					+ TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) + " phases: " + phases);
+			Thread.getAllStackTraces()
+					.forEach((thread, stack) -> System.err.println(
+							"Capture fixture thread: " + thread.getName() + " id=" + thread.threadId()
+									+ " state=" + thread.getState() + " interrupted=" + thread.isInterrupted()
+									+ " stack=" + Arrays.toString(stack)));
+		} catch (Throwable diagnosticFailure) {
+			// Thread enumeration or output is best effort, including on an already failing VM.
+		}
+	}
+
+	private static void recordPhase(Path directory, long started, List<String> phases, String phase) {
+		try {
+			phases.add(phase + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+					+ " interrupted=" + Thread.currentThread().isInterrupted()
+					+ " lockDirectoryExists=" + directory.resolve("lock").toFile().exists());
+		} catch (Throwable diagnosticFailure) {
+			// Observing a phase must not prevent fixture cleanup or change its outcome.
 		}
 	}
 
@@ -112,9 +250,13 @@ class LmdbProjectedCaptureLifetimeTest {
 	private static final class CapturingValueStore extends ValueStore {
 		private final CountDownLatch captureEntered = new CountDownLatch(1);
 		private final CountDownLatch releaseCapture = new CountDownLatch(1);
+		private final AtomicBoolean captureStarted = new AtomicBoolean();
 		private final AtomicInteger captures = new AtomicInteger();
+		private final AtomicInteger batchLookupAttempts = new AtomicInteger();
 		private volatile ReadSnapshot capturedSnapshot;
 		private volatile boolean armed;
+		private volatile boolean pauseFirstCapture;
+		private boolean batchCapture = true;
 
 		private CapturingValueStore(File directory, StoreProperties properties, LmdbStoreConfig config)
 				throws IOException {
@@ -122,8 +264,55 @@ class LmdbProjectedCaptureLifetimeTest {
 		}
 
 		@Override
-		LmdbValue getLazyValue(ReadSnapshot snapshot, long id, int positionMask) throws IOException {
-			if (armed && captures.incrementAndGet() == 1) {
+		LmdbValue getLazyValue(ReadSnapshot snapshot, long id, int positionMask, ValueResolutionScope valueScope)
+				throws IOException {
+			observeCapture(snapshot);
+			LmdbValue value = super.getLazyValue(snapshot, id, positionMask, valueScope);
+			recordCapture(value);
+			return value;
+		}
+
+		@Override
+		boolean withProjectedValueAccess(ReadSnapshot snapshot, ValueResolutionScope scope,
+				Predicate<ProjectedValueAccess> capture) throws IOException {
+			return batchCapture && super.withProjectedValueAccess(snapshot, scope,
+					access -> capture.test(new ProjectedValueAccess() {
+						@Override
+						public Object snapshot() {
+							return access.snapshot();
+						}
+
+						@Override
+						public Value lookup(long id, int positionMask, ValueResolutionScope valueScope) {
+							if (armed) {
+								batchLookupAttempts.incrementAndGet();
+							}
+							try {
+								observeCapture(snapshot);
+							} catch (IOException failure) {
+								throw new QueryEvaluationException(failure);
+							}
+							Value value = access.lookup(id, positionMask, valueScope);
+							recordCapture(value);
+							return value;
+						}
+
+						@Override
+						public Value reuse(long id, int positionMask, ValueResolutionScope valueScope, Value supplied,
+								long semanticVersion) {
+							return access.reuse(id, positionMask, valueScope, supplied, semanticVersion);
+						}
+					}));
+		}
+
+		private void recordCapture(Value value) {
+			if (armed && value != null) {
+				captures.incrementAndGet();
+			}
+		}
+
+		private void observeCapture(ReadSnapshot snapshot) throws IOException {
+			if (armed && pauseFirstCapture && captureStarted.compareAndSet(false, true)) {
 				capturedSnapshot = snapshot;
 				captureEntered.countDown();
 				try {
@@ -135,7 +324,6 @@ class LmdbProjectedCaptureLifetimeTest {
 					throw new IOException(interrupted);
 				}
 			}
-			return super.getLazyValue(snapshot, id, positionMask);
 		}
 	}
 }

@@ -21,7 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
@@ -47,19 +50,25 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.AbstractIRI;
 import org.eclipse.rdf4j.model.base.AbstractTripleTerm;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Optional positive lookup reuse must preserve native lifetime and caller callback boundaries. */
 @Timeout(30)
@@ -116,6 +125,90 @@ class SnapshotPositiveLookupLifecycleTest {
 	}
 
 	@Test
+	void captureReusesCanonicalCoreDatatypeIris(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			var capturer = fixture.values.valueCapturer(view.snapshot);
+			Literal string = VF.createLiteral("procurement notice", XSD.STRING);
+			Literal json = VF.createLiteral("{\"status\":\"awarded\"}", RDF.JSON);
+			assertSame(XSD.STRING, string.getDatatype());
+			assertSame(RDF.JSON, json.getDatatype());
+
+			Literal capturedString = assertInstanceOf(Literal.class, capturer.apply(string));
+			Literal capturedJson = assertInstanceOf(Literal.class, capturer.apply(json));
+			assertSame(XSD.STRING, capturedString.getDatatype());
+			assertSame(RDF.JSON, capturedJson.getDatatype());
+			assertEquals(string, capturedString);
+			assertEquals(json, capturedJson);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void captureCarriesKnownCoreDatatypeWithoutLookingUpItsIri(boolean nativeLiteral, @TempDir Path directory)
+			throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3)) {
+			Literal external = VF.createLiteral("7", CoreDatatype.XSD.INT);
+			long id = fixture.store(external);
+			try (DirectView view = new DirectView(fixture.values)) {
+				Literal input = nativeLiteral
+						? new LmdbLiteral(view.snapshot.completedRevision(), "7", CoreDatatype.XSD.INT, id)
+						: external;
+				try (var lookup = mockStatic(CoreDatatype.class, CALLS_REAL_METHODS)) {
+					Literal captured = (Literal) fixture.values.valueReplayCapturer(view.snapshot).apply(input);
+					assertNotSame(input, captured);
+					assertSame(CoreDatatype.XSD.INT, captured.getCoreDatatype());
+					assertSame(XSD.INT, captured.getDatatype());
+					lookup.verify(() -> CoreDatatype.from(XSD.INT), never());
+				}
+			}
+		}
+	}
+
+	@Test
+	void captureRetainsAnExplicitNonCoreDatatype(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			Literal input = VF.createLiteral("payload", OBJECT, CoreDatatype.NONE);
+			try (var lookup = mockStatic(CoreDatatype.class, CALLS_REAL_METHODS)) {
+				Literal captured = (Literal) fixture.values.valueCapturer(view.snapshot).apply(input);
+				assertSame(CoreDatatype.NONE, captured.getCoreDatatype());
+				assertEquals(OBJECT.stringValue(), captured.getDatatype().stringValue());
+				lookup.verifyNoInteractions();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void captureUsesTheCurrentTypeOfAMutableDatatypeIri(boolean initiallyCore, @TempDir Path directory)
+			throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			var datatype = new MutableCaptureIRI(XSD.NAMESPACE, initiallyCore ? "int" : "custom");
+			Literal input = VF.createLiteral("7", datatype);
+			assertSame(initiallyCore ? CoreDatatype.XSD.INT : CoreDatatype.NONE, input.getCoreDatatype());
+			datatype.changeLocalName(initiallyCore ? "custom" : "int");
+			Literal captured = (Literal) fixture.values.valueCapturer(view.snapshot).apply(input);
+			assertEquals(datatype.stringValue(), captured.getDatatype().stringValue());
+			assertSame(initiallyCore ? CoreDatatype.NONE : CoreDatatype.XSD.INT, captured.getCoreDatatype());
+		}
+	}
+
+	@Test
+	void captureSnapshotsMutableCustomDatatype(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			MutableCaptureIRI datatype = new MutableCaptureIRI("before");
+			Literal input = VF.createLiteral("payload", datatype);
+			Literal captured = assertInstanceOf(Literal.class,
+					fixture.values.valueCapturer(view.snapshot).apply(input));
+			assertNotSame(datatype, captured.getDatatype());
+
+			datatype.changeLocalName("after");
+			assertEquals("urn:mutable-capture:after", input.getDatatype().stringValue());
+			assertEquals("urn:mutable-capture:before", captured.getDatatype().stringValue());
+			assertEquals(input.getLabel(), captured.getLabel());
+		}
+	}
+
+	@Test
 	void captureRejectsCycleBeforeCreatingPreparedPayload(@TempDir Path directory) throws Exception {
 		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
 			TripleTerm cycle = new AbstractTripleTerm() {
@@ -161,10 +254,152 @@ class SnapshotPositiveLookupLifecycleTest {
 	}
 
 	@Test
+	void pairedStatementValueRemainsOwnedAfterDecode(@TempDir Path directory) throws Exception {
+		InspectingStore store = new InspectingStore(directory.toFile());
+		store.init();
+		try {
+			IRI datatype = VF.createIRI("urn:snapshot-lookup-lifecycle:datatype");
+			Literal expected = VF.createLiteral("paired statement payload", datatype);
+			commitColdStatement(store, expected);
+			try (SailDataset reader = store.getBackingStore()
+					.getExplicitSailSource()
+					.dataset(IsolationLevels.SNAPSHOT_READ);
+					ValueResolutionScope scope = store.values.openValueResolutionScope();
+					var exposure = scope.activate()) {
+				ValueStore.ReadSnapshot snapshot = store.values.lastPairedSnapshot;
+				assertNotNull(snapshot);
+				assertTrue(snapshot.hasStableIds());
+				LmdbValue actual = assertInstanceOf(LmdbValue.class, onlyStatement(reader, SUBJECT, null).getObject());
+				OwnedValueCapturer capturer = (OwnedValueCapturer) store.values.valueCapturer(snapshot);
+				var preparer = store.values.valuePreparer(snapshot);
+				assertFalse(actual.isInitialized(), "The statement should first return a lazy value");
+				assertTrue(capturer.owns(actual));
+				assertSame(actual, capturer.apply(actual));
+				assertSame(actual, preparer.apply(actual));
+
+				actual.init();
+				assertTrue(actual.isInitialized());
+				assertTrue(capturer.owns(actual), "Decoding must preserve the paired statement value's ownership");
+				assertSame(actual, capturer.apply(actual));
+				assertSame(actual, preparer.apply(actual));
+				assertEquals(expected, actual);
+
+				Value reread = onlyStatement(reader, SUBJECT, null).getObject();
+				assertSame(actual, reread, "The same view should reuse the warmed statement value");
+				assertTrue(capturer.owns(reread));
+
+				LmdbValue.InternalIdentity identity = actual.getInternalIdentity();
+				LmdbLiteral caller = new LmdbLiteral(identity.revision(), expected.getLabel(), datatype, identity.id());
+				assertFalse(capturer.owns(caller),
+						"A caller's ready value must not acquire ownership by copying an ID");
+				Value captured = capturer.apply(caller);
+				assertNotSame(caller, captured);
+				assertNotSame(caller, preparer.apply(caller));
+				caller.setLabel("changed caller payload");
+				assertEquals(expected, captured);
+			}
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void captureOfReadyNativeLiteralLeavesItsCustomDatatypeCold(@TempDir Path directory) throws Exception {
+		InspectingStore store = new InspectingStore(directory.toFile());
+		IRI datatype = VF.createIRI("urn:snapshot-lookup-lifecycle:cold-type");
+		Literal expected = VF.createLiteral("ready payload", datatype);
+		store.init();
+		try {
+			commitColdStatement(store, expected);
+			try (SailDataset reader = store.getBackingStore()
+					.getExplicitSailSource()
+					.dataset(IsolationLevels.SNAPSHOT_READ)) {
+				ValueStore.ReadSnapshot snapshot = store.values.lastPairedSnapshot;
+				assertNotNull(snapshot);
+				assertTrue(snapshot.hasStableIds());
+				LmdbValue stored = assertInstanceOf(LmdbValue.class, onlyStatement(reader, SUBJECT, null).getObject());
+				long datatypeId = store.values.getId(snapshot, datatype);
+				assertNotEquals(LmdbValue.UNKNOWN_ID, datatypeId);
+				LmdbIRI child = assertInstanceOf(LmdbIRI.class, store.values.getLazyValue(snapshot, datatypeId));
+				LmdbLiteral ready = new LmdbLiteral(snapshot.completedRevision(), expected.getLabel(), child,
+						stored.getInternalID());
+				assertFalse(child.isInitialized());
+
+				Value captured = store.values.valueCapturer(snapshot).apply(ready);
+				Value prepared = store.values.valuePreparer(snapshot).apply(ready);
+				assertNotSame(ready, captured);
+				assertNotSame(ready, prepared);
+				assertFalse(child.isInitialized(), "Capturing a ready literal must leave its deferred datatype cold");
+				assertEquals(expected, captured);
+				assertEquals(expected, prepared);
+			}
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void decodedPairedTripleTermKeepsColdChildReadableAfterEscape(boolean escapeBeforeDecode, @TempDir Path directory)
+			throws Exception {
+		InspectingStore store = new InspectingStore(directory.toFile());
+		IRI datatype = VF.createIRI("urn:snapshot-lookup-lifecycle:nested-type");
+		TripleTerm expectedChild = VF.createTripleTerm(SUBJECT, PREDICATE,
+				VF.createLiteral("nested payload", datatype));
+		TripleTerm expected = VF.createTripleTerm(SUBJECT, PREDICATE, expectedChild);
+		TripleTerm escaped;
+		Value escapedChild;
+		store.init();
+		try {
+			commitColdStatement(store, expected);
+			try (SailDataset reader = store.getBackingStore()
+					.getExplicitSailSource()
+					.dataset(IsolationLevels.SNAPSHOT_READ);
+					ValueResolutionScope scope = store.values.openValueResolutionScope()) {
+				ValueStore.ReadSnapshot snapshot = store.values.lastPairedSnapshot;
+				assertNotNull(snapshot);
+				assertTrue(snapshot.hasStableIds());
+				OwnedValueCapturer capturer = (OwnedValueCapturer) store.values.valueCapturer(snapshot);
+				var preparer = store.values.valuePreparer(snapshot);
+				LmdbValue actual;
+				try (var exposure = escapeBeforeDecode ? null : scope.activate()) {
+					actual = assertInstanceOf(LmdbValue.class, onlyStatement(reader, SUBJECT, null).getObject());
+					assertEquals(escapeBeforeDecode, actual.isExternallyOwned());
+					assertFalse(actual.isInitialized());
+					actual.init();
+					if (!escapeBeforeDecode) {
+						assertTrue(capturer.owns(actual));
+						assertSame(actual, capturer.apply(actual));
+						assertSame(actual, preparer.apply(actual));
+					}
+				}
+
+				escaped = assertInstanceOf(TripleTerm.class, onlyStatement(reader, SUBJECT, null).getObject());
+				assertSame(actual, escaped);
+				assertTrue(actual.isExternallyOwned());
+				assertFalse(capturer.owns(escaped), "An application can mutate an exposed ready value");
+				assertNotSame(escaped, capturer.apply(escaped));
+				assertNotSame(escaped, preparer.apply(escaped));
+				List<Value> children = new ArrayList<>();
+				actual.visitValueChildren(children::add);
+				escapedChild = children.getLast();
+				assertFalse(assertInstanceOf(LmdbValue.class, escapedChild).isInitialized(),
+						"Preparing the decoded parent must leave the nested term cold");
+			}
+		} finally {
+			store.shutDown();
+		}
+		assertEquals(expectedChild, escapedChild);
+		assertEquals(expected, escaped);
+	}
+
+	@Test
 	void warmedPairedMemoDetachesAcrossGrowthAndPreservesRetirementHorizon(@TempDir Path directory) throws Exception {
+		// Bounded retirement needs leading indexes for every statement component to prove absence.
 		InspectingStore store = new InspectingStore(directory.toFile(), "spoc,posc,ospc");
 		store.init();
 		try {
+			assertEquals(LmdbStoreFormat.CANONICAL_IRI_VERSION, store.getFormat().getVersion());
 			LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 			commitStatement(store, SUBJECT, OBJECT);
 			long originalTripleMap = store.triples.mapSizeBytes();
@@ -181,28 +416,32 @@ class SnapshotPositiveLookupLifecycleTest {
 				originalId = assertInstanceOf(LmdbValue.class, escaped.getObject()).getInternalIdentity().id();
 				assertNotEquals(LmdbValue.UNKNOWN_ID, originalId);
 				TrackedIRI input = new TrackedIRI(OBJECT, snapshot);
-				assertWarm(store.values, snapshot, input, originalId);
-				int capturesBeforeGrowth = input.captureCalls.get();
+				assertCanonicalWarm(store.values, snapshot, input, originalId);
 
 				removeStatement(store);
-				assertTrue(store.getBackingStore().hasRetiredValueIds(),
+				assertTrue(
+						store.getBackingStore().asyncValueCleanupCoordinator().metrics().unacknowledgedCandidates() > 0
+								|| store.getBackingStore().hasRetiredValueIds(),
 						"The actual old TripleStore horizon must protect the removed dictionary association");
 				growDictionary(store, originalValueMap);
 				assertEquals(originalTripleMap, store.triples.mapSizeBytes());
 				assertTrue(store.values.mapSizeBytes() > originalValueMap, "The dictionary must really be remapped");
 				assertTrue(snapshot.dictionaryDetached(), "The actual paired dictionary reader must detach");
 				assertEquals(0L, store.getBackingStore().growthMetricsSnapshot().forcedInvalidatedViews());
+				long readsBeforeDetachedLookup = store.values.snapshotIdLookups().dictionaryReads();
 				assertEquals(originalId, store.values.getId(snapshot, input));
-				assertTrue(input.captureCalls.get() > capturesBeforeGrowth,
-						"A detached view must discard its old memo and recapture through the current reader");
-				int firstDetachedCapture = input.captureCalls.get();
+				long firstDetachedReads = store.values.snapshotIdLookups().dictionaryReads();
+				assertTrue(firstDetachedReads > readsBeforeDetachedLookup,
+						"A detached view must discard its old memo and query through the current reader");
 				assertEquals(originalId, store.values.getId(snapshot, input));
-				assertTrue(input.captureCalls.get() > firstDetachedCapture,
+				assertTrue(store.values.snapshotIdLookups().dictionaryReads() > firstDetachedReads,
 						"The detached view must not learn a new memo from its advancing fallback reader");
 				assertOldStatement(reader, input, originalId);
 
 				commitStatement(store, SUBJECT, OBJECT);
-				assertTrue(store.getBackingStore().hasRetiredValueIds());
+				assertTrue(
+						store.getBackingStore().asyncValueCleanupCoordinator().metrics().unacknowledgedCandidates() > 0
+								|| store.getBackingStore().hasRetiredValueIds());
 				assertOldStatement(reader, input, originalId);
 				try (SailDataset current = store.getBackingStore()
 						.getExplicitSailSource()
@@ -219,6 +458,9 @@ class SnapshotPositiveLookupLifecycleTest {
 			assertEquals(Long.MAX_VALUE, store.triples.getTxnManager().minPinnedSnapshotRevision(),
 					"Closing the detached reader must release its pinned dictionary and triple-store horizon");
 			removeStatement(store);
+			assertTrue(store.getBackingStore()
+					.asyncValueCleanupCoordinator()
+					.awaitEmpty(10, java.util.concurrent.TimeUnit.SECONDS));
 			LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
 			LmdbGcTestMaintenance.reclaimUnusedValues(store, 4096);
 			assertFalse(store.getBackingStore().hasRetiredValueIds(),
@@ -233,14 +475,15 @@ class SnapshotPositiveLookupLifecycleTest {
 		InspectingStore store = new InspectingStore(directory.toFile());
 		store.init();
 		try {
+			assertEquals(LmdbStoreFormat.CANONICAL_IRI_VERSION, store.getFormat().getVersion());
 			commitStatement(store, SUBJECT, OBJECT);
 			long originalMap = store.values.mapSizeBytes();
 			try (DirectView view = new DirectView(store.values)) {
 				assertFalse(view.snapshot.hasStableIds());
 				TrackedIRI input = new TrackedIRI(OBJECT, view.snapshot);
-				long id = store.values.getId(view.snapshot, input);
+				long id = store.values.getId(OBJECT);
 				assertNotEquals(LmdbValue.UNKNOWN_ID, id);
-				assertWarm(store.values, view.snapshot, input, id);
+				assertCanonicalWarm(store.values, view.snapshot, input, id);
 				growDictionary(store, originalMap);
 				assertTrue(store.values.mapSizeBytes() > originalMap);
 				LmdbSailStore.MapResizeConflictException conflict = assertThrows(
@@ -476,6 +719,19 @@ class SnapshotPositiveLookupLifecycleTest {
 		assertEquals(captures, input.captureCalls.get(), "The control must prove a warmed memo before lifecycle work");
 	}
 
+	private static void assertCanonicalWarm(ValueStore values, ValueStore.ReadSnapshot snapshot, TrackedIRI input,
+			long id)
+			throws IOException {
+		long beforeLookup = values.snapshotIdLookups().dictionaryReads();
+		assertEquals(id, values.getId(snapshot, input));
+		long dictionaryReads = values.snapshotIdLookups().dictionaryReads();
+		assertTrue(dictionaryReads > beforeLookup, "The first successful lookup must really query the dictionary");
+		assertEquals(id, values.getId(snapshot, input));
+		assertEquals(dictionaryReads, values.snapshotIdLookups().dictionaryReads(),
+				"The control must prove a warmed memo before lifecycle work");
+		assertEquals(0, input.captureCalls.get(), "Canonical lookup must ignore caller-supplied splits");
+	}
+
 	private static void assertOldStatement(SailDataset reader, IRI object, long id) {
 		Statement statement = onlyStatement(reader, SUBJECT, object);
 		assertEquals(id, assertInstanceOf(LmdbValue.class, statement.getObject()).getInternalIdentity().id());
@@ -497,6 +753,12 @@ class SnapshotPositiveLookupLifecycleTest {
 			writer.addStatement(subject, PREDICATE, object);
 			writer.commit();
 		}
+	}
+
+	private static void commitColdStatement(LmdbStore store, Value object) {
+		commitStatement(store, SUBJECT, object);
+		store.shutDown();
+		store.init();
 	}
 
 	private static void removeStatement(LmdbStore store) {
@@ -582,15 +844,21 @@ class SnapshotPositiveLookupLifecycleTest {
 	}
 
 	private static final class MutableCaptureIRI extends AbstractIRI {
+		private final String namespace;
 		private volatile String localName;
 
 		private MutableCaptureIRI(String localName) {
+			this("urn:mutable-capture:", localName);
+		}
+
+		private MutableCaptureIRI(String namespace, String localName) {
+			this.namespace = namespace;
 			this.localName = localName;
 		}
 
 		@Override
 		public String getNamespace() {
-			return "urn:mutable-capture:";
+			return namespace;
 		}
 
 		@Override
@@ -607,10 +875,13 @@ class SnapshotPositiveLookupLifecycleTest {
 		private final ValueStore values;
 
 		private Fixture(Path directory, int capacity) throws IOException {
-			values = new ValueStore(directory.resolve("values").toFile(), new LmdbStoreConfig()
-					.setValueDBSize(64L * 1024L * 1024L)
-					.setInlineLiterals(false)
-					.setValueIDCacheSize(capacity));
+			// Preserve the split-getter/lexical-validation distinction exercised by this compatibility fixture.
+			values = new ValueStore(directory.resolve("values").toFile(),
+					new StoreProperties().setVersion(Integer.toString(LmdbStoreFormat.LEGACY_VERSION)),
+					new LmdbStoreConfig()
+							.setValueDBSize(64L * 1024L * 1024L)
+							.setInlineLiterals(false)
+							.setValueIDCacheSize(capacity));
 		}
 
 		private long store(Value value) throws IOException {

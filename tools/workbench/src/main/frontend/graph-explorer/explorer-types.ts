@@ -109,6 +109,17 @@ export type GraphHistorySnapshot = {
 
 export type LayoutIntent =
   | {
+      mode: "expansion";
+      revision: number;
+      anchorId: string;
+      anchorIds: string[];
+      previousNodeIds: Set<string>;
+      newNodeIds: Set<string>;
+      changedEdgeIds: Set<string>;
+      resizedNodeIds?: Set<string>;
+      startTransform: GraphTransform;
+    }
+  | {
       mode: "incremental";
       revision: number;
       anchorId: string;

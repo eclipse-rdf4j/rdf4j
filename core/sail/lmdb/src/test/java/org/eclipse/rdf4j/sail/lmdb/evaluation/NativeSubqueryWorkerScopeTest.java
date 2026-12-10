@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -36,9 +37,85 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.Test;
 
 class NativeSubqueryWorkerScopeTest {
+	@Test
+	void aBoundReplayProducerIsPricedOnceAndLaterReadersAreCharged() {
+		var source = SyntheticValueSource.forEvaluation(mock(NativeLmdbQuerySource.class));
+		var entry = EmptyBindingSet.getInstance();
+		source.executionContext().initializeQueryBase(entry);
+		var row = new RowState(source, new NativeSlotLayout(Map.of("value", 0), null), entry);
+		double groupCount = 1D + NativeLazyResultReplay.residentCapacity()
+				/ NativeLazyResultReplay.minimumRetainedBytes(1);
+		var production = new NativeAggregateCostQuotes.Input(groupCount, 17D, 0D, 0D, 0D);
+		NativeResultStep unopened = new NativeResultStep() {
+			@Override
+			public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+				throw new AssertionError("Quoting a child cannot open it");
+			}
+
+			@Override
+			public NativeResultCursor evaluateNative(BindingSet bindings) {
+				throw new AssertionError("Quoting a child cannot open it");
+			}
+
+			@Override
+			public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+				return new NativePhysicalResultPlan(this, production);
+			}
+		};
+		try (var context = source.executionContext()) {
+			var child = new NativeSubqueryPlan(unopened, new int[] { 0 }, new String[] { "value" },
+					new int[0], new String[0]).withPhysicalPlan(row, false);
+			assertThat(child).isNotNull();
+			SlotPlan prefix = new UnionPlan(new SingletonPlan(), new SingletonPlan());
+			var plan = new JoinPlan(prefix, child);
+			var features = LmdbNativePlanExecutionProfile.profile(plan, row, 0L,
+					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+			assertThat(features.expected(LmdbNativeCostVector.Feature.SCANNED_ROW)).isEqualTo(17D);
+			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW)).isEqualTo(groupCount);
+			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_WRITE_CELL)).isEqualTo(groupCount);
+			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_READ_CELL)).isEqualTo(groupCount);
+		}
+	}
+
+	@Test
+	void workerStatementSourceUsesTheCurrentSiblingOwner() throws Exception {
+		var values = SimpleValueFactory.getInstance();
+		var statement = values.createStatement(values.createIRI("urn:worker:subject"),
+				values.createIRI("urn:worker:predicate"), values.createLiteral("value"));
+		NativeLmdbQuerySource store = mock(NativeLmdbQuerySource.class);
+		when(store.lazyValue(1L, 0)).thenReturn(statement.getSubject());
+		when(store.lazyValue(2L, 0)).thenReturn(statement.getPredicate());
+		when(store.lazyValue(3L, 0)).thenReturn(statement.getObject());
+		when(store.statements(anyLong(), anyLong(), anyLong(), anyLong(), any(), any(CursorCancellation.class)))
+				.thenAnswer(call -> {
+					RecordIterator records = mock(RecordIterator.class);
+					when(records.next()).thenReturn(new long[] { 1L, 2L, 3L, 0L });
+					return records;
+				});
+		SyntheticValueSource source = SyntheticValueSource.forEvaluation(store);
+		try {
+			NativeWorkerTripleSource worker = new NativeWorkerTripleSource(source, values);
+			NativeCancellationToken owner = source.executionContext().cancellation();
+			NativeCancellationToken first = new NativeCancellationToken(owner);
+			try (var scope = first.enter(); var statements = worker.getStatements(null, null, null)) {
+				assertThat(statements.next()).isEqualTo(statement);
+			}
+			first.requestCancellation();
+			NativeCancellationToken sibling = new NativeCancellationToken(owner);
+			try (var scope = sibling.enter(); var statements = worker.getStatements(null, null, null)) {
+				assertThat(statements.next()).as("the reused source belongs to the current sibling")
+						.isEqualTo(statement);
+			}
+		} finally {
+			source.executionContext().close();
+		}
+	}
+
 	@Test
 	void workersPrepareIndependentOriginalDomainsAndGraphFramesBeforeLazyExistsReplay() throws Exception {
 		NativeLmdbQuerySource store = mock(NativeLmdbQuerySource.class);

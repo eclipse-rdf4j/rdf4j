@@ -83,6 +83,17 @@ public abstract class AbstractSailConnection implements SailConnection {
 
 	private static final Logger logger = LoggerFactory.getLogger(AbstractSailConnection.class);
 
+	/**
+	 * Failure of an operation or result pull whose workload was cancelled by Sail shutdown, including a result that
+	 * shutdown closed before its consumer finished it. Package-private: {@link SailBaseIteration} throws it too.
+	 */
+	static final String RESULT_CLOSED_BY_SHUTDOWN = "Sail is shutting down";
+	/**
+	 * Failure of an operation cancelled by its connection's close, and of a still-open result that a debug-mode
+	 * connection close force-closed.
+	 */
+	private static final String RESULT_CLOSED_BY_CONNECTION_CLOSE = "Connection closed";
+
 	/*-----------*
 	 * Variables *
 	 *-----------*/
@@ -229,10 +240,12 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Captured by workload contexts; the signal contains no reference back to this connection. */
+	@InternalUseOnly
 	protected final CancellationSignal cancellationSignal() {
 		return cancellation;
 	}
 
+	@InternalUseOnly
 	protected final void checkOperationCancellation() {
 		if (cancellation.isCancelled()) {
 			throw new SailException("Connection is shutting down");
@@ -529,6 +542,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	 * behalf of a result: close drains in-flight result pulls before it closes results, so a pull waiting on such a
 	 * worker would otherwise hold close up. It must not release resources; close still drains admitted calls first.
 	 */
+	@InternalUseOnly
 	protected void onShutdownRequested() {
 	}
 
@@ -633,6 +647,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Enforces the prepared transaction contract before a subclass accepts application mutations. */
+	@InternalUseOnly
 	protected final void verifyNotPrepared() {
 		if (txnPrepared) {
 			throw new IllegalStateException("A prepared transaction cannot accept further mutations");
@@ -961,6 +976,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Whether the active transaction has completed public preparation. */
+	@InternalUseOnly
 	protected final boolean transactionPrepared() {
 		return txnPrepared;
 	}
@@ -1555,6 +1571,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	 * @return the read result
 	 * @throws SailException if the read operation fails
 	 */
+	@InternalUseOnly
 	protected <T> T executeReadOperation(ReadOperation<T> operation) throws SailException {
 		CancellationSignal execution = CancellationSignal.current();
 		T result = operation.execute();
@@ -1564,6 +1581,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 		return result;
 	}
 
+	@InternalUseOnly
 	@FunctionalInterface
 	protected interface ReadOperation<T> {
 		T execute() throws SailException;
@@ -1667,9 +1685,12 @@ public abstract class AbstractSailConnection implements SailConnection {
 			activeIterationsDebug.clear();
 
 			if (!activeIterationsCopy.isEmpty()) {
+				String closeReason = sailLifetime.isCancelled() ? RESULT_CLOSED_BY_SHUTDOWN
+						: RESULT_CLOSED_BY_CONNECTION_CLOSE;
 				for (var entry : activeIterationsCopy.entrySet()) {
 					try {
 						logger.warn("Unclosed iteration", entry.getValue());
+						entry.getKey().markClosedByConnection(closeReason);
 						entry.getKey().close();
 					} catch (Exception e) {
 						if (e instanceof InterruptedException) {
@@ -1691,14 +1712,17 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/**
-	 * Closes parked results before native teardown instead of waiting for them to become unreachable. Every result is
-	 * attempted; the first failure is rethrown with later ones suppressed.
+	 * Closes parked results before native teardown instead of waiting for them to become unreachable. Each result is
+	 * marked first, so its consumer's next pull fails instead of seeing a truncated result as exhausted. Every result
+	 * is attempted; the first failure is rethrown with later ones suppressed.
 	 */
 	private void closeResultsForShutdown() {
 		RuntimeException failure = null;
-		for (CleanerIteration.CleanupRegistration registration : activeIterationCleanups.values()) {
+		for (Map.Entry<SailBaseIteration<?, ?>, CleanerIteration.CleanupRegistration> entry : activeIterationCleanups
+				.entrySet()) {
 			try {
-				registration.closeForShutdown();
+				entry.getKey().markClosedByConnection(RESULT_CLOSED_BY_SHUTDOWN);
+				entry.getValue().closeForShutdown();
 			} catch (RuntimeException closeFailure) {
 				if (failure == null) {
 					failure = closeFailure;

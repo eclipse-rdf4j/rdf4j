@@ -14,10 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -30,6 +33,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -44,6 +48,8 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,6 +57,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbNativeParallelAggregationCleanupTest {
+
 	private String previousParallelEnabled;
 
 	@BeforeEach
@@ -838,6 +845,163 @@ class LmdbNativeParallelAggregationCleanupTest {
 	}
 
 	@Test
+	void ownerCancellationBeforePipelineShutdownIsNotCountedAsWorkerFailure() throws Exception {
+		CountDownLatch workerProbeEntered = new CountDownLatch(1);
+		CountDownLatch releaseWorkerProbe = new CountDownLatch(1);
+		ParallelPipelineSource worker = new ParallelPipelineSource(new long[] { 1L, 9L, 10L, 0L }, null, null,
+				workerProbeEntered, releaseWorkerProbe, null);
+		ParallelPipelineSource producer = new ParallelPipelineSource(new long[] { 1L, 7L, 8L, 0L }, null, null,
+				null, null, null);
+		long workerFailuresBefore = LmdbNativeParallelPipelines.WORKER_FAILURES.get();
+		long cancellationsBefore = LmdbNativeParallelPipelines.CANCELLED_RUNS.get();
+		LmdbNativeParallelPipelines.ParallelRowCursor cursor = parallelTwoPatternRowCursor(worker, producer);
+
+		try {
+			cursor.pumpProducer();
+			await(workerProbeEntered);
+
+			// NativeRowsIteration.close requests the evaluation token before the parallel cursor marks its local
+			// cancellation flag. Release the real worker pull while it is in that same owner-cancelled window.
+			cursor.consumerRow.cancellation.requestCancellation();
+			assertThat(cursor.cancelled).isFalse();
+			Throwable ownerSignal = catchThrowable(cursor.consumerRow.cancellation::check);
+			assertOwnerQueryCancellation(ownerSignal, cursor.consumerRow.cancellation);
+			releaseWorkerProbe.countDown();
+			awaitTaskCount(cursor, 0L);
+
+			Throwable recordedWorkerFailure = cursor.failure.get();
+			if (recordedWorkerFailure != null) {
+				assertThat(recordedWorkerFailure)
+						.as("the worker sees the exact owner cancellation singleton")
+						.isSameAs(ownerSignal);
+			}
+			assertThat(recordedWorkerFailure)
+					.as("owner cancellation during the pre-shutdown window must not become a worker failure")
+					.isNull();
+		} finally {
+			releaseWorkerProbe.countDown();
+			cursor.close();
+		}
+
+		assertThat(worker.closeCalls).isOne();
+		assertThat(producer.closeCalls).isOne();
+		assertThat(LmdbNativeParallelPipelines.WORKER_FAILURES.get()).isEqualTo(workerFailuresBefore);
+		assertThat(LmdbNativeParallelPipelines.CANCELLED_RUNS.get()).isEqualTo(cancellationsBefore + 1L);
+	}
+
+	@Test
+	void ownerCancellationUnblocksConsumerAlreadyWaitingForWorkerOutput() throws Exception {
+		CountDownLatch workerProbeEntered = new CountDownLatch(1);
+		CountDownLatch releaseWorkerProbe = new CountDownLatch(1);
+		ParallelPipelineSource worker = new ParallelPipelineSource(new long[] { 1L, 9L, 10L, 0L }, null, null,
+				workerProbeEntered, releaseWorkerProbe, null);
+		ParallelPipelineSource producer = new ParallelPipelineSource(new long[] { 1L, 7L, 8L, 0L }, null, null,
+				null, null, null);
+		AtomicReference<LmdbNativeParallelPipelines.ParallelRowCursor> published = new AtomicReference<>();
+		CountDownLatch cursorReady = new CountDownLatch(1);
+		CompletableFuture<Throwable> completed = new CompletableFuture<>();
+		AtomicBoolean returnedRow = new AtomicBoolean();
+		long workerFailuresBefore = LmdbNativeParallelPipelines.WORKER_FAILURES.get();
+		long cancellationsBefore = LmdbNativeParallelPipelines.CANCELLED_RUNS.get();
+		Thread consumer = Thread.ofPlatform().name("native-owner-cancelled-consumer").unstarted(() -> {
+			LmdbNativeParallelPipelines.ParallelRowCursor cursor = null;
+			Throwable failure = null;
+			try {
+				// The consumer owns construction, source pulls, and final close on the same platform thread.
+				cursor = parallelTwoPatternRowCursor(worker, producer);
+				published.set(cursor);
+				cursorReady.countDown();
+				returnedRow.set(cursor.next());
+			} catch (Throwable problem) {
+				failure = problem;
+			} finally {
+				if (cursor != null) {
+					failure = KernelRuntime.closeResource(cursor, failure);
+					failure = KernelRuntime.closeResource(cursor.consumerRow.memoryScope::close, failure);
+				}
+				cursorReady.countDown();
+				completed.complete(failure);
+			}
+		});
+		boolean completedWithoutForcedCleanup = false;
+		Throwable consumerFailure = null;
+		consumer.start();
+		try {
+			await(cursorReady);
+			LmdbNativeParallelPipelines.ParallelRowCursor cursor = published.get();
+			assertThat(cursor).as("the consumer must construct the real parallel cursor").isNotNull();
+			await(workerProbeEntered);
+			awaitConsumerOutputPoll(consumer);
+			assertThat(cursor.cancelled).isFalse();
+
+			// The consumer is already inside next(), not at RowState.advance's entry check. The real worker is
+			// held in its source pull until after that same owner's token is requested.
+			cursor.consumerRow.cancellation.requestCancellation();
+			assertOwnerQueryCancellation(catchThrowable(cursor.consumerRow.cancellation::check),
+					cursor.consumerRow.cancellation);
+			releaseWorkerProbe.countDown();
+			awaitTaskCount(cursor, 0L);
+			try {
+				// Use the fixture's existing coordination budget as a liveness failure guard, never a success path.
+				consumerFailure = completed.get(10L, TimeUnit.SECONDS);
+				completedWithoutForcedCleanup = true;
+			} catch (TimeoutException stuckConsumer) {
+				consumerFailure = stuckConsumer;
+			}
+		} finally {
+			releaseWorkerProbe.countDown();
+			if (!completed.isDone() && consumer.isAlive()) {
+				// Only the failing test path needs this interrupt; join still waits for actual cursor/source cleanup.
+				consumer.interrupt();
+			}
+			consumer.join();
+		}
+		boolean completedCleanly = completedWithoutForcedCleanup;
+		Throwable observed = consumerFailure;
+		assertAll("owning-query cancellation unwinds an entered consumer and still settles all native resources",
+				() -> assertThat(completedCleanly).as("the consumer must unwind without a driver interrupt").isTrue(),
+				() -> assertThat(returnedRow).isFalse(),
+				() -> {
+					if (observed != null) {
+						assertOwnerQueryCancellation(observed, published.get().consumerRow.cancellation);
+					}
+				},
+				() -> assertThat(published.get().failure.get()).isNull(),
+				() -> assertThat(published.get().tasks.getCount()).isZero(),
+				() -> assertThat(worker.closeCalls).isOne(),
+				() -> assertThat(producer.closeCalls).isOne(),
+				() -> assertThat(LmdbNativeParallelPipelines.WORKER_FAILURES.get()).isEqualTo(workerFailuresBefore),
+				() -> assertThat(LmdbNativeParallelPipelines.CANCELLED_RUNS.get()).isEqualTo(cancellationsBefore + 1L));
+	}
+
+	private static void awaitConsumerOutputPoll(Thread consumer) {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+		while (System.nanoTime() < deadline) {
+			StackTraceElement[] stack = consumer.getStackTrace();
+			boolean nativeNext = Arrays.stream(stack)
+					.anyMatch(frame -> frame.getClassName()
+							.equals(LmdbNativeParallelPipelines.ParallelRowCursor.class.getName())
+							&& frame.getMethodName().equals("next"));
+			boolean queuePoll = Arrays.stream(stack)
+					.anyMatch(frame -> frame.getClassName().equals(ArrayBlockingQueue.class.getName())
+							&& frame.getMethodName().equals("poll"));
+			if (nativeNext && queuePoll && consumer.getState() == Thread.State.TIMED_WAITING) {
+				return;
+			}
+			Thread.onSpinWait();
+		}
+		throw new AssertionError("the native consumer must enter its actual empty output-queue wait");
+	}
+
+	private static void assertOwnerQueryCancellation(Throwable actual, NativeCancellationToken owner) {
+		assertThat(actual).isInstanceOf(KernelQueryCancelledException.class);
+		KernelQueryCancelledException occurrence = (KernelQueryCancelledException) actual;
+		assertThat(occurrence).isNotSameAs(KernelQueryCancelledException.INSTANCE);
+		assertThat(occurrence.origin()).isSameAs(owner);
+		assertThat(occurrence.observedBy(owner)).isTrue();
+	}
+
+	@Test
 	void tryOpenClosesEachSourceOnceWhenWorkerSubmissionIsRejected() throws Exception {
 		CountDownLatch running = new CountDownLatch(LmdbNativeParallelPipelines.MAX_POOL_TASKS);
 		CountDownLatch release = new CountDownLatch(1);
@@ -964,6 +1128,26 @@ class LmdbNativeParallelAggregationCleanupTest {
 	}
 
 	@Test
+	void closeOfACursorThatNeverStartedReleasesItsWorkersWithoutWaiting() {
+		SetupParallelSource worker = new SetupParallelSource(null, null);
+		SetupParallelSource producer = new SetupParallelSource(null, null);
+		NativeRowsStep step = twoPatternStep(worker);
+		MultiJoinPlan plan = (MultiJoinPlan) step.arg;
+		RowState consumerRow = new RowState(worker, step.layout, EmptyBindingSet.getInstance());
+		LmdbNativeParallelPipelines.ParallelRowCursor cursor = new LmdbNativeParallelPipelines.ParallelRowCursor(step,
+				consumerRow, (PatternPlan) plan.children[0], new MultiJoinPlan[] { plan },
+				new NativeLmdbQuerySource.ParallelSource[] { worker, producer },
+				new LmdbNativeParallelPipelines.TaskReservation(0), false);
+
+		assertTimeoutPreemptively(Duration.ofSeconds(30), cursor::close,
+				"no worker exists to count the task down, so close must not wait for one");
+
+		assertThat(cursor.tasks.getCount()).isZero();
+		assertThat(((CloseTrackingSource) worker).closeCalls).isOne();
+		assertThat(((CloseTrackingSource) producer).closeCalls).isOne();
+	}
+
+	@Test
 	void closeSourcesClosesEverySiblingAndSuppressesLaterFailures() {
 		IllegalStateException firstFailure = new IllegalStateException("synthetic first sibling close failure");
 		AssertionError secondFailure = new AssertionError("synthetic second sibling close failure");
@@ -1020,6 +1204,123 @@ class LmdbNativeParallelAggregationCleanupTest {
 		assertThat(budget.tryReserve(1, 2))
 				.as("a repeated close must not release the grouped reservation twice")
 				.isFalse();
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+			"exact-limit, 1, 1",
+			"above-limit, 2, 3",
+			"no-entry, 1, 2",
+			"no-ledger, 1, 2",
+			"no-pair-ledger, 2, 3",
+			"no-scratch, 1, 2",
+			"no-pair-array, 2, 3"
+	})
+	void groupedTailReplaysOrStreamsExactCounts(String scenario, int firstOpens, int totalOpens) throws IOException {
+		int keys = switch (scenario) {
+		case "exact-limit" -> FactorizedTail.MAX_CACHED_VALUES;
+		case "above-limit" -> FactorizedTail.MAX_CACHED_VALUES + 1;
+		default -> 16;
+		};
+		int[] cursors = new int[2];
+		int[] firstScanRecords = { 0 };
+		int duplicates = 2 * FactorizedTail.FILL_ROWS;
+		NativeLmdbQuerySource source = new CloseTrackingSource(null) {
+			@Override
+			public RecordIterator statements(long subj, long pred, long obj, long context) {
+				assertThat(cursors[0]).isEqualTo(cursors[1]);
+				cursors[0]++;
+				return new RecordIterator() {
+					private final boolean firstScan = cursors[0] == 1;
+					private int record;
+					private boolean closed;
+
+					@Override
+					public long[] next() {
+						if (record == keys + duplicates) {
+							return null;
+						}
+						int key = record >= keys ? 1 : record + 1;
+						if (firstScan) {
+							firstScanRecords[0]++;
+						}
+						return new long[] { record++ + 1L, 7L, key, 0L };
+					}
+
+					@Override
+					public void close() {
+						if (!closed) {
+							closed = true;
+							cursors[1]++;
+						}
+					}
+				};
+			}
+		};
+		FactorizedTail.MemoBudget budget = new FactorizedTail.MemoBudget(FactorizedTail.MEMO_BYPASSES);
+		int otherMemoEntries = "no-entry".equals(scenario) ? FactorizedTail.MEMO_MAX_ENTRIES : 0;
+		long otherMemoValues = switch (scenario) {
+		case "no-scratch" -> FactorizedTail.MEMO_MAX_STORED_VALUES;
+		// The initial bucket arrays require 129 longs, leaving room for just 31 of the 32 pair cells.
+		case "no-pair-array" -> FactorizedTail.MEMO_MAX_STORED_VALUES - 160L;
+		default -> 0L;
+		};
+		assertThat(budget.tryReserve(otherMemoEntries, otherMemoValues)).isTrue();
+		PatternPlan pattern = new PatternPlan(Term.unbound(), Term.constant(7), Term.slot(0), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 1D);
+		Branch branch = new Branch(pattern, new int[0], new int[0], false, false, -1, -1, budget,
+				new NativeBooleanFilter[0], new int[0], new int[0]);
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("total", 0, false, AggKind.COUNT),
+				AggregateSpec.slot("distinct", 0, true, AggKind.COUNT)
+		};
+		FactorizedTail tail = new FactorizedTail(new Branch[] { branch }, budget, specs,
+				new int[] { 0, 0 }, new int[] { -1, 0 }, TripleIndex.OBJ_IDX, true, new NativeBooleanFilter[0]);
+		RowState row = rowState(source);
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		long headroom = switch (scenario) {
+		case "no-ledger" -> 0L;
+		// The first memo entry and bucket arrays fit in 2 KiB, but adding 32 pair cells would exceed it.
+		case "no-pair-ledger" -> 2_048L;
+		default -> ledger.regularRemainingBytes();
+		};
+		long blockingBytes = ledger.regularRemainingBytes() - headroom;
+		var blocker = blockingBytes > 0L ? ledger.reserve(blockingBytes, null) : null;
+		assertThat(ledger.regularRemainingBytes()).isEqualTo(headroom);
+		long previousUsage = ledger.usedBytes();
+		LongAggStateMap groups = new LongAggStateMap();
+		AggContext context = new AggContext(source, true);
+		try {
+			tail.aggregateGrouped(row, groups, context);
+			if ("exact-limit".equals(scenario)) {
+				assertThat(ledger.usedBytes()).isGreaterThan(2L * keys * Long.BYTES);
+			} else if ("no-ledger".equals(scenario)) {
+				assertThat(ledger.usedBytes()).isEqualTo(previousUsage);
+				assertThat(tail.groupedMemo).isNullOrEmpty();
+			} else if ("no-pair-ledger".equals(scenario)) {
+				assertThat(tail.groupedMemo.values()).containsExactly(FactorizedTail.GROUPED_TOO_LARGE);
+				assertThat(ledger.usedBytes()).isGreaterThan(previousUsage);
+			}
+			assertThat(cursors).containsExactly(firstOpens, firstOpens);
+			if ("above-limit".equals(scenario)) {
+				assertThat(firstScanRecords[0]).isLessThan(keys + duplicates);
+			}
+			assertThat(groups.get(1L).counts[0]).isEqualTo(duplicates + 1L);
+			tail.aggregateGrouped(row, groups, context);
+			assertThat(cursors).containsExactly(totalOpens, totalOpens);
+			assertThat(groups.get(1L).counts[0]).isEqualTo(2L * (duplicates + 1L));
+			assertThat(groups.get(keys).counts[0]).isEqualTo(2L);
+			assertThat(groups.get(1L).distinctSets[1].size).isOne();
+		} finally {
+			tail.close();
+			if (blocker != null) {
+				blocker.close();
+			}
+		}
+		assertThat(ledger.usedBytes()).isZero();
+		budget.release(otherMemoEntries, otherMemoValues);
+		assertThat(budget.tryReserve(FactorizedTail.MEMO_MAX_ENTRIES, FactorizedTail.MEMO_MAX_STORED_VALUES))
+				.isTrue();
 	}
 
 	@Test

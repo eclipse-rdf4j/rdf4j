@@ -44,7 +44,7 @@ current class inventory; `src/test/frontend/graph-explorer/css-inventory.test.mj
 | --- | --- |
 | Page title | The Workbench page header; on a full-bleed page (`workbench-page-surface--full-bleed`) it is one compact row (32px icon tile, 20px title, description on the same line, hidden below 600px) — rules in `workbench-refresh.css`. |
 | Shell (`#graph-explorer-app.app-shell`) | A Workbench card: surface, soft rule, radius, shadow, on the canvas-coloured island (16px bottom gutter). |
-| Toolbar (`.graph-toolbar`) | One row: `Query editor` (`workbench-action--secondary`), the view tabs, history (`--ghost --icon`), Values / Labels / Filters (joined `--secondary` toggles), Layout and Tools menus, full screen (`--ghost --icon`). Icons come from `icons.tsx` (Workbench paths where the Workbench has the icon). |
+| Toolbar (`.graph-toolbar`) | One row at every width: `Query editor` (`workbench-action--secondary`), the View menu (named after the current view), history (`--ghost --icon`), Values / Labels / Filters (joined `--secondary` toggles), Layout and Tools menus, full screen (`--ghost --icon`). Icons come from `icons.tsx` (Workbench paths where the Workbench has the icon). |
 | View tabs (`.primary-view-tabs`, `.view-menu`) | `workbench-segmented`: joined segments; the selected one has the selected fill and the 3px primary underline. |
 | Pressed toggles, open menus | The same selected-segment look (`--selected` fill, 3px primary underline). |
 | Menus (`.toolbar-menu-popover`, `.view-menu-popover`) | `workbench-popover` with `workbench-popover__option`-style rows (title + muted description, selected fill on hover); destructive rows in danger colour behind a rule. |
@@ -81,13 +81,19 @@ containers, so the explorer reacts to its own width beside the Workbench sidebar
 
 - graph panel ≤ 1040px: toolbar buttons show only their icons (names stay in `aria-label` and `title`);
 - graph panel ≤ 820px: the menu chevrons and the layout state in the status bar are hidden, side panels overlay the canvas;
-- graph panel ≤ 640px: the view tabs take their own row, menus open as bottom sheets, the status bar shows only the status;
+- graph panel ≤ 640px: menus open as bottom sheets; once the icons no longer fit, the compact toolbar moves history, Values and Labels into Tools; the status bar shows only the status;
 - island ≤ 900px: the query drawer overlays the graph; island ≤ 640px: node actions open as a bottom sheet.
 
 Touch devices and windows ≤ 900px get the Workbench's 44px control height. `prefers-reduced-motion` stays a media query.
 
 ## Large-graph canvas
 
-`graph-canvas-controller.ts` reads `--graph-explorer-canvas-*` (edge, node, label plate, group, labels, selection)
-from the island at draw time and passes the edge and node colours into the WebGL layer, so the 500+ node renderer
-follows the theme too; the WebGL edge layer of 180–499 node graphs reads the same edge and node tokens.
+`graph-canvas-controller.ts` reads `--graph-explorer-canvas-*` (edge, node, label plate, group, community, labels, selection)
+from the island at draw time and passes the edge and node colours into the WebGL layer, so the dot renderer (shown
+below 5 % zoom, below 20 % for more than 900 drawn nodes, and for graphs above 2,000 drawn nodes) follows the theme too; the WebGL edge layer under the cards
+of graphs from 180 nodes reads the same edge and node tokens. A community is a region in `--graph-explorer-canvas-community`
+(fill, one tint for all: the dots keep the colours of their types) with a 1px
+`--graph-explorer-canvas-community-outline` 14px outside its outermost dots, 2px while pointed at, and its name in
+`--graph-explorer-canvas-community-label` (600 13px) above it. A link between two communities is drawn at 30 % of the
+strength of a link inside one. Behind cards the same region is `.community-region` in the SVG: the same fill and
+outline 28 graph units outside the cards, its name at 13 screen pixels whatever the zoom.

@@ -28,7 +28,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.SailException;
 
 /** Keeps a dataset alive until its owner and all cursors opened from it have released their references. */
-final class RetainedSailDataset extends DelegatingSailDataset implements TreeOwnedDataset {
+final class RetainedSailDataset extends StatementPreservingSailDataset implements TreeOwnedDataset {
 
 	private final DatasetLifetime lifetime;
 
@@ -91,6 +91,12 @@ final class RetainedSailDataset extends DelegatingSailDataset implements TreeOwn
 	public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
 			Resource... contexts) throws SailException {
 		return lifetime.open(() -> super.getStatements(subj, pred, obj, contexts));
+	}
+
+	@Override
+	public CloseableIteration<? extends Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		return lifetime.open(() -> super.tryGetStatementMatches(subj, pred, obj, contexts));
 	}
 
 	@Override

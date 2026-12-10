@@ -54,6 +54,7 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.AbstractMemoryOverflowModel;
+import org.eclipse.rdf4j.model.util.ModelException;
 import org.eclipse.rdf4j.model.util.Statements;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -389,12 +390,19 @@ public abstract class Changeset implements SailSink, ModelFactory {
 	}
 
 	public void prepend(Changeset changeset) {
+		prepend(changeset, -1);
+	}
+
+	void prepend(Changeset changeset, long publicationVersion) {
 		assert !closed;
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			ModelWriteState state = changeset.acquireModelReadLock();
 			HistoryLease lease;
 			try {
-				lease = new HistoryLease(changeset.publicationIdentity, state);
+				if (!hasStatementChanges(state)) {
+					return;
+				}
+				lease = new HistoryLease(changeset.publicationIdentity, state, publicationVersion);
 			} finally {
 				state.unlockReader();
 			}
@@ -413,6 +421,38 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			}
 			if (removed != null) {
 				removed.close();
+			}
+		}
+	}
+
+	/** Discard only publications certified to be represented by the acquired snapshot. */
+	void discardHistoryThrough(long version) {
+		if (version < 0) {
+			return;
+		}
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+			List<HistoryLease> removed = new ArrayList<>();
+			prependLock.acquireUninterruptibly();
+			try {
+				if (prepend != null) {
+					Iterator<HistoryLease> iterator = prepend.values().iterator();
+					while (iterator.hasNext()) {
+						HistoryLease lease = iterator.next();
+						if (version == Long.MAX_VALUE
+								|| lease.publicationVersion >= 0 && lease.publicationVersion <= version) {
+							removed.add(lease);
+							iterator.remove();
+						}
+					}
+					if (prepend.isEmpty()) {
+						prepend = null;
+					}
+				}
+			} finally {
+				prependLock.release();
+			}
+			for (HistoryLease lease : removed) {
+				lease.close();
 			}
 		}
 	}
@@ -506,6 +546,19 @@ public abstract class Changeset implements SailSink, ModelFactory {
 		}
 	}
 
+	/** Restore the Sail boundary without losing diagnostics from the model or its cleanup scope. */
+	private static SailException asSailException(ModelException failure) {
+		if (failure.getCause() instanceof SailException sailException) {
+			for (Throwable suppressed : failure.getSuppressed()) {
+				if (suppressed != sailException) {
+					sailException.addSuppressed(suppressed);
+				}
+			}
+			return sailException;
+		}
+		return new SailException(failure);
+	}
+
 	private void approveWithoutLock(ModelWriteState state, Statement statement) {
 		validateStatementStructure(statement);
 		if (state.deprecated != null) {
@@ -578,6 +631,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 				writeIntentChanged();
 			}
 			return count;
+		} catch (ModelException failure) {
+			throw asSailException(failure);
 		}
 	}
 
@@ -624,17 +679,19 @@ public abstract class Changeset implements SailSink, ModelFactory {
 	private static final class HistoryLease implements SailClosable {
 		private final Object identity;
 		private final ModelWriteState state;
+		private final long publicationVersion;
 		private final AtomicBoolean closed = new AtomicBoolean();
 
-		private HistoryLease(Object identity, ModelWriteState state) {
+		private HistoryLease(Object identity, ModelWriteState state, long publicationVersion) {
 			this.identity = identity;
 			this.state = state;
+			this.publicationVersion = publicationVersion;
 			state.retain();
 			state.historyOwners.incrementAndGet();
 		}
 
 		private HistoryLease retain() {
-			return new HistoryLease(identity, state);
+			return new HistoryLease(identity, state, publicationVersion);
 		}
 
 		private boolean matches(Resource subj, IRI pred, Value obj, Resource[] contexts) {
@@ -709,10 +766,14 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			destination.observeAll(observations);
 		}
 		if (destination instanceof Changeset changeset) {
-			try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter(); HistorySnapshot history = borrowHistory()) {
-				for (HistoryLease preceding : history.leases) {
-					changeset.adoptHistory(preceding.retain());
-				}
+			copyHistoryTo(changeset);
+		}
+	}
+
+	void copyHistoryTo(Changeset destination) {
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter(); HistorySnapshot history = borrowHistory()) {
+			for (HistoryLease preceding : history.leases) {
+				destination.adoptHistory(preceding.retain());
 			}
 		}
 	}
@@ -905,6 +966,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			if (signalWritePreflight) {
 				writeIntentChanged();
 			}
+		} catch (ModelException failure) {
+			throw asSailException(failure);
 		}
 	}
 
@@ -946,6 +1009,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			if (signalWritePreflight) {
 				writeIntentChanged();
 			}
+		} catch (ModelException failure) {
+			throw asSailException(failure);
 		}
 	}
 
@@ -989,6 +1054,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			if (signalWritePreflight) {
 				writeIntentChanged();
 			}
+		} catch (ModelException failure) {
+			throw asSailException(failure);
 		}
 	}
 
@@ -1164,7 +1231,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 	}
 
 	/** Atomically hands off this generation and its admission lease without consuming the reusable writer. */
-	Transfer transfer(SailSourceBranch branch) {
+	Transfer transfer(SailSource branch) {
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			Changeset copy = null;
 			boolean published = false;
@@ -1388,12 +1455,24 @@ public abstract class Changeset implements SailSink, ModelFactory {
 		}
 	}
 
+	boolean hasStatementChanges() {
+		ModelWriteState state = acquireModelReadLock();
+		try {
+			return !transferred && hasStatementChanges(state);
+		} finally {
+			state.unlockReader();
+		}
+	}
+
 	/** Caller holds this exact state's read or write guard. */
-	private static boolean hasWriteChanges(ModelWriteState state) {
-		return state.statementCleared || state.namespaceCleared
-				|| !state.approvedEmpty
+	private static boolean hasStatementChanges(ModelWriteState state) {
+		return state.statementCleared || !state.approvedEmpty
 				|| (state.deprecated != null && !state.deprecatedEmpty)
-				|| (state.deprecatedContexts != null && !state.deprecatedContexts.isEmpty())
+				|| (state.deprecatedContexts != null && !state.deprecatedContexts.isEmpty());
+	}
+
+	private static boolean hasWriteChanges(ModelWriteState state) {
+		return hasStatementChanges(state) || state.namespaceCleared
 				|| (state.addedNamespaces != null && !state.addedNamespaces.isEmpty())
 				|| (state.removedPrefixes != null && !state.removedPrefixes.isEmpty());
 	}
@@ -2464,6 +2543,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			if (signalWritePreflight) {
 				writeIntentChanged();
 			}
+		} catch (ModelException failure) {
+			throw asSailException(failure);
 		}
 	}
 
@@ -2508,6 +2589,8 @@ public abstract class Changeset implements SailSink, ModelFactory {
 			if (signalWritePreflight) {
 				writeIntentChanged();
 			}
+		} catch (ModelException failure) {
+			throw asSailException(failure);
 		}
 	}
 

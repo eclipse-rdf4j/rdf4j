@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -35,9 +36,11 @@ import org.eclipse.rdf4j.query.algebra.HasLangDir;
 import org.eclipse.rdf4j.query.algebra.LangDir;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.StrLangDir;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -46,6 +49,8 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTHavingClause;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQueryContainer;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTServiceGraphPattern;
@@ -57,10 +62,12 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.VisitorException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.parallel.Isolated;
 
 /**
  * @author jeen
  */
+@Isolated
 public class TupleExprBuilderTest {
 
 	private TupleExprBuilder builder;
@@ -68,6 +75,46 @@ public class TupleExprBuilderTest {
 	@BeforeEach
 	public void setupBuilder() {
 		builder = new TupleExprBuilder(SimpleValueFactory.getInstance());
+	}
+
+	@Test
+	public void loweredPathRetainsItsOriginalEndpointRolesAfterCloning() throws Exception {
+		ASTQueryContainer query = SyntaxTreeBuilder.parseQuery(
+				"SELECT * WHERE { ?x (<urn:p>* / <urn:q>?) ?x }");
+		TupleExpr expression = builder.visit(query, null);
+		List<TupleExpr> paths = new ArrayList<>();
+		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof TupleExpr tuple && OriginalPathDescriptor.forRegion(tuple) != null) {
+					paths.add(tuple);
+				}
+				super.meetNode(node);
+			}
+		});
+		assertThat(paths).isNotEmpty();
+		var descriptor = OriginalPathDescriptor.forRegion(paths.getFirst());
+		assertThat(descriptor.start().name()).isEqualTo("x");
+		assertThat(descriptor.end()).isEqualTo(descriptor.start());
+		assertThat(OriginalPathDescriptor.forRegion(paths.getFirst().clone())).isSameAs(descriptor);
+
+		TupleExpr instrumented = paths.getFirst().clone();
+		StatementPattern indexed = StatementPatternCollector.process(instrumented).getFirst();
+		indexed.setIndexName("POSC");
+		assertThat(OriginalPathDescriptor.forRegion(instrumented)).isSameAs(descriptor);
+
+		TupleExpr scopeChanged = paths.getFirst().clone();
+		StatementPattern defaultPattern = StatementPatternCollector.process(scopeChanged).getFirst();
+		defaultPattern.replaceWith(new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
+				defaultPattern.getSubjectVar().clone(), defaultPattern.getPredicateVar().clone(),
+				defaultPattern.getObjectVar().clone()));
+		assertThat(OriginalPathDescriptor.forRegion(scopeChanged)).isNull();
+
+		TupleExpr operandChanged = paths.getFirst().clone();
+		StatementPattern statement = StatementPatternCollector.process(operandChanged).getFirst();
+		statement.getPredicateVar()
+				.replaceWith(Var.of("different", SimpleValueFactory.getInstance().createIRI("urn:r")));
+		assertThat(OriginalPathDescriptor.forRegion(operandChanged)).isNull();
 	}
 
 	@Test
@@ -541,6 +588,58 @@ public class TupleExprBuilderTest {
 		service.setExpressionString("SERVICE <a> {?s ?p ?o}");
 		assertEquals("?s ?p ?o", service.getServiceExpressionString());
 
+	}
+
+	@Test
+	public void testServiceKeywordRecognitionIsLocaleIndependent() {
+		Locale originalLocale = Locale.getDefault();
+		Locale originalDisplayLocale = Locale.getDefault(Locale.Category.DISPLAY);
+		Locale originalFormatLocale = Locale.getDefault(Locale.Category.FORMAT);
+		try {
+			Locale turkishLocale = Locale.forLanguageTag("tr-TR");
+			Locale.setDefault(turkishLocale);
+			Locale.setDefault(Locale.Category.DISPLAY, turkishLocale);
+			Locale.setDefault(Locale.Category.FORMAT, turkishLocale);
+
+			Service service = new Service(Var.of(null, null, false, false), new SingletonSet(), "", null, null, false);
+			for (String keyword : List.of("SERVICE", "service", "sErVICe")) {
+				service.setExpressionString(keyword + " <urn:endpoint> { ?s <urn:p> ?o }");
+				assertEquals("?s <urn:p> ?o", service.getServiceExpressionString(), keyword);
+			}
+			service.setExpressionString("SERVICE<urn:endpoint> { ?s <urn:p> ?o }");
+			assertEquals("?s <urn:p> ?o", service.getServiceExpressionString());
+
+			var parsed = new SPARQLParser().parseQuery(
+					"SELECT * WHERE { service <urn:endpoint> { ?s <urn:p> ?o } }", null);
+			List<Service> parsedServices = new ArrayList<>();
+			parsed.getTupleExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(Service parsedService) {
+					parsedServices.add(parsedService);
+					super.meet(parsedService);
+				}
+			});
+			assertThat(parsedServices).singleElement()
+					.extracting(Service::getServiceExpressionString)
+					.isEqualTo("?s <urn:p> ?o");
+		} finally {
+			Locale.setDefault(originalLocale);
+			Locale.setDefault(Locale.Category.DISPLAY, originalDisplayLocale);
+			Locale.setDefault(Locale.Category.FORMAT, originalFormatLocale);
+		}
+	}
+
+	@Test
+	public void testServiceBodyStartingWithQNamePrefixIsNotStripped() {
+		Service service = new Service(Var.of(null, null, false, false), new SingletonSet(), "", null, null, false);
+		for (String expression : List.of(
+				"SERVİCE:subject <urn:p> <urn:o>",
+				"SERVıCE:subject <urn:p> <urn:o>",
+				"service:subject <urn:p> <urn:o>",
+				"serviceData:subject <urn:p> <urn:o>")) {
+			service.setExpressionString(expression);
+			assertEquals(expression, service.getServiceExpressionString(), expression);
+		}
 	}
 
 	@Test

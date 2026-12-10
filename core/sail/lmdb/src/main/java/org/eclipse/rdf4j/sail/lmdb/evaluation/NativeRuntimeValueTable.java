@@ -28,11 +28,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 
+import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
@@ -68,12 +72,14 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 	private static final Index EMPTY_INDEX = new Index(new long[0], false);
 	private static final VarHandle LONGS = MethodHandles.arrayElementVarHandle(long[].class);
 	private static final VarHandle PAGES = MethodHandles.arrayElementVarHandle(Page[].class);
-	private static final long PERMANENT_BYTES = 1024L + NativeRuntimeValueSpill.WORKSPACE_BYTES;
+	private static final long BASE_BYTES = 1024L;
+	private static final long PERMANENT_BYTES = BASE_BYTES + NativeRuntimeValueSpill.WORKSPACE_BYTES;
 
 	private final AtomicLong nextId;
 	private final Budget budget;
 	private final NativeCancellationToken cancellation;
 	private final UnaryOperator<Value> representative;
+	private final boolean memoryOnly;
 	private volatile NativeRuntimeValueSpill spill;
 	private final Stripe[] stripes = new Stripe[STRIPES];
 	private final Object pageLock = new Object();
@@ -90,23 +96,41 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 
 	NativeRuntimeValueTable(AtomicLong nextId, Budget budget, NativeCancellationToken cancellation,
 			UnaryOperator<Value> representative) {
+		this(nextId, budget, cancellation, representative, false);
+	}
+
+	NativeRuntimeValueTable(AtomicLong nextId, Budget budget, NativeCancellationToken cancellation,
+			UnaryOperator<Value> representative, boolean memoryOnly) {
 		this.nextId = nextId;
 		this.budget = budget;
 		this.cancellation = cancellation;
 		this.representative = representative;
-		// Retain migration headroom before the heap arena fills; spilling must also work at a full query ledger.
-		budget.reserveTableWorkspace(PERMANENT_BYTES);
-		bytes.set(PERMANENT_BYTES);
+		this.memoryOnly = memoryOnly;
+		if (memoryOnly) {
+			// This catalog cannot migrate or request that a sibling migrate on its behalf.
+			reserve(BASE_BYTES);
+		} else {
+			// Retain migration headroom before the heap arena fills; spilling must work at a full query ledger.
+			budget.reserveTableWorkspace(PERMANENT_BYTES);
+			bytes.set(PERMANENT_BYTES);
+		}
 		try {
 			for (int i = 0; i < STRIPES; i++) {
 				stripes[i] = new Stripe();
 			}
-			budget.register(this);
+			if (!memoryOnly) {
+				budget.register(this);
+			}
 		} catch (Throwable failure) {
 			budget.unregister(this);
 			budget.release(bytes.getAndSet(0L));
 			throw failure;
 		}
+	}
+
+	private static long internSpilled(NativeRuntimeValueSpill spilled, Value value, boolean unresolved) {
+		NativeExecutionContext.checkAggregateSpillAllowed();
+		return spilled.intern(value, unresolved);
 	}
 
 	long intern(Value value, boolean unresolved) {
@@ -118,7 +142,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 		try {
 			return internMemory(value, unresolved, spelling, preserveRepresentative);
 		} catch (SpillRequired full) {
-			return spill(0).intern(value, unresolved);
+			return spill().intern(value, unresolved);
 		}
 	}
 
@@ -129,7 +153,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 		}
 		NativeRuntimeValueSpill spilled = spill;
 		if (spilled != null) {
-			return spilled.intern(value, unresolved);
+			return internSpilled(spilled, value, unresolved);
 		}
 		int cheapHash = cheapHash(value);
 		Stripe stripe = stripes[cheapHash >>> (32 - STRIPE_BITS)];
@@ -175,7 +199,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 		try {
 			return internStringMemory(label);
 		} catch (SpillRequired full) {
-			return spill(0).intern(SimpleValueFactory.getInstance().createLiteral(label), true);
+			return spill().intern(SimpleValueFactory.getInstance().createLiteral(label), true);
 		}
 	}
 
@@ -184,7 +208,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 		Objects.requireNonNull(label, "generated string label");
 		NativeRuntimeValueSpill spilled = spill;
 		if (spilled != null) {
-			return spilled.intern(SimpleValueFactory.getInstance().createLiteral(label), true);
+			return internSpilled(spilled, SimpleValueFactory.getInstance().createLiteral(label), true);
 		}
 		int hash = mix(label.hashCode());
 		Stripe stripe = stripes[hash >>> (32 - STRIPE_BITS)];
@@ -236,7 +260,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 			checkOpen();
 			NativeRuntimeValueSpill spilled = spill;
 			if (spilled != null) {
-				return spilled.intern(value, unresolved);
+				return internSpilled(spilled, value, unresolved);
 			}
 			Index index = stripe.index;
 			// With append-only slots, an unchanged empty terminator proves no equal key was inserted since probing.
@@ -281,7 +305,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 				}
 			}
 			if (!preserveRepresentative && hasLmdbPayload(value)) {
-				value = (spelling != null ? spelling : RdfTermKey.of(value)).toValue();
+				value = detach(value, spelling);
 			}
 			long payloadBytes = retainedValueBytes(value, 0);
 			reserve(payloadBytes);
@@ -326,6 +350,11 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 			}
 			return internMemory(value, unresolved, spelling, preserveRepresentative);
 		}
+	}
+
+	private NativeRuntimeValueSpill spill() {
+		NativeExecutionContext.checkAggregateSpillAllowed();
+		return spill(0);
 	}
 
 	/** Allocation refusal reaches here only after every recursively entered writer stripe has unwound. */
@@ -388,7 +417,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 	/** Shared-budget pressure never holds the budget monitor while waiting for a table's writers. */
 	private synchronized void spillForWorkspace() {
 		if (!closed && spill == null && bytes.get() > PERMANENT_BYTES) {
-			spill(0);
+			spill();
 		}
 	}
 
@@ -402,6 +431,24 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 		}
 		return value instanceof TripleTerm triple && (hasLmdbPayload(triple.getSubject())
 				|| hasLmdbPayload(triple.getPredicate()) || hasLmdbPayload(triple.getObject()));
+	}
+
+	/** A value leaving a sibling snapshot must not retain any mutable dictionary payload. */
+	static Value detachFromSnapshot(Value value) {
+		return hasLmdbPayload(value) ? detach(value, null) : value;
+	}
+
+	private static Value detach(Value value, RdfTermKey spelling) {
+		if (value instanceof BNode node && RemoteBNode.carriesOrigin(node)) {
+			return node;
+		}
+		if (value instanceof TripleTerm triple) {
+			return RemoteBNode.copyTriple(triple,
+					(Resource) detach(triple.getSubject(), spelling == null ? null : spelling.subject()),
+					(IRI) detach(triple.getPredicate(), spelling == null ? null : spelling.predicate()),
+					detach(triple.getObject(), spelling == null ? null : spelling.object()));
+		}
+		return (spelling != null ? spelling : RdfTermKey.of(value)).toValue();
 	}
 
 	/** Caller owns the stripe. Stored full hashes make ordinary growth payload-free. */
@@ -611,6 +658,9 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 
 	private void reserve(long amount) {
 		if (!budget.tryReserve(amount)) {
+			if (memoryOnly) {
+				throw new KernelRuntime.AllocationDeniedException();
+			}
 			throw new SpillRequired();
 		}
 		bytes.addAndGet(amount);
@@ -706,6 +756,9 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 					&& Objects.equals(literal.getLanguage().orElse(null), other.getLanguage().orElse(null))
 					&& literal.getBaseDirection() == other.getBaseDirection()
 					&& literal.getDatatype().equals(other.getDatatype());
+		}
+		if (left instanceof BNode first && right instanceof BNode second) {
+			return first.equals(second) && RemoteBNode.sameOrigin(first, second);
 		}
 		if (left instanceof TripleTerm triple && right instanceof TripleTerm other) {
 			return sameSpelling(triple.getSubject(), other.getSubject())
@@ -834,6 +887,8 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 			if (tryReserve(amount)) {
 				return;
 			}
+			// A guarded worker cannot make room by migrating a catalog. Let admission retry with fewer workers.
+			NativeExecutionContext.checkAggregateSpillAllowed();
 			NativeRuntimeValueTable[] candidates;
 			synchronized (this) {
 				candidates = owners.keySet().toArray(NativeRuntimeValueTable[]::new);

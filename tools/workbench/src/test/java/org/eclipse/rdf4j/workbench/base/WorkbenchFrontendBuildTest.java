@@ -28,18 +28,22 @@ import org.w3c.dom.NodeList;
 
 /**
  * The Workbench front end (the classic TypeScript pages and the React graph explorer) is an npm project that Maven
- * builds on its own through the frontend-maven-plugin, so a plain {@code mvn package} produces a complete WAR without a
- * locally installed Node. The compiled output lives under {@code target/frontend} and is added to the WAR as a web
- * resource.
+ * builds through the exec-maven-plugin with the node and npm on the PATH, so a plain {@code mvn package} produces a
+ * complete WAR without downloading a Node runtime. The compiled output lives under {@code target/frontend} and is added
+ * to the WAR as a web resource.
  */
 class WorkbenchFrontendBuildTest {
 
-	private static final String FRONTEND_PLUGIN = "frontend-maven-plugin";
+	private static final String FRONTEND_PLUGIN = "exec-maven-plugin";
 
 	@Test
-	void mavenRunsTheNpmBuildThroughTheFrontendPlugin() throws Exception {
+	void mavenRunsTheNpmBuildWithTheInstalledNode() throws Exception {
 		Element plugin = frontendPlugin();
-		assertThat(plugin).as("frontend-maven-plugin declared in tools/workbench/pom.xml").isNotNull();
+		assertThat(plugin).as("exec-maven-plugin declared in tools/workbench/pom.xml").isNotNull();
+		assertThat(plugin.getElementsByTagName("executable").item(0).getTextContent().trim()).isEqualTo("npm");
+		assertThat(plugin.getElementsByTagName("npm_config_engine_strict").item(0).getTextContent().trim())
+				.as("an installed node that package.json engines rejects fails the build")
+				.isEqualTo("true");
 
 		List<String> goals = new ArrayList<>();
 		List<String> npmArguments = new ArrayList<>();
@@ -47,13 +51,13 @@ class WorkbenchFrontendBuildTest {
 		for (int index = 0; index < executions.getLength(); index++) {
 			Element execution = (Element) executions.item(index);
 			goals.add(execution.getElementsByTagName("goal").item(0).getTextContent().trim());
-			NodeList arguments = execution.getElementsByTagName("arguments");
+			NodeList arguments = execution.getElementsByTagName("commandlineArgs");
 			if (arguments.getLength() > 0) {
 				npmArguments.add(arguments.item(0).getTextContent().trim());
 			}
 		}
 
-		assertThat(goals).contains("install-node-and-npm", "npm");
+		assertThat(goals).containsOnly("exec");
 		assertThat(npmArguments).anyMatch(arguments -> arguments.startsWith("ci"));
 		assertThat(npmArguments).anyMatch(arguments -> arguments.equals("run build"));
 	}
@@ -63,19 +67,33 @@ class WorkbenchFrontendBuildTest {
 		Element plugin = frontendPlugin();
 		assertThat(plugin).isNotNull();
 
-		NodeList executions = plugin.getElementsByTagName("execution");
-		assertThat(executions.getLength()).isGreaterThan(0);
-		for (int index = 0; index < executions.getLength(); index++) {
-			Element execution = (Element) executions.item(index);
-			NodeList skip = execution.getElementsByTagName("skip");
-			assertThat(skip.getLength()).as("skip flag of execution " + index).isEqualTo(1);
-			assertThat(skip.item(0).getTextContent().trim()).isIn("${skipFrontend}", "${skipFrontendInstall}");
-		}
-		// The install step has its own property so -DskipFrontend=true still skips everything (it defaults to
-		// ${skipFrontend}); a warm checkout (node_modules present) runs npm install --no-save instead of npm ci.
+		Element install = execution(plugin, "npm-ci");
+		Element build = execution(plugin, "npm-build");
+		assertThat(skipFlag(install)).as("npm-ci skip flag").isEqualTo("${skipFrontendInstall}");
+		assertThat(skipFlag(build)).as("npm-build skip flag").isEqualTo("${skipFrontend}");
+
+		assertThat(findById(plugin, "execution", "generate-third-party-notices"))
+				.as("ordinary builds use the checked-in notices")
+				.isNull();
+		// The npm install step defaults to the same skip as the frontend build; a warm checkout
+		// (node_modules present) runs npm install --no-save instead of npm ci.
 		String pom = Files.readString(Path.of("pom.xml"));
 		assertThat(pom).contains("<skipFrontendInstall>${skipFrontend}</skipFrontendInstall>");
 		assertThat(pom).contains("<exists>${basedir}/node_modules</exists>");
+	}
+
+	@Test
+	void noticesAreGeneratedOnlyWhenRequested() throws Exception {
+		Element profile = findById(pom().getDocumentElement(), "profile", "generate-third-party-notices");
+		assertThat(profile).isNotNull();
+		assertThat(profile.getElementsByTagName("activation").getLength()).isZero();
+		Element notices = execution(profile, "generate-third-party-notices");
+		assertThat(childText(notices, "phase")).isEqualTo("prepare-package");
+		assertThat(notices.getElementsByTagName("skip").getLength()).isZero();
+		for (String report : List.of("third-party-notices.html", "third-party-inventory.json",
+				"third-party-review-template.json")) {
+			assertThat(Path.of("src/main/webapp/legal", report)).isRegularFile();
+		}
 	}
 
 	/**
@@ -85,14 +103,7 @@ class WorkbenchFrontendBuildTest {
 	@Test
 	void aWarmCheckoutSyncsNodeModulesWithoutRewritingTheLockfile() throws Exception {
 		Document pom = pom();
-		Element warm = null;
-		NodeList profiles = pom.getElementsByTagName("profile");
-		for (int index = 0; index < profiles.getLength(); index++) {
-			Element profile = (Element) profiles.item(index);
-			if ("frontend-installed".equals(childText(profile, "id"))) {
-				warm = profile;
-			}
-		}
+		Element warm = findById(pom.getDocumentElement(), "profile", "frontend-installed");
 		assertThat(warm).as("profile frontend-installed").isNotNull();
 		NodeList properties = warm.getElementsByTagName("skipFrontendInstall");
 		assertThat(properties.getLength()).as("a warm checkout does not skip the install").isZero();
@@ -104,15 +115,33 @@ class WorkbenchFrontendBuildTest {
 				.startsWith("ci ");
 	}
 
+	private static String skipFlag(Element execution) {
+		NodeList skip = execution.getElementsByTagName("skip");
+		assertThat(skip.getLength()).as("skip flag of " + childText(execution, "id")).isEqualTo(1);
+		return skip.item(0).getTextContent().trim();
+	}
+
 	private static String npmArguments(Element scope, String executionId) {
-		NodeList executions = scope.getElementsByTagName("execution");
-		for (int index = 0; index < executions.getLength(); index++) {
-			Element execution = (Element) executions.item(index);
-			if (executionId.equals(childText(execution, "id"))) {
-				return execution.getElementsByTagName("arguments").item(0).getTextContent().trim();
+		return execution(scope, executionId).getElementsByTagName("commandlineArgs").item(0).getTextContent().trim();
+	}
+
+	private static Element execution(Element scope, String executionId) {
+		Element execution = findById(scope, "execution", executionId);
+		if (execution == null) {
+			throw new AssertionError("no execution " + executionId);
+		}
+		return execution;
+	}
+
+	private static Element findById(Element scope, String tag, String id) {
+		NodeList candidates = scope.getElementsByTagName(tag);
+		for (int index = 0; index < candidates.getLength(); index++) {
+			Element candidate = (Element) candidates.item(index);
+			if (id.equals(childText(candidate, "id"))) {
+				return candidate;
 			}
 		}
-		throw new AssertionError("no execution " + executionId);
+		return null;
 	}
 
 	private static String childText(Element parent, String tag) {
@@ -151,7 +180,7 @@ class WorkbenchFrontendBuildTest {
 		assertThat(packageJson).contains("\"build:classic\"").contains("\"build:explorer\"");
 		assertThat(Files.exists(Path.of("package-lock.json"))).as("package-lock.json is committed").isTrue();
 		assertThat(Files.exists(Path.of("tsconfig.classic.json"))).isTrue();
-		assertThat(Files.exists(Path.of("vite.config.ts"))).isTrue();
+		assertThat(Files.exists(Path.of("vite.config.mts"))).isTrue();
 	}
 
 	private static Element frontendPlugin() throws Exception {

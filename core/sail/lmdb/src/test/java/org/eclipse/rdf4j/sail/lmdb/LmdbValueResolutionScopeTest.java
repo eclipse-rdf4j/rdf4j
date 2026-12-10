@@ -15,10 +15,18 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
 import java.io.IOException;
@@ -34,14 +42,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.ReentrantLock;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.InterruptingTimeLimit;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.TripleTerm;
@@ -58,6 +68,9 @@ import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbTripleTerm;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
@@ -66,6 +79,189 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbValueResolutionScopeTest {
+
+	private static final String PROJECTED_QUERY = "SELECT ?s ?value WHERE { ?s <urn:projected:predicate> ?value }";
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void projectedRowsUseTheirOwnersValueScope(boolean explicit, @TempDir File dataDir) {
+		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:projected:predicate");
+		var sail = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true));
+		sail.init();
+		try {
+			try (SailConnection writer = sail.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				for (int i = 0; i < 2; i++) {
+					writer.addStatement(vf.createIRI("urn:projected:subject:" + i), predicate,
+							vf.createLiteral("Projected dictionary literal " + i));
+				}
+				writer.commit();
+			}
+			sail.shutDown();
+			sail.init();
+			var query = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, PROJECTED_QUERY, null);
+			ValueStore store = sail.getBackingStore().valueStore();
+			try (SailConnection reader = sail.getConnection()) {
+				if (explicit) {
+					reader.begin(IsolationLevels.SNAPSHOT);
+				}
+				try (var rows = reader.evaluate(query.getTupleExpr(), null, EmptyBindingSet.getInstance(), false)) {
+					ValueResolutionScope owner = null;
+					for (int i = 0; i < 2; i++) {
+						assertTrue(rows.hasNext());
+						BindingSet row;
+						try (var lookups = mockStatic(ValueResolutionScope.class, CALLS_REAL_METHODS)) {
+							row = assertInstanceOf(NativeProjectedBindingSet.class, rows.next());
+							lookups.verify(() -> ValueResolutionScope.activeExposure(store), never());
+						}
+						LmdbValue value = assertInstanceOf(LmdbValue.class, row.getValue("value"));
+						assertFalse(value.isInitialized());
+						ValueStoreRevision.Lazy revision = assertInstanceOf(ValueStoreRevision.Lazy.class,
+								value.getValueStoreRevision());
+						if (owner == null) {
+							owner = revision.resolutionScope();
+							assertNotNull(owner);
+							assertTrue(owner.isOpen());
+						}
+						assertSame(owner, revision.resolutionScope());
+						assertTrue(row.getValue("s").stringValue().startsWith("urn:projected:subject:"));
+						assertTrue(value.stringValue().startsWith("Projected dictionary literal "));
+					}
+					assertFalse(rows.hasNext());
+				}
+				if (explicit) {
+					reader.rollback();
+				}
+			}
+		} finally {
+			sail.shutDown();
+		}
+	}
+
+	@Test
+	void repositoryProjectsExplicitAndInferredRowsWithoutAmbientValueLookup(@TempDir File dataDir) {
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:projected:predicate");
+		var explicit = vf.createIRI("urn:projected:explicit");
+		var inferred = vf.createIRI("urn:projected:inferred");
+		var expected = vf.createLiteral("Projected dictionary literal");
+		var sail = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true));
+		var repository = new SailRepository(sail);
+		repository.init();
+		try {
+			try (var writer = (LmdbStoreConnection) sail.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.addStatement(explicit, predicate, expected);
+				writer.addInferredStatement(inferred, predicate, expected);
+				writer.commit();
+			}
+			try (var reader = repository.getConnection()) {
+				var query = reader.prepareTupleQuery(PROJECTED_QUERY);
+				query.setIncludeInferred(true);
+				try (var rows = query.evaluate()) {
+					StackWalker stack = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+					AtomicInteger ambientLookups = new AtomicInteger();
+					Set<Value> subjects = new HashSet<>();
+					long lazyLookups = LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.get();
+					List<Long> lookupsPerRow = new ArrayList<>(2);
+					try (var lookups = mockStatic(ValueResolutionScope.class, invocation -> {
+						// Repository lexical decoding still uses its own ambient scope.
+						if (invocation.getMethod().getName().equals("activeExposure")
+								&& stack.walk(frames -> frames
+										.anyMatch(frame -> frame.getDeclaringClass() == NativeProjectedBindingSet.class
+												&& frame.getMethodName().equals("collectMaterializationValues")))) {
+							ambientLookups.incrementAndGet();
+						}
+						return invocation.callRealMethod();
+					})) {
+						while (rows.hasNext()) {
+							BindingSet row = rows.next();
+							assertEquals(expected, row.getValue("value"));
+							subjects.add(row.getValue("s"));
+							long currentLookups = LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.get();
+							lookupsPerRow.add(currentLookups - lazyLookups);
+							lazyLookups = currentLookups;
+						}
+					}
+					assertEquals(Set.of(explicit, inferred), subjects);
+					// The second row reuses the resolved literal and looks up only its different subject.
+					assertEquals(List.of(2L, 1L), lookupsPerRow);
+					assertEquals(0, ambientLookups.get());
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void snapshotLazyProjectionValidatesExplicitExposureBeforeRetaining(@TempDir File dataDir,
+			@TempDir File foreignDir) throws IOException {
+		var vf = SimpleValueFactory.getInstance();
+		var expected = vf.createIRI("urn:projected:subject");
+		var sail = new LmdbStore(dataDir);
+		sail.init();
+		try {
+			try (SailConnection writer = sail.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.addStatement(expected, vf.createIRI("urn:projected:predicate"), vf.createLiteral("object"));
+				writer.commit();
+			}
+			ValueStore store = sail.getBackingStore().valueStore();
+			try (var dataset = sail.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
+					var foreignStore = new HookValueStore(foreignDir);
+					ValueResolutionScope foreign = foreignStore.openValueResolutionScope();
+					ValueResolutionScope open = store.openValueResolutionScope();
+					ValueResolutionScope closed = store.openValueResolutionScope()) {
+				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+				long id = source.idOf(expected);
+				LmdbValue retained = (LmdbValue) source.lazyValue(id, ValuePosition.SUBJECT, open);
+				assertFalse(retained.isExternallyOwned());
+				var revision = assertInstanceOf(ValueStoreRevision.Lazy.class, retained.getValueStoreRevision());
+				assertSame(open, revision.resolutionScope());
+				assertEquals(ValuePosition.SUBJECT, revision.getPositionMask());
+				Object projectionSnapshot = source.projectedValueSnapshot();
+				long capturedVersion = retained.getSemanticVersion();
+				assertNotNull(projectionSnapshot);
+				assertSame(retained, source.reuseProjectedValue(projectionSnapshot, id, ValuePosition.SUBJECT,
+						open, retained, capturedVersion));
+				assertNull(
+						source.reuseProjectedValue(projectionSnapshot, id, ValuePosition.SUBJECT | ValuePosition.OBJECT,
+								open, retained, capturedVersion));
+				assertNull(source.reuseProjectedValue(new Object(), id, ValuePosition.SUBJECT,
+						open, retained, capturedVersion));
+				assertNull(source.reuseProjectedValue(projectionSnapshot, id, ValuePosition.SUBJECT,
+						foreign, retained, capturedVersion));
+
+				LmdbValue unscoped = (LmdbValue) source.lazyValue(id, ValuePosition.SUBJECT, null);
+				assertSame(retained, unscoped);
+				assertTrue(unscoped.isExternallyOwned());
+				LmdbValue fromForeign = (LmdbValue) source.lazyValue(id, ValuePosition.PREDICATE, foreign);
+				assertTrue(fromForeign.isExternallyOwned());
+				assertEquals(ValuePosition.PREDICATE, fromForeign.getValueStoreRevision().getPositionMask());
+
+				closed.close();
+				try (SailClosable activation = closed.activateForeground()) {
+					assertNull(source.reuseProjectedValue(projectionSnapshot, id, ValuePosition.SUBJECT,
+							closed, retained, capturedVersion));
+					LmdbValue delimited = (LmdbValue) source.lazyValue(id, ValuePosition.OBJECT, closed);
+					assertFalse(delimited.isExternallyOwned());
+					assertNull(assertInstanceOf(ValueStoreRevision.Lazy.class, delimited.getValueStoreRevision())
+							.resolutionScope());
+				}
+				LmdbValue fromClosed = (LmdbValue) source.lazyValue(id, ValuePosition.OBJECT, closed);
+				assertTrue(fromClosed.isExternallyOwned());
+				assertEquals(expected, fromClosed);
+			}
+		} finally {
+			sail.shutDown();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -109,7 +305,7 @@ class LmdbValueResolutionScopeTest {
 			store.storeValue(expected.getObject());
 			store.commit();
 			long parentId;
-			long childEpoch;
+			ValueStoreRevision.Lazy childEpoch;
 			try (ValueResolutionScope creator = store.openValueResolutionScope();
 					SailClosable activation = creator.activate()) {
 				store.startTransaction(true);
@@ -118,12 +314,12 @@ class LmdbValueResolutionScopeTest {
 				parent.init();
 				LmdbValue child = (LmdbValue) ((TripleTerm) parent).getObject();
 				assertInstanceOf(ValueStoreRevision.Lazy.class, child.getValueStoreRevision());
-				childEpoch = child.getValueStoreRevision().getRevisionId();
-				assertTrue(childEpoch != parent.getValueStoreRevision().getRevisionId(),
+				childEpoch = (ValueStoreRevision.Lazy) child.getValueStoreRevision();
+				assertTrue(childEpoch.getRevisionId() != parent.getValueStoreRevision().getRevisionId(),
 						"the pending parent must actually contain a predecessor child capability");
 				store.commit();
 			}
-			assertTrue(store.unusedRevisionIds.contains(childEpoch),
+			assertFalse(isEpochProtected(store, childEpoch),
 					"the unexported predecessor has no remaining logical owner after commit");
 			try (ValueResolutionScope next = store.openValueResolutionScope();
 					SailClosable activation = next.activate()) {
@@ -176,22 +372,148 @@ class LmdbValueResolutionScopeTest {
 					assertTrue(scope.isOpen());
 				}
 			});
-			Field field = ValueStore.class.getDeclaredField("associationGate");
-			field.setAccessible(true);
-			ReentrantLock gate = (ReentrantLock) field.get(store);
 			long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
 			try {
-				while ((openingThread.get() == null || !gate.hasQueuedThread(openingThread.get()))
-						&& System.nanoTime() < limit) {
+				while (!waitingForAssociationGate(openingThread.get()) && System.nanoTime() < limit) {
 					Thread.onSpinWait();
 				}
-				assertTrue(openingThread.get() != null && gate.hasQueuedThread(openingThread.get()),
+				assertTrue(waitingForAssociationGate(openingThread.get()),
 						"scope admission must be waiting at the writer's association gate");
 			} finally {
 				releaseCommit.countDown();
 			}
 			writer.get(10, TimeUnit.SECONDS);
 			opener.get(10, TimeUnit.SECONDS);
+		}
+	}
+
+	private static boolean waitingForAssociationGate(Thread thread) {
+		if (thread == null || thread.getState() != Thread.State.WAITING) {
+			return false;
+		}
+		for (StackTraceElement frame : thread.getStackTrace()) {
+			if (frame.getClassName().equals(ValueAssociationGate.class.getName())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Every query opens resolution scopes. Opening one registers it with a store that is found open inside the
+	 * association gate, which a closing store drains before it closes the registered scopes; that needs no turn on the
+	 * monitor that serializes writer admission.
+	 */
+	@Test
+	void scopeAdmissionOnAnOpenStoreDoesNotWaitForWriterAdmission(@TempDir File dataDir) throws Exception {
+		try (HookValueStore store = new HookValueStore(dataDir);
+				ExecutorService workers = Executors.newSingleThreadExecutor()) {
+			commitValue(store, SimpleValueFactory.getInstance().createBNode("open-store"));
+			Field field = ValueStore.class.getDeclaredField("writerAdmission");
+			field.setAccessible(true);
+			Object writerAdmission = field.get(store);
+			Future<Boolean> opener;
+			boolean openedWhileAdmissionBusy;
+			synchronized (writerAdmission) {
+				opener = workers.submit(() -> {
+					try (ValueResolutionScope scope = store.openValueResolutionScope();
+							ValueResolutionScope result = store.openResultValueResolutionScope()) {
+						return scope.isOpen() && result.isOpen();
+					}
+				});
+				try {
+					opener.get(3, TimeUnit.SECONDS);
+					openedWhileAdmissionBusy = true;
+				} catch (TimeoutException stillWaiting) {
+					openedWhileAdmissionBusy = false;
+				}
+			}
+			assertTrue(opener.get(10, TimeUnit.SECONDS));
+			assertTrue(openedWhileAdmissionBusy,
+					"opening a resolution scope on an open store must not queue behind writer admission");
+		}
+	}
+
+	/**
+	 * A scope pins the dictionary epoch it resolves against, and lets go of it when it closes. While that epoch is the
+	 * newest one neither step can move the reclamation horizon, so neither needs the monitor that serializes it.
+	 */
+	@Test
+	void pinningTheNewestEpochDoesNotWaitForTheReclamationHorizon(@TempDir File dataDir) throws Exception {
+		try (HookValueStore store = new HookValueStore(dataDir);
+				ExecutorService workers = Executors.newSingleThreadExecutor()) {
+			commitValue(store, SimpleValueFactory.getInstance().createBNode("newest-epoch"));
+			Future<Boolean> opener;
+			boolean pinnedWhileHorizonBusy;
+			synchronized (store.unusedRevisionIds) {
+				opener = workers.submit(() -> {
+					boolean open;
+					try (ValueResolutionScope scope = store.openValueResolutionScope();
+							ValueResolutionScope result = store.openResultValueResolutionScope()) {
+						open = scope.isOpen() && result.isOpen();
+					}
+					return open;
+				});
+				try {
+					opener.get(3, TimeUnit.SECONDS);
+					pinnedWhileHorizonBusy = true;
+				} catch (TimeoutException stillWaiting) {
+					pinnedWhileHorizonBusy = false;
+				}
+			}
+			assertTrue(opener.get(10, TimeUnit.SECONDS));
+			assertTrue(pinnedWhileHorizonBusy,
+					"pinning and releasing the newest dictionary epoch must not queue behind horizon maintenance");
+			assertFalse(store.hasCleanupValueProtection(), "both scopes released their epoch");
+		}
+	}
+
+	/**
+	 * Readers pin epochs on the epoch's own count while a writer keeps publishing newer ones. When everything has been
+	 * released, nothing may still be pinned and the horizon must have passed every epoch but the newest.
+	 */
+	@Test
+	void epochsAreReleasedCompletelyWhileWritersPublishNewerOnes(@TempDir File dataDir) throws Exception {
+		int readers = 6;
+		int publications = 200;
+		try (HookValueStore store = new HookValueStore(dataDir);
+				ExecutorService workers = Executors.newFixedThreadPool(readers + 1)) {
+			commitValue(store, SimpleValueFactory.getInstance().createBNode("first-epoch"));
+			AtomicBoolean writerDone = new AtomicBoolean();
+			List<Future<Integer>> pinning = new ArrayList<>();
+			for (int reader = 0; reader < readers; reader++) {
+				pinning.add(workers.submit(() -> {
+					int rounds = 0;
+					boolean finalRound = false;
+					while (!finalRound) {
+						finalRound = writerDone.get();
+						try (ValueResolutionScope scope = store.openValueResolutionScope();
+								ValueResolutionScope result = store.openResultValueResolutionScope()) {
+							if (!scope.isOpen() || !result.isOpen()) {
+								throw new AssertionError("a scope must be open after it was admitted");
+							}
+						}
+						rounds++;
+					}
+					return rounds;
+				}));
+			}
+			Future<?> writer = workers.submit(() -> {
+				try {
+					for (int publication = 0; publication < publications; publication++) {
+						commitValue(store, SimpleValueFactory.getInstance().createBNode("epoch-" + publication));
+					}
+				} finally {
+					writerDone.set(true);
+				}
+				return null;
+			});
+			writer.get(60, TimeUnit.SECONDS);
+			for (Future<Integer> reader : pinning) {
+				assertTrue(reader.get(30, TimeUnit.SECONDS) > 0);
+			}
+			assertFalse(store.hasCleanupValueProtection(), "every scope released the epoch it pinned");
+			assertEquals(1, store.cleanupEpochCountForTest(), "only the newest epoch is still registered");
 		}
 	}
 
@@ -243,6 +565,14 @@ class LmdbValueResolutionScopeTest {
 		} finally {
 			store.shutDown();
 		}
+	}
+
+	@Test
+	void foreignLiteralRejectsASelfReferentialDatatypeWithoutCallingItsGetterTwice() {
+		Literal literal = mock(Literal.class, withSettings().extraInterfaces(IRI.class));
+		when(literal.getDatatype()).thenReturn((IRI) literal);
+		assertThrows(IllegalArgumentException.class, () -> LmdbStoreConnection.protectValueTree(literal));
+		verify(literal).getDatatype();
 	}
 
 	@Test
@@ -323,7 +653,7 @@ class LmdbValueResolutionScopeTest {
 			try (SailClosable activation = creator.activate()) {
 				child = store.getLazyValue(childId);
 			}
-			long olderEpoch = child.getValueStoreRevision().getRevisionId();
+			ValueStoreRevision.Lazy olderEpoch = (ValueStoreRevision.Lazy) child.getValueStoreRevision();
 			// Only a rollback that assigned an ID retires the revision.
 			store.startTransaction(true);
 			store.storeValue(vf.createBNode("older-cold-rollback-assigned"));
@@ -336,7 +666,7 @@ class LmdbValueResolutionScopeTest {
 			assertSame(ready, store.getLazyValue(parentId));
 			assertInstanceOf(ValueStoreRevision.Lazy.class, child.getValueStoreRevision());
 			creator.close();
-			assertFalse(store.unusedRevisionIds.contains(olderEpoch),
+			assertTrue(isEpochProtected(store, olderEpoch),
 					"cold composite exposure must pin the child's actual older capability");
 			store.close();
 			assertEquals("older-cold-child", ready.getObject().stringValue());
@@ -411,22 +741,22 @@ class LmdbValueResolutionScopeTest {
 	void earlyReservationProtectsManyRetiredCohortsUntilItsRelease(@TempDir File dataDir) throws Exception {
 		try (HookValueStore store = new HookValueStore(dataDir);
 				ValueResolutionScope scope = store.openValueResolutionScope()) {
-			List<Long> revisions = new ArrayList<>();
+			List<ValueStoreRevision.Lazy> revisions = new ArrayList<>();
 			for (int i = 0; i < 64; i++) {
 				long id = commitValue(store, SimpleValueFactory.getInstance().createBNode("retired-cohort-" + i));
 				try (SailClosable activation = scope.activate()) {
-					revisions.add(store.getLazyValue(id).getValueStoreRevision().getRevisionId());
+					revisions.add((ValueStoreRevision.Lazy) store.getLazyValue(id).getValueStoreRevision());
 				}
 				store.startTransaction(true);
 				store.gcIds(Set.of(id), new HashSet<>());
 				store.commit();
 			}
-			for (long revision : revisions) {
-				assertFalse(store.unusedRevisionIds.contains(revision));
+			for (ValueStoreRevision.Lazy revision : revisions) {
+				assertTrue(isEpochProtected(store, revision));
 			}
 			scope.close();
-			for (long revision : revisions) {
-				assertTrue(store.unusedRevisionIds.contains(revision));
+			for (ValueStoreRevision.Lazy revision : revisions) {
+				assertFalse(isEpochProtected(store, revision));
 			}
 		}
 	}
@@ -482,11 +812,11 @@ class LmdbValueResolutionScopeTest {
 					held = store.getLazyValue(id, capability);
 				}
 				older.close();
-				assertFalse(store.unusedRevisionIds.contains(capability.getRevisionId()),
+				assertTrue(isEpochProtected(store, capability),
 						"the new scope must retain an earlier encountered capability after its original owner closes");
 				assertEquals("older-capability", ((BNode) held).getID());
 			}
-			assertTrue(store.unusedRevisionIds.contains(capability.getRevisionId()));
+			assertFalse(isEpochProtected(store, capability));
 		}
 	}
 
@@ -500,7 +830,7 @@ class LmdbValueResolutionScopeTest {
 			try (SailClosable activation = scope.activate()) {
 				held = store.getLazyValue(id);
 			}
-			long epoch = held.getValueStoreRevision().getRevisionId();
+			ValueStoreRevision.Lazy epoch = (ValueStoreRevision.Lazy) held.getValueStoreRevision();
 			List<TxnManager.Txn> ordinary = new ArrayList<>();
 			for (int i = 0; i < TxnManager.POOL_SIZE - 1; i++) {
 				ordinary.add(store.getTxnManager().createReadTxnUntracked());
@@ -528,7 +858,7 @@ class LmdbValueResolutionScopeTest {
 				});
 				assertTrue(writerPublished.await(10, TimeUnit.SECONDS),
 						"writer publication must finish before its native-reader reset waits on decode");
-				assertFalse(store.unusedRevisionIds.contains(epoch),
+				assertTrue(isEpochProtected(store, epoch),
 						"the borrowed callback must keep its epoch pinned after native start and creator close");
 			} finally {
 				releaseNative.countDown();
@@ -538,7 +868,7 @@ class LmdbValueResolutionScopeTest {
 			getter.get(10, TimeUnit.SECONDS);
 			writer.get(10, TimeUnit.SECONDS);
 			assertEquals("borrowed-epoch", held.stringValue());
-			assertTrue(store.unusedRevisionIds.contains(epoch));
+			assertFalse(isEpochProtected(store, epoch));
 		}
 	}
 
@@ -613,15 +943,15 @@ class LmdbValueResolutionScopeTest {
 			try (SailClosable activation = scope.activate()) {
 				held = store.getLazyValue(id);
 			}
-			long epoch = held.getValueStoreRevision().getRevisionId();
+			ValueStoreRevision.Lazy epoch = (ValueStoreRevision.Lazy) held.getValueStoreRevision();
 			store.startTransaction(true);
 			store.gcIds(Set.of(id), new HashSet<>());
 			store.commit();
-			assertFalse(store.unusedRevisionIds.contains(epoch), "the active scope must protect its deletion epoch");
+			assertTrue(isEpochProtected(store, epoch), "the active scope must protect its deletion epoch");
 			scope.close();
-			assertTrue(store.unusedRevisionIds.contains(epoch),
+			assertFalse(isEpochProtected(store, epoch),
 					"closing the final explicit owner must release its epoch without waiting for model GC");
-			assertEquals(epoch, held.getValueStoreRevision().getRevisionId(),
+			assertEquals(epoch.getRevisionId(), held.getValueStoreRevision().getRevisionId(),
 					"the test must keep the internal model and its immutable metadata reachable");
 		}
 	}
@@ -811,10 +1141,7 @@ class LmdbValueResolutionScopeTest {
 		// Read-only ownership diagnostics, just like the ordinary native admission observation below.
 		Field registry = ValueStore.class.getDeclaredField("sharedLazyValues");
 		registry.setAccessible(true);
-		Object tracker = registry.get(store);
-		Field values = tracker.getClass().getDeclaredField("values");
-		values.setAccessible(true);
-		return ((Set<?>) values.get(tracker)).size();
+		return ((ValueStoreRevision.Snapshot.TrackedValues) registry.get(store)).registrations();
 	}
 
 	@Test
@@ -1229,6 +1556,16 @@ class LmdbValueResolutionScopeTest {
 	@FunctionalInterface
 	private interface ReadHook {
 		void read(long id) throws IOException;
+	}
+
+	/** Probe the actual epoch capability; async cleanup intentionally does not retain timed-eviction hint sets. */
+	private static boolean isEpochProtected(ValueStore store, ValueStoreRevision.Lazy revision) {
+		try (ValueStore.EpochReservation ignored = store.reserveValueEpoch(revision)) {
+			return true;
+		} catch (SailException released) {
+			assertEquals("The lazy dictionary epoch was already released", released.getMessage());
+			return false;
+		}
 	}
 
 	private static final class HookValueStore extends ValueStore implements AutoCloseable {

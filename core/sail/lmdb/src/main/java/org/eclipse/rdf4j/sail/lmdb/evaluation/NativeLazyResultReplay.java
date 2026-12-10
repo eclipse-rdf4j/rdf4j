@@ -65,10 +65,11 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 		this.context = context;
 		this.cancellation = new NativeCancellationToken(cancellation);
 		this.producer = producer;
-		this.maxBytes = Math.max(WORKSPACE_BYTES, NativeCountGroupStore.configuredMaxBytes());
+		this.maxBytes = WORKSPACE_BYTES + residentCapacity();
 		this.codec = new NativeSpillValueCodec(this.cancellation,
 				context == null ? null : context::authoritativeQueryScopedValue);
-		this.memory = KernelRuntime.AggregateMemory.forLedger(context == null ? null : context.memoryLedger());
+		this.memory = KernelRuntime.AggregateMemory.forLedger(context == null ? null : context.memoryLedger(),
+				"lexical-result-replay");
 		NativeExecutionContext.Lease activeLease = null;
 		Throwable failure = null;
 		try {
@@ -195,8 +196,16 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 		}
 	}
 
+	static long residentCapacity() {
+		return Math.max(0L, NativeCountGroupStore.configuredMaxBytes() - WORKSPACE_BYTES);
+	}
+
+	static long minimumRetainedBytes(int columns) {
+		return 128L + 64L * columns;
+	}
+
 	private static long retainedBytes(NativeResultRow row) {
-		long bytes = Math.addExact(128L, Math.multiplyExact(64L, row.schema().size()));
+		long bytes = minimumRetainedBytes(row.schema().size());
 		for (int index = 0; index < row.schema().size(); index++) {
 			NativeResultCell cell = row.cell(index);
 			if (cell.kind() == NativeResultCell.Kind.RDF_TERM && cell.state() == NativeResultCell.State.BOUND) {
@@ -264,6 +273,7 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 			}
 		}, failure);
 		resident = null;
+		codec.clearBlankNodeOrigins();
 		return KernelRuntime.closeResource(memory, failure);
 	}
 
@@ -279,8 +289,7 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 		private Cursor(NativeCancellationToken parent, NativeExecutionContext.Lease lease) {
 			this.localCancellation = new NativeCancellationToken(parent);
 			this.lease = lease;
-			this.readerCodec = new NativeSpillValueCodec(localCancellation,
-					context == null ? null : context::authoritativeQueryScopedValue);
+			this.readerCodec = codec.reader(localCancellation);
 		}
 
 		@Override

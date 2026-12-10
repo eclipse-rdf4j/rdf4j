@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorEnvironment;
 
 /**
@@ -41,6 +42,8 @@ final class LmdbNativeFactorAlgebra {
 	static boolean candidate(SlotPlan plan) {
 		if (!enabled() || plan == null)
 			return false;
+		if (plan instanceof NativeAliasJoinPlan alias)
+			return candidate(alias.original);
 		if (plan instanceof UnionPlan || plan instanceof ExtensionPlan || plan instanceof LeftJoinPlan)
 			return true;
 		if (plan instanceof FilterPlan filter)
@@ -75,6 +78,8 @@ final class LmdbNativeFactorAlgebra {
 		if (SlotPlan.requiresPhysicalCells(plan)) {
 			return null;
 		}
+		if (plan instanceof NativeAliasJoinPlan alias)
+			return open(alias.select(row), row);
 		if (plan instanceof UnionPlan union)
 			return new Union(union, row);
 		if (plan instanceof OrderedUnionPlan) {
@@ -106,14 +111,15 @@ final class LmdbNativeFactorAlgebra {
 		if (plan instanceof JoinPlan join)
 			return join(join.left, join.right, row, false);
 		if (plan instanceof FilterPlan filter) {
-			if (filter.filterMask < 0L) {
+			long reads = filter.groupedReadMask();
+			if (reads < 0L) {
 				// An opaque predicate may observe a new RAND/UUID/BNODE value on every logical mapping.
 				return LmdbNativeFactorRows.scalar(new FilterCursor(
 						logical(openOrdered(filter.arg, row), row), filter.filter, row), row.slots.length);
 			}
 			LmdbNativeFactorCursor input = open(filter.arg, row);
 			try {
-				return LmdbNativeFactorRows.restrict(input, filter.filter, row, filter.filterMask);
+				return LmdbNativeFactorRows.restrict(input, filter.filter, row, reads);
 			} catch (RuntimeException | Error failure) {
 				closeSuppressing(input, failure);
 				throw failure;
@@ -285,7 +291,7 @@ final class LmdbNativeFactorAlgebra {
 					repeat = weight - 1L;
 					return true;
 				} catch (IOException | RuntimeException | Error failure) {
-					closeSuppressing(this, failure);
+					KernelRuntime.closeCursor(this, failure);
 					throw failure;
 				}
 			}

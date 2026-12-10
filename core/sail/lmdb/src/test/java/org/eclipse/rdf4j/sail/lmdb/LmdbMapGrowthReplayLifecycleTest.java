@@ -31,6 +31,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -52,6 +53,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnection;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
@@ -72,6 +74,82 @@ class LmdbMapGrowthReplayLifecycleTest {
 	private static final double GROWTH_THRESHOLD = 0.10d;
 	private static final double SOFT_GROWTH_DEMAND_RATIO = GROWTH_THRESHOLD * 1.5d;
 	private static final int PARALLEL_SORT_INPUT_ROWS = 10_000;
+	// The barriers retain the active read until replay is accepted; no passive drain grace is needed.
+	private static final long REPLAY_READER_GRACE_MILLIS = 0;
+
+	/**
+	 * A result that has handed out a row cannot be opened again: nothing could skip the rows its caller already has,
+	 * and a new read view would show another snapshot. Map growth therefore either waits for such a result or
+	 * invalidates it; it never restarts it.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "SNAPSHOT", "SERIALIZABLE" })
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void partlyReadTransactionResultIsNeverRestartedByMapGrowth(String isolation, @TempDir Path dataDirectory)
+			throws Exception {
+		IsolationLevels level = IsolationLevels.valueOf(isolation);
+		int rows = 2_000;
+		LmdbStore store = newStore(dataDirectory);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			try (SailConnection seed = store.getConnection()) {
+				seed.begin(IsolationLevels.SNAPSHOT);
+				for (int i = 0; i < rows; i++) {
+					seed.addStatement(FIRST_SUBJECT, FIRST_PREDICATE, VF.createLiteral("before-" + i));
+				}
+				seed.commit();
+			}
+			TripleStore tripleStore = tripleStoreOf(store);
+			long initialMapSize = mapSize(tripleStore);
+			String namespace = growthNamespace(initialMapSize);
+			LmdbSailStore backingStore = store.getBackingStore();
+			MapGrowthMetrics.Snapshot before = backingStore.growthMetricsSnapshot();
+
+			List<String> seen = new ArrayList<>();
+			SailException invalidated = null;
+			try (SailConnection reader = store.getConnection()) {
+				reader.begin(level);
+				try (CloseableIteration<? extends Statement> result = reader.getStatements(FIRST_SUBJECT,
+						FIRST_PREDICATE, null, false)) {
+					assertTrue(result.hasNext());
+					seen.add(result.next().getObject().stringValue());
+
+					try (SailConnection writer = store.getConnection()) {
+						writer.begin(IsolationLevels.SNAPSHOT);
+						addGrowthStatements(writer, initialMapSize);
+						writer.addStatement(FIRST_SUBJECT, FIRST_PREDICATE, VF.createLiteral("after-growth"));
+						writer.commit();
+					}
+					awaitGrowthEpisode(backingStore, before);
+					// Give the growth worker the chance to give up on this reader and invalidate its view.
+					long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+					while (backingStore.growthMetricsSnapshot().forcedInvalidatedViews() == before
+							.forcedInvalidatedViews() && System.nanoTime() < deadlineNanos) {
+						Thread.yield();
+					}
+					try {
+						while (result.hasNext()) {
+							seen.add(result.next().getObject().stringValue());
+						}
+					} catch (SailException failure) {
+						invalidated = failure;
+					}
+				}
+				reader.rollback();
+			}
+
+			assertThat(seen).as("no row is handed out twice").doesNotHaveDuplicates();
+			assertThat(seen).as("the result stays on the snapshot it was opened on").doesNotContain("after-growth");
+			if (invalidated == null) {
+				assertEquals(rows, seen.size(), "a result that was not invalidated is complete");
+			}
+			awaitTripleStoreGrowth(repository, tripleStore, initialMapSize, namespace);
+			assertTrue(mapSize(tripleStore) > initialMapSize, "the map grows once the reader is out of the way");
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -140,9 +218,11 @@ class LmdbMapGrowthReplayLifecycleTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
-	void serializableReplayRetainsObservationForPrepareValidation(@TempDir Path dataDirectory) throws Exception {
+	void serializableReplayRetainsObservationForPrepareValidation(boolean publishBeforeConsumption,
+			@TempDir Path dataDirectory) throws Exception {
 		LmdbStore store = newStore(dataDirectory);
 		store.init();
 		IRI observedSubject = VF.createIRI("urn:lmdb:replay-lifecycle:observed-subject");
@@ -178,9 +258,25 @@ class LmdbMapGrowthReplayLifecycleTest {
 					assertTrue(mapSize(tripleStore) > initialMapSize,
 							"the unobserved SERIALIZABLE result must span actual TripleStore growth");
 
-					assertTrue(results.hasNext(), "the replayed statement pattern must find its seeded row");
-					assertEquals("seed", results.next().getObject().stringValue());
-					assertFalse(results.hasNext());
+					if (publishBeforeConsumption) {
+						// The growth worker reserved its replacement epoch before reopening admission.
+						// This publication must not be missed by a newly registered SERIALIZABLE validator.
+						try (SailConnection writer = store.getConnection()) {
+							writer.begin(IsolationLevels.SNAPSHOT);
+							writer.addStatement(observedSubject, FIRST_PREDICATE,
+									VF.createLiteral("after-reservation"));
+							writer.commit();
+						}
+					}
+					List<String> observed = new ArrayList<>();
+					while (results.hasNext()) {
+						observed.add(results.next().getObject().stringValue());
+					}
+					if (publishBeforeConsumption) {
+						assertThat(observed).containsExactlyInAnyOrder("seed", "after-reservation");
+					} else {
+						assertEquals(List.of("seed"), observed);
+					}
 				}
 
 				reader.addStatement(localWriteSubject, localWritePredicate, VF.createLiteral("reader-write"));
@@ -299,20 +395,35 @@ class LmdbMapGrowthReplayLifecycleTest {
 
 	@Test
 	@Timeout(value = 45, unit = TimeUnit.SECONDS)
-	void activePreResultParallelSortStopsOldAttemptAndReplaysAfterGrowth(@TempDir Path dataDirectory)
+	void activePreResultParallelSortKeyPreparationStopsOldAttemptAndReplaysAfterGrowth(@TempDir Path dataDirectory)
 			throws Exception {
+		assertParallelSortKeyPreparationStopsAfterGrowth(dataDirectory, false);
+	}
+
+	@Test
+	@Timeout(value = 45, unit = TimeUnit.SECONDS)
+	void sortKeyPreparationDoesNotCountReplacementCallbacksAsOldWork(@TempDir Path dataDirectory)
+			throws Exception {
+		assertParallelSortKeyPreparationStopsAfterGrowth(dataDirectory, true);
+	}
+
+	private void assertParallelSortKeyPreparationStopsAfterGrowth(Path dataDirectory, boolean delayWriterReturn)
+			throws Exception {
+		// The custom ORDER expression is captured before the parallel sort compares stored keys.
+		// This fixture checks that pre-result key preparation retires the original read attempt.
 		prestartCommonPoolWorkers();
 		String functionIri = "urn:lmdb:replay-lifecycle:cooperative-sort:" + UUID.randomUUID();
 		AtomicBoolean growthStarted = new AtomicBoolean();
-		AtomicBoolean writerFinished = new AtomicBoolean();
-		SortReplayBarrierFunction function = new SortReplayBarrierFunction(functionIri, growthStarted, writerFinished);
+		CountDownLatch writerCommitted = new CountDownLatch(1);
+		CountDownLatch releaseWriter = new CountDownLatch(1);
+		SortReplayBarrierFunction function = new SortReplayBarrierFunction(functionIri, growthStarted);
 		FunctionRegistry functionRegistry = FunctionRegistry.getInstance();
 		LmdbStore store = new LmdbStore(dataDirectory.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setForceSync(true)
 				.setTripleDBSize(INITIAL_MAP_SIZE)
 				.setValueDBSize(128L * 1024L * 1024L)
 				.setMapGrowthThreshold(GROWTH_THRESHOLD)
-				.setMapGrowthReadDrainTimeoutMillis(5_000)
+				.setMapGrowthReadDrainTimeoutMillis(REPLAY_READER_GRACE_MILLIS)
 				.setAutoGrow(true));
 		SailRepository repository = new SailRepository(store);
 		ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -358,7 +469,12 @@ class LmdbMapGrowthReplayLifecycleTest {
 					growthWriter.addStatement(VF.createIRI("urn:lmdb:replay-lifecycle:cooperative:after-growth"),
 							FIRST_PREDICATE, VF.createLiteral("after-growth"));
 					growthWriter.commit();
-					writerFinished.set(true);
+					writerCommitted.countDown();
+					if (delayWriterReturn) {
+						// A committed publication may admit the replacement before this caller returns.
+						// The test owns release in finally; no timer may silently end this observation phase.
+						releaseWriter.await();
+					}
 				}
 				return null;
 			});
@@ -367,8 +483,17 @@ class LmdbMapGrowthReplayLifecycleTest {
 			growthStarted.set(true);
 			function.releaseFirstInvocation();
 
-			writer.get(20, TimeUnit.SECONDS);
-			List<String> values = query.get(20, TimeUnit.SECONDS);
+			List<String> values;
+			if (delayWriterReturn) {
+				assertTrue(writerCommitted.await(20, TimeUnit.SECONDS), "the growth writer must commit");
+				values = query.get(20, TimeUnit.SECONDS);
+				assertFalse(writer.isDone(), "the replacement must complete while the committed caller is held");
+				releaseWriter.countDown();
+				writer.get(20, TimeUnit.SECONDS);
+			} else {
+				writer.get(20, TimeUnit.SECONDS);
+				values = query.get(20, TimeUnit.SECONDS);
+			}
 			awaitTripleStoreGrowth(repository, tripleStore, initialMapSize, namespace);
 			MapGrowthMetrics.Snapshot after = backingStore.growthMetricsSnapshot();
 			assertTrue(mapSize(tripleStore) > initialMapSize, "the writer must complete real TripleStore map growth");
@@ -377,11 +502,15 @@ class LmdbMapGrowthReplayLifecycleTest {
 			assertEquals(PARALLEL_SORT_INPUT_ROWS + 1, values.size(),
 					"the replacement result must contain the published row exactly once");
 			assertTrue(values.contains("after-growth"), "the replayed snapshot must include the growth publication");
-			int inFlightComparatorBound = Math.max(8, ForkJoinPool.getCommonPoolParallelism() * 2);
-			assertTrue(function.callbacksDuringGrowth() <= inFlightComparatorBound,
-					"after one in-flight comparator reaches its checkpoint, only the concurrently active sort workers "
-							+ "may finish callbacks before the replacement starts; bound=" + inFlightComparatorBound
-							+ ", callbacks=" + function.callbacksDuringGrowth());
+			int inFlightCallbackBound = Math.max(8, ForkJoinPool.getCommonPoolParallelism() * 2);
+			if (delayWriterReturn) {
+				assertTrue(function.replacementCallbacks() > inFlightCallbackBound,
+						"replacement sort-key preparation must run beyond the old-attempt bound while caller is held");
+			}
+			assertTrue(function.originalCallbacksAfterGrowthStarted() <= inFlightCallbackBound,
+					"old-attempt sort-key callbacks must stop at their cooperative checkpoints; replacement "
+							+ "key preparation must not count against that bound; bound=" + inFlightCallbackBound
+							+ ", callbacks=" + function.originalCallbacksAfterGrowthStarted());
 			assertEquals(before.forcedInvalidationEpisodes(), after.forcedInvalidationEpisodes(),
 					"the parallel sort must complete before the bounded reader invalidation fallback");
 			assertEquals(before.forcedInvalidatedViews(), after.forcedInvalidatedViews(),
@@ -389,6 +518,7 @@ class LmdbMapGrowthReplayLifecycleTest {
 			assertEquals(before.replayAccepted() + 1, after.replayAccepted(),
 					"the active snapshot sort must be accepted for exactly one whole-transaction replay");
 		} finally {
+			releaseWriter.countDown();
 			function.releaseFirstInvocation();
 			executor.shutdownNow();
 			try {
@@ -404,17 +534,29 @@ class LmdbMapGrowthReplayLifecycleTest {
 	@Timeout(value = 45, unit = TimeUnit.SECONDS)
 	void activePreResultAggregateCooperativelyStopsReadingAfterGrowthIsAccepted(@TempDir Path dataDirectory)
 			throws Exception {
+		assertAggregateStopsReadingAfterGrowth(dataDirectory, false);
+	}
+
+	@Test
+	@Timeout(value = 45, unit = TimeUnit.SECONDS)
+	void aggregateReplayDoesNotCountReplacementCallbacksAsOldReads(@TempDir Path dataDirectory) throws Exception {
+		assertAggregateStopsReadingAfterGrowth(dataDirectory, true);
+	}
+
+	private void assertAggregateStopsReadingAfterGrowth(Path dataDirectory, boolean delayWriterReturn)
+			throws Exception {
 		String functionIri = "urn:lmdb:replay-lifecycle:cooperative-aggregate:" + UUID.randomUUID();
 		AtomicBoolean growthStarted = new AtomicBoolean();
-		AtomicBoolean writerFinished = new AtomicBoolean();
-		CooperativeFilterFunction function = new CooperativeFilterFunction(functionIri, growthStarted, writerFinished);
+		CountDownLatch writerCommitted = new CountDownLatch(1);
+		CountDownLatch releaseWriter = new CountDownLatch(1);
+		CooperativeFilterFunction function = new CooperativeFilterFunction(functionIri, growthStarted);
 		FunctionRegistry functionRegistry = FunctionRegistry.getInstance();
 		LmdbStore store = new LmdbStore(dataDirectory.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setForceSync(true)
 				.setTripleDBSize(INITIAL_MAP_SIZE)
 				.setValueDBSize(128L * 1024L * 1024L)
 				.setMapGrowthThreshold(GROWTH_THRESHOLD)
-				.setMapGrowthReadDrainTimeoutMillis(5_000)
+				.setMapGrowthReadDrainTimeoutMillis(REPLAY_READER_GRACE_MILLIS)
 				.setAutoGrow(true));
 		SailRepository repository = new SailRepository(store);
 		ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -459,7 +601,10 @@ class LmdbMapGrowthReplayLifecycleTest {
 					growthWriter.addStatement(VF.createIRI("urn:lmdb:replay-lifecycle:aggregate:after-growth"),
 							FIRST_PREDICATE, VF.createLiteral("after-growth"));
 					growthWriter.commit();
-					writerFinished.set(true);
+					writerCommitted.countDown();
+					if (delayWriterReturn && !releaseWriter.await(20, TimeUnit.SECONDS)) {
+						throw new IllegalStateException("Timed out waiting to release the committed writer");
+					}
 				}
 				return null;
 			});
@@ -471,8 +616,16 @@ class LmdbMapGrowthReplayLifecycleTest {
 			growthStarted.set(true);
 			function.releaseFirstInvocation();
 
-			writer.get(20, TimeUnit.SECONDS);
-			String count = query.get(20, TimeUnit.SECONDS);
+			String count;
+			if (delayWriterReturn) {
+				assertTrue(writerCommitted.await(20, TimeUnit.SECONDS), "the growth writer must commit");
+				count = query.get(20, TimeUnit.SECONDS);
+				releaseWriter.countDown();
+				writer.get(20, TimeUnit.SECONDS);
+			} else {
+				writer.get(20, TimeUnit.SECONDS);
+				count = query.get(20, TimeUnit.SECONDS);
+			}
 			awaitTripleStoreGrowth(repository, tripleStore, initialMapSize, namespace);
 			MapGrowthMetrics.Snapshot after = backingStore.growthMetricsSnapshot();
 			assertTrue(mapSize(tripleStore) > initialMapSize, "the writer must complete real TripleStore map growth");
@@ -481,7 +634,11 @@ class LmdbMapGrowthReplayLifecycleTest {
 			assertEquals("2001", count, "the replacement aggregate must include the published row once");
 			assertTrue(function.nestedReadCompletedAfterGrowth(),
 					"the custom function's nested read must return naturally before replay is checked");
-			assertTrue(function.callbacksAfterGrowthStartedBeforeWriterFinished() <= 1,
+			if (delayWriterReturn) {
+				assertEquals(2_001, function.replacementCallbacks(),
+						"the replacement query must evaluate every row while the writer return is delayed");
+			}
+			assertTrue(function.originalCallbacksAfterGrowthStarted() <= 1,
 					"the old aggregate must stop its next input scan at a cooperative safepoint");
 			assertEquals(before.forcedInvalidationEpisodes(), after.forcedInvalidationEpisodes(),
 					"cooperative aggregate retirement must finish before bounded reader invalidation");
@@ -490,6 +647,7 @@ class LmdbMapGrowthReplayLifecycleTest {
 			assertEquals(before.replayAccepted() + 1, after.replayAccepted(),
 					"the aggregate must be accepted for exactly one whole-transaction replay");
 		} finally {
+			releaseWriter.countDown();
 			function.releaseFirstInvocation();
 			executor.shutdownNow();
 			try {
@@ -653,21 +811,20 @@ class LmdbMapGrowthReplayLifecycleTest {
 	private static final class SortReplayBarrierFunction implements Function {
 		private final String functionIri;
 		private final AtomicBoolean growthStarted;
-		private final AtomicBoolean writerFinished;
+		private final AtomicReference<TripleSource> originalSource = new AtomicReference<>();
 		private final CountDownLatch firstInvocation = new CountDownLatch(1);
 		private final CountDownLatch releaseFirstInvocation = new CountDownLatch(1);
 		private final AtomicInteger invocationCount = new AtomicInteger();
-		private final AtomicInteger callbacksDuringGrowth = new AtomicInteger();
+		private final AtomicInteger originalCallbacksAfterGrowthStarted = new AtomicInteger();
+		private final AtomicInteger replacementCallbacks = new AtomicInteger();
 
 		private SortReplayBarrierFunction(String functionIri) {
-			this(functionIri, new AtomicBoolean(), new AtomicBoolean());
+			this(functionIri, new AtomicBoolean());
 		}
 
-		private SortReplayBarrierFunction(String functionIri, AtomicBoolean growthStarted,
-				AtomicBoolean writerFinished) {
+		private SortReplayBarrierFunction(String functionIri, AtomicBoolean growthStarted) {
 			this.functionIri = functionIri;
 			this.growthStarted = growthStarted;
-			this.writerFinished = writerFinished;
 		}
 
 		@Override
@@ -682,9 +839,16 @@ class LmdbMapGrowthReplayLifecycleTest {
 
 		@Override
 		public Value evaluate(TripleSource tripleSource, Value... args) throws ValueExprEvaluationException {
+			// Every replacement evaluation creates its own TripleSource. Publication can restart it before
+			// the writer's commit() caller returns; caller timing is not an old-attempt identity.
+			originalSource.compareAndSet(null, tripleSource);
 			int invocation = invocationCount.incrementAndGet();
-			if (growthStarted.get() && !writerFinished.get()) {
-				callbacksDuringGrowth.incrementAndGet();
+			if (growthStarted.get()) {
+				if (tripleSource == originalSource.get()) {
+					originalCallbacksAfterGrowthStarted.incrementAndGet();
+				} else {
+					replacementCallbacks.incrementAndGet();
+				}
 			}
 			if (invocation == 1) {
 				firstInvocation.countDown();
@@ -709,8 +873,12 @@ class LmdbMapGrowthReplayLifecycleTest {
 			return invocationCount.get();
 		}
 
-		private int callbacksDuringGrowth() {
-			return callbacksDuringGrowth.get();
+		private int originalCallbacksAfterGrowthStarted() {
+			return originalCallbacksAfterGrowthStarted.get();
+		}
+
+		private int replacementCallbacks() {
+			return replacementCallbacks.get();
 		}
 
 		private void releaseFirstInvocation() {
@@ -721,17 +889,16 @@ class LmdbMapGrowthReplayLifecycleTest {
 	private static final class CooperativeFilterFunction implements Function {
 		private final String functionIri;
 		private final AtomicBoolean growthStarted;
-		private final AtomicBoolean writerFinished;
+		private final AtomicReference<TripleSource> originalSource = new AtomicReference<>();
 		private final CountDownLatch firstInvocation = new CountDownLatch(1);
 		private final CountDownLatch releaseFirstInvocation = new CountDownLatch(1);
-		private final AtomicInteger callbacksAfterGrowthStarted = new AtomicInteger();
+		private final AtomicInteger originalCallbacksAfterGrowthStarted = new AtomicInteger();
+		private final AtomicInteger replacementCallbacks = new AtomicInteger();
 		private final AtomicBoolean nestedReadCompletedAfterGrowth = new AtomicBoolean();
 
-		private CooperativeFilterFunction(String functionIri, AtomicBoolean growthStarted,
-				AtomicBoolean writerFinished) {
+		private CooperativeFilterFunction(String functionIri, AtomicBoolean growthStarted) {
 			this.functionIri = functionIri;
 			this.growthStarted = growthStarted;
-			this.writerFinished = writerFinished;
 		}
 
 		@Override
@@ -748,6 +915,7 @@ class LmdbMapGrowthReplayLifecycleTest {
 		public Value evaluate(TripleSource tripleSource, Value... args) throws ValueExprEvaluationException {
 			boolean releasedGrowthBarrier = false;
 			if (firstInvocation.getCount() > 0L) {
+				originalSource.set(tripleSource);
 				firstInvocation.countDown();
 				try {
 					if (!releaseFirstInvocation.await(20, TimeUnit.SECONDS)) {
@@ -759,8 +927,12 @@ class LmdbMapGrowthReplayLifecycleTest {
 					throw new ValueExprEvaluationException("Interrupted at the cooperative aggregate barrier", e);
 				}
 				releasedGrowthBarrier = growthStarted.get();
-			} else if (growthStarted.get() && !writerFinished.get()) {
-				callbacksAfterGrowthStarted.incrementAndGet();
+			} else if (growthStarted.get()) {
+				if (tripleSource == originalSource.get()) {
+					originalCallbacksAfterGrowthStarted.incrementAndGet();
+				} else {
+					replacementCallbacks.incrementAndGet();
+				}
 			}
 			if (releasedGrowthBarrier) {
 				try (CloseableIteration<? extends Statement> nestedRead = tripleSource.getStatements(null,
@@ -778,8 +950,12 @@ class LmdbMapGrowthReplayLifecycleTest {
 			return firstInvocation.await(10, TimeUnit.SECONDS);
 		}
 
-		private int callbacksAfterGrowthStartedBeforeWriterFinished() {
-			return callbacksAfterGrowthStarted.get();
+		private int originalCallbacksAfterGrowthStarted() {
+			return originalCallbacksAfterGrowthStarted.get();
+		}
+
+		private int replacementCallbacks() {
+			return replacementCallbacks.get();
 		}
 
 		private boolean nestedReadCompletedAfterGrowth() {

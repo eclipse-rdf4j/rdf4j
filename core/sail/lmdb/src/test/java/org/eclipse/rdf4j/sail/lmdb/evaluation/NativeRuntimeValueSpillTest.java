@@ -13,9 +13,14 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -24,17 +29,125 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.query.impl.RemoteBNode;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbTripleTerm;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeRuntimeValueSpillTest {
+	@Test
+	void firstCatalogWorkspaceRefusalCanFallBackAfterWorkerMemoryIsReleased() {
+		String previousBudget = setBudget();
+		var previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		long filesBefore = NativeRuntimeValueSpill.CREATED.get();
+		try (var context = new NativeExecutionContext()) {
+			var ledger = context.memoryLedger();
+			try (var workers = ledger.reserve(ledger.maxBytes(), null);
+					var noSpill = NativeExecutionContext.refuseAggregateSpill()) {
+				assertTrue(workers != null);
+				assertThrows(KernelRuntime.AllocationDeniedException.class, context::runtimeValueTable);
+				assertEquals(ledger.maxBytes(), ledger.usedBytes());
+				assertEquals(filesBefore, NativeRuntimeValueSpill.CREATED.get());
+			}
+			assertEquals(0L, ledger.usedBytes());
+			var value = SimpleValueFactory.getInstance().createLiteral("serial");
+			assertEquals(value, context.valueOf(context.internGeneratedKey(value)));
+			assertEquals(filesBefore, NativeRuntimeValueSpill.CREATED.get());
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+			restoreBudget(previousBudget);
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void memoryOnlyChildRefusesWithoutSpillingParentAndReleasesItsBudget() {
+		String previous = setBudget();
+		var retained = SimpleValueFactory.getInstance().createLiteral("x".repeat(17_000));
+		long created = NativeRuntimeValueSpill.CREATED.get();
+		try (var parent = new NativeExecutionContext()) {
+			long id = parent.internGeneratedKey(retained);
+			long parentBytes = parent.runtimeValueAccountedBytes();
+			try (var child = NativeExecutionContext.memoryOnlyRuntimeValues(parent, parent.memoryLedger())) {
+				var table = child.runtimeValueTable();
+				assertEquals(parentBytes + table.accountedBytes(), parent.queryRuntimeValueAccountedBytes());
+				assertThrows(KernelRuntime.AllocationDeniedException.class, () -> table.internString("child value"));
+				assertEquals(created, NativeRuntimeValueSpill.CREATED.get());
+				assertEquals(parentBytes, parent.runtimeValueAccountedBytes());
+				assertSame(retained, parent.valueOf(id));
+			}
+			assertEquals(parentBytes, parent.queryRuntimeValueAccountedBytes());
+			try (var sibling = new NativeExecutionContext(parent)) {
+				sibling.runtimeValueTable();
+				assertTrue(NativeRuntimeValueSpill.CREATED.get() > created,
+						"ordinary catalog admission can still reclaim spillable siblings");
+				assertEquals(retained, parent.valueOf(id));
+			}
+		} finally {
+			restoreBudget(previous);
+		}
+	}
+
+	@Test
+	void memoryOnlyRootBorrowsTheLedgerWithoutClosingIt() {
+		var manager = LmdbQueryMemoryManager.createForTesting(65_536L, 65_536L);
+		try (var ledger = manager.openQuery(); var other = ledger.reserve(512L, null)) {
+			assertTrue(other != null);
+			try (var catalog = NativeExecutionContext.memoryOnlyRuntimeValues(null, ledger)) {
+				catalog.runtimeValueTable().internString("generated value");
+				assertEquals(512L + catalog.runtimeValueAccountedBytes(), ledger.usedBytes());
+			}
+			assertEquals(512L, ledger.usedBytes());
+			assertTrue(other.tryGrow(512L));
+		}
+	}
+
+	@Test
+	void spillRefusalIsScopedToTheCurrentThreadAndAllowsReadingSpilledValues() throws Exception {
+		String previous = setBudget();
+		var factory = SimpleValueFactory.getInstance();
+		var retained = factory.createLiteral("retained");
+		var large = factory.createLiteral("x".repeat(50_000));
+		var added = factory.createLiteral("added after scope");
+		long created = NativeRuntimeValueSpill.CREATED.get();
+		try (var context = new NativeExecutionContext(); var otherThread = Executors.newSingleThreadExecutor()) {
+			long retainedId = context.internGeneratedKey(retained);
+			try (var ignored = NativeExecutionContext.refuseAggregateSpill()) {
+				try (var nested = NativeExecutionContext.refuseAggregateSpill()) {
+					assertThrows(KernelRuntime.AllocationDeniedException.class,
+							() -> context.internGeneratedKey(large));
+				}
+				assertThrows(KernelRuntime.AllocationDeniedException.class, () -> context.internGeneratedKey(large));
+				assertEquals(created, NativeRuntimeValueSpill.CREATED.get());
+				assertSame(retained, context.valueOf(retainedId));
+				long largeId = otherThread.submit(() -> context.internGeneratedKey(large)).get(10L, TimeUnit.SECONDS);
+				assertTrue(NativeRuntimeValueSpill.CREATED.get() > created);
+				assertEquals(large, context.valueOf(largeId));
+				assertEquals(retained, context.valueOf(retainedId));
+				assertThrows(KernelRuntime.AllocationDeniedException.class, () -> context.internGeneratedKey(added));
+				assertThrows(KernelRuntime.AllocationDeniedException.class,
+						() -> context.runtimeValueTable().internString(added.getLabel()));
+			}
+			assertEquals(added, context.valueOf(context.internGeneratedKey(added)));
+		} finally {
+			restoreBudget(previous);
+		}
+	}
+
 	@Test
 	void spilledTriplesRetainRegisteredQueryScopedRepresentatives() {
 		String previous = setBudget();
@@ -61,6 +174,75 @@ class NativeRuntimeValueSpillTest {
 					"spilling must restore authoritative query-scoped representatives inside nested RDF terms");
 		} finally {
 			restoreBudget(previous);
+		}
+	}
+
+	@Test
+	void equalBlankNodeLabelsRetainSeparateExactAuthoritiesBeforeAndAfterSpill() {
+		String previous = setBudget();
+		var factory = SimpleValueFactory.getInstance();
+		var epoch = new Object();
+		var allocation = new BlankNodeAllocationScope();
+		BNode wire = factory.createBNode("trusted-wire-id");
+		BNode alias = (BNode) RemoteBNode.newResponseScope(allocation, factory, epoch, true).map(wire);
+		BNode raw = factory.createBNode(alias.getID());
+		try (NativeExecutionContext context = new NativeExecutionContext()) {
+			long plain = context.internGeneratedKey(raw);
+			long trusted = context.internGeneratedKey(alias);
+			assertNotEquals(plain, trusted, "exact payload identity must retain the actual wrapper");
+			assertEquals(context.runtimeValueTable().key(plain), context.runtimeValueTable().key(trusted),
+					"the two values still denote the same RDF term");
+			long filesBefore = NativeRuntimeValueSpill.CREATED.get();
+			context.internGeneratedKey(factory.createLiteral("x".repeat(50_000)));
+			assertTrue(NativeRuntimeValueSpill.CREATED.get() > filesBefore);
+			assertEquals(raw.getClass(), context.valueOf(plain).getClass());
+			assertEquals(wire, RemoteBNode.toRemoteValue(context.valueOf(trusted), epoch, true, true));
+			assertEquals(trusted, context.internGeneratedKey(alias));
+		} finally {
+			restoreBudget(previous);
+		}
+	}
+
+	@Test
+	void computedResolutionCacheKeepsExactRuntimeAuthorityOutsideTheRdfLookupKey() {
+		var factory = SimpleValueFactory.getInstance();
+		var epoch = new Object();
+		BNode wire = factory.createBNode("remote-source");
+		BNode alias = (BNode) RemoteBNode.newResponseScope(new BlankNodeAllocationScope(), factory, epoch, true)
+				.map(wire);
+		BNode raw = factory.createBNode(alias.getID());
+		var predicate = factory.createIRI("urn:p");
+		var store = mock(NativeLmdbQuerySource.class);
+		when(store.valueLookupScope()).thenReturn(new Object());
+		when(store.idOf(any(Value.class), anyInt())).thenReturn(UNKNOWN);
+		try (var context = new NativeExecutionContext();
+				var resolver = new NativeValueResolver(store, PlanValueCatalog.EMPTY, context)) {
+			long plain = resolver.intern(factory.createTripleTerm(raw, predicate, raw));
+			long trusted = resolver.intern(factory.createTripleTerm(alias, predicate, alias));
+			assertNotEquals(plain, trusted);
+			assertEquals(context.runtimeValueTable().key(plain), context.runtimeValueTable().key(trusted));
+			assertEquals(wire,
+					RemoteBNode.toRemoteValue(((TripleTerm) context.valueOf(trusted)).getSubject(), epoch, true, true));
+		}
+	}
+
+	@Test
+	void detachingMixedLmdbTriplePayloadKeepsAuthorityInNestedForeignComponents() {
+		var factory = SimpleValueFactory.getInstance();
+		var epoch = new Object();
+		BNode wire = factory.createBNode("trusted-wire-id");
+		BNode alias = (BNode) RemoteBNode.newResponseScope(new BlankNodeAllocationScope(), factory, epoch, true)
+				.map(wire);
+		var predicate = factory.createIRI("urn:p");
+		TripleTerm nested = factory.createTripleTerm(alias, predicate, factory.createLiteral("inside"));
+		TripleTerm mixed = new LmdbTripleTerm(null, factory.createIRI("urn:s"), predicate, nested);
+		try (NativeExecutionContext context = new NativeExecutionContext()) {
+			long id = context.internGeneratedKey(mixed);
+			TripleTerm detached = (TripleTerm) context.valueOf(id);
+			assertEquals(mixed, detached);
+			assertNotEquals(mixed.getClass(), detached.getClass());
+			assertEquals(wire,
+					RemoteBNode.toRemoteValue(((TripleTerm) detached.getObject()).getSubject(), epoch, true, true));
 		}
 	}
 

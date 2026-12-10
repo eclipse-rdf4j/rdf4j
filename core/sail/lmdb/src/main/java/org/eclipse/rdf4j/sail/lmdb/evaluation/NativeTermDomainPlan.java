@@ -244,7 +244,8 @@ final class NativeTermDomainPlan implements SlotPlan {
 			NativeExecutionContext owner = row.source instanceof SyntheticValueSource synthetic
 					? synthetic.executionContext()
 					: null;
-			memory = KernelRuntime.AggregateMemory.forLedger(owner == null ? null : owner.memoryLedger());
+			memory = KernelRuntime.AggregateMemory.forLedger(owner == null ? null : owner.memoryLedger(),
+					"term-domain-workspace");
 			long runBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 2L);
 			long workspace = Math.addExact(WORKSPACE_BYTES + 8L * (width + keyWidth + 2L * slots + 2L),
 					Math.multiplyExact(2L, runBytes));
@@ -298,7 +299,8 @@ final class NativeTermDomainPlan implements SlotPlan {
 			long subject = pattern.s.lookup(row.slots), predicate = pattern.p.lookup(row.slots);
 			long object = pattern.o.lookup(row.slots), context = pattern.c.lookup(row.slots);
 			LmdbPrefixRunPlan plan = projected.plan();
-			LmdbPrefixRunCursor cursor = row.source.prefixRuns(plan, subject, predicate, object, context, true);
+			LmdbPrefixRunCursor cursor = row.source.prefixRuns(plan, subject, predicate, object, context, true, null,
+					row.cursorCancellation());
 			if (cursor == null) {
 				return null;
 			}

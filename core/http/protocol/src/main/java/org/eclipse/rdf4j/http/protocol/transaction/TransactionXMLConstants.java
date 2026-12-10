@@ -111,6 +111,8 @@ interface TransactionXMLConstants {
 
 	String BINDINGS = "bindings";
 
+	String RDF_TERM_ENCODING = "base64-rdf4j";
+
 	String BINDING_URI = "binding_uri";
 
 	String BINDING_BNODE = "binding_bnode";

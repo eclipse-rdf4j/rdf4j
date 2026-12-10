@@ -20,6 +20,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -28,6 +29,7 @@ import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 
@@ -143,6 +145,22 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	}
 
 	@Override
+	public Object getExecutionIdentity() {
+		return queryScope;
+	}
+
+	@Override
+	public boolean allowsDirectVariableReads() {
+		return structural.allowsDirectVariableReads();
+	}
+
+	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return structural.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return queryScope.values.getBlankNodeAllocationScope();
 	}
@@ -153,8 +171,19 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	}
 
 	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return structural.getGraphCatalog();
+	}
+
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return structural.getSubstitutionBindingNames();
+	}
+
+	@Override
+	public Set<String> getCorrelatedPathBindingNames() {
+		return structural.getCorrelatedPathBindingNames();
 	}
 
 	@Override
@@ -195,6 +224,13 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	@Override
 	public Function<BindingSet, Binding> getBinding(String variableName) {
 		return structural.getBinding(variableName);
+	}
+
+	@Override
+	public QueryValueEvaluationStep prepareValueAccessor(String name, ValueFactory factory) {
+		return structural.allowsDirectVariableReads()
+				? QueryEvaluationContext.super.prepareValueAccessor(name, factory)
+				: structural.prepareValueAccessor(name, factory);
 	}
 
 	@Override

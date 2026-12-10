@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.IncompatibleOperationException;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.algebra.DeleteData;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.InsertData;
@@ -107,6 +109,7 @@ public class SPARQLParser implements QueryParser {
 	@Override
 	public ParsedUpdate parseUpdate(String updateStr, String baseURI, QueryParseOptions options)
 			throws MalformedQueryException {
+		options = Objects.requireNonNull(options).resolveGraphAlgebraMode(GraphAlgebraMode.LEGACY);
 		try {
 
 			ParsedUpdate update = new ParsedUpdate(updateStr);
@@ -118,6 +121,7 @@ public class SPARQLParser implements QueryParser {
 			ASTUpdateSequence updateSequence = SyntaxTreeBuilder.parseUpdateSequence(updateStr);
 
 			List<ASTUpdateContainer> updateOperations = updateSequence.getUpdateContainers();
+			UpdateServiceQuerySource serviceQuerySource = new UpdateServiceQuerySource(updateStr);
 
 			List<ASTPrefixDecl> sharedPrefixDeclarations = null;
 
@@ -162,7 +166,8 @@ public class SPARQLParser implements QueryParser {
 				PrefixDeclProcessor.process(uc, customPrefixes);
 				BlankNodeVarProcessor.process(uc);
 
-				UpdateExprBuilder updateExprBuilder = new UpdateExprBuilder(SimpleValueFactory.getInstance());
+				UpdateExprBuilder updateExprBuilder = new UpdateExprBuilder(SimpleValueFactory.getInstance(), options,
+						serviceQuerySource);
 				updateExprBuilder.reserveVariableNames(uc);
 
 				ASTUpdate updateNode = uc.getUpdate();
@@ -170,6 +175,7 @@ public class SPARQLParser implements QueryParser {
 					UpdateExpr updateExpr = (UpdateExpr) updateNode.jjtAccept(updateExprBuilder, null);
 					// window functions are only meaningful in SELECT expressions (of nested subqueries here)
 					TupleExprBuilder.rejectStrayWindowFunctions(updateExpr);
+					updateExprBuilder.exposeLegacyGraphContext(updateExpr);
 
 					// add individual update expression to ParsedUpdate sequence
 					// container
@@ -217,6 +223,28 @@ public class SPARQLParser implements QueryParser {
 
 	}
 
+	ServiceQuerySource createServiceQuerySource(String source) {
+		return new ServiceQuerySource(source);
+	}
+
+	/** Provides the original source index to each builder in this update request. */
+	private final class UpdateServiceQuerySource implements Supplier<ServiceQuerySource> {
+		private final String source;
+		private ServiceQuerySource index;
+
+		private UpdateServiceQuerySource(String source) {
+			this.source = source;
+		}
+
+		@Override
+		public ServiceQuerySource get() {
+			if (index == null) {
+				index = createServiceQuerySource(source);
+			}
+			return index;
+		}
+	}
+
 	@Override
 	public ParsedQuery parseQuery(String queryStr, String baseURI) throws MalformedQueryException {
 		return parseQuery(queryStr, baseURI, defaultParseOptions);
@@ -225,6 +253,7 @@ public class SPARQLParser implements QueryParser {
 	@Override
 	public ParsedQuery parseQuery(String queryStr, String baseURI, QueryParseOptions options)
 			throws MalformedQueryException {
+		options = Objects.requireNonNull(options).resolveGraphAlgebraMode(GraphAlgebraMode.LEGACY);
 		try {
 			ASTQueryContainer qc = SyntaxTreeBuilder.parseQuery(queryStr);
 			Set<String> reservedIDs = BNodeReferenceProcessor.process(qc, options);
@@ -239,7 +268,7 @@ public class SPARQLParser implements QueryParser {
 
 				// handle query operation
 
-				TupleExpr tupleExpr = buildQueryModel(qc);
+				TupleExpr tupleExpr = buildQueryModel(qc, options);
 				validateStableIndexFunctions(tupleExpr);
 
 				// Ensure we always return a rooted query.
@@ -298,10 +327,12 @@ public class SPARQLParser implements QueryParser {
 		});
 	}
 
-	private TupleExpr buildQueryModel(Node qc) throws MalformedQueryException {
-		TupleExprBuilder tupleExprBuilder = new TupleExprBuilder(SimpleValueFactory.getInstance());
+	private TupleExpr buildQueryModel(Node qc, QueryParseOptions options) throws MalformedQueryException {
+		TupleExprBuilder tupleExprBuilder = new TupleExprBuilder(SimpleValueFactory.getInstance(), options);
 		try {
-			return (TupleExpr) qc.jjtAccept(tupleExprBuilder, null);
+			TupleExpr result = (TupleExpr) qc.jjtAccept(tupleExprBuilder, null);
+			tupleExprBuilder.exposeLegacyGraphContext(result);
+			return result;
 		} catch (VisitorException e) {
 			throw new MalformedQueryException(e.getMessage(), e);
 		}

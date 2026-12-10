@@ -148,8 +148,8 @@ class Rdf4jServerWorkbenchApplicationTest {
 	private FilterRegistrationBean<CacheFilter> cacheFilter;
 
 	@Autowired
-	@Qualifier("revalidatedEntryFilter")
-	private FilterRegistrationBean<CacheFilter> revalidatedEntryFilter;
+	@Qualifier("revalidatedAssetFilter")
+	private FilterRegistrationBean<CacheFilter> revalidatedAssetFilter;
 
 	private ListAppender<ILoggingEvent> loggingAppender;
 	private Logger loggingFilterLogger;
@@ -260,6 +260,37 @@ class Rdf4jServerWorkbenchApplicationTest {
 				.contains("href=\"https://rdf4j.org/documentation/reference/rest-api/\"");
 	}
 
+	@ParameterizedTest
+	@MethodSource("pagesOutsideTheWorkbench")
+	void pagesOutsideTheWorkbenchFollowItsTheme(String path) {
+		ResponseEntity<String> response = restTemplate.getForEntity("http://localhost:" + port + path, String.class);
+
+		assertThat(response.getStatusCode()).as("HTTP status for " + path).isEqualTo(HttpStatus.OK);
+		assertThat(response.getBody()).as("Page at " + path)
+				// The Workbench's own script applies the theme chosen there, before the page is painted.
+				.contains("<meta name=\"color-scheme\" content=\"light dark\">")
+				.contains("<meta name=\"rdf4j-workbench-theme-default\" content=\"system\">")
+				.contains("<script src=\"/rdf4j-workbench/scripts/workbench-theme.js\"></script>")
+				.contains("html[data-theme=\"dark\"]")
+				// Without the script the page still follows the system setting.
+				.contains("@media (prefers-color-scheme: dark)");
+		assertThat(response.getBody().indexOf("workbench-theme.js")).as("Theme script before the body")
+				.isLessThan(response.getBody().indexOf("<body"));
+	}
+
+	static Stream<String> pagesOutsideTheWorkbench() {
+		return Stream.of("/", "/rdf4j-server/");
+	}
+
+	@Test
+	void workbenchThemeScriptIsServedWithoutASession() {
+		ResponseEntity<String> response = restTemplate.getForEntity(
+				"http://localhost:" + port + "/rdf4j-workbench/scripts/workbench-theme.js", String.class);
+
+		assertThat(response.getStatusCode()).as("HTTP status for the theme script").isEqualTo(HttpStatus.OK);
+		assertThat(response.getBody()).as("Theme script").contains("rdf4j-workbench-theme");
+	}
+
 	@Test
 	void workbenchContainerSessionCookieHasExplicitSameSitePolicy() throws Exception {
 		String repoId = registerRepository("session-cookie", new MemoryStoreConfig());
@@ -300,24 +331,34 @@ class Rdf4jServerWorkbenchApplicationTest {
 		assertThat(cacheFilter.isAsyncSupported()).isTrue();
 	}
 
+	/** Like the WAR, the runner serves the namespaces the Workbench query editor falls back on. */
 	@Test
-	void theExplorerEntryIsRevalidatedAfterTheLongCacheHeaderLikeTheWar() {
-		assertThat(revalidatedEntryFilter.getUrlPatterns()).containsExactlyInAnyOrder(
-				"/rdf4j-workbench/scripts/graph-explorer/graph-explorer.mjs",
-				"/rdf4j-workbench/scripts/graph-explorer/query-graph-renderer.mjs",
-				"/rdf4j-workbench/styles/graph-explorer.css");
-		assertThat(revalidatedEntryFilter.getInitParameters()).containsEntry("Cache-Control", "0");
+	void theWorkbenchFallbackNamespacesAreServedLikeTheWar() throws IOException {
+		ResponseEntity<String> response = restTemplate.getForEntity(
+				"http://localhost:" + port + "/rdf4j-workbench/fallback-namespaces", String.class);
+
+		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(response.getHeaders().getContentType()).isNotNull()
+				.satisfies(type -> assertThat(type.isCompatibleWith(MediaType.APPLICATION_JSON)).isTrue());
+		assertThat(JSON_MAPPER.readTree(response.getBody()).isObject()).isTrue();
+	}
+
+	@Test
+	void scriptsStylesheetsAndLegalNoticesAreRevalidatedAfterTheLongCacheHeaderLikeTheWar() {
+		assertThat(revalidatedAssetFilter.getUrlPatterns()).containsExactlyInAnyOrder(
+				"/rdf4j-workbench/scripts/*", "/rdf4j-workbench/styles/*", "/rdf4j-workbench/legal/*");
+		assertThat(revalidatedAssetFilter.getInitParameters()).containsEntry("Cache-Control", "0");
 		assertThat(cacheFilter.getInitParameters()).containsEntry("Cache-Control", "600");
-		assertThat(revalidatedEntryFilter.getOrder()).as("runs after, so its header wins")
+		assertThat(revalidatedAssetFilter.getOrder()).as("runs after, so its header wins")
 				.isGreaterThan(cacheFilter.getOrder());
-		assertThat(revalidatedEntryFilter.isAsyncSupported()).isTrue();
+		assertThat(revalidatedAssetFilter.isAsyncSupported()).isTrue();
 	}
 
 	@Test
 	void requestIntegrityFiltersMatchWarDeploymentScopes() {
 		assertThat(requestIntegrityFilter.getFilter()).isInstanceOf(RequestIntegrityFilter.class);
-		assertThat(requestIntegrityFilter.getUrlPatterns()).containsExactlyInAnyOrder(
-				"/rdf4j-server/repositories", "/rdf4j-server/repositories/*");
+		assertThat(requestIntegrityFilter.getUrlPatterns()).containsExactlyInAnyOrder("/repositories",
+				"/repositories/*", "/rdf4j-server/repositories", "/rdf4j-server/repositories/*");
 		assertThat(requestIntegrityFilter.getOrder()).isLessThan(httpCompressionFilter.getOrder());
 
 		assertThat(workbenchCsrfFilter.getFilter()).isInstanceOf(WorkbenchCsrfFilter.class);
@@ -346,6 +387,26 @@ class Rdf4jServerWorkbenchApplicationTest {
 				"http://localhost:" + port + "/rdf4j-server/repositories/NONE/statements", HttpMethod.POST,
 				new HttpEntity<>("", headers), String.class);
 		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+	}
+
+	@Test
+	void embeddedServerRejectsCrossOriginBrowserMutationWithoutServerPrefix() throws Exception {
+		String repoId = registerRepository("csrf", new MemoryStoreConfig());
+		IRI subject = valueFactory.createIRI("urn:example:kept");
+		withRepositoryConnection(repoId, connection -> connection.add(subject, RDFS.LABEL,
+				valueFactory.createLiteral("kept")));
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.setContentType(MediaType.APPLICATION_FORM_URLENCODED);
+		headers.setOrigin("https://attacker.example");
+		headers.set("Sec-Fetch-Site", "cross-site");
+		ResponseEntity<String> response = restTemplate.exchange(
+				"http://localhost:" + port + "/repositories/" + repoId + "/statements", HttpMethod.POST,
+				new HttpEntity<>("update=DELETE+WHERE+%7B+%3Fs+%3Fp+%3Fo+%7D", headers), String.class);
+
+		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+		withRepositoryConnection(repoId,
+				connection -> assertThat(connection.hasStatement(subject, RDFS.LABEL, null, false)).isTrue());
 	}
 
 	@Test
@@ -619,6 +680,27 @@ class Rdf4jServerWorkbenchApplicationTest {
 				"http://localhost:" + port + "/system/overview.view", String.class);
 		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 		assertThat(response.getBody()).contains("Application Information");
+	}
+
+	@Test
+	void systemPagesFollowTheWorkbenchTheme() {
+		ResponseEntity<String> page = restTemplate.getForEntity(
+				"http://localhost:" + port + "/system/overview.view", String.class);
+		assertThat(page.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(page.getBody())
+				.contains("<meta name=\"color-scheme\" content=\"light dark\" />")
+				// The theme chosen in the Workbench, kept by the browser.
+				.contains("localStorage.getItem('rdf4j-workbench-theme')");
+		assertThat(page.getBody().indexOf("rdf4j-workbench-theme")).as("Theme chosen before the stylesheet is applied")
+				.isLessThan(page.getBody().indexOf("screen.css"));
+
+		ResponseEntity<String> stylesheet = restTemplate.getForEntity(
+				"http://localhost:" + port + "/styles/default/screen.css", String.class);
+		assertThat(stylesheet.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(stylesheet.getBody())
+				.contains("html[data-theme=\"dark\"]")
+				// Without a choice the pages follow the system setting.
+				.contains("@media (prefers-color-scheme: dark)");
 	}
 
 	@Test

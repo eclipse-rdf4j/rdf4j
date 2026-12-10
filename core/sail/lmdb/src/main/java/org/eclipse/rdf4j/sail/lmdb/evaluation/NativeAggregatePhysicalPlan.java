@@ -15,15 +15,10 @@ import java.util.Arrays;
 import java.util.List;
 
 /** Actual producer and reducer storage chosen by an aggregate proposal, independently of its strategy label. */
-record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer producer,
-		KeyProperties keyProperties) {
+record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer producer) {
 
 	NativeAggregatePhysicalPlan(SlotPlan input, Retention retention) {
-		this(input, retention, null, null);
-	}
-
-	NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer producer) {
-		this(input, retention, producer, producer == null ? null : producer.keyProperties());
+		this(input, retention, null);
 	}
 
 	/** A candidate's own immutable execution recipe; pricing may inspect metadata, never open its row producer. */
@@ -31,10 +26,6 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 		Work quote(RowState row);
 
 		String properties();
-
-		default KeyProperties keyProperties() {
-			return null;
-		}
 
 		/** Resource facts from this producer's same successful quote; absence is an unproved cold choice. */
 		default ColdAnchor coldAnchor(RowState row, Work quotedWork) {
@@ -55,11 +46,8 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 		}
 	}
 
-	/** Proven reducer keying, kept separate from compatibility flags inferred from a strategy's name. */
-	record KeyProperties(LmdbNativePhysicalVariantKey.GroupingMode groupingMode, boolean requiresHashing) {
-	}
-
-	record OutputProof(NativePhysicalOutputEvidence evidence, long outputMask, List<Integer> integerSlots) {
+	record OutputProof(NativePhysicalOutputEvidence evidence, long outputMask, List<Integer> integerSlots,
+			boolean primitiveLengthTransfer) {
 		OutputProof {
 			integerSlots = List.copyOf(integerSlots);
 		}
@@ -82,6 +70,9 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 
 	/** Structural physical choices only: no cardinality, calibration sample, bound value or worker identity. */
 	static String inputProperties(SlotPlan input) {
+		if (input instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
+			return "EXCLUSIVE[" + inputProperties(exclusive.lexical()) + ']';
+		}
 		if (input instanceof NativeSubqueryPlan lexical) {
 			return "LEXICAL[" + lexical.physicalProperties() + ']';
 		}
@@ -104,6 +95,8 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 				.append(plan.streaming())
 				.append(",groups=")
 				.append(Arrays.toString(groups))
+				.append(",prefix=")
+				.append(Arrays.toString(plan.prefixSlots()))
 				.append(",membership=")
 				.append(Arrays.toString(plan.channels().modes))
 				.append(",reducers=");
@@ -121,13 +114,50 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 	/** Binds only proven independent lexical producers. The original AUTO plan remains a separate alternative. */
 	static SlotPlan bindLexicalInputs(SlotPlan input, RowState row) {
 		if (input instanceof NativeSubqueryPlan subquery) {
-			return subquery.withPhysicalPlan(row);
+			NativeSubqueryPlan bound = subquery.withPhysicalPlan(row, false);
+			return bound == null ? input : bound;
 		}
 		if (input instanceof ExtensionPlan extension) {
 			SlotPlan child = bindLexicalInputs(extension.arg, row);
-			return child == null ? null : child == extension.arg ? input : new ExtensionPlan(child, extension.copies);
+			return child == extension.arg ? input : new ExtensionPlan(child, extension.copies);
+		}
+		if (input instanceof FilterPlan filter) {
+			SlotPlan child = bindLexicalInputs(filter.arg, row);
+			return child == filter.arg ? input
+					: new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter);
+		}
+		if (input instanceof JoinPlan join) {
+			SlotPlan left = bindLexicalInputs(join.left, row);
+			SlotPlan right = bindLexicalInputs(join.right, row);
+			return left == join.left && right == join.right ? input : new JoinPlan(left, right);
+		}
+		if (input instanceof LeftJoinPlan join) {
+			SlotPlan left = bindLexicalInputs(join.left, row);
+			SlotPlan right = bindLexicalInputs(join.right, row);
+			return left == join.left && right == join.right ? input
+					: new LeftJoinPlan(left, right, join.lexicalSharedSlots,
+							join.lexicalHashKeys, join.lexicalProblemSlots);
+		}
+		if (input instanceof UnionPlan union) {
+			SlotPlan left = bindLexicalInputs(union.left, row);
+			SlotPlan right = bindLexicalInputs(union.right, row);
+			return left == union.left && right == union.right ? input : new UnionPlan(left, right);
 		}
 		return input;
+	}
+
+	static SlotPlan bindLexicalInputs(SlotPlan input, RowState row, boolean boundedLexical) {
+		if (!boundedLexical) {
+			return bindLexicalInputs(input, row);
+		}
+		if (input instanceof NativeSubqueryPlan subquery) {
+			return subquery.withPhysicalPlan(row, true);
+		}
+		if (input instanceof ExtensionPlan extension) {
+			SlotPlan child = bindLexicalInputs(extension.arg, row, true);
+			return child == null ? null : child == extension.arg ? input : new ExtensionPlan(child, extension.copies);
+		}
+		return null;
 	}
 
 	/** Uses the already prepared worker callbacks and the selected physical order, never a new child ranking. */
@@ -164,8 +194,14 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 	enum Retention {
 		/** A completed group prefix, or a single global state, requires no cross-group membership sort. */
 		STREAMING,
+		/** Exact online membership can move to scratch storage while the cursor advances once. */
+		SPILLABLE_MEMBERSHIP,
 		/** Exact input events pass through membership, encounter and output sorts, including resident runs. */
 		BOUNDED_EVENTS,
+		/** Mergeable per-key partials replace per-input events in resident and spilled storage. */
+		COMPACT_PARTIALS,
+		/** Serial reducers retain folded state and checkpoint it before spilling a following ordered suffix. */
+		CHECKPOINTED_STATE,
 		/** Reducer/key state grows or refuses its ledger claim; it never performs an external membership sort. */
 		RESIDENT_STATE,
 		/** Group states can remain resident; shared ledger pressure can require an external membership merge. */
@@ -174,27 +210,18 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 
 	static NativeAggregatePhysicalPlan typed(NativeGroupResultCursor.GroupingPlan plan,
 			NativeGroupIteration iteration) {
-		Retention retention = plan.streaming() ? Retention.STREAMING
-				: NativeGroupTable.usesTypedEvents(iteration.groupSlots, iteration.aggregates)
-						? Retention.BOUNDED_EVENTS
-						: iteration.groupSlots.length == 0 && plan.channels().channelCount() == 0
-								? Retention.STREAMING
-								: Retention.RETAINED_GROUPS;
-		boolean hashKeys = retention == Retention.RETAINED_GROUPS;
-		if (plan.streaming()) {
-			for (NativeDistinctChannelMode mode : plan.channels().modes) {
-				hashKeys |= mode == NativeDistinctChannelMode.HASH;
-			}
+		Retention retention = NativeGroupTable.directRetention(iteration.groupSlots, iteration.aggregates);
+		if (plan.streaming() || iteration.groupSlots.length == 0 && plan.channels().channelCount() == 0
+				&& retention == Retention.RETAINED_GROUPS) {
+			retention = Retention.STREAMING;
 		}
-		LmdbNativePhysicalVariantKey.GroupingMode grouping = iteration.groupSlots.length == 0
-				? LmdbNativePhysicalVariantKey.GroupingMode.NONE
-				: retention == Retention.RETAINED_GROUPS ? LmdbNativePhysicalVariantKey.GroupingMode.HASHED
-						: LmdbNativePhysicalVariantKey.GroupingMode.STREAMING_GROUPS;
-		Producer producer = NativeTypedGroupingProducer.create(plan, iteration);
+		Producer producer = plan.lengthFold();
+		if (producer == null) {
+			producer = NativeTypedGroupingProducer.create(plan, iteration);
+		}
 		if (producer == null) {
 			producer = NativeSelectedResultProducer.create(plan, iteration);
 		}
-		return new NativeAggregatePhysicalPlan(plan.input(), retention, producer,
-				new KeyProperties(grouping, hashKeys));
+		return new NativeAggregatePhysicalPlan(plan.input(), retention, producer);
 	}
 }

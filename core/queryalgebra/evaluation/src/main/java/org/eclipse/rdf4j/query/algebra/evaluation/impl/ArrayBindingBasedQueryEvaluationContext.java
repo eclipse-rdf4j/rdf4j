@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -52,10 +53,14 @@ import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ZeroLengthPathIteration;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnCopy;
 
 public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvaluationContext {
 
@@ -72,6 +77,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	private final String[] allVariables;
 	private final Set<String> allVariablesSet;
 	private final ArrayBindingSet defaultArrayBindingSet;
+	private final IndexedLayout indexedLayout;
 	private final Predicate<BindingSet>[] hasBinding;
 	private final Function<BindingSet, Binding>[] getBinding;
 	private final Function<BindingSet, Value>[] getValue;
@@ -80,6 +86,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	private final BiConsumer<Value, MutableBindingSet>[] addBinding;
 	private final Comparator<Value> comparator;
 	private final ArrayBindingSet.SortedBindingNamesCache sortedBindingNamesCache;
+	private volatile ColumnCopy listColumnCopy;
 
 	private final boolean initialized;
 
@@ -93,6 +100,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		this.comparator = comparator;
 		this.sortedBindingNamesCache = createSortedBindingNamesCache();
 		this.defaultArrayBindingSet = new ArrayBindingSet(allVariables, sortedBindingNamesCache);
+		this.indexedLayout = new IndexedLayout(defaultArrayBindingSet);
 
 		hasBinding = new Predicate[allVariables.length];
 		getBinding = new Function[allVariables.length];
@@ -124,6 +132,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return context.getNow();
 	}
 
+	@InternalUseOnly
 	@Override
 	public Value captureConstant(Value value, Function<Value, Value> capturer) {
 		return context.captureConstant(value, capturer);
@@ -134,21 +143,61 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return context.getDataset();
 	}
 
+	@InternalUseOnly
+	@Override
+	public Object getExecutionIdentity() {
+		return context.getExecutionIdentity();
+	}
+
+	@InternalUseOnly
+	@Override
+	public boolean allowsDirectVariableReads() {
+		return context.allowsDirectVariableReads();
+	}
+
+	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return context.allowsGraphBodySpeculation();
+	}
+
+	@InternalUseOnly
+	@Override
+	public boolean allowsPathStepReuse() {
+		return context.allowsPathStepReuse();
+	}
+
+	@InternalUseOnly
 	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return context.getBlankNodeAllocationScope();
 	}
 
+	@InternalUseOnly
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return context.getActiveGraph();
 	}
 
 	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return context.getGraphCatalog();
+	}
+
+	@InternalUseOnly
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return context.getSubstitutionBindingNames();
 	}
 
+	@InternalUseOnly
+	@Override
+	public Set<String> getCorrelatedPathBindingNames() {
+		return context.getCorrelatedPathBindingNames();
+	}
+
+	@InternalUseOnly
 	@Override
 	public boolean hasEnclosingProjection() {
 		return context.hasEnclosingProjection();
@@ -162,6 +211,28 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	@Override
 	public ArrayBindingSet createBindingSet() {
 		return new ArrayBindingSet(allVariables, sortedBindingNamesCache);
+	}
+
+	@InternalUseOnly
+	@Override
+	public boolean canOmitUnusedStatementBindings() {
+		return true;
+	}
+
+	@Override
+	public QueryEvaluationContext freshBindingSetFactory() {
+		return this;
+	}
+
+	@Override
+	public boolean hasTransparentBinding(String name) {
+		return allowsDirectVariableReads() && name != null && allVariablesSet.contains(name);
+	}
+
+	@InternalUseOnly
+	@Override
+	public IndexedLayout indexedBindingLayout() {
+		return indexedLayout;
 	}
 
 	@Override
@@ -282,6 +353,17 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 			return GET_VALUE_NULL;
 		}
 
+	}
+
+	@Override
+	public QueryValueEvaluationStep prepareValueAccessor(String name, ValueFactory factory) {
+		return context.allowsDirectVariableReads() ? QueryEvaluationContext.super.prepareValueAccessor(name, factory)
+				: context.prepareValueAccessor(name, factory);
+	}
+
+	@Override
+	public ValueFactory blankNodeValueFactory(ValueFactory factory, BlankNodeEffects effects) {
+		return context.blankNodeValueFactory(factory, effects);
 	}
 
 	private static class ValueGetter implements Function<BindingSet, Value> {
@@ -408,12 +490,24 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	@Override
 	public ArrayBindingSet createBindingSet(BindingSet bindings) {
 		if (bindings instanceof ArrayBindingSet) {
-			return new ArrayBindingSet((ArrayBindingSet) bindings, allVariables, sortedBindingNamesCache);
+			return ((ArrayBindingSet) bindings).copyFor(allVariables, sortedBindingNamesCache);
 		} else if (bindings == EmptyBindingSet.getInstance()) {
 			return createBindingSet();
-		} else {
-			return new ArrayBindingSet(bindings, allVariablesSet, allVariables, sortedBindingNamesCache);
+		} else if (bindings instanceof ListBindingSet list && ColumnCopy.supports(list, allVariables.length)) {
+			ColumnCopy columns = listColumnCopy;
+			if (columns == null) {
+				columns = initializeListColumnCopy();
+			}
+			return defaultArrayBindingSet.copyFromOwnedValues(columns.copy(list));
 		}
+		return new ArrayBindingSet(bindings, allVariablesSet, allVariables, sortedBindingNamesCache);
+	}
+
+	private synchronized ColumnCopy initializeListColumnCopy() {
+		if (listColumnCopy == null) {
+			listColumnCopy = new ColumnCopy(allVariables);
+		}
+		return listColumnCopy;
 	}
 
 	private ArrayBindingSet.SortedBindingNamesCache createSortedBindingNamesCache() {

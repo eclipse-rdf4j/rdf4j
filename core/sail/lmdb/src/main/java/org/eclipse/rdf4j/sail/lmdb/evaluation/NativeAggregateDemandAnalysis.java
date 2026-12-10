@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.AbstractAggregateOperator;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Exists;
@@ -151,8 +152,10 @@ final class NativeAggregateDemandAnalysis {
 	}
 
 	private static final class Builder {
-		static final int LENGTH = 1;
-		static final int FULL = 2;
+		// A lexical length cell retains the binding state as well as the length.
+		static final int BOUNDNESS = 1;
+		static final int LENGTH = 2;
+		static final int FULL = 3;
 		final IdentityHashMap<GroupElem, Definition> aggregates = new IdentityHashMap<>();
 		final ArrayDeque<Definition> pending = new ArrayDeque<>();
 
@@ -199,14 +202,7 @@ final class NativeAggregateDemandAnalysis {
 					output.put(name, alias(definition));
 				}
 				for (GroupElem element : group.getGroupElements()) {
-					AggregateOperator operator = element.getOperator();
-					if (operator instanceof GroupConcat) {
-						observeAll(input, FULL);
-					} else if (operator instanceof AbstractAggregateOperator aggregate && aggregate.getArg() != null) {
-						expression(aggregate.getArg(), input);
-					} else {
-						observeAll(input, FULL);
-					}
+					aggregateInput(element.getOperator(), input);
 					Definition definition = new Definition(element);
 					aggregates.put(element, definition);
 					output.put(element.getName(), definition);
@@ -270,6 +266,27 @@ final class NativeAggregateDemandAnalysis {
 			return result;
 		}
 
+		private void aggregateInput(AggregateOperator operator, Map<String, Definition> input) {
+			if (operator instanceof Count count && !count.isDistinct()) {
+				ValueExpr argument = count.getArg();
+				if (argument == null) {
+					// COUNT(*) observes solution multiplicity, including empty mappings.
+					return;
+				}
+				if (argument instanceof Var variable && !variable.hasValue()) {
+					observe(input.get(variable.getName()), BOUNDNESS);
+					return;
+				}
+			}
+			if (operator instanceof AbstractAggregateOperator aggregate && !(operator instanceof GroupConcat)
+					&& aggregate.getArg() != null) {
+				expression(aggregate.getArg(), input);
+			} else {
+				// COUNT(DISTINCT *) and opaque consumers may inspect the whole mapping.
+				observeAll(input, FULL);
+			}
+		}
+
 		private boolean mirrors(Definition definition, AggregateOperator aggregate) {
 			if (definition == null || definition.aggregate == null
 					|| !definition.aggregate.getOperator().equals(aggregate)) {
@@ -293,7 +310,8 @@ final class NativeAggregateDemandAnalysis {
 				}
 				return;
 			}
-			if (expression instanceof FunctionCall function && FN.STRING_LENGTH.stringValue().equals(function.getURI())
+			if (expression instanceof FunctionCall function && LmdbNativeFunctionLibrary.entry(function) != null
+					&& FN.STRING_LENGTH.stringValue().equals(function.getURI())
 					&& function.getArgs().size() == 1 && function.getArgs().get(0) instanceof Var variable
 					&& !variable.hasValue()) {
 				observe(input.get(variable.getName()), LENGTH);
