@@ -408,7 +408,7 @@ export async function computeListFlowLayout(graph: Graph, gaps: { layer?: number
   const linked = new Set<string>();
   for (const edge of graph.edges) if (edge.source !== edge.target) { linked.add(edge.source); linked.add(edge.target); }
   // A card without links has no place in a flow: dot would stand it among the first layer's cards, as if it led them.
-  const { nodes, rowsOf, dotEdges } = dotCards(graph, graph.nodes.filter(node => linked.has(node.id)), PORT_LEAD);
+  const { nodes, dotEdges } = dotCards(graph, graph.nodes.filter(node => linked.has(node.id)), PORT_LEAD);
   const run = (backwards: ReadonlySet<string>) => {
     // An arrow leaves a list to the right and arrives from the left; one that points back does the opposite,
     // instead of setting off to the right and turning round its own card.

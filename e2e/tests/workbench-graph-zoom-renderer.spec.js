@@ -82,7 +82,7 @@ async function openWorkspace(page, repositoryId, nodes, edges, transform) {
     await page.goto(base + '/zoom.html?repository=' + repositoryId);
     const workspace = JSON.stringify({
         version: 1, graph: { revision: 1, nodes, edges }, transform,
-        query: DEFAULT_QUERY, endpointId: 'rdf4j:' + repositoryId, customUrl: '', provenanceBatches: [],
+        query: DEFAULT_QUERY, provenanceBatches: [],
         namedGroups: [], selectedNodeIds: [], focusedNodeId: null, scope: 'default', savedAt: null
     });
     const tools = page.locator('summary[aria-label="Open workspace tools"]');

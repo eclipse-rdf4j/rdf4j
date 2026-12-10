@@ -12,11 +12,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canvasGraph } from '../../../main/frontend/graph-explorer/graph-canvas-scope.ts';
-import { routeDrawnEdges, routeDrawnGraph } from '../../../main/frontend/graph-explorer/graph-edge-routing.ts';
+import { routeDrawnGraph } from '../../../main/frontend/graph-explorer/graph-edge-routing.ts';
 import { routeEdges } from '../../../main/frontend/graph-explorer/graph-edge-router.ts';
 import { curveMidpoint, nearestEdge } from '../../../main/frontend/graph-explorer/edge-hit.ts';
 import { createGraphVertexCache } from '../../../main/frontend/graph-explorer/graph-webgl.ts';
-import { computeEdgePorts, curveSamples, distributeCircularPortParameters, edgeGeometry, edgePortKey, graphNodeSize, nodeBoundaryPoint, optimizeEdgeBends, quadraticPoint, segmentDistance } from '../../../main/frontend/graph-explorer/graph-geometry.ts';
+import { computeEdgePorts, distributeCircularPortParameters, edgeGeometry, edgePortKey, graphNodeSize, nodeBoundaryPoint, optimizeEdgeBends, quadraticPoint, segmentDistance } from '../../../main/frontend/graph-explorer/graph-geometry.ts';
+import { curveSamples } from './support/curve-samples.mjs';
 import { computeGraphLayout } from '../../../main/frontend/graph-explorer/graph-layout-engine.ts';
 import { STATEMENT_LINK_EDGE_PREFIX } from '../../../main/frontend/graph-explorer/statement-links.ts';
 import { badExportGraph, iri } from './fixtures/layout-demo-graph.mjs';
@@ -55,7 +56,7 @@ test('hidden values and classes never bend the drawn arrows', () => {
     const size = graphNodeSize(node);
     assert.ok(!route.points.some((p, i) => i && segmentMeetsCard(route.points[i - 1], p, node, size)), `the detour crosses ${node.label}`);
   }
-  assert.equal(routeDrawnEdges(graph, true).size, 27, 'with Values on every edge is routed');
+  assert.equal(routeDrawnGraph(graph, true).bends.size, 27, 'with Values on every edge is routed');
 });
 
 /** Whether segment a–b meets a card (Liang–Barsky). */

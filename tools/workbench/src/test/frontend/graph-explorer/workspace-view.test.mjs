@@ -23,7 +23,7 @@ const view=()=>({version:1,showValues:false,showAllEdgeLabels:true,viewMode:"tab
   labelPolicy:{languages:["nb"],properties:["urn:label"],languagesConfigured:true,propertiesConfigured:false},
   panels:{query:true,filters:false,navigator:true,history:false,inspector:true},focusedEdgeId:null});
 const payload=(extra={})=>({graph:{nodes:[{id:"urn:a",label:"A",kind:"iri"}],edges:[],revision:0},transform:{x:0,y:0,k:1},
-  query:"",endpointId:"repo",customUrl:"",provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null,savedAt:null,...extra});
+  query:"",provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null,savedAt:null,...extra});
 
 test("workspace view choices survive the compact workspace roundtrip",()=>{
   const raw=encodeWorkspace(payload({view:view()}));

@@ -58,8 +58,8 @@ export function queryFixtures() {
     ["labels-named", labelQuery(["urn:ex:named"], [], "urn:ex:graph"), 1],
     ["labels-default", labelQuery(["urn:ex:named", "urn:ex:relation"], [], "default", true), 3],
     ["schema", vocabularyQuery(["urn:ex:relation", "urn:ex:labelCode"], "default"), 1],
-    ["predicates", discoveryQuery(["urn:ex:one"], "default", false, true), 4],
-    ["types", typesQuery(["urn:ex:one", "urn:ex:two"], "default", false, true), 2],
+    ["predicates", discoveryQuery(["urn:ex:one"], "default", true), 4],
+    ["types", typesQuery(["urn:ex:one", "urn:ex:two"], "default", true), 2],
     ["neighbors-portable", neighborsQuery(["urn:ex:one", "urn:ex:two"], "urn:ex:relation", "outgoing", 2, "default"), 3],
     ["neighbors-fenced", neighborsQuery(["urn:ex:one", "urn:ex:two"], "urn:ex:relation", "outgoing", 2, "default", true), 3],
     ["neighbors-named", neighborsQuery(["urn:ex:one"], "urn:ex:relation", "incoming", 2, "urn:ex:graph", true), 1],
@@ -107,8 +107,8 @@ export function queryFixtures() {
     // The canvas queries in a named graph, whose plans GraphExplorerQueryTest checks. urn:ex:graph holds ex:named's
     // ex:relation to ex:one and its label, and no types.
     ["connections-named", connectionQuery(["urn:ex:one", "urn:ex:named"], "urn:ex:graph"), 1],
-    ["predicates-named", discoveryQuery(["urn:ex:named"], "urn:ex:graph", false, true), 2],
-    ["types-named", typesQuery(["urn:ex:one", "urn:ex:named"], "urn:ex:graph", false, true), 0],
+    ["predicates-named", discoveryQuery(["urn:ex:named"], "urn:ex:graph", true), 2],
+    ["types-named", typesQuery(["urn:ex:one", "urn:ex:named"], "urn:ex:graph", true), 0],
     ["expand-named", expandQuery(["urn:ex:named"], 10, "urn:ex:graph", true), 2],
     // Repository values of the Filters panel. ex:hub has 300 ex:tag values, one ex:rare and one ex:size; ex:dup's one
     // ex:dupOf statement is in the default graph and again in urn:ex:graph.

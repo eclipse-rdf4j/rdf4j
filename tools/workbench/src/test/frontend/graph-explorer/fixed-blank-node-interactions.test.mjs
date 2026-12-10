@@ -170,7 +170,7 @@ test("RDF export distinguishes result documents with equal blank labels and uses
 test("selected blank values combine with literal facets in every repository graph scope", () => {
   const selection=new Map([["urn:knows",new Set(["<_:alice>"])],["urn:name",new Set([sparqlNodeId({type:"literal",value:"Name"})])]]);
   for (const scope of ["<_:graph>","urn:named"]) {
-    const query=generatedFacetQuery(selection,{wikidata:false,scope});
+    const query=generatedFacetQuery(selection,{scope});
     assert.match(query,/VALUES \?facetValue0 \{ <_:alice> \}/);
     assert.match(query,/VALUES \?facetValue1 \{ "Name" \}/);
     assert.doesNotMatch(query,/FILTER\(false\)/);
