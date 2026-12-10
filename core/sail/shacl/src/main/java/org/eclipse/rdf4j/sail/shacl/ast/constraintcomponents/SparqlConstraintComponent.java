@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.sail.shacl.SourceConstraintComponent;
 import org.eclipse.rdf4j.sail.shacl.ValidationSettings;
 import org.eclipse.rdf4j.sail.shacl.ast.CanProduceValidationReport;
 import org.eclipse.rdf4j.sail.shacl.ast.ShaclPrefixParser;
+import org.eclipse.rdf4j.sail.shacl.ast.ShaclUnsupportedException;
 import org.eclipse.rdf4j.sail.shacl.ast.Shape;
 import org.eclipse.rdf4j.sail.shacl.ast.StatementMatcher;
 import org.eclipse.rdf4j.sail.shacl.ast.ValidationApproach;
@@ -39,6 +40,7 @@ import org.eclipse.rdf4j.sail.shacl.ast.paths.Path;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.AllTargetsPlanNode;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.PlanNode;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.PlanNodeProvider;
+import org.eclipse.rdf4j.sail.shacl.ast.planNodes.SparqlConstraintResultMapper;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.SparqlConstraintSelect;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.Unique;
 import org.eclipse.rdf4j.sail.shacl.ast.targets.EffectiveTarget;
@@ -169,16 +171,7 @@ public class SparqlConstraintComponent extends AbstractConstraintComponent imple
 		EffectiveTarget effectiveTarget = getTargetChain().getEffectiveTarget(scope,
 				connectionsGroup.getRdfsSubClassOfReasoner(), stableRandomVariableProvider);
 
-		String select = this.select;
-		if (scope == Scope.propertyShape) {
-			Path path = getTargetChain().getPath().get();
-			String s = path.toSparqlPathString();
-			select = select.replace(" $PATH ", " " + s + " ");
-			if (select.contains("$PATH")) {
-				throw new IllegalStateException(
-						"Illegal use of $PATH in SPARQL constraint for property shape " + getId());
-			}
-		}
+		String select = getSelectForScope(scope);
 
 		PlanNode allTargets;
 		if (overrideTargetNode != null) {
@@ -202,6 +195,20 @@ public class SparqlConstraintComponent extends AbstractConstraintComponent imple
 				validationSettings.getDataGraph(), produceValidationReports, this, shape,
 				connectionsGroup.isIncludeInferredStatements());
 
+	}
+
+	private String getSelectForScope(Scope scope) {
+		String select = this.select;
+		if (scope == Scope.propertyShape) {
+			Path path = getTargetChain().getPath().get();
+			String s = path.toSparqlPathString();
+			select = select.replace(" $PATH ", " " + s + " ");
+			if (select.contains("$PATH")) {
+				throw new IllegalStateException(
+						"Illegal use of $PATH in SPARQL constraint for property shape " + getId());
+			}
+		}
+		return select;
 	}
 
 	private PlanNode getPlanNodeForOverrideTargetNode(ConnectionsGroup connectionsGroup,
@@ -264,7 +271,39 @@ public class SparqlConstraintComponent extends AbstractConstraintComponent imple
 	@Override
 	public ValidationQuery generateSparqlValidationQuery(ConnectionsGroup connectionsGroup,
 			ValidationSettings validationSettings, boolean negatePlan, boolean negateChildren, Scope scope) {
-		return null;
+		if (negatePlan || negateChildren) {
+			throw new ShaclUnsupportedException("A negated SPARQL constraint can not be validated on a repository");
+		}
+
+		StatementMatcher.StableRandomVariableProvider stableRandomVariableProvider = new StatementMatcher.StableRandomVariableProvider();
+
+		EffectiveTarget effectiveTarget = getTargetChain().getEffectiveTarget(scope,
+				connectionsGroup.getRdfsSubClassOfReasoner(), stableRandomVariableProvider);
+
+		String select = getSelectForScope(scope);
+
+		var allTargetVariables = effectiveTarget.getAllTargetVariables();
+
+		ValidationQuery validationQuery = new ValidationQuery(getTargetChain().getNamespaces(),
+				effectiveTarget.getQuery(false), allTargetVariables, null, scope, this, null, null)
+						.withPerTargetSelect(select,
+								new SparqlConstraintResultMapper(select, validationSettings.getDataGraph(),
+										produceValidationReports, this, shape, scope),
+								effectiveTarget.getTargetVar().getName());
+
+		if (produceValidationReports) {
+			validationQuery = validationQuery.withShape(shape).withSeverity(shape.getSeverity());
+			validationQuery.makeCurrentStateValidationReport();
+		}
+
+		return validationQuery;
+	}
+
+	// Validated by evaluating the sh:select query once per target, which is only supported for repositories. The
+	// ShaclSail validates SPARQL constraints transactionally.
+	@Override
+	public boolean canValidateOnRepository() {
+		return true;
 	}
 
 	@Override

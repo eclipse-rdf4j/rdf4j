@@ -51,7 +51,8 @@ public class RepositoryConnectionShapeSource implements ShapeSource {
 	public Stream<ShapesGraph> getAllShapeContexts() {
 		assert context == null;
 
-		Stream<ShapesGraph> rsxDataAndShapesGraphLink = ShapeSource.getRsxDataAndShapesGraphLink(connection, context);
+		Stream<ShapesGraph> rsxDataAndShapesGraphLink = ShapeSource.getRsxDataAndShapesGraphLink(connection,
+				new Resource[0]);
 		Stream<ShapesGraph> shapesGraphStream;
 
 		try (Stream<? extends Statement> stream = connection.getStatements(null, SHACL.SHAPES_GRAPH, null, false)

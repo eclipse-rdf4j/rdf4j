@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.OWL;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.RSX;
@@ -407,6 +408,7 @@ public interface ShapeSource extends AutoCloseable {
 		OPTIONAL(SHACL.OPTIONAL),
 		OR(SHACL.OR),
 		ORDER(SHACL.ORDER),
+		OWL_IMPORTS(OWL.IMPORTS),
 		PARAMETER_PROP(SHACL.PARAMETER_PROP),
 		PATH(SHACL.PATH),
 		PATTERN(SHACL.PATTERN),
