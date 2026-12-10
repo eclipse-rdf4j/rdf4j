@@ -14,9 +14,13 @@ package org.eclipse.rdf4j.query.algebra.evaluation.federation;
 import org.eclipse.rdf4j.query.Dataset;
 
 /**
- * Information about the query evaluation that invokes a {@link FederatedService}. A new instance is handed to the
- * service with every invocation, so implementations that are shared between queries (as is usual for services obtained
- * from a {@link FederatedServiceResolver}) can use it without keeping per-query state.
+ * Information about the query evaluation that invokes a {@link FederatedService}. The context is passed as an argument
+ * of each invocation, so implementations that are shared between queries (as is usual for services obtained from a
+ * {@link FederatedServiceResolver}) can use it without keeping per-query state.
+ * <p>
+ * Instances are immutable and may be reused: the same instance can be passed to several invocations, for example for
+ * every input row of one query, and {@link #empty()} returns a shared instance. The identity of a context therefore
+ * does not distinguish invocations or queries.
  * <p>
  * Further per-invocation information may be added to this class in future versions.
  */

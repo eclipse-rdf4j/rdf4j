@@ -1100,6 +1100,24 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		return pe;
 	}
 
+	/**
+	 * Supplies the dataset of the federated query to a SERVICE that FedX evaluates with the common RDF4J code, so that
+	 * the {@link FederatedService} receives it in its {@link ServiceEvaluationContext}. The strategy itself has no
+	 * dataset, and the scalar and variable-endpoint paths compile the SERVICE with a context created by the strategy.
+	 */
+	@Override
+	protected QueryEvaluationStep prepare(Service service, QueryEvaluationContext context)
+			throws QueryEvaluationException {
+		if (context.getDataset() == null && service.getParentNode() instanceof FedXService) {
+			QueryInfo queryInfo = ((FedXService) service.getParentNode()).getQueryInfo();
+			Dataset queryDataset = queryInfo == null ? null : FedXUtil.toRdfDataset(queryInfo.getDataset());
+			if (queryDataset != null) {
+				return super.prepare(service, new DatasetQueryEvaluationContext(context, queryDataset));
+			}
+		}
+		return super.prepare(service, context);
+	}
+
 	public CloseableIteration<BindingSet> evaluateSingleSourceQuery(SingleSourceQuery query,
 			BindingSet bindings) throws QueryEvaluationException {
 
