@@ -527,7 +527,7 @@ public final class ValueStoreWAL implements AutoCloseable {
 			}
 			ByteBuffer lenBuf = ByteBuffer.wrap(lenBytes).order(ByteOrder.LITTLE_ENDIAN);
 			int frameLen = lenBuf.getInt();
-			if (frameLen <= 0) {
+			if (frameLen <= 0 || frameLen > MAX_FRAME_BYTES) {
 				return 0;
 			}
 			LimitedInputStream frame = new LimitedInputStream(in, frameLen);
