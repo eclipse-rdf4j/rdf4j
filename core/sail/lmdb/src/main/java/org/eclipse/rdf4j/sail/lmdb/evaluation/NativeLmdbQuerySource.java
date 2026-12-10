@@ -119,14 +119,10 @@ public interface NativeLmdbQuerySource {
 			this.deadlineWork = deadline == null ? null : deadline.cursorWork(workThread);
 		}
 
+		/** Returns the count signal when it can be polled on its own, or null when native polling is needed. */
 		@InternalUseOnly
-		public boolean hasNativeWork() {
-			return token != null || deadline != null;
-		}
-
-		@InternalUseOnly
-		public CancellationSignal countCancellation() {
-			return countCancellation;
+		public CancellationSignal countOnlySignal() {
+			return token == null && deadline == null ? countCancellation : null;
 		}
 
 		public void checkpoint() {

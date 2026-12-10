@@ -179,10 +179,9 @@ class LmdbRecordIterator implements RecordIterator {
 			LmdbKeyRange range, ValueStore.ReadSnapshot readSnapshot, CursorCancellation cancellation)
 			throws IOException {
 		// A generic count uses the cursor's existing physical-key checkpoint without a second per-key poll.
-		this.cancellation = cancellation != null && cancellation.hasNativeWork() ? cancellation.forWorker() : null;
-		this.countCancellation = cancellation != null && this.cancellation == null
-				? cancellation.countCancellation()
-				: CancellationSignal.NONE;
+		CancellationSignal countSignal = cancellation == null ? null : cancellation.countOnlySignal();
+		this.countCancellation = countSignal == null ? CancellationSignal.NONE : countSignal;
+		this.cancellation = countSignal == null && cancellation != null ? cancellation.forWorker() : null;
 		this.retainOnClose = retainOnClose;
 		this.matchSubj = subj > 0 ? subj : -1;
 		this.matchPred = pred > 0 ? pred : -1;
