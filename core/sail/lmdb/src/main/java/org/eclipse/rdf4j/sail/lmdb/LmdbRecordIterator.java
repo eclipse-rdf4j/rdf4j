@@ -482,6 +482,11 @@ class LmdbRecordIterator implements RecordIterator {
 		return fillAt(buffer, 0, maxRows, maxRows, null, -1);
 	}
 
+	/** Counts up to {@code maxRows} matches while holding the same read lock as a normal batch. */
+	int countBatch(int maxRows) {
+		return fillAt(null, 0, maxRows, maxRows, null, -1);
+	}
+
 	static int fillAt(LmdbRecordIterator iterator, long[] buffer, int rowOffset, int maxRows) {
 		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null, -1);
 	}
@@ -520,7 +525,9 @@ class LmdbRecordIterator implements RecordIterator {
 					if (stagedCapacity == 0) {
 						buffer = stagingBatch(maxRows);
 					}
-					System.arraycopy(record, 0, buffer, rowOffset * 4, 4);
+					if (buffer != null) {
+						System.arraycopy(record, 0, buffer, rowOffset * 4, 4);
+					}
 					return 1;
 				}
 
@@ -618,11 +625,13 @@ class LmdbRecordIterator implements RecordIterator {
 				resumeExclusive = null;
 				sourceRowsMatchedActual++;
 				consecutiveFiltered = 0;
-				if (rows == stagedCapacity) {
-					buffer = stagingBatch(maxRows);
-					stagedCapacity = maxRows;
+				if (buffer != null) {
+					if (rows == stagedCapacity) {
+						buffer = stagingBatch(maxRows);
+						stagedCapacity = maxRows;
+					}
+					System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
 				}
-				System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
 				rows++;
 				if (rows == maxRows) {
 					fetchNext = true;

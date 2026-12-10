@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -33,6 +34,47 @@ class LmdbContextCountAccessTest {
 
 	@TempDir
 	Path directory;
+
+	@Test
+	void filteredCountsInAnEmptyGraphDoNotOpenAStatementCursor() throws Exception {
+		try (TripleStore store = new TripleStore(directory.toFile(), new LmdbStoreConfig("spoc,posc"), null)) {
+			store.startTransaction();
+			for (long subject = 1; subject <= 1024; subject++) {
+				store.storeTriple(subject, 2001, 2002, 2003, true);
+			}
+			store.commit();
+			try (var transaction = store.getTxnManager().createReadTxn();
+					LmdbStartupReadCounter reads = new LmdbStartupReadCounter()) {
+				assertThat(store.countTriples(transaction, -1, 2001, 2002, 0, true)).isZero();
+				assertThat(reads.operations().getOrDefault("mdb_cursor_get", 0L))
+						.as("the empty default graph is answered by snapshot context metadata")
+						.isZero();
+			}
+		}
+	}
+
+	@Test
+	void filteredCountsPreserveFullAndPartialBatchesAcrossPlanes() throws Exception {
+		try (TripleStore store = new TripleStore(directory.toFile(), new LmdbStoreConfig("spoc,posc"), null)) {
+			store.startTransaction();
+			for (long subject = 1; subject <= 513; subject++) {
+				store.storeTriple(subject, 2001, 2002, 0, true);
+				store.storeTriple(subject, 2001, 2002, 2003, true);
+				if (subject <= 512) {
+					store.storeTriple(subject, 2001, 2002, 2004, false);
+				}
+			}
+			store.storeTriple(1, 2001, 2005, 2006, true);
+			store.commit();
+			try (var transaction = store.getTxnManager().createReadTxn()) {
+				assertThat(store.countTriples(transaction, -1, 2001, 2002, 0, true)).isEqualTo(513);
+				assertThat(store.countTriples(transaction, -1, 2001, 2002, 2003, true)).isEqualTo(513);
+				assertThat(store.countTriples(transaction, -1, 2001, 2002, 2004, false)).isEqualTo(512);
+				assertThat(store.countTriples(transaction, -1, 2001, 2002, 2004, true)).isZero();
+				assertThat(store.countTriples(transaction, -1, 2001, 2002, 2006, true)).isZero();
+			}
+		}
+	}
 
 	@ParameterizedTest(name = "single-plane context count, adjacency={0}")
 	@ValueSource(booleans = { false, true })
