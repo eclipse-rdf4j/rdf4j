@@ -42,6 +42,15 @@ interface NativeResultStep extends NativeDemandStep {
 		return demand.bounded() ? evaluateNative(bindings, demand) : evaluateProjectedNative(bindings, columns);
 	}
 
+	/** Open at a lexical relation boundary, where the consumer can retain physical cells and own their lifetime. */
+	default NativeResultCursor evaluateNativeRelation(BindingSet bindings) {
+		return evaluateNativeRelation(bindings, NativeRowDemand.ALL);
+	}
+
+	default NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+		return evaluateNative(bindings, demand);
+	}
+
 	/** True only when ordinary RDF adapters would erase an unconsumed physical cell. */
 	default boolean requiresPhysicalResults() {
 		return false;

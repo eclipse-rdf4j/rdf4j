@@ -17,9 +17,14 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.IRIFunction;
+import org.eclipse.rdf4j.query.algebra.Label;
+import org.eclipse.rdf4j.query.algebra.Lang;
+import org.eclipse.rdf4j.query.algebra.LocalName;
+import org.eclipse.rdf4j.query.algebra.Namespace;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Str;
@@ -93,7 +98,7 @@ final class NativeScalarCosts {
 		return scalar == null ? null : analyze(scalar, true);
 	}
 
-	private static LmdbNativeCostVector expression(NativeScalarPlan scalar) {
+	static LmdbNativeCostVector expression(NativeScalarPlan scalar) {
 		return analyze(scalar, false).features();
 	}
 
@@ -110,7 +115,8 @@ final class NativeScalarCosts {
 					operators++;
 				}
 				boolean lexical = node instanceof Str || node instanceof FunctionCall || node instanceof Regex
-						|| node instanceof IRIFunction;
+						|| node instanceof IRIFunction || node instanceof Datatype || node instanceof Lang
+						|| node instanceof Label || node instanceof LocalName || node instanceof Namespace;
 				if (semanticCompareCanEscape && node instanceof Compare) {
 					// An inline comparison can escape to variable-width numeric or RDF term comparison.
 					variableWork = true;
@@ -143,6 +149,18 @@ final class NativeScalarCosts {
 		Operations operations = new Operations();
 		scalar.expression().visit(operations);
 		return new ScalarWork(operations.operators, operations.decodedSlots, operations.variableWork);
+	}
+
+	/** EXISTS owns a tuple producer whose access work is not described by a scalar expression alone. */
+	static boolean hasUnquotedWitness(NativeScalarPlan scalar) {
+		boolean[] found = { false };
+		scalar.expression().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Exists exists) {
+				found[0] = true;
+			}
+		});
+		return found[0];
 	}
 
 	static LmdbNativeCostVector forInput(LmdbNativeCostVector work, SlotPlan input, RowState row, long mask) {

@@ -50,6 +50,7 @@ final class NativeTopKRdfSpill implements AutoCloseable {
 	private final DataOutputStream record = new DataOutputStream(output);
 	private final BlockInput input = new BlockInput();
 	private final DataInputStream reader = new DataInputStream(input);
+	private NativeLmdbQuerySource.DictionaryLease dictionary;
 	private Path path;
 	private RandomAccessFile file;
 	private long end;
@@ -67,8 +68,8 @@ final class NativeTopKRdfSpill implements AutoCloseable {
 		NativeExecutionContext.checkAggregateSpillAllowed();
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("spill", cancellation)) {
 			var origins = new CompactSpillScope();
-			NativeSpillValueCodec codec = codec(origins);
 			openFile();
+			NativeSpillValueCodec codec = codec(origins);
 			long first = output.start();
 			long[] keys = new long[keyCount];
 			for (int index = 0; index < keyCount; index++) {
@@ -101,6 +102,7 @@ final class NativeTopKRdfSpill implements AutoCloseable {
 
 	private void openFile() throws IOException {
 		if (file == null) {
+			dictionary = source.retainDictionaryLease();
 			// Record the path first so that close removes the file even when it cannot be opened.
 			path = Files.createTempFile("rdf4j-lmdb-top-k-", ".spill");
 			file = new RandomAccessFile(path.toFile(), "rw");
@@ -144,7 +146,7 @@ final class NativeTopKRdfSpill implements AutoCloseable {
 
 	private NativeSpillValueCodec codec(CompactSpillScope origins) {
 		return new NativeSpillValueCodec(cancellation,
-				source.executionContext()::authoritativeQueryScopedValue, null, source, origins);
+				source.executionContext()::authoritativeQueryScopedValue, null, dictionary, origins);
 	}
 
 	final class Row implements AutoCloseable {
@@ -342,6 +344,8 @@ final class NativeTopKRdfSpill implements AutoCloseable {
 		freeBlock = NO_BLOCK;
 		generation++;
 		Throwable failure = KernelRuntime.closeResource(closing, null);
+		failure = KernelRuntime.closeResource(dictionary, failure);
+		dictionary = null;
 		if (removing != null) {
 			failure = KernelRuntime.closeResource(() -> Files.deleteIfExists(removing), failure);
 		}

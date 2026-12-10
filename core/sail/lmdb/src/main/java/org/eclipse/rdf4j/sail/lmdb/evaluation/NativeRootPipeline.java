@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -124,7 +125,8 @@ final class NativeRootPipeline {
 		if (step == null) {
 			step = planner.compileRowRoot(node);
 		}
-		if (step == null || planner.slotNames.size() > LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS) {
+		if (step == null || requiresPhysicalResults(step)
+				|| planner.slotNames.size() > LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS) {
 			return null;
 		}
 
@@ -132,6 +134,9 @@ final class NativeRootPipeline {
 		boolean strict = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		boolean topK = false;
 		for (int i = wrappers.size() - 1; i >= 0; i--) {
+			if (requiresPhysicalResults(step)) {
+				return null;
+			}
 			TupleExpr wrapper = wrappers.get(i);
 			String description;
 			if (wrapper instanceof Slice slice) {
@@ -215,6 +220,9 @@ final class NativeRootPipeline {
 
 	static QueryEvaluationStep order(QueryEvaluationStep arg, Order order, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context) {
+		if (requiresPhysicalResults(arg)) {
+			return null;
+		}
 		OrderKey[] keys = compileOrderKeys(order, strategy, context);
 		if (keys == null) {
 			return null;
@@ -222,6 +230,10 @@ final class NativeRootPipeline {
 		return keys.length == 0 ? arg
 				: new NativeOrderStep(arg, keys, strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT,
 						strategy.getQueryExecutionPolicy());
+	}
+
+	private static boolean requiresPhysicalResults(QueryEvaluationStep step) {
+		return step instanceof NativeResultStep nativeStep && nativeStep.requiresPhysicalResults();
 	}
 
 	private static OrderKey[] compileOrderKeys(Order order, LmdbNativeEvaluationStrategy strategy,
@@ -253,6 +265,31 @@ final class NativeRootPipeline {
 			}
 		}
 		return keys.toArray(OrderKey[]::new);
+	}
+
+	/**
+	 * Apply an ordinary RDF modifier only when its child has no unmaterialized physical cells.
+	 */
+	static NativeResultCursor relation(QueryEvaluationStep arg, BindingSet bindings,
+			UnaryOperator<CloseableIteration<BindingSet>> modifier) {
+		return relation(arg, bindings, NativeRowDemand.ALL, modifier);
+	}
+
+	static NativeResultCursor relation(QueryEvaluationStep arg, BindingSet bindings, NativeRowDemand demand,
+			UnaryOperator<CloseableIteration<BindingSet>> modifier) {
+		if (requiresPhysicalResults(arg)) {
+			throw new IllegalStateException("RDF solution modifier child requires physical results");
+		}
+		NativeResultCursor child = NativeResultSteps.openRelation(arg, bindings, demand);
+		CloseableIteration<BindingSet> rows = NativeResultSteps.rdf(child);
+		CloseableIteration<BindingSet> result;
+		try {
+			result = modifier.apply(rows);
+		} catch (Throwable failure) {
+			NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(rows, failure));
+			throw new AssertionError("unreachable");
+		}
+		return NativeResultSteps.open(ignored -> result, bindings);
 	}
 
 	/** The early consumer can evaluate a closed scalar expression while its producer is still open. */
@@ -310,6 +347,11 @@ final class NativeRootPipeline {
 		}
 
 		@Override
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+			return NativeResultSteps.openRelation(staged, bindings, demand);
+		}
+
+		@Override
 		public boolean requiresPhysicalResults() {
 			return staged instanceof NativeResultStep nativeStep && nativeStep.requiresPhysicalResults();
 		}
@@ -352,7 +394,7 @@ final class NativeRootPipeline {
 	}
 
 	/** ORDER BY fused with its bounded LIMIT: a heap of the retained rows replaces staging the complete input. */
-	private static final class NativeTopKStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+	private static final class NativeTopKStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
 		private final OrderKey[] keys;
 		private final boolean strict;
@@ -542,6 +584,24 @@ final class NativeRootPipeline {
 				KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(ranker, failure), failure);
 				throw failure;
 			}
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch", LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
+					"Bounded top-K over the staged input");
+			return relation(arg, bindings, delegate -> new TopKIteration(delegate, keys, strict,
+					NativeExecutionContextCarrier.contextOf(delegate), policy, offset, limit, retained));
+		}
+
+		@Override
+		public boolean requiresPhysicalResults() {
+			return NativeRootPipeline.requiresPhysicalResults(arg);
 		}
 
 		@Override
@@ -845,6 +905,14 @@ final class NativeRootPipeline {
 		}
 
 		@Override
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			return childDemand.empty() ? NativeResultSteps.open(QueryEvaluationStep.EMPTY, bindings)
+					: NativeResultSteps.slice(NativeResultSteps.openRelation(arg, bindings, childDemand), offset,
+							limit);
+		}
+
+		@Override
 		public boolean requiresPhysicalResults() {
 			return arg instanceof NativeResultStep nativeStep && nativeStep.requiresPhysicalResults();
 		}
@@ -1050,6 +1118,17 @@ final class NativeRootPipeline {
 		}
 
 		@Override
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+			return relation(arg, bindings, demand, delegate -> new DistinctIteration(delegate,
+					NativeExecutionContextCarrier.contextOf(delegate)));
+		}
+
+		@Override
+		public boolean requiresPhysicalResults() {
+			return NativeRootPipeline.requiresPhysicalResults(arg);
+		}
+
+		@Override
 		public void explainStrategies() {
 			explainStrategies(NativeRowDemand.ALL);
 		}
@@ -1145,7 +1224,7 @@ final class NativeRootPipeline {
 		}
 	}
 
-	private static final class NativeOrderStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+	private static final class NativeOrderStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
 		private final OrderKey[] keys;
 		private final boolean strict;
@@ -1165,6 +1244,24 @@ final class NativeRootPipeline {
 			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
 			return new OrderIteration(delegate, keys, strict, NativeExecutionContextCarrier.contextOf(delegate),
 					policy);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch",
+					LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT, "Sort the complete staged input");
+			return relation(arg, bindings, delegate -> new OrderIteration(delegate, keys, strict,
+					NativeExecutionContextCarrier.contextOf(delegate), policy));
+		}
+
+		@Override
+		public boolean requiresPhysicalResults() {
+			return NativeRootPipeline.requiresPhysicalResults(arg);
 		}
 
 		@Override

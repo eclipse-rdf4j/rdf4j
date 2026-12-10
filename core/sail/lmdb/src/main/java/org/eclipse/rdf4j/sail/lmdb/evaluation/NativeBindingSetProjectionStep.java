@@ -209,6 +209,15 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		} else {
 			delegate = NativeResultSteps.open(arg, bindings);
 		}
+		return project(delegate, bindings);
+	}
+
+	@Override
+	public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+		return project(NativeResultSteps.openRelation(arg, bindings, demand), bindings);
+	}
+
+	private NativeResultCursor project(NativeResultCursor delegate, BindingSet bindings) {
 		Map<String, Integer> indices = new LinkedHashMap<>();
 		if (includeAllParentBindings) {
 			bindings.getBindingNames().forEach(name -> indices.put(name, indices.size()));

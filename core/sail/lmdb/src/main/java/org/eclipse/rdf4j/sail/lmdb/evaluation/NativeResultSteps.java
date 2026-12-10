@@ -28,6 +28,21 @@ final class NativeResultSteps {
 	private NativeResultSteps() {
 	}
 
+	/** Open a lexical relation while preserving native cells and resource ownership. */
+	static NativeResultCursor openRelation(QueryEvaluationStep step, BindingSet bindings) {
+		return step instanceof NativeResultStep nativeStep ? nativeStep.evaluateNativeRelation(bindings)
+				: open(step, bindings);
+	}
+
+	static NativeResultCursor openRelation(QueryEvaluationStep step, BindingSet bindings, NativeRowDemand demand) {
+		if (!demand.bounded()) {
+			return openRelation(step, bindings);
+		}
+		return !demand.empty() && step instanceof NativeResultStep nativeStep
+				? nativeStep.evaluateNativeRelation(bindings, demand)
+				: open(step, bindings, demand);
+	}
+
 	static NativeResultCursor open(QueryEvaluationStep step, BindingSet bindings) {
 		return open(step, bindings, NativeRowDemand.ALL);
 	}

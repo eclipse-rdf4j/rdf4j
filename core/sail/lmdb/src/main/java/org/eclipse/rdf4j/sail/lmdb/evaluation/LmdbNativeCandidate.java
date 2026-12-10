@@ -21,17 +21,22 @@ import java.util.Set;
  * and the opener that binds it. Opening may still return null, which is a bind-time decline; the dispatch loop then
  * drops the candidate and re-selects among the rest.
  *
- * @param id         the strategy tag, as explanations, forcing and metrics know it
- * @param quote      the candidate's cost and benefit quote
- * @param opener     binds the candidate; null means it cannot bind for this row
- * @param release    frees resources reserved while proposing when the candidate is not opened
- * @param lastResort true for a candidate that is considered only when nothing else opened
- * @param dominates  ids of strategies this candidate structurally dominates at this decision point: whenever both are
- *                   admitted, the dominated one is eliminated regardless of price
- * @param physical   work or resource evidence carried from the same executable proposal
+ * @param id                  the strategy tag, as explanations, forcing and metrics know it
+ * @param quote               the candidate's cost and benefit quote
+ * @param opener              binds the candidate; null means it cannot bind for this row
+ * @param release             frees resources reserved while proposing when the candidate is not opened
+ * @param lastResort          true for a candidate that is considered only when nothing else opened
+ * @param dominates           ids of strategies this candidate structurally dominates at this decision point: whenever
+ *                            both are admitted, the dominated one is eliminated regardless of price
+ * @param physical            work or resource evidence carried from the same executable proposal
+ * @param completion          the amount of input the strategy consumes before publishing results
+ * @param missingPhysicalWork why an explicitly incomplete physical quote cannot serve as a whole-plan price, or null
+ *                            when no physical work proof is missing
+ * @param kernelSibling       the admitted execution recipe and tier, when it has a compiled/interpreted peer
  */
 record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release,
-		boolean lastResort, Set<String> dominates, PhysicalEvidence physical, Completion completion) {
+		boolean lastResort, Set<String> dominates, PhysicalEvidence physical, Completion completion,
+		String missingPhysicalWork, KernelSibling kernelSibling) {
 
 	enum Boundary {
 		ROW,
@@ -59,6 +64,37 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 		COMPLETE
 	}
 
+	enum KernelFamily {
+		ROW,
+		DISTINCT_ROW,
+		ORDERED_ROW,
+		AGGREGATE
+	}
+
+	enum KernelTier {
+		COMPILED,
+		INTERPRETED
+	}
+
+	/** The scope is compared by identity: peers must belong to the same admitted input or terminal owner. */
+	record KernelSibling(KernelFamily family, Object scope, Object recipe, int workers, KernelTier tier) {
+		KernelSibling {
+			Objects.requireNonNull(family);
+			Objects.requireNonNull(scope);
+			Objects.requireNonNull(recipe);
+			Objects.requireNonNull(tier);
+			if (workers < 1) {
+				throw new IllegalArgumentException("A kernel recipe needs at least one worker");
+			}
+		}
+
+		boolean isInterpretedSiblingOf(KernelSibling compiled) {
+			return compiled != null && tier == KernelTier.INTERPRETED && compiled.tier == KernelTier.COMPILED
+					&& family == compiled.family && scope == compiled.scope && recipe.equals(compiled.recipe)
+					&& workers == compiled.workers;
+		}
+	}
+
 	@FunctionalInterface
 	interface Opener<T> {
 		T open() throws IOException;
@@ -68,6 +104,7 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 		Objects.requireNonNull(id, "id");
 		Objects.requireNonNull(quote, "quote");
 		Objects.requireNonNull(physical, "physical evidence");
+		Objects.requireNonNull(completion, "completion");
 		Objects.requireNonNull(opener, "opener");
 		release = release == null ? () -> {
 		} : release;
@@ -80,28 +117,42 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release) {
 		return new LmdbNativeCandidate<>(id, quote, opener, release, false, Set.of(), PhysicalEvidence.PARTIAL,
-				Completion.ROWS);
+				Completion.ROWS, null, null);
 	}
 
 	LmdbNativeCandidate<T> withInputSpread(LmdbNativeRowSpread spread) {
 		return new LmdbNativeCandidate<>(id, quote.withInputSpread(spread), opener, release, lastResort, dominates,
-				physical, completion);
+				physical, completion, missingPhysicalWork, kernelSibling);
 	}
 
 	LmdbNativeCandidate<T> asLastResort() {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates, physical, completion);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates, physical, completion,
+				missingPhysicalWork, kernelSibling);
 	}
 
 	LmdbNativeCandidate<T> dominating(Set<String> ids) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids, physical, completion);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids, physical, completion,
+				missingPhysicalWork, kernelSibling);
 	}
 
 	LmdbNativeCandidate<T> withPhysicalEvidence(PhysicalEvidence evidence) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, evidence, completion);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, evidence, completion,
+				missingPhysicalWork, kernelSibling);
 	}
 
 	LmdbNativeCandidate<T> withCompletion(Completion selected) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, physical, selected);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, physical, selected,
+				missingPhysicalWork, kernelSibling);
+	}
+
+	LmdbNativeCandidate<T> withMissingPhysicalWork(String reason) {
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, physical, completion,
+				Objects.requireNonNull(reason), kernelSibling);
+	}
+
+	LmdbNativeCandidate<T> withKernelSibling(KernelSibling sibling) {
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, physical, completion,
+				missingPhysicalWork, sibling);
 	}
 
 	LmdbNativeCostVector consumed(double rows, boolean distinctConsumer) {
@@ -145,7 +196,6 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 		return adjusted.build();
 	}
 
-	/** The id without a parenthesised variant suffix, which is what a forced strategy name refers to. */
 	/** Whether a strategy id names a multi-threaded strategy or variant (parallel kernels, pipelines, aggregation). */
 	static boolean isParallel(String id) {
 		String base = baseId(id);
@@ -154,6 +204,7 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 				|| base.equals(LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION));
 	}
 
+	/** The id without a parenthesised variant suffix, which is what a forced strategy name refers to. */
 	static String baseId(String id) {
 		if (id == null) {
 			return null;

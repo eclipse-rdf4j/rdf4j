@@ -65,7 +65,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	private NativeResultRow.Schema schema;
 	private long nextOrdinal, resultCount;
 	private int ticks;
-	private boolean finished, closed;
+	private boolean finished, closed, projectedEvents;
 
 	static boolean supports(AggregateSpec[] specs) {
 		for (AggregateSpec spec : specs) {
@@ -383,11 +383,17 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	private void addOrdered(RowState row, long weight, int[] selected, long rootOrdinal, long localOrdinal,
 			int provedCount, boolean directInput, NativeReducerExchange exchange) {
 		checkWritable();
-		if (weight <= 0L) {
+		if (weight <= 0L
+				&& (weight != NativeFactorProjections.UNAVAILABLE_WEIGHT || selected == null)) {
 			throw new IllegalArgumentException("Nonpositive aggregate weight");
 		}
+		projectedEvents |= selected != null;
 		try {
 			check();
+			if (selected != null && acceptsResidentPrefix) {
+				// Projected numeric fibers can carry an overflow sentinel until the final group is known.
+				sealResidentPrefix();
+			}
 			if (!directInput) {
 				if (rootOrdinal <= lastResidentOrdinal) {
 					throw new IllegalStateException("Ordered input overlaps an already folded reducer prefix");
@@ -428,6 +434,10 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				if (index != provedCount && !spec.hasInput(row)) {
 					continue;
 				}
+				if (weight == NativeFactorProjections.UNAVAILABLE_WEIGHT
+						&& spec.kind == AggKind.COUNT && !spec.distinct) {
+					throw FactorizedTail.countOverflow();
+				}
 				scratch[tagOffset] = index + 1L;
 				Arrays.fill(scratch, membershipOffset, ordinalOffset, 0L);
 				boolean distinct = spec.reducer.membership != NativeReducerCapabilities.Membership.NONE;
@@ -437,7 +447,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					}
 					if (residentState != null) {
 						try {
-							residentState.addExternal(index, spec.value(row), weight);
+							residentState.addExternal(index, spec.value(row),
+									spec.reducer.weightSensitive ? weight : 1L);
 							lastResidentOrdinal = rootOrdinal;
 							continue;
 						} catch (AggState.PrefixValueRefused pressure) {
@@ -456,7 +467,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					}
 				}
 				scratch[valueOffset] = index == provedCount ? UNKNOWN : spec.value(row);
-				scratch[weightOffset] = distinct ? 1L : weight;
+				scratch[weightOffset] = distinct || !spec.reducer.weightSensitive ? 1L : weight;
 				if (distinct) {
 					addMembership(scratch, rootOrdinal, directInput);
 				} else {
@@ -901,7 +912,11 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					} else if (tag < 0) {
 						applyPartial(state, -1 - tag, read[valueOffset], read[weightOffset]);
 					} else if (tag > 0) {
-						state.addExternal(tag - 1, read[valueOffset], read[weightOffset]);
+						if (projectedEvents) {
+							state.addExternalProjected(tag - 1, read[valueOffset], read[weightOffset]);
+						} else {
+							state.addExternal(tag - 1, read[valueOffset], read[weightOffset]);
+						}
 					}
 				}
 				if (state != null) {
@@ -951,6 +966,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 
 	private void emit(NativeGroupIteration renderer, GroupKey key, AggState state, boolean sawRow, long ordinal,
 			long localOrdinal, NativeExecutionPhaseEvent.Coalesced render) throws IOException {
+		state.checkProjectedNumericWeights();
 		if (finalAggregate != null && finalAggregate.having != null
 				&& !havingHolds(state.count(finalAggregate.having.outputIndex), finalAggregate.having.op,
 						finalAggregate.having.threshold)) {

@@ -51,6 +51,7 @@ final class NativeResultReplay implements AutoCloseable {
 	private CompactSpillScope blankNodeOrigins;
 	/** Dictionary authority for spilling store-backed terms as IDs; null keeps the exact lexical codec only. */
 	private NativeLmdbQuerySource termSource;
+	private NativeLmdbQuerySource.DictionaryLease dictionary;
 	private List<NativeResultRow> resident = new ArrayList<>();
 	private DataOutputStream output;
 	private Path path;
@@ -142,20 +143,22 @@ final class NativeResultReplay implements AutoCloseable {
 			cancellation.poll(appendTick);
 			LmdbNativeProbeDeadline.poll(appendTick++);
 			checkSchema(row);
-			long retained = retainedBytes(row);
-			// Keep room for the writer while resident rows are still being encoded. The runway belongs to the
-			// operator's bound but is charged to the shared ledger only if a spill actually opens.
-			long writerBytes = allowSpill ? WRITER_BYTES : 0L;
-			if (path == null && retained <= maxBytes - OWNER_BYTES - writerBytes - residentBytes
-					&& memory.tryReserve(retained)) {
-				resident.add(row);
-				residentBytes += retained;
-			} else {
-				if (!allowSpill) {
-					throw new KernelRuntime.AllocationDeniedException();
-				}
-				ensureSpill();
+			if (path != null) {
 				write(row);
+			} else {
+				long retained = retainedBytes(row);
+				// Reserve the writer's runway in the local bound without claiming ledger bytes until needed.
+				long writerBytes = allowSpill ? WRITER_BYTES : 0L;
+				if (retained <= maxBytes - OWNER_BYTES - writerBytes - residentBytes && memory.tryReserve(retained)) {
+					resident.add(row);
+					residentBytes += retained;
+				} else {
+					if (!allowSpill) {
+						throw new KernelRuntime.AllocationDeniedException();
+					}
+					ensureSpill();
+					write(row);
+				}
 			}
 			cancellation.check();
 			LmdbNativeProbeDeadline.poll(0);
@@ -232,9 +235,10 @@ final class NativeResultReplay implements AutoCloseable {
 			throw new QueryEvaluationException("Result replay spill workspace refused by query memory ledger");
 		}
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("spill", cancellation)) {
+			dictionary = termSource == null ? null : termSource.retainDictionaryLease();
 			blankNodeOrigins = new CompactSpillScope();
 			writerCodec = new NativeSpillValueCodec(cancellation,
-					context == null ? null : context::authoritativeQueryScopedValue, null, termSource,
+					context == null ? null : context::authoritativeQueryScopedValue, null, dictionary,
 					blankNodeOrigins);
 			path = Files.createTempFile("rdf4j-lmdb-result-", ".spill");
 			output = new DataOutputStream(
@@ -325,6 +329,9 @@ final class NativeResultReplay implements AutoCloseable {
 				Files.deleteIfExists(path);
 			}
 		}, failure);
+		failure = KernelRuntime.closeResource(dictionary, failure);
+		dictionary = null;
+		termSource = null;
 		failure = KernelRuntime.closeResource(memory, failure);
 		failure = KernelRuntime.closeResource(lease, failure);
 		if (failure != null) {
@@ -348,7 +355,7 @@ final class NativeResultReplay implements AutoCloseable {
 			this.reservedBytes = reservedBytes;
 			this.codec = input == null ? null
 					: new NativeSpillValueCodec(localCancellation,
-							context == null ? null : context::authoritativeQueryScopedValue, null, termSource,
+							context == null ? null : context::authoritativeQueryScopedValue, null, dictionary,
 							blankNodeOrigins);
 		}
 

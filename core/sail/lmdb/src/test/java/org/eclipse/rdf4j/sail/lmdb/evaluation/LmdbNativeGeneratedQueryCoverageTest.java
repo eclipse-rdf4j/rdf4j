@@ -736,32 +736,10 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			optimizedPlan = prepared.explain(Explanation.Level.Optimized).toString();
 			try (MockedStatic<NativeResultSteps> resultSteps = mockStatic(NativeResultSteps.class, invocation -> {
 				Object result = invocation.callRealMethod();
-				if (invocation.getMethod().getName().equals("open") && invocation.getArguments().length == 3) {
-					QueryEvaluationStep step = invocation.getArgument(0);
-					BindingSet input = invocation.getArgument(1);
-					NativeResultCursor cursor = (NativeResultCursor) result;
-					NativeExecutionContext context = cursor.executionContext();
-					String contextIdentity;
-					String queryBase;
-					if (context == null) {
-						contextIdentity = "<none>";
-						queryBase = "<unavailable:no execution context>";
-					} else {
-						contextIdentity = context.getClass().getName() + "@"
-								+ Integer.toHexString(System.identityHashCode(context));
-						try {
-							queryBase = "initialized:" + describeBindings(context.queryBase());
-						} catch (IllegalStateException uninitialized) {
-							queryBase = "unavailable:" + uninitialized.getMessage();
-						}
-					}
-					frameObservations.add("call=" + frameCall.incrementAndGet()
-							+ " thread=" + Thread.currentThread().getName()
-							+ " step=" + step.getClass().getName() + "@"
-							+ Integer.toHexString(System.identityHashCode(step))
-							+ " input=" + describeBindings(input)
-							+ " executionContext=" + contextIdentity
-							+ " queryBase=" + queryBase);
+				String method = invocation.getMethod().getName();
+				if (method.equals("openRelation") || method.equals("open") && invocation.getArguments().length == 3) {
+					return observeFrame(invocation.getArgument(0), invocation.getArgument(1),
+							(NativeResultCursor) result, frameObservations, frameCall);
 				}
 				return result;
 			})) {
@@ -811,6 +789,34 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		assertThat(frameObservations).as("the native cursors exposed their lexical frames").isNotEmpty();
 		assertThat(rowBag(actualRows)).as("forced nestedLoop preserves the exact canonical result bag")
 				.isEqualTo(rowBag(expected));
+	}
+
+	private static NativeResultCursor observeFrame(QueryEvaluationStep step, BindingSet input,
+			NativeResultCursor cursor,
+			List<String> frameObservations, AtomicInteger frameCall) {
+		NativeExecutionContext context = cursor.executionContext();
+		String contextIdentity;
+		String queryBase;
+		if (context == null) {
+			contextIdentity = "<none>";
+			queryBase = "<unavailable:no execution context>";
+		} else {
+			contextIdentity = context.getClass().getName() + "@"
+					+ Integer.toHexString(System.identityHashCode(context));
+			try {
+				queryBase = "initialized:" + describeBindings(context.queryBase());
+			} catch (IllegalStateException uninitialized) {
+				queryBase = "unavailable:" + uninitialized.getMessage();
+			}
+		}
+		frameObservations.add("call=" + frameCall.incrementAndGet()
+				+ " thread=" + Thread.currentThread().getName()
+				+ " step=" + step.getClass().getName() + "@"
+				+ Integer.toHexString(System.identityHashCode(step))
+				+ " input=" + describeBindings(input)
+				+ " executionContext=" + contextIdentity
+				+ " queryBase=" + queryBase);
+		return cursor;
 	}
 
 	@Test

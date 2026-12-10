@@ -67,6 +67,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private LmdbNativeCostQuote costQuote;
 	private LmdbNativeCandidate.Completion completion = LmdbNativeCandidate.Completion.ROWS;
 	private Set<String> dominates = Set.of();
+	private LmdbNativeCandidate.KernelSibling kernelSibling;
 
 	/** Changes only the result carrier; the original opener, quote, dominance and unopened release remain owned. */
 	<R> LmdbNativeStrategyProposal<R> map(Function<? super T, ? extends R> mapper, String mappedTag) {
@@ -93,6 +94,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.completion = completion;
 		result.parallelShape = parallelShape;
 		result.dominates = dominates;
+		result.kernelSibling = kernelSibling;
 		result.mappedWorkers = parallelWorkers();
 		return result;
 	}
@@ -152,6 +154,23 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 
 	Set<String> dominates() {
 		return dominates;
+	}
+
+	/** Identifies independently admitted execution tiers of the same frozen kernel recipe. */
+	LmdbNativeStrategyProposal<T> withKernelSibling(LmdbNativeCandidate.KernelSibling sibling) {
+		if (opened || closed || kernelSibling != null) {
+			throw new IllegalStateException("A kernel sibling belongs to one unopened proposal");
+		}
+		kernelSibling = Objects.requireNonNull(sibling);
+		return this;
+	}
+
+	LmdbNativeStrategyProposal<T> withOptionalKernelSibling(LmdbNativeCandidate.KernelSibling sibling) {
+		return sibling == null ? this : withKernelSibling(sibling);
+	}
+
+	LmdbNativeCandidate.KernelSibling kernelSibling() {
+		return kernelSibling;
 	}
 
 	/**
@@ -437,7 +456,11 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		LmdbNativeCandidate<T> candidate = LmdbNativeCandidate.of(proposal.tag, ranking.quote(),
 				proposal::open, proposal::close)
 				.withPhysicalEvidence(ranking.evidence())
-				.withCompletion(proposal.completion);
+				.withCompletion(proposal.completion)
+				.withKernelSibling(proposal.kernelSibling);
+		if (proposal.physicalQuote != null && !proposal.physicalQuote.workEvidence().isComplete()) {
+			candidate = candidate.withMissingPhysicalWork(proposal.physicalQuote.workEvidence().missingProof());
+		}
 		return proposal.dominates().isEmpty() ? candidate : candidate.dominating(proposal.dominates());
 	}
 

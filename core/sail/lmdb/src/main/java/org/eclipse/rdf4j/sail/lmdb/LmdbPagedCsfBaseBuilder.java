@@ -145,6 +145,8 @@ final class LmdbPagedCsfBaseBuilder {
 		long wrapperMetadataBytes = Math.addExact(arrayBytes(sortedPredicates.length, Long.BYTES),
 				Math.addExact(arrayBytes(partitionCountLong, REFERENCE_BYTES),
 						Math.addExact(Math.multiplyExact(partitionCountLong, 64L), 2_048L)));
+		wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes,
+				LmdbInMemoryAdjacencyIndex.SYNOPSIS_BUILD_LOCK_BYTES);
 		long fixedOutputBytes = Math.addExact(dictionaryPlan.capacityBytes(), wrapperMetadataBytes);
 		StreamingWorkspace workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
 				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes);

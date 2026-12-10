@@ -262,7 +262,15 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
-		NativeResultCursor delegate = NativeResultSteps.open(arg, bindings, demand);
+		return extend(NativeResultSteps.open(arg, bindings, demand));
+	}
+
+	@Override
+	public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+		return extend(NativeResultSteps.openRelation(arg, bindings, demand));
+	}
+
+	private NativeResultCursor extend(NativeResultCursor delegate) {
 		return NativeResultSteps.map(delegate, source -> {
 			Map<String, Integer> indices = new LinkedHashMap<>();
 			for (int index = 0; index < source.schema().size(); index++) {
