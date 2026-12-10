@@ -319,6 +319,10 @@ public final class LmdbPrefixRunPlan {
 		return Arrays.copyOf(prefixFields, prefixFields.length);
 	}
 
+	boolean matchesPrefixFields(int first, int second) {
+		return prefixFields.length == 2 && prefixFields[0] == first && prefixFields[1] == second;
+	}
+
 	@InternalUseOnly
 	public int prefixLength() {
 		return prefixLength;

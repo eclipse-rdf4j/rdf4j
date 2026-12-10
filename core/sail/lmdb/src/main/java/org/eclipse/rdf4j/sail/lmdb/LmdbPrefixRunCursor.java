@@ -116,6 +116,15 @@ public interface LmdbPrefixRunCursor extends AutoCloseable {
 		return quad()[field];
 	}
 
+	/**
+	 * After a successful {@link #next()}, consumes complete buffered {@code (group, distinct)} runs in the current
+	 * group. Leaves the current representative unchanged and the next uncounted run available to {@code next()}. A
+	 * return of zero leaves the cursor unchanged, including on implementations that cannot combine runs.
+	 */
+	default int countBufferedDistinctRuns(int groupField, int distinctField) {
+		return 0;
+	}
+
 	long runRowCount();
 
 	/**
@@ -223,6 +232,38 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 			countedRunRows += runRowCount;
 		}
 		return true;
+	}
+
+	@Override
+	public int countBufferedDistinctRuns(int groupField, int distinctField) {
+		if (exhausted || countRunRows || stopPrefix != null || batchIndex >= batchCount
+				|| !plan.matchesPrefixFields(groupField, distinctField)) {
+			return 0;
+		}
+		long group = quad[groupField];
+		int start = batchIndex * 4;
+		int end = batchCount * 4;
+		if (!delegateExhausted && batch[end - 4 + groupField] == group) {
+			// Leave the trailing run for next(): it may continue in the next batch and qualify for a skip-seek.
+			long tail = batch[end - 4 + distinctField];
+			do {
+				end -= 4;
+			} while (end > start && batch[end - 4 + groupField] == group && batch[end - 4 + distinctField] == tail);
+		}
+
+		int count = 0;
+		long previous = quad[distinctField];
+		int offset = start;
+		while (offset < end && batch[offset + groupField] == group) {
+			long distinct = batch[offset + distinctField];
+			if (distinct != previous) {
+				count++;
+				previous = distinct;
+			}
+			offset += 4;
+		}
+		batchIndex = offset / 4;
+		return count;
 	}
 
 	/** Offset of the next unconsumed row in {@link #batch}, refilling from the delegate, or -1 when exhausted. */
