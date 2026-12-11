@@ -53,8 +53,6 @@ function workspace(rows, extra = {}) {
     graph: mergeTriples({ nodes: [], edges: [], revision: 0 }, bindingsToTriples(rows), false, "batch-0"),
     transform: { x: 0, y: 0, k: 1 },
     query: "CONSTRUCT WHERE { ?s ?p ?o } LIMIT 100",
-    endpointId: "rdf4j:repo",
-    customUrl: "",
     provenanceBatches: [load(0)],
     namedGroups: [],
     selectedNodeIds: [],

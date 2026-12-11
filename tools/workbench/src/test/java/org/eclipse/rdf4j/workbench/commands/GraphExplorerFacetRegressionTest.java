@@ -211,14 +211,14 @@ class GraphExplorerFacetRegressionTest {
 	}
 
 	@Test
-	void wikidataTypesAndPropertyFiltersApplyToIncomingAndOutgoingStatements() throws Exception {
-		add("urn:a", "http://www.wikidata.org/prop/direct/P31", iri("urn:Person"));
+	void typeAndPropertyFiltersApplyToIncomingAndOutgoingStatements() throws Exception {
+		add("urn:a", RDF.TYPE.stringValue(), iri("urn:Person"));
 		add("urn:a", "urn:color", iri("urn:red"));
 		add("urn:b", "urn:p", iri("urn:a"));
 		add("urn:other", "urn:p", iri("urn:elsewhere"));
-		String query = generated(Map.of("action", "facet", "wikidata", true,
+		String query = generated(Map.of("action", "facet",
 				"selection", List.of(List.of(TYPE, List.of("urn:Person")), List.of("urn:color", List.of("urn:red")))));
-		assertThat(edges(query)).containsExactlyInAnyOrder("urn:a http://www.wikidata.org/prop/direct/P31 urn:Person",
+		assertThat(edges(query)).containsExactlyInAnyOrder("urn:a " + RDF.TYPE.stringValue() + " urn:Person",
 				"urn:a urn:color urn:red", "urn:b urn:p urn:a");
 	}
 

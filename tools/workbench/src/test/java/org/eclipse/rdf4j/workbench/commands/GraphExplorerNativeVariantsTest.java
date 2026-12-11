@@ -246,14 +246,11 @@ class GraphExplorerNativeVariantsTest {
 						scope, "selection", selection.get()[0], "modes",
 						all.stream().map(id -> List.of(id, "all")).toList()));
 			}
-			add(requests, names, "wikidata-" + scopeId(scope), Map.of("action", "facet", "scope", scope,
-					"wikidata", true, "selection", List.of(List.of("__rdf_type__", List.of("urn:Person")),
-							List.of("urn:color", List.of("urn:red")))));
+			// The predicates and the types of a card, with the card's VALUES as they are and behind a BIND (fence).
 			for (String action : List.of("discovery", "types")) {
 				for (boolean fence : List.of(false, true)) {
-					add(requests, names, action + "-wikidata-" + fence + "-" + scopeId(scope), Map.of("action", action,
-							"scope", scope, "wikidata", true, "fence", fence, "sources",
-							List.of("urn:a", "urn:unknown")));
+					add(requests, names, action + "-" + fence + "-" + scopeId(scope), Map.of("action", action,
+							"scope", scope, "fence", fence, "sources", List.of("urn:a", "urn:unknown")));
 				}
 			}
 			for (String mode : List.of("any", "all")) {
@@ -266,13 +263,16 @@ class GraphExplorerNativeVariantsTest {
 			add(requests, names, "exact-merged-" + scopeId(scope), Map.of("action", "exact", "scope", scope,
 					"sources", List.of("urn:e", "urn:unknown"), "predicate", "urn:color", "match",
 					Map.of("values", List.of("__rdf_blank_value__", "__rdf_long_literal__", "urn:red"))));
-			for (List<String> range : List.of(List.of("number", "2", "3"), List.of("number", "1", ""),
+			List<List<String>> ranges = List.of(List.of("number", "2", "3"), List.of("number", "1", ""),
 					List.of("number", "0x2", "1e999"), List.of("date", "2024-01-01", "2024-01-01"),
-					List.of("date", "2024-02-01", "2024-03-01"))) {
-				add(requests, names, "range-" + names.size() + "-" + scopeId(scope), Map.of("action", "facet", "scope",
-						scope, "selection", List.of(List.of("urn:rating", List.of("__no_match__"))), "ranges",
-						List.of(List.of("urn:rating",
-								Map.of("kind", range.get(0), "from", range.get(1), "to", range.get(2))))));
+					List.of("date", "2024-02-01", "2024-03-01"));
+			for (List<String> range : ranges) {
+				// Named by its place among the ranges, not among all cases: other cases come and go.
+				add(requests, names, "range-" + ranges.indexOf(range) + "-" + scopeId(scope),
+						Map.of("action", "facet", "scope",
+								scope, "selection", List.of(List.of("urn:rating", List.of("__no_match__"))), "ranges",
+								List.of(List.of("urn:rating",
+										Map.of("kind", range.get(0), "from", range.get(1), "to", range.get(2))))));
 			}
 			add(requests, names, "range-composition-" + scopeId(scope), Map.of("action", "facet", "scope", scope,
 					"selection", List.of(List.of("__node_kind__", List.of("iri")),
@@ -325,20 +325,20 @@ class GraphExplorerNativeVariantsTest {
 	Stream<Arguments> defaultRangeQueries() throws Exception {
 		return liveFacetQueries().filter(arguments -> {
 			Case fixture = (Case) arguments.get()[1];
-			return fixture.id.equals("range-29-default") || fixture.id.equals("range-32-default");
+			return fixture.id.equals("range-0-default") || fixture.id.equals("range-3-default");
 		});
 	}
 
-	Stream<Arguments> range77Queries() throws Exception {
+	Stream<Arguments> range3AllQueries() throws Exception {
 		return liveFacetQueries().filter(arguments -> {
 			Case fixture = (Case) arguments.get()[1];
-			return fixture.id.equals("range-77-all");
+			return fixture.id.equals("range-3-all");
 		});
 	}
 
-	@ParameterizedTest(name = "range-77-all exact bag and bounded physical work: {0}")
-	@MethodSource("range77Queries")
-	void range77AllPreservesExactBagWithBoundedPhysicalWork(String backendName, Case fixture) throws Exception {
+	@ParameterizedTest(name = "range-3-all exact bag and bounded physical work: {0}")
+	@MethodSource("range3AllQueries")
+	void range3AllPreservesExactBagWithBoundedPhysicalWork(String backendName, Case fixture) throws Exception {
 		Backend backend = backends.get(backendName);
 		NativeQueryExpectedResults.Expected oracle = expectedResults(fixture);
 		List<BindingSet> expected = oracle.rows();

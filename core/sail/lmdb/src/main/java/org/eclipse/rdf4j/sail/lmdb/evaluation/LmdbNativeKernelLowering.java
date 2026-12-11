@@ -1412,19 +1412,34 @@ final class LmdbNativeKernelLowering {
 
 	/**
 	 * Recognizes a HAVING condition (or one conjunct of it) the aggregate kernel can enforce in its terminal: a
-	 * comparison between one aggregate output variable and one exact-integer constant. Sinking a single conjunct is
-	 * sound because the guard is a strict pre-filter — the engine's outer HAVING filter still applies the full
-	 * condition — and a count/integer comparison reduces to one long compare with no value semantics left over. The
-	 * count-kind requirement is enforced where the outputs exist, in {@code buildAggregate}; every unrecognized shape
-	 * returns null and never declines the kernel.
+	 * comparison between one aggregate output variable and one exact-integer constant. A guard from a later conjunct
+	 * can discard a group before earlier conjuncts are evaluated. Sink it only when skipping those evaluations is safe.
+	 * The outer HAVING still evaluates the full condition for the surviving groups. The count-kind requirement is
+	 * enforced where the outputs exist, in {@code buildAggregate}.
 	 */
 	static LmdbNativeKernelIr.Having recognizeHaving(ValueExpr condition, AggregateSpec[] aggregates) {
 		if (condition == null || !havingSinkEnabled()) {
 			return null;
 		}
-		if (condition instanceof And) {
-			LmdbNativeKernelIr.Having left = recognizeHaving(((And) condition).getLeftArg(), aggregates);
-			return left != null ? left : recognizeHaving(((And) condition).getRightArg(), aggregates);
+		if (condition instanceof And and) {
+			ValueExpr preceding = and.getLeftArg();
+			var left = recognizeHaving(preceding, aggregates);
+			var right = recognizeHaving(and.getRightArg(), aggregates);
+			if (right == null) {
+				return left;
+			}
+			if (left != null) {
+				var first = aggregates[left.outputIndex];
+				var second = aggregates[right.outputIndex];
+				boolean sameCount = first.kind == AggKind.COUNT && second.kind == AggKind.COUNT
+						&& first.slot == second.slot && first.constant == second.constant
+						&& first.distinct == second.distinct
+						&& Arrays.equals(first.rowSlots, second.rowSlots);
+				if (!sameCount || !right.implies(left)) {
+					return left;
+				}
+			}
+			return NativeRootPipeline.canDiscardScalar(preceding) ? right : left;
 		}
 		if (!(condition instanceof Compare)) {
 			return null;

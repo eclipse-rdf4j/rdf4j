@@ -63,6 +63,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private boolean handlesBudgetRefusals;
 	private boolean retriesBudgetRefusals;
 	private boolean retriesParallelGroupMemoryRefusals;
+	private NativeGroupResultCursor.PrefixTrial groupPrefixTrial;
 
 	LmdbNativeDispatchLoop(LmdbNativeDecisionPoint point, List<? extends LmdbNativeStrategy<C, T>> strategies,
 			TupleExpr explainTarget) {
@@ -141,6 +142,11 @@ final class LmdbNativeDispatchLoop<C, T> {
 	/** Allows replay of an admitted GROUP parallel plan through its serial counterpart after memory refusal. */
 	LmdbNativeDispatchLoop<C, T> parallelGroupMemoryRefusals(boolean retry) {
 		this.retriesParallelGroupMemoryRefusals = retry;
+		return this;
+	}
+
+	LmdbNativeDispatchLoop<C, T> groupPrefixTrial(NativeGroupResultCursor.PrefixTrial trial) {
+		this.groupPrefixTrial = trial;
 		return this;
 	}
 
@@ -518,6 +524,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 						ranking.reason());
 				retry = true;
 				startAttemptOnSharedRow();
+				priceGroupPrefixTrial(chosen, choices);
 				long openStarted = fullRunAdvice() == null ? 0L : System.nanoTime();
 				List<String> counterparts = retryGroupMemory ? serialGroupCounterparts(chosen.id()) : List.of();
 				boolean parallelGroup = !counterparts.isEmpty();
@@ -599,6 +606,11 @@ final class LmdbNativeDispatchLoop<C, T> {
 				}
 				admitted.candidates.remove(chosenIndex);
 				chosen.release().run();
+				if (groupPrefixTrial != null && groupPrefixTrial.takeDecline()) {
+					String reason = NativeGroupResultCursor.PrefixTrial.DECLINE;
+					admitted.declines.put(chosen.id(), reason);
+					LmdbNativeAttemptMetrics.recordDecline(explainTarget, chosen.id(), reason);
+				}
 				if (reportedMemoryDecline) {
 					admitted.declines.put(chosen.id(), LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
 					memoryDecline = true;
@@ -629,6 +641,25 @@ final class LmdbNativeDispatchLoop<C, T> {
 		} catch (IOException | RuntimeException | Error failure) {
 			admitted.releaseAll(failure);
 			throw failure;
+		}
+	}
+
+	private void priceGroupPrefixTrial(LmdbNativeCandidate<T> chosen, List<LmdbNativeCandidate<T>> candidates) {
+		if (groupPrefixTrial == null || chosen.lastResort()
+				|| chosen.completion().boundary() != LmdbNativeCandidate.Boundary.GROUP_PREFIX) {
+			return;
+		}
+		List<LmdbNativeCandidate<T>> full = candidates.stream()
+				.filter(candidate -> !candidate.lastResort()
+						&& candidate.completion().boundary() == LmdbNativeCandidate.Boundary.FULL_INPUT)
+				.toList();
+		if (!full.isEmpty()) {
+			double orderedPrice = prior.expected(chosen.consumed(-1D, false));
+			groupPrefixTrial.price(prior, chosen.completion(), orderedPrice, () -> {
+				LmdbNativeSelector.Ranking alternatives = rank(full);
+				return alternatives.winner() < 0 ? Double.POSITIVE_INFINITY
+						: alternatives.expectedNanos()[alternatives.winner()];
+			});
 		}
 	}
 

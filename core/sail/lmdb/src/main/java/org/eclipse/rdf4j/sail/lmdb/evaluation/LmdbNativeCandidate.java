@@ -13,8 +13,10 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.DoubleSupplier;
 
 /**
  * One admitted way of executing a decision point: a strategy (or one of its variants) with the quote it stands behind
@@ -40,16 +42,43 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 	}
 
 	/** Grouped prefixes round up to complete key runs, plus one input row to prove the boundary. */
-	record Completion(Boundary boundary, double outputs, double outputsPerRun, double lookahead,
-			double rowWorkFraction) {
-		static final Completion ROWS = new Completion(Boundary.ROW, Double.NaN, 1D, 0D, 1D);
-		static final Completion FULL_INPUT = new Completion(Boundary.FULL_INPUT, Double.NaN, 1D, 0D, 1D);
+	record Completion(Boundary boundary, double inputs, double outputs, double outputsPerRun, double lookahead,
+			double rowWorkFraction, DoubleSupplier replayRows) {
+		Completion(Boundary boundary, double inputs, double outputs, double outputsPerRun, double lookahead,
+				double rowWorkFraction) {
+			this(boundary, inputs, outputs, outputsPerRun, lookahead, rowWorkFraction, null);
+		}
+
+		static Completion fullReplay(DoubleSupplier replayRows) {
+			return new Completion(Boundary.FULL_INPUT, Double.NaN, Double.NaN, 1D, 0D, 1D, replayRows);
+		}
+
+		LmdbNativeCostVector fullInputWork(LmdbNativeCostVector work) {
+			if (replayRows == null) {
+				return work;
+			}
+			double rows = replayRows.getAsDouble();
+			if (!Double.isFinite(rows)) {
+				return work;
+			}
+			for (var feature : List.of(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
+					LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW)) {
+				double missing = rows - work.expected(feature);
+				if (missing > 0D) {
+					work = work.plus(LmdbNativeCostVector.bounds(feature, 0D, missing, Double.POSITIVE_INFINITY));
+				}
+			}
+			return work;
+		}
+
+		static final Completion ROWS = new Completion(Boundary.ROW, Double.NaN, Double.NaN, 1D, 0D, 1D);
+		static final Completion FULL_INPUT = new Completion(Boundary.FULL_INPUT, Double.NaN, Double.NaN, 1D, 0D, 1D);
 
 		static Completion groupPrefix(double inputRows, double groups, double runs, double rowWorkFraction) {
 			double outputs = groups > 0D && Double.isFinite(groups) ? groups : Double.NaN;
 			double unit = runs > 0D && Double.isFinite(outputs) ? Math.max(1D, outputs / runs) : 1D;
 			double lookahead = inputRows > 0D && Double.isFinite(outputs) ? Math.min(1D, outputs / inputRows) : 0D;
-			return new Completion(Boundary.GROUP_PREFIX, outputs, unit, lookahead, rowWorkFraction);
+			return new Completion(Boundary.GROUP_PREFIX, inputRows, outputs, unit, lookahead, rowWorkFraction);
 		}
 	}
 
@@ -111,7 +140,7 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 		}
 		return switch (completion.boundary()) {
 		case ROW -> quote.forSlice(wanted);
-		case FULL_INPUT -> quote.forSlice(-1D);
+		case FULL_INPUT -> completion.fullInputWork(quote.forSlice(-1D));
 		case GROUP_PREFIX -> {
 			LmdbNativeCostQuote priced = Double.isFinite(completion.outputs())
 					? quote.withOutputRows(completion.outputs())

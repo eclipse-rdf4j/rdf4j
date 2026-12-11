@@ -137,8 +137,6 @@ export type WorkspacePayload = {
   graph: WorkspaceGraph;
   transform: WorkspaceTransform;
   query: string;
-  endpointId: string;
-  customUrl: string;
   provenanceBatches: WorkspaceLoadBatch[];
   namedGroups: WorkspaceNamedGroup[];
   selectedNodeIds: string[];
@@ -553,11 +551,7 @@ function parseWorkspaceObject(parsed: unknown, options: {repositoryReferences?: 
       : parseTransform(payload.transform);
   if (!transform) return null;
   const query = payload?.query === undefined ? "" : stringValue(payload.query);
-  const endpointId =
-    payload?.endpointId === undefined ? "wikidata-official" : stringValue(payload.endpointId, 256);
-  const customUrl =
-    payload?.customUrl === undefined ? "" : stringValue(payload.customUrl, 16_384);
-  if (query === null || endpointId === null || customUrl === null) return null;
+  if (query === null) return null;
 
   const rawBatches = payload?.provenanceBatches ?? [];
   if (!Array.isArray(rawBatches) || rawBatches.length > MAX_BATCHES) return null;
@@ -620,8 +614,6 @@ function parseWorkspaceObject(parsed: unknown, options: {repositoryReferences?: 
     graph: { nodes: nodeList, edges: edgeList, revision, ...(graphRecord.statementLinks !== undefined ? { statementLinks } : {}) },
     transform,
     query,
-    endpointId,
-    customUrl,
     provenanceBatches: batches as WorkspaceLoadBatch[],
     namedGroups: groups,
     selectedNodeIds,
@@ -810,8 +802,6 @@ function fitRest(payload: WorkspacePayload, graphFit: Fit<WorkspaceGraph>): Fit<
       graph,
       transform: parseTransform(payload.transform) ? payload.transform : { x: 0, y: 0, k: 1 },
       query: query.length > MAX_STRING_LENGTH ? "" : query,
-      endpointId: stringValue(payload.endpointId, 256) ?? "",
-      customUrl: stringValue(payload.customUrl, 16_384) ?? "",
       provenanceBatches: trimLoadHistory(batches),
       namedGroups: groups.length === allGroups.length ? allGroups : groups,
     },

@@ -22,12 +22,11 @@ const createLayoutWorker = (): LayoutWorker =>
 // Each active job has an exclusive worker. Keep one healthy, completed worker, including its compiled code, for reuse.
 let spare: LayoutWorker | null = null;
 let owners = 0;
-let manuallyRetained = false;
 let generation = 0;
 let nextRequestId = 1;
 let warming: ReturnType<typeof setTimeout> | undefined;
 const active = new WeakSet<LayoutWorker>();
-const retained = () => owners > 0 || manuallyRetained;
+const retained = () => owners > 0;
 
 function cancelWarmup() {
   if (warming === undefined) return;
@@ -94,18 +93,6 @@ export function retainGraphLayoutWorker(): () => void {
   };
 }
 
-/** Explicit prewarming for callers without a mount owner; repeated calls retain the same spare until release. */
-export function warmGraphLayoutWorker() {
-  manuallyRetained = true;
-  ensureSpare();
-}
-
-/** Release explicit prewarming. Mounted explorers keep their own ownership until their handles are released. */
-export function releaseGraphLayoutWorker() {
-  manuallyRetained = false;
-  releaseUnusedPool();
-}
-
 /**
  * One worker per active calculation. A successful default worker returns to the pool; cancellation and errors stop
  * its CPU work by terminating it. Injected factories remain exclusive, one-shot workers and never enter the pool.
@@ -128,11 +115,7 @@ export function startGraphRouting(graph: Graph, only?: readonly string[], create
 
 function startJob(graph: Graph, options: LayoutOptions, createWorker: () => LayoutWorker, expansion?: ExpansionStep) {
   const pooled = createWorker === createLayoutWorker;
-  if (pooled) {
-    // A direct, unmounted caller can release this implicit ownership with releaseGraphLayoutWorker().
-    if (!retained()) manuallyRetained = true;
-    cancelWarmup();
-  }
+  if (pooled) cancelWarmup();
   const workerGeneration = generation;
   const requestId = nextRequestId++;
   let worker: LayoutWorker | undefined;

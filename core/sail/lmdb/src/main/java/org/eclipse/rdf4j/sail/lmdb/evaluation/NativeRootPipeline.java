@@ -257,6 +257,19 @@ final class NativeRootPipeline {
 
 	/** The early consumer can evaluate a closed scalar expression while its producer is still open. */
 	static Set<String> rankedScalarInputs(ValueExpr pinned) {
+		return scalarInputs(pinned, false);
+	}
+
+	/** A discarded scalar must also be free of observable extension callbacks. */
+	static boolean canDiscardScalar(ValueExpr expression) {
+		return discardableScalarInputs(expression) != null;
+	}
+
+	static Set<String> discardableScalarInputs(ValueExpr expression) {
+		return scalarInputs(expression, true);
+	}
+
+	private static Set<String> scalarInputs(ValueExpr pinned, boolean requireBuiltinCalls) {
 		var safety = QueryEvaluationUtility.querySafetySnapshot(pinned, QueryExecutionPolicy.EXPERIMENTAL);
 		if (!safety.isRepeatable(pinned) || safety.mayRaiseQueryFatalError(pinned)
 				|| NativeTupleFacts.containsQueryScopedState(pinned)) {
@@ -264,6 +277,15 @@ final class NativeRootPipeline {
 		}
 		class RankedInputs extends VarNameCollector {
 			boolean scalar = true;
+
+			@Override
+			public void meet(FunctionCall call) {
+				if (requireBuiltinCalls && !QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)) {
+					scalar = false;
+				} else {
+					super.meet(call);
+				}
+			}
 
 			@Override
 			protected void meetSubQueryValueOperator(SubQueryValueOperator node) {

@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { parseWorkspacePayload } from "../../../main/frontend/graph-explorer/workspace.ts";
+import { parseWorkspacePayload, prepareWorkspaceSave } from "../../../main/frontend/graph-explorer/workspace.ts";
 import { sparqlNodeId } from "../../../main/frontend/graph-explorer/rdf-terms.ts";
 
 test("workspace restore rejects malformed graphs instead of returning unsafe data", () => {
@@ -342,7 +342,7 @@ test("workspace restore enforces its size limit in UTF-8 bytes", () => {
 });
 test('a 50,000-node and 50,000-edge workspace can be restored at its overview scale',async()=>{
  const {createLargeStressGraph}=await import('../../../main/frontend/graph-explorer/graph-fixtures.ts');
- const graph=createLargeStressGraph(50000);const restored=parseWorkspacePayload(JSON.stringify({graph,transform:{x:10,y:20,k:.02},query:'',endpointId:'wdqs',customUrl:'',provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null}));
+ const graph=createLargeStressGraph(50000);const restored=parseWorkspacePayload(JSON.stringify({graph,transform:{x:10,y:20,k:.02},query:'',provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null}));
  assert.ok(restored);assert.equal(restored.graph.nodes.length,50000);assert.equal(restored.graph.edges.length,50000);assert.equal(restored.transform.k,.02);
 });
 
@@ -399,4 +399,19 @@ test("statements about statements are kept with the graph; unsafe ones reject it
   assert.equal(parseWorkspacePayload(payload([{ ...graph.statementLinks[0], predicate: "urn:bad> } DROP ALL" }])), null);
   const orphan = parseWorkspacePayload(payload([{ ...graph.statementLinks[0], source: "urn:missing" }]));
   assert.deepEqual(orphan.graph.statementLinks, [], "a link whose node is gone is dropped");
+});
+
+test("a workspace has no endpoint of its own: one stored with endpointId and customUrl loads without them", () => {
+  const graph = { nodes: [{ id: "urn:a", label: "A", kind: "iri" }], edges: [], revision: 1 };
+  // What the explorer stored when it could be pointed at other endpoints; nothing ever read the two fields back.
+  const earlier = parseWorkspacePayload(JSON.stringify({ graph, endpointId: "rdf4j:repo", customUrl: "https://example.org/sparql" }));
+  assert.equal(earlier.graph.nodes.length, 1);
+  assert.equal("endpointId" in earlier, false);
+  assert.equal("customUrl" in earlier, false);
+  const now = parseWorkspacePayload(JSON.stringify({ graph }));
+  assert.equal("endpointId" in now, false, "and none is made up for a workspace without one");
+  assert.equal("customUrl" in now, false);
+  const saved = prepareWorkspaceSave(now);
+  assert.doesNotMatch(saved.raw, /endpointId|customUrl/);
+  assert.equal(parseWorkspacePayload(saved.raw).graph.nodes.length, 1);
 });
