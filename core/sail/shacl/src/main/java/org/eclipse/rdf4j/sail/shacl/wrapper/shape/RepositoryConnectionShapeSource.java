@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.util.Statements;
 import org.eclipse.rdf4j.model.vocabulary.DASH;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 
@@ -72,13 +73,26 @@ public class RepositoryConnectionShapeSource implements ShapeSource {
 
 	public Stream<Resource> getTargetableShape() {
 		assert context != null;
+
+		// a shape that is also an rdfs:Class targets the instances of that class
+		Stream<Resource> implicitClassTargets = connection.getStatements(null, RDF.TYPE, RDFS.CLASS, true, context)
+				.stream()
+				.map(Statement::getSubject)
+				.filter(this::isNodeShapeOrPropertyShape);
+
 		return Stream
 				.of(getSubjects(Predicates.TARGET_NODE), getSubjects(Predicates.TARGET_CLASS),
 						getSubjects(Predicates.TARGET_SUBJECTS_OF), getSubjects(Predicates.TARGET_OBJECTS_OF),
-						getSubjects(Predicates.TARGET_PROP), getSubjects(Predicates.RSX_targetShape))
+						getSubjects(Predicates.TARGET_PROP), getSubjects(Predicates.RSX_targetShape),
+						implicitClassTargets)
 				.reduce(Stream::concat)
 				.get()
 				.distinct();
+	}
+
+	private boolean isNodeShapeOrPropertyShape(Resource id) {
+		return connection.hasStatement(id, RDF.TYPE, SHACL.NODE_SHAPE, true, context)
+				|| connection.hasStatement(id, RDF.TYPE, SHACL.PROPERTY_SHAPE, true, context);
 	}
 
 	public boolean isType(Resource subject, IRI type) {
@@ -137,8 +151,13 @@ public class RepositoryConnectionShapeSource implements ShapeSource {
 
 	public Stream<Statement> getAllStatements(Resource id) {
 		assert context != null;
-		return connection.getStatements(id, null, null, true, context)
-				.stream()
+
+		Stream<Statement> implicitClassTarget = Stream.empty();
+		if (connection.hasStatement(id, RDF.TYPE, RDFS.CLASS, true, context) && isNodeShapeOrPropertyShape(id)) {
+			implicitClassTarget = Stream.of(Statements.statement(id, SHACL.TARGET_CLASS, id, null));
+		}
+
+		return Stream.concat(connection.getStatements(id, null, null, true, context).stream(), implicitClassTarget)
 				.map(Statements::stripContext)
 				.distinct();
 	}

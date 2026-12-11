@@ -542,6 +542,57 @@ class ShaclRepositoryValidatorTest {
 		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
 	}
 
+	// SHACL 2.1.3.3: a shape that is also an rdfs:Class targets all instances of that class
+	@Test
+	void validatesInstancesOfShapeThatIsAlsoAClass() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:Person a <http://www.w3.org/2000/01/rdf-schema#Class>, sh:NodeShape ;
+				  sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "alice");
+			person(conn, "bob", "name");
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertFalse(report.conforms());
+		assertEquals(1, report.getValidationResult().size());
+		assertEquals(Set.of(EX + "alice"), focusNodes(report));
+	}
+
+	@Test
+	void implicitClassTargetIsNotReportedTwiceWithExplicitTarget() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:Person a <http://www.w3.org/2000/01/rdf-schema#Class>, sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "alice");
+		}
+
+		assertEquals(1, new ShaclRepositoryValidator().validate(data, shapes).getValidationResult().size());
+	}
+
+	@Test
+	void classWithoutShapeTypeIsNotAShape() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:Person a <http://www.w3.org/2000/01/rdf-schema#Class> .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "alice");
+		}
+
+		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
 	private static final String EX = "http://example.com/ns#";
 
 	private static void person(RepositoryConnection conn, String name, String... properties) {
