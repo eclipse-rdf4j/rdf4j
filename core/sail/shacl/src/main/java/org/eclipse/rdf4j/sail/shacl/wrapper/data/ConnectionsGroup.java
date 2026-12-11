@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.sail.Sail;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
@@ -48,6 +49,8 @@ public class ConnectionsGroup implements AutoCloseable {
 
 	private final SailConnection baseConnection;
 	private final SailConnection previousStateConnection;
+
+	private volatile RepositoryConnection shapesConnection;
 
 	private final SailConnection addedStatements;
 	private final SailConnection removedStatements;
@@ -193,6 +196,17 @@ public class ConnectionsGroup implements AutoCloseable {
 		}
 
 		nodeCache.clear();
+	}
+
+	/**
+	 * @return the connection to the separate shapes store, or null if shapes are not stored separately
+	 */
+	public RepositoryConnection getShapesConnection() {
+		return shapesConnection;
+	}
+
+	public void setShapesConnection(RepositoryConnection shapesConnection) {
+		this.shapesConnection = shapesConnection;
 	}
 
 	public SailConnection getBaseConnection() {
