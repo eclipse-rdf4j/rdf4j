@@ -377,6 +377,34 @@ class LmdbNativeDispatchLoopEdgeCaseTest {
 		assertThat(serialOpens).hasValue(0);
 	}
 
+	@Test
+	void compilerFallbackDoesNotBorrowAnIndependentlyQuotedWorkerGroup() throws Exception {
+		String compiledId = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL;
+		String interpretedId = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		var compiled = LmdbNativeCandidate.of(compiledId,
+				LmdbNativeCostQuote.streaming(LmdbNativeCostVector.point(Feature.WORKER_START, 2D), 1D), () -> {
+					LmdbNativeDispatchLoop.servedByInterpreter(compiledId, interpretedId, "COMPILE_PENDING");
+					return "two workers";
+				}, () -> {
+				});
+		var interpreter = LmdbNativeCandidate.<String>of(interpretedId,
+				LmdbNativeCostQuote.streaming(LmdbNativeCostVector.point(Feature.WORKER_START, 8D), 1D), () -> {
+					throw new AssertionError("the independent eight-worker plan must not run");
+				}, () -> {
+				});
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.GROUP,
+				List.of(groupStrategy(compiled), groupStrategy(interpreter)), null)
+						.advice(new LmdbNativeAdvisoryLearner(null).scope(1L, LmdbNativeAccessFacts.Source.LMDB, 0));
+
+		var selection = loop.dispatch(null);
+
+		assertAll(
+				() -> assertThat(selection.id()).isEqualTo(interpretedId),
+				() -> assertThat(selection.value()).isEqualTo("two workers"),
+				() -> assertThat(selection.expectedNanos()).isNaN(),
+				() -> assertThat(selection.observation()).isNull());
+	}
+
 	private static LmdbNativeStrategy<Void, String> groupStrategy(LmdbNativeCandidate<String> candidate) {
 		return strategy(LmdbNativeDecisionPoint.GROUP, candidate);
 	}

@@ -99,23 +99,8 @@ final class LmdbNativePackedAlgebraAggregate {
 
 	private static List<BindingSet> collect(SlotPlan plan, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, NativeGroupIteration owner, boolean ordered) throws IOException {
-		AggregateSpec[] effective = aggregates;
-		if (!ordered) {
-			long assured = SlotPlan.assuredMask(plan);
-			for (int i = 0; i < aggregates.length; i++) {
-				AggregateSpec spec = aggregates[i];
-				if (!spec.distinct && spec.kind == AggKind.COUNT
-						&& (spec.slot >= 0 && (assured & (1L << spec.slot)) != 0L
-								|| spec.isWildcardCount() && spec.rowSlots != null && spec.rowSlots.length != 0
-										&& spec.rowInputMask(assured) == 0L)) {
-					// An assured visible binding proves non-emptiness. COUNT(*) needs the relation's weight,
-					// not all of its visible values. Full-row DISTINCT never uses this simplification.
-					if (effective == aggregates)
-						effective = aggregates.clone();
-					effective[i] = AggregateSpec.star(spec.name);
-				}
-			}
-		}
+		AggregateSpec[] effective = ordered ? aggregates
+				: LmdbNativeFactorAlgebra.normalizeWeightedCounts(plan, aggregates);
 		if (!ordered && row.exactValuesMetrics == null
 				&& !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
 				&& Arrays.stream(effective).allMatch(spec -> spec.reducer.supportsMarginal()))
