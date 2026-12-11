@@ -326,7 +326,8 @@ final class LmdbNativeKernelExecution {
 			}
 			LmdbNativeKernelIr.Node producer = lowered.kernel.pipeline.getFirst();
 			boolean barePattern = input instanceof PatternPlan && lowered.kernel.pipeline.size() == 1;
-			if (!barePattern && !NativeAggregateKernelInput.canQuoteRootFilters(lowered, producer, parallel)) {
+			if (!barePattern && !NativeAggregateKernelInput.canQuoteRootProgram(lowered, producer, parallel)
+					&& !NativeAggregateKernelInput.canQuoteAdjacencyCount(lowered, producer, parallel)) {
 				return null;
 			}
 			if (!(producer instanceof LmdbNativeKernelIr.ScanQuad)

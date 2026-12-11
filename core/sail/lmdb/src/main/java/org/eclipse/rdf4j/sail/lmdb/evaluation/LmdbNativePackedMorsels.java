@@ -158,10 +158,12 @@ final class LmdbNativePackedMorsels {
 		if (reservation == null) {
 			LmdbNativeAttemptMetrics.captureDecline(strategy, "worker task budget unavailable");
 		}
-		return reservation == null ? null : new Capacity(reservation, work.roots);
+		Plan rootPlan = plan instanceof MultiJoinPlan join && patternsOnly(join) ? work.packed : null;
+		return new Capacity(reservation, work.roots, rootPlan);
 	}
 
-	record Capacity(LmdbNativeParallelPipelines.TaskReservation reservation, double roots) implements AutoCloseable {
+	record Capacity(LmdbNativeParallelPipelines.TaskReservation reservation, double roots, Plan rootPlan)
+			implements AutoCloseable {
 		int workers() {
 			return reservation.grantedWorkers();
 		}
@@ -206,9 +208,9 @@ final class LmdbNativePackedMorsels {
 		}
 	}
 
-	private record PartitionWork(double roots, double units, boolean weighted) {
+	private record PartitionWork(double roots, double units, boolean weighted, Plan packed) {
 		PartitionWork plus(PartitionWork other) {
-			return new PartitionWork(roots + other.roots, units + other.units, weighted || other.weighted);
+			return new PartitionWork(roots + other.roots, units + other.units, weighted || other.weighted, null);
 		}
 	}
 
@@ -228,7 +230,7 @@ final class LmdbNativePackedMorsels {
 			return partitionWork(optional.left, row, -1L);
 		if (plan instanceof MultiJoinPlan multi && !patternsOnly(multi)) {
 			SlotPlan[] order = multi.derivedPlan(row).order;
-			return order.length == 0 ? new PartitionWork(1D, 1D, false) : partitionWork(order[0], row, -1L);
+			return order.length == 0 ? new PartitionWork(1D, 1D, false, null) : partitionWork(order[0], row, -1L);
 		}
 		MultiJoinPlan anchor = plan instanceof MultiJoinPlan multi ? multi
 				: plan instanceof PatternPlan pattern
@@ -238,10 +240,10 @@ final class LmdbNativePackedMorsels {
 		MorselPlan partition = planForMorsels(specialized, row, reads);
 		Plan packed = partition.packed;
 		if (packed == null || packed.root.seed == null)
-			return new PartitionWork(1D, 1D, false);
+			return new PartitionWork(1D, 1D, false, null);
 		double roots = partition.weighted() ? partition.weightedKeys
 				: LmdbNativePackedFtreeQuote.rootCount(packed, row);
-		return new PartitionWork(roots, Math.ceil(roots / partition.rowsPerMorsel()), partition.weighted());
+		return new PartitionWork(roots, Math.ceil(roots / partition.rowsPerMorsel()), partition.weighted(), packed);
 	}
 
 	private record MorselPlan(Plan packed, long weightedKeys) {

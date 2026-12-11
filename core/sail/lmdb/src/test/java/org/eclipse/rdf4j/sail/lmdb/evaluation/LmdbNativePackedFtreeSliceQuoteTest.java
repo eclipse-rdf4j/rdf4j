@@ -33,7 +33,7 @@ class LmdbNativePackedFtreeSliceQuoteTest {
 		// PackedRowCursor.next calls Runtime.nextChunk before it can emit: the whole chunk's roots and
 		// both three-neighbour child lanes are built, without computing aggregate subtree counts.
 		assertAll(
-				() -> assertThat(first.expected(Feature.INDEX_SEEK)).isGreaterThanOrEqualTo(2D * firstChunkRoots),
+				() -> assertThat(first.expected(Feature.MEMBERSHIP_TEST)).isGreaterThanOrEqualTo(2D * firstChunkRoots),
 				() -> assertThat(first.expected(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(7D * firstChunkRoots),
 				() -> assertThat(first.expected(Feature.BATCH_ROW)).isGreaterThanOrEqualTo(7D * firstChunkRoots),
 				() -> assertThat(first.expected(Feature.GENERATED_ROW)).isEqualTo(1D),
@@ -46,7 +46,8 @@ class LmdbNativePackedFtreeSliceQuoteTest {
 		LmdbNativeCostVector first = quote.forSlice(1D);
 		LmdbNativeCostVector full = quote.total();
 		assertAll(
-				() -> assertThat(first.expected(Feature.INDEX_SEEK)).isEqualTo(full.expected(Feature.INDEX_SEEK)),
+				() -> assertThat(first.expected(Feature.MEMBERSHIP_TEST))
+						.isEqualTo(full.expected(Feature.MEMBERSHIP_TEST)),
 				() -> assertThat(first.expected(Feature.SCANNED_ROW)).isEqualTo(full.expected(Feature.SCANNED_ROW)),
 				() -> assertThat(first.expected(Feature.BATCH_ROW)).isEqualTo(full.expected(Feature.BATCH_ROW)),
 				() -> assertThat(first.expected(Feature.GENERATED_ROW)).isEqualTo(1D));
@@ -60,7 +61,7 @@ class LmdbNativePackedFtreeSliceQuoteTest {
 		double builtRoots = Math.min(roots, 2D * LmdbNativePackedFtree.ROOT_BATCH_SIZE);
 		LmdbNativeCostVector sliced = quote.forSlice(slice);
 		assertAll(
-				() -> assertThat(sliced.expected(Feature.INDEX_SEEK)).isCloseTo(2D * builtRoots, within(1e-9D)),
+				() -> assertThat(sliced.expected(Feature.MEMBERSHIP_TEST)).isCloseTo(2D * builtRoots, within(1e-9D)),
 				() -> assertThat(sliced.expected(Feature.SCANNED_ROW)).isCloseTo(7D * builtRoots, within(1e-9D)),
 				() -> assertThat(sliced.expected(Feature.BATCH_ROW)).isCloseTo(7D * builtRoots, within(1e-9D)),
 				() -> assertThat(sliced.expected(Feature.GENERATED_ROW)).isEqualTo(slice),
@@ -98,7 +99,7 @@ class LmdbNativePackedFtreeSliceQuoteTest {
 		LmdbNativeCostVector full = quote.forSlice(27_000D);
 		LmdbNativeCostVector unlimited = quote.forSlice(-1D);
 		assertAll(
-				() -> assertThat(full.expected(Feature.INDEX_SEEK)).isEqualTo(6_000D),
+				() -> assertThat(full.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(6_000D),
 				() -> assertThat(full.expected(Feature.SCANNED_ROW)).isEqualTo(21_000D),
 				() -> assertThat(full.expected(Feature.BATCH_ROW)).isEqualTo(21_000D),
 				() -> assertThat(full.expected(Feature.GENERATED_ROW)).isEqualTo(27_000D),

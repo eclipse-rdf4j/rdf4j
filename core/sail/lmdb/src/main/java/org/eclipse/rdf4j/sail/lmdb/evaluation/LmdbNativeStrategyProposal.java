@@ -489,7 +489,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			NativeAggregatePhysicalPlan aggregatePlan = proposal.aggregatePhysicalPlan();
 			if (physical != null && grantedWorkers > 1 && proposal.parallelShape != null && aggregatePlan != null
 					&& aggregatePlan.producer() instanceof NativeAggregateKernelInput input
-					&& input.quotesParallelRootFilters()) {
+					&& input.quotesPartitionedScalarWork() && proposal.parallelShape.partitionable()) {
 				// Keep the physical count across all partitions. Estimate elapsed time from the workers'
 				// critical path and charge the serial setup, result and merge separately.
 				double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, grantedWorkers);
@@ -498,7 +498,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 						streaming.expected(LmdbNativeCostVector.Feature.WORKER_START),
 						streaming.high(LmdbNativeCostVector.Feature.WORKER_START)))
 						.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, grantedWorkers));
-				streaming = rootFilterWallWork(streaming, grantedWorkers, speedup);
+				streaming = partitionedScalarWallWork(streaming, grantedWorkers, speedup);
 			} else if (workerStarts > 0D && workerStarts < 2D) {
 				// the typed estimate books one worker start and divides the streaming work by the worker count; a
 				// parallel strategy starts one worker per task and speeds up by what was measured, not by the count
@@ -534,7 +534,8 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		return finishQuote(proposal, quote, null, estimate);
 	}
 
-	private static LmdbNativeCostVector rootFilterWallWork(LmdbNativeCostVector total, int workers, double speedup) {
+	private static LmdbNativeCostVector partitionedScalarWallWork(LmdbNativeCostVector total, int workers,
+			double speedup) {
 		LmdbNativeCostVector.Builder elapsed = LmdbNativeCostVector.builder();
 		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
 			switch (feature) {

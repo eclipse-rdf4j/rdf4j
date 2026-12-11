@@ -1714,21 +1714,13 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				return result;
 			}, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
 					prefixPattern.estimateWork(row, row.boundMask()))
-							// a prefix-run scan walks index keys without decoding or interpreting rows (measured 13 ns
-							// per statement) and updates one group per run
-							.withCostQuote(LmdbNativeCostQuote.streaming(
-									LmdbNativeCostVectors.pattern(prefixPattern, row, row.boundMask())
-											.plus(LmdbNativeCostVectors.perRow(
-													LmdbNativeCostVector.Feature.GROUP_UPDATE,
-													groupSlots.length == 0 ? 1D
-															: LmdbNativeCostVectors.rows(prefixPattern, row,
-																	row.boundMask()) / 16D)),
-									groupSlots.length == 0 ? 1D : Double.NaN))
-							// walking index runs never decodes a row, so the row-decoding sequential paths are
-							// dominated by construction (measured 1.5-2.6x faster in every lmdb-only config,
-							// 2026-11-02)
-							.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
-									LmdbNativeAttemptMetrics.PATH_ORDERED_SINGLE_PATTERN_GROUPS)));
+							.withCostQuote(prefixRunQuote(row))
+							// The unfiltered walk answers without decoding rows. A correlated guard can
+							// open its own cursors, so its strategy competes on the work quote.
+							.withDominates(prefixRunFilter == null
+									? Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+											LmdbNativeAttemptMetrics.PATH_ORDERED_SINGLE_PATTERN_GROUPS)
+									: Set.of()));
 		}
 		NativeGroupResultCursor.GroupingPlan encounterOrdered = !typeMatrixOwned
 				&& !NativeGroupResultCursor.allowsReorderedGrouping(this)
@@ -2226,6 +2218,21 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
 								LmdbNativeWork.rowsOut(input, row, boundMask), row)),
 				groupSlots.length == 0 && havingCondition == null ? 1D : Double.NaN);
+	}
+
+	private LmdbNativeCostQuote prefixRunQuote(RowState row) {
+		long bound = row.boundMask();
+		double rows = LmdbNativeCostVectors.rows(prefixPattern, row, bound);
+		LmdbNativeCostVector streaming = LmdbNativeCostVectors.pattern(prefixPattern, row, bound)
+				.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
+						groupSlots.length == 0 ? 1D : rows / 16D));
+		if (prefixRunFilter != null) {
+			// A run need not decode every statement, but it evaluates its guard once. Until the
+			// cursor proves fewer representatives, the input population is the conservative estimate.
+			streaming = streaming.plus(LmdbNativePlanExecutionProfile.prefixRunGuard(prefixRunFilter,
+					row, bound | prefixPattern.producedMask(), rows));
+		}
+		return LmdbNativeCostQuote.streaming(streaming, groupSlots.length == 0 ? 1D : Double.NaN);
 	}
 
 	/**
