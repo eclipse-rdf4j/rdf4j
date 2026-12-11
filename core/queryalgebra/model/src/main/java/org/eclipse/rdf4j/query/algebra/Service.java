@@ -361,7 +361,9 @@ public class Service extends UnaryTupleOperator {
 		sb.append(prefixString);
 		sb.append("ASK {");
 		sb.append(serviceExpressionString);
-		sb.append(" }");
+		// the closing brace goes on its own line, otherwise a comment on the last line of the SERVICE block would
+		// swallow it
+		sb.append("\n}");
 		preparedAskQueryString = sb.toString();
 	}
 
