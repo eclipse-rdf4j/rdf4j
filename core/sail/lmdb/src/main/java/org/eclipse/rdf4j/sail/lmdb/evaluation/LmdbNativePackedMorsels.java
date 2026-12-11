@@ -157,6 +157,7 @@ final class LmdbNativePackedMorsels {
 				.quoteTasks(true, desired);
 		if (reservation == null) {
 			LmdbNativeAttemptMetrics.captureDecline(strategy, "worker task budget unavailable");
+			return null;
 		}
 		Plan rootPlan = plan instanceof MultiJoinPlan join && patternsOnly(join) ? work.packed : null;
 		return new Capacity(reservation, work.roots, rootPlan);
