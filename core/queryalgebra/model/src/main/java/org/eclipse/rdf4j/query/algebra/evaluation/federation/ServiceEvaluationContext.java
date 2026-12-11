@@ -18,9 +18,12 @@ import org.eclipse.rdf4j.query.Dataset;
  * of each invocation, so implementations that are shared between queries (as is usual for services obtained from a
  * {@link FederatedServiceResolver}) can use it without keeping per-query state.
  * <p>
- * Instances are immutable and may be reused: the same instance can be passed to several invocations, for example for
- * every input row of one query, and {@link #empty()} returns a shared instance. The identity of a context therefore
- * does not distinguish invocations or queries.
+ * A context never changes which dataset it refers to, and instances may be reused: the same instance can be passed to
+ * several invocations, for example for every input row of one query, and {@link #empty()} returns a shared instance.
+ * The identity of a context therefore does not distinguish invocations or queries.
+ * <p>
+ * The context holds a reference to the dataset it was created with, not a snapshot or copy of it. If that dataset is
+ * mutable and is modified, the modification is visible through {@link #getDataset()}.
  * <p>
  * Further per-invocation information may be added to this class in future versions.
  */
@@ -52,6 +55,8 @@ public final class ServiceEvaluationContext {
 	/**
 	 * The dataset (default and named graphs) of the invoking query, as specified by <code>FROM</code> and
 	 * <code>FROM NAMED</code> clauses or by the dataset set on the query.
+	 * <p>
+	 * The returned object is the dataset the context was created with, not a snapshot of it.
 	 *
 	 * @return the dataset, or <code>null</code> if the invoking query has no dataset
 	 */
