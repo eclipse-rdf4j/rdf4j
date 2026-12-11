@@ -13,9 +13,12 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -23,6 +26,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
 
 /**
  * Semantic GRAPH boundary. Selection follows the shared graph evaluator; the body is compiled under the selected
@@ -48,12 +52,21 @@ final class NativeGraphPlan implements SlotPlan {
 	private final String[] frameInputNames;
 	private final Set<String> inheritedFrameInputs;
 	private final Set<String> lateralFrameInputs;
+	private final CatalogPartition catalogPartition;
 	private final long produced;
 	private final long assured;
 
 	NativeGraphPlan(Graph graph, QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy,
 			NativeLmdbQuerySource source, int[] outSlots, String[] outNames, int[] frameInputSlots,
 			String[] frameInputNames, Set<String> inheritedFrameInputs, Set<String> lateralFrameInputs) {
+		this(graph, structural, strategy, source, outSlots, outNames, frameInputSlots, frameInputNames,
+				inheritedFrameInputs, lateralFrameInputs, null);
+	}
+
+	private NativeGraphPlan(Graph graph, QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy,
+			NativeLmdbQuerySource source, int[] outSlots, String[] outNames, int[] frameInputSlots,
+			String[] frameInputNames, Set<String> inheritedFrameInputs, Set<String> lateralFrameInputs,
+			CatalogPartition catalogPartition) {
 		this.graph = graph;
 		this.structural = structural;
 		this.strategy = strategy;
@@ -64,6 +77,7 @@ final class NativeGraphPlan implements SlotPlan {
 		this.frameInputNames = frameInputNames;
 		this.inheritedFrameInputs = Set.copyOf(inheritedFrameInputs);
 		this.lateralFrameInputs = Set.copyOf(lateralFrameInputs);
+		this.catalogPartition = catalogPartition;
 		long produced = 0L;
 		long assured = 0L;
 		Set<String> assuredNames = graph.getAssuredBindingNames();
@@ -119,7 +133,51 @@ final class NativeGraphPlan implements SlotPlan {
 				strategy.copyValuePositions(graph, copy));
 		WORKER_BINDINGS.incrementAndGet();
 		return new NativeGraphPlan(copy, structural, workerStrategy, worker.source(), outSlots, outNames,
-				frameInputSlots, frameInputNames, inheritedFrameInputs, lateralFrameInputs);
+				frameInputSlots, frameInputNames, inheritedFrameInputs, lateralFrameInputs, catalogPartition);
+	}
+
+	record CatalogPartition(Map<RdfTermKey, Integer> firstMembers, int ordinal) {
+		boolean includes(Resource resource) {
+			RdfTermKey key = RdfTermKey.of(resource);
+			Integer home = firstMembers.get(key);
+			return ordinal == (home != null ? home : Math.floorMod(resource.hashCode(), firstMembers.size()));
+		}
+	}
+
+	Map<RdfTermKey, Integer> partitionCatalog(RowState row, int workers) {
+		var selector = graph.getGraphName();
+		if (selector.hasValue() || selector.isConstant() || row.base.hasBinding(selector.getName())
+				|| !(row.source instanceof SyntheticValueSource synthetic) || synthetic.executionContext() == null) {
+			return Map.of();
+		}
+		QueryEvaluationContext scoped = synthetic.executionContext().genericContext(structural, strategy);
+		var members = new HashMap<RdfTermKey, Integer>();
+		try (var catalog = graphStep(scoped).openEnumerationCatalog()) {
+			while (members.size() < workers && catalog.hasNext()) {
+				row.cancellation.check();
+				Resource candidate = catalog.next();
+				if (candidate != null) {
+					// The catalog reader may recycle its terms. Own the lane keys before closing it.
+					members.putIfAbsent(RdfTermKey.of(candidate), members.size());
+				}
+			}
+		}
+		return Map.copyOf(members);
+	}
+
+	NativeGraphPlan forCatalogPartition(CatalogPartition partition) {
+		return new NativeGraphPlan(graph, structural, strategy, source, outSlots, outNames, frameInputSlots,
+				frameInputNames, inheritedFrameInputs, lateralFrameInputs, partition);
+	}
+
+	private GraphQueryEvaluationStep graphStep(QueryEvaluationContext scoped) {
+		return (GraphQueryEvaluationStep) GraphQueryEvaluationStep.supply(graph, strategy.graphTripleSource(), scoped,
+				(body, activeGraph) -> {
+					QueryEvaluationStep nativeBody = LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(body,
+							activeGraph, strategy, source, inheritedFrameInputs, lateralFrameInputs);
+					// Supported bodies retain native compilation under this exact active graph.
+					return nativeBody != null ? nativeBody : strategy.precompile(body, activeGraph);
+				});
 	}
 
 	@Override
@@ -130,14 +188,9 @@ final class NativeGraphPlan implements SlotPlan {
 		NativeExecutionContext execution = synthetic.executionContext();
 		NativeSubqueryPlan delegate = execution.nativeState(this, () -> {
 			QueryEvaluationContext scoped = execution.genericContext(structural, strategy);
-			QueryEvaluationStep selected = GraphQueryEvaluationStep.supply(graph, strategy.graphTripleSource(), scoped,
-					(body, activeGraph) -> {
-						QueryEvaluationStep nativeBody = LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(body,
-								activeGraph, strategy, source, inheritedFrameInputs, lateralFrameInputs);
-						// Unsupported backend extensions keep the same ordinary evaluator fallback as other native
-						// semantic boundaries. Supported bodies retain native compilation under this exact graph.
-						return nativeBody != null ? nativeBody : strategy.precompile(body, activeGraph);
-					});
+			GraphQueryEvaluationStep graphStep = graphStep(scoped);
+			QueryEvaluationStep selected = catalogPartition == null ? graphStep
+					: graphStep.catalogPartition(catalogPartition::includes);
 			return new NativeSubqueryPlan(selected, outSlots, outNames, frameInputSlots, frameInputNames,
 					frameInputNames, new String[0], null, scoped);
 		});

@@ -690,14 +690,21 @@ final class LmdbNativeKernelBindings {
 
 	/** The binder owns all copied filters until this worker's last kernel has closed. */
 	LmdbNativeKernelBindings bindWorkerProducers(NativeWorkerPlanBinder binder) throws java.io.IOException {
+		return bindWorkerProducers(binder, -1);
+	}
+
+	/** A completed lexical root receives its own ordinal window at every morsel bind. */
+	LmdbNativeKernelBindings bindWorkerProducers(NativeWorkerPlanBinder binder, int completedProducer)
+			throws java.io.IOException {
 		if (planRequests.length == 0 && kernelResiduals.length == 0) {
 			return this;
 		}
 		PlanRequest[] plans = new PlanRequest[planRequests.length];
 		for (int i = 0; i < plans.length; i++) {
 			PlanRequest request = planRequests[i];
-			plans[i] = new PlanRequest(binder.bind(request.plan), request.outputSlots, request.inputSlots,
-					request.factorProjection);
+			plans[i] = i == completedProducer ? request
+					: new PlanRequest(binder.bind(request.plan), request.outputSlots, request.inputSlots,
+							request.factorProjection);
 		}
 		MaskedFilter[] residuals = new MaskedFilter[kernelResiduals.length];
 		for (int i = 0; i < residuals.length; i++) {
@@ -1091,6 +1098,14 @@ final class LmdbNativeKernelBindings {
 										workerCancellation)
 								: LmdbNativeProbeDeadline.currentAggregateKernelCancellation(
 										row.cancellation, peerCancellation));
+	}
+
+	/** Rebinds one disjoint root producer in this morsel's private context. */
+	void replaceWorkerPlan(KernelContext context, int index, SlotPlan replacement, RowState row) {
+		PlanRequest original = planRequests[index];
+		context.plans[index] = new BoundPlan(
+				new PlanRequest(replacement, original.outputSlots, original.inputSlots, original.factorProjection),
+				row);
 	}
 
 	/** Runtime wrapper that isolates an interpreted producer from the row receiving generated-kernel output. */

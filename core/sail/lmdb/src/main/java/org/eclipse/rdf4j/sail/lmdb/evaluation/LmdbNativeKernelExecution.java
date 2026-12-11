@@ -531,7 +531,7 @@ final class LmdbNativeKernelExecution {
 		private final long observedRows;
 		private final Function<LmdbNativeKernelIr.Kernel, JaninoKernel> interpreter;
 		private final String compiledRoute;
-		private Supplier<JaninoKernel> factory;
+		private final IdentityHashMap<LmdbNativeKernelIr.Kernel, Supplier<JaninoKernel>> factories = new IdentityHashMap<>();
 		private boolean interpreted;
 		private String reason;
 
@@ -546,6 +546,9 @@ final class LmdbNativeKernelExecution {
 		}
 
 		private boolean prepare(LmdbNativeKernelIr.Kernel variant) {
+			if (factories.containsKey(variant)) {
+				return true;
+			}
 			if (compilation == null) {
 				interpreted = true;
 				JaninoKernel probe = interpreter.apply(variant);
@@ -553,11 +556,11 @@ final class LmdbNativeKernelExecution {
 					return false;
 				}
 				probe.close();
-				factory = () -> interpreter.apply(variant);
+				factories.put(variant, () -> interpreter.apply(variant));
 				return true;
 			}
 			if (variant == input) {
-				factory = compilation.factory();
+				factories.put(variant, compilation.factory());
 				interpreted = compilation.interpreted();
 				reason = compilation.declineReason();
 				return true;
@@ -571,13 +574,13 @@ final class LmdbNativeKernelExecution {
 			}
 			attempt.kernel().close();
 			interpreted = attempt.interpreted();
-			factory = attempt.factory();
+			factories.put(variant, attempt.factory());
 			return true;
 		}
 
 		@Override
 		public JaninoKernel apply(LmdbNativeKernelIr.Kernel variant) {
-			return factory.get();
+			return factories.get(variant).get();
 		}
 
 		private void publishDecline(TupleExpr target, LmdbNativeRuntimePlan.Invocation runtimePlan) {

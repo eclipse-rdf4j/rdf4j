@@ -27,6 +27,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -895,8 +896,25 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		return evaluate(bindings, null, null);
 	}
 
+	/** Opens the catalog used by ordinary GRAPH enumeration. */
+	@InternalUseOnly
+	public CloseableIteration<? extends Resource> openEnumerationCatalog() {
+		return namedGraphs == null ? openCatalog() : new CloseableIteratorIteration<>(namedGraphs.iterator());
+	}
+
+	/** Splits catalog selection while retaining the original selector origin and body input. */
+	@InternalUseOnly
+	public QueryEvaluationStep catalogPartition(Predicate<Resource> includes) {
+		return bindings -> evaluate(bindings, null, null, includes);
+	}
+
 	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, SelectedBodies restricted,
 			RestrictionFrame frame) {
+		return evaluate(bindings, restricted, frame, null);
+	}
+
+	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, SelectedBodies restricted,
+			RestrictionFrame frame, Predicate<Resource> catalogPartition) {
 		return new LookAheadIteration<>() {
 			private CloseableIteration<? extends Resource> candidates;
 			private CloseableIteration<BindingSet> child;
@@ -938,6 +956,9 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							if (!(fixed instanceof Resource resource)) {
 								return null;
 							}
+							if (catalogPartition != null && !catalogPartition.test(resource)) {
+								return null;
+							}
 							SelectorOrigin origin = graphName.isConstant() ? SelectorOrigin.CONSTANT
 									: supplied != null ? SelectorOrigin.SEMANTIC_INPUT : SelectorOrigin.PREPARED;
 							if (restricted == null && namedGraphs == null && fixedBodyValidator != null
@@ -971,8 +992,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							return null;
 						} else {
 							candidates = restricted != null ? restricted.catalogCandidates(frame)
-									: namedGraphs == null ? openCatalog()
-											: new CloseableIteratorIteration<>(namedGraphs.iterator());
+									: openEnumerationCatalog();
 						}
 					}
 					while (!isCancellationRequested()) {
@@ -1016,7 +1036,8 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							return null;
 						}
 						Resource candidate = candidates.next();
-						if (candidate != null && (restricted == null || restricted.selects(candidate, frame))) {
+						if (candidate != null && (catalogPartition == null || catalogPartition.test(candidate))
+								&& (restricted == null || restricted.selects(candidate, frame))) {
 							selected = restricted == null ? capture(candidate) : candidate;
 							membershipPending = restricted != null && restricted.graphSlot >= 0
 									&& frame.value(restricted.graphSlot) != null

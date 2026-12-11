@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.util.Statements;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -455,6 +456,46 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(NativeSubqueryPlan.WORKER_BINDINGS.get())
 				.as("the actual workers must prepare the LATERAL lexical producer")
 				.isGreaterThan(subqueriesBefore);
+	}
+
+	@Test
+	void unionRootCompletesGroupsAcrossArms() {
+		String query = "PREFIX e: <" + EX + "> "
+				+ "SELECT ?s (COUNT(*) AS ?rows) (COUNT(DISTINCT ?v) AS ?values) WHERE { "
+				+ "{ ?s e:q ?v } UNION { ?s e:q2 ?v } "
+				+ "} GROUP BY ?s HAVING(COUNT(*) >= 2)";
+		assertAllExecutionRungs(query);
+	}
+
+	@Test
+	void lexicalGraphRootPreservesNamedFrames() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var predicate = vf.createIRI(EX, "q2");
+			var second = vf.createIRI(EX, "secondGraph");
+			var excluded = vf.createIRI(EX, "excludedGraph");
+			var original = vf.createIRI(EX, "graph");
+			conn.begin();
+			conn.add(vf.createIRI(EX, "m0_0"), predicate, vf.createLiteral(0), second, excluded);
+			conn.add(vf.createIRI(EX, "m0_1"), predicate, vf.createLiteral(2), second);
+			conn.add(vf.createIRI(EX, "alias-only"), predicate, vf.createLiteral(9), RDF4J.NIL);
+			conn.commit();
+			assertThat(conn.hasStatement(null, predicate, null, false, original)).isTrue();
+		}
+		String query = "PREFIX e: <" + EX + "> SELECT ?graph (COUNT(?v) AS ?count) "
+				+ "FROM NAMED e:graph FROM NAMED e:secondGraph WHERE { "
+				+ "GRAPH ?graph { { SELECT ?m ?v WHERE { ?m e:q2 ?v } } } } GROUP BY ?graph";
+		assertAllExecutionRungs(query);
+		assertAllExecutionRungs(query.replace("e:secondGraph", "<" + RDF4J.NIL + ">"));
+	}
+
+	@Test
+	void subqueryRootCompletesSliceOnce() {
+		String query = "PREFIX e: <" + EX + "> SELECT (COUNT(?v) AS ?count) (MIN(?v) AS ?lowest) "
+				+ "(MAX(?v) AS ?highest) WHERE { { "
+				+ "SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY ?v OFFSET 2 LIMIT 8 "
+				+ "} }";
+		assertAllExecutionRungs(query);
 	}
 
 	@Test

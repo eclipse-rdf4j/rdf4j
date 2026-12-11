@@ -11,11 +11,14 @@ The feature should also expose the next practical opportunities without making e
 ## Progress
 
 - [x] (2026-12-11 22:53Z) Trace current root admission, lexical worker binding, and the existing packed UNION scheduler at `a469737045`.
-- [ ] Add the first failing UNION regression and establish shared work descriptors.
-- [ ] Implement branch and range partitioning for leading UNION in the row and aggregate kernels.
-- [ ] Implement graph-frame partitioning and exact scan-range intersection.
-- [ ] Integrate the subquery boundary and validate LATERAL and other composable inputs.
-- [ ] Verify worker overlap, fallback, planner selection, and matched performance.
+- [x] (2026-12-11 23:01Z) Reproduce the forced interpreted UNION decline in Surefire. The generic reference returns 2,400 rows with repeated mappings.
+- [x] (2026-12-11 23:02Z) Verify forced UNION row and aggregate schedules with generated and interpreted kernels.
+- [x] (2026-12-11 23:04Z) Verify lexical named-graph partitions in both forced aggregate IR tiers.
+- [x] (2026-12-11 23:05Z) Verify bounded subquery results and global slicing in both forced aggregate IR tiers.
+- [x] (2026-12-11 23:09Z) Benchmark the row and aggregate workloads and compare their results with generic evaluation.
+- [x] (2026-12-11 23:12Z) Pass 127 focused tests across query algebra evaluation and LMDB.
+- [x] (2026-12-11 23:13Z) Confirm the final built JARs serve each forced route and match the reference fingerprints.
+- [ ] [in_progress] Calibrate costs for automatic selection.
 
 ## Surprises & Discoveries
 
@@ -27,6 +30,12 @@ The feature should also expose the next practical opportunities without making e
 
 The preceding OPTIONAL quote change moved the automatic choice to parallel IR on the procurement report. The forced serial and parallel medians were 348.6 and 351.2 ms, respectively. That result motivates explicit pricing of physical scans, repeated setup, page exchange, and coordinator work before enabling automatic admission for the new roots.
 
+The UNION regression reached a physical UNION and failed with `root-not-partitionable` before implementation. The first grouped fixture's common statement pattern was factored out and already provided an adjacency root. The final grouped fixture has distinct physical root sites and overlapping group keys. Both UNION fixtures passed in the two forced parallel IR tiers. The new lexical GRAPH and sliced subquery fixtures reproduced `root-not-partitionable`.
+
+The first GRAPH implementation dispatches catalog members through the ordinary graph evaluator. A bounded prefix establishes a nonempty partition per selected worker. Workers enumerate the catalog on their pinned siblings and open bodies only for their assigned graph names. This preserves enumerated selector provenance and avoids retaining an unbounded catalog. The repeated catalog work must be counted before automatic selection.
+
+The first subquery implementation opens the original independent lexical boundary once and partitions its completed visible rows by occurrence ordinal. It uses the algebra's output ceiling and charges the shared query memory ledger before retaining projected identifiers. The coordinator keeps ownership of the subquery modifiers. Worker continuation and group merge can run in parallel. Splitting the work inside that lexical boundary is a separate follow-up.
+
 ## Decision Log
 
 2026-12-11. Start with unordered UNION because the existing packed split and the IR UNION lowering provide separate references for legal scope and coverage. Give each arm and its local ranges work under one query-wide worker budget. GRAPH and subqueries will extend this same producer contract with frame and boundary ownership.
@@ -35,9 +44,17 @@ The preceding OPTIONAL quote change moved the automatic choice to parallel IR on
 
 2026-12-11. Split below global modifiers where possible, then finalize those modifiers once at their owning boundary. Add ordered, Boolean, and group-completion merges only where their proofs and costs are available. The full-bag proof must be paired with a separate order, demand, and observable-effect proof.
 
+2026-12-11. Keep all three new roots force-only. The measured UNION aggregate gain depends on input size. GRAPH pays for repeated catalog access and worker-local body preparation. The sliced subquery still spends most of its time completing the inner result and its ordering.
+
 ## Outcomes & Retrospective
 
-The initial deliverable is a source-grounded implementation and verification plan. Java production changes, new experiments, and benchmarks are pending. Record the admitted roots, remaining declines, and comparison against the strongest existing strategy here at each milestone.
+The first implementation supports leading IR UNION, GRAPH over at least two enumerable members, and independent subqueries with a proved row ceiling. UNION distributes arms and eligible key or scan windows under one worker budget. GRAPH uses the original selector and exports the graph binding after evaluating the body. Subquery windows contain projected rows after the global slice has completed. Both IR terminals share this work preparation.
+
+The procurement measurements used Linux Java 26 with eight CPUs, four warmups and six measured runs per route. Every measured result fingerprint matched its generic reference. At 50,000 awards, the grouped UNION median was 23.86 ms with forced compiled parallel IR and 32.47 ms on the automatic route. At 10,000 awards the same routes took 17.04 ms and 13.97 ms. The larger row UNION report declined the forced route during timed runs. For the 16-archive GRAPH report, forced compiled parallel rows took 576.32 ms and the fastest serial route took 336.61 ms. The sliced subquery returned 20,000 rows in 954.85 ms with forced compiled parallel IR and 903.55 ms with serial interpreted IR. The grouped sliced-subquery workload declined at root admission.
+
+The final Maven-built JARs matched the reference fingerprints and recorded a parallel run in every forced sample. This shorter run used three warmups and four samples. The best existing and compiled parallel medians were 47.07 and 42.55 ms for grouped UNION, 506.98 and 764.54 ms for GRAPH rows, and 1043.65 and 1064.98 ms for sliced-subquery rows.
+
+The follow-up work covers splitting inside a single selected graph or subquery body, scan-range intersection, skew-aware scheduling, additional root producers, and an automatic cost quote tied to the prepared work.
 
 ## Context and Orientation
 
@@ -95,11 +112,11 @@ Exercise at least two independent workloads per family, including skew and an ea
 
 ## Concrete Steps
 
-From the repo root, add `LmdbNativeComposedRootParallelTest` under `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/`. Start with these separately runnable methods and record the red before production edits for each behavioral expansion. Extend their variants as each milestone lands.
+The regressions share the row and aggregate IR fixtures under `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/`. The methods can be run separately when investigating a root.
 
-    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace composed-roots --retain-logs 'LmdbNativeComposedRootParallelTest#unionRootPreservesMultiplicity'
-    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace composed-roots --retain-logs 'LmdbNativeComposedRootParallelTest#lexicalGraphRootPreservesFrames'
-    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace composed-roots --retain-logs 'LmdbNativeComposedRootParallelTest#subqueryCompletesSliceOnce'
+    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace composed-roots --retain-logs 'LmdbNativeIrKernelParallelTest#unionRootPreservesMultiplicity'
+    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace composed-roots --retain-logs 'LmdbNativeIrAggregateParallelTest#lexicalGraphRootPreservesNamedFrames'
+    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace composed-roots --retain-logs 'LmdbNativeIrAggregateParallelTest#subqueryRootCompletesSliceOnce'
 
 Add regression runs for `LmdbNativeIrKernelParallelTest`, `LmdbNativeIrAggregateParallelTest`, `LmdbNativePackedParallelAdmissionTest`, `LmdbNativeGraphBoundaryTest`, `NativeSubqueryWorkerScopeTest`, and `LmdbNativeKernelScanPartitionTest`. Keep the test runs focused. In `LmdbNativeParallelKernelParityLedgerTest`, add coverage for the new root and genuine semantic refusals. Expand its corpus to crossing compositions such as GRAPH containing a UNION of subqueries, UNION before a nullable LATERAL, and a grouped outer query over both.
 
@@ -121,4 +138,4 @@ Retain the lowered root descriptor, selected and served tags, worker count and w
 
 ## Interfaces and Dependencies
 
-Keep partition and quote descriptors internal to the LMDB evaluation package. A descriptor identifies the occurrence being split, its optional lexical frame and ordinal, its input bounds, and the merger or continuation that owns completion. Quotation uses metadata only. Execution binds it on a pinned snapshot and returns independently owned work items. An item exposes one entry frame, one bounded producer and one completion owner. Keep the semantic graph selection interface in query evaluation, use an existing preparation hook where possible, and mark and justify any required cross-module API as internal. Reuse native result cursors, existing IR terminals, the task pool, the query memory ledger, and the current graph selector. No new dependency is needed.
+Keep partition and quote descriptors internal to the LMDB evaluation package. A descriptor identifies the occurrence being split, its optional lexical frame and ordinal, its input bounds, and the merger or continuation that owns completion. Quotation uses metadata only. Execution binds it on a pinned snapshot and returns independently owned work items. An item exposes one entry frame, one bounded producer and one completion owner. The internal `GraphQueryEvaluationStep.openEnumerationCatalog` and `catalogPartition` methods let LMDB's `NativeGraphPlan` schedule catalog members while query evaluation retains responsibility for selector origin and body preparation. The implementation reuses native result cursors, existing IR terminals, the task pool and the query memory ledger.

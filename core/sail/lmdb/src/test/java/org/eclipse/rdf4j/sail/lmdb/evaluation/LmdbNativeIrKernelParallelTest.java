@@ -283,6 +283,37 @@ class LmdbNativeIrKernelParallelTest {
 	}
 
 	@Test
+	void unionRootPreservesMultiplicity() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?s ?v ?tag WHERE { "
+				+ "{ ?s e:p ?m . ?m e:q ?v } UNION "
+				+ "{ ?s e:p ?m . ?m e:q2 ?v OPTIONAL { ?m e:r ?tag } } }";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		List<String> expected = rows(query);
+		assertThat(expected).hasSize(2_400);
+		assertThat(rowBag(expected).values()).contains(2);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+
+		assertParallelKernelMatchesGeneric(query, expected,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED);
+		assertParallelKernelMatchesGeneric(query, expected, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL);
+	}
+
+	@Test
+	void subqueryRootCompletesSliceBeforeRowEmission() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { "
+				+ "{ SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY ?v OFFSET 2 LIMIT 8 } "
+				+ "BIND(42 AS ?marker) }";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		List<String> expected = rows(query);
+		assertThat(expected).hasSize(8);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+
+		assertParallelKernelMatchesGeneric(query, expected,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED);
+		assertParallelKernelMatchesGeneric(query, expected, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL);
+	}
+
+	@Test
 	void optionalKernelRunsParallelWithoutLosingParity() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(OPTIONAL_QUERY);
