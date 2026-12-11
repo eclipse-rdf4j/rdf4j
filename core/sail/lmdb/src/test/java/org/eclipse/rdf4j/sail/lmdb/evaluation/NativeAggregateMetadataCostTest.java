@@ -347,6 +347,42 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void parallelAdmissionCountsPartitionedRootsThatProduceNoMatches() {
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		SlotPlan input = mock(SlotPlan.class);
+		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
+		var producer = new EnumerateAdjKeys(0, 0, 1);
+		var filter = new FilterCompareId(true, Operand.col(0), Operand.constant(0));
+		var aggregate = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() },
+				null, OutputMods.none());
+		var kernel = new Kernel(2, List.of(producer, filter), aggregate);
+		var bindings = new LmdbNativeKernelBindings(
+				new LmdbNativeKernelBindings.AdjacencyRequest[] {
+						new LmdbNativeKernelBindings.AdjacencyRequest(9L, true, true)
+				},
+				new long[] { 11L }, new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+				new LmdbNativeKernelBindings.FilterHook[0], new int[] { 0, 1 }, List.of());
+		var admission = new LmdbNativeKernelExecution.AggregateAdmission(
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
+				new LmdbNativeKernelLowering.Lowered(kernel, bindings), true);
+		String workFloor = LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY;
+		String previousWorkFloor = System.setProperty(workFloor, "2048");
+		try {
+			when(input.estimate(row)).thenReturn(0D);
+			when(source.adjacencyKeyDomainCardinality(9L, true))
+					.thenReturn(OptionalLong.empty(), OptionalLong.of(1L),
+							OptionalLong.of((long) LmdbNativeParallelPipelines.minimumWorkEstimate() + 1L));
+			assertFalse(admission.parallelWorkAdmitted(input, row));
+			assertFalse(admission.parallelWorkAdmitted(input, row));
+			assertTrue(admission.parallelWorkAdmitted(input, row),
+					"a selective terminal still walks the complete partitioned root");
+		} finally {
+			System.setProperty(workFloor, previousWorkFloor);
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void rootDispatchBoundsAndUnknownMetadataPreserveTheirDistinctQuotes() throws Exception {
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
 		when(source.hasCanonicalIds()).thenReturn(true);
