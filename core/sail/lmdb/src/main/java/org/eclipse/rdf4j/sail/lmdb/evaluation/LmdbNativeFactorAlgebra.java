@@ -534,6 +534,24 @@ final class LmdbNativeFactorAlgebra {
 	private record BoundRun(BoundPattern pattern, NativeAdjacency.BoundRunCursor cursor, BorrowedFactorBatch batch) {
 	}
 
+	/** Replace COUNT inputs that need only the multiplicity of each factor. */
+	static AggregateSpec[] normalizeWeightedCounts(SlotPlan plan, AggregateSpec[] aggregates) {
+		long assured = SlotPlan.assuredMask(plan);
+		AggregateSpec[] effective = aggregates;
+		for (int i = 0; i < aggregates.length; i++) {
+			AggregateSpec spec = aggregates[i];
+			if (!spec.distinct && spec.kind == AggKind.COUNT
+					&& (spec.slot >= 0 && (assured & (1L << spec.slot)) != 0L
+							|| spec.isWildcardCount() && spec.rowSlots != null && spec.rowSlots.length != 0
+									&& spec.rowInputMask(assured) == 0L)) {
+				if (effective == aggregates)
+					effective = aggregates.clone();
+				effective[i] = AggregateSpec.star(spec.name);
+			}
+		}
+		return effective;
+	}
+
 	/** All bindings observed by a reducer that can consume counted factors. */
 	static long weightedAggregateReads(int[] groups, AggregateSpec[] aggregates) {
 		long reads = 0L;
@@ -666,7 +684,10 @@ final class LmdbNativeFactorAlgebra {
 			ordinary = LmdbNativeCostVectors.plan(left, row, mask, Feature.BATCH_ROW)
 					.plus(LmdbNativeCostVectors.perInputRow(Feature.INDEX_SEEK, patterns.size(), left, row, mask))
 					.plus(LmdbNativeCostVectors.perInputRow(Feature.BATCH_ROW, patterns.size(), left, row, mask));
-			if (groups.length == 0 && allWildcardCounts(aggregates)) {
+			if (groups.length == 0 && allWildcardCounts(
+					LmdbNativePackedAlgebraAggregate.requiresOrderedInput(input, row, aggregates)
+							? aggregates
+							: normalizeWeightedCounts(input, aggregates))) {
 				updates = LmdbNativeCostVectors.rows(left, row, mask);
 			} else {
 				ordinary = ordinary.plus(LmdbNativeCostVectors.perRow(Feature.DECODED_ROW, updates, row));
