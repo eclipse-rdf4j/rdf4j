@@ -231,6 +231,37 @@ public class ValidationQuery {
 		return this;
 	}
 
+	/**
+	 * The graph pattern of this query, without the surrounding SELECT, so that it can be embedded in other queries,
+	 * e.g. in an EXISTS block. A composite query is returned as a UNION of its members.
+	 *
+	 * @throws ShaclUnsupportedException if this query can not be expressed as a single graph pattern
+	 */
+	public String getPatternBody() {
+		if (perTargetSelect != null) {
+			throw new ShaclUnsupportedException("A SPARQL constraint can not be expressed as a single graph pattern");
+		}
+		if (unionMembers != null) {
+			return unionMembers.stream()
+					.map(ValidationQuery::getPatternBody)
+					.map(body -> "{\n" + body + "\n}")
+					.collect(Collectors.joining("\nUNION\n"));
+		}
+		return query;
+	}
+
+	/**
+	 * The namespaces that are used by the graph pattern, see {@link #getPatternBody()}.
+	 */
+	public Set<Namespace> getNamespaces() {
+		if (unionMembers != null) {
+			return unionMembers.stream()
+					.flatMap(member -> member.getNamespaces().stream())
+					.collect(Collectors.toSet());
+		}
+		return Collections.unmodifiableSet(namespaces);
+	}
+
 	public String getQuery() {
 		if (unionMembers != null) {
 			// Debug/logging aid only - this is not one executable query anymore.

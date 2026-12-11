@@ -21,8 +21,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.Model;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -336,6 +339,128 @@ class ShaclRepositoryValidatorTest {
 		}
 
 		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	@Test
+	void reportsNodesThatViolateAllAlternativesOfShOr() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:or (
+				    [ sh:property [ sh:path ex:height ; sh:minCount 1 ] ;
+				      sh:property [ sh:path ex:width ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:area ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "invalid1", "height");
+			person(conn, "invalid2");
+			person(conn, "valid1", "height", "width");
+			person(conn, "valid2", "area", "height", "width");
+			person(conn, "valid3", "area", "height");
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertFalse(report.conforms());
+		assertEquals(2, report.getValidationResult().size());
+		assertEquals(Set.of(EX + "invalid1", EX + "invalid2"), focusNodes(report));
+		assertEquals(Set.of(SHACL.OR_CONSTRAINT_COMPONENT),
+				report.asModel().filter(null, SHACL.SOURCE_CONSTRAINT_COMPONENT, null).objects());
+		assertEquals(focusNodes(report), report.asModel()
+				.filter(null, SHACL.VALUE, null)
+				.objects()
+				.stream()
+				.map(Value::stringValue)
+				.collect(Collectors.toSet()));
+	}
+
+	@Test
+	void alternativeOfShOrCanContainShOr() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:or (
+				    [ sh:or (
+				      [ sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				      [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				    ) ]
+				    [ sh:property [ sh:path ex:c ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "invalid");
+			person(conn, "validA", "a");
+			person(conn, "validB", "b");
+			person(conn, "validC", "c");
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertEquals(Set.of(EX + "invalid"), focusNodes(report));
+	}
+
+	@Test
+	void shOrWithDeactivatedAlternativeIsNeverViolated() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:or (
+				    [ sh:deactivated true ; sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "withoutProperties");
+		}
+
+		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	@Test
+	void shOrInPropertyShapeIsSkipped() throws IOException {
+		// sh:or is only supported on node shapes for now, so the shape is skipped
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:child ; sh:or (
+				    [ sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				  ) ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "parent");
+			person(conn, "child");
+			conn.add(iri(EX + "parent"), iri(EX + "child"), iri(EX + "child"));
+		}
+
+		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	private static final String EX = "http://example.com/ns#";
+
+	private static void person(RepositoryConnection conn, String name, String... properties) {
+		conn.add(iri(EX + name), RDF.TYPE, iri(EX + "Person"));
+		for (String property : properties) {
+			conn.add(iri(EX + name), iri(EX + property), literal(1));
+		}
+	}
+
+	private static Set<String> focusNodes(ValidationReport report) {
+		return report.asModel()
+				.filter(null, SHACL.FOCUS_NODE, null)
+				.objects()
+				.stream()
+				.map(Value::stringValue)
+				.collect(Collectors.toSet());
 	}
 
 	private static Repository repositoryWith(String turtle) throws IOException {
