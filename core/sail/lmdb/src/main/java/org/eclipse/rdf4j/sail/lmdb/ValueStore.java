@@ -104,6 +104,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BooleanSupplier;
@@ -1275,6 +1276,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean hasReadLock;
 		boolean retainedDictionaryDecode;
 		boolean writerCapture;
+		WorkerDictionaryReader workerDictionaryReader;
 		// The thread's LWJGL stack, looked up once per borrowed context and reused by nested native reads.
 		MemoryStack stack;
 		ByteBuffer idKeyBuffer;
@@ -6755,32 +6757,42 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	@InternalUseOnly
 	public <T> T withData(long id, ValueDataReader<T> reader,
 			Function<ValueStoreRecordVisitor.Record, T> overlayReader) throws IOException {
-		return readTransaction(env, (stack, txn) -> {
-			if (overlayReader != null) {
-				try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
-					if (overlay != null) {
-						var visitor = new ValueStoreRecordVisitor.Visitor() {
-							T result;
+		ReadContext context = readContext.get();
+		if (context.workerDictionaryReader != null && context.borrowedTxn == 0L && !isWriteTransactionOwner()) {
+			return context.workerDictionaryReader.read(id, reader, overlayReader);
+		}
+		return readTransaction(context, env, (stack, txn) -> readData(stack, txn, id, reader, overlayReader, false));
+	}
 
-							@Override
-							public void accept(ValueStoreRecordVisitor.Record record) {
-								result = overlayReader.apply(record);
-							}
-						};
-						if (overlay.visitRecord(id, visitor)) {
-							return visitor.result;
+	private <T> T readData(MemoryStack stack, long txn, long id, ValueDataReader<T> reader,
+			Function<ValueStoreRecordVisitor.Record, T> overlayReader, boolean retained) throws IOException {
+		if (overlayReader != null) {
+			try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
+				if (overlay != null) {
+					var visitor = new ValueStoreRecordVisitor.Visitor() {
+						T result;
+
+						@Override
+						public void accept(ValueStoreRecordVisitor.Record record) {
+							result = overlayReader.apply(record);
 						}
+					};
+					if (overlay.visitRecord(id, visitor)) {
+						return visitor.result;
 					}
 				}
 			}
-			MDBVal keyData = MDBVal.calloc(stack);
-			LmdbUtil.setMDBValData(keyData, id2data(idBuffer(stack), id).flip());
-			MDBVal valueData = MDBVal.calloc(stack);
-			if (mdb_get(txn, dbi, keyData, valueData) == MDB_SUCCESS) {
-				return reader.read(LmdbUtil.mdbValDataAddress(valueData), LmdbUtil.mdbValSize(valueData));
-			}
-			return null;
-		});
+		}
+		MDBVal keyData = MDBVal.calloc(stack);
+		LmdbUtil.setMDBValData(keyData, id2data(idBuffer(stack), id).flip());
+		MDBVal valueData = MDBVal.calloc(stack);
+		if (mdb_get(txn, dbi, keyData, valueData) == MDB_SUCCESS) {
+			return reader.read(LmdbUtil.mdbValDataAddress(valueData), LmdbUtil.mdbValSize(valueData));
+		}
+		if (retained) {
+			throw new MissingRetainedValueException(id);
+		}
+		return null;
 	}
 
 	private byte[] getData(long txn, long id) throws IOException {
@@ -11825,6 +11837,143 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	/**
+	 * A worker-owned dictionary reader. A query may pin its value identity for much longer than a native dictionary
+	 * transaction: release the transaction after a bounded input window and let ordinary reader pressure reclaim it
+	 * between accesses. No read barrier is held while the worker runs other operators or publishes its results.
+	 */
+	private final class WorkerDictionaryReader implements SailClosable {
+		// Count native payload lookups, since a reducing kernel may consume its entire input before emitting a row.
+		private static final int READS_PER_LEASE = 1_024;
+
+		private final ReadContext context;
+		private final WorkerDictionaryReader previous;
+		private final ValueStoreRevision.Lazy revision;
+		private final EpochReservation epoch;
+		private final ReentrantLock ownership = new ReentrantLock();
+		private Txn reader;
+		private int reads;
+		private MemoryStack workerStack;
+
+		private WorkerDictionaryReader(ReadContext context, ValueStoreRevision.Lazy revision, EpochReservation epoch) {
+			this.context = context;
+			this.previous = context.workerDictionaryReader;
+			this.revision = revision;
+			this.epoch = epoch;
+			context.workerDictionaryReader = this;
+		}
+
+		private <T> T read(long id, ValueDataReader<T> consumer,
+				Function<ValueStoreRecordVisitor.Record, T> overlayReader) throws IOException {
+			long stamp = txnManager.acquireReadBarrier();
+			ownership.lock();
+			try {
+				if (reader != null && !reader.isNativeActive()) {
+					releaseReader();
+				}
+				if (reader == null) {
+					reader = tryRetainValueReader(revision);
+					if (reader != null) {
+						reader.setIdleReaderReclaimer(this::reclaimIdle);
+						if (!retainedReaderCompatible(reader, revision)) {
+							releaseReader();
+						}
+					}
+				}
+				if (reader != null) {
+					MemoryStack previousStack = context.stack;
+					try {
+						if (workerStack == null) {
+							workerStack = MemoryStack.stackGet();
+						}
+						context.stack = workerStack;
+						return withBorrowedReadContext(context, reader.get(), revision, true,
+								(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, true));
+					} catch (MissingRetainedValueException missing) {
+						// Code running in a worker can ask for an ID appended after its retained dictionary snapshot.
+						// Use the ordinary fresh lookup only after returning ownership and the read barrier.
+						releaseReader();
+					} finally {
+						context.stack = previousStack;
+					}
+				}
+			} finally {
+				try {
+					if (reader != null && (++reads == READS_PER_LEASE || txnManager.hasQueuedOrdinaryReaders())) {
+						releaseReader();
+					}
+				} finally {
+					ownership.unlock();
+					txnManager.lockManager().unlockRead(stamp);
+				}
+			}
+			return readTransaction(context, env,
+					(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, false));
+		}
+
+		/** Called under the native read barrier by ordinary reader admission when the pool is under pressure. */
+		private boolean reclaimIdle() {
+			if (ownership.isHeldByCurrentThread() || !ownership.tryLock()) {
+				return false;
+			}
+			try {
+				if (reader == null) {
+					return false;
+				}
+				releaseReader();
+				return true;
+			} finally {
+				ownership.unlock();
+			}
+		}
+
+		private void releaseReader() {
+			Txn released = reader;
+			reader = null;
+			reads = 0;
+			if (released != null) {
+				released.close();
+			}
+		}
+
+		@Override
+		public void close() {
+			context.workerDictionaryReader = previous;
+			try {
+				closeReader();
+			} finally {
+				epoch.close();
+			}
+		}
+
+		private void closeReader() {
+			if (reader == null) {
+				return;
+			}
+			// Complete native cleanup even if the query is already interrupted.
+			boolean interrupted = false;
+			long stamp;
+			while (true) {
+				try {
+					stamp = txnManager.lockManager().readLock();
+					break;
+				} catch (InterruptedException cancellation) {
+					interrupted = true;
+				}
+			}
+			ownership.lock();
+			try {
+				releaseReader();
+			} finally {
+				ownership.unlock();
+				txnManager.lockManager().unlockRead(stamp);
+				if (interrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+	}
+
 	/** A write-commit-stable reader whose lifetime is owned by the caller. */
 	final class ReadSnapshot implements AutoCloseable, ProjectedValueAccess {
 		private final PreparedLmdbValue.Owner preparationOwner = new PreparedLmdbValue.Owner();
@@ -11888,6 +12037,24 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		boolean hasStableIds() {
 			return stableTripleTxn != null;
+		}
+
+		/** Reserve the paired epoch independently so map growth may retire the parent reader safely. */
+		SailClosable openWorkerDictionaryReader() {
+			ValueStoreRevision.Lazy stable = stableRevision;
+			if (stable == null || isRetiredOrClosed() || !provesCommittedStatementIds()) {
+				return null;
+			}
+			EpochReservation epoch = lazyRevisions.reserve(stable);
+			if (epoch == null) {
+				return null;
+			}
+			try {
+				return new WorkerDictionaryReader(readContext.get(), stable, epoch);
+			} catch (RuntimeException | Error failure) {
+				epoch.close();
+				throw failure;
+			}
 		}
 
 		/** Whether an ID this snapshot's dictionary reader finds is a committed association of its revision. */
@@ -12615,10 +12782,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	<T> T readTransaction(long env, Transaction<T> transaction) throws IOException {
+		return readTransaction(readContext.get(), env, transaction);
+	}
+
+	private <T> T readTransaction(ReadContext context, long env, Transaction<T> transaction) throws IOException {
 		if (isWriteTransactionOwner()) {
 			return withValueReadTransaction(null, transaction);
 		}
-		ReadContext context = readContext.get();
 		long borrowed = context.borrowedTxn;
 		if (borrowed != 0) {
 			MemoryStack stack = context.stack;

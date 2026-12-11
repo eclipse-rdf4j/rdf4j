@@ -817,12 +817,13 @@ final class LmdbNativeParallelKernelAggregate {
 			Throwable submissionFailure = null;
 			for (int worker = 0; worker < workers; worker++) {
 				int workerIndex = worker;
-				NativeLmdbQuerySource workerSource = sources[worker];
+				NativeLmdbQuerySource.ParallelSource workerSource = sources[worker];
 				TypeMatrixTask initialTask = initialTasks[worker];
 				try {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					futures.add(workerExecutor.submit(() -> {
 						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
+								var dictionaryReader = workerSource.openWorkerDictionaryReader();
 								var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(fusedParent);
@@ -2125,12 +2126,13 @@ final class LmdbNativeParallelKernelAggregate {
 			Throwable submissionFailure = null;
 			for (int w = 0; w < threads; w++) {
 				int worker = w;
-				NativeLmdbQuerySource source = sources[w];
+				NativeLmdbQuerySource.ParallelSource source = sources[w];
 				PartialMemory memory = workerMemory[worker];
 				try {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					futures.add(workerExecutor.submit(() -> {
 						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
+								var dictionaryReader = source.openWorkerDictionaryReader();
 								var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(fusedParent);
