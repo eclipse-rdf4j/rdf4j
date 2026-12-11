@@ -192,6 +192,23 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void parallelRootFilterPricesLexicalWorkAtThePhysicalGrain() {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?o FILTER REGEX(STR(?o), \"1$\") }";
+		assertEquals(List.of("count=\"16\"^^<http://www.w3.org/2001/XMLSchema#integer>"), genericRows(query));
+		for (String strategy : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+			assertEquals(genericRows(query), rows(query, strategy));
+			JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, SCANNED_ROW));
+			assertEquals(OBJECT_COUNT, expected(quote, DECODED_ROW));
+		}
+	}
+
+	@Test
 	void combinedRootConditionPricesTheTypedScalarTree() {
 		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
 				+ "p0> ?o FILTER (STRENDS(STR(?o), \"1\")) FILTER (STRSTARTS(STR(?o), \"urn:\")) }";

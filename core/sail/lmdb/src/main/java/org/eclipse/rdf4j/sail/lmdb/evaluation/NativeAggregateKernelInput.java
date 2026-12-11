@@ -71,6 +71,33 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				&& schedule.programs.get(ROOT).stream().allMatch(LmdbNativeKernelIr::isFilter);
 	}
 
+	static boolean canQuoteRootFilters(LmdbNativeKernelLowering.Lowered lowered, Node producer, boolean parallel) {
+		if (!hasRootFilters(lowered, producer)) {
+			return false;
+		}
+		if (!parallel) {
+			return true;
+		}
+		// A plain global count uses the same producer and filters in every partition. A worker
+		// terminal rewrite or retained grouping requires a separate proof of its physical work.
+		if (!(lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate)
+				|| aggregate.groupCols.length != 0 || aggregate.having != null || aggregate.mods.orderKeys != null
+				|| aggregate.mods.limit >= 0 || aggregate.mods.offset > 0
+				|| LmdbNativeKernelPartitions.partitionableRootAdjacency(lowered.kernel.pipeline) < 0) {
+			return false;
+		}
+		for (LmdbNativeKernelIr.AggregateOutput output : aggregate.outputs) {
+			if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR && output.kind != LmdbNativeKernelIr.AGG_COUNT) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	boolean quotesParallelRootFilters() {
+		return parallel && canQuoteRootFilters(lowered, lowered.kernel.pipeline.getFirst(), true);
+	}
+
 	@Override
 	public NativeAggregatePhysicalPlan.Work quote(RowState row) {
 		row.cancellation.check();
@@ -79,7 +106,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		}
 		Node producer = lowered.kernel.pipeline.getFirst();
 		LmdbNativeProducerSchedule schedule = lowered.kernel.producerSchedules.forNode(producer);
-		boolean rootFilters = !parallel && hasRootFilters(lowered, producer);
+		boolean rootFilters = canQuoteRootFilters(lowered, producer, parallel);
 		// Other continuations lack a proof of physical grain.
 		if (!rootFilters && schedule != null
 				&& (schedule.programMask() != 0 || !schedule.aggregate || schedule.contextObserved)) {
