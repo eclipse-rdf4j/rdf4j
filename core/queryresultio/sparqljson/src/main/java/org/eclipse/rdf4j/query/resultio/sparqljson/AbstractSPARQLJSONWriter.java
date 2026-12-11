@@ -13,14 +13,20 @@ package org.eclipse.rdf4j.query.resultio.sparqljson;
 
 import static org.eclipse.rdf4j.query.resultio.sparqljson.AbstractSPARQLJSONParser.ITS_DIR;
 
+import java.io.FilterOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.io.CharSink;
@@ -28,6 +34,7 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.Binding;
@@ -41,12 +48,15 @@ import org.eclipse.rdf4j.rio.RioSetting;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonEncoding;
 import tools.jackson.core.JsonGenerator;
 import tools.jackson.core.ObjectWriteContext;
 import tools.jackson.core.PrettyPrinter;
 import tools.jackson.core.StreamWriteFeature;
 import tools.jackson.core.TokenStreamFactory;
+import tools.jackson.core.io.SerializedString;
 import tools.jackson.core.json.JsonFactory;
+import tools.jackson.core.json.JsonWriteFeature;
 import tools.jackson.core.util.DefaultIndenter;
 import tools.jackson.core.util.DefaultPrettyPrinter;
 import tools.jackson.core.util.DefaultPrettyPrinter.Indenter;
@@ -58,15 +68,25 @@ import tools.jackson.core.util.DefaultPrettyPrinter.Indenter;
  */
 abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implements CharSink {
 
+	private static final SerializedString TYPE = new SerializedString("type");
+	private static final SerializedString VALUE = new SerializedString("value");
+	private static final SerializedString DATATYPE = new SerializedString("datatype");
+	private static final SerializedString LANGUAGE = new SerializedString("xml:lang");
+	private static final SerializedString DIRECTION = new SerializedString(ITS_DIR);
+	private static final SerializedString URI = new SerializedString("uri");
+	private static final SerializedString BNODE = new SerializedString("bnode");
+	private static final SerializedString LITERAL = new SerializedString("literal");
+
 	private static final JsonFactory JSON_FACTORY = JsonFactory.builder()
-			// Disable features that may work for most JSON where the field names are
-			// in limited supply,
-			// but does not work for RDF/JSON where a wide range of URIs are used for
-			// subjects and
-			// predicates
 			.disable(TokenStreamFactory.Feature.INTERN_PROPERTY_NAMES)
 			.disable(TokenStreamFactory.Feature.CANONICALIZE_PROPERTY_NAMES)
 			.disable(StreamWriteFeature.AUTO_CLOSE_TARGET)
+			.disable(StreamWriteFeature.AUTO_CLOSE_CONTENT)
+			.disable(StreamWriteFeature.STRICT_DUPLICATE_DETECTION)
+			.enable(JsonWriteFeature.QUOTE_PROPERTY_NAMES)
+			.enable(JsonWriteFeature.COMBINE_UNICODE_SURROGATES_IN_UTF8)
+			.disable(JsonWriteFeature.ESCAPE_NON_ASCII)
+			.disable(JsonWriteFeature.ESCAPE_FORWARD_SLASHES)
 			.build();
 
 	protected boolean firstTupleWritten = false;
@@ -83,20 +103,66 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 	protected JsonGenerator jg;
 
-	private final Writer writer;
+	private final OutputStream output;
+	private final Writer characterTarget;
+	private BatchOutput batchOutput;
+	private ExposedWriter exposedWriter;
+	private boolean directUtf8;
+	private boolean writeCompactIdentifiers;
+	private CompactJsonIdentifiers compactIdentifiers;
+	private Map<String, SerializedString> projectionNames;
 	private final CompactBindingTraversal bindingTraversal = new CompactBindingTraversal();
 
 	protected AbstractSPARQLJSONWriter(OutputStream out) {
-		this(new OutputStreamWriter(out, StandardCharsets.UTF_8));
+		this.output = Objects.requireNonNull(out);
+		this.characterTarget = null;
 	}
 
 	protected AbstractSPARQLJSONWriter(Writer writer) {
-		this.writer = writer;
+		this.output = null;
+		this.characterTarget = writer;
+	}
+
+	final boolean prepareBatchOutput() {
+		if (output == null || exposedWriter != null || documentOpen
+				|| getWriterConfig().get(BasicWriterSettings.PRETTY_PRINT)
+				|| getWriterConfig().isSet(BasicQueryWriterSettings.JSONP_CALLBACK)) {
+			return false;
+		}
+		batchOutput = new BatchOutput(output);
+		return true;
+	}
+
+	final void appendBatch(byte[] bytes, int offset, int length) throws TupleQueryResultHandlerException {
+		Objects.checkFromIndexSize(offset, length, bytes.length);
+		if (batchOutput == null || !directUtf8 || !documentOpen || !tupleVariablesFound || !firstTupleWritten
+				|| length == 0) {
+			throw new IllegalStateException("An encoded batch must follow the first row of a compact JSON result");
+		}
+		try {
+			// The normal first row establishes the separator state, including if serial rows follow this batch.
+			jg.writeRaw(',');
+			batchOutput.draining = true;
+			try {
+				jg.flush();
+			} finally {
+				batchOutput.draining = false;
+			}
+			output.write(bytes, offset, length);
+		} catch (IOException | JacksonException e) {
+			throw new TupleQueryResultHandlerException(e);
+		}
 	}
 
 	@Override
 	public final Writer getWriter() {
-		return writer;
+		if (output == null) {
+			return characterTarget;
+		}
+		if (exposedWriter == null) {
+			exposedWriter = new ExposedWriter();
+		}
+		return exposedWriter;
 	}
 
 	@Override
@@ -134,8 +200,15 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 			tupleVariablesFound = true;
 			jg.writeArrayPropertyStart("vars");
+			projectionNames = directUtf8 ? HashMap.newHashMap(columnHeaders.size()) : null;
 			for (String nextColumn : columnHeaders) {
-				jg.writeString(nextColumn);
+				if (projectionNames == null || nextColumn == null) {
+					jg.writeString(nextColumn);
+				} else {
+					var encoded = new SerializedString(outputString(nextColumn));
+					projectionNames.put(nextColumn, encoded);
+					jg.writeString(encoded);
+				}
 			}
 			jg.writeEndArray();
 		} catch (JacksonException | QueryResultHandlerException e) {
@@ -162,6 +235,9 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				throw new IllegalStateException("Must call startQueryResult before handleSolution");
 			}
 
+			if (writeCompactIdentifiers && firstTupleWritten && compactIdentifiers == null) {
+				compactIdentifiers = new CompactJsonIdentifiers();
+			}
 			firstTupleWritten = true;
 
 			jg.writeStartObject();
@@ -170,8 +246,8 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 					AbstractSPARQLJSONWriter::writeBinding);
 			while (bindingIter != null && bindingIter.hasNext()) {
 				Binding binding = bindingIter.next();
-				jg.writeName(binding.getName());
-				writeValue(binding.getValue());
+				writeBindingName(binding.getName());
+				writeBindingValue(binding.getValue());
 			}
 
 			jg.writeEndObject();
@@ -181,8 +257,43 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	}
 
 	private void writeBinding(String name, Value value) throws QueryResultHandlerException {
-		jg.writeName(name);
+		writeBindingName(name);
+		writeBindingValue(value);
+	}
+
+	private void writeBindingName(String name) {
+		SerializedString encoded = projectionNames == null ? null : projectionNames.get(name);
+		if (encoded != null) {
+			jg.writeName(encoded);
+		} else {
+			jg.writeName(outputString(name));
+		}
+	}
+
+	private void writeBindingValue(Value value) throws QueryResultHandlerException {
+		if (compactIdentifiers != null) {
+			if (value instanceof IRI) {
+				writeIdentifier(value.toString(), false);
+				return;
+			}
+			if (value instanceof BNode node) {
+				writeIdentifier(node.getID(), true);
+				return;
+			}
+		}
 		writeValue(value);
+	}
+
+	private void writeIdentifier(String lexical, boolean blankNode) {
+		if (compactIdentifiers.write(jg, lexical, blankNode)) {
+			return;
+		}
+		jg.writeStartObject();
+		jg.writeName(TYPE);
+		jg.writeString(blankNode ? BNODE : URI);
+		jg.writeName(VALUE);
+		jg.writeString(outputString(lexical));
+		jg.writeEndObject();
 	}
 
 	@Override
@@ -226,26 +337,35 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 			// Create the generator here so the pretty printer setting (which requires the writer config)
 			// is known at generator construction time, as Jackson 3 reads it from the ObjectWriteContext eagerly.
-			final PrettyPrinter pp;
-			if (getWriterConfig().get(BasicWriterSettings.PRETTY_PRINT)) {
+			ObjectWriteContext context = ObjectWriteContext.empty();
+			boolean pretty = getWriterConfig().get(BasicWriterSettings.PRETTY_PRINT);
+			if (pretty) {
 				// SES-2011: Always use \n for consistency
 				Indenter indenter = DefaultIndenter.SYSTEM_LINEFEED_INSTANCE;
-				pp = new DefaultPrettyPrinter().withArrayIndenter(indenter).withObjectIndenter(indenter);
-			} else {
-				pp = null;
-			}
-			try {
-				jg = JSON_FACTORY.createGenerator(new ObjectWriteContext.Base() {
+				PrettyPrinter printer = new DefaultPrettyPrinter()
+						.withArrayIndenter(indenter)
+						.withObjectIndenter(indenter);
+				context = new ObjectWriteContext.Base() {
 					@Override
 					public PrettyPrinter getPrettyPrinter() {
-						return pp;
+						return printer;
 					}
-				}, writer);
-				if (getWriterConfig().isSet(BasicQueryWriterSettings.JSONP_CALLBACK)) {
+				};
+			}
+			try {
+				directUtf8 = output != null && exposedWriter == null;
+				boolean jsonp = getWriterConfig().isSet(BasicQueryWriterSettings.JSONP_CALLBACK);
+				writeCompactIdentifiers = directUtf8 && !pretty && !jsonp
+						&& getClass() == SPARQLResultsJSONWriter.class;
+				jg = directUtf8 ? JSON_FACTORY.createGenerator(context, batchOutput == null ? output : batchOutput,
+						JsonEncoding.UTF8)
+						: JSON_FACTORY.createGenerator(context,
+								output == null ? characterTarget : exposedWriter.delegate);
+				if (jsonp) {
 					// SES-1019 : Write the callbackfunction name as a wrapper for
 					// the results here
 					String callbackName = getWriterConfig().get(BasicQueryWriterSettings.JSONP_CALLBACK);
-					jg.writeRaw(callbackName);
+					jg.writeRaw(outputString(callbackName));
 					jg.writeRaw("(");
 				}
 				jg.writeStartObject();
@@ -291,7 +411,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 			jg.writeArrayPropertyStart("link");
 			for (String nextLink : linkUrls) {
-				jg.writeString(nextLink);
+				jg.writeString(outputString(nextLink));
 			}
 			jg.writeEndArray();
 		} catch (JacksonException e) {
@@ -303,31 +423,43 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		jg.writeStartObject();
 
 		if (value instanceof IRI) {
-			jg.writeStringProperty("type", "uri");
-			jg.writeStringProperty("value", ((IRI) value).toString());
+			jg.writeName(TYPE);
+			jg.writeString(URI);
+			jg.writeName(VALUE);
+			jg.writeString(outputString(value.toString()));
 		} else if (value instanceof BNode) {
-			jg.writeStringProperty("type", "bnode");
-			jg.writeStringProperty("value", ((BNode) value).getID());
+			jg.writeName(TYPE);
+			jg.writeString(BNODE);
+			jg.writeName(VALUE);
+			jg.writeString(outputString(((BNode) value).getID()));
 		} else if (value instanceof Literal) {
 			Literal lit = (Literal) value;
 
 			if (Literals.isLanguageLiteral(lit)) {
-				jg.writeStringProperty("xml:lang", lit.getLanguage().orElse(null));
+				jg.writeName(LANGUAGE);
+				jg.writeString(outputString(lit.getLanguage().orElse(null)));
 				if (lit.getBaseDirection() != Literal.BaseDirection.NONE) {
-					jg.writeStringProperty(ITS_DIR,
-							lit.getBaseDirection().toString().substring(Literal.BASE_DIR_SEPARATOR.length()));
+					jg.writeName(DIRECTION);
+					jg.writeString(lit.getBaseDirection().toString().substring(Literal.BASE_DIR_SEPARATOR.length()));
 				}
 			} else {
 				IRI datatype = lit.getDatatype();
 				boolean ignoreDatatype = datatype.equals(XSD.STRING) && xsdStringToPlainLiteral();
 				if (!ignoreDatatype) {
-					jg.writeStringProperty("datatype", lit.getDatatype().stringValue());
+					jg.writeName(DATATYPE);
+					SerializedString encoded = DatatypeNames.TOKENS.get(datatype);
+					if (encoded == null) {
+						jg.writeString(outputString(datatype.stringValue()));
+					} else {
+						jg.writeString(encoded);
+					}
 				}
 			}
 
-			jg.writeStringProperty("type", "literal");
-
-			jg.writeStringProperty("value", lit.getLabel());
+			jg.writeName(TYPE);
+			jg.writeString(LITERAL);
+			jg.writeName(VALUE);
+			jg.writeString(outputString(lit.getLabel()));
 		} else {
 			throw new TupleQueryResultHandlerException("Unknown Value object type: " + value.getClass());
 		}
@@ -384,7 +516,10 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		if (getWriterConfig().isSet(BasicQueryWriterSettings.JSONP_CALLBACK)) {
 			jg.writeRaw(");");
 		}
-		jg.flush();
+		jg.close();
+		batchOutput = null;
+		projectionNames = null;
+		compactIdentifiers = null;
 		bindingTraversal.clear();
 		documentOpen = false;
 		headerOpen = false;
@@ -394,4 +529,104 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		linksFound = false;
 	}
 
+	private static final class BatchOutput extends FilterOutputStream {
+		private boolean draining;
+
+		private BatchOutput(OutputStream output) {
+			super(output);
+		}
+
+		@Override
+		public void write(byte[] bytes, int offset, int length) throws IOException {
+			out.write(bytes, offset, length);
+		}
+
+		@Override
+		public void flush() throws IOException {
+			if (!draining) {
+				out.flush();
+			}
+		}
+	}
+
+	private static final class DatatypeNames {
+		private static final Map<IRI, SerializedString> TOKENS = tokens();
+
+		private static Map<IRI, SerializedString> tokens() {
+			Map<IRI, SerializedString> names = new IdentityHashMap<>();
+			for (CoreDatatype[] family : List.of(CoreDatatype.XSD.values(), CoreDatatype.RDF.values(),
+					CoreDatatype.GEO.values())) {
+				for (CoreDatatype datatype : family) {
+					IRI iri = datatype.getIri();
+					names.put(iri, new SerializedString(iri.stringValue()));
+				}
+			}
+			return names;
+		}
+	}
+
+	private String outputString(String text) {
+		return !directUtf8 || text == null ? text : replaceUnpairedSurrogates(text);
+	}
+
+	static String replaceUnpairedSurrogates(String text) {
+		// The character path's UTF-8 encoder replaces isolated surrogates with '?'. Jackson preserves
+		// isolated code units as escapes on its byte path, so use the published replacement here.
+		StringBuilder repaired = null;
+		for (int i = 0; i < text.length(); i++) {
+			char c = text.charAt(i);
+			if (!Character.isSurrogate(c)) {
+				continue;
+			}
+			if (Character.isHighSurrogate(c) && i + 1 < text.length()
+					&& Character.isLowSurrogate(text.charAt(i + 1))) {
+				i++;
+				continue;
+			}
+			if (repaired == null) {
+				repaired = new StringBuilder(text);
+			}
+			repaired.setCharAt(i, '?');
+		}
+		return repaired == null ? text : repaired.toString();
+	}
+
+	/** Stable character view for pass-through and explicit writes to the same destination. */
+	private final class ExposedWriter extends Writer {
+		private final Writer delegate = new OutputStreamWriter(output, StandardCharsets.UTF_8);
+
+		private boolean drainByteGenerator() throws IOException {
+			if (directUtf8 && documentOpen && jg != null) {
+				try {
+					jg.flush();
+				} catch (JacksonException e) {
+					throw new IOException(e);
+				}
+				return true;
+			}
+			return false;
+		}
+
+		@Override
+		public void write(char[] chars, int offset, int length) throws IOException {
+			boolean activeByteDocument = drainByteGenerator();
+			delegate.write(chars, offset, length);
+			if (activeByteDocument) {
+				delegate.flush();
+			}
+		}
+
+		@Override
+		public void flush() throws IOException {
+			if (!drainByteGenerator()) {
+				delegate.flush();
+			}
+		}
+
+		@Override
+		public void close() throws IOException {
+			drainByteGenerator();
+			delegate.close();
+		}
+	}
 }

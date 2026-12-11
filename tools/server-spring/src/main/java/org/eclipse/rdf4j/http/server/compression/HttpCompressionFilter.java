@@ -760,7 +760,8 @@ public class HttpCompressionFilter implements Filter {
 						if (shouldCompress()) {
 							setHeader(CONTENT_ENCODING, contentEncoding.headerValue());
 							addVaryHeader();
-							compressedOutputStream = contentEncoding.compressedOutputStream(delegate);
+							compressedOutputStream = contentEncoding.compressedOutputStream(delegate,
+									normalizedMimeType(getContentType()));
 							target = compressedOutputStream;
 							compressedTarget = true;
 						} else {

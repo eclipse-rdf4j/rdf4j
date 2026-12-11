@@ -19,6 +19,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
@@ -44,14 +45,19 @@ import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.resultio.QueryResultParseException;
+import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultParser;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriterFactory;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLBooleanJSONWriterFactory;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
+import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
@@ -65,6 +71,60 @@ public class TupleQueryResultViewTest {
 	@AfterEach
 	public void tearDown() throws Exception {
 		resetGlobalBreaker();
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void jsonViewsDefaultToCompactAndRespectExplicitPrettyPrint() throws Exception {
+		String key = BasicWriterSettings.PRETTY_PRINT.getKey();
+		String original = System.getProperty(key);
+		try {
+			System.clearProperty(key);
+			assertThat(renderJsonTuple()).isEqualTo("{\"head\":{\"vars\":[\"value\"]},\"results\":{\"bindings\":[]}}");
+			assertThat(renderJsonBoolean()).isEqualTo("{\"head\":{},\"boolean\":true}");
+
+			System.setProperty(key, "true");
+			assertThat(renderJsonTuple()).contains("\n");
+			assertThat(renderJsonBoolean()).contains("\n");
+
+			System.setProperty(key, "false");
+			assertThat(renderJsonTuple(new SPARQLResultsJSONWriterFactory() {
+				@Override
+				public TupleQueryResultWriter getWriter(OutputStream out) {
+					var writer = super.getWriter(out);
+					writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, true);
+					return writer;
+				}
+			})).contains("\n");
+		} finally {
+			if (original == null) {
+				System.clearProperty(key);
+			} else {
+				System.setProperty(key, original);
+			}
+		}
+	}
+
+	private static String renderJsonTuple() throws Exception {
+		return renderJsonTuple(new SPARQLResultsJSONWriterFactory());
+	}
+
+	private static String renderJsonTuple(SPARQLResultsJSONWriterFactory factory) throws Exception {
+		var result = mock(TupleQueryResult.class);
+		when(result.getBindingNames()).thenReturn(List.of("value"));
+		var response = new MockHttpServletResponse();
+		view.render(Map.of(QueryResultView.FACTORY_KEY, factory,
+				QueryResultView.QUERY_RESULT_KEY, result), new MockHttpServletRequest(), response);
+		return response.getContentAsString();
+	}
+
+	private static String renderJsonBoolean() throws Exception {
+		var response = new MockHttpServletResponse();
+		BooleanQueryResultView.getInstance()
+				.render(Map.of(QueryResultView.FACTORY_KEY, new SPARQLBooleanJSONWriterFactory(),
+						QueryResultView.QUERY_RESULT_KEY, true, QueryResultView.HEADERS_ONLY, false),
+						new MockHttpServletRequest(), response);
+		return response.getContentAsString();
 	}
 
 	@Test

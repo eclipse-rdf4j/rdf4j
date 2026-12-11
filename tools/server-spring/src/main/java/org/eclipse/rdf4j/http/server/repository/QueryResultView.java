@@ -18,6 +18,7 @@ import java.nio.charset.Charset;
 import java.util.Map;
 import java.util.function.UnaryOperator;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.lang.FileFormat;
 import org.eclipse.rdf4j.http.client.BNodeOriginTransport;
 import org.eclipse.rdf4j.http.client.CancellableOperationCoordinator;
@@ -29,9 +30,12 @@ import org.eclipse.rdf4j.http.client.QueryResponseHeartbeat;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.resultio.BooleanQueryResultFormat;
+import org.eclipse.rdf4j.query.resultio.QueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.servlet.View;
@@ -46,6 +50,18 @@ import jakarta.servlet.http.HttpServletResponse;
  * @author Arjohn Kampman
  */
 public abstract class QueryResultView implements View {
+
+	/** Applies the HTTP JSON default before either the request handler or a result view starts writing. */
+	@InternalUseOnly
+	public static void configureJsonFormatting(QueryResultWriter writer) {
+		var format = writer.getQueryResultFormat();
+		if (TupleQueryResultFormat.JSON.equals(format) || BooleanQueryResultFormat.JSON.equals(format)) {
+			var config = writer.getWriterConfig();
+			if (!config.isSet(BasicWriterSettings.PRETTY_PRINT)) {
+				config.set(BasicWriterSettings.PRETTY_PRINT, false);
+			}
+		}
+	}
 
 	/** Configures the opt-in only for formats whose blank-node labels round-trip exactly. */
 	public static boolean negotiateBNodeOrigin(HttpServletRequest request, HttpServletResponse response,

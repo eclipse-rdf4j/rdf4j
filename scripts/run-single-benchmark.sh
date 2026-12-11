@@ -484,19 +484,34 @@ if [[ -z "${main_class}" ]]; then
         done
 fi
 
+is_jmh_jar() {
+        if command -v unzip >/dev/null 2>&1; then
+                unzip -p "$1" META-INF/MANIFEST.MF 2>/dev/null |
+                        awk '/^Main-Class: org[.]openjdk[.]jmh[.]Main[[:space:]]*$/ { found = 1 } END { exit !found }'
+        else
+                jar tf "$1" 2>/dev/null |
+                        awk '$0 == "org/openjdk/jmh/Main.class" { found = 1 } END { exit !found }'
+        fi
+}
+
 find_benchmark_jar() {
         local module_path="$1"
         local require_existing="$2"
         local target_dir="${module_path}/target"
+        local fallback=""
         mapfile -t candidates < <(find "${target_dir}" -maxdepth 2 -type f \( -name '*jmh*.jar' -o -name '*benchmark*.jar' \) 2>/dev/null | sort)
         if [[ ${#candidates[@]} -gt 0 ]]; then
                 for jar in "${candidates[@]}"; do
-                        if [[ "$(basename "${jar}")" != original-* ]]; then
+                        if [[ "${jar##*/}" == original-* ]]; then
+                                continue
+                        fi
+                        fallback="${fallback:-${jar}}"
+                        if is_jmh_jar "${jar}"; then
                                 printf '%s\n' "${jar}"
                                 return 0
                         fi
                 done
-                printf '%s\n' "${candidates[0]}"
+                printf '%s\n' "${fallback:-${candidates[0]}}"
                 return 0
         fi
 

@@ -18,6 +18,8 @@ import java.util.EnumMap;
 import java.util.Enumeration;
 import java.util.Locale;
 import java.util.Map;
+import java.util.zip.Deflater;
+import java.util.zip.GZIPOutputStream;
 
 import org.eclipse.rdf4j.rio.helpers.RioCompression;
 
@@ -49,6 +51,21 @@ enum HttpCompressionEncoding {
 
 	OutputStream compressedOutputStream(OutputStream outputStream) throws IOException {
 		return compression.compress(outputStream);
+	}
+
+	OutputStream compressedOutputStream(OutputStream outputStream, String mediaType) throws IOException {
+		if (this == GZIP && "application/sparql-results+json".equals(mediaType)) {
+			return new SparqlJsonGzipOutputStream(outputStream);
+		}
+		return compressedOutputStream(outputStream);
+	}
+
+	private static final class SparqlJsonGzipOutputStream extends GZIPOutputStream {
+		private SparqlJsonGzipOutputStream(OutputStream output) throws IOException {
+			super(output, 8192, true);
+			// JSON repeats the same structural field names in every row. Prefer throughput over ratio.
+			def.setLevel(Deflater.BEST_SPEED);
+		}
 	}
 
 	void finish(OutputStream outputStream) throws IOException {

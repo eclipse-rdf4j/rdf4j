@@ -23,6 +23,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -419,6 +420,34 @@ class HttpCompressionFilterTest {
 		assertThat(htmlResponse.getHeader("Content-Encoding")).isEqualTo("gzip");
 		assertThat(gunzip(htmlResponse.getContentAsByteArray()))
 				.contains("<title>RDF4J Server - Home</title>");
+	}
+
+	@Test
+	void usesFastGzipForSparqlJsonResponses() throws Exception {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		String row = "{\"x\":{\"type\":\"uri\",\"value\":\"https://example.org/record\"}},";
+		String json = "{\"head\":{\"vars\":[\"x\"]},\"results\":{\"bindings\":[" + row.repeat(3_000) + "{}]}}";
+		byte[] body = json.getBytes(StandardCharsets.UTF_8);
+		new HttpCompressionFilter().doFilter(request, response, (servletRequest, servletResponse) -> {
+			servletResponse.setContentType("application/sparql-results+json;charset=UTF-8");
+			servletResponse.getOutputStream().write(body);
+		});
+
+		var expected = new ByteArrayOutputStream();
+		try (var gzip = new GZIPOutputStream(expected, 8192, true) {
+			{
+				def.setLevel(Deflater.BEST_SPEED);
+			}
+		}) {
+			gzip.write(body);
+			gzip.flush();
+			gzip.finish();
+		}
+		assertThat(response.getHeader("Content-Encoding")).isEqualTo("gzip");
+		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo(json);
+		assertThat(response.getContentAsByteArray()).isEqualTo(expected.toByteArray());
 	}
 
 	@Test
