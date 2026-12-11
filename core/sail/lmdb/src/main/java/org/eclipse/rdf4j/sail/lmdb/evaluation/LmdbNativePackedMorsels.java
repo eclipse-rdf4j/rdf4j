@@ -1225,6 +1225,7 @@ final class LmdbNativePackedMorsels {
 			started = true;
 			execution.start(LmdbNativeParallelPipelines.pool(), (index, executor) -> {
 				try (var noSpill = aggregate == null ? null : NativeExecutionContext.refuseAggregateSpill();
+						var dictionaryReader = aggregate == null ? null : sources[index].openWorkerDictionaryReader();
 						LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline.inherit(probeDeadline);
 						NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
 								.inputScope(execution.cancellation);
