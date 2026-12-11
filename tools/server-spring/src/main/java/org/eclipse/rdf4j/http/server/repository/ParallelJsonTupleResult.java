@@ -102,9 +102,11 @@ final class ParallelJsonTupleResult {
 		var pending = new ArrayDeque<FutureTask<Buffer>>(workers);
 		var available = new ArrayDeque<Buffer>(workers);
 		var source = new Source(result, names);
+		// Publish the first batch before reading further into the result.
+		int window = 1;
 		try {
 			while (source.canBatch() || !pending.isEmpty()) {
-				while (source.canBatch() && pending.size() < workers) {
+				while (source.canBatch() && pending.size() < window) {
 					var rows = new BindingSet[BATCH_ROWS];
 					int count = source.capture(rows, MAX_BATCH_BYTES - header.size());
 					if (count != 0) {
@@ -124,6 +126,7 @@ final class ParallelJsonTupleResult {
 							buffer.size() - prefixLength - SUFFIX_LENGTH);
 					pending.removeFirst();
 					available.addLast(buffer);
+					window = workers;
 				}
 			}
 		} finally {

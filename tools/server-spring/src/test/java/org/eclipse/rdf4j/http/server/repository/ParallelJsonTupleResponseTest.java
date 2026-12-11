@@ -67,6 +67,12 @@ class ParallelJsonTupleResponseTest {
 		assertOrderedResponse(workers, new ReusedRows(SIZE, "", -1), 1_025, 1 + workers * 1_024);
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 4 })
+	void publishesFirstBatchBeforeReadingTheRestOfTheWorkerWindow(int workers) throws Exception {
+		assertOrderedResponse(workers, new ReusedRows(SIZE, "", -1), 1_025, 1_025);
+	}
+
 	@Test
 	void boundsReadAheadByBytesAndStreamsOversizedRowsInOrder() throws Exception {
 		// Each row requires more than 18 KiB of the conservative UTF-8 budget. The oversized row follows four batches.
