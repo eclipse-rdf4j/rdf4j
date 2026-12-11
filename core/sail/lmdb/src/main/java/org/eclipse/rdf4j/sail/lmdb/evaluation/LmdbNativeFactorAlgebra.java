@@ -534,21 +534,15 @@ final class LmdbNativeFactorAlgebra {
 	private record BoundRun(BoundPattern pattern, NativeAdjacency.BoundRunCursor cursor, BorrowedFactorBatch batch) {
 	}
 
-	static LmdbNativeCostQuote aggregateQuote(SlotPlan input, RowState row, int[] groups, AggregateSpec[] aggregates) {
-		LmdbNativeCostQuote ordinary = aggregateMorselQuote(input, row, groups, aggregates);
-		if (!(input instanceof ExtensionPlan) || !LmdbNativePackedFtree.borrowedFactorsEnabled()
-				|| row.encounterOrderRequired || row.directLmdbSweep || row.source == null
-				|| SlotPlan.requiresPhysicalCells(input)) {
-			return ordinary;
-		}
-
+	/** All bindings observed by a reducer that can consume counted factors. */
+	static long weightedAggregateReads(int[] groups, AggregateSpec[] aggregates) {
 		long reads = 0L;
 		for (int group : groups) {
 			reads |= 1L << group;
 		}
 		for (AggregateSpec spec : aggregates) {
 			if (!spec.reducer.supportsMarginal()) {
-				return ordinary;
+				return -1L;
 			}
 			if (spec.slot >= 0) {
 				reads |= 1L << spec.slot;
@@ -559,48 +553,79 @@ final class LmdbNativeFactorAlgebra {
 				}
 			}
 		}
+		return reads;
+	}
 
+	static long weightedExtensionReads(ExtensionPlan extension, long reads) {
+		if (reads == -1L) {
+			return reads;
+		}
+		for (CopyBinding copy : extension.copies) {
+			if (!copy.encounterOrderReplaySafe) {
+				return -1L;
+			}
+			// Expansion also reads the old target to check assignment compatibility.
+			reads |= copy.requiredMask() | (1L << copy.targetSlot);
+		}
+		return reads;
+	}
+
+	static boolean canBorrowAggregateRoot(MultiJoinPlan anchor, RowState row, long reads) {
+		return anchor.children.length == 1 && anchor.filters.length == 0
+				&& anchor.children[0] instanceof PatternPlan pattern && LmdbNativePackedFtree.contextFree(pattern)
+				&& (anchor.producedMask() & row.boundMask()) == 0L
+				&& (anchor.producedMask() & reads) != anchor.producedMask()
+				&& LmdbNativePackedFtree.borrowedFactorsEnabled()
+				&& !row.encounterOrderRequired && !row.directLmdbSweep && row.source != null;
+	}
+
+	/** Exact size of a root domain whose hidden endpoint is only needed for its multiplicity. */
+	static long weightedRootKeys(LmdbNativePackedFtree.Plan packed, RowState row, long reads) {
+		if (packed == null || packed.nodes.length != 2 || packed.root.seed == null || !packed.root.seed.variableIsKey
+				|| (reads & packed.variableMask & ~(1L << packed.root.slot)) != 0L) {
+			return -1L;
+		}
+		var seed = packed.root.seed;
+		return row.source.adjacencyKeyDomainCardinality(seed.pattern.p.constant, seed.bySubjectForVariableKey)
+				.orElse(-1L);
+	}
+
+	static LmdbNativeCostQuote aggregateQuote(SlotPlan input, RowState row, int[] groups, AggregateSpec[] aggregates) {
+		LmdbNativeCostQuote ordinary = aggregateMorselQuote(input, row, groups, aggregates);
+		if (!(input instanceof ExtensionPlan) || SlotPlan.requiresPhysicalCells(input)) {
+			return ordinary;
+		}
+
+		long reads = weightedAggregateReads(groups, aggregates);
 		SlotPlan leaf = input;
 		LmdbNativeCostVector perKey = LmdbNativeCostVector.point(Feature.BATCH_ROW, 1D)
 				.plus(LmdbNativeCostVector.point(Feature.SCANNED_ROW, 1D))
 				.plus(LmdbNativeCostVector.point(Feature.GROUP_UPDATE, 1D));
 		while (leaf instanceof ExtensionPlan extension) {
-			for (CopyBinding copy : extension.copies) {
-				if (!copy.encounterOrderReplaySafe) {
-					return ordinary;
-				}
-				// Expansion also reads the old target to check assignment compatibility.
-				reads |= copy.requiredMask() | (1L << copy.targetSlot);
-			}
+			reads = weightedExtensionReads(extension, reads);
 			perKey = perKey.plus(NativeScalarCosts.copies(extension.copies));
 			leaf = extension.arg;
 		}
 		MultiJoinPlan anchor;
 		if (leaf instanceof PatternPlan pattern) {
 			anchor = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
-		} else if (leaf instanceof MultiJoinPlan join && join.children.length == 1 && join.filters.length == 0) {
+		} else if (leaf instanceof MultiJoinPlan join) {
 			anchor = join;
 		} else {
 			return ordinary;
 		}
-		if (!(anchor.children[0] instanceof PatternPlan pattern) || !LmdbNativePackedFtree.contextFree(pattern)
-				|| (anchor.producedMask() & row.boundMask()) != 0L) {
+		if (!canBorrowAggregateRoot(anchor, row, reads)) {
 			return ordinary;
 		}
 		var packed = Planner.plan(anchor, row, LmdbNativeAggregateCompiler.slotsOf(anchor.producedMask()));
-		if (packed == null || packed.nodes.length != 2 || packed.root.seed == null || !packed.root.seed.variableIsKey
-				|| (reads & packed.variableMask & ~(1L << packed.root.slot)) != 0L) {
+		long keys = weightedRootKeys(packed, row, reads);
+		if (keys < 0L) {
 			return ordinary;
 		}
-		var keys = row.source.adjacencyKeyDomainCardinality(pattern.p.constant,
-				packed.root.seed.bySubjectForVariableKey);
-		if (keys.isEmpty()) {
-			return ordinary;
-		}
-		// A borrowed run contributes its exact weight without visiting the hidden endpoint. The serial
-		// executor applies expressions and reduces once per root. Keep the full traversal ceiling for a
-		// source that declines to lend a run.
-		LmdbNativeCostVector compact = perKey.scale(keys.getAsLong());
+		// A borrowed run contributes its exact weight without visiting the hidden endpoint. Expressions
+		// and reductions are applied once per root. Keep the full traversal ceiling for a source that
+		// declines to lend a run.
+		LmdbNativeCostVector compact = perKey.scale(keys);
 		LmdbNativeCostVector.Builder streaming = LmdbNativeCostVector.builder();
 		for (Feature feature : Feature.values()) {
 			streaming.add(feature, 0D, compact.expected(feature),
@@ -610,8 +635,7 @@ final class LmdbNativeFactorAlgebra {
 				ordinary.outputRows(), false, false);
 	}
 
-	/** Price morsels independently: opening a split root can change which endpoint is retained as a borrowed run. */
-	static LmdbNativeCostQuote aggregateMorselQuote(SlotPlan input, RowState row, int[] groups,
+	private static LmdbNativeCostQuote aggregateMorselQuote(SlotPlan input, RowState row, int[] groups,
 			AggregateSpec[] aggregates) {
 		long mask = row.boundMask();
 		double outputRows = groups.length == 0 ? 1D : Double.NaN;

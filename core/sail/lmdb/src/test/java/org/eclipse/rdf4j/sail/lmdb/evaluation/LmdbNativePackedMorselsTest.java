@@ -275,6 +275,45 @@ class LmdbNativePackedMorselsTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"SELECT (SUM(ABS(?value)) AS ?n) WHERE { ?s ex:p ?value }",
+			"SELECT ?value (SUM(?adjusted) AS ?n) WHERE { ?s ex:p ?value "
+					+ "BIND(?value + 1 AS ?shifted) BIND(?shifted * 2 AS ?adjusted) } GROUP BY ?value"
+	})
+	void parallelWeightedAggregatesPartitionTheObservedEndpoint(String query) {
+		System.setProperty("rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "16");
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > before, "forced aggregate must use packed workers");
+		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
+		assertTrue(partitions >= 2 && partitions <= 5,
+				"divide the five distinct object keys while retaining their weights, got " + partitions + " morsels");
+	}
+
+	@Test
+	void weightedUnionArmsKeepTheirOwnCompactRoots() {
+		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:p ?value } UNION { ?s ex:q ?value } "
+				+ "FILTER(?value > 1) BIND(?value + 1 AS ?adjusted) }";
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > before);
+		assertTrue(LmdbNativePackedMorsels.MORSELS.get() - morsels <= 8,
+				"both UNION arms can distribute their weighted object keys");
+	}
+
+	@Test
+	void aggregateReadingBothEndpointsCanStillUseTheLargerDomain() {
+		String query = "SELECT (SUM(ABS(?value)) AS ?total) (COUNT(DISTINCT ?s) AS ?subjects) "
+				+ "WHERE { ?s ex:p ?value }";
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.MORSELS.get() - morsels > 5,
+				"partitioning by subject remains useful when the aggregate observes both endpoints");
+	}
+
 	private PatternPlan pattern(NativeLmdbQuerySource source, String name, int objectSlot) {
 		long predicate = source.idOf(repository.getValueFactory().createIRI(EX, name));
 		return new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(objectSlot), Term.unbound(),
