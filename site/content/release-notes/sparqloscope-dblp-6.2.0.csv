@@ -1,0 +1,106 @@
+query,description,6.1.0 status,6.1.0 elapsed seconds,6.2.0 status,6.2.0 elapsed seconds,result comparison
+1,join-2-small-large [JOIN of a small and a large predicate],ok,0.067034,ok,0.186459,matched values
+2,join-2-large-small [JOIN of a large and a small predicate],ok,0.008291,ok,0.033378,matched values
+3,join-2-large-large [JOIN of two large predicates],ok,37.880429,ok,0.373897,matched values
+4,join-2-largest-result [JOIN of two predicates with the largest possible result],ok,61.840564,ok,0.171830,matched values
+5,join-2-large-large-with-large-result [JOIN of two large predicates with a reasonably large result],ok,61.323119,ok,0.144482,matched values
+6,join-2-large-large-with-small-result [JOIN of two large predicates with a small result],ok,5.971903,ok,0.301528,matched values
+7,join-3-star-largest-sum-of-join-sizes [JOIN star of three large predicates with the largest sum of join sizes],ok,70.371009,ok,4.128317,matched values
+8,join-3-chain-largest-sum-of-join-sizes [JOIN chain of three large predicates with the largest sum of join sizes],ok,149.385923,ok,0.539261,matched values
+9,join-xlarge-star-on-small-predicates [JOIN star of many small predicates],ok,0.010308,ok,0.146387,matched values
+10,join-xlarge-chain-on-small-predicates [JOIN chain of many small predicates],ok,0.004884,ok,0.052996,matched values
+11,optional-join-small-large [OPTIONAL JOIN of a small and a large predicate],ok,0.006937,ok,0.033361,matched values
+12,optional-join-large-small [OPTIONAL JOIN of a large and a small predicate],ok,120.472714,ok,0.892217,matched values
+13,optional-join-large-large [OPTIONAL JOIN of two large predicates],ok,99.664683,ok,0.735588,matched values
+14,optional-join-2-large-large-with-large-result [OPTIONAL JOIN of two large predicates with a reasonably large join result],ok,35.726487,ok,0.301835,matched values
+15,optional-join-2-large-large-with-small-join-result-1 [OPTIONAL JOIN of two large predicates with a small join result],ok,4.086804,ok,0.054777,matched values
+16,optional-join-2-large-large-with-small-join-result-2 [OPTIONAL JOIN of two large predicates with a small join result],ok,7.392285,ok,0.055473,matched values
+17,optional-join-3-star-1 [OPTIONAL JOIN star of three large predicates with the largest sum of join sizes],ok,84.605521,ok,0.848858,matched values
+18,optional-join-3-star-2 [OPTIONAL JOIN star of three large predicates with the largest sum of join sizes],ok,61.330976,ok,1.302580,matched values
+19,optional-join-3-chain-1 [OPTIONAL JOIN chain of three large predicates with the largest sum of join sizes],ok,97.405682,ok,3.777156,matched values
+20,optional-join-3-chain-2 [OPTIONAL JOIN chain of three large predicates with the largest sum of join sizes],timeout,180.003125,ok,4.104003,incomplete
+21,minus-join-small-large [MINUS JOIN of a small and a large predicate],error,64.769677,ok,0.024288,incomplete
+22,minus-join-large-small [MINUS JOIN of a large and a small predicate],ok,75.643931,ok,0.682848,matched values
+23,minus-join-large-large [MINUS JOIN of two large predicates],error,37.372674,ok,0.685161,incomplete
+24,minus-join-2-large-large-with-large-result [MINUS JOIN of two large predicates with a reasonably large join result],error,92.170698,ok,0.224936,incomplete
+25,minus-join-2-large-large-with-small-join-result-1 [MINUS JOIN of two large predicates with a small join result],ok,21.804991,ok,0.033865,matched values
+26,minus-join-2-large-large-with-small-join-result-2 [MINUS JOIN of two large predicates with a small join result],ok,16.584196,ok,0.040689,matched values
+27,minus-join-3-star-1 [MINUS JOIN star of three large predicates with the largest sum of join sizes],error,73.843003,ok,0.584446,incomplete
+28,minus-join-3-star-2 [MINUS JOIN star of three large predicates with the largest sum of join sizes],error,109.055306,ok,0.576344,incomplete
+29,minus-join-3-chain-1 [MINUS JOIN chain of three large predicates with the largest sum of join sizes],ok,47.302353,ok,3.120293,matched values
+30,minus-join-3-chain-2 [MINUS JOIN chain of three large predicates with the largest sum of join sizes],error,50.890999,ok,2.960958,incomplete
+31,exists-join-small-large [EXISTS JOIN of a small and a large predicate],ok,0.037687,ok,0.062552,matched values
+32,exists-join-large-small [EXISTS JOIN of a large and a small predicate],ok,98.923335,ok,0.730298,matched values
+33,exists-join-large-large [EXISTS JOIN of two large predicates],ok,96.581093,ok,0.857048,matched values
+34,exists-join-2-large-large-with-large-result [EXISTS JOIN of two large predicates with a reasonably large join result],ok,23.581332,ok,0.232273,matched values
+35,exists-join-2-large-large-with-small-join-result-1 [EXISTS JOIN of two large predicates with a small join result],ok,4.100495,ok,0.043611,matched values
+36,exists-join-2-large-large-with-small-join-result-2 [EXISTS JOIN of two large predicates with a small join result],ok,5.626506,ok,0.059621,matched values
+37,exists-join-3-star-1 [EXISTS JOIN star of three large predicates with the largest sum of join sizes],ok,77.218084,ok,0.651368,matched values
+38,exists-join-3-star-2 [EXISTS JOIN star of three large predicates with the largest sum of join sizes],ok,55.699803,ok,0.558621,matched values
+39,exists-join-3-chain-1 [EXISTS JOIN chain of three large predicates with the largest sum of join sizes],ok,69.221274,ok,1.713859,matched values
+40,exists-join-3-chain-2 [EXISTS JOIN chain of three large predicates with the largest sum of join sizes],timeout,180.011305,ok,2.712809,incomplete
+41,"union-no-constraint [UNION of two large predicates, no constraint]",ok,12.272788,ok,0.268208,matched values
+42,"union-constraint-from-star [UNION of two large predicates, constrained by a large predicate known to have join partners]",error,55.635555,ok,3.736834,incomplete
+43,"union-constraint-small-join [UNION of two large predicates, constrained by a join with a small result]",ok,26.995799,ok,0.680112,matched values
+44,"union-constraint-large-join [UNION of two large predicates, constrained by a join with a large result]",ok,97.301930,ok,0.250418,matched values
+45,"union-constraint-filter-restrictive [UNION of two large predicates, constraint by restrictive FILTER]",ok,11.971196,ok,2.098536,matched values
+46,multicolumn-join-small [Multicolumn JOIN small],ok,0.012097,ok,0.011835,matched values
+47,multicolumn-join-large [Multicolumn JOIN large],ok,62.625779,ok,0.974287,matched values
+48,"group-by-count-object-high-multiplicity [GROUP BY with COUNT, for object with high multiplicity]",ok,12.054613,ok,0.053354,matched values
+49,"group-by-count-object-low-multiplicity [GROUP BY with COUNT, for object with low multiplicity]",error,24.943174,ok,1.040573,incomplete
+50,"group-by-count-object-wrong-sort-order [GROUP BY with COUNT, for object but not sorted by object]",ok,19.305662,ok,0.217281,matched values
+51,group-by-complex-aggregate [GROUP BY with COUNT and MIN and MAX and SAMPLE],ok,22.460122,ok,3.621755,matched except SAMPLE
+52,group-by-implicit-numeric-baseline [Implicit GROUP BY with COUNT on numeric predicate as baseline],ok,4.161239,ok,0.033825,matched values
+53,group-by-implicit-numeric-sum [Implicit GROUP BY with SUM on numeric predicate],ok,1.533974,ok,0.484188,matched values
+54,group-by-implicit-numeric-min [Implicit GROUP BY with MIN on numeric predicate],ok,1.297105,ok,0.107489,matched values
+55,group-by-implicit-numeric-max [Implicit GROUP BY with MAX on numeric predicate],ok,1.510380,ok,0.107082,matched values
+56,group-by-implicit-numeric-avg [Implicit GROUP BY with AVG on numeric predicate],ok,1.282276,ok,0.185568,matched values
+57,group-by-implicit-string-baseline [Implicit GROUP BY with COUNT on string predicate as baseline],ok,2.688981,ok,0.005298,matched values
+58,group-by-implicit-string-min [Implicit GROUP BY with MIN on string predicate],ok,5.373305,ok,7.559210,matched values
+59,group-by-implicit-string-max [Implicit GROUP BY with MAX on string predicate],ok,5.441736,ok,4.260075,matched values
+60,group-by-string-groupconcat [GROUP BY with GROUP_CONCAT on string predicate with high subject multiplicity],error,50.462355,ok,3.328949,incomplete
+61,"distinct-count-object-high-multiplicity [COUNT DISTINCT, for object with high multiplicity]",ok,14.314769,ok,0.008012,matched values
+62,"distinct-count-object-low-multiplicity [COUNT DISTINCT, for object with low multiplicity]",ok,19.804821,ok,0.007225,matched values
+63,"distinct-count-object-wrong-sort-order [COUNT DISTINCT, for object but not sorted by object]",ok,18.394494,ok,0.337459,matched values
+64,transitive-path-plus [Transitive path with plus],ok,2.981273,ok,0.182810,matched values
+65,transitive-path-plus-fixed-subject [Transitive path with plus and a fixed subject],ok,0.014014,ok,0.013784,matched values
+66,transitive-path-large-join-and-plus [Transitive path with a large join and plus],timeout,180.008805,ok,4.592359,incomplete
+67,transitive-path-small-join-and-plus [Transitive path with a small join and plus],ok,2.634810,ok,0.067498,matched values
+68,regex-3-contains [CONTAINS filter with fixed string of length 3],ok,14.682549,ok,6.455841,matched values
+69,regex-3-fixed [REGEX filter with fixed string of length 3],ok,7.730349,ok,1.451205,matched values
+70,regex-3 [REGEX filter with expression of length 3],ok,10.297559,ok,1.769208,matched values
+71,regex-prefix-1 [REGEX filter with prefix of length 1],ok,7.279526,ok,1.428700,matched values
+72,regex-prefix-2 [REGEX filter with prefix of length 2],ok,7.300704,ok,1.361057,matched values
+73,regex-prefix-3 [REGEX filter with prefix of length 3],ok,7.314711,ok,1.353516,matched values
+74,strlen [String length for large string predicate],ok,8.270953,ok,1.592181,verified STRLEN semantics differ
+75,strbefore [STRBEFORE string function],ok,8.667963,ok,1.794353,verified STRLEN semantics differ
+76,strafter [STRAFTER string function],ok,8.874997,ok,1.656316,verified STRLEN semantics differ
+77,strstarts [STRSTARTS string function],ok,8.078161,ok,3.533076,matched values
+78,strends [STRENDS string function],ok,8.180442,ok,3.133431,matched values
+79,result-size-tiny [Export 10 tuples],ok,0.002212,ok,0.032911,matched row count (unordered LIMIT)
+80,result-size-small [Export 1000 tuples],ok,0.006530,ok,0.057048,matched row count (unordered LIMIT)
+81,result-size-medium [Export 100K tuples],ok,0.088995,ok,0.562324,matched row count (unordered LIMIT)
+82,result-size-large [Export 1M tuples],ok,0.746111,ok,2.757201,matched row count (unordered LIMIT)
+83,result-size-xlarge [Export 10M tuples],ok,7.402333,ok,39.032024,matched row count (unordered LIMIT)
+84,numeric-baseline [Baseline for numeric queries],ok,1.668173,ok,0.210100,matched values
+85,numeric-abs [ABS function],ok,1.599594,ok,0.021615,matched values
+86,numeric-ceil [CEIL function],ok,1.438752,ok,0.014279,matched values
+87,numeric-floor [FLOOR function],ok,1.429769,ok,0.011265,matched values
+88,numeric-round [ROUND function],ok,1.429403,ok,0.016331,matched values
+89,numeric-add [Addition],ok,1.776531,ok,0.023370,matched values
+90,numeric-greater [Greater than],ok,0.702060,ok,0.016087,matched values
+91,numeric-filter-bin-search-fifty-fifty [Numeric FILTER that filters out 50 percent of the values],ok,1.480712,ok,0.198646,matched values
+92,numeric-filter-bin-search-seventy-thirty [Numeric FILTER that filters out 70 percent of the values],ok,1.423325,ok,0.205062,matched values
+93,numeric-filter-bin-search-ninetyfive-five [Numeric FILTER that filters out 95 percent of the values],ok,1.329784,ok,0.175098,matched values
+94,filter-few-results [FILTER that filters out most rows and has few results],ok,9.585535,ok,0.574453,matched values
+95,filter-many-results [FILTER that filters out few rows and has many results],ok,13.228447,ok,0.571010,matched values
+96,filter-language-en [FILTER on string predicate for only English literals],ok,4.802197,ok,0.388881,matched values
+97,date-year [YEAR function],ok,6.478446,ok,0.030015,matched values
+98,date-month [MONTH function],ok,3.602792,ok,0.034892,matched values
+99,date-day [DAY function],ok,3.636508,ok,0.027006,matched values
+100,number-of-triples [Total number of triples],ok,51.940066,ok,0.039185,matched values
+101,number-of-subjects [Total number of distinct subjects],error,169.046052,ok,0.014767,incomplete
+102,number-of-predicates [Total number of distinct predicates],timeout,180.010133,ok,0.023132,incomplete
+103,number-of-objects [Total number of distinct objects],error,155.916350,ok,0.027342,incomplete
+104,number-of-literals [Total number of literals],ok,42.027997,ok,0.217263,matched values
+105,number-of-blank-nodes [Total number of blank nodes],ok,44.601852,ok,1.335059,matched values
