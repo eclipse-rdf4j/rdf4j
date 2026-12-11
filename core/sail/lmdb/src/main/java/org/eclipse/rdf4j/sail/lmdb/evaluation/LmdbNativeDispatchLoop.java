@@ -400,6 +400,54 @@ final class LmdbNativeDispatchLoop<C, T> {
 	 */
 	/** The forced value of the dispatch running on this thread, for strategies asked during admission or open. */
 	private static final ThreadLocal<String> ACTIVE_FORCING = new ThreadLocal<>();
+	private static final ThreadLocal<ServingAttempt> ACTIVE_SERVING = new ThreadLocal<>();
+
+	private static boolean compilesKernel(String route) {
+		return (route.startsWith(LmdbNativeAttemptMetrics.PATH_IR_KERNEL)
+				|| route.startsWith(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE)
+				|| route.equals(LmdbNativeAttemptMetrics.PATH_JANINO_AGGREGATE))
+				&& !route.endsWith("Interpreted");
+	}
+
+	private static String kernelFamily(String route) {
+		if (route.startsWith(LmdbNativeAttemptMetrics.PATH_IR_KERNEL)) {
+			return LmdbNativeAttemptMetrics.PATH_IR_KERNEL;
+		}
+		if (route.startsWith(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE)) {
+			return LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
+		}
+		return route;
+	}
+
+	private static final class ServingAttempt {
+		final String family;
+		final boolean forced;
+		String route;
+		String reason;
+
+		ServingAttempt(String candidate, boolean forced) {
+			this.family = kernelFamily(candidate);
+			this.forced = forced;
+		}
+
+		boolean matches(String compiledRoute) {
+			// A bind-time retry can replace a specialized adjacency producer with a scan.
+			return family.equals(kernelFamily(compiledRoute));
+		}
+	}
+
+	static boolean requiresCompiledKernel(String route) {
+		ServingAttempt attempt = ACTIVE_SERVING.get();
+		return attempt != null && attempt.forced && attempt.matches(route);
+	}
+
+	static void servedByInterpreter(String compiledRoute, String actualRoute, String reason) {
+		ServingAttempt attempt = ACTIVE_SERVING.get();
+		if (attempt != null && !attempt.forced && attempt.matches(compiledRoute) && reason != null) {
+			attempt.route = actualRoute;
+			attempt.reason = reason;
+		}
+	}
 
 	/** The forced strategy value of the dispatch currently admitting or opening on this thread, or null. */
 	static String activeForcing() {
@@ -483,10 +531,16 @@ final class LmdbNativeDispatchLoop<C, T> {
 				boolean memoryDecline = false;
 				boolean reportedMemoryDecline = false;
 				T value;
+				boolean forcing = forcedTag != null && admitted.forcingApplies;
+				ServingAttempt serving = compilesKernel(chosen.id()) ? new ServingAttempt(chosen.id(), forcing) : null;
+				ServingAttempt previousServing = ACTIVE_SERVING.get();
+				if (serving != previousServing) {
+					ACTIVE_SERVING.set(serving);
+				}
 				try (var capture = parallelGroup
 						? new LmdbNativeAttemptMetrics.GroupMemoryRefusal(explainTarget, chosen.id())
 						: null) {
-					value = forcedTag == null || !admitted.forcingApplies ? chosen.opener().open()
+					value = !forcing ? chosen.opener().open()
 							: openCapturingDeclines(chosen, admitted);
 					reportedMemoryDecline = capture != null && capture.declined;
 				} catch (KernelRuntime.AllocationDeniedException refused) {
@@ -501,19 +555,43 @@ final class LmdbNativeDispatchLoop<C, T> {
 					memoryDecline = true;
 					value = null;
 					recordBudgetDecline(chosen.id(), admitted);
+				} finally {
+					if (serving != previousServing) {
+						ACTIVE_SERVING.set(previousServing);
+					}
 				}
 				if (value != null) {
 					int winner = ranking.winner();
+					LmdbNativeCandidate<T> observed = chosen;
+					double expected = ranking.expectedNanos()[winner];
+					double quoted = ranking.quotedExpectedNanos()[winner];
+					String route = chosen.id();
+					if (serving != null && serving.route != null) {
+						route = serving.route;
+						observed = admitted.candidates.stream()
+								.filter(candidate -> candidate.id().equals(serving.route))
+								.findFirst()
+								.orElse(null);
+						// A hidden or specialized interpreter can serve without an independent quote.
+						// In that case there is no calibrated candidate to credit.
+						quoted = observed == null ? Double.NaN : prior.expected(consumedQuote(observed));
+						expected = quoted;
+						logSelected(explainTarget, decisionId, label, route, "compiler fallback", serving.reason);
+						NativeStrategyDecisionEvent.recordKernelFallback(decisionId, chosen.id(), route,
+								serving.reason);
+						LmdbNativeExplain.recordDecisionOutcome(explainTarget, "winner=" + chosen.id()
+								+ ";serving=" + route + ";reason=" + serving.reason + ";kind=COMPILE_FALLBACK");
+					}
 					admitted.candidates.remove(chosenIndex);
 					try {
 						admitted.releaseAll();
 						recordPriceEliminations(record);
 						SelectionObserver listener = selectionObserver;
 						if (listener != null) {
-							listener.selected(explainTarget, label, chosen.id(), record);
+							listener.selected(explainTarget, label, route, record);
 						}
-						return new Selection<>(value, chosen.id(), ranking.expectedNanos()[winner], record,
-								observation(chosen, ranking.quotedExpectedNanos()[winner], openStarted));
+						return new Selection<>(value, route, expected, record,
+								observed == null ? null : observation(observed, quoted, openStarted));
 					} catch (RuntimeException | Error failure) {
 						// The result has not been handed to the caller if cleanup or observation fails.
 						if (value instanceof AutoCloseable resource) {

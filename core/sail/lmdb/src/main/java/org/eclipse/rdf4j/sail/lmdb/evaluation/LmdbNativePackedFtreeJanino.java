@@ -50,13 +50,24 @@ final class LmdbNativePackedFtreeJanino {
 		String hash = Integer.toUnsignedString(topology.hashCode(), 36);
 		String simpleName = "PackedFtreeKernel_" + hash;
 		String className = "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen." + simpleName;
-		JaninoKernel kernel = LmdbNativeJaninoCodegen.kernel("packed-ftree-v4:" + topology,
-				className, () -> source(plan, simpleName), observedRows);
+		var attempt = LmdbNativeJaninoCodegen.kernelAttempt("packed-ftree-v4:" + topology,
+				className, () -> source(plan, simpleName), observedRows,
+				LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE,
+				() -> new InterpretedCount(chunk, row, outsideNeeded));
+		JaninoKernel kernel = attempt.kernel();
 		if (!(kernel instanceof PackedFtreeKernel)) {
 			if (kernel != null) {
 				kernel.close();
 			}
 			return false;
+		}
+		if (attempt.interpreted()) {
+			try {
+				kernel.fill(NO_ROWS, 0);
+			} finally {
+				kernel.close();
+			}
+			return true;
 		}
 		chunk.prepareCountArrays(outsideNeeded);
 		PackedFtreeContext packed = chunk.packedContext();
@@ -73,6 +84,19 @@ final class LmdbNativePackedFtreeJanino {
 			return true;
 		} finally {
 			kernel.close();
+		}
+	}
+
+	private record InterpretedCount(LmdbNativePackedFtree.Chunk chunk, RowState row, boolean outsideNeeded)
+			implements PackedFtreeKernel {
+		@Override
+		public void bind(KernelContext context) {
+		}
+
+		@Override
+		public int fill(long[] output, int rows) {
+			chunk.computeSubtreeCountsInterpreted(outsideNeeded, row);
+			return 0;
 		}
 	}
 

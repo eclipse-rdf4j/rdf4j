@@ -12,11 +12,19 @@
 
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Planner;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorEnvironment;
 
 /**
@@ -477,6 +485,323 @@ final class LmdbNativeFactorAlgebra {
 		}
 	}
 
+	/** One fresh column whose exact run depends only on an incoming slot. */
+	private record BoundPattern(int key, int output, long predicate, boolean bySubject) {
+		static BoundPattern of(PatternPlan pattern, long bound) {
+			if (!pattern.p.isConstant() || pattern.p.hasSlot() || pattern.c.isConstant() || pattern.c.hasSlot()
+					|| pattern.contexts.isFixed() || pattern.namedContextScope
+					|| pattern.range != null || pattern.statementOrder != null
+					|| !pattern.s.hasSlot() || !pattern.o.hasSlot() || pattern.s.isConstant()
+					|| pattern.o.isConstant()) {
+				return null;
+			}
+			boolean subjectBound = (bound & (1L << pattern.s.slot)) != 0;
+			boolean objectBound = (bound & (1L << pattern.o.slot)) != 0;
+			if (subjectBound == objectBound) {
+				return null;
+			}
+			return new BoundPattern(subjectBound ? pattern.s.slot : pattern.o.slot,
+					subjectBound ? pattern.o.slot : pattern.s.slot, pattern.p.constant, subjectBound);
+		}
+	}
+
+	private static boolean collectBoundPatterns(SlotPlan plan, long mask, List<BoundPattern> into) {
+		if (plan instanceof PatternPlan pattern) {
+			BoundPattern bound = BoundPattern.of(pattern, mask);
+			if (bound == null) {
+				return false;
+			}
+			for (BoundPattern previous : into) {
+				if (previous.output == bound.output) {
+					return false;
+				}
+			}
+			into.add(bound);
+			return true;
+		}
+		if (plan instanceof MultiJoinPlan join && join.filters.length == 0) {
+			for (SlotPlan child : join.children) {
+				if (!collectBoundPatterns(child, mask, into)) {
+					return false;
+				}
+			}
+			return join.children.length != 0;
+		}
+		return plan instanceof JoinPlan join
+				&& collectBoundPatterns(join.left, mask, into) && collectBoundPatterns(join.right, mask, into);
+	}
+
+	private record BoundRun(BoundPattern pattern, NativeAdjacency.BoundRunCursor cursor, BorrowedFactorBatch batch) {
+	}
+
+	/** All bindings observed by a reducer that can consume counted factors. */
+	static long weightedAggregateReads(int[] groups, AggregateSpec[] aggregates) {
+		long reads = 0L;
+		for (int group : groups) {
+			reads |= 1L << group;
+		}
+		for (AggregateSpec spec : aggregates) {
+			if (!spec.reducer.supportsMarginal()) {
+				return -1L;
+			}
+			if (spec.slot >= 0) {
+				reads |= 1L << spec.slot;
+			}
+			if (spec.rowSlots != null) {
+				for (int slot : spec.rowSlots) {
+					reads |= 1L << slot;
+				}
+			}
+		}
+		return reads;
+	}
+
+	static long weightedExtensionReads(ExtensionPlan extension, long reads) {
+		if (reads == -1L) {
+			return reads;
+		}
+		for (CopyBinding copy : extension.copies) {
+			if (!copy.encounterOrderReplaySafe) {
+				return -1L;
+			}
+			// Expansion also reads the old target to check assignment compatibility.
+			reads |= copy.requiredMask() | (1L << copy.targetSlot);
+		}
+		return reads;
+	}
+
+	static boolean canBorrowAggregateRoot(MultiJoinPlan anchor, RowState row, long reads) {
+		return anchor.children.length == 1 && anchor.filters.length == 0
+				&& anchor.children[0] instanceof PatternPlan pattern && LmdbNativePackedFtree.contextFree(pattern)
+				&& (anchor.producedMask() & row.boundMask()) == 0L
+				&& (anchor.producedMask() & reads) != anchor.producedMask()
+				&& LmdbNativePackedFtree.borrowedFactorsEnabled()
+				&& !row.encounterOrderRequired && !row.directLmdbSweep && row.source != null;
+	}
+
+	/** Exact size of a root domain whose hidden endpoint is only needed for its multiplicity. */
+	static long weightedRootKeys(LmdbNativePackedFtree.Plan packed, RowState row, long reads) {
+		if (packed == null || packed.nodes.length != 2 || packed.root.seed == null || !packed.root.seed.variableIsKey
+				|| (reads & packed.variableMask & ~(1L << packed.root.slot)) != 0L) {
+			return -1L;
+		}
+		var seed = packed.root.seed;
+		return row.source.adjacencyKeyDomainCardinality(seed.pattern.p.constant, seed.bySubjectForVariableKey)
+				.orElse(-1L);
+	}
+
+	static LmdbNativeCostQuote aggregateQuote(SlotPlan input, RowState row, int[] groups, AggregateSpec[] aggregates) {
+		LmdbNativeCostQuote ordinary = aggregateMorselQuote(input, row, groups, aggregates);
+		if (!(input instanceof ExtensionPlan) || SlotPlan.requiresPhysicalCells(input)) {
+			return ordinary;
+		}
+
+		long reads = weightedAggregateReads(groups, aggregates);
+		SlotPlan leaf = input;
+		LmdbNativeCostVector perKey = LmdbNativeCostVector.point(Feature.BATCH_ROW, 1D)
+				.plus(LmdbNativeCostVector.point(Feature.SCANNED_ROW, 1D))
+				.plus(LmdbNativeCostVector.point(Feature.GROUP_UPDATE, 1D));
+		while (leaf instanceof ExtensionPlan extension) {
+			reads = weightedExtensionReads(extension, reads);
+			perKey = perKey.plus(NativeScalarCosts.copies(extension.copies));
+			leaf = extension.arg;
+		}
+		MultiJoinPlan anchor;
+		if (leaf instanceof PatternPlan pattern) {
+			anchor = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
+		} else if (leaf instanceof MultiJoinPlan join) {
+			anchor = join;
+		} else {
+			return ordinary;
+		}
+		if (!canBorrowAggregateRoot(anchor, row, reads)) {
+			return ordinary;
+		}
+		var packed = Planner.plan(anchor, row, LmdbNativeAggregateCompiler.slotsOf(anchor.producedMask()));
+		long keys = weightedRootKeys(packed, row, reads);
+		if (keys < 0L) {
+			return ordinary;
+		}
+		// A borrowed run contributes its exact weight without visiting the hidden endpoint. Expressions
+		// and reductions are applied once per root. Keep the full traversal ceiling for a source that
+		// declines to lend a run.
+		LmdbNativeCostVector compact = perKey.scale(keys);
+		LmdbNativeCostVector.Builder streaming = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			streaming.add(feature, 0D, compact.expected(feature),
+					Math.max(compact.high(feature), ordinary.streaming().high(feature)));
+		}
+		return new LmdbNativeCostQuote(LmdbNativeCostVector.point(Feature.OPEN, 1D), streaming.build(),
+				ordinary.outputRows(), false, false);
+	}
+
+	private static LmdbNativeCostQuote aggregateMorselQuote(SlotPlan input, RowState row, int[] groups,
+			AggregateSpec[] aggregates) {
+		long mask = row.boundMask();
+		double outputRows = groups.length == 0 ? 1D : Double.NaN;
+		double updates = LmdbNativeWork.rowsOut(input, row, mask);
+		LmdbNativeCostVector ordinary = LmdbNativeCostVectors.plan(input, row, mask, Feature.BATCH_ROW);
+		SlotPlan left;
+		SlotPlan right;
+		if (input instanceof LeftJoinPlan optional && optional.lexicalProblemSlots == null
+				&& optional.lexicalSharedSlots == null) {
+			left = optional.left;
+			right = optional.right;
+		} else if (input instanceof JoinPlan join) {
+			left = join.left;
+			right = join.right;
+		} else {
+			return LmdbNativeCostQuote.streaming(ordinary.plus(
+					LmdbNativeCostVectors.perRow(Feature.GROUP_UPDATE, updates, row)), outputRows);
+		}
+		long entryMask = mask | SlotPlan.assuredMask(left);
+		List<BoundPattern> patterns = new ArrayList<>();
+		LmdbNativeCostVector startup = LmdbNativeCostVector.zero();
+		if (LmdbNativePackedFtree.borrowedFactorsEnabled() && !row.encounterOrderRequired && !row.directLmdbSweep
+				&& row.source != null && collectBoundPatterns(right, entryMask, patterns)
+				&& patterns.stream()
+						.allMatch(p -> row.source.adjacencyKeyDomainCardinality(p.predicate, p.bySubject)
+								.isPresent())) {
+			startup = LmdbNativeCostVector.point(Feature.OPEN, patterns.size());
+			ordinary = LmdbNativeCostVectors.plan(left, row, mask, Feature.BATCH_ROW)
+					.plus(LmdbNativeCostVectors.perInputRow(Feature.INDEX_SEEK, patterns.size(), left, row, mask))
+					.plus(LmdbNativeCostVectors.perInputRow(Feature.BATCH_ROW, patterns.size(), left, row, mask));
+			if (groups.length == 0 && allWildcardCounts(aggregates)) {
+				updates = LmdbNativeCostVectors.rows(left, row, mask);
+			} else {
+				ordinary = ordinary.plus(LmdbNativeCostVectors.perRow(Feature.DECODED_ROW, updates, row));
+			}
+		} else {
+			ordinary = ordinary.plus(LmdbNativeCostVectors.perInputRow(Feature.BRANCH_OPEN, 1D, left, row, mask));
+		}
+		return new LmdbNativeCostQuote(startup, ordinary.plus(
+				LmdbNativeCostVectors.perRow(Feature.GROUP_UPDATE, updates, row)), outputRows, false, false);
+	}
+
+	private static boolean allWildcardCounts(AggregateSpec[] aggregates) {
+		for (AggregateSpec aggregate : aggregates) {
+			if (!aggregate.isWildcardCount() || aggregate.distinct) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Retains statement runs across a correlated join without retaining any of its keys or result rows. */
+	private static final class BoundPatterns implements LmdbNativeFactorCursor {
+		private final NativeProbe probe;
+		private final BoundRun[] runs;
+		private final FactorEnvironment factors;
+		private boolean ready;
+		private boolean closed;
+
+		private BoundPatterns(RowState row, int size) {
+			this.probe = row.source.newProbe(row.cursorCancellation());
+			this.runs = new BoundRun[size];
+			this.factors = new FactorEnvironment(row.slots.length);
+		}
+
+		static BoundPatterns prepare(SlotPlan plan, RowState row, long mask) throws IOException {
+			if (!LmdbNativePackedFtree.borrowedFactorsEnabled() || row.encounterOrderRequired || row.directLmdbSweep
+					|| mask == 0L || row.source == null || SlotPlan.requiresPhysicalCells(plan)) {
+				return null;
+			}
+			List<BoundPattern> patterns = new ArrayList<>();
+			if (!collectBoundPatterns(plan, mask, patterns)) {
+				return null;
+			}
+			BoundPatterns result = new BoundPatterns(row, patterns.size());
+			try {
+				for (int i = 0; i < patterns.size(); i++) {
+					BoundPattern pattern = patterns.get(i);
+					NativeAdjacency view = result.probe.adjacency(pattern.predicate, pattern.bySubject,
+							row.runtimePlan == null ? null : row.runtimePlan.adjacencyAccessAt("packedBoundRun"));
+					BorrowedFactorBatch.Source source = view == null ? null : view.openFactorSource();
+					if (source == null) {
+						result.close();
+						return null;
+					}
+					try {
+						BorrowedFactorBatch batch = new BorrowedFactorBatch(source, 1);
+						result.runs[i] = new BoundRun(pattern, view.openBoundRunCursor(), batch);
+					} catch (RuntimeException | Error failure) {
+						closeSuppressing(source, failure);
+						throw failure;
+					}
+				}
+				return result;
+			} catch (IOException | RuntimeException | Error failure) {
+				closeSuppressing(result, failure);
+				throw failure;
+			}
+		}
+
+		/** Returns false only when the caller must use another physical source for this input. */
+		boolean bind(RowState row) {
+			factors.clear();
+			ready = false;
+			for (BoundRun run : runs) {
+				BoundPattern pattern = run.pattern;
+				long key = row.slots[pattern.key];
+				if (row.source instanceof SyntheticValueSource synthetic
+						&& synthetic.anySynthetic(key, pattern.predicate, UNKNOWN, UNKNOWN)) {
+					return false;
+				}
+				long count = run.cursor.bind(key);
+				if (count == NativeAdjacency.NOT_COVERED) {
+					return false;
+				}
+				if (count <= 0L) {
+					return true;
+				}
+				run.batch.reset(1);
+				if (!run.cursor.borrow(run.batch, 0)) {
+					return false;
+				}
+				factors.bind(pattern.output, run.batch, 0, 1L << pattern.key);
+			}
+			ready = true;
+			return true;
+		}
+
+		@Override
+		public boolean next() {
+			boolean result = ready;
+			ready = false;
+			return result;
+		}
+
+		@Override
+		public long multiplicity() {
+			return 1L;
+		}
+
+		@Override
+		public FactorEnvironment factors() {
+			return factors;
+		}
+
+		@Override
+		public void close() {
+			if (closed) {
+				return;
+			}
+			closed = true;
+			factors.clear();
+			ready = false;
+			Throwable failure = null;
+			for (int i = runs.length - 1; i >= 0; i--) {
+				BoundRun run = runs[i];
+				if (run != null) {
+					runs[i] = null;
+					failure = KernelRuntime.closeResource(run.batch.source(), failure);
+					failure = KernelRuntime.closeResource(run.cursor, failure);
+				}
+			}
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(probe, failure), null);
+		}
+	}
+
 	/** A grouped inner/left join. The unmatched state is reached only after the complete RHS has been tested. */
 	private static final class Joined implements LmdbNativeFactorCursor {
 		final LmdbNativeFactorCursor left;
@@ -485,6 +810,8 @@ final class LmdbNativeFactorAlgebra {
 		final boolean optional;
 		final FactorEnvironment result;
 		LmdbNativeFactorCursor right;
+		BoundPatterns boundRight;
+		long preparedMask = 0L;
 		long leftWeight;
 		long weight;
 		int rightMark = -1;
@@ -539,7 +866,7 @@ final class LmdbNativeFactorAlgebra {
 					leftWeight = left.multiplicity();
 					matched = false;
 					rightMark = row.mark();
-					right = open(rightPlan, row);
+					right = openRight();
 				}
 			} catch (IOException | RuntimeException | Error failure) {
 				closeSuppressing(this, failure);
@@ -547,11 +874,29 @@ final class LmdbNativeFactorAlgebra {
 			}
 		}
 
+		private LmdbNativeFactorCursor openRight() throws IOException {
+			long mask = row.boundMask() & rightPlan.producedMask();
+			if (mask != preparedMask) {
+				closeBoundRight();
+				preparedMask = mask;
+				boundRight = BoundPatterns.prepare(rightPlan, row, mask);
+			}
+			return boundRight != null && boundRight.bind(row) ? boundRight : open(rightPlan, row);
+		}
+
+		private void closeBoundRight() {
+			BoundPatterns closing = boundRight;
+			boundRight = null;
+			if (closing != null) {
+				closing.close();
+			}
+		}
+
 		private void closeRight() {
 			LmdbNativeFactorCursor closing = right;
 			right = null;
 			try {
-				if (closing != null)
+				if (closing != null && closing != boundRight)
 					closing.close();
 			} finally {
 				if (rightMark >= 0) {
@@ -579,6 +924,15 @@ final class LmdbNativeFactorAlgebra {
 			result.clear();
 			try {
 				closeRight();
+			} catch (RuntimeException | Error failure) {
+				if (boundRight != null) {
+					closeSuppressing(boundRight, failure);
+				}
+				closeSuppressing(left, failure);
+				throw failure;
+			}
+			try {
+				closeBoundRight();
 			} catch (RuntimeException | Error failure) {
 				closeSuppressing(left, failure);
 				throw failure;

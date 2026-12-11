@@ -1714,21 +1714,13 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				return result;
 			}, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
 					prefixPattern.estimateWork(row, row.boundMask()))
-							// a prefix-run scan walks index keys without decoding or interpreting rows (measured 13 ns
-							// per statement) and updates one group per run
-							.withCostQuote(LmdbNativeCostQuote.streaming(
-									LmdbNativeCostVectors.pattern(prefixPattern, row, row.boundMask())
-											.plus(LmdbNativeCostVectors.perRow(
-													LmdbNativeCostVector.Feature.GROUP_UPDATE,
-													groupSlots.length == 0 ? 1D
-															: LmdbNativeCostVectors.rows(prefixPattern, row,
-																	row.boundMask()) / 16D)),
-									groupSlots.length == 0 ? 1D : Double.NaN))
-							// walking index runs never decodes a row, so the row-decoding sequential paths are
-							// dominated by construction (measured 1.5-2.6x faster in every lmdb-only config,
-							// 2026-11-02)
-							.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
-									LmdbNativeAttemptMetrics.PATH_ORDERED_SINGLE_PATTERN_GROUPS)));
+							.withCostQuote(prefixRunQuote(row))
+							// The unfiltered walk answers without decoding rows. A correlated guard can
+							// open its own cursors, so its strategy competes on the work quote.
+							.withDominates(prefixRunFilter == null
+									? Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+											LmdbNativeAttemptMetrics.PATH_ORDERED_SINGLE_PATTERN_GROUPS)
+									: Set.of()));
 		}
 		NativeGroupResultCursor.GroupingPlan encounterOrdered = !typeMatrixOwned
 				&& !NativeGroupResultCursor.allowsReorderedGrouping(this)
@@ -1805,8 +1797,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					}
 				}
 			}
-			arbiter.offer(() -> LmdbNativePackedFtree.proposeParallelAggregate(arg, row, groupSlots, aggregates,
-					this, explainTarget));
+			arbiter.offer(LmdbNativePackedFtree.AGGREGATE_PARALLEL,
+					() -> LmdbNativePackedFtree.proposeParallelAggregate(arg, row, groupSlots, aggregates,
+							this, explainTarget));
 		}
 		if (!typeMatrixOwned && factorized != null) {
 			MultiJoinPlan.OrderedPlan factorizedDerived = factorizedSelection.derived;
@@ -2019,7 +2012,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		boolean ownsInput = exclusive != null && !SlotPlan.requiresPhysicalCells(exclusive);
 		SlotPlan selected = ownsInput ? exclusive : input;
 		boolean orderedInput = LmdbNativePackedAlgebraAggregate.requiresOrderedInput(selected, row, aggregates);
-		arbiter.offer(() -> {
+		arbiter.offer(tag, () -> {
 			LmdbNativeStrategyProposal<List<BindingSet>> proposal = estimatedProposal(
 					() -> LmdbNativePackedFtree.tryEvaluateAggregateSerial(selected, row, groupSlots, aggregates, this,
 							explainTarget),
@@ -2035,12 +2028,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			if (orderedInput) {
 				return proposal.withCostQuote(sequentialQuote(selected, row));
 			}
-			return proposal.withCostQuote(LmdbNativeCostQuote.streaming(
-					LmdbNativeCostVectors
-							.plan(selected, row, row.boundMask(), LmdbNativeCostVector.Feature.GENERATED_ROW)
-							.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
-									LmdbNativeWork.rowsOut(selected, row, row.boundMask()), row)),
-					groupSlots.length == 0 ? 1D : Double.NaN));
+			return proposal
+					.withCostQuote(LmdbNativeFactorAlgebra.aggregateQuote(selected, row, groupSlots, aggregates));
 		});
 	}
 
@@ -2189,8 +2178,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.withParallelReservation(reservation)
 						.withPlanningWork(LmdbNativeKernelExecution.parallelProposalWork(serialPlanning, workers))
 						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(arg, row, true, workers))
-						.withParallelShape(LmdbNativeStaticPrior.ParallelShape.aggregate(arg, row,
-								row.boundMask(), groupSlots)),
+						.withParallelShape(admission.parallelShape(arg, row, groupSlots)),
 				arg, row, tag, workers, admission);
 	}
 
@@ -2232,6 +2220,21 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				groupSlots.length == 0 && havingCondition == null ? 1D : Double.NaN);
 	}
 
+	private LmdbNativeCostQuote prefixRunQuote(RowState row) {
+		long bound = row.boundMask();
+		double rows = LmdbNativeCostVectors.rows(prefixPattern, row, bound);
+		LmdbNativeCostVector streaming = LmdbNativeCostVectors.pattern(prefixPattern, row, bound)
+				.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
+						groupSlots.length == 0 ? 1D : rows / 16D));
+		if (prefixRunFilter != null) {
+			// A run need not decode every statement, but it evaluates its guard once. Until the
+			// cursor proves fewer representatives, the input population is the conservative estimate.
+			streaming = streaming.plus(LmdbNativePlanExecutionProfile.prefixRunGuard(prefixRunFilter,
+					row, bound | prefixPattern.producedMask(), rows));
+		}
+		return LmdbNativeCostQuote.streaming(streaming, groupSlots.length == 0 ? 1D : Double.NaN);
+	}
+
 	/**
 	 * The reduced wildcard aggregate's quote: behind a prefix, the plane probes per prefix row and a group update per
 	 * delivered (node, predicate) pair ({@link LmdbWildcardPredicateBatch#weightedAggregateVector}); the single-pattern
@@ -2270,8 +2273,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			if (!scalar.isZero()) {
 				quote = LmdbNativeStrategyProposal.quote(proposal);
 				if (workers > 0) {
-					LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(
-							input, row, row.boundMask(), groupSlots);
+					LmdbNativeStaticPrior.ParallelShape shape = admission.parallelShape(input, row, groupSlots);
 					scalar = scalar.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, workers));
 				}
 				quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(scalar), quote.outputRows(),
@@ -2312,8 +2314,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (tag.contains("Parallel")) {
 			int workers = quotedWorkers > 0 ? quotedWorkers
 					: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());
-			LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(input, row,
-					boundMask, groupSlots);
+			LmdbNativeStaticPrior.ParallelShape shape = admission.parallelShape(input, row, groupSlots);
 			streaming = streaming.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, workers));
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers))
 					.plus(LmdbNativeStaticPrior.parallelMerge(shape, workers));

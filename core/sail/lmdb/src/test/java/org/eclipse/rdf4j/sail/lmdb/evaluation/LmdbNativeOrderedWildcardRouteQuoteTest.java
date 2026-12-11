@@ -63,7 +63,6 @@ class LmdbNativeOrderedWildcardRouteQuoteTest {
 		set(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "false");
 		set(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, Long.toString(Long.MAX_VALUE));
 		set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
-		set(LmdbNativeKernelInterpreter.WARMUP_PROPERTY, "true");
 		set(LmdbNativeKernelLowering.OUTPUT_MODS_PROPERTY, "true");
 		set(LmdbNativeKernelLowering.SCAN_SOURCES_PROPERTY, "true");
 		set(LmdbNativeKernelIr.RESUMABLE_PROPERTY, "true");

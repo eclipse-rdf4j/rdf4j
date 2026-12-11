@@ -485,7 +485,21 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			LmdbNativeCostVector streaming = typed.quote().streaming();
 			LmdbNativeCostVector startup = typed.startup();
 			double workerStarts = startup.expected(LmdbNativeCostVector.Feature.WORKER_START);
-			if (workerStarts > 0D && workerStarts < 2D) {
+			int grantedWorkers = proposal.parallelWorkers();
+			NativeAggregatePhysicalPlan aggregatePlan = proposal.aggregatePhysicalPlan();
+			if (physical != null && grantedWorkers > 1 && proposal.parallelShape != null && aggregatePlan != null
+					&& aggregatePlan.producer() instanceof NativeAggregateKernelInput input
+					&& input.quotesPartitionedScalarWork() && proposal.parallelShape.partitionable()) {
+				// Keep the physical count across all partitions. Estimate elapsed time from the workers'
+				// critical path and charge the serial setup, result and merge separately.
+				double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, grantedWorkers);
+				startup = startup.plus(LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.WORKER_START,
+						streaming.low(LmdbNativeCostVector.Feature.WORKER_START),
+						streaming.expected(LmdbNativeCostVector.Feature.WORKER_START),
+						streaming.high(LmdbNativeCostVector.Feature.WORKER_START)))
+						.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, grantedWorkers));
+				streaming = partitionedScalarWallWork(streaming, grantedWorkers, speedup);
+			} else if (workerStarts > 0D && workerStarts < 2D) {
 				// the typed estimate books one worker start and divides the streaming work by the worker count; a
 				// parallel strategy starts one worker per task and speeds up by what was measured, not by the count
 				int workers = proposal.parallelWorkers() > 0 ? proposal.parallelWorkers()
@@ -518,6 +532,25 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 				? LmdbNativeCostQuote.estimated(startup, streaming, proposal.estRows)
 				: LmdbNativeCostQuote.ofWork(startup, streaming, proposal.estRows);
 		return finishQuote(proposal, quote, null, estimate);
+	}
+
+	private static LmdbNativeCostVector partitionedScalarWallWork(LmdbNativeCostVector total, int workers,
+			double speedup) {
+		LmdbNativeCostVector.Builder elapsed = LmdbNativeCostVector.builder();
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			switch (feature) {
+			case WORKER_START -> {
+				// Starts were moved to startup.
+			}
+			case OPEN, OUTPUT_MATERIALIZATION ->
+				elapsed.add(feature, total.low(feature), total.expected(feature), total.high(feature));
+			default ->
+				// Perfect balance is a lower bound. Skew can leave one worker with all the work.
+				elapsed.add(feature, total.low(feature) / workers, total.expected(feature) / speedup,
+						total.high(feature));
+			}
+		}
+		return elapsed.build();
 	}
 
 	/** Preserve missing physical work and explicitly owned output facts when entering the selector. */

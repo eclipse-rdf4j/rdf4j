@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.HashSet;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -124,20 +125,23 @@ class LmdbSailStoreOverlayStartupTest {
 			ValueStore values = owner.valueStore();
 			assertThat(values.hasRetiredIds()).as("construction preserves the durable queue").isTrue();
 			assertThat(values.isValueOverlayWarmupInProgress()).as("the readiness gate is still closed").isFalse();
+			var cleanup = owner.asyncValueCleanupCoordinator();
+			var cleanupPasses = new ArrayBlockingQueue<Boolean>(1);
+			cleanup.retryWaitStartedForTest(() -> cleanupPasses.offer(Boolean.TRUE));
 			owner.startBackgroundMaintenanceAfterInitialization();
 			// The scan is not held: async retirement may publish before the warm-up opens it (checked below).
 			releaseScan.countDown();
 			joinPostReadyInitializer();
-			assertThat(owner.asyncValueCleanupCoordinator().awaitEmpty(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(cleanup.awaitEmpty(10, TimeUnit.SECONDS)).isTrue();
 			// awaitEmpty covers queued batches only. The worker's idle passes drain the durable startup retirement and
 			// remove the retired value's mapping, then free its unused record in a later pass. Every committing pass
-			// retires an overlay published before it began, so wait for the whole durable backlog, not the mapping.
+			// retires an overlay published before it began, so wait for the whole durable backlog. Each inspection
+			// briefly reserves the dictionary epoch. Inspect once per pass so the test leaves room for reclamation.
 			long drainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
 			while (values.hasDeferredValueMaintenance() || values.getId(RETIRED) != LmdbValue.UNKNOWN_ID) {
-				assertThat(System.nanoTime())
+				assertThat(cleanupPasses.poll(drainDeadline - System.nanoTime(), TimeUnit.NANOSECONDS))
 						.as("async cleanup must drain the durable retirement, its mapping and its unused record")
-						.isLessThan(drainDeadline);
-				Thread.onSpinWait();
+						.isNotNull();
 			}
 			// A pass retires the overlay after its native commit, inside the owner's publication scope. Joining that
 			// scope orders the last pass's retirement before the overlay is observed below.

@@ -281,11 +281,10 @@ final class LmdbNativeParallelKernelRows {
 			workerKernel = new LmdbNativeKernelIr.Kernel(lowered.kernel.columnCount, lowered.kernel.pipeline,
 					emit.withMods(new OutputMods(mods.orderKeys, mods.descending, mods.valueOrder, widened, 0L)),
 					lowered.kernel.telemetryMode);
-			JaninoKernel probeKernel = kernelFactory.apply(workerKernel);
-			if (probeKernel == null) {
-				return debugDecline(explainTarget, "worker-kernel-pending");
-			}
-			probeKernel.close();
+		}
+		if (!LmdbNativeKernelExecution.prepareWorkerKernels(kernelFactory, workerKernel,
+				workerKernel != lowered.kernel)) {
+			return debugDecline(explainTarget, "worker-kernel-unavailable");
 		}
 		LmdbNativeParallelPipelines.TaskReservation reservation = quotedReservation == null
 				? LmdbNativeParallelPipelines.tryReserveTasks(false, desiredWorkers)

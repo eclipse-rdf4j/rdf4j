@@ -397,8 +397,17 @@ final class LmdbNativePlanExecutionProfile {
 		return LmdbNativeCostVectors.repeated(price(plan, mask, assuredMask), prefixRows, prefixBounds);
 	}
 
+	static LmdbNativeCostVector batchJoin(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan order, RowState row,
+			long boundMask) {
+		return new LmdbNativePlanExecutionProfile(row, Mode.BATCH).multiJoin(plan, order, boundMask, boundMask);
+	}
+
 	private LmdbNativeCostVector multiJoin(MultiJoinPlan multiJoin, long boundMask, long assuredMask) {
-		MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
+		return multiJoin(multiJoin, multiJoin.derivedPlan(boundMask), boundMask, assuredMask);
+	}
+
+	private LmdbNativeCostVector multiJoin(MultiJoinPlan multiJoin, MultiJoinPlan.OrderedPlan ordered,
+			long boundMask, long assuredMask) {
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		double prefixRows = 1D;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
@@ -439,6 +448,12 @@ final class LmdbNativePlanExecutionProfile {
 	private LmdbNativeCostVector filter(NativeBooleanFilter filter, double rows, long mask, long assuredMask) {
 		return perRow(Feature.INTERPRETED_ROW, rows)
 				.plus(LmdbNativeCostVectors.expectationOnly(witness(filter, rows, mask, assuredMask)));
+	}
+
+	static LmdbNativeCostVector prefixRunGuard(NativeBooleanFilter guard, RowState row, long available,
+			double runs) {
+		// This filter runs on the prefix cursor's representative, with its lexical slots already bound.
+		return new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL).filter(guard, runs, available, available);
 	}
 
 	/** The access work an EXISTS witness in {@code filter} does over {@code rows} rows bound by {@code mask}. */

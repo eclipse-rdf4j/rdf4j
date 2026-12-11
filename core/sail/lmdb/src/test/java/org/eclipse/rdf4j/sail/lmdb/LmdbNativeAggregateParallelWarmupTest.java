@@ -57,7 +57,6 @@ public class LmdbNativeAggregateParallelWarmupTest {
 			"rdf4j.lmdb.janinoCodegen.enabled",
 			"rdf4j.lmdb.janinoCodegen.thresholdRows",
 			"rdf4j.lmdb.kernelInterpreter.enabled",
-			"rdf4j.lmdb.kernelInterpreter.warmup",
 			"rdf4j.lmdb.parallel.enabled",
 			"rdf4j.lmdb.parallel.threads",
 			"rdf4j.lmdb.parallel.maxTasks",
@@ -88,7 +87,6 @@ public class LmdbNativeAggregateParallelWarmupTest {
 		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", String.valueOf(Long.MAX_VALUE / 8192));
 		System.setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "true");
-		System.setProperty("rdf4j.lmdb.kernelInterpreter.warmup", "true");
 		// Static ladder decides (irAggregate outranks its rivals once the short-circuits below are off), so the
 		// parallel rung is reached deterministically instead of via learned dispatch.
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "true");
@@ -163,7 +161,7 @@ public class LmdbNativeAggregateParallelWarmupTest {
 		// user-visible proof that interpreter-backed workers ran.
 		assertThat(plan.toString())
 				.as("the parallel rung must engage with interpreter-backed workers while the compile is pending")
-				.contains("irAggregateInterpretedParallel");
+				.contains(PARALLEL_INTERPRETED_RUNG);
 		assertThat(rows(query, PARALLEL_INTERPRETED_RUNG)).containsExactlyElementsOf(genericRows(query));
 	}
 
