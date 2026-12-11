@@ -11,6 +11,7 @@
 
 package org.eclipse.rdf4j.sail.shacl.ast.constraintcomponents;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -127,7 +128,10 @@ public class OrConstraintComponent extends LogicalOperatorConstraintComponent {
 		EffectiveTarget effectiveTarget = getTargetChain().getEffectiveTarget(scope,
 				connectionsGroup.getRdfsSubClassOfReasoner(), stableRandomVariableProvider);
 
-		StringBuilder query = new StringBuilder(effectiveTarget.getQuery(false));
+		List<Variable<Value>> targetVariables = effectiveTarget.getAllTargetVariables();
+		String projection = targetVariables.stream().map(Variable::asSparqlVariable).collect(Collectors.joining(" "));
+
+		List<String> alternativePatterns = new ArrayList<>();
 		Set<Namespace> namespaces = new HashSet<>(getTargetChain().getNamespaces());
 
 		// a focus node violates sh:or if it violates every alternative. The alternatives have the same target chain as
@@ -141,12 +145,20 @@ public class OrConstraintComponent extends LogicalOperatorConstraintComponent {
 				return ValidationQuery.Deactivated.getInstance();
 			}
 
-			query.append("\nFILTER(EXISTS{\n").append(alternativeQuery.getPatternBody()).append("\n})");
+			// Every alternative is a subquery that only projects the target variables. The subqueries are evaluated
+			// independently and joined on the target variables, so that the alternatives are checked for every
+			// focus node. This also holds if the target is a subquery itself, like sh:SPARQLTarget, which a
+			// correlated EXISTS would not take into account.
+			alternativePatterns.add("{ SELECT DISTINCT " + projection + " WHERE {\n" + alternativeQuery.getPatternBody()
+					+ "\n} }");
 			namespaces.addAll(alternativeQuery.getNamespaces());
 		}
 
-		return new ValidationQuery(namespaces, query.toString(), effectiveTarget.getAllTargetVariables(), null,
-				scope, this, null, null);
+		// without any alternative every focus node violates sh:or
+		String query = alternativePatterns.isEmpty() ? effectiveTarget.getQuery(false)
+				: String.join("\n", alternativePatterns);
+
+		return new ValidationQuery(namespaces, query, targetVariables, null, scope, this, null, null);
 	}
 
 	@Override

@@ -145,9 +145,11 @@ public class AndConstraintComponent extends LogicalOperatorConstraintComponent {
 		EffectiveTarget effectiveTarget = getTargetChain().getEffectiveTarget(scope,
 				connectionsGroup.getRdfsSubClassOfReasoner(), stableRandomVariableProvider);
 
-		// one EXISTS for all members, so that a focus node that violates several members is selected only once
-		String query = effectiveTarget.getQuery(false) + "\nFILTER(EXISTS{\n"
-				+ String.join("\nUNION\n", memberPatterns) + "\n})";
+		// The violation patterns of the members already select the focus nodes with the target of the shape, so the
+		// union of them selects all focus nodes that violate any member. A focus node that violates several members is
+		// selected only once because the query selects distinct focus nodes. A correlated EXISTS would not work if
+		// the target is a subquery itself, like sh:SPARQLTarget.
+		String query = String.join("\nUNION\n", memberPatterns);
 
 		return new ValidationQuery(namespaces, query, effectiveTarget.getAllTargetVariables(), null, scope, this,
 				null, null);

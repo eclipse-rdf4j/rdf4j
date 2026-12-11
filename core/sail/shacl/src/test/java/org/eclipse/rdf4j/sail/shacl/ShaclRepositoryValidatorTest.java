@@ -660,6 +660,58 @@ class ShaclRepositoryValidatorTest {
 		assertEquals(Set.of(EX + "withoutName"), focusNodes(new ShaclRepositoryValidator().validate(data, shapes)));
 	}
 
+	// the violation pattern of a member must be checked for every focus node, also if the target of the shape contains
+	// a
+	// subquery like sh:SPARQLTarget does
+
+	@Test
+	void shOrWithSparqlTargetChecksEveryFocusNode() throws IOException {
+		Repository shapes = repositoryWith(
+				PREFIXES + """
+						ex:S a sh:NodeShape ;
+						  sh:target [ a sh:SPARQLTarget ; sh:select "SELECT ?this WHERE { ?this a <http://example.com/ns#Person> }" ] ;
+						  sh:or ( [ sh:class ex:A ] [ sh:class ex:B ] ) .
+						""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "goodA");
+			person(conn, "goodB");
+			person(conn, "bad");
+			conn.add(iri(EX + "goodA"), RDF.TYPE, iri(EX + "A"));
+			conn.add(iri(EX + "goodB"), RDF.TYPE, iri(EX + "B"));
+		}
+
+		assertEquals(Set.of(EX + "bad"), focusNodes(new ShaclRepositoryValidator().validate(data, shapes)));
+	}
+
+	@Test
+	void shAndWithSparqlTargetChecksEveryFocusNode() throws IOException {
+		Repository shapes = repositoryWith(
+				PREFIXES + """
+						ex:S a sh:NodeShape ;
+						  sh:target [ a sh:SPARQLTarget ; sh:select "SELECT ?this WHERE { ?this a <http://example.com/ns#Person> }" ] ;
+						  sh:and ( [ sh:class ex:A ] [ sh:class ex:B ] ) .
+						""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "both");
+			person(conn, "onlyA");
+			person(conn, "onlyB");
+			person(conn, "none");
+			conn.add(iri(EX + "both"), RDF.TYPE, iri(EX + "A"));
+			conn.add(iri(EX + "both"), RDF.TYPE, iri(EX + "B"));
+			conn.add(iri(EX + "onlyA"), RDF.TYPE, iri(EX + "A"));
+			conn.add(iri(EX + "onlyB"), RDF.TYPE, iri(EX + "B"));
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertEquals(Set.of(EX + "onlyA", EX + "onlyB", EX + "none"), focusNodes(report));
+		assertEquals(3, report.getValidationResult().size());
+	}
+
 	private static final String EX = "http://example.com/ns#";
 
 	private static void person(RepositoryConnection conn, String name, String... properties) {
