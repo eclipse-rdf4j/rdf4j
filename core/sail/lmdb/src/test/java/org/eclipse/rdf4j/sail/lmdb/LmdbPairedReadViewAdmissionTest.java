@@ -66,12 +66,16 @@ class LmdbPairedReadViewAdmissionTest {
 	private static final IRI SUBJECT = VF.createIRI("urn:paired:subject");
 	private static final IRI PREDICATE = VF.createIRI("urn:paired:predicate");
 	private static final int DICTIONARY_ROWS = 4_096;
+	private static final IRI DICTIONARY_MEMBER = VF.createIRI("urn:dictionary-reader:member");
+	private static final IRI DICTIONARY_GROUP = VF.createIRI("urn:dictionary-reader:group");
 	private static final String DICTIONARY_QUERY = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + PREDICATE
-			+ "> ?v FILTER REGEX(?v, \"n.edle\") }";
+			+ "> ?v . ?s <" + DICTIONARY_MEMBER + "> <" + DICTIONARY_GROUP + "> . FILTER REGEX(?v, \"n.edle\") }";
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(strings = { "irAggregateParallelInterpreted", "packedFtreeAggregate(parallel)" })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
 	@Timeout(value = 60, unit = TimeUnit.SECONDS)
-	void parallelRegexWorkersReuseDictionaryReaderAdmission(@TempDir File dataDir) throws Exception {
+	void parallelRegexWorkersReuseDictionaryReaderAdmission(String strategy, @TempDir File dataDir) throws Exception {
 		var store = dictionaryStore(dataDir);
 		var repository = new SailRepository(store);
 		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
@@ -84,7 +88,7 @@ class LmdbPairedReadViewAdmissionTest {
 				}
 			});
 			try {
-				assertEquals(DICTIONARY_ROWS, dictionaryCount(reader, "irAggregateParallelInterpreted"));
+				assertEquals(DICTIONARY_ROWS, dictionaryCount(reader, strategy));
 				assertTrue(admissions.get() > 0, "workers must open real dictionary readers");
 				assertTrue(admissions.get() < DICTIONARY_ROWS / 8,
 						"worker dictionary admissions must be amortized, actual: " + admissions.get());
@@ -97,7 +101,8 @@ class LmdbPairedReadViewAdmissionTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "irAggregateParallel", "irAggregateParallelInterpreted" })
+	@ValueSource(strings = { "irAggregateParallel", "irAggregateParallelInterpreted",
+			"packedFtreeAggregate(parallel)" })
 	@ResourceLock(Resources.SYSTEM_PROPERTIES)
 	@Timeout(value = 90, unit = TimeUnit.SECONDS)
 	void parallelDictionaryReaderPreservesItsSnapshotAcrossConcurrentWrites(String strategy, @TempDir File dataDir)
@@ -122,6 +127,8 @@ class LmdbPairedReadViewAdmissionTest {
 							VF.createLiteral("new needle label published while the query executes"));
 					connection.add(dictionarySubject(DICTIONARY_ROWS + 1), PREDICATE,
 							VF.createLiteral("another new needle label published while the query executes"));
+					connection.add(dictionarySubject(DICTIONARY_ROWS), DICTIONARY_MEMBER, DICTIONARY_GROUP);
+					connection.add(dictionarySubject(DICTIONARY_ROWS + 1), DICTIONARY_MEMBER, DICTIONARY_GROUP);
 					staged.countDown();
 					assertTrue(mayCommit.await(20, TimeUnit.SECONDS));
 					committing.countDown();
@@ -180,6 +187,7 @@ class LmdbPairedReadViewAdmissionTest {
 		for (int i = 0; i < DICTIONARY_ROWS; i++) {
 			connection.add(dictionarySubject(i), PREDICATE,
 					VF.createLiteral("a non-inlined needle label unique to row " + i));
+			connection.add(dictionarySubject(i), DICTIONARY_MEMBER, DICTIONARY_GROUP);
 		}
 		connection.commit();
 		assertTrue(store.awaitIndexRebuild(15, TimeUnit.SECONDS));

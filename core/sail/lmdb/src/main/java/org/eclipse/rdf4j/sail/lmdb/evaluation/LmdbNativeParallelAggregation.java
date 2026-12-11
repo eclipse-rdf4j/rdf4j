@@ -156,8 +156,7 @@ final class LmdbNativeParallelAggregation {
 		long boundMask = row.boundMask();
 		LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(plan, row,
 				boundMask, it.groupSlots);
-		LmdbNativeCostVector streaming = LmdbNativeCostVectors
-				.chain(derived.order, derived.order.length, row, boundMask, LmdbNativeCostVector.Feature.BATCH_ROW)
+		LmdbNativeCostVector streaming = LmdbNativePlanExecutionProfile.batchJoin(plan, derived, row, boundMask)
 				.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
 						LmdbNativeWork.rowsOut(plan, row, boundMask), row))
 				.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, threads));

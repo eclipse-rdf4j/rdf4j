@@ -19,6 +19,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -289,8 +290,7 @@ final class LmdbNativeKernelExecution {
 			var pipeline = lowered.kernel.pipeline;
 			int adjacency = LmdbNativeKernelPartitions.partitionableRootAdjacency(pipeline);
 			if (adjacency >= 0 && row.source != null) {
-				var request = lowered.bindings.adjacencies[adjacency];
-				var keys = row.source.adjacencyKeyDomainCardinality(request.predicate, request.bySubject);
+				var keys = adjacencyRootKeys(row, adjacency);
 				return new LmdbNativeStaticPrior.ParallelShape(true,
 						keys.isPresent() ? keys.getAsLong() : shape.rootRows(), true, shape.groups(), shape.rowsOut());
 			}
@@ -311,7 +311,18 @@ final class LmdbNativeKernelExecution {
 					|| lowered.kernel.requirements.nodeDomainIntersections > 0) {
 				return true;
 			}
-			return LmdbNativeParallelKernelAggregate.meetsWorkThreshold(input.estimate(row));
+			double work = input.estimate(row);
+			int root = LmdbNativeKernelPartitions.partitionableRootAdjacency(lowered.kernel.pipeline);
+			if (root >= 0 && row.source != null) {
+				work = LmdbNativeParallelKernelAggregate.adjacencyRootWork(work,
+						adjacencyRootKeys(row, root).orElse(-1L));
+			}
+			return LmdbNativeParallelKernelAggregate.meetsWorkThreshold(work);
+		}
+
+		private OptionalLong adjacencyRootKeys(RowState row, int adjacency) {
+			var request = lowered.bindings.adjacencies[adjacency];
+			return row.source.adjacencyKeyDomainCardinality(request.predicate, request.bySubject);
 		}
 
 		NativeAggregatePhysicalPlan physicalPlan(SlotPlan input, RowState row, boolean parallel) {
@@ -326,7 +337,8 @@ final class LmdbNativeKernelExecution {
 			}
 			LmdbNativeKernelIr.Node producer = lowered.kernel.pipeline.getFirst();
 			boolean barePattern = input instanceof PatternPlan && lowered.kernel.pipeline.size() == 1;
-			if (!barePattern && !NativeAggregateKernelInput.canQuoteRootFilters(lowered, producer, parallel)) {
+			if (!barePattern && !NativeAggregateKernelInput.canQuoteRootProgram(lowered, producer, parallel)
+					&& !NativeAggregateKernelInput.canQuoteAdjacencyCount(lowered, producer, parallel)) {
 				return null;
 			}
 			if (!(producer instanceof LmdbNativeKernelIr.ScanQuad)

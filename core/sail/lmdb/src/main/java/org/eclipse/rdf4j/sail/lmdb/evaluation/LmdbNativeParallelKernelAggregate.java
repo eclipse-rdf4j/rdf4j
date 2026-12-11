@@ -148,6 +148,11 @@ final class LmdbNativeParallelKernelAggregate {
 		return !"false".equals(System.getProperty(ENABLED_PROPERTY));
 	}
 
+	/** A partitioned adjacency still visits its root keys even when few reach the reducer. */
+	static double adjacencyRootWork(double inputEstimate, long rootKeys) {
+		return rootKeys >= 0L && !(inputEstimate >= rootKeys) ? rootKeys : inputEstimate;
+	}
+
 	/** Shared admission threshold for ordinary aggregate producers; type matrices use their own physical gate. */
 	static boolean meetsWorkThreshold(double estimatedWork) {
 		return estimatedWork >= LmdbNativeParallelPipelines.minimumWorkEstimate()
@@ -373,6 +378,9 @@ final class LmdbNativeParallelKernelAggregate {
 		double totalWork = rootNodeDomainIntersection >= 0
 				? queryNodeDomainIntersections[rootNodeDomainIntersection].estimatedWork()
 				: arg.estimate(row);
+		if (rootAdjacency >= 0) {
+			totalWork = adjacencyRootWork(totalWork, queryViews[rootAdjacency].keyCount());
+		}
 		if (!meetsWorkThreshold(totalWork)) {
 			return debugDecline(explainTarget, "below-threshold");
 		}

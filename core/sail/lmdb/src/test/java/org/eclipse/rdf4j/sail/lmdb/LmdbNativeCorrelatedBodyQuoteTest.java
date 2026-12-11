@@ -118,6 +118,50 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 			+ "}";
 
 	@Test
+	void prefixRunAggregateQuotesTheCorrelatedGuardItExecutes() {
+		String query = "PREFIX ex: <" + EX + "> SELECT (COUNT(*) AS ?count) WHERE { "
+				+ "?enc ex:hasCondition ?condition . "
+				+ "FILTER EXISTS { ?enc ex:hasObservation ?obs . ?obs ex:value ?value } }";
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			var candidate = conn.prepareTupleQuery(query);
+			GenericPlanNode plan = candidate.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(NativeProposalFeatures.offering(plan, "prefixRunGroups")
+					.get("prefixRunGroups")
+					.getOrDefault("BRANCH_OPEN", 0D)).isGreaterThan(0D);
+			try (var results = candidate.evaluate()) {
+				assertThat(results.next().getValue("count").stringValue()).isEqualTo("3000");
+				assertThat(results.hasNext()).isFalse();
+			}
+		}
+	}
+
+	@Test
+	void parallelBatchAggregatePricesTheCorrelatedGuardAtItsJoinDepth() {
+		String query = "PREFIX ex: <" + EX + "> SELECT (COUNT(*) AS ?count) WHERE { "
+				+ "?enc ex:hasCondition ?condition ; a ex:Encounter . "
+				+ "FILTER EXISTS { ?enc ex:hasObservation ?obs . ?obs ex:value ?value } }";
+		String property = "rdf4j.lmdb.parallel.threads";
+		String previous = System.setProperty(property, "4");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			var candidate = conn.prepareTupleQuery(query);
+			GenericPlanNode plan = candidate.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(NativeProposalFeatures.offering(plan, "parallelAggregation")
+					.get("parallelAggregation")
+					.getOrDefault("BRANCH_OPEN", 0D)).isGreaterThan(0D);
+			try (var result = candidate.evaluate()) {
+				assertThat(result.next().getValue("count").stringValue()).isEqualTo("3000");
+				assertThat(result.hasNext()).isFalse();
+			}
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	@Test
 	public void theSequentialMinusBodyIsPricedPerRowAndAboveTheKernelWitness() {
 		GenericPlanNode plan;
 		try (SailRepositoryConnection conn = repository.getConnection()) {

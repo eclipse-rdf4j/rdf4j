@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -248,6 +250,37 @@ class LmdbNativePackedMorselsTest {
 					var parallel = LmdbNativePackedMorsels.tryRows(optional, row, new int[] { 0, 1, 2 }, false, null,
 							capacity.reservation())) {
 				assertFalse(parallel.next(), "a worker must implement the same lexical difference as the serial plan");
+			}
+		}
+	}
+
+	@Test
+	void exhaustedTaskBudgetDeclinesBothPackedMorselQuotes() throws Exception {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "q", 2), null);
+			layout.freeze(List.of("s", "p", "q"));
+			var base = EmptyBindingSet.getInstance();
+			var row = new RowState(source, layout, base);
+			assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, base, source, layout));
+			var optional = new LeftJoinPlan(pattern(source, "u", 1), pattern(source, "q", 2), null, false,
+					new int[] { 2 });
+			int[] groups = {};
+			var aggregates = new AggregateSpec[] {
+					new AggregateSpec("n", -1, LmdbNativeAggregateCompiler.UNKNOWN, false, AggKind.COUNT) };
+			try {
+				try (var rows = LmdbNativePackedMorsels.quoteCapacity(optional, row);
+						var grouped = LmdbNativePackedMorsels.quoteCapacity(optional, row, groups, aggregates)) {
+					assertNotNull(rows);
+					assertNotNull(grouped);
+				}
+				try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(false, 4)) {
+					assertNotNull(tasks);
+					assertNull(LmdbNativePackedMorsels.quoteCapacity(optional, row));
+					assertNull(LmdbNativePackedMorsels.quoteCapacity(optional, row, groups, aggregates));
+				}
+			} finally {
+				row.memoryScope.close();
 			}
 		}
 	}
