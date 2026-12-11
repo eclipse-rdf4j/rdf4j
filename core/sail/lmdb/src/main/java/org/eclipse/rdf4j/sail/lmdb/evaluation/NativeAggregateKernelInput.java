@@ -336,7 +336,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				.add(SCANNED_ROW, roots, quads, quads);
 		List<Node> nodes = lowered.kernel.pipeline;
 		AccessRows output = adjacencyWork(nodes.subList(1, nodes.size()), new AccessRows(roots, quads, quads),
-				row, scope, operations);
+				compiledFoldedTail(), row, scope, operations);
 		if (output == null) {
 			return null;
 		}
@@ -345,11 +345,28 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				output.high, operations.build()), 1, output.low, output.expected, output.high);
 	}
 
-	private AccessRows adjacencyWork(List<Node> nodes, AccessRows rows, RowState row,
+	private Node compiledFoldedTail() {
+		var kernel = lowered.kernel;
+		int tail = kernel.vectorTailIndex;
+		if (interpreted || tail < 0 || tail != kernel.pipeline.size() - 1) {
+			return null;
+		}
+		Node producer = kernel.pipeline.get(tail);
+		int valueColumn = switch (producer) {
+		case Probe probe -> probe.ctxActive() ? -1 : probe.valueCol;
+		case LeftProbe optional -> optional.valueCol;
+		default -> -1;
+		};
+		return valueColumn >= 0 && LmdbNativeProducerSchedule.vectorCountSemantics(kernel, tail, valueColumn)
+				? producer
+				: null;
+	}
+
+	private AccessRows adjacencyWork(List<Node> nodes, AccessRows rows, Node foldedTail, RowState row,
 			NativeLmdbQuerySource.NativeProbe scope, LmdbNativeCostVector.Builder operations) throws IOException {
 		for (Node node : nodes) {
 			if (node instanceof LeftGroup group) {
-				AccessRows matched = adjacencyWork(group.arm, rows, row, scope, operations);
+				AccessRows matched = adjacencyWork(group.arm, rows, null, row, scope, operations);
 				if (matched == null) {
 					return null;
 				}
@@ -376,8 +393,17 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			double meanRun = keys.getAsLong() == 0L ? 0D : (double) planeQuads / keys.getAsLong();
 			AccessRows matched = new AccessRows(0D, multiply(rows.expected, meanRun),
 					LmdbNativeCostVector.upperMultiply(rows.high, planeQuads));
-			operations.add(SCANNED_ROW, 0D, matched.expected, matched.high);
-			rows = node instanceof LeftProbe ? rows.optional(matched) : matched;
+			AccessRows expanded = node instanceof LeftProbe ? rows.optional(matched) : matched;
+			if (node == foldedTail) {
+				// The compiled terminal takes the run's size directly. An empty OPTIONAL arm still contributes
+				// one null-extension. Keep the expanded ceiling for the scalar fallback.
+				operations.add(SCANNED_ROW, 0D, 0D, matched.high);
+				double updates = node instanceof LeftProbe ? rows.expected : Math.min(rows.expected, expanded.expected);
+				rows = new AccessRows(expanded.low, updates, expanded.high);
+			} else {
+				operations.add(SCANNED_ROW, 0D, matched.expected, matched.high);
+				rows = expanded;
+			}
 		}
 		return rows;
 	}
