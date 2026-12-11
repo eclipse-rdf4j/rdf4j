@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Fused Janino aggregation kernel (plan: plans/lmdb-native-engine/17-janino-whole-stage-codegen.md, M4). Recognizes
@@ -107,12 +108,7 @@ final class LmdbNativeJaninoAggregate {
 			PLANNED.incrementAndGet();
 		}
 		return new LmdbNativeStrategyProposal<>(() -> {
-			List<BindingSet> result = evaluate(shape, row, emitter);
-			if (result != null) {
-				LmdbNativeExplain.recordExecutionPath(explainTarget,
-						LmdbNativeAttemptMetrics.PATH_JANINO_AGGREGATE);
-			}
-			return result;
+			return evaluate(shape, row, emitter, explainTarget);
 		}, estimatedWork(shape.estimatedWork), LmdbNativeAttemptMetrics.PATH_JANINO_AGGREGATE, () -> {
 		}).withCostQuote(LmdbNativeCostQuote.streaming(
 				// the compiled aggregate walks the join as a generated-row chain and updates one group per row;
@@ -123,16 +119,15 @@ final class LmdbNativeJaninoAggregate {
 				groupSlots.length == 0 ? 1D : Double.NaN));
 	}
 
-	private static List<BindingSet> evaluate(Recognized shape, RowState row, NativeGroupIteration emitter) {
-		NativeLmdbQuerySource.NativeProbe probe = null;
-		try {
-			probe = row.source.newProbe(row.cursorCancellation());
+	private static List<BindingSet> evaluate(Recognized shape, RowState row, NativeGroupIteration emitter,
+			TupleExpr explainTarget) {
+		boolean executionStarted = false;
+		try (var probe = row.source.newProbe(row.cursorCancellation())) {
 			NativeLmdbQuerySource.NativeAdjacency producer = probe.adjacency(shape.producerPredicate,
 					shape.producerBySubject);
 			if (producer == null || !producer.runsNeighborOrdered()) {
 				decline(producer == null ? "producer adjacency missing" : "producer runs not neighbor-ordered");
 				DECLINED.incrementAndGet();
-				probe.close();
 				return null;
 			}
 			NativeLmdbQuerySource.NativeAdjacency[] adjacencies = new NativeLmdbQuerySource.NativeAdjacency[1
@@ -144,45 +139,158 @@ final class LmdbNativeJaninoAggregate {
 				if (adjacency == null) {
 					decline("witness adjacency missing for step " + i);
 					DECLINED.incrementAndGet();
-					probe.close();
 					return null;
 				}
 				adjacencies[1 + i] = adjacency;
 			}
 			long opens = SHAPE_OPENS.increment(shape.shapeKey);
-			JaninoKernel kernel = LmdbNativeJaninoCodegen.kernel(shape.shapeKey,
-					shape.className, () -> emitSource(shape), opens * ROWS_PER_OPEN_ESTIMATE);
+			String compiledRoute = LmdbNativeAttemptMetrics.PATH_JANINO_AGGREGATE;
+			var attempt = LmdbNativeJaninoCodegen.kernelAttempt(shape.shapeKey, shape.className,
+					() -> emitSource(shape), opens * ROWS_PER_OPEN_ESTIMATE, compiledRoute,
+					() -> new InterpretedWitness(shape));
+			JaninoKernel kernel = attempt.kernel();
+			if (attempt.declineReason() != null) {
+				LmdbNativeAttemptMetrics.recordDecline(explainTarget, compiledRoute, attempt.declineReason());
+			}
 			if (kernel == null) {
-				probe.close();
 				return null;
 			}
 
-			OPENED.incrementAndGet();
+			String route = attempt.interpreted() ? LmdbNativeAttemptMetrics.PATH_JANINO_AGGREGATE_INTERPRETED
+					: compiledRoute;
+			executionStarted = true;
 			try {
 				LmdbNativeJaninoCodegen.bind(kernel, new KernelContext(adjacencies, shape.constants(), new long[0],
 						new long[][] { shape.domain })
-								.withCancellation(LmdbNativeProbeDeadline.currentKernelCancellation()),
-						"legacyAggregate");
+								.withCancellation(LmdbNativeProbeDeadline.currentKernelCancellation(row.cancellation)),
+						route);
 				List<BindingSet> results = new ArrayList<>();
 				long[] buffer = new long[2 * 64];
 				int rows;
-				while ((rows = LmdbNativeJaninoCodegen.fill(kernel, buffer, 64, "legacyAggregate")) > 0) {
+				while ((rows = LmdbNativeJaninoCodegen.fill(kernel, buffer, 64, route)) > 0) {
 					for (int i = 0; i < rows; i++) {
 						results.add(emitter.kernelGroupRow(buffer[i * 2], buffer[i * 2 + 1]));
 					}
 				}
+				if (attempt.interpreted()) {
+					LmdbNativeDispatchLoop.servedByInterpreter(compiledRoute, route, attempt.declineReason());
+				} else {
+					OPENED.incrementAndGet();
+				}
+				LmdbNativeExplain.recordExecutionPath(explainTarget, route);
 				return results;
 			} finally {
 				kernel.close();
-				probe.close();
 			}
 		} catch (RuntimeException | IOException problem) {
 			LmdbNativeJaninoCodegen.rethrowValidationFailure(problem);
-			if (probe != null) {
-				probe.close();
+			if (executionStarted && problem instanceof RuntimeException failure) {
+				throw failure;
 			}
 			DECLINED.incrementAndGet();
 			return null;
+		}
+	}
+
+	private static final class InterpretedWitness implements JaninoKernel {
+		private final Recognized shape;
+		private final long[] witnesses;
+		private KernelContext context;
+		private int groupIndex;
+		private int ticks;
+
+		InterpretedWitness(Recognized shape) {
+			this.shape = shape;
+			this.witnesses = new long[shape.witnessColumns];
+		}
+
+		@Override
+		public void bind(KernelContext context) {
+			this.context = context;
+		}
+
+		@Override
+		public int fill(long[] buffer, int maxRows) {
+			int rows = 0;
+			long[] domain = context.keyDomains[0];
+			while (rows < maxRows && groupIndex < domain.length) {
+				poll();
+				long group = domain[groupIndex++];
+				var producer = context.adjacencies[0];
+				long run = producer.find(group);
+				if (run <= 0L) {
+					continue;
+				}
+				long count = 0L;
+				long previous = 0L;
+				for (long i = 0, size = producer.size(run); i < size; i++) {
+					poll();
+					long value = producer.neighborAt(run, i);
+					if ((i == 0L || value != previous) && guardsPass(-1, group, value) && witness(0, group, value)) {
+						count++;
+					}
+					previous = value;
+				}
+				if (count != 0L) {
+					buffer[rows * 2] = group;
+					buffer[rows * 2 + 1] = count;
+					rows++;
+				}
+			}
+			return rows;
+		}
+
+		private boolean witness(int depth, long group, long value) {
+			if (depth == shape.witness.size()) {
+				return true;
+			}
+			WitnessStep step = shape.witness.get(depth);
+			var adjacency = context.adjacencies[depth + 1];
+			long run = adjacency.find(valueOf(step.key, group, value));
+			if (run <= 0L) {
+				return false;
+			}
+			long target = step.kind == WitnessStep.CLOSE ? valueOf(step.target, group, value) : 0L;
+			for (long i = 0, size = adjacency.size(run); i < size; i++) {
+				poll();
+				long neighbor = adjacency.neighborAt(run, i);
+				if (step.kind == WitnessStep.FORWARD) {
+					witnesses[step.column] = neighbor;
+				} else if (neighbor != target) {
+					continue;
+				}
+				if (guardsPass(depth, group, value) && witness(depth + 1, group, value)) {
+					return true;
+				}
+				if (step.kind == WitnessStep.CLOSE) {
+					return false;
+				}
+			}
+			return false;
+		}
+
+		private boolean guardsPass(int depth, long group, long value) {
+			for (Guard guard : shape.guards) {
+				if (guard.depth == depth && valueOf(guard.left, group, value) == valueOf(guard.right, group, value)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private long valueOf(Op op, long group, long value) {
+			return switch (op.kind) {
+			case Op.GROUP -> group;
+			case Op.X -> value;
+			case Op.WITNESS -> witnesses[op.index];
+			default -> context.constants[op.index];
+			};
+		}
+
+		private void poll() {
+			if ((ticks++ & 1023) == 0) {
+				KernelRuntime.checkCancelled(context.cancellation);
+			}
 		}
 	}
 

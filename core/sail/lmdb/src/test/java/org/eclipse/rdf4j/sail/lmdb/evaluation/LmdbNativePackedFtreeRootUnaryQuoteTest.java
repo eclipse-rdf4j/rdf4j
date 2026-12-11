@@ -33,7 +33,7 @@ class LmdbNativePackedFtreeRootUnaryQuoteTest {
 		NativeLmdbQuerySource source = source(true);
 		LmdbNativeCostVector baseline = quote(source, false).total();
 		LmdbNativeCostVector constrained = quote(source, true).total();
-		assertThat(constrained.expected(Feature.INDEX_SEEK) - baseline.expected(Feature.INDEX_SEEK))
+		assertThat(constrained.expected(Feature.MEMBERSHIP_TEST) - baseline.expected(Feature.MEMBERSHIP_TEST))
 				.isEqualTo(500D);
 		assertThat(constrained.expected(Feature.SCANNED_ROW) - baseline.expected(Feature.SCANNED_ROW))
 				.isEqualTo(500D);
@@ -55,7 +55,41 @@ class LmdbNativePackedFtreeRootUnaryQuoteTest {
 		LmdbNativeCostQuote quote = quote(source(true), false);
 		// One seed seek, then the two child relations are each bound once per root lane. The seed relation's
 		// membership and multiplicity are already carried by RunRootProducer and must not be charged again.
-		assertThat(quote.total().expected(Feature.INDEX_SEEK)).isEqualTo(1D + 2D * 500D);
+		assertThat(quote.total().expected(Feature.MEMBERSHIP_TEST)).isEqualTo(2D * 500D);
+		assertThat(quote.total().expected(Feature.BRANCH_OPEN)).isZero();
+	}
+
+	@Test
+	void adjacencyRunBindingsUseMembershipWorkInsteadOfStoreCursorSeeks() {
+		LmdbNativeCostVector work = quote(source(true), false).total();
+		assertThat(work.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(2D * 500D);
+		assertThat(work.expected(Feature.INDEX_SEEK)).isEqualTo(1D);
+	}
+
+	@Test
+	void parallelMorselsChooseASplittableRootOfAMultiEdgeTree() {
+		StatsSource source = new StatsSource(60_000L)
+				.predicate(1L, 1D, 30_000L)
+				.predicate(2L, 1D, 30_000L)
+				.predicateByObject(1L, 30_000D, 1L)
+				.predicateByObject(2L, 30_000D, 1L)
+				.adjacencyServed(true);
+		RowState row = row(source);
+		try {
+			MultiJoinPlan join = new MultiJoinPlan(
+					new PatternPlan[] { edge(0, 1L, 1, 30_000D), edge(0, 2L, 2, 30_000D) },
+					new MaskedFilter[0]);
+			int[] outputs = new int[0];
+			var serial = LmdbNativePackedFtree.Planner.plan(join, row, outputs);
+			assertThat(serial).isNotNull();
+			assertThat(LmdbNativePackedFtreeQuote.rootCount(serial, row)).isEqualTo(1D);
+			var parallel = LmdbNativePackedFtree.Planner.planForMorsels(join, row, outputs, 4_000L);
+			assertThat(parallel).isNotNull();
+			assertThat(parallel.root.slot).isZero();
+			assertThat(LmdbNativePackedFtreeQuote.rootCount(parallel, row)).isEqualTo(30_000D);
+		} finally {
+			row.memoryScope.close();
+		}
 	}
 
 	private static NativeLmdbQuerySource source(boolean extraUnaryServed) {

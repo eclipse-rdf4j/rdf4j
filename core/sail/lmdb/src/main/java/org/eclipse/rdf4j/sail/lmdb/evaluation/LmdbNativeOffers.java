@@ -64,6 +64,7 @@ final class LmdbNativeOffers<T> extends LmdbNativeCandidateOffers<T> {
 	}
 
 	/** Offers a proposal under the strategy id it will carry, so a decline is reported under that id. */
+	@Override
 	LmdbNativeOffers<T> offer(String id, LmdbNativeCandidateOffers.Proposer<T> proposer) {
 		strategies.add(strategy(id == null ? "offer#" + (++anonymous) : id, proposer, false));
 		return this;

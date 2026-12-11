@@ -68,7 +68,7 @@ record LmdbPackedMorselPrice(List<RootPopulation> populations, LmdbNativeCostQuo
 		var populations = new ArrayList<RootPopulation>(scans.length);
 		var startup = LmdbNativeCostVector.zero();
 		var streaming = LmdbNativeCostVector.zero();
-		var work = new LmdbNativePackedMorsels.PartitionWork(0d, 0d);
+		var work = new LmdbNativePackedMorsels.PartitionWork(0d, 0d, false, null);
 		for (int i = 0; i < scans.length; i++) {
 			var branch = new MultiJoinPlan(new SlotPlan[] { scans[i] }, new MaskedFilter[0]);
 			var plan = LmdbNativePackedFtree.Planner.plan(branch, row,
@@ -87,8 +87,8 @@ record LmdbPackedMorselPrice(List<RootPopulation> populations, LmdbNativeCostQuo
 				return null;
 			}
 			populations.add(RootPopulation.of(plan, roots));
-			work = work
-					.plus(new LmdbNativePackedMorsels.PartitionWork(roots, Math.ceil(roots / settings.morselRows())));
+			work = work.plus(new LmdbNativePackedMorsels.PartitionWork(roots,
+					Math.ceil(roots / settings.morselRows()), false, null));
 			// The coordinator prepares every root before submitting its workers. Chunks are entirely consumed.
 			startup = startup.plus(quote.startup());
 			var branchWork = quote.streaming();

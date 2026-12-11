@@ -50,7 +50,8 @@ class LmdbNativePackedFtreeQuoteTest {
 		LmdbNativeCostVector quote = LmdbNativePackedFtreeQuote.quote(starPlan(row), row, Site.ROWS, 0L, 27_000D)
 				.total();
 		// the root walks its 3000 adjacency keys; each edge binds once per root lane and copies 3 neighbours
-		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(6_000D);
+		assertThat(quote.expected(Feature.INDEX_SEEK)).isZero();
+		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(6_000D);
 		assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(3_000D + 18_000D);
 		assertThat(quote.expected(Feature.DECODED_ROW)).isZero();
 		// every lane is packed once: 3000 roots + 9000 + 9000 lanes, without an aggregate count pass
@@ -103,8 +104,8 @@ class LmdbNativePackedFtreeQuoteTest {
 		LmdbNativeCostVector quote = LmdbNativePackedFtreeQuote.quote(plan, row, Site.ROWS, 0L, 27D).total();
 		// 3000 roots and 9000 second-level lanes; the closing edge binds once per second-level lane and the
 		// intersection tests each of the 27000 third-level candidates, of which one in a thousand (3 / 3000) survives
-		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(3_000D + 9_000D + 9_000D);
-		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(27_000D);
+		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(9_000D);
+		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(3_000D + 9_000D + 27_000D);
 		assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(3_000D + 9_000D + 27D);
 	}
 
@@ -120,7 +121,7 @@ class LmdbNativePackedFtreeQuoteTest {
 		assertThat(plan.root.slot).isEqualTo(S);
 		LmdbNativeCostVector quote = LmdbNativePackedFtreeQuote.quote(plan, row, Site.ROWS, 0L, 18D).total();
 		// the root's key walk is paid, but only two lanes survive the filter: each edge binds twice, not 3000 times
-		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(4D);
+		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(4D);
 		assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(3_000D + 2D * 2D * 3D);
 	}
 }

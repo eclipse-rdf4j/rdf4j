@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -194,7 +195,8 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 		} else if (join.getRightArg() instanceof Service) {
 			eval = bindings -> new ServiceJoinIterator(leftPrepared.evaluate(bindings),
 					(Service) join.getRightArg(), bindings,
-					strategy, rightPrepared, context.getBlankNodeAllocationScope());
+					strategy, rightPrepared, context.getBlankNodeAllocationScope(),
+					ServiceEvaluationContext.of(context.getDataset()));
 			join.setAlgorithm(ServiceJoinIterator.class.getSimpleName());
 		} else if (candidate != null && (candidate.cost().preferProbes() || requireRestriction && candidate.graph())) {
 			boolean reversed = candidate.reversed();

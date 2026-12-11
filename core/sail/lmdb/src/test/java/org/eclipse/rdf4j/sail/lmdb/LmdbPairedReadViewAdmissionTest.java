@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -37,15 +38,21 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -58,6 +65,149 @@ class LmdbPairedReadViewAdmissionTest {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI SUBJECT = VF.createIRI("urn:paired:subject");
 	private static final IRI PREDICATE = VF.createIRI("urn:paired:predicate");
+	private static final int DICTIONARY_ROWS = 4_096;
+	private static final IRI DICTIONARY_MEMBER = VF.createIRI("urn:dictionary-reader:member");
+	private static final IRI DICTIONARY_GROUP = VF.createIRI("urn:dictionary-reader:group");
+	private static final String DICTIONARY_QUERY = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + PREDICATE
+			+ "> ?v . ?s <" + DICTIONARY_MEMBER + "> <" + DICTIONARY_GROUP + "> . FILTER REGEX(?v, \"n.edle\") }";
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irAggregateParallelInterpreted", "packedFtreeAggregate(parallel)" })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void parallelRegexWorkersReuseDictionaryReaderAdmission(String strategy, @TempDir File dataDir) throws Exception {
+		var store = dictionaryStore(dataDir);
+		var repository = new SailRepository(store);
+		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
+			seedDictionary(writer, store);
+			var dictionary = store.getBackingStore().valueStore().getTxnManager();
+			var admissions = new AtomicInteger();
+			dictionary.setAdmissionObserverForTest(txn -> {
+				if (Thread.currentThread().getName().startsWith("lmdb-native-parallel-")) {
+					admissions.incrementAndGet();
+				}
+			});
+			try {
+				assertEquals(DICTIONARY_ROWS, dictionaryCount(reader, strategy));
+				assertTrue(admissions.get() > 0, "workers must open real dictionary readers");
+				assertTrue(admissions.get() < DICTIONARY_ROWS / 8,
+						"worker dictionary admissions must be amortized, actual: " + admissions.get());
+			} finally {
+				dictionary.setAdmissionObserverForTest(null);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irAggregateParallel", "irAggregateParallelInterpreted",
+			"packedFtreeAggregate(parallel)" })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@Timeout(value = 90, unit = TimeUnit.SECONDS)
+	void parallelDictionaryReaderPreservesItsSnapshotAcrossConcurrentWrites(String strategy, @TempDir File dataDir)
+			throws Exception {
+		String synchronous = "rdf4j.lmdb.janinoCodegen.synchronous";
+		String previousSynchronous = System.getProperty(synchronous);
+		System.setProperty(synchronous, "true");
+		var store = dictionaryStore(dataDir);
+		var repository = new SailRepository(store);
+		try (var seed = repository.getConnection();
+				var reader = repository.getConnection();
+				var executor = Executors.newSingleThreadExecutor()) {
+			seedDictionary(seed, store);
+			var staged = new CountDownLatch(1);
+			var mayCommit = new CountDownLatch(1);
+			var committing = new CountDownLatch(1);
+			var writer = executor.submit(() -> {
+				try (var connection = repository.getConnection()) {
+					connection.begin(IsolationLevels.READ_COMMITTED);
+					connection.remove(dictionarySubject(0), PREDICATE, null);
+					connection.add(dictionarySubject(DICTIONARY_ROWS), PREDICATE,
+							VF.createLiteral("new needle label published while the query executes"));
+					connection.add(dictionarySubject(DICTIONARY_ROWS + 1), PREDICATE,
+							VF.createLiteral("another new needle label published while the query executes"));
+					connection.add(dictionarySubject(DICTIONARY_ROWS), DICTIONARY_MEMBER, DICTIONARY_GROUP);
+					connection.add(dictionarySubject(DICTIONARY_ROWS + 1), DICTIONARY_MEMBER, DICTIONARY_GROUP);
+					staged.countDown();
+					assertTrue(mayCommit.await(20, TimeUnit.SECONDS));
+					committing.countDown();
+					connection.commit();
+				}
+				return null;
+			});
+			var dictionary = store.getBackingStore().valueStore().getTxnManager();
+			var firstWorker = new AtomicBoolean();
+			try {
+				assertTrue(staged.await(20, TimeUnit.SECONDS));
+				dictionary.setAdmissionObserverForTest(txn -> {
+					if (Thread.currentThread().getName().startsWith("lmdb-native-parallel-")
+							&& firstWorker.compareAndSet(false, true)) {
+						mayCommit.countDown();
+						try {
+							assertTrue(committing.await(20, TimeUnit.SECONDS));
+						} catch (InterruptedException interrupted) {
+							Thread.currentThread().interrupt();
+							throw new AssertionError(interrupted);
+						}
+					}
+				});
+				assertEquals(DICTIONARY_ROWS, dictionaryCount(reader, strategy));
+				assertTrue(firstWorker.get(), "the writer must race an admitted worker dictionary reader");
+				writer.get(20, TimeUnit.SECONDS);
+			} finally {
+				mayCommit.countDown();
+				dictionary.setAdmissionObserverForTest(null);
+			}
+			assertTrue(store.awaitDirectAdjacencyReady(20, TimeUnit.SECONDS));
+			assertEquals(DICTIONARY_ROWS + 1, dictionaryCount(reader, strategy));
+			assertTrue(!reader.hasStatement(dictionarySubject(0), PREDICATE, null, false));
+			assertTrue(reader.hasStatement(dictionarySubject(DICTIONARY_ROWS), PREDICATE, null, false));
+		} finally {
+			repository.shutDown();
+			if (previousSynchronous == null) {
+				System.clearProperty(synchronous);
+			} else {
+				System.setProperty(synchronous, previousSynchronous);
+			}
+		}
+	}
+
+	private static LmdbStore dictionaryStore(File dataDir) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setValueOverlayEnabled(false);
+		return new LmdbStore(dataDir, config);
+	}
+
+	private static void seedDictionary(SailRepositoryConnection connection,
+			LmdbStore store) throws IOException, InterruptedException {
+		connection.begin();
+		for (int i = 0; i < DICTIONARY_ROWS; i++) {
+			connection.add(dictionarySubject(i), PREDICATE,
+					VF.createLiteral("a non-inlined needle label unique to row " + i));
+			connection.add(dictionarySubject(i), DICTIONARY_MEMBER, DICTIONARY_GROUP);
+		}
+		connection.commit();
+		assertTrue(store.awaitIndexRebuild(15, TimeUnit.SECONDS));
+		assertTrue(store.awaitDirectAdjacencyReady(15, TimeUnit.SECONDS));
+	}
+
+	private static IRI dictionarySubject(int i) {
+		return VF.createIRI("urn:dictionary-reader:s" + i);
+	}
+
+	private static int dictionaryCount(SailRepositoryConnection connection,
+			String strategy) {
+		SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(DICTIONARY_QUERY);
+		prepared.setForcedLmdbExecutionStrategy(strategy);
+		try (var result = prepared.evaluate()) {
+			int count = Integer.parseInt(result.next().getValue("count").stringValue());
+			assertTrue(!result.hasNext());
+			return count;
+		}
+	}
 
 	@Test
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)

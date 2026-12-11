@@ -93,7 +93,7 @@ final class NativeScalarCosts {
 		return scalar == null ? null : analyze(scalar, true);
 	}
 
-	private static LmdbNativeCostVector expression(NativeScalarPlan scalar) {
+	static LmdbNativeCostVector expression(NativeScalarPlan scalar) {
 		return analyze(scalar, false).features();
 	}
 

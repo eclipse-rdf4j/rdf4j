@@ -17460,6 +17460,11 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			return lease.readView.valueSnapshot().openWorkerDictionaryReader();
+		}
+
+		@Override
 		public Value lazyValue(long id) throws QueryEvaluationException {
 			return lazyValue(id, ValuePosition.NONE);
 		}
