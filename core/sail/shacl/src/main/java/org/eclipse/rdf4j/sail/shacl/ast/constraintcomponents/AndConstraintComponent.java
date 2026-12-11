@@ -119,6 +119,11 @@ public class AndConstraintComponent extends LogicalOperatorConstraintComponent {
 		Set<Namespace> namespaces = new HashSet<>(getTargetChain().getNamespaces());
 
 		for (Shape member : and) {
+			if (member.isAlwaysSatisfied()) {
+				// a member that is deactivated or has no constraints is satisfied by every node
+				continue;
+			}
+
 			ValidationQuery memberQuery = member.generateSparqlValidationQuery(connectionsGroup, validationSettings,
 					false, false, scope);
 
@@ -150,7 +155,7 @@ public class AndConstraintComponent extends LogicalOperatorConstraintComponent {
 
 	@Override
 	public boolean canValidateOnRepository() {
-		return and.stream().allMatch(Shape::canValidateOnRepository);
+		return and.stream().filter(member -> !member.isAlwaysSatisfied()).allMatch(Shape::canValidateOnRepository);
 	}
 
 	@Override

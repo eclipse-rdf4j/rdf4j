@@ -116,6 +116,12 @@ public class OrConstraintComponent extends LogicalOperatorConstraintComponent {
 			throw new ShaclUnsupportedException("sh:or can only be validated with SPARQL on node shapes");
 		}
 
+		if (or.stream().anyMatch(Shape::isAlwaysSatisfied)) {
+			// every node conforms to an alternative that is deactivated or has no constraints, whatever the other
+			// alternatives look like
+			return ValidationQuery.Deactivated.getInstance();
+		}
+
 		StatementMatcher.StableRandomVariableProvider stableRandomVariableProvider = new StatementMatcher.StableRandomVariableProvider();
 
 		EffectiveTarget effectiveTarget = getTargetChain().getEffectiveTarget(scope,
@@ -145,7 +151,7 @@ public class OrConstraintComponent extends LogicalOperatorConstraintComponent {
 
 	@Override
 	public boolean canValidateOnRepository() {
-		return or.stream().allMatch(Shape::canValidateOnRepository);
+		return or.stream().anyMatch(Shape::isAlwaysSatisfied) || or.stream().allMatch(Shape::canValidateOnRepository);
 	}
 
 	@Override

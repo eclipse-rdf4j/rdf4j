@@ -593,6 +593,73 @@ class ShaclRepositoryValidatorTest {
 		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
 	}
 
+	// the members of sh:and and the alternatives of sh:or that are always satisfied (deactivated or without any
+	// constraint) must not prevent the validation of the other constraints, even if the other members contain
+	// constraints that can not be validated on a repository
+
+	@Test
+	void shAndWithUnconstrainedMemberValidatesTheOtherMembers() throws IOException {
+		assertShapeReportsOnlyNodesWithoutName("""
+				sh:and (
+				  []
+				  [ sh:property [ sh:path ex:name ; sh:minCount 1 ] ]
+				) .
+				""");
+	}
+
+	@Test
+	void shAndWithDeactivatedUnsupportedMemberValidatesTheOtherMembers() throws IOException {
+		assertShapeReportsOnlyNodesWithoutName("""
+				sh:and (
+				  [ sh:deactivated true ; sh:property [ sh:path ex:age ; sh:minInclusive 18 ] ]
+				  [ sh:property [ sh:path ex:name ; sh:minCount 1 ] ]
+				) .
+				""");
+	}
+
+	@Test
+	void shOrWithDeactivatedAlternativeDoesNotHideOtherMembersOfShAnd() throws IOException {
+		// the sh:or is always satisfied because of the deactivated alternative, the unsupported alternative in front of
+		// it does not matter
+		assertShapeReportsOnlyNodesWithoutName("""
+				sh:and (
+				  [ sh:or (
+				    [ sh:property [ sh:path ex:age ; sh:minInclusive 18 ] ]
+				    [ sh:deactivated true ; sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				  ) ]
+				  [ sh:property [ sh:path ex:name ; sh:minCount 1 ] ]
+				) .
+				""");
+	}
+
+	@Test
+	void shOrWithUnconstrainedAlternativeDoesNotHideOtherMembersOfShAnd() throws IOException {
+		assertShapeReportsOnlyNodesWithoutName("""
+				sh:and (
+				  [ sh:or (
+				    [ sh:property [ sh:path ex:age ; sh:minInclusive 18 ] ]
+				    []
+				  ) ]
+				  [ sh:property [ sh:path ex:name ; sh:minCount 1 ] ]
+				) .
+				""");
+	}
+
+	private void assertShapeReportsOnlyNodesWithoutName(String constraint) throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				""" + constraint);
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "withoutName");
+			person(conn, "withName", "name");
+		}
+
+		assertEquals(Set.of(EX + "withoutName"), focusNodes(new ShaclRepositoryValidator().validate(data, shapes)));
+	}
+
 	private static final String EX = "http://example.com/ns#";
 
 	private static void person(RepositoryConnection conn, String name, String... properties) {
