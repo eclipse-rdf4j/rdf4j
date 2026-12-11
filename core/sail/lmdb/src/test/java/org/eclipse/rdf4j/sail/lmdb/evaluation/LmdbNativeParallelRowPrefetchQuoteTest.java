@@ -28,6 +28,9 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.stream.LongStream;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedParallelQuoteOwnershipTest.SnapshotSource;
 import org.junit.jupiter.api.Test;
@@ -37,6 +40,104 @@ import org.junit.jupiter.api.parallel.Resources;
 /** Ordinary parallel row admission must price the real page completed before its cursor can return a row. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeParallelRowPrefetchQuoteTest {
+
+	@Test
+	void optionalRowsPriceTheWorkOfTheirPartitionedScan() {
+		try (Fixture settings = new Fixture()) {
+			configureQuoteWorkers(settings);
+			NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+			RowState row = row(source);
+			// A repeated endpoint needs a ScanQuad plus an equality check. The OPTIONAL is downstream.
+			PatternPlan root = edge(0, 1L, 0, 40_000D);
+			SlotPlan optional = new LeftJoinPlan(root, edge(0, 2L, 2, 40_000D));
+			when(source.rootScanPartitionCountUpperBound(-1L, 1L, -1L, -1L, 32))
+					.thenReturn(OptionalLong.of(32L));
+			LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(optional, row, null);
+			assertThat(lowered).isNotNull();
+			assertThat(LmdbNativeKernelPartitions.partitionableRootScan(lowered.kernel.pipeline)).isNotNegative();
+			LmdbNativeDecisionRecord decision = quoteOptional(optional, row);
+			LmdbNativeCostVector serial = features(decision,
+					LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED);
+			LmdbNativeCostVector parallel = features(decision,
+					LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED);
+			assertThat(parallel.expected(Feature.WORKER_START)).isEqualTo(8D);
+			assertThat(parallel.expected(Feature.OUTPUT_MATERIALIZATION))
+					.isEqualTo(serial.expected(Feature.OUTPUT_MATERIALIZATION));
+			assertThat(parallel.expected(Feature.INTERPRETED_ROW))
+					.as("the workers share the scan and its downstream OPTIONAL probes")
+					.isLessThan(serial.expected(Feature.INTERPRETED_ROW));
+		}
+	}
+
+	@Test
+	void orderedOptionalRootScanKeepsSerialProducerCost() {
+		try (Fixture settings = new Fixture()) {
+			configureQuoteWorkers(settings);
+			PatternPlan ordered = edge(0, 1L, 0, 40_000D).withOrder(StatementOrder.S, "spoc");
+			SlotPlan optional = new LeftJoinPlan(ordered, edge(0, 2L, 2, 40_000D));
+			RowState row = row(mock(NativeLmdbQuerySource.class));
+			LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(optional, row, null);
+			int scan = LmdbNativeKernelPartitions.partitionableRootScan(lowered.kernel.pipeline);
+			assertThat(lowered.bindings.scanOrders[scan]).isEqualTo(StatementOrder.S);
+			assertThat(quotedProducerSpeedup(quoteOptional(optional, row))).isEqualTo(1D);
+		}
+	}
+
+	@Test
+	void nestedOptionalQuoteUsesTheLeadingAdjacencyKeyCount() {
+		try (Fixture settings = new Fixture()) {
+			configureQuoteWorkers(settings);
+			NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+			when(source.adjacencyKeyDomainCardinality(1L, true)).thenReturn(OptionalLong.of(10_000L));
+			PatternPlan root = edge(0, 1L, 1, 40_000D);
+			SlotPlan arm = new LeftJoinPlan(edge(1, 2L, 2, 40_000D), edge(2, 3L, 0, 40_000D));
+			SlotPlan optional = new LeftJoinPlan(root, arm);
+			RowState row = row(source);
+			LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(optional, row, null);
+			assertThat(lowered.kernel.resumable).isTrue();
+			int adjacency = LmdbNativeKernelPartitions.partitionableRootAdjacency(lowered.kernel.pipeline);
+			assertThat(lowered.bindings.adjacencies[adjacency].bySubject).isTrue();
+			assertThat(quotedProducerSpeedup(quoteOptional(optional, row))).isCloseTo(2D, within(1e-10));
+		}
+	}
+
+	private static void configureQuoteWorkers(Fixture settings) {
+		settings.set("rdf4j.lmdb.parallel.threads", "8");
+		settings.set("rdf4j.lmdb.parallel.maxTasks", "8");
+	}
+
+	private static double quotedProducerSpeedup(LmdbNativeDecisionRecord decision) {
+		return features(decision, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED)
+				.expected(Feature.INTERPRETED_ROW)
+				/ features(decision, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED)
+						.expected(Feature.INTERPRETED_ROW);
+	}
+
+	private static LmdbNativeDecisionRecord quoteOptional(SlotPlan optional, RowState row) {
+		LmdbNativeEvaluationStrategy strategy = mock(LmdbNativeEvaluationStrategy.class);
+		NativeRowsStep step = new NativeRowsStep(row.source, optional, row.layout,
+				new int[] { 0, 2 }, new String[] { "s", "b" }, false, new int[0], new boolean[0],
+				0L, -1L, false, strategy, null, null, Set.of(), null, null);
+		List<LmdbNativeDecisionRecord> decisions = new ArrayList<>();
+		LmdbNativeDispatchLoop.observeDecisions((decision, label) -> decisions.add(decision));
+		try (var ignored = QueryExplanationContext.enter(Explanation.Level.Optimized)) {
+			step.explainStrategies();
+		} finally {
+			LmdbNativeDispatchLoop.observeDecisions(null);
+			row.memoryScope.close();
+		}
+		assertThat(decisions).hasSize(1);
+		return decisions.getFirst();
+	}
+
+	private static LmdbNativeCostVector features(LmdbNativeDecisionRecord decision, String tag) {
+		return decision.entries()
+				.stream()
+				.filter(entry -> entry.id().equals(tag))
+				.findFirst()
+				.orElseThrow()
+				.features();
+	}
 
 	@Test
 	void firstRowPaysForOneCompletedPageAtTheQuotedWorkerSpeedup() throws Exception {

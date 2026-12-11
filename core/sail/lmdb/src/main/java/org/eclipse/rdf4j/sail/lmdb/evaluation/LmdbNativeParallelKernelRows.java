@@ -16,6 +16,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
+import java.util.OptionalLong;
 import java.util.Queue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -35,6 +37,8 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -106,6 +110,93 @@ final class LmdbNativeParallelKernelRows {
 						LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED,
 						LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_PARALLEL,
 						LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_PARALLEL_INTERPRETED);
+	}
+
+	/**
+	 * The logical shape can hide the leading producer, for example under a LeftJoin. Lower just far enough to find the
+	 * same independent partition as the opener. Quote with metadata only: views, range planning and worker setup remain
+	 * execution-time decisions.
+	 */
+	static double composedRootSpeedup(SlotPlan arg, RowState row, double estimatedRootRows, int workers,
+			boolean interpreted) {
+		NativeLmdbQuerySource source = row.source;
+		if (source == null) {
+			return 1D;
+		}
+		var lowered = LmdbNativeKernelLowering.lowerRows(arg, row, null);
+		if (lowered != null && !interpreted && lowered.kernel.requirements.wildcardViews > 0
+				&& !LmdbNativeKernelIr.wildcardPredicatesEnabled() && LmdbNativeKernelLowering.scanSourcesEnabled()) {
+			lowered = LmdbNativeKernelLowering.lowerRows(arg, row, null, false, null, true);
+		}
+		if (lowered == null || !lowered.kernel.resumable
+				|| lowered.kernel.pipeline.getFirst() instanceof HashBuild) {
+			// The ordinary streaming quote cannot price the private build replay of a composed hash kernel.
+			return 1D;
+		}
+		var bindings = lowered.bindings;
+		if (!bindings.workerProducersBindable() || !LmdbNativeKernelPartitions.filterHooksForkable(bindings.filterHooks)
+				|| !LmdbNativeKernelPartitions.bindHooksForkable(bindings.bindHooks)
+				|| !LmdbNativeKernelPartitions.residualsForkable(bindings.residualFilters)) {
+			return 1D;
+		}
+		PartitionRoot root = PartitionRoot.find(lowered.kernel.pipeline);
+		double rootRows = estimatedRootRows;
+		if (root.adjacency >= 0) {
+			var adjacency = bindings.adjacencies[root.adjacency];
+			OptionalLong keys = source.adjacencyKeyDomainCardinality(adjacency.predicate, adjacency.bySubject);
+			if (keys.isPresent()) {
+				rootRows = keys.getAsLong();
+			}
+		} else if (root.domain >= 0) {
+			var domain = bindings.keyDomains[root.domain];
+			OptionalLong keys = domain.literal != null ? OptionalLong.of(domain.literal.length)
+					: source.exactDegree(domain.predicate, domain.key, domain.bySubject);
+			if (keys.isPresent()) {
+				rootRows = keys.getAsLong();
+			}
+		} else if (root.wildcard >= 0) {
+			if (source.predicateDomainCardinality().orElse(workers) < workers) {
+				return 1D;
+			}
+		} else if (root.scan >= 0 && scanPartitionDecline(bindings, root.scan) == null) {
+			long[] quad = LmdbNativeKernelPartitions.rootScanQuad(
+					LmdbNativeKernelPartitions.rootScanNode(lowered.kernel.pipeline), bindings, row);
+			int target = LmdbNativeParallelPipelines.rangePartitionTarget(workers, arg.estimate(row));
+			OptionalLong partitions = source.rootScanPartitionCountUpperBound(quad[0], quad[1], quad[2], quad[3],
+					target);
+			workers = (int) Math.min(workers, partitions.orElse(workers));
+		} else {
+			return 1D;
+		}
+		return workers < 2 || !Double.isFinite(rootRows) ? 1D
+				: LmdbNativeStaticPrior.parallelSpeedup(
+						new LmdbNativeStaticPrior.ParallelShape(true, rootRows, false, 1D, Double.NaN), workers);
+	}
+
+	private record PartitionRoot(int adjacency, int domain, int wildcard, int scan) {
+		static PartitionRoot find(List<Node> pipeline) {
+			int adjacency = LmdbNativeKernelPartitions.partitionableRootAdjacency(pipeline);
+			int domain = adjacency < 0 ? LmdbNativeKernelPartitions.partitionableRootDomain(pipeline) : -1;
+			int wildcard = adjacency < 0 && domain < 0
+					? LmdbNativeKernelPartitions.partitionableRootWildcard(pipeline)
+					: -1;
+			int scan = adjacency < 0 && domain < 0 && wildcard < 0
+					? LmdbNativeKernelPartitions.partitionableRootScan(pipeline)
+					: -1;
+			return new PartitionRoot(adjacency, domain, wildcard, scan);
+		}
+	}
+
+	private static String scanPartitionDecline(LmdbNativeKernelBindings bindings, int scan) {
+		if (bindings.scanOrders[scan] != null) {
+			// A partitioned open carries no StatementOrder.
+			return "root-scan-ordered";
+		}
+		if (bindings.scanSites[scan].range() != null) {
+			// Root partitioning would replace the semantic filter bounds instead of intersecting them.
+			return "root-scan-already-ranged";
+		}
+		return LmdbNativeParallelPipelines.rangePartitionEnabled() ? null : "range-partition-disabled";
 	}
 
 	/**
@@ -200,32 +291,17 @@ final class LmdbNativeParallelKernelRows {
 		if (!LmdbNativeKernelPartitions.residualsForkable(bindings.residualFilters)) {
 			return debugDecline(explainTarget, "residual-filter-not-forkable");
 		}
-		int rootAdjacency = LmdbNativeKernelPartitions.partitionableRootAdjacency(lowered.kernel.pipeline);
-		int rootDomain = rootAdjacency >= 0 ? -1
-				: LmdbNativeKernelPartitions.partitionableRootDomain(lowered.kernel.pipeline);
-		int rootWildcard = rootAdjacency < 0 && rootDomain < 0
-				? LmdbNativeKernelPartitions.partitionableRootWildcard(lowered.kernel.pipeline)
-				: -1;
-		// A raw scan root range-partitions instead, the way the interpreted parallel engine partitions any root
-		// pattern scan (plan 32 M3) — a kernel must not lose its parallelism merely for being lowered onto a scan.
-		int rootScan = rootAdjacency < 0 && rootDomain < 0 && rootWildcard < 0
-				? LmdbNativeKernelPartitions.partitionableRootScan(lowered.kernel.pipeline)
-				: -1;
+		PartitionRoot root = PartitionRoot.find(lowered.kernel.pipeline);
+		int rootAdjacency = root.adjacency;
+		int rootDomain = root.domain;
+		int rootWildcard = root.wildcard;
+		int rootScan = root.scan;
 		if (rootAdjacency < 0 && rootDomain < 0 && rootWildcard < 0 && rootScan < 0) {
 			return debugDecline(explainTarget, "root-not-partitionable");
 		}
-		if (rootScan >= 0 && bindings.scanOrders[rootScan] != null) {
-			// the partitioned open carries no StatementOrder, and dropping one silently would change what an
-			// order-dependent consumer sees
-			return debugDecline(explainTarget, "root-scan-ordered");
-		}
-		if (rootScan >= 0 && bindings.scanSites[rootScan].range() != null) {
-			// The scan already owns semantic filter bounds. Root partitioning would replace rather than intersect
-			// those bounds, so retain the exact sequential kernel until bounded-range intersection is represented.
-			return debugDecline(explainTarget, "root-scan-already-ranged");
-		}
-		if (rootScan >= 0 && !LmdbNativeParallelPipelines.rangePartitionEnabled()) {
-			return debugDecline(explainTarget, "range-partition-disabled");
+		String scanDecline = rootScan < 0 ? null : scanPartitionDecline(bindings, rootScan);
+		if (scanDecline != null) {
+			return debugDecline(explainTarget, scanDecline);
 		}
 		int desiredWorkers = quotedReservation == null ? LmdbNativeParallelPipelines.configuredThreads()
 				: quotedReservation.grantedWorkers();

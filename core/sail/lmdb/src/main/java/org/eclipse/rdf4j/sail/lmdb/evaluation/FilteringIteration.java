@@ -2553,8 +2553,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		if (pipelines || tag.contains("Parallel")) {
 			workers = quotedWorkers > 0 ? quotedWorkers
 					: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());
-			streaming = streaming.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(
-					LmdbNativeStaticPrior.ParallelShape.rows(arg, row, boundMask), workers));
+			var shape = LmdbNativeStaticPrior.ParallelShape.rows(arg, row, boundMask);
+			double speedup = ordinaryParallel && !shape.partitionable()
+					? LmdbNativeParallelKernelRows.composedRootSpeedup(arg, row, shape.rootRows(), workers,
+							rowFeature == LmdbNativeCostVector.Feature.INTERPRETED_ROW)
+					: LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
+			streaming = streaming.scale(1D / speedup);
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		}
 		// Consumer output is not worker-private and does not inherit producer-page rounding. A sampled output
