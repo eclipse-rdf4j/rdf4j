@@ -13848,12 +13848,29 @@ class LmdbSailStore implements SailStore {
 
 		private final StampedLongAdderLockManager lockManager;
 		private final ReadView readView;
+		private final LmdbAdjacencyReadView adjacencyView;
 		private final long readStamp;
 		private final AtomicInteger references = new AtomicInteger(1);
 
-		private ParallelSnapshotLease(StampedLongAdderLockManager lockManager, long readStamp, ReadView readView) {
+		private ParallelSnapshotLease(StampedLongAdderLockManager lockManager, long readStamp, ReadView readView,
+				LmdbAdjacencyReadView adjacencyView) {
 			this.lockManager = lockManager;
+			this.adjacencyView = adjacencyView;
 			this.readView = readView.retain();
+			if (adjacencyView != null) {
+				try {
+					adjacencyView.retainLease();
+				} catch (RuntimeException | Error failure) {
+					try {
+						this.readView.close();
+					} catch (RuntimeException | Error closeFailure) {
+						if (closeFailure != failure) {
+							failure.addSuppressed(closeFailure);
+						}
+					}
+					throw failure;
+				}
+			}
 			this.readStamp = readStamp;
 		}
 
@@ -13873,7 +13890,13 @@ class LmdbSailStore implements SailStore {
 			int remaining = references.decrementAndGet();
 			if (remaining == 0) {
 				try {
-					readView.close();
+					try {
+						if (adjacencyView != null) {
+							adjacencyView.releaseLease();
+						}
+					} finally {
+						readView.close();
+					}
 				} finally {
 					lockManager.unlockRead(readStamp);
 				}
@@ -14153,56 +14176,18 @@ class LmdbSailStore implements SailStore {
 		private final boolean explicit;
 		private final long snapshotId;
 		private final ParallelSnapshotLease lease;
-		private final boolean adjacencyEligible;
-		private final long adjacencyRevision;
-		/** Parent query/view lifetime; all same-snapshot siblings contribute to one promotion lifetime. */
-		private final long adjacencyLifetimeId;
 		private final long pinnedTxnVersion;
 		private final boolean directRowPathEnabled;
 		private final AtomicBoolean closed = new AtomicBoolean();
-		/** Own refcounted direct-adjacency view for this sibling's snapshot revision; resolved lazily. */
-		private volatile LmdbAdjacencyReadView adjacencyView;
-		private volatile boolean adjacencyViewResolved;
 
-		ParallelSnapshotSource(Txn txn, boolean explicit, long snapshotId, ParallelSnapshotLease lease,
-				boolean adjacencyEligible, long adjacencyRevision, long adjacencyLifetimeId) {
+		ParallelSnapshotSource(Txn txn, boolean explicit, long snapshotId, ParallelSnapshotLease lease) {
 			this.txn = txn;
 			this.explicit = explicit;
 			this.snapshotId = snapshotId;
 			this.lease = lease;
-			this.adjacencyEligible = adjacencyEligible;
-			this.adjacencyRevision = adjacencyRevision;
-			this.adjacencyLifetimeId = adjacencyLifetimeId;
 			this.pinnedTxnVersion = txn.version();
 			this.directRowPathEnabled = parallelRowPathEnabled();
 			lease.retain();
-		}
-
-		/**
-		 * The sibling acquires its OWN view instead of borrowing the parent's (worker lifetime is not provably shorter
-		 * than the parent dataset's view; acquire/close is refcounted exactly for this). The revision is the PARENT
-		 * VIEW'S proven revision, not {@code txn.snapshotRevision()}: unpinned tracked reads carry -1 there, while the
-		 * sibling txn was verified to sit on the same LMDB snapshot the parent's exact view covers.
-		 */
-		private LmdbAdjacencyReadView adjacencyView() {
-			if (!adjacencyViewResolved) {
-				synchronized (this) {
-					if (!adjacencyViewResolved) {
-						if (adjacencyEligible && directAdjacency != null) {
-							adjacencyView = directAdjacency.acquire(adjacencyRevision, adjacencyLifetimeId);
-						}
-						adjacencyViewResolved = true;
-					}
-				}
-			}
-			return adjacencyView;
-		}
-
-		private synchronized void closeAdjacencyView() {
-			if (adjacencyView != null) {
-				adjacencyView.close();
-				adjacencyView = null;
-			}
 		}
 
 		/**
@@ -14214,7 +14199,7 @@ class LmdbSailStore implements SailStore {
 			if (rowPath && !directRowPathEnabled) {
 				return null;
 			}
-			LmdbAdjacencyReadView view = adjacencyView();
+			LmdbAdjacencyReadView view = lease.adjacencyView;
 			if (view == null || !view.isExact()) {
 				return null;
 			}
@@ -14255,18 +14240,8 @@ class LmdbSailStore implements SailStore {
 			if (!directRowPathEnabled) {
 				return "FEATURE_DISABLED[" + LmdbDirectAdjacencyStore.PARALLEL_ROW_PATH_PROPERTY + "=false]";
 			}
-			if (!adjacencyEligible) {
+			if (lease.adjacencyView == null) {
 				return "READER_INELIGIBLE";
-			}
-			if (directAdjacency == null) {
-				return "FEATURE_DISABLED[direct adjacency is not configured]";
-			}
-			LmdbAdjacencyReadView view = adjacencyView();
-			if (view == null) {
-				return "NO_EXACT_VIEW";
-			}
-			if (!view.isExact()) {
-				return "VIEW_UNAVAILABLE[reason=" + view.fallbackReason() + "]";
 			}
 			return LmdbAdjacencyMetrics.FallbackReason.MAP_RESIZE_INVALIDATED.name();
 		}
@@ -14292,13 +14267,9 @@ class LmdbSailStore implements SailStore {
 		public void close() {
 			if (closed.compareAndSet(false, true)) {
 				try {
-					closeAdjacencyView();
+					txn.close();
 				} finally {
-					try {
-						txn.close();
-					} finally {
-						lease.release();
-					}
+					lease.release();
 				}
 			}
 		}
@@ -15027,8 +14998,8 @@ class LmdbSailStore implements SailStore {
 						observeAdjacency(observer, false, parallelAdjacencyUnavailableReason(), predicate, bySubject);
 						return null;
 					}
-					NativeLmdbQuerySource.NativeAdjacency result = directAdjacency.adjacency(view, predicate,
-							bySubject, explicit, observer);
+					NativeLmdbQuerySource.NativeAdjacency result = directAdjacency.adjacencyForPinnedSnapshot(view,
+							predicate, bySubject, explicit, observer);
 					if (result instanceof LmdbDirectNativeAdjacency direct) {
 						ownedAdjacencies = direct.attachToProbe(ownedAdjacencies);
 					}
@@ -17700,7 +17671,11 @@ class LmdbSailStore implements SailStore {
 							readView.ensureNativeSnapshotsValid();
 							expectedSnapshotId = mdb_txn_id(txn.get());
 						}
-						lease = new ParallelSnapshotLease(txnLockManager, txnStamp, readView);
+						// The parent's view was admitted against this snapshot. Keep its immutable generation alive
+						// for siblings, even if a later writer makes fresh adjacency admission unavailable.
+						LmdbAdjacencyReadView retainedAdjacency = count != 0 && adjacencyEligible
+								&& adjacencyView != null && adjacencyView.isExact() ? adjacencyView : null;
+						lease = new ParallelSnapshotLease(txnLockManager, txnStamp, readView, retainedAdjacency);
 						pending = new ParallelSnapshotSource[count];
 						admitted = count == 0 ? new Txn[0]
 								: reservation.openPinnedFamilyUnderReadLock(txn::snapshotRevision);
@@ -17717,12 +17692,7 @@ class LmdbSailStore implements SailStore {
 								// same LMDB snapshot id as the source ⇒ same data revision: siblings of a pinned
 								// SNAPSHOT dataset inherit its revision for generation-aware CSR lookups
 								siblingTxn.setSnapshotRevision(txn.snapshotRevision());
-								boolean siblingAdjacencyEligible = adjacencyEligible && adjacencyView != null
-										&& adjacencyView.isExact();
-								pending[i] = new ParallelSnapshotSource(siblingTxn, explicit, siblingSnapshotId, lease,
-										siblingAdjacencyEligible,
-										siblingAdjacencyEligible ? adjacencyView.snapshotRevision() : -1L,
-										siblingAdjacencyEligible ? adjacencyView.lifetimeId() : 0L);
+								pending[i] = new ParallelSnapshotSource(siblingTxn, explicit, siblingSnapshotId, lease);
 								transferred = true;
 								admitted[i] = null;
 							} finally {
