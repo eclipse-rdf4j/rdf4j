@@ -176,6 +176,7 @@ public final class RestrictionCompiler {
 	}
 
 	/** These expressions only forward a term or check its presence in a standard binding context. */
+	@InternalUseOnly
 	public static boolean canSkipScalar(ValueExpr expr) {
 		if (expr instanceof Bound) {
 			return true;
@@ -187,6 +188,7 @@ public final class RestrictionCompiler {
 	}
 
 	/** Checks for observable scalar evaluation and rechecks mutable VALUES assignments at invocation time. */
+	@InternalUseOnly
 	public static BooleanSupplier repeatableOperandGuard(TupleExpr body) {
 		class Guard extends AbstractQueryModelVisitor<RuntimeException> {
 			final List<BindingSetAssignment> assignments = new ArrayList<>();
@@ -254,6 +256,7 @@ public final class RestrictionCompiler {
 		return unaryPlan(certificate, node, context, childPlan, sourceSlot, childInput, operation);
 	}
 
+	@InternalUseOnly
 	public static PreparedRestrictionPlan unaryPlan(String certificate, TupleExpr node, QueryEvaluationContext context,
 			PreparedRestrictionPlan childPlan, Function<String, String> sourceSlot,
 			Function<BindingSet, BindingSet> childInput,
@@ -352,6 +355,7 @@ public final class RestrictionCompiler {
 	}
 
 	/** Choose the right-side probe for a standalone OPTIONAL or MINUS, keeping its invocation input independent. */
+	@InternalUseOnly
 	public static QueryEvaluationStep witnessEvaluation(BinaryTupleOperator node, QueryEvaluationContext context,
 			QueryEvaluationStep standard, QueryEvaluationStep left, QueryEvaluationStep right,
 			EvaluationStatistics statistics,
@@ -580,6 +584,7 @@ public final class RestrictionCompiler {
 	}
 
 	/** Keys that can physically restrict this operand in its original scope. */
+	@InternalUseOnly
 	public static Set<String> potentialSeeks(TupleExpr node) {
 		return potentialSeeks(node, Set.of());
 	}

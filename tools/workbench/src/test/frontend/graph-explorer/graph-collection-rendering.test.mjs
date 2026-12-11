@@ -141,6 +141,11 @@ test("large graph keeps membership topology but separates it from solid RDF edge
   assert.deepEqual([...scene.collectionEdges], [1]);
   assert.deepEqual([...scene.neighbors(0)], [1]);
   assert.equal(scene.edges.length, 4);
+  // A link that stands for the owner's statement (the direct style) is that statement: a solid arrow, not a dash.
+  const direct = new GraphScene({ ...graph, edges: [graph.edges[0], { ...graph.edges[1], collection: { ...graph.edges[1].collection, directed: true,
+    via: { id: "s", predicate: "urn:unionOf", label: "union of" } } }] });
+  assert.deepEqual([...direct.collectionEdges], []);
+  assert.deepEqual([...direct.solidEdges], [0, 1, 0, 1]);
   const ordinary = new GraphScene({ ...graph, edges: [graph.edges[0]] });
   assert.equal(ordinary.solidEdges, ordinary.edges, "ordinary graphs reuse their edge buffer");
 });

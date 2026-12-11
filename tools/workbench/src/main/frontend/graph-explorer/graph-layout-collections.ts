@@ -20,6 +20,23 @@ import { edgeLabelSize, graphNodePresentation, graphNodeSize } from './graph-geo
 import { COLLECTION_HEADER_HEIGHT, COLLECTION_ROW_HEIGHT } from './collection-presentation.ts';
 import { separateLayoutRectangles } from './graph-layout-overlap.ts';
 
+/** Graphs up to this many cards are small enough for the left-to-right flow (`graph-layout-flow.ts`). */
+const FLOW_NODE_LIMIT = 400;
+
+/**
+ * Whether lists carry enough of this graph's structure to lay it out as a flow through their rows: at least a
+ * fifth of the arrows start or end at a list card. One short list in a large network of other links is not enough;
+ * the network layout shows that whole better, with the list's neighbours lined up beside it.
+ */
+export function listFlowApplies(graph: Graph) {
+  if (graph.nodes.length > FLOW_NODE_LIMIT) return false;
+  const cards = new Set(graph.nodes.filter(node => node.collection?.preview.length).map(node => node.id));
+  if (!cards.size) return false;
+  let atCards = 0;
+  for (const edge of graph.edges) if (cards.has(edge.source) || cards.has(edge.target)) atCards++;
+  return atCards * 5 >= graph.edges.length;
+}
+
 /** Rows are 52 apart and a card is 46 tall: with this gap one neighbour per row stands exactly across from its row. */
 const COLUMN_GAP = 6;
 /** Room for an arrow and its label between the list and a column. */

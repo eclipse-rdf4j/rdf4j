@@ -129,14 +129,19 @@ class LmdbSailStoreOverlayStartupTest {
 			releaseScan.countDown();
 			joinPostReadyInitializer();
 			assertThat(owner.asyncValueCleanupCoordinator().awaitEmpty(10, TimeUnit.SECONDS)).isTrue();
-			// awaitEmpty covers queued batches only. The worker's idle passes drain the durable startup retirement,
-			// then reclaim the retired value's mapping in a later pass.
+			// awaitEmpty covers queued batches only. The worker's idle passes drain the durable startup retirement and
+			// remove the retired value's mapping, then free its unused record in a later pass. Every committing pass
+			// retires an overlay published before it began, so wait for the whole durable backlog, not the mapping.
 			long drainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-			while (values.hasRetiredIds() || values.getId(RETIRED) != LmdbValue.UNKNOWN_ID) {
-				assertThat(System.nanoTime()).as("async cleanup must drain the durable retirement and its mapping")
+			while (values.hasDeferredValueMaintenance() || values.getId(RETIRED) != LmdbValue.UNKNOWN_ID) {
+				assertThat(System.nanoTime())
+						.as("async cleanup must drain the durable retirement, its mapping and its unused record")
 						.isLessThan(drainDeadline);
 				Thread.onSpinWait();
 			}
+			// A pass retires the overlay after its native commit, inside the owner's publication scope. Joining that
+			// scope orders the last pass's retirement before the overlay is observed below.
+			owner.getExplicitSailSource().beginPublication().close();
 			assertThat(values.getId(RETIRED)).isEqualTo(LmdbValue.UNKNOWN_ID);
 			boolean overlayReady = values.awaitValueOverlayReady(10, TimeUnit.SECONDS);
 			if (scanStarted.getCount() != 0) {

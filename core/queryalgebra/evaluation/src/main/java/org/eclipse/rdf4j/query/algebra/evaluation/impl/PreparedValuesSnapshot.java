@@ -27,7 +27,6 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
-import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lateral;
@@ -55,48 +54,6 @@ final class PreparedValuesSnapshot {
 		try (QueryModelPreparation preparation = newPreparation()) {
 			return (TupleExpr) preparation.prepare(expression);
 		}
-	}
-
-	/** Freeze caller-owned collections in a private graph body before using their domains as execution facts. */
-	static TupleExpr snapshotGraphBody(Graph graph, boolean trackSteps) {
-		boolean[] needsCopy = { false };
-		boolean[] tracked = { trackSteps };
-		graph.getArg().visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(BindingSetAssignment assignment) {
-				needsCopy[0] |= !(assignment
-						.getBindingSets() instanceof BindingSetAssignment.RepeatableBindingSetSource);
-				super.meet(assignment);
-			}
-
-			@Override
-			protected void meetNode(QueryModelNode node) {
-				tracked[0] |= node.isRuntimeTelemetryEnabled() || node.isExecutionSummaryEnabled();
-				super.meetNode(node);
-			}
-		});
-		if (!needsCopy[0]) {
-			return graph.getArg();
-		}
-		// Instrumented operators must report to the original algebra nodes; a live caller-owned bag has
-		// no immutable certificate there. Parsed VALUES and already owned sources take the path above.
-		if (tracked[0]) {
-			return null;
-		}
-		var invocation = graph.clone();
-		invocation.setParentNode(graph.getParentNode());
-		var snapshots = new IdentityHashMap<Iterable<BindingSet>, List<BindingSet>>();
-		invocation.getArg().visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(BindingSetAssignment assignment) {
-				Iterable<BindingSet> rows = assignment.getBindingSets();
-				if (!(rows instanceof BindingSetAssignment.RepeatableBindingSetSource)) {
-					assignment
-							.setBindingSets(snapshots.computeIfAbsent(rows, BindingSetAssignment::snapshotBindingSets));
-				}
-			}
-		});
-		return invocation.getArg();
 	}
 
 	static QueryModelPreparation newPreparation() {

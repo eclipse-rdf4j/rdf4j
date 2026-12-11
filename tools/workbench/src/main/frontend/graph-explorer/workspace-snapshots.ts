@@ -141,7 +141,7 @@ function portableEndpoint(value: string) {
 export function encodeWorkspaceSnapshot(name: string, source: WorkspaceSnapshotSource, payload: WorkspacePayload): string {
   const stable = workspaceSnapshotSource(source.basePath, source.repositoryId, source.serverIdentity);
   // An endpoint URL is not a portable connection setting. The active page keeps its own repository connection.
-  const portable = { ...payload, customUrl: "", provenanceBatches: payload.provenanceBatches.map(batch =>
+  const portable = { ...payload, provenanceBatches: payload.provenanceBatches.map(batch =>
     ({ ...batch, endpoint: portableEndpoint(batch.endpoint) })) };
   const workspace = JSON.parse(prepareWorkspaceSnapshot(portable));
   const raw = JSON.stringify({ format: SNAPSHOT_FORMAT, version: SNAPSHOT_VERSION, name: snapshotName(name), source: stable,

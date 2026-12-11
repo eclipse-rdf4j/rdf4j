@@ -168,16 +168,6 @@ abstract class SailClosingIteration<T> extends IterationWrapper<T>
 	}
 
 	@Override
-	public String getIndexNameActual() {
-		return IndexReportingIterator.observedIndexName(wrappedIter);
-	}
-
-	@Override
-	public int getMinIndexLookupBoundPrefixLengthActual() {
-		return IndexReportingIterator.observedIndexPrefix(wrappedIter);
-	}
-
-	@Override
 	public long getSourceRowsScannedActual() {
 		IndexReportingIterator reporter = indexReporter();
 		return reporter == null ? -1 : reporter.getSourceRowsScannedActual();

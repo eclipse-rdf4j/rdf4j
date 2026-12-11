@@ -123,6 +123,7 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 			if (!allowSpill) {
 				throw new KernelRuntime.AllocationDeniedException();
 			}
+			NativeExecutionContext.checkAggregateSpillAllowed();
 			try (NativeExecutionPhaseEvent.Span spill = NativeExecutionPhaseEvent.start("spill", cancellation)) {
 				if (paths[slot] == null) {
 					memory.reserve(FILE_BYTES);

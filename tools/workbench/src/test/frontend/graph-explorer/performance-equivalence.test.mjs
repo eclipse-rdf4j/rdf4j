@@ -14,7 +14,7 @@ import test from "node:test";
 import { UndirectedGraph } from "graphology";
 import louvain from "graphology-communities-louvain";
 import { estimatedNodeLabelWidth, ellipsizeNodeLabel } from "../../../main/frontend/graph-explorer/graph-geometry.ts";
-import { releaseGraphLayoutWorker, startGraphLayout, warmGraphLayoutWorker } from "../../../main/frontend/graph-explorer/graph-layout-client.ts";
+import { retainGraphLayoutWorker, startGraphLayout } from "../../../main/frontend/graph-explorer/graph-layout-client.ts";
 import { layoutCommunities, layoutTopology } from "../../../main/frontend/graph-explorer/graph-layout-topology.ts";
 import { bindingsToTriples } from "../../../main/frontend/graph-explorer/graph-terms.ts";
 import { BoundedCache, utf8Length } from "../../../main/frontend/graph-explorer/request-batching.ts";
@@ -216,10 +216,9 @@ test("a layout reuses its successful prewarmed worker and isolates injected fact
   }
   const saved = globalThis.Worker;
   globalThis.Worker = FakeWorker;
+  // The page's ownership of the pool, as a mounted explorer holds it.
+  const leave = retainGraphLayoutWorker();
   try {
-    releaseGraphLayoutWorker();
-    warmGraphLayoutWorker();
-    warmGraphLayoutWorker();
     assert.equal(created.length, 1, "one spare at a time");
     assert.match(created[0].url, /graph-layout-worker/);
     assert.deepEqual(created[0].options, { type: "module" });
@@ -246,13 +245,13 @@ test("a layout reuses its successful prewarmed worker and isolates injected fact
     await assert.rejects(cancelled.promise, { name: "AbortError" });
     assert.equal(created[0].terminated, true, "a cancelled job ends its worker");
 
-    releaseGraphLayoutWorker();
     await new Promise((resolve) => setTimeout(resolve, 0));
     const spare = created.at(-1);
-    releaseGraphLayoutWorker();
+    assert.equal(spare.terminated, false, "the page has a spare again");
+    leave();
     assert.equal(spare.terminated, true, "leaving the page stops the spare");
   } finally {
-    releaseGraphLayoutWorker();
+    leave();
     globalThis.Worker = saved;
   }
 });

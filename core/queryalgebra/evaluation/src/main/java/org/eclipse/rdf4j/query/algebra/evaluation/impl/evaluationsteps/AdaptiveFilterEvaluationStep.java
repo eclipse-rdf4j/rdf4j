@@ -133,11 +133,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		return planningContext(root, context, null);
 	}
 
-	public static QueryEvaluationContext planningContext(TupleExpr root, QueryEvaluationContext context,
+	static QueryEvaluationContext planningContext(TupleExpr root, QueryEvaluationContext context,
 			TripleSource source) {
 		return planningContext(root, context, source, null);
 	}
 
+	@InternalUseOnly
 	public static QueryEvaluationContext planningContext(TupleExpr root, QueryEvaluationContext context,
 			TripleSource source, EvaluationStrategy strategy) {
 		return context instanceof PlanningContext planning && (source == null || planning.source == source)
@@ -159,6 +160,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		return !(context instanceof PlanningContext planning) || planning.allowsGraphRestriction;
 	}
 
+	@InternalUseOnly
 	public static boolean includesScopeRestrictionRegion(QueryEvaluationContext context) {
 		return context instanceof PlanningContext planning && planning.allowsScopeRestriction;
 	}
@@ -1520,7 +1522,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		private boolean physicalReady;
 		private final Set<TupleExpr> preparingStandard;
 
-		PlanningContext(TupleExpr root, QueryEvaluationContext delegate, TripleSource source,
+		private PlanningContext(TupleExpr root, QueryEvaluationContext delegate, TripleSource source,
 				EvaluationStrategy strategy) {
 			this.root = root;
 			this.delegate = delegate;
@@ -1692,6 +1694,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		}
 
 		@Override
+		@InternalUseOnly
 		public GraphCatalog getGraphCatalog() {
 			return delegate.getGraphCatalog();
 		}
@@ -1727,6 +1730,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		}
 
 		@Override
+		@InternalUseOnly
 		public boolean allowsGraphBodySpeculation() {
 			return delegate.allowsGraphBodySpeculation();
 		}

@@ -984,12 +984,49 @@ namespace workbench {
             return parts;
         }
 
+        /** The row as it was last drawn: its strip, and what it was drawn from (rowSignature, the callbacks). */
+        interface DrawnRow {
+            strip: HTMLElement;
+            signature: string;
+            callbacks: TabRowCallbacks;
+        }
+
         /**
-         * Rebuild the tab row inside `container`: the scrolling strip of tabs and the "+" button, then the "⋯"
-         * button whose popover lists every open query. Called on every state change; the DOM is small.
+         * Everything of a state the row shows or its controls act on: the tabs in their order with their titles,
+         * marks, last runs and whether they run, the tab shown and the tab being renamed. Two states with the same
+         * signature draw the same row.
+         */
+        function rowSignature(container: HTMLElement, state: QueryTabsState, callbacks: TabRowCallbacks): string {
+            const draft = renameDraftOf(container);
+            const renaming = draft && callbacks.onRename && findTab(state, draft.id) ? draft.id : '';
+            return JSON.stringify([state.activeId, renaming, state.tabs.map(function(tab) {
+                const run = tab.lastRun;
+                return [tab.id, tab.title, tab.title ? '' : deriveTitle(tab.query), tab.saved, tab.dirty,
+                    !!callbacks.isRunning(tab.id), run ? [run.status, run.rowCount, run.total, run.at] : null];
+            })]);
+        }
+
+        function sameCallbacks(left: TabRowCallbacks, right: TabRowCallbacks): boolean {
+            return !!left && !!right && left.onSelect === right.onSelect && left.onClose === right.onClose
+                && left.onCloseMany === right.onCloseMany && left.onNew === right.onNew
+                && left.isRunning === right.isRunning && left.onRename === right.onRename;
+        }
+
+        /**
+         * Draw the tab row inside `container`: the scrolling strip of tabs and the "+" button, then the "⋯"
+         * button whose popover lists every open query. Called on every state change and whenever a result reports,
+         * which a result streaming in does many times a second: a row that would look the same is left as it is, so
+         * its tabs stay the elements they were. A click is a press and a release on one element; swapping the tab
+         * under the pointer between the two loses the click, and with it the way to another tab.
          */
         export function renderTabRow(container: HTMLElement, state: QueryTabsState, callbacks: TabRowCallbacks): void {
             if (!container) {
+                return;
+            }
+            const signature = rowSignature(container, state, callbacks);
+            const drawn: DrawnRow = (<any>container).queryTabsDrawn || null;
+            if (drawn && drawn.signature === signature && drawn.strip.parentNode === container
+                    && sameCallbacks(drawn.callbacks, callbacks)) {
                 return;
             }
             const doc = container.ownerDocument;
@@ -1037,6 +1074,7 @@ namespace workbench {
                 container.appendChild(menu.menu);
             }
             menu.callbacks = callbacks;
+            (<any>container).queryTabsDrawn = <DrawnRow>{ strip: strip, signature: signature, callbacks: callbacks };
             clearChildren(menu.list);
             state.tabs.forEach(function(tab) {
                 menu.list.appendChild(menuRow(doc, tab, tab.id === state.activeId, callbacks.isRunning(tab.id), callbacks));

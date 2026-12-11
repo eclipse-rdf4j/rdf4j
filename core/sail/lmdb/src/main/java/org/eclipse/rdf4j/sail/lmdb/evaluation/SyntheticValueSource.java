@@ -22,6 +22,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -35,6 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
@@ -307,7 +309,10 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	static EvaluationScope attachEvaluation(NativeLmdbQuerySource source, NativeFilterLease parent) {
-		SyntheticValueSource active = source instanceof SyntheticValueSource synthetic ? synthetic : null;
+		// A compile-scoped value catalog has no context for a nested preview or evaluation to inherit.
+		SyntheticValueSource active = source instanceof SyntheticValueSource synthetic && synthetic.context != null
+				? synthetic
+				: null;
 		SyntheticValueSource[] cell = ACTIVE_EVALUATION.get();
 		SyntheticValueSource previous = cell[0];
 		if (active != null) {
@@ -481,6 +486,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	@InternalUseOnly
 	public QueryExecutionPolicy queryExecutionPolicy() {
 		return queryExecutionPolicy;
 	}
@@ -912,6 +918,13 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 			public DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
 					DatatypeSummaryBuildObserver observer) throws IOException {
 				return inner.nodeDomainDatatypeSummary(bySubject, observer);
+			}
+
+			@Override
+			public DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
+					DatatypeSummaryBuildObserver observer, LmdbQueryMemoryManager.QueryLedger ledger)
+					throws IOException {
+				return inner.nodeDomainDatatypeSummary(bySubject, observer, ledger);
 			}
 
 			@Override

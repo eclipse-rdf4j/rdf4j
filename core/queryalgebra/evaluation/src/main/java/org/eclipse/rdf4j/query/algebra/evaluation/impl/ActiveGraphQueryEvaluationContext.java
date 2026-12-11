@@ -53,6 +53,7 @@ public final class ActiveGraphQueryEvaluationContext implements QueryEvaluationC
 	}
 
 	@Override
+	@InternalUseOnly
 	public GraphCatalog getGraphCatalog() {
 		return graphCatalog;
 	}
@@ -108,6 +109,7 @@ public final class ActiveGraphQueryEvaluationContext implements QueryEvaluationC
 	}
 
 	@Override
+	@InternalUseOnly
 	public boolean allowsGraphBodySpeculation() {
 		return delegate.allowsGraphBodySpeculation();
 	}

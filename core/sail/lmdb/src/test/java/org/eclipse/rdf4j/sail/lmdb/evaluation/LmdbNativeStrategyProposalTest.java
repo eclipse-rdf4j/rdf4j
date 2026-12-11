@@ -59,6 +59,38 @@ class LmdbNativeStrategyProposalTest {
 	}
 
 	@Test
+	void completeCandidateRanksItsPhysicalQuote() {
+		var feature = LmdbNativeCostVector.Feature.GROUP_UPDATE;
+		var zero = LmdbNativeCostVector.zero();
+		var legacy = new LmdbNativeCostQuote(zero, LmdbNativeCostVector.point(feature, 10D), 90D, false, false);
+		var physical = NativePhysicalWorkQuote.of(zero, LmdbNativeCostVector.point(feature, 100D), 1D);
+		var proposal = new LmdbNativeStrategyProposal<>(() -> "physical", 100D, "nestedLoop", () -> {
+		}).withCostQuote(legacy).withPhysicalQuote(physical);
+
+		var candidate = LmdbNativeStrategyProposal.candidate(proposal);
+		assertThat(candidate.physical()).isEqualTo(LmdbNativeCandidate.PhysicalEvidence.COMPLETE);
+		assertThat(candidate.quote()).isEqualTo(physical.quote());
+		assertThat(LmdbNativeStrategyProposal.quote(proposal)).isEqualTo(candidate.quote());
+	}
+
+	@Test
+	void incompleteCandidateRanksKnownPhysicalWorkAndKeepsUncertainty() {
+		var feature = LmdbNativeCostVector.Feature.GROUP_UPDATE;
+		var zero = LmdbNativeCostVector.zero();
+		var legacy = new LmdbNativeCostQuote(zero, LmdbNativeCostVector.point(feature, 10D), 90D, false, false);
+		var physical = NativePhysicalWorkQuote.of(zero, LmdbNativeCostVector.point(feature, 100D), 1D);
+		var proposal = new LmdbNativeStrategyProposal<>(() -> "partial", 100D, "nestedLoop", () -> {
+		}).withCostQuote(legacy).withIncompletePhysicalWork(physical, "unproved reads");
+
+		var candidate = LmdbNativeStrategyProposal.candidate(proposal);
+		assertThat(candidate.physical()).isEqualTo(LmdbNativeCandidate.PhysicalEvidence.PARTIAL);
+		assertThat(candidate.quote().total().expected(feature)).isEqualTo(100D);
+		assertThat(candidate.quote().outputRows()).isEqualTo(1D);
+		assertThat(candidate.quote().total().high(LmdbNativeCostVector.Feature.SCANNED_ROW))
+				.isEqualTo(Double.POSITIVE_INFINITY);
+	}
+
+	@Test
 	void anUnusedProposalReleasesItsAdmissionExactlyOnce() {
 		AtomicInteger releases = new AtomicInteger();
 		LmdbNativeStrategyProposal<String> proposal = new LmdbNativeStrategyProposal<>(() -> "unused", 1D,

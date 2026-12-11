@@ -22,12 +22,11 @@ const createLayoutWorker = (): LayoutWorker =>
 // Each active job has an exclusive worker. Keep one healthy, completed worker, including its compiled code, for reuse.
 let spare: LayoutWorker | null = null;
 let owners = 0;
-let manuallyRetained = false;
 let generation = 0;
 let nextRequestId = 1;
 let warming: ReturnType<typeof setTimeout> | undefined;
 const active = new WeakSet<LayoutWorker>();
-const retained = () => owners > 0 || manuallyRetained;
+const retained = () => owners > 0;
 
 function cancelWarmup() {
   if (warming === undefined) return;
@@ -94,18 +93,6 @@ export function retainGraphLayoutWorker(): () => void {
   };
 }
 
-/** Explicit prewarming for callers without a mount owner; repeated calls retain the same spare until release. */
-export function warmGraphLayoutWorker() {
-  manuallyRetained = true;
-  ensureSpare();
-}
-
-/** Release explicit prewarming. Mounted explorers keep their own ownership until their handles are released. */
-export function releaseGraphLayoutWorker() {
-  manuallyRetained = false;
-  releaseUnusedPool();
-}
-
 /**
  * One worker per active calculation. A successful default worker returns to the pool; cancellation and errors stop
  * its CPU work by terminating it. Injected factories remain exclusive, one-shot workers and never enter the pool.
@@ -118,13 +105,17 @@ export function startGraphLayout(
   return startJob(graph, options, createWorker);
 }
 
+/**
+ * Routes for the arrows of a drawing as its cards stand, from the worker (see routeDrawing): the job answers with bends
+ * and routes, and with `routePatch` where it routed the arrows named in `only` alone.
+ */
+export function startGraphRouting(graph: Graph, only?: readonly string[], createWorker: () => LayoutWorker = createLayoutWorker) {
+  return startJob(graph, {}, createWorker, {kind: 'reroute', only});
+}
+
 function startJob(graph: Graph, options: LayoutOptions, createWorker: () => LayoutWorker, expansion?: ExpansionStep) {
   const pooled = createWorker === createLayoutWorker;
-  if (pooled) {
-    // A direct, unmounted caller can release this implicit ownership with releaseGraphLayoutWorker().
-    if (!retained()) manuallyRetained = true;
-    cancelWarmup();
-  }
+  if (pooled) cancelWarmup();
   const workerGeneration = generation;
   const requestId = nextRequestId++;
   let worker: LayoutWorker | undefined;
@@ -204,7 +195,9 @@ function startJob(graph: Graph, options: LayoutOptions, createWorker: () => Layo
 /** Placement can discover another blocking rectangle beyond its original query. Each retry strictly adds
  * context. A revision change cancels the active lease, including the route pass that follows placement. */
 export function startExpansionLayout(scene: ExpansionScene, request: ExpansionRequest,
-  options: Pick<LayoutOptions, "includeRoutes" | "aspectRatio" | "movableNodeIds">,
+  options: Pick<LayoutOptions, "includeRoutes" | "aspectRatio" | "movableNodeIds"> & {
+    /** Whether lists carry the whole drawing (listFlowApplies): its arrows are then routed to the ports of their rows. */
+    listFlow?: boolean },
   onPlaced?: (positions: ReadonlyMap<string, PointerPosition>) => void) {
   let active: ReturnType<typeof startJob> | undefined;
   let cancelled = false;
@@ -241,7 +234,7 @@ export function startExpansionLayout(scene: ExpansionScene, request: ExpansionRe
     const {graph, ids, totalEdges} = scene.routing(request, positions);
     result.routePatch = ids;
     if (!graph.edges.length) return result;
-    active = startJob(graph, {badgeWidths: localBadges(graph)}, createLayoutWorker, {kind: 'route', totalEdges});
+    active = startJob(graph, {badgeWidths: localBadges(graph)}, createLayoutWorker, {kind: 'route', totalEdges, flow: options.listFlow});
     const routed = await active.promise;
     check();
     for (const [id, bend] of routed.bends) if (ids.has(id)) result.bends.set(id, bend);

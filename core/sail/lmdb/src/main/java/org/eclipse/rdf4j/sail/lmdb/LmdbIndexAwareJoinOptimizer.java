@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -50,6 +51,7 @@ class LmdbIndexAwareJoinOptimizer extends QueryJoinOptimizer {
 
 	protected class IndexAwareJoinVisitor extends JoinVisitor {
 		@Override
+		@InternalUseOnly
 		protected boolean supportsScopeAwareJoinOrdering() {
 			return getClass() == IndexAwareJoinVisitor.class;
 		}

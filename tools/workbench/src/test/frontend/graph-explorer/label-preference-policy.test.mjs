@@ -42,7 +42,7 @@ test("ordered predicate policies remain isolated in persisted metadata and apply
   const graph = { revision: 1, nodes: [
     { id: ids[0], kind: "iri", label: "person", types: [{ id: ids[2], label: "Person" }] },
   ], edges: [{ id: "e", source: ids[0], target: ids[0], predicate: ids[1], label: "works for" }] };
-  const make = properties => new RdfExplorer("urn:ordered-policy", ["en"], query, "default", false, false,
+  const make = properties => new RdfExplorer("urn:ordered-policy", ["en"], query, "default", false,
     "repository", properties);
   const custom = make([CUSTOM, RDFS_LABEL]);
   try {
@@ -122,7 +122,7 @@ test("bounded candidate retention keeps the preferred property instead of alphab
   const explorer = new RdfExplorer("urn:many-label-candidates", ["en"], async () => ({ results: { bindings: labels.map(label => ({
     resource: { type: "uri", value: id }, labelProperty: { type: "uri", value: label.property },
     label: { type: "literal", value: label.value, "xml:lang": "en" },
-  })) } }), "default", false, false, "public", [CUSTOM, RDFS_LABEL]);
+  })) } }), "default", false, "public", [CUSTOM, RDFS_LABEL]);
   try {
     await explorer.resolve([id]);
     assert.equal(explorer.label(id), "Chosen custom name");
@@ -165,7 +165,7 @@ test("incremental labels can replace a full retained cache and add guidance evid
     bindings: Array.from({ length: 128 }, (_, index) => ({ resource: { type: "uri", value: id },
       labelProperty: { type: "uri", value: RDFS_LABEL },
       label: { type: "literal", value: `English ${index}`, "xml:lang": "en" } }))
-  } }), "default", false, false, "public", [CUSTOM, RDFS_LABEL]);
+  } }), "default", false, "public", [CUSTOM, RDFS_LABEL]);
   try {
     await explorer.resolve([id]);
     explorer.observe({ revision: 2, nodes: [{ id, kind: "iri", label: "incremental" },
@@ -184,7 +184,7 @@ test("saved graph label provenance survives plain and compact workspace round tr
     types: [{ id: "urn:Type", label: "Chosen type", labelInput: null }] },
     { id: "urn:o", kind: "iri", label: "Supplied name", labelInput: "Supplied name" }],
     edges: [{ id: "e", source: "urn:s", target: "urn:o", predicate: "urn:p", label: "Chosen predicate", labelInput: null }] };
-  const payload = { graph, transform: { x: 0, y: 0, k: 1 }, query: "", endpointId: "rdf4j:repo", customUrl: "",
+  const payload = { graph, transform: { x: 0, y: 0, k: 1 }, query: "",
     provenanceBatches: [], namedGroups: [], selectedNodeIds: [], focusedNodeId: null, savedAt: null };
   assert.deepEqual(parseWorkspacePayload(JSON.stringify(payload)).graph, graph);
   assert.deepEqual(parseWorkspacePayload(encodeWorkspace(payload)).graph, graph);

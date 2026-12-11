@@ -14,7 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 
+import java.util.concurrent.TimeUnit;
+
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -131,6 +136,56 @@ class LmdbAdjacencyContextCatalogTest {
 			assertThat(copied.ordinalForRaw(50)).isEqualTo(3);
 			assertThat(copied.ordinalForRaw(200)).isEqualTo(4);
 		}
+	}
+
+	@Test
+	void ownedConsolidationCopyRetainsArenaAndChargesUntilItsFinalRelease() throws InterruptedException {
+		LmdbAdjacencyContextCatalog catalog = LmdbAdjacencyContextCatalog.base(arena, new long[] { 100 })
+				.extend(arena, new long[] { 50 });
+		LmdbAdjacencyArenaSizingPlan plan = catalog.extensionCopyPlan(4096);
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1 << 20);
+		long nativeBytes = plan.capacityBytes();
+		long metadataBytes = catalog.modeledJavaBytes();
+		try (Charge nativeCharge = account.tryCharge(MemoryKind.BASE, nativeBytes);
+				Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, metadataBytes);
+				LmdbAdjacencyArena consolidationArena = new LmdbAdjacencyArena(plan)) {
+			LmdbAdjacencyContextCatalog copied = catalog.copyExtensions(consolidationArena, nativeCharge,
+					metadataCharge);
+			copied.retain();
+			try (copied) {
+				consolidationArena.close();
+				copied.release(); // the replaced base leaves only the suffix's retained catalog reference
+				assertThat(consolidationArena.isClosed()).isFalse();
+				assertThat(copied.ordinalForRaw(50)).isEqualTo(2);
+				assertThat(copied.rawForOrdinal(2)).isEqualTo(50);
+				assertThat(account.chargedBytes(MemoryKind.BASE)).isEqualTo(nativeBytes);
+				assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isEqualTo(metadataBytes);
+				assertThat(copied.ownedBytes()).isEqualTo(nativeBytes + metadataBytes);
+			}
+			assertThat(consolidationArena.isClosed()).isTrue();
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void failedOwnedCopyLeavesItsChargesWithTheCaller() {
+		LmdbAdjacencyContextCatalog catalog = LmdbAdjacencyContextCatalog.base(arena, new long[] { 100 })
+				.extend(arena, new long[] { 50 });
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1 << 20);
+		long metadataBytes = catalog.modeledJavaBytes();
+		try (Charge nativeCharge = account.tryCharge(MemoryKind.BASE, Long.BYTES);
+				Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, metadataBytes);
+				LmdbAdjacencyArena consolidationArena = new LmdbAdjacencyArena(4096)) {
+			consolidationArena.close();
+			assertThatIllegalStateException().isThrownBy(
+					() -> catalog.copyExtensions(consolidationArena, nativeCharge, metadataCharge));
+			assertThat(nativeCharge.bytes()).isEqualTo(Long.BYTES);
+			assertThat(metadataCharge.bytes()).isEqualTo(metadataBytes);
+			assertThat(account.totalChargedBytes()).isEqualTo(Long.BYTES + metadataBytes);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

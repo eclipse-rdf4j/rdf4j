@@ -433,6 +433,11 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 				|| hasLmdbPayload(triple.getPredicate()) || hasLmdbPayload(triple.getObject()));
 	}
 
+	/** A value leaving a sibling snapshot must not retain any mutable dictionary payload. */
+	static Value detachFromSnapshot(Value value) {
+		return hasLmdbPayload(value) ? detach(value, null) : value;
+	}
+
 	private static Value detach(Value value, RdfTermKey spelling) {
 		if (value instanceof BNode node && RemoteBNode.carriesOrigin(node)) {
 			return node;

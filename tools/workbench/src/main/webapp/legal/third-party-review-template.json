@@ -1654,6 +1654,166 @@
       }
     },
     {
+      "id": "maven:com.google.protobuf:protobuf-java:4.36.2",
+      "name": "com.google.protobuf:protobuf-java",
+      "version": "4.36.2",
+      "source": "protobuf-java-4.36.2.jar",
+      "reason": "Manual evidence required for: No complete license text found in local evidence",
+      "declaredLicenses": [
+        "BSD-3-Clause"
+      ],
+      "attribution": [],
+      "documents": [],
+      "unresolved": [
+        "No complete license text found in local evidence"
+      ],
+      "discoveryEvidence": {
+        "artifacts": [
+          {
+            "source": "protobuf-java-4.36.2.jar",
+            "sha256": "0773e72eaf375e1285df330575bfec5bda5da674d544d0e142a17f89c8f754da"
+          }
+        ],
+        "installations": [],
+        "nativePayloads": [],
+        "licenseMetadata": [
+          {
+            "name": "BSD-3-Clause",
+            "url": "https://opensource.org/licenses/BSD-3-Clause"
+          }
+        ],
+        "existingDocuments": []
+      }
+    },
+    {
+      "id": "maven:eu.neverblink.jelly:jelly-core-sparql:4.0.2",
+      "name": "eu.neverblink.jelly:jelly-core-sparql",
+      "version": "4.0.2",
+      "source": "jelly-core-sparql-4.0.2.jar",
+      "reason": "Manual evidence required for: No complete license text found in local evidence",
+      "declaredLicenses": [
+        "Apache-2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "unresolved": [
+        "No complete license text found in local evidence"
+      ],
+      "discoveryEvidence": {
+        "artifacts": [
+          {
+            "source": "jelly-core-sparql-4.0.2.jar",
+            "sha256": "964f0070a20e92997573584aed2d97b3e05e2504d700b307f1ff533d7914aff3"
+          }
+        ],
+        "installations": [],
+        "nativePayloads": [],
+        "licenseMetadata": [
+          {
+            "name": "Apache-2.0",
+            "url": "https://www.apache.org/licenses/LICENSE-2.0"
+          }
+        ],
+        "existingDocuments": []
+      }
+    },
+    {
+      "id": "maven:eu.neverblink.jelly:jelly-core:4.0.2",
+      "name": "eu.neverblink.jelly:jelly-core",
+      "version": "4.0.2",
+      "source": "jelly-core-4.0.2.jar",
+      "reason": "Manual evidence required for: No complete license text found in local evidence",
+      "declaredLicenses": [
+        "Apache-2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "unresolved": [
+        "No complete license text found in local evidence"
+      ],
+      "discoveryEvidence": {
+        "artifacts": [
+          {
+            "source": "jelly-core-4.0.2.jar",
+            "sha256": "70da28e925bb0d705ec6d5065f440ef17dcaf565b25e598107fa53c087ac3ad2"
+          }
+        ],
+        "installations": [],
+        "nativePayloads": [],
+        "licenseMetadata": [
+          {
+            "name": "Apache-2.0",
+            "url": "https://www.apache.org/licenses/LICENSE-2.0"
+          }
+        ],
+        "existingDocuments": []
+      }
+    },
+    {
+      "id": "maven:eu.neverblink.jelly:jelly-rdf4j-sparql:4.0.2",
+      "name": "eu.neverblink.jelly:jelly-rdf4j-sparql",
+      "version": "4.0.2",
+      "source": "jelly-rdf4j-sparql-4.0.2.jar",
+      "reason": "Manual evidence required for: No complete license text found in local evidence",
+      "declaredLicenses": [
+        "Apache-2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "unresolved": [
+        "No complete license text found in local evidence"
+      ],
+      "discoveryEvidence": {
+        "artifacts": [
+          {
+            "source": "jelly-rdf4j-sparql-4.0.2.jar",
+            "sha256": "52bbe8503a4874a24ed4c36f43eaf8a457092af07163cf41f0869169cb5750e9"
+          }
+        ],
+        "installations": [],
+        "nativePayloads": [],
+        "licenseMetadata": [
+          {
+            "name": "Apache-2.0",
+            "url": "https://www.apache.org/licenses/LICENSE-2.0"
+          }
+        ],
+        "existingDocuments": []
+      }
+    },
+    {
+      "id": "maven:eu.neverblink.jelly:jelly-rdf4j:4.0.2",
+      "name": "eu.neverblink.jelly:jelly-rdf4j",
+      "version": "4.0.2",
+      "source": "jelly-rdf4j-4.0.2.jar",
+      "reason": "Manual evidence required for: No complete license text found in local evidence",
+      "declaredLicenses": [
+        "Apache-2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "unresolved": [
+        "No complete license text found in local evidence"
+      ],
+      "discoveryEvidence": {
+        "artifacts": [
+          {
+            "source": "jelly-rdf4j-4.0.2.jar",
+            "sha256": "62ce1d5a318507b99b92d6bbea3ea99be31db29df3a6af1fbad3d8a16a55a6ea"
+          }
+        ],
+        "installations": [],
+        "nativePayloads": [],
+        "licenseMetadata": [
+          {
+            "name": "Apache-2.0",
+            "url": "https://www.apache.org/licenses/LICENSE-2.0"
+          }
+        ],
+        "existingDocuments": []
+      }
+    },
+    {
       "id": "maven:jakarta.json:jakarta.json-api:2.0.2",
       "name": "jakarta.json:jakarta.json-api",
       "version": "2.0.2",

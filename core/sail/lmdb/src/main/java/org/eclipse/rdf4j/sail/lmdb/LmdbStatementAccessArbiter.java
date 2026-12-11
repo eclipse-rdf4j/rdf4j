@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
 
-import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -414,8 +413,6 @@ final class LmdbStatementAccessArbiter {
 		private long closedScanned = -1L;
 		private long closedMatched = -1L;
 		private long closedFiltered = -1L;
-		private String closedActualIndexName = "";
-		private int closedIndexPrefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
 
 		private MeasuredRecordIterator() {
 		}
@@ -444,9 +441,6 @@ final class LmdbStatementAccessArbiter {
 			this.closedMatched = -1L;
 			this.closedFiltered = -1L;
 			this.delegateGeneration = delegate.cancellationGeneration();
-			this.closedIndexName = "";
-			this.closedActualIndexName = "";
-			this.closedIndexPrefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
 			this.delegate = delegate;
 			selection.open();
 		}
@@ -564,16 +558,6 @@ final class LmdbStatementAccessArbiter {
 		}
 
 		@Override
-		public String getIndexNameActual() {
-			return delegate == null ? closedActualIndexName : delegate.getIndexNameActual();
-		}
-
-		@Override
-		public int getMinIndexLookupBoundPrefixLengthActual() {
-			return delegate == null ? closedIndexPrefix : delegate.getMinIndexLookupBoundPrefixLengthActual();
-		}
-
-		@Override
 		public long getSourceRowsScannedActual() {
 			return delegate == null ? closedScanned : delegate.getSourceRowsScannedActual();
 		}
@@ -606,12 +590,6 @@ final class LmdbStatementAccessArbiter {
 			try {
 				try {
 					closedIndexName = owned.getIndexName();
-				} catch (RuntimeException | Error metadataFailure) {
-					failure = retainCloseFailure(failure, metadataFailure);
-				}
-				try {
-					closedActualIndexName = owned.getIndexNameActual();
-					closedIndexPrefix = owned.getMinIndexLookupBoundPrefixLengthActual();
 				} catch (RuntimeException | Error metadataFailure) {
 					failure = retainCloseFailure(failure, metadataFailure);
 				}

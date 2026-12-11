@@ -345,6 +345,32 @@ public interface SailSource extends SailClosable {
 		return this;
 	}
 
+	/**
+	 * Indicates whether branches of this source must use the write-coordination protocol: write intents, preflight
+	 * estimates, prepared-write and publication reservations, dataset admission and retained flush batches. A source
+	 * that returns {@code false} implements none of those hooks and is never called through them.
+	 * <p>
+	 * The default is {@code true} so that a source of unknown kind, such as a decorator that does not forward this
+	 * method, keeps the complete protocol. {@link BackingSailSource} answers {@code false}; a store that implements any
+	 * of the hooks overrides that. A decorator should forward the answer of the source it wraps.
+	 */
+	@InternalUseOnly
+	default boolean requiresWriteCoordination() {
+		return true;
+	}
+
+	/**
+	 * Whether the sinks of this source act on what they are told through {@link SailSink#observe} and
+	 * {@link SailSink#observeAll}. A branch directly above a source that ignores observations does not record the
+	 * patterns read through it for that source; transactions forked from the branch still record and validate theirs.
+	 * <p>
+	 * The default is {@code true}. A store whose sinks implement {@code observe} as a no-op may answer {@code false}.
+	 */
+	@InternalUseOnly
+	default boolean consumesObservations() {
+		return true;
+	}
+
 	/** Explicit opt-in; unknown implementations keep the complete legacy list-preflight protocol. */
 	@InternalUseOnly
 	default boolean supportsStreamingWritePreflight() {
@@ -577,6 +603,51 @@ public interface SailSource extends SailClosable {
 	@InternalUseOnly
 	default boolean hasPendingWriteChanges() {
 		return false;
+	}
+
+	/**
+	 * Indicates that {@link #prepare()} and {@link #flush()} would currently have no effect: nothing is buffered,
+	 * frozen, prepared or suspended in this source. A source that adds behaviour of its own to preparation or
+	 * publication keeps the default.
+	 *
+	 * @return {@code true} only if preparation and publication can be skipped
+	 */
+	@InternalUseOnly
+	default boolean hasNothingToPublish() {
+		return false;
+	}
+
+	/**
+	 * Publishes what the readers of this source that are still open have observed so far at SERIALIZABLE, so that a
+	 * preparation that follows validates it together with what closed readers observed. Preparation calls this itself;
+	 * a caller that asks {@link #hasNothingToPublish()} or freezes the source before it prepares calls it first.
+	 */
+	@InternalUseOnly
+	default void publishReaderObservations() throws SailException {
+	}
+
+	/**
+	 * Indicates that nothing buffered in this source would change statements or namespaces when published: at most the
+	 * patterns a SERIALIZABLE transaction has read are waiting to be validated. Such a source can be validated with
+	 * {@link #validateObservations()} in place of {@link #prepare()} and {@link #flush()}.
+	 *
+	 * @return {@code true} only if {@link #validateObservations()} may replace preparation and publication
+	 */
+	@InternalUseOnly
+	default boolean hasOnlyObservations() {
+		return false;
+	}
+
+	/**
+	 * Checks the patterns read through this source against everything committed since they were read, exactly as
+	 * {@link #prepare()} would, without publishing anything, and forgets them. Afterwards
+	 * {@link #hasNothingToPublish()} holds. Only legal while {@link #hasOnlyObservations()} holds.
+	 *
+	 * @throws SailConflictException if something that was read has changed
+	 */
+	@InternalUseOnly
+	default void validateObservations() throws SailException {
+		throw new UnsupportedOperationException("This source cannot validate without publishing");
 	}
 
 	/**

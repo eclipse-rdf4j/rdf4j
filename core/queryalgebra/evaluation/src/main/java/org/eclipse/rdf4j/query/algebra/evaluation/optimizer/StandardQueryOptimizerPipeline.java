@@ -69,17 +69,10 @@ public class StandardQueryOptimizerPipeline implements QueryOptimizerPipeline {
 
 	public StandardQueryOptimizerPipeline(EvaluationStrategy strategy, TripleSource tripleSource,
 			EvaluationStatistics evaluationStatistics) {
-		this(strategy, tripleSource, evaluationStatistics, new ScopeChangeOptimizer(strategy, tripleSource));
-	}
-
-	/** Backends can supply the actual evaluation source when they wrap the source used for statistics and ordering. */
-	@InternalUseOnly
-	public StandardQueryOptimizerPipeline(EvaluationStrategy strategy, TripleSource tripleSource,
-			EvaluationStatistics evaluationStatistics, ScopeChangeOptimizer scopeChangeOptimizer) {
 		this.strategy = strategy;
 		this.tripleSource = tripleSource;
 		this.evaluationStatistics = evaluationStatistics;
-		this.scopeChangeOptimizer = scopeChangeOptimizer;
+		this.scopeChangeOptimizer = new ScopeChangeOptimizer(strategy, tripleSource);
 	}
 
 	/** Returns the standard safe exact-filter rewrite without exposing its package-private implementation type. */

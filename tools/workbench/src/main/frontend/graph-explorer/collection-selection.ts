@@ -24,7 +24,7 @@ export function collectionSelectionInView(ids: Iterable<string>, projection: Col
       selected.add(id);
       continue;
     }
-    const head = projection.hiddenCells.get(id);
+    const head = projection.hiddenCells.get(id) ?? projection.listOwners?.get(id);
     if (head) pending.push(head);
     else pending.push(...(projection.hiddenMembers.get(id) ?? projection.structuralTermOwners.get(id) ?? []));
   }

@@ -14,7 +14,8 @@ import { writeFileSync } from 'node:fs';
 import { sharedHubNetwork, disconnectedNetwork, chainNetwork } from '../fixtures/layout-networks.mjs';
 import { createStarStressGraph } from '../../../../main/frontend/graph-explorer/graph-fixtures.ts';
 import { computeGraphLayout } from '../../../../main/frontend/graph-explorer/graph-layout-engine.ts';
-import { graphNodeSize, computeEdgePorts, edgeGeometry, edgePortKey, curveSamples } from '../../../../main/frontend/graph-explorer/graph-geometry.ts';
+import { graphNodeSize, computeEdgePorts, edgeGeometry, edgePortKey } from '../../../../main/frontend/graph-explorer/graph-geometry.ts';
+import { curveSamples } from './curve-samples.mjs';
 import { measureLayoutConflicts } from '../../../../main/frontend/graph-explorer/graph-layout.ts';
 
 export function layoutMetrics(graph, positions, bends, routes) {

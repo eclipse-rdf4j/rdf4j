@@ -82,6 +82,8 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	double selectedInputObjective = -1d;
 	private boolean scalarProjectedRows;
 	private NativeDistinctStrategy outerDistinct;
+	LmdbNativeKernelIr.Having outputGuard;
+	private LmdbNativeCandidate.Completion completion = LmdbNativeCandidate.Completion.ROWS;
 	private Set<String> dominates = Set.of();
 
 	/** Changes only the result carrier; the original opener, quote, dominance and unopened release remain owned. */
@@ -111,6 +113,8 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.selectedInputObjective = selectedInputObjective;
 		result.scalarProjectedRows = scalarProjectedRows;
 		result.outerDistinct = outerDistinct;
+		result.outputGuard = outputGuard;
+		result.completion = completion;
 		result.parallelShape = parallelShape;
 		result.dominates = dominates;
 		result.mappedWorkers = parallelWorkers();
@@ -161,6 +165,12 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		return this;
 	}
 
+	LmdbNativeStrategyProposal<T> withCompletion(LmdbNativeCandidate.Completion selected) {
+		completion = selected;
+		return this;
+	}
+
+	/** Attaches a fallback feature-count quote for a proposal without an executable physical quote. */
 	LmdbNativeStrategyProposal<T> withCostQuote(LmdbNativeCostQuote quote) {
 		this.costQuote = quote;
 		return this;
@@ -608,9 +618,25 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 
 	/** Bridges one proposal; an interval without a finite ceiling is priced at {@code estimate} when one is known. */
 	static <T> LmdbNativeCandidate<T> candidate(LmdbNativeStrategyProposal<T> proposal, LmdbNativeWork estimate) {
-		LmdbNativeCandidate<T> candidate = LmdbNativeCandidate.<T>of(proposal.tag, quote(proposal, estimate),
-				proposal::open, proposal::close).withProposal(proposal);
+		Ranking ranking = ranking(proposal, estimate);
+		LmdbNativeCandidate<T> candidate = LmdbNativeCandidate.<T>of(proposal.tag, ranking.quote(),
+				proposal::open, proposal::close)
+				.withPhysicalEvidence(ranking.evidence())
+				.withCompletion(proposal.completion)
+				.withProposal(proposal);
 		return proposal.dominates().isEmpty() ? candidate : candidate.dominating(proposal.dominates());
+	}
+
+	private record Ranking(LmdbNativeCostQuote quote, LmdbNativeCandidate.PhysicalEvidence evidence) {
+	}
+
+	private static Ranking ranking(LmdbNativeStrategyProposal<?> proposal, LmdbNativeWork estimate) {
+		NativePhysicalWorkQuote physical = proposal.physicalQuote;
+		LmdbNativeCandidate.PhysicalEvidence evidence = physical != null && physical.workEvidence().isComplete()
+				? LmdbNativeCandidate.PhysicalEvidence.COMPLETE
+				: proposal.coldAnchor != null ? LmdbNativeCandidate.PhysicalEvidence.BOUNDED
+						: LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
+		return new Ranking(price(proposal, physical, estimate), evidence);
 	}
 
 	static LmdbNativeCostQuote quote(LmdbNativeStrategyProposal<?> proposal) {
@@ -630,12 +656,15 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	 * expected to cost, the middle of that interval; it is the site's fallback sweep and bounds nothing.
 	 */
 	static LmdbNativeCostQuote quote(LmdbNativeStrategyProposal<?> proposal, LmdbNativeWork estimate) {
-		if (proposal.costQuote() != null) {
-			return finishQuote(proposal, proposal.costQuote(), proposal.physicalQuote, estimate);
+		return ranking(proposal, estimate).quote();
+	}
+
+	private static LmdbNativeCostQuote price(LmdbNativeStrategyProposal<?> proposal, NativePhysicalWorkQuote physical,
+			LmdbNativeWork estimate) {
+		if (physical == null && proposal.costQuote() != null) {
+			return finishQuote(proposal, proposal.costQuote(), null, estimate);
 		}
-		// A physical quote (aggregate producers) or the family-typed quote are feature vectors already; only
-		// strategies with neither fall back to the raw interval.
-		NativePhysicalWorkQuote typed = proposal.typedQuote();
+		NativePhysicalWorkQuote typed = physical == null ? proposal.typedQuote() : physical;
 		if (typed != null) {
 			LmdbNativeCostVector streaming = typed.quote().streaming();
 			LmdbNativeCostVector startup = typed.startup();
@@ -657,8 +686,13 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 					startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, workers));
 				}
 			}
-			return finishQuote(proposal,
-					new LmdbNativeCostQuote(startup, streaming, typed.outputRows(), false, false), typed, estimate);
+			LmdbNativeCostQuote quote = typed.quote();
+			if (startup != quote.startup() || streaming != quote.streaming()) {
+				quote = new LmdbNativeCostQuote(startup, streaming, quote.outputRows(), quote.ordered(),
+						quote.distinct(),
+						quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
+			}
+			return finishQuote(proposal, quote, typed, estimate);
 		}
 		LmdbNativeWork comparable = proposal.planningWork() != null ? proposal.planningWork() : proposal.work;
 		LmdbNativeWork startup = estimated(proposal.startupWork == null ? LmdbNativeWork.ZERO : proposal.startupWork,

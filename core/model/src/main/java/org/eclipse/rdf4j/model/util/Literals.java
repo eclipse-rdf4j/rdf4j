@@ -20,6 +20,7 @@ import java.util.Locale;
 import javax.xml.datatype.Duration;
 import javax.xml.datatype.XMLGregorianCalendar;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -513,6 +514,7 @@ public class Literals {
 	 * @param languageTag a language tag, or the empty string
 	 * @return the tag with conventional ASCII casing
 	 */
+	@InternalUseOnly
 	public static String normalizeLanguageTagCase(String languageTag) {
 		int length = languageTag.length();
 		char[] result = null;

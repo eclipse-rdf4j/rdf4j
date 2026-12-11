@@ -40,7 +40,8 @@ export class GraphScene {
       const a = this.index.get(edge.source),
         b = this.index.get(edge.target);
       if (a === undefined || b === undefined) continue;
-      if (edge.collection) collectionEdges.push(edges.length / 2);
+      // A link that stands for its owner's statement (`via`, the direct style) is drawn as that statement.
+      if (edge.collection && !edge.collection.via) collectionEdges.push(edges.length / 2);
       edges.push(a, b);
       counts[a]++;
       if (a !== b) counts[b]++;

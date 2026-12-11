@@ -896,6 +896,11 @@ final class NativeFilterLease {
 		}
 
 		@Override
+		public NativeScalarCosts.ScalarWork scalarWork() {
+			return entry.attempt.scalarWork();
+		}
+
+		@Override
 		public NativePredicateCapabilities capabilities() {
 			return entry.attempt.capabilities();
 		}

@@ -73,8 +73,8 @@ public class MemTripleIterator<X extends Exception> extends LookAheadIteration<M
 	 */
 	public MemTripleIterator(MemStatementList statementList, MemResource subject, MemIRI predicate, MemValue object,
 			int snapshot) throws InterruptedException {
-		this.statementList = statementList.getStatements();
 		this.statementListSize = statementList.getGuaranteedLastIndexInUse() + 1;
+		this.statementList = statementList.getStatements();
 		assert this.statementListSize <= this.statementList.length;
 
 		this.subject = subject;

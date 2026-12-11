@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
-import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.And;
@@ -121,8 +120,7 @@ public class FilterOptimizer implements QueryOptimizer {
 		this(statistics, mergeAdjacentFilters, considerJoinPlacementCost, strategy, false);
 	}
 
-	@InternalUseOnly
-	public FilterOptimizer(EvaluationStatistics statistics, boolean mergeAdjacentFilters,
+	FilterOptimizer(EvaluationStatistics statistics, boolean mergeAdjacentFilters,
 			boolean considerJoinPlacementCost, EvaluationStrategy strategy, boolean sourceValueFactoryIsTrusted) {
 		this.statistics = statistics;
 		this.mergeAdjacentFilters = mergeAdjacentFilters;
@@ -427,7 +425,7 @@ public class FilterOptimizer implements QueryOptimizer {
 		private final EvaluationStrategy strategy;
 		private final boolean sourceValueFactoryIsTrusted;
 
-		public FilterOrganizer(EvaluationStatistics statistics, boolean considerJoinPlacementCost,
+		private FilterOrganizer(EvaluationStatistics statistics, boolean considerJoinPlacementCost,
 				QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy,
 				boolean sourceValueFactoryIsTrusted) {
 			super(false);
@@ -469,7 +467,7 @@ public class FilterOptimizer implements QueryOptimizer {
 			this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
 		}
 
-		public static void optimize(Filter filter, EvaluationStatistics statistics, boolean considerJoinPlacementCost,
+		private static void optimize(Filter filter, EvaluationStatistics statistics, boolean considerJoinPlacementCost,
 				QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy,
 				boolean sourceValueFactoryIsTrusted) {
 			if (filter.getParentNode() == null

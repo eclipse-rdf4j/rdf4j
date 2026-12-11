@@ -892,11 +892,14 @@ final class MinusCursor implements FactorizedRowCursor {
 	boolean openCorrelatedRight() throws IOException {
 		long clearMask = row.boundMask() & ~(sharedMask | row.lexicalInputMask);
 		int clearedCount = clearSlots(clearMask);
+		NativeRowDemand previousDemand = row.demand;
+		row.demand = NativeRowDemand.FIRST;
 		try {
 			try (RowCursor cursor = right.open(row)) {
 				return cursor.next();
 			}
 		} finally {
+			row.demand = previousDemand;
 			restoreSlots(clearedCount);
 		}
 	}
@@ -912,6 +915,8 @@ final class MinusCursor implements FactorizedRowCursor {
 			leftSharedValues[i] = row.slots[slot];
 		}
 		int clearedCount = clearSlots(clearMask);
+		NativeRowDemand previousDemand = row.demand;
+		row.demand = leftBoundMask == 0L ? NativeRowDemand.ALL : NativeRowDemand.FIRST;
 		try {
 			// SPARQL MINUS evaluates the right side independently, then tests compatibility per solution. Correlating
 			// shared left values into the right plan is usually a useful semi-join, but is unsound for alternatives
@@ -941,6 +946,7 @@ final class MinusCursor implements FactorizedRowCursor {
 				return false;
 			}
 		} finally {
+			row.demand = previousDemand;
 			restoreSlots(clearedCount);
 		}
 	}

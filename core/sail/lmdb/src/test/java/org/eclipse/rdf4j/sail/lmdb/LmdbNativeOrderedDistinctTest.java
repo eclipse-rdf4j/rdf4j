@@ -259,7 +259,7 @@ class LmdbNativeOrderedDistinctTest {
 
 			assertThat(explain(repository, query))
 					.contains("distinctChannels=[HASH]")
-					.contains("groupOrderPrefix=0");
+					.contains("groupOrderPrefix=1");
 			assertNativeMatchesGeneric(repository, query, 1);
 		} finally {
 			repository.shutDown();

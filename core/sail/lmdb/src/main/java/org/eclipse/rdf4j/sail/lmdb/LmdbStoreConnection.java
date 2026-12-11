@@ -480,6 +480,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		lmdbStore.getBackingStore().checkWriterTransaction(this);
 		releaseReadDatasetsBeforePrepare();
 		releaseTransactionReadView();
+		if (flushBatch == null && !transactionWriteAttempted && prepareTransactionWithoutPublication()) {
+			// Nothing will be written: the store's shared snapshots stay valid and no writer authority is needed.
+			// What a SERIALIZABLE transaction read has been validated on the way. A transaction that attempted a
+			// write keeps the ordinary path even if its writes cancelled out, with its notifications and maintenance.
+			return;
+		}
 		retireSharedSnapshotsPreservingBorrowers();
 		LmdbDirectAdjacencyStore adjacency = lmdbStore.getBackingStore().directAdjacencyStore();
 		if (adjacency != null && !lmdbStore.isIsolationDisabled() && !adjacencyWriteAdmitted
@@ -507,8 +513,15 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 	}
 
+	/** Set for the duration of a commit whose transaction buffered nothing: no publication is opened for it. */
+	private boolean commitWithoutPublication;
+
 	@Override
 	protected void prepareTransaction(SailSource source) throws SailException {
+		if (flushBatch == null && source.hasNothingToPublish()) {
+			// Freezing would make the source report pending work and run a complete publication of nothing.
+			return;
+		}
 		if (frozenTransaction == null) {
 			// fork() may erase a wrapper whose original root still owns finalization callbacks.
 			frozenTransaction = FrozenReplayCoverage.supports(getTransactionExplicitRoot())
@@ -522,6 +535,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	@Override
 	protected void flushTransaction(SailSource source) throws SailException {
+		if (commitWithoutPublication) {
+			return;
+		}
 		if (!Boolean.TRUE.equals(frozenTransaction)) {
 			super.flushTransaction(source);
 			return;
@@ -614,7 +630,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		Throwable primary = null;
 		finishReadAttempt();
 		try {
-			if (flushBatch != null) {
+			// Decided once: nothing can be buffered between this check and the branches being closed below.
+			commitWithoutPublication = flushBatch == null && transactionHasNothingToPublish();
+			if (flushBatch != null || commitWithoutPublication) {
 				super.commitInternal();
 			} else {
 				// NONE uses its existing checkpoint publication rather than a frozen statement graph.
@@ -641,6 +659,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			frozenCommittedEvent = null;
 			flushBatch = null;
 			frozenTransaction = null;
+			commitWithoutPublication = false;
 			// Base isActive remains true until commitInternal returns; queued aliases must already be revoked.
 			writeAttempt = null;
 			closeResources(primary, () -> {
@@ -796,7 +815,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					synchronized (readViewLock) {
 						if (transactionReadView == null) {
 							transactionReadView = lmdbStore.getBackingStore()
-									.createTransactionReadView(mapGrowthObserver, readAttemptLease);
+									.createTransactionReadView(mapGrowthObserver, readAttemptLease,
+											level.isCompatibleWith(IsolationLevels.SERIALIZABLE));
 						}
 						readView = transactionReadView;
 					}
@@ -827,12 +847,32 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 	}
 
+	/**
+	 * A transaction at SNAPSHOT or higher reads through one transaction read view until it writes, and each dataset is
+	 * checked against the view of the read's own admission.
+	 */
+	@Override
+	@InternalUseOnly
+	protected boolean sharesTransactionReadDatasets() {
+		return true;
+	}
+
 	@Override
 	protected SailClosable beginMutationDatasetAcquisition(IsolationLevel level) throws SailException {
 		if (isActive() && level == IsolationLevels.NONE) {
 			return lmdbStore.getBackingStore().enterNoneMutationRead(this);
 		}
 		return super.beginMutationDatasetAcquisition(level);
+	}
+
+	@Override
+	protected long sizeInternal(Resource... contexts) throws SailException {
+		try {
+			return super.sizeInternal(contexts);
+		} catch (QueryInterruptedException cancelled) {
+			// Size exposes the shared statement count through the Sail API.
+			throw new SailException("The LMDB read operation was cancelled", cancelled);
+		}
 	}
 
 	@Override
@@ -3090,6 +3130,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 							observationOwner.observed = true;
 						} else if (operationAttempt == null && isActive() && isTransactionSnapshot()) {
 							transactionObserved = true;
+							if (observationOwner != null) {
+								// A result that has handed out a row is never opened again: a replay starts from its
+								// first row and from another read view. Map growth waits for it or invalidates it, as
+								// LmdbMapGrowthReplayLifecycleTest pins, so its remaining calls need only the
+								// observed-read activation.
+								observationOwner.observed = true;
+							}
 						} else if (observationOwner != null) {
 							observationOwner.observed = true;
 							if (operationAttempt != null) {
@@ -3188,7 +3235,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	 */
 	private <T> T executeObservedRead(ReadOperation<T> operation, ReplayableIteration<?> owner,
 			SourcePull retainOnAvailable) throws SailException {
-		return new ObservedRead(owner).execute(operation, retainOnAvailable);
+		ObservedRead read = owner.exclusiveObservedRead();
+		if (read == null) {
+			return new ObservedRead(owner).execute(operation, retainOnAvailable);
+		}
+		read.begin(readThreadRegistration.get());
+		return read.execute(operation, retainOnAvailable);
 	}
 
 	final class ObservedRead implements SailClosable {
@@ -4344,8 +4396,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private volatile LmdbSailStore.ReadAttemptLease admissionAttempt;
 		private LmdbSailStore.MapGrowthToken growthToken;
 		private LmdbSailStore.MapResizeKind growthKind;
-		private Set<LmdbSailStore.ReadViewLease> growthViews = Collections
-				.newSetFromMap(new IdentityHashMap<>());
+		/** The views a growth request named; empty, and not allocated, until a request arrives. */
+		private Set<LmdbSailStore.ReadViewLease> growthViews = Collections.emptySet();
 		private int replayAttempts;
 		private boolean replayInProgress;
 		private boolean closeClaimed;
@@ -4370,6 +4422,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private int openObservedReads;
 		/** The activation that {@link #pullRepositoryRow()} opens for each row; only its pull thread touches it. */
 		private ObservedRead repositoryRead;
+		/** The activation reused by calls that have this result to themselves; see {@link #exclusiveObservedRead()}. */
+		private ObservedRead observedRead;
 		private boolean repositoryPullActive;
 		/** The registration of the thread that last pulled through {@link #pullRepositoryRow()}. */
 		private ReadThreadRegistration repositoryPullThread;
@@ -4404,6 +4458,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			}
 			growthKind = kind;
 			growthToken = token;
+			if (growthViews == Collections.<LmdbSailStore.ReadViewLease>emptySet()) {
+				growthViews = Collections.newSetFromMap(new IdentityHashMap<>());
+			}
 			growthViews.addAll(views);
 		}
 
@@ -4842,6 +4899,25 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				throw queryResult ? new QueryEvaluationException("Unable to update an LMDB iteration", failure)
 						: failure;
 			}
+		}
+
+		/**
+		 * The reusable activation of this result, or null if the calling thread cannot have it to itself: another call
+		 * is inside this result, or an earlier activation is still retained for a row that has not been taken. A caller
+		 * that receives null opens an activation of its own.
+		 */
+		private ObservedRead exclusiveObservedRead() {
+			synchronized (callLock) {
+				if (activeCalls != 1 || activeThread != Thread.currentThread()) {
+					return null;
+				}
+			}
+			ObservedRead read = observedRead;
+			if (read == null) {
+				read = new ObservedRead(this, false);
+				observedRead = read;
+			}
+			return read.open ? null : read;
 		}
 
 		private SourcePull repositorySourcePull() {

@@ -27,6 +27,7 @@ import java.util.Optional;
 
 import org.eclipse.rdf4j.common.annotation.ConfigProperty;
 import org.eclipse.rdf4j.common.annotation.Configurable;
+import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
@@ -100,10 +101,12 @@ public abstract class BaseSailConfig extends AbstractSailImplConfig {
 	private GraphJoinOptimization graphJoinOptimization = GraphJoinOptimization.AUTO;
 	private LangTagCase langTagCase = LangTagCase.PRESERVE;
 
+	@Experimental
 	public LangTagCase getLangTagCase() {
 		return langTagCase;
 	}
 
+	@Experimental
 	public void setLangTagCase(LangTagCase langTagCase) {
 		this.langTagCase = Objects.requireNonNull(langTagCase);
 	}

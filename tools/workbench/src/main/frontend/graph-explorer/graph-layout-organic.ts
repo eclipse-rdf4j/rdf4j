@@ -33,7 +33,7 @@ import {openNetworkEdgeSpace} from './graph-layout-network-clearance.ts';
 import {organizeNeighborhoods} from './graph-layout-neighborhoods.ts';
 import {decomposeComponent, componentsOf, type Decomposition} from './graph-layout-structure.ts';
 import {placeFan, unitShapes, type Extents, type Fan, type FanObstacles, type FanSpacing, type Side, type UnitShape} from './graph-layout-fans.ts';
-import {drawingCost, segmentHitsBox, stressLayout, untangle, type StressProblem} from './graph-layout-stress.ts';
+import {drawingCost, stressLayout, untangle, type StressProblem} from './graph-layout-stress.ts';
 import {packComponents} from './graph-layout-packing.ts';
 import {layoutOrphans} from './graph-layout-orphans.ts';
 import {separateLayoutRectangles} from './graph-layout-overlap.ts';

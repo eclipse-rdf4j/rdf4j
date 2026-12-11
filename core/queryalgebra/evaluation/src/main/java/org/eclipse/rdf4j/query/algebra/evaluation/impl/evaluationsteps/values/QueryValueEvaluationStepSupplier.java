@@ -185,6 +185,7 @@ public class QueryValueEvaluationStepSupplier {
 		return prepareLang(arg, vf, LangTagCase.PRESERVE);
 	}
 
+	@InternalUseOnly
 	public static QueryValueEvaluationStep prepareLang(QueryValueEvaluationStep arg, ValueFactory vf,
 			LangTagCase tagCase) {
 		return make(arg, "lang called on constant that throws", bs -> lang(arg, bs, vf, tagCase));

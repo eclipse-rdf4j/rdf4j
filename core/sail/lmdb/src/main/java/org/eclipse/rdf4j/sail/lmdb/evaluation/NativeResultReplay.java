@@ -130,7 +130,7 @@ final class NativeResultReplay implements AutoCloseable {
 		if (producerAuthorityBytes > maxBytes - OWNER_BYTES - WRITER_BYTES
 				|| !memory.tryReserve(Math.addExact(OWNER_BYTES, producerAuthorityBytes))) {
 			Throwable failure = !allowSpill || completedResult ? new KernelRuntime.AllocationDeniedException()
-					: new QueryEvaluationException("Result replay owner refused by query memory ledger");
+					: new MemoryRefusal("Result replay owner refused by query memory ledger");
 			failure = KernelRuntime.closeResource(provenance, failure);
 			failure = KernelRuntime.closeResource(memory, failure);
 			NativeContextClosingIteration.throwFailure(failure);
@@ -296,7 +296,7 @@ final class NativeResultReplay implements AutoCloseable {
 		long readerBytes = path != null ? READER_BYTES : first ? 0L : RESIDENT_READER_BYTES;
 		if (!memory.tryReserve(readerBytes)) {
 			checkReadable();
-			throw new QueryEvaluationException("Independent result replay reader refused by query memory ledger");
+			throw new MemoryRefusal("Independent result replay reader refused by query memory ledger");
 		}
 		DataInputStream input = null;
 		try {
@@ -335,7 +335,7 @@ final class NativeResultReplay implements AutoCloseable {
 		}
 		if (!memory.tryReserve(WRITER_BYTES)) {
 			checkAdmission();
-			throw new QueryEvaluationException("Result replay spill workspace refused by query memory ledger");
+			throw new MemoryRefusal("Result replay spill workspace refused by query memory ledger");
 		}
 		checkAdmission();
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("spill", cancellation)) {
@@ -420,6 +420,14 @@ final class NativeResultReplay implements AutoCloseable {
 
 	private void fail(Throwable failure) {
 		NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));
+	}
+
+	static final class MemoryRefusal extends QueryEvaluationException {
+		private static final long serialVersionUID = 1L;
+
+		private MemoryRefusal(String message) {
+			super(message);
+		}
 	}
 
 	@Override

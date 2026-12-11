@@ -375,8 +375,9 @@ test('a rename survives the row being redrawn, blur keeps the typed name, and F2
     const { harness, query, localStorage } = mount({ harness: { query: 'SELECT 1 {}' } });
     tabButtons(harness)[0].dispatchEvent({ type: 'dblclick', bubbles: true });
     typeName(renameInput(harness), 'Draft name');
-    // Something else redraws the row (a background query ended) while the name is typed.
-    harness.document.dispatchEvent({ type: 'workbench:query-activity' });
+    // Something else redraws the row (a result reported its rows) while the name is typed.
+    summary(harness, { rows: true, rowCount: 1, total: 1, complete: true, error: false });
+    assert.equal(query.getQueryTabsState().tabs[0].lastRun.total, 1, 'the row had something new to draw');
     const input = renameInput(harness);
     assert.ok(input, 'the name field is still there after the redraw');
     assert.equal(input.value, 'Draft name', 'with what was typed so far');
@@ -885,6 +886,41 @@ test('a tab edited while its query runs keeps its edited mark when the run ends'
     const [tab] = query.getQueryTabsState().tabs;
     assert.equal(tab.lastRun.status, 'done');
     assert.equal(tab.dirty, true, 'the text in the tab is not the query that ran');
+});
+
+// A click is a press and a release on the same element. A result that streams in reports its row count many times a
+// second: a row drawn again for each report swaps the tab under the pointer between the two, and the click is lost.
+test('a result streaming into the shown tab leaves the tab row as it is, so another tab can be clicked', () => {
+    const page = fakeResultPage();
+    const { harness, query } = mount({ harness: { query: 'SELECT 1 {}', workbench: { queryPage: page } } });
+    query.newQueryTab();
+    harness.document.getElementById('action').value = 'exec';
+    query.doSubmit();
+    const before = tabButtons(harness);
+    const strip = harness.document.querySelector('#query-tabs .query-tabs__strip');
+    assert.equal(statusOf(before[1]), 'running');
+
+    for (let rows = 1000; rows <= 5000; rows += 1000) {
+        summary(harness, { rows: true, rowCount: rows, total: null, complete: false, error: false });
+        harness.document.dispatchEvent({ type: 'workbench:query-activity' });
+    }
+    const after = tabButtons(harness);
+    // assert.ok: a failed assert.equal would print both elements, and with them the whole page.
+    assert.ok(harness.document.querySelector('#query-tabs .query-tabs__strip') === strip, 'the strip is not redrawn');
+    assert.ok(after[0] === before[0], 'the other tab is the element it was');
+    assert.ok(after[1] === before[1], 'and so is the running tab');
+
+    before[0].click();
+    const state = query.getQueryTabsState();
+    assert.equal(state.activeId, state.tabs[0].id, 'the other tab is shown');
+    assert.equal(statusOf(tabButtons(harness)[1]), 'running', 'and the query runs on in its tab');
+
+    // What the row shows still follows the run: its end is drawn.
+    page.calls.length = 0;
+    tabButtons(harness)[1].click();
+    page.mounted.active = false;
+    summary(harness, { rows: true, rowCount: 5000, total: 5000, complete: true, error: false });
+    assert.equal(statusOf(tabButtons(harness)[1]), 'badge:5,000');
 });
 
 test('a saved result that is open elsewhere or gone is not recorded as a failed run', async () => {

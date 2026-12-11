@@ -54,11 +54,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphBindingPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.GraphBodyMembership;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -316,22 +314,6 @@ class GraphBindSourceValueFactoryTest {
 	}
 
 	@Test
-	void onlyKnownFactoryKeepsFactoryUsingEmptyBodyEligibleForGuardedExecution() {
-		Graph graph = findGraph(query("?g ?value", "BIND(STR(?input) AS ?value)"));
-		var knownFactoryPlan = GraphBindingPlan
-				.prepare(graph, true, false, QueryEvaluationUtility
-						.supportsPureValueFactoryTermConstruction(SimpleValueFactory.getInstance()))
-				.apply(EmptyBindingSet.getInstance());
-		var customFactoryPlan = GraphBindingPlan
-				.prepare(graph, true, false, QueryEvaluationUtility
-						.supportsPureValueFactoryTermConstruction(new CountingValueFactory(null)))
-				.apply(EmptyBindingSet.getInstance());
-
-		assertThat(knownFactoryPlan.membership()).isEqualTo(GraphBodyMembership.GUARDED);
-		assertThat(customFactoryPlan.membership()).isEqualTo(GraphBodyMembership.UNSUPPORTED);
-	}
-
-	@Test
 	void presentWitnessedFilterStillUsesTheSourceFactory() {
 		var failure = new IllegalStateException("source ValueFactory.createLiteral(String)");
 		var sourceFactory = new CountingValueFactory(failure);
@@ -382,20 +364,6 @@ class GraphBindSourceValueFactoryTest {
 				.as("present fixed graph failure")
 				.isSameAs(failure);
 		assertThat(calls.apply(sourceFactory)).as("source factory calls for present graph").hasValue(1);
-	}
-
-	private static Graph findGraph(TupleExpr expression) {
-		Graph[] found = new Graph[1];
-		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(Graph graph) {
-				if (found[0] == null) {
-					found[0] = graph;
-				}
-				super.meet(graph);
-			}
-		});
-		return found[0];
 	}
 
 	private static boolean hasFunction(TupleExpr expression, String uri) {

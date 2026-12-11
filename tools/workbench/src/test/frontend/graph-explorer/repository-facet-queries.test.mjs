@@ -40,10 +40,9 @@ test("each node's statements come from its own capped, distinct subquery without
 });
 
 test("the node's VALUES sits inside every scoped pattern, so a graph scope never scans unbound", () => {
-  const all = statementsQuery([ONE], "all");
-  // Both branches of the all-graphs union restrict ?s themselves.
-  assert.equal(all.match(/VALUES \?s \{ <http:\/\/example\.org\/one> \}/g)?.length, 2);
-  assert.match(all, /GRAPH \?__graph \{ VALUES \?s \{ <http:\/\/example\.org\/one> \} \?s \?p \?o \./);
+  const plain = statementsQuery([ONE], "default");
+  assert.equal(plain.match(/VALUES \?s \{ <http:\/\/example\.org\/one> \}/g)?.length, 1);
+  assert.doesNotMatch(plain, /GRAPH/);
   const named = statementsQuery([ONE], "http://example.org/graph");
   assert.match(named, /GRAPH <http:\/\/example\.org\/graph> \{ VALUES \?s \{ <http:\/\/example\.org\/one> \}/);
 });
@@ -58,12 +57,12 @@ test("fixed blank references are queried; values, scoped blank nodes and unsafe 
 });
 
 test("a census counts a node's predicates over a capped set of distinct statements", () => {
-  const query = predicateCensusQuery(ONE, "all", 10_001);
+  const query = predicateCensusQuery(ONE, "http://example.org/graph", 10_001);
   assert.match(query, /^SELECT \?p \(COUNT\(\?o\) AS \?n\) WHERE/);
   assert.match(query, /SELECT DISTINCT \?p \?o WHERE/);
   assert.match(query, /LIMIT 10001/);
   assert.match(query, /GROUP BY \?p$/);
-  assert.equal(query.match(/VALUES \?s \{ <http:\/\/example\.org\/one> \}/g)?.length, 2);
+  assert.match(query, /GRAPH <http:\/\/example\.org\/graph> \{ VALUES \?s \{ <http:\/\/example\.org\/one> \}/);
 });
 
 test("probes ask once per candidate predicate whether the node has it", () => {
@@ -95,9 +94,9 @@ test("exact matches check selected values, a blank value or a range for the give
   assert.match(exactMatchQuery([ONE], AGE, { values: ["__rdf_blank_value__", TWO] }, "default"),
     /FILTER\(isBlank\(\?o\) \|\| sameTerm\(\?o, <http:\/\/example\.org\/two>\)\)/);
 
-  const range = exactMatchQuery([ONE], AGE, { range: { kind: "number", from: "30", to: "40" } }, "all");
+  const range = exactMatchQuery([ONE], AGE, { range: { kind: "number", from: "30", to: "40" } }, "http://example.org/graph");
   assert.match(range, /FILTER\(isLiteral\(\?o\)/);
-  assert.equal(range.match(/VALUES \?s/g)?.length, 2, "the range check is scoped like the others");
+  assert.match(range, /GRAPH <http:\/\/example\.org\/graph> \{ VALUES \?s/, "the range check is scoped like the others");
 
   assert.match(exactMatchQuery([ONE], AGE, { values: [] }, "default"), /FILTER\(false\)/);
 });

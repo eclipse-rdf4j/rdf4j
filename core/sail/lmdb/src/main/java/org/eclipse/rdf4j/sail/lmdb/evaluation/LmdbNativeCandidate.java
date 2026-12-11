@@ -13,8 +13,10 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.DoubleSupplier;
 
 /**
  * One admitted way of executing a decision point: a strategy (or one of its variants) with the quote it stands behind
@@ -28,10 +30,104 @@ import java.util.Set;
  * @param lastResort true for a candidate that is considered only when nothing else opened
  * @param dominates  ids of strategies this candidate structurally dominates at this decision point: whenever both are
  *                   admitted, the dominated one is eliminated regardless of price
+ * @param physical   work or resource evidence carried from the same executable proposal
  */
 record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release,
-		boolean lastResort, Set<String> dominates, LmdbNativeStrategyProposal<T> proposal)
-		implements LmdbNativePricedStrategy {
+		boolean lastResort, Set<String> dominates, PhysicalEvidence physical, Completion completion,
+		LmdbNativeStrategyProposal<T> proposal) implements LmdbNativePricedStrategy {
+
+	enum Boundary {
+		ROW,
+		GROUP_PREFIX,
+		FULL_INPUT
+	}
+
+	/** Grouped prefixes round up to complete key runs, plus one input row to prove the boundary. */
+	record Completion(Boundary boundary, double inputs, double outputs, double outputsPerRun, double lookahead,
+			double rowWorkFraction, DoubleSupplier replayRows) {
+		Completion(Boundary boundary, double inputs, double outputs, double outputsPerRun, double lookahead,
+				double rowWorkFraction) {
+			this(boundary, inputs, outputs, outputsPerRun, lookahead, rowWorkFraction, null);
+		}
+
+		static Completion fullReplay(DoubleSupplier replayRows) {
+			return new Completion(Boundary.FULL_INPUT, Double.NaN, Double.NaN, 1D, 0D, 1D, replayRows);
+		}
+
+		LmdbNativeCostVector fullInputWork(LmdbNativeCostVector work) {
+			if (replayRows == null) {
+				return work;
+			}
+			double rows = replayRows.getAsDouble();
+			if (!Double.isFinite(rows)) {
+				return work;
+			}
+			for (var feature : List.of(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
+					LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW)) {
+				double missing = rows - work.expected(feature);
+				if (missing > 0D) {
+					work = work.plus(LmdbNativeCostVector.bounds(feature, 0D, missing, Double.POSITIVE_INFINITY));
+				}
+			}
+			return work;
+		}
+
+		static final Completion ROWS = new Completion(Boundary.ROW, Double.NaN, Double.NaN, 1D, 0D, 1D);
+		static final Completion FULL_INPUT = new Completion(Boundary.FULL_INPUT, Double.NaN, Double.NaN, 1D, 0D, 1D);
+
+		static Completion groupPrefix(double inputRows, double groups, double runs, double rowWorkFraction) {
+			double outputs = groups > 0D && Double.isFinite(groups) ? groups : Double.NaN;
+			double unit = runs > 0D && Double.isFinite(outputs) ? Math.max(1D, outputs / runs) : 1D;
+			double lookahead = inputRows > 0D && Double.isFinite(outputs) ? Math.min(1D, outputs / inputRows) : 0D;
+			return new Completion(Boundary.GROUP_PREFIX, inputRows, outputs, unit, lookahead, rowWorkFraction);
+		}
+
+		/** The work {@code quote} needs to hand a consumer {@code rows} outputs under this completion boundary. */
+		LmdbNativeCostVector consumed(LmdbNativeCostQuote quote, double rows, boolean distinctConsumer) {
+			double wanted = LmdbNativeSelector.consumableRows(quote, rows, distinctConsumer);
+			if (wanted <= 0D) {
+				return quote.forSlice(wanted);
+			}
+			return switch (boundary) {
+			case ROW -> quote.forSlice(wanted);
+			case FULL_INPUT -> fullInputWork(quote.forSlice(-1D));
+			case GROUP_PREFIX -> {
+				LmdbNativeCostQuote priced = Double.isFinite(outputs) ? quote.withOutputRows(outputs) : quote;
+				double units = Math.ceil(wanted / outputsPerRun);
+				double consumed = units * outputsPerRun + lookahead;
+				yield forGroupedPrefix(priced, consumed);
+			}
+			};
+		}
+
+		private LmdbNativeCostVector forGroupedPrefix(LmdbNativeCostQuote priced, double wanted) {
+			LmdbNativeCostVector normal = priced.forSlice(wanted);
+			if (rowWorkFraction == 1D) {
+				return normal;
+			}
+			LmdbNativeCostVector.Builder adjusted = LmdbNativeCostVector.builder();
+			for (var feature : LmdbNativeCostVector.Feature.values()) {
+				double expected = normal.expected(feature);
+				double startup = priced.startup().expected(feature);
+				switch (feature) {
+				case SCANNED_ROW, DECODED_ROW, INTERPRETED_ROW, GROUP_UPDATE, DISTINCT_UPDATE, OUTPUT_MATERIALIZATION:
+					expected = Math.max(normal.low(feature),
+							startup + Math.max(0D, expected - startup) * rowWorkFraction);
+					break;
+				default:
+					break;
+				}
+				adjusted.add(feature, normal.low(feature), expected, normal.high(feature));
+			}
+			return adjusted.build();
+		}
+	}
+
+	enum PhysicalEvidence {
+		PARTIAL,
+		BOUNDED,
+		COMPLETE
+	}
 
 	@FunctionalInterface
 	interface Opener<T> {
@@ -41,6 +137,7 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 	LmdbNativeCandidate {
 		Objects.requireNonNull(id, "id");
 		Objects.requireNonNull(quote, "quote");
+		Objects.requireNonNull(physical, "physical evidence");
 		Objects.requireNonNull(opener, "opener");
 		release = release == null ? () -> {
 		} : release;
@@ -53,28 +150,42 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener) {
-		return new LmdbNativeCandidate<>(id, quote, opener, null, false, Set.of(), null);
+		return of(id, quote, opener, null);
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, false, Set.of(), null);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, false, Set.of(), PhysicalEvidence.PARTIAL,
+				Completion.ROWS, null);
 	}
 
 	LmdbNativeCandidate<T> withProposal(LmdbNativeStrategyProposal<T> owner) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, owner);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, physical, completion,
+				owner);
 	}
 
 	LmdbNativeCandidate<T> withInputSpread(LmdbNativeRowSpread spread) {
 		return new LmdbNativeCandidate<>(id, quote.withInputSpread(spread), opener, release, lastResort, dominates,
-				proposal);
+				physical, completion, proposal);
 	}
 
 	LmdbNativeCandidate<T> asLastResort() {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates, proposal);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates, physical, completion,
+				proposal);
 	}
 
 	LmdbNativeCandidate<T> dominating(Set<String> ids) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids, proposal);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids, physical, completion,
+				proposal);
+	}
+
+	LmdbNativeCandidate<T> withPhysicalEvidence(PhysicalEvidence evidence) {
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, evidence, completion,
+				proposal);
+	}
+
+	LmdbNativeCandidate<T> withCompletion(Completion selected) {
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, physical, selected,
+				proposal);
 	}
 
 	/** The id without a parenthesised variant suffix, which is what a forced strategy name refers to. */

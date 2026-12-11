@@ -26,6 +26,35 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 	private static final long REGION_BYTES = 1L << 12;
 
 	@Test
+	void predicateSummaryIncludesTombstonesAndSeparatesPlanesAcrossUnsignedIds() {
+		List<Row> rows = List.of(new Row(1L, 0, Long.MIN_VALUE, 0L),
+				new Row(2L, 1, Long.MAX_VALUE, runRef(0)), new Row(3L, 3, Long.MIN_VALUE, runRef(1)),
+				new Row(4L, 3, -1L, 0L));
+		try (GenerationFixture fixture = new GenerationFixture(rows)) {
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				int requestedPlane = plane;
+				assertThat(fixture.generation.hasRows(plane))
+						.isEqualTo(rows.stream().anyMatch(row -> row.plane == requestedPlane));
+				for (long predicate : new long[] { 0L, 1L, Long.MAX_VALUE, Long.MIN_VALUE, -1L }) {
+					assertThat(fixture.generation.hasRows(plane, predicate))
+							.as("predicate %s, plane %s", Long.toUnsignedString(predicate), plane)
+							.isEqualTo(rows.stream()
+									.anyMatch(row -> row.plane == requestedPlane && row.predicate == predicate));
+				}
+			}
+			assertThat(fixture.generation.metadataBytes())
+					.as("the constructor releases its predicate sorting workspace reservation")
+					.isLessThan(LmdbAdjacencyDeltaGeneration.modeledJavaBytes(rows.size()));
+		}
+		try (GenerationFixture fixture = new GenerationFixture(List.of())) {
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				assertThat(fixture.generation.hasRows(plane)).isFalse();
+				assertThat(fixture.generation.hasRows(plane, 1L)).isFalse();
+			}
+		}
+	}
+
+	@Test
 	void ascendingSearchMatchesStatelessSearchAcrossUnsignedBoundariesAndPlanes() {
 		List<Row> rows = rows();
 		try (GenerationFixture fixture = new GenerationFixture(rows)) {

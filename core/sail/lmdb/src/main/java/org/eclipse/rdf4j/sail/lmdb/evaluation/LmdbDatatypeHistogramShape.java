@@ -25,11 +25,22 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
-/** Identifies the value that the written DATATYPE expression groups and its required literal-only domain. */
-record LmdbDatatypeHistogramShape(StatementPattern pattern, int field, String literal, String key, String count) {
+/**
+ * Identifies the value that the written DATATYPE expression groups and its required literal-only domain.
+ *
+ * @param distinct the count is {@code COUNT(DISTINCT ?literal)} over the grouped object position
+ */
+record LmdbDatatypeHistogramShape(StatementPattern pattern, int field, String literal, String key, String count,
+		boolean distinct) {
+	/** The whole-row count shape; a distinct count needs a backing only the native route can verify. */
 	static LmdbDatatypeHistogramShape match(Group group) {
+		return match(group, false);
+	}
+
+	static LmdbDatatypeHistogramShape match(Group group, boolean allowDistinct) {
 		if (group.getGroupBindingNames().size() != 1 || group.getGroupElements().size() != 1
-				|| !(group.getGroupElements().getFirst().getOperator() instanceof Count count) || count.isDistinct()) {
+				|| !(group.getGroupElements().getFirst().getOperator() instanceof Count count)
+				|| count.isDistinct() && !allowDistinct) {
 			return null;
 		}
 		String key = group.getGroupBindingNames().iterator().next();
@@ -83,7 +94,12 @@ record LmdbDatatypeHistogramShape(StatementPattern pattern, int field, String li
 				|| !names.contains(counted.getName()) && !key.equals(counted.getName()))) {
 			return null;
 		}
+		// Distinct values of the grouped literal are counted by object id; no other position or argument qualifies.
+		if (count.isDistinct() && (field != TripleIndex.OBJ_IDX || !(count.getArg() instanceof Var distinctArg)
+				|| !datatypeInput.equals(distinctArg.getName()))) {
+			return null;
+		}
 		return new LmdbDatatypeHistogramShape(pattern, field, datatypeInput, key,
-				group.getGroupElements().getFirst().getName());
+				group.getGroupElements().getFirst().getName(), count.isDistinct());
 	}
 }

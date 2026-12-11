@@ -29,6 +29,14 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
 
+import jdk.jfr.Category;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Label;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
+
 /**
  * Shared primitive data structures used by runtime-generated kernels. Keeping these as ordinary reviewed Java (instead
  * of emitting them per kernel) keeps generated source small and inside Janino's conservative subset, and lets every
@@ -100,23 +108,42 @@ public final class KernelRuntime {
 	 */
 	@Experimental
 	public static final class AggregateMemory implements MemoryAccount, AutoCloseable {
+		private static final EventType USAGE = EventType.getEventType(AggregateMemoryUsage.class);
 		private final LmdbQueryMemoryManager.AggregateReservation managed;
+		private final LmdbQueryMemoryManager.QueryLedger ledger;
+		private final String owner;
+		private final boolean observeUsage;
+		/** Advisory telemetry only; a racing worker may publish a slightly lower peak. */
+		private volatile long peakBytes;
 		/** Legacy unbounded callers have no manager state; a volatile terminal bit is sufficient. */
 		private volatile boolean closed;
 
-		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger, boolean completedResult) {
+		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger, boolean completedResult, String owner) {
 			managed = ledger == null ? null
 					: completedResult ? ledger.openCompletedResultAggregateReservation()
 							: ledger.openAggregateReservation();
+			this.ledger = ledger;
+			this.owner = owner;
+			this.observeUsage = ledger != null && USAGE.isEnabled();
 		}
 
 		public static AggregateMemory forLedger(LmdbQueryMemoryManager.QueryLedger ledger) {
-			return new AggregateMemory(ledger, false);
+			return forLedger(ledger, "aggregate");
+		}
+
+		@InternalUseOnly
+		public static AggregateMemory forLedger(LmdbQueryMemoryManager.QueryLedger ledger, String owner) {
+			return new AggregateMemory(ledger, false, owner);
 		}
 
 		@InternalUseOnly
 		public static AggregateMemory forCompletedResult(LmdbQueryMemoryManager.QueryLedger ledger) {
-			return new AggregateMemory(ledger, true);
+			return new AggregateMemory(ledger, true, "completed-result");
+		}
+
+		@InternalUseOnly
+		public long regularBudgetBytes() {
+			return ledger == null ? Long.MAX_VALUE : ledger.maxBytes();
 		}
 
 		@Override
@@ -124,7 +151,30 @@ public final class KernelRuntime {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("allocation size must not be negative");
 			}
-			return managed == null ? !closed : managed.tryReserve(bytes);
+			if (managed == null) {
+				return !closed;
+			}
+			boolean admitted = managed.tryReserve(bytes);
+			if (admitted) {
+				if (observeUsage) {
+					peakBytes = Math.max(peakBytes, managed.bytes());
+				}
+			} else if (bytes != 0L && !closed) {
+				recordRefusal(bytes);
+			}
+			return admitted;
+		}
+
+		private void recordRefusal(long bytes) {
+			AggregateMemoryRefusal event = new AggregateMemoryRefusal();
+			if (event.isEnabled()) {
+				event.owner = owner;
+				event.requestedBytes = bytes;
+				event.ownerBytes = managed.bytes();
+				event.queryBytes = ledger.usedBytes();
+				event.regularRemainingBytes = ledger.regularRemainingBytes();
+				event.commit();
+			}
 		}
 
 		@Override
@@ -139,12 +189,48 @@ public final class KernelRuntime {
 
 		@Override
 		public void close() {
-			if (managed == null) {
-				closed = true;
-			} else {
-				managed.close();
+			if (closed) {
+				return;
+			}
+			closed = true;
+			if (managed != null) {
+				try {
+					if (peakBytes != 0L) {
+						AggregateMemoryUsage event = new AggregateMemoryUsage();
+						event.owner = owner;
+						event.liveBytes = managed.bytes();
+						event.peakBytes = peakBytes;
+						event.commit();
+					}
+				} finally {
+					managed.close();
+				}
 			}
 		}
+	}
+
+	@Name("org.eclipse.rdf4j.lmdb.NativeAggregateMemoryUsage")
+	@Label("LMDB native aggregate memory usage")
+	@Category({ "RDF4J", "LMDB" })
+	@StackTrace(false)
+	@Enabled(false)
+	private static final class AggregateMemoryUsage extends Event {
+		public String owner;
+		public long liveBytes;
+		public long peakBytes;
+	}
+
+	@Name("org.eclipse.rdf4j.lmdb.NativeAggregateMemoryRefusal")
+	@Label("LMDB native aggregate memory refusal")
+	@Category({ "RDF4J", "LMDB" })
+	@StackTrace(false)
+	@Enabled(false)
+	private static final class AggregateMemoryRefusal extends Event {
+		public String owner;
+		public long requestedBytes;
+		public long ownerBytes;
+		public long queryBytes;
+		public long regularRemainingBytes;
 	}
 
 	/** Stackless signal used when an optional kernel allocation cannot be admitted. */
@@ -1518,7 +1604,7 @@ public final class KernelRuntime {
 
 	/** Primitive insertion-ordered pair-to-count map used by structural type-matrix terminals. */
 	@Experimental
-	public static final class LongPairCounts {
+	public static final class LongPairCounts implements AutoCloseable {
 		private long[] firstKeys;
 		private long[] secondKeys;
 		private int[] ordinals;
@@ -1530,10 +1616,18 @@ public final class KernelRuntime {
 		private int threshold;
 		private int size;
 		private int lastSlot = -1;
+		private final MemoryAccount memory;
+		private long retained;
 
 		public LongPairCounts(int expected) {
+			this(expected, null);
+		}
+
+		public LongPairCounts(int expected, MemoryAccount memory) {
+			this.memory = memory;
 			int orderedCapacity = Math.max(4, expected);
 			int tableCapacity = tableSizeFor(Math.max(2, expected));
+			reserve(64L + tableBytes(tableCapacity) + orderedBytes(orderedCapacity));
 			firstKeys = new long[tableCapacity];
 			secondKeys = new long[tableCapacity];
 			ordinals = new int[tableCapacity];
@@ -1557,10 +1651,13 @@ public final class KernelRuntime {
 			int slot = findSlot(left, right);
 			if (!used[slot]) {
 				if (size == orderedFirst.length) {
-					int capacity = orderedFirst.length << 1;
+					int previous = orderedFirst.length;
+					int capacity = Math.multiplyExact(previous, 2);
+					reserve(orderedBytes(capacity));
 					orderedFirst = java.util.Arrays.copyOf(orderedFirst, capacity);
 					orderedSecond = java.util.Arrays.copyOf(orderedSecond, capacity);
 					orderedCounts = java.util.Arrays.copyOf(orderedCounts, capacity);
+					release(orderedBytes(previous));
 				}
 				used[slot] = true;
 				firstKeys[slot] = left;
@@ -1608,7 +1705,8 @@ public final class KernelRuntime {
 			long[] oldSecond = secondKeys;
 			int[] oldOrdinals = ordinals;
 			boolean[] oldUsed = used;
-			int capacity = oldFirst.length << 1;
+			int capacity = Math.multiplyExact(oldFirst.length, 2);
+			reserve(tableBytes(capacity));
 			firstKeys = new long[capacity];
 			secondKeys = new long[capacity];
 			ordinals = new int[capacity];
@@ -1626,6 +1724,41 @@ public final class KernelRuntime {
 				secondKeys[slot] = oldSecond[old];
 				ordinals[slot] = oldOrdinals[old];
 			}
+			release(tableBytes(oldFirst.length));
+		}
+
+		public void reset() {
+			Arrays.fill(used, false);
+			Arrays.fill(orderedCounts, 0, size, 0L);
+			size = 0;
+			lastSlot = -1;
+		}
+
+		private static long tableBytes(int capacity) {
+			return 64L + 21L * capacity;
+		}
+
+		private static long orderedBytes(int capacity) {
+			return 48L + 24L * capacity;
+		}
+
+		private void reserve(long bytes) {
+			if (memory != null) {
+				memory.reserve(bytes);
+				retained += bytes;
+			}
+		}
+
+		private void release(long bytes) {
+			if (memory != null) {
+				memory.release(bytes);
+				retained -= bytes;
+			}
+		}
+
+		@Override
+		public void close() {
+			release(retained);
 		}
 
 		private static long mix(long value) {
@@ -2072,8 +2205,8 @@ public final class KernelRuntime {
 	}
 
 	/**
-	 * Keeps only the first {@code limit} rows of the sorted order (bounded-heap selection), leaves them sorted at the
-	 * front of {@code rows}, and returns the retained row count.
+	 * Keeps only the first {@code limit} rows of the stable sorted order, leaves them sorted at the front of
+	 * {@code rows}, and returns the retained row count.
 	 */
 	public static int topKRows(long[] rows, int rowCount, int stride, int[] keyColumns, boolean[] descending,
 			KernelHooks hooks, int limit) {
@@ -2180,7 +2313,8 @@ public final class KernelRuntime {
 				return cmp;
 			}
 		}
-		return 0;
+		// A later equal-key row must be evicted before an earlier one at the top-K boundary.
+		return Integer.compare(leftRow, rightRow);
 	}
 
 	private static void siftDown(int[] heap, int slot, int heapSize, long[] rows, int stride, int[] keyColumns,

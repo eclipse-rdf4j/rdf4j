@@ -68,7 +68,7 @@ test("loaded-fact exclusions remain bounded and reserve budget for the current f
   const edges = [];
   for (let i = 0; i < 10_000; i++) edges.push(edge(`urn:old:${i}`, `${RDF}first`, `urn:member:${i}`));
   edges.push(edge("urn:tail", `${RDF}first`, "urn:frontier-member"));
-  const query = collectionContinuationQuery("urn:tail", "all", loadedGraph(edges));
+  const query = collectionContinuationQuery("urn:tail", "urn:graph", loadedGraph(edges));
   assert.ok(query.includes("(<urn:tail>"), "current frontier exclusions take precedence over older cells");
   assert.ok(query.length <= EXCLUSION_BUDGET, "the query respects the existing safe exclusion budget");
   assert.ok(!query.includes("urn:old:9999"), "the query does not serialize every loaded cell");

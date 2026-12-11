@@ -68,6 +68,7 @@ public final class BindingSetQueryEvaluationContext implements QueryEvaluationCo
 	}
 
 	@Override
+	@InternalUseOnly
 	public GraphCatalog getGraphCatalog() {
 		return delegate.getGraphCatalog();
 	}
@@ -118,6 +119,7 @@ public final class BindingSetQueryEvaluationContext implements QueryEvaluationCo
 	}
 
 	@Override
+	@InternalUseOnly
 	public boolean allowsGraphBodySpeculation() {
 		return delegate.allowsGraphBodySpeculation();
 	}

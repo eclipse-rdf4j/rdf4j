@@ -158,16 +158,6 @@ final class DatasetLifetime {
 		}
 
 		@Override
-		public String getIndexNameActual() {
-			return IndexReportingIterator.observedIndexName(delegate);
-		}
-
-		@Override
-		public int getMinIndexLookupBoundPrefixLengthActual() {
-			return IndexReportingIterator.observedIndexPrefix(delegate);
-		}
-
-		@Override
 		public long getSourceRowsScannedActual() {
 			return delegate instanceof IndexReportingIterator reporter ? reporter.getSourceRowsScannedActual() : -1;
 		}

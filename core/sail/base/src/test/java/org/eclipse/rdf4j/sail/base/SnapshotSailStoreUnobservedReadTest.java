@@ -295,6 +295,12 @@ class SnapshotSailStoreUnobservedReadTest {
 	}
 
 	static final class PinnedSource extends BackingSailSource {
+		@Override
+		public boolean requiresWriteCoordination() {
+			// Reader admission and self-retained snapshots are part of the write-coordination protocol.
+			return true;
+		}
+
 		private final Model committed = new LinkedHashModel();
 		private final boolean retainsSnapshots;
 		final AtomicInteger opened = new AtomicInteger();

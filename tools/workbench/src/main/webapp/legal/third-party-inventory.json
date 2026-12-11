@@ -2343,6 +2343,33 @@
       "reviewEvidenceSha256": "fd8c02d42624b0da7ac376e697f0060bad4698af0fa6a0e5c1c57019ee2c842a"
     },
     {
+      "id": "maven:com.google.protobuf:protobuf-java:4.36.2",
+      "name": "com.google.protobuf:protobuf-java",
+      "version": "4.36.2",
+      "ecosystem": "maven",
+      "sources": [
+        "protobuf-java-4.36.2.jar"
+      ],
+      "declaredLicenses": [
+        "BSD-3-Clause"
+      ],
+      "attribution": [],
+      "documents": [],
+      "licenseMetadata": [
+        {
+          "name": "BSD-3-Clause",
+          "url": "https://opensource.org/licenses/BSD-3-Clause"
+        }
+      ],
+      "artifacts": [
+        {
+          "source": "protobuf-java-4.36.2.jar",
+          "sha256": "0773e72eaf375e1285df330575bfec5bda5da674d544d0e142a17f89c8f754da"
+        }
+      ],
+      "reviewEvidenceSha256": "993a12d5496dd689c2e04b8f1fd0b08744b0e07e17527c57006f7851604504c2"
+    },
+    {
       "id": "maven:com.opencsv:opencsv:5.12.0",
       "name": "com.opencsv:opencsv",
       "version": "5.12.0",
@@ -2548,6 +2575,114 @@
         }
       ],
       "reviewEvidenceSha256": "2aeb9013d91e401e3dc6cf927cffdc68bfc1649ce65f525a124897373d93e204"
+    },
+    {
+      "id": "maven:eu.neverblink.jelly:jelly-core-sparql:4.0.2",
+      "name": "eu.neverblink.jelly:jelly-core-sparql",
+      "version": "4.0.2",
+      "ecosystem": "maven",
+      "sources": [
+        "jelly-core-sparql-4.0.2.jar"
+      ],
+      "declaredLicenses": [
+        "Apache-2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "licenseMetadata": [
+        {
+          "name": "Apache-2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0"
+        }
+      ],
+      "artifacts": [
+        {
+          "source": "jelly-core-sparql-4.0.2.jar",
+          "sha256": "964f0070a20e92997573584aed2d97b3e05e2504d700b307f1ff533d7914aff3"
+        }
+      ],
+      "reviewEvidenceSha256": "a1805893fb4e57512f4a6758def800839880b2500919aa160b15e4ff1d66fec8"
+    },
+    {
+      "id": "maven:eu.neverblink.jelly:jelly-core:4.0.2",
+      "name": "eu.neverblink.jelly:jelly-core",
+      "version": "4.0.2",
+      "ecosystem": "maven",
+      "sources": [
+        "jelly-core-4.0.2.jar"
+      ],
+      "declaredLicenses": [
+        "Apache-2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "licenseMetadata": [
+        {
+          "name": "Apache-2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0"
+        }
+      ],
+      "artifacts": [
+        {
+          "source": "jelly-core-4.0.2.jar",
+          "sha256": "70da28e925bb0d705ec6d5065f440ef17dcaf565b25e598107fa53c087ac3ad2"
+        }
+      ],
+      "reviewEvidenceSha256": "c18827dd3044cb7e0ce8022a6fc6fc984ca9815b953834d945bc5f8bcc289ad5"
+    },
+    {
+      "id": "maven:eu.neverblink.jelly:jelly-rdf4j-sparql:4.0.2",
+      "name": "eu.neverblink.jelly:jelly-rdf4j-sparql",
+      "version": "4.0.2",
+      "ecosystem": "maven",
+      "sources": [
+        "jelly-rdf4j-sparql-4.0.2.jar"
+      ],
+      "declaredLicenses": [
+        "Apache-2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "licenseMetadata": [
+        {
+          "name": "Apache-2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0"
+        }
+      ],
+      "artifacts": [
+        {
+          "source": "jelly-rdf4j-sparql-4.0.2.jar",
+          "sha256": "52bbe8503a4874a24ed4c36f43eaf8a457092af07163cf41f0869169cb5750e9"
+        }
+      ],
+      "reviewEvidenceSha256": "9803da061fd9de34e041be8bfaccc29450a48386ef6d4da5a00eb0888bd11b4f"
+    },
+    {
+      "id": "maven:eu.neverblink.jelly:jelly-rdf4j:4.0.2",
+      "name": "eu.neverblink.jelly:jelly-rdf4j",
+      "version": "4.0.2",
+      "ecosystem": "maven",
+      "sources": [
+        "jelly-rdf4j-4.0.2.jar"
+      ],
+      "declaredLicenses": [
+        "Apache-2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "licenseMetadata": [
+        {
+          "name": "Apache-2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0"
+        }
+      ],
+      "artifacts": [
+        {
+          "source": "jelly-rdf4j-4.0.2.jar",
+          "sha256": "62ce1d5a318507b99b92d6bbea3ea99be31db29df3a6af1fbad3d8a16a55a6ea"
+        }
+      ],
+      "reviewEvidenceSha256": "4622093ffc1043ded1d6dc559384faf97183f02549f7274d96ef7848fd856ebd"
     },
     {
       "id": "maven:io.opentelemetry.semconv:opentelemetry-semconv:1.41.1",
@@ -7562,6 +7697,26 @@
     {
       "component": "maven:com.github.luben:zstd-jni:1.5.7-25",
       "message": "Full wrapper and bundled Zstandard license texts are collected from the source-matched release commit; confirm native classifier/source correspondence and distribution obligations before approval."
+    },
+    {
+      "component": "maven:com.google.protobuf:protobuf-java:4.36.2",
+      "message": "No complete license text found in local evidence"
+    },
+    {
+      "component": "maven:eu.neverblink.jelly:jelly-core-sparql:4.0.2",
+      "message": "No complete license text found in local evidence"
+    },
+    {
+      "component": "maven:eu.neverblink.jelly:jelly-core:4.0.2",
+      "message": "No complete license text found in local evidence"
+    },
+    {
+      "component": "maven:eu.neverblink.jelly:jelly-rdf4j-sparql:4.0.2",
+      "message": "No complete license text found in local evidence"
+    },
+    {
+      "component": "maven:eu.neverblink.jelly:jelly-rdf4j:4.0.2",
+      "message": "No complete license text found in local evidence"
     },
     {
       "component": "maven:jakarta.json:jakarta.json-api:2.0.2",

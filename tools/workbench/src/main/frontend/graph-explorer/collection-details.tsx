@@ -13,7 +13,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { COLLECTION_PREVIEW_LIMIT, collectionEntries } from "./graph-collections.ts";
-import type { CollectionAnalysis, CollectionEntry } from "./graph-collections.ts";
+import type { CollectionAnalysis, CollectionEntry, CollectionStyle } from "./graph-collections.ts";
 import type { GraphNode } from "./graph-types.ts";
 import { compactTerm } from "./graph-terms.ts";
 import {
@@ -22,6 +22,7 @@ import {
   collectionMemberWindow,
   collectionSummary,
   canToggleCollectionView,
+  foldsCollection,
 } from "./collection-presentation.ts";
 import "./collection-details.css";
 
@@ -31,6 +32,8 @@ export type CollectionDetailsProps = {
   headId: string;
   expanded: boolean;
   overview?: boolean;
+  /** How lists are drawn (the card when absent): only the card has rows to connect, and RDF cells have nothing to fold. */
+  style?: CollectionStyle;
   connected: boolean;
   loading: boolean;
   canLoad: boolean;
@@ -161,16 +164,16 @@ export function CollectionDetails(props: CollectionDetailsProps) {
       <p className="collection-details-note">
         {info.status === "complete" ? "The loaded sequence reaches rdf:nil. Only loaded statements were checked." : info.reason ?? "More statements are needed to determine this list's members."}
       </p>
-      {info.status === "complete" && !info.collapsible && info.reason ? <p className="collection-details-note">{info.reason}</p> : null}
-      {props.overview && canToggleCollectionView(analysis, headId) && !expanded && info.loadedCount > 0 ? <p className="collection-details-note">
+      {info.status === "complete" && !foldsCollection(info, props.style) && info.reason ? <p className="collection-details-note">{info.reason}</p> : null}
+      {props.overview && canToggleCollectionView(analysis, headId, props.style) && !expanded && info.loadedCount > 0 ? <p className="collection-details-note">
         In this overview, select list items below. Linked resources keep their own nodes.
       </p> : null}
-      {canToggleCollectionView(analysis, headId) ? (
+      {canToggleCollectionView(analysis, headId, props.style) && props.style !== "raw" ? (
         <div className="collection-details-actions">
           <button type="button" className="workbench-action workbench-action--secondary" aria-pressed={expanded} onClick={onToggleStructure}>
             {expanded ? "Show collection" : "Show RDF structure"}
           </button>
-          {!expanded && info.loadedCount > COLLECTION_PREVIEW_LIMIT ? <button type="button" className="workbench-action workbench-action--secondary" aria-pressed={connected} onClick={onToggleConnections}>
+          {!expanded && (props.style ?? "card") === "card" && info.loadedCount > COLLECTION_PREVIEW_LIMIT ? <button type="button" className="workbench-action workbench-action--secondary" aria-pressed={connected} onClick={onToggleConnections}>
             {connected ? "Hide" : "Show"} connections to {info.loadedCount === COLLECTION_PREVIEW_LIMIT + 1 ? `item ${info.loadedCount}`
               : `items ${COLLECTION_PREVIEW_LIMIT + 1}–${Math.min(info.loadedCount, 2 * COLLECTION_PREVIEW_LIMIT)}`}
           </button> : null}

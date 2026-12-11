@@ -23,7 +23,7 @@ const view=()=>({version:1,showValues:false,showAllEdgeLabels:true,viewMode:"tab
   labelPolicy:{languages:["nb"],properties:["urn:label"],languagesConfigured:true,propertiesConfigured:false},
   panels:{query:true,filters:false,navigator:true,history:false,inspector:true},focusedEdgeId:null});
 const payload=(extra={})=>({graph:{nodes:[{id:"urn:a",label:"A",kind:"iri"}],edges:[],revision:0},transform:{x:0,y:0,k:1},
-  query:"",endpointId:"repo",customUrl:"",provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null,savedAt:null,...extra});
+  query:"",provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null,savedAt:null,...extra});
 
 test("workspace view choices survive the compact workspace roundtrip",()=>{
   const raw=encodeWorkspace(payload({view:view()}));
@@ -103,4 +103,26 @@ test("old workspaces show the stored display preferences",()=>{
   assert.deepEqual(readDisplayPreferences(undefined),{showValues:false,showAllEdgeLabels:false,showCommunities:false});
   stored.set(SHOW_COMMUNITIES_STORAGE_KEY,"true");
   assert.equal(readDisplayPreferences({getItem:key=>stored.get(key)??null}).showCommunities,true);
+});
+
+test("the list style a view was drawn in survives a saved view, and an unknown one is left out",()=>{
+  for(const listStyle of ["card","linked","fan","direct","raw"]){
+    const opened=parseWorkspacePayload(encodeWorkspace(payload({view:{...view(),listStyle}})),{repositoryReferences:true});
+    assert.equal(opened.view.listStyle,listStyle);
+  }
+  // A style this page does not know says nothing: the rest of the view stands, and the saved RDF with it.
+  const unknown=parseWorkspacePayload(encodeWorkspace(payload({view:{...view(),listStyle:"spiral"}})),{repositoryReferences:true});
+  assert.deepEqual(unknown.view,view());
+  assert.equal(parseWorkspacePayload(encodeWorkspace(payload({view:view()})),{repositoryReferences:true}).view.listStyle,undefined);
+});
+
+test("a restored view decides how lists are drawn only when it brings cards that were placed that way", async () => {
+  const { restoredListStyle } = await import("../../../main/frontend/graph-explorer/workspace.ts");
+  // Cards stand where they were placed for one way of drawing lists: the view's, or cards before there was a choice.
+  assert.equal(restoredListStyle({ listStyle: "fan" }, true, "linked"), "fan");
+  assert.equal(restoredListStyle({}, true, "linked"), "card");
+  assert.equal(restoredListStyle(undefined, true, "linked"), "card");
+  // An empty graph has nothing placed: what is loaded next is drawn the way the person chose for this browser.
+  assert.equal(restoredListStyle({ listStyle: "fan" }, false, "linked"), "linked");
+  assert.equal(restoredListStyle(undefined, false, "linked"), "linked");
 });

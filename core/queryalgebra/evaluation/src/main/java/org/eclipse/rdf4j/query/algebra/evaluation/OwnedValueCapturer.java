@@ -36,6 +36,7 @@ public interface OwnedValueCapturer extends Function<Value, Value> {
 	}
 
 	/** Whether a GRAPH body may capture earlier or skip a capture without observable effects or failures. */
+	@InternalUseOnly
 	default boolean allowsGraphBodySpeculation() {
 		return false;
 	}

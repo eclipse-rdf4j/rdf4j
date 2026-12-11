@@ -262,9 +262,7 @@ async function applyBlankBobFacet(page, traffic, scope) {
 	const query = await queryWorkspace.locator('textarea#sparql').inputValue();
 	expect(query).toContain(bob.reference);
 	expect(query).toContain('SELECT DISTINCT ?source ?predicate ?target');
-	if (scope === 'all') {
-		expect(query).toContain('UNION');
-	} else if (scope === 'named') {
+	if (scope === 'named') {
 		expect(query).toContain(`GRAPH ${blankGraph.reference}`);
 	} else {
 		expect(query).not.toContain('GRAPH ');
@@ -346,13 +344,12 @@ test('a compact stored blank-node graph renders Alice inspector screenshots on d
 	await page.screenshot({ path: path.join(EVIDENCE_DIRECTORY, 'stored-three-node-inspector-mobile.png'), fullPage: true });
 });
 
-for (const scope of ['default', 'all', 'named']) {
+for (const scope of ['default', 'named']) {
 	test(`canonical Find and a selected blank facet execute in ${scope} graph scope`, async ({ page }) => {
 		const traffic = graphTraffic(page);
 		await openGraphPage(page);
-		if (scope !== 'default') {
-			await setGraphScope(page, scope);
-		}
+		// A new exploration starts on the default graph, which holds the named graphs too.
+		await setGraphScope(page, scope);
 		await findStoredAlice(page, traffic);
 		await applyBlankBobFacet(page, traffic, scope);
 		await expect.poll(() => traffic.responses.length).toBeGreaterThan(0);

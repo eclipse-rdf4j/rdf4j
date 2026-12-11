@@ -1060,7 +1060,7 @@ final class MergeOrderedRowCursor implements RowCursor {
 	MergeOrderedRowCursor(BatchCursor delegate, RowState row) {
 		this.delegate = delegate;
 		this.row = row;
-		this.batch = new NativeBatch(row.slots.length, NativeBatch.configuredRows());
+		this.batch = new NativeBatch(row.slots.length, NativeBatch.rowsForDemand(row.remainingDemand()));
 	}
 
 	@Override

@@ -46,10 +46,13 @@ public final class NamedGraphCosting {
 	private static final int MAX_VALUE_ROWS_FOR_EXACT_COSTING = 64;
 
 	/** A source can price prefix visits separately from the number of rows surviving statement matching. */
+	@InternalUseOnly
 	public interface IndexStatistics {
+		@InternalUseOnly
 		double namedGraphCount();
 
 		/** Estimates one statement cursor. Names in {@code assured} are bound at runtime to unknown values. */
+		@InternalUseOnly
 		double namedGraphScanRows(StatementPattern pattern, Set<String> assured, double graphCount);
 	}
 
@@ -128,10 +131,10 @@ public final class NamedGraphCosting {
 	}
 
 	static Work compare(Graph graph, PreparedRestrictionPlan plan, Set<String> assured, EvaluationStatistics stats) {
-		if (!(stats instanceof IndexStatistics source) || !GraphQueryEvaluationStep.hasNamedQuadAccess(plan)) {
+		if (!(stats instanceof IndexStatistics source)) {
 			return null;
 		}
-		var shape = GraphQueryEvaluationStep.namedQuadAccessShape(graph);
+		var shape = GraphQueryEvaluationStep.namedQuadAccessShape(graph, plan);
 		if (shape == null) {
 			return null;
 		}
@@ -191,7 +194,7 @@ public final class NamedGraphCosting {
 				|| supplier.getClass() != BindingSetAssignment.class) {
 			return null;
 		}
-		var shape = GraphQueryEvaluationStep.namedQuadAccessShape(graph);
+		var shape = GraphQueryEvaluationStep.namedQuadAccessShape(graph, plan);
 		if (shape == null || shape.localValues() == null) {
 			return null;
 		}

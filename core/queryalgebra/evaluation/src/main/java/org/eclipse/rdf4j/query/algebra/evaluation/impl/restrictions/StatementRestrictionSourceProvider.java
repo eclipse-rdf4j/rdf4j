@@ -37,6 +37,7 @@ public interface StatementRestrictionSourceProvider {
 	 * witnesses its context's membership in the same read view's catalog. The catalog may include empty graphs. Sources
 	 * that synthesize statements or fail lookups in uncatalogued contexts retain the membership lookup.
 	 */
+	@InternalUseOnly
 	default boolean statementContextsWitnessGraphMembership() {
 		return false;
 	}
@@ -47,6 +48,7 @@ public interface StatementRestrictionSourceProvider {
 	 * certified read view the access may replace graph enumeration, applying any query dataset mask to the returned
 	 * quads, when every output requires a named quad.
 	 */
+	@InternalUseOnly
 	default boolean supportsNamedQuadGraphAccess() {
 		return false;
 	}

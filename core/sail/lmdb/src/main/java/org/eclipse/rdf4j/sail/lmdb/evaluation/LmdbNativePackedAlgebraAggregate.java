@@ -35,6 +35,22 @@ final class LmdbNativePackedAlgebraAggregate {
 		return evaluate(plan, row, groupSlots, aggregates, owner, explainTarget, false);
 	}
 
+	static boolean requiresOrderedInput(SlotPlan plan, RowState row, AggregateSpec[] aggregates) {
+		// A selected exclusive cursor cannot be published to workers or reopened after speculative reduction.
+		if (row.encounterOrderRequired || NativeLogicalResultTransferPlan.hasSelectedExclusiveInput(plan)
+				|| !SlotPlan.encounterOrderReplaySafe(plan)) {
+			return true;
+		}
+		for (AggregateSpec aggregate : aggregates) {
+			if (aggregate.kind == AggKind.GROUP_CONCAT || aggregate.kind == AggKind.CUSTOM
+					|| aggregate.kind == AggKind.SAMPLE
+					|| aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private static List<BindingSet> evaluate(SlotPlan plan, RowState row, int[] groupSlots, AggregateSpec[] aggregates,
 			NativeGroupIteration owner, TupleExpr explainTarget, boolean allowParallel) throws IOException {
 		if (!candidate(plan, row, aggregates)) {
@@ -53,11 +69,7 @@ final class LmdbNativePackedAlgebraAggregate {
 	private static List<BindingSet> evaluateOwned(SlotPlan plan, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, NativeGroupIteration owner, TupleExpr explainTarget, boolean allowParallel)
 			throws IOException {
-		boolean ordered = row.encounterOrderRequired || !SlotPlan.encounterOrderReplaySafe(plan);
-		for (AggregateSpec aggregate : aggregates)
-			ordered |= aggregate.kind == AggKind.GROUP_CONCAT || aggregate.kind == AggKind.CUSTOM
-					|| aggregate.kind == AggKind.SAMPLE
-					|| aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE;
+		boolean ordered = requiresOrderedInput(plan, row, aggregates);
 		boolean countOnePass = onePass(plan, row, aggregates);
 		if (!countOnePass && ordered && owner.consumerInput != null) {
 			// This collector declares ordered input before construction, including when the outer COUNT permits a bag.
@@ -80,7 +92,8 @@ final class LmdbNativePackedAlgebraAggregate {
 			results = completed.rows();
 		} else if (ordered) {
 			// Never speculatively evaluate, then replay, a volatile BIND or a custom aggregate. Its input is
-			// expanded and replayed one logical mapping at a time from the outset.
+			// expanded and replayed one logical mapping at a time from the outset. Only this cursor owns a selected
+			// child.
 			results = collect(plan, row, groupSlots, aggregates, owner, true);
 		} else {
 			NativeFilterLease lease = new NativeFilterLease(owner.filterAttempt == null

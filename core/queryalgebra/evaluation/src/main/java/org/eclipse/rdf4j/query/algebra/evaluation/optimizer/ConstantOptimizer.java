@@ -158,7 +158,7 @@ public class ConstantOptimizer implements QueryOptimizer {
 		private final QueryEvaluationContext context;
 		private final boolean sourceValueFactoryIsTrusted;
 
-		public ConstantVisitor(EvaluationStrategy strategy, QueryAlgebraBindingAnalysis bindingAnalysis,
+		private ConstantVisitor(EvaluationStrategy strategy, QueryAlgebraBindingAnalysis bindingAnalysis,
 				QueryEvaluationContext context, boolean sourceValueFactoryIsTrusted) {
 			this.strategy = strategy;
 			this.bindingAnalysis = bindingAnalysis;

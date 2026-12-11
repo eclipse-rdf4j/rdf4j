@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -827,6 +828,19 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		}
 		LmdbNativeStrategyPreview.inspect(hosted);
 		return hosted;
+	}
+
+	@Override
+	protected QueryEvaluationStep prepare(Slice node, QueryEvaluationContext context) {
+		if (nativeEnabled && nativeSource != null && NativeRootPipeline.requiresEagerSliceInput(node)) {
+			// A lazily opened native fragment could hide the argument's eager failure behind the zero limit.
+			return genericOnlyView().genericPrecompile(node, context);
+		}
+		if (!nativeEnabled || nativeSource == null || keepsScopeRestrictionBoundary(node)
+				|| keepsGraphRestrictionBoundary(node, context) || !node.hasLimit() && !node.hasOffset()) {
+			return super.prepare(node, context);
+		}
+		return NativeRootPipeline.slice(precompile(node.getArg(), context), node);
 	}
 
 	@Override

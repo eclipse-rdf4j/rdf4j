@@ -58,7 +58,7 @@ test("clearing drops this repository's rows only", async () => {
 
 test("the namespace separates repositories, graph scopes and the inference setting", () => {
   const scope = JSON.stringify(["repository-v3", "/wb", "server", "", "repo"]);
-  assert.notEqual(facetNamespace(scope, "default", true), facetNamespace(scope, "all", true));
+  assert.notEqual(facetNamespace(scope, "default", true), facetNamespace(scope, "urn:graph", true));
   assert.notEqual(facetNamespace(scope, "default", true), facetNamespace(scope, "default", false));
 });
 

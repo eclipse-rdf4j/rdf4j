@@ -81,7 +81,7 @@ class SailSourceGrowthPreflightTest {
 	@Test
 	void preflightIncludesBufferedRemovalsAlongsideAdditions() throws Exception {
 		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		Statement addition = VF.createStatement(VF.createIRI("urn:growth-preflight:add"),
 				VF.createIRI("urn:growth-preflight:p"), VF.createLiteral("new"));
 		Statement removal = VF.createStatement(VF.createIRI("urn:growth-preflight:remove"),
@@ -102,7 +102,7 @@ class SailSourceGrowthPreflightTest {
 	@Test
 	void bufferedWriteStartsPreflightBeforeTheChangesetIsFlushedOrPrepared() throws Exception {
 		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		List<Statement> additions = new ArrayList<>();
 		for (int i = 0; i < WARNING_OPERATIONS; i++) {
 			additions.add(VF.createStatement(VF.createIRI("urn:growth-preflight:early:" + i),
@@ -134,7 +134,7 @@ class SailSourceGrowthPreflightTest {
 	@Test
 	void namespaceAndClearOnlyChangesStillStartPreflight() throws Exception {
 		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		try (branch; SailSink changes = branch.sink(IsolationLevels.NONE)) {
 			changes.setNamespace("large", "urn:growth-preflight:" + "n".repeat(4096));
@@ -161,9 +161,11 @@ class SailSourceGrowthPreflightTest {
 		List<String> events = new ArrayList<>();
 		RecordingSource explicitBacking = new RecordingSource("explicit", events);
 		RecordingSource inferredBacking = new RecordingSource("inferred", events);
-		SailSourceBranch explicit = new SailSourceBranch(explicitBacking, new DynamicModelFactory(), false);
-		SailSourceBranch inferred = new SailSourceBranch(inferredBacking, new DynamicModelFactory(), false);
-		UnionSailSource union = new UnionSailSource(explicit, inferred);
+		CoordinatedSailSourceBranch explicit = new CoordinatedSailSourceBranch(explicitBacking,
+				new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch inferred = new CoordinatedSailSourceBranch(inferredBacking,
+				new DynamicModelFactory(), false);
+		CoordinatedUnionSailSource union = new CoordinatedUnionSailSource(explicit, inferred);
 
 		try (union) {
 			addBufferedStatement(explicit, "explicit");
@@ -188,7 +190,8 @@ class SailSourceGrowthPreflightTest {
 		List<String> events = new ArrayList<>();
 		RecordingSource backing = new RecordingSource("root", events);
 		DelegatingSailSource delegating = new DelegatingSailSource(backing, false);
-		SailSourceBranch branch = new SailSourceBranch(delegating, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(delegating, new DynamicModelFactory(),
+				false);
 
 		try (branch) {
 			addBufferedStatement(branch, "delegated");
@@ -201,7 +204,7 @@ class SailSourceGrowthPreflightTest {
 		}
 	}
 
-	private static void addBufferedStatement(SailSourceBranch branch, String name) throws Exception {
+	private static void addBufferedStatement(CoordinatedSailSourceBranch branch, String name) throws Exception {
 		try (SailSink changes = branch.sink(IsolationLevels.NONE)) {
 			changes.approve(VF.createIRI("urn:growth-preflight:" + name), VF.createIRI("urn:growth-preflight:p"),
 					VF.createLiteral(name), null);

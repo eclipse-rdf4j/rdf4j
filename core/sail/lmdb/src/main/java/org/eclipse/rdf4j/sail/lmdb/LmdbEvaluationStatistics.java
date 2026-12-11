@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
@@ -326,6 +327,7 @@ class LmdbEvaluationStatistics extends EvaluationStatistics
 	}
 
 	@Override
+	@InternalUseOnly
 	public double namedGraphCount() {
 		TripleStore tripleStore = runtime.physicalTripleStore();
 		if (tripleStore == null) {
@@ -339,6 +341,7 @@ class LmdbEvaluationStatistics extends EvaluationStatistics
 	}
 
 	@Override
+	@InternalUseOnly
 	public double namedGraphScanRows(StatementPattern pattern, Set<String> assured, double graphCount) {
 		if (pattern.getStatementOrder() != null || namedGraphCardinalities == null
 				|| runtime.physicalTripleStore() == null) {

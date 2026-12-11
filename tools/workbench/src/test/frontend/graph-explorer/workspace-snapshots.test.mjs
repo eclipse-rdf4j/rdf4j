@@ -22,8 +22,8 @@ const source = workspaceSnapshotSource("/workbench/", "repo", `sha256:${"a".repe
 const otherSource = workspaceSnapshotSource("/workbench", "other", `sha256:${"a".repeat(64)}:other-session`);
 function payload() {
   return { graph: { nodes: [{id:"urn:a",label:"A",kind:"iri",x:1.123456789,y:-8.987654321,pinned:true}],edges:[],revision:2},
-    transform:{x:8.88888,y:-2.34567,k:0.0212345}, query:"CONSTRUCT WHERE {?s ?p ?o}", endpointId:"rdf4j:repo",customUrl:"",
-    provenanceBatches:[],namedGroups:[],selectedNodeIds:["urn:a"],focusedNodeId:"urn:a",scope:"all",savedAt:null,
+    transform:{x:8.88888,y:-2.34567,k:0.0212345}, query:"CONSTRUCT WHERE {?s ?p ?o}",
+    provenanceBatches:[],namedGroups:[],selectedNodeIds:["urn:a"],focusedNodeId:"urn:a",scope:"urn:ex:graph",savedAt:null,
     view:{version:1,showValues:false,showAllEdgeLabels:true,viewMode:"matrix",selectedFacetValues:[["urn:p",["urn:a"]]],
       facetModes:[["urn:p","all"]],rangeDrafts:[["urn:q",{from:"1",to:"20"}]],
       labelPolicy:{languages:["nb","en"],properties:["urn:name"],languagesConfigured:true,propertiesConfigured:false},
@@ -171,12 +171,10 @@ test("foreign imports consistently rescope every kind of blank-node reference", 
 
 test("portable documents never export endpoint credentials", () => {
   const original=payload();
-  original.customUrl="https://user:secret@example.org/sparql?token=private";
-  original.provenanceBatches=[{id:"b",label:"Load",endpoint:original.customUrl,query:"q",tripleCount:0,loadedAt:"2026-10-22T00:00:00Z",limit:null,complete:true}];
+  original.provenanceBatches=[{id:"b",label:"Load",endpoint:"https://user:secret@example.org/sparql?token=private",query:"q",tripleCount:0,loadedAt:"2026-10-22T00:00:00Z",limit:null,complete:true}];
   const raw=encodeWorkspaceSnapshot("Export",source,original);
   assert.doesNotMatch(raw,/user|secret|private/);
   const parsed=parseWorkspaceSnapshot(raw,source).payload;
-  assert.equal(parsed.customUrl,"");
   assert.equal(parsed.provenanceBatches[0].endpoint,"https://example.org/sparql");
   original.provenanceBatches[0].endpoint="//user:secret@example.org/sparql?token=private";
   assert.doesNotMatch(encodeWorkspaceSnapshot("Export",source,original),/user|secret|private/);

@@ -302,7 +302,7 @@ class LmdbDirectGraphOpenCancellationTest {
 				var view = LmdbAdjacencyReadView.exact(1L, exactState(arena, catalog, contexts, index, 1L),
 						released::incrementAndGet)) {
 			long decodes = CsfPageTestAccess.decodes();
-			assertSame(EmptyRecordIterator.directRowMiss(true), route.open(view, subject, ABSENT, owner));
+			assertSame(EmptyRecordIterator.INSTANCE, route.open(view, subject, ABSENT, owner));
 			assertEquals(decodes, CsfPageTestAccess.decodes(), "The graph proof must stay in the page headers");
 			verify(owner).checkpoint();
 			verify(owner, never()).checkpointNow();
@@ -362,7 +362,7 @@ class LmdbDirectGraphOpenCancellationTest {
 						MemoryKind.JAVA_METADATA);
 				var view = LmdbAdjacencyReadView.exact(1L, exactState(arena, catalog, extended, index, 1L), null);
 				var rows = Route.ONE_SIDED.open(view, SHORT_ROOT, UNKNOWN, owner)) {
-			assertSame(EmptyRecordIterator.directRowMiss(true), rows);
+			assertSame(EmptyRecordIterator.INSTANCE, rows);
 			verify(owner).checkpointNow();
 		}
 	}
@@ -396,7 +396,7 @@ class LmdbDirectGraphOpenCancellationTest {
 				if (pendingRow) {
 					assertNull(result, "A pending row must fall back to LMDB");
 				} else {
-					assertSame(EmptyRecordIterator.directRowMiss(true), result);
+					assertSame(EmptyRecordIterator.INSTANCE, result);
 				}
 				verify(owner).checkpoint();
 				verify(owner).checkpointNow();

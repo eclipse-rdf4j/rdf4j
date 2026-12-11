@@ -142,6 +142,35 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void packedAggregateLosingWorkerSlotsAfterQuoteReportsATaskDecline(boolean fullRowDistinct) throws Exception {
+		try (Fixture fixture = new Fixture(fullRowDistinct)) {
+			AggregateSpec count = fullRowDistinct ? AggregateSpec.starDistinct("n", new int[] { 0, 1, 2 })
+					: AggregateSpec.star("n");
+			AggregateSpec[] aggregates = { count };
+			try (var owner = new NativeGroupIteration(fixture.source, fixture.input, fixture.row.layout,
+					new int[0], aggregates, false, fixture.row.base, null, null, false, null);
+					var proposal = LmdbNativePackedFtree.proposeParallelAggregate(fixture.input, fixture.row,
+							new int[0], aggregates, owner, null);
+					var occupied = LmdbNativeParallelPipelines.tryReserveTasks(false, 4)) {
+				Map<String, String> declines = new LinkedHashMap<>();
+				Map<String, String> previous = LmdbNativeAttemptMetrics.installDeclineCapture(declines);
+				try {
+					assertThat(owner.canRetryParallelGroupMemory()).isTrue();
+					assertThat(proposal).isNotNull();
+					assertThat(occupied).isNotNull();
+					assertThat(proposal.open()).isNull();
+					assertThat(declines).containsEntry(LmdbNativePackedFtree.AGGREGATE_PARALLEL, "task-budget");
+					assertThat(fixture.source.opened.get()).isZero();
+				} finally {
+					LmdbNativeAttemptMetrics.installDeclineCapture(previous);
+					owner.aggContext.close();
+				}
+			}
+		}
+	}
+
 	@Test
 	void groupDispatchOffersSerialAndParallelPackedVariantsIndependently() throws Exception {
 		try (Fixture fixture = new Fixture(false)) {

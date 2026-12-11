@@ -144,11 +144,12 @@ test("loaded custom label predicates work with language-tagged literals without 
   resolver.dispose();
 });
 test("label lookups use bounded VALUES and SKOS-XL; neighbor limits stay per anchor after batching", () => {
-  const q = labelQuery(["urn:a", "urn:b"], [], "all", true);
+  const q = labelQuery(["urn:a", "urn:b"], [], "urn:graph", true);
   assert.match(q, /VALUES \?__anchor/);
   assert.match(q, /BIND\(\?__anchor AS \?resource\)/);
   assert.match(q, /literalForm/);
-  assert.match(q, /GRAPH \?__graph/);
+  assert.match(q, /GRAPH <urn:graph> \{ VALUES \?__anchor/);
+  assert.doesNotMatch(labelQuery(["urn:a", "urn:b"], [], "default", true), /GRAPH/);
   const expansion = neighborsQuery(
     ["urn:a", "urn:b"],
     "urn:p",
@@ -290,7 +291,6 @@ test("custom label policies do not share a negative cache with the default polic
     query,
     "default",
     false,
-    false,
     "public",
     ["urn:captionCode"],
   );
@@ -303,7 +303,6 @@ test("custom label policies do not share a negative cache with the default polic
     ["en"],
     query,
     "default",
-    false,
     false,
     "public",
     ["urn:captionCode"],

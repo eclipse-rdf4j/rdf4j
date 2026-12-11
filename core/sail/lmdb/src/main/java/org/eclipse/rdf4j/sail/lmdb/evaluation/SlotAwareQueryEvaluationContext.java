@@ -20,6 +20,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -77,6 +78,7 @@ final class SlotAwareQueryEvaluationContext implements QueryEvaluationContext {
 	}
 
 	@Override
+	@InternalUseOnly
 	public boolean allowsGraphBodySpeculation() {
 		return delegate.allowsGraphBodySpeculation();
 	}
@@ -92,6 +94,7 @@ final class SlotAwareQueryEvaluationContext implements QueryEvaluationContext {
 	}
 
 	@Override
+	@InternalUseOnly
 	public GraphCatalog getGraphCatalog() {
 		return delegate.getGraphCatalog();
 	}

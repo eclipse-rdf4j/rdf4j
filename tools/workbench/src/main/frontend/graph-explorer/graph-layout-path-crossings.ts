@@ -13,11 +13,15 @@ import {quadraticPoint, visitSteppedPath} from './graph-geometry.ts';
 import {ROUTE_LANE_SPACING} from './graph-edge-router.ts';
 import type {EdgeCurve, PointerPosition} from './graph-types.ts';
 
+type Point = PointerPosition;
+type AppendPoint = (point: Point) => void;
+type AppendCurve = (a: Point, control: Point, b: Point) => void;
+
 /** Target a quarter of a layout unit. The midpoint deviation of a quadratic
  * from its chord falls as 1/n² for n equal intervals. */
-function pathGeometry(curve: EdgeCurve) {
-  const points = [curve.start];
-  let length = 0, minX = curve.start.x, minY = curve.start.y, maxX = minX, maxY = minY;
+function pathGeometry(start: Point, trace: (append: AppendPoint, quadratic: AppendCurve) => void) {
+  const points = [start];
+  let length = 0, minX = start.x, minY = start.y, maxX = minX, maxY = minY;
   const append = (p: PointerPosition) => {
     const last = points[points.length - 1];
     if (p.x === last.x && p.y === last.y) return;
@@ -35,12 +39,14 @@ function pathGeometry(curve: EdgeCurve) {
     for (let i = 1; i < intervals; i++) append(quadraticPoint(a, control, b, i / intervals));
     append(b);
   };
-  if (curve.points) visitSteppedPath(curve.points, (_, end) => append(end), quadratic);
-  else quadratic(curve.start, curve.control, curve.end);
+  trace(append, quadratic);
   return {points, minX, minY, maxX, maxY, length};
 }
 
-type Point = PointerPosition;
+export function renderedRoutePath(points: readonly Point[], maxRadius = 10) {
+  return pathGeometry(points[0], (append, quadratic) => visitSteppedPath(points, (_, end) => append(end), quadratic, maxRadius));
+}
+
 const area = (a: Point, b: Point, c: Point) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 
 /** At a polyline vertex the incoming and outgoing rays of the two paths must alternate.
@@ -84,7 +90,8 @@ function lengthInLane(a: Point, b: Point, c: Point, d: Point, lengthAB: number, 
   return (hi - lo) * lengthAB * Math.max(0, 1 - meanDistance / ROUTE_LANE_SPACING);
 }
 
-function comparePaths(left: Point[], right: Point[]) {
+function comparePaths(left: Point[], right: Point[], measureCrowding = true) {
+  const clearance = measureCrowding ? ROUTE_LANE_SPACING : 0;
   let crossed = false, crowdedLength = 0;
   for (let i = 1; i < left.length; i++) {
     const a = left[i - 1], b = left[i];
@@ -92,24 +99,32 @@ function comparePaths(left: Point[], right: Point[]) {
       const c = right[j - 1], d = right[j];
       const gapX = Math.max(Math.min(c.x, d.x) - Math.max(a.x, b.x), Math.min(a.x, b.x) - Math.max(c.x, d.x));
       const gapY = Math.max(Math.min(c.y, d.y) - Math.max(a.y, b.y), Math.min(a.y, b.y) - Math.max(c.y, d.y));
-      if (gapX > ROUTE_LANE_SPACING || gapY > ROUTE_LANE_SPACING) continue;
-      const ab = Math.hypot(b.x - a.x, b.y - a.y), cd = Math.hypot(d.x - c.x, d.y - c.y);
-      const cosine = ((b.x - a.x) * (d.x - c.x) + (b.y - a.y) * (d.y - c.y)) / (ab * cd);
-      crowdedLength += cosine * cosine * (lengthInLane(a, b, c, d, ab, cd) + lengthInLane(c, d, a, b, cd, ab)) / 2;
+      if (gapX > clearance || gapY > clearance) continue;
+      if (measureCrowding) {
+        const ab = Math.hypot(b.x - a.x, b.y - a.y), cd = Math.hypot(d.x - c.x, d.y - c.y);
+        const cosine = ((b.x - a.x) * (d.x - c.x) + (b.y - a.y) * (d.y - c.y)) / (ab * cd);
+        crowdedLength += cosine * cosine * (lengthInLane(a, b, c, d, ab, cd) + lengthInLane(c, d, a, b, cd, ab)) / 2;
+      }
       if (crossed || gapX > 0 || gapY > 0) continue;
       const ac = area(a, b, c), ad = area(a, b, d), ca = area(c, d, a), cb = area(c, d, b);
-      if (ac * ad < 0 && ca * cb < 0) {crossed = true; continue;}
       if (ac * ad > 0 || ca * cb > 0 || (ac === 0 && ad === 0)) continue;
       const point = ac === 0 ? c : ad === 0 ? d : ca === 0 ? a : b;
-      crossed = crossesAtVertex(point, left, i, right, j);
+      crossed = (ac * ad < 0 && ca * cb < 0) || crossesAtVertex(point, left, i, right, j);
+      if (crossed && !measureCrowding) return {crossed, crowdedLength};
     }
   }
   return {crossed, crowdedLength};
 }
 
+export function renderedPathsCross(left: PointerPosition[], right: PointerPosition[]) {
+  return comparePaths(left, right, false).crossed;
+}
+
 /** Count each pair of rendered arrows once, including incident arrows that cross away from their ports. */
 export function renderedPathMetrics(curves: readonly EdgeCurve[]) {
-  const paths = curves.map(pathGeometry).sort((a, b) => a.minX - b.minX);
+  const paths = curves.map(curve => curve.points ? renderedRoutePath(curve.points)
+    : pathGeometry(curve.start, (_, quadratic) => quadratic(curve.start, curve.control, curve.end)))
+    .sort((a, b) => a.minX - b.minX);
   let crossings = 0, length = 0, crowdedLength = 0;
   for (let i = 0; i < paths.length; i++) {
     const left = paths[i];

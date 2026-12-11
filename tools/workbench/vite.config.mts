@@ -99,7 +99,17 @@ export default defineConfig({
     strictPort: true,
     open: "/dev/index.html",
     proxy: {
-      "/rdf4j-workbench": "http://127.0.0.1:8080",
+      "/rdf4j-workbench": {
+        target: "http://127.0.0.1:8080",
+        // The CSRF cookie is scoped to /rdf4j-workbench, so the dev page (/dev/index.html) cannot read it to send the
+        // token header itself. The browser still sends the cookie to the proxy, which copies it into the header.
+        configure(proxy) {
+          proxy.on("proxyReq", (proxyRequest, request) => {
+            const token = /(?:^|;\s*)rdf4j-workbench-csrf=([0-9a-f]{64})/.exec(request.headers.cookie ?? "")?.[1];
+            if (token && !request.headers["x-rdf4j-csrf-token"]) proxyRequest.setHeader("X-RDF4J-CSRF-Token", token);
+          });
+        },
+      },
       "/rdf4j-server": "http://127.0.0.1:8080",
     },
   },

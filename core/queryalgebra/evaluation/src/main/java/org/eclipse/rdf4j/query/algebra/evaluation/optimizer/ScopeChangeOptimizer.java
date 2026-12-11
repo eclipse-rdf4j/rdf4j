@@ -79,6 +79,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 
 /** Certifies redundant tuple scopes and original-output seek opportunities before join ordering. */
+@InternalUseOnly
 public final class ScopeChangeOptimizer implements QueryOptimizer {
 	private static final ScopedValue<EmptyInput> EMPTY_INPUT = ScopedValue.newInstance();
 	private static final Object RESTRICTION_PASS = new Object();
@@ -116,8 +117,7 @@ public final class ScopeChangeOptimizer implements QueryOptimizer {
 			Map.entry(TupleFunctionCall.class, Disposition.RETAIN_OWNER));
 
 	/** Groups exact operators by their available proof or by the obligation that retains their scope. */
-	@InternalUseOnly
-	public enum Disposition {
+	enum Disposition {
 		ENTRY,
 		ORDINARY,
 		ORIGINAL_OUTPUT,
@@ -130,8 +130,7 @@ public final class ScopeChangeOptimizer implements QueryOptimizer {
 	}
 
 	/** Returns the explicit core disposition, or null for an operator whose owner has not supplied a contract. */
-	@InternalUseOnly
-	public static Disposition disposition(Class<?> type) {
+	static Disposition disposition(Class<?> type) {
 		return DISPOSITIONS.get(type);
 	}
 
@@ -149,6 +148,7 @@ public final class ScopeChangeOptimizer implements QueryOptimizer {
 	private final TripleSource source;
 	private final EvaluationContract contract;
 
+	@InternalUseOnly
 	public ScopeChangeOptimizer(EvaluationStrategy strategy, TripleSource source) {
 		this(strategy, source, strategy.getClass() == DefaultEvaluationStrategy.class
 				|| strategy.getClass() == StrictEvaluationStrategy.class ? EvaluationContract.STANDARD_ROWS
@@ -455,8 +455,7 @@ public final class ScopeChangeOptimizer implements QueryOptimizer {
 	}
 
 	/** Exported keys whose original-output access can be priced by the current join planner. */
-	@InternalUseOnly
-	public static Set<String> restrictionSeekNames(TupleExpr operand) {
+	static Set<String> restrictionSeekNames(TupleExpr operand) {
 		return restrictionSeekNames(operand, null);
 	}
 
@@ -484,8 +483,7 @@ public final class ScopeChangeOptimizer implements QueryOptimizer {
 	}
 
 	/** Whether the current root contains an occurrence registered for access analysis. */
-	@InternalUseOnly
-	public static boolean hasRestrictionAccess(TupleExpr root) {
+	static boolean hasRestrictionAccess(TupleExpr root) {
 		return root.getQueryModelMetadata(RESTRICTION_PASS) instanceof RestrictionPass pass && pass.root.get() == root;
 	}
 

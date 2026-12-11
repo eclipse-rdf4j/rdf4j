@@ -62,7 +62,7 @@ function indexedDatabase() {
 }
 const source=workspaceSnapshotSource("/workbench","repo",`sha256:${"b".repeat(64)}:session`);
 const payload={graph:{nodes:[{id:"urn:a",label:"A",kind:"iri"}],edges:[],revision:1},transform:{x:0,y:0,k:1},query:"q",
-  endpointId:"rdf4j:repo",customUrl:"",provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null,savedAt:null};
+  provenanceBatches:[],namedGroups:[],selectedNodeIds:[],focusedNodeId:null,savedAt:null};
 
 test("named snapshot CRUD stays atomic, scoped, immutable, and independent of autosave cleanup",async()=>{
   const fake=indexedDatabase();globalThis.indexedDB=fake.indexedDB;

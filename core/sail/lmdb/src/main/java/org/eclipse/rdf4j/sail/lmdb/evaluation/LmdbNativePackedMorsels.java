@@ -79,8 +79,8 @@ final class LmdbNativePackedMorsels {
 				&& SlotPlan.encounterOrderReplaySafe(plan) && forkable(plan);
 	}
 
-	/** Grouped pure counts and ungrouped exact numeric partials can merge without replaying rows. */
-	static boolean usesSharedAggregateStore(int[] groups, AggregateSpec[] aggregates) {
+	/** Membership and encounter-sensitive reducers use exact ordered input events. */
+	private static boolean usesOrderedAggregateStore(int[] groups, AggregateSpec[] aggregates) {
 		for (AggregateSpec spec : aggregates) {
 			if (spec.distinct || spec.kind != AggKind.COUNT
 					&& (groups.length != 0 || spec.kind != AggKind.SUM && spec.kind != AggKind.AVG)) {
@@ -88,6 +88,26 @@ final class LmdbNativePackedMorsels {
 			}
 		}
 		return false;
+	}
+
+	private static boolean usesCompactCountExchange(RowState row, int[] groups, AggregateSpec[] aggregates) {
+		NativeTermAuthority authority = row.keyAuthority();
+		return NativeCountGroupStore.enabled() && groups.length > 0 && groups.length <= 64
+				&& aggregates.length <= 64 && NativeGroupTable.pureCounts(aggregates)
+				&& (authority == null ? row.source != null && row.source.hasCanonicalIds()
+						: authority.supportsCanonicalTermKeys());
+	}
+
+	static boolean usesSharedAggregateStore(RowState row, int[] groups, AggregateSpec[] aggregates) {
+		return usesOrderedAggregateStore(groups, aggregates) || usesCompactCountExchange(row, groups, aggregates);
+	}
+
+	private static int queuePagesPerWorker() {
+		return Math.max(1, Math.min(16, Integer.getInteger(QUEUE_PAGES_PROPERTY, 2)));
+	}
+
+	private static long countPageBytes(int groups, int aggregates, int rows) {
+		return 64L + (long) rows * (groups + aggregates) * Long.BYTES;
 	}
 
 	/** Capacity is quoted without opening probes, snapshots, worker tasks or filter leases. */
@@ -101,7 +121,7 @@ final class LmdbNativePackedMorsels {
 
 	static Capacity quoteCapacity(SlotPlan plan, RowState row, boolean retainRootPopulations, int[] groups,
 			AggregateSpec[] aggregates) {
-		long sharedBytes = usesSharedAggregateStore(groups, aggregates)
+		long sharedBytes = usesOrderedAggregateStore(groups, aggregates)
 				? NativeTypedGroupStore.startupBytes(groups, aggregates, row)
 				: 0L;
 		return quoteCapacity(plan, row, retainRootPopulations, AggregateFootprint.forPlan(row, groups, aggregates),
@@ -140,11 +160,21 @@ final class LmdbNativePackedMorsels {
 		}
 	}
 
-	private record AggregateFootprint(long coordinator, long worker) {
+	private record AggregateFootprint(long coordinator, long workerRows, long workerReducer) {
 		static AggregateFootprint forPlan(RowState row, int[] groups, AggregateSpec[] aggregates) {
 			// Object shells and array headers plus slots, undo trail, and optional summary-cell references.
 			long rowBytes = 320L + 16L * row.slots.length + 20L * row.trailSlots.length;
-			long localReducer = usesSharedAggregateStore(groups, aggregates) ? 0L
+			if (usesCompactCountExchange(row, groups, aggregates)) {
+				long pageBytes = countPageBytes(groups.length, aggregates.length, outputPageRows());
+				long scratchBytes = 384L + 48L * (groups.length + aggregates.length);
+				return new AggregateFootprint(512L + rowBytes + scratchBytes + pageBytes, 2L * rowBytes,
+						pageBytes * (queuePagesPerWorker() + 1L));
+			}
+			boolean mixed = usesOrderedAggregateStore(groups, aggregates);
+			if (mixed) {
+				rowBytes += NativeReducerExchange.workerBytes(groups.length, aggregates.length);
+			}
+			long localReducer = mixed ? 0L
 					: 640L + 48L * aggregates.length;
 			if (localReducer != 0L && (groups.length > 1
 					|| groups.length == 1 && row.keyAuthority() instanceof NativeGeneratedKeyAuthority)) {
@@ -152,11 +182,15 @@ final class LmdbNativePackedMorsels {
 				localReducer += 512L * (16L + 8L * (groups.length + aggregates.length));
 			}
 			// The coordinator holds one row; each worker holds a projected row and an active input plan.
-			return new AggregateFootprint(512L + rowBytes, 384L + 2L * rowBytes + localReducer);
+			return new AggregateFootprint(512L + rowBytes, 2L * rowBytes, localReducer);
+		}
+
+		long worker() {
+			return 384L + workerRows + workerReducer;
 		}
 
 		long bytes(int workers) {
-			return Math.addExact(coordinator, Math.multiplyExact(worker, workers));
+			return Math.addExact(coordinator, Math.multiplyExact(worker(), workers));
 		}
 	}
 
@@ -268,8 +302,9 @@ final class LmdbNativePackedMorsels {
 					reservation.close();
 				return null;
 			}
-		AggregateProgram program = new AggregateProgram(plan, groups, aggregates, owner);
+		AggregateProgram program = new AggregateProgram(plan, groups, aggregates, owner, row);
 		int workerLimit = LmdbNativeParallelPipelines.configuredThreads();
+		boolean memoryRefused = false;
 		while (workerLimit >= 2) {
 			Session session;
 			try {
@@ -280,12 +315,13 @@ final class LmdbNativePackedMorsels {
 				return recordMemoryDecline(explainTarget);
 			}
 			if (session == null) {
-				return null;
+				return memoryRefused ? recordMemoryDecline(explainTarget) : null;
 			}
 			try {
 				return finishAggregate(session, row, owner);
 			} catch (KernelRuntime.AllocationDeniedException | EncounterOrderFallback control) {
 				checkRecoverableDecline(row, control);
+				memoryRefused = true;
 				workerLimit = session.sources.length - 1;
 				if (workerLimit < 2 || program.bounded && !session.orderedInputMemoryRefused) {
 					return recordMemoryDecline(explainTarget);
@@ -302,11 +338,16 @@ final class LmdbNativePackedMorsels {
 		boolean stoppedBeforeCleanup;
 		try (var noSpill = NativeExecutionContext.refuseAggregateSpill(); session) {
 			session.start();
+			if (session.compactGroups != null) {
+				session.drainCountPartials();
+			}
 			session.execution.finish();
 			stoppedBeforeCleanup = session.execution.stopped();
 			row.cancellation.check();
 			if (stoppedBeforeCleanup) {
 				results = List.of();
+			} else if (session.compactGroups != null) {
+				results = session.completedCounts(owner);
 			} else if (session.typedGroups != null) {
 				results = NativeReplayBindingList.copyCompleted(session.typedGroups.cursor(owner), owner,
 						session.typedGroups.ledger(), false);
@@ -328,7 +369,10 @@ final class LmdbNativePackedMorsels {
 						} catch (ValueExprEvaluationException numericError) {
 							throw EncounterOrderFallback.numericReductionError();
 						}
-						combinedMemory.accountSums(combined);
+						table.close();
+						session.tables[worker] = null;
+						combinedMemory.releaseMergedTable(combined, session.workerMemory[worker]);
+						session.workerMemory[worker] = null;
 					}
 				}
 				if (combined == null)
@@ -364,7 +408,7 @@ final class LmdbNativePackedMorsels {
 
 	private static List<BindingSet> recordMemoryDecline(TupleExpr explainTarget) {
 		LmdbNativeAttemptMetrics.recordDecline(explainTarget,
-				LmdbNativePackedFtree.AGGREGATE_PARALLEL, "aggregate-memory-budget");
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
 		return null;
 	}
 
@@ -696,6 +740,7 @@ final class LmdbNativePackedMorsels {
 	private static final class AggregateProgram {
 		final int[] groups;
 		final AggregateSpec[] specs;
+		final NativeReducerExchange exchange;
 		final AggregateDistinctChannels membership;
 		final int[][] columns;
 		final boolean[] exact;
@@ -705,19 +750,22 @@ final class LmdbNativePackedMorsels {
 		final boolean marginal;
 		final boolean strict;
 		final NativeGroupIteration owner;
-		final boolean bounded, ordered, scalarReplay;
+		final boolean bounded, ordered, scalarReplay, compactCount;
 
-		AggregateProgram(SlotPlan input, int[] groupSlots, AggregateSpec[] aggregates, NativeGroupIteration owner) {
+		AggregateProgram(SlotPlan input, int[] groupSlots, AggregateSpec[] aggregates, NativeGroupIteration owner,
+				RowState row) {
 			this.groups = groupSlots.clone();
 			this.specs = LmdbPackedAggregateDemand.normalizeCounts(aggregates, SlotPlan.assuredMask(input));
 			this.strict = owner.strictCompare;
 			this.owner = owner;
-			this.bounded = usesSharedAggregateStore(groups, aggregates);
+			this.bounded = usesOrderedAggregateStore(groups, aggregates);
+			this.compactCount = usesCompactCountExchange(row, groups, aggregates);
 			this.ordered = Arrays.stream(aggregates)
 					.anyMatch(spec -> spec.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.ORDERED_CONCAT);
 			this.scalarReplay = Arrays.stream(aggregates)
 					.anyMatch(spec -> spec.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.ORDERED_CONCAT
 							&& !spec.distinct);
+			exchange = bounded ? new NativeReducerExchange(groups, specs) : null;
 			membership = AggregateDistinctChannels.allHash(specs);
 			marginal = LmdbPackedAggregateDemand.supportsMarginals(specs);
 			// Ordered projections retain the complete logical mapping for replay.
@@ -742,6 +790,29 @@ final class LmdbNativePackedMorsels {
 				// An earlier row in another partition may already have invalidated the aggregate.
 				throw EncounterOrderFallback.numericReductionError();
 			}
+		}
+
+		void appendCounts(Page page, NativeFactorProjections input, int projection, RowState target, int mark) {
+			install(input, projection, target, mark);
+			int base = page.rows * page.stride;
+			for (int group = 0; group < groups.length; group++) {
+				page.data[base + group] = target.slots[groups[group]];
+			}
+			int counts = base + groups.length;
+			long weight = weight(input, projection, target);
+			if (marginal) {
+				Arrays.fill(page.data, counts, counts + specs.length, 0L);
+				for (int channel : updates[projection]) {
+					if (specs[channel].hasInput(target)) {
+						page.data[counts + channel] = weight;
+					}
+				}
+			} else {
+				for (int channel = 0; channel < specs.length; channel++) {
+					page.data[counts + channel] = specs[channel].hasInput(target) ? weight : 0L;
+				}
+			}
+			page.rows++;
 		}
 
 		void install(NativeFactorProjections input, int projection, RowState target, int mark) {
@@ -772,8 +843,8 @@ final class LmdbNativePackedMorsels {
 		final int capacity;
 		int rows;
 
-		Page(int columns, int rows) {
-			stride = columns + 1;
+		Page(int stride, int rows) {
+			this.stride = stride;
 			capacity = rows;
 			data = new long[Math.multiplyExact(stride, rows)];
 		}
@@ -790,38 +861,59 @@ final class LmdbNativePackedMorsels {
 		}
 	}
 
-	private static final class WorkerAggregateMemory implements KernelRuntime.MemoryAccount {
+	private static final class WorkerAggregateMemory {
 		private final LmdbQueryMemoryManager.Reservation reservation;
-		private long retainedState;
+		private final long reducerBytes;
+		private final long bytesPerGroup;
+		private long retainedGroupBytes;
+		private long retainedSumBytes;
 
-		WorkerAggregateMemory(LmdbQueryMemoryManager.Reservation reservation) {
+		WorkerAggregateMemory(LmdbQueryMemoryManager.Reservation reservation, long reducerBytes, int groups,
+				int aggregates) {
 			this.reservation = reservation;
+			this.reducerBytes = reducerBytes;
+			// Include key and count lanes and spare capacity during a hash/tuple resize.
+			bytesPerGroup = 384L + 48L * (groups + aggregates);
 		}
 
-		@Override
-		public boolean tryReserve(long bytes) {
-			return reservation.tryGrow(bytes);
-		}
-
-		@Override
-		public void release(long bytes) {
-			reservation.release(bytes);
+		void admitGroup() {
+			reserve(bytesPerGroup);
+			retainedGroupBytes = Math.addExact(retainedGroupBytes, bytesPerGroup);
 		}
 
 		void accountSums(NativeGroupTable table) {
-			if (table.single == null || table.single.sums == null) {
-				return;
+			if (table.single != null && table.single.sums != null) {
+				accountSums(table, retainedSumBytes);
 			}
+		}
+
+		void releaseMergedTable(NativeGroupTable table, WorkerAggregateMemory consumed) {
+			// New groups are already charged by the destination table. Reuse the consumed table's charge for
+			// any adopted sums and release the rest together once its backing arrays can be discarded.
+			long previous = retainedSumBytes + consumed.retainedSumBytes + consumed.retainedGroupBytes
+					+ consumed.reducerBytes;
+			accountSums(table, previous);
+		}
+
+		private void accountSums(NativeGroupTable table, long previous) {
 			long current = 0L;
-			for (int index = 0; index < table.aggregates.length; index++) {
-				current = Math.addExact(current, AggContext.ownedValueBytes(table.single.sumValue(index)));
+			if (table.single != null && table.single.sums != null) {
+				for (int index = 0; index < table.aggregates.length; index++) {
+					current = Math.addExact(current, AggContext.ownedValueBytes(table.single.sumValue(index)));
+				}
 			}
-			if (current > retainedState) {
-				reserve(current - retainedState);
-			} else if (current < retainedState) {
-				release(retainedState - current);
+			if (current > previous) {
+				reserve(current - previous);
+			} else if (current < previous) {
+				reservation.release(previous - current);
 			}
-			retainedState = current;
+			retainedSumBytes = current;
+		}
+
+		private void reserve(long bytes) {
+			if (!reservation.tryGrow(bytes)) {
+				throw new KernelRuntime.AllocationDeniedException();
+			}
 		}
 	}
 
@@ -843,10 +935,15 @@ final class LmdbNativePackedMorsels {
 		final NativeGroupTable[] tables;
 		final WorkerAggregateMemory[] workerMemory;
 		final NativeTypedGroupStore typedGroups;
+		final NativeCountGroupStore compactGroups;
+		final long compactPageBytes;
 		final ArrayBlockingQueue<Page> free;
 		final LmdbQueryMemoryManager.Reservation outputMemory;
+		final AggregateFootprint aggregateFootprint;
+		final LmdbQueryMemoryManager.QueryLedger aggregateLedger;
 		boolean started;
 		boolean aggregateCompleted;
+		long compactBatches, compactPartials;
 		volatile boolean orderedInputMemoryRefused;
 		boolean closed;
 
@@ -854,7 +951,9 @@ final class LmdbNativePackedMorsels {
 				NativeFilterLease owners, List<Job> jobs, NativeLmdbQuerySource.ParallelSource[] sources,
 				LmdbNativeParallelPipelines.TaskReservation reservation,
 				LmdbQueryMemoryManager.Reservation memory, int queuePages, int pageRows,
-				NativeTypedGroupStore typedGroups) {
+				NativeTypedGroupStore typedGroups, NativeCountGroupStore compactGroups,
+				AggregateFootprint aggregateFootprint,
+				LmdbQueryMemoryManager.QueryLedger aggregateLedger) {
 			// The coordinator will immediately start overwriting its output row. Workers, including lazily
 			// initialized UNION jobs, must always seed from an immutable snapshot of the entry bindings.
 			this.parent = parent.fork();
@@ -868,20 +967,30 @@ final class LmdbNativePackedMorsels {
 			this.sources = sources;
 			this.reservation = reservation;
 			outputMemory = memory;
+			this.aggregateFootprint = aggregateFootprint;
+			this.aggregateLedger = aggregateLedger;
 			execution = new LmdbNativeMorselExecutor<>(sources.length, queuePages, parent.cancellation,
 					parent.evaluationScope() == null ? null : parent.evaluationScope().executionContext());
 			contexts = new AggContext[sources.length];
 			tables = new NativeGroupTable[sources.length];
 			workerMemory = new WorkerAggregateMemory[sources.length];
 			this.typedGroups = typedGroups;
-			if (aggregate == null) {
-				// Preallocate exactly this many pages. A slow consumer cannot cause another page allocation.
+			this.compactGroups = compactGroups;
+			if (aggregate == null || compactGroups != null) {
+				// One fill page per worker, a bounded exchange, and the page held by the coordinator.
 				int count = queuePages + sources.length + 1;
+				int stride = compactGroups == null ? columns[0].length + 1
+						: aggregate.groups.length + aggregate.specs.length;
 				free = new ArrayBlockingQueue<>(count);
-				for (int i = 0; i < count; i++)
-					free.add(new Page(columns[0].length, pageRows));
-			} else
+				for (int i = 0; i < count; i++) {
+					free.add(new Page(stride, pageRows));
+				}
+				compactPageBytes = compactGroups == null ? 0L
+						: count * countPageBytes(aggregate.groups.length, aggregate.specs.length, pageRows);
+			} else {
 				free = null;
+				compactPageBytes = 0L;
+			}
 		}
 
 		static Session open(SlotPlan input, RowState row, int[][] columns, boolean[] exact, AggregateProgram aggregate,
@@ -899,6 +1008,7 @@ final class LmdbNativePackedMorsels {
 			NativeLmdbQuerySource.ParallelSource[] sources = null;
 			LmdbQueryMemoryManager.Reservation memory = null;
 			NativeTypedGroupStore typedGroups = null;
+			NativeCountGroupStore compactGroups = null;
 			boolean transferred = false;
 			Throwable failure = null;
 			try {
@@ -935,13 +1045,15 @@ final class LmdbNativePackedMorsels {
 				if (units < 2L || roots / 2L < floor)
 					return null;
 				int desired = (int) Math.min(units, workerLimit);
+				AggregateFootprint footprint = null;
+				LmdbQueryMemoryManager.QueryLedger ledger = null;
 				if (aggregate != null) {
-					AggregateFootprint footprint = AggregateFootprint.forPlan(row, aggregate.groups, aggregate.specs);
-					LmdbQueryMemoryManager.QueryLedger ledger = row.memoryScope
-							.ledger(LmdbNativeHashJoin.queryMemory());
+					footprint = AggregateFootprint.forPlan(row, aggregate.groups, aggregate.specs);
+					ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 					if (reservation != null) {
 						desired = Math.min(desired, reservation.grantedWorkers());
 					}
+					boolean memoryRefused = false;
 					while (desired >= 2) {
 						if (reservation != null && (reservation.grantedWorkers() != desired || !reservation.admit())) {
 							reservation.close();
@@ -967,12 +1079,20 @@ final class LmdbNativePackedMorsels {
 								memory = null;
 							}
 						}
+						memoryRefused = true;
 						desired = reservation.grantedWorkers() - 1;
 						reservation.close();
 						reservation = null;
 					}
 					if (memory == null) {
-						throw new KernelRuntime.AllocationDeniedException();
+						if (memoryRefused) {
+							throw new KernelRuntime.AllocationDeniedException();
+						}
+						row.cancellation.check();
+						LmdbNativeProbeDeadline.poll(0);
+						LmdbNativeAttemptMetrics.recordDecline(target, LmdbNativePackedFtree.AGGREGATE_PARALLEL,
+								"task-budget");
+						return null;
 					}
 				} else {
 					if (reservation == null) {
@@ -986,8 +1106,7 @@ final class LmdbNativePackedMorsels {
 				}
 				int workers = reservation.grantedWorkers();
 				int pageRows = outputPageRows();
-				int queuePages = Math.multiplyExact(workers,
-						Math.max(1, Math.min(16, Integer.getInteger(QUEUE_PAGES_PROPERTY, 2))));
+				int queuePages = Math.multiplyExact(workers, queuePagesPerWorker());
 				if (aggregate == null) {
 					long pageBytes = 64L + Math.multiplyExact((long) pageRows, (columns[0].length + 1L) * Long.BYTES);
 					long bytes = Math.multiplyExact(pageBytes, queuePages + (long) workers + 1L);
@@ -1003,8 +1122,17 @@ final class LmdbNativePackedMorsels {
 				for (NativeLmdbQuerySource.ParallelSource source : sources)
 					if (source == null || source.idSpace() != row.source.idSpace())
 						return null;
+				if (aggregate != null && aggregate.compactCount) {
+					NativeTermAuthority authority = row.keyAuthority();
+					compactGroups = new NativeCountGroupStore(aggregate.groups.length,
+							new boolean[aggregate.specs.length],
+							authority == null ? id -> id : authority::canonicalTermKey,
+							LmdbNativeProbeDeadline.currentKernelCancellation(row.cancellation, null), ledger)
+									.residentOnly()
+									.unorderedOutput();
+				}
 				Session session = new Session(row, columns, exact, aggregate, target, owners, jobs, sources,
-						reservation, memory, queuePages, pageRows, typedGroups);
+						reservation, memory, queuePages, pageRows, typedGroups, compactGroups, footprint, ledger);
 				transferred = true;
 				return session;
 			} catch (AdmissionDecline decline) {
@@ -1015,6 +1143,7 @@ final class LmdbNativePackedMorsels {
 			} finally {
 				if (!transferred) {
 					Throwable closing = LmdbNativeParallelPipelines.closeSources(sources, failure);
+					closing = KernelRuntime.closeResource(compactGroups, closing);
 					try {
 						if (typedGroups != null) {
 							typedGroups.close();
@@ -1062,8 +1191,12 @@ final class LmdbNativePackedMorsels {
 				try (var noSpill = aggregate == null ? null : NativeExecutionContext.refuseAggregateSpill();
 						LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline.inherit(probeDeadline);
 						NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
-								.inputScope(execution.cancellation)) {
-					runWorker(index);
+								.inputScope(execution.cancellation);
+						KernelRuntime.AggregateMemory decodedValues = aggregate == null || typedGroups != null
+								|| compactGroups != null ? null
+										: KernelRuntime.AggregateMemory.forLedger(aggregateLedger,
+												"packed-worker-decoded-cache")) {
+					runWorker(index, decodedValues);
 					if (!execution.stopped()) {
 						inputPhases.complete();
 					}
@@ -1071,7 +1204,7 @@ final class LmdbNativePackedMorsels {
 			});
 		}
 
-		void runWorker(int index) throws IOException, InterruptedException {
+		void runWorker(int index, KernelRuntime.MemoryAccount decodedValues) throws IOException, InterruptedException {
 			WorkerPlan worker = null;
 			int workerJob = -1;
 			RowState projected = null;
@@ -1079,20 +1212,20 @@ final class LmdbNativePackedMorsels {
 			Throwable failure = null;
 			try {
 				if (aggregate != null) {
-					if (typedGroups == null) {
-						WorkerAggregateMemory memory = new WorkerAggregateMemory(outputMemory);
+					if (typedGroups == null && compactGroups == null) {
+						WorkerAggregateMemory memory = new WorkerAggregateMemory(outputMemory,
+								aggregateFootprint.workerReducer(), aggregate.groups.length, aggregate.specs.length);
 						workerMemory[index] = memory;
-						contexts[index] = new AggContext(sources[index], aggregate.strict, true, true, memory);
-						// Include key and count lanes and spare capacity during a hash/tuple resize.
-						long perGroup = 384L + 48L * (aggregate.groups.length + aggregate.specs.length);
-						Runnable beforeGroupInsert = aggregate.groups.length == 0 ? null
-								: () -> memory.reserve(perGroup);
+						contexts[index] = new AggContext(sources[index], aggregate.strict, true, true, decodedValues);
+						Runnable beforeGroupInsert = aggregate.groups.length == 0 ? null : memory::admitGroup;
 						tables[index] = NativeGroupTable.createParallel(aggregate.groups, aggregate.specs,
 								contexts[index], aggregate.membership, false, beforeGroupInsert);
 					}
 					projected = workerRow(sources[index], parent, execution.cancellation);
 				}
 				int mark = projected == null ? 0 : projected.mark();
+				NativeReducerExchange.Accumulator partials = typedGroups == null ? null : aggregate.exchange.worker();
+				NativeReducerExchange.Sink receive = partials == null ? null : this::addTypedPartials;
 				while (!execution.stopped()) {
 					int at = nextJob.get();
 					if (at >= jobs.size())
@@ -1130,7 +1263,10 @@ final class LmdbNativePackedMorsels {
 					if (aggregate != null && aggregate.scalarReplay) {
 						try (RowCursor input = openWorkerRows(worker)) {
 							while (!execution.stopped() && worker.row.advance(input)) {
-								addScalar(worker.row, rootOrdinal, localOrdinal);
+								if (partials != null) {
+									partials.add(worker.row, 1L, null, rootOrdinal, localOrdinal, receive);
+								}
+								addTyped(worker.row, 1L, null, rootOrdinal, localOrdinal);
 								localOrdinal = Math.addExact(localOrdinal, 1L);
 							}
 						}
@@ -1142,29 +1278,39 @@ final class LmdbNativePackedMorsels {
 						while (!execution.stopped() && input.nextBatch()) {
 							for (int p = 0; p < columns.length; p++) {
 								while (!execution.stopped() && input.next(p)) {
-									if (aggregate != null) {
-										if (typedGroups != null) {
-											aggregate.install(input, p, projected, mark);
-											addTyped(input, p, projected, rootOrdinal, localOrdinal);
-											localOrdinal = Math.addExact(localOrdinal, 1L);
-										} else {
-											NativeGroupTable table = tables[index];
-											aggregate.add(input, p, projected, table, mark);
-											workerMemory[index].accountSums(table);
-										}
-									} else {
+									if (aggregate == null || compactGroups != null) {
 										if (page == null) {
 											page = free.poll();
-											if (page == null)
+											if (page == null) {
 												throw new IllegalStateException(
 														"bounded packed page ownership was lost");
+											}
 										}
-										page.append(input, columns[0]);
+										if (aggregate == null) {
+											page.append(input, columns[0]);
+										} else {
+											aggregate.appendCounts(page, input, p, projected, mark);
+										}
 										if (page.rows == page.capacity) {
-											if (!execution.emit(page))
+											if (!execution.emit(page)) {
 												return;
+											}
 											page = null;
 										}
+									} else if (typedGroups != null) {
+										aggregate.install(input, p, projected, mark);
+										long weight = aggregate.weight(input, p, projected);
+										int[] selected = aggregate.marginal ? aggregate.updates[p] : null;
+										if (partials != null) {
+											partials.add(projected, weight, selected, rootOrdinal, localOrdinal,
+													receive);
+										}
+										addTyped(projected, weight, selected, rootOrdinal, localOrdinal);
+										localOrdinal = Math.addExact(localOrdinal, 1L);
+									} else {
+										NativeGroupTable table = tables[index];
+										aggregate.add(input, p, projected, table, mark);
+										workerMemory[index].accountSums(table);
 									}
 								}
 							}
@@ -1172,6 +1318,9 @@ final class LmdbNativePackedMorsels {
 					}
 					if (!execution.stopped())
 						completed.increment();
+				}
+				if (partials != null && !execution.stopped()) {
+					partials.flush(receive);
 				}
 				if (page != null && page.rows != 0 && !execution.stopped()) {
 					if (execution.emit(page))
@@ -1204,12 +1353,65 @@ final class LmdbNativePackedMorsels {
 				} catch (RuntimeException | Error problem) {
 					closing = addFailure(closing, problem);
 				}
+				if (aggregate != null) {
+					AggContext context = contexts[index];
+					if (context != null) {
+						// The reducer can retain this context; all later value lookups still use its live source.
+						closing = KernelRuntime.closeResource(context::releaseValueCache, closing);
+					}
+					try {
+						outputMemory.release(aggregateFootprint.workerRows());
+					} catch (RuntimeException | Error problem) {
+						closing = addFailure(closing, problem);
+					}
+				}
 				if (page != null)
 					recycle(page);
 				if (failure != null)
 					addFailure(failure, closing);
 				else
 					unchecked(closing);
+			}
+		}
+
+		void drainCountPartials() throws IOException {
+			long[] key = new long[aggregate.groups.length];
+			long[] terms = new long[aggregate.specs.length];
+			long[] deltas = new long[aggregate.specs.length];
+			try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("merge", parent.cancellation)) {
+				Page page;
+				while ((page = execution.take()) != null) {
+					try {
+						compactBatches++;
+						compactPartials += page.rows;
+						for (int row = 0; row < page.rows; row++) {
+							int base = row * page.stride;
+							System.arraycopy(page.data, base, key, 0, key.length);
+							System.arraycopy(page.data, base + key.length, deltas, 0, deltas.length);
+							compactGroups.addPartial(key, terms, deltas);
+						}
+					} finally {
+						recycle(page);
+					}
+				}
+				if (!execution.stopped()) {
+					phase.complete();
+				}
+			}
+		}
+
+		List<BindingSet> completedCounts(NativeGroupIteration owner) {
+			free.clear();
+			outputMemory.release(compactPageBytes);
+			compactGroups.finish();
+			long[] values = new long[aggregate.groups.length + aggregate.specs.length];
+			try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("render",
+					parent.cancellation)) {
+				List<BindingSet> result = NativeReplayBindingList.copyCompleted(
+						() -> compactGroups.next(values) ? owner.toCountBindingSet(values) : null,
+						owner, aggregateLedger, false);
+				phase.complete();
+				return result;
 			}
 		}
 
@@ -1223,18 +1425,14 @@ final class LmdbNativePackedMorsels {
 			}
 		}
 
-		private synchronized void addTyped(NativeFactorProjections input, int projection, RowState projected,
-				long rootOrdinal, long localOrdinal) {
-			long weight = aggregate.weight(input, projection, projected);
-			if (aggregate.marginal)
-				typedGroups.addOrderedProjected(projected, weight, aggregate.updates[projection], rootOrdinal,
-						localOrdinal);
-			else
-				typedGroups.addOrdered(projected, weight, rootOrdinal, localOrdinal);
+		private synchronized void addTyped(RowState input, long weight, int[] selected, long root, long local) {
+			typedGroups.addExchangedEvents(input, weight, selected, root, local, aggregate.exchange);
 		}
 
-		private synchronized void addScalar(RowState input, long rootOrdinal, long localOrdinal) {
-			typedGroups.addOrdered(input, 1L, rootOrdinal, localOrdinal);
+		private synchronized void addTypedPartials(long[] key, long root, long local, NativeReducerExchange layout,
+				long[] totals) {
+			typedGroups.addExchangedPartials(key, root, local, layout, totals);
+			compactPartials++;
 		}
 
 		void recycle(Page page) {
@@ -1259,6 +1457,7 @@ final class LmdbNativePackedMorsels {
 					failure = problem;
 				}
 				// Real task exit is guaranteed above, even after partial submission, failure or interrupted close.
+				failure = KernelRuntime.closeResource(compactGroups, failure);
 				try {
 					if (typedGroups != null)
 						typedGroups.close();
@@ -1309,9 +1508,26 @@ final class LmdbNativePackedMorsels {
 			if (started) {
 				long count = completed.sum();
 				MORSELS.addAndGet(count);
+				if (aggregateCompleted && failure == null && compactPartials > 0L) {
+					NativeExecutionPhaseEvent.mark("aggregate-additive-exchange", parent.cancellation, "COMPLETED");
+				}
 				if (explainTarget != null) {
 					LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedMorselsActual", count);
 					LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedWorkersActual", sources.length);
+					if (aggregateCompleted && failure == null) {
+						String reduction = compactGroups != null ? "compact-count-exchange"
+								: typedGroups != null ? "ordered-input-events" : "worker-partials";
+						LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedAggregateReductionActual",
+								reduction);
+						if (compactGroups != null) {
+							LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedAggregateBatchesActual",
+									compactBatches);
+						}
+						if (compactPartials > 0L) {
+							LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedAggregatePartialsActual",
+									compactPartials);
+						}
+					}
 				}
 			}
 			if (failure instanceof IOException io)

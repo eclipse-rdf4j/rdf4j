@@ -148,16 +148,6 @@ public class TripleSourceIterationWrapper<T>
 	}
 
 	@Override
-	public String getIndexNameActual() {
-		return IndexReportingIterator.observedIndexName(delegate);
-	}
-
-	@Override
-	public int getMinIndexLookupBoundPrefixLengthActual() {
-		return IndexReportingIterator.observedIndexPrefix(delegate);
-	}
-
-	@Override
 	public long getSourceRowsScannedActual() {
 		IndexReportingIterator reporter = indexReporter();
 		return reporter == null ? -1 : reporter.getSourceRowsScannedActual();

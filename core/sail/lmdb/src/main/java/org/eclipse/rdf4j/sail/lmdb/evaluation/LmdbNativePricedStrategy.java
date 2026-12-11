@@ -29,6 +29,21 @@ interface LmdbNativePricedStrategy {
 		return -1d;
 	}
 
+	/** How much of the work quote this strategy stands behind; a detached offer claims no more than a partial one. */
+	default LmdbNativeCandidate.PhysicalEvidence physical() {
+		return LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
+	}
+
+	/** The boundary at which this strategy can stop for a bounded consumer; rows unless it completes whole groups. */
+	default LmdbNativeCandidate.Completion completion() {
+		return LmdbNativeCandidate.Completion.ROWS;
+	}
+
+	/** The work both cost searches charge this strategy for handing a consumer {@code rows} outputs. */
+	default LmdbNativeCostVector consumed(double rows, boolean distinctConsumer) {
+		return completion().consumed(quote(), rows, distinctConsumer);
+	}
+
 	record Offer(String id, LmdbNativeCostQuote quote, boolean lastResort, Set<String> dominates, double inputObjective)
 			implements LmdbNativePricedStrategy {
 		Offer(String id, LmdbNativeCostQuote quote) {

@@ -98,6 +98,7 @@ public class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 	}
 
 	@Override
+	@InternalUseOnly
 	protected boolean usesStandardGraphBodyEvaluation() {
 		return true;
 	}
@@ -395,6 +396,11 @@ public class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 		// A native or custom child may change order or require exact row origins.
 		if (!usesStandardPreparation()) {
 			return super.prepare(node, context);
+		}
+		QueryEvaluationStep scalar = LmdbStatementCount.prepare(node, context, tripleSource,
+				() -> super.prepare(node, context));
+		if (scalar != null) {
+			return scalar;
 		}
 		QueryEvaluationStep indexed = LmdbIndexedDistinctCount.prepare(node, context, tripleSource,
 				() -> super.prepare(node, context));

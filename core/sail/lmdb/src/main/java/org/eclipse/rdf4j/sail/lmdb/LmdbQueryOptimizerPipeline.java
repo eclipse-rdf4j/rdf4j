@@ -713,7 +713,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 				GraphPreparationSafety.from(tripleSource), LmdbValueIdFilter::copySemanticKinds));
 		optimizers.add(StandardQueryOptimizerPipeline.TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER);
 		optimizers.add(new ConstantOptimizer(strategy, EmptyBindingSet.getInstance(), sourceValueFactoryIsTrusted));
-		optimizers.add(new RegexAsStringFunctionOptimizer(sourceValueFactory, sourceValueFactoryIsTrusted));
+		optimizers.add(new RegexAsStringFunctionOptimizer(sourceValueFactory));
 		Optional<LmdbPlannerServices> services = LmdbPlannerServices.from(invocationStatistics);
 		if (services.isPresent() && services.get().valueStore() != null) {
 			optimizers.add(new LmdbValueLookupOptimizer(services.get().valueStore()));

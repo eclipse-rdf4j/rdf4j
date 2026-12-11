@@ -3170,10 +3170,21 @@ namespace workbench {
         }
 
         /**
-         * Export (user-requested redesign): one card downloads a file and names it on its button, with a note on what
-         * the format does with named graphs and the timeout under Advanced settings; a second card previews statements
-         * with its own form, so its limit is never mistaken for a download setting. The preview form carries the chosen
-         * format and compression along, so previewing never resets them.
+         * Browser-local wall time for the download's name, with hyphens for colons: only digits, hyphens and T, which
+         * every file system accepts. The server checks this exact shape before it uses the value.
+         */
+        function exportTimestamp(): string {
+            const now = new Date();
+            const pad = (value: number) => value < 10 ? '0' + value : String(value);
+            return now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate())
+                + 'T' + pad(now.getHours()) + '-' + pad(now.getMinutes()) + '-' + pad(now.getSeconds());
+        }
+
+        /**
+         * Export (user-requested redesign): one card downloads a file and names it beside its button, with a note on
+         * what the format does with named graphs and the timeout under Advanced settings; a second card previews
+         * statements with its own form, so its limit is never mistaken for a download setting. The preview form carries
+         * the chosen format and compression along, so previewing never resets them.
          */
         function exportPage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {
             const h = runtime.html;
@@ -3203,13 +3214,19 @@ namespace workbench {
             const format = formats.filter((candidate: any) => candidate.value === choice.format)[0]
                 || { value: choice.format, label: choice.format, extension: '', graphs: null as boolean };
             const extension = format.extension || 'rdf';
-            const fileName = choice.compression === 'zip' ? 'export.zip'
-                : 'export.' + extension + (choice.compression === 'gzip' ? '.gz' : '');
+            // The file is named for the repository and the time of the render; submitting re-renders, so the download
+            // carries the time it was requested. The server sends the repository part already reduced to portable
+            // filename characters, and names the file from the same rule.
+            const timestamp = exportTimestamp();
+            const stem = (text(meta(model, 'export-file-prefix')) || 'export') + '-' + timestamp;
+            const fileName = stem + (choice.compression === 'zip' ? '.zip'
+                : '.' + extension + (choice.compression === 'gzip' ? '.gz' : ''));
             const graphCountValue = meta(model, 'named-graph-count');
             const graphCount = graphCountValue === undefined || graphCountValue === null || text(graphCountValue) === ''
                 ? NaN : Number(text(graphCountValue));
             const note = exportFormatNote(format, graphCount);
-            const compressionHelp = choice.compression === 'zip' ? 'A .zip archive with export.' + extension + ' inside.'
+            const compressionHelp = choice.compression === 'zip'
+                ? 'A .zip archive with ' + stem + '.' + extension + ' inside.'
                 : choice.compression === 'gzip' ? 'The smallest download. Add RDF and most RDF tools read .gz files directly.'
                     : 'The file is as large as the data.';
             const timeout = text(meta(model, 'export-timeout')) || '43200';
@@ -3225,7 +3242,10 @@ namespace workbench {
                 candidate.label}</option>`;
             const keeping = formats.filter((candidate: any) => candidate.graphs === true);
             const merging = formats.filter((candidate: any) => candidate.graphs !== true);
-            return h`<form id="export-form" class="workbench-island workbench-form-card export-card" action="export">
+            // The browser reads the fields after the submit listeners run, so the re-render's timestamp is the one sent.
+            return h`<form id="export-form" class="workbench-island workbench-form-card export-card" action="export"
+                    @submit=${rerender}>
+                <input type="hidden" name="export-timestamp" value=${timestamp} />
                 <div class="export-card__header"><h2>Download a file</h2>
                     <p class="workbench-page-meta">Writes every statement in ${repositoryName} to one file.</p></div>
                 <div class="workbench-form-grid export-download__fields">
@@ -3268,8 +3288,10 @@ namespace workbench {
                             · the export stops when it takes longer.</p>
                     </div>`)}
                 <div class="workbench-form-actions"><button type="submit" name="action" value="download"
-                        class="workbench-action workbench-action--primary">${icon(runtime, 'download')}<span>Download <code
-                        class="export-file-name">${fileName}</code></span></button></div>
+                        class="workbench-action workbench-action--primary" aria-describedby="export-file-name-note">${
+                        icon(runtime, 'download')}<span>Download</span></button>
+                    <p id="export-file-name-note" class="workbench-field__help export-file-name-note">Saves as <code
+                        class="export-file-name">${fileName}</code></p></div>
             </form>
             <section id="export-results" class="workbench-island export-card">
                 <div class="export-card__header"><div class="export-card__title"><h2>Preview statements</h2>

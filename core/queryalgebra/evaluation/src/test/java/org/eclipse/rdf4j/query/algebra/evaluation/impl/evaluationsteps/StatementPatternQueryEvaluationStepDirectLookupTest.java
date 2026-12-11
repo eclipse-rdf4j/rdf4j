@@ -23,9 +23,7 @@ import java.util.function.Function;
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
-import org.eclipse.rdf4j.common.iteration.DualUnionIteration;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
-import org.eclipse.rdf4j.common.iteration.UnionIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
@@ -154,11 +152,6 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 			IndexReportingIterator metrics = (IndexReportingIterator) iteration;
 			assertThat(metrics.getIndexName()).isEqualTo("spoc");
 			assertThat(lookup.statementPattern.getIndexName()).isEqualTo("spoc");
-			assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME))
-					.isEqualTo("spoc");
-			assertThat(lookup.statementPattern
-					.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
-							.isEqualTo(3L);
 			assertThat(lookup.statementPattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL))
 					.isOne();
 			assertThat(metrics.getSourceRowsScannedActual()).isZero();
@@ -181,7 +174,6 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 
 		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
 			assertThat(lookup.statementPattern.getIndexName()).isEmpty();
-			assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isNull();
 			assertThat(iteration.next()).isSameAs(lookup.bindings);
 			if (drain) {
 				while (iteration.hasNext()) {
@@ -190,155 +182,6 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 			}
 		}
 		assertThat(lookup.statementPattern.getIndexName()).isEqualTo("spoc");
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isEqualTo("spoc");
-		assertThat(lookup.statementPattern
-				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
-						.isEqualTo(3L);
-	}
-
-	@Test
-	void telemetryRetainsAllExecutedIndexesAndIncludesUnboundScans() {
-		NamedGraphLookup lookup = new NamedGraphLookup(3);
-		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
-		lookup.statementPattern.setIndexName("cspo");
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isNull();
-
-		lookup.assertFullResult();
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isEqualTo("spoc");
-
-		lookup.tripleSource.indexName = "posc";
-		lookup.assertFullResult();
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES))
-				.isEqualTo("spoc, posc");
-		assertThat(lookup.statementPattern
-				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
-						.isEqualTo(3L);
-
-		lookup.tripleSource.indexName = "spoc";
-		lookup.tripleSource.reportedPrefix = 0;
-		lookup.bindings.removeBinding("s");
-		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
-			assertThat(iteration.next().hasBinding("s")).isTrue();
-		}
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES))
-				.isEqualTo("spoc, posc");
-		assertThat(lookup.statementPattern
-				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL)).isZero();
-
-		lookup.tripleSource.indexName = "";
-		lookup.tripleSource.reportedPrefix = IndexReportingIterator.PREFIX_NOT_REPORTED;
-		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
-			assertThat(iteration.next().hasBinding("s")).isTrue();
-		}
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES))
-				.isEqualTo("spoc, posc");
-		assertThat(lookup.statementPattern
-				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
-						.isEqualTo(IndexReportingIterator.INCOMPLETE_PREFIX);
-	}
-
-	@Test
-	void telemetryCountsOnlyLookupsWhoseIndexWasObserved() {
-		String witnessed = TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL;
-		String attempted = TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL;
-		NamedGraphLookup lookup = new NamedGraphLookup(3);
-		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
-
-		lookup.assertFullResult();
-		assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isOne();
-
-		lookup.tripleSource.useStatementMatches = true;
-		lookup.assertFullResult();
-		assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isEqualTo(2L);
-
-		lookup.tripleSource.lazyMatchIndexName = true;
-		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
-			assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isEqualTo(2L);
-			assertThat(iteration.next()).isSameAs(lookup.bindings);
-		}
-		assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isEqualTo(3L);
-
-		lookup.tripleSource.indexName = "";
-		lookup.assertFullResult();
-		assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isEqualTo(3L);
-		assertThat(lookup.statementPattern.getLongMetricActual(attempted)).isEqualTo(4L);
-	}
-
-	@Test
-	void telemetryLeavesLegacyMultiContextCspoPrefixUnknown() {
-		NamedGraphLookup lookup = new NamedGraphLookup(3);
-		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
-		lookup.tripleSource.indexName = "cspo";
-		lookup.tripleSource.reportedPrefix = IndexReportingIterator.PREFIX_NOT_REPORTED;
-
-		lookup.assertFullResult();
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isEqualTo("cspo");
-		assertThat(lookup.statementPattern
-				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
-						.isEqualTo(IndexReportingIterator.INCOMPLETE_PREFIX);
-		assertThat(
-				lookup.statementPattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL))
-						.isZero();
-	}
-
-	@Test
-	void telemetryKeepsUnknownChildrenDistinctFromUnexecutedChildren() {
-		NamedGraphLookup lookup = new NamedGraphLookup(3);
-		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
-		lookup.tripleSource.secondPrefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
-		lookup.assertFullResult();
-		assertThat(lookup.statementPattern
-				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
-						.isEqualTo(3L);
-
-		lookup.tripleSource.secondPrefix = IndexReportingIterator.PREFIX_NOT_REPORTED;
-		lookup.assertFullResult();
-		assertThat(lookup.statementPattern
-				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
-						.isEqualTo(IndexReportingIterator.INCOMPLETE_PREFIX);
-		assertThat(
-				lookup.statementPattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL))
-						.isOne();
-	}
-
-	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void telemetryExcludesUnexecutedUnionChildNames(boolean dualUnion) {
-		NamedGraphLookup lookup = new NamedGraphLookup(3);
-		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
-		lookup.tripleSource.dualUnion = dualUnion;
-		lookup.tripleSource.secondPrefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
-		lookup.tripleSource.secondIndexName = "cspo";
-		try (var rows = lookup.evaluate()) {
-			assertThat(rows.next()).isSameAs(lookup.bindings);
-		}
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isEqualTo("spoc");
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES)).isNull();
-		assertThat(lookup.statementPattern.getLongMetricActual(
-				TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL)).isEqualTo(3L);
-	}
-
-	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void telemetryCannotBorrowAnIndexNameFromAnUnexecutedUnionChild(boolean dualUnion) {
-		NamedGraphLookup lookup = new NamedGraphLookup(3);
-		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
-		lookup.tripleSource.dualUnion = dualUnion;
-		lookup.tripleSource.indexName = "";
-		lookup.tripleSource.reportedPrefix = IndexReportingIterator.PREFIX_NOT_REPORTED;
-		lookup.tripleSource.secondPrefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
-		lookup.tripleSource.secondIndexName = "spoc";
-
-		lookup.assertFullResult();
-
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isNull();
-		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES)).isNull();
-		assertThat(lookup.statementPattern.getLongMetricActual(
-				TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
-						.isEqualTo(IndexReportingIterator.INCOMPLETE_PREFIX);
-		assertThat(
-				lookup.statementPattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL))
-						.isZero();
 	}
 
 	@Test
@@ -544,11 +387,6 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 		private int matchLookups;
 		private boolean useStatementMatches;
 		private boolean lazyMatchIndexName;
-		private String indexName = "spoc";
-		private int reportedPrefix = 3;
-		private Integer secondPrefix;
-		private String secondIndexName = "";
-		private boolean dualUnion;
 		private Resource[] lastContexts;
 		private StatementOrder lastOrder;
 		private TrackingIteration<Statement> lastIteration;
@@ -570,12 +408,7 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 				Resource... contexts) throws QueryEvaluationException {
 			statementLookups++;
 			lastContexts = contexts;
-			lastIteration = new TrackingIteration<>(statements, indexName, reportedPrefix);
-			if (secondPrefix != null) {
-				var second = new TrackingIteration<Statement>(List.of(), secondIndexName, secondPrefix);
-				return dualUnion ? new DualUnionIteration<>(null, lastIteration, second)
-						: new UnionIteration<>(lastIteration, second);
-			}
+			lastIteration = new TrackingIteration<>(statements);
 			return lastIteration;
 		}
 
@@ -594,8 +427,7 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 			}
 			matchLookups++;
 			lastContexts = contexts;
-			lastMatchIteration = new TrackingIteration<>(Collections.nCopies(statements.size(), Boolean.TRUE),
-					indexName, reportedPrefix);
+			lastMatchIteration = new TrackingIteration<>(Collections.nCopies(statements.size(), Boolean.TRUE));
 			lastMatchIteration.lazyIndexName = lazyMatchIndexName;
 			return lastMatchIteration;
 		}
@@ -625,16 +457,12 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 			implements CooperativeCancellation, IndexReportingIterator {
 
 		private final Iterator<T> iterator;
-		private final String indexName;
-		private final int reportedPrefix;
 		private int consumed;
 		private boolean cancelled;
 		private boolean lazyIndexName;
 
-		private TrackingIteration(List<T> rows, String indexName, int reportedPrefix) {
+		private TrackingIteration(List<T> rows) {
 			iterator = rows.iterator();
-			this.indexName = indexName;
-			this.reportedPrefix = reportedPrefix;
 		}
 
 		@Override
@@ -662,12 +490,7 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 
 		@Override
 		public String getIndexName() {
-			return lazyIndexName && consumed == 0 ? "" : indexName;
-		}
-
-		@Override
-		public int getMinIndexLookupBoundPrefixLengthActual() {
-			return lazyIndexName && consumed == 0 ? NO_INDEX_LOOKUPS : reportedPrefix;
+			return lazyIndexName && consumed == 0 ? "" : "spoc";
 		}
 
 		@Override

@@ -31,6 +31,7 @@ final class LmdbNativeTypeMatrixKernel implements JaninoKernel {
 	private TypeMatrixContext matrix;
 	private KernelCancellation cancellation;
 	private KernelRuntime.LongPairCounts counts;
+	private KernelRuntime.MemoryAccount countMemory;
 	private final long[] subjects = new long[TYPE_ROOT_MORSEL];
 	private final int[] typeOffsets = new int[TYPE_ROOT_MORSEL];
 	private final int[] typeLengths = new int[TYPE_ROOT_MORSEL];
@@ -59,13 +60,27 @@ final class LmdbNativeTypeMatrixKernel implements JaninoKernel {
 	public void bind(KernelContext context) {
 		matrix = context.typeMatrices[view];
 		cancellation = context.cancellation;
-		if (!context.typeMatrixAccumulation || counts == null) {
-			counts = new KernelRuntime.LongPairCounts(Math.max(16, matrix.predicateIds.length * 8));
+		if (counts == null || countMemory != context.typeMatrixMemory) {
+			close();
+			countMemory = context.typeMatrixMemory;
+			counts = new KernelRuntime.LongPairCounts(Math.max(16, matrix.predicateIds.length * 8), countMemory);
+			emitted = 0;
+		} else if (!context.typeMatrixAccumulation) {
+			counts.reset();
 			emitted = 0;
 		}
 		ran = false;
 		pollTick = 0;
 		targetBatch.clear();
+	}
+
+	@Override
+	public void close() {
+		if (counts != null) {
+			counts.close();
+			counts = null;
+		}
+		countMemory = null;
 	}
 
 	@Override

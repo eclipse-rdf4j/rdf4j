@@ -187,9 +187,6 @@ function removeScopes(own: { version: 2 | 3; place: string; identity: string } |
 export function saveWorkspaceText(raw: string, scope?: string): Promise<void> {
   return queued(() => write(raw, scope));
 }
-export function removeWorkspaceText(scope?: string): Promise<void> {
-  return queued(() => remove(scope));
-}
 export async function loadWorkspaceText(scope?: string): Promise<string | null> {
   await saves;
   return read(scope);

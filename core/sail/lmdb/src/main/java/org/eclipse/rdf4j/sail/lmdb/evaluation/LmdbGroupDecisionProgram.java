@@ -187,7 +187,10 @@ public record LmdbGroupDecisionProgram(List<String> keys, List<String> channels,
 			}
 		}
 		long recordBytes = 8L * (planner.slotNames.size() + 4L);
-		var orderedScan = ordered != null && ordered.input() instanceof PatternPlan pattern ? pattern : null;
+		// Only a streaming plan is the ORDERED arm; a bounded-prefix table is another reducer with its own price.
+		var orderedScan = ordered != null && ordered.streaming() && ordered.input() instanceof PatternPlan pattern
+				? pattern
+				: null;
 		var frame = new ReducerFrame(leaf, groups, specs, slots.length, distinct, recordBytes, tableRetention,
 				orderedScan != null);
 		var table = ReducerArm.TABLE.quote(frame);
