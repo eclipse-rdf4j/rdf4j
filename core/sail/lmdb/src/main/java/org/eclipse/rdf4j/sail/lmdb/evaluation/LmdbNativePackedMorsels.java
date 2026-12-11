@@ -501,7 +501,8 @@ final class LmdbNativePackedMorsels {
 		} else if (plan instanceof JoinPlan join) {
 			split(join.left, row, child -> continuation.apply(new JoinPlan(child, join.right)), jobs);
 		} else if (plan instanceof LeftJoinPlan optional) {
-			split(optional.left, row, child -> continuation.apply(new LeftJoinPlan(child, optional.right)), jobs);
+			split(optional.left, row, child -> continuation.apply(new LeftJoinPlan(child, optional.right,
+					optional.lexicalSharedSlots, optional.lexicalHashKeys, optional.lexicalProblemSlots)), jobs);
 		} else if (plan instanceof MultiJoinPlan multi && !patternsOnly(multi)) {
 			// This is precisely the algebra leaf fallback's order/filter-depth construction. Never flatten a
 			// nullable branch into a BGP merely to find a root that happens to partition.

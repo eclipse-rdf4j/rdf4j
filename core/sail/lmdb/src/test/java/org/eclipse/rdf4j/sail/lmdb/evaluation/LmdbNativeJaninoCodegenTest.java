@@ -634,6 +634,25 @@ public class LmdbNativeJaninoCodegenTest {
 		assertTrue(LmdbNativeJaninoCodegen.FALLBACKS.get() >= 2L);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void fatalGeneratedConstructorErrorReachesCaller(boolean synchronous) throws Exception {
+		System.setProperty(SYNCHRONOUS_PROPERTY, Boolean.toString(synchronous));
+		String source = KERNEL_SOURCE.replace("private long constant;",
+				"public M2TestKernel() { throw new InternalError(\"generated constructor\"); } private long constant;");
+		Supplier<LmdbNativeJaninoCodegen.KernelAttempt> compile = () -> LmdbNativeJaninoCodegen.kernelAttempt(
+				"shape-fatal-constructor", KERNEL_CLASS, () -> source, 1L,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL, () -> mock(JaninoKernel.class));
+		assertEquals("generated constructor", assertThrows(InternalError.class, () -> {
+			if (!synchronous) {
+				// A lookup can interpret while the compile is pending.
+				compile.get();
+				assertTrue(LmdbNativeJaninoCodegen.awaitCompilationsForTests(30, TimeUnit.SECONDS));
+			}
+			compile.get();
+		}).getMessage());
+	}
+
 	@Test
 	public void evictsBeyondEntryLimit() throws Exception {
 		System.setProperty(LmdbNativeJaninoCodegen.MAX_ENTRIES_PROPERTY, "2");

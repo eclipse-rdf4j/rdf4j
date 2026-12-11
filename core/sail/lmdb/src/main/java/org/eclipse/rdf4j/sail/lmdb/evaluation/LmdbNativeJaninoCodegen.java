@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -284,9 +285,7 @@ final class LmdbNativeJaninoCodegen {
 		if (constructor == null) {
 			FALLBACKS.incrementAndGet();
 			Throwable problem = entry.compileProblem;
-			if (problem instanceof VirtualMachineError fatal) {
-				throw fatal;
-			}
+			rethrowFatalKernelFailure(problem);
 			if (strict && failOnError() && entry.ready.getCount() == 0L && problem != null) {
 				throw new ValidationException("compile", entry.shapeKey, problem);
 			}
@@ -308,17 +307,25 @@ final class LmdbNativeJaninoCodegen {
 //					+ FALLBACKS.get() + " fallbacks");
 			return new KernelAttempt(kernel, null, () -> instantiateAttempt(entry, route, strict).kernel());
 		} catch (ReflectiveOperationException | LinkageError | ClassCastException problem) {
+			rethrowFatalKernelFailure(problem);
 			entry.instantiationFailure = problem.toString();
 			FALLBACKS.incrementAndGet();
 			logger.debug("kernel instantiation failed", problem);
-			if (problem.getCause() instanceof VirtualMachineError fatal) {
-				throw fatal;
-			}
 			if (strict && failOnError()) {
 				throw new ValidationException("construction", entry.shapeKey, problem);
 			}
 			return new KernelAttempt(null, "INSTANTIATION_FAILED[route=" + route + ",shape=" + entry.shapeKey
 					+ ",cause=" + singleLine(problem.toString()) + "]");
+		}
+	}
+
+	private static void rethrowFatalKernelFailure(Throwable problem) {
+		// Both the compiler's validation instance and the cached constructor are invoked through reflection.
+		while (problem instanceof InvocationTargetException || problem instanceof ExceptionInInitializerError) {
+			problem = problem.getCause();
+		}
+		if (problem instanceof VirtualMachineError fatal) {
+			throw fatal;
 		}
 	}
 
@@ -353,8 +360,8 @@ final class LmdbNativeJaninoCodegen {
 //						+ COMPILE_FAILURES.get() + " failures, " + KERNEL_INSTANTIATIONS.get() + " instantiations, "
 //						+ FALLBACKS.get() + " fallbacks");
 		} catch (Throwable problem) {
-			entry.compileFailure = problem.toString();
 			entry.compileProblem = problem;
+			entry.compileFailure = problem.toString();
 			COMPILE_FAILURES.incrementAndGet();
 			dump(className, source, problem);
 			logger.debug("Janino kernel compile failed for shape {}: {}", shapeKey, problem.toString());

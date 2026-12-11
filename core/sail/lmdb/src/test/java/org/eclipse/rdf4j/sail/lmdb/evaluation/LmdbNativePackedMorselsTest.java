@@ -41,11 +41,14 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -222,6 +225,60 @@ class LmdbNativePackedMorselsTest {
 		String query = (aggregate ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + input;
 		String route = aggregate ? LmdbNativePackedFtree.AGGREGATE_PARALLEL : LmdbNativePackedFtree.ROWS_PARALLEL;
 		assertSameBag(query, route, null);
+	}
+
+	@Test
+	void skewedPackedMorselsPreserveLexicalOptionalBindings() throws Exception {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var layout = new NativeSlotLayout(Map.of("s", 0, "type", 1, "tag", 2), null);
+			layout.freeze(List.of("s", "type", "tag"));
+			var base = new MapBindingSet();
+			base.addBinding("tag", repository.getValueFactory().createIRI(EX, "Root"));
+			var row = new RowState(source, layout, base);
+			assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, base, source, layout));
+			var left = new PatternPlan(Term.slot(0), Term.constant(source.idOf(RDF.TYPE)), Term.slot(1),
+					Term.unbound(), ContextConstraint.UNRESTRICTED, false, 128);
+			var right = pattern(source, "q", 2);
+			var optional = new LeftJoinPlan(left, right, null, false, new int[] { 2 });
+			try (var serial = optional.open(row)) {
+				assertFalse(serial.next(), "the independently matching OPTIONAL right side blocks the fallback");
+			}
+			try (var capacity = LmdbNativePackedMorsels.quoteCapacity(optional, row);
+					var parallel = LmdbNativePackedMorsels.tryRows(optional, row, new int[] { 0, 1, 2 }, false, null,
+							capacity.reservation())) {
+				assertFalse(parallel.next(), "a worker must implement the same lexical difference as the serial plan");
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void packedQuotePricesOnlyObservedLeafValues(boolean readsSubject) throws Exception {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "value", 2), null);
+			layout.freeze(List.of("s", "p", "value"));
+			var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			var extension = new ExtensionPlan(pattern(source, "p", 1),
+					new CopyBinding[] {
+							new CopyBinding(2, readsSubject ? 0 : 1, LmdbNativeAggregateCompiler.UNKNOWN) });
+			var specs = new AggregateSpec[] {
+					new AggregateSpec("sum", 2, LmdbNativeAggregateCompiler.UNKNOWN, false, AggKind.SUM) };
+			var quote = LmdbNativeFactorAlgebra.aggregateQuote(extension, row, new int[0], specs);
+			double updates = quote.streaming().expected(LmdbNativeCostVector.Feature.GROUP_UPDATE);
+			if (readsSubject) {
+				assertTrue(updates >= 128, "observing the high-cardinality endpoint still expands the leaf");
+			} else {
+				assertEquals(5D, updates, "each low-cardinality root supplies one weighted value");
+			}
+		}
+	}
+
+	private PatternPlan pattern(NativeLmdbQuerySource source, String name, int objectSlot) {
+		long predicate = source.idOf(repository.getValueFactory().createIRI(EX, name));
+		return new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(objectSlot), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 128);
 	}
 
 	@Test

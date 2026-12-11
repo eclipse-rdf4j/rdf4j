@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Planner;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -534,6 +535,84 @@ final class LmdbNativeFactorAlgebra {
 	}
 
 	static LmdbNativeCostQuote aggregateQuote(SlotPlan input, RowState row, int[] groups, AggregateSpec[] aggregates) {
+		LmdbNativeCostQuote ordinary = aggregateMorselQuote(input, row, groups, aggregates);
+		if (!(input instanceof ExtensionPlan) || !LmdbNativePackedFtree.borrowedFactorsEnabled()
+				|| row.encounterOrderRequired || row.directLmdbSweep || row.source == null
+				|| SlotPlan.requiresPhysicalCells(input)) {
+			return ordinary;
+		}
+
+		long reads = 0L;
+		for (int group : groups) {
+			reads |= 1L << group;
+		}
+		for (AggregateSpec spec : aggregates) {
+			if (!spec.reducer.supportsMarginal()) {
+				return ordinary;
+			}
+			if (spec.slot >= 0) {
+				reads |= 1L << spec.slot;
+			}
+			if (spec.rowSlots != null) {
+				for (int slot : spec.rowSlots) {
+					reads |= 1L << slot;
+				}
+			}
+		}
+
+		SlotPlan leaf = input;
+		LmdbNativeCostVector perKey = LmdbNativeCostVector.point(Feature.BATCH_ROW, 1D)
+				.plus(LmdbNativeCostVector.point(Feature.SCANNED_ROW, 1D))
+				.plus(LmdbNativeCostVector.point(Feature.GROUP_UPDATE, 1D));
+		while (leaf instanceof ExtensionPlan extension) {
+			for (CopyBinding copy : extension.copies) {
+				if (!copy.encounterOrderReplaySafe) {
+					return ordinary;
+				}
+				// Expansion also reads the old target to check assignment compatibility.
+				reads |= copy.requiredMask() | (1L << copy.targetSlot);
+			}
+			perKey = perKey.plus(NativeScalarCosts.copies(extension.copies));
+			leaf = extension.arg;
+		}
+		MultiJoinPlan anchor;
+		if (leaf instanceof PatternPlan pattern) {
+			anchor = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
+		} else if (leaf instanceof MultiJoinPlan join && join.children.length == 1 && join.filters.length == 0) {
+			anchor = join;
+		} else {
+			return ordinary;
+		}
+		if (!(anchor.children[0] instanceof PatternPlan pattern) || !LmdbNativePackedFtree.contextFree(pattern)
+				|| (anchor.producedMask() & row.boundMask()) != 0L) {
+			return ordinary;
+		}
+		var packed = Planner.plan(anchor, row, LmdbNativeAggregateCompiler.slotsOf(anchor.producedMask()));
+		if (packed == null || packed.nodes.length != 2 || packed.root.seed == null || !packed.root.seed.variableIsKey
+				|| (reads & packed.variableMask & ~(1L << packed.root.slot)) != 0L) {
+			return ordinary;
+		}
+		var keys = row.source.adjacencyKeyDomainCardinality(pattern.p.constant,
+				packed.root.seed.bySubjectForVariableKey);
+		if (keys.isEmpty()) {
+			return ordinary;
+		}
+		// A borrowed run contributes its exact weight without visiting the hidden endpoint. The serial
+		// executor applies expressions and reduces once per root. Keep the full traversal ceiling for a
+		// source that declines to lend a run.
+		LmdbNativeCostVector compact = perKey.scale(keys.getAsLong());
+		LmdbNativeCostVector.Builder streaming = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			streaming.add(feature, 0D, compact.expected(feature),
+					Math.max(compact.high(feature), ordinary.streaming().high(feature)));
+		}
+		return new LmdbNativeCostQuote(LmdbNativeCostVector.point(Feature.OPEN, 1D), streaming.build(),
+				ordinary.outputRows(), false, false);
+	}
+
+	/** Price morsels independently: opening a split root can change which endpoint is retained as a borrowed run. */
+	static LmdbNativeCostQuote aggregateMorselQuote(SlotPlan input, RowState row, int[] groups,
+			AggregateSpec[] aggregates) {
 		long mask = row.boundMask();
 		double outputRows = groups.length == 0 ? 1D : Double.NaN;
 		double updates = LmdbNativeWork.rowsOut(input, row, mask);

@@ -308,7 +308,7 @@ final class LmdbNativePackedFtree {
 			return null;
 		LmdbNativeCostQuote serial = input instanceof MultiJoinPlan multi && !LmdbNativeFactorAlgebra.candidate(input)
 				? aggregateQuote(multi, row, groups, aggregates)
-				: LmdbNativeFactorAlgebra.aggregateQuote(input, row, groups, aggregates);
+				: LmdbNativeFactorAlgebra.aggregateMorselQuote(input, row, groups, aggregates);
 		LmdbNativeCostQuote quote = parallelQuote(serial, input, row, capacity, groups,
 				LmdbNativePackedMorsels.usesSharedAggregateStore(row, groups, aggregates));
 		return new LmdbNativeStrategyProposal<>(
