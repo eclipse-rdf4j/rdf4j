@@ -104,8 +104,8 @@ class LmdbNativePackedFtreeQuoteTest {
 		LmdbNativeCostVector quote = LmdbNativePackedFtreeQuote.quote(plan, row, Site.ROWS, 0L, 27D).total();
 		// 3000 roots and 9000 second-level lanes; the closing edge binds once per second-level lane and the
 		// intersection tests each of the 27000 third-level candidates, of which one in a thousand (3 / 3000) survives
-		assertThat(quote.expected(Feature.INDEX_SEEK)).isZero();
-		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(3_000D + 9_000D + 9_000D + 27_000D);
+		assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(9_000D);
+		assertThat(quote.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(3_000D + 9_000D + 27_000D);
 		assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(3_000D + 9_000D + 27D);
 	}
 

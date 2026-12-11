@@ -205,8 +205,7 @@ final class LmdbNativePackedFtreeQuote {
 					primary.keyIsSubject);
 			boolean candidatesPossible = parentPossible && (primaryDomain.isEmpty() || primaryDomain.getAsLong() > 0L);
 			if (primaryDomain.isPresent()) {
-				// One in-memory directory lookup per parent lane, then a bulk copy of its neighbours.
-				// A bound run does not open or seek an LMDB cursor.
+				// One directory lookup per parent lane, then a bulk copy of its neighbours.
 				total = total.plus(estimated(Feature.MEMBERSHIP_TEST, parentLanes, parentPossible))
 						.plus(estimated(Feature.SCANNED_ROW, parentLanes * degree, candidatesPossible));
 			} else {
@@ -223,8 +222,9 @@ final class LmdbNativePackedFtreeQuote {
 					return null;
 				}
 				if (served(source, constraint)) {
-					// the constraint's run is bound once per parent lane and intersected with the primary run
-					total = total.plus(estimated(Feature.MEMBERSHIP_TEST, parentLanes, parentPossible))
+					// Position the secondary index run for this parent's intersection. The candidate count
+					// separately estimates the membership work inside the intersection.
+					total = total.plus(estimated(Feature.INDEX_SEEK, parentLanes, parentPossible))
 							.plus(estimated(Feature.MEMBERSHIP_TEST, candidates, candidatesPossible));
 				} else {
 					// without an adjacency run every candidate is probed in the store through its own cursor
