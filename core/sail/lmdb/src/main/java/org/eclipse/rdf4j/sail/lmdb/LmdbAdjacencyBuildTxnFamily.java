@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.LongAdder;
 
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 
@@ -40,6 +39,11 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 	}
 
 	LmdbAdjacencyBuildTxnFamily(TripleStore tripleStore, int requestedWorkerScanners) throws IOException {
+		this(tripleStore, requestedWorkerScanners, LmdbAdjacencyBuildTelemetry.NONE);
+	}
+
+	LmdbAdjacencyBuildTxnFamily(TripleStore tripleStore, int requestedWorkerScanners,
+			LmdbAdjacencyBuildTelemetry observation) throws IOException {
 		if (requestedWorkerScanners <= 0) {
 			throw new IllegalArgumentException("requested worker scanner count must be positive: "
 					+ requestedWorkerScanners);
@@ -55,16 +59,13 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 		scanners = new LmdbAdjacencyTripleStoreScanner[scannerCount];
 		long revision = transactions[0].snapshotRevision();
 		try {
-			LongAdder scannedIn = new LongAdder();
-			LongAdder scannedOut = new LongAdder();
 			for (int worker = 0; worker < scannerCount; worker++) {
 				Txn txn = transactions[worker];
 				if (txn.snapshotRevision() != revision) {
 					throw new IOException("sibling adjacency transactions crossed a commit: expected revision "
 							+ revision + " but worker " + worker + " pinned " + txn.snapshotRevision());
 				}
-				scanners[worker] = new LmdbAdjacencyTripleStoreScanner(tripleStore, txn, revision, true,
-						scannedIn, scannedOut);
+				scanners[worker] = new LmdbAdjacencyTripleStoreScanner(tripleStore, txn, revision, true);
 			}
 			long snapshotId = scanners[0].snapshotId();
 			for (int worker = 1; worker < scannerCount; worker++) {
@@ -93,6 +94,7 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 			throw e;
 		}
 		snapshotRevision = revision;
+		observation.pinned(revision);
 	}
 
 	@Override

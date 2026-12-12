@@ -1313,6 +1313,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
 	}
 
+	private static void preserveDiagnosticInterrupt(boolean interrupted) {
+		if (interrupted && !Thread.currentThread().isInterrupted()) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
 	/** Strict mode surfaces defects, not supported gaps, capability limits or memory refusals. */
 	private void rememberUnexpectedMaintenanceFailure(Throwable failure) {
 		if (!options.failOnMaintenanceError() || failure instanceof AdjacencyGapException
@@ -1340,27 +1346,75 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			implements AdjacencyIndexOps<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet, PreparedApply> {
 
 		@Override
+		public LmdbAdjacencyBuildTelemetry beginBuildObservation() {
+			LmdbAdjacencyBuildTelemetry observation = LmdbAdjacencyBuildTelemetry.start(account.repositoryId(),
+					options.buildThreads());
+			account.observeBuild(observation);
+			return observation;
+		}
+
+		@Override
+		public void endBuildObservation(LmdbAdjacencyBuildTelemetry observation) {
+			account.endBuildObservation(observation);
+		}
+
+		@Override
 		public Candidate<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> build(AdjacencyRetentionHold hold)
 				throws Exception {
+			return build(hold, LmdbAdjacencyBuildTelemetry.NONE);
+		}
+
+		@Override
+		public Candidate<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> build(AdjacencyRetentionHold hold,
+				LmdbAdjacencyBuildTelemetry observation) throws Exception {
 			metrics.recordBuildStarted();
 			LmdbInMemoryAdjacencyIndex index;
 			long baseRevision;
+			observation.phase("OPENING_SOURCE", null);
 			try {
-				try (LmdbAdjacencyBuildTxnFamily sourceFamily = new LmdbAdjacencyBuildTxnFamily(tripleStore,
-						options.buildThreads())) {
+				LmdbAdjacencyBuildTxnFamily opened;
+				try (LmdbAdjacencyBuildTelemetry.Scope opening = observation.lifecycle().operation("OPEN_SOURCE")) {
+					try {
+						opened = new LmdbAdjacencyBuildTxnFamily(tripleStore, options.buildThreads(), observation);
+					} catch (Exception | Error failure) {
+						opening.failed(failure);
+						throw failure;
+					}
+				}
+				try (LmdbAdjacencyBuildTxnFamily sourceFamily = opened) {
 					baseRevision = sourceFamily.snapshotRevision();
+					observation.pinned(baseRevision);
 					hold.narrowTo(baseRevision);
 					// Resolve selected predicates only after pinning: a dictionary ID always commits before the
 					// triples that use it, so every selected predicate with rows in this snapshot resolves.
-					LmdbAdjacencyCoverage coverage = resolveCoverage();
+					observation.phase("PREPARING", "COVERAGE");
+					LmdbAdjacencyCoverage coverage;
+					try (LmdbAdjacencyBuildTelemetry.Scope preparation = observation.lifecycle().operation("PREPARE")) {
+						try {
+							coverage = resolveCoverage();
+						} catch (RuntimeException | Error failure) {
+							preparation.failed(failure);
+							throw failure;
+						}
+					}
 					account.beginProgressLogging();
-					logger.info("Creating in-memory adjacency structures: repository={}, format=paged-csf, "
-							+ "snapshotRevision={}, {}", account.repositoryId(), baseRevision,
-							account.memoryUsageSummary());
+					boolean interruptedBeforeLogging = Thread.currentThread().isInterrupted();
+					try {
+						if (logger.isInfoEnabled()) {
+							logger.info("Creating in-memory adjacency structures: repository={}, format=paged-csf, "
+									+ "snapshotRevision={}, buildId={}, {}", account.repositoryId(), baseRevision,
+									observation.id(), account.memoryUsageSummary());
+						}
+					} catch (RuntimeException | Error diagnosticFailure) {
+						// Logging cannot fail the build or retain its pinned source.
+					} finally {
+						preserveDiagnosticInterrupt(interruptedBeforeLogging);
+					}
 					index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
 							workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
 							valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
-									: valueStore::literalDatatypeIds);
+									: valueStore::literalDatatypeIds,
+							observation);
 				}
 			} catch (Exception | Error failure) {
 				awaitStartupBuild = false;
@@ -1372,50 +1426,65 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			// from wherever this replay stopped.
 			LmdbAdjacencyOverlaySet overlays = null;
 			long applied = baseRevision;
-			try {
-				RuntimeException injected = injectedBuildFailure.get();
-				if (injected != null && injectedBuildFailuresLeft.getAndUpdate(left -> Math.max(0, left - 1)) > 0) {
-					if (injectedBuildFailuresLeft.get() == 0) {
-						injectedBuildFailure.set(null);
-					}
-					throw injected;
-				}
-				for (long revision = baseRevision + 1; revision <= log.headRevision(); revision++) {
-					AdjacencyCommitLog.Record record = log.record(revision);
-					if (record == null) {
-						throw new IllegalStateException("commit log record " + revision + " vanished under a hold");
-					}
-					if (record.kind() == AdjacencyCommitLog.Kind.OVERFLOWED) {
-						throw new AdjacencyGapException(revision);
-					}
-					if (!record.sealed()) {
-						break;
-					}
-					if (record.kind() == AdjacencyCommitLog.Kind.DELTA) {
-						PreparedApply prepared = prepare(record, index, overlays);
-						LmdbAdjacencyOverlaySet appended = append(overlays, prepared);
-						if (overlays != null) {
-							overlays.release();
+			observation.phase("REPLAYING", null);
+			try (LmdbAdjacencyBuildTelemetry.Scope replay = observation.lifecycle().operation("REPLAY")) {
+				try {
+					RuntimeException injected = injectedBuildFailure.get();
+					if (injected != null && injectedBuildFailuresLeft.getAndUpdate(left -> Math.max(0, left - 1)) > 0) {
+						if (injectedBuildFailuresLeft.get() == 0) {
+							injectedBuildFailure.set(null);
 						}
-						overlays = appended;
+						throw injected;
 					}
-					applied = revision;
+					for (long revision = baseRevision + 1; revision <= log.headRevision(); revision++) {
+						AdjacencyCommitLog.Record record = log.record(revision);
+						if (record == null) {
+							throw new IllegalStateException("commit log record " + revision + " vanished under a hold");
+						}
+						if (record.kind() == AdjacencyCommitLog.Kind.OVERFLOWED) {
+							throw new AdjacencyGapException(revision);
+						}
+						if (!record.sealed()) {
+							break;
+						}
+						if (record.kind() == AdjacencyCommitLog.Kind.DELTA) {
+							PreparedApply prepared = prepare(record, index, overlays);
+							LmdbAdjacencyOverlaySet appended = append(overlays, prepared);
+							if (overlays != null) {
+								overlays.release();
+							}
+							overlays = appended;
+						}
+						applied = revision;
+					}
+				} catch (Exception | Error failure) {
+					replay.failed(failure);
+					awaitStartupBuild = false;
+					if (overlays != null) {
+						overlays.release();
+					}
+					index.close();
+					metrics.recordBuildAborted();
+					rememberUnexpectedMaintenanceFailure(failure);
+					throw failure;
 				}
-			} catch (Exception | Error failure) {
-				awaitStartupBuild = false;
-				if (overlays != null) {
-					overlays.release();
-				}
-				index.close();
-				metrics.recordBuildAborted();
-				rememberUnexpectedMaintenanceFailure(failure);
-				throw failure;
 			}
 			metrics.recordBuildCompleted();
-			logger.info(
-					"Built in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
-							+ "replayedThrough={}, {}",
-					account.repositoryId(), baseRevision, applied, account.memoryUsageSummary());
+			observation.candidateBuilt(applied);
+			boolean interruptedBeforeLogging = Thread.currentThread().isInterrupted();
+			try {
+				if (logger.isInfoEnabled()) {
+					logger.info(
+							"Built in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
+									+ "replayedThrough={}, buildId={}, {}",
+							account.repositoryId(), baseRevision, applied, observation.id(),
+							account.memoryUsageSummary());
+				}
+			} catch (RuntimeException | Error diagnosticFailure) {
+				// The candidate remains owned by the normal handoff even if its diagnostic sink fails.
+			} finally {
+				preserveDiagnosticInterrupt(interruptedBeforeLogging);
+			}
 			return new Candidate<>(index, overlays, baseRevision, applied);
 		}
 
@@ -1854,16 +1923,32 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		@Override
 		public void published(AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> previous,
 				AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> next) {
+			published(previous, next, LmdbAdjacencyBuildTelemetry.NONE);
+		}
+
+		@Override
+		public void published(AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> previous,
+				AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> next,
+				LmdbAdjacencyBuildTelemetry observation) {
 			LmdbInMemoryAdjacencyIndex base = next.base();
 			if (base != null && base != previous.base()) {
-				// a freshly built base supersedes any corrupt projection, so this capability comes back
+				// A freshly built base supersedes any corrupt projection, so this capability comes back.
 				nodePredicateInconsistent.set(false);
 				awaitStartupBuild = false;
-				logger.info(
-						"Published in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
-								+ "appliedRevision={}, {}",
-						account.repositoryId(), base.baseRevision(), next.appliedRevision(),
-						account.memoryUsageSummary());
+				boolean interruptedBeforeLogging = Thread.currentThread().isInterrupted();
+				try {
+					if (logger.isInfoEnabled()) {
+						logger.info(
+								"Published in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
+										+ "appliedRevision={}, buildId={}, {}",
+								account.repositoryId(), base.baseRevision(), next.appliedRevision(), observation.id(),
+								account.memoryUsageSummary());
+					}
+				} catch (RuntimeException | Error diagnosticFailure) {
+					// Publication already won; a logging failure must not discard its allocations.
+				} finally {
+					preserveDiagnosticInterrupt(interruptedBeforeLogging);
+				}
 			}
 		}
 

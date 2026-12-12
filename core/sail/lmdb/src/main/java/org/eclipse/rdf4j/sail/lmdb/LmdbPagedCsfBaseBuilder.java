@@ -27,6 +27,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTelemetry.Scope;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTelemetry.Worker;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -91,6 +93,16 @@ final class LmdbPagedCsfBaseBuilder {
 			LmdbAdjacencyMemoryAccount account, long baseArenaRegionBytes, long ignoredWorkspaceRegionBytes,
 			int requestedBuildThreads, LmdbAdjacencyMetrics metrics, LmdbNodePredicateOptions nodePredicateOptions,
 			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup) throws IOException {
+		return build(sourceFamily, coverage, account, baseArenaRegionBytes, ignoredWorkspaceRegionBytes,
+				requestedBuildThreads, metrics, nodePredicateOptions, literalDatatypeLookup,
+				LmdbAdjacencyBuildTelemetry.NONE);
+	}
+
+	static LmdbInMemoryAdjacencyIndex build(AdjacencySourceFamily sourceFamily, LmdbAdjacencyCoverage coverage,
+			LmdbAdjacencyMemoryAccount account, long baseArenaRegionBytes, long ignoredWorkspaceRegionBytes,
+			int requestedBuildThreads, LmdbAdjacencyMetrics metrics, LmdbNodePredicateOptions nodePredicateOptions,
+			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup,
+			LmdbAdjacencyBuildTelemetry observation) throws IOException {
 		Objects.requireNonNull(sourceFamily, "sourceFamily");
 		Objects.requireNonNull(nodePredicateOptions, "nodePredicateOptions");
 		Objects.requireNonNull(literalDatatypeLookup, "literalDatatypeLookup");
@@ -101,12 +113,19 @@ final class LmdbPagedCsfBaseBuilder {
 		}
 		long started = System.nanoTime();
 		boolean telemetryFinished = false;
+		observation.phase("PREPARING", "CATALOG_AND_RANGES");
+		Scope preparation = observation.lifecycle().operation("PREPARE");
 		try {
 			LmdbInMemoryAdjacencyIndex result = buildInternal(sourceFamily, coverage, account, baseArenaRegionBytes,
-					metrics, started, requestedBuildThreads, nodePredicateOptions, literalDatatypeLookup);
+					metrics, started, requestedBuildThreads, nodePredicateOptions, literalDatatypeLookup, observation,
+					preparation);
 			telemetryFinished = true;
 			return result;
+		} catch (IOException | RuntimeException | Error failure) {
+			preparation.failed(failure);
+			throw failure;
 		} finally {
+			preparation.close();
 			if (!telemetryFinished && metrics != null) {
 				metrics.abortParallelBuild();
 			}
@@ -117,8 +136,10 @@ final class LmdbPagedCsfBaseBuilder {
 			LmdbAdjacencyCoverage coverage, LmdbAdjacencyMemoryAccount account, long baseArenaRegionBytes,
 			LmdbAdjacencyMetrics metrics, long started, int requestedBuildThreads,
 			LmdbNodePredicateOptions nodePredicateOptions,
-			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup) throws IOException {
+			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup,
+			LmdbAdjacencyBuildTelemetry observation, Scope preparation) throws IOException {
 		long baseRevision = validateSourceFamily(sourceFamily);
+		observation.pinned(baseRevision);
 		AdjacencySourceScanner primary = Objects.requireNonNull(sourceFamily.primary(), "sourceFamily.primary()");
 
 		LongList predicates = new LongList();
@@ -152,6 +173,14 @@ final class LmdbPagedCsfBaseBuilder {
 		workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
 				scanPlan, workspace.workerCount, fixedOutputBytes);
 		int effectiveBuildThreads = workspace.workerCount;
+		observation.admitted(effectiveBuildThreads);
+		int[] plannedRanges = new int[LmdbAdjacencyPlane.PLANE_COUNT];
+		if (sortedPredicates.length > 0) {
+			for (ScanRange range : scanPlan.ranges) {
+				plannedRanges[range.plane]++;
+			}
+		}
+		observation.plannedRanges(plannedRanges);
 		if (metrics != null) {
 			metrics.beginParallelBuild(requestedBuildThreads, effectiveBuildThreads, scanPlan.ranges.length);
 		}
@@ -174,6 +203,7 @@ final class LmdbPagedCsfBaseBuilder {
 			LmdbAdjacencySharedCharge sharedDictionaryCharge = null;
 			Charge persistentWrapperMetadata = null;
 			boolean success = false;
+			Scope finalization = null;
 			try {
 				dictionaryArena = new LmdbAdjacencyArena(dictionaryPlan);
 				LmdbAdjacencyPredicateCatalog predicateCatalog = LmdbAdjacencyPredicateCatalog.base(dictionaryArena,
@@ -187,8 +217,14 @@ final class LmdbPagedCsfBaseBuilder {
 				StreamingPass streaming;
 				try {
 					StagingPool stages = new StagingPool(account, workspace, metrics);
+					preparation.close();
+					observation.phase(sortedPredicates.length > 0 ? "SCANNING" : "FINALIZING",
+							sortedPredicates.length > 0 ? null : "EMPTY_SOURCE");
 					streaming = streamRanges(sourceFamily, scanPlan, predicateOrdinals, sortedPredicates.length,
-							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup);
+							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup,
+							sortedPredicates.length > 0 ? observation : LmdbAdjacencyBuildTelemetry.NONE);
+					observation.phase("FINALIZING", "MERGE_AND_DERIVED_INDEXES");
+					finalization = observation.lifecycle().operation("BUILD_FINALIZE");
 					emittedTotals = streaming.totals;
 					fragments = streaming.fragments;
 					buildScratchCharge.adjustTo(workspace.sharedScratchBytes);
@@ -222,9 +258,18 @@ final class LmdbPagedCsfBaseBuilder {
 								nodePredicateOptions);
 					} catch (LmdbAdjacencyMemoryRefusedException e) {
 						nodePredicateIndex = null;
-						log.warn("Node-predicate projection refused by the memory account; the paged adjacency base "
-								+ "is published without it and bound-node predicate enumeration will fall back to "
-								+ "LMDB: {}", e.getMessage());
+						boolean interrupted = Thread.currentThread().isInterrupted();
+						try {
+							log.warn(
+									"Node-predicate projection refused by the memory account; the paged adjacency base "
+											+ "is built without it and bound-node predicate enumeration will fall back to "
+											+ "LMDB: {}",
+									e.getMessage());
+						} catch (RuntimeException | Error diagnosticFailure) {
+							// The optional projection's diagnostic cannot turn refusal into a failed base build.
+						} finally {
+							preserveDiagnosticInterrupt(interrupted);
+						}
 					}
 				}
 
@@ -253,7 +298,15 @@ final class LmdbPagedCsfBaseBuilder {
 				}
 				success = true;
 				return index;
+			} catch (IOException | RuntimeException | Error failure) {
+				if (finalization != null) {
+					finalization.failed(failure);
+				}
+				throw failure;
 			} finally {
+				if (finalization != null) {
+					finalization.close();
+				}
 				if (!success) {
 					if (nodePredicateIndex != null) {
 						nodePredicateIndex.close();
@@ -281,21 +334,46 @@ final class LmdbPagedCsfBaseBuilder {
 	private static StreamingPass streamRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
 			PredicateOrdinalMap predicateOrdinals, int predicateCount, int workerCount,
 			ImmutablePagedQuadCsfIndex.MemoryBudget budget, StagingPool stages,
-			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup) throws IOException {
+			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup,
+			LmdbAdjacencyBuildTelemetry observation) throws IOException {
 		ScanRange[] ranges = scanPlan.ranges;
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[ranges.length];
 		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
 		try {
-			RangeExecution execution = runRangeTasks(sourceFamily, workerCount, ranges,
-					(range, scanner, cancelled) -> {
-						log.debug("Streaming adjacency range {} in plane {}", range.ordinal, range.plane);
+			RangeExecution execution = runRangeTasks(sourceFamily, workerCount, ranges, observation,
+					(range, scanner, cancelled, worker) -> {
+						boolean interrupted = Thread.currentThread().isInterrupted();
+						try {
+							log.debug("Streaming adjacency range {} in plane {}", range.ordinal, range.plane);
+						} catch (RuntimeException | Error diagnosticFailure) {
+							// Diagnostic output does not own this range or its cancellation state.
+						} finally {
+							preserveDiagnosticInterrupt(interrupted);
+						}
 						try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex
 								.streamingBuilder(predicateCount, budget, PRECHARGED_STAGING_BUDGET,
 										MIN_STAGING_BYTES, literalDatatypeLookup, stages,
 										streamingRange(ranges, range, predicateOrdinals))) {
-							rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
-									range.sourceRange, predicateOrdinals, builder, cancelled);
-							fragments[range.ordinal] = builder.finishIndex();
+							Scope scan = worker.operation("SCAN_BUILD");
+							try (scan) {
+								try {
+									rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
+											range.sourceRange, predicateOrdinals, builder, cancelled);
+								} catch (IOException | RuntimeException | Error failure) {
+									scan.failed(failure);
+									throw failure;
+								}
+							}
+							Scope finish = worker.operation("RANGE_FINALIZE");
+							try (finish) {
+								try {
+									builder.finishPlane(range.plane);
+									fragments[range.ordinal] = builder.finishIndex();
+								} catch (RuntimeException | Error failure) {
+									finish.failed(failure);
+									throw failure;
+								}
+							}
 						}
 					});
 			return new StreamingPass(fragments, ScanTotals.merge(rangeTotals), execution);
@@ -404,7 +482,6 @@ final class LmdbPagedCsfBaseBuilder {
 		scanner.scanRange(expectedPlane, coverage, sourceRange, consumer);
 		checkCancelled(cancelled);
 		scanner.ensureSnapshotValid();
-		target.finishPlane(expectedPlane);
 		return totals;
 	}
 
@@ -542,8 +619,17 @@ final class LmdbPagedCsfBaseBuilder {
 			if (wellFormed && keepsParallelism) {
 				return bounds;
 			}
-			log.debug("Ignoring an unusable weighted predicate split for plane {}: {}", plane,
-					Arrays.toString(bounds));
+			boolean interrupted = Thread.currentThread().isInterrupted();
+			try {
+				if (log.isDebugEnabled()) {
+					log.debug("Ignoring an unusable weighted predicate split for plane {}: {}", plane,
+							Arrays.toString(bounds));
+				}
+			} catch (RuntimeException | Error diagnosticFailure) {
+				// The existing even-split fallback does not depend on diagnostic availability.
+			} finally {
+				preserveDiagnosticInterrupt(interrupted);
+			}
 		}
 		int[] bounds = new int[predicateTargetRanges + 1];
 		for (int range = 0; range <= predicateTargetRanges; range++) {
@@ -729,19 +815,23 @@ final class LmdbPagedCsfBaseBuilder {
 
 	@FunctionalInterface
 	private interface RangeTask {
-		void run(ScanRange range, AdjacencySourceScanner scanner, AtomicBoolean cancelled) throws IOException;
+		void run(ScanRange range, AdjacencySourceScanner scanner, AtomicBoolean cancelled, Worker observation)
+				throws IOException;
 	}
 
 	private static RangeExecution runRangeTasks(AdjacencySourceFamily sourceFamily, int workerCount, ScanRange[] ranges,
-			RangeTask task) throws IOException {
+			LmdbAdjacencyBuildTelemetry observation, RangeTask task) throws IOException {
 		AtomicBoolean cancelled = new AtomicBoolean();
 		AtomicInteger activeWorkers = new AtomicInteger();
 		AtomicInteger maximumConcurrency = new AtomicInteger();
 		AtomicInteger completedRanges = new AtomicInteger();
 		if (workerCount == 1) {
 			AdjacencySourceScanner scanner = sourceFamily.workerScanner(0);
+			Worker worker = observation.worker(0);
+			observeScanner(scanner, worker);
 			for (ScanRange range : ranges) {
-				runRangeTask(task, range, scanner, cancelled, activeWorkers, maximumConcurrency, completedRanges);
+				runRangeTask(task, range, scanner, cancelled, activeWorkers, maximumConcurrency, completedRanges,
+						worker);
 			}
 			return new RangeExecution(completedRanges.get(), maximumConcurrency.get());
 		}
@@ -763,11 +853,13 @@ final class LmdbPagedCsfBaseBuilder {
 				int workerOrdinal = worker;
 				futures.add(completion.submit(() -> {
 					AdjacencySourceScanner scanner = sourceFamily.workerScanner(workerOrdinal);
+					Worker workerObservation = observation.worker(workerOrdinal);
+					observeScanner(scanner, workerObservation);
 					int ordinal;
 					while ((ordinal = nextRange.getAndIncrement()) < ranges.length) {
 						checkCancelled(cancelled);
 						runRangeTask(task, ranges[ordinal], scanner, cancelled, activeWorkers,
-								maximumConcurrency, completedRanges);
+								maximumConcurrency, completedRanges, workerObservation);
 					}
 					return null;
 				}));
@@ -809,14 +901,47 @@ final class LmdbPagedCsfBaseBuilder {
 
 	private static void runRangeTask(RangeTask task, ScanRange range, AdjacencySourceScanner scanner,
 			AtomicBoolean cancelled, AtomicInteger activeWorkers, AtomicInteger maximumConcurrency,
-			AtomicInteger completedRanges) throws IOException {
+			AtomicInteger completedRanges, Worker observation) throws IOException {
 		int active = activeWorkers.incrementAndGet();
 		maximumConcurrency.accumulateAndGet(active, Math::max);
+		observation.claim(range.plane, range.ordinal,
+				observedIndexOrder(scanner, range));
+		boolean success = false;
 		try {
-			task.run(range, scanner, cancelled);
+			task.run(range, scanner, cancelled, observation);
 			completedRanges.incrementAndGet();
+			success = true;
 		} finally {
+			observation.finished(success);
 			activeWorkers.decrementAndGet();
+		}
+	}
+
+	private static void observeScanner(AdjacencySourceScanner scanner, Worker observation) {
+		boolean interrupted = Thread.currentThread().isInterrupted();
+		try {
+			scanner.observeBuild(observation);
+		} catch (Throwable diagnosticFailure) {
+			// Observer attachment must not interfere with source or range ownership.
+		} finally {
+			preserveDiagnosticInterrupt(interrupted);
+		}
+	}
+
+	private static String observedIndexOrder(AdjacencySourceScanner scanner, ScanRange range) {
+		boolean interrupted = Thread.currentThread().isInterrupted();
+		try {
+			return scanner.buildIndexOrder(range.plane, range.coverage, range.sourceRange);
+		} catch (Throwable diagnosticFailure) {
+			return null;
+		} finally {
+			preserveDiagnosticInterrupt(interrupted);
+		}
+	}
+
+	private static void preserveDiagnosticInterrupt(boolean interrupted) {
+		if (interrupted && !Thread.currentThread().isInterrupted()) {
+			Thread.currentThread().interrupt();
 		}
 	}
 

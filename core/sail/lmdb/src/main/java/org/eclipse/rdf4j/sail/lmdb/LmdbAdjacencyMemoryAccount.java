@@ -67,6 +67,9 @@ final class LmdbAdjacencyMemoryAccount {
 	private long unpublishedHighWaterBytes;
 
 	private long nextProgressLogBytes = PROGRESS_LOG_INTERVAL_BYTES;
+	private LmdbAdjacencyBuildTelemetry buildObservation = LmdbAdjacencyBuildTelemetry.NONE;
+	/** A single coalesced milestone, never a queue of allocations. */
+	private volatile MemoryMilestone pendingMilestone;
 
 	private long refusedBytes;
 
@@ -227,14 +230,30 @@ final class LmdbAdjacencyMemoryAccount {
 		nextProgressLogBytes = nextProgressBoundary(totalChargedBytes);
 	}
 
+	synchronized void observeBuild(LmdbAdjacencyBuildTelemetry observation) {
+		buildObservation = observation;
+		observation.accountBytes(totalChargedBytes);
+	}
+
+	synchronized void endBuildObservation(LmdbAdjacencyBuildTelemetry observation) {
+		if (buildObservation == observation) {
+			buildObservation = LmdbAdjacencyBuildTelemetry.NONE;
+		}
+	}
+
 	/**
 	 * Returns a consistent snapshot suitable for lifecycle logging. The total is the account's modeled adjacency
 	 * memory, not a JVM-wide heap or RSS measurement.
 	 */
-	synchronized String memoryUsageSummary() {
-		return "memoryUsedBytes=" + totalChargedBytes + " (" + mib(totalChargedBytes) + " MiB), highWaterBytes="
-				+ highWaterBytes + " (" + mib(highWaterBytes) + " MiB), maxBytes=" + maxBytes + " (" + mib(maxBytes)
-				+ " MiB), byKind=" + nonZeroKindBreakdown();
+	String memoryUsageSummary() {
+		MemorySnapshot snapshot;
+		synchronized (this) {
+			snapshot = new MemorySnapshot(totalChargedBytes, highWaterBytes, chargedByKindSnapshot());
+		}
+		return "memoryUsedBytes=" + snapshot.usedBytes() + " (" + mib(snapshot.usedBytes())
+				+ " MiB), highWaterBytes=" + snapshot.highWaterBytes() + " (" + mib(snapshot.highWaterBytes())
+				+ " MiB), maxBytes=" + maxBytes + " (" + mib(maxBytes)
+				+ " MiB), byKind=" + nonZeroKindBreakdown(snapshot.byKind());
 	}
 
 	/**
@@ -276,7 +295,21 @@ final class LmdbAdjacencyMemoryAccount {
 		return parent == null ? local : Math.min(local, parent.availableBytes());
 	}
 
-	private synchronized boolean tryReserve(MemoryKind kind, long bytes, long headroom) {
+	private boolean tryReserve(MemoryKind kind, long bytes, long headroom) {
+		boolean reserved;
+		synchronized (this) {
+			reserved = tryReserveLocked(kind, bytes, headroom);
+		}
+		flushMilestones();
+		return reserved;
+	}
+
+	/** Recursive parent reservations stay inside the original lock order and leave output to the outer caller. */
+	private synchronized boolean reserveFromChild(MemoryKind kind, long bytes, long headroom) {
+		return tryReserveLocked(kind, bytes, headroom);
+	}
+
+	private boolean tryReserveLocked(MemoryKind kind, long bytes, long headroom) {
 		requireKindAndNonNegative(kind, bytes);
 		if (headroom > 0 && maxBytes - totalChargedBytes - bytes < headroom) {
 			return false;
@@ -292,7 +325,7 @@ final class LmdbAdjacencyMemoryAccount {
 			refusedCount++;
 			return false;
 		}
-		if (parent != null && !parent.tryReserve(kind, bytes, headroom)) {
+		if (parent != null && !parent.reserveFromChild(kind, bytes, headroom)) {
 			refusedBytes = Math.addExact(refusedBytes, bytes);
 			refusedCount++;
 			return false;
@@ -303,7 +336,8 @@ final class LmdbAdjacencyMemoryAccount {
 		if (newTotal > highWaterBytes) {
 			highWaterBytes = newTotal;
 		}
-		logMilestoneIfNeeded(kind, bytes, newTotal);
+		buildObservation.accountBytes(newTotal);
+		recordMilestoneIfNeeded(kind, bytes, newTotal);
 		return true;
 	}
 
@@ -316,6 +350,7 @@ final class LmdbAdjacencyMemoryAccount {
 		}
 		chargedByKind.put(kind, charged - bytes);
 		totalChargedBytes -= bytes;
+		buildObservation.accountBytes(totalChargedBytes);
 		if (parent != null) {
 			parent.release(kind, bytes);
 		}
@@ -378,29 +413,78 @@ final class LmdbAdjacencyMemoryAccount {
 		}
 	}
 
-	private void logMilestoneIfNeeded(MemoryKind kind, long bytes, long newTotal) {
-		if (!logger.isInfoEnabled() || newTotal < nextProgressLogBytes) {
+	private void recordMilestoneIfNeeded(MemoryKind kind, long bytes, long newTotal) {
+		if (newTotal < nextProgressLogBytes) {
 			return;
 		}
-
-		nextProgressLogBytes = nextProgressBoundary(newTotal);
-		logger.info(
-				"In-memory adjacency structures memory milestone reached: repository={}, usedBytes={} ({} MiB), "
-						+ "maxBytes={} ({} MiB), kind={}, allocationBytes={}, byKind={}",
-				repositoryId,
-				newTotal,
-				mib(newTotal),
-				maxBytes,
-				mib(maxBytes),
-				kind,
-				bytes,
-				nonZeroKindBreakdown());
+		boolean interrupted = Thread.currentThread().isInterrupted();
+		try {
+			nextProgressLogBytes = nextProgressBoundary(newTotal);
+			long[] byKind = chargedByKindSnapshot();
+			if (buildObservation != LmdbAdjacencyBuildTelemetry.NONE) {
+				// Only copied primitives enter the shared coordinator. It never retains this memory account.
+				buildObservation.memoryMilestone(newTotal, maxBytes, kind.ordinal(), bytes, byKind);
+			} else {
+				pendingMilestone = new MemoryMilestone(newTotal, kind, bytes, byKind);
+			}
+		} catch (RuntimeException | Error diagnosticFailure) {
+			// Snapshot allocation is diagnostic too: the completed reservation remains successful.
+		} finally {
+			if (interrupted && !Thread.currentThread().isInterrupted()) {
+				Thread.currentThread().interrupt();
+			}
+		}
 	}
 
-	private String nonZeroKindBreakdown() {
+	private void flushMilestones() {
+		MemoryMilestone milestone = pendingMilestone;
+		if (milestone != null) {
+			synchronized (this) {
+				milestone = pendingMilestone;
+				pendingMilestone = null;
+			}
+		}
+		if (milestone != null) {
+			boolean interrupted = Thread.currentThread().isInterrupted();
+			try {
+				if (logger.isInfoEnabled()) {
+					logger.info(
+							"In-memory adjacency structures memory milestone reached: repository={}, usedBytes={} ({} MiB), "
+									+ "maxBytes={} ({} MiB), kind={}, allocationBytes={}, byKind={}",
+							repositoryId, milestone.usedBytes(), mib(milestone.usedBytes()), maxBytes, mib(maxBytes),
+							milestone.kind(), milestone.allocationBytes(), nonZeroKindBreakdown(milestone.byKind()));
+				}
+			} catch (RuntimeException | Error diagnosticFailure) {
+				// A successful reservation stays successful even when the logger fails.
+			} finally {
+				if (interrupted && !Thread.currentThread().isInterrupted()) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		if (parent != null) {
+			parent.flushMilestones();
+		}
+	}
+
+	private long[] chargedByKindSnapshot() {
+		long[] snapshot = new long[MemoryKind.values().length];
+		for (MemoryKind kind : MemoryKind.values()) {
+			snapshot[kind.ordinal()] = chargedByKind.get(kind);
+		}
+		return snapshot;
+	}
+
+	private record MemorySnapshot(long usedBytes, long highWaterBytes, long[] byKind) {
+	}
+
+	private record MemoryMilestone(long usedBytes, MemoryKind kind, long allocationBytes, long[] byKind) {
+	}
+
+	private static String nonZeroKindBreakdown(long[] byKind) {
 		StringJoiner breakdown = new StringJoiner(", ", "{", "}");
 		for (MemoryKind kind : MemoryKind.values()) {
-			long bytes = chargedByKind.get(kind);
+			long bytes = byKind[kind.ordinal()];
 			if (bytes != 0) {
 				breakdown.add(kind + "=" + bytes);
 			}

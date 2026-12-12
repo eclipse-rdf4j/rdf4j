@@ -208,6 +208,15 @@ interface AdjacencySourceScanner extends AutoCloseable {
 		return Telemetry.EMPTY;
 	}
 
+	/** Attaches the current worker's bounded, non-owning progress slot before source scans begin. */
+	default void observeBuild(LmdbAdjacencyBuildTelemetry.Worker observation) {
+	}
+
+	/** Actual configured index order, when known without reading source data. */
+	default String buildIndexOrder(int plane, LmdbAdjacencyCoverage coverage, ScanRange range) {
+		return range == null ? null : range.keyRange().indexFieldSeq();
+	}
+
 	/**
 	 * The process-local data revision of the pinned snapshot.
 	 */

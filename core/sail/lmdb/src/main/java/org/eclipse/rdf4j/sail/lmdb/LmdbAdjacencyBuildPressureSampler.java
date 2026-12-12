@@ -221,7 +221,10 @@ final class LmdbAdjacencyBuildPressureSampler {
 					continue;
 				}
 				String[] fields = line.substring(0, separator).split(" ");
-				if (fields.length < 6 || type.length < 3 || candidates.size() == MAX_CGROUP_MOUNTS) {
+				if (fields.length < 6 || type.length < 3) {
+					return Resolution.unavailable("PARSE_ERROR");
+				}
+				if (candidates.size() == MAX_CGROUP_MOUNTS) {
 					return Resolution.unavailable("UNSUPPORTED");
 				}
 				Path root = absolutePath(unescape(fields[3]));
@@ -255,7 +258,8 @@ final class LmdbAdjacencyBuildPressureSampler {
 					failure = inode.status;
 					continue;
 				}
-				CgroupIdentity key = new CgroupIdentity(mount.device, inode.value, member.toString(), mount.eventsScope);
+				CgroupIdentity key = new CgroupIdentity(mount.device, inode.value, member.toString(),
+						mount.eventsScope);
 				if (result != null && !result.identity.equals(key)) {
 					return Resolution.unavailable("UNSUPPORTED");
 				}

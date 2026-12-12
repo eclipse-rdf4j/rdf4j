@@ -221,9 +221,9 @@ These choices do not reopen event scope, cadence, Linux sources, validity masks 
 
 ### Required before the observability change is complete
 
-- [ ] WP0 records the actual branch base and validates hooks.
-- [ ] WP1–WP3 implement bounded observation, complete lifecycle and every scanner route.
-- [ ] WP4–WP5 implement independent JFR events and scoped Linux collection.
+- [x] WP0 records the actual branch base and validates hooks. See `exec-plan.md` for the implemented baseline.
+- [x] WP1–WP3 implement bounded observation, complete lifecycle and every scanner route.
+- [x] WP4–WP5 implement independent JFR events and scoped Linux collection.
 - [ ] WP6 demonstrates parity, cleanup, fault isolation, gating and measured overhead.
 - [ ] WP7 delivers a tested settings file, decoder, example recording, manifest and runbook.
 - [ ] Complete changed source/tests, diff, validation evidence and operator materials are available and checked for completeness.

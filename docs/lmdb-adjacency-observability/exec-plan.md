@@ -12,10 +12,10 @@ The instrumentation must leave query results, source visits, range scheduling, r
 
 - [x] (2026-12-12) Recover and read reviewed specification and implementation plan.
 - [x] (2026-12-12) Create branch from fork main `68799c9526893999a6b97cd6bbd8477039ed4da8`; verify build hooks against review baseline.
-- [ ] [in_progress] Establish toolchain, bounded telemetry and lifecycle integration.
-- [ ] Integrate scanner observations and pressure sampling.
-- [ ] Verify recording contracts, parity and failure cleanup.
-- [ ] Measure interleaved overhead and document uncertainty.
+- [x] (2026-12-12) Establish Java 25 toolchain and preserve a separately built main checkout.
+- [x] (2026-12-12) Implement bounded telemetry, lifecycle hooks, scanner observations and pressure sampling.
+- [x] (2026-12-12) Verify recording contracts, parity and failure cleanup; fix independent review findings.
+- [ ] [in_progress] Measure interleaved overhead and document uncertainty.
 - [ ] Complete capture tooling and independent implementation review.
 - [ ] Fix review findings, verify and push final delivery.
 
@@ -24,6 +24,12 @@ The instrumentation must leave query results, source visits, range scheduling, r
 The checkout's default Java executable is a Java 21 runtime without a compiler. The project requires Java 25. A cached Temurin Java 25 toolchain and Maven are available in the workspace; validation will use those explicitly. Maven dependencies are copied into this checkout's own `.m2_repo` so another task's repository is never modified.
 
 Since reviewed commit `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`, the relevant direct-store changes only add pinned-query adjacency access. The build, replay, range dispatch and scanner hooks remain unchanged at branch creation. There is no new scheduling mechanism to instrument.
+
+The full root quick install cannot resolve the unrelated `spring-boot-starter:4.1.2` dependency in this environment. The LMDB module and its complete reactor dependency set install successfully, and all 85 selected baseline tests pass. Subsequent module compilation and tests use those installed dependencies. This does not establish a successful full-repository build.
+
+A small real-store recording exercises opening, preparation, scanning, finalization, replay, candidate readiness and actual publication in about two seconds. It proves lifecycle event behavior but is too short to measure the ten-second INFO cadence. The performance fixture therefore needs substantially more source rows; no artificial delay is inserted into timed work.
+
+The existing source-order admission rejects a full build with `psoc` selected for the incoming grouping order. A new test initially used that unsupported index configuration. Full-build parity cases now use supported `spoc,posc` and `spoc,posc,ospc` configurations; separate selected-predicate tests retain `psoc` coverage. The implementation does not change index choice or admission policy to accommodate a test.
 
 ## Decision Log
 
@@ -35,9 +41,15 @@ Keep new classes and methods package-private unless an existing Java interface r
 
 Parallel ownership is explicit: one contributor owns new telemetry core/sample/slow-work files; one owns pressure sources/event/tests; one owns applier/store/account lifecycle hooks; the primary contributor owns scanner/builder/family integration, validation, benchmark tooling and git operations. No two contributors edit the same source concurrently.
 
+Fault review exposed a publication ownership edge case: a post-publication notification can throw after the atomic state replacement has transferred ownership. Release the old state in `finally`, and determine whether the candidate won by checking that exact replacement state before deciding to discard it. A deterministic applier test checks the reference releases. This is a bounded cleanup fix needed to keep diagnostic failure from releasing the winning candidate.
+
+Keep exact visit counters independent from timing failures. Restore an already-set interruption flag around diagnostic scanner hooks, clocks and sinks. Concurrent cancellation must retain the terminal lifecycle state even when a worker is still completing a coarse phase update. These are correctness requirements for observation, not changes to the build's scheduling or cancellation policy.
+
+The existing repository identity is an absolute directory path, so it cannot be copied into the new events as a supposedly safe label. Use a bounded `repo-` label derived from 128 bits of SHA-256 of the existing identity. Existing lifecycle logs still supply the established repository field and the build ID for correlation. JFR readback explicitly verifies that neither sample nor slow-work repository fields contain the path.
+
 ## Outcomes & Retrospective
 
-Implementation is in progress. No correctness, performance acceptance or release-readiness result is asserted yet. Update this section at each milestone and record limitations without converting missing evidence into success.
+The production implementation passes its combined regression selection: **155 tests, zero failures, zero errors, zero skips**. This includes the same baseline lifecycle, invalidation, scanner, parallel-builder and memory-account selection, plus deterministic telemetry/fault tests and actual JFR readback. The real-store recording proves the candidate publishes and leaves no active observation behind. The corrected full-build parity cases preserve every incidence; the fault tests preserve interruption and modeled-memory cleanup. Project formatting and copyright checks pass. Performance acceptance and release readiness remain pending the repeated comparison and final delivery review.
 
 ## Context and Orientation
 
@@ -86,6 +98,12 @@ For subsequent module installs use `-pl core/sail/lmdb -am -Pquick install` with
     mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -Dtest=LmdbAdjacencyBuildTelemetryTest,LmdbAdjacencyBuildPressureSamplerTest verify
 
 Exact selections and results will be updated as source files land. Before formatting, check Java copyright and the Codex signature with `scripts/checkCopyrightPresent.sh`. Run project formatting for the touched module, inspect the diff, and stage only the intended tracked source/docs/tests. Commit messages and branch names use `GH-0000` because no issue number was supplied. Push normal fast-forward commits to `origin`; never force-push.
+
+Completed baseline dependency installation:
+
+    mvn -B -ntp -Dmaven.compiler.showWarnings=false -T 1C -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -am -Pquick install
+
+The baseline test selection includes `AdjacencyApplierModelTest`, `AdjacencyApplierShutdownTest`, `AdjacencyApplierBuildUnavailableTest`, `LmdbAdjacencyBuildTxnFamilyTest`, `LmdbAdjacencyBuildInvalidationTest`, `LmdbPagedCsfParallelBaseBuilderTest`, `LmdbPagedCsfStreamingBuildTest`, `LmdbAdjacencyWeightedRangePlanTest`, `LmdbDirectAdjacencyBuildInterleavingTest` and `LmdbAdjacencyMemoryAccountTest`. Local logs preserve individual results. The copyright script has passed for the current source tree; it will be checked again after the final additions.
 
 ## Validation and Acceptance
 

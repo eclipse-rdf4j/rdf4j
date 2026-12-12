@@ -254,6 +254,35 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 	}
 
 	@Test
+	void negativeMonotonicOriginStillProducesActualNonnegativeIntervals() {
+		Fixture f = new Fixture();
+		f.clock.set(-10_000_000_000L);
+		f.tick();
+		assertThat(f.process().sampleIntervalNanos).isEqualTo(-1);
+		f.clock.addAndGet(1_000_000_000L);
+		f.tick();
+		assertThat(f.process().sampleIntervalNanos).isGreaterThan(1_000_000_000L);
+		assertThat(f.cgroup().sampleReadDurationNanos).isPositive();
+	}
+
+	@Test
+	void ambiguousMountsAndOversizedSourcesDoNotProduceAValidCgroupObservation() {
+		Fixture f = new Fixture();
+		f.source.put("/proc/self/mountinfo", mount("/", "/sys/fs/cgroup", "rw")
+				+ mount("/", "/alternate/cgroup", "rw"));
+		f.source.put("/alternate/cgroup/jobs/build/cgroup.procs", "42\n");
+		f.source.keys.put(Path.of("/alternate/cgroup/jobs/build"), "other-inode");
+		f.tick();
+		assertThat(f.cgroup().cgroupResolutionStatus).isEqualTo("UNSUPPORTED");
+		assertThat(f.cgroup().validMask).isZero();
+		assertThat(f.source.reads).noneMatch(path -> path.endsWith("memory.stat"));
+		f.source.put("/proc/self/mountinfo", "x".repeat(256 * 1024 + 1));
+		f.tick();
+		assertThat(f.cgroup().cgroupResolutionStatus).isEqualTo("PARSE_ERROR");
+		assertThat(f.process().validMask).isEqualTo(bit(0));
+	}
+
+	@Test
 	void hybridWithoutUnifiedMembershipAndMalformedSourcesStayExplicitlyUnavailable() {
 		Fixture f = new Fixture();
 		f.source.put("/proc/self/cgroup", "4:memory:/jobs/build\n");
@@ -290,10 +319,18 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 	void actualRecordingPreservesAcquisitionTimestampAndPrimitiveFieldMetadata(@TempDir Path temporary)
 			throws IOException {
 		EventType type = EventType.getEventType(LmdbAdjacencyBuildPressureSampleEvent.class);
-		assertThat(type.getSettingDescriptors().stream().filter(setting -> setting.getName().equals("enabled"))
-				.findFirst().orElseThrow().getDefaultValue()).isEqualTo("false");
-		assertThat(type.getSettingDescriptors().stream().filter(setting -> setting.getName().equals("stackTrace"))
-				.findFirst().orElseThrow().getDefaultValue()).isEqualTo("false");
+		assertThat(type.getSettingDescriptors()
+				.stream()
+				.filter(setting -> setting.getName().equals("enabled"))
+				.findFirst()
+				.orElseThrow()
+				.getDefaultValue()).isEqualTo("false");
+		assertThat(type.getSettingDescriptors()
+				.stream()
+				.filter(setting -> setting.getName().equals("stackTrace"))
+				.findFirst()
+				.orElseThrow()
+				.getDefaultValue()).isEqualTo("false");
 		assertThat(type.getCategoryNames()).containsExactly("RDF4J", "LMDB");
 		assertThat(type.getField("buildId")).isNull();
 		assertThat(type.getField("scopeGeneration").getTypeName()).isEqualTo("long");
@@ -317,7 +354,8 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 			recording.stop();
 			recording.dump(recordingPath);
 		}
-		List<RecordedEvent> recorded = RecordingFile.readAllEvents(recordingPath).stream()
+		List<RecordedEvent> recorded = RecordingFile.readAllEvents(recordingPath)
+				.stream()
 				.filter(event -> event.getEventType().getName().equals(LmdbAdjacencyBuildPressureSampleEvent.NAME))
 				.toList();
 		assertThat(recorded).hasSize(2);
@@ -344,7 +382,8 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 			recording.stop();
 			recording.dump(recordingPath);
 		}
-		List<RecordedEvent> recorded = RecordingFile.readAllEvents(recordingPath).stream()
+		List<RecordedEvent> recorded = RecordingFile.readAllEvents(recordingPath)
+				.stream()
 				.filter(event -> event.getEventType().getName().equals(LmdbAdjacencyBuildPressureSampleEvent.NAME))
 				.toList();
 		assertThat(recorded).hasSize(2);

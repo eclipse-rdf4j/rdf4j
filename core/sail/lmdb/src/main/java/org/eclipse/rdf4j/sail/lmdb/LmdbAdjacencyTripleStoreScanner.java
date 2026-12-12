@@ -19,7 +19,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.atomic.LongAdder;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.SailException;
@@ -63,9 +62,8 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 
 	private final boolean allowRevisionAdvance;
 
-	/** Progress totals shared only with sibling scanners from the same repository build. */
-	private final LongAdder scannedIn;
-	private final LongAdder scannedOut;
+	/** A fixed, non-owning slot; batch publication never retains a cursor or transaction. */
+	private LmdbAdjacencyBuildTelemetry.Worker observation = LmdbAdjacencyBuildTelemetry.NONE.worker(0);
 
 	private long[] quadBatch;
 	private long cursorRowsScanned;
@@ -93,19 +91,35 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	 */
 	LmdbAdjacencyTripleStoreScanner(TripleStore tripleStore, Txn txn, long snapshotRevision,
 			boolean allowRevisionAdvance) {
-		this(tripleStore, txn, snapshotRevision, allowRevisionAdvance, new LongAdder(), new LongAdder());
-	}
-
-	LmdbAdjacencyTripleStoreScanner(TripleStore tripleStore, Txn txn, long snapshotRevision,
-			boolean allowRevisionAdvance, LongAdder scannedIn, LongAdder scannedOut) {
 		this.tripleStore = tripleStore;
 		this.txn = txn;
 		this.snapshotRevision = snapshotRevision;
 		this.snapshotId = mdb_txn_id(txn.get());
 		this.initialTxnVersion = txn.version();
 		this.allowRevisionAdvance = allowRevisionAdvance;
-		this.scannedIn = scannedIn;
-		this.scannedOut = scannedOut;
+	}
+
+	@Override
+	public void observeBuild(LmdbAdjacencyBuildTelemetry.Worker observation) {
+		this.observation = observation;
+	}
+
+	@Override
+	public String buildIndexOrder(int plane, LmdbAdjacencyCoverage coverage, ScanRange range) {
+		if (range != null) {
+			return range.keyRange().indexFieldSeq();
+		}
+		boolean outgoing = plane == LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT
+				|| plane == LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED;
+		long predicate = coverage.isFull() || coverage.selectedPredicateCount() == 0
+				? -1
+				: coverage.selectedPredicateAt(0);
+		String order = tripleStore.getIndexName(outgoing ? StatementOrder.S : StatementOrder.P,
+				-1, predicate, -1, -1);
+		if (outgoing && predicate != -1 && !order.startsWith("ps")) {
+			return tripleStore.getIndexName(StatementOrder.S, -1, -1, -1, -1);
+		}
+		return order;
 	}
 
 	@Override
@@ -260,10 +274,19 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			heaviestRangeWeight = Math.max(heaviestRangeWeight, group.weight() / group.partitions());
 		}
 		ScanRange[] planned = validatedTiling(ranges, indexName);
-		if (logger.isDebugEnabled()) {
-			logger.debug(
-					"Planned {} weight-balanced adjacency ranges on {} for plane {}: ~{} statements per range, heaviest ~{}",
-					planned.length, indexName, plane, totalWeight / Math.max(1, targetRanges), heaviestRangeWeight);
+		boolean interrupted = Thread.currentThread().isInterrupted();
+		try {
+			if (logger.isDebugEnabled()) {
+				logger.debug(
+						"Planned {} weight-balanced adjacency ranges on {} for plane {}: ~{} statements per range, heaviest ~{}",
+						planned.length, indexName, plane, totalWeight / Math.max(1, targetRanges), heaviestRangeWeight);
+			}
+		} catch (RuntimeException | Error diagnosticFailure) {
+			// Keep the already planned source ranges and the caller's cancellation state.
+		} finally {
+			if (interrupted && !Thread.currentThread().isInterrupted()) {
+				Thread.currentThread().interrupt();
+			}
 		}
 		return planned;
 	}
@@ -652,16 +675,18 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	private void scanSelectedOutgoingFromSubjectIndex(boolean explicit, LmdbAdjacencyCoverage coverage,
 			GroupConsumer consumer) throws IOException {
 		cursorSeeks++;
+		long pendingVisits = 0;
 		try (RecordIterator it = tripleStore.getTriples(txn, StatementOrder.S, -1, -1, -1, -1, explicit)) {
 			boolean inGroup = false;
 			long groupSubject = 0;
 			long groupPredicate = 0;
-			long scanned = 0;
 			long[] quad;
 			while ((quad = it.next()) != null) {
 				cursorRowsScanned++;
-				if (++scanned % 100_000_000 == 0 && logger.isInfoEnabled()) {
-					logger.info("scanSelectedOutgoing: repository={}, scanned={}", tripleStore.repositoryId(), scanned);
+				if (++pendingVisits == BATCH_ROWS) {
+					observation.visits(pendingVisits);
+					pendingVisits = 0;
+					checkInterrupted();
 				}
 				long subject = quad[TripleIndex.SUBJ_IDX];
 				long predicate = quad[TripleIndex.PRED_IDX];
@@ -700,10 +725,11 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			if (inGroup) {
 				consumer.end();
 			}
+		} finally {
+			// Includes the last fetched quad if a visitor fails. Keys bypassed by a seek never enter this count.
+			observation.visits(pendingVisits);
 		}
 	}
-
-	long scanned = 0;
 
 	private void scanBatched(RecordIterator it, boolean outgoing, boolean explicit, GroupConsumer consumer) {
 		long[] batch = quadBatch();
@@ -714,21 +740,10 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		while ((rows = it.fill(batch, BATCH_ROWS)) > 0) {
 			cursorRowsScanned += rows;
 			cursorRowsMatched += rows;
+			observation.visits(rows);
+			checkInterrupted();
 			for (int row = 0; row < rows; row++) {
-				if (outgoing) {
-					scannedOut.increment();
-				} else {
-					scannedIn.increment();
-				}
 				int offset = row * 4;
-				if (++scanned % 10_000_000 == 0 && logger.isInfoEnabled()) {
-					if (Thread.currentThread().isInterrupted())
-						throw new SailException("Adjacency index building was interrupted");
-					logger.info(
-							outgoing ? "scanOutgoing: repository={}, scanned={}"
-									: "scanIncoming: repository={}, scanned={}",
-							tripleStore.repositoryId(), outgoing ? scannedOut.sum() : scannedIn.sum());
-				}
 				long key = batch[offset + (outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX)];
 				long predicate = batch[offset + TripleIndex.PRED_IDX];
 				if (!inGroup || key != groupKey || predicate != groupPredicate) {
@@ -759,6 +774,8 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		int rows;
 		while ((rows = it.fill(batch, BATCH_ROWS)) > 0) {
 			cursorRowsScanned += rows;
+			observation.visits(rows);
+			checkInterrupted();
 			for (int row = 0; row < rows; row++) {
 				int offset = row * 4;
 				long predicate = batch[offset + TripleIndex.PRED_IDX];
@@ -792,6 +809,13 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		}
 		if (inGroup) {
 			consumer.end();
+		}
+	}
+
+	/** Cancellation is independent of log/event enablement, including a batch containing only rejected rows. */
+	private static void checkInterrupted() {
+		if (Thread.currentThread().isInterrupted()) {
+			throw new SailException("Adjacency index building was interrupted");
 		}
 	}
 
