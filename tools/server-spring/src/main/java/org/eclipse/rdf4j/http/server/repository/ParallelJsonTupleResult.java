@@ -41,7 +41,6 @@ final class ParallelJsonTupleResult {
 	private static final int MAX_BATCH_BYTES = 1 << 20;
 	private static final int MAX_COLUMNS = 64;
 	private static final int MAX_COLUMN_LENGTH = 128;
-	private static final int SUFFIX_LENGTH = 3; // ]}}
 
 	private ParallelJsonTupleResult() {
 	}
@@ -89,9 +88,6 @@ final class ParallelJsonTupleResult {
 	private static void writeBatches(TupleQueryResult result, SPARQLResultsJSONWriter writer, List<String> names,
 			int workers) {
 		boolean plainStrings = writer.getWriterConfig().get(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL);
-		var header = new Buffer();
-		encode(header, names, null, plainStrings);
-		int prefixLength = header.size() - SUFFIX_LENGTH;
 		var pending = new ArrayDeque<FutureTask<Batch>>(workers);
 		var available = new ArrayDeque<Batch>(workers);
 		var source = new Source(result);
@@ -101,12 +97,13 @@ final class ParallelJsonTupleResult {
 			while (source.canBatch() || !pending.isEmpty()) {
 				while (source.canBatch() && pending.size() < window) {
 					Batch reused = available.pollFirst();
-					var batch = reused == null ? new Batch(names, MAX_BATCH_BYTES - header.size()) : reused;
+					var batch = reused == null ? new Batch(names) : reused;
 					source.capture(batch.rows);
 					if (batch.rows.size() != 0) {
 						var job = new FutureTask<>(() -> {
 							try {
-								encode(batch.buffer, names, batch.rows, plainStrings);
+								batch.buffer.reset();
+								batch.rows.writeTo(batch.buffer, plainStrings);
 								return batch;
 							} finally {
 								batch.rows.reset();
@@ -119,8 +116,7 @@ final class ParallelJsonTupleResult {
 				if (!pending.isEmpty()) {
 					var batch = await(pending.getFirst());
 					var buffer = batch.buffer;
-					writer.appendCompactRows(buffer.bytes(), prefixLength,
-							buffer.size() - prefixLength - SUFFIX_LENGTH);
+					writer.appendCompactRows(buffer.bytes(), 0, buffer.size());
 					pending.removeFirst();
 					available.addLast(batch);
 					window = workers;
@@ -142,18 +138,6 @@ final class ParallelJsonTupleResult {
 		while (result.hasNext()) {
 			writer.handleSolution(result.next());
 		}
-	}
-
-	private static void encode(Buffer buffer, List<String> names, CompactJsonBatch rows, boolean plainStrings) {
-		buffer.reset();
-		var encoder = new SPARQLResultsJSONWriter(buffer);
-		encoder.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
-		encoder.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plainStrings);
-		encoder.startQueryResult(names);
-		if (rows != null) {
-			rows.writeTo(encoder);
-		}
-		encoder.endQueryResult();
 	}
 
 	private static Batch await(FutureTask<Batch> job) {
@@ -207,8 +191,8 @@ final class ParallelJsonTupleResult {
 		private final CompactJsonBatch rows;
 		private final Buffer buffer = new Buffer();
 
-		Batch(List<String> names, int byteBudget) {
-			rows = new CompactJsonBatch(names, BATCH_ROWS, byteBudget);
+		Batch(List<String> names) {
+			rows = new CompactJsonBatch(names, BATCH_ROWS, MAX_BATCH_BYTES);
 		}
 	}
 

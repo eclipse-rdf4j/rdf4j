@@ -52,6 +52,7 @@ import tools.jackson.core.JsonEncoding;
 import tools.jackson.core.JsonGenerator;
 import tools.jackson.core.ObjectWriteContext;
 import tools.jackson.core.PrettyPrinter;
+import tools.jackson.core.SerializableString;
 import tools.jackson.core.StreamWriteFeature;
 import tools.jackson.core.TokenStreamFactory;
 import tools.jackson.core.io.SerializedString;
@@ -88,6 +89,19 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			.disable(JsonWriteFeature.ESCAPE_NON_ASCII)
 			.disable(JsonWriteFeature.ESCAPE_FORWARD_SLASHES)
 			.build();
+
+	private static final ObjectWriteContext FRAGMENT_CONTEXT = new ObjectWriteContext.Base() {
+		private final SerializedString separator = new SerializedString(",");
+
+		@Override
+		public SerializableString getRootValueSeparator(SerializableString defaultSeparator) {
+			return separator;
+		}
+	};
+
+	static JsonGenerator createFragmentGenerator(OutputStream output) {
+		return JSON_FACTORY.createGenerator(FRAGMENT_CONTEXT, output, JsonEncoding.UTF8);
+	}
 
 	protected boolean firstTupleWritten = false;
 
@@ -140,8 +154,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			throw new IllegalStateException("An encoded batch must follow the first row of a compact JSON result");
 		}
 		try {
-			// The normal first row establishes the separator state, including if serial rows follow this batch.
-			jg.writeRaw(',');
+			// The normal first row establishes the separator state if serial rows follow this batch.
 			batchOutput.draining = true;
 			try {
 				jg.flush();
@@ -235,7 +248,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		}
 	}
 
-	final void startSolution() {
+	private void startSolution() {
 		if (!documentOpen) {
 			startDocument();
 		}
@@ -277,52 +290,54 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	private void writeBindingValue(Value value) throws QueryResultHandlerException {
 		if (compactIdentifiers != null) {
 			if (value instanceof IRI) {
-				writeIdentifier(value.toString(), false);
+				writeIdentifier(jg, compactIdentifiers, value.toString(), false);
 				return;
 			}
 			if (value instanceof BNode node) {
-				writeIdentifier(node.getID(), true);
+				writeIdentifier(jg, compactIdentifiers, node.getID(), true);
 				return;
 			}
 		}
 		writeValue(value);
 	}
 
-	private void writeIdentifier(String lexical, boolean blankNode) {
-		if (compactIdentifiers != null && compactIdentifiers.write(jg, lexical, blankNode)) {
+	private static void writeIdentifier(JsonGenerator generator, CompactJsonIdentifiers identifiers, String lexical,
+			boolean blankNode) {
+		if (identifiers.write(generator, lexical, blankNode)) {
 			return;
 		}
-		jg.writeStartObject();
-		jg.writeName(TYPE);
-		jg.writeString(blankNode ? BNODE : URI);
-		jg.writeName(VALUE);
-		jg.writeString(outputString(lexical));
-		jg.writeEndObject();
+		generator.writeStartObject();
+		generator.writeName(TYPE);
+		generator.writeString(blankNode ? BNODE : URI);
+		generator.writeName(VALUE);
+		generator.writeString(lexical == null ? null : replaceUnpairedSurrogates(lexical));
+		generator.writeEndObject();
 	}
 
-	final void writeBatchValue(int kind, String lexical, String qualifier, boolean plainStrings) {
+	static void writeBatchValue(JsonGenerator generator, CompactJsonIdentifiers identifiers, int kind, String lexical,
+			String qualifier, boolean plainStrings) {
 		if (kind == CompactJsonBatch.URI || kind == CompactJsonBatch.BNODE) {
-			writeIdentifier(lexical, kind == CompactJsonBatch.BNODE);
+			writeIdentifier(generator, identifiers, lexical, kind == CompactJsonBatch.BNODE);
 			return;
 		}
-		jg.writeStartObject();
+		generator.writeStartObject();
 		if (kind >= CompactJsonBatch.LANGUAGE) {
-			jg.writeName(LANGUAGE);
-			jg.writeString(outputString(qualifier));
+			generator.writeName(LANGUAGE);
+			generator.writeString(replaceUnpairedSurrogates(qualifier));
 			if (kind != CompactJsonBatch.LANGUAGE) {
-				jg.writeName(DIRECTION);
-				jg.writeString(kind == CompactJsonBatch.LEFT_TO_RIGHT ? "ltr" : "rtl");
+				generator.writeName(DIRECTION);
+				generator.writeString(kind == CompactJsonBatch.LEFT_TO_RIGHT ? "ltr" : "rtl");
 			}
 		} else if (kind == CompactJsonBatch.TYPED || !plainStrings) {
-			jg.writeName(DATATYPE);
+			generator.writeName(DATATYPE);
 			if (kind == CompactJsonBatch.STRING) {
-				jg.writeString(DatatypeNames.TOKENS.get(XSD.STRING));
+				generator.writeString(DatatypeNames.TOKENS.get(XSD.STRING));
 			} else {
-				jg.writeString(outputString(qualifier));
+				generator.writeString(replaceUnpairedSurrogates(qualifier));
 			}
 		}
-		writeLiteralFields(lexical);
-		jg.writeEndObject();
+		writeLiteralFields(generator, replaceUnpairedSurrogates(lexical));
+		generator.writeEndObject();
 	}
 
 	@Override
@@ -485,18 +500,18 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				}
 			}
 
-			writeLiteralFields(lit.getLabel());
+			writeLiteralFields(jg, outputString(lit.getLabel()));
 		} else {
 			throw new TupleQueryResultHandlerException("Unknown Value object type: " + value.getClass());
 		}
 		jg.writeEndObject();
 	}
 
-	private void writeLiteralFields(String label) {
-		jg.writeName(TYPE);
-		jg.writeString(LITERAL);
-		jg.writeName(VALUE);
-		jg.writeString(outputString(label));
+	private static void writeLiteralFields(JsonGenerator generator, String label) {
+		generator.writeName(TYPE);
+		generator.writeString(LITERAL);
+		generator.writeName(VALUE);
+		generator.writeString(label);
 	}
 
 	@Override

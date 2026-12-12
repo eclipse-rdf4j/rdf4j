@@ -60,7 +60,7 @@ public class SPARQLResultsJSONWriter extends AbstractSPARQLJSONWriter implements
 		return prepareBatchOutput();
 	}
 
-	/** Appends nonempty, comma-separated compact JSON rows encoded with this writer's configuration. */
+	/** Appends compact JSON rows, each preceded by a comma, encoded with this writer's configuration. */
 	@InternalUseOnly
 	public final void appendCompactRows(byte[] bytes, int offset, int length)
 			throws TupleQueryResultHandlerException {

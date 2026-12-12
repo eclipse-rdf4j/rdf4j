@@ -81,6 +81,33 @@ class ParallelJsonTupleResponseTest {
 
 	@ParameterizedTest
 	@ValueSource(ints = { 2, 4 })
+	void writesEachBatchWithItsLeadingSeparator(int workers) {
+		String previous = System.setProperty(WORKERS, Integer.toString(workers));
+		try {
+			var writes = new ArrayList<Integer>();
+			var output = new ByteArrayOutputStream() {
+				@Override
+				public void write(byte[] bytes, int offset, int length) {
+					if (length > 0 && bytes[offset] == ',') {
+						writes.add(length);
+					}
+					super.write(bytes, offset, length);
+				}
+			};
+			int rowCount = 4 * 1_024 + 3;
+			ParallelJsonTupleResult.report(new ReusedRows(rowCount, "", -1), writer(output, true, false, false));
+			assertThat(writes).hasSize(5).allMatch(length -> length > 1);
+
+			var serial = new ByteArrayOutputStream();
+			QueryResults.report(new ReusedRows(rowCount, "", -1), writer(serial, true, false, false));
+			assertThat(output.toByteArray()).isEqualTo(serial.toByteArray());
+		} finally {
+			restoreWorkers(previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 4 })
 	void preservesBindingEncounterOrderWhenItDiffersFromProjectionOrder(int workers) {
 		String previous = System.setProperty(WORKERS, Integer.toString(workers));
 		try {
