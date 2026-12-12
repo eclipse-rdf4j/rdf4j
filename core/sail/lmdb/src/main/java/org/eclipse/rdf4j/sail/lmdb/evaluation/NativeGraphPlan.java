@@ -259,7 +259,11 @@ final class NativeGraphPlan implements SlotPlan {
 
 	private NativeGraphPlan singlePass(Predicate<Resource> partition) {
 		return new NativeGraphPlan(graph, structural, strategy, source, outSlots, outNames, frameInputSlots,
-				frameInputNames, inheritedFrameInputs, lateralFrameInputs, partition);
+				frameInputNames, inheritedFrameInputs, lateralFrameInputs, resource -> {
+					// One hasNext() may reject the rest of a cached or explicit catalog without opening a body.
+					NativeCancellationToken.checkCurrent();
+					return partition.test(resource);
+				});
 	}
 
 	private GraphQueryEvaluationStep graphStep(QueryEvaluationContext scoped, NativeLmdbQuerySource evaluationSource) {

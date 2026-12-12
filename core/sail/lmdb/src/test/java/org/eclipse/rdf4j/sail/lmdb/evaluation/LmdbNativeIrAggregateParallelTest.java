@@ -725,7 +725,11 @@ class LmdbNativeIrAggregateParallelTest {
 		when(source.idOf(purchase)).thenReturn(1L);
 		when(source.idOf(status)).thenReturn(2L);
 		var required = domain(1, 50_000);
-		var optional = domain(1, 50_000);
+		var optional = domain(10, 50_000);
+		for (var view : List.of(required, optional)) {
+			when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+			when(view.quadCount()).thenReturn(50_000L);
+		}
 		when(probe.adjacency(1L, true)).thenReturn(required);
 		when(probe.adjacency(2L, true)).thenReturn(optional);
 		when(required.find(anyLong())).thenReturn(1L);
@@ -735,6 +739,11 @@ class LmdbNativeIrAggregateParallelTest {
 		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_FOUND);
 		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
 		assertThat(work.sample(row, 4)).containsEntry(3L, 50_000L);
+
+		try (var scope = LmdbNativeProbeDeadline.enter(LmdbNativeProbeDeadline.trippableOnly())) {
+			scope.deadline().trip();
+			assertThat(catchThrowable(() -> work.sample(row, 4))).isSameAs(LmdbNativeProbeDeadlineExceeded.INSTANCE);
+		}
 
 		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_COVERED);
 		assertThat(work.sample(row, 4)).isEmpty();
@@ -755,6 +764,7 @@ class LmdbNativeIrAggregateParallelTest {
 			var amount = vf.createIRI(EX, "amount");
 			var certified = vf.createIRI(EX, "certified");
 			var comparison = vf.createIRI(EX, "comparison");
+			var related = vf.createIRI(EX, "related");
 			conn.begin();
 			for (int i = 0; i < 32768; i++) {
 				IRI graph = vf.createIRI(EX, "archive" + i % 8);
@@ -763,6 +773,9 @@ class LmdbNativeIrAggregateParallelTest {
 				conn.add(award, authority, vf.createIRI(EX, "buyer" + i % 7), graph);
 				conn.add(award, awarded, supplier, graph);
 				conn.add(award, amount, vf.createLiteral(i), graph);
+				if (i != 0) {
+					conn.add(award, related, vf.createIRI(EX, "award" + (i + 8) % 32768), graph);
+				}
 				// Every archive contains the same number of comparison records. Only the first archive
 				// shares those records with the other two predicates of the mandatory join.
 				conn.add(i % 8 == 0 ? award : vf.createIRI(EX, "other" + i), comparison, vf.createLiteral(i), graph);
@@ -801,6 +814,42 @@ class LmdbNativeIrAggregateParallelTest {
 				"?award e:authority ?buyer ; e:awarded ?supplier . ?unrelated e:missing ?amount"))).isEmpty();
 		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).isEqualTo(before);
 
+		// Every predicate has singleton runs, but one missing link unbinds the next OPTIONAL's subject.
+		// That lookup visits all 4096 amounts in the archive.
+		String dependent = grouped.replace("?certificate WHERE", "?certificate ?related WHERE")
+				.replace("OPTIONAL { ?supplier e:certified ?certificate }",
+						"OPTIONAL { ?award e:related ?related } OPTIONAL { ?related e:amount ?certificate }");
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var dependentTotals = rowBag(rows(dependent));
+		assertThat(dependentTotals).hasSize(8).isNotEqualTo(totals);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(dependent))).containsExactlyInAnyOrderEntriesOf(dependentTotals);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).as("unbound OPTIONAL dependency").isEqualTo(before);
+
+		// A single exceptional award has two independent one-to-many relationships. Its 256 x 256
+		// solutions dominate the other 32,767 awards even when the subject sample never sees that key.
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var award = vf.createIRI(EX, "award0");
+			var graph = vf.createIRI(EX, "archive0");
+			conn.begin();
+			for (int i = 0; i < 256; i++) {
+				conn.add(award, vf.createIRI(EX, "annex"), vf.createIRI(EX, "document" + i), graph);
+				conn.add(award, vf.createIRI(EX, "review"), vf.createIRI(EX, "reviewer" + i), graph);
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		String exceptional = grouped.replace("?certificate WHERE", "?certificate ?reviewer WHERE")
+				.replace("OPTIONAL { ?supplier e:certified ?certificate }",
+						"OPTIONAL { ?award e:annex ?certificate } OPTIONAL { ?award e:review ?reviewer }");
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var exceptionalTotals = rowBag(rows(exceptional));
+		assertThat(exceptionalTotals).hasSize(8).isNotEqualTo(totals);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(exceptional))).containsExactlyInAnyOrderEntriesOf(exceptionalTotals);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).as("one high-fan-out award").isEqualTo(before);
+
 		// The mandatory rows remain balanced while one archive's OPTIONAL now produces most of the work.
 		try (var conn = repository.getConnection()) {
 			var vf = conn.getValueFactory();
@@ -816,6 +865,28 @@ class LmdbNativeIrAggregateParallelTest {
 		prepareAdmissionIndex();
 		assertThat(rows(grouped)).hasSize(8);
 		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).as("skew from optional matches").isEqualTo(before);
+	}
+
+	@Test
+	void parallelGraphCountsBoundArgumentOnceAcrossArchives() {
+		String query = "PREFIX e: <" + EX + "> SELECT (COUNT(?v) AS ?rows) (COUNT(DISTINCT ?v) AS ?unique) "
+				+ "FROM NAMED e:graph FROM NAMED e:empty WHERE { GRAPH ?archive { VALUES ?v { UNDEF } } }";
+		try (var connection = repository.getConnection()) {
+			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)) {
+				var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+				prepared.setBinding("v", connection.getValueFactory().createIRI(EX, "q2"));
+				prepared.setForcedLmdbExecutionStrategy(route);
+				long before = NativeGraphPlan.WORKER_BINDINGS.get();
+				try (var result = prepared.evaluate()) {
+					var row = result.next();
+					assertThat(((Literal) row.getValue("rows")).longValue()).as(route).isEqualTo(2);
+					assertThat(((Literal) row.getValue("unique")).longValue()).as(route).isEqualTo(1);
+					assertThat(result.hasNext()).isFalse();
+				}
+				assertThat(NativeGraphPlan.WORKER_BINDINGS.get() - before).as(route).isGreaterThan(1L);
+			}
+		}
 	}
 
 	@Test

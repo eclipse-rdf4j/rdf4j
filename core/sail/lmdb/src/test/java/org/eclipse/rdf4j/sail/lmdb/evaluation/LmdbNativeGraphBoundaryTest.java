@@ -12,10 +12,15 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
+import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.BNode;
@@ -27,14 +32,29 @@ import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
+import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.GroupElem;
+import org.eclipse.rdf4j.query.algebra.Min;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -80,6 +100,114 @@ class LmdbNativeGraphBoundaryTest {
 	@AfterEach
 	void tearDown() {
 		repository.shutDown();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void cancelledPartitionStopsAtFirstRejectedGraph(boolean explicitDataset) throws Exception {
+		var vf = repository.getValueFactory();
+		var named = new SimpleDataset();
+		named.addNamedGraph(vf.createIRI("urn:g1"));
+		named.addNamedGraph(vf.createIRI("urn:g2"));
+		Dataset dataset = explicitDataset ? named : null;
+		var input = EmptyBindingSet.getInstance();
+		try (var snapshot = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var source = SyntheticValueSource.forInvocation((NativeLmdbQuerySource) snapshot, input);
+			try (var execution = source.executionContext()) {
+				var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(vf, snapshot), dataset,
+						null, 0L, new EvaluationStatistics(), false);
+				var graph = new NativeGraphPlan(new Graph(Var.of("g"), new SingletonSet()),
+						new QueryEvaluationContext.Minimal(dataset), strategy, source,
+						new int[] { 0 }, new String[] { "g" }, new int[0], new String[0], Set.of(), Set.of());
+				var layout = new NativeSlotLayout(Map.of("g", 0), null);
+				layout.freeze(List.of("g"));
+				var row = new RowState(source, layout, input);
+				// No body opens on this lane. Cancellation must interrupt selection itself.
+				var assignments = new HashMap<RdfTermKey, Integer>() {
+					int lookups;
+
+					@Override
+					public Integer get(Object key) {
+						lookups++;
+						row.cancellation.requestCancellation();
+						return 1;
+					}
+				};
+				var partition = new NativeGraphPlan.CatalogPartition(assignments, 0, 2);
+				try (var cursor = graph.forCatalogPartition(partition).open(row)) {
+					assertThatThrownBy(cursor::next).isInstanceOf(KernelQueryCancelledException.class);
+					assertThat(assignments.lookups).isEqualTo(1);
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aggregateReadsApiValueWhenGraphBodyLeavesItsSlotUnbound(boolean experimental) {
+		reopen(experimental);
+		var vf = repository.getValueFactory();
+		var named = new SimpleDataset();
+		named.addNamedGraph(vf.createIRI("urn:g1"));
+		named.addNamedGraph(vf.createIRI("urn:g2"));
+		var object = vf.createIRI("urn:o");
+		var zero = vf.createLiteral(BigInteger.ZERO);
+		var one = vf.createLiteral(BigInteger.ONE);
+		var two = vf.createLiteral(BigInteger.TWO);
+		String projection = "SELECT (COUNT(?g) AS ?n) (COUNT(DISTINCT ?g) AS ?unique) ";
+		for (String body : List.of("VALUES ?g { UNDEF }", "OPTIONAL { ?s <urn:missing> ?g }",
+				"FILTER EXISTS { GRAPH ?other { ?s <urn:p> ?g } }")) {
+			String query = projection + "{ GRAPH ?archive { " + body + " } }";
+			assertThat(rows(query, false, named, object)).as(body).containsExactly("n=" + two + ";unique=" + one);
+			assertThat(rows(query, true, named, object)).as(body).containsExactly("n=" + two + ";unique=" + one);
+			assertThat(rows(query, true, named, null)).as(body).containsExactly("n=" + zero + ";unique=" + zero);
+		}
+		assertParity(projection + "{ OPTIONAL { ?s <urn:missing> ?g } }", null, object);
+		assertParity(projection + "{ GRAPH ?archive { ?s <urn:p> ?g } }", named, object);
+		assertParity("SELECT (SUM(?g) AS ?sum) (MIN(?g) AS ?min) (MAX(?g) AS ?max) "
+				+ "{ GRAPH ?archive { VALUES ?g { UNDEF } } }", named, vf.createLiteral(7));
+		// A projected subquery slot can be assured yet still differ from the API value of the outer expression.
+		String shadowed = "SELECT (MIN(?g) AS ?min) { GRAPH ?archive { { SELECT ?g { VALUES ?g { <urn:y> } } } } }";
+		assertThat(rows(shadowed, false, named, object)).containsExactly("min=urn:o");
+		assertThat(rows(shadowed, true, named, object)).containsExactly("min=urn:o");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void graphWitnessWithoutOuterSlotsPreservesAggregateInput(boolean experimental) {
+		reopen(experimental);
+		for (var alias : List.of(RDF4J.NIL, SESAME.NIL)) {
+			String select = "SELECT (COUNT(*) AS ?n) FROM NAMED <" + alias + "> WHERE { ";
+			for (String pattern : List.of("?s <urn:p> ?o", "?s <urn:missing> ?o")) {
+				String witness = "EXISTS { GRAPH ?archive { " + pattern + " } }";
+				assertParity(select + "FILTER " + witness + " }", null, null);
+				assertParity(select + "FILTER NOT " + witness + " }", null, null);
+				assertParity(select + "VALUES ?x { 1 2 } FILTER " + witness + " }", null, null);
+			}
+		}
+	}
+
+	@Test
+	void valuedAggregateArgumentIsIndependentOfAnAssuredGraphSelector() {
+		var vf = repository.getValueFactory();
+		var fixed = vf.createIRI("urn:o");
+		var group = new Group(new Graph(Var.of("g"), new SingletonSet()));
+		group.addGroupElement(new GroupElem("min", new Min(Var.of("g", fixed))));
+		try (var snapshot = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var triples = new SailDatasetTripleTermSource(vf, snapshot);
+			var context = new QueryEvaluationContext.Minimal((Dataset) null);
+			var generic = new DefaultEvaluationStrategy(triples, null);
+			var strategy = new LmdbNativeEvaluationStrategy(triples, null, null, 0L, new EvaluationStatistics(), false);
+			var compiled = LmdbNativeAggregateCompiler.tryCompile(group, context, strategy,
+					(NativeLmdbQuerySource) snapshot);
+			assertThat(compiled).isNotNull();
+			var input = EmptyBindingSet.getInstance();
+			try (var expected = generic.precompile(group.clone(), context).evaluate(input);
+					var actual = compiled.evaluate(input)) {
+				assertThat(expected.next().getValue("min")).isEqualTo(fixed);
+				assertThat(actual.next().getValue("min")).isEqualTo(fixed);
+			}
+		}
 	}
 
 	@ParameterizedTest

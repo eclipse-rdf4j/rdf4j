@@ -95,16 +95,16 @@ record NativeGraphWork(List<Lookup> lookups, int mandatory) {
 	}
 
 	/**
-	 * Stratify one output page of probes over the smallest mandatory subject domain. A random offset per stratum avoids
-	 * aliasing periodic context assignments. Count only sampled keys with a singleton run in the same graph in every
-	 * mandatory plane. Follow each optional dependency and decline on observed fan-out. As with any bounded sample,
-	 * rare outliers between sampled keys can escape this check.
+	 * A sample can estimate how singleton matches are distributed across graphs. It cannot rule out a single key
+	 * producing a Cartesian product, or an unbound subject turning a dependent OPTIONAL into a scan. In those cases
+	 * check every driver key on the pinned index before crediting the split.
 	 */
 	Map<Long, Long> sample(RowState row, int workers) throws IOException {
 		// The probe owns all its views. Require immutable pages, since an overlay might rebuild complete runs.
 		try (var probe = row.source.newProbe(row.cursorCancellation())) {
 			List<NativeAdjacency> views = new ArrayList<>();
 			NativeAdjacency driver = null;
+			boolean needsEveryKey = false;
 			for (var lookup : lookups) {
 				row.cancellation.check();
 				long id = row.source.idOf(lookup.predicate());
@@ -124,24 +124,35 @@ record NativeGraphWork(List<Lookup> lookups, int mandatory) {
 						driver = view;
 					}
 				}
+				// Equal counts prove exactly one quad per key only when the domain excludes empty runs.
+				needsEveryKey |= lookup.subject() > mandatory || !view.supportsKeyEnumeration()
+						|| !view.keysImplyNonEmptyRuns() || view.quadCount() != view.keyCount();
 				views.add(view);
 			}
 			long count = driver.keyCount();
-			int strata = LmdbNativeParallelKernelRows.FILL_ROWS;
+			long strata = needsEveryKey ? count : LmdbNativeParallelKernelRows.FILL_ROWS;
+			long baseWidth = count / strata;
+			long remainder = count % strata;
 			var random = new SplittableRandom(count);
 			var hits = new HashMap<Long, Long>();
 			long[] values = new long[views.size() + 1];
-			for (int i = 0; i < strata; i++) {
+			long from = 0L;
+			for (long i = 0; i < strata; i++) {
 				row.cancellation.check();
-				long from = count / strata * i + Math.min(i, count % strata);
-				long width = count / strata + (i < count % strata ? 1 : 0);
-				values[0] = driver.keyAt(from + random.nextLong(width));
+				LmdbNativeProbeDeadline.poll((int) i);
+				// Vary the offset to avoid aliasing periodic graph assignments. An exact pass uses unit strata.
+				long width = baseWidth + (i < remainder ? 1 : 0);
+				values[0] = driver.keyAt(width == 1 ? from : from + random.nextLong(width));
+				from += width;
 				long context = matchingContext(views, values);
 				if (context < 0L || context > 0L && !boundedOptionals(views, values, context, workers)) {
 					return Map.of();
 				}
 				if (context > 0L) {
 					hits.merge(context, width, Long::sum);
+					if (hits.size() > LmdbNativeComposedKernelPartitions.graphBudget(workers)) {
+						return Map.of();
+					}
 				}
 			}
 			return hits;

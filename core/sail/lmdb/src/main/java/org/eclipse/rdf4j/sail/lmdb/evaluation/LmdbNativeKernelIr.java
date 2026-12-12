@@ -1871,7 +1871,8 @@ final class LmdbNativeKernelIr {
 		final int[] engineSlots;
 
 		FilterResidual(int residualId, Operand[] args, int[] engineSlots) {
-			if (args.length != engineSlots.length || args.length == 0) {
+			// An uncorrelated witness can read the active dataset without reading any outer slots.
+			if (args.length != engineSlots.length) {
 				throw new IllegalArgumentException("residual args must pair with engine slots");
 			}
 			this.residualId = residualId;
