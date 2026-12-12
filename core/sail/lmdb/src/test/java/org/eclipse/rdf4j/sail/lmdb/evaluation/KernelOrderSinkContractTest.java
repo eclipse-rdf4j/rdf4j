@@ -21,6 +21,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Actual shared native sorting primitives; independent stable collection oracle. */
 public class KernelOrderSinkContractTest {
@@ -122,6 +124,41 @@ public class KernelOrderSinkContractTest {
 			sink.finish();
 			eq(oracle(expected, new int[] { 0 }, null, 3, 1000), drain(sink, 2, 17));
 			eq(held.bytes(), ledger.usedBytes());
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 3072, 4096, 8192 })
+	void topKCanSpillWhenTheTransferredArenaLeavesNoRoomForAMerge(int availableBytes) {
+		var memory = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		try (var ledger = memory.openQuery();
+				var sibling = ledger.reserve((1L << 20) - availableBytes, null);
+				var sink = new KernelOrderSink(1, new int[] { 0 }, null, null, null, 7, 500, ledger)) {
+			List<long[]> input = new ArrayList<>();
+			for (int value = 1500; value > 0; value--) {
+				var row = new long[] { value };
+				input.add(row);
+				sink.add(row);
+			}
+			sink.finish();
+			eq(oracle(input, new int[] { 0 }, null, 7, 500), drain(sink, 1, 16));
+			check(sink.spilledRows() > 0L, "input exceeded the available memory");
+			eq(sibling.bytes(), ledger.usedBytes());
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 2063, 2064, 2087, 2088 })
+	void aOneRowSortDoesNotNeedMergeWorkspace(int availableBytes) {
+		var memory = LmdbQueryMemoryManager.createForTesting(availableBytes, availableBytes);
+		try (var ledger = memory.openQuery();
+				var sink = new KernelOrderSink(1, new int[] { 0 }, null, null, null, 0, -1, ledger)) {
+			sink.add(new long[] { 42 });
+			sink.finish();
+			eq(List.of("[42]"), drain(sink, 1, 16));
+			eq(0L, sink.spilledRows());
 		}
 		eq(0L, memory.usedBytes());
 	}

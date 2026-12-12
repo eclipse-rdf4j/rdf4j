@@ -567,6 +567,9 @@ final class NativeExecutionContext implements AutoCloseable {
 				@Override
 				protected Resource getNextElement() {
 					reader.check();
+					if (isCancellationRequested()) {
+						return null;
+					}
 					// A completed list is immutable until shed. It is safe to read without a monitor.
 					if (complete) {
 						var snapshot = names;
@@ -582,14 +585,22 @@ final class NativeExecutionContext implements AutoCloseable {
 							}
 						}
 					}
-					// Extend the prefix on this reader's own pinned cursor. If admission fails, the
-					// same cursor is already at the right position to stream the tail.
+					// A reader may have prefetched past its logical position before another operator shed
+					// the prefix. Restart only that reader, on its own pinned transaction.
+					if (indexedPosition > position) {
+						indexed.close();
+						indexed = null;
+						indexedPosition = 0;
+					}
+					boolean extendingReopenedPrefix = indexed == null && position > 0 && names != null;
 					if (indexed == null) {
 						indexed = catalog.open().get();
 					}
 					while (indexedPosition < position) {
-						reader.check();
-						LmdbNativeProbeDeadline.poll(indexedPosition);
+						if (isCancellationRequested()) {
+							return null;
+						}
+						checkCatalogProgress();
 						if (!indexed.hasNext()) {
 							reader.check();
 							throw new IllegalStateException("Context catalog shortened within a pinned snapshot");
@@ -597,23 +608,48 @@ final class NativeExecutionContext implements AutoCloseable {
 						indexed.next();
 						indexedPosition++;
 					}
+					Resource name = nextIndexed();
+					if (name != null) {
+						// The first scan stays lazy. When a fresh cursor had to reread a prefix of N
+						// names, replenish it to 2N while the cursor is positioned there. Another
+						// short scan can only repeat that work after crossing the larger prefix.
+						long end = 2L * position;
+						position++;
+						while (extendingReopenedPrefix && names != null && !complete && indexedPosition < end
+								&& !isCancellationRequested()) {
+							checkCatalogProgress();
+							if (nextIndexed() == null) {
+								break;
+							}
+						}
+					}
+					return isCancellationRequested() ? null : name;
+				}
+
+				private void checkCatalogProgress() {
+					reader.check();
+					LmdbNativeProbeDeadline.poll(indexedPosition);
+				}
+
+				private Resource nextIndexed() {
 					if (!indexed.hasNext()) {
 						reader.check();
 						synchronized (CachedContextCatalog.this) {
 							var prefix = names;
-							if (prefix != null && prefix.size() == position) {
+							if (prefix != null && prefix.size() == indexedPosition) {
 								complete = true;
 							}
 						}
 						return null;
 					}
 					Resource name = indexed.next();
-					indexedPosition++;
-					if (names != null) {
-						name = retain(position, name);
-					}
-					position++;
-					return name;
+					int ordinal = indexedPosition++;
+					return names == null ? name : retain(ordinal, name);
+				}
+
+				@Override
+				protected boolean forwardCancellation() {
+					return true; // The reader polls the request between indexed entries.
 				}
 
 				@Override

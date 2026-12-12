@@ -15,6 +15,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
+
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.Test;
@@ -57,6 +65,68 @@ class LmdbDirectAdjacencySpillSortIteratorTest {
 				assertThat(sorted.next()).isNull();
 			}
 			assertThat(ledger.usedBytes()).isEqualTo(sibling.bytes());
+		}
+	}
+
+	@Test
+	void spillingDoesNotStartWhenOnlyTheMergeWorkspaceWouldMakeTheInputTooLarge() throws IOException {
+		assertSortAndCountRuns(60, 2152, 0);
+	}
+
+	@Test
+	void spillRunDirectoryStaysBoundedWhileReadingInput() throws IOException {
+		assertSortAndCountRuns(4096, 2152, 24);
+	}
+
+	private static void assertSortAndCountRuns(int count, int available, int maxRunsAtEndOfInput) throws IOException {
+		var existing = sortFiles();
+		var filesAtEndOfInput = new AtomicInteger(-1);
+		var input = new RecordIterator() {
+			private final RecordIterator delegate = rows(count);
+
+			@Override
+			public long[] next() {
+				var row = delegate.next();
+				if (row == null) {
+					try {
+						filesAtEndOfInput
+								.set((int) sortFiles().stream().filter(file -> !existing.contains(file)).count());
+					} catch (IOException failure) {
+						throw new UncheckedIOException(failure);
+					}
+				}
+				return row;
+			}
+
+			@Override
+			public void close() {
+				delegate.close();
+			}
+		};
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		try (var ledger = manager.openQuery(); var sibling = ledger.reserve((1L << 20) - available, null)) {
+			var cursor = mock(CursorCancellation.class);
+			when(cursor.forWorker()).thenReturn(cursor);
+			when(cursor.queryMemoryLedger()).thenReturn(ledger);
+			try (var sorted = new LmdbDirectAdjacencySpillSortIterator(input, StatementOrder.S, cursor)) {
+				for (int i = 1; i <= count; i++) {
+					assertThat(sorted.next()[0]).isEqualTo(i);
+				}
+				assertThat(sorted.next()).isNull();
+			}
+			assertThat(filesAtEndOfInput.get()).isBetween(0, maxRunsAtEndOfInput);
+			assertThat(sortFiles()).isEqualTo(existing);
+			assertThat(ledger.usedBytes()).isEqualTo(sibling.bytes());
+		}
+	}
+
+	private static Set<Path> sortFiles() throws IOException {
+		try (var files = Files.list(Path.of(System.getProperty("java.io.tmpdir")))) {
+			return files.filter(path -> {
+				String file = path.getFileName().toString();
+				return file.startsWith("rdf4j-lmdb-adjacency-sort-")
+						|| file.startsWith("rdf4j-lmdb-adjacency-merge-");
+			}).collect(Collectors.toSet());
 		}
 	}
 

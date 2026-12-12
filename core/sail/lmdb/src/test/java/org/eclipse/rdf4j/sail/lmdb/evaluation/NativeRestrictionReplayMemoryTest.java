@@ -14,10 +14,17 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.SingletonIteration;
+import org.eclipse.rdf4j.model.TripleTerm;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
@@ -27,12 +34,95 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.InvocationOw
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeRestrictionReplayMemoryTest {
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void probingAndReadingCannotMaterializeTheOwnedDictionaryRows(boolean nested, @TempDir Path directory)
+			throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var config = new LmdbStoreConfig().setInlineLiterals(false).setForceSync(false);
+		long[] ids = new long[100];
+		var writer = new ValueStore(directory.toFile(), config);
+		try {
+			writer.startTransaction(true);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = writer.storeValue(value(vf, "large".repeat(6553) + i, nested));
+			}
+			writer.commit();
+		} finally {
+			writer.close();
+		}
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var memory = LmdbQueryMemoryManager.createForTesting(64 << 10, 64 << 10);
+		var store = new ValueStore(directory.toFile(), config);
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try (var execution = new NativeExecutionContext()) {
+			var context = execution.genericContext(new QueryEvaluationContext.Minimal(null), null);
+			BindingSet[] input = new BindingSet[ids.length];
+			for (int i = 0; i < ids.length; i++) {
+				var value = store.getLazyValue(ids[i]);
+				assertThat(value.isInitialized()).isFalse();
+				var row = new QueryBindingSet();
+				row.setBinding("x", value);
+				input[i] = row;
+			}
+			var assignment = new BindingSetAssignment();
+			assignment.setBindingNames(Set.of("x"));
+			var plan = RestrictionCompiler.replay("memory", assignment, context,
+					ignored -> new CloseableIteratorIteration<>(Arrays.asList(input).iterator()), () -> {
+						throw new AssertionError("replay opened disk storage");
+					});
+			try (var invocation = plan.open(EmptyBindingSet.getInstance(), InvocationOwner.forExecution(context))) {
+				var restriction = new QueryBindingSet();
+				restriction.setBinding("x", value(vf, "no match", nested));
+				try (var rows = invocation.probe(plan.layout().capture(restriction, null))) {
+					assertThat(rows.hasNext()).isFalse();
+				}
+				try (var rows = invocation.probe(plan.layout().unrestricted())) {
+					for (int i = 0; i < ids.length; i++) {
+						var value = (LmdbValue) rows.next().getValue("x");
+						assertThat(value.isInitialized()).isFalse();
+						Value payload = value;
+						while (payload instanceof TripleTerm term) {
+							payload = term.getObject();
+						}
+						assertThat(payload.stringValue()).endsWith("large" + i);
+					}
+					assertThat(rows.hasNext()).isFalse();
+				}
+				try (var rows = invocation.probe(plan.layout().unrestricted())) {
+					assertThat(((LmdbValue) rows.next().getValue("x")).isInitialized()).isFalse();
+				}
+				assertThat(memory.usedBytes()).isPositive();
+			}
+			assertThat(memory.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			store.close();
+		}
+	}
+
+	private static Value value(ValueFactory factory, String label, boolean nested) {
+		var literal = factory.createLiteral(label);
+		if (!nested) {
+			return literal;
+		}
+		var subject = factory.createIRI("urn:subject");
+		var predicate = factory.createIRI("urn:predicate");
+		return factory.createTripleTerm(subject, predicate, factory.createTripleTerm(subject, predicate, literal));
+	}
 
 	@Test
 	void restrictionReplaySharesTheNativeLedgerAndReleasesOnRefusal() {

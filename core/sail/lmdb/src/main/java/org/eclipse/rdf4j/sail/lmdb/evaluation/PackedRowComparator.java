@@ -780,12 +780,13 @@ final class TopKPayloadStore implements AutoCloseable {
 /** Configurably bounded packed sort that spills sorted binary runs and merges one row per run. */
 @Experimental
 final class NativeSpillSort implements AutoCloseable {
-	private int ioBufferBytes;
+	private final int ioBufferBytes;
 	private final boolean allowSpill;
 
 	static final String MAX_BYTES_PROPERTY = "rdf4j.lmdb.nativeSort.maxBytes";
 	static final int MIN_REDUCE_ROWS = 64;
 	static final int MERGE_FAN_IN = 16;
+	private static final int MIN_IO_BYTES = 512;
 	static final AtomicLong SPILL_RUNS = new AtomicLong();
 	static final AtomicLong SPILLED_ROWS = new AtomicLong();
 	static final AtomicLong DELETED_RUNS = new AtomicLong();
@@ -799,8 +800,7 @@ final class NativeSpillSort implements AutoCloseable {
 	final int maxRows;
 	private final KernelRuntime.AggregateMemory memory;
 	private final long prepaidBytes;
-	private int mergeFanIn = MERGE_FAN_IN;
-	private long reservedMergeBytes;
+	private int preferredCapacity;
 	private long claimedBytes;
 	final int retainRows;
 	final LmdbNativeAttemptMetrics metrics;
@@ -901,33 +901,40 @@ final class NativeSpillSort implements AutoCloseable {
 		this.maxRows = (int) Math.min(configuredRows, reduceRows);
 		this.prepaidBytes = prepaidBytes;
 		this.memory = memory;
+		this.ioBufferBytes = ioBufferBytes;
+		this.preferredCapacity = Math.min(1024, maxRows);
 		try {
-			this.ioBufferBytes = ioBufferBytes;
-			if (allowSpill && prepaidBytes == 0L) {
-				// Keep enough space for a two-way merge. Additional readers and buffering are admitted at first spill.
-				long minimum = mergeWorkspaceBytes(2, 512);
-				if (memory.tryReserve(minimum)) {
-					reservedMergeBytes = minimum;
-				}
-			}
 			if (retained != null) {
 				this.buffer = retained;
 				claimedBytes = retainedBytes(retained.ordinals.length);
+				buffer.cancellationPoll(this.cancellationPoll);
 			} else {
-				int initial = Math.min(1024, maxRows);
-				while (!claimCapacity(initial, 0)) {
-					if (initial == 1) {
-						throw new KernelRuntime.AllocationDeniedException();
-					}
-					initial = Math.max(1, initial / 2);
-				}
-				this.buffer = new NativeSortBuffer(slotCount, initial, metrics, maxRows);
+				openBuffer();
 			}
-			buffer.cancellationPoll(this.cancellationPoll);
 		} catch (RuntimeException | Error failure) {
 			memory.close();
 			throw failure;
 		}
+	}
+
+	private void openBuffer() {
+		int initial = preferredCapacity;
+		while (!claimCapacity(initial, 0)) {
+			if (initial == 1) {
+				throw new KernelRuntime.AllocationDeniedException();
+			}
+			initial = Math.max(1, initial / 2);
+		}
+		buffer = new NativeSortBuffer(slotCount, initial, metrics, maxRows);
+		buffer.cancellationPoll(cancellationPoll);
+	}
+
+	private void releaseBuffer() {
+		preferredCapacity = Math.min(maxRows, buffer.ordinals.length);
+		buffer.close();
+		buffer = null;
+		memory.release(claimedBytes);
+		claimedBytes = 0L;
 	}
 
 	void add(long[] row, long ordinal) throws IOException {
@@ -950,6 +957,10 @@ final class NativeSpillSort implements AutoCloseable {
 					}
 				} else {
 					spillRun();
+					compactFullLevels();
+					if (buffer == null) {
+						openBuffer();
+					}
 				}
 			}
 		}
@@ -1009,7 +1020,9 @@ final class NativeSpillSort implements AutoCloseable {
 	void cancellationPoll(Runnable poll) {
 		if (poll != null) {
 			cancellationPoll = poll;
-			buffer.cancellationPoll(poll);
+			if (buffer != null) {
+				buffer.cancellationPoll(poll);
+			}
 		}
 	}
 
@@ -1027,13 +1040,15 @@ final class NativeSpillSort implements AutoCloseable {
 		if (buffer.size > 0) {
 			spillRun();
 		}
-		// Leveled compaction bounds path metadata logarithmically. Bound final live readers as well.
-		while (runs.size() > mergeFanIn)
-			mergeRuns(runs.size() - mergeFanIn, mergeFanIn, 64);
-		buffer.close();
-		memory.release(claimedBytes);
-		claimedBytes = 0L;
-		return new MergedRunRows(slotCount, keyCount, comparator, List.copyOf(runs), ioBufferBytes, cancellationPoll);
+		// The run arena is no longer needed. Let its reservation fund the merge.
+		releaseBuffer();
+		MergeWorkspace workspace = admitMergeWorkspace(Math.min(MERGE_FAN_IN, runs.size()));
+		compactRange(0, runs.size(), workspace.readers(), 64, workspace);
+		return new MergedRunRows(slotCount, keyCount, comparator, List.copyOf(runs), workspace.ioBytes(),
+				cancellationPoll);
+	}
+
+	private record MergeWorkspace(int readers, int ioBytes, long reservedBytes) {
 	}
 
 	private long mergeWorkspaceBytes(int readers, int bufferBytes) {
@@ -1041,29 +1056,45 @@ final class NativeSpillSort implements AutoCloseable {
 		return (1L + readers * streams) * bufferBytes + readers * (8L * slotCount + 256L);
 	}
 
-	private void admitMergeWorkspace() {
-		while (true) {
-			long required = mergeWorkspaceBytes(mergeFanIn, ioBufferBytes);
-			if (required <= reservedMergeBytes || memory.tryReserve(required - reservedMergeBytes)) {
-				reservedMergeBytes = required;
-				return;
+	private MergeWorkspace admitMergeWorkspace(int readers) {
+		if (prepaidBytes != 0L) {
+			return new MergeWorkspace(readers, ioBufferBytes, 0L);
+		}
+		int minimumReaders = Math.min(2, readers);
+		for (int fanIn = readers; fanIn >= minimumReaders; fanIn = Math.max(minimumReaders, fanIn / 2)) {
+			for (int bytes = ioBufferBytes; bytes >= MIN_IO_BYTES; bytes /= 2) {
+				long estimate = mergeWorkspaceBytes(fanIn, bytes);
+				if (memory.tryReserveIfAvailable(estimate)) {
+					return new MergeWorkspace(fanIn, bytes, estimate);
+				}
 			}
-			if (ioBufferBytes > 512) {
-				ioBufferBytes = Math.max(512, ioBufferBytes / 2);
-			} else if (mergeFanIn > 2) {
-				mergeFanIn /= 2;
-			} else {
-				throw new KernelRuntime.AllocationDeniedException();
+			if (fanIn == minimumReaders) {
+				break;
 			}
 		}
+		// Optional caches can be shed if even the minimum merge would otherwise fail.
+		long minimum = mergeWorkspaceBytes(minimumReaders, MIN_IO_BYTES);
+		memory.reserve(minimum);
+		return new MergeWorkspace(minimumReaders, MIN_IO_BYTES, minimum);
+	}
+
+	private int reserveWriterBuffer(long scratchBytes) {
+		if (prepaidBytes != 0L) {
+			return ioBufferBytes;
+		}
+		for (int bytes = ioBufferBytes; bytes >= MIN_IO_BYTES; bytes /= 2) {
+			if (memory.tryReserveIfAvailable(Math.max(0L, bytes - scratchBytes))) {
+				return bytes;
+			}
+		}
+		// A full arena may leave no room for a separate buffer. The fixed-size stream
+		// scratch can write the run before the arena is released for compaction.
+		return 0;
 	}
 
 	private void spillRun() throws IOException {
 		if (!allowSpill) {
 			throw new KernelRuntime.AllocationDeniedException();
-		}
-		if (runs.isEmpty() && prepaidBytes == 0L) {
-			admitMergeWorkspace();
 		}
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.startNested("spill",
 				buffer.diagnosticCancellation)) {
@@ -1082,10 +1113,15 @@ final class NativeSpillSort implements AutoCloseable {
 		int[] order = buffer.sortedOrder(comparator);
 		int writtenRows = retainRows < 0 ? order.length : Math.min(order.length, retainRows);
 		Path path = Files.createTempFile("rdf4j-lmdb-native-sort-", ".run");
+		// sortedOrder's scratch index array is no longer live. Reuse its charge for the writer.
+		long scratch = retainedBytes(buffer.ordinals.length) - payloadBytes(buffer.ordinals.length)
+				- (long) Integer.BYTES * order.length;
+		int writerBytes = reserveWriterBuffer(scratch);
 		boolean complete = false;
 		try {
-			try (DataOutputStream out = new DataOutputStream(
-					new BufferedOutputStream(Files.newOutputStream(path), ioBufferBytes))) {
+			try (var file = Files.newOutputStream(path);
+					var out = new DataOutputStream(
+							writerBytes == 0 ? file : new BufferedOutputStream(file, writerBytes))) {
 				out.writeInt(slotCount);
 				out.writeInt(keyCount);
 				out.writeInt(writtenRows);
@@ -1108,6 +1144,9 @@ final class NativeSpillSort implements AutoCloseable {
 			}
 			complete = true;
 		} finally {
+			if (prepaidBytes == 0L) {
+				memory.release(Math.max(0L, writerBytes - scratch));
+			}
 			if (!complete) {
 				Files.deleteIfExists(path);
 			}
@@ -1122,24 +1161,49 @@ final class NativeSpillSort implements AutoCloseable {
 		}
 		metrics.recordNativeSpill(writtenRows);
 		buffer.size = 0;
-		while (runs.size() >= mergeFanIn) {
-			int end = runs.size();
-			int level = runLevels.get(end - 1);
-			boolean sameLevel = true;
-			for (int i = end - mergeFanIn; i < end - 1; i++) {
-				if (runLevels.get(i) != level) {
-					sameLevel = false;
-					break;
-				}
+	}
+
+	private void compactFullLevels() throws IOException {
+		if (!hasFullLevel()) {
+			return;
+		}
+		// Compaction can use the arena's memory, then the next input row opens a fresh arena.
+		if (prepaidBytes == 0L) {
+			releaseBuffer();
+		}
+		MergeWorkspace workspace = admitMergeWorkspace(MERGE_FAN_IN);
+		try {
+			do {
+				int end = runs.size();
+				compactRange(end - MERGE_FAN_IN, end, 1, runLevels.getLast() + 1, workspace);
+			} while (hasFullLevel());
+		} finally {
+			memory.release(workspace.reservedBytes());
+		}
+	}
+
+	private boolean hasFullLevel() {
+		return runs.size() >= MERGE_FAN_IN
+				&& runLevels.get(runs.size() - MERGE_FAN_IN).equals(runLevels.getLast());
+	}
+
+	/** Merge in passes when the memory allowance admits fewer readers than the level size. */
+	private void compactRange(int from, int to, int target, int level, MergeWorkspace workspace) throws IOException {
+		int count = to - from;
+		while (count > target) {
+			int inputs = count;
+			int start = from;
+			while (inputs > 1 && count > target) {
+				int width = Math.min(workspace.readers(), Math.min(inputs, count - target + 1));
+				mergeRuns(start++, width, level, workspace.ioBytes());
+				inputs -= width;
+				count -= width - 1;
 			}
-			if (!sameLevel)
-				break;
-			mergeRuns(end - mergeFanIn, mergeFanIn, level + 1);
 		}
 	}
 
 	/** Merge only bounded input runs; completed compacted runs use a long-count row-major header. */
-	private void mergeRuns(int from, int count, int level) throws IOException {
+	private void mergeRuns(int from, int count, int level, int ioBufferBytes) throws IOException {
 		long rows = 0;
 		for (int i = from; i < from + count; i++)
 			rows = Math.addExact(rows, runCounts.get(i));
@@ -1215,7 +1279,10 @@ final class NativeSpillSort implements AutoCloseable {
 		if (closed)
 			return;
 		closed = true;
-		buffer.close();
+		if (buffer != null) {
+			buffer.close();
+			buffer = null;
+		}
 		memory.close();
 		for (int i = 0; i < runs.size(); i++) {
 			try {

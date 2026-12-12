@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 import java.util.ArrayDeque;
 import java.util.IdentityHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
@@ -27,6 +28,17 @@ public interface RestrictionReplayMemory extends AutoCloseable {
 
 	@Override
 	void close();
+
+	/**
+	 * An immutable representation that can restore a fresh value without retaining the restored payload. Null means the
+	 * replay must retain and size the value itself.
+	 */
+	default CompactValue compact(Value value) {
+		return null;
+	}
+
+	record CompactValue(long retainedBytes, Supplier<? extends Value> restore) {
+	}
 
 	/** Charge the owned lexical payload and object overhead, including embedded triple terms. */
 	default long valueBytes(Value value) {

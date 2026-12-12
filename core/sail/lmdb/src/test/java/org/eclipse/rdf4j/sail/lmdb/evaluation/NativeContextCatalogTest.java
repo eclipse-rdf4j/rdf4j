@@ -20,11 +20,26 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -37,6 +52,44 @@ import org.junit.jupiter.api.parallel.Resources;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeContextCatalogTest {
+
+	@Test
+	void successiveBoundGraphSelectionsDoNotReplayEveryIndexedPrefix() {
+		var vf = SimpleValueFactory.getInstance();
+		var names = IntStream.range(0, 1000).mapToObj(i -> (Resource) vf.createIRI("urn:g" + i)).toList();
+		var reads = new AtomicInteger();
+		var catalog = new ContextCatalog(new Object(), () -> new CloseableIteratorIteration<>(
+				names.stream().peek(name -> reads.incrementAndGet()).iterator()));
+		var source = new TripleSource() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource s, IRI p, Value o,
+					Resource... contexts) {
+				throw new AssertionError("empty GRAPH body opened a statement scan");
+			}
+
+			@Override
+			public ValueFactory getValueFactory() {
+				return vf;
+			}
+		};
+		try (var owner = new NativeExecutionContext()) {
+			var step = GraphQueryEvaluationStep.supply(new Graph(Var.of("g"), new SingletonSet()), source,
+					new QueryEvaluationContext.Minimal(null), (body, context) -> SingletonIteration::new,
+					() -> owner.openContextCatalog(catalog, owner.cancellation()));
+			for (Resource name : names) {
+				var binding = new QueryBindingSet();
+				binding.setBinding("g", name);
+				try (var rows = step.evaluate(binding)) {
+					assertThat(rows.next().getValue("g")).isEqualTo(name);
+					assertThat(rows.hasNext()).isFalse();
+				}
+				if (name == names.getFirst()) {
+					assertThat(reads).hasValue(1);
+				}
+			}
+			assertThat(reads.get()).isLessThanOrEqualTo(3 * names.size());
+		}
+	}
 
 	@Test
 	void earlyCloseReadsOneNameAndFullScanStreamsUnderPressure() {
@@ -123,6 +176,67 @@ class NativeContextCatalogTest {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 		}
 		assertThat(memory.usedBytes()).isZero();
+	}
+
+	@Test
+	void reclamationAfterReadAheadKeepsTheReadersLogicalPosition() {
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var memory = LmdbQueryMemoryManager.createForTesting(4096, 4096);
+		var vf = SimpleValueFactory.getInstance();
+		var names = IntStream.range(0, 16).mapToObj(i -> (Resource) vf.createIRI("urn:g" + i)).toList();
+		var reads = new AtomicInteger();
+		var catalog = new ContextCatalog(new Object(), () -> new CloseableIteratorIteration<>(
+				names.stream().peek(name -> reads.incrementAndGet()).iterator()));
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try (var owner = new NativeExecutionContext(); var other = memory.openQuery()) {
+			try (var prefix = owner.openContextCatalog(catalog, owner.cancellation())) {
+				for (int i = 0; i < 4; i++) {
+					assertThat(prefix.next()).isEqualTo(names.get(i));
+				}
+			}
+			try (var reader = owner.openContextCatalog(catalog, owner.cancellation())) {
+				for (int i = 0; i < 5; i++) {
+					assertThat(reader.next()).isEqualTo(names.get(i));
+				}
+				assertThat(reads).hasValue(4 + 8);
+				try (var pressure = other.reserve(4096, null)) {
+					assertThat(pressure).isNotNull();
+					assertThat(reader.stream().toList()).isEqualTo(names.subList(5, names.size()));
+				}
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+		assertThat(memory.usedBytes()).isZero();
+	}
+
+	@Test
+	void cancellingDuringReadAheadStopsTheReaderWithinOneCatalogEntry() {
+		var vf = SimpleValueFactory.getInstance();
+		var names = IntStream.range(0, 16).mapToObj(i -> (Resource) vf.createIRI("urn:g" + i)).toList();
+		var reads = new AtomicInteger();
+		var active = new AtomicReference<CloseableIteration<? extends Resource>>();
+		var catalog = new ContextCatalog(new Object(), () -> new CloseableIteratorIteration<>(
+				names.stream().peek(name -> {
+					if (reads.incrementAndGet() == 10) {
+						assertThat(CooperativeCancellation.forward(active.get())).isTrue();
+					}
+				}).iterator()));
+		try (var owner = new NativeExecutionContext()) {
+			try (var prefix = owner.openContextCatalog(catalog, owner.cancellation())) {
+				for (int i = 0; i < 4; i++) {
+					assertThat(prefix.next()).isEqualTo(names.get(i));
+				}
+			}
+			try (var reader = owner.openContextCatalog(catalog, owner.cancellation())) {
+				active.set(reader);
+				for (int i = 0; i < 4; i++) {
+					assertThat(reader.next()).isEqualTo(names.get(i));
+				}
+				assertThat(reader.hasNext()).isFalse();
+				assertThat(reads).hasValue(10);
+			}
+		}
 	}
 
 	private static ContextCatalog catalog(Object snapshot, List<Resource> names,

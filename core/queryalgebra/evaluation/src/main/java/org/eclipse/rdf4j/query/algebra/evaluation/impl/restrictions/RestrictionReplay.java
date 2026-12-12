@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory.CompactValue;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Once-evaluated restriction input. Each probe can reread the owned prefix and advance the same producer. */
@@ -40,7 +41,7 @@ final class RestrictionReplay implements RestrictedInvocation {
 	private QueryEvaluationException refusal;
 	// Dense append-only positions need neither boxed keys nor a spillable map. Allocate pages on demand so a
 	// large prefix never requires copying the entire result or narrowing the row ordinal to an int.
-	private final List<List<BindingSet>> pages = new ArrayList<>();
+	private final List<List<ReplayRow>> pages = new ArrayList<>();
 	private long rowCount;
 	private volatile CloseableIteration<BindingSet> source;
 	private boolean exhausted;
@@ -71,10 +72,11 @@ final class RestrictionReplay implements RestrictedInvocation {
 						if (index >= rowCount && !readNext()) {
 							return null;
 						}
-						BindingSet row = pages.get(Math.toIntExact(index / PAGE_SIZE)).get((int) (index % PAGE_SIZE));
+						ReplayRow row = pages.get(Math.toIntExact(index / PAGE_SIZE)).get((int) (index % PAGE_SIZE));
 						index++;
-						if (frame.accepts(row)) {
-							return new QueryBindingSet(row);
+						BindingSet match = row.probe(frame);
+						if (match != null) {
+							return match;
 						}
 					}
 				}
@@ -120,13 +122,25 @@ final class RestrictionReplay implements RestrictedInvocation {
 			}
 			GraphFrameBindings.preserve(row, owned);
 		}
+		GraphFrameBindings frames = GraphFrameBindings.from(owned);
 		// Include the binding map, entries, names, and amortized growth of both page arrays.
-		long bytes = 192L;
+		long bytes = frames == GraphFrameBindings.EMPTY ? 192L
+				: Math.addExact(192L, frames.retainedBytes(memory::valueBytes));
+		List<CompactBinding> compact = null;
 		for (String name : owned.getBindingNames()) {
 			Value value = owned.getValue(name);
 			bytes = Math.addExact(bytes, 112L + 2L * name.length());
 			if (value != null) {
-				bytes = Math.addExact(bytes, memory.valueBytes(value));
+				CompactValue packed = memory.compact(value);
+				if (packed == null) {
+					bytes = Math.addExact(bytes, memory.valueBytes(value));
+				} else {
+					if (compact == null) {
+						compact = new ArrayList<>();
+					}
+					compact.add(new CompactBinding(name, packed));
+					bytes = Math.addExact(bytes, 48L + packed.retainedBytes());
+				}
 			}
 		}
 		if (!memory.tryReserve(bytes)) {
@@ -141,9 +155,32 @@ final class RestrictionReplay implements RestrictedInvocation {
 		if (rowCount % PAGE_SIZE == 0L) {
 			pages.add(new ArrayList<>());
 		}
-		pages.getLast().add(owned);
+		if (compact != null) {
+			for (CompactBinding binding : compact) {
+				owned.removeBinding(binding.name());
+			}
+			owned.setGraphFrameBindings(frames);
+		}
+		pages.getLast().add(new ReplayRow(owned, compact));
 		rowCount++;
 		return true;
+	}
+
+	private record CompactBinding(String name, CompactValue value) {
+	}
+
+	private record ReplayRow(QueryBindingSet bindings, List<CompactBinding> compact) {
+		BindingSet probe(RestrictionFrame frame) {
+			if (compact == null) {
+				return frame.accepts(bindings) ? new QueryBindingSet(bindings) : null;
+			}
+			var reader = new QueryBindingSet(bindings);
+			for (CompactBinding binding : compact) {
+				reader.setBinding(binding.name(), binding.value().restore().get());
+			}
+			reader.setGraphFrameBindings(bindings.getGraphFrameBindings());
+			return frame.accepts(reader) ? reader : null;
+		}
 	}
 
 	private void closeSource() {
