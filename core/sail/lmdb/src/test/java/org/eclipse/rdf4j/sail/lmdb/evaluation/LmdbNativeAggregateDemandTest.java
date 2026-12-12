@@ -136,6 +136,19 @@ class LmdbNativeAggregateDemandTest {
 	}
 
 	@Test
+	void occupiedLexicalAliasInProjectedSubqueryMatchesGeneric() {
+		String query = "SELECT (SUM(STRLEN(?forwarded)) AS ?total) WHERE { "
+				+ "{ SELECT (?cat AS ?renamed) WHERE { " + GROUPED + " } } BIND(?renamed AS ?forwarded) }";
+		for (String target : List.of("renamed", "forwarded")) {
+			Value occupied = repository.getValueFactory().createLiteral("occupied");
+			List<BindingSet> expected = evaluateWithBinding(query, false, target, occupied);
+			assertThat(evaluateWithBinding(query, true, target, occupied))
+					.as("occupied projected alias: %s", target)
+					.containsExactlyElementsOf(expected);
+		}
+	}
+
+	@Test
 	void fixedGlobalLengthConsumerDoesNotSpillReplay() {
 		String query = "SELECT (SUM(STRLEN(?cat)) AS ?total) WHERE { "
 				+ "{ SELECT (GROUP_CONCAT(?v; SEPARATOR=\"😀|\") AS ?cat) WHERE { ?s <"
@@ -716,6 +729,17 @@ class LmdbNativeAggregateDemandTest {
 		try (SailRepositoryConnection connection = repository.getConnection();
 				var result = connection.prepareTupleQuery(query).evaluate()) {
 			return QueryResults.asList(result);
+		}
+	}
+
+	private List<BindingSet> evaluateWithBinding(String query, boolean nativeEnabled, String name, Value value) {
+		System.setProperty(NATIVE, Boolean.toString(nativeEnabled));
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			var prepared = connection.prepareTupleQuery(query);
+			prepared.setBinding(name, value);
+			try (var result = prepared.evaluate()) {
+				return QueryResults.asList(result);
+			}
 		}
 	}
 

@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -129,6 +130,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	Set<String> inheritedLateralFrameInputNames = Set.of();
 	/** Identity of the aggregate that feeds the outer result without buffering another operator's input. */
 	Group terminalResultGroup;
+	/** Exact compiled Extension elements executed by the semantic BindingSet tier rather than slot copies. */
+	final Set<ExtensionElem> semanticAssignments = Collections.newSetFromMap(new IdentityHashMap<>());
 
 	LmdbNativeAggregatePlanner(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
 			NativeLmdbQuerySource source) {
@@ -218,7 +221,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			QueryEvaluationStep step = NativeBindingSetExtensionStep.tryCreate(arg.step, extension, arg.group,
 					strategy, context);
-			return step == null ? null : new AggregateRootStack(step, arg.group);
+			if (step == null) {
+				return null;
+			}
+			semanticAssignments.addAll(extension.getElements());
+			return new AggregateRootStack(step, arg.group);
 		}
 		if (node instanceof Filter filter) {
 			GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(filter.getCondition(), strategy);

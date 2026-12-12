@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
@@ -87,6 +88,12 @@ final class NativeRootPipeline {
 
 	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped) {
+		return tryCompile(expr, context, strategy, source, rootEvaluationScoped, new HashSet<>());
+	}
+
+	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped,
+			Set<ExtensionElem> semanticAssignments) {
 		TupleExpr node = expr;
 		if (node instanceof QueryRoot) {
 			node = ((QueryRoot) node).getArg();
@@ -119,9 +126,11 @@ final class NativeRootPipeline {
 				: null;
 		QueryEvaluationStep step = planner.compileAggregateModifierInput(node);
 		if (step == null) {
+			planner.semanticAssignments.clear();
 			step = planner.compileMultiProjectionRoot(node);
 		}
 		if (step == null) {
+			planner.semanticAssignments.clear();
 			step = planner.compileRowRoot(node);
 		}
 		if (step == null || planner.slotNames.size() > LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS) {
@@ -180,6 +189,7 @@ final class NativeRootPipeline {
 		if (topK) {
 			LmdbNativeAggregateCompiler.TOP_K_ROOTS.incrementAndGet();
 		}
+		semanticAssignments.addAll(planner.semanticAssignments);
 		String innerPlan = step instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
 				: step.getClass().getSimpleName();
 		return new PipelineStep(step, "RootPipeline(stages=[" + stages + "], plan=" + innerPlan + ")");

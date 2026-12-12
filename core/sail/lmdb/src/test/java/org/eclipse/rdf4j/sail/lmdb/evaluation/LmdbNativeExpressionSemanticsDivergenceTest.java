@@ -195,13 +195,18 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 			String telemetry = prepared.explain(Explanation.Level.Telemetry).toString();
 			if (nativeEnabled) {
 				assertThat(telemetry)
-						.contains("plannedExecutionEngine=lmdb-native", "nativePhysicalPlan=NativeRows")
+						.contains("plannedExecutionEngine=lmdb-native", "NativeRows(arg=")
 						.contains("nativeExecutionPath=batch")
 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
-				if (query.contains("FILTER(")) {
-					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows(arg=Filter");
+				if (query.contains("BIND(")) {
+					assertThat(telemetry).contains("nativePhysicalPlan=BindingAssignmentGuard(targets=[");
 				} else {
-					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows(arg=Extension");
+					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows");
+				}
+				if (query.contains("FILTER(")) {
+					assertThat(telemetry).contains("NativeRows(arg=Filter");
+				} else {
+					assertThat(telemetry).contains("NativeRows(arg=Extension");
 				}
 			} else {
 				assertThat(telemetry).doesNotContain("nativeInvocationsActual=");

@@ -21,7 +21,10 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -54,13 +57,13 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 		this.source = source;
 	}
 
-	static Analysis analyze(TupleExpr expr) {
+	static Analysis analyze(TupleExpr expr, Set<ExtensionElem> semanticAssignments) {
 		List<ExtensionElem> assignments = new ArrayList<>();
 		expr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(Extension extension) {
 				for (ExtensionElem element : extension.getElements()) {
-					if (TupleExprs.isEvaluatedExtensionElement(element)) {
+					if (isPotentiallyOverwriting(element) && !semanticAssignments.contains(element)) {
 						assignments.add(element);
 					}
 				}
@@ -83,6 +86,15 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 		return new Analysis(Collections.unmodifiableSet(targets), internallyOccupied);
 	}
 
+	/** A plain self-copy reads the target's current value and leaves its binding state unchanged. */
+	static boolean isPotentiallyOverwriting(ExtensionElem element) {
+		if (!TupleExprs.isEvaluatedExtensionElement(element)) {
+			return false;
+		}
+		return !(element.getExpr() instanceof Var variable && !variable.hasValue() && !variable.isConstant()
+				&& variable.getName().equals(element.getName()));
+	}
+
 	static QueryEvaluationStep guard(QueryEvaluationStep nativeStep, Analysis analysis, TupleExpr expr,
 			QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
 		if (analysis.assignmentTargets().isEmpty()) {
@@ -93,9 +105,9 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 				: new NativeBindingAssignmentGuardStep(nativeStep, analysis, expr, context, strategy, source);
 	}
 
-	static boolean canGuard(QueryEvaluationStep nativeStep, Analysis analysis) {
+	static boolean canGuard(QueryEvaluationStep nativeStep, Analysis analysis, TupleExpr expr) {
 		return analysis.assignmentTargets().isEmpty() || !(nativeStep instanceof NativeResultStep nativeResult)
-				|| !nativeResult.requiresPhysicalResults();
+				|| !nativeResult.requiresPhysicalResults() || expr instanceof Projection || expr instanceof QueryRoot;
 	}
 
 	@Override
@@ -116,6 +128,10 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 			}
 		}
 		return false;
+	}
+
+	final QueryEvaluationStep compiledNativeStep() {
+		return nativeStep;
 	}
 
 	final CloseableIteration<BindingSet> evaluateGeneric(BindingSet bindings, NativeRowDemand demand) {
@@ -149,7 +165,7 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 	}
 
 	record Analysis(Set<String> assignmentTargets, boolean internallyOccupied) {
-		private static final Analysis NONE = new Analysis(Set.of(), false);
+		static final Analysis NONE = new Analysis(Set.of(), false);
 	}
 
 	/** Keep typed native cursors and physical alternatives available when the invocation has no collision. */
