@@ -41,48 +41,64 @@ final class ParallelJsonTupleResult {
 	private static final int MAX_BATCH_BYTES = 1 << 20;
 	private static final int MAX_COLUMNS = 64;
 	private static final int MAX_COLUMN_LENGTH = 128;
+	private static final int AUTO_MIN_PROCESSORS = 8;
+	private static final int AUTO_PREFIX_ROWS = 64 * BATCH_ROWS;
+	private static final long AUTO_PREFIX_BYTES = 4L << 20;
 
 	private ParallelJsonTupleResult() {
 	}
 
 	static void report(TupleQueryResult result, TupleQueryResultWriter writer) {
-		int workers = Integer.getInteger(WORKERS_PROPERTY, 0);
-		if ((workers != 2 && workers != 4) || writer.getClass() != SPARQLResultsJSONWriter.class
-				|| !Pool.ADMISSION.tryAcquire(workers)) {
+		if (writer.getClass() != SPARQLResultsJSONWriter.class) {
 			QueryResults.report(result, writer);
 			return;
 		}
-		try {
-			var json = (SPARQLResultsJSONWriter) writer;
-			if (json.enableCompactBatches()) {
-				report(result, json, workers);
-			} else {
-				QueryResults.report(result, writer);
-			}
-		} finally {
-			Pool.ADMISSION.release(workers);
+		boolean automatic = "auto".equals(System.getProperty(WORKERS_PROPERTY, "auto"));
+		int workers = automatic ? MAX_WORKERS : Integer.getInteger(WORKERS_PROPERTY, 0);
+		var json = (SPARQLResultsJSONWriter) writer;
+		if ((automatic && Runtime.getRuntime().availableProcessors() < AUTO_MIN_PROCESSORS)
+				|| (workers != 2 && workers != MAX_WORKERS) || !json.enableCompactBatches()) {
+			QueryResults.report(result, writer);
+			return;
 		}
+		report(result, json, workers, automatic);
 	}
 
-	private static void report(TupleQueryResult result, SPARQLResultsJSONWriter writer, int workers) {
+	private static void report(TupleQueryResult result, SPARQLResultsJSONWriter writer, int workers,
+			boolean automatic) {
 		try (result) {
 			List<String> names = result.getBindingNames();
 			writer.startQueryResult(names);
-			if (result.hasNext()) {
-				// Preserve the ordinary writer's streaming and initialize its array separator state.
-				writer.handleSolution(result.next());
-				if (result.hasNext()) {
-					if (names.size() <= MAX_COLUMNS && names.stream()
-							.allMatch(name -> name != null && name.length() <= MAX_COLUMN_LENGTH)
-							&& names.stream().distinct().count() == names.size()) {
+			// At least one serial row establishes the array separator state for appending batches.
+			int prefixRows = automatic ? AUTO_PREFIX_ROWS : 1;
+			if (writeSerialPrefix(result, writer, prefixRows) && result.hasNext()) {
+				if ((!automatic || writer.getCompactPrefixBytes() >= AUTO_PREFIX_BYTES)
+						&& names.size() <= MAX_COLUMNS
+						&& names.stream().allMatch(name -> name != null && name.length() <= MAX_COLUMN_LENGTH)
+						&& names.stream().distinct().count() == names.size()
+						&& Pool.ADMISSION.tryAcquire(workers)) {
+					try {
 						writeBatches(result, writer, List.copyOf(names), workers);
-					} else {
-						writeSerialTail(result, writer);
+					} finally {
+						Pool.ADMISSION.release(workers);
 					}
+				} else {
+					writeSerialTail(result, writer);
 				}
 			}
 		}
 		writer.endQueryResult();
+	}
+
+	private static boolean writeSerialPrefix(TupleQueryResult result, SPARQLResultsJSONWriter writer, int limit) {
+		// Measure real output without pulling rows ahead or reserving workers for short responses.
+		for (int rows = 0; rows < limit; rows++) {
+			if (!result.hasNext()) {
+				return false;
+			}
+			writer.handleSolution(result.next());
+		}
+		return true;
 	}
 
 	private static void writeBatches(TupleQueryResult result, SPARQLResultsJSONWriter writer, List<String> names,

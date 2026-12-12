@@ -61,6 +61,41 @@ class ParallelJsonTupleResponseTest {
 	private static final String WORKERS = "org.eclipse.rdf4j.server.json.workers";
 	private static final int SIZE = 9_217;
 
+	@Test
+	void startsWorkersOnlyAfterStreamingALargePrefixByDefault() throws Exception {
+		var rows = new ReusedRows(69_633, "a".repeat(100), -1);
+		if (Runtime.getRuntime().availableProcessors() >= 8) {
+			assertOrderedResponse(null, rows, 66_560, 66_560);
+		} else {
+			assertSerialResponse(null, rows);
+		}
+	}
+
+	@Test
+	void keepsSmallOrSparseResponsesAndExplicitOptOutSerial() {
+		assertSerialResponse(null, new ReusedRows(1_000, "a".repeat(100), -1));
+		assertSerialResponse(null, new ReusedRows(65_536, "a".repeat(100), -1));
+		assertSerialResponse(null, new ReusedRows(40_000, "a".repeat(100), -1));
+		assertSerialResponse(null, new ReusedRows(70_000, "", -1));
+		assertSerialResponse("0", new ReusedRows(69_633, "a".repeat(100), -1));
+		assertSerialResponse("invalid", new ReusedRows(69_633, "a".repeat(100), -1));
+	}
+
+	private static void assertSerialResponse(String workers, ReusedRows rows) {
+		String previous = System.getProperty(WORKERS);
+		restoreWorkers(workers);
+		try {
+			var response = new SlowResponse();
+			response.release.countDown();
+			ParallelJsonTupleResult.report(rows, writer(response.getOutputStream(), true, false, false));
+			assertThat(response.largestWrite.get()).isPositive().isLessThan(16 * 1024);
+			assertThat(rows.read.get()).isEqualTo(rows.size);
+			assertThat(rows.closes.get()).isEqualTo(1);
+		} finally {
+			restoreWorkers(previous);
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { 2, 4 })
 	void preservesOrderAndBoundsReadAheadWhileClientIsBlocked(int workers) throws Exception {
@@ -188,8 +223,9 @@ class ParallelJsonTupleResponseTest {
 		}
 	}
 
-	@Test
-	void fallsBackToSerialForAnotherRequestWhenAllWorkersAreReserved() throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void fallsBackToSerialForAnotherRequestWhenAllWorkersAreReserved(boolean automatic) throws Exception {
 		String previous = System.setProperty(WORKERS, "4");
 		var primary = new SlowResponse();
 		try (var executor = Executors.newSingleThreadExecutor()) {
@@ -200,10 +236,14 @@ class ParallelJsonTupleResponseTest {
 				assertThat(primary.blocked.await(5, TimeUnit.SECONDS)).isTrue();
 				var fallback = new SlowResponse();
 				fallback.release.countDown();
-				var other = new ReusedRows(SIZE, "", -1);
+				if (automatic) {
+					System.clearProperty(WORKERS);
+				}
+				var other = automatic ? new ReusedRows(69_633, "a".repeat(100), -1)
+						: new ReusedRows(SIZE, "", -1);
 				ParallelJsonTupleResult.report(other, writer(fallback.getOutputStream(), true, false, false));
 				assertThat(fallback.largestWrite.get()).isLessThan(16 * 1024);
-				assertThat(other.read.get()).isEqualTo(SIZE);
+				assertThat(other.read.get()).isEqualTo(other.size);
 				assertThat(other.closes.get()).isEqualTo(1);
 			} finally {
 				primary.release.countDown();
@@ -266,10 +306,11 @@ class ParallelJsonTupleResponseTest {
 		}
 	}
 
-	private static void assertOrderedResponse(int workers, ReusedRows rows, int minReadAhead, int maxReadAhead)
+	private static void assertOrderedResponse(Integer workers, ReusedRows rows, int minReadAhead, int maxReadAhead)
 			throws Exception {
 		var response = new SlowResponse();
-		String previous = System.setProperty(WORKERS, Integer.toString(workers));
+		String previous = System.getProperty(WORKERS);
+		restoreWorkers(workers == null ? null : workers.toString());
 		try (var executor = Executors.newSingleThreadExecutor()) {
 			var render = executor.submit(() -> {
 				TupleQueryResultView.getInstance()
@@ -283,6 +324,9 @@ class ParallelJsonTupleResponseTest {
 				assertThat(rows.read.get()).isBetween(minReadAhead, maxReadAhead);
 				assertThat(response.largestWrite.get()).isLessThanOrEqualTo(1 << 20);
 				assertThat(render.isDone()).isFalse();
+				if (workers == null) {
+					assertThat(response.getContentAsByteArray()).hasSizeGreaterThan(4 << 20);
+				}
 			} finally {
 				response.release.countDown();
 			}

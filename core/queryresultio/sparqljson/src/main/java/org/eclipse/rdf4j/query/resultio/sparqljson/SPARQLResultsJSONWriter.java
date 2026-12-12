@@ -60,6 +60,12 @@ public class SPARQLResultsJSONWriter extends AbstractSPARQLJSONWriter implements
 		return prepareBatchOutput();
 	}
 
+	/** Returns the UTF-8 bytes generated so far, before this writer appends any encoded batches. */
+	@InternalUseOnly
+	public final long getCompactPrefixBytes() {
+		return compactPrefixBytes();
+	}
+
 	/** Appends compact JSON rows, each preceded by a comma, encoded with this writer's configuration. */
 	@InternalUseOnly
 	public final void appendCompactRows(byte[] bytes, int offset, int length)

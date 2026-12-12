@@ -159,6 +159,13 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		return true;
 	}
 
+	final long compactPrefixBytes() {
+		if (batchOutput == null || !directUtf8 || !documentOpen) {
+			throw new IllegalStateException("The compact JSON result must be open");
+		}
+		return batchOutput.written + jg.streamWriteOutputBuffered();
+	}
+
 	final void appendBatch(byte[] bytes, int offset, int length) throws TupleQueryResultHandlerException {
 		Objects.checkFromIndexSize(offset, length, bytes.length);
 		if (batchOutput == null || !directUtf8 || !documentOpen || !tupleVariablesFound || !firstTupleWritten
@@ -592,6 +599,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 	private static final class BatchOutput extends FilterOutputStream {
 		private boolean draining;
+		private long written;
 
 		private BatchOutput(OutputStream output) {
 			super(output);
@@ -600,6 +608,13 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		@Override
 		public void write(byte[] bytes, int offset, int length) throws IOException {
 			out.write(bytes, offset, length);
+			written += length;
+		}
+
+		@Override
+		public void write(int value) throws IOException {
+			out.write(value);
+			written++;
 		}
 
 		@Override
