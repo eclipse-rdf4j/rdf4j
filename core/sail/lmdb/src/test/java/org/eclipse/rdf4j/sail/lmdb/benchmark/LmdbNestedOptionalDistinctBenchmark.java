@@ -281,7 +281,7 @@ public class LmdbNestedOptionalDistinctBenchmark {
 		return readTerms ? checksum : rows;
 	}
 
-	static long loadProcurement(RepositoryConnection connection, int awardCount) {
+	public static long loadProcurement(RepositoryConnection connection, int awardCount) {
 		ProcurementFixture fixture = new ProcurementFixture(connection);
 		fixture.addGeography();
 		fixture.addSuppliers();

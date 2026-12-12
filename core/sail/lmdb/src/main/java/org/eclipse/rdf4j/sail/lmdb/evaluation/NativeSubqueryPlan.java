@@ -521,7 +521,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 	/** Called only by a selected, exclusive consumer after arbitration has accepted its recipe. */
 	NativeResultCursor openSinglePass(RowState row, Set<String> columns) {
 		NativeExecutionContext owner = executionContext(row);
-		return openScoped(row, frameBindings(row, owner.queryBase()), null, columns);
+		return openScoped(row, frameBindings(row, owner.queryBase()), null, columns, false, null);
 	}
 
 	/** Adapt a producer with one owner to the same slot and binding checks as a shared reader. */
@@ -532,7 +532,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 	RowCursor openSinglePassRowsWithParallelInput(RowState row) {
 		NativeExecutionContext owner = executionContext(row);
 		return new NativeSubqueryCursor(this, row,
-				openScoped(row, frameBindings(row, owner.queryBase()), null, null, true), null);
+				openScoped(row, frameBindings(row, owner.queryBase()), null, null, true, null), null);
 	}
 
 	private NativeLazyResultReplay frameFreeState(RowState row) {
@@ -636,17 +636,20 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 	private NativeLazyResultReplay prepareReplay(RowState row, BindingSet input, NativeExecutionContext owner) {
 		var ledger = owner == null ? row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()) : owner.memoryLedger();
-		NativeResultCursor producer = openScoped(row, input, owner, null);
-		return new NativeLazyResultReplay(outNames, owner, row.cancellation, producer, ledger, row.source);
+		// A shared lazy producer can outlive the kernel that opened its first reader. Its cursors must
+		// charge their workspaces to an activation owned by the producer, on the same query ledger.
+		var session = LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(this), row);
+		try (var scope = LmdbFusedSipFactorizedRuntime.attach(session)) {
+			NativeResultCursor producer = openScoped(row, input, owner, null, false, session);
+			return new NativeLazyResultReplay(outNames, owner, row.cancellation, producer, ledger, row.source);
+		} catch (RuntimeException | Error failure) {
+			KernelRuntime.closeResource(session, failure);
+			throw failure;
+		}
 	}
 
 	private NativeResultCursor openScoped(RowState row, BindingSet input, NativeExecutionContext cachedOwner,
-			Set<String> columns) {
-		return openScoped(row, input, cachedOwner, columns, false);
-	}
-
-	private NativeResultCursor openScoped(RowState row, BindingSet input, NativeExecutionContext cachedOwner,
-			Set<String> columns, boolean parallelInput) {
+			Set<String> columns, boolean parallelInput, LmdbFusedSipFactorizedRuntime.Session ownedSession) {
 		row.cancellation.check();
 		QueryEvaluationStep prepared = preparedStep(row);
 		BindingSet bodyInput = NativeEntryBindings.preserve(input, projection == null ? input
@@ -667,8 +670,9 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return new NativeResultCursor() {
 			@Override
 			public NativeResultRow next() {
-				try (NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
-						: cachedOwner.borrowCachedProducer()) {
+				try (var scope = ownedSession == null ? null : LmdbFusedSipFactorizedRuntime.attach(ownedSession);
+						NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
+								: cachedOwner.borrowCachedProducer()) {
 					return inLexicalScope(source, cancellation, () -> {
 						cancellation.check();
 						NativeResultRow next = delegate.next();
@@ -695,8 +699,10 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 			@Override
 			public void close() {
-				try (NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
-						: cachedOwner.borrowCachedProducer()) {
+				try (ownedSession;
+						var scope = ownedSession == null ? null : LmdbFusedSipFactorizedRuntime.attach(ownedSession);
+						NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
+								: cachedOwner.borrowCachedProducer()) {
 					inLexicalScope(source, cancellation, () -> {
 						delegate.close();
 						return null;

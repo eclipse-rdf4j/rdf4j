@@ -588,6 +588,12 @@ class LmdbNativeGeneratedQueryCoverageTest {
 	}
 
 	@Test
+	void cachedSubqueriesRetainTheirFusedCursorUntilTheLastReaderCloses() {
+		assertGeneratedParity(1392);
+		assertGeneratedParity(1421);
+	}
+
+	@Test
 	void generatedNestedExistsMinusUnionPreservesIndependentBranchRows() {
 		String property = "rdf4j.lmdb.janinoCodegen.debug";
 		String previous = System.getProperty(property);

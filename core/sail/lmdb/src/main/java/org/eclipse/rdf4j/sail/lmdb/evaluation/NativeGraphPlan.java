@@ -151,9 +151,18 @@ final class NativeGraphPlan implements SlotPlan {
 			return LmdbNativeCostVector.zero();
 		}
 		// The outer kernel sees just one PlanRows advance. Under the active graph the child still traverses
-		// a driver and probes every joined pattern. Neither the outer code generator nor its batch size removes it.
-		return LmdbNativeCostVectors.perInputRow(LmdbNativeCostVector.Feature.INTERPRETED_ROW, work.patterns(),
+		// a driver and probes every joined pattern. The scoped cursor advances the child, which projects
+		// a BindingSet. Importing that result checks each outgoing slot before the outer kernel sees it.
+		long bodyColumns = Arrays.stream(outNames).filter(name -> !name.equals(graph.getGraphName().getName())).count();
+		// PartitionCursor tests selector identity and slot compatibility for each column. For child columns
+		// it also checks boundness and locates each name in the packed projection's linear name array.
+		double importChecks = 2D * outSlots.length + bodyColumns + bodyColumns * (bodyColumns + 1D) / 2D;
+		return LmdbNativeCostVectors.perInputRow(LmdbNativeCostVector.Feature.INTERPRETED_ROW, work.patterns() + 1,
 				this, row, mask)
+				.plus(LmdbNativeCostVectors.perInputRow(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
+						1, this, row, mask))
+				.plus(LmdbNativeCostVectors.perInputRow(LmdbNativeCostVector.Feature.MEMBERSHIP_TEST,
+						importChecks, this, row, mask))
 				.plus(LmdbNativeCostVectors.perInputRow(LmdbNativeCostVector.Feature.INDEX_SEEK,
 						work.patterns() - 1, this, row, mask));
 	}

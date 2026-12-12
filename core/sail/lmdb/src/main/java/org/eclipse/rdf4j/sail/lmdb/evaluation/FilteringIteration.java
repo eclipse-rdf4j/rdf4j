@@ -2606,6 +2606,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 							LmdbNativeCostVectors.rowBounds(arg, row, boundMask)));
 		}
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D);
+		var bounds = LmdbNativeCostVectors.rowBounds(arg, row, boundMask);
+		int columns = Long.bitCount(arg.producedMask());
 		int workers = 1;
 		if (pipelines || tag.contains("Parallel")) {
 			workers = quotedWorkers > 0 ? quotedWorkers
@@ -2620,14 +2622,26 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			} else {
 				speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
 			}
+			if (ordinaryParallel) {
+				// Arrays.copyOf publishes packed IDs, without running a batch operator on each copied row.
+				streaming = streaming.plus(
+						LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.SCANNED_ROW, rows, bounds)
+								.scale(columns));
+			}
 			streaming = streaming.scale(1D / speedup);
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		}
 		// Consumer output is not worker-private and does not inherit producer-page rounding. A sampled output
 		// count is only its expectation, never a floor or a complete-open ceiling (including zero/unknown samples).
 		LmdbNativeCostVector materialization = LmdbNativeCostVectors.boundedRows(
-				LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows,
-				LmdbNativeCostVectors.rowBounds(arg, row, boundMask));
+				LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows, bounds);
+		if (ordinaryParallel) {
+			// The coordinator checks owner cancellation on entry and before advancing the page. It then
+			// checks and binds each emitted column. This work stays serial and grows with OPTIONAL fanout.
+			materialization = materialization
+					.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.MEMBERSHIP_TEST, rows, bounds)
+							.scale(columns + 2));
+		}
 		// Both serial families use the same buffered KernelRowCursor. A wildcard-view family is not permission
 		// to quote fractional producer work before that buffer has been filled.
 		int fillRows = ordinarySerial || wildcardSerial ? LmdbNativeKernelExecution.rowFillSize(replaySafe)
