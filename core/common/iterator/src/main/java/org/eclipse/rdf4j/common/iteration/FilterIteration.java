@@ -198,22 +198,28 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 			return;
 		}
 		closed = true;
-		Throwable failure = primary;
+		Thread caller = Thread.currentThread();
+		boolean interrupted = caller.isInterrupted();
 		try {
-			wrappedIter.close();
-		} catch (RuntimeException | Error closeFailure) {
-			failure = retainCloseFailure(failure, closeFailure);
-		}
-		try {
-			handleClose();
-		} catch (RuntimeException | Error closeFailure) {
-			failure = retainCloseFailure(failure, closeFailure);
-		}
-		if (primary == null && failure != null) {
-			if (failure instanceof RuntimeException runtimeFailure) {
-				throw runtimeFailure;
+			Throwable failure = primary;
+			try {
+				wrappedIter.close();
+			} catch (RuntimeException | Error closeFailure) {
+				failure = retainCloseFailure(failure, closeFailure);
 			}
-			throw (Error) failure;
+			try {
+				handleClose();
+			} catch (RuntimeException | Error closeFailure) {
+				failure = retainCloseFailure(failure, closeFailure);
+			}
+			if (primary == null && failure != null) {
+				if (failure instanceof RuntimeException runtimeFailure) {
+					throw runtimeFailure;
+				}
+				throw (Error) failure;
+			}
+		} finally {
+			Iterations.restoreInterrupt(caller, interrupted);
 		}
 	}
 
