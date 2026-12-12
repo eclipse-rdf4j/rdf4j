@@ -179,6 +179,50 @@ class LmdbAdjacencyBuildScanObservationTest {
 	}
 
 	@Test
+	void emptySelectedCatalogRetainsActualFallbackSourceVisits() throws Exception {
+		List<LmdbAdjacencyBuildSampleEvent> events = new ArrayList<>();
+		LmdbAdjacencyCoverage selected = LmdbAdjacencyCoverage
+				.selected(new long[] { id(100), id(101), id(102), id(103), id(104) }, Set.of());
+		try (TripleStore store = fixture("spoc,posc", new HashSet<>());
+				Txn referenceTxn = store.getTxnManager().createReadTxn();
+				LmdbAdjacencyBuildTelemetryCoordinator coordinator = coordinator(events)) {
+			LmdbAdjacencyTripleStoreScanner reference = new LmdbAdjacencyTripleStoreScanner(store, referenceTxn,
+					store.getDataRevision());
+			long[] expectedVisits = new long[4];
+			long expectedTotal = 0;
+			for (int plane = 0; plane < 4; plane++) {
+				long before = reference.telemetry().cursorRowsScanned();
+				reference.scanRange(plane, selected, null, DISCARD);
+				expectedVisits[plane] = reference.telemetry().cursorRowsScanned() - before;
+				expectedTotal += expectedVisits[plane];
+			}
+			assertThat(expectedVisits[0]).as("outgoing explicit source visits before coverage filtering").isPositive();
+			assertThat(expectedVisits[2]).as("outgoing inferred source visits before coverage filtering").isPositive();
+			assertThat(expectedVisits[1]).isZero();
+			assertThat(expectedVisits[3]).isZero();
+			LmdbAdjacencyBuildTelemetry observation = coordinator.start("empty-selected", 1);
+			LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(256L << 20);
+			try (LmdbAdjacencyBuildTxnFamily family = new LmdbAdjacencyBuildTxnFamily(store, 1);
+					LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family, selected, account,
+							1L << 20, 1L << 20, 1, null, LmdbNodePredicateOptions.DISABLED,
+							ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, observation)) {
+				assertThat(index.statementCount()).isZero();
+				assertThat(contents(index)).isEmpty();
+			} finally {
+				observation.terminal("CANCELLED", "TEST_CANDIDATE_CLOSED");
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(coordinator.activeAttempts()).isZero();
+			var terminals = events.stream().filter(event -> "BUILD_TERMINAL".equals(event.sampleKind)).toList();
+			assertThat(terminals).hasSize(1);
+			assertThat(terminals.getFirst().countsValid).isTrue();
+			assertThat(terminals.getFirst().scannedStatements).isEqualTo(expectedTotal);
+			assertThat(end(events, 0).scannedStatements).isEqualTo(expectedVisits[0]);
+			assertThat(end(events, 2).scannedStatements).isEqualTo(expectedVisits[2]);
+		}
+	}
+
+	@Test
 	void interruptionIsPolledWhenAllLoggingAndEventsAreDisabled() throws Exception {
 		try (TripleStore store = fixture("spoc,posc", new HashSet<>());
 				Txn txn = store.getTxnManager().createReadTxn()) {

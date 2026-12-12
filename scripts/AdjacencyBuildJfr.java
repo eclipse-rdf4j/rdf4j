@@ -246,37 +246,46 @@ public final class AdjacencyBuildJfr {
 		CountWindow[] result = new CountWindow[observations.size()];
 		CountKey domain = null;
 		CountObservation previous = null;
+		boolean previousFresh = false;
 		for (CountObservation current : observations) {
 			if (!current.key.equals(domain)) {
 				domain = current.key;
 				previous = null;
+				previousFresh = false;
 			}
 			CountWindow window;
 			if (!current.valid || domain.build <= 0 || domain.epoch < 0 || current.observed < 0
 					|| current.statements < 0 || current.sequence < 0) {
 				window = CountWindow.empty("UNAVAILABLE");
 				previous = null;
+				previousFresh = false;
 			} else if (previous != null
 					&& (current.observed <= previous.observed || current.sequence <= previous.sequence)) {
 				window = CountWindow.empty("OUT_OF_ORDER");
 			} else {
+				long interval = previous == null || current.baseline || current.nonInterval ? current.interval
+						: current.observed - previous.observed;
+				boolean stale = interval >= 0 && current.age >= interval;
+				boolean fresh = current.age >= 0 && (interval >= 0 ? !stale : current.age == 0);
 				if (current.nonInterval) {
 					window = CountWindow.empty("NON_INTERVAL");
 				} else if (previous == null || current.baseline) {
 					window = CountWindow.empty("BASELINE");
 				} else if (current.statements < previous.statements) {
 					window = CountWindow.empty("COUNTER_RESET");
+				} else if (fresh && !previousFresh) {
+					// Retain stale count endpoints for diagnostics, but never compress their delayed progress
+					// into the first fresh interval. That endpoint establishes a new rate baseline.
+					window = CountWindow.empty("BASELINE");
 				} else {
-					long interval = current.observed - previous.observed;
 					boolean spansMissing = current.interval >= 0 && interval > current.interval;
-					boolean stale = current.age >= interval;
-					boolean fresh = current.age >= 0 && !stale;
 					long rowDelta = current.rows >= 0 && previous.rows >= 0 && current.rows >= previous.rows
 							? current.rows - previous.rows : -1;
 					window = new CountWindow(stale ? "STALE_COUNTS" : fresh ? "VALID" : "FRESHNESS_UNKNOWN",
 							interval, current.statements - previous.statements, rowDelta, spansMissing, fresh);
 				}
 				previous = current;
+				previousFresh = fresh;
 			}
 			result[current.row] = window;
 		}
@@ -543,7 +552,8 @@ public final class AdjacencyBuildJfr {
 					"Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
 					"Count rates use compatible cumulative endpoints and actual buildElapsedNanos. "
 							+ "Gaps are labelled, not interpolated.",
-					"Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+					"Stale or unknown-age counts require a fresh baseline before rates resume; "
+							+ "baseline/reset/unlimited/unavailable metrics stay blank.",
 					"Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
 					"Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn.");
 			for (int i = 0; i < notes.size(); i++) {

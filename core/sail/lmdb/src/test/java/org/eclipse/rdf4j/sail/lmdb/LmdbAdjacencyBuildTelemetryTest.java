@@ -222,6 +222,59 @@ class LmdbAdjacencyBuildTelemetryTest {
 	}
 
 	@Test
+	void infoEnablementMidBuildEstablishesFreshRateBaseline() {
+		try (Fixture f = new Fixture()) {
+			var build = f.start(1, 1, 0, 0, 0);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				worker.visits(1_000);
+				f.advance(20);
+				f.gates.info = true;
+				f.runtime.tick();
+				assertThat(f.progress()).hasSize(1);
+				assertThat(f.progress().getLast().args[5]).isEqualTo("unavailable");
+				f.advance(10);
+				worker.visits(100);
+				f.runtime.tick();
+				assertThat(f.progress().getLast().args[5]).isEqualTo(10L);
+			}
+			worker.finished(true);
+			build.terminal("PUBLISHED", null);
+		}
+	}
+
+	@Test
+	void observedInfoGapBreaksRateBaseline() {
+		try (Fixture f = new Fixture()) {
+			f.gates.info = true;
+			var build = f.start(1, 1, 0, 0, 0);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				f.advance(10);
+				worker.visits(100);
+				f.runtime.tick();
+				assertThat(f.progress().getLast().args[5]).isEqualTo(10L);
+				f.gates.info = false;
+				f.runtime.tick();
+				worker.visits(1_000);
+				f.advance(20);
+				f.gates.info = true;
+				f.runtime.tick();
+				assertThat(f.progress()).hasSize(2);
+				assertThat(f.progress().getLast().args[5]).isEqualTo("unavailable");
+				f.advance(10);
+				worker.visits(50);
+				f.runtime.tick();
+				assertThat(f.progress().getLast().args[5]).isEqualTo(5L);
+			}
+			worker.finished(true);
+			build.terminal("PUBLISHED", null);
+		}
+	}
+
+	@Test
 	void infoUsesActualIntervalAndHasOneProgressLinePerTenSeconds() {
 		try (Fixture f = new Fixture()) {
 			f.gates.info = true;
@@ -371,6 +424,7 @@ class LmdbAdjacencyBuildTelemetryTest {
 				f.runtime.tick();
 				var invalid = f.last("PLANE_INTERVAL", 0);
 				assertThat(invalid.countsValid).isFalse();
+				assertThat(invalid.readersActive).as("a contended reader slot makes occupancy unknown").isEqualTo(-1);
 				assertThat(invalid.scanBuildWorkerNanos).isEqualTo(-1);
 				assertThat(invalid.timingCoverage).isEqualTo("UNAVAILABLE");
 				assertThat(invalid.lowestUnfinishedRangeOrdinal).as("the contended slot may contain an earlier range")

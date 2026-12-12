@@ -10,6 +10,26 @@ The instrumentation must leave query results, source visits, range scheduling, r
 
 ## Progress
 
+### Follow-up hardening requested 12 December 2026
+
+The user requested another implementation and architecture pass after delivery of commit
+`2581837fb7fa40dba3f3dfd64fc0382a38f56c0e`. This pass starts from that exact pushed tree. The completed
+45-run comparison below remains evidence for its recorded implementation checkpoint; later fixes must be
+validated separately and must not silently inherit a fresh performance claim.
+
+- [x] Independently review implementation and diagnostic boundaries.
+- [x] Reproduce and fix confirmed review findings: eight focused Java failures and four decoder failures were observed before their production fixes.
+- [x] Verify affected contracts and architectural simplifications: all 164 Java tests and fourteen decoder tests pass; independent reviewers found no additional defect in the final changes.
+- [ ] [in_progress] Review, commit, push, and refresh deliverables.
+
+Three independent reviews cover telemetry/coordinator concurrency, lifecycle/scanner ownership, and Linux
+pressure/decoder correctness. The primary contributor owns builds, git operations, the living plan and
+integration. Reviewers begin without production edits. Every behavioral fix first needs an in-repository
+failing regression test; changes remain confined to verified issues or simplifications with demonstrated
+coverage. Existing logs and earlier evidence stay intact.
+
+### Original implementation and acceptance
+
 - [x] (2026-12-12) Recover and read reviewed specification and implementation plan.
 - [x] (2026-12-12) Create branch from fork main `68799c9526893999a6b97cd6bbd8477039ed4da8`; verify build hooks against review baseline.
 - [x] (2026-12-12) Establish Java 25 toolchain and preserve a separately built main checkout.
@@ -24,6 +44,10 @@ All 45 timed constructions completed in 32.474–39.362 seconds with identical o
 
 ## Surprises & Discoveries
 
+The follow-up decoder regressions reproduce a stale-baseline recovery defect: all four real-JFR tests expect a fresh `BASELINE`, but the original decoder emits `VALID`. The raw failing output is preserved in `observability-followup-decoder-red.log`. The focused pre-fix Java selection now reproduces all eight assertions: two slow-work classification cases, one empty-selected-coverage count case, two INFO-baseline cases, one unknown-reader-occupancy case and two final-plane ordering interleavings. Surefire reports eight failures with zero errors/skips; the empty-selected-coverage build reports zero visits instead of the independently observed 1,024. Original report files are preserved under `observability-followup-evidence/java-red`. The decoder fix passes all fourteen tests, including the four new recovery regressions.
+
+The same eight Java regressions pass after the fixes. The expanded seventeen-class selection passes 164 tests with zero failures, errors or skips (`observability-followup-java-combined.log`, Maven `verify -DskipITs`, 17.910 seconds). An earlier focused `verify` omitted `-DskipITs` and also started broader integration benchmarks after all eight unit tests passed. That extra run ended with exit 137 in the 8 GiB `LmdbPharmaNativeRegressionInvestigationIT` fork. The output does not identify the killed phase, and an out-of-memory kill cannot be confirmed from the available system counters. Its log is preserved separately; the full integration verification remains inconclusive.
+
 The checkout's default Java executable is a Java 21 runtime without a compiler. The project requires Java 25. A cached Temurin Java 25 toolchain and Maven are available in the workspace; validation will use those explicitly. Maven dependencies are copied into this checkout's own `.m2_repo` so another task's repository is never modified.
 
 Since reviewed commit `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`, the relevant direct-store changes only add pinned-query adjacency access. The build, replay, range dispatch and scanner hooks remain unchanged at branch creation. There is no new scheduling mechanism to instrument.
@@ -37,6 +61,8 @@ The final recording audit finds usable process I/O visibility but no resolved cg
 The existing source-order admission rejects a full build with `psoc` selected for the incoming grouping order. A new test initially used that unsupported index configuration. Full-build parity cases now use supported `spoc,posc` and `spoc,posc,ospc` configurations; separate selected-predicate tests retain `psoc` coverage. The implementation does not change index choice or admission policy to accommodate a test.
 
 ## Decision Log
+
+Follow-up decisions: distinguish the scan plan's existing synthetic empty fragment from an empty set of matched predicates, so real fallback scans keep their observations without changing range creation or output. Suppress periodic plane samples once all planned ranges are terminal and recheck after observation, rather than introducing a worker/observer lock. Preserve raw stale count endpoints separately from eligibility to seed a rate; the first fresh recovery observation rebaselines. Keep generic applier retry policy intact when aligning diagnostic failure labels. INFO enablement observed by a coordinator tick breaks its prior rate baseline; an unobserved off/on toggle between ticks is not promised to be detected.
 
 Use the existing build completion callback to carry a package-private observation token. Do not associate telemetry with candidate allocation ownership or keep a base-to-attempt map. The applier selects the terminal result because only it knows whether a candidate actually publishes.
 
@@ -137,3 +163,6 @@ Reviewed design: specification revision 2, originally reviewed against `8a115d82
 Use only Java 25 JFR, concurrency and file APIs, SLF4J already in this module, and existing test dependencies. `LmdbAdjacencyBuildPressureSampler.tick(boolean enabled)` is coordinator-owned and returns immutable process/cgroup reference tuples; disabled ticks perform zero platform reads and clear collection baselines. The source/builder integration uses a package-private context with worker slots and no public API change. Freeze concrete method signatures between contributors before editing shared callers.
 
 Revision note (2026-12-12): created at implementation start to establish the actual base, source ownership, execution order and acceptance criteria before production changes.
+
+Revision note (2026-12-12, follow-up): reopened for the user's additional bug-fixing and architecture review,
+with independent review ownership, test-first fixes and explicit separation from the earlier benchmark evidence.

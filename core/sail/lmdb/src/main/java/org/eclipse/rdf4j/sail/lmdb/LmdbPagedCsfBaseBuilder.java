@@ -175,7 +175,7 @@ final class LmdbPagedCsfBaseBuilder {
 		int effectiveBuildThreads = workspace.workerCount;
 		observation.admitted(effectiveBuildThreads);
 		int[] plannedRanges = new int[LmdbAdjacencyPlane.PLANE_COUNT];
-		if (sortedPredicates.length > 0) {
+		if (!scanPlan.syntheticEmptyFragment) {
 			for (ScanRange range : scanPlan.ranges) {
 				plannedRanges[range.plane]++;
 			}
@@ -218,11 +218,11 @@ final class LmdbPagedCsfBaseBuilder {
 				try {
 					StagingPool stages = new StagingPool(account, workspace, metrics);
 					preparation.close();
-					observation.phase(sortedPredicates.length > 0 ? "SCANNING" : "FINALIZING",
-							sortedPredicates.length > 0 ? null : "EMPTY_SOURCE");
+					observation.phase(scanPlan.syntheticEmptyFragment ? "FINALIZING" : "SCANNING",
+							scanPlan.syntheticEmptyFragment ? "EMPTY_SOURCE" : null);
 					streaming = streamRanges(sourceFamily, scanPlan, predicateOrdinals, sortedPredicates.length,
 							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup,
-							sortedPredicates.length > 0 ? observation : LmdbAdjacencyBuildTelemetry.NONE);
+							scanPlan.syntheticEmptyFragment ? LmdbAdjacencyBuildTelemetry.NONE : observation);
 					observation.phase("FINALIZING", "MERGE_AND_DERIVED_INDEXES");
 					finalization = observation.lifecycle().operation("BUILD_FINALIZE");
 					emittedTotals = streaming.totals;
@@ -592,14 +592,16 @@ final class LmdbPagedCsfBaseBuilder {
 				ranges.add(new ScanRange(ranges.size(), plane, coverage, 0, sortedPredicates.length, null, 0));
 			}
 		}
-		if (ranges.isEmpty()) {
-			// Fragment merging requires one empty fragment. No source row can match an empty predicate catalog.
+		boolean syntheticEmptyFragment = ranges.isEmpty();
+		if (syntheticEmptyFragment) {
+			// Fragment merging requires one empty fragment when the source has no active planes. An empty matched
+			// predicate catalog alone does not imply that fallback scanners have no source rows to visit.
 			ranges.add(new ScanRange(0, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT,
 					LmdbAdjacencyCoverage.selectedRange(sortedPredicates, 0, 0), 0, 0, null, 0));
 		}
 		long metadataBytes = Math.addExact(Math.multiplyExact((long) ranges.size(), MODELED_RANGE_METADATA_BYTES),
 				Math.addExact(arrayBytes(copiedPredicateIds, Long.BYTES), sourceMetadataBytes));
-		return new ScanPlan(ranges.toArray(ScanRange[]::new), partitioned, metadataBytes);
+		return new ScanPlan(ranges.toArray(ScanRange[]::new), partitioned, syntheticEmptyFragment, metadataBytes);
 	}
 
 	/**
@@ -679,7 +681,8 @@ final class LmdbPagedCsfBaseBuilder {
 			}
 			first = end;
 		}
-		return new ScanPlan(merged.toArray(ScanRange[]::new), plan.partitioned, plan.metadataBytes);
+		return new ScanPlan(merged.toArray(ScanRange[]::new), plan.partitioned, plan.syntheticEmptyFragment,
+				plan.metadataBytes);
 	}
 
 	private static boolean canCoalesce(ScanRange left, ScanRange right, long target) {
@@ -1078,7 +1081,8 @@ final class LmdbPagedCsfBaseBuilder {
 		}
 	}
 
-	private record ScanPlan(ScanRange[] ranges, boolean partitioned, long metadataBytes) {
+	private record ScanPlan(ScanRange[] ranges, boolean partitioned, boolean syntheticEmptyFragment,
+			long metadataBytes) {
 		private ScanPlan {
 			Objects.requireNonNull(ranges, "ranges");
 			if (ranges.length == 0) {

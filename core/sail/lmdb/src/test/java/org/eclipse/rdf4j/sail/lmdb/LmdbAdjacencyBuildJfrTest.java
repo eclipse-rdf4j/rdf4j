@@ -13,12 +13,19 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.InterruptedIOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.stream.Stream;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.MapResizeConflictException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.MapResizeKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import jdk.jfr.DataAmount;
 import jdk.jfr.EventType;
@@ -156,6 +163,47 @@ class LmdbAdjacencyBuildJfrTest {
 		assertThat(spans.getFirst().getString("operation")).isEqualTo("REPLAY");
 		assertThat(spans.getFirst().getLong("measurementEpoch")).isEqualTo(-1);
 		assertThat(spans.getFirst().getString("outcome")).isEqualTo("INVALIDATED");
+	}
+
+	@ParameterizedTest
+	@MethodSource("cancelledOrInvalidatedOperations")
+	void slowWorkOutcomesMatchCancellationAndMapInvalidation(Throwable failure, String expectedOutcome)
+			throws Exception {
+		Path destination = temporary.resolve("failed-work-" + expectedOutcome + ".jfr");
+		long identity;
+		boolean cancellationObserved;
+		try (Recording recording = new Recording()) {
+			recording.enable(LmdbAdjacencyBuildSlowWorkEvent.NAME).withThreshold(Duration.ZERO);
+			recording.start();
+			var build = LmdbAdjacencyBuildTelemetry.start("failed-operation", 1);
+			identity = build.id();
+			try {
+				try (var work = build.lifecycle().operation("OPEN_SOURCE")) {
+					work.failed(failure);
+				}
+				cancellationObserved = build.cancellationObserved();
+			} finally {
+				build.terminal(expectedOutcome, "TEST_SOURCE_FAILURE");
+			}
+			recording.stop();
+			recording.dump(destination);
+		}
+		var spans = RecordingFile.readAllEvents(destination)
+				.stream()
+				.filter(e -> e.getEventType().getName().equals(LmdbAdjacencyBuildSlowWorkEvent.NAME))
+				.filter(e -> e.getLong("buildId") == identity)
+				.toList();
+		assertThat(spans).hasSize(1);
+		assertThat(spans.getFirst().getString("operation")).isEqualTo("OPEN_SOURCE");
+		assertThat(spans.getFirst().getString("outcome")).isEqualTo(expectedOutcome);
+		assertThat(cancellationObserved).isEqualTo("CANCELLED".equals(expectedOutcome));
+	}
+
+	private static Stream<Arguments> cancelledOrInvalidatedOperations() {
+		return Stream.of(
+				Arguments.of(new InterruptedIOException("source opening interrupted"), "CANCELLED"),
+				Arguments.of(new MapResizeConflictException(MapResizeKind.TRIPLE_STORE, "source map invalidated"),
+						"INVALIDATED"));
 	}
 
 	@Test

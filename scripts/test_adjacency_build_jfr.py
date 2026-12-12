@@ -165,6 +165,24 @@ public class AdjacencyBuildJfrFixture {
             worker.start();
             worker.join();
             sample(18, 1, 3, 2_000_000_000L, 30, "PLANE_END").commit();
+            // Batched progress can remain stale, or lack a timestamp after late recording enablement.
+            // A fresh publication must not compress that unobserved progress into a one-tick rate.
+            for (long build : new long[] {19, 20}) {
+                sample(build, 1, 1, 0, 0, "PLANE_BASELINE").commit();
+                Sample aged = sample(build, 1, 2, 2_000_000_000L, 0, "PLANE_INTERVAL");
+                aged.countsObservationAgeNanos = build == 19 ? 2_000_000_000L : -1;
+                aged.commit();
+                sample(build, 1, 3, 3_000_000_000L, 300, "PLANE_INTERVAL").commit();
+                sample(build, 1, 4, 4_000_000_000L, 400, "PLANE_END").commit();
+            }
+            // A rolling recording can begin with a stale/unknown-age retained count endpoint.
+            for (long build : new long[] {21, 22}) {
+                Sample first = sample(build, 1, 2, 2_000_000_000L, 0, "PLANE_INTERVAL");
+                first.countsObservationAgeNanos = build == 21 ? 2_000_000_000L : -1;
+                first.commit();
+                sample(build, 1, 3, 3_000_000_000L, 300, "PLANE_INTERVAL").commit();
+                sample(build, 1, 4, 4_000_000_000L, 400, "PLANE_END").commit();
+            }
             Slow slow = new Slow();
             slow.begin();
             slow.end();
@@ -339,7 +357,7 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
         unknown = self.rows("plane-samples", 16)[1]
         self.assertEqual(unknown["countState"], "FRESHNESS_UNKNOWN")
         self.assertEqual(unknown["scanStatementsPerSecond"], "")
-        self.assertEqual(self.coverage["unknownCountFreshnessWindows"], 1)
+        self.assertEqual(self.coverage["unknownCountFreshnessWindows"], 2)
 
     def test_missing_and_ambiguous_pressure_references_stay_gaps(self):
         missing = self.rows("timeline", 14)[0]
@@ -359,6 +377,34 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
             self.assertEqual([row["scannedStatementsDelta"] for row in rows], ["", "10", "20"])
             self.assertEqual([row["countWindowNanos"] for row in rows], ["", "1000000000", "1000000000"])
         self.assertEqual(self.coverage["outOfOrderCountObservations"], 1)
+
+    def assert_fresh_count_recovery(self, build):
+        rows = sorted(self.rows("plane-samples", build), key=lambda row: int(row["sampleSequence"]))
+        recovered, following = rows[-2:]
+        self.assertEqual(recovered["scannedStatements"], "300")
+        self.assertEqual(recovered["countsObservationAgeNanos"], "0")
+        self.assertEqual(recovered["countState"], "BASELINE")
+        self.assertEqual(recovered["countWindowNanos"], "")
+        self.assertEqual(recovered["scannedStatementsDelta"], "")
+        self.assertEqual(recovered["scanStatementsPerSecond"], "")
+        self.assertEqual(following["countState"], "VALID")
+        self.assertEqual(following["countWindowNanos"], "1000000000")
+        self.assertEqual(following["scannedStatementsDelta"], "100")
+        self.assertEqual(float(following["scanStatementsPerSecond"]), 100.0)
+
+    def test_stale_counts_require_a_fresh_baseline_before_rate_recovery(self):
+        self.assertEqual(self.rows("plane-samples", 19)[1]["countState"], "STALE_COUNTS")
+        self.assert_fresh_count_recovery(19)
+
+    def test_unknown_age_counts_require_a_fresh_baseline_before_rate_recovery(self):
+        self.assertEqual(self.rows("plane-samples", 20)[1]["countState"], "FRESHNESS_UNKNOWN")
+        self.assert_fresh_count_recovery(20)
+
+    def test_stale_first_retained_observation_cannot_supply_a_rate_baseline(self):
+        self.assert_fresh_count_recovery(21)
+
+    def test_unknown_age_first_retained_observation_cannot_supply_a_rate_baseline(self):
+        self.assert_fresh_count_recovery(22)
 
     def test_slow_spans_preserve_inclusive_semantics_and_unknown_epoch(self):
         slow = self.tables["slow-work"][0]

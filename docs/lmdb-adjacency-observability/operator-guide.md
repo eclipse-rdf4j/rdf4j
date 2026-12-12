@@ -140,7 +140,11 @@ missing, a compatible cumulative count difference can span the gap; `countWindow
 window. The decoder never interpolates missing samples. Missing/invalid count observations break their baseline; a new
 epoch starts a new baseline. Out-of-order observations are retained but do not receive an invented rate. A stale count
 observation or one with unknown observation age has a labelled count difference and no derived rate. A timing-only
-invalid observation does not erase usable count evidence.
+invalid observation does not erase usable count evidence. After a stale or unknown-age observation, the first fresh
+endpoint establishes a new `BASELINE`; rates resume from the following compatible fresh endpoint. This prevents delayed
+progress from appearing as a one-interval recovery spike. The same rule applies when the first retained observation is
+stale or has unknown age. A first retained endpoint is checked against its recorded sampling interval; without a usable
+interval, only a zero-age endpoint establishes a fresh baseline.
 
 Pressure joins require `(scopeKind, scopeId, scopeGeneration, sampleSequence)`. `FOUND` means the referenced record is in
 the capture, not that all its metrics are available. `MISSING_RECORD` is a recording gap; `ABSENT` means the build had no
