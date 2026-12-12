@@ -1,7 +1,7 @@
 # LMDB adjacency-build observability — implementation plan
 
 **Plan date:** 11 December 2026  
-**Status:** ready to execute; every work package is not started. No Java implementation or validation result is claimed.  
+**Implementation status (12 December 2026):** WP0–WP5 are implemented; correctness and capture tooling pass their focused checks. Repeated performance acceptance is in progress. See `exec-plan.md` and `validation.md` for current evidence.
 **Reviewed baseline:** `HASMAC-AS/rdf4j` and upstream `main`, commit `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`.  
 **Target:** a new branch on `HASMAC-AS/rdf4j`, initially named `GH-0000-lmdb-adjacency-build-observability`, based on the current `main` when implementation begins. Record its exact base SHA.
 **Authority:** revision 2 of `lmdb-adjacency-build-observability-spec(1).md` controls field names, availability semantics and acceptance requirements. This plan identifies implementation sequence, source hooks and evidence to produce.
@@ -225,7 +225,7 @@ These choices do not reopen event scope, cadence, Linux sources, validity masks 
 - [x] WP1–WP3 implement bounded observation, complete lifecycle and every scanner route.
 - [x] WP4–WP5 implement independent JFR events and scoped Linux collection.
 - [ ] WP6 demonstrates parity, cleanup, fault isolation, gating and measured overhead.
-- [ ] WP7 delivers a tested settings file, decoder, example recording, manifest and runbook.
+- [x] WP7 delivers tested settings, a decoder, an actual publication recording, its manifest and a runbook.
 - [ ] Complete changed source/tests, diff, validation evidence and operator materials are available and checked for completeness.
 
 ### Required before making a production paging claim

@@ -94,7 +94,7 @@
     },
     {
       "tree": "instrumented",
-      "tests": 155,
+      "tests": 157,
       "failures": 0,
       "errors": 0,
       "skipped": 0,
@@ -105,7 +105,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.772
+          "seconds": 0.675
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbPagedCsfParallelBaseBuilderTest",
@@ -113,7 +113,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 1.344
+          "seconds": 1.391
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildStoreJfrTest",
@@ -121,7 +121,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.832
+          "seconds": 0.974
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierBuildUnavailableTest",
@@ -129,7 +129,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.713
+          "seconds": 0.56
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccountTest",
@@ -137,7 +137,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.063
+          "seconds": 0.038
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyBuildInterleavingTest",
@@ -145,15 +145,15 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 2.152
+          "seconds": 1.858
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTelemetryTest",
-          "tests": 20,
+          "tests": 21,
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.042
+          "seconds": 0.19
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildInvalidationTest",
@@ -161,7 +161,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.064
+          "seconds": 0.051
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildScanObservationTest",
@@ -169,7 +169,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.906
+          "seconds": 1.004
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierModelTest",
@@ -177,7 +177,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 2.408
+          "seconds": 2.527
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTxnFamilyTest",
@@ -185,15 +185,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.148
-        },
-        {
-          "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierBuildObservationTest",
-          "tests": 13,
-          "failures": 0,
-          "errors": 0,
-          "skipped": 0,
-          "seconds": 0.489
+          "seconds": 0.118
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildJfrTest",
@@ -201,7 +193,15 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.072
+          "seconds": 0.076
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierBuildObservationTest",
+          "tests": 14,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.556
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierShutdownTest",
@@ -209,7 +209,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.041
+          "seconds": 0.06
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildPressureSamplerTest",
@@ -217,7 +217,7 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 0.066
+          "seconds": 0.128
         },
         {
           "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbPagedCsfStreamingBuildTest",
@@ -225,9 +225,15 @@
           "failures": 0,
           "errors": 0,
           "skipped": 0,
-          "seconds": 1.555
+          "seconds": 1.6
         }
       ]
     }
-  ]
+  ],
+  "decoder": {
+    "tests": 10,
+    "failures": 0,
+    "result": "OK",
+    "sourceSha256": "e8135a7ca9966f744813054c656b7845d03024d841edfc9f996dd2348262e841"
+  }
 }

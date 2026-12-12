@@ -71,8 +71,9 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 	private record PressureWindow(long activePeriod, LmdbAdjacencyBuildPressureSampler.References references) {
 	}
 
-	private volatile PressureWindow pressureWindow = new PressureWindow(-1,
+	private static final PressureWindow EMPTY_PRESSURE_WINDOW = new PressureWindow(-1,
 			LmdbAdjacencyBuildPressureSampler.References.NONE);
+	private volatile PressureWindow pressureWindow = EMPTY_PRESSURE_WINDOW;
 
 	private static final class Holder {
 		private static final LmdbAdjacencyBuildTelemetryCoordinator INSTANCE = new LmdbAdjacencyBuildTelemetryCoordinator(
@@ -151,32 +152,38 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 
 	LmdbAdjacencyBuildTelemetry start(String repository, int readersConfigured) {
 		LmdbAdjacencyBuildTelemetry attempt = new LmdbAdjacencyBuildTelemetry(this, repository, readersConfigured);
-		synchronized (registrationLock) {
-			if (attempts.isEmpty()) {
-				activePeriod.incrementAndGet();
-			}
-			attempts.put(attempt.id(), attempt);
-			if (executor != null && scheduled == null) {
-				try {
+		Long registrationId = attempt.registrationKey();
+		boolean started = false;
+		try {
+			synchronized (registrationLock) {
+				if (attempts.isEmpty()) {
+					activePeriod.incrementAndGet();
+				}
+				attempts.put(registrationId, attempt);
+				if (executor != null && scheduled == null) {
 					scheduled = executor.scheduleWithFixedDelay(this::tick, 1, 1, TimeUnit.SECONDS);
-				} catch (Throwable diagnosticFailure) {
-					attempts.remove(attempt.id(), attempt);
-					throw diagnosticFailure;
 				}
 			}
+			if (infoEnabled()) {
+				info("Accepted in-memory adjacency build attempt: repository={} buildId={} readersConfigured={}",
+						attempt.repositoryLabel(), registrationId, readersConfigured);
+			}
+			attempt.boundary("BUILD_BOUNDARY");
+			started = true;
+			return attempt;
+		} finally {
+			if (!started) {
+				// Argument/varargs allocation can fail before entering the guarded output methods. Do not retain
+				// a context whose caller will receive NONE and therefore can never terminate it.
+				attempts.remove(registrationId, attempt);
+			}
 		}
-		if (infoEnabled()) {
-			info("Accepted in-memory adjacency build attempt: repository={} buildId={} readersConfigured={}",
-					attempt.repositoryLabel(), attempt.id(), readersConfigured);
-		}
-		attempt.boundary("BUILD_BOUNDARY");
-		return attempt;
 	}
 
 	void unregister(LmdbAdjacencyBuildTelemetry attempt) {
-		attempts.remove(attempt.id(), attempt);
+		attempts.remove(attempt.registrationKey(), attempt);
 		if (attempts.isEmpty()) {
-			pressureWindow = new PressureWindow(-1, LmdbAdjacencyBuildPressureSampler.References.NONE);
+			pressureWindow = EMPTY_PRESSURE_WINDOW;
 			activePeriod.incrementAndGet();
 			// Only the coordinator touches the pressure provider. One final idle tick clears its baselines and
 			// stops the schedule; it performs no platform reads and retains no repository state.
@@ -240,7 +247,7 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 	}
 
 	private void resetPressure() {
-		pressureWindow = new PressureWindow(-1, LmdbAdjacencyBuildPressureSampler.References.NONE);
+		pressureWindow = EMPTY_PRESSURE_WINDOW;
 		try {
 			pressure.tick(false);
 		} catch (Throwable diagnosticFailure) {
@@ -368,7 +375,7 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 		}
 		attempts.clear();
 		activePeriod.incrementAndGet();
-		pressureWindow = new PressureWindow(-1, LmdbAdjacencyBuildPressureSampler.References.NONE);
+		pressureWindow = EMPTY_PRESSURE_WINDOW;
 		// The running tick, if any, clears provider state in its finally block. Do not race a live acquisition.
 		tick();
 	}

@@ -16,7 +16,7 @@ The instrumentation must leave query results, source visits, range scheduling, r
 - [x] (2026-12-12) Implement bounded telemetry, lifecycle hooks, scanner observations and pressure sampling.
 - [x] (2026-12-12) Verify recording contracts, parity and failure cleanup; fix independent review findings.
 - [ ] [in_progress] Measure interleaved overhead and document uncertainty.
-- [ ] Complete capture tooling and independent implementation review.
+- [x] (2026-12-12) Complete capture tooling, ten decoder recording tests and independent implementation review.
 - [ ] Fix review findings, verify and push final delivery.
 
 ## Surprises & Discoveries
@@ -45,11 +45,13 @@ Fault review exposed a publication ownership edge case: a post-publication notif
 
 Keep exact visit counters independent from timing failures. Restore an already-set interruption flag around diagnostic scanner hooks, clocks and sinks. Concurrent cancellation must retain the terminal lifecycle state even when a worker is still completing a coarse phase update. These are correctness requirements for observation, not changes to the build's scheduling or cancellation policy.
 
+Retain an observation of the existing completion inbox after candidate construction and before callback consumption. Transfer the single lifecycle span atomically without owning the candidate; terminal-first cancellation plus the worker recheck closes it once. Resumption before worker submission is APPLIER_QUEUE, not WORKER_QUEUE. A failed registration rolls back before returning an inert observation token.
+
 The existing repository identity is an absolute directory path, so it cannot be copied into the new events as a supposedly safe label. Use a bounded `repo-` label derived from 128 bits of SHA-256 of the existing identity. Existing lifecycle logs still supply the established repository field and the build ID for correlation. JFR readback explicitly verifies that neither sample nor slow-work repository fields contain the path.
 
 ## Outcomes & Retrospective
 
-The production implementation passes its combined regression selection: **155 tests, zero failures, zero errors, zero skips**. This includes the same baseline lifecycle, invalidation, scanner, parallel-builder and memory-account selection, plus deterministic telemetry/fault tests and actual JFR readback. The real-store recording proves the candidate publishes and leaves no active observation behind. The corrected full-build parity cases preserve every incidence; the fault tests preserve interruption and modeled-memory cleanup. Project formatting and copyright checks pass. Performance acceptance and release readiness remain pending the repeated comparison and final delivery review.
+The production implementation passes its combined regression selection: **157 tests, zero failures, zero errors, zero skips**. This includes the same baseline lifecycle, invalidation, scanner, parallel-builder and memory-account selection, plus deterministic telemetry/fault tests and actual JFR readback. The real-store recording proves the candidate publishes and leaves no active observation behind. The corrected full-build parity cases preserve every incidence; the fault tests preserve interruption and modeled-memory cleanup. Project formatting and copyright checks pass. The standalone decoder passes ten actual-recording tests, and the checked-in publication example retains its original recording, manifest and decoded tables. Performance acceptance and release readiness remain pending the repeated comparison and final delivery review.
 
 ## Context and Orientation
 

@@ -4,7 +4,7 @@ Validation date: 12 December 2026. Baseline: HASMAC-AS/rdf4j `main` at `68799c95
 
 ## Correctness and lifecycle
 
-The unmodified baseline passes 85 relevant tests. The implementation passes the expanded selection: **155 tests, zero failures, zero errors, zero skips**. `validation-results.json` records the individual test classes and results.
+The unmodified baseline passes 85 relevant tests. The implementation passes the expanded selection: **157 tests, zero failures, zero errors, zero skips**. `validation-results.json` records the individual test classes and results.
 
 | Area | Evidence |
 | --- | --- |
@@ -24,11 +24,11 @@ The LMDB module and its complete dependency reactor install successfully. The fu
 
 Project Spotless formatting succeeds with the configured Eclipse formatter and import order. The repository copyright/SPDX checker passes. No production dependency or public production API was introduced. Public overrides implement existing package-private interfaces; public benchmark launchers exist only under test sources.
 
-The decoder and JFR settings have eight passing synthetic recording tests. A startup recording and JDK source-launcher decode have also been exercised. Attach-based `jcmd` commands cannot be executed successfully in this runtime because its process/attach visibility prevents connecting to the target socket; they are documented separately from the tested startup/API workflows.
+The decoder and JFR settings have ten passing synthetic recording tests. A startup recording and JDK source-launcher decode have also been exercised. Attach-based `jcmd` commands cannot be executed successfully in this runtime because its process/attach visibility prevents connecting to the target socket; they are documented separately from the tested startup/API workflows.
 
 ## Review fixes
 
-Independent review led to explicit fixes for terminal-phase races, unavailable timing that could lose a visit batch, interruption consumed by diagnostic hooks, post-publication candidate ownership, suspension/queue wait descriptions and residence, and repository paths entering event payloads. New event repository identifiers are bounded opaque labels; the established lifecycle logs supply the build ID for correlation. Regression tests cover these fixes.
+Independent review led to explicit fixes for terminal-phase races, unavailable timing that could lose a visit batch, interruption consumed by diagnostic hooks, post-publication candidate ownership, suspension/queue wait descriptions and residence, startup-registration rollback, and repository paths entering event payloads. Candidate-completion queue residence and resumed applier admission now remain observable until their actual handoff. The decoder orders compact count observations by producer sequence across JFR thread buffers and rejects ambiguous custom event names from independently loaded LMDB runtimes. New event repository identifiers are bounded opaque labels; the established lifecycle logs supply the build ID for correlation. Regression tests cover these fixes.
 
 ## Performance status
 

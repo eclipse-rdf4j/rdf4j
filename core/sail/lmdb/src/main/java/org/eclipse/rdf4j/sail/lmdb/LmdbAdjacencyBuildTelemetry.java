@@ -43,6 +43,8 @@ final class LmdbAdjacencyBuildTelemetry {
 	static final LmdbAdjacencyBuildTelemetry NONE = new LmdbAdjacencyBuildTelemetry();
 
 	private final long buildId;
+	// Created before registration and reused during cleanup, including under allocation pressure.
+	private final Long registrationKey;
 	private final String repository;
 	private final int readersConfigured;
 	private final long createdNanos;
@@ -75,6 +77,7 @@ final class LmdbAdjacencyBuildTelemetry {
 
 	private LmdbAdjacencyBuildTelemetry() {
 		buildId = 0;
+		registrationKey = 0L;
 		repository = null;
 		readersConfigured = 0;
 		createdNanos = 0;
@@ -87,6 +90,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			int readersConfigured) {
 		this.coordinator = coordinator;
 		this.buildId = IDS.incrementAndGet();
+		this.registrationKey = buildId;
 		this.repository = safeRepositoryLabel(repository);
 		this.readersConfigured = readersConfigured;
 		this.createdNanos = coordinator.clock.nanoTime();
@@ -125,6 +129,10 @@ final class LmdbAdjacencyBuildTelemetry {
 
 	long id() {
 		return buildId;
+	}
+
+	Long registrationKey() {
+		return registrationKey;
 	}
 
 	long replayRevision() {

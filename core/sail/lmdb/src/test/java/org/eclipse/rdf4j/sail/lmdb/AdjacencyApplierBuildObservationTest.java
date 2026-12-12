@@ -52,6 +52,7 @@ class AdjacencyApplierBuildObservationTest {
 			fixture.observations.getFirst().tick();
 			assertThat(fixture.workers.runNext()).isTrue();
 			assertThat(fixture.applier.state().status()).isEqualTo(AdjacencyState.Status.UNAVAILABLE);
+			fixture.observations.getFirst().tick();
 			fixture.scheduler.drain();
 			assertThat(fixture.applier.state().base()).isSameAs(fixture.base);
 			List<RecordedEvent> events = capture.finish(fixture.id(0));
@@ -66,6 +67,9 @@ class AdjacencyApplierBuildObservationTest {
 				assertThat(event.getString("phase")).isEqualTo("CANDIDATE_READY");
 				assertThat(event.getBoolean("candidateBuilt")).isTrue();
 				assertThat(event.getString("outcome")).isNull();
+				assertThat(event.getString("oldestRangeState")).isEqualTo("OTHER");
+				assertThat(event.getString("workerRole")).isEqualTo("COORDINATOR");
+				assertThat(event.getLong("oldestStateAgeNanos")).isNotNegative();
 			});
 			assertTerminal(events, "PUBLISHED", true);
 			verify(fixture.ops).published(any(), any(), any(LmdbAdjacencyBuildTelemetry.class));
@@ -84,6 +88,26 @@ class AdjacencyApplierBuildObservationTest {
 			verify(fixture.ops, times(1)).releaseBase(fixture.base);
 			assertThat(fixture.applier.lowestRetentionHold()).isEqualTo(Long.MAX_VALUE);
 			assertTerminal(capture.finish(fixture.id(0)), "CANCELLED", false);
+			verify(fixture.ops, never()).published(any(), any(), any(LmdbAdjacencyBuildTelemetry.class));
+		}
+	}
+
+	@Test
+	void closingAfterConstructionBeforeCompletionHandoffReleasesTheLateCandidate() throws Exception {
+		try (Capture capture = new Capture(); Fixture fixture = new Fixture()) {
+			doAnswer(call -> {
+				var candidate = fixture.candidate(call.getArgument(1));
+				fixture.applier.requestClose();
+				fixture.scheduler.drain();
+				return candidate;
+			}).when(fixture.ops).build(any(), any(LmdbAdjacencyBuildTelemetry.class));
+			fixture.startBuild();
+			assertThat(fixture.workers.runNext()).isTrue();
+			fixture.scheduler.drain();
+			assertThat(fixture.applier.state().status()).isEqualTo(AdjacencyState.Status.CLOSED);
+			verify(fixture.ops, times(1)).releaseBase(fixture.base);
+			assertThat(fixture.applier.lowestRetentionHold()).isEqualTo(Long.MAX_VALUE);
+			assertTerminal(capture.finish(fixture.id(0)), "CANCELLED", true);
 			verify(fixture.ops, never()).published(any(), any(), any(LmdbAdjacencyBuildTelemetry.class));
 		}
 	}
@@ -165,6 +189,8 @@ class AdjacencyApplierBuildObservationTest {
 			assertThat(fixture.workers.hasWork()).isFalse();
 			assertThat(fixture.observations.get(1).isTerminal()).isFalse();
 			fixture.applier.resume();
+			assertThat(fixture.scheduler.step()).isTrue();
+			fixture.observations.get(1).tick();
 			fixture.scheduler.drain();
 			assertThat(fixture.workers.runNext()).isTrue();
 			fixture.scheduler.drain();
@@ -173,6 +199,11 @@ class AdjacencyApplierBuildObservationTest {
 			assertThat(events).anySatisfy(event -> {
 				assertThat(event.getString("phaseDetail")).isEqualTo("MAINTENANCE_DEFERRED");
 				assertThat(event.getString("oldestRangeState")).isEqualTo("OTHER");
+			});
+			assertThat(events).anySatisfy(event -> {
+				assertThat(event.getString("phaseDetail")).isEqualTo("APPLIER_QUEUE");
+				assertThat(event.getString("oldestRangeState")).isEqualTo("OTHER");
+				assertThat(event.getLong("oldestStateAgeNanos")).isNotNegative();
 			});
 			assertTerminal(events, "PUBLISHED", true);
 		}

@@ -35,6 +35,10 @@ import org.openjdk.jmh.annotations.Warmup;
  * Rebuilds adjacency over a deterministic warm LMDB snapshot, excluding fixture loading. Public declarations are
  * required by JMH. This fixture intentionally uses raw URI IDs, so it isolates construction from value resolution.
  * Index overrides use underscores as separators and must pass the existing adjacency source admission checks.
+ * <p>
+ * The standalone {@link #main(String[])} mode supports persisted mixed explicit/inferred fixtures, independently
+ * selected observability modes, complete output hashes and one timed construction long enough to sample progress. Its
+ * shared comparison harness also compiles against the uninstrumented production revision.
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.SingleShotTime)
@@ -43,6 +47,11 @@ import org.openjdk.jmh.annotations.Warmup;
 @Measurement(iterations = 5)
 @Fork(value = 1, jvmArgs = { "-Xms1G", "-Xmx1G" })
 public class LmdbCsfStreamingBuildBenchmark {
+
+	/** Launcher supported by {@code scripts/run-single-benchmark.sh --main-class}; does not change JMH parameters. */
+	public static void main(String[] args) throws Exception {
+		LmdbAdjacencyObservedBuildBenchmark.main(args);
+	}
 
 	@Param({ "1000000" })
 	public int statements;

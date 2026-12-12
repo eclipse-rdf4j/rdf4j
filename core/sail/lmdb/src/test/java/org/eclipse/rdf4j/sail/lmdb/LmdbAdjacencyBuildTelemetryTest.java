@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,6 +21,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -304,6 +306,26 @@ class LmdbAdjacencyBuildTelemetryTest {
 			} finally {
 				Thread.interrupted();
 			}
+		}
+	}
+
+	@Test
+	void failedStartupRollsBackItsPublishedRegistration() {
+		try (Fixture f = new Fixture(true)) {
+			f.gates.sample = true;
+			f.gates.info = true;
+			f.runtime.close();
+			// A closed real executor rejects scheduling after start has published its attempt. This exercises
+			// startup rollback without a production fault hook or an artificial heap-exhaustion test.
+			for (int retry = 0; retry < 2; retry++) {
+				assertThatThrownBy(() -> f.runtime.start("rejected-startup", 1))
+						.isInstanceOf(RejectedExecutionException.class);
+				assertThat(f.runtime.activeAttempts()).isZero();
+				assertThat(f.runtime.pressureReferences())
+						.isEqualTo(LmdbAdjacencyBuildPressureSampler.References.NONE);
+			}
+			assertThat(f.samples).isEmpty();
+			assertThat(f.logs).isEmpty();
 		}
 	}
 
@@ -683,42 +705,50 @@ class LmdbAdjacencyBuildTelemetryTest {
 		private boolean throwPressure;
 		private boolean throwSink;
 		private Runnable duringPressureRead;
-		private final LmdbAdjacencyBuildTelemetryCoordinator runtime = new LmdbAdjacencyBuildTelemetryCoordinator(clock,
-				gates, new LmdbAdjacencyBuildTelemetryCoordinator.Sink() {
-					@Override
-					public void sample(LmdbAdjacencyBuildSampleEvent event) {
-						if (throwSink) {
-							Thread.interrupted();
-							throw new IllegalStateException("injected emitter failure");
+		private final LmdbAdjacencyBuildTelemetryCoordinator runtime;
+
+		private Fixture() {
+			this(false);
+		}
+
+		private Fixture(boolean scheduled) {
+			runtime = new LmdbAdjacencyBuildTelemetryCoordinator(clock, gates,
+					new LmdbAdjacencyBuildTelemetryCoordinator.Sink() {
+						@Override
+						public void sample(LmdbAdjacencyBuildSampleEvent event) {
+							if (throwSink) {
+								Thread.interrupted();
+								throw new IllegalStateException("injected emitter failure");
+							}
+							samples.add(event);
 						}
-						samples.add(event);
-					}
 
-					@Override
-					public void slowWork(LmdbAdjacencyBuildSlowWorkEvent event) {
-					}
+						@Override
+						public void slowWork(LmdbAdjacencyBuildSlowWorkEvent event) {
+						}
 
-					@Override
-					public void info(String format, Object... arguments) {
-						logs.add(new Log(format, arguments));
-					}
-				}, enabled -> {
-					if (!enabled) {
-						return LmdbAdjacencyBuildPressureSampler.References.NONE;
-					}
-					if (throwPressure) {
-						throw new IllegalStateException("injected pressure failure");
-					}
-					pressureReads++;
-					if (duringPressureRead != null) {
-						Runnable action = duringPressureRead;
-						duringPressureRead = null;
-						action.run();
-					}
-					return new LmdbAdjacencyBuildPressureSampler.References(
-							new LmdbAdjacencyBuildPressureSampler.Reference(11, 1, pressureReads),
-							new LmdbAdjacencyBuildPressureSampler.Reference(22, 1, pressureReads));
-				}, false);
+						@Override
+						public void info(String format, Object... arguments) {
+							logs.add(new Log(format, arguments));
+						}
+					}, enabled -> {
+						if (!enabled) {
+							return LmdbAdjacencyBuildPressureSampler.References.NONE;
+						}
+						if (throwPressure) {
+							throw new IllegalStateException("injected pressure failure");
+						}
+						pressureReads++;
+						if (duringPressureRead != null) {
+							Runnable action = duringPressureRead;
+							duringPressureRead = null;
+							action.run();
+						}
+						return new LmdbAdjacencyBuildPressureSampler.References(
+								new LmdbAdjacencyBuildPressureSampler.Reference(11, 1, pressureReads),
+								new LmdbAdjacencyBuildPressureSampler.Reference(22, 1, pressureReads));
+					}, scheduled);
+		}
 
 		private LmdbAdjacencyBuildTelemetry start(int workers, int... ranges) {
 			var build = runtime.start("test-repository", workers);

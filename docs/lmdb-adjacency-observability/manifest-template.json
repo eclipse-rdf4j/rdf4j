@@ -1,0 +1,95 @@
+{
+  "formatVersion": 1,
+  "runId": "REPLACE_WITH_UNIQUE_RUN_ID",
+  "recordedAt": null,
+  "code": {
+    "repository": "HASMAC-AS/rdf4j",
+    "revision": null,
+    "baselineRevision": null,
+    "branch": null,
+    "worktreeClean": null,
+    "runtimeInstance": null,
+    "classloaderInstances": 1
+  },
+  "platform": {
+    "jdkVersion": null,
+    "jvmArguments": [],
+    "kernelVersion": null,
+    "operatingSystem": null,
+    "architecture": null,
+    "availableProcessors": null,
+    "storageDescription": null,
+    "otherWorkload": null
+  },
+  "dataset": {
+    "identity": null,
+    "inputHashAlgorithm": "SHA-256",
+    "inputHash": null,
+    "inputStatements": null,
+    "includesInferredStatements": null,
+    "includesNamedContexts": null,
+    "selectedCoverage": null,
+    "canonicalOutputHashAlgorithm": "SHA-256",
+    "canonicalOutputHash": null,
+    "canonicalOutputDefinition": null,
+    "lmdbIndexes": [{ "order": null, "sizeBytes": null }]
+  },
+  "build": {
+    "repositoryLabel": null,
+    "buildIds": [],
+    "configuredReaders": null,
+    "pinnedReaders": null,
+    "admittedWorkers": null,
+    "heapMaximumBytes": null,
+    "adjacencyBudgetBytes": null,
+    "projectionMode": null,
+    "adjacencyAccountBytesAfterBuild": null,
+    "adjacencyAccountBytesAfterTeardown": null,
+    "elapsedNanos": null,
+    "allocationBytes": null,
+    "outcome": null
+  },
+  "pressure": {
+    "processIoSource": "/proc/self/io:read_bytes",
+    "processIoAvailability": null,
+    "cgroupVersion": 2,
+    "cgroupScopeIds": [],
+    "cgroupResolutionStatus": null,
+    "memoryEventsScope": null,
+    "localMemoryHighBytes": null,
+    "localMemoryHighUnlimited": null,
+    "localMemoryMaxBytes": null,
+    "localMemoryMaxUnlimited": null,
+    "ancestorVisibility": "UNKNOWN",
+    "effectiveMemoryHeadroomBytes": null,
+    "deviceIoAvailable": false,
+    "dedicatedCgroupBeforeJvmStartup": null
+  },
+  "cache": {
+    "condition": null,
+    "method": null,
+    "evidence": null
+  },
+  "recording": {
+    "settingsFile": "docs/lmdb-adjacency-observability/adjacency-build.jfc",
+    "settingsSha256": null,
+    "retentionRequested": "rolling",
+    "wholeBuildCoverageVerified": false,
+    "maximumAge": "30m",
+    "maximumSizeBytes": 268435456,
+    "file": null,
+    "sha256": null,
+    "sizeBytes": null,
+    "customEventCounts": {},
+    "infoLogFile": null,
+    "decoderCoverageFile": null
+  },
+  "comparison": {
+    "mode": null,
+    "pairId": null,
+    "orderWithinPair": null,
+    "matchedControlRunId": null,
+    "ordinaryJfrSettingsMatch": null,
+    "benchmarkLimitations": []
+  }
+}

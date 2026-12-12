@@ -1,0 +1,147 @@
+{
+  "formatVersion": 1,
+  "runId": "store-publication-functional-20261212T081817Z",
+  "recordedAt": "2026-12-12T08:18:17.269033254Z",
+  "code": {
+    "repository": "HASMAC-AS/rdf4j",
+    "revision": "104e48b26c26e0a58353a5f71ac1a5aa92ccbfb2",
+    "baselineRevision": "68799c9526893999a6b97cd6bbd8477039ed4da8",
+    "branch": "GH-0000-lmdb-adjacency-build-observability",
+    "worktreeClean": false,
+    "runtimeInstance": "surefire-store-publication-20261212T081817Z",
+    "classloaderInstances": 1,
+    "tree": "b56ec7e05696f09b645f85e22c761bb73806b4c6",
+    "revisionRelationship": "The matching tested production and fixture sources were committed after capture. Unrelated benchmark/tooling work was uncommitted during capture.",
+    "fixtureSource": "core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAdjacencyBuildStoreJfrTest.java",
+    "fixtureSourceSha256": "17a38689d77e41ce5ce9666e9939618ddebaa14b6194a31585490ea36d225d3e",
+    "decoderSource": "scripts/AdjacencyBuildJfr.java",
+    "decoderSourceSha256": "e8135a7ca9966f744813054c656b7845d03024d841edfc9f996dd2348262e841",
+    "decoderValidation": "The final decoder was rerun against this original binary; the decoded tables are unchanged. Its source hash identifies the accompanying decoder, independently of the earlier capture revision."
+  },
+  "platform": {
+    "jdkVersion": "25.0.5+8-LTS",
+    "jvmArguments": [],
+    "kernelVersion": "6.18.64",
+    "operatingSystem": "Linux",
+    "architecture": "amd64",
+    "availableProcessors": null,
+    "storageDescription": null,
+    "otherWorkload": "Shared development runtime; other development work was not isolated. This capture is not an overhead measurement.",
+    "jvmArgumentsRecorded": false
+  },
+  "dataset": {
+    "identity": "LmdbAdjacencyBuildStoreJfrTest.storeConstructionReplayAndPublicationShareOneAttempt",
+    "inputHashAlgorithm": "SHA-256",
+    "inputHash": "2201e0742f6e06703ddaa18a01f6f7d007d1a0ccaad729bfd5fb9bc3a9f770fd",
+    "inputStatements": 4096,
+    "includesInferredStatements": false,
+    "includesNamedContexts": true,
+    "selectedCoverage": "EXPLICIT",
+    "canonicalOutputHashAlgorithm": "SHA-256",
+    "canonicalOutputHash": null,
+    "canonicalOutputDefinition": null,
+    "lmdbIndexes": [
+      {
+        "order": "spoc",
+        "sizeBytes": null
+      },
+      {
+        "order": "posc",
+        "sizeBytes": null
+      }
+    ],
+    "inputHashDefinition": "SHA-256 of the deterministic fixture statement set serialized as UTF-8 N-Quads, LF line terminators, one terminal newline, lines sorted by Unicode/ASCII lexical order. Subject index is i/8, object index is i, fixed predicate, and odd i has the fixed named context, for i=0..4095. See the fixture source for the exact urn:observability-fixture IRIs.",
+    "namedContextStatements": 2048,
+    "correctnessChecks": [
+      "Repository statement count equals 4096.",
+      "Named context count equals 2048.",
+      "Full fixed-predicate query returns 4096 statements.",
+      "Both explicit plane ends report 4096 source cursor visits.",
+      "Published terminal reports 8192 source cursor visits and candidateBuilt=true."
+    ],
+    "canonicalOutputHashRecorded": false
+  },
+  "build": {
+    "repositoryLabel": "repo-42c837eb938488df034177ae4fe300fa",
+    "buildIds": [
+      1
+    ],
+    "configuredReaders": 8,
+    "pinnedReaders": null,
+    "admittedWorkers": 8,
+    "heapMaximumBytes": null,
+    "adjacencyBudgetBytes": 536870912,
+    "projectionMode": null,
+    "adjacencyAccountBytesAfterBuild": 61648,
+    "adjacencyAccountBytesAfterTeardown": null,
+    "elapsedNanos": 108185803,
+    "allocationBytes": null,
+    "outcome": "PUBLISHED",
+    "directAdjacencyMode": "PREFER",
+    "tripleDbSizeBytes": 67108864,
+    "valueDbSizeBytes": 67108864,
+    "forceSync": false,
+    "claimedRanges": 17,
+    "completedRanges": 17,
+    "snapshotRevisionKnown": true,
+    "snapshotRevision": 0,
+    "activeAttemptsAfterShutdown": 0,
+    "measurementScope": "Actual store construction, replay and publication in a functional integration test. JFR initialization and fixture loading are outside the reported build elapsed time."
+  },
+  "pressure": {
+    "processIoSource": "/proc/self/io:read_bytes",
+    "processIoAvailability": "NOT_SAMPLED",
+    "cgroupVersion": null,
+    "cgroupScopeIds": [],
+    "cgroupResolutionStatus": "NOT_SAMPLED",
+    "memoryEventsScope": "UNKNOWN",
+    "localMemoryHighBytes": null,
+    "localMemoryHighUnlimited": null,
+    "localMemoryMaxBytes": null,
+    "localMemoryMaxUnlimited": null,
+    "ancestorVisibility": "UNKNOWN",
+    "effectiveMemoryHeadroomBytes": null,
+    "deviceIoAvailable": false,
+    "dedicatedCgroupBeforeJvmStartup": null,
+    "samplingNote": "All pressure events were enabled, but the 108 ms build completed before the first periodic acquisition. No pressure availability, consumption, limits, or headroom can be inferred."
+  },
+  "cache": {
+    "condition": "UNCONTROLLED",
+    "method": "The deterministic fixture was loaded and shut down immediately before the recording and store reopen.",
+    "evidence": "The fixture source defines the sequence. No cache eviction, filesystem residency measurement or cold-cache guarantee was used."
+  },
+  "recording": {
+    "settingsFile": null,
+    "settingsSha256": null,
+    "retentionRequested": "test-duration",
+    "wholeBuildCoverageVerified": true,
+    "maximumAge": null,
+    "maximumSizeBytes": null,
+    "file": "store-publication.jfr",
+    "sha256": "e2333fb69629de07cebd909f89af3c3dfee204785c7ecb2ceef36a540d1e74f0",
+    "sizeBytes": 133993,
+    "customEventCounts": {
+      "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 15,
+      "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 41,
+      "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0
+    },
+    "infoLogFile": null,
+    "decoderCoverageFile": "decoded/coverage.json",
+    "settingsMethod": "Programmatic Recording in LmdbAdjacencyBuildStoreJfrTest; all three custom event types enabled, SlowWork threshold zero, annotation-default stackTrace=false, no ordinary JVM event configuration.",
+    "wholeBuildCoverageEvidence": "Recording starts before the store is opened and stops after shutdown joins its owner. Retained samples include WAITING_ADMISSION, source opening, preparation, both explicit plane baselines/ends, finalization, replay, candidate-ready, publishing, and the sole PUBLISHED terminal."
+  },
+  "comparison": {
+    "mode": "functional-publication-capture",
+    "pairId": null,
+    "orderWithinPair": null,
+    "matchedControlRunId": null,
+    "ordinaryJfrSettingsMatch": null,
+    "benchmarkLimitations": [
+      "One small functional build; no paired control or statistical overhead comparison.",
+      "The build completed before the one-second pressure/sample cadence and ten-second INFO cadence.",
+      "SlowWork threshold is zero to check every coarse boundary; this differs from the operator preset.",
+      "Canonical output content hash, allocation bytes, maximum heap, pinned-reader details, and final memory-account release were not retained by this fixture.",
+      "CSV rows preserve RecordingFile thread-buffer order. Derived count windows use producer sampleSequence order and actual observation times."
+    ]
+  }
+}
