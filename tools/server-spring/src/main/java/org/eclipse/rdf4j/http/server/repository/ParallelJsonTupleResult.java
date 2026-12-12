@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.http.server.repository;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
@@ -22,6 +23,9 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.DoubleSupplier;
+import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -33,6 +37,8 @@ import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.sparqljson.CompactJsonBatch;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
+
+import com.sun.management.OperatingSystemMXBean;
 
 /** Ordered worker batches for the HTTP compact SPARQL JSON writer. */
 final class ParallelJsonTupleResult {
@@ -51,29 +57,35 @@ final class ParallelJsonTupleResult {
 	}
 
 	static void report(TupleQueryResult result, TupleQueryResultWriter writer) {
+		report(result, writer, () -> Runtime.getRuntime().availableProcessors(), SystemCpuLoad::sample);
+	}
+
+	static void report(TupleQueryResult result, TupleQueryResultWriter writer, IntSupplier availableProcessors,
+			DoubleSupplier cpuLoad) {
 		if (writer.getClass() != SPARQLResultsJSONWriter.class) {
 			QueryResults.report(result, writer);
 			return;
 		}
 		boolean automatic = "auto".equals(System.getProperty(WORKERS_PROPERTY, "auto"));
 		int workers = automatic ? MAX_WORKERS : Integer.getInteger(WORKERS_PROPERTY, 0);
+		int processors = automatic ? availableProcessors.getAsInt() : 0;
 		var json = (SPARQLResultsJSONWriter) writer;
-		if ((automatic && Runtime.getRuntime().availableProcessors() < AUTO_MIN_PROCESSORS)
+		if ((automatic && processors < AUTO_MIN_PROCESSORS)
 				|| (workers != 2 && workers != MAX_WORKERS) || !json.enableCompactBatches()) {
 			QueryResults.report(result, writer);
 			return;
 		}
-		report(result, json, workers, automatic);
+		report(result, json, workers, automatic, processors, cpuLoad);
 	}
 
 	private static void report(TupleQueryResult result, SPARQLResultsJSONWriter writer, int workers,
-			boolean automatic) {
+			boolean automatic, int processors, DoubleSupplier cpuLoad) {
 		try (result) {
 			List<String> names = result.getBindingNames();
 			writer.startQueryResult(names);
 			// At least one serial row establishes the array separator state for appending batches.
 			int prefixRows = automatic ? AUTO_PREFIX_ROWS : 1;
-			int literalSamples = writeSerialPrefix(result, writer, prefixRows);
+			int literalSamples = writeSerialPrefix(result, writer, prefixRows, automatic ? cpuLoad : null);
 			if (literalSamples >= 0 && result.hasNext()) {
 				boolean eligible = !automatic || (literalSamples >= AUTO_MIN_LITERAL_SAMPLES
 						&& writer.getCompactPrefixBytes() >= AUTO_PREFIX_BYTES);
@@ -81,6 +93,7 @@ final class ParallelJsonTupleResult {
 						&& names.size() <= MAX_COLUMNS
 						&& names.stream().allMatch(name -> name != null && name.length() <= MAX_COLUMN_LENGTH)
 						&& names.stream().distinct().count() == names.size()
+						&& (!automatic || hasCpuHeadroom(processors, workers, cpuLoad.getAsDouble()))
 						&& Pool.ADMISSION.tryAcquire(workers)) {
 					try {
 						writeBatches(result, writer, List.copyOf(names), workers);
@@ -95,8 +108,13 @@ final class ParallelJsonTupleResult {
 		writer.endQueryResult();
 	}
 
+	private static boolean hasCpuHeadroom(int processors, int workers, double cpuLoad) {
+		return cpuLoad >= 0.0 && cpuLoad <= 1.0 - (double) workers / processors;
+	}
+
 	// Return -1 for results that end before the prefix has been written.
-	private static int writeSerialPrefix(TupleQueryResult result, SPARQLResultsJSONWriter writer, int limit) {
+	private static int writeSerialPrefix(TupleQueryResult result, SPARQLResultsJSONWriter writer, int limit,
+			DoubleSupplier cpuLoad) {
 		int literalSamples = 0;
 		for (int rows = 1; rows <= limit; rows++) {
 			if (!result.hasNext()) {
@@ -104,12 +122,63 @@ final class ParallelJsonTupleResult {
 			}
 			BindingSet row = result.next();
 			// Inspect one row per batch on the query thread without looking ahead.
-			if (rows % BATCH_ROWS == 0 && hasLiteral(row)) {
-				literalSamples++;
+			if (rows % BATCH_ROWS == 0) {
+				if (hasLiteral(row)) {
+					literalSamples++;
+				}
+				if (cpuLoad != null && rows >= AUTO_PREFIX_ROWS / 2 && literalSamples > 0) {
+					// Establish a recent baseline while streaming a promising response.
+					cpuLoad.getAsDouble();
+					cpuLoad = null;
+				}
 			}
 			writer.handleSolution(row);
 		}
 		return literalSamples;
+	}
+
+	private static final class SystemCpuLoad {
+		private static final CpuLoadSamples SAMPLES = new CpuLoadSamples(systemProbe(), System::nanoTime);
+
+		private static DoubleSupplier systemProbe() {
+			if (ManagementFactory.getOperatingSystemMXBean() instanceof OperatingSystemMXBean operatingSystem) {
+				return operatingSystem::getCpuLoad;
+			}
+			return () -> -1.0;
+		}
+
+		private static double sample() {
+			return SAMPLES.sample();
+		}
+	}
+
+	static final class CpuLoadSamples {
+		private static final long MIN_INTERVAL = TimeUnit.MILLISECONDS.toNanos(20);
+		private static final long MAX_INTERVAL = TimeUnit.SECONDS.toNanos(1);
+
+		private final DoubleSupplier probe;
+		private final LongSupplier nanoTime;
+		private boolean sampled;
+		private long sampledAt;
+		private double load = -1.0;
+
+		CpuLoadSamples(DoubleSupplier probe, LongSupplier nanoTime) {
+			this.probe = probe;
+			this.nanoTime = nanoTime;
+		}
+
+		synchronized double sample() {
+			long now = nanoTime.getAsLong();
+			long interval = now - sampledAt;
+			if (!sampled || interval >= MIN_INTERVAL) {
+				double measured = probe.getAsDouble();
+				// A cold or long-idle probe only establishes a baseline. Overlapping requests reuse the recent sample.
+				load = sampled && interval <= MAX_INTERVAL ? measured : -1.0;
+				sampledAt = now;
+				sampled = true;
+			}
+			return load;
+		}
 	}
 
 	private static boolean hasLiteral(BindingSet row) {

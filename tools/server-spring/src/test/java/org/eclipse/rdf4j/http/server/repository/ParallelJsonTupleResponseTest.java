@@ -27,6 +27,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.DoubleSupplier;
+import java.util.function.IntSupplier;
 import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -64,11 +67,7 @@ class ParallelJsonTupleResponseTest {
 	@Test
 	void startsWorkersOnlyAfterStreamingALargePrefixByDefault() throws Exception {
 		var rows = new ReusedRows(69_633, "a".repeat(100), -1);
-		if (Runtime.getRuntime().availableProcessors() >= 8) {
-			assertOrderedResponse(null, rows, 66_560, 66_560);
-		} else {
-			assertSerialResponse(null, rows);
-		}
+		assertOrderedResponse(null, rows, 66_560, 66_560);
 	}
 
 	@Test
@@ -81,18 +80,69 @@ class ParallelJsonTupleResponseTest {
 		assertSerialResponse("invalid", new ReusedRows(69_633, "a".repeat(100), -1));
 	}
 
+	@ParameterizedTest
+	@ValueSource(doubles = { 0.751, 1.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY })
+	void keepsLargeLiteralResponseSerialWhenCpuHasNoHeadroom(double loadAtAdmission) {
+		var rows = new ReusedRows(69_633, "a".repeat(100), -1);
+		var samples = new AtomicInteger();
+		assertSerialResponse(null, rows, () -> 16, () -> {
+			int sample = samples.incrementAndGet();
+			assertThat(rows.read.get()).isEqualTo(sample == 1 ? 32_768 : 65_536);
+			return sample == 1 ? 0.0 : loadAtAdmission;
+		});
+		assertThat(samples.get()).isEqualTo(2);
+	}
+
+	@Test
+	void smallResponsesAndJvmsBelowTheProcessorMinimumSkipCpuSampling() {
+		DoubleSupplier unexpectedProbe = () -> {
+			throw new AssertionError("CPU sampling should not run");
+		};
+		assertSerialResponse(null, new ReusedRows(1_000, "a".repeat(100), -1), () -> 16, unexpectedProbe);
+		assertSerialResponse(null, new ReusedRows(69_633, "a".repeat(100), -1), () -> 7, unexpectedProbe);
+	}
+
+	@Test
+	void systemCpuSamplingUsesARecentObservationWindow() {
+		var time = new AtomicLong();
+		var reads = new AtomicInteger();
+		double[] measuredLoads = { 0.0, 0.95, 0.0, 0.25 };
+		var samples = new ParallelJsonTupleResult.CpuLoadSamples(() -> measuredLoads[reads.getAndIncrement()],
+				time::get);
+
+		assertThat(samples.sample()).isNegative();
+		time.addAndGet(TimeUnit.MILLISECONDS.toNanos(1));
+		assertThat(samples.sample()).isNegative();
+		time.addAndGet(TimeUnit.MILLISECONDS.toNanos(30));
+		assertThat(samples.sample()).isEqualTo(0.95);
+		assertThat(samples.sample()).isEqualTo(0.95);
+		assertThat(reads.get()).isEqualTo(2);
+
+		time.addAndGet(TimeUnit.SECONDS.toNanos(2));
+		assertThat(samples.sample()).isNegative();
+		time.addAndGet(TimeUnit.MILLISECONDS.toNanos(30));
+		assertThat(samples.sample()).isEqualTo(0.25);
+		assertThat(reads.get()).isEqualTo(4);
+	}
+
 	@Test
 	void keepsLargeIdentifierOnlyResponsesSerialByDefault() {
 		assertSerialResponse(null, new ReusedRows(69_633, "a".repeat(100), -1, true));
 	}
 
 	private static void assertSerialResponse(String workers, ReusedRows rows) {
+		assertSerialResponse(workers, rows, () -> 16, () -> 0.25);
+	}
+
+	private static void assertSerialResponse(String workers, ReusedRows rows, IntSupplier availableProcessors,
+			DoubleSupplier cpuLoad) {
 		String previous = System.getProperty(WORKERS);
 		restoreWorkers(workers);
 		try {
 			var response = new SlowResponse();
 			response.release.countDown();
-			ParallelJsonTupleResult.report(rows, writer(response.getOutputStream(), true, false, false));
+			ParallelJsonTupleResult.report(rows, writer(response.getOutputStream(), true, false, false),
+					availableProcessors, cpuLoad);
 			assertThat(response.largestWrite.get()).isPositive().isLessThan(16 * 1024);
 			assertThat(rows.read.get()).isEqualTo(rows.size);
 			assertThat(rows.closes.get()).isEqualTo(1);
@@ -246,7 +296,8 @@ class ParallelJsonTupleResponseTest {
 				}
 				var other = automatic ? new ReusedRows(69_633, "a".repeat(100), -1)
 						: new ReusedRows(SIZE, "", -1);
-				ParallelJsonTupleResult.report(other, writer(fallback.getOutputStream(), true, false, false));
+				ParallelJsonTupleResult.report(other, writer(fallback.getOutputStream(), true, false, false),
+						() -> 16, () -> 0.25);
 				assertThat(fallback.largestWrite.get()).isLessThan(16 * 1024);
 				assertThat(other.read.get()).isEqualTo(other.size);
 				assertThat(other.closes.get()).isEqualTo(1);
@@ -318,9 +369,14 @@ class ParallelJsonTupleResponseTest {
 		restoreWorkers(workers == null ? null : workers.toString());
 		try (var executor = Executors.newSingleThreadExecutor()) {
 			var render = executor.submit(() -> {
-				TupleQueryResultView.getInstance()
-						.render(Map.of(QueryResultView.FACTORY_KEY, new SPARQLResultsJSONWriterFactory(),
-								QueryResultView.QUERY_RESULT_KEY, rows), new MockHttpServletRequest(), response);
+				if (workers == null) {
+					ParallelJsonTupleResult.report(rows, writer(response.getOutputStream(), true, false, false),
+							() -> 16, () -> 0.75);
+				} else {
+					TupleQueryResultView.getInstance()
+							.render(Map.of(QueryResultView.FACTORY_KEY, new SPARQLResultsJSONWriterFactory(),
+									QueryResultView.QUERY_RESULT_KEY, rows), new MockHttpServletRequest(), response);
+				}
 				return null;
 			});
 			try {
