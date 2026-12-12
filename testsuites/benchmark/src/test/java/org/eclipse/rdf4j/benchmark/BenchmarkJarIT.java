@@ -62,12 +62,15 @@ class BenchmarkJarIT {
 		Path target = Files.createDirectories(repository.resolve("benchmark-module/target"));
 		Path thinJar = target.resolve("rdf4j-benchmark-6.2.0-SNAPSHOT.jar");
 		Path executableJar = target.resolve("rdf4j-benchmark.jar");
-		writeJar(thinJar, null);
+		writeJar(thinJar, "example.CustomMain");
 		writeJar(executableJar, "org.openjdk.jmh.Main");
 
 		String command = run(repository, List.of("bash", wrapper.toString(), "--no-build", "--dry-run", "--module",
 				"benchmark-module", "--class", JSON_WRITER_BENCHMARK, "--method", "serialize"));
 		assertTrue(command.contains("/benchmark-module/target/" + executableJar.getFileName()), command);
+		String custom = run(repository, List.of("bash", wrapper.toString(), "--no-build", "--dry-run", "--module",
+				"benchmark-module", "--main-class", "example.CustomMain"));
+		assertTrue(custom.contains("/benchmark-module/target/" + thinJar.getFileName()), custom);
 	}
 
 	private static void writeJar(Path path, String mainClass) throws Exception {

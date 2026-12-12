@@ -517,6 +517,15 @@ is_jmh_jar() {
                 END { attribute(); exit main != "org.openjdk.jmh.Main" }'
 }
 
+contains_class_entry() {
+        if command -v unzip >/dev/null 2>&1; then
+                unzip -p "$1" "$2" >/dev/null 2>&1
+        else
+                jar --list --file "$1" "$2" 2>/dev/null \
+                        | awk -v entry="$2" '$0 == entry { found = 1 } END { exit !found }'
+        fi
+}
+
 find_benchmark_jar() {
         local module_path="$1"
         local require_existing="$2"
@@ -528,6 +537,19 @@ find_benchmark_jar() {
                 candidates+=("${jar}")
         done < <(find "${target_dir}" -maxdepth 2 -type f \( -name '*jmh*.jar' -o -name '*benchmark*.jar' \) 2>/dev/null | sort)
         if [[ ${#candidates[@]} -gt 0 ]]; then
+                if [[ -n "${main_class}" ]]; then
+                        local entry="${main_class//.//}.class"
+                        local -a matching=()
+                        for jar in "${candidates[@]}"; do
+                                if [[ "${jar##*/}" != original-* ]] && contains_class_entry "${jar}" "${entry}"; then
+                                        matching+=("${jar}")
+                                fi
+                        done
+                        # A main can also come from the manifest Class-Path. Keep the ordinary fallback in that case.
+                        if [[ ${#matching[@]} -gt 0 ]]; then
+                                candidates=("${matching[@]}")
+                        fi
+                fi
                 for jar in "${candidates[@]}"; do
                         if [[ "${jar##*/}" == original-* ]]; then
                                 continue
