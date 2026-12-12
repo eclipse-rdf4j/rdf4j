@@ -352,7 +352,7 @@ final class LmdbNativeParallelKernelAggregate {
 						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
 						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)
 				&& SlotPlan.encounterOrderReplaySafe(arg);
-		boolean unionRoot = composedForced
+		boolean unionRoot = !orderedReplay && (composedForced || quotedReservation != null)
 				&& LmdbNativeComposedKernelPartitions.isLeadingUnion(lowered.kernel.pipeline);
 		int graphSite = composedForced
 				? LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings)
@@ -501,10 +501,20 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 		OrderedInput orderedInput = orderedReplay ? new OrderedInput(aggregate, layout) : null;
 		boolean canComplete = orderedInput == null && supportsCompletedRanges(layout);
-		List<UnionWindow> unionWindows = unionRoot && canComplete
-				? LmdbNativeComposedKernelPartitions.groupWindows(lowered.kernel, aggregate.groupCols, row.source,
-						queryViews, desiredWorkers)
-				: List.of();
+		List<UnionWindow> unionWindows = List.of();
+		if (unionRoot && !composedForced) {
+			var work = LmdbNativeComposedKernelPartitions.unionWork(lowered, arg, row, desiredWorkers);
+			if (!canComplete || work == null) {
+				return debugDecline(explainTarget, "union-work-unproven");
+			}
+			unionWindows = LmdbNativeComposedKernelPartitions.groupWindows(work.indexes(), queryViews, desiredWorkers);
+			if (!work.balanced(unionWindows, queryViews, desiredWorkers, row.cancellation)) {
+				return debugDecline(explainTarget, "union-work-unbalanced");
+			}
+		} else if (unionRoot && canComplete) {
+			unionWindows = LmdbNativeComposedKernelPartitions.groupWindows(lowered.kernel, aggregate.groupCols,
+					row.source, queryViews, desiredWorkers);
+		}
 		boolean completeRanges = !unionWindows.isEmpty() || canComplete
 				&& ownsCompletePackedRanges(lowered.kernel.pipeline, aggregate, layout, rootProducer, rootAdjacency,
 						partitionPlan, rootDomain, domains, row, emitter);

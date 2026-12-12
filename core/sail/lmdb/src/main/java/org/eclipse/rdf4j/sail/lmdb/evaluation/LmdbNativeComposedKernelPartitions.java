@@ -15,26 +15,34 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.PlanRows;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ScanQuad;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 
 /** Work owned by a composed root and consumed by either parallel IR terminal. */
 final class LmdbNativeComposedKernelPartitions {
+	private static final int WINDOWS_PER_WORKER = 4;
+
 	private LmdbNativeComposedKernelPartitions() {
 	}
 
@@ -291,13 +299,16 @@ final class LmdbNativeComposedKernelPartitions {
 		}
 	}
 
-	static List<UnionWindow> groupWindows(Kernel kernel, int[] groupCols, NativeLmdbQuerySource source,
-			NativeLmdbQuerySource.NativeAdjacency[] views, int workers) {
+	private record GroupDrivers(int[] indexes, List<List<Node>> arms) {
+	}
+
+	private static GroupDrivers groupDrivers(Kernel kernel, int[] groupCols, NativeLmdbQuerySource source) {
 		while (source instanceof SyntheticValueSource synthetic) {
 			source = synthetic.delegate;
 		}
-		if (!source.hasCanonicalIds() || groupCols.length == 0 || kernel.orderedInputsRequired) {
-			return List.of();
+		if (source == null || !source.hasCanonicalIds() || groupCols.length == 0 || kernel.orderedInputsRequired
+				|| !isLeadingUnion(kernel.pipeline)) {
+			return null;
 		}
 		List<List<Node>> arms = new ArrayList<>();
 		collectArms(kernel.pipeline, arms);
@@ -308,38 +319,256 @@ final class LmdbNativeComposedKernelPartitions {
 		var drivers = new BitSet();
 		for (var arm : arms) {
 			if (arm.isEmpty() || !(arm.getFirst() instanceof EnumerateAdjKeys root) || root.wildcard
-					|| containsHashBuild(arm) || !views[root.adjacency].supportsKeyEnumeration()) {
-				return List.of();
+					|| containsHashBuild(arm)) {
+				return null;
 			}
 			groupedKeys.and(LmdbNativeKernelPartitions.preservedKeyColumns(arm, root, root.keyCol));
 			if (groupedKeys.isEmpty()) {
-				return List.of();
+				return null;
 			}
 			drivers.set(root.adjacency);
 		}
 		int[] indexes = drivers.stream().toArray();
-		var widest = views[indexes[0]];
 		for (int index : indexes) {
 			for (var arm : arms) {
 				if (LmdbNativeKernelPartitions.enumeratesAdjacencyElsewhere(arm, arm.getFirst(), index)) {
-					return List.of();
+					return null;
 				}
 			}
-			if (views[index].keyCount() > widest.keyCount()) {
-				widest = views[index];
+		}
+		return new GroupDrivers(indexes, arms);
+	}
+
+	private record FanOut(int adjacency, boolean optional) {
+	}
+
+	/** A keyed run supplies the counted terms, either directly or through a probe using the group key. */
+	private record DistinctRun(int driver, int values, List<FanOut> joins) {
+		double visits(NativeAdjacency[] views, long key, NativeCancellationToken cancellation) {
+			var terms = views[values];
+			long handle = terms.find(key);
+			if (handle <= 0) {
+				return handle == NativeAdjacency.NOT_FOUND ? 0 : Double.NaN;
+			}
+			long counted = terms.size(handle);
+			if (driver == values) {
+				return counted;
+			}
+			var root = views[driver];
+			long run = root.find(key);
+			if (run <= 0) {
+				return Double.NaN;
+			}
+			long size = root.size(run);
+			if (joins.isEmpty()) {
+				return counted * (double) size;
+			}
+			// Independent probes of the same neighbor multiply its contribution, including the
+			// single unmatched row retained by a left join.
+			double matches = 0;
+			for (long i = 0; i < size; i++) {
+				cancellation.check();
+				long neighbor = root.neighborAt(run, i);
+				double copies = 1;
+				for (var join : joins) {
+					var view = views[join.adjacency];
+					long lookup = view.find(neighbor);
+					if (lookup == NativeAdjacency.NOT_COVERED) {
+						return Double.NaN;
+					}
+					long degree = lookup > 0 ? view.size(lookup) : 0;
+					copies *= join.optional ? Math.max(1, degree) : degree;
+				}
+				matches += copies;
+			}
+			return counted * matches;
+		}
+	}
+
+	record UnionWork(LmdbNativeStaticPrior.ParallelShape shape, int[] indexes, List<DistinctRun> runs) {
+		// The metadata quote cannot see keys concentrated in a single interval or two unrelated domains
+		// with no matching keys. Check run sizes on the bound views before starting any worker.
+		boolean balanced(List<UnionWindow> windows, NativeAdjacency[] views, int workers,
+				NativeCancellationToken cancellation) {
+			if (windows.size() < workers) {
+				return false;
+			}
+			double[] work = new double[windows.size()];
+			for (var run : runs) {
+				var driver = views[run.driver];
+				int window = 0;
+				long count = driver.keyCount();
+				for (long ordinal = 0; ordinal < count; ordinal++) {
+					cancellation.check();
+					long key = driver.keyAt(ordinal);
+					while (windows.get(window).upper != null
+							&& Long.compareUnsigned(key, windows.get(window).upper) >= 0) {
+						window++;
+					}
+					double visits = run.visits(views, key, cancellation);
+					if (!Double.isFinite(visits)) {
+						return false;
+					}
+					work[window] += visits;
+				}
+			}
+			double total = Arrays.stream(work).sum();
+			return total >= minimumVisits(workers)
+					&& Arrays.stream(work).max().orElseThrow()
+							* LmdbNativeStaticPrior.parallelSpeedup(shape, workers) <= total;
+		}
+	}
+
+	private static double minimumVisits(int workers) {
+		// Each interval starts a fresh kernel and group store. Leave the selector's required margin
+		// above the per-window floor as well as checking the price against all serial alternatives.
+		return WINDOWS_PER_WORKER * workers * LmdbNativeStaticPrior.PARALLEL_ROWS_PER_WORKER_FLOOR
+				/ LmdbNativeStaticPrior.requiredParallelFraction(workers);
+	}
+
+	/** Price only the work for which the worker owns the entire DISTINCT set. No cursors open during planning. */
+	static UnionWork unionWork(LmdbNativeKernelLowering.Lowered lowered, SlotPlan input, RowState row, int workers) {
+		if (!(lowered.kernel.terminal instanceof Aggregate aggregate) || aggregate.groupCols.length != 1
+				|| !SlotPlan.encounterOrderReplaySafe(input)) {
+			return null;
+		}
+		int distinct = -1;
+		for (var output : aggregate.outputs) {
+			if (!output.isCountKind() || output.orderedDomain >= 0) {
+				return null;
+			}
+			if (output.kind == LmdbNativeKernelIr.AGG_COUNT_DISTINCT) {
+				if (distinct >= 0 && distinct != output.col) {
+					return null;
+				}
+				distinct = output.col;
 			}
 		}
-		long count = widest.keyCount();
-		if (count < 2) {
+		var drivers = distinct < 0 ? null : groupDrivers(lowered.kernel, aggregate.groupCols, row.source);
+		if (drivers == null) {
+			return null;
+		}
+		double keys = 0;
+		double lookups = 0;
+		double memberships = 0;
+		var countedPredicates = new HashSet<Long>();
+		List<DistinctRun> runs = new ArrayList<>();
+		for (var arm : drivers.arms) {
+			var root = (EnumerateAdjKeys) arm.getFirst();
+			var run = distinctRun(arm, root, distinct);
+			if (run == null) {
+				return null;
+			}
+			var driver = lowered.bindings.adjacencies[root.adjacency];
+			var counted = lowered.bindings.adjacencies[run.values];
+			long groups = row.source.adjacencyKeyDomainCardinality(driver.predicate, driver.bySubject).orElse(0);
+			if (groups < workers) {
+				return null;
+			}
+			keys += groups;
+			lookups += run.driver == run.values ? groups : 2D * groups;
+			if (!run.joins.isEmpty()) {
+				long neighbors = row.source.exactPredicateCount(driver.predicate).orElse(0);
+				if (neighbors <= 0) {
+					return null;
+				}
+				lookups += (double) neighbors * run.joins.size();
+			}
+			// Repeated branches still visit every row, but cannot be credited with independent DISTINCT state.
+			if (countedPredicates.add(counted.predicate)) {
+				long entries = row.source.exactPredicateCount(counted.predicate).orElse(0);
+				if (entries <= 0) {
+					return null;
+				}
+				memberships += entries;
+			}
+			runs.add(run);
+		}
+		double visits = LmdbNativeWork.rowsOut(input, row, row.boundMask());
+		if (!Double.isFinite(visits) || visits < minimumVisits(workers)
+				|| memberships < workers * LmdbNativeStaticPrior.PARALLEL_ROWS_PER_WORKER_FLOOR) {
+			return null;
+		}
+		return new UnionWork(new LmdbNativeStaticPrior.ParallelShape(true, memberships, true, keys, visits, lookups),
+				drivers.indexes, runs);
+	}
+
+	private static DistinctRun distinctRun(List<Node> arm, EnumerateAdjKeys root, int distinct) {
+		if (root.ctxActive()) {
+			return null;
+		}
+		int values = root.valueCol == distinct ? root.adjacency : -1;
+		List<FanOut> joins = new ArrayList<>();
+		for (int i = 1; i < arm.size(); i++) {
+			var node = arm.get(i);
+			if (node instanceof Probe probe && !probe.ctxActive() && probe.key.kind == Operand.COL) {
+				if (probe.key.index == root.keyCol && probe.valueCol == distinct && values < 0) {
+					values = probe.adjacency;
+				} else if (probe.key.index == root.valueCol) {
+					joins.add(new FanOut(probe.adjacency, false));
+				} else {
+					return null;
+				}
+			} else if (node instanceof LeftProbe left && left.key.kind == Operand.COL
+					&& left.key.index == root.valueCol) {
+				joins.add(new FanOut(left.adjacency, true));
+			} else {
+				return null;
+			}
+		}
+		return values < 0 || values == root.adjacency && !joins.isEmpty()
+				? null
+				: new DistinctRun(root.adjacency, values, joins);
+	}
+
+	static List<UnionWindow> groupWindows(Kernel kernel, int[] groupCols, NativeLmdbQuerySource source,
+			NativeLmdbQuerySource.NativeAdjacency[] views, int workers) {
+		var drivers = groupDrivers(kernel, groupCols, source);
+		if (drivers == null) {
 			return List.of();
 		}
+		return groupWindows(drivers.indexes, views, workers);
+	}
+
+	static List<UnionWindow> groupWindows(int[] indexes, NativeLmdbQuerySource.NativeAdjacency[] views, int workers) {
+		// A narrow arm can own most of the work and lie entirely outside another arm's key space.
+		// Sample each driver independently, then take quantiles of the pooled samples. Keep repeated
+		// keys as weights until the final cut so coincident domains retain the same window sizes.
+		int samples = 0;
+		for (int index : indexes) {
+			if (!views[index].supportsKeyEnumeration()) {
+				return List.of();
+			}
+			samples = Math.addExact(samples, Math.toIntExact(
+					LmdbNativeKernelPartitions.rangeCount(views[index].keyCount(), workers, WINDOWS_PER_WORKER)));
+		}
+		long[] keys = new long[samples];
+		int next = 0;
+		for (int index : indexes) {
+			var view = views[index];
+			for (var range : LmdbNativeKernelPartitions.ranges(view.keyCount(), workers, WINDOWS_PER_WORKER)) {
+				// Adjacency IDs are ordered unsigned.
+				keys[next++] = view.keyAt(range[0]) ^ Long.MIN_VALUE;
+			}
+		}
+		Arrays.sort(keys);
 		List<UnionWindow> windows = new ArrayList<>();
 		Long lower = null;
-		for (var range : LmdbNativeKernelPartitions.ranges(count, workers, 4)) {
-			Long upper = range[1] == count ? null : widest.keyAt(range[1]);
-			windows.add(new UnionWindow(indexes, lower, upper));
-			lower = upper;
+		for (var range : LmdbNativeKernelPartitions.ranges(samples, workers, WINDOWS_PER_WORKER)) {
+			int cut = (int) range[1];
+			if (cut == samples || keys[cut] == keys[0]) {
+				continue;
+			}
+			long upper = keys[cut] ^ Long.MIN_VALUE;
+			if (lower == null || lower != upper) {
+				windows.add(new UnionWindow(indexes, lower, upper));
+				lower = upper;
+			}
 		}
+		if (windows.isEmpty()) {
+			return List.of();
+		}
+		windows.add(new UnionWindow(indexes, lower, null));
 		return windows;
 	}
 

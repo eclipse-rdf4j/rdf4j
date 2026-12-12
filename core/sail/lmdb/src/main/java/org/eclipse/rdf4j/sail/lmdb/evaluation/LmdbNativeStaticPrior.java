@@ -97,11 +97,15 @@ final class LmdbNativeStaticPrior {
 	}
 
 	/**
-	 * The shape of the work a parallel strategy splits: whether its root can be partitioned at all (a pattern or a join
-	 * chain can, a UNION, OPTIONAL or island root cannot), how many root rows the workers share, and for an aggregate
-	 * how many groups each partial table holds and how many rows it folds.
+	 * Describes the split, shared root rows and aggregate group and input sizes. A positive lookup count prices
+	 * checking complete group ownership and skew in place of merging partial tables.
 	 */
-	record ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut) {
+	record ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut,
+			double completeGroupLookups) {
+
+		ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut) {
+			this(partitionable, rootRows, aggregate, groups, rowsOut, 0D);
+		}
 
 		/** No shape known: the flat rule of {@link #measuredParallelSpeedup} applies. */
 		static final ParallelShape UNKNOWN = new ParallelShape(true, Double.NaN, false, Double.NaN, Double.NaN);
@@ -279,6 +283,11 @@ final class LmdbNativeStaticPrior {
 	static LmdbNativeCostVector parallelMerge(ParallelShape shape, int workers) {
 		if (shape == null || !shape.aggregate() || workers < 2) {
 			return LmdbNativeCostVector.zero();
+		}
+		if (shape.completeGroupLookups() > 0) {
+			return LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INDEX_SEEK, shape.completeGroupLookups())
+					.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
+							shape.groups()));
 		}
 		double groups = Double.isNaN(shape.groups()) ? shape.rowsOut() : shape.groups();
 		double perTable = Double.isNaN(shape.rowsOut()) ? groups : Math.min(groups, shape.rowsOut());

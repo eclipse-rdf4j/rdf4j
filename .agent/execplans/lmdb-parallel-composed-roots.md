@@ -26,8 +26,20 @@ The feature should also expose the next practical opportunities without making e
 - [x] Verify subquery input and group ownership.
 - [x] Benchmark each candidate against automatic execution.
 - [x] Recheck selection on merged PR head.
+- [x] Reproduce uneven work across disjoint arms.
+- [x] Balance intervals across all driving domains.
+- [x] Measure serial and parallel crossover points.
+- [x] Cover reverse keys and automatic admission.
+- [x] Verify automatic decisions under varied loads.
+- [x] Guard marginal wins and skewed groups.
+- [x] Recheck decisions across independent JVM runs.
+- [x] Prepare verified changes for draft PR.
 
 ## Surprises & Discoveries
+
+The widest-domain schedule put all buyer groups in one worker window. Pooling ordinal samples from every arm split both buyers and suppliers. The forced party report at 200,000 awards improved from 93.29 ms to 48.74 ms, against 253.45 ms serial. A second fork took 40.40 ms against 239.92 ms. A count without DISTINCT over the same input improved only slightly at that size and lost at 50,000. The direct party query originally enumerated awards, losing whole-group ownership despite an available reverse index.
+
+Testing the full pipeline exposed two false positives with the original work floor. At 100,000 awards the direct party report used eight workers for 200,000 aggregate updates, with 27.89 ms automatic against 26.40 ms serial. With four workers the 10,000-award join took 12.94 ms automatic versus 11.36 ms serial. Require the estimated work per window to clear the same safety margin as the overall parallel price. Verify the budget again against matching run sizes before opening workers.
 
 `LmdbNativePackedMorsels.split` already distributes leading UNION arms and retains the continuation of each arm. It deliberately splits only the left side of OPTIONAL. Its metadata counterpart is `partitionWork`. This is an existing coverage and performance control. The ordinary row dispatcher currently offers automatic packed rows for a direct `MultiJoinPlan`, so the packed implementation alone does not establish automatic root UNION coverage.
 
@@ -46,6 +58,12 @@ The first subquery implementation opens the original independent lexical boundar
 On the follow-up, the graph regression observed the worker constructing full statements from three term IDs solely to enumerate graph names. A separate regression showed the order-blind optimizer wrapper calling `getStatements` where it could have delegated the catalog. The bounded-subquery regression ran both outer parallel tiers with identical results and observed zero parallel inner row rounds. Verify the new admission and the original results together, since either observation by itself would miss a correctness or coverage failure.
 
 ## Decision Log
+
+2026-12-12. Offer automatic parallel execution for complete groups with one group key, COUNT outputs and a common DISTINCT input. Require canonical IDs, a preserved group key across all arms, exact size metadata and a known way to measure the matching runs. A simple arm can enumerate the grouping end of a fixed predicate using its reverse index. Keep the existing orientation choices inside joins. A nested SIP reader that enumerates a worker's driving adjacency invalidates ownership. A point lookup can still use the complete adjacency.
+
+2026-12-12. Charge the parallel quote for checking the runs and publishing completed groups. Use the existing worker floor for membership volume, counting repeated predicates once, and require enough total visits to amortize four windows per worker with the selector's margin. At eight workers this means at least 40,000 estimated memberships and 320,000 visits. At four it means 20,000 and 114,286. The price still competes with the other available plans. At execution, count matching visits again on the bound views, including fan-out from independent required and optional probes. Decline before starting workers when the largest window alone prevents the predicted speedup, when work is too small or when a needed lookup lacks coverage. This guards against both a dominant buyer and a single contact with 1,024 offices. The work estimate cannot guarantee a speedup under arbitrary cache pressure or scheduling.
+
+2026-12-12. Qualify automatic grouped UNION on the same procurement fixture. Interleave warmed serial, parallel and automatic queries in alternating order, compare each with generic evaluation, and count actual parallel rounds. Change the scheduler first. Use evidence from those forced runs to determine when a complete-group plan merits an automatic offer. Keep querying the exact same committed store for each measurement, and repeat the test across fresh JVMs. Test high output volume, low work and skew separately.
 
 2026-12-11. Start with unordered UNION because the existing packed split and the IR UNION lowering provide separate references for legal scope and coverage. Give each arm and its local ranges work under one query-wide worker budget. GRAPH and subqueries will extend this same producer contract with frame and boundary ownership.
 
@@ -136,7 +154,7 @@ After the PR merged changes from main at `43361f9219`, the comparisons were repe
 | 10,000 | UNION by award | 86.65 ms | 26.75 ms | 27.22 ms | 23.17 ms |
 | 10,000 | UNION by party | 21.18 ms | 24.53 ms | 23.17 ms | 23.72 ms |
 
-Every timed ranked query used two parallel IR rounds when forced. Both grouped queries used one. The planner used zero parallel IR rounds in every automatic sample. The crossover varied between runs for the larger party report, and automatic execution won all three comparisons at 10,000 awards. Automatic selection therefore keeps its existing choices. The merged-head verification passed 127 query-evaluation tests and 177 LMDB tests, including the ordered UNION sequence, distinct membership across arms and child worker participation at the query's full task limit.
+Every timed ranked query used two parallel IR rounds when forced. Both grouped queries used one. The planner used zero parallel IR rounds in every automatic sample. The crossover varied between runs for the larger party report, and automatic execution won all three comparisons at 10,000 awards. Automatic selection stayed unchanged at this stage. The merged-head verification passed 127 query-evaluation tests and 177 LMDB tests, including the ordered UNION sequence, distinct membership across arms and child worker participation at the query's full task limit.
 
 <details>
 <summary>Benchmark queries and execution settings</summary>
@@ -182,6 +200,55 @@ GROUP BY ?party
 ```
 
 </details>
+
+### Automatic grouped UNION selection
+
+The schedule takes bounded samples from every driving index, pools them in unsigned key order and chooses up to four intervals per worker. Repeated samples give overlapping keys their proper weight. The first and last intervals have open outer ends. A worker evaluates every arm for the same interval and owns all distinct terms in each group. These intervals establish no SPARQL sort order. The coordinator still applies global modifiers.
+
+For the 2026-12-12 qualification, use the procurement setup and queries above with Java 26 on Linux ARM64 in an eight-CPU container, a 1–5 GiB heap and the indicated worker and task limit. Alternate `irAggregate`, `irAggregateParallel` and automatic in a single JVM, reversing that order after each triple. Prepare each query afresh, consume all rows and hash the bindings. Use 12 warmups and 15 timed executions per route per JVM. Record the change in the parallel aggregate run counter around each invocation. Compare every measured row count, sum and XOR to the generic evaluator on the same committed store. The eight-worker reports in the first table each ran in two fresh JVMs, with the report order reversed on the second pass. Times are medians in milliseconds. The host was shared.
+
+The party report joins contacts and certificates as above. The direct report groups the two award predicates by party and counts distinct awards. The plain count omits COUNT(DISTINCT ?award) from the party report. The site report uses this query.
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?party (COUNT(*) AS ?evidence) (COUNT(DISTINCT ?award) AS ?contracts)
+WHERE {
+  { ?party pc:operatesSite ?site .
+    OPTIONAL { ?site pc:postalAddress ?address }
+    ?award pc:awardedTo ?party }
+  UNION
+  { ?party pc:procurementContact ?contact .
+    ?contact pc:email ?mail .
+    ?award pc:contractingAuthority ?party }
+}
+GROUP BY ?party
+```
+
+| Report | Awards | Serial | Parallel | Automatic | Automatic worker runs | Automatic faster than serial |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Party | 50,000 | 34.41 | 20.09 | 19.31 | 30/30 | 29/30 |
+| Site | 50,000 | 33.84 | 16.60 | 17.49 | 30/30 | 30/30 |
+| Party | 200,000 | 239.16 | 37.97 | 39.63 | 30/30 | 30/30 |
+| Direct | 200,000 | 179.35 | 29.01 | 26.96 | 30/30 | 30/30 |
+
+The forced parallel route beat serial in 117 of 120 paired evaluations. Automatic beat serial in 119 of 120. Each of the four reports showed a lower median for both parallel and automatic in each JVM. On the 50,000-award party report the automatic speedup was 2.05× in one JVM and 1.55× in the other.
+
+Each additional control ran in one JVM with the same warmup and measurement counts.
+
+| Workers | Report | Awards | Serial | Parallel | Automatic | Automatic worker runs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | Party | 10,000 | 11.33 | 12.58 | 10.96 | 0/15 |
+| 4 | Party | 50,000 | 39.42 | 25.74 | 24.34 | 15/15 |
+| 8 | Party | 10,000 | 13.47 | 14.28 | 13.48 | 0/15 |
+| 8 | Party | 25,000 | 22.29 | 16.03 | 18.29 | 0/15 |
+| 8 | Direct | 50,000 | 15.23 | 14.75 | 16.07 | 0/15 |
+| 8 | Direct | 100,000 | 24.73 | 14.40 | 24.94 | 0/15 |
+| 8 | Plain count | 50,000 | 11.74 | 10.87 | 9.44 | 0/15 |
+| 8 | By award | 50,000 | 50.84 | 54.37 | 52.59 | 0/15 |
+
+The 200,000-award report grouped by award exceeded the default 64 MiB group budget when forced parallel. Automatic execution completed all 15 default-budget samples without a parallel round, at a median of 736.52 ms. Changing the overall query allowance alone also left the forced route unavailable. A separate comparison with only `rdf4j.lmdb.nativeGroup.maxBytes=536870912` raised the group budget to 512 MiB for all three routes. Serial, forced parallel and automatic took 241.81, 208.85 and 236.53 ms respectively. The planner stayed serial. This test changes no production defaults.
+
+The selected Maven verification passed 375 tests in 14 classes, covering lowering, scheduling, selector costs, skew, memory, cancellation and group correctness. All 780 measured results on the final JAR matched the generic reference. The rule favors avoiding regressions near the crossover. For example, forced execution won on the 100,000-award direct report in the final run, but automatic parallel execution had lost in earlier testing. It is possible to miss a win or encounter a slower run on a different data distribution or host.
 
 ## Context and Orientation
 

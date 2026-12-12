@@ -15,9 +15,12 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -48,6 +51,12 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -465,6 +474,136 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(NativeSubqueryPlan.WORKER_BINDINGS.get())
 				.as("the actual workers must prepare the LATERAL lexical producer")
 				.isGreaterThan(subqueriesBefore);
+	}
+
+	@Test
+	void unionSplitsEveryDisjointDriverWithoutDuplicatingGroups() {
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var union = new Union(List.of(List.of(new EnumerateAdjKeys(0, 0, 1)),
+				List.of(new EnumerateAdjKeys(1, 0, 1)), List.of(new EnumerateAdjKeys(2, 0, 1))));
+		var kernel = new Kernel(2, List.of(union), new Emit(new int[] { 0 }, false, OutputMods.none()));
+		NativeAdjacency[] views = { domain(1, 400), domain(1000, 80), domain(Long.MIN_VALUE, 80) };
+		var windows = LmdbNativeComposedKernelPartitions.groupWindows(kernel, new int[] { 0 }, source, views, 4);
+		assertThat(windows.size()).isBetween(4, 16);
+		for (var view : views) {
+			long previous = 0;
+			int nonEmpty = 0;
+			for (var window : windows) {
+				long from = window.lower() == null ? 0 : view.lowerBoundKeyOrdinal(window.lower());
+				long to = window.upper() == null ? view.keyCount() : view.lowerBoundKeyOrdinal(window.upper());
+				assertThat(from).isEqualTo(previous);
+				assertThat(to).isGreaterThanOrEqualTo(from);
+				if (to > from) {
+					nonEmpty++;
+				}
+				previous = to;
+			}
+			assertThat(previous).isEqualTo(view.keyCount());
+			assertThat(nonEmpty).as("windows sharing each arm").isGreaterThanOrEqualTo(4);
+		}
+	}
+
+	private static NativeAdjacency domain(long firstKey, long count) {
+		var view = mock(NativeAdjacency.class);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keyCount()).thenReturn(count);
+		when(view.keyAt(anyLong())).thenAnswer(call -> firstKey + call.<Long>getArgument(0));
+		when(view.lowerBoundKeyOrdinal(anyLong())).thenCallRealMethod();
+		return view;
+	}
+
+	@Test
+	void unionDriverCannotAlsoSupplyNestedSipKeys() {
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var sip = new LmdbNativeKernelIr.SipKeyProbe(0, 1, 2, 3, -1, null, false);
+		var nested = new LmdbNativeKernelIr.Exists(false, List.of(sip));
+		assertThat(LmdbNativeKernelPartitions.enumeratesAdjacencyElsewhere(List.of(root, nested), root, 0)).isTrue();
+		assertThat(LmdbNativeKernelPartitions.enumeratesAdjacencyElsewhere(List.of(root, nested), root, 1)).isFalse();
+		var wildcard = new LmdbNativeKernelIr.SipKeyWildcard(0, 1, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				2, 3, 4, -1, null, false);
+		assertThat(LmdbNativeKernelPartitions.enumeratesAdjacencyElsewhere(List.of(root, wildcard), root, 0)).isTrue();
+	}
+
+	@Test
+	void unionGroupsByObjectOnReverseIndex() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?v (COUNT(DISTINCT ?s) AS ?n) "
+				+ "WHERE { { ?s e:q ?v } UNION { ?s e:q2 ?v } } GROUP BY ?v";
+		assertAllExecutionRungs(query);
+		assertThat(metric(explainPlan(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED),
+				LmdbNativeParallelKernelAggregate.REDUCTION_METRIC)).isEqualTo("completed-root-groups");
+	}
+
+	@Test
+	void automaticUnionUsesWorkersForLargeDistinctGroupsOnly() {
+		System.setProperty("rdf4j.lmdb.parallel.threads", "8");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "8");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		String query = "PREFIX e: <" + EX + "> SELECT ?party (COUNT(*) AS ?evidence) "
+				+ "(COUNT(DISTINCT ?award) AS ?awards) WHERE { "
+				+ "{ ?award e:buyer ?party . ?party e:contact ?person } UNION "
+				+ "{ ?award e:supplier ?party . ?party e:certificate ?credential } } GROUP BY ?party";
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			conn.begin();
+			IRI concentrated = vf.createIRI(EX, "concentratedBuyer");
+			IRI largestBuyer = vf.createIRI(EX, "buyer0");
+			IRI office = vf.createIRI(EX, "office");
+			IRI keyContact = vf.createIRI(EX, "evidence0/0");
+			for (int i = 0; i < 1024; i++) {
+				conn.add(keyContact, office, vf.createIRI(EX, "office" + i));
+			}
+			for (String role : List.of("buyer", "supplier")) {
+				IRI link = vf.createIRI(EX, role);
+				IRI evidence = vf.createIRI(EX, role.equals("buyer") ? "contact" : "certificate");
+				for (int i = 0; i < 128; i++) {
+					IRI party = vf.createIRI(EX, role + i);
+					for (int j = 0; j < 4; j++) {
+						conn.add(party, evidence, vf.createIRI(EX, "evidence" + i + "/" + j));
+					}
+					for (int j = 0; j < 512; j++) {
+						IRI award = vf.createIRI(EX, "award" + (i * 512 + j));
+						conn.add(award, link, party);
+						if (role.equals("buyer")) {
+							conn.add(award, concentrated, j == 0 ? party : largestBuyer);
+						}
+					}
+				}
+			}
+			conn.commit();
+		}
+		var serial = rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE);
+		assertThat(serial).hasSize(256);
+		long before = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+		assertThat(rows(query)).containsExactlyInAnyOrderElementsOf(serial);
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isGreaterThan(before);
+		before = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+		// Same key and statement counts, but one buyer now owns nearly half the entire UNION.
+		String skewed = query.replace("e:buyer", "e:concentratedBuyer");
+		assertThat(rows(skewed))
+				.containsExactlyInAnyOrderElementsOf(rows(skewed, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE));
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+		// The award distribution stays uniform. One contact now multiplies a single group by 1024.
+		String manyOffices = query.replace("?person }", "?person OPTIONAL { ?person e:office ?office } }");
+		assertThat(rows(manyOffices))
+				.containsExactlyInAnyOrderElementsOf(rows(manyOffices, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE));
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+		assertThat(rows(query.replace("(COUNT(DISTINCT ?award) AS ?awards)", ""))).hasSize(256);
+		assertThat(rows("PREFIX e: <" + EX + "> SELECT ?award (COUNT(DISTINCT ?party) AS ?n) "
+				+ "WHERE { { ?award e:buyer ?party } UNION { ?award e:supplier ?party } } GROUP BY ?award"))
+						.hasSize(65536);
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+		// Repeating a branch adds rows to the bag but does not grow its DISTINCT state.
+		String repeated = "PREFIX e: <" + EX + "> SELECT ?party (COUNT(DISTINCT ?award) AS ?n) "
+				+ "WHERE { { ?award e:buyer ?party } UNION { ?award e:supplier ?party } "
+				+ "UNION { ?award e:buyer ?party } } GROUP BY ?party";
+		assertThat(rows(repeated))
+				.containsExactlyInAnyOrderElementsOf(rows(repeated, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE));
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+		String small = "PREFIX e: <" + EX + "> SELECT ?s (COUNT(DISTINCT ?v) AS ?n) "
+				+ "WHERE { { ?s e:q ?v } UNION { ?s e:q2 ?v } } GROUP BY ?s";
+		assertThat(rows(small)).hasSize(1200);
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
 	}
 
 	@Test

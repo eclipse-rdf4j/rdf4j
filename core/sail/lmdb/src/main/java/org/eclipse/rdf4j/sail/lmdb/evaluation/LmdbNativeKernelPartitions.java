@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipDomainProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipDomainWildcard;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
@@ -87,6 +88,17 @@ final class LmdbNativeKernelPartitions {
 			if (!skippedRoot[0] && node == root) {
 				skippedRoot[0] = true;
 				return;
+			}
+			// SIP enumerates its driving keys. Its other adjacency is only a point lookup.
+			if (kind == RequirementKind.ADJACENCY) {
+				if (node instanceof SipKeyProbe probe) {
+					found[0] |= probe.domainAdjacency == resource;
+					return;
+				}
+				if (node instanceof SipKeyWildcard wildcard) {
+					found[0] |= wildcard.domainAdjacency == resource;
+					return;
+				}
 			}
 			if (!isPartitionedResourceReader(node, kind)) {
 				return;
