@@ -25,6 +25,8 @@ import tools.jackson.core.io.SerializedString;
 final class CompactJsonIdentifiers {
 
 	private static final int CAPACITY = 128;
+	// Bound retention to 1,024 slots per encoder, including projections with many columns.
+	private static final int MAX_TABLES = 8;
 	private static final int MAX_LEXICAL_LENGTH = 128;
 	private static final int MAX_CACHED_BYTES = 512;
 	private static final SerializedString TOO_LARGE = new SerializedString("");
@@ -37,6 +39,22 @@ final class CompactJsonIdentifiers {
 	private final boolean[] blankNodes = new boolean[CAPACITY];
 	private final boolean[] seenTwice = new boolean[CAPACITY];
 	private final SerializedString[] encoded = new SerializedString[CAPACITY];
+
+	private CompactJsonIdentifiers[] otherColumns;
+
+	CompactJsonIdentifiers forColumn(int index) {
+		int table = index % MAX_TABLES;
+		if (table == 0) {
+			return this;
+		}
+		if (otherColumns == null) {
+			otherColumns = new CompactJsonIdentifiers[MAX_TABLES - 1];
+		}
+		if (otherColumns[table - 1] == null) {
+			otherColumns[table - 1] = new CompactJsonIdentifiers();
+		}
+		return otherColumns[table - 1];
+	}
 
 	boolean write(JsonGenerator generator, String lexical, boolean blankNode) {
 		if (lexical == null || lexical.length() > MAX_LEXICAL_LENGTH) {

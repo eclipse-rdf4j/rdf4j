@@ -13,9 +13,7 @@ package org.eclipse.rdf4j.query.resultio.sparqljson;
 
 import java.io.OutputStream;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
@@ -30,7 +28,6 @@ import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactBindingTraversal;
 
 import tools.jackson.core.JacksonException;
-import tools.jackson.core.io.SerializedString;
 
 /**
  * A bounded batch of detached bindings for the compact SPARQL JSON encoder. The producer owns this instance until
@@ -46,8 +43,7 @@ public final class CompactJsonBatch {
 	static final int LEFT_TO_RIGHT = 5;
 	static final int RIGHT_TO_LEFT = 6;
 
-	private final Map<String, Column> columns;
-	private final SerializedString[] names;
+	private final CompactJsonColumns columns;
 	private final int[] rowEnds;
 	private final int capacity;
 	private final int byteBudget;
@@ -66,13 +62,7 @@ public final class CompactJsonBatch {
 		if (names.size() > 64) {
 			throw new IllegalArgumentException("A compact JSON batch supports at most 64 columns");
 		}
-		this.names = new SerializedString[names.size()];
-		this.columns = HashMap.newHashMap(names.size());
-		for (int i = 0; i < names.size(); i++) {
-			String name = names.get(i);
-			this.names[i] = new SerializedString(AbstractSPARQLJSONWriter.replaceUnpairedSurrogates(name));
-			this.columns.put(name, new Column(i, 96 + 6 * name.length()));
-		}
+		this.columns = new CompactJsonColumns(names);
 		this.rowEnds = new int[rowLimit];
 		this.capacity = Math.multiplyExact(rowLimit, names.size());
 		int initial = Math.min(rowLimit, capacity);
@@ -91,13 +81,14 @@ public final class CompactJsonBatch {
 	 */
 	public boolean add(BindingSet row) {
 		int bindingCount = row.size();
-		if (size == rowEnds.length || remaining < 3 || bindingCount > names.length) {
+		if (size == rowEnds.length || remaining < 3 || bindingCount > columns.size()) {
 			return false;
 		}
 		int start = entries;
 		int budget = remaining;
 		remaining -= 3;
 		rejected = false;
+		columns.startRow();
 		var bindings = traversal.visitCompactBindings(row, this, CompactJsonBatch::capture);
 		while (!rejected && bindings != null && bindings.hasNext()) {
 			var binding = bindings.next();
@@ -116,8 +107,8 @@ public final class CompactJsonBatch {
 		if (rejected) {
 			return;
 		}
-		Column column = columns.get(name);
-		if (column == null || remaining < column.budget || entries == capacity) {
+		var column = columns.lookup(name);
+		if (column == null || remaining < column.budget() || entries == capacity) {
 			rejected = true;
 			return;
 		}
@@ -157,7 +148,7 @@ public final class CompactJsonBatch {
 			rejected = true;
 			return;
 		}
-		remaining -= column.budget;
+		remaining -= column.budget();
 		if (!reserve(lexical) || (qualifier != null && !reserve(qualifier))) {
 			rejected = true;
 			return;
@@ -170,7 +161,7 @@ public final class CompactJsonBatch {
 				qualifiers = Arrays.copyOf(qualifiers, length);
 			}
 		}
-		fields[entries] = (short) (column.index << 3 | kind);
+		fields[entries] = (short) (column.index() << 3 | kind);
 		lexicals[entries] = lexical;
 		if (qualifier != null && kind != STRING) {
 			if (qualifiers == null) {
@@ -208,8 +199,9 @@ public final class CompactJsonBatch {
 				while (field < rowEnds[row]) {
 					int code = fields[field];
 					String qualifier = qualifiers == null ? null : qualifiers[field];
-					generator.writeName(names[code >>> 3]);
-					AbstractSPARQLJSONWriter.writeBatchValue(generator, identifiers, code & 7, lexicals[field],
+					int column = code >>> 3;
+					generator.writeName(columns.get(column).token());
+					AbstractSPARQLJSONWriter.writeBatchValue(generator, identifiers, column, code & 7, lexicals[field],
 							qualifier, plainStrings);
 					field++;
 				}
@@ -232,8 +224,5 @@ public final class CompactJsonBatch {
 			Arrays.fill(qualifiers, from, entries, null);
 		}
 		entries = from;
-	}
-
-	private record Column(int index, int budget) {
 	}
 }

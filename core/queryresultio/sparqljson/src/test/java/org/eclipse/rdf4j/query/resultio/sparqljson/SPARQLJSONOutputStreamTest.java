@@ -19,6 +19,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
@@ -111,6 +112,31 @@ class SPARQLJSONOutputStreamTest {
 			}
 		}
 		assertThat(bytes.toByteArray()).isEqualTo(text.toByteArray());
+	}
+
+	@Test
+	void compactProjectionSwitchesLayoutsAndIdentifierKindsWithoutChangingOutput() {
+		var bytes = new ByteArrayOutputStream();
+		var characters = new ByteArrayOutputStream();
+		var values = SimpleValueFactory.getInstance();
+		var direct = new MapBindingSet.CompactLayout(new String[] { "a", "b", "c" });
+		var reversed = new MapBindingSet.CompactLayout(new String[] { "c", "b", "a" });
+		var first = values.createIRI("urn:example:Aa");
+		var second = values.createIRI("urn:example:BB");
+		var node = values.createBNode(first.stringValue());
+		var escaped = values.createBNode("line\n\\\"é");
+		for (var writer : List.of(new SPARQLResultsJSONWriter(bytes),
+				new SPARQLResultsJSONWriter(new OutputStreamWriter(characters, StandardCharsets.UTF_8)))) {
+			writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			writer.startQueryResult(List.of("a", "b", "c"));
+			for (int i = 0; i < 20; i++) {
+				writer.handleSolution(direct.snapshot(new Value[] { first, second, escaped }, 3));
+				writer.handleSolution(direct.snapshot(new Value[] { first, null, escaped }, 2));
+				writer.handleSolution(reversed.snapshot(new Value[] { node, first, node }, 3));
+			}
+			writer.endQueryResult();
+		}
+		assertThat(bytes.toByteArray()).isEqualTo(characters.toByteArray());
 	}
 
 	private static final class RecordingOutput extends ByteArrayOutputStream {

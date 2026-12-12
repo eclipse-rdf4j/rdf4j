@@ -20,7 +20,6 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -130,7 +129,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	private boolean deferTargetFlush;
 	private boolean writeCompactIdentifiers;
 	private CompactJsonIdentifiers compactIdentifiers;
-	private Map<String, SerializedString> projectionNames;
+	private CompactJsonColumns columns;
 	private final CompactBindingTraversal bindingTraversal = new CompactBindingTraversal();
 
 	protected AbstractSPARQLJSONWriter(OutputStream out) {
@@ -232,15 +231,15 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 			tupleVariablesFound = true;
 			jg.writeArrayPropertyStart("vars");
-			projectionNames = directUtf8 ? HashMap.newHashMap(columnHeaders.size()) : null;
+			columns = directUtf8 ? new CompactJsonColumns(columnHeaders) : null;
+			int index = 0;
 			for (String nextColumn : columnHeaders) {
-				if (projectionNames == null || nextColumn == null) {
+				if (columns == null || nextColumn == null) {
 					jg.writeString(nextColumn);
 				} else {
-					var encoded = new SerializedString(outputString(nextColumn));
-					projectionNames.put(nextColumn, encoded);
-					jg.writeString(encoded);
+					jg.writeString(columns.get(index).token());
 				}
+				index++;
 			}
 			jg.writeEndArray();
 		} catch (JacksonException | QueryResultHandlerException e) {
@@ -257,8 +256,8 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 					AbstractSPARQLJSONWriter::writeBinding);
 			while (bindingIter != null && bindingIter.hasNext()) {
 				Binding binding = bindingIter.next();
-				writeBindingName(binding.getName());
-				writeBindingValue(binding.getValue());
+				int column = writeBindingName(binding.getName());
+				writeBindingValue(column, binding.getValue());
 			}
 
 			jg.writeEndObject();
@@ -287,33 +286,36 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		if (writeCompactIdentifiers && firstTupleWritten && compactIdentifiers == null) {
 			compactIdentifiers = new CompactJsonIdentifiers();
 		}
+		if (columns != null) {
+			columns.startRow();
+		}
 		firstTupleWritten = true;
 
 		jg.writeStartObject();
 	}
 
 	private void writeBinding(String name, Value value) throws QueryResultHandlerException {
-		writeBindingName(name);
-		writeBindingValue(value);
+		writeBindingValue(writeBindingName(name), value);
 	}
 
-	private void writeBindingName(String name) {
-		SerializedString encoded = projectionNames == null ? null : projectionNames.get(name);
-		if (encoded != null) {
-			jg.writeName(encoded);
-		} else {
-			jg.writeName(outputString(name));
+	private int writeBindingName(String name) {
+		var column = columns == null ? null : columns.lookup(name);
+		if (column != null) {
+			jg.writeName(column.token());
+			return column.index();
 		}
+		jg.writeName(outputString(name));
+		return 0;
 	}
 
-	private void writeBindingValue(Value value) throws QueryResultHandlerException {
+	private void writeBindingValue(int column, Value value) throws QueryResultHandlerException {
 		if (compactIdentifiers != null) {
 			if (value instanceof IRI) {
-				writeIdentifier(jg, compactIdentifiers, value.toString(), false);
+				writeIdentifier(jg, compactIdentifiers.forColumn(column), value.toString(), false);
 				return;
 			}
 			if (value instanceof BNode node) {
-				writeIdentifier(jg, compactIdentifiers, node.getID(), true);
+				writeIdentifier(jg, compactIdentifiers.forColumn(column), node.getID(), true);
 				return;
 			}
 		}
@@ -333,10 +335,10 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		generator.writeEndObject();
 	}
 
-	static void writeBatchValue(JsonGenerator generator, CompactJsonIdentifiers identifiers, int kind, String lexical,
-			String qualifier, boolean plainStrings) {
+	static void writeBatchValue(JsonGenerator generator, CompactJsonIdentifiers identifiers, int column, int kind,
+			String lexical, String qualifier, boolean plainStrings) {
 		if (kind == CompactJsonBatch.URI || kind == CompactJsonBatch.BNODE) {
-			writeIdentifier(generator, identifiers, lexical, kind == CompactJsonBatch.BNODE);
+			writeIdentifier(generator, identifiers.forColumn(column), lexical, kind == CompactJsonBatch.BNODE);
 			return;
 		}
 		generator.writeStartObject();
@@ -586,7 +588,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		}
 		jg.close();
 		batchOutput = null;
-		projectionNames = null;
+		columns = null;
 		compactIdentifiers = null;
 		bindingTraversal.clear();
 		documentOpen = false;
