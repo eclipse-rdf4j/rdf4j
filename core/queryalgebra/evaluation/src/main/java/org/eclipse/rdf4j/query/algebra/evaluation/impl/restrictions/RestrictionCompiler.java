@@ -232,7 +232,9 @@ public final class RestrictionCompiler {
 
 	public static RestrictedInvocation replayInvocation(QueryEvaluationStep producer, BindingSet originalInput,
 			Supplier<CollectionFactory> collections, Function<Value, Value> capture, QueryModelNode telemetry) {
-		return new RestrictionReplay(producer, originalInput, collections, capture, telemetry);
+		// Keep the existing compiler entry point. A query's collection factory may move even tiny results to
+		// disk and must never be opened by replay.
+		return new RestrictionReplay(producer, originalInput, capture, telemetry);
 	}
 
 	public static PreparedRestrictionPlan rows(String certificate, TupleExpr node, QueryEvaluationContext context,

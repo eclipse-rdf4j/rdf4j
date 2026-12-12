@@ -46,6 +46,51 @@ class RestrictionInvocationTest {
 	private static final BindingSet EMPTY = EmptyBindingSet.getInstance();
 
 	@Test
+	void restrictionReplayNeverOpensSpillableStorage() {
+		var context = new QueryEvaluationContext.Minimal(null);
+		var reads = new AtomicInteger();
+		var closes = new AtomicInteger();
+		QueryEvaluationStep producer = input -> new LookAheadIteration<>() {
+			private final QueryBindingSet row = new QueryBindingSet();
+
+			@Override
+			protected BindingSet getNextElement() {
+				int index = reads.getAndIncrement();
+				if (index == 4097) {
+					return null;
+				}
+				row.setBinding("key", VF.createLiteral(index));
+				return row;
+			}
+
+			@Override
+			protected void handleClose() {
+				closes.incrementAndGet();
+			}
+		};
+		var plan = RestrictionCompiler.replay("test/memory", assignment(), context, producer, () -> {
+			throw new AssertionError("Replay requested spillable query storage");
+		});
+		var frame = plan.layout().unrestricted();
+		try (var invocation = plan.open(EMPTY, InvocationOwner.forExecution(context))) {
+			try (var prefix = invocation.probe(frame)) {
+				assertThat(prefix.next().getValue("key")).isEqualTo(VF.createLiteral(0));
+			}
+			assertThat(reads).hasValue(1);
+			for (int pass = 0; pass < 2; pass++) {
+				try (var rows = invocation.probe(frame)) {
+					for (int i = 0; i < 4097; i++) {
+						assertThat(rows.next().getValue("key")).isEqualTo(VF.createLiteral(i));
+					}
+					assertThat(rows.hasNext()).isFalse();
+				}
+			}
+			assertThat(reads).hasValue(4098);
+		}
+		assertThat(closes).hasValue(1);
+	}
+
+	@Test
 	void sharesOneLazyProducerAcrossOverlappingProbesAndSnapshotsMutableRows() {
 		var context = new QueryEvaluationContext.Minimal(null);
 		AtomicInteger opens = new AtomicInteger();
