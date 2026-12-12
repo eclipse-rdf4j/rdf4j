@@ -404,7 +404,7 @@ More information can be found in the [Repository configuration and templates](/d
 
 ### Parallel SPARQL JSON responses
 
-The server streams compact SPARQL JSON results in order. By default, it can use four encoding workers when the JVM has at least eight available processors and the first 65,536 rows have produced at least 4 MiB of JSON. The server starts sending rows before this decision and continues serially if no encoder workers are available.
+The server streams compact SPARQL JSON results in order. By default, it can use four encoding workers when the JVM has at least eight available processors and the first 65,536 rows have produced at least 4 MiB of JSON. At least half of the sampled rows must contain a literal. The server samples one row per 1,024 rows. The server starts sending rows before this decision and continues serially if no encoder workers are available.
 
 Set the JVM property `org.eclipse.rdf4j.server.json.workers` to `0` to disable parallel JSON encoding. Set it to `2` or `4` to request that many workers for eligible compact JSON responses without the automatic size and processor checks. Set it to `auto` or leave it unset to use automatic selection.
 

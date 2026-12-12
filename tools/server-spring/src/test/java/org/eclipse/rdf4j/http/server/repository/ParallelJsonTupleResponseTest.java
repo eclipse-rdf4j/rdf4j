@@ -81,6 +81,11 @@ class ParallelJsonTupleResponseTest {
 		assertSerialResponse("invalid", new ReusedRows(69_633, "a".repeat(100), -1));
 	}
 
+	@Test
+	void keepsLargeIdentifierOnlyResponsesSerialByDefault() {
+		assertSerialResponse(null, new ReusedRows(69_633, "a".repeat(100), -1, true));
+	}
+
 	private static void assertSerialResponse(String workers, ReusedRows rows) {
 		String previous = System.getProperty(WORKERS);
 		restoreWorkers(workers);
@@ -357,11 +362,17 @@ class ParallelJsonTupleResponseTest {
 		private final int size;
 		private final String padding;
 		private final int oversizedRow;
+		private final boolean iri;
 
 		private ReusedRows(int size, String padding, int oversizedRow) {
+			this(size, padding, oversizedRow, padding.isEmpty());
+		}
+
+		private ReusedRows(int size, String padding, int oversizedRow, boolean iri) {
 			this.size = size;
 			this.padding = padding;
 			this.oversizedRow = oversizedRow;
+			this.iri = iri;
 		}
 
 		@Override
@@ -381,13 +392,12 @@ class ParallelJsonTupleResponseTest {
 			}
 			var values = SimpleValueFactory.getInstance();
 			String lexical = lexical(read.getAndIncrement());
-			row.setBinding("x", padding.isEmpty() ? values.createIRI(lexical) : values.createLiteral(lexical));
+			row.setBinding("x", iri ? values.createIRI(lexical) : values.createLiteral(lexical));
 			return row;
 		}
 
 		private String lexical(int ordinal) {
-			return padding.isEmpty() ? "urn:" + ordinal
-					: ordinal + (ordinal == oversizedRow ? padding.repeat(72) : padding);
+			return (iri ? "urn:" : "") + ordinal + (ordinal == oversizedRow ? padding.repeat(72) : padding);
 		}
 
 		@Override

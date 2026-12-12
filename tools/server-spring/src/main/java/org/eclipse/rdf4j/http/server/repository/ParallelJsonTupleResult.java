@@ -23,6 +23,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
@@ -44,6 +45,7 @@ final class ParallelJsonTupleResult {
 	private static final int AUTO_MIN_PROCESSORS = 8;
 	private static final int AUTO_PREFIX_ROWS = 64 * BATCH_ROWS;
 	private static final long AUTO_PREFIX_BYTES = 4L << 20;
+	private static final int AUTO_MIN_LITERAL_SAMPLES = AUTO_PREFIX_ROWS / BATCH_ROWS / 2;
 
 	private ParallelJsonTupleResult() {
 	}
@@ -71,8 +73,11 @@ final class ParallelJsonTupleResult {
 			writer.startQueryResult(names);
 			// At least one serial row establishes the array separator state for appending batches.
 			int prefixRows = automatic ? AUTO_PREFIX_ROWS : 1;
-			if (writeSerialPrefix(result, writer, prefixRows) && result.hasNext()) {
-				if ((!automatic || writer.getCompactPrefixBytes() >= AUTO_PREFIX_BYTES)
+			int literalSamples = writeSerialPrefix(result, writer, prefixRows);
+			if (literalSamples >= 0 && result.hasNext()) {
+				boolean eligible = !automatic || (literalSamples >= AUTO_MIN_LITERAL_SAMPLES
+						&& writer.getCompactPrefixBytes() >= AUTO_PREFIX_BYTES);
+				if (eligible
 						&& names.size() <= MAX_COLUMNS
 						&& names.stream().allMatch(name -> name != null && name.length() <= MAX_COLUMN_LENGTH)
 						&& names.stream().distinct().count() == names.size()
@@ -90,15 +95,30 @@ final class ParallelJsonTupleResult {
 		writer.endQueryResult();
 	}
 
-	private static boolean writeSerialPrefix(TupleQueryResult result, SPARQLResultsJSONWriter writer, int limit) {
-		// Measure real output without pulling rows ahead or reserving workers for short responses.
-		for (int rows = 0; rows < limit; rows++) {
+	// Return -1 for results that end before the prefix has been written.
+	private static int writeSerialPrefix(TupleQueryResult result, SPARQLResultsJSONWriter writer, int limit) {
+		int literalSamples = 0;
+		for (int rows = 1; rows <= limit; rows++) {
 			if (!result.hasNext()) {
-				return false;
+				return -1;
 			}
-			writer.handleSolution(result.next());
+			BindingSet row = result.next();
+			// Inspect one row per batch on the query thread without looking ahead.
+			if (rows % BATCH_ROWS == 0 && hasLiteral(row)) {
+				literalSamples++;
+			}
+			writer.handleSolution(row);
 		}
-		return true;
+		return literalSamples;
+	}
+
+	private static boolean hasLiteral(BindingSet row) {
+		for (var binding : row) {
+			if (binding.getValue() instanceof Literal) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static void writeBatches(TupleQueryResult result, SPARQLResultsJSONWriter writer, List<String> names,
