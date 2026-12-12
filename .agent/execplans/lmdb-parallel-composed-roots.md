@@ -18,6 +18,7 @@ The feature should also expose the next practical opportunities without making e
 - [x] (2026-12-11 23:09Z) Benchmark the row and aggregate workloads and compare their results with generic evaluation.
 - [x] (2026-12-11 23:12Z) Pass 127 focused tests across query algebra evaluation and LMDB.
 - [x] (2026-12-11 23:13Z) Confirm the final built JARs serve each forced route and match the reference fingerprints.
+- [x] (2026-12-12 07:34Z) Profile the three composed roots and identify repeated work and contention.
 - [ ] [in_progress] Calibrate costs for automatic selection.
 
 ## Surprises & Discoveries
@@ -55,6 +56,30 @@ The procurement measurements used Linux Java 26 with eight CPUs, four warmups an
 The final Maven-built JARs matched the reference fingerprints and recorded a parallel run in every forced sample. This shorter run used three warmups and four samples. The best existing and compiled parallel medians were 47.07 and 42.55 ms for grouped UNION, 506.98 and 764.54 ms for GRAPH rows, and 1043.65 and 1064.98 ms for sliced-subquery rows.
 
 The follow-up work covers splitting inside a single selected graph or subquery body, scan-range intersection, skew-aware scheduling, additional root producers, and an automatic cost quote tied to the prepared work.
+
+## Profile-guided improvements
+
+The follow-up profiles use the verified JARs from `19a9879cf0` on Linux Java 26 with eight CPUs and matched forced compiled routes. The harness records six unprofiled query timings after warmup and then starts a separate six-second recording for that route. It checks each result fingerprint and whether the parallel kernel ran. CPU-time stacks and contended monitor entries distinguish work done by a thread from time spent waiting. Report contention summed over participating threads separately from query latency.
+
+### GRAPH
+
+Enumerate the catalog once and make a single-consumer root single pass. The ordinary serial source has a context iterator. The worker triple source inherits the generic enumeration, which visits every statement and constructs its RDF values. The parallel selection filter then assigns each discovered context to a worker. Implicit enumeration took 344.0 ms serial and 580.0 ms parallel. Listing the same 16 names with `FROM NAMED` took 333.4 ms serial and 182.5 ms parallel, with identical results. The generic catalog iterator accounted for 830 of 1,134 worker CPU samples on the implicit query and disappeared from sampled stacks with the explicit list.
+
+Schedule graph jobs from one snapshot-bound context iterator. Carry each selection's original enumerated origin and both graph identities across the exchange so that aliases and active graph semantics remain intact. Expose an exact catalog iterator on the worker source for other nested GRAPH consumers. Assign graph frames to available workers and split a dominant graph only when its body has an independent range producer. Prove exclusive ownership of a root before using the existing single-pass lexical cursor and avoiding replay retention. The serial GRAPH recording attributed 104 of 517 evaluation-thread CPU samples to writing replay rows. Repeat-reader and correlated-frame paths still need their replay contract.
+
+The shared value snapshot remains a separate limit. The implicit parallel run accumulated 27.6 worker-thread seconds entering the snapshot transaction monitor across ten profiled queries. The explicit run accumulated 16.7 worker-thread seconds across 25 queries. The residual comes chiefly from lazy value lookup and lookup-scope access. Keep identifiers through the graph body and handoff where possible. Where RDF terms are needed, evaluate a worker-owned value reader with the same pinned dictionary epoch and keep its validity proof. The existing worker dictionary reader supports some aggregate reads, while the snapshot-based lazy value path still enters the transaction monitor.
+
+### Subquery
+
+Prepare calendar ordering keys before comparison, and split input before ranking. The recent-awards query took 944.4 ms serial and 1045.1 ms parallel. The parallel route spent 633 of 641 sampled CPU ticks in the coordinator's `prepareSubquery`. Ordering appeared on 627 stacks and `ValueComparator` appeared on 516. The hot paths include calendar cache lookup and XML calendar normalization. The current comparator checks a 32-entry weak identity cache, while the fixture can present 2,192 distinct date terms. Prepare immutable calendar ordering keys once during ranking, keyed by native term ID where the snapshot proves it. Reuse the current strict or standard comparator rules for calendar validity, timezones and ties. Charge key retention to the query memory ledger.
+
+Once the inner input is independently splittable, build worker-local ordered runs and merge them once at the subquery boundary. Choose bounded local top-K heaps when the bound is small relative to each worker's input. The benchmark requests 20,100 ranks including OFFSET from 50,000 candidates, so balanced eight-way partitioning offers little local pruning. Sorted runs with a bounded merge are a better candidate for that ratio. Apply the global slice after the merge and stream its output to the outer plan. Global DISTINCT or grouping before the slice needs its own exact merge.
+
+### Grouped UNION
+
+The grouped `COUNT(DISTINCT ...)` query was tied at 9.84 ms serial and 9.85 ms parallel on 10,000 input entities. At 50,000 entities it took 41.17 ms serial and 14.86 ms parallel, with substantial serial timing variation. At 50,000, distinct-ID hashing appeared on 218 of 440 worker CPU samples. The coordinator's group merger appeared on 58 of 147 query-thread evaluation samples. The worker copies exact DISTINCT state from kernel sidecars into its partial groups, and the coordinator inserts the same IDs into its own sets. The exchange waits for the coordinator to acknowledge each batch. Workers accumulated 6.70 seconds waiting for those acknowledgements over 217 profiled queries. This was the dominant recorded wait in the aggregate exchange.
+
+Extend the existing complete-group proof across UNION arms when each arm preserves a compatible group key and the same worker can own that key in every arm. Assign by the canonical group key and hand off completed groups. This makes each exact DISTINCT set local. For other shapes, coalesce partials within the memory budget and transfer compatible set ownership or merge compact exact states once at the ownership boundary. Keep the bounded exchange and cancellation contract. Price group skew, partial-state volume and exchange work before choosing a worker count or making the route automatic.
 
 ## Context and Orientation
 
