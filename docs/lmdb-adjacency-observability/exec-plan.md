@@ -1,0 +1,110 @@
+# Observe LMDB adjacency construction through publication
+
+This is a living ExecPlan, maintained under `.agent/PLANS.md` (Routine D in `AGENTS.md`). The checked-in `specification.md` and `implementation-plan.md` in this directory are the reviewed measurement contract and work-package breakdown. This document records the actual implementation, decisions, commands and results.
+
+## Purpose / Big Picture
+
+An operator building an LMDB adjacency index will be able to see which attempt is waiting, scanning, finishing, replaying changes, or publishing. INFO reports one progress line per ten seconds. Optional Java Flight Recorder (JFR) events report ongoing range work every second, completed slow operations, and separately scoped process and Linux cgroup pressure. A cgroup is the kernel's resource-accounting group: its counters may include other workloads and cannot be attributed to an individual build.
+
+The instrumentation must leave query results, source visits, range scheduling, reader admission, memory accounting and publication ownership unchanged. The output should identify plausible performance experiments, without claiming that a slow scan alone demonstrates paging.
+
+## Progress
+
+- [x] (2026-12-12) Recover and read reviewed specification and implementation plan.
+- [x] (2026-12-12) Create branch from fork main `68799c9526893999a6b97cd6bbd8477039ed4da8`; verify build hooks against review baseline.
+- [ ] [in_progress] Establish toolchain, bounded telemetry and lifecycle integration.
+- [ ] Integrate scanner observations and pressure sampling.
+- [ ] Verify recording contracts, parity and failure cleanup.
+- [ ] Measure interleaved overhead and document uncertainty.
+- [ ] Complete capture tooling and independent implementation review.
+- [ ] Fix review findings, verify and push final delivery.
+
+## Surprises & Discoveries
+
+The checkout's default Java executable is a Java 21 runtime without a compiler. The project requires Java 25. A cached Temurin Java 25 toolchain and Maven are available in the workspace; validation will use those explicitly. Maven dependencies are copied into this checkout's own `.m2_repo` so another task's repository is never modified.
+
+Since reviewed commit `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`, the relevant direct-store changes only add pinned-query adjacency access. The build, replay, range dispatch and scanner hooks remain unchanged at branch creation. There is no new scheduling mechanism to instrument.
+
+## Decision Log
+
+Use the existing build completion callback to carry a package-private observation token. Do not associate telemetry with candidate allocation ownership or keep a base-to-attempt map. The applier selects the terminal result because only it knows whether a candidate actually publishes.
+
+Use one shared sampler and bounded per-attempt state. Pressure collection belongs to the shared coordinator, and its event gate alone authorizes Linux reads. Each pressure observation has an opaque scope, generation and sequence; builds reference that tuple rather than copy its deltas.
+
+Keep new classes and methods package-private unless an existing Java interface requires public access. Introduce no external dependencies or independent enable flag. Use the repository's JFR event conventions and its existing LMDB test fixtures.
+
+Parallel ownership is explicit: one contributor owns new telemetry core/sample/slow-work files; one owns pressure sources/event/tests; one owns applier/store/account lifecycle hooks; the primary contributor owns scanner/builder/family integration, validation, benchmark tooling and git operations. No two contributors edit the same source concurrently.
+
+## Outcomes & Retrospective
+
+Implementation is in progress. No correctness, performance acceptance or release-readiness result is asserted yet. Update this section at each milestone and record limitations without converting missing evidence into success.
+
+## Context and Orientation
+
+All production changes are inside `core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/`. `AdjacencyApplier` accepts an asynchronous construction request, waits for existing resource admission if needed, and decides publication or discard. `AdjacencyIndexOps` is its internal adapter. `LmdbDirectAdjacencyStore.IndexOps.build` opens a family of pinned LMDB read transactions, constructs the index, and replays newer changes into a candidate. A candidate is a fully constructed but not necessarily published index.
+
+`LmdbAdjacencyBuildTxnFamily` caps readers by actual LMDB capacity. `LmdbPagedCsfBaseBuilder` plans immutable globally numbered ranges and dispatches all four source planes through a shared cursor. A plane combines direction (outgoing or incoming) and statement kind (explicit or inferred). Planes may overlap; telemetry must not add a barrier. The builder's scanner calls encode inline, so the encompassing operation is `SCAN_BUILD`, not pure I/O. `LmdbAdjacencyTripleStoreScanner` has both batched and selected/fallback iterator paths. A source visit is a returned quad before coverage filtering; a seek does not count keys it skipped. `LmdbAdjacencyMemoryAccount` tracks modeled charges, not measured heap or resident memory.
+
+Tests belong under the matching module test package. Operational tooling belongs in `scripts/` and this documentation directory. Retain raw local logs and recordings under ignored build/output directories; check in concise reproducible evidence and scripts.
+
+## Plan of Work
+
+### Milestone 1: bounded observations and real ownership
+
+Add `LmdbAdjacencyBuildTelemetry` and its shared coordinator with a fixed lifecycle slot, one slot per admitted worker, and four fixed plane records. Use copied identities, primitive counters and snapshots, never transaction/candidate references. Register once per concrete attempt and remove exactly once on every controlled outcome. Have the applier carry the token through worker execution and late completion. Source opening, preparation, replay, candidate readiness and publication update observational phase labels. Existing logs retain their fields and gain build identity.
+
+Slot snapshots must have a coherent plane, ordinal, state and observation time. Use a bounded three-try protocol; an incoherent observation marks only affected values unavailable. Cumulative exclusive state residence includes the open state's observed suffix. The difference between compatible observations supplies interval residence without crediting time twice when an operation closes. Recording enablement starts a fresh measurement epoch; work begun earlier has unknown full age and observed-suffix timing. Count and timing validity remain independent.
+
+Verify this milestone with injected clocks, gates and sinks and the applier's stepped executor fixtures. Test exact terminal ownership, retry identity, admission visibility, shutdown late completion, failure isolation and no retained registrations.
+
+### Milestone 2: scan progress, events and pressure
+
+Pass the context through the source family and builder using backwards-compatible internal overloads. Instrument batch boundaries in every scanner route; remove per-row shared progress increments and competing reader logs while preserving cancellation checks. Instrument successful real range claims, terminal ranges and coarse scan/finalization boundaries. The final worker count can be below the pinned-reader count. Count successful completions independently from the lowest unfinished and highest actually claimed ordinal. Keep true primitive plane start/end observations even when the entire plane finishes between sampler ticks.
+
+The three disabled-by-default event names are `org.eclipse.rdf4j.lmdb.AdjacencyBuildSample`, `org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork` and `org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample`. All use RDF4J/LMDB categories and no stack trace. Samples are instantaneous, slow work has a configurable 100 ms threshold, and pressure events span actual data acquisition with zero threshold. The complete field dictionary in checked-in `specification.md` is normative. Unknown numbers use -1 unless masks govern validity; no absent value becomes zero.
+
+The Linux collector reads `/proc/self/io` and resolves the actual process cgroup v2 through `/proc/self/cgroup` and `/proc/self/mountinfo`. It reads only the fixed files in the spec. It never traverses ancestors, falls back to the host, polls `io.stat`, or changes OS settings. Failed groups reset their counter baselines; individual missing counters reset only their own baseline. Migration during an acquisition invalidates that observation. A process sample survives cgroup failure. One coordinator tick emits at most one sample of each pressure scope across all active attempts.
+
+Verify all event gate combinations, live enable/disable, overlapping recordings, short planes, unfinished work and actual JFR metadata/readback. Test parsers against injected source trees including root/subtree mounts, escaping, limits, resets, missing fields and recovery.
+
+### Milestone 3: evidence, operator workflow and review
+
+Run the relevant existing lifecycle, scanner, parallel builder, invalidation and memory-account tests plus new contracts. Compare exact canonical output and release of temporary charges. Inject failing diagnostic providers without losing the original build error or interruption. Exercise selected/full coverage, both statement kinds, both directions, context variation, range skew and fallback paths.
+
+Use the deterministic `LmdbCsfStreamingBuildBenchmark` for construction comparisons and a separate store-lifecycle fixture for end-to-end recordings. Preserve an original checkout at the branch base. Compare at least five interleaved pairs per acceptance comparison, with each timed build long enough to exercise the one-second and ten-second cadence (target at least thirty seconds). Match ordinary JFR settings in control and diagnostic arms. Report every run, uncertainty, throughput, allocation, event count/size, output hash and cleanup. The provisional budgets are 1% disabled, 2% INFO, and 5% incremental full diagnostics. Inconclusive noise is reported as inconclusive; unexplained material regression prevents acceptance.
+
+Provide a JFR settings file, bounded-recording commands, a JDK-API decoder, an example capture/decoded output, and a run manifest. Preserve separate build and pressure intervals and full tuple joins. Do not sum a shared pressure observation once per build or add aggregate count views to plane views. Independently review the implementation against the normative contract, fix verified issues, rerun affected checks, then push the final commit and provide a PR creation URL.
+
+## Concrete Steps
+
+Run all Maven commands from the repository root with Java 25 on PATH and a checkout-local `.m2_repo`. Start with the required dependency install, offline first, then one online retry for missing dependencies. The full initial root build is:
+
+    mvn -B -ntp -Dmaven.compiler.showWarnings=false -T 1C -o -Dmaven.repo.local=.m2_repo -Pquick clean install
+
+For subsequent module installs use `-pl core/sail/lmdb -am -Pquick install` with tests skipped. Do not use `-am` or `-q` when running tests. Focused validation uses:
+
+    mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -Dtest=LmdbAdjacencyBuildTelemetryTest,LmdbAdjacencyBuildPressureSamplerTest verify
+
+Exact selections and results will be updated as source files land. Before formatting, check Java copyright and the Codex signature with `scripts/checkCopyrightPresent.sh`. Run project formatting for the touched module, inspect the diff, and stage only the intended tracked source/docs/tests. Commit messages and branch names use `GH-0000` because no issue number was supplied. Push normal fast-forward commits to `origin`; never force-push.
+
+## Validation and Acceptance
+
+A passing build alone is insufficient. An operator must be able to record a deterministic adjacency build, decode it, distinguish candidate construction from publication, identify a range still active when recording stops, and see shared pressure validity and acquisition intervals. Test assertions prove source-count definitions, coherent state, gate isolation, cancellation/cleanup parity and unchanged output. Performance results must include their uncertainty and limitations. Release readiness requires fixing review findings and making all stated deliverables available.
+
+## Idempotence and Recovery
+
+Tests, decoding and non-destructive git reads are repeatable. Preserve benchmark input directories for reproducibility; use separate output paths for each run. The worker owns transaction and index cleanup exactly as before. Diagnostic failure is contained at observer boundaries and never becomes a build failure or a retry policy. If an implementation decision conflicts with a verified source hook, update this plan and document the reason before changing course. Keep all untracked artifacts; do not restore unrelated working files.
+
+## Artifacts and Notes
+
+Branch: `GH-0000-lmdb-adjacency-build-observability` on `HASMAC-AS/rdf4j`.
+
+Exact base: `68799c9526893999a6b97cd6bbd8477039ed4da8`.
+
+Reviewed design: specification revision 2, originally reviewed against `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`. The copied files preserve their review provenance; this ExecPlan records subsequent implementation status.
+
+## Interfaces and Dependencies
+
+Use only Java 25 JFR, concurrency and file APIs, SLF4J already in this module, and existing test dependencies. `LmdbAdjacencyBuildPressureSampler.tick(boolean enabled)` is coordinator-owned and returns immutable process/cgroup reference tuples; disabled ticks perform zero platform reads and clear collection baselines. The source/builder integration uses a package-private context with worker slots and no public API change. Freeze concrete method signatures between contributors before editing shared callers.
+
+Revision note (2026-12-12): created at implementation start to establish the actual base, source ownership, execution order and acceptance criteria before production changes.
