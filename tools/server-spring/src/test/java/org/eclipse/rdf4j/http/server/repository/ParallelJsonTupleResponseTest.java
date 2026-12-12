@@ -81,6 +81,27 @@ class ParallelJsonTupleResponseTest {
 
 	@ParameterizedTest
 	@ValueSource(ints = { 2, 4 })
+	void preservesBindingEncounterOrderWhenItDiffersFromProjectionOrder(int workers) {
+		String previous = System.setProperty(WORKERS, Integer.toString(workers));
+		try {
+			var values = SimpleValueFactory.getInstance();
+			var names = List.of("first", "unbound", "last");
+			var rows = IntStream.range(0, 8).mapToObj(index -> {
+				var row = new MapBindingSet();
+				row.addBinding("last", values.createLiteral("value-" + index));
+				if (index % 3 != 0) {
+					row.addBinding("first", values.createIRI("urn:row:" + index));
+				}
+				return row;
+			}).toList();
+			assertMatchesSerial(names, rows, true, false, false);
+		} finally {
+			restoreWorkers(previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 4 })
 	void matchesSerialAcrossBatchBoundariesAndRdfTermKinds(int workers) {
 		String previous = System.setProperty(WORKERS, Integer.toString(workers));
 		try {

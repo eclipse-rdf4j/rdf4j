@@ -219,28 +219,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	@Override
 	protected void handleSolutionImpl(BindingSet bindingSet) throws TupleQueryResultHandlerException {
 		try {
-			if (!documentOpen) {
-				startDocument();
-			}
-
-			if (!headerOpen) {
-				startHeader();
-			}
-
-			if (!headerComplete) {
-				endHeader();
-			}
-
-			if (!tupleVariablesFound) {
-				throw new IllegalStateException("Must call startQueryResult before handleSolution");
-			}
-
-			if (writeCompactIdentifiers && firstTupleWritten && compactIdentifiers == null) {
-				compactIdentifiers = new CompactJsonIdentifiers();
-			}
-			firstTupleWritten = true;
-
-			jg.writeStartObject();
+			startSolution();
 
 			Iterator<Binding> bindingIter = bindingTraversal.visitCompactBindings(bindingSet, this,
 					AbstractSPARQLJSONWriter::writeBinding);
@@ -254,6 +233,31 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		} catch (JacksonException | QueryResultHandlerException e) {
 			throw new TupleQueryResultHandlerException(e);
 		}
+	}
+
+	final void startSolution() {
+		if (!documentOpen) {
+			startDocument();
+		}
+
+		if (!headerOpen) {
+			startHeader();
+		}
+
+		if (!headerComplete) {
+			endHeader();
+		}
+
+		if (!tupleVariablesFound) {
+			throw new IllegalStateException("Must call startQueryResult before handleSolution");
+		}
+
+		if (writeCompactIdentifiers && firstTupleWritten && compactIdentifiers == null) {
+			compactIdentifiers = new CompactJsonIdentifiers();
+		}
+		firstTupleWritten = true;
+
+		jg.writeStartObject();
 	}
 
 	private void writeBinding(String name, Value value) throws QueryResultHandlerException {
@@ -285,7 +289,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	}
 
 	private void writeIdentifier(String lexical, boolean blankNode) {
-		if (compactIdentifiers.write(jg, lexical, blankNode)) {
+		if (compactIdentifiers != null && compactIdentifiers.write(jg, lexical, blankNode)) {
 			return;
 		}
 		jg.writeStartObject();
@@ -293,6 +297,31 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		jg.writeString(blankNode ? BNODE : URI);
 		jg.writeName(VALUE);
 		jg.writeString(outputString(lexical));
+		jg.writeEndObject();
+	}
+
+	final void writeBatchValue(int kind, String lexical, String qualifier, boolean plainStrings) {
+		if (kind == CompactJsonBatch.URI || kind == CompactJsonBatch.BNODE) {
+			writeIdentifier(lexical, kind == CompactJsonBatch.BNODE);
+			return;
+		}
+		jg.writeStartObject();
+		if (kind >= CompactJsonBatch.LANGUAGE) {
+			jg.writeName(LANGUAGE);
+			jg.writeString(outputString(qualifier));
+			if (kind != CompactJsonBatch.LANGUAGE) {
+				jg.writeName(DIRECTION);
+				jg.writeString(kind == CompactJsonBatch.LEFT_TO_RIGHT ? "ltr" : "rtl");
+			}
+		} else if (kind == CompactJsonBatch.TYPED || !plainStrings) {
+			jg.writeName(DATATYPE);
+			if (kind == CompactJsonBatch.STRING) {
+				jg.writeString(DatatypeNames.TOKENS.get(XSD.STRING));
+			} else {
+				jg.writeString(outputString(qualifier));
+			}
+		}
+		writeLiteralFields(lexical);
 		jg.writeEndObject();
 	}
 
@@ -456,14 +485,18 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				}
 			}
 
-			jg.writeName(TYPE);
-			jg.writeString(LITERAL);
-			jg.writeName(VALUE);
-			jg.writeString(outputString(lit.getLabel()));
+			writeLiteralFields(lit.getLabel());
 		} else {
 			throw new TupleQueryResultHandlerException("Unknown Value object type: " + value.getClass());
 		}
 		jg.writeEndObject();
+	}
+
+	private void writeLiteralFields(String label) {
+		jg.writeName(TYPE);
+		jg.writeString(LITERAL);
+		jg.writeName(VALUE);
+		jg.writeString(outputString(label));
 	}
 
 	@Override

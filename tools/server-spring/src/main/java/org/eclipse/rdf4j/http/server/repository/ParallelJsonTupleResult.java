@@ -23,19 +23,13 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-import org.eclipse.rdf4j.model.BNode;
-import org.eclipse.rdf4j.model.IRI;
-import org.eclipse.rdf4j.model.Literal;
-import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
-import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactLayout;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
+import org.eclipse.rdf4j.query.resultio.sparqljson.CompactJsonBatch;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 
@@ -48,7 +42,6 @@ final class ParallelJsonTupleResult {
 	private static final int MAX_COLUMNS = 64;
 	private static final int MAX_COLUMN_LENGTH = 128;
 	private static final int SUFFIX_LENGTH = 3; // ]}}
-	private static final SimpleValueFactory VALUES = SimpleValueFactory.getInstance();
 
 	private ParallelJsonTupleResult() {
 	}
@@ -97,35 +90,39 @@ final class ParallelJsonTupleResult {
 			int workers) {
 		boolean plainStrings = writer.getWriterConfig().get(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL);
 		var header = new Buffer();
-		encode(header, names, null, 0, plainStrings);
+		encode(header, names, null, plainStrings);
 		int prefixLength = header.size() - SUFFIX_LENGTH;
-		var pending = new ArrayDeque<FutureTask<Buffer>>(workers);
-		var available = new ArrayDeque<Buffer>(workers);
-		var source = new Source(result, names);
+		var pending = new ArrayDeque<FutureTask<Batch>>(workers);
+		var available = new ArrayDeque<Batch>(workers);
+		var source = new Source(result);
 		// Publish the first batch before reading further into the result.
 		int window = 1;
 		try {
 			while (source.canBatch() || !pending.isEmpty()) {
 				while (source.canBatch() && pending.size() < window) {
-					var rows = new BindingSet[BATCH_ROWS];
-					int count = source.capture(rows, MAX_BATCH_BYTES - header.size());
-					if (count != 0) {
-						Buffer reused = available.pollFirst();
-						var buffer = reused == null ? new Buffer() : reused;
+					Batch reused = available.pollFirst();
+					var batch = reused == null ? new Batch(names, MAX_BATCH_BYTES - header.size()) : reused;
+					source.capture(batch.rows);
+					if (batch.rows.size() != 0) {
 						var job = new FutureTask<>(() -> {
-							encode(buffer, names, rows, count, plainStrings);
-							return buffer;
+							try {
+								encode(batch.buffer, names, batch.rows, plainStrings);
+								return batch;
+							} finally {
+								batch.rows.reset();
+							}
 						});
 						Pool.ENCODERS.execute(job);
 						pending.addLast(job);
 					}
 				}
 				if (!pending.isEmpty()) {
-					var buffer = await(pending.getFirst());
+					var batch = await(pending.getFirst());
+					var buffer = batch.buffer;
 					writer.appendCompactRows(buffer.bytes(), prefixLength,
 							buffer.size() - prefixLength - SUFFIX_LENGTH);
 					pending.removeFirst();
-					available.addLast(buffer);
+					available.addLast(batch);
 					window = workers;
 				}
 			}
@@ -147,22 +144,19 @@ final class ParallelJsonTupleResult {
 		}
 	}
 
-	private static void encode(Buffer buffer, List<String> names, BindingSet[] rows, int count, boolean plainStrings) {
+	private static void encode(Buffer buffer, List<String> names, CompactJsonBatch rows, boolean plainStrings) {
 		buffer.reset();
 		var encoder = new SPARQLResultsJSONWriter(buffer);
 		encoder.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
 		encoder.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plainStrings);
 		encoder.startQueryResult(names);
-		for (int i = 0; i < count; i++) {
-			if (Thread.currentThread().isInterrupted()) {
-				throw new QueryInterruptedException();
-			}
-			encoder.handleSolution(rows[i]);
+		if (rows != null) {
+			rows.writeTo(encoder);
 		}
 		encoder.endQueryResult();
 	}
 
-	private static Buffer await(FutureTask<Buffer> job) {
+	private static Batch await(FutureTask<Batch> job) {
 		try {
 			return job.get();
 		} catch (InterruptedException e) {
@@ -178,27 +172,20 @@ final class ParallelJsonTupleResult {
 
 	private static final class Source {
 		private final TupleQueryResult result;
-		private final List<String> names;
-		private final CompactLayout layout;
 		private BindingSet next;
 		private boolean serial;
 		private boolean exhausted;
-		private int remaining;
 
-		private Source(TupleQueryResult result, List<String> names) {
+		private Source(TupleQueryResult result) {
 			this.result = result;
-			this.names = names;
-			this.layout = new CompactLayout(names.toArray(String[]::new));
 		}
 
 		boolean canBatch() {
 			return !serial && !exhausted;
 		}
 
-		int capture(BindingSet[] rows, int budget) {
-			remaining = budget;
-			int count = 0;
-			while (count < rows.length) {
+		void capture(CompactJsonBatch rows) {
+			while (rows.size() < BATCH_ROWS) {
 				if (next == null) {
 					if (!result.hasNext()) {
 						exhausted = true;
@@ -206,79 +193,22 @@ final class ParallelJsonTupleResult {
 					}
 					next = result.next();
 				}
-				BindingSet detached = copy(next);
-				if (detached == null) {
+				if (!rows.add(next)) {
 					// Retain just this row on the owning thread while earlier batches drain.
-					serial = count == 0;
+					serial = rows.size() == 0;
 					break;
 				}
-				rows[count++] = detached;
 				next = null;
 			}
-			return count;
 		}
+	}
 
-		private BindingSet copy(BindingSet row) {
-			remaining -= 3; // braces and row separator
-			if (remaining < 0) {
-				return null;
-			}
-			var detached = new Value[names.size()];
-			int bound = 0;
-			try {
-				for (int i = 0; i < detached.length; i++) {
-					String name = names.get(i);
-					Value value = row.getValue(name);
-					if (value != null) {
-						remaining -= 96 + 6 * name.length(); // fixed JSON fields and worst-case escaping
-						if (remaining < 0 || (detached[i] = copyValue(value)) == null) {
-							return null;
-						}
-						bound++;
-					}
-				}
-			} catch (IllegalArgumentException e) {
-				// A custom term need not be reconstructible through the simple value factory.
-				return null;
-			}
-			return bound == row.size() ? layout.snapshot(detached, bound) : null;
-		}
+	private static final class Batch {
+		private final CompactJsonBatch rows;
+		private final Buffer buffer = new Buffer();
 
-		private Value copyValue(Value value) {
-			if (value instanceof IRI) {
-				String text = value.toString();
-				return count(text) ? VALUES.createIRI(text) : null;
-			}
-			if (value instanceof BNode node) {
-				String id = node.getID();
-				return count(id) ? VALUES.createBNode(id) : null;
-			}
-			if (value instanceof Literal literal) {
-				String label = literal.getLabel();
-				if (!count(label)) {
-					return null;
-				}
-				var language = literal.getLanguage();
-				if (language.isPresent() != Literals.isLanguageLiteral(literal)) {
-					return null;
-				}
-				if (language.isPresent()) {
-					String tag = language.get();
-					return count(tag) ? VALUES.createLiteral(label, tag, literal.getBaseDirection()) : null;
-				}
-				String datatype = literal.getDatatype().stringValue();
-				return count(datatype) ? VALUES.createLiteral(label, VALUES.createIRI(datatype)) : null;
-			}
-			// Nested triple terms still use the regular streaming serializer.
-			return null;
-		}
-
-		private boolean count(String text) {
-			if (text == null || text.length() > remaining / 6) {
-				return false;
-			}
-			remaining -= 6 * text.length();
-			return true;
+		Batch(List<String> names, int byteBudget) {
+			rows = new CompactJsonBatch(names, BATCH_ROWS, byteBudget);
 		}
 	}
 
