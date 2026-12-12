@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.model.BNode;
@@ -43,7 +44,9 @@ import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MutableTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
 
 /**
  * @author Arjohn Kampman
@@ -180,6 +183,109 @@ public class QueryResultsTest {
 		assertTrue(result.isClosed());
 		assertThat(handler.rows).isOne();
 		assertFalse(handler.completed);
+	}
+
+	@TestFactory
+	Stream<DynamicTest> tupleReportRetainsInterruptAcrossCleanup() {
+		return Stream.of("handler", "exhaustion", "nestedPull", "failingClose")
+				.map(trigger -> DynamicTest.dynamicTest(trigger, () -> checkTupleReportInterrupt(trigger)));
+	}
+
+	private void checkTupleReportInterrupt(String trigger) {
+		var failure = new QueryEvaluationException("close failed");
+		var result = new MutableTupleQueryResult(twoBindingNames) {
+			int closes;
+
+			@Override
+			public boolean hasNext() {
+				if (trigger.equals("exhaustion") && !super.hasNext()) {
+					Thread.currentThread().interrupt();
+				}
+				if (trigger.equals("nestedPull")) {
+					Thread.currentThread().interrupt();
+					// The interrupt arrives inside a pull, after the reporter's pre-pull check.
+					return new IteratingTupleQueryResult(twoBindingNames, List.of(EmptyBindingSet.getInstance())) {
+						@Override
+						protected void handleClose() {
+							super.handleClose();
+							Thread.interrupted();
+						}
+					}.hasNext();
+				}
+				return super.hasNext();
+			}
+
+			@Override
+			public void close() {
+				closes++;
+				Thread.interrupted();
+				if (trigger.equals("failingClose")) {
+					throw failure;
+				}
+			}
+		};
+		result.append(EmptyBindingSet.getInstance());
+		result.append(EmptyBindingSet.getInstance());
+		var handler = new AbstractTupleQueryResultHandler() {
+			int rows;
+			boolean completed;
+
+			@Override
+			public void handleSolution(BindingSet row) {
+				rows++;
+				if (trigger.equals("handler") || trigger.equals("failingClose")) {
+					Thread.currentThread().interrupt();
+				}
+			}
+
+			@Override
+			public void endQueryResult() {
+				completed = true;
+			}
+		};
+		try {
+			var interrupted = assertThrows(QueryInterruptedException.class, () -> QueryResults.report(result, handler));
+			assertTrue(Thread.currentThread().isInterrupted());
+			if (trigger.equals("failingClose")) {
+				assertThat(interrupted.getSuppressed()).containsExactly(failure);
+			}
+		} finally {
+			Thread.interrupted();
+		}
+		assertThat(result.closes).isOne();
+		assertFalse(handler.completed);
+		assertThat(handler.rows).isEqualTo(switch (trigger) {
+		case "nestedPull" -> 0;
+		case "exhaustion" -> 2;
+		default -> 1;
+		});
+	}
+
+	@Test
+	void sourceTimeoutKeepsItsCauseAndThreadState() {
+		var timeout = new QueryInterruptedException("deadline");
+		var cleanup = new QueryEvaluationException("close failed");
+		var result = new MutableTupleQueryResult(twoBindingNames) {
+			@Override
+			public boolean hasNext() {
+				throw timeout;
+			}
+
+			@Override
+			public void close() {
+				throw cleanup;
+			}
+		};
+		var handler = new AbstractTupleQueryResultHandler() {
+			@Override
+			public void endQueryResult() {
+				throw new AssertionError("failed report signalled completion");
+			}
+		};
+		assertThat(assertThrows(QueryInterruptedException.class, () -> QueryResults.report(result, handler)))
+				.isSameAs(timeout);
+		assertThat(timeout.getSuppressed()).containsExactly(cleanup);
+		assertFalse(Thread.currentThread().isInterrupted());
 	}
 
 	@Test

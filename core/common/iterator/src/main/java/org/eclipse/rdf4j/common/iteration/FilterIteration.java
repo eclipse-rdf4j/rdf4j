@@ -65,7 +65,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 
 		boolean result = nextElement != null;
 		if (!result) {
-			close();
+			Iterations.closePreservingInterrupt(this);
 		}
 		return result;
 	}
@@ -83,7 +83,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 			nextElement = null;
 			return result;
 		} else {
-			close();
+			Iterations.closePreservingInterrupt(this);
 			throw new NoSuchElementException("The iteration has been closed.");
 		}
 	}
@@ -96,12 +96,12 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 		try {
 			if (!isClosed()) {
 				if (Thread.currentThread().isInterrupted()) {
-					close();
+					Iterations.closePreservingInterrupt(this);
 					return;
 				} else {
 					boolean result = wrappedIter.hasNext();
 					if (!result) {
-						close();
+						Iterations.closePreservingInterrupt(this);
 						return;
 					}
 				}
@@ -110,7 +110,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 			do {
 				E result;
 				if (Thread.currentThread().isInterrupted()) {
-					close();
+					Iterations.closePreservingInterrupt(this);
 					return;
 				}
 				try {
@@ -160,7 +160,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 		if (isClosed()) {
 			throw new IllegalStateException("The iteration has been closed.");
 		} else if (Thread.currentThread().isInterrupted()) {
-			close();
+			Iterations.closePreservingInterrupt(this);
 			throw new IllegalStateException("The iteration has been interrupted.");
 		}
 		try {

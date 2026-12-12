@@ -29,6 +29,20 @@ import java.util.stream.StreamSupport;
  */
 public class Iterations {
 
+	// Auto-close can invoke interruptible cleanup. Callers must still be able to distinguish interruption
+	// from ordinary exhaustion after the enclosing iterations have closed.
+	static void closePreservingInterrupt(CloseableIteration<?> iteration) {
+		Thread thread = Thread.currentThread();
+		boolean interrupted = thread.isInterrupted();
+		try {
+			iteration.close();
+		} finally {
+			if (interrupted && !thread.isInterrupted()) {
+				thread.interrupt();
+			}
+		}
+	}
+
 	/**
 	 * Get a List containing all elements obtained from the specified iteration.
 	 *

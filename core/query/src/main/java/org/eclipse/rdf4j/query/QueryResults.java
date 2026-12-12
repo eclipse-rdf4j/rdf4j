@@ -294,17 +294,27 @@ public class QueryResults extends Iterations {
 	public static void report(TupleQueryResult tqr, QueryResultHandler handler)
 			throws TupleQueryResultHandlerException, QueryEvaluationException {
 
+		Thread reporter = Thread.currentThread();
+		boolean interruptedBeforeClose = false;
 		try (tqr) {
 			handler.startQueryResult(tqr.getBindingNames());
 			Utf8BindingSet.enable(tqr, handler);
 
-			while (tqr.hasNext()) {
+			while (!reporter.isInterrupted() && tqr.hasNext()) {
 				BindingSet bindingSet = tqr.next();
 				handler.handleSolution(bindingSet);
 			}
+			// An interrupted iterator can report exhaustion. Record the failure before cleanup can consume it.
+			if (reporter.isInterrupted()) {
+				interruptedBeforeClose = true;
+				throw new QueryInterruptedException();
+			}
+		} finally {
+			if (interruptedBeforeClose && !reporter.isInterrupted()) {
+				reporter.interrupt();
+			}
 		}
-		// IterationWrapper.hasNext() can return false on interruption even when rows remain.
-		if (Thread.currentThread().isInterrupted()) {
+		if (reporter.isInterrupted()) {
 			throw new QueryInterruptedException();
 		}
 		handler.endQueryResult();
