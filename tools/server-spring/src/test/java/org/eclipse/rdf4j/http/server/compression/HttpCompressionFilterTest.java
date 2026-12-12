@@ -23,8 +23,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.Deflater;
@@ -58,6 +60,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletOutputStream;
@@ -532,7 +535,7 @@ class HttpCompressionFilterTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "error", "message", "redirect" })
+	@ValueSource(strings = { "error", "message", "redirect", "retainingRedirect" })
 	void committedResponseRetainsItsGzipStreamWhenReplacementFails(String operation) throws Exception {
 		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
 		request.addHeader("Accept-Encoding", "gzip");
@@ -549,6 +552,7 @@ class HttpCompressionFilterTest {
 				case "error" -> http.sendError(500);
 				case "message" -> http.sendError(500, "failure");
 				case "redirect" -> http.sendRedirect("/elsewhere");
+				case "retainingRedirect" -> http.sendRedirect("/elsewhere", 303, false);
 				default -> throw new AssertionError(operation);
 				}
 			}).isInstanceOf(IllegalStateException.class);
@@ -812,6 +816,78 @@ class HttpCompressionFilterTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void replacingApplicationEncodedBodyClearsItsEncodingAndLength(boolean redirect, boolean encoded) throws Exception {
+		var request = new MockHttpServletRequest("GET", "/original");
+		var response = new MockHttpServletResponse();
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			var http = (HttpServletResponse) resp;
+			http.setHeader("Retry-After", "17");
+			http.setContentLengthLong(101);
+			if (encoded) {
+				http.setHeader("Content-Encoding", "gzip");
+				http.getOutputStream().write(gzip("discarded"));
+			} else {
+				http.getOutputStream().write('x');
+			}
+			if (redirect) {
+				http.sendRedirect("/next", 303, true);
+			} else {
+				http.sendError(503);
+			}
+		});
+		assertThat(response.getStatus()).isEqualTo(redirect ? 303 : 503);
+		assertThat(response.getHeader("Retry-After")).isEqualTo("17");
+		assertThat(response.getHeader("Content-Encoding")).isNull();
+		// Spring's mock resets the typed length but keeps its old text in the header map.
+		// HttpCompressionRedirectTest also checks the headers sent by a servlet container.
+		assertThat(response.getContentLengthLong()).isZero();
+		assertThat(response.getContentAsByteArray()).isEmpty();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,gzip,../next", "true,identity,/next", "false,gzip,?page=2", "true,identity,#row",
+			"false,gzip,//example.org/next", "false,gzip,https://example.org/" })
+	void retainingRedirectSurvivesServletBufferOverflow(boolean characters, String encoding, String location)
+			throws Exception {
+		var request = new MockHttpServletRequest("GET", "/queries/results");
+		request.setQueryString("page=1");
+		request.addHeader("Accept-Encoding", encoding);
+		var redirects = new AtomicInteger();
+		var response = new MockHttpServletResponse() {
+			@Override
+			public void sendRedirect(String location, int status, boolean clearBuffer) throws IOException {
+				if (isCommitted()) {
+					throw new IllegalStateException("Response already committed");
+				}
+				redirects.incrementAndGet();
+				super.sendRedirect(location, status, clearBuffer);
+			}
+		};
+		response.setBufferSize(512);
+		byte[] entropy = new byte[2_048];
+		new Random(42).nextBytes(entropy);
+		String body = "{\"value\":\"" + Base64.getEncoder().encodeToString(entropy) + "\"}";
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			var http = (HttpServletResponse) resp;
+			http.setContentType("application/sparql-results+json");
+			if (characters) {
+				http.getWriter().write(body);
+			} else {
+				http.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+			}
+			assertThat(http.isCommitted()).isFalse();
+			http.sendRedirect(location, 303, false);
+			assertThat(http.isCommitted()).isTrue();
+		});
+		assertThat(response.getStatus()).isEqualTo(303);
+		assertThat(redirects.get()).as("container redirect handling").isEqualTo(1);
+		assertThat(response.getHeader("Location")).isEqualTo(location);
+		assertThat(characters ? response.getContentAsString() : gunzip(response.getContentAsByteArray()))
+				.isEqualTo(body);
+	}
+
+	@ParameterizedTest
 	@CsvSource({ "false,gzip", "true,gzip", "true,identity", "false,deflate", "false,br", "true,zstd" })
 	void retainingRedirectHasCompleteBodyBeforeTheContainerCommits(boolean characters, String encoding)
 			throws Exception {
@@ -849,6 +925,98 @@ class HttpCompressionFilterTest {
 				assertThat(decoded.readAllBytes()).isEqualTo(expected);
 			}
 		}
+	}
+
+	@Test
+	void bufferingPreservesTheServletResizeContract() throws Exception {
+		var request = new MockHttpServletRequest("GET", "/original");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			resp.setContentType("application/sparql-results+json");
+			var output = resp.getOutputStream();
+			output.write('a');
+			assertThatThrownBy(() -> resp.setBufferSize(8192)).isInstanceOf(IllegalStateException.class);
+			resp.resetBuffer();
+			resp.setBufferSize(8192);
+			output.write('b');
+		});
+		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo("b");
+	}
+
+	@Test
+	void upstreamBodyPrefixStaysInItsOriginalRepresentation() throws Exception {
+		var request = new MockHttpServletRequest("GET", "/original");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse() {
+			@Override
+			public void setBufferSize(int size) {
+				if (getContentAsByteArray().length > 0) {
+					throw new IllegalStateException("Servlet buffer already in use");
+				}
+				super.setBufferSize(size);
+			}
+		};
+		response.getOutputStream().write('a');
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			var http = (HttpServletResponse) resp;
+			http.getOutputStream().write('b');
+			http.sendRedirect("next", 303, false);
+		});
+		assertThat(response.getHeader("Location")).isEqualTo("next");
+		assertThat(response.getHeader("Content-Encoding")).isNull();
+		assertThat(response.getContentAsString()).isEqualTo("ab");
+	}
+
+	@Test
+	void failedUncommittedRedirectLeavesOriginalStatusAndLocation() {
+		var request = new MockHttpServletRequest("GET", "/original");
+		var response = new MockHttpServletResponse() {
+			@Override
+			public ServletOutputStream getOutputStream() {
+				return new DelegatingServletOutputStream(new OutputStream() {
+					@Override
+					public void write(int value) throws IOException {
+						throw new IOException("disconnect");
+					}
+				});
+			}
+		};
+		assertThatThrownBy(() -> new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			var http = (HttpServletResponse) resp;
+			http.setStatus(202);
+			http.setHeader("Location", "/original-status");
+			http.getWriter().write("pending");
+			http.sendRedirect("/next", 303, false);
+		})).isInstanceOf(IOException.class).hasMessage("disconnect");
+		assertThat(response.isCommitted()).isFalse();
+		assertThat(response.getStatus()).isEqualTo(202);
+		assertThat(response.getHeader("Location")).isEqualTo("/original-status");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void includedRedirectLeavesTheBodyWritable(boolean clearBuffer) throws Exception {
+		var request = encodedRequest(HttpCompressionEncoding.GZIP, "included input");
+		request.setDispatcherType(DispatcherType.INCLUDE);
+		var response = new MockHttpServletResponse() {
+			@Override
+			public void sendRedirect(String location, int status, boolean clear) {
+				// The container ignores redirects from an include.
+			}
+		};
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			assertThat(new String(req.getInputStream().readAllBytes(), StandardCharsets.UTF_8))
+					.isEqualTo("included input");
+			var http = (HttpServletResponse) resp;
+			var output = http.getOutputStream();
+			output.write('a');
+			http.sendRedirect("/next", 303, clearBuffer);
+			output.write('b');
+		});
+		assertThat(response.getStatus()).isEqualTo(200);
+		assertThat(response.getHeader("Location")).isNull();
+		assertThat(response.getContentAsString()).isEqualTo("ab");
 	}
 
 	@ParameterizedTest
