@@ -90,9 +90,12 @@ enum HttpCompressionEncoding {
 		}
 	}
 
-	static void discard(OutputStream outputStream) {
+	/** The caller must detach the destination first, as close can write a trailer. */
+	static void discard(OutputStream outputStream) throws IOException {
 		if (outputStream instanceof SparqlJsonGzipOutputStream json) {
 			json.discard();
+		} else {
+			outputStream.close();
 		}
 	}
 

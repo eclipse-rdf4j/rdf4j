@@ -59,6 +59,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
 import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
@@ -556,6 +557,163 @@ class HttpCompressionFilterTest {
 		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo("{\"head\":{},\"boolean\":true}");
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void servletFlushPublishesPendingJsonWithoutEndingTheMember(boolean characters) throws Exception {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		String prefix = "{\"head\":{},";
+		String tail = "\"boolean\":true}";
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			resp.setContentType("application/sparql-results+json;charset=UTF-8");
+			if (characters) {
+				resp.getWriter().write(prefix);
+			} else {
+				resp.getOutputStream().write(prefix.getBytes(StandardCharsets.UTF_8));
+			}
+			resp.flushBuffer();
+			assertThat(resp.isCommitted()).isTrue();
+			try (var gzip = new GZIPInputStream(new ByteArrayInputStream(response.getContentAsByteArray()))) {
+				assertThat(gzip.readNBytes(prefix.length())).isEqualTo(prefix.getBytes(StandardCharsets.UTF_8));
+			}
+			if (characters) {
+				resp.getWriter().write(tail);
+			} else {
+				resp.getOutputStream().write(tail.getBytes(StandardCharsets.UTF_8));
+			}
+		});
+		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo(prefix + tail);
+	}
+
+	@Test
+	void firstWriteAfterHeaderCommitKeepsTheAdvertisedEncoding() throws Exception {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			resp.setContentType("application/sparql-results+json");
+			var stream = resp.getOutputStream();
+			resp.flushBuffer();
+			assertThat(response.isCommitted()).isTrue();
+			assertThat(response.getHeader("Content-Encoding")).isNull();
+			stream.write("{}".getBytes(StandardCharsets.UTF_8));
+		});
+		assertThat(response.getContentAsString()).isEqualTo("{}");
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void replacingTheResponseKeepsApplicationHeaders(boolean started, boolean redirect) throws Exception {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			var http = (HttpServletResponse) resp;
+			http.setContentType("application/sparql-results+json");
+			http.addHeader("Vary", "Accept");
+			if (started) {
+				http.getOutputStream().write('{');
+			}
+			http.setHeader("Retry-After", "17");
+			if (redirect) {
+				http.sendRedirect("/elsewhere", 303);
+			} else {
+				http.sendError(503, "busy");
+			}
+		});
+		assertThat(response.getStatus()).isEqualTo(redirect ? 303 : 503);
+		assertThat(response.getHeader("Retry-After")).isEqualTo("17");
+		assertThat(response.getHeaders("Vary")).contains("Accept");
+		assertThat(response.getHeader("Content-Encoding")).isNull();
+		assertThat(response.getContentAsByteArray()).isEmpty();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,gzip", "true,gzip", "true,identity", "false,deflate", "false,br", "false,zstd" })
+	void failedRequestLeavesAnUncommittedResponseForTheContainer(boolean characters, String encoding) {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", encoding);
+		var response = new MockHttpServletResponse();
+		var failure = new ServletException("query failed");
+		assertThatThrownBy(() -> new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			resp.setContentType("application/sparql-results+json");
+			if (characters) {
+				resp.getWriter().write("{");
+			} else {
+				resp.getOutputStream().write('{');
+			}
+			throw failure;
+		})).isSameAs(failure);
+		assertThat(response.isCommitted()).isFalse();
+		assertThat(response.getHeader("Content-Encoding")).isNull();
+		assertThat(response.getContentAsByteArray()).isEmpty();
+	}
+
+	@Test
+	void disconnectWhileFinishingCommittedGzipPreservesTheQueryFailure() {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", "gzip");
+		var disconnect = new IOException("disconnect while finishing");
+		var response = new MockHttpServletResponse() {
+			@Override
+			public ServletOutputStream getOutputStream() {
+				return new DelegatingServletOutputStream(new OutputStream() {
+					@Override
+					public void write(int value) throws IOException {
+						if (isCommitted()) {
+							throw disconnect;
+						}
+					}
+				});
+			}
+		};
+		var failure = new ServletException("query failed");
+		assertThatThrownBy(() -> new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			resp.setContentType("application/sparql-results+json");
+			resp.getOutputStream().write('{');
+			resp.flushBuffer();
+			throw failure;
+		})).isSameAs(failure);
+		assertThat(failure.getSuppressed()).containsExactly(disconnect);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void failedGzipBodyIsNotRetriedByCleanup(boolean explicitClose) {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", "gzip");
+		var attempts = new AtomicInteger();
+		var response = new MockHttpServletResponse() {
+			@Override
+			public ServletOutputStream getOutputStream() {
+				return new DelegatingServletOutputStream(new OutputStream() {
+					private int accepted;
+
+					@Override
+					public void write(int value) throws IOException {
+						if (accepted++ >= 10) {
+							throw new IOException("disconnect " + attempts.incrementAndGet());
+						}
+					}
+				});
+			}
+		};
+		assertThatThrownBy(() -> new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			resp.setContentType("application/sparql-results+json");
+			var output = resp.getOutputStream();
+			try {
+				output.write('{');
+				output.flush();
+			} finally {
+				if (explicitClose) {
+					output.close();
+				}
+			}
+		})).isInstanceOf(IOException.class).hasMessage("disconnect 1");
+		assertThat(attempts.get()).isOne();
+	}
+
 	@Test
 	void failedGzipHeaderIsNotRetriedByCleanup() {
 		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
@@ -577,6 +735,41 @@ class HttpCompressionFilterTest {
 			resp.getOutputStream().write('{');
 		})).isInstanceOf(IOException.class).hasMessage("disconnect 1");
 		assertThat(attempts.get()).isOne();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "gzip", "deflate" })
+	void discardingAnOrdinaryCompressorReleasesIt(String encoding) throws IOException {
+		var codec = HttpCompressionEncoding.requestContentEncoding(encoding);
+		try (var stream = codec.compressedOutputStream(OutputStream.nullOutputStream())) {
+			stream.write('{');
+			HttpCompressionEncoding.discard(stream);
+			assertThatThrownBy(() -> stream.write('}')).isInstanceOf(IOException.class);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "gzip", "deflate", "br", "zstd" })
+	void multipleBufferResetsDoNotPublishDiscardedTrailers(String encoding) throws Exception {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", encoding);
+		var response = new MockHttpServletResponse();
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			resp.setContentType("text/plain");
+			var stream = resp.getOutputStream();
+			for (int i = 0; i < 2; i++) {
+				stream.write("discard me".getBytes(StandardCharsets.UTF_8));
+				resp.resetBuffer();
+				assertThat(response.getContentAsByteArray()).isEmpty();
+				assertThat(response.isCommitted()).isFalse();
+			}
+			stream.write("final".getBytes(StandardCharsets.UTF_8));
+		});
+		assertThat(response.getHeader("Content-Encoding")).isEqualTo(encoding);
+		try (var decoded = HttpCompressionEncoding.requestContentEncoding(encoding)
+				.decompressedInputStream(new ByteArrayInputStream(response.getContentAsByteArray()))) {
+			assertThat(decoded.readAllBytes()).isEqualTo("final".getBytes(StandardCharsets.UTF_8));
+		}
 	}
 
 	@ParameterizedTest
@@ -616,6 +809,46 @@ class HttpCompressionFilterTest {
 		});
 		assertThat(encoding.equals("gzip") ? gunzip(response.getContentAsByteArray()) : response.getContentAsString())
 				.isEqualTo("{}");
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,gzip", "true,gzip", "true,identity", "false,deflate", "false,br", "true,zstd" })
+	void retainingRedirectHasCompleteBodyBeforeTheContainerCommits(boolean characters, String encoding)
+			throws Exception {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", encoding);
+		var atCommit = new AtomicReference<byte[]>();
+		var response = new MockHttpServletResponse() {
+			@Override
+			public void sendRedirect(String location, int status, boolean clearBuffer) throws IOException {
+				atCommit.set(getContentAsByteArray());
+				super.sendRedirect(location, status, clearBuffer);
+			}
+		};
+		String body = "{\"head\":{},\"boolean\":true}";
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			var http = (HttpServletResponse) resp;
+			http.setContentType("application/sparql-results+json");
+			if (characters) {
+				http.getWriter().write(body);
+				http.sendRedirect("/elsewhere", false);
+			} else {
+				http.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+				http.sendRedirect("/elsewhere", 303, false);
+			}
+		});
+		assertThat(response.getStatus()).isEqualTo(characters ? 302 : 303);
+		assertThat(atCommit.get()).as("only the container may write after the redirect")
+				.isEqualTo(response.getContentAsByteArray());
+		byte[] expected = body.getBytes(StandardCharsets.UTF_8);
+		if (encoding.equals("identity")) {
+			assertThat(atCommit.get()).isEqualTo(expected);
+		} else {
+			try (var decoded = HttpCompressionEncoding.requestContentEncoding(encoding)
+					.decompressedInputStream(new ByteArrayInputStream(atCommit.get()))) {
+				assertThat(decoded.readAllBytes()).isEqualTo(expected);
+			}
+		}
 	}
 
 	@ParameterizedTest
