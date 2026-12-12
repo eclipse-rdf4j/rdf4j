@@ -953,6 +953,39 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void selectedVectorRowsResumeOncePerFillWithoutRestoringEveryLane() {
+		for (boolean callback : new boolean[] { false, true }) {
+			var keys = new EnumerateAdjKeys(0, 0, 1);
+			var filter = new FilterValue(4, new Operand[] { Operand.col(1) });
+			Kernel ir = new Kernel(2, callback ? List.of(keys, filter) : List.of(keys),
+					new Emit(new int[] { 1, 0, 1 }, false, new OutputMods(null, null, false, 5, 1)));
+			FixtureAdjacency view = new FixtureAdjacency(new long[][] { { 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 } });
+			TestHooks hooks = new TestHooks();
+			hooks.filterAccept = value -> value % 2 == 1;
+			var execution = LmdbNativeKernelInterpreter.forRows(ir,
+					LmdbNativeKernelInterpreter.PullRestoreTestMode.VERIFY);
+			assertNotNull(execution);
+			try {
+				execution.bind(context().adjacencies(view).hooks(hooks).build());
+				long[] buffer = new long[ir.stride() * 3];
+				assertEquals(3, execution.fill(buffer, 3));
+				assertArrayEquals(callback ? new long[] { 3, 1, 3, 5, 1, 5, 7, 1, 7 }
+						: new long[] { 2, 1, 2, 3, 1, 3, 4, 1, 4 }, buffer);
+				assertEquals(callback ? 7 : 0, hooks.filterCalls);
+				assertEquals(2, execution.fill(buffer, 3));
+				assertArrayEquals(callback ? new long[] { 9, 1, 9, 11, 1, 11 }
+						: new long[] { 5, 1, 5, 6, 1, 6 }, Arrays.copyOf(buffer, 6));
+				assertEquals(0, execution.fill(buffer, 3));
+				assertEquals(callback ? 11 : 0, hooks.filterCalls);
+				assertEquals(1, execution.pullRestoreSites().getFirst().restoreApplications(),
+						"only the second fill resumes the retained vector");
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
 	void interpretedRowsRetainVectorAcrossFills() throws Exception {
 		checkVectorReads(true);
 	}

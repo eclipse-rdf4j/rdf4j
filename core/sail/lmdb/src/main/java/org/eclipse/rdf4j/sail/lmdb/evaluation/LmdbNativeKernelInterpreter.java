@@ -749,6 +749,10 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				pullRows.close();
 				break;
 			}
+			if (pullRows.outputVector != null) {
+				count = pullRows.outputVector.writeSelected(target, count, maximum);
+				continue;
+			}
 			if (!prepareEmitRow())
 				continue;
 			long position = pullAccepted++;
@@ -1064,6 +1068,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	private class PullPipeline implements AutoCloseable {
 		final PullStage[] stages;
+		final VectorStage outputVector;
 		BitSet writes = new BitSet(kernel.columnCount);
 		int depth;
 		boolean output, done;
@@ -1075,8 +1080,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				if (nodes == kernel.pipeline && i == kernel.vectorTailIndex) {
 					List<Node> filters = nodes.subList(i + 1, nodes.size());
 					int prefix = LmdbNativeProducerSchedule.vectorFilterPrefix(nodes.get(i), filters);
-					compiled.add(new VectorStage(nodes.get(i), filters.subList(0, prefix)));
-					i += 1 + prefix;
+					// The IR guarantees a filter-only suffix. Keep callbacks in lane order, but don't re-enter
+					// the pull stack for every surviving lane of the same terminal vector.
+					Op residual = prefix == filters.size() ? null : build(filters, prefix, () -> true, true);
+					compiled.add(new VectorStage(nodes.get(i), filters.subList(0, prefix), residual));
+					break;
 				} else if (schedule == null) {
 					compiled.add(pullStage(nodes.get(i++)));
 				} else {
@@ -1085,6 +1093,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				}
 			}
 			stages = compiled.toArray(PullStage[]::new);
+			outputVector = !compiled.isEmpty() && compiled.getLast() instanceof VectorStage tail
+					&& !emit.distinct && groupSink == null ? tail : null;
 			for (PullStage stage : stages) {
 				writes.or(stage.writes);
 			}
@@ -2987,7 +2997,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			List<Node> filters = nodes.subList(idx + 1, nodes.size());
 			int prefix = LmdbNativeProducerSchedule.vectorFilterPrefix(nodes.get(idx), filters);
 			Op residual = build(nodes, idx + 1 + prefix, terminal, false);
-			return drainStage(new VectorStage(nodes.get(idx), filters.subList(0, prefix)), residual);
+			return drainStage(new VectorStage(nodes.get(idx), filters.subList(0, prefix), null), residual);
 		}
 		Op next = build(nodes, idx + 1, terminal, booleanMode);
 		if (!booleanMode && nodes == kernel.pipeline && idx == nodes.size() - 1
@@ -3140,13 +3150,15 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		private final boolean contextActive;
 		private final int sipSite;
 		private final Op missing;
+		private final Op residual;
 		private NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor keys;
 		private long[] graphs;
 		private long key, handle, offset, end;
 		private int index, count;
 
-		VectorStage(Node producer, List<Node> filters) {
+		VectorStage(Node producer, List<Node> filters, Op residual) {
 			super(producer, PullReset.PRESERVES_ROW);
+			this.residual = residual;
 			layout = producer instanceof LeftProbe left
 					? new LmdbNativeProducerSchedule.Layout(-1, -1, left.valueCol, -1, left.key, null, null, false)
 					: LmdbNativeProducerSchedule.Layout.of(producer);
@@ -3162,7 +3174,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			sipSite = telemetry && producer instanceof EnumerateAdjKeys root && root.sipDriven
 					? registerImplicitSipDriven(root)
 					: -1;
-			missing = producer instanceof LeftProbe ? batch.nullArm(() -> true) : null;
+			missing = producer instanceof LeftProbe ? batch.nullArm(residual == null ? () -> true : residual) : null;
 		}
 
 		@Override
@@ -3205,20 +3217,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				if (keys != null && (index < count || offset < end)) {
 					v[layout.rootCol()] = key;
 				}
-				while (index < count) {
-					int lane = batch.selection == null ? index : batch.selection[index];
-					index++;
-					if (contextActive) {
-						long graph = graphs[lane];
-						if (!ctxAccepted(graph, layout.contextMatch(), layout.excludeDefault())) {
-							continue;
-						}
-						if (layout.contextCol() >= 0) {
-							v[layout.contextCol()] = graph;
-						}
-					}
-					v[batch.column] = batch.values[lane];
-					exhausted = keys == null && offset == end && index == count;
+				if (advanceSelected()) {
 					return true;
 				}
 				while (offset >= end) {
@@ -3236,6 +3235,44 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				}
 				load();
 			}
+		}
+
+		private boolean advanceSelected() {
+			while (index < count) {
+				poll();
+				int lane = batch.selection == null ? index : batch.selection[index];
+				index++;
+				if (contextActive) {
+					long graph = graphs[lane];
+					if (!ctxAccepted(graph, layout.contextMatch(), layout.excludeDefault())) {
+						continue;
+					}
+					if (layout.contextCol() >= 0) {
+						v[layout.contextCol()] = graph;
+					}
+				}
+				v[batch.column] = batch.values[lane];
+				if (residual != null && !residual.run()) {
+					continue;
+				}
+				exhausted = keys == null && offset == end && index == count;
+				return true;
+			}
+			return false;
+		}
+
+		/** The first row is already bound. Stop at the current batch boundary or before any callback past demand. */
+		private int writeSelected(long[] target, int rows, int maximum) {
+			int[] columns = emit.cols;
+			do {
+				if (pullAccepted++ >= emit.mods.offset) {
+					int base = rows++ * stride;
+					for (int i = 0; i < columns.length; i++) {
+						target[base + i] = v[columns[i]];
+					}
+				}
+			} while (rows < maximum && (emitCutoffCap < 0L || pullAccepted < emitCutoffCap) && advanceSelected());
+			return rows;
 		}
 
 		private void load() {

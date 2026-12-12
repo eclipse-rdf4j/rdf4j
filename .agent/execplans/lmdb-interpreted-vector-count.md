@@ -68,10 +68,12 @@ Compare both tiers on identical cursor fixtures and JSON result sets. Use access
 - [x] Align vector streams and blocking consumers.
 - [x] Verify decoded access, existential counts, factor guards and root ordering.
 - [x] Verify focused tests and the instrumented read comparison.
-- [x] Prepare the final paired DBLP run and start the expanded verification. Report final measurements in the handoff.
+- [x] Verify the expanded test selection and start the paired DBLP measurements. Report final timings in the handoff.
 
 The two-key test now copies 4,101 neighbors once in both tiers at fills of 1, 64, 256 and 4,099. Short copies and graph-dependent comparisons exposed incorrect generated output and have dedicated regressions. Decoded domain, key and witness tests check cursor binding, first-match termination and release. The first five-class verification passed 162 tests.
 
 The 15-case instrumented run matched every result, read count, copy count and callback count. The 47 factor tests passed with the same specialization guards and scalar overflow checks. A forced compiled nested OPTIONAL query now partitions DISTINCT by award and peaks at four keys. Omitting the award still requires global deduplication. The wider test run exposed context read-ahead. Both ordinary and scheduled paths now pass the first-visible-row and LIMIT checks in both tiers.
 
 The factor predicate methods on the package-private interpreter implement the existing KernelFactorPredicate contract and make both tiers available to the same independent oracle. No new externally visible Java type, configuration option or persisted format is introduced.
+
+The retained vector still passed every output through the pull stack. The two-fill regression measured five restores for five outputs. The terminal row path now resumes the vector once and writes the selected rows directly into the caller buffer, observing the same callback order, offsets and limits. The expanded selection passed 561 tests across 23 classes. A timing harness must obtain a fresh kernel for each bind in accordance with the JaninoKernel contract.
