@@ -74,8 +74,7 @@ final class ParallelJsonTupleResult {
 		var json = (SPARQLResultsJSONWriter) writer;
 		if ((automatic && processors < AUTO_MIN_PROCESSORS)
 				|| (workers != 2 && workers != MAX_WORKERS) || !json.enableCompactBatches()) {
-			QueryResults.report(result, writer);
-			return;
+			workers = 0;
 		}
 		report(result, json, workers, automatic, processors, cpuLoad);
 	}
@@ -86,31 +85,55 @@ final class ParallelJsonTupleResult {
 			List<String> names = result.getBindingNames();
 			writer.startQueryResult(names);
 			Utf8BindingSet.enable(result, writer);
-			// At least one serial row establishes the array separator state for appending batches.
-			int prefixRows = automatic ? AUTO_PREFIX_ROWS : 1;
-			int literalSamples = writeSerialPrefix(result, writer, prefixRows, automatic ? cpuLoad : null);
-			if (literalSamples >= 0 && result.hasNext()) {
-				boolean eligible = !automatic || (literalSamples >= AUTO_MIN_LITERAL_SAMPLES
-						&& writer.getCompactPrefixBytes() >= AUTO_PREFIX_BYTES);
-				boolean finished = false;
-				if (eligible
-						&& names.size() <= MAX_COLUMNS
-						&& names.stream().allMatch(name -> name != null && name.length() <= MAX_COLUMN_LENGTH)
-						&& names.stream().distinct().count() == names.size()
-						&& (!automatic || hasCpuHeadroom(processors, workers, cpuLoad.getAsDouble()))
-						&& Pool.ADMISSION.tryAcquire(workers)) {
-					try {
-						finished = writeBatches(result, writer, List.copyOf(names), workers, automatic);
-					} finally {
-						Pool.ADMISSION.release(workers);
-					}
-				}
-				if (!finished) {
-					writeSerialTail(result, writer);
-				}
+			if (workers == 0) {
+				writeSerialTail(result, writer);
+			} else {
+				writeWithSerialPrefix(result, writer, names, workers, automatic, processors, cpuLoad);
 			}
 		}
+		checkInterrupted();
 		writer.endQueryResult();
+	}
+
+	private static void writeWithSerialPrefix(TupleQueryResult result, SPARQLResultsJSONWriter writer,
+			List<String> names, int workers, boolean automatic, int processors, DoubleSupplier cpuLoad) {
+		// At least one serial row establishes the array separator state for appending batches.
+		int prefixRows = automatic ? AUTO_PREFIX_ROWS : 1;
+		int literalSamples = writeSerialPrefix(result, writer, prefixRows, automatic ? cpuLoad : null);
+		if (literalSamples >= 0 && hasNext(result)) {
+			boolean eligible = !automatic || (literalSamples >= AUTO_MIN_LITERAL_SAMPLES
+					&& writer.getCompactPrefixBytes() >= AUTO_PREFIX_BYTES);
+			boolean finished = false;
+			if (eligible
+					&& names.size() <= MAX_COLUMNS
+					&& names.stream().allMatch(name -> name != null && name.length() <= MAX_COLUMN_LENGTH)
+					&& names.stream().distinct().count() == names.size()
+					&& (!automatic || hasCpuHeadroom(processors, workers, cpuLoad.getAsDouble()))
+					&& Pool.ADMISSION.tryAcquire(workers)) {
+				try {
+					finished = writeBatches(result, writer, List.copyOf(names), workers, automatic);
+				} finally {
+					Pool.ADMISSION.release(workers);
+				}
+			}
+			if (!finished) {
+				writeSerialTail(result, writer);
+			}
+		}
+	}
+
+	// IterationWrapper may close and return false on interruption. Do not complete a truncated result as JSON.
+	private static boolean hasNext(TupleQueryResult result) {
+		checkInterrupted();
+		boolean available = result.hasNext();
+		checkInterrupted();
+		return available;
+	}
+
+	private static void checkInterrupted() {
+		if (Thread.currentThread().isInterrupted()) {
+			throw new QueryInterruptedException();
+		}
 	}
 
 	private static boolean hasCpuHeadroom(int processors, int workers, double cpuLoad) {
@@ -122,7 +145,7 @@ final class ParallelJsonTupleResult {
 			DoubleSupplier cpuLoad) {
 		int literalSamples = 0;
 		for (int rows = 1; rows <= limit; rows++) {
-			if (!result.hasNext()) {
+			if (!hasNext(result)) {
 				return -1;
 			}
 			BindingSet row = result.next();
@@ -236,6 +259,8 @@ final class ParallelJsonTupleResult {
 				}
 				if (!pending.isEmpty()) {
 					var batch = await(pending.getFirst());
+					// A completed Future can return even if the caller was interrupted.
+					checkInterrupted();
 					var buffer = batch.buffer;
 					writer.appendCompactRows(buffer.bytes(), 0, buffer.size());
 					pending.removeFirst();
@@ -263,7 +288,7 @@ final class ParallelJsonTupleResult {
 	}
 
 	private static void writeSerialTail(TupleQueryResult result, SPARQLResultsJSONWriter writer) {
-		while (result.hasNext()) {
+		while (hasNext(result)) {
 			writer.handleSolution(result.next());
 		}
 	}
@@ -301,7 +326,7 @@ final class ParallelJsonTupleResult {
 			boolean retry = next != null;
 			while (rows.size() < BATCH_ROWS) {
 				if (next == null) {
-					if (!result.hasNext()) {
+					if (!hasNext(result)) {
 						exhausted = true;
 						break;
 					}

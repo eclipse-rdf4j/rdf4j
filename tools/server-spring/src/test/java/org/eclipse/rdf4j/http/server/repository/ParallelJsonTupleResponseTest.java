@@ -33,11 +33,13 @@ import java.util.function.DoubleSupplier;
 import java.util.function.IntSupplier;
 import java.util.stream.IntStream;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.AbstractTupleQueryResultHandler;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
@@ -315,6 +317,35 @@ class ParallelJsonTupleResponseTest {
 		} finally {
 			restoreWorkers(previous);
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "0", "auto", "2", "4" })
+	void interruptDuringOutputDoesNotTurnCancellationIntoSuccessfulExhaustion(String workers) {
+		String previous = System.setProperty(WORKERS, workers);
+		var rows = new ReusedRows(SIZE, "", -1);
+		// IteratingTupleQueryResult.hasNext() closes and reports false if its thread was interrupted.
+		var result = new IteratingTupleQueryResult(rows.getBindingNames(), (CloseableIteration<BindingSet>) rows);
+		var output = new ByteArrayOutputStream() {
+			@Override
+			public void write(byte[] bytes, int offset, int length) {
+				super.write(bytes, offset, length);
+				if (length > SERIAL_BUFFER_BYTES || workers.equals("0") || workers.equals("auto")) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		};
+		try {
+			assertThatThrownBy(() -> ParallelJsonTupleResult.report(result, writer(output, true, false, false),
+					() -> 16, () -> 0.25)).isInstanceOf(QueryInterruptedException.class);
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+		} finally {
+			Thread.interrupted();
+			restoreWorkers(previous);
+		}
+		assertThat(rows.closes.get()).isOne();
+		assertThat(rows.read.get()).isBetween(1, SIZE - 1);
+		assertThat(output.toString(StandardCharsets.UTF_8)).doesNotEndWith("]}}");
 	}
 
 	@Test
