@@ -19,6 +19,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -51,6 +53,7 @@ import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -129,6 +132,36 @@ class ParallelJsonTupleResponseTest {
 		time.addAndGet(TimeUnit.MILLISECONDS.toNanos(30));
 		assertThat(samples.sample()).isEqualTo(0.25);
 		assertThat(reads.get()).isEqualTo(4);
+	}
+
+	@Test
+	void completesAutomaticJsonWithoutJdkManagement(@TempDir Path temp) throws Exception {
+		Path log = temp.resolve("limited-runtime.log");
+		var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+				"--limit-modules", "java.se,jdk.unsupported", "-XX:ActiveProcessorCount=8",
+				"-cp", System.getProperty("java.class.path"), LimitedRuntime.class.getName())
+						.redirectErrorStream(true)
+						.redirectOutput(log.toFile())
+						.start();
+		try {
+			assertThat(process.waitFor(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(process.exitValue()).as(Files.readString(log)).isZero();
+		} finally {
+			process.destroyForcibly();
+		}
+	}
+
+	private static final class LimitedRuntime {
+		public static void main(String[] args) {
+			assertThat(ModuleLayer.boot().findModule("jdk.management")).isEmpty();
+			var rows = new ReusedRows(70_000, "a".repeat(128), -1);
+			var response = new SlowResponse();
+			response.release.countDown();
+			ParallelJsonTupleResult.report(rows, writer(response.getOutputStream(), true, false, false));
+			assertThat(response.largestWrite.get()).isPositive().isLessThanOrEqualTo(SERIAL_BUFFER_BYTES);
+			assertThat(rows.read.get()).isEqualTo(rows.size);
+			assertThat(rows.closes.get()).isEqualTo(1);
+		}
 	}
 
 	@Test

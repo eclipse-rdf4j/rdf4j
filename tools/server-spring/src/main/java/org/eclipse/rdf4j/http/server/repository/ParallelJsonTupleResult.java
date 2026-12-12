@@ -169,7 +169,8 @@ final class ParallelJsonTupleResult {
 		private static final CpuLoadSamples SAMPLES = new CpuLoadSamples(systemProbe(), System::nanoTime);
 
 		private static DoubleSupplier systemProbe() {
-			if (ManagementFactory.getOperatingSystemMXBean() instanceof OperatingSystemMXBean operatingSystem) {
+			if (ModuleLayer.boot().findModule("jdk.management").isPresent()
+					&& ManagementFactory.getOperatingSystemMXBean() instanceof OperatingSystemMXBean operatingSystem) {
 				return operatingSystem::getCpuLoad;
 			}
 			return () -> -1.0;
