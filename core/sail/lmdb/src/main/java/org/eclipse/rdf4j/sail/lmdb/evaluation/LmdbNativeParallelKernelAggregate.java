@@ -54,6 +54,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.UnionWindow;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.KernelGroupLayout;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
@@ -499,7 +500,12 @@ final class LmdbNativeParallelKernelAggregate {
 			return debugDecline(explainTarget, "correlated-entry");
 		}
 		OrderedInput orderedInput = orderedReplay ? new OrderedInput(aggregate, layout) : null;
-		boolean completeRanges = orderedInput == null
+		boolean canComplete = orderedInput == null && supportsCompletedRanges(layout);
+		List<UnionWindow> unionWindows = unionRoot && canComplete
+				? LmdbNativeComposedKernelPartitions.groupWindows(lowered.kernel, aggregate.groupCols, row.source,
+						queryViews, desiredWorkers)
+				: List.of();
+		boolean completeRanges = !unionWindows.isEmpty() || canComplete
 				&& ownsCompletePackedRanges(lowered.kernel.pipeline, aggregate, layout, rootProducer, rootAdjacency,
 						partitionPlan, rootDomain, domains, row, emitter);
 		// DISTINCT channels move to the hook sidecar in the worker variant so the consumer can reach the per-partition
@@ -536,7 +542,7 @@ final class LmdbNativeParallelKernelAggregate {
 		if (subquerySite >= 0) {
 			try {
 				subquery = LmdbNativeComposedKernelPartitions.prepareSubquery(workerKernel, bindings, row, subquerySite,
-						desiredWorkers, kernelFactory);
+						desiredWorkers, kernelFactory, quotedReservation);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
@@ -544,6 +550,15 @@ final class LmdbNativeParallelKernelAggregate {
 				return debugDecline(explainTarget, "subquery-work-unavailable");
 			}
 			composedWork = subquery.work();
+			desiredWorkers = Math.min(desiredWorkers, composedWork.size());
+		} else if (!unionWindows.isEmpty()) {
+			if (!LmdbNativeKernelExecution.prepareWorkerKernels(kernelFactory, workerKernel, true)) {
+				return debugDecline(explainTarget, "worker-kernel-unavailable");
+			}
+			composedWork = new ArrayList<>(unionWindows.size());
+			for (var window : unionWindows) {
+				composedWork.add(window.morsel(workerKernel));
+			}
 			desiredWorkers = Math.min(desiredWorkers, composedWork.size());
 		} else if (composedRoot) {
 			try {
@@ -586,16 +601,20 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 	}
 
-	/** A preserved, unique producer key in GROUP BY puts every occurrence of its groups in one root window. */
-	private static boolean ownsCompletePackedRanges(List<LmdbNativeKernelIr.Node> pipeline, Aggregate aggregate,
-			KernelGroupLayout layout, LmdbNativeKernelIr.Node root, int rootAdjacency,
-			LmdbNativeKernelPartitions.PartitionPlan partitions, int rootDomain,
-			LmdbNativeKernelBindings.BoundDomains domains, RowState row, NativeGroupIteration emitter) {
+	private static boolean supportsCompletedRanges(KernelGroupLayout layout) {
 		for (var output : layout.outs) {
 			if (!output.spec.reducer.supportsCompletedRange()) {
 				return false;
 			}
 		}
+		return true;
+	}
+
+	/** A preserved, unique producer key in GROUP BY puts every occurrence of its groups in one root window. */
+	private static boolean ownsCompletePackedRanges(List<LmdbNativeKernelIr.Node> pipeline, Aggregate aggregate,
+			KernelGroupLayout layout, LmdbNativeKernelIr.Node root, int rootAdjacency,
+			LmdbNativeKernelPartitions.PartitionPlan partitions, int rootDomain,
+			LmdbNativeKernelBindings.BoundDomains domains, RowState row, NativeGroupIteration emitter) {
 		int keyColumn;
 		if (root instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && rootAdjacency >= 0
 				&& partitions != null && !partitions.usesPages()) {
@@ -614,20 +633,7 @@ final class LmdbNativeParallelKernelAggregate {
 		} else {
 			return false;
 		}
-		BitSet rootAliases = new BitSet();
-		rootAliases.set(keyColumn);
-		BitSet produced = new BitSet();
-		for (int index = pipeline.indexOf(root) + 1; index < pipeline.size(); index++) {
-			LmdbNativeKernelIr.Node node = pipeline.get(index);
-			boolean copiesRoot = node instanceof LmdbNativeKernelIr.BindAlias alias
-					&& alias.source.kind == LmdbNativeKernelIr.Operand.COL && rootAliases.get(alias.source.index);
-			produced.clear();
-			node.produced(produced);
-			rootAliases.andNot(produced);
-			if (copiesRoot) {
-				rootAliases.set(((LmdbNativeKernelIr.BindAlias) node).dstCol);
-			}
-		}
+		BitSet rootAliases = LmdbNativeKernelPartitions.preservedKeyColumns(pipeline, root, keyColumn);
 		boolean groupedByRoot = false;
 		for (int column : aggregate.groupCols) {
 			groupedByRoot |= rootAliases.get(column);

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -123,6 +124,29 @@ final class LmdbNativeKernelPartitions {
 		return found[0];
 	}
 
+	/** Columns that still carry the producer's exact key when the terminal consumes a row. */
+	static BitSet preservedKeyColumns(List<Node> pipeline, Node root, int keyColumn) {
+		BitSet rootAliases = new BitSet();
+		rootAliases.set(keyColumn);
+		BitSet produced = new BitSet();
+		for (int index = pipeline.indexOf(root) + 1; index < pipeline.size(); index++) {
+			Node node = pipeline.get(index);
+			boolean copiesRoot = node instanceof LmdbNativeKernelIr.BindAlias alias
+					&& alias.source.kind == LmdbNativeKernelIr.Operand.COL && rootAliases.get(alias.source.index);
+			produced.clear();
+			node.produced(produced);
+			rootAliases.andNot(produced);
+			if (copiesRoot) {
+				rootAliases.set(((LmdbNativeKernelIr.BindAlias) node).dstCol);
+			}
+		}
+		return rootAliases;
+	}
+
+	static boolean enumeratesAdjacencyElsewhere(List<Node> pipeline, Node root, int adjacency) {
+		return readsResourceElsewhere(pipeline, root, adjacency, RequirementKind.ADJACENCY);
+	}
+
 	/**
 	 * Identifies IR nodes whose resource reference changes when the root resource is windowed. A {@link Probe} and its
 	 * close/fold variants only perform a lookup against a key supplied by the current row; their adjacency requirement
@@ -160,7 +184,7 @@ final class LmdbNativeKernelPartitions {
 			return -1;
 		}
 		EnumerateAdjKeys root = (EnumerateAdjKeys) pipeline.get(start);
-		return readsResourceElsewhere(pipeline, root, root.adjacency, RequirementKind.ADJACENCY) ? -1 : root.adjacency;
+		return enumeratesAdjacencyElsewhere(pipeline, root, root.adjacency) ? -1 : root.adjacency;
 	}
 
 	/**

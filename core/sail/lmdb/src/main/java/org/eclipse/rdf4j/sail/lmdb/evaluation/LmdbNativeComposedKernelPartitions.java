@@ -15,12 +15,14 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
@@ -81,13 +83,14 @@ final class LmdbNativeComposedKernelPartitions {
 		WILDCARD,
 		SCAN,
 		GRAPH,
-		SUBQUERY
+		SUBQUERY,
+		UNION_WINDOW
 	}
 
 	record Morsel(Kernel kernel, Kind kind, int index, long from, long to, LmdbRootScanPartition partition,
-			NativeGraphPlan.CatalogPartition graphPartition, SubqueryRows subqueryRows) {
+			NativeGraphPlan.CatalogPartition graphPartition, SubqueryRows subqueryRows, UnionWindow groupWindow) {
 		private Morsel(Kernel kernel, Kind kind, int index, long from, long to, LmdbRootScanPartition partition) {
-			this(kernel, kind, index, from, to, partition, null, null);
+			this(kernel, kind, index, from, to, partition, null, null, null);
 		}
 
 		String operator() {
@@ -103,6 +106,9 @@ final class LmdbNativeComposedKernelPartitions {
 		}
 
 		NativeLmdbQuerySource.NativeAdjacency[] views(NativeLmdbQuerySource.NativeAdjacency[] views) {
+			if (groupWindow != null) {
+				return groupWindow.restrict(views);
+			}
 			if (kind != Kind.ADJACENCY) {
 				return views;
 			}
@@ -154,7 +160,7 @@ final class LmdbNativeComposedKernelPartitions {
 		List<Morsel> work = new ArrayList<>(members.size());
 		for (int lane = 0; lane < members.size(); lane++) {
 			work.add(new Morsel(template, Kind.GRAPH, graphSite, 0, 0, null,
-					new NativeGraphPlan.CatalogPartition(members, lane), null));
+					new NativeGraphPlan.CatalogPartition(members, lane), null, null));
 		}
 		return work;
 	}
@@ -167,7 +173,8 @@ final class LmdbNativeComposedKernelPartitions {
 	}
 
 	static PreparedSubquery prepareSubquery(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
-			int subquerySite, int workers, Function<Kernel, JaninoKernel> kernelFactory) throws IOException {
+			int subquerySite, int workers, Function<Kernel, JaninoKernel> kernelFactory,
+			LmdbNativeParallelPipelines.TaskReservation outerReservation) throws IOException {
 		var subquery = (NativeSubqueryPlan) bindings.planRequests[subquerySite].plan;
 		int[] slots = subquery.outSlots();
 		int width = Math.max(1, slots.length);
@@ -186,9 +193,12 @@ final class LmdbNativeComposedKernelPartitions {
 			long[] values = new long[cells];
 			int count = 0;
 			RowState scratch = row.fork();
-			// The owner opens the original boundary once. Its projection, DISTINCT and slice have already run
-			// for each visible row before it is copied into the disjoint ordinal windows.
-			try (RowCursor input = subquery.openSinglePassRows(scratch)) {
+			if (outerReservation != null) {
+				outerReservation.releaseBeforeWorkerStart();
+			}
+			// The child can partition its input before ranking. Finish that stage before reserving workers
+			// for the outer kernel and copy only the globally selected visible rows into the ordinal windows.
+			try (RowCursor input = subquery.openSinglePassRowsWithParallelInput(scratch)) {
 				while (input.next()) {
 					if (count >= limit) {
 						return null;
@@ -203,14 +213,14 @@ final class LmdbNativeComposedKernelPartitions {
 					count++;
 				}
 			}
-			if (count < 2) {
+			if (count < 2 || outerReservation != null && !outerReservation.admit()) {
 				return null;
 			}
 			var work = new ArrayList<Morsel>();
 			for (long[] range : LmdbNativeKernelPartitions.ranges(count, workers, 1)) {
 				var rows = new SubqueryRows(slots, values, width, (int) range[0], (int) range[1],
 						subquery.producedMask());
-				work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows));
+				work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));
 			}
 			var prepared = new PreparedSubquery(work, memory);
 			retained = true;
@@ -260,6 +270,85 @@ final class LmdbNativeComposedKernelPartitions {
 		}
 	}
 
+	/** Absolute key bounds cover every arm, even when their ordinal spaces and extents differ. */
+	record UnionWindow(int[] adjacencies, Long lower, Long upper) {
+		Morsel morsel(Kernel kernel) {
+			return new Morsel(kernel, Kind.UNION_WINDOW, -1, 0, 0, null, null, null, this);
+		}
+
+		private NativeLmdbQuerySource.NativeAdjacency[] restrict(NativeLmdbQuerySource.NativeAdjacency[] views) {
+			var window = views.clone();
+			for (int index : adjacencies) {
+				var view = views[index];
+				if (!view.supportsKeyEnumeration()) {
+					throw new LmdbNativeKernelPartitions.ParallelKernelDecline("worker-union-keys-unavailable");
+				}
+				long from = lower == null ? 0 : view.lowerBoundKeyOrdinal(lower);
+				long to = upper == null ? view.keyCount() : view.lowerBoundKeyOrdinal(upper);
+				window[index] = new LmdbNativeKernelPartitions.KeyWindowView(view, from, to);
+			}
+			return window;
+		}
+	}
+
+	static List<UnionWindow> groupWindows(Kernel kernel, int[] groupCols, NativeLmdbQuerySource source,
+			NativeLmdbQuerySource.NativeAdjacency[] views, int workers) {
+		while (source instanceof SyntheticValueSource synthetic) {
+			source = synthetic.delegate;
+		}
+		if (!source.hasCanonicalIds() || groupCols.length == 0 || kernel.orderedInputsRequired) {
+			return List.of();
+		}
+		List<List<Node>> arms = new ArrayList<>();
+		collectArms(kernel.pipeline, arms);
+		var groupedKeys = new BitSet();
+		for (int column : groupCols) {
+			groupedKeys.set(column);
+		}
+		var drivers = new BitSet();
+		for (var arm : arms) {
+			if (arm.isEmpty() || !(arm.getFirst() instanceof EnumerateAdjKeys root) || root.wildcard
+					|| containsHashBuild(arm) || !views[root.adjacency].supportsKeyEnumeration()) {
+				return List.of();
+			}
+			groupedKeys.and(LmdbNativeKernelPartitions.preservedKeyColumns(arm, root, root.keyCol));
+			if (groupedKeys.isEmpty()) {
+				return List.of();
+			}
+			drivers.set(root.adjacency);
+		}
+		int[] indexes = drivers.stream().toArray();
+		var widest = views[indexes[0]];
+		for (int index : indexes) {
+			for (var arm : arms) {
+				if (LmdbNativeKernelPartitions.enumeratesAdjacencyElsewhere(arm, arm.getFirst(), index)) {
+					return List.of();
+				}
+			}
+			if (views[index].keyCount() > widest.keyCount()) {
+				widest = views[index];
+			}
+		}
+		long count = widest.keyCount();
+		if (count < 2) {
+			return List.of();
+		}
+		List<UnionWindow> windows = new ArrayList<>();
+		Long lower = null;
+		for (var range : LmdbNativeKernelPartitions.ranges(count, workers, 4)) {
+			Long upper = range[1] == count ? null : widest.keyAt(range[1]);
+			windows.add(new UnionWindow(indexes, lower, upper));
+			lower = upper;
+		}
+		return windows;
+	}
+
+	private static boolean containsHashBuild(List<Node> arm) {
+		boolean[] found = { false };
+		LmdbNativeKernelIr.visitNodes(arm, node -> found[0] |= node instanceof HashBuild);
+		return found[0];
+	}
+
 	static List<Morsel> prepareUnion(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
 			NativeLmdbQuerySource.NativeAdjacency[] views, LmdbNativeKernelBindings.BoundDomains domains,
 			LmdbNativeKernelBindings.VariablePredicateViews variableViews, int workers, double estimatedWork,
@@ -268,13 +357,7 @@ final class LmdbNativeComposedKernelPartitions {
 		collectArms(template.pipeline, arms);
 		List<Morsel> work = new ArrayList<>();
 		for (List<Node> arm : arms) {
-			boolean[] hasPrivateHashBuild = { false };
-			LmdbNativeKernelIr.visitNodes(arm, node -> {
-				if (node instanceof HashBuild) {
-					hasPrivateHashBuild[0] = true;
-				}
-			});
-			if (hasPrivateHashBuild[0]) {
+			if (containsHashBuild(arm)) {
 				// The existing hash reservation covers only a leading shared kernel preamble.
 				return List.of();
 			}

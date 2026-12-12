@@ -19,11 +19,14 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CancellationSignal;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -236,6 +239,16 @@ public interface NativeLmdbQuerySource {
 
 	/** Non-null only when this source preserves one statement and context relation across physical probes. */
 	default Runnable stableGraphRestrictionValidator() {
+		return null;
+	}
+
+	/** An exact store catalog and its immutable snapshot identity, shared by matching read siblings. */
+	@InternalUseOnly
+	record ContextCatalog(Object snapshot, Supplier<CloseableIteration<? extends Resource>> open) {
+	}
+
+	/** Returns null when the source cannot supply the same named contexts as ordinary GRAPH enumeration. */
+	default ContextCatalog contextCatalog() {
 		return null;
 	}
 

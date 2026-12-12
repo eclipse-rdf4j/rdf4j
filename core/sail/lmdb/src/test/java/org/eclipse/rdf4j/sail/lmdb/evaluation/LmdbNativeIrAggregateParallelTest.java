@@ -14,6 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -27,6 +31,7 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.util.Statements;
@@ -38,7 +43,9 @@ import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -79,9 +86,11 @@ class LmdbNativeIrAggregateParallelTest {
 			"rdf4j.lmdb.wcoj.enabled",
 			"rdf4j.lmdb.parallel.enabled",
 			"rdf4j.lmdb.parallel.threads",
+			"rdf4j.lmdb.parallel.maxTasks",
 			"rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.parallel.startupWork",
-			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY };
+			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY,
+			LmdbNativeParallelKernelRows.ENABLED_PROPERTY };
 
 	private static final String GROUPED_QUERY = "SELECT ?s (COUNT(?v) AS ?c) (SUM(?v) AS ?sum) (MIN(?v) AS ?mn) "
 			+ "(MAX(?v) AS ?mx) (AVG(?v) AS ?av) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
@@ -465,6 +474,86 @@ class LmdbNativeIrAggregateParallelTest {
 				+ "{ ?s e:q ?v } UNION { ?s e:q2 ?v } "
 				+ "} GROUP BY ?s HAVING(COUNT(*) >= 2)";
 		assertAllExecutionRungs(query);
+		var executed = explainPlan(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
+		assertThat(metric(executed, LmdbNativeParallelKernelAggregate.REDUCTION_METRIC))
+				.as("both arms use the same subject grouping key")
+				.isEqualTo("completed-root-groups");
+	}
+
+	@Test
+	void nestedUnionKeepsDistinctMembershipAcrossUnequalArmDomainsAndAppliesGlobalOrder() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?s (COUNT(*) AS ?rows) (COUNT(DISTINCT ?v) AS ?values) "
+				+ "WHERE { { { ?s e:p ?v } UNION { ?s e:q ?v } } UNION { ?s e:q2 ?v } } GROUP BY ?s "
+				+ "ORDER BY DESC(?rows) ?s OFFSET 19 LIMIT 51";
+		assertAllExecutionRungs(query);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rows(query);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		var strategy = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		assertThat(rows(query, strategy)).containsExactlyElementsOf(expected);
+		assertThat(metric(explainPlan(query, strategy), LmdbNativeParallelKernelAggregate.REDUCTION_METRIC))
+				.isEqualTo("completed-root-groups");
+	}
+
+	@Test
+	void unionGroupsWithOverlappingOutputsMergePartialStates() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?party (COUNT(*) AS ?rows) WHERE { "
+				+ "{ ?s e:p ?m . ?s e:t ?party } UNION { ?s e:p ?m . ?s e:t ?party } } GROUP BY ?party";
+		assertAllExecutionRungs(query);
+		assertThat(metric(explainPlan(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED),
+				LmdbNativeParallelKernelAggregate.REDUCTION_METRIC)).isEqualTo("canonical-group-partials");
+	}
+
+	@Test
+	void workersReadOneQueryCatalogWithoutDecodingStatements() throws Exception {
+		LmdbStore store = (LmdbStore) repository.getSail();
+		ValueFactory values = spy(store.getValueFactory());
+		Resource graph = values.createIRI(EX, "graph");
+		Resource blankGraph = values.createBNode("catalog");
+		Resource inferredGraph = values.createIRI(EX, "inferredGraph");
+		try (var conn = repository.getConnection()) {
+			conn.add(values.createIRI(EX, "named"), values.createIRI(EX, "q2"), values.createLiteral(3), blankGraph);
+			conn.add(values.createIRI(EX, "alias"), values.createIRI(EX, "q2"), values.createLiteral(4), RDF4J.NIL);
+		}
+		try (var conn = (InferencerConnection) store.getConnection()) {
+			conn.begin();
+			conn.addInferredStatement(values.createIRI(EX, "inferred"), values.createIRI(EX, "q2"),
+					values.createLiteral(5), inferredGraph);
+			conn.commit();
+		}
+
+		try (var explicit = NativeQuerySourceAccess.openExplicitDataset(store);
+				var inferred = NativeQuerySourceAccess.openInferredDataset(store)) {
+			var combined = CompositeNativeLmdbQuerySource.combine(
+					List.of((NativeLmdbQuerySource) explicit, (NativeLmdbQuerySource) inferred));
+			var source = SyntheticValueSource.forEvaluation(combined);
+			try (var execution = source.executionContext()) {
+				var siblings = source.openParallelSources(2);
+				assertThat(siblings).hasSize(2);
+				try (var first = siblings[0]; var second = siblings[1]) {
+					var coordinatorCatalog = catalog(new NativeWorkerTripleSource(source, values));
+					var firstCatalog = catalog(new NativeWorkerTripleSource(first, values));
+					var secondCatalog = catalog(new NativeWorkerTripleSource(second, values));
+					assertThat(firstCatalog).containsExactlyInAnyOrder(graph, blankGraph, RDF4J.NIL, inferredGraph);
+					verify(values, never()).createStatement(any(), any(), any(), any());
+					assertThat(secondCatalog).hasSameSizeAs(firstCatalog);
+					for (int i = 0; i < firstCatalog.size(); i++) {
+						assertThat(firstCatalog.get(i)).isSameAs(coordinatorCatalog.get(i));
+						assertThat(secondCatalog.get(i)).isSameAs(firstCatalog.get(i));
+					}
+				}
+			}
+		}
+	}
+
+	private static List<Resource> catalog(NativeWorkerTripleSource source) {
+		try (var values = source.getContextIDs()) {
+			List<Resource> result = new ArrayList<>();
+			while (values.hasNext()) {
+				result.add(values.next());
+			}
+			return result;
+		}
 	}
 
 	@Test
@@ -487,6 +576,7 @@ class LmdbNativeIrAggregateParallelTest {
 				+ "GRAPH ?graph { { SELECT ?m ?v WHERE { ?m e:q2 ?v } } } } GROUP BY ?graph";
 		assertAllExecutionRungs(query);
 		assertAllExecutionRungs(query.replace("e:secondGraph", "<" + RDF4J.NIL + ">"));
+		assertAllExecutionRungs(query.replace("FROM NAMED e:graph FROM NAMED e:secondGraph ", ""));
 	}
 
 	@Test
@@ -496,6 +586,21 @@ class LmdbNativeIrAggregateParallelTest {
 				+ "SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY ?v OFFSET 2 LIMIT 8 "
 				+ "} }";
 		assertAllExecutionRungs(query);
+	}
+
+	@Test
+	void slicedSubqueryPartitionsItsInputBeforeTheOuterKernelStarts() {
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		String query = "PREFIX e: <" + EX + "> SELECT (COUNT(?v) AS ?count) (MIN(?v) AS ?lowest) "
+				+ "(MAX(?v) AS ?highest) WHERE { { "
+				+ "SELECT ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY DESC(?v) OFFSET 200 LIMIT 80 "
+				+ "} }";
+		long before = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+		assertAllExecutionRungs(query);
+		assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get() - before)
+				.as("each forced parallel aggregate should partition the rows inside its subquery")
+				.isGreaterThanOrEqualTo(2L);
 	}
 
 	@Test

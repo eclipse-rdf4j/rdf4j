@@ -152,7 +152,7 @@ final class NativeGraphPlan implements SlotPlan {
 		}
 		QueryEvaluationContext scoped = synthetic.executionContext().genericContext(structural, strategy);
 		var members = new HashMap<RdfTermKey, Integer>();
-		try (var catalog = graphStep(scoped).openEnumerationCatalog()) {
+		try (var catalog = graphStep(scoped, row.source).openEnumerationCatalog()) {
 			while (members.size() < workers && catalog.hasNext()) {
 				row.cancellation.check();
 				Resource candidate = catalog.next();
@@ -170,13 +170,17 @@ final class NativeGraphPlan implements SlotPlan {
 				frameInputNames, inheritedFrameInputs, lateralFrameInputs, partition);
 	}
 
-	private GraphQueryEvaluationStep graphStep(QueryEvaluationContext scoped) {
-		return (GraphQueryEvaluationStep) GraphQueryEvaluationStep.supply(graph, strategy.graphTripleSource(), scoped,
+	private GraphQueryEvaluationStep graphStep(QueryEvaluationContext scoped, NativeLmdbQuerySource evaluationSource) {
+		var tripleSource = strategy.graphTripleSource();
+		return (GraphQueryEvaluationStep) GraphQueryEvaluationStep.supply(graph, tripleSource, scoped,
 				(body, activeGraph) -> {
 					QueryEvaluationStep nativeBody = LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(body,
 							activeGraph, strategy, source, inheritedFrameInputs, lateralFrameInputs);
 					// Supported bodies retain native compilation under this exact active graph.
 					return nativeBody != null ? nativeBody : strategy.precompile(body, activeGraph);
+				}, () -> {
+					var catalog = NativeWorkerTripleSource.openIndexedCatalog(evaluationSource);
+					return catalog == null ? tripleSource.getContextIDs() : catalog;
 				});
 	}
 
@@ -188,7 +192,7 @@ final class NativeGraphPlan implements SlotPlan {
 		NativeExecutionContext execution = synthetic.executionContext();
 		NativeSubqueryPlan delegate = execution.nativeState(this, () -> {
 			QueryEvaluationContext scoped = execution.genericContext(structural, strategy);
-			GraphQueryEvaluationStep graphStep = graphStep(scoped);
+			GraphQueryEvaluationStep graphStep = graphStep(scoped, row.source);
 			QueryEvaluationStep selected = catalogPartition == null ? graphStep
 					: graphStep.catalogPartition(catalogPartition::includes);
 			return new NativeSubqueryPlan(selected, outSlots, outNames, frameInputSlots, frameInputNames,

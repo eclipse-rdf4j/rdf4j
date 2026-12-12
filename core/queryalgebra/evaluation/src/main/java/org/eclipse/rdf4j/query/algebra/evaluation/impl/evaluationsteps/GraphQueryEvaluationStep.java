@@ -28,6 +28,7 @@ import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -120,6 +121,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	private final Graph graph;
 	private final BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer;
 	private final TripleSource source;
+	private final Supplier<CloseableIteration<? extends Resource>> openContextIDs;
 	private final QueryEvaluationContext context;
 	private final Set<Resource> namedGraphs;
 	private final Function<Value, Value> capturer;
@@ -144,7 +146,16 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	public static QueryEvaluationStep supply(Graph graph, TripleSource source, QueryEvaluationContext context,
 			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer) {
-		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, null, null, null, false);
+		return supply(graph, source, context, childPreparer, source::getContextIDs);
+	}
+
+	/** Allows a native evaluator to reuse the source's exact snapshot catalog across lexical GRAPH operands. */
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(Graph graph, TripleSource source, QueryEvaluationContext context,
+			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer,
+			Supplier<CloseableIteration<? extends Resource>> openContextIDs) {
+		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, null, null, null, false,
+				openContextIDs);
 	}
 
 	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
@@ -164,16 +175,18 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			boolean standardGraphBodyEvaluation) {
 		return new GraphQueryEvaluationStep(graph, source, context,
 				(operand, operandContext) -> precompileWithAdmittedInputs(strategy, operand, operandContext), strategy,
-				specializer, fixedBodyValidator, standardGraphBodyEvaluation);
+				specializer, fixedBodyValidator, standardGraphBodyEvaluation, source::getContextIDs);
 	}
 
 	private GraphQueryEvaluationStep(Graph graph, TripleSource source, QueryEvaluationContext context,
 			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer,
 			EvaluationStrategy strategy,
-			BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator, boolean standardGraphBodyEvaluation) {
+			BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator, boolean standardGraphBodyEvaluation,
+			Supplier<CloseableIteration<? extends Resource>> openContextIDs) {
 		this.graph = graph;
 		this.childPreparer = childPreparer;
 		this.source = source;
+		this.openContextIDs = openContextIDs;
 		this.context = context;
 		Dataset dataset = context.getDataset();
 		// Unspecified read sets retain store defaults; an explicitly empty read dataset excludes every named graph.
@@ -313,7 +326,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		if (shared != null && graphName instanceof IRI iri) {
 			return shared.contains(iri);
 		}
-		try (CloseableIteration<? extends Resource> names = shared == null ? source.getContextIDs()
+		try (CloseableIteration<? extends Resource> names = shared == null ? openContextIDs.get()
 				: shared.openReader()) {
 			while (names.hasNext()) {
 				if (sameGraphIdentity(graphName, names.next())) {
@@ -330,7 +343,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	private CloseableIteration<? extends Resource> openCatalog() {
 		SelectedBodies shared = sharedCatalog();
-		return shared == null ? source.getContextIDs() : shared.openReader();
+		return shared == null ? openContextIDs.get() : shared.openReader();
 	}
 
 	private static boolean sameGraphIdentity(Value first, Value second) {

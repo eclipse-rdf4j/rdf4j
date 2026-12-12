@@ -483,6 +483,12 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return new NativeSubqueryCursor(this, row, openSinglePass(row, null), null);
 	}
 
+	RowCursor openSinglePassRowsWithParallelInput(RowState row) {
+		NativeExecutionContext owner = executionContext(row);
+		return new NativeSubqueryCursor(this, row,
+				openScoped(row, frameBindings(row, owner.queryBase()), null, null, true), null);
+	}
+
 	private NativeLazyResultReplay frameFreeState(RowState row) {
 		NativeExecutionContext execution = executionContext(row);
 		return replayState(execution, this, () -> evaluateOnce(row, frameBindings(row, execution.queryBase())));
@@ -589,6 +595,11 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 	private NativeResultCursor openScoped(RowState row, BindingSet input, NativeExecutionContext cachedOwner,
 			Set<String> columns) {
+		return openScoped(row, input, cachedOwner, columns, false);
+	}
+
+	private NativeResultCursor openScoped(RowState row, BindingSet input, NativeExecutionContext cachedOwner,
+			Set<String> columns, boolean parallelInput) {
 		row.cancellation.check();
 		QueryEvaluationStep prepared = preparedStep(row);
 		BindingSet bodyInput = NativeEntryBindings.preserve(input, projection == null ? input
@@ -596,10 +607,14 @@ final class NativeSubqueryPlan implements SlotPlan {
 		NativeLmdbQuerySource source = row.source;
 		NativeCancellationToken cancellation = row.cancellation;
 		NativeRowDemand demand = row.remainingDemand();
-		NativeResultCursor delegate = inLexicalScope(source, cancellation,
-				() -> columns != null && prepared instanceof NativeResultStep nativeStep
-						? nativeStep.evaluateProjectedNative(bodyInput, columns, demand)
-						: NativeResultSteps.open(prepared, bodyInput, demand));
+		NativeResultCursor delegate = inLexicalScope(source, cancellation, () -> {
+			if (parallelInput && prepared instanceof NativeRowsStep rows) {
+				return rows.evaluateNativeWithParallelInput(bodyInput, demand);
+			}
+			return columns != null && prepared instanceof NativeResultStep nativeStep
+					? nativeStep.evaluateProjectedNative(bodyInput, columns, demand)
+					: NativeResultSteps.open(prepared, bodyInput, demand);
+		});
 		return new NativeResultCursor() {
 			@Override
 			public NativeResultRow next() {

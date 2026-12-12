@@ -19,7 +19,13 @@ The feature should also expose the next practical opportunities without making e
 - [x] (2026-12-11 23:12Z) Pass 127 focused tests across query algebra evaluation and LMDB.
 - [x] (2026-12-11 23:13Z) Confirm the final built JARs serve each forced route and match the reference fingerprints.
 - [x] (2026-12-12 07:34Z) Profile the three composed roots and identify repeated work and contention.
-- [ ] [in_progress] Calibrate costs for automatic selection.
+- [x] Reproduce repeated native graph catalog work.
+- [x] Serve cached context IDs to workers.
+- [x] Reproduce serial input for subquery ranking.
+- [x] Verify indexed catalog access on workers.
+- [x] Verify subquery input and group ownership.
+- [x] Benchmark each candidate against automatic execution.
+- [x] Recheck selection on merged PR head.
 
 ## Surprises & Discoveries
 
@@ -36,6 +42,8 @@ The UNION regression reached a physical UNION and failed with `root-not-partitio
 The first GRAPH implementation dispatches catalog members through the ordinary graph evaluator. A bounded prefix establishes a nonempty partition per selected worker. Workers enumerate the catalog on their pinned siblings and open bodies only for their assigned graph names. This preserves enumerated selector provenance and avoids retaining an unbounded catalog. The repeated catalog work must be counted before automatic selection.
 
 The first subquery implementation opens the original independent lexical boundary once and partitions its completed visible rows by occurrence ordinal. It uses the algebra's output ceiling and charges the shared query memory ledger before retaining projected identifiers. The coordinator keeps ownership of the subquery modifiers. Worker continuation and group merge can run in parallel. Splitting the work inside that lexical boundary is a separate follow-up.
+
+On the follow-up, the graph regression observed the worker constructing full statements from three term IDs solely to enumerate graph names. A separate regression showed the order-blind optimizer wrapper calling `getStatements` where it could have delegated the catalog. The bounded-subquery regression ran both outer parallel tiers with identical results and observed zero parallel inner row rounds. Verify the new admission and the original results together, since either observation by itself would miss a correctness or coverage failure.
 
 ## Decision Log
 
@@ -69,6 +77,10 @@ Schedule graph jobs from one snapshot-bound context iterator. Carry each selecti
 
 The shared value snapshot remains a separate limit. The implicit parallel run accumulated 27.6 worker-thread seconds entering the snapshot transaction monitor across ten profiled queries. The explicit run accumulated 16.7 worker-thread seconds across 25 queries. The residual comes chiefly from lazy value lookup and lookup-scope access. Keep identifiers through the graph body and handoff where possible. Where RDF terms are needed, evaluate a worker-owned value reader with the same pinned dictionary epoch and keep its validity proof. The existing worker dictionary reader supports some aggregate reads, while the snapshot-based lazy value path still enters the transaction monitor.
 
+The catalog reader is anchored to the statement revision and store. Explicit and inferred sources refer to the same context index when pinned to that revision. The native query context publishes an immutable list of detached names once and charges its storage to the query ledger. A memory refusal still uses an indexed cursor. A caller's explicit named dataset uses its supplied list, and a mutable or observing view retains Sail's catalog logic so approved, removed and observed contexts remain visible correctly. The worker path requires an indexed snapshot catalog.
+
+Two follow-up runs used the same 16 implicit graphs, 50,000 results, eight workers and matching fingerprints. Parallel medians went from 1,059.5 to 310.7 ms and from 851.4 to 458.7 ms. The second run's serial medians were 388.1 and 475.9 ms. These short timings varied, and they do not establish a serial improvement. In the second recording the generic catalog scan appeared on 629 of 925 baseline worker CPU stacks and on zero of 413 candidate stacks. Wait on the shared dictionary transaction persisted after the scan disappeared.
+
 ### Subquery
 
 Prepare calendar ordering keys before comparison, and split input before ranking. The recent-awards query took 944.4 ms serial and 1045.1 ms parallel. The parallel route spent 633 of 641 sampled CPU ticks in the coordinator's `prepareSubquery`. Ordering appeared on 627 stacks and `ValueComparator` appeared on 516. The hot paths include calendar cache lookup and XML calendar normalization. The current comparator checks a 32-entry weak identity cache, while the fixture can present 2,192 distinct date terms. Prepare immutable calendar ordering keys once during ranking, keyed by native term ID where the snapshot proves it. Reuse the current strict or standard comparator rules for calendar validity, timezones and ties. Charge key retention to the query memory ledger.
@@ -80,6 +92,96 @@ Once the inner input is independently splittable, build worker-local ordered run
 The grouped `COUNT(DISTINCT ...)` query was tied at 9.84 ms serial and 9.85 ms parallel on 10,000 input entities. At 50,000 entities it took 41.17 ms serial and 14.86 ms parallel, with substantial serial timing variation. At 50,000, distinct-ID hashing appeared on 218 of 440 worker CPU samples. The coordinator's group merger appeared on 58 of 147 query-thread evaluation samples. The worker copies exact DISTINCT state from kernel sidecars into its partial groups, and the coordinator inserts the same IDs into its own sets. The exchange waits for the coordinator to acknowledge each batch. Workers accumulated 6.70 seconds waiting for those acknowledgements over 217 profiled queries. This was the dominant recorded wait in the aggregate exchange.
 
 Extend the existing complete-group proof across UNION arms when each arm preserves a compatible group key and the same worker can own that key in every arm. Assign by the canonical group key and hand off completed groups. This makes each exact DISTINCT set local. For other shapes, coalesce partials within the memory budget and transfer compatible set ownership or merge compact exact states once at the ownership boundary. Keep the bounded exchange and cancellation contract. Price group skew, partial-state volume and exchange work before choosing a worker count or making the route automatic.
+
+### Parallel database designs relevant to the merge
+
+PostgreSQL distinguishes unordered Gather from Gather Merge. Gather Merge takes one ordered stream per worker, buffers a small batch from each and replaces the winner in a binary heap. Its leader-side Finalize Aggregate is costed less favorably as the number of partial groups approaches the number of input rows. PostgreSQL 18 declines partial aggregation for aggregate calls with DISTINCT or their own ORDER BY. RDF4J can support exact DISTINCT here because the exchange carries the distinct terms or transfers their owned state. Counts alone cannot combine overlapping DISTINCT sets. [Parallel plans](https://www.postgresql.org/docs/18/parallel-plans.html) · [Gather Merge implementation](https://github.com/postgres/postgres/blob/master/src/backend/executor/nodeGatherMerge.c)
+
+DuckDB has each worker pre-aggregate locally and exchange hash partitions for independent final aggregation. An identical canonical group key always lands in the same partition. Its spill design bounds how many partitions build a hash table at once. This is useful for RDF4J when already independent scan windows do not own complete groups. When both UNION arms naturally split on the same canonical group key, grouping that key on one worker upstream can skip the exchange entirely. HyPer's morsel-driven execution also keeps workers on whole pipeline fragments until a blocking operator, which motivates sending bounded groups of work instead of coordinating per row. [DuckDB partition-wise aggregation](https://duckdb.org/2024/03/29/external-aggregation) · [Morsel-driven parallelism](https://db.in.tum.de/~leis/papers/morsels.pdf)
+
+DataFusion's order-preserving merge receives sorted columnar batches with the exact sort specification. It uses a specialized cursor for a single primitive sort column and a composite row key for general ordering. It selects the next stream with a loser tree, which remembers the loser at each match so replacement of the winning head needs one comparison per ancestor. RDF4J already has packed rows and a heap merge for spill runs. Compare heap replacement with a loser tree at representative fan-in, including cheap primitive keys and expensive RDF key comparisons. First reuse ordered runs where they already exist. A merge can concatenate disjoint ordered ranges, take a contiguous span from one run when its last key precedes all competing heads, or merge individual heads for interleaved ranges. It can stop after the requested prefix once global DISTINCT and other result-sensitive operators have run. [DataFusion streaming merge builder](https://github.com/apache/datafusion/blob/main/datafusion/physical-plan/src/sorts/streaming_merge.rs) · [DataFusion merge implementation](https://github.com/apache/datafusion/blob/main/datafusion/physical-plan/src/sorts/merge.rs)
+
+When selecting an RDF4J merge, carry the output column layout, canonical term identity or exact-ID authority, and per-channel reducer state. To preserve ordering, also carry the exact comparator and direction, treatment of unbound values and comparator ties, the sorted key prefix and any guaranteed range boundaries. Grouping equality and ORDER BY comparison equality differ for some RDF terms. Require a separate proof that equal grouping keys are contiguous before finalizing groups by sorted runs. Order by a final aggregate value requires ranking after aggregation. For a query with no order consumer, keep the cheaper unordered route if neither range ownership nor radix partitioning already yields independently completed groups.
+
+A scratch Java comparison merged 262,144 primitive keys and verified the full output after every run. At eight interleaved inputs, a replacement heap used 3.98 comparisons per row and a loser tree used 3.00. The corresponding warm medians were 6.00 and 5.79 ms. On disjoint runs, the heap used 2.00 comparisons per row and the tree used 3.00, with medians of 1.30 and 1.61 ms. This isolates merge mechanics from RDF comparison and exchange. It supports prioritizing range metadata and contiguous spans before changing the selector, particularly at the current eight-worker fan-in.
+
+### Ranked input and complete UNION groups
+
+The bounded subquery now gives its child the worker pool before opening the outer kernel. The child can split a replay-safe native scan or join. It still applies ORDER BY, DISTINCT, OFFSET and LIMIT at the lexical boundary. The outer stage reacquires its quoted width after the child closes. A four-task regression proves the handoff works when one stage uses the entire pool. Existing ordered specialists retain their admission rules.
+
+Ranking memoizes immutable calendar keys under the owning sort's memory budget. Keys carry the normalized bounds and term details already used by the RDF comparator. A full cache, incompatible datatype or direction on a cached label, and unavailable memory all use the existing comparator. The sort releases its reservations on completion and failure. The internal comparator constructor allows the LMDB sorter, in a separate module, to supply the reservation callback. The internal GRAPH supplier and native context catalog contract likewise cross the query-evaluation and LMDB store package boundaries.
+
+Grouped UNION can execute the full union within disjoint stored-key intervals. Each arm must preserve the same canonical key into a common GROUP BY column, and no continuation may enumerate a windowed adjacency independently. Each worker seeks the same absolute boundaries in its own adjacency views. The outer intervals extend beyond the first and last sampled keys, including keys found in only one arm. A worker publishes a packed batch of completed groups, preserving full DISTINCT membership locally. The existing completion stage ranks final aggregate values and applies HAVING and slicing. A query whose group key cannot be proven keeps its ordinary partial-state merge. Physical ID order alone does not establish SPARQL term order.
+
+The following Linux Java 26 measurements used eight CPUs, six timed evaluations per route after warmup, and the procurement fixture from `LmdbNestedOptionalDistinctBenchmark.loadProcurement`. The generic evaluator and every tested route returned the same fingerprints. The inner rank selected the newest 20,000 of 50,000 awards after offset 100, sorting by award date and then award IRI. The award-group query counted evidence and distinct parties across contracting-authority and award-recipient arms. The party-group query counted awards across the buyer-contact/optional-office and supplier-certificate/issuer arms.
+
+| Input and report | Previous forced parallel | New forced parallel | New forced serial | Automatic |
+| --- | ---: | ---: | ---: | ---: |
+| 50,000 awards, ranked subquery | 1,127.76 ms | 217.99 ms | 247.85 ms | 206.66 ms |
+| 50,000 awards, UNION by award | 278.12 ms | 72.54 ms | 77.42 ms | 72.56 ms |
+| 50,000 awards, UNION by party | 61.94 ms | 53.30 ms | 43.66 ms | 48.84 ms |
+| 10,000 awards, UNION by award | 64.81 ms | 28.37 ms | 24.62 ms | 20.95 ms |
+| 10,000 awards, UNION by party | 42.58 ms | 31.52 ms | 20.79 ms | 23.42 ms |
+
+The ranked recording had 493 coordinator CPU samples in the value comparator before the change and 89 afterward. Each candidate ranked query recorded two worker rounds, one inside the lexical child and one outside. The baseline recorded one. For the award UNION, the coordinator partial-group merger appeared on 101 baseline CPU samples and on zero candidate samples. For the party UNION, the same counts were 57 and zero. Existing packed exchange and final output rendering still cost time. The ordinary automatic route recorded zero parallel IR rounds throughout this run. The results support shipping the shared ranking and catalog improvements with normal execution and retaining explicit selection for the two composed parallel roots.
+
+After the PR merged changes from main at `43361f9219`, the comparisons were repeated with that revision's planner costs, seven warmups and eight timed evaluations per route. These are medians on Linux Java 26 with eight CPUs. Maven verification shared the host during this run. Each of the 192 timed results matched the generic evaluator's row count and fingerprint.
+
+| Awards | Report | Previous forced parallel | New forced parallel | New forced serial | Automatic |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 50,000 | Ranked subquery | 1,141.82 ms | 204.22 ms | 222.44 ms | 206.28 ms |
+| 50,000 | UNION by award | 296.60 ms | 75.80 ms | 69.56 ms | 75.22 ms |
+| 50,000 | UNION by party | 42.69 ms | 46.64 ms | 43.94 ms | 52.03 ms |
+| 10,000 | Ranked subquery | 311.36 ms | 81.66 ms | 74.46 ms | 67.06 ms |
+| 10,000 | UNION by award | 86.65 ms | 26.75 ms | 27.22 ms | 23.17 ms |
+| 10,000 | UNION by party | 21.18 ms | 24.53 ms | 23.17 ms | 23.72 ms |
+
+Every timed ranked query used two parallel IR rounds when forced. Both grouped queries used one. The planner used zero parallel IR rounds in every automatic sample. The crossover varied between runs for the larger party report, and automatic execution won all three comparisons at 10,000 awards. Automatic selection therefore keeps its existing choices. The merged-head verification passed 127 query-evaluation tests and 177 LMDB tests, including the ordered UNION sequence, distinct membership across arms and child worker participation at the query's full task limit.
+
+<details>
+<summary>Benchmark queries and execution settings</summary>
+
+Load one procurement fixture in a transaction and reopen the committed store for each route. Configure indexes spoc, ospc, psoc and posc with direct adjacency in PREFER mode. Set the parallel thread and task limits to eight, enable the parallel row kernel, and enable synchronous Janino compilation with a zero-row threshold. Drain every result through the repository API. Compare row counts plus a duplicate-sensitive sum and XOR of row hashes with native evaluation disabled. The focused ordered UNION test also compares the complete ordered sequence.
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?buyer ?award ?supplier
+WHERE {
+  { SELECT ?award ?buyer ?supplier WHERE {
+      ?award pc:contractingAuthority ?buyer ; pc:awardedTo ?supplier ; pc:awardDate ?date .
+    } ORDER BY DESC(?date) ?award OFFSET 100 LIMIT 20000 }
+}
+```
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?award (COUNT(*) AS ?evidence) (COUNT(DISTINCT ?party) AS ?parties)
+WHERE {
+  { ?award pc:contractingAuthority ?party }
+  UNION
+  { ?award pc:awardedTo ?party }
+}
+GROUP BY ?award
+```
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?party (COUNT(*) AS ?evidence) (COUNT(DISTINCT ?award) AS ?awards)
+WHERE {
+  {
+    ?award pc:contractingAuthority ?party .
+    ?party pc:procurementContact ?contact .
+    OPTIONAL { ?contact pc:email ?office }
+  } UNION {
+    ?award pc:awardedTo ?party .
+    ?party pc:holdsCertificate ?credential .
+    ?credential pc:issuedBy ?issuer .
+  }
+}
+GROUP BY ?party
+```
+
+</details>
 
 ## Context and Orientation
 

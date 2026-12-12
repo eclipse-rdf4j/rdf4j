@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -36,8 +37,11 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -513,6 +517,60 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	LmdbQueryMemoryManager.QueryLedger memoryLedger() {
 		return memoryScope().ledger(LmdbNativeHashJoin.queryMemory());
+	}
+
+	CloseableIteration<? extends Resource> openContextCatalog(NativeLmdbQuerySource.ContextCatalog catalog,
+			NativeCancellationToken reader) {
+		reader.check();
+		CachedContextCatalog cached = queryScopeOwner.nativeState(new ContextCatalogKey(catalog.snapshot()),
+				() -> readContextCatalog(catalog, reader));
+		reader.check();
+		return cached.names == null ? catalog.open().get() : new CloseableIteratorIteration<>(cached.names.iterator());
+	}
+
+	private CachedContextCatalog readContextCatalog(NativeLmdbQuerySource.ContextCatalog catalog,
+			NativeCancellationToken reader) {
+		var memory = memoryLedger().reserve(64L, null);
+		if (memory == null) {
+			return CachedContextCatalog.STREAMING;
+		}
+		boolean retained = false;
+		try {
+			List<Resource> names = new ArrayList<>();
+			try (var cursor = catalog.open().get()) {
+				while (cursor.hasNext()) {
+					reader.check();
+					RdfTermKey key = RdfTermKey.of(cursor.next());
+					// Retain detached terms, including the lexical storage and both list reference arrays.
+					if (!memory.tryGrow(96L + 2L * key.lexicalLength())) {
+						return CachedContextCatalog.STREAMING;
+					}
+					names.add((Resource) key.toValue());
+				}
+			}
+			var result = new CachedContextCatalog(List.copyOf(names), memory);
+			retained = true;
+			return result;
+		} finally {
+			if (!retained) {
+				memory.close();
+			}
+		}
+	}
+
+	private record ContextCatalogKey(Object snapshot) {
+	}
+
+	private record CachedContextCatalog(List<Resource> names, LmdbQueryMemoryManager.Reservation memory)
+			implements AutoCloseable {
+		private static final CachedContextCatalog STREAMING = new CachedContextCatalog(null, null);
+
+		@Override
+		public void close() {
+			if (memory != null) {
+				memory.close();
+			}
+		}
 	}
 
 	NativeExecutionContext(NativeExecutionContext parent, BindingSet projectedQueryBase) {
