@@ -1,10 +1,14 @@
 # LMDB adjacency-build observability — implementation plan
 
-**Plan date:** 11 December 2026  
+**Plan date:** 11 December 2026
+
 **Implementation status (12 December 2026):** WP0–WP5 are implemented; correctness and capture tooling pass their focused checks. Repeated performance acceptance is in progress. See `exec-plan.md` and `validation.md` for current evidence.
-**Reviewed baseline:** `HASMAC-AS/rdf4j` and upstream `main`, commit `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`.  
+
+**Reviewed baseline:** `HASMAC-AS/rdf4j` and upstream `main`, commit `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`.
+
 **Target:** a new branch on `HASMAC-AS/rdf4j`, initially named `GH-0000-lmdb-adjacency-build-observability`, based on the current `main` when implementation begins. Record its exact base SHA.
-**Authority:** revision 2 of `lmdb-adjacency-build-observability-spec(1).md` controls field names, availability semantics and acceptance requirements. This plan identifies implementation sequence, source hooks and evidence to produce.
+
+**Authority:** revision 2 of [specification.md](specification.md) controls field names, availability semantics and acceptance requirements. This plan identifies implementation sequence, source hooks and evidence to produce.
 
 ## 1. Delivery boundaries
 
@@ -248,4 +252,3 @@ All source observations in this plan refer to the pinned reviewed revision; they
 - [Existing deterministic streaming-build benchmark](https://github.com/eclipse-rdf4j/rdf4j/blob/8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbCsfStreamingBuildBenchmark.java).
 
 The specification's reference section supplies the primary JDK/Linux semantic references used by the design.
-

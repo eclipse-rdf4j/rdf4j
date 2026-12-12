@@ -1,9 +1,9 @@
 # Adjacency build observability benchmark results
 
-**Status: acceptance measurements are in progress.** This draft records the protocol and preliminary calibration
-evidence as of 12 December 2026. All acceptance statistics, all 35 measured results, the final pressure-coverage
-assessment, and the performance conclusion remain pending. Calibration and short smoke results do not establish that
-the overhead targets have been met.
+**Status: the initial 35-run series is complete; the bounded disabled-mode follow-up and recording audit are pending.**
+All initial runs passed duration, output, event-gate and cleanup checks. INFO and complete custom diagnostics meet their
+provisional targets under the paired interval model. The disabled-mode estimate is favorable, but its interval crosses
+the strict 1% target; the fixed follow-up below addresses this uncertainty without excluding any initial result.
 
 The experiment measures construction of an adjacency candidate over a reused deterministic LMDB fixture. It compares
 the original production implementation with the instrumented implementation using the same common test-harness source.
@@ -199,7 +199,7 @@ The 75M calibration independently verified a complete primary-plus-projection ou
 Its metadata reports revision 0, one pinned/admitted/active reader, four planned and completed ranges, 150,000,000 source
 visits, 146,528 primary pages, 931 primary shards, 656,798,976 primary native bytes, and 623,672 primary modeled-Java
 bytes. Canonical verification took 21.258020700 seconds outside construction timing. These are calibration observations;
-the corresponding acceptance values and parity checks remain pending. Earlier calibration allocation endpoints were
+all 35 initial acceptance runs independently match these construction values and pass teardown parity. Earlier calibration allocation endpoints were
 read in a slightly different order; their allocation values are not used to judge acceptance. The final harness uses
 the containing allocation windows described above.
 
@@ -256,22 +256,23 @@ commands, and writes one result/log per arm plus a JFR file for recording arms. 
 different settings is rejected. Completed result files can be reused only under the same settings; failed logs are
 preserved. A timeout, output mismatch, gate mismatch or sub-thirty-second construction prevents completed acceptance.
 
-## Acceptance results — pending
+## Initial 35-run acceptance results
 
-Every cell below represents one required measured construction. **All 35 cells remain pending in this draft.** The
-completed report must preserve every individual run's JSON and report elapsed time, throughput, both allocation
-measurements, peak/final modeled bytes, event counts, recording size, output hash and release result. File names follow
-`round-01-original-disabled.json` through `round-05-all.json`.
+All 35 required measured constructions completed. The shortest took **32.656 seconds**, exceeding the thirty-second
+minimum. [benchmark-comparison.json](benchmark-comparison.json) retains every raw result and the original paired
+summaries; [benchmark-runs.csv](benchmark-runs.csv) provides elapsed time, throughput, allocation, memory, event volume,
+output identity and release fields. Event counts are blank for runs without a recording; recorded absent events are zero.
+The table below reports construction seconds, excluding warmup, hashing and teardown.
 
 | Arm | Block 1 | Block 2 | Block 3 | Block 4 | Block 5 |
-| --- | --- | --- | --- | --- | --- |
-| `original-disabled` | Pending | Pending | Pending | Pending | Pending |
-| `disabled` | Pending | Pending | Pending | Pending | Pending |
-| `info` | Pending | Pending | Pending | Pending | Pending |
-| `control` | Pending | Pending | Pending | Pending | Pending |
-| `sample` | Pending | Pending | Pending | Pending | Pending |
-| `pressure` | Pending | Pending | Pending | Pending | Pending |
-| `all` | Pending | Pending | Pending | Pending | Pending |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `original-disabled` | 39.362 | 34.193 | 34.724 | 34.675 | 34.195 |
+| `disabled` | 33.540 | 32.796 | 33.220 | 33.072 | 34.137 |
+| `info` | 33.584 | 32.866 | 32.928 | 33.733 | 34.055 |
+| `control` | 33.137 | 33.256 | 34.374 | 33.846 | 33.682 |
+| `sample` | 33.012 | 33.961 | 33.730 | 32.656 | 33.834 |
+| `pressure` | 33.959 | 33.417 | 33.341 | 32.924 | 33.801 |
+| `all` | 32.712 | 33.924 | 33.663 | 33.627 | 33.774 |
 
 For block `i`, the paired throughput ratio is treatment throughput divided by its matching control throughput. Equal
 input counts make this the control elapsed time divided by treatment elapsed time. A ratio below one indicates lower
@@ -285,15 +286,62 @@ series and state the concrete ambiguity the repetition addresses.
 
 | Comparison | Matching control | Provisional maximum throughput regression | Five paired ratios | Geometric mean / 95% interval | Assessment |
 | --- | --- | --- | --- | --- | --- |
-| `disabled` | `original-disabled` | 1% | Pending | Pending | Pending |
-| `info` | `original-disabled` | 2% | Pending | Pending | Pending |
-| `sample` | `control` | No separate target; diagnostic decomposition | Pending | Pending | Pending |
-| `pressure` | `control` | No separate target; diagnostic decomposition | Pending | Pending | Pending |
-| `all` | `control` | 5% incremental custom-diagnostic cost | Pending | Pending | Pending |
+| `disabled` | `original-disabled` | 1% | 1.17361, 1.04259, 1.04528, 1.04849, 1.00170 | 1.06080 / [0.98529, 1.14210] | inconclusive |
+| `info` | `original-disabled` | 2% | 1.17205, 1.04038, 1.05456, 1.02792, 1.00413 | 1.05826 / [0.98246, 1.13991] | within target under paired interval model |
+| `sample` | `control` | No separate target | 1.00380, 0.97924, 1.01908, 1.03642, 0.99551 | 1.00662 / [0.97979, 1.03418] | no separate budget |
+| `pressure` | `control` | No separate target | 0.97581, 0.99519, 1.03099, 1.02799, 0.99650 | 1.00507 / [0.97623, 1.03477] | no separate budget |
+| `all` | `control` | 5% | 1.01301, 0.98031, 1.02112, 1.00649, 0.99729 | 1.00355 / [0.98418, 1.02330] | within target under paired interval model |
 
 The driver's interval-based assessment is within target only if the entire ratio interval lies at or above
 `1 - target`; an interval entirely below that threshold indicates a regression beyond the target. An overlapping
 interval is inconclusive. Successful correctness/gate validation does not itself establish a performance pass.
+
+## Predeclared disabled-diagnostics follow-up
+
+After all five initial disabled and INFO pairs became available, the disabled comparison remained inconclusive under
+the declared 1% regression threshold. Its geometric mean throughput ratio was 1.0608022241833766, with nominal 95%
+interval `[0.9852903228713854, 1.1421013002066085]`; the lower endpoint crosses the required 0.99 ratio. The first
+original control took about 39.36 seconds and contributes to the observed spread. It remains in the evidence; no
+cause for its slower construction is established. The INFO interval's lower endpoint, 0.9824593153606083, already
+cleared its separate 0.98 threshold, so this follow-up concerns only the disabled comparison.
+
+Before collecting any follow-up data, exactly five additional original/disabled pairs were selected to clarify that
+disabled-comparison uncertainty. This is a follow-up chosen after inspecting the initial inconclusive result. The
+pooled nominal interval is descriptive under the same paired log-ratio model, not an unconditional sequential
+confidence guarantee. No original result will be excluded, and no further follow-up is scheduled, including if the
+pooled interval remains inconclusive.
+
+The dedicated [follow-up controller](../../scripts/run-adjacency-observability-disabled-followup.py) requires the
+original 35-arm summary to be complete and to pass duration, parity and event-gate validation before it starts any JVM.
+It reuses the original argument vectors and compiled harness classes, changing only result/log destinations. The same
+fixture, revisions, JVM settings, one real warmup, 30-second minimum construction duration and 300-second per-arm
+deadline apply. Both arms keep INFO and custom JFR disabled. Original raw files and command vectors are preserved;
+the controller records their hashes and checks every new output against the original canonical/physical/admission/
+count parity tuple, with zero released account charges. It performs no automatic retry of an incomplete prior arm.
+
+Let A denote `original-disabled` and B denote `disabled`. The new pair order is fixed before those data are collected:
+
+| Follow-up pair | Execution order | A elapsed / B elapsed / ratio |
+| --- | --- | --- |
+| 1 | A, B | Pending |
+| 2 | B, A | Pending |
+| 3 | A, B | Pending |
+| 4 | B, A | Pending |
+| 5 | A, B | Pending |
+
+Run this command only after the controller has been reviewed and committed and the original series has completed:
+
+```bash
+python3 scripts/run-adjacency-observability-disabled-followup.py \
+  --initial-output /workspace/scratch/fabc982db7ca/benchmark-acceptance \
+  --output /workspace/scratch/fabc982db7ca/benchmark-disabled-followup \
+  > ../benchmark-disabled-followup-driver.log 2>&1
+```
+
+The final `followup-summary.json` will report the initial five, new five and pooled ten ratios and intervals separately.
+Each five-pair interval uses four degrees of freedom and `t = 2.776`; the pooled ten-pair interval uses nine degrees of
+freedom and `t = 2.262`. Pooling retains the initial five pairs followed by all five new pairs without selection. All
+follow-up measurements and the pooled conclusion remain pending.
 
 ## Source-derived observer state
 
@@ -338,11 +386,11 @@ None of these fields substitutes for an unmeasured retained telemetry byte peak.
 
 | Required final evidence | Status |
 | --- | --- |
-| All 35 result files and complete `comparison-summary.json` | Pending |
-| Minimum actual timed duration; five blocks completed without rejected arms | Pending |
-| All-run canonical hash, physical construction and zero-release parity | Pending |
-| Per-run allocation, peak/final modeled memory, event counts and recording sizes | Pending |
-| Disabled-event absence and required sample/pressure/slow-work presence for long runs | Pending |
+| All 35 result files and complete `comparison-summary.json` | Complete; preserved in the initial comparison JSON and evidence bundle. |
+| Minimum actual timed duration; five blocks completed without rejected arms | Complete: 32.656 seconds minimum; 35 accepted arms. |
+| All-run canonical hash, physical construction and zero-release parity | Complete for the initial 35 runs. |
+| Per-run allocation, peak/final modeled memory, event counts and recording sizes | Complete in the initial JSON and CSV tables. |
+| Disabled-event absence and required sample/pressure/slow-work presence for long runs | Passed by the original controller; independent recording audit pending. |
 | Excluded environment/property/process/launch snapshot event counts in acceptance recordings | Pending |
 | Actual process/cgroup source availability, local limits and observation coverage | Pending |
 | Actual LMDB file-size and storage-context record in the final manifest | Pending |

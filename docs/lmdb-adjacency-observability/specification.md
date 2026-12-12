@@ -1,8 +1,11 @@
 # RDF4J LMDB adjacency-build observability
 
-**Implementation specification — revision 2 — 11 December 2026**  
-**Status:** reviewed design, ready to implement using the companion plan; no implementation or performance acceptance is claimed by this document.  
-**Review baseline:** `HASMAC-AS/rdf4j` and `eclipse-rdf4j/rdf4j` at `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`. Revalidate integration points against the implementation branch before editing.  
+**Implementation specification — revision 2 — 11 December 2026**
+
+**Status:** reviewed measurement contract. Implementation and validation status are maintained in [exec-plan.md](exec-plan.md) and [validation.md](validation.md).
+
+**Review baseline:** `HASMAC-AS/rdf4j` and `eclipse-rdf4j/rdf4j` at `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`. Revalidate integration points against the implementation branch before editing.
+
 **Companion:** `lmdb-adjacency-build-observability-plan.md`.
 
 ## 1. Purpose, scope and decisions

@@ -19,6 +19,8 @@ The instrumentation must leave query results, source visits, range scheduling, r
 - [x] (2026-12-12) Complete capture tooling, ten decoder recording tests and independent implementation review.
 - [ ] Fix review findings, verify and push final delivery.
 
+The initial 35-arm comparison completed with a 32.656-second minimum and identical output/cleanup. INFO and full-custom modes meet their provisional targets under the declared paired model. The disabled interval crosses the strict 1% target despite five positive paired estimates. A fixed five-pair disabled follow-up is recorded before execution; it preserves the initial series and reports initial, additional and pooled summaries separately. No further repeats are scheduled.
+
 ## Surprises & Discoveries
 
 The checkout's default Java executable is a Java 21 runtime without a compiler. The project requires Java 25. A cached Temurin Java 25 toolchain and Maven are available in the workspace; validation will use those explicitly. Maven dependencies are copied into this checkout's own `.m2_repo` so another task's repository is never modified.
