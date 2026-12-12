@@ -64,6 +64,48 @@ final class LmdbNativeKernelIr {
 		QUAD
 	}
 
+	static final class FlatRootExists {
+		final EnumerateAdjKeys root;
+		final Exists exists;
+
+		FlatRootExists(EnumerateAdjKeys root, Exists exists) {
+			this.root = root;
+			this.exists = exists;
+		}
+	}
+
+	/** A global count over a fixed key domain and a positive, short-circuiting probe witness. */
+	static FlatRootExists flatRootExists(Kernel kernel) {
+		if (!(kernel.terminal instanceof Aggregate aggregate)
+				|| aggregate.groupCols.length != 0
+				|| aggregate.outputs.length != 1
+				|| aggregate.outputs[0].kind != LmdbNativeKernelIr.AGG_COUNT_STAR
+				|| aggregate.having != null
+				|| aggregate.mods.orderKeys != null
+				|| aggregate.mods.limit >= 0
+				|| aggregate.mods.offset != 0
+				|| kernel.pipeline.size() != 2
+				|| !(kernel.pipeline.get(0) instanceof EnumerateAdjKeys root)
+				|| root.wildcard || root.valueCol >= 0
+				|| root.ctxActive()
+				|| !(kernel.pipeline.get(1) instanceof Exists exists)
+				|| exists.negated) {
+			return null;
+		}
+		boolean hasProbe = false;
+		for (Node node : exists.pipeline) {
+			if (node instanceof Probe probe) {
+				if (probe.ctxActive()) {
+					return null;
+				}
+				hasProbe = true;
+			} else if (!(node instanceof BindAlias) && !LmdbNativeKernelIr.isFilter(node)) {
+				return null;
+			}
+		}
+		return hasProbe ? new FlatRootExists(root, exists) : null;
+	}
+
 	/** Exact weighted transfer is legal only with no intervening per-mapping work or distinct channel. */
 	/** A complete tail duplicate group has one binding; only bag counts may consume its exact multiplicity. */
 	static boolean intersectionCountTail(Kernel kernel) {

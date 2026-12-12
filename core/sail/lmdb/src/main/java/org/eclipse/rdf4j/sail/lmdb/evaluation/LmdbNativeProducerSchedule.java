@@ -469,7 +469,7 @@ final class LmdbNativeProducerSchedule {
 		return false;
 	}
 
-	private static int tailValueColumn(Node producer) {
+	static int tailValueColumn(Node producer) {
 		if (producer instanceof Probe probe) {
 			return probe.valueCol;
 		}
@@ -484,6 +484,27 @@ final class LmdbNativeProducerSchedule {
 		}
 		throw new IllegalArgumentException("scheduled producer has no vector-tail value column: "
 				+ producer.getClass().getSimpleName());
+	}
+
+	/** Only pure leading filters may run ahead of callbacks. A projected graph varies within the vector. */
+	static int vectorFilterPrefix(Node producer, List<Node> filters) {
+		int value = tailValueColumn(producer);
+		int graph = switch (producer) {
+		case Probe probe -> probe.ctxCol;
+		case ProbeVariable variable -> variable.ctxCol;
+		case EnumerateAdjKeys keys -> keys.ctxCol;
+		default -> -1;
+		};
+		int length = 0;
+		for (Node filter : filters) {
+			if (!isDenseVectorFilter(filter, value)
+					|| graph >= 0 && filter instanceof FilterCompareId compare
+							&& (isColumn(compare.left, graph) || isColumn(compare.right, graph))) {
+				break;
+			}
+			length++;
+		}
+		return length;
 	}
 
 	/** Shared capability predicate used by lowering and the generated vector-filter emitter. */

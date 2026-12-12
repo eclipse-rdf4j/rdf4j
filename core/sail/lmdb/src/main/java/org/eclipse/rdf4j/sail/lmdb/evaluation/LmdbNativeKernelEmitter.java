@@ -646,7 +646,7 @@ final class LmdbNativeKernelEmitter {
 								+ factorPlan.plan + "); }"
 						: "updateBy(" + weight + ");";
 			}
-			FlatRootExists flatRootExists = flatRootExists();
+			FlatRootExists flatRootExists = LmdbNativeKernelIr.flatRootExists(kernel);
 			this.flatRootExistsShape = flatRootExists;
 			String firstMethod = flatRootExists == null
 					? emitPipeline(kernel.pipeline, terminalCall, false)
@@ -853,53 +853,6 @@ final class LmdbNativeKernelEmitter {
 		/**
 		 * One global COUNT(*) over unique root keys with an existential linear probe chain.
 		 */
-		private static final class FlatRootExists {
-			final EnumerateAdjKeys root;
-			final Exists exists;
-
-			FlatRootExists(EnumerateAdjKeys root, Exists exists) {
-				this.root = root;
-				this.exists = exists;
-			}
-		}
-
-		/**
-		 * Recognizes the hot aggregate shape produced by the DISTINCT-root existential rewrite. The generic emitter is
-		 * deliberately resumable and stores every column in kernel fields; for a global count it is strictly better to
-		 * keep the whole witness search in one flat method with JVM locals and add the count once. This is a semantic
-		 * shape optimization, not a query-name special case.
-		 */
-		private FlatRootExists flatRootExists() {
-			if (!(kernel.terminal instanceof Aggregate aggregate)
-					|| aggregate.groupCols.length != 0
-					|| aggregate.outputs.length != 1
-					|| aggregate.outputs[0].kind != LmdbNativeKernelIr.AGG_COUNT_STAR
-					|| aggregate.having != null
-					|| aggregate.mods.orderKeys != null
-					|| aggregate.mods.limit >= 0
-					|| aggregate.mods.offset != 0
-					|| kernel.pipeline.size() != 2
-					|| !(kernel.pipeline.get(0) instanceof EnumerateAdjKeys root)
-					|| root.valueCol >= 0
-					|| root.ctxActive()
-					|| !(kernel.pipeline.get(1) instanceof Exists exists)
-					|| exists.negated) {
-				return null;
-			}
-			boolean hasProbe = false;
-			for (Node node : exists.pipeline) {
-				if (node instanceof Probe probe) {
-					if (probe.ctxActive()) {
-						return null;
-					}
-					hasProbe = true;
-				} else if (!(node instanceof BindAlias) && !LmdbNativeKernelIr.isFilter(node)) {
-					return null;
-				}
-			}
-			return hasProbe ? new FlatRootExists(root, exists) : null;
-		}
-
 		private String emitFlatRootExists(FlatRootExists shape) {
 			int pipelineId = nextPipelineId++;
 			String methodName = "fx" + pipelineId;
@@ -1405,7 +1358,10 @@ final class LmdbNativeKernelEmitter {
 						.append(";\n");
 			}
 			if (kernel.vectorTailIndex >= 0) {
-				// Vector-tail scratch: one run slice and its selection, allocated once in bind and reused per run.
+				// A paused producer owns its batch until all selected positions have been consumed.
+				if (kernel.resumable) {
+					source.append("    private int tailLength, tailSelected;\n");
+				}
 				source.append("    private long[] tvec;\n");
 				source.append("    private int[] tsel;\n");
 				if (ctxActive(kernel.pipeline.get(kernel.vectorTailIndex))) {
@@ -4449,10 +4405,8 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		/**
-		 * Streaming form of the vector tail. It carries one more counter than the scalar producers because it pauses at
-		 * two depths: which slice of the run it is on, and how far into that slice it got. On resume it re-copies the
-		 * current slice and re-runs the vectorized filters from the saved run position — deterministic, and the cost is
-		 * one slice of repeated filtering per {@code fill} boundary, not per row.
+		 * The raw run position advances only after the current selection is exhausted. A nonnegative slice offset
+		 * resumes the retained vectors, including the context column and selection, without repeating work.
 		 */
 		private void emitResumableVectorTail(StringBuilder body, Node producer, List<Node> filters,
 				String nextTemplate, int stateIndex) {
@@ -4489,19 +4443,9 @@ final class LmdbNativeKernelEmitter {
 			String runState = keyToken != null ? "stA" + stateIndex : "stB" + stateIndex;
 			String sliceState = keyToken != null ? "stB" + stateIndex : "stC" + stateIndex;
 
-			List<Node> vectorized = new ArrayList<>();
-			List<Node> residual = new ArrayList<>();
-			boolean vectorPrefix = true;
-			for (Node filter : filters) {
-				if (vectorPrefix && vectorFilterCall(filter, valueCol, false) != null) {
-					vectorized.add(filter);
-				} else {
-					// Only a leading pure vector prefix may move into a batch pass. In particular, a later ID
-					// guard must not suppress an earlier SERVICE/volatile/error-bearing semantic callback.
-					vectorPrefix = false;
-					residual.add(filter);
-				}
-			}
+			int prefix = LmdbNativeProducerSchedule.vectorFilterPrefix(producer, filters);
+			List<Node> vectorized = filters.subList(0, prefix);
+			List<Node> residual = filters.subList(prefix, filters.size());
 
 			String indent = "        ";
 			String open;
@@ -4565,47 +4509,14 @@ final class LmdbNativeKernelEmitter {
 			}
 			body.append(open).append("while (").append(runState).append(" < rend) {\n");
 			String loop = open + "    ";
+			body.append(loop).append("int rn = tailLength, cnt = tailSelected;\n");
+			body.append(loop).append("if (").append(sliceState).append(" < 0) {\n");
 			body.append(loop)
-					.append("int rn = (int) Math.min(rend - ")
+					.append("rn = (int) Math.min(rend - ")
 					.append(runState)
 					.append(", (long) KernelRuntime.VECTOR_SIZE);\n");
-			body.append(loop).append("if (tvec == null || tvec.length < rn) {\n");
-			body.append(loop).append("    tvec = new long[rn];\n");
-			if (!vectorized.isEmpty()) {
-				body.append(loop).append("    tsel = new int[rn];\n");
-			}
-			if (ctx) {
-				body.append(loop).append("    cvec = new long[rn];\n");
-			}
-			body.append(loop).append("}\n");
-			if (ctx) {
-				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
-				body.append(loop)
-						.append("rn = contextSpan.copyAccepted(")
-						.append(keyRunCursor == null ? a + ", rh, " : keyRunCursor + ", ")
-						.append(runState)
-						.append(", rend, rn, tvec, 0, cvec, 0, ")
-						.append(contextCopyArguments(producer))
-						.append(");\n");
-				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
-				body.append(loop)
-						.append("if (rn == 0) { ")
-						.append(runState)
-						.append(" = contextSpan.end(); continue; }\n");
-			} else if (keyRunCursor == null) {
-				body.append(loop)
-						.append(a)
-						.append(".copyNeighbors(rh, ")
-						.append(runState)
-						.append(", rn, tvec, 0);\n");
-			} else {
-				body.append(loop)
-						.append(keyRunCursor)
-						.append(".copyNeighbors(")
-						.append(runState)
-						.append(", rn, tvec, 0);\n");
-			}
-			body.append(loop).append("int cnt = rn;\n");
+			emitVectorRead(body, producer, loop, a, keyRunCursor, runState, !vectorized.isEmpty());
+			body.append(loop).append("cnt = rn;\n");
 			boolean selected = false;
 			for (Node filter : vectorized) {
 				int filterSite = runtimeFilterSite(filter);
@@ -4658,7 +4569,7 @@ final class LmdbNativeKernelEmitter {
 				}
 				selected = true;
 			}
-			body.append(loop).append("if (").append(sliceState).append(" < 0) {\n");
+			body.append(loop).append("    tailLength = rn; tailSelected = cnt;\n");
 			body.append(loop).append("    ").append(sliceState).append(" = 0;\n");
 			body.append(loop).append("}\n");
 			body.append(loop)
@@ -4740,19 +4651,9 @@ final class LmdbNativeKernelEmitter {
 			String a = (dynamic ? "dy" : "a") + adjacency;
 			String keyRunCursor = keyEnumeration == null ? null : "ak" + keyRunCursorId(keyEnumeration);
 
-			List<Node> vectorized = new ArrayList<>();
-			List<Node> residual = new ArrayList<>();
-			boolean vectorPrefix = true;
-			for (Node filter : filters) {
-				if (vectorPrefix && vectorFilterCall(filter, valueCol, false) != null) {
-					vectorized.add(filter);
-				} else {
-					// Only a leading pure vector prefix may move into a batch pass. In particular, a later ID
-					// guard must not suppress an earlier SERVICE/volatile/error-bearing semantic callback.
-					vectorPrefix = false;
-					residual.add(filter);
-				}
-			}
+			int prefix = LmdbNativeProducerSchedule.vectorFilterPrefix(producer, filters);
+			List<Node> vectorized = filters.subList(0, prefix);
+			List<Node> residual = filters.subList(prefix, filters.size());
 
 			String indent = "        ";
 			String open;
@@ -4826,42 +4727,7 @@ final class LmdbNativeKernelEmitter {
 			// Size the scratch to the run actually seen, growing monotonically. A kernel instance is created per
 			// cursor open, and a correlated open happens per outer row, so allocating a full vector up front would
 			// cost 24KB per outer row on exactly the path that must stay allocation-free. Short runs now cost bytes.
-			body.append(loop).append("if (tvec == null || tvec.length < rn) {\n");
-			body.append(loop).append("    tvec = new long[rn];\n");
-			if (!vectorized.isEmpty()) {
-				body.append(loop).append("    tsel = new int[rn];\n");
-			}
-			if (ctx) {
-				body.append(loop).append("    cvec = new long[rn];\n");
-			}
-			body.append(loop).append("}\n");
-			if (ctx) {
-				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
-				body.append(loop)
-						.append("rn = contextSpan.copyAccepted(")
-						.append(keyRunCursor == null ? a + ", rh, " : keyRunCursor + ", ")
-						.append("rpos")
-						.append(", rend, rn, tvec, 0, cvec, 0, ")
-						.append(contextCopyArguments(producer))
-						.append(");\n");
-				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
-				body.append(loop)
-						.append("if (rn == 0) { ")
-						.append("rpos")
-						.append(" = contextSpan.end(); continue; }\n");
-			} else if (keyRunCursor == null) {
-				body.append(loop)
-						.append(a)
-						.append(".copyNeighbors(rh, ")
-						.append("rpos")
-						.append(", rn, tvec, 0);\n");
-			} else {
-				body.append(loop)
-						.append(keyRunCursor)
-						.append(".copyNeighbors(")
-						.append("rpos")
-						.append(", rn, tvec, 0);\n");
-			}
+			emitVectorRead(body, producer, loop, a, keyRunCursor, "rpos", !vectorized.isEmpty());
 			body.append(loop).append("int cnt = rn;\n");
 			boolean selected = false;
 			for (Node filter : vectorized) {
@@ -4949,6 +4815,49 @@ final class LmdbNativeKernelEmitter {
 			body.append(loop).append("rpos = rpos + rn;\n");
 			body.append(open).append("}\n");
 			closeVectorTail(body, indent, keyToken != null, keyRunCursor, leftProbe, valueCol, filters, nextTemplate);
+		}
+
+		private static void emitVectorRead(StringBuilder body, Node producer, String loop, String view,
+				String cursor, String position, boolean selected) {
+			boolean ctx = ctxActive(producer);
+			body.append(loop).append("if (tvec == null || tvec.length < rn) {\n");
+			body.append(loop).append("    tvec = new long[rn];\n");
+			if (selected) {
+				body.append(loop).append("    tsel = new int[rn];\n");
+			}
+			if (ctx) {
+				body.append(loop).append("    cvec = new long[rn];\n");
+			}
+			body.append(loop).append("}\n");
+			body.append(loop).append("int requested = rn;\n");
+			if (ctx) {
+				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
+				body.append(loop)
+						.append("rn = contextSpan.copyAccepted(")
+						.append(cursor == null ? view + ", rh, " : cursor + ", ")
+						.append(position)
+						.append(", rend, rn, tvec, 0, cvec, 0, ")
+						.append(contextCopyArguments(producer))
+						.append(");\n");
+				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
+				body.append(loop)
+						.append("if (rn == 0 && contextSpan.end() > ")
+						.append(position)
+						.append(") { ")
+						.append(position)
+						.append(" = contextSpan.end(); continue; }\n");
+			} else {
+				body.append(loop)
+						.append("rn = ")
+						.append(cursor == null ? view : cursor)
+						.append(".copyNeighbors(")
+						.append(cursor == null ? "rh, " : "")
+						.append(position)
+						.append(", rn, tvec, 0);\n");
+			}
+			body.append(loop)
+					.append("if (rn <= 0 || rn > requested) { throw new IllegalStateException(")
+					.append("\"invalid neighbor count from native adjacency\"); }\n");
 		}
 
 		/**

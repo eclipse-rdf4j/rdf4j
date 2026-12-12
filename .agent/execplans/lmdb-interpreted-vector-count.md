@@ -59,3 +59,14 @@ The filtered reproduction made 4,100 scalar reads and the unfiltered reproductio
 The first revision brought Q13 and Q94 within 1% and Q95 within 6% of generated execution over 20 alternating pairs each. The strongest remaining differences included simple MIN, MAX and AVG projections. JFR showed time spent restoring the same bindings. LmdbNativeProducerScheduleTest, LmdbNativeKernelInterpreterParityTest, KernelTierParityContractTest and FactorMarginalKernelTest passed before and after removing the redundant copies.
 
 Keep Surefire reports with the isolated build and retain timing pairs, query identities and result checks in the local JSON benchmark reports. Record the measurements in the handoff.
+
+## Extension to remaining kernel pairs
+
+Compare both tiers on identical cursor fixtures and JSON result sets. Use access counts to separate redundant work from JVM timing noise. Retain a single bounded vector across consumer pauses. Share the leading pure ID filter prefix while preserving callback order, null arms and context visibility. Verify concrete decoded cursor dispatch, flat witnesses, weighted factor reductions and contiguous DISTINCT proofs with focused tests. Preserve generic exact fallbacks for unsupported inputs. Run the affected parity suites and compare the same DBLP strategies in alternating order.
+
+- [x] Reproduce scalar reads and repeated copies across fills.
+- [x] Align vector streams and blocking consumers.
+- [ ] Verify decoded access, existential counts, factor guards and root ordering.
+- [ ] Verify the final build and report measurements.
+
+The two-key test now copies 4,101 neighbors once in both tiers at fills of 1, 64, 256 and 4,099. Short copies and graph-dependent comparisons exposed incorrect generated output and have dedicated regressions. Decoded domain, key and witness tests check cursor binding, first-match termination and release. The first five-class verification passed 162 tests.
