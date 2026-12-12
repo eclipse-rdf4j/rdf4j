@@ -1042,6 +1042,12 @@ final class LmdbNativeKernelExecution {
 					"Parallel row kernels require enabled pipelines and at least two configured workers");
 			return null;
 		}
+		if (LmdbNativeParallelKernelRows.requiresForcedLexicalPartition(arg, row)
+				&& LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() == null) {
+			LmdbNativeAttemptMetrics.captureDecline(parallelRowRoute(interpreted, false),
+					"Lexical input has no automatic outer partition");
+			return null;
+		}
 		return proposeRows(arg, row, originalExpr, ParallelExecution.REQUIRE,
 				interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, null, rank);
 	}

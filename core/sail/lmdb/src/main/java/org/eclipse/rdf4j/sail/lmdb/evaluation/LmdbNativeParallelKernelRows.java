@@ -122,8 +122,15 @@ final class LmdbNativeParallelKernelRows {
 	static RootQuote composedRootQuote(SlotPlan arg, RowState row, double estimatedRootRows, int workers,
 			boolean interpreted) {
 		NativeLmdbQuerySource source = row.source;
-		if (source == null) {
+		if (source == null || requiresForcedLexicalPartition(arg, row)) {
 			return RootQuote.SERIAL;
+		}
+		LmdbNativeStaticPrior.ParallelShape graphShape = null;
+		if (arg instanceof NativeGraphPlan graph) {
+			graphShape = graph.parallelShape(row, workers, null);
+			if (graphShape == null) {
+				return RootQuote.SERIAL;
+			}
 		}
 		var lowered = LmdbNativeKernelLowering.lowerRows(arg, row, null);
 		if (lowered != null && !interpreted && lowered.kernel.requirements.wildcardViews > 0
@@ -142,12 +149,9 @@ final class LmdbNativeParallelKernelRows {
 			return RootQuote.SERIAL;
 		}
 		PartitionRoot root = PartitionRoot.find(lowered.kernel.pipeline);
-		if (arg instanceof NativeGraphPlan graph
-				&& LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings) >= 0) {
-			var shape = graph.parallelShape(row, workers, null);
-			return shape == null ? RootQuote.SERIAL
-					: new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(shape, workers),
-							LmdbNativeStaticPrior.parallelAdmission(shape));
+		if (graphShape != null && LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings) >= 0) {
+			return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(graphShape, workers),
+					LmdbNativeStaticPrior.parallelAdmission(graphShape));
 		}
 		double rootRows = estimatedRootRows;
 		if (root.adjacency >= 0) {
@@ -182,6 +186,20 @@ final class LmdbNativeParallelKernelRows {
 		}
 		var shape = new LmdbNativeStaticPrior.ParallelShape(true, rootRows, false, 1D, Double.NaN);
 		return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(shape, workers), LmdbNativeCostVector.zero());
+	}
+
+	/** Automatic catalog partitioning requires a bare GRAPH and full demand. Subqueries schedule their own input. */
+	static boolean requiresForcedLexicalPartition(SlotPlan plan, RowState row) {
+		return plan instanceof NativeGraphPlan ? row.remainingDemand().bounded() : hasLexicalProducer(plan);
+	}
+
+	private static boolean hasLexicalProducer(SlotPlan plan) {
+		return switch (plan) {
+		case FilterPlan filter -> hasLexicalProducer(filter.arg);
+		case ExtensionPlan extension -> hasLexicalProducer(extension.arg);
+		case RowDistinctPlan distinct -> hasLexicalProducer(distinct.arg);
+		default -> plan instanceof NativeGraphPlan || plan instanceof NativeSubqueryPlan;
+		};
 	}
 
 	record RootQuote(double speedup, LmdbNativeCostVector admission) {

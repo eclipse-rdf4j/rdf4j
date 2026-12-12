@@ -29,8 +29,10 @@ import java.util.Set;
 import java.util.stream.LongStream;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
+import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedParallelQuoteOwnershipTest.SnapshotSource;
 import org.junit.jupiter.api.Test;
@@ -40,6 +42,25 @@ import org.junit.jupiter.api.parallel.Resources;
 /** Ordinary parallel row admission must price the real page completed before its cursor can return a row. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeParallelRowPrefetchQuoteTest {
+
+	@Test
+	void automaticRowsDoNotOfferWorkersOutsideAProjectedGraph() {
+		try (var fixture = new Fixture()) {
+			var graph = mock(NativeGraphPlan.class);
+			when(graph.estimateWork(fixture.row, fixture.row.boundMask())).thenReturn(LmdbNativeWork.UNKNOWN);
+			var projected = new ExtensionPlan(graph, new CopyBinding[0]);
+			try (var proposal = LmdbNativeKernelExecution.proposeParallelRows(projected, fixture.row, null, true)) {
+				assertThat(proposal).isNull();
+			}
+			var previous = SlowQueryContextHolder.set("projected GRAPH", Query.QueryType.TUPLE,
+					LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED);
+			try (var forced = LmdbNativeKernelExecution.proposeParallelRows(projected, fixture.row, null, true)) {
+				assertThat(forced).isNotNull();
+			} finally {
+				SlowQueryContextHolder.restore(previous);
+			}
+		}
+	}
 
 	@Test
 	void optionalRowsPriceTheWorkOfTheirPartitionedScan() {
