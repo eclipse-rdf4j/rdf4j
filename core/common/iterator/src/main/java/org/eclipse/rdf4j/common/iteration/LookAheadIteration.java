@@ -61,7 +61,7 @@ public abstract class LookAheadIteration<E> extends AbstractCloseableIteration<E
 
 		if (Thread.currentThread().isInterrupted()) {
 			log.debug("Thread {} is interrupted, closing iteration", Thread.currentThread().getName());
-			Iterations.closePreservingInterrupt(this);
+			close();
 			return false;
 		}
 
@@ -100,7 +100,7 @@ public abstract class LookAheadIteration<E> extends AbstractCloseableIteration<E
 			nextElement = getNextElement();
 
 			if (nextElement == null) {
-				Iterations.closePreservingInterrupt(this);
+				close();
 			}
 		}
 		return nextElement;

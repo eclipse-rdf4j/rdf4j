@@ -47,10 +47,13 @@ import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.MutableTupleQueryResult;
 import org.eclipse.rdf4j.query.resultio.BasicQueryWriterSettings;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONParser;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
+import org.eclipse.rdf4j.rio.RioSetting;
+import org.eclipse.rdf4j.rio.WriterConfig;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -354,11 +357,75 @@ class ParallelJsonTupleResponseTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "0", "auto", "2", "4" })
+	void interruptedRowPullKeepsItsCauseAcrossCleanup(String workers) {
+		String previous = System.setProperty(WORKERS, workers);
+		var exhausted = new NoSuchElementException("interrupted pull");
+		var cleanup = new IllegalStateException("close failed");
+		var result = new MutableTupleQueryResult(List.of("x"), new MapBindingSet()) {
+			@Override
+			public BindingSet next() {
+				Thread.currentThread().interrupt();
+				throw exhausted;
+			}
+
+			@Override
+			public void close() {
+				Thread.interrupted();
+				throw cleanup;
+			}
+		};
+		try {
+			assertThatThrownBy(() -> ParallelJsonTupleResult.report(result,
+					writer(new ByteArrayOutputStream(), true, false, false), () -> 16, () -> 0.25))
+							.isInstanceOf(QueryInterruptedException.class)
+							.hasCause(exhausted)
+							.satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(cleanup));
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+		} finally {
+			Thread.interrupted();
+			restoreWorkers(previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "0", "auto", "2", "4" })
+	void failingWriterSetupClosesTheResultExactlyOnce(String workers) {
+		String previous = System.setProperty(WORKERS, workers);
+		var rows = new ReusedRows(1, "", -1);
+		var failure = new IllegalStateException("writer configuration unavailable");
+		var writer = new SPARQLResultsJSONWriter(new ByteArrayOutputStream());
+		writer.setWriterConfig(new WriterConfig() {
+			@Override
+			public <T> T get(RioSetting<T> setting) {
+				if (setting.equals(BasicWriterSettings.PRETTY_PRINT)) {
+					throw failure;
+				}
+				return super.get(setting);
+			}
+		});
+		try {
+			assertThatThrownBy(() -> ParallelJsonTupleResult.report(rows, writer, () -> 16, () -> 0.25))
+					.isSameAs(failure);
+			assertThat(rows.closes.get()).isOne();
+			assertThat(rows.read.get()).isZero();
+		} finally {
+			restoreWorkers(previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "0", "auto", "2", "4" })
 	void interruptDuringOutputDoesNotTurnCancellationIntoSuccessfulExhaustion(String workers) {
 		String previous = System.setProperty(WORKERS, workers);
 		var rows = new ReusedRows(SIZE, "", -1);
 		// IteratingTupleQueryResult.hasNext() closes and reports false if its thread was interrupted.
-		var result = new IteratingTupleQueryResult(rows.getBindingNames(), (CloseableIteration<BindingSet>) rows);
+		var result = new IteratingTupleQueryResult(rows.getBindingNames(), (CloseableIteration<BindingSet>) rows) {
+			@Override
+			protected void handleClose() {
+				super.handleClose();
+				Thread.interrupted();
+			}
+		};
 		var output = new ByteArrayOutputStream() {
 			@Override
 			public void write(byte[] bytes, int offset, int length) {

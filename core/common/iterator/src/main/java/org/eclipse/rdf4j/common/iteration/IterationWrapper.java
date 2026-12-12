@@ -64,12 +64,12 @@ public class IterationWrapper<E> extends AbstractCloseableIteration<E> implement
 		if (isClosed()) {
 			return false;
 		} else if (Thread.currentThread().isInterrupted()) {
-			Iterations.closePreservingInterrupt(this);
+			close();
 			return false;
 		}
 		boolean result = wrappedIter.hasNext();
 		if (!result) {
-			Iterations.closePreservingInterrupt(this);
+			close();
 		}
 		return result;
 	}
@@ -84,7 +84,7 @@ public class IterationWrapper<E> extends AbstractCloseableIteration<E> implement
 		if (isClosed()) {
 			throw new NoSuchElementException("The iteration has been closed.");
 		} else if (Thread.currentThread().isInterrupted()) {
-			Iterations.closePreservingInterrupt(this);
+			close();
 			throw new NoSuchElementException("The iteration has been interrupted.");
 		}
 		try {
@@ -108,7 +108,7 @@ public class IterationWrapper<E> extends AbstractCloseableIteration<E> implement
 		if (isClosed()) {
 			throw new IllegalStateException("The iteration has been closed.");
 		} else if (Thread.currentThread().isInterrupted()) {
-			Iterations.closePreservingInterrupt(this);
+			close();
 			throw new IllegalStateException("The iteration has been interrupted.");
 		}
 		try {

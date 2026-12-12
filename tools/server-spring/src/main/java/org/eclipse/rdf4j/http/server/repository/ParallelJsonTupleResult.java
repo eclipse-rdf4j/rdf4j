@@ -27,6 +27,7 @@ import java.util.function.DoubleSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -64,43 +65,38 @@ final class ParallelJsonTupleResult {
 
 	static void report(TupleQueryResult result, TupleQueryResultWriter writer, IntSupplier availableProcessors,
 			DoubleSupplier cpuLoad) {
-		if (writer.getClass() != SPARQLResultsJSONWriter.class) {
+		if (writer == null || writer.getClass() != SPARQLResultsJSONWriter.class) {
 			QueryResults.report(result, writer);
 			return;
 		}
-		boolean automatic = "auto".equals(System.getProperty(WORKERS_PROPERTY, "auto"));
-		int workers = automatic ? MAX_WORKERS : Integer.getInteger(WORKERS_PROPERTY, 0);
-		int processors = automatic ? availableProcessors.getAsInt() : 0;
 		var json = (SPARQLResultsJSONWriter) writer;
-		if ((automatic && processors < AUTO_MIN_PROCESSORS)
-				|| (workers != 2 && workers != MAX_WORKERS) || !json.enableCompactBatches()) {
-			workers = 0;
-		}
-		report(result, json, workers, automatic, processors, cpuLoad);
-	}
-
-	private static void report(TupleQueryResult result, SPARQLResultsJSONWriter writer, int workers,
-			boolean automatic, int processors, DoubleSupplier cpuLoad) {
-		try (result) {
+		try (var rows = QueryResults.reportingIterator(result)) {
+			boolean automatic = "auto".equals(System.getProperty(WORKERS_PROPERTY, "auto"));
+			int workers = automatic ? MAX_WORKERS : Integer.getInteger(WORKERS_PROPERTY, 0);
+			int processors = automatic ? availableProcessors.getAsInt() : 0;
+			if ((automatic && processors < AUTO_MIN_PROCESSORS)
+					|| (workers != 2 && workers != MAX_WORKERS) || !json.enableCompactBatches()) {
+				workers = 0;
+			}
 			List<String> names = result.getBindingNames();
-			writer.startQueryResult(names);
-			Utf8BindingSet.enable(result, writer);
+			json.startQueryResult(names);
+			Utf8BindingSet.enable(result, json);
 			if (workers == 0) {
-				writeSerialTail(result, writer);
+				writeSerialTail(rows, json);
 			} else {
-				writeWithSerialPrefix(result, writer, names, workers, automatic, processors, cpuLoad);
+				writeWithSerialPrefix(rows, json, names, workers, automatic, processors, cpuLoad);
 			}
 		}
 		checkInterrupted();
-		writer.endQueryResult();
+		json.endQueryResult();
 	}
 
-	private static void writeWithSerialPrefix(TupleQueryResult result, SPARQLResultsJSONWriter writer,
+	private static void writeWithSerialPrefix(CloseableIteration<BindingSet> result, SPARQLResultsJSONWriter writer,
 			List<String> names, int workers, boolean automatic, int processors, DoubleSupplier cpuLoad) {
 		// At least one serial row establishes the array separator state for appending batches.
 		int prefixRows = automatic ? AUTO_PREFIX_ROWS : 1;
 		int literalSamples = writeSerialPrefix(result, writer, prefixRows, automatic ? cpuLoad : null);
-		if (literalSamples >= 0 && hasNext(result)) {
+		if (literalSamples >= 0 && result.hasNext()) {
 			boolean eligible = !automatic || (literalSamples >= AUTO_MIN_LITERAL_SAMPLES
 					&& writer.getCompactPrefixBytes() >= AUTO_PREFIX_BYTES);
 			boolean finished = false;
@@ -122,14 +118,6 @@ final class ParallelJsonTupleResult {
 		}
 	}
 
-	// IterationWrapper may close and return false on interruption. Do not complete a truncated result as JSON.
-	private static boolean hasNext(TupleQueryResult result) {
-		checkInterrupted();
-		boolean available = result.hasNext();
-		checkInterrupted();
-		return available;
-	}
-
 	private static void checkInterrupted() {
 		if (Thread.currentThread().isInterrupted()) {
 			throw new QueryInterruptedException();
@@ -141,11 +129,12 @@ final class ParallelJsonTupleResult {
 	}
 
 	// Return -1 for results that end before the prefix has been written.
-	private static int writeSerialPrefix(TupleQueryResult result, SPARQLResultsJSONWriter writer, int limit,
+	private static int writeSerialPrefix(CloseableIteration<BindingSet> result, SPARQLResultsJSONWriter writer,
+			int limit,
 			DoubleSupplier cpuLoad) {
 		int literalSamples = 0;
 		for (int rows = 1; rows <= limit; rows++) {
-			if (!hasNext(result)) {
+			if (!result.hasNext()) {
 				return -1;
 			}
 			BindingSet row = result.next();
@@ -228,7 +217,8 @@ final class ParallelJsonTupleResult {
 	}
 
 	/** Returns false if the caller should release the worker permits and finish the result serially. */
-	private static boolean writeBatches(TupleQueryResult result, SPARQLResultsJSONWriter writer, List<String> names,
+	private static boolean writeBatches(CloseableIteration<BindingSet> result, SPARQLResultsJSONWriter writer,
+			List<String> names,
 			int workers, boolean automatic) {
 		boolean plainStrings = writer.getWriterConfig().get(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL);
 		var pending = new ArrayDeque<FutureTask<Batch>>(workers);
@@ -288,8 +278,8 @@ final class ParallelJsonTupleResult {
 		}
 	}
 
-	private static void writeSerialTail(TupleQueryResult result, SPARQLResultsJSONWriter writer) {
-		while (hasNext(result)) {
+	private static void writeSerialTail(CloseableIteration<BindingSet> result, SPARQLResultsJSONWriter writer) {
+		while (result.hasNext()) {
 			writer.handleSolution(result.next());
 		}
 	}
@@ -309,13 +299,13 @@ final class ParallelJsonTupleResult {
 	}
 
 	private static final class Source {
-		private final TupleQueryResult result;
+		private final CloseableIteration<BindingSet> result;
 		private BindingSet next;
 		private boolean serial;
 		private boolean exhausted;
 		private boolean byteLimited;
 
-		private Source(TupleQueryResult result) {
+		private Source(CloseableIteration<BindingSet> result) {
 			this.result = result;
 		}
 
@@ -327,7 +317,7 @@ final class ParallelJsonTupleResult {
 			boolean retry = next != null;
 			while (rows.size() < BATCH_ROWS) {
 				if (next == null) {
-					if (!hasNext(result)) {
+					if (!result.hasNext()) {
 						exhausted = true;
 						break;
 					}

@@ -28,6 +28,7 @@ import java.util.stream.Stream;
 
 import javax.xml.datatype.XMLGregorianCalendar;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.DistinctIteration;
@@ -294,30 +295,67 @@ public class QueryResults extends Iterations {
 	public static void report(TupleQueryResult tqr, QueryResultHandler handler)
 			throws TupleQueryResultHandlerException, QueryEvaluationException {
 
-		Thread reporter = Thread.currentThread();
-		boolean interruptedBeforeClose = false;
-		try (tqr) {
+		try (var rows = reportingIterator(tqr)) {
 			handler.startQueryResult(tqr.getBindingNames());
 			Utf8BindingSet.enable(tqr, handler);
 
-			while (!reporter.isInterrupted() && tqr.hasNext()) {
-				BindingSet bindingSet = tqr.next();
-				handler.handleSolution(bindingSet);
-			}
-			// An interrupted iterator can report exhaustion. Record the failure before cleanup can consume it.
-			if (reporter.isInterrupted()) {
-				interruptedBeforeClose = true;
-				throw new QueryInterruptedException();
-			}
-		} finally {
-			if (interruptedBeforeClose && !reporter.isInterrupted()) {
-				reporter.interrupt();
+			while (rows.hasNext()) {
+				handler.handleSolution(rows.next());
 			}
 		}
-		if (reporter.isInterrupted()) {
+		checkTupleReportInterrupted();
+		handler.endQueryResult();
+	}
+
+	/**
+	 * Opens a cursor for serializing or prefetching tuple results. Some iterators signal cancellation through
+	 * exhaustion. Check the caller's interrupt around availability and preserve it when closing the result.
+	 */
+	@InternalUseOnly
+	public static CloseableIteration<BindingSet> reportingIterator(TupleQueryResult result) {
+		return new AbstractCloseableIteration<>() {
+			@Override
+			public boolean hasNext() {
+				if (isClosed()) {
+					return false;
+				}
+				checkTupleReportInterrupted();
+				try {
+					boolean available = result.hasNext();
+					checkTupleReportInterrupted();
+					return available;
+				} catch (NoSuchElementException exhausted) {
+					throw reportedExhaustion(exhausted);
+				}
+			}
+
+			@Override
+			public BindingSet next() {
+				if (isClosed()) {
+					throw new NoSuchElementException("The iteration has been closed.");
+				}
+				try {
+					return result.next();
+				} catch (NoSuchElementException exhausted) {
+					throw reportedExhaustion(exhausted);
+				}
+			}
+
+			@Override
+			protected void handleClose() {
+				result.close();
+			}
+		};
+	}
+
+	private static RuntimeException reportedExhaustion(NoSuchElementException exhausted) {
+		return Thread.currentThread().isInterrupted() ? new QueryInterruptedException(exhausted) : exhausted;
+	}
+
+	private static void checkTupleReportInterrupted() {
+		if (Thread.currentThread().isInterrupted()) {
 			throw new QueryInterruptedException();
 		}
-		handler.endQueryResult();
 	}
 
 	/**

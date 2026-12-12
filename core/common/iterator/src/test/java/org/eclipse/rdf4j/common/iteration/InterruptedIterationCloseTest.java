@@ -12,8 +12,11 @@
 package org.eclipse.rdf4j.common.iteration;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.DynamicTest;
@@ -22,8 +25,56 @@ import org.junit.jupiter.api.TestFactory;
 class InterruptedIterationCloseTest {
 
 	@TestFactory
+	Stream<DynamicTest> interruptedRowPullKeepsItsExceptionAndCallerFlag() {
+		return Stream.of("wrapper", "exceptions", "filter")
+				.map(kind -> DynamicTest.dynamicTest(kind, () -> checkInterruptedRowPull(kind)));
+	}
+
+	private void checkInterruptedRowPull(String kind) {
+		var exhausted = new NoSuchElementException("cancelled during pull");
+		var source = new CloseableIteratorIteration<>(List.of(1).iterator()) {
+			@Override
+			public Integer next() {
+				Thread.currentThread().interrupt();
+				throw exhausted;
+			}
+
+			@Override
+			protected void handleClose() {
+				Thread.interrupted();
+			}
+		};
+		CloseableIteration<Integer> wrapped = switch (kind) {
+		case "exceptions" -> new ExceptionConvertingIteration<Integer, RuntimeException>(source) {
+			@Override
+			protected RuntimeException convert(RuntimeException e) {
+				return e;
+			}
+		};
+		case "filter" -> new FilterIteration<>(source) {
+			@Override
+			protected boolean accept(Integer value) {
+				return true;
+			}
+
+			@Override
+			protected void handleClose() {
+			}
+		};
+		default -> new IterationWrapper<>(source);
+		};
+		try (wrapped) {
+			assertThatThrownBy(wrapped::next).isSameAs(exhausted);
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			assertThat(source.isClosed()).isTrue();
+		} finally {
+			Thread.interrupted();
+		}
+	}
+
+	@TestFactory
 	Stream<DynamicTest> interruptedEndOfInputSurvivesNestedCleanup() {
-		return Stream.of("wrapper", "lookahead", "filter")
+		return Stream.of("wrapper", "lookahead", "filter", "converting", "exceptions", "iterator", "lazyIterator")
 				.flatMap(kind -> Stream.of(false, true)
 						.map(inside -> DynamicTest.dynamicTest(kind + " interrupt inside pull " + inside,
 								() -> checkInterruptedClose(kind, inside))));
@@ -38,6 +89,8 @@ class InterruptedIterationCloseTest {
 			public boolean hasNext() {
 				if (interruptInsidePull) {
 					Thread.currentThread().interrupt();
+				}
+				if (Thread.currentThread().isInterrupted()) {
 					return false;
 				}
 				return super.hasNext();
@@ -50,6 +103,35 @@ class InterruptedIterationCloseTest {
 			}
 		};
 		CloseableIteration<Integer> inner = switch (kind) {
+		case "iterator" -> new CloseableIteratorIteration<>(source) {
+			@Override
+			protected void handleClose() {
+				source.close();
+			}
+		};
+		case "lazyIterator" -> new AbstractCloseableIteratorIteration<>() {
+			@Override
+			protected Iterator<Integer> getIterator() {
+				return source;
+			}
+
+			@Override
+			protected void handleClose() {
+				source.close();
+			}
+		};
+		case "exceptions" -> new ExceptionConvertingIteration<Integer, RuntimeException>(source) {
+			@Override
+			protected RuntimeException convert(RuntimeException exception) {
+				return exception;
+			}
+		};
+		case "converting" -> new ConvertingIteration<>(source) {
+			@Override
+			protected Integer convert(Integer value) {
+				return value;
+			}
+		};
 		case "lookahead" -> new LookAheadIteration<>() {
 			@Override
 			protected Integer getNextElement() {

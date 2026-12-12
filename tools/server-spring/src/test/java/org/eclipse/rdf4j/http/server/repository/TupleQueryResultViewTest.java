@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,6 +45,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.MutableTupleQueryResult;
 import org.eclipse.rdf4j.query.resultio.QueryResultParseException;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultParser;
@@ -51,6 +53,7 @@ import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriterFactory;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLBooleanJSONWriterFactory;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
+import org.eclipse.rdf4j.query.resultio.sparqlxml.SPARQLResultsXMLWriterFactory;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
@@ -58,6 +61,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
@@ -236,6 +241,53 @@ public class TupleQueryResultViewTest {
 			verify(connection).close();
 		} finally {
 			breaker.complete(handle);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "json,false", "json,true", "xml,false", "xml,true" })
+	void interruptionWhileCheckingTheFirstRowReturns503(String format, boolean heartbeatEnabled) throws Exception {
+		var request = new MockHttpServletRequest();
+		var response = new MockHttpServletResponse();
+		var result = new MutableTupleQueryResult(List.of("x"), new MapBindingSet()) {
+			int closes;
+
+			@Override
+			public boolean hasNext() {
+				Thread.currentThread().interrupt();
+				return true;
+			}
+
+			@Override
+			public BindingSet next() {
+				throw new NoSuchElementException("iteration interrupted");
+			}
+
+			@Override
+			public void close() {
+				closes++;
+				Thread.interrupted();
+			}
+		};
+		var factory = format.equals("json") ? new SPARQLResultsJSONWriterFactory()
+				: new SPARQLResultsXMLWriterFactory();
+		Map<String, Object> model = new HashMap<>();
+		model.put(QueryResultView.QUERY_RESULT_KEY, result);
+		model.put(QueryResultView.FACTORY_KEY, factory);
+		try (var heartbeat = new QueryResponseHeartbeat(response.getOutputStream(), Duration.ofHours(1), () -> {
+		})) {
+			if (heartbeatEnabled) {
+				var writer = factory.getWriter(heartbeat.getOutputStream());
+				TupleQueryResultView.configureWriter(writer, request);
+				heartbeat.start(writer);
+				model.put(QueryResultView.RESPONSE_HEARTBEAT_KEY, heartbeat);
+				model.put(QueryResultView.RESPONSE_WRITER_KEY, writer);
+			}
+			view.render(model, request, response);
+			assertThat(response.getStatus()).isEqualTo(503);
+			assertThat(result.closes).isOne();
+		} finally {
+			Thread.interrupted();
 		}
 	}
 

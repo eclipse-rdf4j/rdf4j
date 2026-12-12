@@ -187,7 +187,8 @@ public class QueryResultsTest {
 
 	@TestFactory
 	Stream<DynamicTest> tupleReportRetainsInterruptAcrossCleanup() {
-		return Stream.of("handler", "exhaustion", "nestedPull", "failingClose")
+		return Stream.of("handler", "exhaustion", "ready", "interruptedHasNext", "interruptedNext", "nestedPull",
+				"failingClose")
 				.map(trigger -> DynamicTest.dynamicTest(trigger, () -> checkTupleReportInterrupt(trigger)));
 	}
 
@@ -198,6 +199,13 @@ public class QueryResultsTest {
 
 			@Override
 			public boolean hasNext() {
+				if (trigger.equals("interruptedHasNext")) {
+					Thread.currentThread().interrupt();
+					throw new NoSuchElementException("cancelled during availability check");
+				}
+				if (trigger.equals("ready")) {
+					Thread.currentThread().interrupt();
+				}
 				if (trigger.equals("exhaustion") && !super.hasNext()) {
 					Thread.currentThread().interrupt();
 				}
@@ -213,6 +221,15 @@ public class QueryResultsTest {
 					}.hasNext();
 				}
 				return super.hasNext();
+			}
+
+			@Override
+			public BindingSet next() {
+				if (trigger.equals("interruptedNext")) {
+					Thread.currentThread().interrupt();
+					throw new NoSuchElementException("cancelled during next");
+				}
+				return super.next();
 			}
 
 			@Override
@@ -255,10 +272,25 @@ public class QueryResultsTest {
 		assertThat(result.closes).isOne();
 		assertFalse(handler.completed);
 		assertThat(handler.rows).isEqualTo(switch (trigger) {
-		case "nestedPull" -> 0;
+		case "nestedPull", "ready", "interruptedHasNext", "interruptedNext" -> 0;
 		case "exhaustion" -> 2;
 		default -> 1;
 		});
+	}
+
+	@Test
+	void reportingPreservesAnOrdinaryRowFailure() {
+		var exhausted = new NoSuchElementException("source exhausted unexpectedly");
+		var result = new MutableTupleQueryResult(twoBindingNames, EmptyBindingSet.getInstance()) {
+			@Override
+			public BindingSet next() {
+				throw exhausted;
+			}
+		};
+		assertThat(assertThrows(NoSuchElementException.class,
+				() -> QueryResults.report(result, new AbstractTupleQueryResultHandler() {
+				}))).isSameAs(exhausted);
+		assertFalse(Thread.currentThread().isInterrupted());
 	}
 
 	@Test

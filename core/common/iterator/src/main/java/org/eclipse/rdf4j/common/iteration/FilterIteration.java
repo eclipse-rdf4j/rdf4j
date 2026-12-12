@@ -65,7 +65,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 
 		boolean result = nextElement != null;
 		if (!result) {
-			Iterations.closePreservingInterrupt(this);
+			close();
 		}
 		return result;
 	}
@@ -83,7 +83,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 			nextElement = null;
 			return result;
 		} else {
-			Iterations.closePreservingInterrupt(this);
+			close();
 			throw new NoSuchElementException("The iteration has been closed.");
 		}
 	}
@@ -96,12 +96,12 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 		try {
 			if (!isClosed()) {
 				if (Thread.currentThread().isInterrupted()) {
-					Iterations.closePreservingInterrupt(this);
+					close();
 					return;
 				} else {
 					boolean result = wrappedIter.hasNext();
 					if (!result) {
-						Iterations.closePreservingInterrupt(this);
+						close();
 						return;
 					}
 				}
@@ -110,7 +110,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 			do {
 				E result;
 				if (Thread.currentThread().isInterrupted()) {
-					Iterations.closePreservingInterrupt(this);
+					close();
 					return;
 				}
 				try {
@@ -160,7 +160,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 		if (isClosed()) {
 			throw new IllegalStateException("The iteration has been closed.");
 		} else if (Thread.currentThread().isInterrupted()) {
-			Iterations.closePreservingInterrupt(this);
+			close();
 			throw new IllegalStateException("The iteration has been interrupted.");
 		}
 		try {
@@ -198,22 +198,28 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 			return;
 		}
 		closed = true;
-		Throwable failure = primary;
+		Thread caller = Thread.currentThread();
+		boolean interrupted = caller.isInterrupted();
 		try {
-			wrappedIter.close();
-		} catch (RuntimeException | Error closeFailure) {
-			failure = retainCloseFailure(failure, closeFailure);
-		}
-		try {
-			handleClose();
-		} catch (RuntimeException | Error closeFailure) {
-			failure = retainCloseFailure(failure, closeFailure);
-		}
-		if (primary == null && failure != null) {
-			if (failure instanceof RuntimeException runtimeFailure) {
-				throw runtimeFailure;
+			Throwable failure = primary;
+			try {
+				wrappedIter.close();
+			} catch (RuntimeException | Error closeFailure) {
+				failure = retainCloseFailure(failure, closeFailure);
 			}
-			throw (Error) failure;
+			try {
+				handleClose();
+			} catch (RuntimeException | Error closeFailure) {
+				failure = retainCloseFailure(failure, closeFailure);
+			}
+			if (primary == null && failure != null) {
+				if (failure instanceof RuntimeException runtimeFailure) {
+					throw runtimeFailure;
+				}
+				throw (Error) failure;
+			}
+		} finally {
+			Iterations.restoreInterrupt(caller, interrupted);
 		}
 	}
 

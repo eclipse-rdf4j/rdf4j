@@ -31,15 +31,9 @@ public class Iterations {
 
 	// Auto-close can invoke interruptible cleanup. Callers must still be able to distinguish interruption
 	// from ordinary exhaustion after the enclosing iterations have closed.
-	static void closePreservingInterrupt(CloseableIteration<?> iteration) {
-		Thread thread = Thread.currentThread();
-		boolean interrupted = thread.isInterrupted();
-		try {
-			iteration.close();
-		} finally {
-			if (interrupted && !thread.isInterrupted()) {
-				thread.interrupt();
-			}
+	static void restoreInterrupt(Thread caller, boolean interrupted) {
+		if (interrupted && !caller.isInterrupted()) {
+			caller.interrupt();
 		}
 	}
 
