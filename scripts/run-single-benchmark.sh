@@ -52,6 +52,8 @@ dry_run=false
 warmup_iterations=1
 measurement_iterations=3
 forks=1
+# Bash 3.2 treats an empty array as unset under nounset. Use the conditional expansion
+# ${args[@]+"${args[@]}"} for optional argument arrays to preserve both zero and empty arguments.
 benchmark_params=()
 jmh_extra_args=()
 jvm_args=()
@@ -190,7 +192,7 @@ done
 has_jvm_property() {
         local property="$1"
         local arg
-        for arg in "${jvm_args[@]}"; do
+        for arg in ${jvm_args[@]+"${jvm_args[@]}"}; do
                 if [[ "${arg}" == "-D${property}="* ]]; then
                         return 0
                 fi
@@ -201,7 +203,7 @@ has_jvm_property() {
 has_jvm_arg_prefix() {
         local prefix="$1"
         local arg
-        for arg in "${jvm_args[@]}"; do
+        for arg in ${jvm_args[@]+"${jvm_args[@]}"}; do
                 if [[ "${arg}" == "${prefix}"* ]]; then
                         return 0
                 fi
@@ -312,7 +314,7 @@ if ${clean_build} && ${no_build}; then
         exit 1
 fi
 
-for param in "${benchmark_params[@]}"; do
+for param in ${benchmark_params[@]+"${benchmark_params[@]}"}; do
         if [[ "${param}" != *=* ]]; then
                 echo "Error: --param expects name=value." >&2
                 exit 1
@@ -470,16 +472,16 @@ if [[ -z "${main_class}" ]]; then
         if [[ -n "${measurement_time}" ]]; then
                 jmh_args+=(-r "${measurement_time}")
         fi
-        for param in "${benchmark_params[@]}"; do
+        for param in ${benchmark_params[@]+"${benchmark_params[@]}"}; do
                 jmh_args+=(-p "${param}")
         done
-        for arg in "${jvm_args[@]}"; do
+        for arg in ${jvm_args[@]+"${jvm_args[@]}"}; do
                 jmh_args+=("-jvmArgsAppend" "${arg}")
         done
-        for arg in "${profiling_jvm_args[@]}"; do
+        for arg in ${profiling_jvm_args[@]+"${profiling_jvm_args[@]}"}; do
                 jmh_args+=("-jvmArgsAppend" "${arg}")
         done
-        for arg in "${jmh_extra_args[@]}"; do
+        for arg in ${jmh_extra_args[@]+"${jmh_extra_args[@]}"}; do
                 jmh_args+=("${arg}")
         done
 fi
@@ -499,7 +501,11 @@ find_benchmark_jar() {
         local require_existing="$2"
         local target_dir="${module_path}/target"
         local fallback=""
-        mapfile -t candidates < <(find "${target_dir}" -maxdepth 2 -type f \( -name '*jmh*.jar' -o -name '*benchmark*.jar' \) 2>/dev/null | sort)
+        local jar
+        local -a candidates=()
+        while IFS= read -r jar; do
+                candidates+=("${jar}")
+        done < <(find "${target_dir}" -maxdepth 2 -type f \( -name '*jmh*.jar' -o -name '*benchmark*.jar' \) 2>/dev/null | sort)
         if [[ ${#candidates[@]} -gt 0 ]]; then
                 for jar in "${candidates[@]}"; do
                         if [[ "${jar##*/}" == original-* ]]; then
@@ -673,7 +679,7 @@ run_maven_packaging_command() {
         fi
 
         set +e
-        "$@" 2>&1 | tee "${tee_args[@]}" "${log_path}" | awk '
+        "$@" 2>&1 | tee ${tee_args[@]+"${tee_args[@]}"} "${log_path}" | awk '
                 /\[WARNING\]/ { next }
                 /\[ERROR\]/ { print; next }
                 /Reactor Summary/ { summary=1 }
@@ -687,7 +693,9 @@ run_maven_packaging_command() {
 build_java_command() {
         local benchmark_jar="$1"
         if [[ -n "${main_class}" ]]; then
-                java_cmd=(java "${jvm_args[@]}" "${profiling_jvm_args[@]}" -cp "${benchmark_jar}" "${main_class}" "${main_args[@]}")
+                java_cmd=(java ${jvm_args[@]+"${jvm_args[@]}"}
+                        ${profiling_jvm_args[@]+"${profiling_jvm_args[@]}"}
+                        -cp "${benchmark_jar}" "${main_class}" ${main_args[@]+"${main_args[@]}"})
         else
                 java_cmd=(java -jar "${benchmark_jar}" "${jmh_args[@]}" "${benchmark_pattern}")
         fi
