@@ -111,6 +111,7 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 			producer = null;
 			cancellation.check();
 			LmdbNativeProbeDeadline.poll(0);
+			rows.finish();
 			finished = true;
 			return null;
 		}

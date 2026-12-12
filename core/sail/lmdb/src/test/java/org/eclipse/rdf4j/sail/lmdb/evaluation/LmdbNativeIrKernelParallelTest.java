@@ -380,6 +380,18 @@ class LmdbNativeIrKernelParallelTest {
 	}
 
 	@Test
+	void replayOfInterleavedValuesFitsTheSameBudgetAsClusteredValues() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?marker ?num ?payload WHERE { VALUES ?marker { 1 2 } "
+				+ "{ SELECT ?num ?payload WHERE { ?s e:q ?num . VALUES ?payload { \""
+				+ "a".repeat(40_000) + "\" \"" + "b".repeat(40_000) + "\" } } ORDER BY ";
+		for (String order : List.of("?payload ?num", "?num ?payload")) {
+			long before = NativeLazyResultReplay.PUBLICATIONS.get();
+			assertSliceMatchesGeneric(query + order + " LIMIT 64 } }", 1 << 20, 128, false);
+			assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).isGreaterThan(before);
+		}
+	}
+
+	@Test
 	void repeatedOrderedSubqueryStillReplaysUnderMemoryPressure() {
 		// Both outer rows consume the entire slice. The second reader must see the same rows as the first.
 		String query = "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { VALUES ?marker { 42 43 } "

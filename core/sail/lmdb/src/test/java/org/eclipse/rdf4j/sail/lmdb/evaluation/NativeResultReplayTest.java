@@ -192,6 +192,52 @@ class NativeResultReplayTest {
 	}
 
 	@Test
+	void sharedPayloadsAreChargedOnceAcrossColumnsPagesAndTripleTerms() {
+		var manager = LmdbQueryMemoryManager.createForTesting(256L << 10, 256L << 10);
+		var schema = new NativeResultRow.Schema("left", "right", "nested");
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:predicate");
+		var first = vf.createLiteral("a".repeat(40_000));
+		var second = vf.createLiteral("b".repeat(40_000));
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			for (int i = 0; i < 64; i++) {
+				var left = (i & 1) == 0 ? first : second;
+				var right = (i & 1) == 0 ? second : first;
+				var triple = vf.createTripleTerm(vf.createIRI("urn:s" + i), predicate, left);
+				replay.append(new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(left),
+						NativeResultCell.term(right), NativeResultCell.term(triple) }));
+			}
+			replay.finish();
+			try (var reader = replay.cursor()) {
+				for (int i = 0; i < 64; i++) {
+					var row = reader.next();
+					assertEquals((i & 1) == 0 ? first : second, row.cell(0).value());
+					assertEquals((i & 1) == 0 ? second : first, row.cell(1).value());
+					assertEquals(row.cell(0).value(), ((TripleTerm) row.cell(2).value()).getObject());
+				}
+				assertNull(reader.next());
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void equalButSeparatelyAllocatedLabelsStillConsumeMemory() {
+		var manager = LmdbQueryMemoryManager.createForTesting(128L << 10, 128L << 10);
+		var schema = new NativeResultRow.Schema("term");
+		var vf = SimpleValueFactory.getInstance();
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			replay.append(new NativeResultRow(schema, new NativeResultCell[] {
+					NativeResultCell.term(vf.createLiteral("a".repeat(40_000))) }));
+			assertThrows(NativeResultReplay.MemoryRefusal.class, () -> replay.append(new NativeResultRow(schema,
+					new NativeResultCell[] { NativeResultCell.term(vf.createLiteral("a".repeat(40_000))) })));
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
 	void smallResidentReplayDoesNotReserveSpillWorkspace() {
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(5_000L, 5_000L);
 		NativeExecutionContext context = new NativeExecutionContext();

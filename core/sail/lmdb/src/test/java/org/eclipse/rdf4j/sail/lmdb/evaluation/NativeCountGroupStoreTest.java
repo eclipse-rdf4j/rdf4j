@@ -73,6 +73,28 @@ public class NativeCountGroupStoreTest {
 	}
 
 	@Test
+	void prospectiveSpillWorkspaceDoesNotDisplaceResidentGroups() {
+		// A 4,096-entry arena and its replacement fit together, but not with two full spill sorters.
+		var manager = LmdbQueryMemoryManager.createForTesting(720_000, 720_000);
+		try (var ledger = manager.openQuery();
+				var store = new NativeCountGroupStore(1, new boolean[] { false }, id -> id, null, ledger)) {
+			for (int i = 0; i < 5_000; i++) {
+				store.addSingleCount(i, i, 1L);
+			}
+			store.finish();
+			long[] row = new long[2];
+			for (int i = 0; i < 5_000; i++) {
+				check(store.next(row), "missing group");
+				eq((long) i, row[0]);
+				eq(1L, row[1]);
+			}
+			check(!store.next(row), "extra group");
+			eq(0L, store.spilledRecords());
+		}
+		eq(0L, manager.usedBytes());
+	}
+
+	@Test
 	public void defaultGroupUsesAvailableMemoryAcrossTheFormerArenaLimit() {
 		var manager = LmdbQueryMemoryManager.createForTesting(192L << 20, 192L << 20);
 		try (var ledger = manager.openQuery();

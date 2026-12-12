@@ -108,6 +108,7 @@ final class NativeResultReplay implements AutoCloseable {
 		try {
 			cancellation.check();
 			LmdbNativeProbeDeadline.poll(0);
+			rows.finish();
 			finished = true;
 		} catch (Throwable failure) {
 			fail(failure);

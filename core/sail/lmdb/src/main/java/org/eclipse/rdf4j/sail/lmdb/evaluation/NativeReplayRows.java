@@ -16,6 +16,7 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -54,12 +55,17 @@ final class NativeReplayRows {
 	private static final int MAX_PAGE_CELLS = 4096;
 	// Keep short rows on the reference path. Compress only when one row carries a page of value data.
 	private static final int LARGE_ROW_BYTES = 4096;
+	// IdentityHashMap object, initial table, and amortized key/value slots including resize overlap.
+	private static final long INDEX_BYTES = 96L;
+	private static final long INDEX_ENTRY_BYTES = 64L;
 	private final NativeResultRow.Schema schema;
 	private final KernelRuntime.AggregateMemory memory;
 	private final List<Page> pages = new ArrayList<>();
 	private NativeLmdbQuerySource source;
 	private NativeCompactTerms compactTerms;
 	private Page pending;
+	private IdentityHashMap<Object, Boolean> retained;
+	private long indexBytes;
 	private long pendingPackedBytes;
 	private long size;
 
@@ -80,6 +86,17 @@ final class NativeReplayRows {
 		return size;
 	}
 
+	/** Readers only need the pages. Release the append index as soon as input ends. */
+	void finish() {
+		retained = null;
+		memory.release(indexBytes);
+		indexBytes = 0L;
+		if (pending != null) {
+			pending = null;
+			memory.release(PAGE_BYTES + (long) CELL_BYTES * schema.size());
+		}
+	}
+
 	boolean append(NativeResultRow row) {
 		boolean accepted = false;
 		try {
@@ -88,7 +105,7 @@ final class NativeReplayRows {
 		} finally {
 			// A failed row must not retain an uncharged value while earlier readers are still closing.
 			if (!accepted) {
-				pending = null;
+				finish();
 				if (pendingPackedBytes != 0L) {
 					memory.release(pendingPackedBytes);
 				}
@@ -110,7 +127,8 @@ final class NativeReplayRows {
 			pending = new Page(0L, 1, width);
 		}
 		Page last = pages.isEmpty() ? null : pages.getLast();
-		long payload = 0L;
+		long labelBytes = 0L;
+		boolean references = false;
 		for (int i = 0; i < width; i++) {
 			NativeResultCell cell = row.cell(i);
 			if (cell.state() != NativeResultCell.State.BOUND) {
@@ -142,34 +160,19 @@ final class NativeReplayRows {
 						? literal.getLabel()
 						: value;
 				pending.cells[i] = stored;
-				// The previous row stays live with this one. Identity is sufficient, RDF equality is not.
-				long retained = 0L;
-				if (last == null || last.cells[last.offset(size - 1, width) + i] != stored) {
-					retained = stored instanceof String label ? 48L + 2L * label.length()
-							: NativeRuntimeValueTable.retainedValueBytes(value, 0);
-					payload = Math.addExact(payload, retained);
-				}
-				pending.values[i] = retained;
-			}
-		}
-		if (payload >= LARGE_ROW_BYTES) {
-			for (int i = 0; i < width; i++) {
-				Object stored = pending.cells[i];
-				if ((stored instanceof String || stored instanceof Literal) && pending.values[i] > PAGE_BYTES) {
-					Literal literal = (Literal) row.cell(i).value();
-					PackedLiteral packed = PackedLiteral.tryPack(literal, memory);
-					if (packed != null) {
-						// The compressed block is already charged. Keep the datatype/language charge, if any.
-						pendingPackedBytes += packed.retainedBytes();
-						payload -= stored instanceof String ? pending.values[i] : packed.bytes + PackedLiteral.OVERHEAD;
-						pending.cells[i] = packed;
-					}
+				references = true;
+				if (value instanceof Literal literal) {
+					labelBytes += (long) Character.BYTES * literal.getLabel().length();
 				}
 			}
 		}
-		if (payload > 0L && !memory.tryReserve(payload)) {
+		long payload = references ? retainPayload(row, labelBytes >= LARGE_ROW_BYTES) : 0L;
+		long nextIndexBytes = retained == null ? 0L : INDEX_BYTES + INDEX_ENTRY_BYTES * retained.size();
+		long claim = Math.addExact(payload, nextIndexBytes - indexBytes);
+		if (claim > 0L && !memory.tryReserve(claim)) {
 			return false;
 		}
+		indexBytes = nextIndexBytes;
 		if (last == null || size - last.start == last.capacity) {
 			// Start small for scalar results. A large page is optional even when only one more row fits.
 			int capacity = last == null ? 1 : Math.min(2 * last.capacity, Math.max(1, MAX_PAGE_CELLS / width));
@@ -188,6 +191,37 @@ final class NativeReplayRows {
 		System.arraycopy(pending.values, 0, last.values, offset, width);
 		size = Math.incrementExact(size);
 		return true;
+	}
+
+	private long retainPayload(NativeResultRow row, boolean compress) {
+		if (retained == null) {
+			retained = new IdentityHashMap<>(1);
+		}
+		long bytes = 0L;
+		for (int i = 0; i < schema.size(); i++) {
+			Object stored = pending.cells[i];
+			if (!(stored instanceof String || stored instanceof Value)) {
+				continue;
+			}
+			if (compress && (stored instanceof String || stored instanceof Literal) && !retained.containsKey(stored)) {
+				Literal literal = (Literal) row.cell(i).value();
+				if ((long) Character.BYTES * literal.getLabel().length() > PackedLiteral.OVERHEAD) {
+					PackedLiteral packed = PackedLiteral.tryPack(literal, memory);
+					if (packed != null) {
+						// Only the block and its metadata survive. Indexing the original would pin the raw label.
+						pendingPackedBytes += packed.retainedBytes();
+						pending.cells[i] = packed;
+						bytes = Math.addExact(bytes, NativeRuntimeValueTable.retainedMetadataBytes(
+								packed.datatype(), packed.language(), retained));
+						continue;
+					}
+				}
+			}
+			bytes = Math.addExact(bytes, stored instanceof String label
+					? NativeRuntimeValueTable.retainedLabelBytes(label, retained)
+					: NativeRuntimeValueTable.retainedValueBytes((Value) stored, 0, retained));
+		}
+		return bytes;
 	}
 
 	NativeResultRow get(long position) {

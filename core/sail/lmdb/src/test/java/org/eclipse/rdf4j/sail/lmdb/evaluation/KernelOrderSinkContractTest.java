@@ -108,6 +108,28 @@ public class KernelOrderSinkContractTest {
 	}
 
 	@Test
+	void transferredArenaKeepsTiedRowsByOrdinalWhenOnlyTheSortIndexesFit() {
+		var memory = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		// The transferred two-column arena can grow from 256 to 512 rows only after releasing the heap.
+		try (var ledger = memory.openQuery();
+				var sibling = ledger.reserve((1L << 20) - 18_432L, null);
+				var sink = new KernelOrderSink(2, new int[] { 0 }, null, null, null, 7, 505, ledger)) {
+			var expected = new ArrayList<long[]>();
+			for (int i = 0; i < 4_000; i++) {
+				expected.add(new long[] { i % 5, i });
+			}
+			for (int i = expected.size() - 1; i >= 0; i--) {
+				sink.addWithOrdinal(expected.get(i), i);
+			}
+			sink.finish();
+			eq(0L, sink.spilledRows());
+			eq(oracle(expected, new int[] { 0 }, null, 7, 505), drain(sink, 2, 17));
+			eq(sibling.bytes(), ledger.usedBytes());
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@Test
 	void growthRefusalTransfersEveryRowAndItsStableOrdinalToRuns() {
 		var memory = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
 		try (var ledger = memory.openQuery();
@@ -126,6 +148,33 @@ public class KernelOrderSinkContractTest {
 			eq(held.bytes(), ledger.usedBytes());
 		}
 		eq(0L, memory.usedBytes());
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1023, 1024 })
+	void topKUsesLogarithmicUpdatesWhenTheLimitJustFits(int k) throws IOException {
+		int rows = 20_000;
+		long[] comparisons = { 0L };
+		// A one-column arena with 1,024 slots. Every new candidate improves on the previous worst.
+		try (var sort = new NativeSpillSort(1, 1, (a, i, b, j) -> {
+			comparisons[0]++;
+			return Long.compare(a[i], b[j]);
+		}, k, LmdbNativeAttemptMetrics.direct(), 40_960L, null, 4096)) {
+			for (int i = rows; i > 0; i--) {
+				sort.add(new long[] { i }, rows - i);
+			}
+			try (var sorted = sort.sortedRows()) {
+				long[] result = new long[1];
+				for (int i = 1; i <= k; i++) {
+					check(sorted.next(result), "missing top-K row");
+					eq((long) i, result[0]);
+				}
+				check(!sorted.next(result), "extra top-K row");
+			}
+			eq(0L, sort.spilledRows);
+			int levels = Integer.SIZE - Integer.numberOfLeadingZeros(k);
+			check(comparisons[0] <= 3L * rows * levels, "excessive comparisons: " + comparisons[0]);
+		}
 	}
 
 	@ParameterizedTest
