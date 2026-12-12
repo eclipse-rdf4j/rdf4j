@@ -14,7 +14,9 @@ A parallel query can run before its generated Java class is ready. On DBLP, Q13 
 - [x] (2026-12-12 21:34 CET) Reproduce excess neighbor reads and incorrect work estimates.
 - [x] (2026-12-12 21:36 CET) Reuse the same eligibility proof in both executors and the planner.
 - [x] (2026-12-12 21:39 CET) Verify the five focused result, data access and costing assertions.
-- [ ] Run the wider parity tests and compare warm DBLP timings during CI.
+- [x] (2026-12-12 22:08 CET) Run 285 selected tests and 372 matched pairs spanning 45 DBLP queries.
+- [x] (2026-12-12 22:10 CET) Skip redundant register copies for terminal projections and repeat 139 tests.
+- [ ] Repeat the DBLP comparison and monitor the final commit in CI.
 
 
 ## Surprises and discoveries
@@ -28,6 +30,8 @@ The kernel already selects a vector tail, the last expanding operation followed 
 
 Use a structural proof at bind time. Preserve scalar execution for nested witnesses and tails requiring context checks or changing group inputs. Empty OPTIONAL runs must pass a single unbound row through their filters. A nonempty run that loses every match to a filter contributes nothing. Keep the interpreter independent of Java compilation.
 
+
+Follow-up profiling found that terminal projections were saving and restoring registers at every physical level even when the entire remaining program was a read-only aggregate. Skip the frames only for schedules without scalar programs or overlapping writes. Preserve the general restoration protocol for all other schedules.
 
 ## Plan of work and interfaces
 
@@ -51,5 +55,7 @@ Use a fresh benchmark output directory for each run. Rebuild the isolated server
 
 
 The filtered reproduction made 4,100 scalar reads and the unfiltered reproduction touched all four neighbors. Both now make zero scalar reads. The OPTIONAL quote fell from 1,024 expected group updates to 64, matching the compiled plan.
+
+The first revision brought Q13 and Q94 within 1% and Q95 within 6% of generated execution over 20 alternating pairs each. The strongest remaining differences included simple MIN, MAX and AVG projections. JFR showed time spent restoring the same bindings. LmdbNativeProducerScheduleTest, LmdbNativeKernelInterpreterParityTest, KernelTierParityContractTest and FactorMarginalKernelTest passed before and after removing the redundant copies.
 
 Keep Surefire reports with the isolated build and retain timing pairs, query identities and result checks in the local JSON benchmark reports. Record the measurements in the handoff.

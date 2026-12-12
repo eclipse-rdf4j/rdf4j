@@ -1410,6 +1410,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 	/** Worker-local scalar programs and retained columns for one physical producer. */
 	private final class ProjectionProgram implements KernelProjectionCursor.Program {
 		final LmdbNativeProducerSchedule schedule;
+		final boolean directAggregate;
 		final Op[] entry = new Op[LmdbNativeProducerSchedule.GRAINS];
 		final long[][] saved = new long[LmdbNativeProducerSchedule.GRAINS][];
 		final Map<FilterValue, IntUnaryOperator> pageReaders = new IdentityHashMap<>();
@@ -1421,9 +1422,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 
 		ProjectionProgram(LmdbNativeProducerSchedule schedule) {
 			this.schedule = schedule;
+			this.directAggregate = directAggregate(schedule);
 			for (int level = 0; level < entry.length; level++) {
-				entry[level] = build(schedule.programs.get(level), 0, () -> true, true);
-				saved[level] = new long[schedule.savedColumns[level].length];
+				if (!schedule.programs.get(level).isEmpty()) {
+					entry[level] = build(schedule.programs.get(level), 0, () -> true, true);
+				}
+				if (!directAggregate) {
+					saved[level] = new long[schedule.savedColumns[level].length];
+				}
 				for (Node node : schedule.programs.get(level)) {
 					if (node instanceof FilterValue filter && filter.pageProof != null) {
 						pageReaders.put(filter, argument -> pageArgumentMask(filter.args[argument]));
@@ -1432,6 +1438,27 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 				}
 			}
 			projectionPrograms.add(this);
+		}
+
+		/**
+		 * A terminal aggregate only reads the registers. With no intervening program and disjoint physical coordinates,
+		 * descending to a finer grain cannot overwrite a parent value. A resumable continuation or a reused column
+		 * still needs its saved frame.
+		 */
+		private static boolean directAggregate(LmdbNativeProducerSchedule schedule) {
+			if (!schedule.aggregate || schedule.programMask() != 0) {
+				return false;
+			}
+			BitSet assigned = new BitSet();
+			for (int[] columns : schedule.savedColumns) {
+				for (int column : columns) {
+					if (assigned.get(column)) {
+						return false;
+					}
+					assigned.set(column);
+				}
+			}
+			return true;
 		}
 
 		private void clearPageFacts() {
@@ -1443,9 +1470,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		KernelProjectionCursor open() {
 			clearPageFacts();
 			var layout = schedule.layout;
-			int[] inputs = schedule.savedColumns[LmdbNativeProducerSchedule.INPUT];
-			for (int index = 0; index < inputs.length; index++) {
-				saved[LmdbNativeProducerSchedule.INPUT][index] = v[inputs[index]];
+			if (!directAggregate) {
+				int[] inputs = schedule.savedColumns[LmdbNativeProducerSchedule.INPUT];
+				for (int index = 0; index < inputs.length; index++) {
+					saved[LmdbNativeProducerSchedule.INPUT][index] = v[inputs[index]];
+				}
 			}
 			if (reusableSource()) {
 				if (owner == null) {
@@ -1573,14 +1602,19 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 			default:
 				break;
 			}
-			ProjectionProgram previous = activeProjection;
-			activeProjection = this;
-			try {
-				if (!entry[level].run()) {
-					return false;
+			if (directAggregate) {
+				return true;
+			}
+			if (entry[level] != null) {
+				ProjectionProgram previous = activeProjection;
+				activeProjection = this;
+				try {
+					if (!entry[level].run()) {
+						return false;
+					}
+				} finally {
+					activeProjection = previous;
 				}
-			} finally {
-				activeProjection = previous;
 			}
 			int[] columns = schedule.savedColumns[level];
 			for (int index = 0; index < columns.length; index++) {
@@ -1591,6 +1625,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 
 		@Override
 		public void restore(int level) {
+			if (directAggregate) {
+				return;
+			}
 			for (int g = LmdbNativeProducerSchedule.INPUT; g <= level; g++) {
 				int[] columns = schedule.savedColumns[g];
 				for (int index = 0; index < columns.length; index++) {
