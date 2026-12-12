@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
@@ -1708,6 +1709,45 @@ class LmdbDirectAdjacencyQueryTest {
 			assertThat(Map.of(rootIds[0], multiplicities[0], rootIds[1], multiplicities[1]))
 					.containsExactlyInAnyOrderEntriesOf(Map.of(s1, 2L, s2, 1L));
 			assertThat(roots.fillRootCounts(rootIds, 0, multiplicities, 0, rootIds.length)).isZero();
+		}
+		assertThat(direct.snapshotMetrics().activeViews).isZero();
+	}
+
+	@Test
+	void admittedWorkerBindsCommittedAdjacencyDuringUncommittedWrite() throws Exception {
+		openPreferStore();
+		var releaseWriter = new CountDownLatch(1);
+		try (var executor = Executors.newSingleThreadExecutor()) {
+			Future<?> writer = null;
+			try (var dataset = dataset();
+					var source = dataset.source.openParallelSources(1)[0]) {
+				writer = executor.submit(() -> {
+					try (var connection = (SailRepositoryConnection) repo.getConnection()) {
+						connection.begin(IsolationLevels.NONE);
+						connection.remove(S1, P1, O1);
+						connection.getSailConnection().flush();
+						assertThat(releaseWriter.await(10, TimeUnit.SECONDS)).isTrue();
+						connection.rollback();
+					}
+					return null;
+				});
+				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+				while (!direct.writeTransactionBlocksAdjacency()) {
+					assertThat(System.nanoTime()).as("the writer must dirty the store before the worker binds")
+							.isLessThan(deadline);
+					Thread.onSpinWait();
+				}
+				try (var worker = source.newProbe();
+						var adjacency = worker.adjacency(p1, true)) {
+					assertThat(adjacency).as("the worker still owns the original committed snapshot").isNotNull();
+					assertThat(adjacency.size(adjacency.find(s1))).isEqualTo(2);
+				}
+			} finally {
+				releaseWriter.countDown();
+				if (writer != null) {
+					writer.get(10, TimeUnit.SECONDS);
+				}
+			}
 		}
 		assertThat(direct.snapshotMetrics().activeViews).isZero();
 	}

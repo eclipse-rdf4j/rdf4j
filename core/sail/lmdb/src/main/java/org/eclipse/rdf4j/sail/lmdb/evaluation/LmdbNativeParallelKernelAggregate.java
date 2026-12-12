@@ -148,6 +148,11 @@ final class LmdbNativeParallelKernelAggregate {
 		return !"false".equals(System.getProperty(ENABLED_PROPERTY));
 	}
 
+	/** A partitioned adjacency still visits its root keys even when few reach the reducer. */
+	static double adjacencyRootWork(double inputEstimate, long rootKeys) {
+		return rootKeys >= 0L && !(inputEstimate >= rootKeys) ? rootKeys : inputEstimate;
+	}
+
 	/** Shared admission threshold for ordinary aggregate producers; type matrices use their own physical gate. */
 	static boolean meetsWorkThreshold(double estimatedWork) {
 		return estimatedWork >= LmdbNativeParallelPipelines.minimumWorkEstimate()
@@ -373,6 +378,9 @@ final class LmdbNativeParallelKernelAggregate {
 		double totalWork = rootNodeDomainIntersection >= 0
 				? queryNodeDomainIntersections[rootNodeDomainIntersection].estimatedWork()
 				: arg.estimate(row);
+		if (rootAdjacency >= 0) {
+			totalWork = adjacencyRootWork(totalWork, queryViews[rootAdjacency].keyCount());
+		}
 		if (!meetsWorkThreshold(totalWork)) {
 			return debugDecline(explainTarget, "below-threshold");
 		}
@@ -507,11 +515,10 @@ final class LmdbNativeParallelKernelAggregate {
 					orderedInput != null ? new LmdbNativeKernelIr.Emit(orderedInput.columns, false, OutputMods.none())
 							: new Aggregate(aggregate.groupCols, workerOutputs, null, OutputMods.none()),
 					lowered.kernel.telemetryMode);
-			JaninoKernel probeKernel = kernelFactory.apply(workerKernel);
-			if (probeKernel == null) {
-				return debugDecline(explainTarget, "worker-kernel-pending");
-			}
-			probeKernel.close();
+		}
+		if (!LmdbNativeKernelExecution.prepareWorkerKernels(kernelFactory, workerKernel,
+				workerKernel != lowered.kernel)) {
+			return debugDecline(explainTarget, "worker-kernel-unavailable");
 		}
 		LmdbNativeKernelIr.Kernel workerKernelFinal = workerKernel;
 		Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
@@ -750,6 +757,9 @@ final class LmdbNativeParallelKernelAggregate {
 		if (quotedReservation != null && tasks.size() < desiredWorkers) {
 			return debugDecline(explainTarget, "quoted-worker-group-exceeds-root-units");
 		}
+		if (!LmdbNativeKernelExecution.prepareWorkerKernels(kernelFactory, lowered.kernel, false)) {
+			return debugDecline(explainTarget, "worker-kernel-unavailable");
+		}
 		return tryWorkerWidths(quotedReservation, Math.min(desiredWorkers, tasks.size()), row, emitter, explainTarget,
 				reservation -> evaluateTypeMatrixWorkers(lowered, terminal, domains, row, emitter, explainTarget,
 						kernelFactory, workerExecutor, queryMatrix, tasks, reservation));
@@ -815,12 +825,13 @@ final class LmdbNativeParallelKernelAggregate {
 			Throwable submissionFailure = null;
 			for (int worker = 0; worker < workers; worker++) {
 				int workerIndex = worker;
-				NativeLmdbQuerySource workerSource = sources[worker];
+				NativeLmdbQuerySource.ParallelSource workerSource = sources[worker];
 				TypeMatrixTask initialTask = initialTasks[worker];
 				try {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					futures.add(workerExecutor.submit(() -> {
 						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
+								var dictionaryReader = workerSource.openWorkerDictionaryReader();
 								var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(fusedParent);
@@ -2123,12 +2134,13 @@ final class LmdbNativeParallelKernelAggregate {
 			Throwable submissionFailure = null;
 			for (int w = 0; w < threads; w++) {
 				int worker = w;
-				NativeLmdbQuerySource source = sources[w];
+				NativeLmdbQuerySource.ParallelSource source = sources[w];
 				PartialMemory memory = workerMemory[worker];
 				try {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					futures.add(workerExecutor.submit(() -> {
 						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
+								var dictionaryReader = source.openWorkerDictionaryReader();
 								var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(fusedParent);

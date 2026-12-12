@@ -59,7 +59,6 @@ final class LmdbNativeValueCodec {
 	private static final ThreadLocal<byte[]> UTF8_SCRATCH = new ThreadLocal<>();
 
 	static final AtomicLong ZERO_COPY_READS = new AtomicLong();
-	static final AtomicLong CACHE_HITS = new AtomicLong();
 
 	private final ValueStore valueStore;
 	/**
@@ -157,7 +156,6 @@ final class LmdbNativeValueCodec {
 		int cacheIndex = cacheIndex(id, bank.length());
 		CachedDecode cached = bank.get(cacheIndex);
 		if (cached != null && cached.id == id) {
-			CACHE_HITS.incrementAndGet();
 			return cached.value;
 		}
 		DecodedValue decoded = decodeUncached(id, positionMask);

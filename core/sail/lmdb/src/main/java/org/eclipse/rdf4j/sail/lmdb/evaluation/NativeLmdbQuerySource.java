@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -2856,6 +2857,13 @@ public interface NativeLmdbQuerySource {
 	interface ParallelSource extends NativeLmdbQuerySource, java.io.Closeable {
 
 		long UNKNOWN_SNAPSHOT_ID = Long.MIN_VALUE;
+
+		/** Borrows a dictionary reader on the calling worker thread while it evaluates this source. */
+		@InternalUseOnly
+		default SailClosable openWorkerDictionaryReader() {
+			return () -> {
+			};
+		}
 
 		/**
 		 * Internal snapshot token used to reject mixed-epoch composite sibling families when available. Tokens are

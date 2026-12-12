@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -41,11 +43,14 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -213,6 +218,207 @@ class LmdbNativePackedMorselsTest {
 	@MethodSource("aggregateQueries")
 	void aggregateBagsMatchGeneric(String query) {
 		assertSameBag(query, "packedFtreeAggregate", null);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void skewedOptionalRootUsesThePartitionableEndpoint(boolean aggregate) {
+		String input = " WHERE { ?s ex:p ?p . OPTIONAL { ?s ex:q ?q . ?s ex:r ?r } }";
+		String query = (aggregate ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + input;
+		String route = aggregate ? LmdbNativePackedFtree.AGGREGATE_PARALLEL : LmdbNativePackedFtree.ROWS_PARALLEL;
+		assertSameBag(query, route, null);
+	}
+
+	@Test
+	void skewedPackedMorselsPreserveLexicalOptionalBindings() throws Exception {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var layout = new NativeSlotLayout(Map.of("s", 0, "type", 1, "tag", 2), null);
+			layout.freeze(List.of("s", "type", "tag"));
+			var base = new MapBindingSet();
+			base.addBinding("tag", repository.getValueFactory().createIRI(EX, "Root"));
+			var row = new RowState(source, layout, base);
+			assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, base, source, layout));
+			var left = new PatternPlan(Term.slot(0), Term.constant(source.idOf(RDF.TYPE)), Term.slot(1),
+					Term.unbound(), ContextConstraint.UNRESTRICTED, false, 128);
+			var right = pattern(source, "q", 2);
+			var optional = new LeftJoinPlan(left, right, null, false, new int[] { 2 });
+			try (var serial = optional.open(row)) {
+				assertFalse(serial.next(), "the independently matching OPTIONAL right side blocks the fallback");
+			}
+			try (var capacity = LmdbNativePackedMorsels.quoteCapacity(optional, row);
+					var parallel = LmdbNativePackedMorsels.tryRows(optional, row, new int[] { 0, 1, 2 }, false, null,
+							capacity.reservation())) {
+				assertFalse(parallel.next(), "a worker must implement the same lexical difference as the serial plan");
+			}
+		}
+	}
+
+	@Test
+	void exhaustedTaskBudgetDeclinesBothPackedMorselQuotes() throws Exception {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "q", 2), null);
+			layout.freeze(List.of("s", "p", "q"));
+			var base = EmptyBindingSet.getInstance();
+			var row = new RowState(source, layout, base);
+			assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, base, source, layout));
+			var optional = new LeftJoinPlan(pattern(source, "u", 1), pattern(source, "q", 2), null, false,
+					new int[] { 2 });
+			int[] groups = {};
+			var aggregates = new AggregateSpec[] {
+					new AggregateSpec("n", -1, LmdbNativeAggregateCompiler.UNKNOWN, false, AggKind.COUNT) };
+			try {
+				try (var rows = LmdbNativePackedMorsels.quoteCapacity(optional, row);
+						var grouped = LmdbNativePackedMorsels.quoteCapacity(optional, row, groups, aggregates)) {
+					assertNotNull(rows);
+					assertNotNull(grouped);
+				}
+				try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(false, 4)) {
+					assertNotNull(tasks);
+					assertNull(LmdbNativePackedMorsels.quoteCapacity(optional, row));
+					assertNull(LmdbNativePackedMorsels.quoteCapacity(optional, row, groups, aggregates));
+				}
+			} finally {
+				row.memoryScope.close();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void packedQuotePricesOnlyObservedLeafValues(boolean readsSubject) throws Exception {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "value", 2), null);
+			layout.freeze(List.of("s", "p", "value"));
+			var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			var extension = new ExtensionPlan(pattern(source, "p", 1),
+					new CopyBinding[] {
+							new CopyBinding(2, readsSubject ? 0 : 1, LmdbNativeAggregateCompiler.UNKNOWN) });
+			var specs = new AggregateSpec[] {
+					new AggregateSpec("sum", 2, LmdbNativeAggregateCompiler.UNKNOWN, false, AggKind.SUM) };
+			var quote = LmdbNativeFactorAlgebra.aggregateQuote(extension, row, new int[0], specs);
+			double updates = quote.streaming().expected(LmdbNativeCostVector.Feature.GROUP_UPDATE);
+			if (readsSubject) {
+				assertTrue(updates >= 128, "observing the high-cardinality endpoint still expands the leaf");
+			} else {
+				assertEquals(5D, updates, "each low-cardinality root supplies one weighted value");
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"SELECT (SUM(ABS(?value)) AS ?n) WHERE { ?s ex:p ?value }",
+			"SELECT ?value (SUM(?adjusted) AS ?n) WHERE { ?s ex:p ?value "
+					+ "BIND(?value + 1 AS ?shifted) BIND(?shifted * 2 AS ?adjusted) } GROUP BY ?value"
+	})
+	void parallelWeightedAggregatesPartitionTheObservedEndpoint(String query) {
+		System.setProperty("rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "16");
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > before, "forced aggregate must use packed workers");
+		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
+		assertTrue(partitions >= 2 && partitions <= 5,
+				"divide the five distinct object keys while retaining their weights, got " + partitions + " morsels");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "?s", "?value", "*" })
+	void assuredCountsQuoteTheCompactRoot(String count) {
+		long predicate = 1L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(predicate, 1D, 1_000_000L)
+				.predicateByObject(predicate, 200_000D, 5L)
+				.adjacencyServed(true);
+		var input = LmdbNativeFactorizedQuoteTest.edge(0, predicate, 1, 1_000_000D);
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		var specs = new AggregateSpec[] { switch (count) {
+		case "?s" -> AggregateSpec.slot("n", 0, false, AggKind.COUNT);
+		case "?value" -> AggregateSpec.slot("n", 1, false, AggKind.COUNT);
+		default -> AggregateSpec.star("n", new int[] { 0, 1 });
+		} };
+		try (var capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, new int[0], specs)) {
+			assertNotNull(capacity);
+			assertEquals(5D, capacity.roots(), "COUNT(" + count + ") can use the weighted object keys");
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "?s", "?value", "*" })
+	void assuredCountsPartitionTheCompactRoots(String count) {
+		long runs = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag("SELECT (COUNT(" + count + ") AS ?n) "
+				+ "WHERE { { ?s ex:p ?value } UNION { ?s ex:p ?value } }",
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > runs);
+		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
+		assertTrue(partitions >= 2 && partitions <= 10,
+				"partition the five weighted object keys in each UNION arm, got " + partitions + " morsels");
+	}
+
+	@Test
+	void boundOptionalQuoteUsesWeightedCountsOnlyForAssuredArguments() {
+		long leftPredicate = 1L;
+		long rightPredicate = 2L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(101_000L)
+				.predicate(leftPredicate, 1D, 1_000L)
+				.predicate(rightPredicate, 100D, 1_000L)
+				.adjacencyServed(true);
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		var optional = new LeftJoinPlan(
+				LmdbNativeFactorizedQuoteTest.edge(0, leftPredicate, 1, 1_000D),
+				LmdbNativeFactorizedQuoteTest.edge(0, rightPredicate, 2, 100_000D), null, false, null);
+		int[] groups = {};
+		var wildcard = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, groups,
+				new AggregateSpec[] { AggregateSpec.star("n") }).streaming();
+		var assured = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, groups,
+				new AggregateSpec[] { AggregateSpec.slot("n", 0, false, AggKind.COUNT) }).streaming();
+		var nullable = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, groups,
+				new AggregateSpec[] { AggregateSpec.slot("n", 2, false, AggKind.COUNT) }).streaming();
+		var distinct = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, groups,
+				new AggregateSpec[] { AggregateSpec.slot("n", 0, true, AggKind.COUNT) }).streaming();
+		for (var feature : List.of(LmdbNativeCostVector.Feature.GROUP_UPDATE,
+				LmdbNativeCostVector.Feature.DECODED_ROW)) {
+			double weightedWork = wildcard.expected(feature);
+			assertEquals(1_000D, weightedWork);
+			assertTrue(nullable.expected(feature) > weightedWork, "nullable COUNT still needs its argument");
+			assertTrue(distinct.expected(feature) > weightedWork, "DISTINCT COUNT still needs its argument");
+			assertEquals(weightedWork, assured.expected(feature), "assured COUNT must match COUNT(*) for " + feature);
+		}
+	}
+
+	@Test
+	void weightedUnionArmsKeepTheirOwnCompactRoots() {
+		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:p ?value } UNION { ?s ex:q ?value } "
+				+ "FILTER(?value > 1) BIND(?value + 1 AS ?adjusted) }";
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > before);
+		assertTrue(LmdbNativePackedMorsels.MORSELS.get() - morsels <= 8,
+				"both UNION arms can distribute their weighted object keys");
+	}
+
+	@Test
+	void aggregateReadingBothEndpointsCanStillUseTheLargerDomain() {
+		String query = "SELECT (SUM(ABS(?value)) AS ?total) (COUNT(DISTINCT ?s) AS ?subjects) "
+				+ "WHERE { ?s ex:p ?value }";
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.MORSELS.get() - morsels > 5,
+				"partitioning by subject remains useful when the aggregate observes both endpoints");
+	}
+
+	private PatternPlan pattern(NativeLmdbQuerySource source, String name, int objectSlot) {
+		long predicate = source.idOf(repository.getValueFactory().createIRI(EX, name));
+		return new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(objectSlot), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 128);
 	}
 
 	@Test

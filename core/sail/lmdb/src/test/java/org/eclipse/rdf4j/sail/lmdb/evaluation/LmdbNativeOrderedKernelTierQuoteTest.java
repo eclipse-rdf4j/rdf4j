@@ -56,7 +56,6 @@ class LmdbNativeOrderedKernelTierQuoteTest {
 		// Below-threshold admission is deterministic even if another test already compiled this shape.
 		set(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, Long.toString(Long.MAX_VALUE));
 		set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
-		set(LmdbNativeKernelInterpreter.WARMUP_PROPERTY, "true");
 		set(LmdbNativeKernelLowering.OUTPUT_MODS_PROPERTY, "true");
 		set(LmdbNativeKernelIr.RESUMABLE_PROPERTY, "true");
 		set("rdf4j.lmdb.parallel.enabled", "false");

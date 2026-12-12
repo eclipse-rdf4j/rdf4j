@@ -3082,6 +3082,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private String completeAdjacencyDeclineReason(LmdbAdjacencyReadView view, long predicate) {
+		return completeAdjacencyDeclineReason(view, predicate, false);
+	}
+
+	private String completeAdjacencyDeclineReason(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {
 		if (view == null || !view.servesSnapshot()) {
 			return "VIEW_DOES_NOT_SERVE_SNAPSHOT";
 		}
@@ -3091,7 +3095,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (options.mode() != DirectAdjacencyMode.PREFER) {
 			return "MODE_" + options.mode();
 		}
-		if (writeTransactionBlocksAdjacency()) {
+		if (!pinnedSnapshot && writeTransactionBlocksAdjacency()) {
 			return FallbackReason.READ_YOUR_WRITES.name();
 		}
 		if (predicate <= 0L) {
@@ -3370,10 +3374,21 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	NativeLmdbQuerySource.NativeAdjacency adjacency(LmdbAdjacencyReadView view, long predicate,
 			boolean bySubject, boolean explicit, AdjacencyAccessObserver observer) {
+		return adjacency(view, predicate, bySubject, explicit, observer, false);
+	}
+
+	/** Only for workers whose native snapshot and already-admitted immutable view are pinned together. */
+	NativeLmdbQuerySource.NativeAdjacency adjacencyForPinnedSnapshot(LmdbAdjacencyReadView view, long predicate,
+			boolean bySubject, boolean explicit, AdjacencyAccessObserver observer) {
+		return adjacency(view, predicate, bySubject, explicit, observer, true);
+	}
+
+	private NativeLmdbQuerySource.NativeAdjacency adjacency(LmdbAdjacencyReadView view, long predicate,
+			boolean bySubject, boolean explicit, AdjacencyAccessObserver observer, boolean pinnedSnapshot) {
 		NativeLmdbQuerySource.NativeAdjacency adjacency = bindCompleteNativeAdjacency(view, predicate, bySubject,
-				explicit);
+				explicit, pinnedSnapshot);
 		if (adjacency == null) {
-			observe(observer, false, completeAdjacencyDeclineReason(view, predicate),
+			observe(observer, false, completeAdjacencyDeclineReason(view, predicate, pinnedSnapshot),
 					bySubject ? StatementOrder.S : StatementOrder.O,
 					NativeLmdbQuerySource.UNKNOWN_ID, predicate, NativeLmdbQuerySource.UNKNOWN_ID,
 					NativeLmdbQuerySource.UNKNOWN_ID);
@@ -3400,8 +3415,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	 * their concrete {@code bindSize/neighborAtInt} method at bind time.
 	 */
 	private NativeLmdbQuerySource.NativeAdjacency bindCompleteNativeAdjacency(LmdbAdjacencyReadView view,
-			long predicate, boolean bySubject, boolean explicit) {
-		long basePredicateOrdinal = completeBasePredicateOrdinal(view, predicate);
+			long predicate, boolean bySubject, boolean explicit, boolean pinnedSnapshot) {
+		long basePredicateOrdinal = completeBasePredicateOrdinal(view, predicate, true, pinnedSnapshot);
 		if (basePredicateOrdinal == LmdbInMemoryAdjacencyIndex.NOT_COVERED) {
 			return null;
 		}
@@ -3858,8 +3873,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private long completeBasePredicateOrdinal(LmdbAdjacencyReadView view, long predicate, boolean recordFallback) {
+		return completeBasePredicateOrdinal(view, predicate, recordFallback, false);
+	}
+
+	private long completeBasePredicateOrdinal(LmdbAdjacencyReadView view, long predicate, boolean recordFallback,
+			boolean pinnedSnapshot) {
 		if (view == null || !view.servesSnapshot() || closed || options.mode() != DirectAdjacencyMode.PREFER
-				|| writeTransactionBlocksAdjacency() || predicate <= 0) {
+				|| !pinnedSnapshot && writeTransactionBlocksAdjacency() || predicate <= 0) {
 			return LmdbInMemoryAdjacencyIndex.NOT_COVERED;
 		}
 		LmdbAdjacencyPublishedState state = view.state();
