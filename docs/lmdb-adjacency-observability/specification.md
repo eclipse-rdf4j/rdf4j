@@ -1,6 +1,20 @@
 # RDF4J LMDB adjacency-build observability
 
-**Implementation specification — revision 3 — 12 December 2026**
+**Implementation specification — revision 4 — 12 December 2026**
+
+### Review hardening (revision 4)
+
+This amendment supersedes the earlier delivery and terminal-accounting details where they conflict:
+
+- A close decision requests cancellation, but a submitted attempt remains observable until its worker completion callback. If the bounded shutdown wait expires or is interrupted before completion delivery, the terminal record explicitly has invalid counts and unavailable timing. `cancellationRequested` distinguishes the request from completion.
+- INFO and build/slow-work JFR delivery use separate, bounded queues (1,024 pending tasks each) and independent daemon consumers. Saturation drops diagnostics, never executes sink code on the producer and never waits for capacity. The periodic pressure sampler remains independent of these consumers. The application lifecycle never waits for diagnostic delivery. Test and benchmark capture barriers are not application lifecycle operations.
+- Slow-work duration is ended on the producer before delivery. `producerThreadId` records the producer thread; JFR's implicit event thread can be the delivery thread. Samples retain actual observation time, not delivery time. A stopped recording or saturated delivery queue may omit observations; delivery remains best effort.
+- A delayed plane observation owns its captured phase, outcome, candidate state, reader admission, pinned revision and account gauge. An unknown age of the account's last mutation remains unavailable, rather than implying a measured age.
+- A gate transition is installed only against the epoch read before that gate observation. A failed compare-and-set rereads the effective gate. Observations cannot combine timing from a newer epoch with an older one.
+- `WORKER_QUEUE_WAIT`, `APPLIER_QUEUE_WAIT`, `COMPLETION_QUEUE_WAIT`, and `MAINTENANCE_DEFERRED_WAIT` are actual waits and contribute to `waitWorkerNanos`.
+- Memory reservations without a pending log do not traverse the parent chain for milestone delivery. No milestone snapshot is created if its consumer is disabled.
+
+See [review-fixes.md](review-fixes.md) for the implementation and validation status.
 
 **Status:** reviewed measurement contract. Implementation and validation status are maintained in [exec-plan.md](exec-plan.md) and [validation.md](validation.md).
 

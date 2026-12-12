@@ -69,6 +69,8 @@ final class LmdbAdjacencyBuildTelemetry {
 	private volatile long snapshotRevision;
 	private volatile boolean candidateBuilt;
 	private volatile boolean cancellationObserved;
+	private volatile boolean cancellationRequested;
+	private volatile boolean incompleteTerminal;
 	private volatile long replayRevision = -1;
 	private volatile int readersAdmitted = -1;
 	private volatile long adjacencyAccountBytes = -1;
@@ -155,6 +157,17 @@ final class LmdbAdjacencyBuildTelemetry {
 		if (coordinator != null) {
 			cancellationObserved = true;
 		}
+	}
+
+	/** A close decision forbids publication but does not stop a still-running source worker. */
+	void requestCancellation() {
+		if (coordinator != null) {
+			cancellationRequested = true;
+		}
+	}
+
+	boolean wantsMilestones() {
+		return coordinator != null && !terminal.get() && infoEnabled;
 	}
 
 	void pinned(long revision) {
@@ -271,12 +284,22 @@ final class LmdbAdjacencyBuildTelemetry {
 		}
 	}
 
-	void terminal(String result, String detail) {
+	boolean terminal(String result, String detail) {
+		return terminal(result, detail, true);
+	}
+
+	/** A shutdown deadline expired without a worker completion; do not claim exact final work. */
+	boolean abandon(String detail) {
+		return terminal("CANCELLED", detail, false);
+	}
+
+	private boolean terminal(String result, String detail, boolean complete) {
 		if (coordinator == null || !terminal.compareAndSet(false, true)) {
-			return;
+			return false;
 		}
 		try {
 			synchronized (lifecycleMetadata) {
+				incompleteTerminal = !complete;
 				outcome = result;
 				phase = "TERMINAL";
 				phaseDetail = detail;
@@ -303,6 +326,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			coordinator.unregister(this);
 			memoryMilestone.set(null);
 		}
+		return true;
 	}
 
 	boolean isTerminal() {
@@ -310,11 +334,14 @@ final class LmdbAdjacencyBuildTelemetry {
 	}
 
 	private Epoch observeSampleGate() {
-		boolean enabled = coordinator.samplesEnabled();
 		for (;;) {
 			Epoch before = epoch.get();
+			boolean enabled = coordinator.samplesEnabled();
 			if (before.enabled == enabled) {
-				return before;
+				if (epoch.get() == before) {
+					return before;
+				}
+				continue;
 			}
 			long started;
 			try {
@@ -335,15 +362,16 @@ final class LmdbAdjacencyBuildTelemetry {
 			return;
 		}
 		try {
-			Epoch observed = observeSampleGate();
-			if (!observed.enabled) {
-				return;
-			}
-			List<LmdbAdjacencyBuildSampleEvent> events = new ArrayList<>(9);
+			List<LmdbAdjacencyBuildSampleEvent> events;
 			synchronized (observationLock) {
 				if (terminal.get() && !"BUILD_TERMINAL".equals(kind)) {
 					return;
 				}
+				Epoch observed = observeSampleGate();
+				if (!observed.enabled) {
+					return;
+				}
+				events = new ArrayList<>(9);
 				collectPlaneBoundaries(observed, events);
 				events.add(event(observe(-1, observed), kind, null, false));
 			}
@@ -367,7 +395,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			if (observed.enabled) {
 				List<LmdbAdjacencyBuildSampleEvent> events = new ArrayList<>(9);
 				synchronized (observationLock) {
-					if (terminal.get()) {
+					if (terminal.get() || epoch.get() != observed) {
 						return;
 					}
 					collectPlaneBoundaries(observed, events);
@@ -380,7 +408,7 @@ final class LmdbAdjacencyBuildTelemetry {
 								continue;
 							}
 							Observation next = observe(plane, observed);
-							if (terminal.get() || state.allRangesEnded()) {
+							if (terminal.get() || epoch.get() != observed || state.allRangesEnded()) {
 								// A final observation may already have an earlier timestamp while its publisher
 								// is still copying the bounded worker state. Do not overtake that closing record.
 								continue;
@@ -396,8 +424,10 @@ final class LmdbAdjacencyBuildTelemetry {
 					}
 					if (!activePlane) {
 						Observation next = observe(-1, observed);
-						events.add(event(next, "BUILD_INTERVAL", previousBuild, true));
-						previousBuild = next;
+						if (!terminal.get() && epoch.get() == observed) {
+							events.add(event(next, "BUILD_INTERVAL", previousBuild, true));
+							previousBuild = next;
+						}
 					}
 				}
 				emit(events);
@@ -533,9 +563,23 @@ final class LmdbAdjacencyBuildTelemetry {
 		}
 	}
 
+	private Observation capture(int plane, long epoch, long nanos, long millis) {
+		synchronized (lifecycleMetadata) {
+			Observation result = new Observation(plane, epoch, nanos, millis, phase, phaseDetail);
+			result.snapshotRevisionKnown = snapshotRevisionKnown;
+			result.snapshotRevision = snapshotRevision;
+			result.candidateBuilt = candidateBuilt;
+			result.outcome = outcome;
+			result.cancellationRequested = cancellationRequested;
+			result.readersAdmitted = readersAdmitted;
+			result.accountBytes = adjacencyAccountBytes;
+			return result;
+		}
+	}
+
 	private Observation observe(int plane, Epoch observed) {
-		Observation result = new Observation(plane, observed.number, coordinator.clock.nanoTime(),
-				coordinator.clock.epochMillis(), phase, phaseDetail);
+		Observation result = capture(plane, observed.number, coordinator.clock.nanoTime(),
+				coordinator.clock.epochMillis());
 		Worker[] current = workers;
 		result.timeVersions = new long[current.length + 1];
 		for (int index = 0; index < current.length; index++) {
@@ -555,6 +599,10 @@ final class LmdbAdjacencyBuildTelemetry {
 				result.completed += state.completed.get();
 				result.furthest = Math.max(result.furthest, state.furthest.get());
 			}
+		}
+		if (incompleteTerminal) {
+			result.countsValid = false;
+			result.timingValid = false;
 		}
 		if (result.unknownRangeStart) {
 			result.oldest = result.lowest;
@@ -585,6 +633,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			result.timingValid = false;
 			return;
 		}
+		result.timingValid &= snapshot.timingValid;
 		int plane = result.plane;
 		for (int index = 0; index < PLANES + 1; index++) {
 			if (plane < 0 || index == plane) {
@@ -645,13 +694,14 @@ final class LmdbAdjacencyBuildTelemetry {
 		event.measurementEpoch = current.epoch;
 		event.sampleSequence = ++sequence;
 		event.repository = repository;
-		event.snapshotRevisionKnown = snapshotRevisionKnown;
-		event.snapshotRevision = snapshotRevision;
+		event.snapshotRevisionKnown = current.snapshotRevisionKnown;
+		event.snapshotRevision = current.snapshotRevision;
 		event.sampleKind = kind;
 		event.phase = current.phase;
 		event.phaseDetail = current.detail;
-		event.outcome = outcome;
-		event.candidateBuilt = candidateBuilt;
+		event.outcome = current.outcome;
+		event.candidateBuilt = current.candidateBuilt;
+		event.cancellationRequested = current.cancellationRequested;
 		event.plane = current.plane;
 		event.indexOrder = current.order;
 		event.buildElapsedNanos = current.nanos - createdNanos;
@@ -662,7 +712,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		event.claimedRanges = current.claimed;
 		event.completedRanges = current.completed;
 		event.readersConfigured = readersConfigured;
-		event.readersAdmitted = readersAdmitted;
+		event.readersAdmitted = current.readersAdmitted;
 		event.readersActive = current.active;
 		event.lowestUnfinishedRangeOrdinal = current.lowest;
 		event.furthestClaimedRangeOrdinal = current.furthest;
@@ -691,7 +741,7 @@ final class LmdbAdjacencyBuildTelemetry {
 				event.otherWorkerNanos = current.times[3] - before.times[3];
 			}
 		}
-		event.adjacencyAccountBytes = adjacencyAccountBytes;
+		event.adjacencyAccountBytes = current.accountBytes;
 		LmdbAdjacencyBuildPressureSampler.References pressure = coordinator.pressureReferences();
 		event.processPressureScopeId = pressure.process().scopeId();
 		event.processPressureGeneration = pressure.process().generation();
@@ -756,6 +806,13 @@ final class LmdbAdjacencyBuildTelemetry {
 		private final String phase;
 		private final String detail;
 		private String order;
+		private boolean snapshotRevisionKnown;
+		private long snapshotRevision;
+		private boolean candidateBuilt;
+		private String outcome;
+		private boolean cancellationRequested;
+		private int readersAdmitted = -1;
+		private long accountBytes = -1;
 		private long count;
 		private boolean countsValid = true;
 		private long countAge;
@@ -830,8 +887,7 @@ final class LmdbAdjacencyBuildTelemetry {
 				if (state.claimed.getAndIncrement() == 0) {
 					try {
 						if (epoch.enabled && now != UNOBSERVED) {
-							Observation initial = new Observation(plane, epoch.number, now, millis, owner.phase,
-									owner.phaseDetail);
+							Observation initial = owner.capture(plane, epoch.number, now, millis);
 							initial.order = state.order();
 							initial.timeVersions = new long[owner.workers.length + 1];
 							for (int index = 0; index < owner.workers.length; index++) {
@@ -917,6 +973,7 @@ final class LmdbAdjacencyBuildTelemetry {
 					event.indexOrder = order;
 					event.rangeOrdinal = range;
 					event.workerRole = coordinatorRole ? "COORDINATOR" : "READER";
+					event.producerThreadId = Thread.currentThread().threadId();
 					event.operation = value;
 					event.timingSemantics = "INCLUSIVE_SPAN";
 					event.timingCoverage = "FULL";
@@ -930,7 +987,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		}
 
 		void finished(boolean success) {
-			if (owner == null || range < 0) {
+			if (owner == null || range < 0 || owner.terminal.get()) {
 				return;
 			}
 			try {
@@ -958,11 +1015,11 @@ final class LmdbAdjacencyBuildTelemetry {
 				}
 				if (state.ended.incrementAndGet() == state.planned) {
 					try {
-						if (epoch.enabled) {
+						if (epoch.enabled && !owner.terminal.get()) {
 							Observation end = owner.observe(finishedPlane, epoch);
 							// All ranges are terminal. Counts are exact even if another plane contends.
 							end.count = state.closedVisits.get();
-							end.countsValid = true;
+							end.countsValid = !owner.incompleteTerminal;
 							end.countAge = 0;
 							state.end = end;
 						}
@@ -976,9 +1033,14 @@ final class LmdbAdjacencyBuildTelemetry {
 		}
 
 		private void restore(String previous, String completedOperation) {
+			if (owner.terminal.get()) {
+				return;
+			}
 			try {
 				Epoch epoch = owner.observeSampleGate();
-				long now = epoch.enabled || owner.coordinator.slowEnabled() ? clockTime() : UNOBSERVED;
+				long now = epoch.enabled || owner.coordinator.slowEnabled() || coordinatorRole && owner.infoEnabled
+						? clockTime()
+						: UNOBSERVED;
 				beginUpdate();
 				long timingNow = timingTime(epoch, now);
 				ensureEpoch(epoch, timingNow);
@@ -1088,6 +1150,10 @@ final class LmdbAdjacencyBuildTelemetry {
 				if (sequence != before) {
 					continue;
 				}
+				if (observedTimeEpoch > epoch.number) {
+					snapshot.timingValid = false;
+					return snapshot;
+				}
 				if (observedTimeEpoch != epoch.number) {
 					Arrays.fill(snapshot.times, 0);
 					observedResidence = snapshot.operation == null ? UNOBSERVED
@@ -1112,7 +1178,8 @@ final class LmdbAdjacencyBuildTelemetry {
 		case "SCAN_BUILD" -> 0;
 		case "RANGE_FINALIZE", "BUILD_FINALIZE" -> 1;
 		case "PERMIT_WAIT", "MEMORY_WAIT", "RANGE_WINDOW_WAIT", "PLANE_BARRIER_WAIT", "ENCODER_INPUT_WAIT",
-				"ENCODER_OUTPUT_WAIT" ->
+				"ENCODER_OUTPUT_WAIT", "WORKER_QUEUE_WAIT", "APPLIER_QUEUE_WAIT", "COMPLETION_QUEUE_WAIT",
+				"MAINTENANCE_DEFERRED_WAIT" ->
 			2;
 		default -> 3;
 		};
@@ -1120,6 +1187,7 @@ final class LmdbAdjacencyBuildTelemetry {
 
 	private static final class WorkerSnapshot {
 		private boolean readerActive;
+		private boolean timingValid = true;
 		private long timeVersion;
 		private int plane;
 		private long range;

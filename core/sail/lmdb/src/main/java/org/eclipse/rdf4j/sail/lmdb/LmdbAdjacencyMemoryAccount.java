@@ -295,40 +295,46 @@ final class LmdbAdjacencyMemoryAccount {
 		return parent == null ? local : Math.min(local, parent.availableBytes());
 	}
 
+	private static final int RESERVED = 1;
+	private static final int PENDING_LOG = 2;
+
 	private boolean tryReserve(MemoryKind kind, long bytes, long headroom) {
-		boolean reserved;
+		int result;
 		synchronized (this) {
-			reserved = tryReserveLocked(kind, bytes, headroom);
+			result = tryReserveLocked(kind, bytes, headroom);
 		}
-		flushMilestones();
-		return reserved;
+		if ((result & PENDING_LOG) != 0) {
+			flushMilestones();
+		}
+		return (result & RESERVED) != 0;
 	}
 
 	/** Recursive parent reservations stay inside the original lock order and leave output to the outer caller. */
-	private synchronized boolean reserveFromChild(MemoryKind kind, long bytes, long headroom) {
+	private synchronized int reserveFromChild(MemoryKind kind, long bytes, long headroom) {
 		return tryReserveLocked(kind, bytes, headroom);
 	}
 
-	private boolean tryReserveLocked(MemoryKind kind, long bytes, long headroom) {
+	private int tryReserveLocked(MemoryKind kind, long bytes, long headroom) {
 		requireKindAndNonNegative(kind, bytes);
 		if (headroom > 0 && maxBytes - totalChargedBytes - bytes < headroom) {
-			return false;
+			return 0;
 		}
 		if (refusedKindForTest != null && refusedKindForTest == kind) {
 			refusedBytes += bytes;
 			refusedCount++;
-			return false;
+			return 0;
 		}
 		long newTotal = Math.addExact(totalChargedBytes, bytes);
 		if (newTotal > maxBytes) {
 			refusedBytes = Math.addExact(refusedBytes, bytes);
 			refusedCount++;
-			return false;
+			return 0;
 		}
-		if (parent != null && !parent.reserveFromChild(kind, bytes, headroom)) {
+		int result = parent == null ? RESERVED : parent.reserveFromChild(kind, bytes, headroom);
+		if ((result & RESERVED) == 0) {
 			refusedBytes = Math.addExact(refusedBytes, bytes);
 			refusedCount++;
-			return false;
+			return 0;
 		}
 		totalChargedBytes = newTotal;
 		chargedByKind.merge(kind, bytes, Math::addExact);
@@ -337,8 +343,7 @@ final class LmdbAdjacencyMemoryAccount {
 			highWaterBytes = newTotal;
 		}
 		buildObservation.accountBytes(newTotal);
-		recordMilestoneIfNeeded(kind, bytes, newTotal);
-		return true;
+		return recordMilestoneIfNeeded(kind, bytes, newTotal) ? result | PENDING_LOG : result;
 	}
 
 	synchronized void release(MemoryKind kind, long bytes) {
@@ -413,12 +418,16 @@ final class LmdbAdjacencyMemoryAccount {
 		}
 	}
 
-	private void recordMilestoneIfNeeded(MemoryKind kind, long bytes, long newTotal) {
+	private boolean recordMilestoneIfNeeded(MemoryKind kind, long bytes, long newTotal) {
 		if (newTotal < nextProgressLogBytes) {
-			return;
+			return false;
 		}
 		boolean interrupted = Thread.currentThread().isInterrupted();
 		try {
+			if (buildObservation == LmdbAdjacencyBuildTelemetry.NONE ? !logger.isInfoEnabled()
+					: !buildObservation.wantsMilestones()) {
+				return false;
+			}
 			nextProgressLogBytes = nextProgressBoundary(newTotal);
 			long[] byKind = chargedByKindSnapshot();
 			if (buildObservation != LmdbAdjacencyBuildTelemetry.NONE) {
@@ -426,6 +435,7 @@ final class LmdbAdjacencyMemoryAccount {
 				buildObservation.memoryMilestone(newTotal, maxBytes, kind.ordinal(), bytes, byKind);
 			} else {
 				pendingMilestone = new MemoryMilestone(newTotal, kind, bytes, byKind);
+				return true;
 			}
 		} catch (RuntimeException | Error diagnosticFailure) {
 			// Snapshot allocation is diagnostic too: the completed reservation remains successful.
@@ -434,6 +444,7 @@ final class LmdbAdjacencyMemoryAccount {
 				Thread.currentThread().interrupt();
 			}
 		}
+		return false;
 	}
 
 	private void flushMilestones() {
@@ -448,7 +459,7 @@ final class LmdbAdjacencyMemoryAccount {
 			boolean interrupted = Thread.currentThread().isInterrupted();
 			try {
 				if (logger.isInfoEnabled()) {
-					logger.info(
+					LmdbAdjacencyBuildTelemetryCoordinator.logInfo(logger,
 							"In-memory adjacency structures memory milestone reached: repository={}, usedBytes={} ({} MiB), "
 									+ "maxBytes={} ({} MiB), kind={}, allocationBytes={}, byKind={}",
 							repositoryId, milestone.usedBytes(), mib(milestone.usedBytes()), maxBytes, mib(maxBytes),

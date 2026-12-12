@@ -2,7 +2,7 @@
 
 Validation date: 12 December 2026. Baseline: HASMAC-AS/rdf4j `main` at `68799c9526893999a6b97cd6bbd8477039ed4da8`. The baseline and changed production trees use the same Temurin Java 25.0.5+8 toolchain and checkout-local Maven dependencies.
 
-**Implementation and follow-up correctness review are complete.** The latest validated LMDB source tree is `7779ea6cbd1b78c480b7629eed7dc08dfbf2f773`, including the final INFO freshness correction; the delivery manifest binds it to the pushed commit. The original performance checkpoint remains `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`; follow-up production and decoder fixes have their own [regression and parity evidence](follow-up-review.md). The historical overhead intervals are not new measurements of the refined implementation. Final delivery repeats source/patch identity checks against the pushed revision, as recorded in [exec-plan.md](exec-plan.md).
+**Historical validation of the pre-review implementation is complete.** The subsequent six review fixes are documented in [review-fixes.md](review-fixes.md). The results below do not establish validation of that newer implementation. The latest validated LMDB source tree is `7779ea6cbd1b78c480b7629eed7dc08dfbf2f773`, including the final INFO freshness correction; the delivery manifest binds it to the pushed commit. The original performance checkpoint remains `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`; follow-up production and decoder fixes have their own [regression and parity evidence](follow-up-review.md). The historical overhead intervals are not new measurements of the refined implementation. Final delivery repeats source/patch identity checks against the pushed revision, as recorded in [exec-plan.md](exec-plan.md).
 
 ## Correctness and lifecycle
 

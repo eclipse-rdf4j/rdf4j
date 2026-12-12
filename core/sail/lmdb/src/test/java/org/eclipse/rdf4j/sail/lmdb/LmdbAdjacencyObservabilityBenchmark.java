@@ -74,6 +74,7 @@ public final class LmdbAdjacencyObservabilityBenchmark {
 				try (Recording recording = recording(options.mode);
 						Built result = operation.build(store, options)) {
 					verifyCounts(result.index, options);
+					result.deliveryBarrier.await();
 					if (recording != null) {
 						recording.stop();
 					}
@@ -88,6 +89,7 @@ public final class LmdbAdjacencyObservabilityBenchmark {
 					long elapsed = System.nanoTime() - started;
 					long mainAllocated = delta(allocatedBefore, currentAllocated(allocations));
 					long totalAllocated = delta(totalBefore, totalAllocated(allocations));
+					result.deliveryBarrier.await();
 					if (recording != null) {
 						recording.stop();
 						Files.createDirectories(options.recording.toAbsolutePath().getParent());
@@ -181,18 +183,31 @@ public final class LmdbAdjacencyObservabilityBenchmark {
 		Built build(TripleStore store, Options options) throws Exception;
 	}
 
+	@FunctionalInterface
+	interface DeliveryBarrier {
+		void await() throws Exception;
+	}
+
 	static final class Built implements AutoCloseable {
 		final LmdbAdjacencyMemoryAccount account;
 		final LmdbAdjacencyBuildTxnFamily sources;
 		final LmdbInMemoryAdjacencyIndex index;
 		final LmdbAdjacencyMetrics metrics;
+		final DeliveryBarrier deliveryBarrier;
 
 		Built(LmdbAdjacencyMemoryAccount account, LmdbAdjacencyBuildTxnFamily sources,
 				LmdbInMemoryAdjacencyIndex index, LmdbAdjacencyMetrics metrics) {
+			this(account, sources, index, metrics, () -> {
+			});
+		}
+
+		Built(LmdbAdjacencyMemoryAccount account, LmdbAdjacencyBuildTxnFamily sources,
+				LmdbInMemoryAdjacencyIndex index, LmdbAdjacencyMetrics metrics, DeliveryBarrier deliveryBarrier) {
 			this.account = account;
 			this.sources = sources;
 			this.index = index;
 			this.metrics = metrics;
+			this.deliveryBarrier = deliveryBarrier;
 		}
 
 		@Override

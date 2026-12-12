@@ -23,6 +23,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 
@@ -761,6 +762,123 @@ class LmdbAdjacencyBuildTelemetryTest {
 		}
 	}
 
+	@Test
+	void olderGateReadCannotOverwriteNewerRecordingEpoch() throws Exception {
+		try (Fixture f = new Fixture(); var executor = Executors.newSingleThreadExecutor()) {
+			f.gates.sample = true;
+			var build = f.start(1, 0, 0, 0, 0);
+			f.gates.sample = false;
+			var target = new AtomicReference<Thread>();
+			var entered = new CountDownLatch(1);
+			var released = new CountDownLatch(1);
+			f.gates.afterSampleRead = () -> {
+				if (target.compareAndSet(Thread.currentThread(), null)) {
+					entered.countDown();
+					try {
+						if (!released.await(10, TimeUnit.SECONDS)) {
+							throw new AssertionError("gate interleaving timed out");
+						}
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						throw new AssertionError(e);
+					}
+				}
+			};
+			var older = executor.submit(() -> {
+				target.set(Thread.currentThread());
+				build.phase("SCANNING", null);
+			});
+			long restarted;
+			try {
+				assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+				build.phase("SCANNING", null);
+				f.gates.sample = true;
+				f.advance(1);
+				f.runtime.tick();
+				restarted = f.last("BUILD_INTERVAL", -1).measurementEpoch;
+			} finally {
+				released.countDown();
+				older.get(10, TimeUnit.SECONDS);
+				f.gates.afterSampleRead = null;
+			}
+			f.advance(1);
+			f.runtime.tick();
+			assertThat(f.last("BUILD_INTERVAL", -1).measurementEpoch).isEqualTo(restarted);
+			build.terminal("PUBLISHED", null);
+		}
+	}
+
+	@Test
+	void delayedPlaneBoundariesKeepTheirOwnMetadataAndAccountGauge() {
+		try (Fixture f = new Fixture()) {
+			f.gates.sample = true;
+			var build = f.start(1, 1, 0, 0, 0);
+			build.pinned(37);
+			build.accountBytes(11);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				worker.visits(42);
+				f.advance(1);
+			}
+			build.accountBytes(22);
+			worker.finished(true);
+			build.accountBytes(33);
+			build.candidateBuilt(41);
+			build.terminal("PUBLISHED", null);
+			var first = f.last("PLANE_BASELINE", 0);
+			var last = f.last("PLANE_END", 0);
+			assertThat(first.adjacencyAccountBytes).isEqualTo(11);
+			assertThat(last.adjacencyAccountBytes).isEqualTo(22);
+			assertThat(first.candidateBuilt).isFalse();
+			assertThat(last.candidateBuilt).isFalse();
+			assertThat(last.outcome).isNull();
+			assertThat(f.last("BUILD_TERMINAL", -1).adjacencyAccountBytes).isEqualTo(33);
+		}
+	}
+
+	@Test
+	void queueResidenceIsWaitRatherThanMiscellaneousWork() {
+		try (Fixture f = new Fixture()) {
+			f.gates.sample = true;
+			var build = f.start(1, 0, 0, 0, 0);
+			build.phase("WAITING_ADMISSION", "WORKER_QUEUE");
+			try (var waiting = build.lifecycle().operation("WORKER_QUEUE_WAIT")) {
+				f.advance(1);
+				f.runtime.tick();
+				f.advance(3);
+				f.runtime.tick();
+				var sample = f.last("BUILD_INTERVAL", -1);
+				assertThat(sample.waitWorkerNanos).isEqualTo(seconds(3));
+				assertThat(sample.otherWorkerNanos).isZero();
+			}
+			build.terminal("CANCELLED", "TEST");
+		}
+	}
+
+	@Test
+	void abandonedWorkerDoesNotClaimExactTerminalCounts() {
+		try (Fixture f = new Fixture()) {
+			f.gates.sample = true;
+			var build = f.start(1, 1, 0, 0, 0);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				worker.visits(20);
+				build.requestCancellation();
+				assertThat(build.abandon("TEST_TIMEOUT")).isTrue();
+				worker.visits(10);
+			}
+			worker.finished(false);
+			var end = f.last("BUILD_TERMINAL", -1);
+			assertThat(end.cancellationRequested).isTrue();
+			assertThat(end.countsValid).isFalse();
+			assertThat(end.timingCoverage).isEqualTo("UNAVAILABLE");
+			assertThat(f.last("PLANE_END", 0).countsValid).isFalse();
+			assertThat(f.runtime.activeAttempts()).isZero();
+		}
+	}
+
 	private static long seconds(long seconds) {
 		return TimeUnit.SECONDS.toNanos(seconds);
 	}
@@ -800,14 +918,20 @@ class LmdbAdjacencyBuildTelemetryTest {
 	}
 
 	private static final class MutableGates implements LmdbAdjacencyBuildTelemetryCoordinator.Gates {
-		private boolean sample;
+		private volatile boolean sample;
+		private volatile Runnable afterSampleRead;
 		private boolean slow;
 		private boolean pressure;
 		private boolean info;
 
 		@Override
 		public boolean samples() {
-			return sample;
+			boolean observed = sample;
+			Runnable hook = afterSampleRead;
+			if (hook != null) {
+				hook.run();
+			}
+			return observed;
 		}
 
 		@Override

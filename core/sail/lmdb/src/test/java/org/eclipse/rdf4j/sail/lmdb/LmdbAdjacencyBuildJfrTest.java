@@ -17,6 +17,7 @@ import java.io.InterruptedIOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.MapResizeConflictException;
@@ -94,6 +95,7 @@ class LmdbAdjacencyBuildJfrTest {
 			build.candidateBuilt(41);
 			build.phase("PUBLISHING", null);
 			build.terminal("PUBLISHED", null);
+			awaitEvents();
 			recording.stop();
 			recording.dump(destination);
 		}
@@ -120,8 +122,10 @@ class LmdbAdjacencyBuildJfrTest {
 		assertThat(ends.getFirst().getInt("encodersActive")).isEqualTo(-1);
 		assertThat(ends.getFirst().getLong("outputRows")).isEqualTo(-1);
 		assertThat(samples.stream().filter(e -> e.getString("sampleKind").equals("BUILD_TERMINAL"))).hasSize(1);
-		assertThat(samples.getLast().getString("outcome")).isEqualTo("PUBLISHED");
-		assertThat(samples.getLast().getBoolean("candidateBuilt")).isTrue();
+		var terminal = samples.stream().filter(e -> e.getString("sampleKind").equals("BUILD_TERMINAL"))
+				.findFirst().orElseThrow();
+		assertThat(terminal.getString("outcome")).isEqualTo("PUBLISHED");
+		assertThat(terminal.getBoolean("candidateBuilt")).isTrue();
 		var spans = all.stream()
 				.filter(e -> e.getEventType().getName().equals(LmdbAdjacencyBuildSlowWorkEvent.NAME))
 				.toList();
@@ -151,6 +155,7 @@ class LmdbAdjacencyBuildJfrTest {
 				work.failed(new AdjacencyGapException(7));
 			}
 			build.terminal("INVALIDATED", "TEST_SOURCE_CHANGED");
+			awaitEvents();
 			recording.stop();
 			recording.dump(destination);
 		}
@@ -185,6 +190,7 @@ class LmdbAdjacencyBuildJfrTest {
 			} finally {
 				build.terminal(expectedOutcome, "TEST_SOURCE_FAILURE");
 			}
+			awaitEvents();
 			recording.stop();
 			recording.dump(destination);
 		}
@@ -197,6 +203,10 @@ class LmdbAdjacencyBuildJfrTest {
 		assertThat(spans.getFirst().getString("operation")).isEqualTo("OPEN_SOURCE");
 		assertThat(spans.getFirst().getString("outcome")).isEqualTo(expectedOutcome);
 		assertThat(cancellationObserved).isEqualTo("CANCELLED".equals(expectedOutcome));
+	}
+
+	private static void awaitEvents() throws InterruptedException {
+		assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitEventDelivery(10, TimeUnit.SECONDS)).isTrue();
 	}
 
 	private static Stream<Arguments> cancelledOrInvalidatedOperations() {
@@ -228,6 +238,7 @@ class LmdbAdjacencyBuildJfrTest {
 			first.stop();
 			assertThat(LmdbAdjacencyBuildSampleEvent.enabled()).isTrue();
 			LmdbAdjacencyBuildTelemetryCoordinator.shared().tick();
+			awaitEvents();
 			second.stop();
 			second.dump(destination);
 			wait.close();

@@ -9,6 +9,12 @@ Use JDK 25 or later. The decoder uses the supported `jdk.jfr.consumer.RecordingF
 third-party libraries. Run the commands below from the repository root, with the JDK's `java`, `jcmd` and `jfr` on `PATH`.
 Use a new capture directory and keep the recording, decoded tables, application INFO log and completed manifest together.
 
+## Delivery and shutdown semantics
+
+INFO and build/slow-work JFR events are delivered asynchronously in separate bounded queues. A blocked sink does not delay repository shutdown or worker ownership cleanup. Keep the recording active through the terminal observation and allow pending delivery to drain before stopping it. Delivery is best effort: a saturated queue or stopped recording can omit events. Do not treat a missing terminal record as proof of a running attempt. The pressure sampler has its own cadence.
+
+Use the captured observation timestamps for samples and the explicit span duration for slow work. `producerThreadId` identifies the worker that began a slow span; the implicit JFR event thread may identify the delivery consumer instead. `cancellationRequested` means publication has been ruled out by a close decision; a worker may still be scanning. A terminal observation with `countsValid=false` and unavailable timing must not be treated as an exact final count. Historical plane records retain their own candidate state, outcome, source revision and memory gauge. The explicit queue-wait operation names identify actual wait residence, rather than miscellaneous work.
+
 ## 1. Select the evidence and retention window
 
 Ordinary INFO logging produces lifecycle messages and approximately one progress line per active build every ten

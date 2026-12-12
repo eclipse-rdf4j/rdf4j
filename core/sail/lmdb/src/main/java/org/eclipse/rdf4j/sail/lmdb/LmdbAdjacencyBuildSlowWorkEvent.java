@@ -47,6 +47,7 @@ final class LmdbAdjacencyBuildSlowWorkEvent extends Event {
 	String indexOrder;
 	long rangeOrdinal = -1;
 	String workerRole;
+	long producerThreadId = -1;
 	String operation;
 	String timingSemantics;
 	String timingCoverage;

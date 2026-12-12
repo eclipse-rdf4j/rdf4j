@@ -17,6 +17,7 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -326,7 +327,17 @@ class LmdbAdjacencyMemoryAccountTest {
 		}
 	}
 
+	private static void awaitLogs() {
+		try {
+			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitLogDelivery(10, TimeUnit.SECONDS)).isTrue();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(e);
+		}
+	}
+
 	private static List<String> progressMessages(ListAppender<ILoggingEvent> appender) {
+		awaitLogs();
 		return appender.list.stream()
 				.map(ILoggingEvent::getFormattedMessage)
 				.filter(message -> message.contains("memory milestone"))
@@ -386,6 +397,7 @@ class LmdbAdjacencyMemoryAccountTest {
 			assertThat(account.tryReserve(MemoryKind.BASE, interval)).isTrue();
 			assertThat(account.totalChargedBytes()).isEqualTo(interval);
 			assertThat(account.chargedBytes(MemoryKind.BASE)).isEqualTo(interval);
+			awaitLogs();
 		} finally {
 			logger.detachAppender(appender);
 			logger.setLevel(previous);

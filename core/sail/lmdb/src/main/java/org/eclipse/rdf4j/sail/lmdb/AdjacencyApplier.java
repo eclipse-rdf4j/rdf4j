@@ -97,7 +97,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private volatile boolean runningUnit;
 	private boolean droppedBaseForRebuild;
 	/** One diagnostic token across the existing retained-base wait, worker, and completion handoff. */
-	private LmdbAdjacencyBuildTelemetry buildObservation;
+	private volatile LmdbAdjacencyBuildTelemetry buildObservation;
 	private LmdbAdjacencyBuildTelemetry.Scope admissionWait;
 	/** One diagnostic slot follows the existing worker queue and completion inbox, without owning their work. */
 	private AtomicReference<LmdbAdjacencyBuildTelemetry.Scope> buildHandoffWait;
@@ -216,7 +216,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			if (buildObservation != null && !buildInFlight) {
 				closeAdmissionWait();
 				buildObservation.phase("WAITING_ADMISSION", "MAINTENANCE_DEFERRED");
-				admissionWait = buildObservation.lifecycle().operation("OTHER");
+				admissionWait = buildObservation.lifecycle().operation("MAINTENANCE_DEFERRED_WAIT");
 			}
 			AdjacencyState<B, O> current = published.get();
 			publish(new AdjacencyState<>(nextEpoch(), null, null, current.appliedRevision(),
@@ -235,7 +235,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				closeAdmissionWait();
 				boolean retainedBase = droppedBaseForRebuild && anyLiveBase() != null;
 				buildObservation.phase("WAITING_ADMISSION", retainedBase ? "RETAINED_BASE" : "APPLIER_QUEUE");
-				admissionWait = buildObservation.lifecycle().operation(retainedBase ? "MEMORY_WAIT" : "OTHER");
+				admissionWait = buildObservation.lifecycle().operation(retainedBase ? "MEMORY_WAIT" : "APPLIER_QUEUE_WAIT");
 			}
 			rebuildRequested = true;
 		});
@@ -292,6 +292,16 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			} catch (RuntimeException | Error failure) {
 				logger.warn("Adjacency applier unit failed after close", failure);
 			}
+		}
+		LmdbAdjacencyBuildTelemetry unfinished = buildObservation;
+		if (unfinished != null) {
+			// The bounded close wait expired or was interrupted before completion delivery.
+			// Record an incomplete observation rather than asserting exact final work.
+			unfinished.requestCancellation();
+			if (unfinished.abandon("CLOSE_WITHOUT_WORKER_COMPLETION")) {
+				releaseBuildObservation(unfinished);
+			}
+			buildObservation = null;
 		}
 	}
 
@@ -944,7 +954,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		boolean interrupted = Thread.currentThread().isInterrupted();
 		try {
 			AtomicReference<LmdbAdjacencyBuildTelemetry.Scope> handoff = new AtomicReference<>();
-			handoff.set(observation.lifecycle().operation("OTHER"));
+			handoff.set(observation.lifecycle().operation("WORKER_QUEUE_WAIT"));
 			return handoff;
 		} catch (RuntimeException | Error diagnosticFailure) {
 			return null;
@@ -961,7 +971,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		boolean interrupted = Thread.currentThread().isInterrupted();
 		try {
 			// Worker-owned operations have ended. The next lifecycle writer is the existing completion callback.
-			handoff.set(observation.lifecycle().operation("OTHER"));
+			handoff.set(observation.lifecycle().operation("COMPLETION_QUEUE_WAIT"));
 			if (observation.isTerminal()) {
 				// Close may have drained the empty slot just before this worker published its completion span.
 				closeBuildHandoffWait(handoff, null, true);
@@ -990,17 +1000,19 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		if (observation == null) {
 			return;
 		}
+		if (observation.terminal(outcome, detail)) {
+			releaseBuildObservation(observation);
+		}
+	}
+
+	private void releaseBuildObservation(LmdbAdjacencyBuildTelemetry observation) {
 		boolean interrupted = Thread.currentThread().isInterrupted();
 		try {
-			observation.terminal(outcome, detail);
+			ops.endBuildObservation(observation);
+		} catch (RuntimeException | Error diagnosticFailure) {
+			// Diagnostic cleanup must not replace the original result or candidate/hold cleanup.
 		} finally {
-			try {
-				ops.endBuildObservation(observation);
-			} catch (RuntimeException | Error diagnosticFailure) {
-				// Diagnostic cleanup must not replace the original result or candidate/hold cleanup.
-			} finally {
-				preserveInterrupt(interrupted);
-			}
+			preserveInterrupt(interrupted);
 		}
 	}
 
@@ -1389,11 +1401,16 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			admissionWait.outcome("CANCELLED");
 		}
 		closeAdmissionWait();
-		finishBuildObservation(buildObservation, "CANCELLED", "CLOSED");
-		// Terminal is visible first, so a racing worker cannot open a new lifecycle span while this closes it.
-		closeBuildHandoffWait(buildHandoffWait, null, true);
-		buildHandoffWait = null;
-		buildObservation = null;
+		LmdbAdjacencyBuildTelemetry observation = buildObservation;
+		if (observation != null) {
+			observation.requestCancellation();
+			if (!buildInFlight) {
+				finishBuildObservation(observation, "CANCELLED", "CLOSED");
+				buildObservation = null;
+			}
+			// A submitted build retains its observation until its completion callback. Its remaining visits
+			// and resource release belong to that attempt even though publication is no longer possible.
+		}
 		DeferredFold<B, O> pending = deferredFold;
 		if (pending != null) {
 			deferredFold = null;

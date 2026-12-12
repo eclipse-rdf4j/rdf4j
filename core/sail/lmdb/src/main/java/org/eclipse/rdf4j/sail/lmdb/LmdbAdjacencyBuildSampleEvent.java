@@ -49,6 +49,7 @@ final class LmdbAdjacencyBuildSampleEvent extends Event {
 	String phaseDetail;
 	String outcome;
 	boolean candidateBuilt;
+	boolean cancellationRequested;
 	int plane = -1;
 	String indexOrder;
 	@Timespan(Timespan.NANOSECONDS)

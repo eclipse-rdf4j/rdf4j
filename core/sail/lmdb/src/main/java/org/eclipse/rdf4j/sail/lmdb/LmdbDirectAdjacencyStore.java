@@ -1401,8 +1401,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					boolean interruptedBeforeLogging = Thread.currentThread().isInterrupted();
 					try {
 						if (logger.isInfoEnabled()) {
-							logger.info("Creating in-memory adjacency structures: repository={}, format=paged-csf, "
-									+ "snapshotRevision={}, buildId={}, {}", account.repositoryId(), baseRevision,
+							LmdbAdjacencyBuildTelemetryCoordinator.logInfo(logger,
+									"Creating in-memory adjacency structures: repository={}, format=paged-csf, "
+											+ "snapshotRevision={}, buildId={}, {}", account.repositoryId(), baseRevision,
 									observation.id(), account.memoryUsageSummary());
 						}
 					} catch (RuntimeException | Error diagnosticFailure) {
@@ -1474,7 +1475,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			boolean interruptedBeforeLogging = Thread.currentThread().isInterrupted();
 			try {
 				if (logger.isInfoEnabled()) {
-					logger.info(
+					LmdbAdjacencyBuildTelemetryCoordinator.logInfo(logger,
 							"Built in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
 									+ "replayedThrough={}, buildId={}, {}",
 							account.repositoryId(), baseRevision, applied, observation.id(),
@@ -1938,7 +1939,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				boolean interruptedBeforeLogging = Thread.currentThread().isInterrupted();
 				try {
 					if (logger.isInfoEnabled()) {
-						logger.info(
+						LmdbAdjacencyBuildTelemetryCoordinator.logInfo(logger,
 								"Published in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
 										+ "appliedRevision={}, buildId={}, {}",
 								account.repositoryId(), base.baseRevision(), next.appliedRevision(), observation.id(),

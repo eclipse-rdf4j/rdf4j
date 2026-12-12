@@ -24,6 +24,9 @@ import static org.mockito.Mockito.when;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -59,7 +62,7 @@ class AdjacencyApplierBuildObservationTest {
 			assertThat(events).anySatisfy(event -> {
 				assertThat(event.getString("phase")).isEqualTo("WAITING_ADMISSION");
 				assertThat(event.getString("phaseDetail")).isEqualTo("WORKER_QUEUE");
-				assertThat(event.getString("oldestRangeState")).isEqualTo("OTHER");
+				assertThat(event.getString("oldestRangeState")).isEqualTo("WORKER_QUEUE_WAIT");
 				assertThat(event.getString("workerRole")).isEqualTo("COORDINATOR");
 				assertThat(event.getLong("oldestStateAgeNanos")).isNotNegative();
 			});
@@ -67,7 +70,7 @@ class AdjacencyApplierBuildObservationTest {
 				assertThat(event.getString("phase")).isEqualTo("CANDIDATE_READY");
 				assertThat(event.getBoolean("candidateBuilt")).isTrue();
 				assertThat(event.getString("outcome")).isNull();
-				assertThat(event.getString("oldestRangeState")).isEqualTo("OTHER");
+				assertThat(event.getString("oldestRangeState")).isEqualTo("COMPLETION_QUEUE_WAIT");
 				assertThat(event.getString("workerRole")).isEqualTo("COORDINATOR");
 				assertThat(event.getLong("oldestStateAgeNanos")).isNotNegative();
 			});
@@ -83,11 +86,12 @@ class AdjacencyApplierBuildObservationTest {
 			fixture.applier.requestClose();
 			fixture.scheduler.drain();
 			assertThat(fixture.applier.state().status()).isEqualTo(AdjacencyState.Status.CLOSED);
+			assertThat(fixture.observations.getFirst().isTerminal()).isFalse();
 			assertThat(fixture.workers.runNext()).isTrue();
 			fixture.scheduler.drain();
 			verify(fixture.ops, times(1)).releaseBase(fixture.base);
 			assertThat(fixture.applier.lowestRetentionHold()).isEqualTo(Long.MAX_VALUE);
-			assertTerminal(capture.finish(fixture.id(0)), "CANCELLED", false);
+			assertTerminal(capture.finish(fixture.id(0)), "CANCELLED", true);
 			verify(fixture.ops, never()).published(any(), any(), any(LmdbAdjacencyBuildTelemetry.class));
 		}
 	}
@@ -198,11 +202,11 @@ class AdjacencyApplierBuildObservationTest {
 			List<RecordedEvent> events = capture.finish(fixture.id(1));
 			assertThat(events).anySatisfy(event -> {
 				assertThat(event.getString("phaseDetail")).isEqualTo("MAINTENANCE_DEFERRED");
-				assertThat(event.getString("oldestRangeState")).isEqualTo("OTHER");
+				assertThat(event.getString("oldestRangeState")).isEqualTo("MAINTENANCE_DEFERRED_WAIT");
 			});
 			assertThat(events).anySatisfy(event -> {
 				assertThat(event.getString("phaseDetail")).isEqualTo("APPLIER_QUEUE");
-				assertThat(event.getString("oldestRangeState")).isEqualTo("OTHER");
+				assertThat(event.getString("oldestRangeState")).isEqualTo("APPLIER_QUEUE_WAIT");
 				assertThat(event.getLong("oldestStateAgeNanos")).isNotNegative();
 			});
 			assertTerminal(events, "PUBLISHED", true);
@@ -332,6 +336,132 @@ class AdjacencyApplierBuildObservationTest {
 		}
 	}
 
+	@Test
+	void cancellationRetainsVisitsUntilTheWorkerActuallyCompletes() throws Exception {
+		try (Capture capture = new Capture(); Fixture fixture = new Fixture()) {
+			doAnswer(call -> {
+				LmdbAdjacencyBuildTelemetry observation = call.getArgument(1);
+				observation.pinned(0);
+				observation.admitted(1);
+				observation.plannedRanges(new int[] { 1, 0, 0, 0 });
+				observation.phase("SCANNING", null);
+				var worker = observation.worker(0);
+				worker.claim(0, 0, "spoc");
+				try (var scan = worker.operation("SCAN_BUILD")) {
+					worker.visits(10);
+					fixture.applier.requestClose();
+					fixture.scheduler.drain();
+					assertThat(observation.isTerminal()).isFalse();
+					worker.visits(20);
+				}
+				worker.finished(true);
+				observation.candidateBuilt(0);
+				return new AdjacencyIndexOps.Candidate<>(fixture.base, null, 0, 0);
+			}).when(fixture.ops).build(any(), any(LmdbAdjacencyBuildTelemetry.class));
+			fixture.build();
+			List<RecordedEvent> events = capture.finish(fixture.id(0));
+			assertTerminal(events, "CANCELLED", true);
+			assertThat(events).anySatisfy(event -> {
+				assertThat(event.getString("sampleKind")).isEqualTo("BUILD_TERMINAL");
+				assertThat(event.getBoolean("countsValid")).isTrue();
+				assertThat(event.getBoolean("cancellationRequested")).isTrue();
+				assertThat(event.getLong("scannedStatements")).isEqualTo(30);
+			});
+			verify(fixture.ops, times(1)).releaseBase(fixture.base);
+			verify(fixture.ops, times(1)).endBuildObservation(fixture.observations.getFirst());
+		}
+	}
+
+	@Test
+	void blockedDiagnosticSinksCannotHoldRepositoryCloseOrCandidateRelease() throws Exception {
+		var eventEntered = new CountDownLatch(1);
+		var logEntered = new CountDownLatch(1);
+		var released = new CountDownLatch(1);
+		try (var runtime = new LmdbAdjacencyBuildTelemetryCoordinator(
+				new LmdbAdjacencyBuildTelemetryCoordinator.Clock() {
+					@Override
+					public long nanoTime() {
+						return System.nanoTime();
+					}
+
+					@Override
+					public long epochMillis() {
+						return System.currentTimeMillis();
+					}
+				}, new LmdbAdjacencyBuildTelemetryCoordinator.Gates() {
+					@Override
+					public boolean samples() {
+						return true;
+					}
+
+					@Override
+					public boolean slowWork() {
+						return false;
+					}
+
+					@Override
+					public boolean pressure() {
+						return false;
+					}
+
+					@Override
+					public boolean info() {
+						return true;
+					}
+				}, new LmdbAdjacencyBuildTelemetryCoordinator.Sink() {
+					@Override
+					public void sample(LmdbAdjacencyBuildSampleEvent event) {
+						if ("BUILD_TERMINAL".equals(event.sampleKind)) {
+							block(eventEntered, released);
+						}
+					}
+
+					@Override
+					public void slowWork(LmdbAdjacencyBuildSlowWorkEvent event) {
+					}
+
+					@Override
+					public void info(String format, Object... arguments) {
+						if (format.startsWith("In-memory adjacency build ended")) {
+							block(logEntered, released);
+						}
+					}
+				}, enabled -> LmdbAdjacencyBuildPressureSampler.References.NONE, true);
+				Fixture fixture = new Fixture(); var executor = Executors.newSingleThreadExecutor()) {
+			when(fixture.ops.beginBuildObservation()).thenAnswer(call -> {
+				var observation = runtime.start("blocked-sinks", 1);
+				fixture.observations.add(observation);
+				return observation;
+			});
+			fixture.startBuild();
+			try {
+				var close = executor.submit(() -> {
+					fixture.applier.requestClose();
+					fixture.scheduler.drain();
+					assertThat(fixture.workers.runNext()).isTrue();
+					fixture.scheduler.drain();
+				});
+				close.get(10, TimeUnit.SECONDS);
+				assertThat(eventEntered.await(10, TimeUnit.SECONDS)).isTrue();
+				assertThat(logEntered.await(10, TimeUnit.SECONDS)).isTrue();
+				assertThat(fixture.applier.state().status()).isEqualTo(AdjacencyState.Status.CLOSED);
+				assertThat(runtime.activeAttempts()).isZero();
+				verify(fixture.ops, times(1)).releaseBase(fixture.base);
+			} finally {
+				released.countDown();
+			}
+		}
+	}
+
+	private static void block(CountDownLatch entered, CountDownLatch released) {
+		entered.countDown();
+		try {
+			released.await();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
 	private static void assertTerminal(List<RecordedEvent> events, String outcome, boolean candidateBuilt) {
 		List<RecordedEvent> terminal = events.stream()
 				.filter(event -> event.getString("sampleKind").equals("BUILD_TERMINAL"))
@@ -358,6 +488,7 @@ class AdjacencyApplierBuildObservationTest {
 		}
 
 		List<RecordedEvent> finishAll() throws Exception {
+			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitEventDelivery(10, TimeUnit.SECONDS)).isTrue();
 			recording.stop();
 			Path path = directory.resolve("attempt-" + recording.getId() + ".jfr");
 			recording.dump(path);

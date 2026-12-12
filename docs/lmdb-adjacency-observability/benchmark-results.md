@@ -1,5 +1,7 @@
 # Adjacency build observability benchmark results
 
+**Review hardening:** The subsequent asynchronous delivery, cancellation, epoch, metadata, wait-accounting and milestone fixes have not been included in this benchmark series. The revised capture harness drains delivery outside the timed construction window. Transactional maintenance and multi-reader overhead remain to be measured.
+
 **Revision scope:** all 45 timed constructions in this report measure implementation checkpoint
 `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`. The subsequent correctness refinement at
 `0799731d79ff50edb25a71610554dd5bc82df53f` has separate [functional and parity evidence](follow-up-review.md).
