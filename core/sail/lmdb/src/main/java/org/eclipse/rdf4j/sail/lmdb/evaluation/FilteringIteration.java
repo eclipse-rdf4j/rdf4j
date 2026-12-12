@@ -1060,15 +1060,6 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					return ranked;
 				}
 			}
-			if (NativeTopKBuffer.fitsMemoBudget(sortLayout.liveToPlan.length, (int) topK)) {
-				var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
-				try (var memory = KernelRuntime.AggregateMemory.forLedger(ledger, "sort-top-k")) {
-					if (memory.tryReserve(topK * KernelOrderSink.topKBytesPerRow(sortLayout.liveToPlan.length))) {
-						return evaluateBudgetedTopK(row, values, comparator, (int) topK, emitCap, sortMetrics,
-								parallelInput);
-					}
-				}
-			}
 			return evaluateReducingTopK(row, values, comparator, (int) topK, emitCap, sortMetrics, parallelInput);
 		}
 
@@ -1221,50 +1212,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 	}
 
-	private List<BindingSet> evaluateBudgetedTopK(RowState row, AggContext values, PackedRowComparator comparator,
-			int topK, long emitCap, LmdbNativeAttemptMetrics sortMetrics, boolean parallelInput) {
-		LmdbNativeAttemptMetrics metrics = sortMetrics == null ? LmdbNativeAttemptMetrics.direct() : sortMetrics;
-		FactorizedTail.MemoBudget budget = new FactorizedTail.MemoBudget(FactorizedTail.MEMO_BYPASSES, metrics);
-		NativeTopKBuffer best = new NativeTopKBuffer(sortLayout.liveToPlan.length, topK, comparator, budget);
-		best.buffer.cancellationPoll(row.cancellation::check);
-		NativeDistinctTracker topKDistinct = distinct ? new NativeDistinctTracker(sourceSlots, row.keyAuthority())
-				: null;
-		long[] packed = new long[sortLayout.liveToPlan.length];
-		long ordinal = 0L;
-		try {
-			try (RowCursor cursor = openSortInput(row, parallelInput)) {
-				while (row.advance(cursor)) {
-					if (topKDistinct == null || topKDistinct.add(row.slots)) {
-						sortLayout.pack(row.slots, packed);
-						int admitted = best.tryAdmit(packed, ordinal++, packed.length);
-						if (admitted == NativeTopKBuffer.BUDGET_REFUSED) {
-							throw new IllegalStateException("Pre-admitted native top-K exhausted its memory budget");
-						}
-					}
-				}
-			}
-			try (NativeSortedRows sorted = best.buffer.sortedRows(comparator)) {
-				List<BindingSet> result = projectSortedRows(sorted, sortLayout, emitCap, values, distinct,
-						row.cancellation);
-				if (sortMetrics != null) {
-					sortMetrics.commitToParent();
-				}
-				return result;
-			}
-		} catch (IOException e) {
-			throw new QueryEvaluationException(e);
-		} finally {
-			best.close();
-			if (topKDistinct != null) {
-				topKDistinct.commitMetrics();
-			}
-		}
-	}
-
 	private NativeSpillSort querySort(RowState row, int width, PackedRowComparator comparator, int retainRows,
 			LmdbNativeAttemptMetrics metrics) {
+		long runBytes = retainRows >= 0 && NativeTopKBuffer.fitsMemoBudget(width, retainRows)
+				? Long.MAX_VALUE
+				: NativeSpillSort.configuredMaxBytes();
 		return new NativeSpillSort(width, sortLayout.keyWidth, comparator, retainRows,
-				metrics == null ? LmdbNativeAttemptMetrics.direct() : metrics, NativeSpillSort.configuredMaxBytes(),
+				metrics == null ? LmdbNativeAttemptMetrics.direct() : metrics, runBytes,
 				row.cancellation::check, 4096, true, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), 0L);
 	}
 

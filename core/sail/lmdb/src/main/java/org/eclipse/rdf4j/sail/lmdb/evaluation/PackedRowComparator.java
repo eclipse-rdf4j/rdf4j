@@ -927,7 +927,7 @@ final class NativeSpillSort implements AutoCloseable {
 		this.prepaidMergeBytes = prepaidMergeBytes;
 		this.memory = memory;
 		this.ioBufferBytes = ioBufferBytes;
-		this.preferredCapacity = Math.min(1024, maxRows);
+		this.preferredCapacity = Math.min(retainRows < 0 ? 1024 : NativeTopKBuffer.INITIAL_ROWS, maxRows);
 		try {
 			if (retained != null) {
 				this.buffer = retained;

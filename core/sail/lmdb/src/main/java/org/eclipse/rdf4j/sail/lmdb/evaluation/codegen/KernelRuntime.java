@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -143,6 +144,14 @@ public final class KernelRuntime {
 			return ledger == null ? Long.MAX_VALUE : ledger.maxBytes();
 		}
 
+		/** Register optional state charged to this kernel activation for eviction by its query ledger. */
+		@InternalUseOnly
+		public void evictCacheOnPressure(LongSupplier discard) {
+			if (reservation != null) {
+				reservation.evictCacheOnPressure(discard);
+			}
+		}
+
 		/** Grow an active owner for optional capacity without reclaiming memory or using result overflow. */
 		@InternalUseOnly
 		public boolean tryGrowIfAvailable(long bytes) {
@@ -185,9 +194,6 @@ public final class KernelRuntime {
 			if (ledger == null) {
 				return true;
 			}
-			if (reservation != null && reservation.bytes() == 0L) {
-				reservation = null;
-			}
 			boolean admitted;
 			if (reservation == null) {
 				reservation = onlyAvailable ? ledger.reserveIfAvailable(bytes)
@@ -226,6 +232,7 @@ public final class KernelRuntime {
 			if (bytes > 0L && ledger != null && reservation != null && !closed) {
 				reservation.release(bytes);
 				if (reservation.bytes() == 0L) {
+					reservation.close();
 					reservation = null;
 				}
 			}

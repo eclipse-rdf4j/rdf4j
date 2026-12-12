@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
@@ -196,7 +197,7 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 			GroupKey storedKey = copyLookupKey();
 			return new MemoRecordingCursor(right.open(row), row, replaySlots, this, storedKey);
 		} catch (IOException | RuntimeException | Error failure) {
-			release(entryBytes);
+			releaseBytes(entryBytes);
 			throw failure;
 		}
 	}
@@ -209,9 +210,21 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 		return memory.tryGrowIfAvailable(bytes);
 	}
 
-	void release(long bytes) {
+	@Override
+	long retainedBytes(List<long[]> rows) {
+		return entryBytes + rowBytes * rows.size();
+	}
+
+	@Override
+	void registerEviction(LongSupplier discard) {
+		memory.evictCacheOnPressure(discard);
+	}
+
+	@Override
+	void releaseBytes(long bytes) {
 		memory.release(bytes);
 		if (memory.bytes() == 0L) {
+			memory.close();
 			memory = null;
 		}
 	}
@@ -252,7 +265,7 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 						}
 					}
 				} finally {
-					release(batchBytes);
+					releaseBytes(batchBytes);
 				}
 			}
 			if (!complete) {
@@ -348,7 +361,7 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 	}
 
 	void close() {
-		clearEntries();
+		discardPublished();
 		if (sweptRows != null) {
 			sweptRows.clear();
 		}
@@ -397,7 +410,7 @@ final class MemoRecordingCursor implements RowCursor {
 			return;
 		}
 		if (rows.size() >= RightMemoProbe.MAX_MEMO_ROWS) {
-			cache.release(cache.rowBytes * rows.size());
+			cache.releaseBytes(cache.rowBytes * rows.size());
 			rows = null;
 			cache.reject(key);
 			return;
@@ -420,6 +433,7 @@ final class MemoRecordingCursor implements RowCursor {
 		finished = true;
 		if (rows != null) {
 			cache.publish(key, rows);
+			rows = null;
 			LEFTJOIN_MEMO_MATERIALIZATIONS.incrementAndGet();
 		}
 	}
@@ -436,7 +450,7 @@ final class MemoRecordingCursor implements RowCursor {
 	}
 
 	private void discard() {
-		cache.release(cache.entryBytes + cache.rowBytes * rows.size());
+		cache.releaseBytes(cache.entryBytes + cache.rowBytes * rows.size());
 		rows = null;
 	}
 }

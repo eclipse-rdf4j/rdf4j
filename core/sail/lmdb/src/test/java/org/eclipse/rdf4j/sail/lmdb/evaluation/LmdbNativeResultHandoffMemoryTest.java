@@ -42,6 +42,87 @@ class LmdbNativeResultHandoffMemoryTest {
 			"rdf4j.lmdb.parallel.minWorkEstimate", "0");
 
 	@Test
+	void largeOuterLimitLeavesRoomForSmallSubquery(@TempDir Path directory) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
+		var repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 8; i++) {
+				connection.add(vf.createIRI("urn:s" + i), vf.createIRI("urn:p"), vf.createLiteral(i));
+			}
+			connection.commit();
+			for (int limit : new int[] { 13797, 13798 }) {
+				String query = """
+						SELECT ?marker ?s ?x WHERE {
+						  VALUES ?marker { 1 2 }
+						  { SELECT ?s ?x WHERE { ?s <urn:p> ?x } ORDER BY ?x LIMIT 8 }
+						} ORDER BY DESC(?x) LIMIT
+						""" + limit;
+				try (var result = connection.prepareTupleQuery(query).evaluate()) {
+					assertThat(result.stream().map(row -> row.getValue("x").stringValue()).toList())
+							.containsExactly("7", "7", "6", "6", "5", "5", "4", "4", "3", "3", "2", "2",
+									"1", "1", "0", "0");
+				}
+			}
+			assertThat(manager.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void sortingUniqueOptionalKeysNeedsNoDiskRuns(@TempDir Path directory) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
+		var repository = new SailRepository(new LmdbStore(directory.toFile(), config));
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var account = vf.createIRI("urn:account");
+			var plan = vf.createIRI("urn:plan");
+			var discount = vf.createIRI("urn:discount");
+			connection.begin();
+			int count = 9000;
+			for (int i = 0; i < count; i++) {
+				var customer = vf.createIRI("urn:customer:" + i);
+				var terms = vf.createIRI("urn:terms:" + i);
+				connection.add(vf.createIRI("urn:invoice:" + i), account, customer);
+				connection.add(customer, plan, terms);
+				connection.add(terms, discount, vf.createLiteral(i));
+			}
+			connection.commit();
+			String query = """
+					SELECT ?invoice ?discount WHERE {
+					  ?invoice <urn:account> ?customer
+					  OPTIONAL { ?customer <urn:plan> ?terms . ?terms <urn:discount> ?discount }
+					} ORDER BY DESC(?discount)
+					""";
+			long runs = NativeSpillSort.SPILL_RUNS.get();
+			try (var result = connection.prepareTupleQuery(query).evaluate()) {
+				while (result.hasNext()) {
+					assertThat(result.next().getValue("discount").stringValue()).isEqualTo(Integer.toString(--count));
+				}
+			}
+			assertThat(count).isZero();
+			assertThat(NativeSpillSort.SPILL_RUNS.get()).isEqualTo(runs);
+			assertThat(manager.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void finalResultProofStopsAtBufferingAndNestedBoundaries() {
 		var parser = new SPARQLParser();
 		String aggregate = "SELECT (MIN(?value) AS ?min) WHERE { ?s <urn:result-handoff:p> ?value }";

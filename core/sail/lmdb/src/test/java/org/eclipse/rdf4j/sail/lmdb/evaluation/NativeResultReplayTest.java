@@ -32,6 +32,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -95,6 +96,38 @@ class NativeResultReplayTest {
 				replay.finish();
 				assertEquals(prefix + 1, replay.size());
 				assertEquals(0, spills.get(), "optional replay growth must leave other reservations intact");
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void repeatedCompressedLiteralsShareOneBlockPerIdentity() {
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		var schema = new NativeResultRow.Schema("left", "right");
+		var factory = SimpleValueFactory.getInstance();
+		var random = new Random(42);
+		StringBuilder label = new StringBuilder();
+		for (int i = 0; i < 16_000; i++) {
+			label.append((char) ('a' + random.nextInt(26)));
+		}
+		var first = factory.createLiteral(label.toString());
+		var second = factory.createLiteral(label.toString(), "en");
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			for (int i = 0; i < 512; i++) {
+				replay.append(new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(first),
+						NativeResultCell.term(second) }));
+			}
+			replay.finish();
+			assertTrue(manager.usedBytes() < 256L << 10, "512 rows with only two distinct payloads");
+			try (var reader = replay.cursor()) {
+				for (int i = 0; i < 512; i++) {
+					var row = reader.next();
+					assertEquals(first, row.cell(0).value());
+					assertEquals(second, row.cell(1).value());
+				}
+				assertNull(reader.next());
 			}
 		}
 		assertEquals(0L, manager.usedBytes());

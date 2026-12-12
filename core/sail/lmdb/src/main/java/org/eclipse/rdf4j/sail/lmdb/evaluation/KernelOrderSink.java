@@ -148,7 +148,7 @@ public final class KernelOrderSink implements AutoCloseable {
 		}
 	}
 
-	static long topKBytesPerRow(int stride) {
+	private static long topKBytesPerRow(int stride) {
 		return 2L * (stride + 1L) * Long.BYTES + 3L * Integer.BYTES;
 	}
 

@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -30,6 +31,8 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
+
+import com.google.common.collect.MapMaker;
 
 import net.jpountz.lz4.LZ4Factory;
 
@@ -65,6 +68,9 @@ final class NativeReplayRows {
 	private NativeCompactTerms compactTerms;
 	private Page pending;
 	private IdentityHashMap<Object, Boolean> retained;
+	// Weak identity keys preserve exact lexical forms and allow the original literals to be collected.
+	private Map<Object, PackedLiteral> packedByIdentity;
+	private long packedIndexBytes;
 	private long indexBytes;
 	private long pendingPackedBytes;
 	private long size;
@@ -89,7 +95,9 @@ final class NativeReplayRows {
 	/** Readers only need the pages. Release the append index as soon as input ends. */
 	void finish() {
 		retained = null;
-		memory.release(indexBytes);
+		packedByIdentity = null;
+		memory.release(indexBytes + packedIndexBytes);
+		packedIndexBytes = 0L;
 		indexBytes = 0L;
 		if (pending != null) {
 			pending = null;
@@ -204,11 +212,16 @@ final class NativeReplayRows {
 				continue;
 			}
 			if (compress && (stored instanceof String || stored instanceof Literal) && !retained.containsKey(stored)) {
+				PackedLiteral existing = packedByIdentity == null ? null : packedByIdentity.get(stored);
+				if (existing != null) {
+					pending.cells[i] = existing;
+					continue;
+				}
 				Literal literal = (Literal) row.cell(i).value();
 				if ((long) Character.BYTES * literal.getLabel().length() > PackedLiteral.OVERHEAD) {
 					PackedLiteral packed = PackedLiteral.tryPack(literal, memory);
 					if (packed != null) {
-						// Only the block and its metadata survive. Indexing the original would pin the raw label.
+						rememberPacked(stored, packed);
 						pendingPackedBytes += packed.retainedBytes();
 						pending.cells[i] = packed;
 						bytes = Math.addExact(bytes, NativeRuntimeValueTable.retainedMetadataBytes(
@@ -222,6 +235,20 @@ final class NativeReplayRows {
 					: NativeRuntimeValueTable.retainedValueBytes((Value) stored, 0, retained));
 		}
 		return bytes;
+	}
+
+	private void rememberPacked(Object original, PackedLiteral packed) {
+		// Include the weak key, entry and amortized hash table growth. A refused index entry leaves
+		// the packed row usable. Release the index charge when the append phase ends.
+		long entries = packedByIdentity == null ? 1L : packedByIdentity.size() + 1L;
+		long charge = Math.max(0L, 512L + 96L * entries - packedIndexBytes);
+		if (charge == 0L || memory.tryGrowIfAvailable(charge)) {
+			packedIndexBytes += charge;
+			if (packedByIdentity == null) {
+				packedByIdentity = new MapMaker().weakKeys().concurrencyLevel(1).initialCapacity(1).makeMap();
+			}
+			packedByIdentity.put(original, packed);
+		}
 	}
 
 	NativeResultRow get(long position) {

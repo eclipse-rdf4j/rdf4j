@@ -18,6 +18,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.concurrent.Executors;
+
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
@@ -49,6 +51,75 @@ class KernelOptionalReplayTest {
 	 * The open that closes a poor window both starts the bypass and arms a recording of its own key. When that arm is
 	 * cut short, the rows of the keys opened during the bypass must not be published under the cut-short key.
 	 */
+	@Test
+	void adjacencySiteShedsEntriesWhenKeysDoNotRepeat() {
+		var memory = new CountingMemory();
+		var site = new KernelOptionalReplay(new KernelOptionalReplay.Budget(memory), new int[] { KEY },
+				new int[] { VALUE }, false);
+		for (int i = 0; i <= KernelOptionalReplay.WINDOW; i++) {
+			long[] row = { i, i };
+			assertNull(site.open(row));
+			site.record(row);
+			site.complete();
+		}
+		assertTrue(site.lastOpenBypassed());
+		assertTrue(memory.reserved < 512L);
+	}
+
+	@Test
+	void siblingCanReclaimCompletedOptionalEntriesWhileAKeyIsRecording() {
+		var manager = LmdbQueryMemoryManager.createForTesting(4096L, 4096L);
+		try (var ledger = manager.openQuery(); var memory = KernelRuntime.AggregateMemory.forLedger(ledger)) {
+			var site = new KernelOptionalReplay(new KernelOptionalReplay.Budget(memory), new int[] { KEY },
+					new int[] { VALUE }, false);
+			for (int i = 0; i < 16; i++) {
+				long[] row = { i, i };
+				assertNull(site.open(row));
+				site.record(row);
+				site.complete();
+			}
+			long[] last = { 20, 42 };
+			assertNull(site.open(last));
+			site.record(last);
+			try (var mandatory = ledger.reserve(3600, null)) {
+				assertNotNull(mandatory);
+				site.complete();
+				assertNull(site.open(new long[] { 0, 0 }));
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void concurrentQueryEvictsIdleRowsAndKeepsBorrowedHitCharged() throws Exception {
+		var manager = LmdbQueryMemoryManager.createForTesting(4096L, 4096L);
+		try (var ledger = manager.openQuery();
+				var otherQuery = manager.openQuery();
+				var memory = KernelRuntime.AggregateMemory.forLedger(ledger);
+				var worker = Executors.newSingleThreadExecutor()) {
+			var site = new KernelOptionalReplay(new KernelOptionalReplay.Budget(memory), new int[] { KEY },
+					new int[] { VALUE }, true);
+			for (int i = 0; i < 16; i++) {
+				long[] row = { i, i };
+				assertNull(site.open(row));
+				site.record(row);
+				site.complete();
+			}
+			long[] row = { 5, -1 };
+			var hit = site.open(row);
+			assertNotNull(hit);
+			try (var needed = worker.submit(() -> otherQuery.reserve(3800L, null)).get()) {
+				assertNotNull(needed);
+				assertTrue(ledger.usedBytes() > 0L);
+				assertEquals(1, site.replay(hit, 0, row));
+				assertEquals(5, row[VALUE]);
+			}
+			assertNull(site.open(row));
+			site.abandon();
+			assertEquals(0L, ledger.usedBytes());
+		}
+	}
+
 	@Test
 	void twoHotSitesShareTheKernelAllowance() {
 		CountingMemory memory = new CountingMemory();

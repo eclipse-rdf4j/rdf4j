@@ -15,6 +15,7 @@ import java.math.BigDecimal;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -38,6 +39,8 @@ public final class LmdbQueryMemoryManager {
 	private final long maxBytes;
 	private final long perQueryMaxBytes;
 	private final Set<Reservation> reclaimableLru = new LinkedHashSet<>();
+
+	private final Set<Reservation> cacheOwners = new LinkedHashSet<>();
 
 	private long usedBytes;
 	private long peakUsedBytes;
@@ -95,7 +98,11 @@ public final class LmdbQueryMemoryManager {
 		}
 		while (!fits(query, additionalBytes)) {
 			boolean queryLimitExceeded = additionalBytes > perQueryMaxBytes - query.regularUsedBytes();
-			Reservation candidate = oldestReclaimable(queryLimitExceeded ? query : null, excluded);
+			QueryLedger requiredOwner = queryLimitExceeded ? query : null;
+			if (evictOneCache(requiredOwner)) {
+				continue;
+			}
+			Reservation candidate = oldestReclaimable(requiredOwner, excluded);
 			if (candidate == null) {
 				return false;
 			}
@@ -106,6 +113,29 @@ public final class LmdbQueryMemoryManager {
 			}
 		}
 		return true;
+	}
+
+	private boolean evictOneCache(QueryLedger requiredOwner) {
+		for (var owners = cacheOwners.iterator(); owners.hasNext();) {
+			Reservation claim = owners.next();
+			if (requiredOwner != null && claim.owner != requiredOwner) {
+				continue;
+			}
+			var evictors = claim.cacheEvictors.iterator();
+			long released = evictors.next().getAsLong();
+			if (released < 0L || released > claim.bytes) {
+				throw new IllegalStateException("Invalid cache eviction charge");
+			}
+			evictors.remove();
+			if (claim.cacheEvictors.isEmpty()) {
+				owners.remove();
+			}
+			// Preserve the handle, including when this is the reservation requesting growth.
+			claim.bytes -= released;
+			account(claim.owner, -released, 0L);
+			return true;
+		}
+		return false;
 	}
 
 	private boolean fits(QueryLedger query, long additionalBytes) {
@@ -308,6 +338,7 @@ public final class LmdbQueryMemoryManager {
 		private final QueryLedger owner;
 		private final boolean completedResult;
 		private Reclaimable reclaimable;
+		private Set<LongSupplier> cacheEvictors;
 		private long bytes;
 		private long overflowBytes;
 		private boolean closed;
@@ -323,6 +354,24 @@ public final class LmdbQueryMemoryManager {
 			this.overflowBytes = overflowBytes;
 			this.completedResult = completedResult;
 			this.reclaimable = reclaimable;
+		}
+
+		/**
+		 * Discard completed optional entries before mandatory allocations spill. The callback returns regular bytes
+		 * freed from this claim and must never wait for a caller holding a ledger operation.
+		 */
+		@InternalUseOnly
+		public void evictCacheOnPressure(LongSupplier discard) {
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (closed || completedResult) {
+					throw new IllegalStateException("Cache eviction requires a live regular reservation");
+				}
+				if (cacheEvictors == null) {
+					cacheEvictors = new LinkedHashSet<>();
+				}
+				cacheEvictors.add(discard);
+				cacheOwners.add(this);
+			}
 		}
 
 		public boolean tryGrow(long additionalBytes) {
@@ -430,6 +479,10 @@ public final class LmdbQueryMemoryManager {
 		}
 
 		private void closeEmpty() {
+			if (cacheEvictors != null) {
+				cacheOwners.remove(this);
+				cacheEvictors = null;
+			}
 			closed = true;
 			reclaimable = null;
 			reclaimableLru.remove(this);

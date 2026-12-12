@@ -13,6 +13,8 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -33,9 +35,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  * ceiling shared by every site of the kernel ({@link Budget}), an initial ceiling per site, and a row cap per entry. A
  * site that demonstrates repeated keys may use its share of the kernel budget beyond the initial ceiling. It also
  * watches its hit rate: every {@link #WINDOW} lookups it checks whether keys repeat and, if not, bypasses the cache for
- * a back-off period that doubles while samples stay poor, returning the memory of the useless window. An unbounded site
- * (arm over in-memory adjacency, where a probe is already cheap) keeps the original behaviour: only the shared budget
- * and a larger entry cap apply, and it never bypasses.
+ * a back-off period that doubles while samples stay poor, returning the memory of the useless window. Adjacency-backed
+ * sites use the same reuse test with the shared byte ceiling and a larger entry cap.
  */
 @Experimental
 @InternalUseOnly
@@ -64,6 +65,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 		private static final long MAX_BYTES = 8L << 20;
 		private final KernelRuntime.MemoryAccount memory;
 		private long bytes;
+		private final AtomicLong evicted = new AtomicLong();
 		private int sites;
 		private long provenSiteLimit;
 
@@ -72,7 +74,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 		}
 
 		boolean reserve(long additional) {
-			if (additional > MAX_BYTES - bytes) {
+			if (additional > MAX_BYTES - (bytes - evicted.get())) {
 				return false;
 			}
 			boolean admitted = memory instanceof KernelRuntime.AggregateMemory aggregate
@@ -121,6 +123,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 	private int length;
 	private boolean noMoreAdmissions;
 	private long siteBytes;
+	private volatile long evictedSiteBytes;
 	private int windowLookups;
 	private int windowHits;
 	private long bypassRemaining;
@@ -156,13 +159,11 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 		bypassed = false;
 		Rows cached = lookupRows(row);
 		boolean hit = cached != null && !isRejected(cached);
-		if (bounded) {
-			if (hit) {
-				windowHits++;
-			}
-			if (++windowLookups >= WINDOW) {
-				closeWindow();
-			}
+		if (hit) {
+			windowHits++;
+		}
+		if (++windowLookups >= WINDOW) {
+			closeWindow();
 		}
 		if (cached != null) {
 			return hit ? cached : null;
@@ -211,14 +212,14 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 			return;
 		}
 		if (length == 0) {
-			release(arrayBytes(recording.length));
+			releaseBytes(arrayBytes(recording.length));
 			publish(recordingKey, EMPTY);
 		} else {
 			if (bounded && recording.length > length && reserve(arrayBytes(length))) {
 				// Both arrays are live during compaction.
 				long oldBytes = arrayBytes(recording.length);
 				recording = Arrays.copyOf(recording, length);
-				release(oldBytes);
+				releaseBytes(oldBytes);
 			}
 			publish(recordingKey, new Rows(recording, length));
 		}
@@ -228,7 +229,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 	/** The arm stopped before exhaustion: forget the partial recording. */
 	public void abandon() {
 		if (recordingKey != null) {
-			release(entryBytes + arrayBytes(recording.length));
+			releaseBytes(entryBytes + arrayBytes(recording.length));
 			clearRecording();
 		}
 	}
@@ -237,7 +238,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 		int maxCells = outputs.length * (bounded ? MAX_BOUNDED_ENTRY_ROWS : MAX_ENTRY_ROWS);
 		if (required > maxCells) {
 			reject(recordingKey);
-			release(arrayBytes(recording.length));
+			releaseBytes(arrayBytes(recording.length));
 			clearRecording();
 			return false;
 		}
@@ -249,7 +250,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 		}
 		long oldBytes = arrayBytes(recording.length);
 		recording = Arrays.copyOf(recording, capacity);
-		release(oldBytes);
+		releaseBytes(oldBytes);
 		return true;
 	}
 
@@ -264,8 +265,7 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 			backoff = Math.min(MAX_BACKOFF, backoff * 2);
 			// the entries of a window that did not pay for itself are dead weight; give the budget back
 			abandon();
-			clearEntries();
-			release(siteBytes);
+			releaseBytes(discardPublished());
 			noMoreAdmissions = false;
 		}
 		windowLookups = 0;
@@ -274,14 +274,33 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 
 	private boolean reserve(long additional) {
 		long limit = demonstratedReuse ? budget.provenSiteLimit : SITE_MAX_BYTES;
-		if (bounded && additional > limit - siteBytes || !budget.reserve(additional)) {
+		if (bounded && additional > limit - (siteBytes - evictedSiteBytes) || !budget.reserve(additional)) {
 			return false;
 		}
 		siteBytes += additional;
 		return true;
 	}
 
-	private void release(long released) {
+	@Override
+	long retainedBytes(Rows rows) {
+		return entryBytes + arrayBytes(rows.values.length);
+	}
+
+	@Override
+	void registerEviction(LongSupplier discard) {
+		if (budget.memory instanceof KernelRuntime.AggregateMemory aggregate) {
+			aggregate.evictCacheOnPressure(discard);
+		}
+	}
+
+	@Override
+	void onEviction(long bytes) {
+		evictedSiteBytes += bytes;
+		budget.evicted.addAndGet(bytes);
+	}
+
+	@Override
+	void releaseBytes(long released) {
 		budget.release(released);
 		siteBytes -= released;
 	}
