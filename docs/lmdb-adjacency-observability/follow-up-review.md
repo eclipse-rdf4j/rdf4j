@@ -1,11 +1,13 @@
 # Adjacency observability follow-up review
 
 Date: 12 December 2026. Review base: `2581837fb7fa40dba3f3dfd64fc0382a38f56c0e`.
-Validated implementation: [`0799731d79ff50edb25a71610554dd5bc82df53f`](https://github.com/HASMAC-AS/rdf4j/commit/0799731d79ff50edb25a71610554dd5bc82df53f).
+Latest validated LMDB source tree: `7779ea6cbd1b78c480b7629eed7dc08dfbf2f773` (`core/sail/lmdb`), including the final INFO freshness correction.
+The final source manifest binds that tree to the delivered commit. The first refinement checkpoint is
+[`0799731d79ff50edb25a71610554dd5bc82df53f`](https://github.com/HASMAC-AS/rdf4j/commit/0799731d79ff50edb25a71610554dd5bc82df53f).
 Pull request: [eclipse-rdf4j/rdf4j#6631](https://github.com/eclipse-rdf4j/rdf4j/pull/6631).
 
-The requested second review found six concrete diagnostic defects. All have regression evidence observed before the
-production fix. The final expanded selection passes 164 Java tests and fourteen decoder tests. Independent reviewers
+The requested second review found seven concrete diagnostic defects. All have regression evidence observed before the
+production fix. The final expanded selection passes 166 Java tests and fourteen decoder tests. Independent reviewers
 found no further concrete issue in the resulting changes. Build scheduling, admission, data construction, publication
 ownership and retry policy retain their previous behavior.
 
@@ -15,10 +17,11 @@ ownership and retry policy retain their previous behavior.
 | --- | --- | --- |
 | A periodic sample could overtake an earlier captured plane end | Two deterministic interleavings produced plane timestamps `[0, 1250000000, 250000000]` in producer-sequence order. | Check the existing terminal-range counter before and after a periodic observation. A closing plane is no longer eligible for that sample. The final observation retains its original time, 42 visits and 250 ms closing interval. |
 | Incoherent worker state became a misleading partial occupancy | With two active readers and one contended slot, the sample reported `readersActive=1` rather than unavailable. | Report -1 whenever required state cannot be observed coherently. INFO and JFR consume the same observation. |
-| INFO enablement reused a count baseline from an unobserved period | Enabling INFO mid-build, or after an observed disabled interval, reported 50 visits/s instead of an unavailable first rate. | Create/reset the baseline according to the observed INFO gate. The first later line establishes a baseline; the next compatible interval reports its rate. |
+| INFO enablement reused a count baseline from an unobserved period | Enabling INFO mid-build, or after an observed disabled interval, reported 50 visits/s instead of an unavailable first rate. | Create/reset the baseline according to the observed INFO gate. The first eligible fresh line establishes a baseline; the next compatible fresh interval reports its rate. |
 | Slow-work outcomes disagreed with attempt classification | Real JFR recordings reported `FAILED` for interrupted source I/O and map-resize invalidation. | Classify `InterruptedIOException` as `CANCELLED`, including the cancellation marker, and map-resize conflict as `INVALIDATED`. Exception propagation and retry decisions are unchanged. |
 | An empty matched predicate catalog suppressed real scan visits | The independent source cursor visited 1,024 quads, while the observed build reported zero. | Record explicitly whether planning inserted a synthetic empty fragment because there were no active source planes. Real fallback ranges retain their observer even when every visited quad is rejected by selected coverage. |
 | A stale count endpoint seeded a one-tick recovery spike | Four actual-JFR decoder cases reported `VALID` for the first fresh recovery endpoint instead of `BASELINE`. | Track endpoint freshness separately from retaining its raw values. The first fresh endpoint after stale/unknown age establishes a baseline; a second compatible fresh endpoint is required for a rate. |
+| INFO rates ignored publication freshness | The INFO-only sequence reported `[10, 0, 30, 10]` instead of `[10, unavailable, unavailable, 10]`; unknown-age recovery likewise emitted an unsupported 30/s. | Retain coherent cumulative endpoints separately from their freshness eligibility. One coordinator-owned boolean prevents stale or unknown-age endpoints from supplying the next rate baseline. |
 
 The decoder tests cover both an earlier baseline and a rolling recording whose first retained endpoint is stale or
 has unknown age. They assert that the fresh cumulative count of 300 produces no interval/delta/rate, while the next
@@ -52,9 +55,13 @@ The pressure parser and shared coordinator were reviewed again. No additional co
 them. Their fixed-capacity state and single shared sampling service remain appropriate for this scope. No new production
 dependency, public production API or configuration property was added.
 
+The final INFO correction applies the same separation without sharing a runtime dependency with the standalone decoder.
+It reuses the existing observation and batch-publication timestamp. It adds no worker update, clock read, allocation,
+lock, event field or configuration option. Raw cumulative counts remain visible; only unsupported rates become unavailable.
+
 ## Regression and build evidence
 
-The preserved pre-fix Surefire reports contain:
+The first refinement batch preserved these pre-fix Surefire results:
 
 ```text
 Tests run: 8, Failures: 8, Errors: 0, Skipped: 0
@@ -66,13 +73,18 @@ The same focused Java selection after the fixes contains:
 Tests run: 8, Failures: 0, Errors: 0, Skipped: 0
 ```
 
-The expanded seventeen-class Maven selection contains:
+The final seventeen-class Maven selection, including the additional INFO consistency fix, contains:
 
 ```text
-Tests run: 164, Failures: 0, Errors: 0, Skipped: 0
+Tests run: 166, Failures: 0, Errors: 0, Skipped: 0
 BUILD SUCCESS
-Total time: 17.910 s
+Total time: 13.910 s
 ```
+
+The additional INFO selection first reported **5 tests, 4 failures, 0 errors/skips**; after the fix the same five
+cases passed. The cadence test remained a passing control: its fixture now publishes immediately before the 12-second
+and 23-second observations while retaining the same rate, cadence and count assertions. Two new recovery tests and the
+strengthened gate tests verify raw counts, fresh-baseline recovery, and zero detailed events/platform reads in INFO-only mode.
 
 The four new decoder cases first failed against the unchanged decoder. The complete decoder suite then passed:
 
@@ -83,8 +95,8 @@ OK
 
 The expanded Java selection includes telemetry/concurrency, real JFR readback, actual store publication, source visits,
 Linux pressure, applier model/ownership/shutdown, memory accounting, transaction families, invalidation, parallel and
-streaming construction, weighted plans and build interleaving. The eight focused cases are already included in the 164.
-Seven new Java invocations extend the original 157; the occupancy assertion strengthens an existing test. Individual
+streaming construction, weighted plans and build interleaving. All focused cases are included in the final 166.
+Nine new Java invocations extend the original 157; occupancy and INFO gate assertions strengthen existing tests. Individual
 class counts and timings are retained in [validation-results.json](validation-results.json).
 
 Verification uses Java 25.0.5+8 and checkout-local Maven dependencies. The LMDB module and complete dependency reactor
@@ -94,7 +106,7 @@ copyright/SPDX validation and `git diff --check` pass. No test command uses `-am
 
 ## Construction and recording checks
 
-At `0799731`, a bounded seven-arm comparison reuses the deterministic 10,000-statement fixture with one reader,
+Before the final INFO freshness correction, a bounded seven-arm comparison at `0799731` reuses the deterministic 10,000-statement fixture with one reader,
 all-plane projection, one real warmup per JVM, a 512 MiB maximum heap and two active processors. The arms are original
 disabled, refined disabled, INFO, ordinary-JFR control, sample only, pressure only and all custom events.
 
@@ -108,6 +120,8 @@ events is therefore not evidence of a broken gate, successful platform collectio
 controller reports `acceptanceProtocolComplete=false`: this is functional parity/gating evidence, not a new overhead
 acceptance experiment. The original 45 timed constructions and twenty-recording audit remain attached to measured
 checkpoint `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`, with their original values and limitations intact.
+The final coordinator-only INFO correction is covered by the 166-test selection; no new construction or overhead claim
+is inferred from the earlier seven-arm comparison.
 
 The existing real-store publication example was decoded again with source SHA-256
 `b2aabde180ce61344f96f8b6d84bb8412313ee3d0d35e58ac4c5d5dad21504cf`. All five CSVs are byte-for-byte

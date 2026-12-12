@@ -233,10 +233,18 @@ class LmdbAdjacencyBuildTelemetryTest {
 				f.gates.info = true;
 				f.runtime.tick();
 				assertThat(f.progress()).hasSize(1);
+				assertThat(f.progress().getLast().args[4]).isEqualTo(1_000L);
 				assertThat(f.progress().getLast().args[5]).isEqualTo("unavailable");
 				f.advance(10);
 				worker.visits(100);
 				f.runtime.tick();
+				assertThat(f.progress().getLast().args[4]).isEqualTo(1_100L);
+				assertThat(f.progress().getLast().args[5]).isEqualTo("unavailable");
+				f.advance(10);
+				worker.visits(100);
+				f.runtime.tick();
+				assertThat(f.progress()).hasSize(3);
+				assertThat(f.progress().getLast().args[4]).isEqualTo(1_200L);
 				assertThat(f.progress().getLast().args[5]).isEqualTo(10L);
 			}
 			worker.finished(true);
@@ -255,6 +263,7 @@ class LmdbAdjacencyBuildTelemetryTest {
 				f.advance(10);
 				worker.visits(100);
 				f.runtime.tick();
+				assertThat(f.progress().getLast().args[4]).isEqualTo(100L);
 				assertThat(f.progress().getLast().args[5]).isEqualTo(10L);
 				f.gates.info = false;
 				f.runtime.tick();
@@ -263,10 +272,18 @@ class LmdbAdjacencyBuildTelemetryTest {
 				f.gates.info = true;
 				f.runtime.tick();
 				assertThat(f.progress()).hasSize(2);
+				assertThat(f.progress().getLast().args[4]).isEqualTo(1_100L);
 				assertThat(f.progress().getLast().args[5]).isEqualTo("unavailable");
 				f.advance(10);
 				worker.visits(50);
 				f.runtime.tick();
+				assertThat(f.progress().getLast().args[4]).isEqualTo(1_150L);
+				assertThat(f.progress().getLast().args[5]).isEqualTo("unavailable");
+				f.advance(10);
+				worker.visits(50);
+				f.runtime.tick();
+				assertThat(f.progress()).hasSize(4);
+				assertThat(f.progress().getLast().args[4]).isEqualTo(1_200L);
 				assertThat(f.progress().getLast().args[5]).isEqualTo(5L);
 			}
 			worker.finished(true);
@@ -282,21 +299,83 @@ class LmdbAdjacencyBuildTelemetryTest {
 			var worker = build.worker(0);
 			worker.claim(0, 0, "spoc");
 			try (var scan = worker.operation("SCAN_BUILD")) {
-				worker.visits(120);
 				f.advance(9);
 				f.runtime.tick();
 				assertThat(f.progress()).isEmpty();
 				f.advance(3);
+				worker.visits(120);
 				f.runtime.tick();
 				assertThat(f.progress()).hasSize(1);
+				assertThat(f.progress().getFirst().args[4]).isEqualTo(120L);
 				assertThat(f.progress().getFirst().args[5]).isEqualTo(10L);
 				f.runtime.tick();
 				assertThat(f.progress()).hasSize(1);
-				worker.visits(230);
 				f.advance(23);
+				worker.visits(230);
 				f.runtime.tick();
 				assertThat(f.progress()).hasSize(2);
+				assertThat(f.progress().getLast().args[4]).isEqualTo(350L);
 				assertThat(f.progress().getLast().args[5]).isEqualTo(10L);
+			}
+			worker.finished(true);
+			build.terminal("PUBLISHED", null);
+			assertThat(f.samples).isEmpty();
+			assertThat(f.pressureReads).isZero();
+		}
+	}
+
+	@Test
+	void infoStaleCountsRequireFreshRecoveryBeforeRatesResume() {
+		try (Fixture f = new Fixture()) {
+			f.gates.info = true;
+			var build = f.start(1, 1, 0, 0, 0);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				f.advance(10);
+				worker.visits(100);
+				f.runtime.tick();
+				f.advance(10);
+				f.runtime.tick();
+				f.advance(10);
+				worker.visits(300);
+				f.runtime.tick();
+				f.advance(10);
+				worker.visits(100);
+				f.runtime.tick();
+				assertThat(f.progress()).extracting(log -> log.args[4])
+						.containsExactly(100L, 100L, 400L, 500L);
+				assertThat(f.progress()).extracting(log -> log.args[5])
+						.containsExactly(10L, "unavailable", "unavailable", 10L);
+			}
+			worker.finished(true);
+			build.terminal("PUBLISHED", null);
+			assertThat(f.samples).isEmpty();
+			assertThat(f.pressureReads).isZero();
+		}
+	}
+
+	@Test
+	void infoUnknownCountAgeRequiresFreshRecoveryBeforeRatesResume() {
+		try (Fixture f = new Fixture()) {
+			var build = f.start(1, 1, 0, 0, 0);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				worker.visits(1_000);
+				f.advance(20);
+				f.gates.info = true;
+				f.runtime.tick();
+				f.advance(10);
+				worker.visits(300);
+				f.runtime.tick();
+				f.advance(10);
+				worker.visits(100);
+				f.runtime.tick();
+				assertThat(f.progress()).extracting(log -> log.args[4])
+						.containsExactly(1_000L, 1_300L, 1_400L);
+				assertThat(f.progress()).extracting(log -> log.args[5])
+						.containsExactly("unavailable", "unavailable", 10L);
 			}
 			worker.finished(true);
 			build.terminal("PUBLISHED", null);

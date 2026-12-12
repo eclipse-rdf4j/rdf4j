@@ -17,6 +17,11 @@ configuration/admission/occupancy. It does not require JFR. Its count is source-
 discarded by coverage filtering. A statement visited in both directions contributes once to each direction. A seek past
 unvisited records does not count them. Compare rates only within compatible observations.
 
+INFO retains coherent cumulative counts even when their publication is stale or its age is unknown. In those cases
+`scanStatementsPerSecond` is `unavailable`; the first fresh endpoint establishes a baseline and only a subsequent
+compatible fresh endpoint supplies a rate. An observed INFO-disabled period breaks the baseline too. This avoids
+turning delayed batch publication into an unqualified zero followed by a throughput spike.
+
 `adjacency-build.jfc` enables the three custom events and a small set of standard CPU, GC and safepoint events.
 `adjacency-build-control.jfc` has identical ordinary JVM settings and disables all three custom events. Use that control
 when measuring the incremental cost of the custom recording. The event gates are independent:

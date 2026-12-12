@@ -76,6 +76,7 @@ final class LmdbAdjacencyBuildTelemetry {
 	private long sequence;
 	private Observation previousBuild;
 	private Observation previousInfo;
+	private boolean previousInfoFresh;
 	private long infoLastNanos;
 
 	private LmdbAdjacencyBuildTelemetry() {
@@ -107,6 +108,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		this.previousInfo = infoEnabled
 				? new Observation(-1, 0, createdNanos, coordinator.clock.epochMillis(), phase, null)
 				: null;
+		this.previousInfoFresh = infoEnabled;
 	}
 
 	static LmdbAdjacencyBuildTelemetry start(String repository, int readersConfigured) {
@@ -360,6 +362,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			infoEnabled = coordinator.infoEnabled();
 			if (!infoEnabled) {
 				previousInfo = null;
+				previousInfoFresh = false;
 			}
 			if (observed.enabled) {
 				List<LmdbAdjacencyBuildSampleEvent> events = new ArrayList<>(9);
@@ -449,13 +452,18 @@ final class LmdbAdjacencyBuildTelemetry {
 		infoLastNanos = now;
 		Observation current = observe(-1, observed);
 		Observation before = previousInfo;
+		boolean beforeFresh = previousInfoFresh;
+		long interval = before != null && current.nanos > before.nanos ? current.nanos - before.nanos : -1;
+		boolean fresh = current.countsValid && !current.unknownCountAge
+				&& (interval > 0 ? current.countAge < interval : current.countAge == 0);
+		// A coherent cumulative count remains useful even when too old to seed an interval rate.
 		previousInfo = current.countsValid ? current : null;
+		previousInfoFresh = fresh;
 		String activePlanes = activePlanes();
 		if ("SCANNING".equals(phase)) {
-			double rate = before != null && current.countsValid && current.nanos > before.nanos
-					&& current.count >= before.count
-							? (current.count - before.count) * 1_000_000_000.0 / (current.nanos - before.nanos)
-							: Double.NaN;
+			double rate = before != null && beforeFresh && fresh && interval > 0 && current.count >= before.count
+					? (current.count - before.count) * 1_000_000_000.0 / interval
+					: Double.NaN;
 			coordinator.info("LMDB adjacency build progress: repository={} buildId={} phase={} activePlanes={} "
 					+ "scannedStatements={} scanStatementsPerSecond={} readersConfigured={} readersAdmitted={} "
 					+ "readersActive={}", repository, buildId, phase, activePlanes,

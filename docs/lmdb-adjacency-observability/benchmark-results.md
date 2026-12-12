@@ -3,7 +3,7 @@
 **Revision scope:** all 45 timed constructions in this report measure implementation checkpoint
 `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`. The subsequent correctness refinement at
 `0799731d79ff50edb25a71610554dd5bc82df53f` has separate [functional and parity evidence](follow-up-review.md).
-Its short seven-arm smoke comparison is not a rerun of these overhead measurements or acceptance intervals.
+Its short seven-arm smoke comparison is not a rerun of these overhead measurements or acceptance intervals. A later INFO freshness correction has separate 166-test evidence and no new overhead measurement.
 
 **Status: all 45 measured constructions and the independent audit of all 20 recordings are complete.** All runs passed
 duration, output, event-gate and cleanup checks. The fixed five-pair disabled follow-up meets the provisional 1% target

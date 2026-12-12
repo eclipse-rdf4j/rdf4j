@@ -10,6 +10,21 @@ The instrumentation must leave query results, source visits, range scheduling, r
 
 ## Progress
 
+### Additional INFO freshness consistency review
+
+While the pushed follow-up revision `70f5dc95f3e68fe6c104f53b51e7a3f4fdb7a18a` runs in CI, a cross-check of the
+producer's INFO rate against the corrected decoder identified one remaining contract inconsistency. `emitInfo()`
+accepts coherent count endpoints without considering their publication age. A stale endpoint can produce an
+unqualified zero followed by a rate based on delayed publication; neither rate is established as source-work
+throughput. The existing cadence test also published its counts before advancing the entire observation interval,
+which unintentionally encoded the weaker freshness behavior while testing cadence and denominator arithmetic.
+
+- [x] Independently confirm the INFO freshness inconsistency against the specification and existing tests.
+- [x] Add and observe focused failing regressions: five tests, four failures before the fix; five passes afterward. INFO baseline eligibility now uses one coordinator-owned freshness flag.
+- [x] Complete the implementation review and delivery inputs: all 166 expanded tests pass; independent code and documentation review are complete. Publish the reviewed revision and bind refreshed artifact identities to it at handoff. GitHub CI is a separately reported external gate; any reported failure must be investigated before claiming release verification.
+
+No production edit precedes the failing regression. Existing source/evidence packages and logs remain intact.
+
 ### Follow-up hardening requested 12 December 2026
 
 The user requested another implementation and architecture pass after delivery of commit
@@ -170,3 +185,5 @@ with independent review ownership, test-first fixes and explicit separation from
 Follow-up evidence (2026-12-12): commit `0799731d79ff50edb25a71610554dd5bc82df53f` is pushed. All seven short comparison arms match output, physical/count metadata and zero post-teardown charges; four smoke recordings contain no excluded snapshot or data-loss events. These 33.6–88.2 ms constructions do not remeasure overhead targets. The publication example retains its binary and all five CSVs, with current decoder provenance and all nine checksums verified. Final documentation review also corrected focused capture/verify recipes to include `-DskipITs`, preventing unintended Failsafe benchmark execution. Source/patch/evidence identity is checked against the final delivered revision.
 
 Final follow-up review (2026-12-12): the corrected focused-capture recipes and all evidence qualifications were independently checked. No concrete implementation or documentation finding remains. The final commit changes documentation and derived example metadata only; Java production, tests and decoder remain identical to validated commit `0799731d79ff50edb25a71610554dd5bc82df53f`. GitHub CI remains a separately reported external gate.
+
+Additional INFO evidence (2026-12-12): the stale-publication regression showed rates `[10, 0, 30, 10]` instead of `[10, unavailable, unavailable, 10]`. Unknown-age recovery and the strengthened enablement/gap cases also failed before the fix. The same five-case selection now passes; all seventeen expanded classes pass 166 tests with zero failures/errors/skips in 13.910 seconds. Raw counts remain visible. The existing cadence fixture retains 12-second/23-second rate arithmetic and its cadence assertions, with publication moved to the actual observation endpoints. The final validated LMDB tree is `7779ea6cbd1b78c480b7629eed7dc08dfbf2f773`; no worker-side changes, clocks, allocations, locks, dependency or schema changes were introduced by this final correction. Earlier source/evidence packages and measurements remain preserved under their original identities.
