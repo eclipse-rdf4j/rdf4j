@@ -162,7 +162,7 @@ final class RowState implements LmdbNativeSlotReader {
 	NativeLmdbQuerySource.CursorCancellation cursorCancellation() {
 		if (cursorCancellation == null) {
 			// RowState is operator- and worker-confined. Capture after the attempt scope has been installed.
-			cursorCancellation = NativeLmdbQuerySource.captureCursorCancellation(cancellation);
+			cursorCancellation = NativeLmdbQuerySource.CursorCancellation.forRow(this);
 		} else {
 			cursorCancellation = cursorCancellation.forWorker();
 		}

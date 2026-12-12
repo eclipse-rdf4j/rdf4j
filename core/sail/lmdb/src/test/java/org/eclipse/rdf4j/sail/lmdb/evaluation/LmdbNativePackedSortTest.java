@@ -197,7 +197,7 @@ public class LmdbNativePackedSortTest {
 	}
 
 	@Test
-	public void reducingTopKTruncatesRunsAndFiltersAgainstTheBoundary() throws IOException {
+	public void reducingTopKDiscardsInferiorRowsWithoutSpillingWithAvailableMemory() throws IOException {
 		PackedRowComparator comparator = (left, leftOffset, right, rightOffset) -> Long.compare(
 				left[leftOffset], right[rightOffset]);
 		resetCounters();
@@ -217,9 +217,9 @@ public class LmdbNativePackedSortTest {
 
 		assertThat(rows).containsExactly(0L, 1L, 2L);
 		assertThat(NativeSortBuffer.TOP_K_CANDIDATES.get()).isEqualTo(200L);
-		assertThat(NativeSpillSort.SPILL_RUNS.get()).isEqualTo(1L);
-		assertThat(NativeSpillSort.SPILLED_ROWS.get()).isEqualTo(3L);
-		assertThat(NativeSpillSort.DELETED_RUNS.get()).isEqualTo(1L);
+		assertThat(NativeSpillSort.SPILL_RUNS.get()).isZero();
+		assertThat(NativeSpillSort.SPILLED_ROWS.get()).isZero();
+		assertThat(NativeSpillSort.DELETED_RUNS.get()).isZero();
 	}
 
 	@Test

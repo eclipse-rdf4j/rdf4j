@@ -1748,7 +1748,7 @@ final class LmdbNativeKernelEmitter {
 						.append(mods.offset)
 						.append("L, ")
 						.append(mods.limit)
-						.append("L);\n");
+						.append("L, context.groupMemoryLedger());\n");
 			}
 
 			if (telemetryEnabled()) {

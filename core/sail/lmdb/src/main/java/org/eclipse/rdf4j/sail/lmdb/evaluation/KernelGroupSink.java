@@ -62,7 +62,8 @@ public final class KernelGroupSink implements AutoCloseable {
 			store.unorderedOutput();
 		order = orderKeys == null ? null
 				: new KernelOrderSink(row.length, orderKeys, descending,
-						valueOrder ? context.hooks : null, context.cancellation, offset, limit);
+						valueOrder ? context.hooks : null, context.cancellation, offset, limit,
+						context.groupMemoryLedger());
 	}
 
 	public void add(long[] groupIds, long[] inputs, long weight) {

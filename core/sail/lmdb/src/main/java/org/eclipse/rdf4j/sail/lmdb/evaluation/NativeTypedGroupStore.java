@@ -126,8 +126,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				: preclaimed;
 		NativeExecutionContext owner = source instanceof SyntheticValueSource synthetic ? synthetic.executionContext()
 				: null;
-		this.values = allowSpill ? owner == null ? new NativeExecutionContext() : new NativeExecutionContext(owner)
-				: NativeExecutionContext.memoryOnlyRuntimeValues(owner, ledger);
+		this.values = NativeExecutionContext.operatorRuntimeValues(owner, ledger, !allowSpill);
 		this.membershipWidth = membershipWidth(specs);
 		this.tagOffset = groups.length;
 		this.membershipOffset = tagOffset + 1;
@@ -137,7 +136,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		this.weightOffset = valueOffset + 1;
 		this.width = weightOffset + 1;
 		long localBytes = NativeCountGroupStore.configuredMaxBytes();
-		this.runBytes = runBytes;
+		this.runBytes = localBytes == Long.MAX_VALUE ? Long.MAX_VALUE : runBytes;
 		// Direct input retains one encounter ordinal. Shared parallel collectors supply root/local pairs
 		// and keep the ordered event route using allowSpill=false.
 		int partialWidth = finalAggregate == null && allowSpill
@@ -259,12 +258,16 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		// At most two sorters are live. Include the wider physical output schema and fixed scratch.
 		long maxWidth = Math.max(width, 2L + 2L * (groups + (long) specs + entryBindings));
 		long overhead = 2L * NativeCountGroupStore.mergeWorkspaceBytes(IO_BYTES, maxWidth) + 4096L;
-		return Math.addExact(overhead, Math.multiplyExact(2L, runBytes));
+		return Math.addExact(overhead, Math.multiplyExact(2L, initialRunBytes(runBytes)));
+	}
+
+	private static long initialRunBytes(long runBytes) {
+		return Math.min(4096L, runBytes);
 	}
 
 	private NativeSpillSort sorter(int rowWidth, PackedRowComparator comparator, long runBytes) {
-		return new NativeSpillSort(rowWidth, rowWidth, comparator, -1, LmdbNativeAttemptMetrics.direct(), runBytes,
-				this::check, IO_BYTES, allowSpill);
+		return new NativeSpillSort(rowWidth, rowWidth, comparator, -1, LmdbNativeAttemptMetrics.direct(), this.runBytes,
+				this::check, IO_BYTES, allowSpill, ledger, initialRunBytes(runBytes));
 	}
 
 	void add(RowState row, long weight) {

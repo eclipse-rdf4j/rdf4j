@@ -46,7 +46,6 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 public final class NativeCountGroupStore implements AutoCloseable {
 	public static final String MAX_BYTES_PROPERTY = "rdf4j.lmdb.nativeGroup.maxBytes";
 	public static final String ENABLED_PROPERTY = "rdf4j.lmdb.janinoCodegen.boundedGroups";
-	private static final long DEFAULT_MAX_BYTES = 64L << 20;
 	private static final int DEFAULT_IO_BYTES = 4096;
 	private static final long[] NO_LONGS = new long[0];
 	private static final int[] NO_INTS = new int[0];
@@ -148,7 +147,7 @@ public final class NativeCountGroupStore implements AutoCloseable {
 	public static long configuredMaxBytes() {
 		String setting = System.getProperty(MAX_BYTES_PROPERTY);
 		if (setting == null)
-			return DEFAULT_MAX_BYTES;
+			return Long.MAX_VALUE;
 		try {
 			long bytes = Long.parseLong(setting);
 			if (bytes < 4096L)
@@ -350,6 +349,13 @@ public final class NativeCountGroupStore implements AutoCloseable {
 		long bytes = arenaSize(next);
 		long ceiling = residentOnly ? localBytes - arenaBytes
 				: Math.max(arenaSize(Math.max(16, 2 * needed)), localBytes / 3L);
+		if (localBytes == Long.MAX_VALUE && !residentOnly && spillAllowance == 0L
+				&& NativeExecutionContext.aggregateSpillAllowed()) {
+			long workspace = spillWorkspaceBytes(unorderedOutput ? 1L : 2L, 4096L);
+			if (bytes >= workspace && spillMemory.tryReserve(workspace)) {
+				spillAllowance = workspace;
+			}
+		}
 		if (next >= size + needed && bytes <= ceiling && grow(next, bytes))
 			return;
 		if (residentOnly) {
@@ -467,12 +473,9 @@ public final class NativeCountGroupStore implements AutoCloseable {
 		// Both sorters can merge concurrently (input merge -> first-encounter-order sorter).
 		// Each receives full rows as its key section: one input stream per reader, at most 16 readers.
 		long sorters = unorderedOutput ? 1L : 2L;
-		long overhead = ioBytes == DEFAULT_IO_BYTES
-				? sorters * (17L * ioBytes + 16L * (8L * recordWidth + 1024L)) + (128L << 10)
-				: sorters * mergeWorkspaceBytes(ioBytes, recordWidth) + 4096L;
-		long runBudget = Math.max(4096L, localBytes / 3L);
-		for (;;) {
-			long claim = Math.addExact(overhead, Math.multiplyExact(sorters, runBudget));
+		long runBudget = localBytes == Long.MAX_VALUE ? 4096L : Math.max(4096L, localBytes / 3L);
+		while (spillAllowance == 0L) {
+			long claim = spillWorkspaceBytes(sorters, runBudget);
 			if (spillMemory.tryReserve(claim)) {
 				spillAllowance = claim;
 				peakClaimed = Math.max(peakClaimed, arenaBytes + claim);
@@ -492,7 +495,8 @@ public final class NativeCountGroupStore implements AutoCloseable {
 			return 0;
 		};
 		partials = new NativeSpillSort(recordWidth, recordWidth, keys, -1,
-				LmdbNativeAttemptMetrics.direct(), runBudget, this::checkCancelled, ioBytes);
+				LmdbNativeAttemptMetrics.direct(), localBytes == Long.MAX_VALUE ? localBytes : runBudget,
+				this::checkCancelled, ioBytes, true, ledger, runBudget);
 		int outputWidth = 1 + groups + outputs;
 		if (!unorderedOutput)
 			ordered = new NativeSpillSort(outputWidth, outputWidth,
@@ -500,7 +504,15 @@ public final class NativeCountGroupStore implements AutoCloseable {
 						poll();
 						return Long.compare(a[ao], b[bo]);
 					}, -1,
-					LmdbNativeAttemptMetrics.direct(), runBudget, this::checkCancelled, ioBytes);
+					LmdbNativeAttemptMetrics.direct(), localBytes == Long.MAX_VALUE ? localBytes : runBudget,
+					this::checkCancelled, ioBytes, true, ledger, runBudget);
+	}
+
+	private long spillWorkspaceBytes(long sorters, long runBudget) {
+		long overhead = ioBytes == DEFAULT_IO_BYTES
+				? sorters * (17L * ioBytes + 16L * (8L * recordWidth + 1024L)) + (128L << 10)
+				: sorters * mergeWorkspaceBytes(ioBytes, recordWidth) + 4096L;
+		return Math.addExact(overhead, Math.multiplyExact(sorters, runBudget));
 	}
 
 	static long mergeWorkspaceBytes(int ioBytes, long recordWidth) {

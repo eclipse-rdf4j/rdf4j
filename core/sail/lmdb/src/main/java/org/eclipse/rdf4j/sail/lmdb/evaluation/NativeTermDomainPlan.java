@@ -241,14 +241,12 @@ final class NativeTermDomainPlan implements SlotPlan {
 			previousKey = new long[keyWidth];
 			evaluated = new long[slots];
 			result = new long[slots + 2];
-			NativeExecutionContext owner = row.source instanceof SyntheticValueSource synthetic
-					? synthetic.executionContext()
-					: null;
-			memory = KernelRuntime.AggregateMemory.forLedger(owner == null ? null : owner.memoryLedger(),
+			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+			memory = KernelRuntime.AggregateMemory.forLedger(ledger,
 					"term-domain-workspace");
 			long runBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 2L);
 			long workspace = Math.addExact(WORKSPACE_BYTES + 8L * (width + keyWidth + 2L * slots + 2L),
-					Math.multiplyExact(2L, runBytes));
+					2L * 4096L);
 			try {
 				projected = openProjectedInput();
 				if (projected != null) {
@@ -263,10 +261,10 @@ final class NativeTermDomainPlan implements SlotPlan {
 					throw new MemoryRefusal();
 				}
 				events = new NativeSpillSort(width, keyWidth, this::compareKeys, -1,
-						LmdbNativeAttemptMetrics.direct(), runBytes, this::poll, IO_BYTES);
+						LmdbNativeAttemptMetrics.direct(), runBytes, this::poll, IO_BYTES, true, ledger, 4096L);
 				output = new NativeSpillSort(result.length, result.length,
 						(a, ao, b, bo) -> Long.compare(a[ao], b[bo]), -1,
-						LmdbNativeAttemptMetrics.direct(), runBytes, this::poll, IO_BYTES);
+						LmdbNativeAttemptMetrics.direct(), runBytes, this::poll, IO_BYTES, true, ledger, 4096L);
 				build();
 			} catch (IOException | RuntimeException | Error failure) {
 				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));

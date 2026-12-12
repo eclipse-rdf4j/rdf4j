@@ -73,6 +73,27 @@ public class NativeCountGroupStoreTest {
 	}
 
 	@Test
+	public void defaultGroupUsesAvailableMemoryAcrossTheFormerArenaLimit() {
+		var manager = LmdbQueryMemoryManager.createForTesting(192L << 20, 192L << 20);
+		try (var ledger = manager.openQuery();
+				var store = new NativeCountGroupStore(1, new boolean[] { false }, id -> id, null, ledger)) {
+			for (int id = 0; id < 600_000; id++) {
+				store.addSingleCount(id, id, 2);
+			}
+			store.finish();
+			long[] row = new long[2];
+			for (int id = 0; id < 600_000; id++) {
+				check(store.next(row), "missing group");
+				eq((long) id, row[0]);
+				eq(2L, row[1]);
+			}
+			check(!store.next(row), "unexpected additional group");
+			eq(0L, store.spilledRecords());
+		}
+		eq(0L, manager.usedBytes());
+	}
+
+	@Test
 	public void weightedGroupsAndMultipleDistinctChannelsMatchIndependentOracle() throws Exception {
 		Set<Path> before = files();
 		Random random = new Random(0x191919);
@@ -293,6 +314,33 @@ public class NativeCountGroupStoreTest {
 			eq((1L << 20) - 64, m.usedBytes());
 		}
 		eq(0L, m.usedBytes());
+	}
+
+	@Test
+	public void defaultGroupCanCompleteAfterASiblingClaimsRemainingMemory() {
+		var manager = LmdbQueryMemoryManager.createForTesting(8L << 20, 8L << 20);
+		try (var ledger = manager.openQuery();
+				var groups = new NativeCountGroupStore(1, new boolean[] { false }, id -> id, null, ledger)) {
+			for (int id = 0; id < 12_000; id++) {
+				groups.addSingleCount(id, id, 1L);
+			}
+			try (var sibling = ledger.reserve(ledger.regularRemainingBytes(), null)) {
+				check(sibling != null, "could not simulate concurrent pressure");
+				for (int id = 12_000; id < 20_000; id++) {
+					groups.addSingleCount(id, id, 1L);
+				}
+				groups.finish();
+				long[] row = new long[2];
+				for (int id = 0; id < 20_000; id++) {
+					check(groups.next(row), "missing spilled group");
+					eq((long) id, row[0]);
+					eq(1L, row[1]);
+				}
+				check(!groups.next(row), "unexpected additional group");
+				check(groups.spilledRecords() > 0, "expected pressure to spill");
+			}
+		}
+		eq(0L, manager.usedBytes());
 	}
 
 	@Test

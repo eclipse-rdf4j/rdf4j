@@ -32,13 +32,18 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 
 	private static final String MAX_BYTES_PROPERTY = "rdf4j.lmdb.nativeSort.maxBytes";
-	private static final long DEFAULT_MAX_BYTES = 64L << 20;
 	private static final int INITIAL_ROWS = 1024;
 	private static final int MAX_MERGE_FAN_IN = 64;
 
 	private volatile RecordIterator input;
 	private final String indexName;
 	private final int[] sortComponents;
+	private static final int MIN_IO_BYTES = 512;
+	private static final int DEFAULT_IO_BYTES = 8192;
+	private final boolean ownsLedger;
+	private int mergeFanIn = 2;
+	private int ioBytes = MIN_IO_BYTES;
+	private long mergeReserved;
 	private final int maxRows;
 	private final LmdbQueryMemoryManager.QueryLedger memoryLedger;
 	private final List<Path> runs = new ArrayList<>();
@@ -69,7 +74,9 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		this.input = input;
 		this.indexName = "direct-" + fieldSequence;
 		this.sortComponents = components(fieldSequence);
-		this.memoryLedger = LmdbQueryMemoryManager.process().openQuery();
+		var queryLedger = cancellation == null ? null : cancellation.queryMemoryLedger();
+		this.ownsLedger = queryLedger == null;
+		this.memoryLedger = ownsLedger ? LmdbQueryMemoryManager.process().openQuery() : queryLedger;
 		long byteBudget = Math.min(configuredMaxBytes(), memoryLedger.maxBytes());
 		long rowCapacity = Math.max(1L, byteBudget / rowBytes());
 		this.maxRows = (int) Math.min(Integer.MAX_VALUE / 4, rowCapacity);
@@ -131,7 +138,16 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		}
 		prepared = true;
 		int initialRows = Math.min(INITIAL_ROWS, maxRows);
-		reserveInitialPrimitiveMemory(Math.multiplyExact((long) initialRows, rowBytes()));
+		while ((primitiveReservation = memoryLedger.reserve(initialRows * rowBytes(), null)) == null) {
+			if (initialRows == 1) {
+				throw new IllegalStateException("Query memory limit refused the adjacency sort buffer");
+			}
+			initialRows = Math.max(1, initialRows / 2);
+		}
+		long minimum = mergeBytes(mergeFanIn, ioBytes);
+		if (primitiveReservation.tryGrow(minimum)) {
+			mergeReserved = minimum;
+		}
 		buffer = new long[Math.multiplyExact(initialRows, 4)];
 		long[] row;
 		while ((row = input.next()) != null) {
@@ -149,10 +165,12 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		if (rows > 0) {
 			spillRun();
 		}
-		compactRuns();
+		long bufferBytes = (long) buffer.length * Long.BYTES;
 		buffer = null;
-		reserveAdditionalPrimitiveMemory(mergerPrimitiveBytes(runs.size()));
-		merger = new RunMerger(runs, sortComponents);
+		primitiveReservation.release(bufferBytes);
+		selectMergeWorkspace();
+		compactRuns();
+		merger = new RunMerger(runs, sortComponents, ioBytes);
 	}
 
 	private void append(long[] row) throws IOException {
@@ -162,26 +180,37 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		if (rows * 4 == buffer.length) {
 			int currentRows = buffer.length / 4;
 			int grownRows = (int) Math.min(maxRows, Math.max((long) currentRows + 1L, (long) currentRows * 2L));
-			long additionalBytes = Math.multiplyExact((long) grownRows - currentRows, rowBytes());
-			if (!primitiveReservation.tryGrow(additionalBytes)) {
-				spillRun();
-				System.arraycopy(row, 0, buffer, 0, 4);
-				rows = 1;
-				return;
+			while (!primitiveReservation.tryGrow((long) grownRows * rowBytes())) {
+				if (grownRows == currentRows + 1) {
+					spillRun();
+					System.arraycopy(row, 0, buffer, 0, 4);
+					rows = 1;
+					return;
+				}
+				grownRows = currentRows + (grownRows - currentRows) / 2;
 			}
 			long[] grown = new long[Math.multiplyExact(grownRows, 4)];
 			System.arraycopy(buffer, 0, grown, 0, buffer.length);
 			buffer = grown;
+			primitiveReservation.release((long) currentRows * rowBytes());
 		}
 		System.arraycopy(row, 0, buffer, rows * 4, 4);
 		rows++;
 	}
 
 	private void spillRun() throws IOException {
+		if (mergeReserved == 0L) {
+			long minimum = mergeBytes(mergeFanIn, ioBytes);
+			if (!primitiveReservation.tryGrow(minimum)) {
+				throw new IllegalStateException("Query memory limit refused adjacency sort merge state");
+			}
+			mergeReserved = minimum;
+		}
 		sortBuffer();
 		Path run = Files.createTempFile("rdf4j-lmdb-adjacency-sort-", ".bin");
 		runs.add(run);
-		try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(run)))) {
+		try (DataOutputStream out = new DataOutputStream(
+				new BufferedOutputStream(Files.newOutputStream(run), ioBytes))) {
 			writeRows(out, buffer, rows);
 		}
 		rows = 0;
@@ -189,12 +218,12 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 	}
 
 	private void compactRuns() throws IOException {
-		while (runs.size() > MAX_MERGE_FAN_IN) {
-			List<Path> compacted = new ArrayList<>((runs.size() + MAX_MERGE_FAN_IN - 1) / MAX_MERGE_FAN_IN);
+		while (runs.size() > mergeFanIn) {
+			List<Path> compacted = new ArrayList<>((runs.size() + mergeFanIn - 1) / mergeFanIn);
 			try {
-				for (int from = 0; from < runs.size(); from += MAX_MERGE_FAN_IN) {
+				for (int from = 0; from < runs.size(); from += mergeFanIn) {
 					pollCancellation();
-					int to = Math.min(runs.size(), from + MAX_MERGE_FAN_IN);
+					int to = Math.min(runs.size(), from + mergeFanIn);
 					List<Path> group = runs.subList(from, to);
 					if (group.size() == 1) {
 						compacted.add(group.getFirst());
@@ -216,14 +245,12 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 	}
 
 	private Path mergeToRun(List<Path> inputs) throws IOException {
-		long primitiveBytes = mergerPrimitiveBytes(inputs.size());
-		reserveAdditionalPrimitiveMemory(primitiveBytes);
 		Path outputRun = null;
 		try {
 			outputRun = Files.createTempFile("rdf4j-lmdb-adjacency-merge-", ".bin");
-			try (RunMerger merged = new RunMerger(inputs, sortComponents);
+			try (RunMerger merged = new RunMerger(inputs, sortComponents, ioBytes);
 					DataOutputStream out = new DataOutputStream(
-							new BufferedOutputStream(Files.newOutputStream(outputRun)))) {
+							new BufferedOutputStream(Files.newOutputStream(outputRun), ioBytes))) {
 				long[] row;
 				while ((row = merged.next()) != null) {
 					pollCancellation();
@@ -239,8 +266,6 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 				runs.add(outputRun);
 			}
 			throw failure;
-		} finally {
-			primitiveReservation.release(primitiveBytes);
 		}
 	}
 
@@ -253,16 +278,22 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		}
 	}
 
-	private void reserveInitialPrimitiveMemory(long bytes) {
-		primitiveReservation = memoryLedger.reserve(bytes, null);
-		if (primitiveReservation == null) {
-			throw new IllegalStateException("Query memory limit refused the adjacency sort buffer");
-		}
-	}
-
-	private void reserveAdditionalPrimitiveMemory(long bytes) {
-		if (bytes > 0L && !primitiveReservation.tryGrow(bytes)) {
-			throw new IllegalStateException("Query memory limit refused adjacency sort merge state");
+	private void selectMergeWorkspace() {
+		int readers = Math.min(MAX_MERGE_FAN_IN, Math.max(2, runs.size()));
+		int bufferBytes = DEFAULT_IO_BYTES;
+		while (true) {
+			long required = mergeBytes(readers, bufferBytes);
+			if (required <= mergeReserved || primitiveReservation.tryGrow(required - mergeReserved)) {
+				mergeFanIn = readers;
+				ioBytes = bufferBytes;
+				mergeReserved = required;
+				return;
+			}
+			if (bufferBytes > MIN_IO_BYTES) {
+				bufferBytes /= 2;
+			} else {
+				readers = Math.max(2, readers / 2);
+			}
 		}
 	}
 
@@ -270,8 +301,8 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		return 4L * Long.BYTES;
 	}
 
-	private static long mergerPrimitiveBytes(int runCount) {
-		return Math.multiplyExact((long) runCount, rowBytes() + Integer.BYTES);
+	private static long mergeBytes(int readers, int bufferBytes) {
+		return (readers + 1L) * bufferBytes + readers * (rowBytes() + Integer.BYTES + 256L);
 	}
 
 	private void sortBuffer() {
@@ -362,13 +393,13 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 	private static long configuredMaxBytes() {
 		String configured = System.getProperty(MAX_BYTES_PROPERTY);
 		if (configured == null || configured.isBlank()) {
-			return DEFAULT_MAX_BYTES;
+			return Long.MAX_VALUE;
 		}
 		try {
 			long bytes = Long.parseLong(configured);
-			return bytes > 0L ? bytes : DEFAULT_MAX_BYTES;
+			return bytes > 0L ? bytes : Long.MAX_VALUE;
 		} catch (NumberFormatException ignored) {
-			return DEFAULT_MAX_BYTES;
+			return Long.MAX_VALUE;
 		}
 	}
 
@@ -463,7 +494,9 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 			primitiveReservation = null;
 		}
 		try {
-			memoryLedger.close();
+			if (ownsLedger) {
+				memoryLedger.close();
+			}
 		} catch (RuntimeException | Error closeFailure) {
 			failure = suppress(failure, closeFailure);
 		}
@@ -490,7 +523,7 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		private int pending = -1;
 		private boolean closed;
 
-		private RunMerger(List<Path> runs, int[] sortComponents) throws IOException {
+		private RunMerger(List<Path> runs, int[] sortComponents, int ioBytes) throws IOException {
 			this.inputs = new DataInputStream[runs.size()];
 			this.heads = new long[Math.multiplyExact(runs.size(), 4)];
 			this.heap = new int[runs.size()];
@@ -498,7 +531,7 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 			try {
 				for (int ordinal = 0; ordinal < runs.size(); ordinal++) {
 					DataInputStream input = new DataInputStream(new BufferedInputStream(
-							Files.newInputStream(runs.get(ordinal))));
+							Files.newInputStream(runs.get(ordinal)), ioBytes));
 					inputs[ordinal] = input;
 					if (readHead(ordinal)) {
 						heap[heapSize] = ordinal;

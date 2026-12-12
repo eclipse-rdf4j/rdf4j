@@ -48,6 +48,13 @@ final class NativeAggregateCostQuotes {
 	private final StringBuilder telemetry;
 	private final List<SnapshotRow> snapshotRows;
 
+	private long groupWorkspaceEstimate(int simultaneousArenas) {
+		var manager = LmdbNativeHashJoin.queryMemory();
+		var ledger = row.memoryScope.ledger(manager);
+		long available = Math.min(ledger.regularRemainingBytes(), manager.maxBytes() - manager.usedBytes());
+		return Math.max(4096L, Math.min(available, NativeCountGroupStore.configuredMaxBytes()) / simultaneousArenas);
+	}
+
 	private record SnapshotRow(String strategy, NativePhysicalWorkQuote physical, NativePhysicalWorkQuote estimate,
 			String representation) {
 	}
@@ -292,7 +299,7 @@ final class NativeAggregateCostQuotes {
 			if (!projectedDomain) {
 				double comparisons = sortComparisons(rows);
 				double maximumComparisons = upperSortComparisons(description.highRows);
-				long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 2L);
+				long arenaBytes = groupWorkspaceEstimate(2);
 				double runs = Math.max(1D,
 						Math.ceil(LmdbNativeCostVector.upperMultiply(description.highRows, recordBytes) / arenaBytes));
 				// Two bounded sorts restore exact membership and encounter order. External runs add merge passes.
@@ -338,7 +345,7 @@ final class NativeAggregateCostQuotes {
 				}
 			}
 			eventWidth += membershipWidth;
-			long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 3L);
+			long arenaBytes = groupWorkspaceEstimate(3);
 			double runs = Math.max(1D, Math.ceil(LmdbNativeCostVector.upperMultiply(maximumEventsHigh,
 					8D * eventWidth) / arenaBytes));
 			double passes = Math.ceil(Math.log(runs) / Math.log(2D));
@@ -362,7 +369,7 @@ final class NativeAggregateCostQuotes {
 					? Math.min(description.highRows, producerWork.retainedRows())
 					: description.highRows;
 			double maximumComparisons = upperSortComparisons(maximumRetained);
-			long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes());
+			long arenaBytes = groupWorkspaceEstimate(1);
 			double runs = Math.max(1D, Math.ceil(multiply(retainedRows, recordBytes) / arenaBytes));
 			double maximumRuns = Math.max(1D,
 					Math.ceil(LmdbNativeCostVector.upperMultiply(maximumRetained, recordBytes) / arenaBytes));
@@ -446,7 +453,7 @@ final class NativeAggregateCostQuotes {
 		long entryBytes = 8L * (2L * owner.groupSlots.length + 4L + lanes);
 		double rows = multiply(input.rows, 1D + memberships);
 		double maximum = LmdbNativeCostVector.upperMultiply(input.highRows, 1D + memberships);
-		long arena = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 3L);
+		long arena = groupWorkspaceEstimate(3);
 		double runs = Math.max(1D, Math.ceil(multiply(rows, entryBytes) / arena));
 		double maxRuns = Math.max(1D,
 				Math.ceil(LmdbNativeCostVector.upperMultiply(maximum, entryBytes) / arena));

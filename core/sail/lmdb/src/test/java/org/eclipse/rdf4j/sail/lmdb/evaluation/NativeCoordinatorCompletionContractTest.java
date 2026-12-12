@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -46,6 +47,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
@@ -338,6 +340,141 @@ class NativeCoordinatorCompletionContractTest {
 			} finally {
 				context.close();
 			}
+		}
+	}
+
+	@Test
+	void concatUsesTheLedgerBeforeOpeningASpillFile() throws Exception {
+		Path temp = Path.of(System.getProperty("java.io.tmpdir"));
+		try (Owner owner = new Owner(); var ledger = owner.memory.openQuery()) {
+			AggContext context = new AggContext(owner.source, true);
+			try (NativeBoundedConcat concat = new NativeBoundedConcat(context,
+					AggregateSpec.groupConcat("text", 1, false, "|"), owner.token(), ledger)) {
+				List<Path> before;
+				try (var files = Files.list(temp)) {
+					before = files.filter(path -> path.getFileName().toString().startsWith("rdf4j-lmdb-concat-"))
+							.toList();
+				}
+				for (int index = 0; index < 2048; index++) {
+					concat.add(1L, 2L);
+				}
+				assertThat(concat.materialize()).isEqualTo(String.join("|", Collections.nCopies(4096, "1")));
+				try (var files = Files.list(temp)) {
+					assertThat(files.filter(path -> path.getFileName().toString().startsWith("rdf4j-lmdb-concat-")))
+							.containsExactlyInAnyOrderElementsOf(before);
+				}
+			} finally {
+				context.close();
+			}
+		}
+	}
+
+	@Test
+	void concatCanReleaseItsInputsToAdmitTheFinalString() {
+		try (Owner owner = new Owner(); var ledger = owner.memory.openQuery()) {
+			AggContext context = new AggContext(owner.source, true);
+			try (NativeBoundedConcat concat = new NativeBoundedConcat(context,
+					AggregateSpec.groupConcat("text", 1, false, "|"), owner.token(), ledger)) {
+				for (int i = 0; i < 2048; i++) {
+					concat.add(1L, 1L);
+				}
+				try (var pressure = ledger.reserve(ledger.regularRemainingBytes() - 1024L, null)) {
+					assertThat(pressure).isNotNull();
+					assertThat(concat.materialize()).isEqualTo(String.join("|", Collections.nCopies(2048, "1")));
+				}
+			} finally {
+				context.close();
+			}
+		}
+	}
+
+	@Test
+	void rawRowCursorsUseTheirQueryLedger() {
+		try (Owner owner = new Owner()) {
+			RowState row = new RowState(owner.dictionary, owner.layout, EmptyBindingSet.getInstance());
+			try {
+				assertThat(row.cursorCancellation().queryMemoryLedger()).isSameAs(row.memoryScope.ledger(owner.memory));
+			} finally {
+				row.memoryScope.close();
+			}
+		}
+	}
+
+	@Test
+	void typedAggregateChargesGeneratedTermsToItsRawSourceQuery() throws Exception {
+		try (Owner owner = new Owner()) {
+			RowState row = new RowState(owner.dictionary, owner.layout, EmptyBindingSet.getInstance());
+			AggContext context = new AggContext(owner.dictionary, true);
+			try (var store = new NativeTypedGroupStore(new int[] { 0 },
+					new AggregateSpec[] { AggregateSpec.slot("sum", 1, true, AggKind.SUM) }, context, row)) {
+				store.beginExchangedGroup(new long[] { 1L }, 0L, 0L);
+				store.addExchangedSummary(0, SimpleValueFactory.getInstance().createLiteral(42), 1L, false);
+				assertThat(row.memoryScope.ledger(owner.memory).usedBytes()).isEqualTo(owner.memory.usedBytes());
+			} finally {
+				context.close();
+				row.memoryScope.close();
+			}
+		}
+	}
+
+	@Test
+	void smallTypedGroupStartsWithOnlyItsActualWorkspace() {
+		try (Owner owner = new Owner();
+				var other = owner.memory.openQuery();
+				var busy = other.reserve(60L << 20, null)) {
+			AggContext context = new AggContext(owner.source, true);
+			try (var store = new NativeTypedGroupStore(new int[] { 0 },
+					new AggregateSpec[] { AggregateSpec.slot("sum", 1, true, AggKind.SUM) }, context, owner.row)) {
+				assertThat(busy).isNotNull();
+				owner.row.slots[0] = owner.row.slots[1] = 1L;
+				store.add(owner.row, 1L);
+			} finally {
+				context.close();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void siblingSortsShareMemoryAndReleaseItAfterStableMerging(boolean crowded) throws Exception {
+		long budget = 2L << 20;
+		var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		try (var ledger = manager.openQuery(); var other = ledger.reserve(crowded ? budget - (48L << 10) : 1L, null)) {
+			try (var sort = new NativeSpillSort(2, 1, (a, ao, b, bo) -> Long.compare(a[ao], b[bo]), -1,
+					LmdbNativeAttemptMetrics.direct(), Long.MAX_VALUE, null, 512, true, ledger, 0L)) {
+				long[] row = new long[2];
+				for (int id = 0; id < 16_384; id++) {
+					row[0] = id % 16;
+					row[1] = id;
+					sort.add(row, id);
+				}
+				try (var sorted = sort.sortedRows()) {
+					for (int key = 0; key < 16; key++) {
+						for (int id = key; id < 16_384; id += 16) {
+							assertThat(sorted.next(row)).isTrue();
+							assertThat(row[0]).isEqualTo(key);
+							assertThat(row[1]).isEqualTo(id);
+						}
+					}
+					assertThat(sorted.next(row)).isFalse();
+				}
+				assertThat(sort.spilledRows > 0L).isEqualTo(crowded);
+			}
+			assertThat(ledger.usedBytes()).isEqualTo(other.bytes());
+		}
+		assertThat(manager.usedBytes()).isZero();
+	}
+
+	@Test
+	void runtimeValuesCanClaimTheFullSharedQueryAllowance() {
+		long available = 768L << 20;
+		var manager = LmdbQueryMemoryManager.createForTesting(available, available);
+		try (var ledger = manager.openQuery()) {
+			var budget = NativeRuntimeValueTable.Budget.configured(ledger);
+			assertThat(budget.tryReserve(available)).isTrue();
+			assertThat(budget.tryReserve(1)).isFalse();
+			budget.release(available);
+			assertThat(ledger.usedBytes()).isZero();
 		}
 	}
 

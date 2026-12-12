@@ -12,8 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.Test;
 
 class LmdbDirectAdjacencySpillSortIteratorTest {
@@ -38,6 +41,24 @@ class LmdbDirectAdjacencySpillSortIteratorTest {
 				System.setProperty(property, previous);
 			}
 		}
+	}
+
+	@Test
+	void sortingOnAQueryCursorBorrowsAndReleasesOnlyItsOwnReservation() {
+		var manager = LmdbQueryMemoryManager.createForTesting(2L << 20, 1L << 20);
+		try (var ledger = manager.openQuery(); var sibling = ledger.reserve(80L << 10, null)) {
+			var cursor = mock(CursorCancellation.class);
+			when(cursor.forWorker()).thenReturn(cursor);
+			when(cursor.queryMemoryLedger()).thenReturn(ledger);
+			try (RecordIterator sorted = new LmdbDirectAdjacencySpillSortIterator(rows(256), StatementOrder.C,
+					cursor)) {
+				assertThat(sorted.next()).isNotNull();
+				assertThat(ledger.usedBytes()).isGreaterThan(sibling.bytes());
+			}
+			assertThat(ledger.usedBytes()).isEqualTo(sibling.bytes());
+			assertThat(sibling.tryGrow(1L)).isTrue();
+		}
+		assertThat(manager.usedBytes()).isZero();
 	}
 
 	private static RecordIterator rows(int count) {

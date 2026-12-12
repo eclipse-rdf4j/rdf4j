@@ -1499,7 +1499,7 @@ final class LmdbNativeParallelKernelAggregate {
 			this.hooks = hooks;
 			this.cancellationPoll = () -> checkCoordinator(row, emitter);
 			int partitionCount = aggregate.groupCols.length == 0 ? 1 : Integer.highestOneBit(workers - 1) << 1;
-			partitionBytes = localBytes / partitionCount;
+			partitionBytes = localBytes == Long.MAX_VALUE ? Long.MAX_VALUE : localBytes / partitionCount;
 			PartialMemory memory = PartialMemory.open(row.memoryScope, 0L);
 			try {
 				memory.reserveExchange(workers);
@@ -2639,15 +2639,13 @@ final class LmdbNativeParallelKernelAggregate {
 
 		PackedGroupRank(OutputMods mods, int stride, LmdbNativeKernelHooks hooks, NativeGroupIteration emitter,
 				PartialMemory memory, boolean rangeOrdinals) {
-			long capacity = NativeSliceMath.limitPlusOffset(mods.limit, mods.offset);
-			memory.reserve(KernelOrderSink.boundedWorkspace(stride, capacity));
 			memory.reserveArray(stride, Long.BYTES);
 			this.scratch = new long[stride];
 			this.hooks = hooks;
 			this.emitter = emitter;
 			this.sink = new KernelOrderSink(stride, mods.orderKeys, mods.descending, mods.valueOrder ? hooks : null,
 					LmdbNativeProbeDeadline.currentKernelCancellation(emitter.cancellation), mods.offset, mods.limit,
-					rangeOrdinals);
+					rangeOrdinals, memory.ledger);
 			this.sort = rangeOrdinals ? NativeExecutionPhaseEvent.startDetached("sort", emitter.cancellation)
 					: NativeExecutionPhaseEvent.start("sort", emitter.cancellation);
 			this.phase = rangeOrdinals
@@ -4290,12 +4288,15 @@ final class LmdbNativeParallelKernelAggregate {
 		private static final long OWNER_OBJECT_BYTES = 64L;
 		private static final long PARTIAL_OBJECT_BYTES = 128L;
 		private final LmdbQueryMemoryManager.Reservation reservation;
+		private final LmdbQueryMemoryManager.QueryLedger ledger;
 		private final long localBytes;
 		private int mapCapacity;
 		private int groupCount;
 		private boolean closed;
 
-		private PartialMemory(LmdbQueryMemoryManager.Reservation reservation, long localBytes) {
+		private PartialMemory(LmdbQueryMemoryManager.QueryLedger ledger, LmdbQueryMemoryManager.Reservation reservation,
+				long localBytes) {
+			this.ledger = ledger;
 			this.reservation = reservation;
 			this.localBytes = localBytes;
 		}
@@ -4314,7 +4315,7 @@ final class LmdbNativeParallelKernelAggregate {
 			if (reservation == null) {
 				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-budget");
 			}
-			return new PartialMemory(reservation, localBytes);
+			return new PartialMemory(ledger, reservation, localBytes);
 		}
 
 		long bytes() {

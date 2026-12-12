@@ -1060,18 +1060,23 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					return ranked;
 				}
 			}
-			return NativeTopKBuffer.fitsMemoBudget(sortLayout.liveToPlan.length, (int) topK)
-					? evaluateBudgetedTopK(row, values, comparator, (int) topK, emitCap, sortMetrics, parallelInput)
-					: evaluateReducingTopK(row, values, comparator, (int) topK, emitCap, sortMetrics, parallelInput);
+			if (NativeTopKBuffer.fitsMemoBudget(sortLayout.liveToPlan.length, (int) topK)) {
+				var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+				try (var memory = KernelRuntime.AggregateMemory.forLedger(ledger, "sort-top-k")) {
+					if (memory.tryReserve(topK * KernelOrderSink.topKBytesPerRow(sortLayout.liveToPlan.length))) {
+						return evaluateBudgetedTopK(row, values, comparator, (int) topK, emitCap, sortMetrics,
+								parallelInput);
+					}
+				}
+			}
+			return evaluateReducingTopK(row, values, comparator, (int) topK, emitCap, sortMetrics, parallelInput);
 		}
 
 		LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch",
 				LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT, "The complete input must be sorted");
 		LmdbNativeExplain.recordExecutionPath(originalExpr, LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT);
 		LmdbNativeAttemptMetrics sortMetrics = explainSortMetrics();
-		try (NativeSpillSort snapshots = sortMetrics == null
-				? new NativeSpillSort(sortLayout.liveToPlan.length, sortLayout.keyWidth, comparator)
-				: new NativeSpillSort(sortLayout.liveToPlan.length, sortLayout.keyWidth, comparator, sortMetrics)) {
+		try (NativeSpillSort snapshots = querySort(row, sortLayout.liveToPlan.length, comparator, -1, sortMetrics)) {
 			snapshots.cancellationPoll(row.cancellation::check);
 			long ordinal = 0L;
 			long[] packed = new long[sortLayout.liveToPlan.length];
@@ -1155,7 +1160,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					continue;
 				}
 				long key = row.slots[orderSlots[0]];
-				try (var run = new NativeSpillSort(packed.length, sortLayout.keyWidth, comparator)) {
+				try (var run = querySort(row, packed.length, comparator, -1, null)) {
 					run.cancellationPoll(row.cancellation::check);
 					long ordinal = 0L;
 					do {
@@ -1256,12 +1261,19 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 	}
 
+	private NativeSpillSort querySort(RowState row, int width, PackedRowComparator comparator, int retainRows,
+			LmdbNativeAttemptMetrics metrics) {
+		return new NativeSpillSort(width, sortLayout.keyWidth, comparator, retainRows,
+				metrics == null ? LmdbNativeAttemptMetrics.direct() : metrics, NativeSpillSort.configuredMaxBytes(),
+				row.cancellation::check, 4096, true, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), 0L);
+	}
+
 	private List<BindingSet> evaluateReducingTopK(RowState row, AggContext values, PackedRowComparator comparator,
 			int topK, long emitCap, LmdbNativeAttemptMetrics sortMetrics, boolean parallelInput) {
 		LmdbNativeAttemptMetrics metrics = sortMetrics == null ? LmdbNativeAttemptMetrics.direct() : sortMetrics;
 		NativeDistinctTracker topKDistinct = distinct ? new NativeDistinctTracker(sourceSlots, row.keyAuthority())
 				: null;
-		try (NativeSpillSort snapshots = new NativeSpillSort(sortLayout.liveToPlan.length, sortLayout.keyWidth,
+		try (NativeSpillSort snapshots = querySort(row, sortLayout.liveToPlan.length,
 				comparator, topK, metrics)) {
 			snapshots.cancellationPoll(row.cancellation::check);
 			long[] packed = new long[sortLayout.liveToPlan.length];

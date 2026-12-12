@@ -471,7 +471,7 @@ final class NativeExecutionContext implements AutoCloseable {
 	private NativeExecutionContext(QueryExecutionPolicy policy, boolean memoryOnlyRuntimeValues,
 			LmdbQueryMemoryManager.QueryLedger runtimeValueLedger) {
 		this.queryScopeOwner = this;
-		this.cancellation = new NativeCancellationToken();
+		this.cancellation = new NativeCancellationToken(null, memoryScope);
 		this.queryFrameOwner = this;
 		this.termOwner = this;
 		this.queryExecutionPolicy = policy;
@@ -498,9 +498,14 @@ final class NativeExecutionContext implements AutoCloseable {
 	/** Creates an independent ID space for an operator that declines if its catalog needs to spill. */
 	static NativeExecutionContext memoryOnlyRuntimeValues(NativeExecutionContext parent,
 			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return operatorRuntimeValues(parent, ledger, true);
+	}
+
+	static NativeExecutionContext operatorRuntimeValues(NativeExecutionContext parent,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean memoryOnly) {
 		return parent == null
-				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, true, Objects.requireNonNull(ledger))
-				: new NativeExecutionContext(parent, true);
+				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, memoryOnly, Objects.requireNonNull(ledger))
+				: new NativeExecutionContext(parent, memoryOnly);
 	}
 
 	NativeCancellationToken cancellation() {
