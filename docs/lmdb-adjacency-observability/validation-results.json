@@ -90,7 +90,8 @@
           "skipped": 0,
           "seconds": 0.037
         }
-      ]
+      ],
+      "revision": "68799c9526893999a6b97cd6bbd8477039ed4da8"
     },
     {
       "tree": "instrumented",
@@ -227,19 +228,167 @@
           "skipped": 0,
           "seconds": 1.6
         }
+      ],
+      "revision": "5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf"
+    },
+    {
+      "tree": "instrumented_followup",
+      "revision": "0799731d79ff50edb25a71610554dd5bc82df53f",
+      "tests": 164,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "classes": [
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierBuildObservationTest",
+          "tests": 14,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.492
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierBuildUnavailableTest",
+          "tests": 3,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.628
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierModelTest",
+          "tests": 12,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 3.365
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.AdjacencyApplierShutdownTest",
+          "tests": 1,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.072
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildInvalidationTest",
+          "tests": 2,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.045
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildJfrTest",
+          "tests": 6,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.152
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildPressureSamplerTest",
+          "tests": 18,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.117
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildScanObservationTest",
+          "tests": 13,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 1.103
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildStoreJfrTest",
+          "tests": 1,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.916
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTelemetryConcurrencyTest",
+          "tests": 2,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.036
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTelemetryTest",
+          "tests": 23,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.111
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTxnFamilyTest",
+          "tests": 6,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.098
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccountTest",
+          "tests": 19,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.049
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyWeightedRangePlanTest",
+          "tests": 3,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 0.885
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyBuildInterleavingTest",
+          "tests": 20,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 2.429
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbPagedCsfParallelBaseBuilderTest",
+          "tests": 10,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 1.476
+        },
+        {
+          "testClass": "org.eclipse.rdf4j.sail.lmdb.LmdbPagedCsfStreamingBuildTest",
+          "tests": 11,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0,
+          "seconds": 1.655
+        }
       ]
     }
   ],
   "decoder": {
-    "tests": 10,
+    "tests": 14,
     "failures": 0,
     "result": "OK",
-    "sourceSha256": "e8135a7ca9966f744813054c656b7845d03024d841edfc9f996dd2348262e841"
+    "sourceSha256": "b2aabde180ce61344f96f8b6d84bb8412313ee3d0d35e58ac4c5d5dad21504cf",
+    "revision": "0799731d79ff50edb25a71610554dd5bc82df53f"
   },
   "implementationCommit": "5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf",
-  "validationStatus": "implementation_and_scoped_evidence_review_complete",
-  "finalDeliveryStatus": "artifact_identity_verified_and_prepared_for_final_branch_handoff",
-  "productionAndJavaBenchmarkSourceUnchangedSinceImplementationCommit": true,
+  "validationStatus": "followup_correctness_and_independent_review_complete",
+  "finalDeliveryStatus": "final_source_patch_and_evidence_identity_checks_recorded_with_delivery_artifacts",
+  "productionAndJavaBenchmarkSourceUnchangedSinceImplementationCommit": false,
   "buildAndTooling": {
     "lmdbModuleAndRequiredDependencyReactor": "passed",
     "fullRepositoryQuickInstall": {
@@ -253,10 +402,20 @@
       "status": "unavailable_in_this_runtime",
       "reason": "Process/attach visibility prevented connecting to the target socket."
     },
-    "startupAndRecordingApiWorkflows": "exercised"
+    "startupAndRecordingApiWorkflows": "exercised",
+    "broaderIntegrationVerification": {
+      "status": "inconclusive_fork_killed",
+      "test": "org.eclipse.rdf4j.sail.lmdb.benchmark.LmdbPharmaNativeRegressionInvestigationIT",
+      "exitCode": 137,
+      "forkMaxHeap": "8G",
+      "confirmedOomKill": false,
+      "failurePhaseKnown": false,
+      "assertionBasedRegressionIdentified": false,
+      "explanation": "A focused verify omitted skipITs and unintentionally ran the broader integration suite after all eight intended unit cases passed. Expanded unit verification separately passed with skipITs."
+    }
   },
   "performance": {
-    "status": "targets_met_with_documented_statistical_and_platform_scope",
+    "status": "historical_measured_checkpoint_targets_met_with_documented_statistical_and_platform_scope",
     "initialMeasuredBuilds": 35,
     "additionalMeasuredBuilds": 10,
     "totalMeasuredBuilds": 45,
@@ -407,7 +566,9 @@
       "benchmark-manifest.json",
       "benchmark-disabled-followup.json",
       "benchmark-disabled-followup-runs.csv"
-    ]
+    ],
+    "measuredImplementationCommit": "5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf",
+    "followupRevisionRemeasured": false
   },
   "recordingAudit": {
     "allPassed": true,
@@ -482,7 +643,9 @@
     "terminalSourceVisits": 8192,
     "functionalEvidenceOnly": true,
     "testOrJvmWallTimeIsSeparate": true,
-    "evidence": "examples/store-publication/README.md"
+    "evidence": "examples/store-publication/README.md",
+    "refreshedDecoderSourceSha256": "b2aabde180ce61344f96f8b6d84bb8412313ee3d0d35e58ac4c5d5dad21504cf",
+    "refreshedCsvBytesUnchanged": true
   },
   "finalReview": {
     "status": "no_unresolved_implementation_findings_under_documented_scope",
@@ -500,8 +663,12 @@
       "implementation_and_cleanup",
       "preserved_commands_and_parity",
       "independent_paired_statistics",
-      "all_twenty_acceptance_recordings"
-    ]
+      "all_twenty_acceptance_recordings",
+      "followup_telemetry_concurrency",
+      "followup_lifecycle_scanner_ownership",
+      "followup_pressure_decoder_correctness"
+    ],
+    "latestValidatedCommit": "0799731d79ff50edb25a71610554dd5bc82df53f"
   },
   "postMergeOperationalWork": {
     "blocksImplementationCompletion": false,
@@ -525,6 +692,54 @@
       "recordings": 20,
       "allFileSha256Passed": true,
       "zipCrcPassed": true
-    }
+    },
+    "revision": "2581837fb7fa40dba3f3dfd64fc0382a38f56c0e",
+    "scope": "original_delivery_preserved_unchanged; followup_verification_is_packaged_with_the_new_artifacts"
+  },
+  "latestValidatedCommit": "0799731d79ff50edb25a71610554dd5bc82df53f",
+  "javaBenchmarkSourceUnchangedSinceImplementationCommit": true,
+  "followupRegressionEvidence": {
+    "reviewBase": "2581837fb7fa40dba3f3dfd64fc0382a38f56c0e",
+    "focusedJavaBefore": {
+      "tests": 8,
+      "failures": 8,
+      "errors": 0,
+      "skipped": 0
+    },
+    "focusedJavaAfter": {
+      "tests": 8,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "focusedDecoderBefore": {
+      "tests": 4,
+      "failures": 4
+    },
+    "focusedJavaIncludedInExpandedSelection": true,
+    "report": "follow-up-review.md",
+    "reviewFindingsFixed": 6
+  },
+  "followupSmoke": {
+    "revision": "0799731d79ff50edb25a71610554dd5bc82df53f",
+    "arms": 7,
+    "statements": 10000,
+    "workers": 1,
+    "projection": "all",
+    "outputAndCleanupParity": true,
+    "eventGateChecksPassed": true,
+    "acceptanceProtocolComplete": false,
+    "longRunEventPresenceRequired": false,
+    "canonicalOutputSha256": "a2a26d8c4c9e047a42afae28a2caf4feff26d301aaaeb827d4e3d3afb78eabf3",
+    "buildSourceVisits": 20000,
+    "releasedAccountBytesEveryRun": 0,
+    "minimumElapsedNanos": 33597898,
+    "maximumElapsedNanos": 88224555,
+    "overheadAcceptanceMeasurement": false
+  },
+  "followupDeliveryVerification": {
+    "procedure": "Verify each raw tracked Git blob in the complete source ZIP; apply full and incremental binary patches in isolated temporary indexes and compare resulting trees to the delivered revision.",
+    "record": "source-verification.json in the follow-up deliverables",
+    "originalArtifactsPreserved": true
   }
 }

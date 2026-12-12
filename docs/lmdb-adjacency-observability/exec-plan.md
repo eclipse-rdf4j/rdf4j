@@ -20,7 +20,7 @@ validated separately and must not silently inherit a fresh performance claim.
 - [x] Independently review implementation and diagnostic boundaries.
 - [x] Reproduce and fix confirmed review findings: eight focused Java failures and four decoder failures were observed before their production fixes.
 - [x] Verify affected contracts and architectural simplifications: all 164 Java tests and fourteen decoder tests pass; independent reviewers found no additional defect in the final changes.
-- [ ] [in_progress] Review, commit, push, and refresh deliverables.
+- [x] Review and finalize the implementation and documentation; publish the reviewed commits and verify refreshed delivery artifacts against the final revision. The handoff records the exact remote and archive identities.
 
 Three independent reviews cover telemetry/coordinator concurrency, lifecycle/scanner ownership, and Linux
 pressure/decoder correctness. The primary contributor owns builds, git operations, the living plan and
@@ -132,9 +132,9 @@ Run all Maven commands from the repository root with Java 25 on PATH and a check
 
 For subsequent module installs use `-pl core/sail/lmdb -am -Pquick install` with tests skipped. Do not use `-am` or `-q` when running tests. Focused validation uses:
 
-    mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -Dtest=LmdbAdjacencyBuildTelemetryTest,LmdbAdjacencyBuildPressureSamplerTest verify
+    mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -DskipITs -pl core/sail/lmdb -Dtest=LmdbAdjacencyBuildTelemetryTest,LmdbAdjacencyBuildPressureSamplerTest verify
 
-Exact selections and completed results are retained in [validation-results.json](validation-results.json). Java copyright/Codex-signature checks with `scripts/checkCopyrightPresent.sh` and project formatting have passed for the unchanged implementation source. Stage only the intended source/docs/tests and delivery evidence. Commit messages and branch names use `GH-0000` because no issue number was supplied. Push normal fast-forward commits to `origin`; never force-push.
+Exact selections and completed results are retained in [validation-results.json](validation-results.json). Java copyright/Codex-signature checks with `scripts/checkCopyrightPresent.sh` and project formatting have passed for follow-up implementation `0799731d79ff50edb25a71610554dd5bc82df53f`. Stage only the intended source/docs/tests and delivery evidence. Commit messages and branch names use `GH-0000` because no issue number was supplied. Push normal fast-forward commits to `origin`; never force-push.
 
 Completed baseline dependency installation:
 
@@ -156,7 +156,7 @@ Branch: `GH-0000-lmdb-adjacency-build-observability` on `HASMAC-AS/rdf4j`.
 
 Exact base: `68799c9526893999a6b97cd6bbd8477039ed4da8`.
 
-Reviewed design: specification revision 2, originally reviewed against `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`. The copied files preserve their review provenance; this ExecPlan records subsequent implementation status.
+Reviewed design: specification revision 3 clarifies the follow-up observation contracts; revision 2 was originally reviewed against `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`. The copied files preserve their review provenance; this ExecPlan records subsequent implementation status.
 
 ## Interfaces and Dependencies
 
@@ -166,3 +166,7 @@ Revision note (2026-12-12): created at implementation start to establish the act
 
 Revision note (2026-12-12, follow-up): reopened for the user's additional bug-fixing and architecture review,
 with independent review ownership, test-first fixes and explicit separation from the earlier benchmark evidence.
+
+Follow-up evidence (2026-12-12): commit `0799731d79ff50edb25a71610554dd5bc82df53f` is pushed. All seven short comparison arms match output, physical/count metadata and zero post-teardown charges; four smoke recordings contain no excluded snapshot or data-loss events. These 33.6–88.2 ms constructions do not remeasure overhead targets. The publication example retains its binary and all five CSVs, with current decoder provenance and all nine checksums verified. Final documentation review also corrected focused capture/verify recipes to include `-DskipITs`, preventing unintended Failsafe benchmark execution. Source/patch/evidence identity is checked against the final delivered revision.
+
+Final follow-up review (2026-12-12): the corrected focused-capture recipes and all evidence qualifications were independently checked. No concrete implementation or documentation finding remains. The final commit changes documentation and derived example metadata only; Java production, tests and decoder remain identical to validated commit `0799731d79ff50edb25a71610554dd5bc82df53f`. GitHub CI remains a separately reported external gate.

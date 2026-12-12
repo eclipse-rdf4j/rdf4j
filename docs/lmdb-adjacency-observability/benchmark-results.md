@@ -1,5 +1,10 @@
 # Adjacency build observability benchmark results
 
+**Revision scope:** all 45 timed constructions in this report measure implementation checkpoint
+`5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`. The subsequent correctness refinement at
+`0799731d79ff50edb25a71610554dd5bc82df53f` has separate [functional and parity evidence](follow-up-review.md).
+Its short seven-arm smoke comparison is not a rerun of these overhead measurements or acceptance intervals.
+
 **Status: all 45 measured constructions and the independent audit of all 20 recordings are complete.** All runs passed
 duration, output, event-gate and cleanup checks. The fixed five-pair disabled follow-up meets the provisional 1% target
 under the paired interval model; INFO and complete custom diagnostics meet their 2% and 5% targets in the initial series.
@@ -236,8 +241,11 @@ the containing allocation windows described above.
 
 ## Reproduction
 
-Complete the repository's LMDB/dependency build and relevant verification in separate original and current checkouts
-before starting measurements. Keep both compiled production classpaths unchanged for the whole series. Write each
+To reproduce this historical series, build and verify separate checkouts pinned to original revision
+`68799c9526893999a6b97cd6bbd8477039ed4da8` and measured revision `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`.
+For a new experiment, use the actual tested revisions and a new output directory. The `--current-revision` argument
+records provenance; it does not select or rebuild the production classpath. Keep both compiled production classpaths
+unchanged for the whole series. Write each
 checkout's `java.class.path` value from a passing `core/sail/lmdb/target/surefire-reports/TEST-*.xml` into a separate file.
 Those classpaths include the compiled module classes, test dependencies and matching native LMDB library.
 
@@ -511,7 +519,7 @@ LMDB-file I/O or memory consumption. Missing visibility, baseline/reset interval
 must remain explicit in the final interpretation. No controlled cold/pressured experiment or causal explanation of the
 original paging complaint is claimed by this series.
 
-**Final conclusion:** the implementation meets the provisional disabled, INFO and complete-custom-event overhead
+**Conclusion for measured revision `5341f49`:** that implementation meets the provisional disabled, INFO and complete-custom-event overhead
 targets under the declared paired model for this warmed 75M-statement, one-reader, all-plane construction workload.
 Correctness, event gates and teardown passed in every measured run, and the independent recording audit found no
 integrity issue. Cgroup acquisition cost, multi-reader overhead, first-use initialization cost, cold/pressured behavior

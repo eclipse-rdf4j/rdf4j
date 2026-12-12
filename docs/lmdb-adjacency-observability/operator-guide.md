@@ -261,7 +261,7 @@ store-publication measurement. `LmdbAdjacencyBuildStoreJfrTest` separately exerc
 After the repository's required quick reactor install, retain that integration test's real publication capture with:
 
 ```bash
-mvn -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb \
+mvn -o -Dmaven.repo.local=.m2_repo -DskipITs -pl core/sail/lmdb \
   -Dtest=LmdbAdjacencyBuildStoreJfrTest \
   -Drdf4j.lmdb.adjacency.observability.capture="$capture_dir/store-publication.jfr" verify
 java scripts/AdjacencyBuildJfr.java "$capture_dir/store-publication.jfr" "$capture_dir/store-publication-decoded"

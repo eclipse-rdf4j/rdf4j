@@ -1,12 +1,12 @@
 # RDF4J LMDB adjacency-build observability
 
-**Implementation specification — revision 2 — 11 December 2026**
+**Implementation specification — revision 3 — 12 December 2026**
 
 **Status:** reviewed measurement contract. Implementation and validation status are maintained in [exec-plan.md](exec-plan.md) and [validation.md](validation.md).
 
 **Review baseline:** `HASMAC-AS/rdf4j` and `eclipse-rdf4j/rdf4j` at `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`. Revalidate integration points against the implementation branch before editing.
 
-**Companion:** `lmdb-adjacency-build-observability-plan.md`.
+**Companion:** [implementation-plan.md](implementation-plan.md).
 
 ## 1. Purpose, scope and decisions
 
@@ -87,6 +87,8 @@ Use existing batch boundaries to publish counts and flush remainders at range co
 
 Cover full scans, selected-predicate scans, predicate-constrained/range scans, and fallback scanner paths. The current scanner's `cursorRowsScanned`, `cursorRowsMatched`, and `cursorRowsSkipped` are reference semantics; its logging paths are not interchangeable. Preserve cancellation polling independently when moving existing logging.
 
+An empty matched predicate catalog does not imply an empty source scan: a fallback cursor may still visit rejected statements. Preserve those real range observations and source visits. Distinguish them from the synthetic empty fragment required for merging when the source has no active planes; that fragment does not invent an active scan plane.
+
 ### 3.2 Range definitions
 
 Range IDs are the existing immutable build-local ordinals after planning/coalescing. The range key is `(buildId, rangeOrdinal)` with plane and index as metadata. Do not renumber live ranges or interpret ordinal distance as physical pages.
@@ -111,6 +113,8 @@ Use one fixed diagnostic slot per admitted worker plus a coordinator/lifecycle s
 
 Publish tuples with a Java-memory-model-correct bounded snapshot protocol. A sampler may retry a contended slot a small fixed number of times (initial target: three). It must not block on a build lock or wait for workers to reach a barrier. If it cannot obtain coherent required state, mark the affected sample partial/unavailable and reset its timing baseline. Retain observation age for stale counts rather than manufacturing a zero-progress interval.
 
+When a required worker slot is incoherent, `readersActive` is unavailable (-1), not the sum of the remaining readable slots. A partial count cannot be presented as exact occupancy in either INFO or JFR.
+
 Different workers can be observed at slightly different instants. Aggregate samples are observational, not globally atomic cuts. Per-worker tuple coherence and honest validity are required; exact global synchronization is prohibited. The monotonic observation timestamp must fall inside the successful validation window for the slot's cumulative totals and open-state tuple. Do not extrapolate an accepted older tuple using an unvalidated later timestamp. Use bounded validation/retry or mark the observation unavailable; no build lock or mutable application callback is acquired to take the timestamp.
 
 ## 4. INFO logging
@@ -121,7 +125,7 @@ Emit lifecycle messages for attempt start, significant phase/plane changes, cand
 
 While an attempt remains active, the coordinator proposes at most one periodic INFO line per 10-second interval. During scanning it contains repository, build ID, build phase, actual active-plane set/index orders, attempt-cumulative `scannedStatements`, interval `scanStatementsPerSecond`, and reader counts. If more than one plane is active, use an explicit mixed/set representation rather than the most recently entered plane. Outside scanning, emit the current operation/wait state and elapsed age; do not present a permit wait as a zero-throughput scan.
 
-The rate is the difference between valid attempt counter observations divided by the actual monotonic elapsed interval, not a fixed 10 seconds. Round only the display value. Reset the rate baseline after an observation gap or incompatible counter observation. No percent-complete estimate is allowed without a denominator representing the same work.
+The rate is the difference between valid attempt counter observations divided by the actual monotonic elapsed interval, not a fixed 10 seconds. Round only the display value. Reset the rate baseline after an observation gap or incompatible counter observation. If INFO starts disabled or a disabled INFO gate is observed, the first later progress line establishes a baseline and has no rate; the next compatible observation may report one. Gate changes entirely between coordinator observations are not observable. No percent-complete estimate is allowed without a denominator representing the same work.
 
 Reader fields distinguish configuration and occupancy:
 
@@ -168,6 +172,8 @@ Strings use stable bounded codes. Unknown strings are null. Numeric nonnegative 
 ### 6.1 `org.eclipse.rdf4j.lmdb.AdjacencyBuildSample`
 
 This is an instantaneous event with no slow-work threshold. Emit at most one periodic sample per active plane per approximately one-second tick during scanning. Emit aggregate build boundary/terminal events and one aggregate heartbeat per tick outside scanning. Emit initial and final plane samples even for short planes. When sampling is enabled before a plane begins, retain its primitive count baseline and observation time before its first visit, then a final flushed observation after its last real range becomes terminal. A later coordinator emission preserves those actual observations; it must not reconstruct both from one later counter read. Keep only fixed initial/final cells for each of four planes, without a per-range event queue. For mid-plane enablement, baseline the actual observed counters rather than inventing an initial zero. Notifications never add a build barrier.
+
+A periodic observation must not overtake an already captured final plane observation. Within a plane and measurement epoch, observation times remain monotonic in producer sequence, including when final-snapshot publication is delayed or a periodic snapshot is already in flight. Preserve the real closing interval without adding a worker lock or barrier.
 
 | Field(s) | Type/unit | Contract |
 | --- | --- | --- |
@@ -293,6 +299,8 @@ Provide a documented decoder based on supported JFR reading APIs. Its outputs in
 
 The decoder must retain baseline/reset/unlimited/unavailable states, timing coverage, count observation age, actual intervals and source generations. Compute rates only from compatible observations. A lifecycle boundary record may supply final cumulative counts without itself being an interval record. A final plane observation closes its preceding compatible count interval even for a short plane; timing is valid only if a timing baseline existed.
 
+Retaining a count endpoint for diagnosis does not make it eligible as a rate baseline. After a stale or unknown-age endpoint, the first fresh count observation establishes a new baseline; rates resume only across the following compatible fresh interval. Apply this rule even when a rolling recording begins at the stale or unknown-age endpoint. Retain raw cumulative counts without compressing unobserved progress into a one-tick rate.
+
 | Observed together | Supported first interpretation | Next discrimination |
 | --- | --- | --- |
 | High process read volume, low observed refaults, good throughput | Compatible with cold first touches or over-read; thrashing is not established. | Check scope/coverage, index sizes and controlled fresh/cached comparisons. |
@@ -374,3 +382,4 @@ References support API/kernel semantics; performance targets and architecture ch
 
 - **Revision 1, 11 December 2026:** initial INFO/JFR observability proposal and evidence-before-policy constraints.
 - **Revision 2, 11 December 2026:** separates concurrent planes and attempt lifecycle; defines ongoing interval timing, range semantics, shared pressure events and concrete schemas; chooses process read bytes for v1; specifies validity, dynamic gates and terminal ownership; adds fault/overlap coverage, measured overhead targets, and production-retention rules.
+- **Revision 3, 12 December 2026:** clarifies fresh count-baseline recovery, observed INFO gaps, unknown reader occupancy, closing-plane observation order, and real fallback visits with an empty matched catalog. These refinements preserve the event schema and build policy; follow-up validation is recorded separately from the original performance checkpoint.

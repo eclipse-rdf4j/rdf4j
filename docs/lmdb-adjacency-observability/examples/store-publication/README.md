@@ -68,6 +68,11 @@ The decoder refuses to overwrite existing outputs. `decoded/` contains the resul
 aggregate and plane tables, completed slow spans, shared pressure rows, the reference-joined timeline and a coverage
 report. Unknown numeric values are blank. A blank pressure reference is not a zero reading.
 
+The original recording was decoded again with the source identified by `code.decoderSourceSha256` in the manifest.
+All five CSV files remain byte-for-byte unchanged. Only the coverage report's interpretation note changed to explain
+that stale or unknown-age counts require a fresh baseline before rates resume. The capture revision and identity are
+preserved independently of this decoder refresh.
+
 ## Reproduce the fixture
 
 After the repository's required quick reactor install, run the integration test from the repository root:
@@ -75,7 +80,7 @@ After the repository's required quick reactor install, run the integration test 
 ```bash
 capture_dir=/absolute/path/to/new-publication-capture
 mkdir -p "$capture_dir"
-mvn -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb \
+mvn -o -Dmaven.repo.local=.m2_repo -DskipITs -pl core/sail/lmdb \
   -Dtest=LmdbAdjacencyBuildStoreJfrTest \
   -Drdf4j.lmdb.adjacency.observability.capture="$capture_dir/store-publication.jfr" verify
 java scripts/AdjacencyBuildJfr.java "$capture_dir/store-publication.jfr" "$capture_dir/decoded"

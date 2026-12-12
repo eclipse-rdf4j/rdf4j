@@ -15,8 +15,8 @@
     "fixtureSource": "core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAdjacencyBuildStoreJfrTest.java",
     "fixtureSourceSha256": "17a38689d77e41ce5ce9666e9939618ddebaa14b6194a31585490ea36d225d3e",
     "decoderSource": "scripts/AdjacencyBuildJfr.java",
-    "decoderSourceSha256": "e8135a7ca9966f744813054c656b7845d03024d841edfc9f996dd2348262e841",
-    "decoderValidation": "The final decoder was rerun against this original binary; the decoded tables are unchanged. Its source hash identifies the accompanying decoder, independently of the earlier capture revision."
+    "decoderSourceSha256": "b2aabde180ce61344f96f8b6d84bb8412313ee3d0d35e58ac4c5d5dad21504cf",
+    "decoderValidation": "The updated decoder was rerun against this original binary. All five CSV tables are byte-for-byte unchanged; only the coverage interpretation note about fresh count baselines changed. The decoder source hash identifies the decoding source independently of the preserved capture revision and identity."
   },
   "platform": {
     "jdkVersion": "25.0.5+8-LTS",

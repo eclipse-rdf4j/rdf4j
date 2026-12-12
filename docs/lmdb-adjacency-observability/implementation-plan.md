@@ -2,15 +2,15 @@
 
 **Plan date:** 11 December 2026
 
-**Implementation status (12 December 2026):** WP0–WP7 are complete. Correctness, independent review, 45 measured builds and the audit of all 20 acceptance recordings pass their scoped checks. Source/diff/evidence packaging is verified and ready for the final branch and PR-link handoff. See [exec-plan.md](exec-plan.md), [validation.md](validation.md) and [benchmark-results.md](benchmark-results.md) for evidence and limitations.
+**Implementation status (12 December 2026):** WP0–WP7 and the requested follow-up review are complete. The follow-up fixes pass 164 Java tests, fourteen decoder tests and a seven-arm output/cleanup/event-gate smoke comparison. [PR #6631](https://github.com/eclipse-rdf4j/rdf4j/pull/6631) carries the branch. See [follow-up-review.md](follow-up-review.md), [exec-plan.md](exec-plan.md) and [validation.md](validation.md) for current evidence and limitations. The original 45 measured builds and twenty-recording audit remain historical evidence for their pinned revision.
 
-**Implemented baseline:** `68799c9526893999a6b97cd6bbd8477039ed4da8`. Production and Java benchmark source are unchanged since the measured checkpoint `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`.
+**Implemented baseline:** `68799c9526893999a6b97cd6bbd8477039ed4da8`. The measured checkpoint is `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`. Follow-up implementation commit `0799731d79ff50edb25a71610554dd5bc82df53f` changes observation and decoder correctness; Java benchmark source is unchanged. The short follow-up comparison verifies parity and event gates, not overhead targets.
 
 **Reviewed baseline:** `HASMAC-AS/rdf4j` and upstream `main`, commit `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`.
 
 **Target:** a new branch on `HASMAC-AS/rdf4j`, initially named `GH-0000-lmdb-adjacency-build-observability`, based on the current `main` when implementation begins. Record its exact base SHA.
 
-**Authority:** revision 2 of [specification.md](specification.md) controls field names, availability semantics and acceptance requirements. This plan identifies implementation sequence, source hooks and evidence to produce.
+**Authority:** revision 3 of [specification.md](specification.md) controls field names, availability semantics and acceptance requirements. This plan identifies implementation sequence, source hooks and evidence to produce.
 
 ## 1. Delivery boundaries
 
@@ -157,7 +157,7 @@ Do not traverse ancestor cgroups in this patch. Label limits as local to the res
 
 **Purpose:** demonstrate that observability preserves behavior and meets the declared performance expectations under repeatable conditions.
 
-**Completed evidence:** the unmodified baseline passes 85 selected Java tests; the implementation passes 157 Java tests and ten decoder tests. All 45 timed constructions retain exact output, physical construction, admission/count and post-teardown charge parity, with individual durations of 32.474–39.362 seconds. The initial five disabled pairs were inconclusive at the 1% target. A fixed five-pair follow-up, declared before collecting its data, clears that target: geometric mean ratio 1.0175853512633897, nominal 95% interval `[0.9914535641634745, 1.044405895075387]`. Every initial result is retained; the pooled ten-pair interval is descriptive after that selection, not an unconditional sequential confidence guarantee. Initial INFO and full-custom comparisons clear their separate 2% and 5% targets under the declared model. No further follow-up is scheduled. [validation.md](validation.md) and [benchmark-results.md](benchmark-results.md) preserve the controls, all three disabled summaries and qualifications.
+**Completed evidence:** the unmodified baseline passed 85 selected Java tests; the original implementation passed 157 Java tests and ten decoder tests. The follow-up passes 164 Java tests and fourteen decoder tests. The following performance evidence remains tied to measured checkpoint `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`. All 45 timed constructions retain exact output, physical construction, admission/count and post-teardown charge parity, with individual durations of 32.474–39.362 seconds. The initial five disabled pairs were inconclusive at the 1% target. A fixed five-pair follow-up, declared before collecting its data, clears that target: geometric mean ratio 1.0175853512633897, nominal 95% interval `[0.9914535641634745, 1.044405895075387]`. Every initial result is retained; the pooled ten-pair interval is descriptive after that selection, not an unconditional sequential confidence guarantee. Initial INFO and full-custom comparisons clear their separate 2% and 5% targets under the declared model. No further follow-up is scheduled. [validation.md](validation.md) and [benchmark-results.md](benchmark-results.md) preserve the controls, all three disabled summaries and qualifications.
 
 Add focused telemetry tests and extend relevant existing suites after inspecting their fixtures: `AdjacencyApplierModelTest`, `AdjacencyApplierShutdownTest`, `AdjacencyApplierBuildUnavailableTest`, `LmdbAdjacencyBuildTxnFamilyTest`, `LmdbAdjacencyBuildInvalidationTest`, `LmdbPagedCsfParallelBaseBuilderTest`, `LmdbPagedCsfStreamingBuildTest`, `LmdbAdjacencyWeightedRangePlanTest`, `LmdbDirectAdjacencyBuildInterleavingTest`, `LmdbAdjacencyMemoryAccountTest` and executor-lifecycle tests. These are source touchpoints, not a requirement to edit every suite.
 
@@ -175,7 +175,7 @@ Record all runs, elapsed time/throughput, allocation per build or per source vis
 
 **Purpose:** make the next operational capture reproducible and interpretable without inventing data joins or missing-value rules.
 
-**Completed evidence:** settings, the decoder, ten recording tests, the operator guide and the actual store-publication example are available. All 20 long acceptance recordings pass independent count, gate, availability, window and join checks: 484 build/plane samples, 666 pressure observations, 25 slow spans and 442 exact pressure-reference joins. The 333 process observations have `OK` source status; all 333 cgroup observations report `UNSUPPORTED` resolution. Consequently, these overhead measurements cover process sampling and unsuccessful cgroup resolution, not successful cgroup metric-file acquisition. The [benchmark report](benchmark-results.md) distinguishes source-derived state capacity from unmeasured retained heap; the [manifest](benchmark-manifest.json) records separate filesystem/live-index/map-capacity measurements, and the [recording audit](benchmark-recording-audit.json) preserves capture checks and capability limits.
+**Completed evidence:** settings, the decoder, fourteen recording tests, the operator guide and the refreshed actual store-publication example are available. The historical audit of all 20 long acceptance recordings from measured checkpoint `5341f49` passes independent count, gate, availability, window and join checks: 484 build/plane samples, 666 pressure observations, 25 slow spans and 442 exact pressure-reference joins. The 333 process observations have `OK` source status; all 333 cgroup observations report `UNSUPPORTED` resolution. Consequently, these overhead measurements cover process sampling and unsuccessful cgroup resolution, not successful cgroup metric-file acquisition. The [benchmark report](benchmark-results.md) distinguishes source-derived state capacity from unmeasured retained heap; the [manifest](benchmark-manifest.json) records separate filesystem/live-index/map-capacity measurements, and the [recording audit](benchmark-recording-audit.json) preserves capture checks and capability limits.
 
 Deliver versioned JFR settings, recording start/stop examples, a bounded-recording recipe and a decoder using the existing project/JDK tooling conventions. Verify commands against the implementation JDK before publishing the runbook.
 
@@ -239,7 +239,16 @@ These choices do not reopen event scope, cadence, Linux sources, validity masks 
 - [x] WP6 demonstrates parity, cleanup, fault isolation, gating and measured overhead with all 45 runs retained.
 - [x] WP7 delivers tested settings, a decoder, an actual publication recording, its manifest and a runbook; all 20 acceptance recordings pass audit.
 - [x] Independent implementation, command/statistics and recording reviews are complete; verified defects are fixed and no implementation issue remains under the documented scope.
-- [x] Final delivery packaging: complete-source archive, exact binary diff and evidence bundle verified; repeat identity checks for the final pushed revision and provide the PR creation link at handoff.
+- [x] Original delivery packaging: complete-source archive, exact binary diff and evidence bundle verified. The follow-up handoff repeats identity checks for its final pushed revision and links the existing PR.
+
+### Follow-up refinement
+
+- [x] Reproduce eight Java assertions and four decoder cases before changing production behavior; preserve red reports.
+- [x] Correct final-plane ordering without worker waits, unknown occupancy, observed INFO gaps, failure labels, fallback source visits and decoder baseline eligibility.
+- [x] Pass the same focused Java cases, the expanded 164-test selection, all fourteen decoder tests and independent review of the final changes.
+- [x] Preserve the original recording while refreshing its decoder metadata; verify all nine checksum entries and unchanged CSV data.
+- [x] Verify seven-mode construction/output/cleanup parity at the follow-up revision; keep historical overhead claims tied to the measured checkpoint.
+- [x] Disclose the killed broader integration fork as inconclusive; do not infer a confirmed OOM or claim the complete integration suite passed.
 
 ### Separate post-merge work required before making a production paging claim
 
