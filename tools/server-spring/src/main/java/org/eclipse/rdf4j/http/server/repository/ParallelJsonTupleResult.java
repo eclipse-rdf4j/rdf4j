@@ -28,11 +28,13 @@ import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.sparqljson.CompactJsonBatch;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
@@ -83,6 +85,7 @@ final class ParallelJsonTupleResult {
 		try (result) {
 			List<String> names = result.getBindingNames();
 			writer.startQueryResult(names);
+			Utf8BindingSet.enable(result, writer);
 			// At least one serial row establishes the array separator state for appending batches.
 			int prefixRows = automatic ? AUTO_PREFIX_ROWS : 1;
 			int literalSamples = writeSerialPrefix(result, writer, prefixRows, automatic ? cpuLoad : null);
@@ -184,6 +187,14 @@ final class ParallelJsonTupleResult {
 	}
 
 	private static boolean hasLiteral(BindingSet row) {
+		if (row instanceof Utf8BindingSet projected && projected.utf8Terms() != null) {
+			for (var term : projected.utf8Terms()) {
+				if (term != null && term.type() == Value.Type.Literal) {
+					return true;
+				}
+			}
+			return false;
+		}
 		for (var binding : row) {
 			if (binding.getValue() instanceof Literal) {
 				return true;

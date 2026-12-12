@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactBindingTraversal;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.resultio.AbstractQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.BasicQueryWriterSettings;
 import org.eclipse.rdf4j.rio.RioSetting;
@@ -67,7 +68,7 @@ import tools.jackson.core.util.DefaultPrettyPrinter.Indenter;
  *
  * @author Peter Ansell
  */
-abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implements CharSink {
+abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implements CharSink, Utf8BindingSet.Sink {
 
 	private static final SerializedString TYPE = new SerializedString("type");
 	private static final SerializedString VALUE = new SerializedString("value");
@@ -248,9 +249,26 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	}
 
 	@Override
+	@InternalUseOnly
+	public final boolean acceptsUtf8Results() {
+		return writeCompactIdentifiers;
+	}
+
+	@Override
 	protected void handleSolutionImpl(BindingSet bindingSet) throws TupleQueryResultHandlerException {
 		try {
 			startSolution();
+			if (writeCompactIdentifiers && bindingSet instanceof Utf8BindingSet row && row.utf8Terms() != null) {
+				var terms = row.utf8Terms();
+				for (int i = 0; i < terms.length; i++) {
+					if (terms[i] != null) {
+						writeBindingName(row.columnName(i));
+						writeUtf8Value(jg, terms[i], xsdStringToPlainLiteral());
+					}
+				}
+				jg.writeEndObject();
+				return;
+			}
 
 			Iterator<Binding> bindingIter = bindingTraversal.visitCompactBindings(bindingSet, this,
 					AbstractSPARQLJSONWriter::writeBinding);
@@ -332,6 +350,25 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		generator.writeString(blankNode ? BNODE : URI);
 		generator.writeName(VALUE);
 		generator.writeString(lexical == null ? null : replaceUnpairedSurrogates(lexical));
+		generator.writeEndObject();
+	}
+
+	static void writeUtf8Value(JsonGenerator generator, Utf8BindingSet.Term term, boolean plainStrings) {
+		generator.writeStartObject();
+		if (term.type() == Value.Type.Literal && !plainStrings) {
+			generator.writeName(DATATYPE);
+			generator.writeString(DatatypeNames.TOKENS.get(XSD.STRING));
+		}
+		generator.writeName(TYPE);
+		generator.writeString(switch (term.type()) {
+		case IRI -> URI;
+		case BNode -> BNODE;
+		case Literal -> LITERAL;
+		default -> throw new IllegalArgumentException("Unexpected UTF-8 term type");
+		});
+		generator.writeName(VALUE);
+		byte[] bytes = term.lexical();
+		generator.writeUTF8String(bytes, 0, bytes.length);
 		generator.writeEndObject();
 	}
 

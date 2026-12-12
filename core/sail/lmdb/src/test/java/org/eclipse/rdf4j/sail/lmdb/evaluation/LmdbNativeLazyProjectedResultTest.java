@@ -21,6 +21,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.ConcurrentModificationException;
 import java.util.HashSet;
@@ -48,9 +50,13 @@ import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
+import org.eclipse.rdf4j.query.resultio.sparqljson.CompactJsonBatch;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -100,6 +106,148 @@ public class LmdbNativeLazyProjectedResultTest {
 	@AfterEach
 	public void tearDown() {
 		repository.shutDown();
+	}
+
+	@Test
+	void compactJsonUsesDictionaryBytesWithoutPreparingModelValues() {
+		try (var connection = repository.getConnection()) {
+			var query = connection.prepareTupleQuery("SELECT ?s ?value WHERE { ?s <" + EX + "value> ?value }");
+			query.setMaxExecutionTime(30);
+			var reference = new ByteArrayOutputStream();
+			var ordinary = new SPARQLResultsJSONWriter(new OutputStreamWriter(reference, StandardCharsets.UTF_8));
+			ordinary.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(ordinary);
+			assertThat(NativeProjectedBindingSet.MATERIALIZED_VALUES.get()).isEqualTo(128);
+			NativeProjectedBindingSet.MATERIALIZED_VALUES.set(0);
+
+			var bytes = new ByteArrayOutputStream();
+			var compact = new SPARQLResultsJSONWriter(bytes);
+			compact.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(compact);
+			assertThat(bytes.toByteArray()).isEqualTo(reference.toByteArray());
+			assertThat(NativeProjectedBindingSet.MATERIALIZED_VALUES.get()).isZero();
+		}
+	}
+
+	@Test
+	void compactJsonPreservesEscapesAndFallbackRowsAcrossBatches() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var property = vf.createIRI(EX, "value");
+			var subject = vf.createBNode("repeated");
+			connection.begin();
+			for (int i = 0; i < 50; i++) {
+				connection.add(subject, property, vf.createLiteral("escaped \"\\\n\t\u0001 Å水🍎 " + i));
+				connection.add(subject, property, vf.createLiteral("language " + i, "fr"));
+				connection.add(subject, property, vf.createLiteral(i));
+				connection.add(subject, property, vf.createIRI(EX, "name" + i));
+			}
+			connection.commit();
+
+			var query = connection.prepareTupleQuery("SELECT ?value ?s WHERE { ?s <" + EX + "value> ?value }");
+			var expected = new ByteArrayOutputStream();
+			var regular = new SPARQLResultsJSONWriter(new OutputStreamWriter(expected, StandardCharsets.UTF_8));
+			regular.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(regular);
+
+			var actual = new ByteArrayOutputStream();
+			var writer = new SPARQLResultsJSONWriter(actual);
+			writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(writer);
+			assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+		}
+	}
+
+	@Test
+	void repeatedDictionaryIdsShareOnlyWithinTheOptedInResult() {
+		String sparql = "SELECT ?s ?o WHERE { ?s <" + EX + "same> ?o }";
+		BindingSet detached;
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var iri = factory.createIRI(EX, "sameTerm");
+			connection.add(iri, factory.createIRI(EX, "same"), iri);
+			var query = connection.prepareTupleQuery(sparql);
+			try (var rows = query.evaluate(); var ordinary = query.evaluate()) {
+				((Utf8BindingSet.Source) rows).enableUtf8Results();
+				detached = rows.next();
+				var terms = ((Utf8BindingSet) detached).utf8Terms();
+				assertThat(terms[0]).isNotNull().isSameAs(terms[1]);
+				assertThat(ordinary.next()).isInstanceOf(MapBindingSet.class);
+			}
+		}
+		assertThat(detached.getValue("s").stringValue()).isEqualTo(EX + "sameTerm");
+		assertThat(detached.getValue("o")).isEqualTo(detached.getValue("s"));
+	}
+
+	@Test
+	void utf8ReadAheadLeavesOversizedLabelsForOrdinaryResolution() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var property = vf.createIRI(EX, "large");
+			String label = "z".repeat((1 << 20) + 1);
+			connection.add(vf.createIRI(EX, "largeSubject"), property, vf.createLiteral(label));
+			var query = connection.prepareTupleQuery("SELECT ?s ?label WHERE { ?s <" + property + "> ?label }");
+			try (var rows = query.evaluate()) {
+				((Utf8BindingSet.Source) rows).enableUtf8Results();
+				var row = rows.next();
+				assertThat(row instanceof Utf8BindingSet projected && projected.utf8Terms() != null).isFalse();
+				assertThat(row.getValue("label").stringValue()).isEqualTo(label);
+			}
+		}
+	}
+
+	@Test
+	void prefetchedJsonBatchOwnsItsTermsAfterCommitAndClose() throws Exception {
+		var expected = new ByteArrayOutputStream();
+		var actual = new ByteArrayOutputStream();
+		var writer = new SPARQLResultsJSONWriter(actual);
+		writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+		assertThat(writer.enableCompactBatches()).isTrue();
+		CompactJsonBatch batch;
+		int projectedRows = 0;
+		try (var connection = repository.getConnection()) {
+			var query = connection.prepareTupleQuery("SELECT ?s ?value WHERE { ?s <" + EX + "value> ?value }");
+			var ordinary = new SPARQLResultsJSONWriter(new OutputStreamWriter(expected, StandardCharsets.UTF_8));
+			ordinary.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(ordinary);
+			try (var rows = query.evaluate()) {
+				// The HTTP layer fetches one row before the response writer is known.
+				var first = rows.next();
+				var names = rows.getBindingNames();
+				writer.startQueryResult(names);
+				Utf8BindingSet.enable(rows, writer);
+				writer.handleSolution(first);
+				batch = new CompactJsonBatch(names, 64, 65536);
+				while (rows.hasNext()) {
+					var row = rows.next();
+					if (row instanceof Utf8BindingSet projection && projection.utf8Terms() != null) {
+						if (projectedRows++ == 0) {
+							var small = new CompactJsonBatch(names, 1, 16);
+							assertThat(small.add(row)).isFalse();
+							assertThat(small.size()).isZero();
+							try (var other = repository.getConnection()) {
+								other.clear();
+							}
+						}
+					}
+					assertThat(batch.add(row)).isTrue();
+				}
+			}
+		}
+		assertThat(projectedRows).isPositive();
+		assertThat(batch.size()).isEqualTo(63);
+		try (var executor = Executors.newSingleThreadExecutor()) {
+			byte[] fragment = executor.submit(() -> {
+				var bytes = new ByteArrayOutputStream();
+				batch.writeTo(bytes, true);
+				return bytes.toByteArray();
+			}).get(10, TimeUnit.SECONDS);
+			writer.appendCompactRows(fragment, 0, fragment.length);
+		}
+		batch.reset();
+		assertThat(batch.size()).isZero();
+		writer.endQueryResult();
+		assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
 	}
 
 	@Test

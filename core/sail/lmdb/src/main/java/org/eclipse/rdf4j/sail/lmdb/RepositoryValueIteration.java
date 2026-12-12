@@ -77,6 +77,7 @@ final class RepositoryValueIteration<T>
 	private final CloseableIteration<? extends T> source;
 	private final SourcePull sourcePull = new SourcePull(this);
 	private DirectSource directSource;
+	private boolean utf8Results;
 	private final SailResultValueExtractor<T> extractor;
 	private final Consumer<RepositoryValueIteration<?>> onClose;
 	private final ValueStore store;
@@ -225,6 +226,13 @@ final class RepositoryValueIteration<T>
 		}
 		NativeProjectedBindingSet projected = extractor == SailResultValueExtractor.BINDING_SETS
 				&& sourceRow instanceof NativeProjectedBindingSet nativeRow ? nativeRow : null;
+		if (utf8Results && projected != null && projected.utf8Terms() != null) {
+			// This projection already owns all its data. No lazy handles can escape into a writer.
+			checkActive();
+			row = sourceRow;
+			rowReady = true;
+			return true;
+		}
 		MapBindingSet snapshot = projected == null ? null : projected.snapshotIfFullyCaptured();
 		boolean captured = snapshot != null;
 		Value[] flatValues = null;
@@ -300,6 +308,18 @@ final class RepositoryValueIteration<T>
 		return !closed.get() && pull != null && pull.exposure == this;
 	}
 
+	boolean canProject() {
+		return directSource != null;
+	}
+
+	void enableUtf8Results() {
+		utf8Results = true;
+	}
+
+	boolean utf8Results() {
+		return utf8Results;
+	}
+
 	void bindObservedSource(CloseableIteration<?> replayable) {
 		if (extractor == SailResultValueExtractor.BINDING_SETS) {
 			sourcePull.observedSource = replayable;
@@ -312,9 +332,9 @@ final class RepositoryValueIteration<T>
 		return pull != null && pull.observedSource == replayable && !pull.exposure.closed.get() ? pull : null;
 	}
 
-	static boolean capturesRepositoryProjection(Object owner) {
+	static RepositoryValueIteration<?> projectionOwner(Object owner) {
 		SourcePull pull = SOURCE_PULL.get();
-		return pull != null && pull.projectionOwner == owner && !pull.exposure.closed.get();
+		return pull != null && pull.projectionOwner == owner ? pull.exposure : null;
 	}
 
 	private SourcePull beginSourcePull() {

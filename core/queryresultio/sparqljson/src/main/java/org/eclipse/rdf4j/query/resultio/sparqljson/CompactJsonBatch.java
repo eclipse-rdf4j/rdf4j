@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactBindingTraversal;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 
 import tools.jackson.core.JacksonException;
 
@@ -52,6 +53,7 @@ public final class CompactJsonBatch {
 	private short[] fields;
 	private String[] lexicals;
 	private String[] qualifiers;
+	private Utf8BindingSet.Term[] utf8;
 	private int size;
 	private int entries;
 	private int remaining;
@@ -89,10 +91,19 @@ public final class CompactJsonBatch {
 		remaining -= 3;
 		rejected = false;
 		columns.startRow();
-		var bindings = traversal.visitCompactBindings(row, this, CompactJsonBatch::capture);
-		while (!rejected && bindings != null && bindings.hasNext()) {
-			var binding = bindings.next();
-			capture(binding.getName(), binding.getValue());
+		if (row instanceof Utf8BindingSet projected && projected.utf8Terms() != null) {
+			var terms = projected.utf8Terms();
+			for (int i = 0; i < terms.length && !rejected; i++) {
+				if (terms[i] != null) {
+					capture(projected.columnName(i), terms[i]);
+				}
+			}
+		} else {
+			var bindings = traversal.visitCompactBindings(row, this, CompactJsonBatch::capture);
+			while (!rejected && bindings != null && bindings.hasNext()) {
+				var binding = bindings.next();
+				capture(binding.getName(), binding.getValue());
+			}
 		}
 		if (rejected || entries - start != bindingCount) {
 			clear(start);
@@ -153,14 +164,7 @@ public final class CompactJsonBatch {
 			rejected = true;
 			return;
 		}
-		if (entries == lexicals.length) {
-			int length = Math.min(capacity, lexicals.length * 2);
-			fields = Arrays.copyOf(fields, length);
-			lexicals = Arrays.copyOf(lexicals, length);
-			if (qualifiers != null) {
-				qualifiers = Arrays.copyOf(qualifiers, length);
-			}
-		}
+		ensureCapacity();
 		fields[entries] = (short) (column.index() << 3 | kind);
 		lexicals[entries] = lexical;
 		if (qualifier != null && kind != STRING) {
@@ -170,6 +174,36 @@ public final class CompactJsonBatch {
 			qualifiers[entries] = qualifier;
 		}
 		entries++;
+	}
+
+	private void capture(String name, Utf8BindingSet.Term term) {
+		var column = columns.lookup(name);
+		if (column == null || entries == capacity || remaining < column.budget()
+				|| term.lexical().length > (remaining - column.budget()) / 6) {
+			rejected = true;
+			return;
+		}
+		remaining -= column.budget() + 6 * term.lexical().length;
+		ensureCapacity();
+		if (utf8 == null) {
+			utf8 = new Utf8BindingSet.Term[lexicals.length];
+		}
+		fields[entries] = (short) (column.index() << 3);
+		utf8[entries++] = term;
+	}
+
+	private void ensureCapacity() {
+		if (entries == lexicals.length) {
+			int length = Math.min(capacity, lexicals.length * 2);
+			fields = Arrays.copyOf(fields, length);
+			lexicals = Arrays.copyOf(lexicals, length);
+			if (qualifiers != null) {
+				qualifiers = Arrays.copyOf(qualifiers, length);
+			}
+			if (utf8 != null) {
+				utf8 = Arrays.copyOf(utf8, length);
+			}
+		}
 	}
 
 	private boolean reserve(String text) {
@@ -201,8 +235,12 @@ public final class CompactJsonBatch {
 					String qualifier = qualifiers == null ? null : qualifiers[field];
 					int column = code >>> 3;
 					generator.writeName(columns.get(column).token());
-					AbstractSPARQLJSONWriter.writeBatchValue(generator, identifiers, column, code & 7, lexicals[field],
-							qualifier, plainStrings);
+					if (utf8 != null && utf8[field] != null) {
+						AbstractSPARQLJSONWriter.writeUtf8Value(generator, utf8[field], plainStrings);
+					} else {
+						AbstractSPARQLJSONWriter.writeBatchValue(generator, identifiers, column, code & 7,
+								lexicals[field], qualifier, plainStrings);
+					}
 					field++;
 				}
 				generator.writeEndObject();
@@ -222,6 +260,9 @@ public final class CompactJsonBatch {
 		Arrays.fill(lexicals, from, entries, null);
 		if (qualifiers != null) {
 			Arrays.fill(qualifiers, from, entries, null);
+		}
+		if (utf8 != null) {
+			Arrays.fill(utf8, from, entries, null);
 		}
 		entries = from;
 	}
