@@ -3729,17 +3729,16 @@ final class LmdbNativeKernelEmitter {
 					}
 					ProjectionSite site = new ProjectionSite(projectionSites.size(), schedule);
 					projectionSites.add(site);
-					// The fallback contains the producer and its absorbed scalar suffix. It uses the same continuation
-					// as
-					// the projection, so a declined cursor or weighted-numeric capability cannot change query
-					// semantics.
+					// The fallback sees only the producer and its absorbed scalar suffix. Both paths must retain
+					// the same row while a downstream loop or an enclosing continuation is paused.
+					boolean retainOnPause = kernel.resumable && !booleanMode
+							&& (statefulTerminal || !tailmost(nodes, schedule.nextIndex - 1));
 					String fallback;
 					ProjectionSite previous = activeProjectionSite;
 					activeProjectionSite = site;
 					try {
 						fallback = emitPipeline(List.copyOf(nodes.subList(i, schedule.nextIndex)), scheduledNext,
-								booleanMode,
-								statefulTerminal);
+								booleanMode, retainOnPause);
 						for (int level = LmdbNativeProducerSchedule.INPUT; level < LmdbNativeProducerSchedule.GRAINS; level++) {
 							site.programs.add(emitPipeline(schedule.programs.get(level), "return true;", true));
 						}
@@ -3748,8 +3747,6 @@ final class LmdbNativeKernelEmitter {
 					}
 					emitProjectionSupport(site);
 					StringBuilder body = new StringBuilder();
-					boolean retainOnPause = kernel.resumable && !booleanMode
-							&& (statefulTerminal || !tailmost(nodes, schedule.nextIndex - 1));
 					emitScheduledProjection(body, site, fallback, scheduledNext, continuationMethod, booleanMode,
 							retainOnPause);
 					methods.add(wrapMethod(prefix + i, body.toString(), booleanMode, booleanMode));

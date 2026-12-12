@@ -38,8 +38,16 @@ The feature should also expose the next practical opportunities without making e
 - [x] Verify candidate algorithms and selection.
 - [x] Repeat matched benchmarks across forks.
 - [x] Prepare qualified schedules for publication.
+- [x] Reproduce uncovered execution and planning cases.
+- [x] Fix demonstrated gaps in shared paths.
+- [x] Verify results and repeat affected benchmarks.
+- [x] Prepare verified edge cases for publication.
 
 ## Surprises & Discoveries
+
+One award with 256 annexes and 256 reviewers produced 65,536 of 98,303 solutions and fell between the sampled keys. A separate three-row kernel returned one row after projection admission failed. Its scalar fallback lost the downstream loop's position when the output page filled. Both defects were reproducible with deterministic inputs.
+
+An API-bound aggregate argument can share a variable name with an unbound OPTIONAL slot or a different, assured subquery result. Reading that slot changed both DISTINCT counts and extrema. A private constant copy preserved the bound term and restored the adjacency reducer for constant BIND aliases.
 
 On the current UNION-qualified build, the 50,000-award ranked query recorded two worker rounds, but only 17 of 563 CPU samples landed on workers. The coordinator had 448 samples in NativeOrderedRows and 211 in NativeTopK. The agency archive GRAPH rows showed a different distribution. Of 816 worker CPU samples, 743 included NativeLazyResultReplay and 453 included the packed join. These are inclusive stack counts. Executing a worker round alone does not show that the expensive operator ran in parallel.
 
@@ -64,6 +72,8 @@ The first subquery implementation opens the original independent lexical boundar
 On the follow-up, the graph regression observed the worker constructing full statements from three term IDs solely to enumerate graph names. A separate regression showed the order-blind optimizer wrapper calling `getStatements` where it could have delegated the catalog. The bounded-subquery regression ran both outer parallel tiers with identical results and observed zero parallel inner row rounds. Verify the new admission and the original results together, since either observation by itself would miss a correctness or coverage failure.
 
 ## Decision Log
+
+2026-12-12. Sample graph balance only when the immutable index proves singleton runs and every OPTIONAL starts from a mandatory binding. Otherwise verify the smallest mandatory domain before admitting workers. Stop at the first unpriced fan-out or missing dependency. Keep stable encounter order when worker ranking declines. Let live readers resume their own pinned context index by ordinal if the query ledger reclaims the shared list. A replay reader can transfer its share of a spilled prefix's reservation without briefly exceeding the budget.
 
 2026-12-12. Give a GRAPH root with one consumer a direct path for importing child solutions. The graph evaluator still checks membership, selector compatibility and the identity of the active graph. Only copy native IDs between compatible term domains. Use the same improvement on the eligible serial root so the parallel comparison includes its benefit.
 
@@ -266,7 +276,7 @@ The selected Maven verification passed 375 tests in 14 classes, covering lowerin
 
 The native GRAPH root can pass each compatible child solution directly to its sole consumer. The earlier path wrote bindings to a replay cache and resolved stored IDs back to RDF terms before importing the same terms into the outer row. The direct cursor imports compatible stored IDs and uses RDF values when the term domains differ. This also speeds up the serial root. The original six-second parallel profile recorded 15.93 cumulative worker-seconds entering the shared lazy-value lookup monitor. A recording with the direct cursor showed zero worker entries there. The packed join and correlated OPTIONAL body accounted for most remaining worker CPU.
 
-The planner prices mandatory patterns sharing a subject and correlated OPTIONAL lookups under a repeatable, unbound, enumerated GRAPH. A stratified sample of the smallest indexed subject domain checks that mandatory patterns match the same graph. It follows each OPTIONAL dependency and refuses uncovered lookups or observed fan-out outside the priced case. It estimates work by selected graph and assigns each graph to the currently lightest worker. Bounded demand, sparse or skewed matches and missing indexed evidence can all retain serial execution. The sample affects strategy selection only. The evaluator still visits every selected graph under the chosen plan. Rare outliers between sampled keys can escape the cost check.
+The planner prices mandatory patterns sharing a subject and correlated OPTIONAL lookups under a repeatable, unbound, enumerated GRAPH. At the revision measured here a stratified sample of the smallest indexed subject domain checked that mandatory patterns matched the same graph. It followed each OPTIONAL dependency and refused uncovered lookups or observed fan-out outside the priced case. It estimated work by selected graph and assigned each graph to the currently lightest worker. Bounded demand, sparse or skewed matches and missing indexed evidence can all retain serial execution. The sample affects strategy selection only. The evaluator still visits every selected graph under the chosen plan. The later edge-case checks below address rare fan-out between sampled keys.
 
 For the archive benchmark, load 50,000 awards across 16 named agency graphs. The detail report joins contracting authority, recipient and award value, with an optional certificate. The review report makes award value optional as well. The grouped versions return one aggregate row per archive. Use the example below for details and switch the query file and route names to `irAggregate` and its variants for the grouped reports.
 
@@ -331,6 +341,42 @@ bash scripts/lmdb-composed/run.sh --fixture procurement --awards 50000 \
 ```
 
 The final verification ran 309 query-evaluation tests and 237 LMDB tests. All passed. The LMDB suite ran 22 focused classes in two forks. Its automatic-selection fixtures explicitly publish the direct adjacency index after bulk writes so a background rebuild cannot decide which route the test exercises. The final runtime matched the measured candidate byte for byte for all 2,935 LMDB and 1,061 query-evaluation class files. Across both qualifying suites and the ranked repeat, 1,172 timed result fingerprints matched generic evaluation.
+
+### GRAPH and subquery edge cases
+
+The follow-up ran 640 selected tests across 39 LMDB classes. All passed. The checks include a missing link in a dependent OPTIONAL, a single award with two independent multi-valued properties, cancellation while skipping excluded graphs, uncorrelated EXISTS and NOT EXISTS over default-graph aliases, API bindings shadowed by subqueries, tied slices and DISTINCT with hidden order keys. They compare compiled and interpreted continuations when memory refusal prevents a scheduled projection. The serial slice also completed at exactly 12 KiB, enough for the replay workspace and one reader after spilling. The tests verify reader positions across eviction, failed spills and reservation cleanup.
+
+The following run used the Maven test classpath on a shared macOS ARM64 host with Java 27, eight workers, 50,000 awards and 16 graphs for the archive data. Run `scripts/lmdb-composed/run.sh` with six warmups, eight measured rounds and two forks. Use `serial,irAggregate,irAggregateParallel,auto` for the grouped reports and `serial,irKernel,irKernelParallel,auto` for the others. The table gives per-fork medians and compares automatic with the faster serial median in that fork.
+
+| Report | Fork | Fastest serial | Forced compiled parallel | Automatic | Serial / automatic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Archive counts | 1 | 138.54 ms | 43.01 ms | 43.12 ms | 3.21× |
+| Archive counts | 2 | 185.07 ms | 76.80 ms | 84.37 ms | 2.19× |
+| Archive details | 1 | 271.26 ms | 89.66 ms | 112.14 ms | 2.42× |
+| Archive details | 2 | 251.82 ms | 94.39 ms | 99.15 ms | 2.54× |
+| Dependent OPTIONAL counts | 1 | 382.11 ms | 132.62 ms | 131.54 ms | 2.90× |
+| Dependent OPTIONAL counts | 2 | 325.94 ms | 113.38 ms | 108.38 ms | 3.01× |
+| Recent awards | 1 | 269.49 ms | 113.05 ms | 132.19 ms | 2.04× |
+| Recent awards | 2 | 267.59 ms | 105.59 ms | 109.76 ms | 2.44× |
+
+All 256 fully consumed results matched the generic evaluator's row counts and fingerprints. Automatic used eight tasks in every timed run and beat both serial routes in all 64 paired rounds. For recent awards, forcing the outer parallel kernel used 16 tasks over two rounds. Automatic used one round for the child.
+
+The extra grouped report uses a supplier found by the first OPTIONAL as the subject of the second. All awards have a supplier on the measured fixture, so the full driver check can admit the query. In the missing-link regression, the second OPTIONAL instead enumerates all the amounts in one archive. Automatic execution stays serial in both that regression and the multi-valued award case. Checking uncertain multiplicity can cost a full pass over the smallest mandatory subject domain. For proven singleton lookups, distribution across graphs is still estimated, so admission cannot guarantee a speedup on every dataset.
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?archive (COUNT(*) AS ?awards) (COUNT(?certificate) AS ?certified)
+WHERE {
+  GRAPH ?archive {
+    { SELECT ?buyer ?award ?supplier ?value ?certificate WHERE {
+       ?award pc:contractingAuthority ?buyer ; pc:awardValue ?value .
+       OPTIONAL { ?award pc:awardedTo ?supplier }
+       OPTIONAL { ?supplier pc:holdsCertificate ?certificate }
+    } }
+  }
+}
+GROUP BY ?archive
+```
 
 ## Context and Orientation
 

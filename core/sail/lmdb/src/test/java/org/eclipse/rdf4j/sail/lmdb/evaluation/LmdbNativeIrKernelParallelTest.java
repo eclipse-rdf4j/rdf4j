@@ -338,6 +338,96 @@ class LmdbNativeIrKernelParallelTest {
 	}
 
 	@Test
+	void rankedSubqueryKeepsTiedFilterResultsWhenWorkerMemoryIsRefused() {
+		// The filter leaves one row per subject. Hundreds of those rows have an unbound hidden sort key,
+		// so the slice selects by encounter order across worker ranges.
+		String query = filteredSlice("?tag", 100);
+		List<String> serial = rows(query, LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
+		assertThat(serial).hasSize(40);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			for (int budget : new int[] { 16_000_000, 8_192 }) {
+				var memory = LmdbQueryMemoryManager.createForTesting(budget, budget);
+				LmdbNativeHashJoin.queryMemoryOverride = memory;
+				assertParallelSlice(query, serial, budget == 16_000_000);
+				assertThat(memory.usedBytes()).isZero();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@Test
+	void rankedSubqueryKeepsCompleteOrderWhenWorkerMemoryIsRefused() {
+		assertFilteredSliceMatchesGeneric(8_192, 100, true);
+	}
+
+	@Test
+	void serialSubqueryKeepsRowsAcrossFilteredOptionalPages() {
+		// Serial replay needs a reader alongside the producer. At both budgets the scheduled projection
+		// declines. Losing a row when the inner producer resumes shifts the slice.
+		assertFilteredSliceMatchesGeneric(16_384, 40, false);
+		// At exactly 8 KiB of workspace plus 4 KiB for the reader, even the first retained row must spill.
+		long spills = NativeLazyResultReplay.SPILLS.get();
+		assertFilteredSliceMatchesGeneric(12_288, 40, false);
+		assertThat(NativeLazyResultReplay.SPILLS.get()).isGreaterThan(spills);
+	}
+
+	private static String filteredSlice(String order, int offset) {
+		return "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { "
+				+ "{ SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v ; e:q2 ?v2 . FILTER(?v != ?v2) "
+				+ "OPTIONAL { ?m e:r ?tag } } ORDER BY " + order + " OFFSET " + offset
+				+ " LIMIT 40 } BIND(42 AS ?marker) }";
+	}
+
+	private void assertFilteredSliceMatchesGeneric(int budget, int offset, boolean parallel) {
+		String query = filteredSlice("?tag DESC(?v)", offset);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			var memory = LmdbQueryMemoryManager.createForTesting(budget, budget);
+			LmdbNativeHashJoin.queryMemoryOverride = memory;
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+			List<String> generic = rows(query);
+			assertThat(generic).hasSize(40);
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+			if (parallel) {
+				assertParallelSlice(query, generic, false);
+			} else {
+				assertThat(rows(query, LmdbNativeAttemptMetrics.PATH_IR_KERNEL))
+						.containsExactlyInAnyOrderElementsOf(generic);
+			}
+			assertThat(memory.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@Test
+	void rankedSubqueryKeepsTiedDistinctResultsWithHiddenOrderKey() {
+		// Each matching ?copy doubles the projected row. DISTINCT needs the globally sorted input.
+		String query = "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { "
+				+ "{ SELECT DISTINCT ?s ?v WHERE { ?s e:p ?m, ?copy . ?m e:q ?v . "
+				+ "OPTIONAL { ?m e:r ?tag } } ORDER BY ?tag OFFSET 100 LIMIT 40 } BIND(42 AS ?marker) }";
+		List<String> serial = rows(query, LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
+		assertThat(serial).hasSize(40).doesNotHaveDuplicates();
+		assertParallelSlice(query, serial, false);
+	}
+
+	private void assertParallelSlice(String query, List<String> expected, boolean parallelRank) {
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL)) {
+			long ranks = NativeParallelRank.RANK_RUNS.get();
+			long rounds = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+			List<String> actual = rows(query, route);
+			assertThat(NativeParallelRank.RANK_RUNS.get() - ranks).isEqualTo(parallelRank ? 1 : 0);
+			assertThat(actual).as(route).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get() - rounds)
+					.as("only the outer kernel may use unordered pages for a ranked slice")
+					.isEqualTo(parallelRank ? 2 : 1);
+		}
+	}
+
+	@Test
 	void automaticRankCountsRowsSurvivingTheJoinAndFilter() throws InterruptedException {
 		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
 		try (var connection = repository.getConnection()) {

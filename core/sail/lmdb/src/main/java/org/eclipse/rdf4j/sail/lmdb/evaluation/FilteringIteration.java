@@ -1328,21 +1328,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private RowCursor openSortInput(RowState row, boolean parallelInput) throws IOException {
-		if (parallelInput && LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() != null
-				&& SlotPlan.encounterOrderReplaySafe(arg)) {
-			for (boolean interpreted : new boolean[] { false, true }) {
-				try (var producer = wrapCursorProposal(row,
-						LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, interpreted),
-						this::acceptKernel)) {
-					if (producer != null) {
-						NativeUnorderedInput opened = openDirectScalarFilterAttempt(row, producer);
-						if (opened != null) {
-							return opened.materializedRows();
-						}
-					}
-				}
-			}
-		}
+		// Only the ranked merge carries worker range ordinals. If it cannot serve this subquery, the sort
+		// assigns ordinals as it reads. Taking pages in arrival order would change which ties survive the slice.
+		// This row belongs to the sort and must retain the requirement throughout lazy input consumption.
+		row.encounterOrderRequired |= parallelInput;
 		return openUnorderedInput(row).materializedRows();
 	}
 
@@ -1987,12 +1976,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 		arbiter.offer(() -> proposeFactorized(row, multiJoin, correlatedEntry, retainedSlots));
 		arbiter.offer(() -> proposeBatch(row, multiJoin, correlatedEntry));
-		arbiter.offer(() -> wrapCursorProposal(row, LmdbNativeParallelPipelines.propose(this, row),
-				this::acceptParallel));
-		arbiter.offer(() -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, false), this::acceptKernel));
-		arbiter.offer(() -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, true), this::acceptKernel));
+		if (!row.encounterOrderRequired) {
+			arbiter.offer(() -> wrapCursorProposal(row, LmdbNativeParallelPipelines.propose(this, row),
+					this::acceptParallel));
+			arbiter.offer(() -> wrapCursorProposal(row,
+					LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, false), this::acceptKernel));
+			arbiter.offer(() -> wrapCursorProposal(row,
+					LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, true), this::acceptKernel));
+		}
 		arbiter.offer(() -> wrapCursorProposal(row,
 				LmdbNativeKernelExecution.proposeWildcardRows(arg, row, originalExpr, false), this::acceptKernel));
 		arbiter.offer(() -> wrapCursorProposal(row,
