@@ -76,6 +76,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 	private final NativeAggregateCostQuotes.Input physicalInput;
 	private final NativePhysicalResultPlan physicalRecipe;
 	private final BindingSet physicalBindings;
+	private final boolean singlePassRoot;
 
 	NativeSubqueryPlan(QueryEvaluationStep step, int[] outSlots, String[] outNames, int[] frameInputSlots,
 			String[] frameInputNames) {
@@ -142,6 +143,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		this.physicalInput = null;
 		this.physicalRecipe = null;
 		this.physicalBindings = null;
+		this.singlePassRoot = false;
 		long mask = 0L;
 		for (int slot : outSlots) {
 			mask |= 1L << slot;
@@ -149,8 +151,10 @@ final class NativeSubqueryPlan implements SlotPlan {
 		this.producedMask = mask;
 	}
 
+	/** Select a fixed physical recipe or keep the original step for the exclusive root consumer. */
 	private NativeSubqueryPlan(NativeSubqueryPlan original, NativePhysicalResultPlan recipe, BindingSet bindings) {
-		step = recipe.step();
+		singlePassRoot = recipe == null;
+		step = singlePassRoot ? original.step : recipe.step();
 		outSlots = original.outSlots;
 		outNames = original.outNames;
 		frameInputSlots = original.frameInputSlots;
@@ -165,9 +169,34 @@ final class NativeSubqueryPlan implements SlotPlan {
 		discardable = original.discardable;
 		outputRowLimit = original.outputRowLimit;
 		lateralStepFactory = null;
-		physicalInput = recipe.input();
+		physicalInput = singlePassRoot ? null : recipe.input();
 		physicalRecipe = recipe;
-		physicalBindings = NativeEntryBindings.copyValues(bindings);
+		physicalBindings = singlePassRoot ? null : NativeEntryBindings.copyValues(bindings);
+	}
+
+	/**
+	 * Ordered and snapshot rows have no bounded lexical recipe. A terminal consumer can read the original step once
+	 * through unary operators, preserving the step's ordering and inherited bindings. Stop at any join or branch where
+	 * another consumer may reopen the child.
+	 */
+	static SlotPlan forRowRoot(SlotPlan input) {
+		if (input instanceof ExtensionPlan extension
+				&& Arrays.stream(extension.copies).allMatch(copy -> copy.encounterOrderReplaySafe)) {
+			SlotPlan child = forRowRoot(extension.arg);
+			return child == extension.arg ? input : new ExtensionPlan(child, extension.copies);
+		}
+		if (input instanceof FilterPlan filter
+				&& filter.filter.capabilities().atPlacement(filter.filterMask).replaySafe()) {
+			SlotPlan child = forRowRoot(filter.arg);
+			return child == filter.arg ? input
+					: new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter);
+		}
+		if (input instanceof NativeSubqueryPlan subquery && subquery.independentJoinOperand()
+				&& subquery.step instanceof NativeRowsStep rows && (rows.orderSlots.length != 0 || rows.snapshotRows)
+				&& !subquery.requiresPhysicalResults()) {
+			return new NativeSubqueryPlan(subquery, null, null);
+		}
+		return input;
 	}
 
 	boolean workerBindable() {
@@ -406,6 +435,9 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 	@Override
 	public RowCursor open(RowState row) throws IOException {
+		if (singlePassRoot && LmdbNativeProbeDeadline.currentOrNull() == null) {
+			return openSinglePassRows(row);
+		}
 		NativeLazyResultReplay state;
 		boolean ownsState = false;
 		if (frameInputSlots.length == 0) {
@@ -470,6 +502,20 @@ final class NativeSubqueryPlan implements SlotPlan {
 			throw new IllegalStateException("frame-parameterized boundary has no frame-free solutions");
 		}
 		return frameFreeState(row).cursor(row.cancellation);
+	}
+
+	/** A lexical OPTIONAL drains the independent relation before opening its left operand. Borrow its cached rows. */
+	NativeLazyResultReplay materializedSolutions(RowState row) {
+		if (!independentOfOuterRow()) {
+			throw new IllegalStateException("Only a frame-independent relation can share its replay");
+		}
+		NativeLazyResultReplay state = frameFreeState(row);
+		try (NativeResultCursor cursor = state.cursor(row.cancellation)) {
+			while (cursor.next() != null) {
+				row.cancellation.check();
+			}
+		}
+		return state;
 	}
 
 	/** Called only by a selected, exclusive consumer after arbitration has accepted its recipe. */
@@ -589,8 +635,9 @@ final class NativeSubqueryPlan implements SlotPlan {
 	}
 
 	private NativeLazyResultReplay prepareReplay(RowState row, BindingSet input, NativeExecutionContext owner) {
+		var ledger = owner == null ? row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()) : owner.memoryLedger();
 		NativeResultCursor producer = openScoped(row, input, owner, null);
-		return new NativeLazyResultReplay(outNames, owner, row.cancellation, producer);
+		return new NativeLazyResultReplay(outNames, owner, row.cancellation, producer, ledger, row.source);
 	}
 
 	private NativeResultCursor openScoped(RowState row, BindingSet input, NativeExecutionContext cachedOwner,

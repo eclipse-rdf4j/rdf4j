@@ -42,8 +42,30 @@ The feature should also expose the next practical opportunities without making e
 - [x] Fix demonstrated gaps in shared paths.
 - [x] Verify results and repeat affected benchmarks.
 - [x] Prepare verified edge cases for publication.
+- [x] Compare automatic execution against current main.
+- [x] Reproduce avoidable replay writes under budget.
+- [x] Align replay storage and cost estimates.
+- [x] Reproduce duplicate OPTIONAL and oversized outputs.
+- [x] Reduce memory for repeated and wide results.
+- [x] Prevent speculative allocations from triggering spills.
+- [x] Verify memory pressure and result parity.
+- [x] Reproduce duplicate storage under GRAPH.
+- [x] Share independent GRAPH rows with OPTIONAL.
+- [x] Check restriction replay with configured overflow.
+- [x] Reproduce numeric conversions on compressed rows.
+- [x] Preserve decimal and integer term behavior.
+- [x] Keep generic restriction replay in memory.
+- [x] Benchmark replay and verify affected operators.
+- [x] Reproduce language tag changes across readers.
+- [x] Preserve exact terms with borrowed IDs.
+- [x] Rerun selected regression and benchmark checks.
+- [ ] [in_progress] Publish the verified replay changes.
 
 ## Surprises & Discoveries
+
+Both the lazy subquery replay and the materialized replay used the group reducer's memory threshold. An independent pair of readers with 1 MiB available opened a temporary file at a 16 KiB group limit. The materialized version did the same at an 8 KiB group limit. The cost model predicted disk reads and writes at the same threshold.
+
+The catalog cache also runs for a single reader with bounded demand. On 8,192 named graphs, returning just the first nested GRAPH match made one context iterator call per query on main and 8,193 on the PR. Neither version started workers. See [the comparison against main](#automatic-execution-compared-with-main) for timings and the query.
 
 One award with 256 annexes and 256 reviewers produced 65,536 of 98,303 solutions and fell between the sampled keys. A separate three-row kernel returned one row after projection admission failed. Its scalar fallback lost the downstream loop's position when the output page filled. Both defects were reproducible with deterministic inputs.
 
@@ -59,7 +81,7 @@ Testing the full pipeline exposed two false positives with the original work flo
 
 `LmdbNativeIrAggregateParallelTest.lexicalRootProducersRetainTheirNaturalPartitionGuard` already checks a subquery root, a graph with a lexical subquery, and an OPTIONAL with a subquery. It expects `root-not-partitionable`. Its nearby tests establish worker binding of subqueries, GRAPH, and LATERAL inside partitioned parents. A plain variable GRAPH over a statement pattern can already fuse into a named-context scan. The new GRAPH regression must retain the lexical graph boundary.
 
-`NativeSubqueryPlan` already has two distinct execution contracts. `openSolutions` replays one independent evaluation, and `openSinglePass` transfers an exclusive result to a selected consumer. `NativeLazyResultReplay` stores a bounded prefix and can spill. Giving every worker a replay cursor would reread the same occurrences and still leave the original production serialized.
+`NativeSubqueryPlan` has two distinct execution contracts. `openSolutions` replays one independent evaluation, and `openSinglePass` transfers an exclusive result to a selected consumer. `NativeLazyResultReplay` retains its prefix in query memory. Giving every worker a replay cursor would reread the same occurrences and still leave the original production serialized.
 
 The preceding OPTIONAL quote change moved the automatic choice to parallel IR on the procurement report. The forced serial and parallel medians were 348.6 and 351.2 ms, respectively. That result motivates explicit pricing of physical scans, repeated setup, page exchange, and coordinator work before enabling automatic admission for the new roots.
 
@@ -378,6 +400,120 @@ WHERE {
 GROUP BY ?archive
 ```
 
+### Automatic execution compared with main
+
+The previous speedups compare strategies on the same revision. This run compares automatic execution at `f0fcf897cf` on main and `68998bea7d` on the PR. Compile LMDB and query-algebra evaluation separately at each commit. Use the same dependencies, Java 27 on macOS ARM64, a 512 MiB to 3 GiB heap, direct adjacency in PREFER mode and eight available tasks. The first comparison uses the synchronous compilation settings in `scripts/lmdb-composed/run.sh`. Each process opens its own copy of the same store. Build the direct index before measurement, alternate executions, reverse the starting side in the second JVM pair and include preparation and full binding consumption. Validate row counts, sums and XORs against generic evaluation. The host was shared.
+
+For the short GRAPH queries, use the archives fixture with 50,000 awards and 8,192 graphs. Each JVM ran ten warmups and sixteen timed rounds per query. The table reports medians over both pairs of JVMs. All these plans stayed serial.
+
+| Query | Main | PR | PR slower |
+| --- | ---: | ---: | ---: |
+| One match from a nested GRAPH | 2.94 ms | 4.44 ms | 32/32 |
+| Twenty matches from a nested GRAPH | 5.55 ms | 7.69 ms | 31/32 |
+| Enumerate all names with an empty graph pattern | 140.91 ms | 149.71 ms | 30/32 |
+| One match from a flat GRAPH | 2.00 ms | 2.05 ms | 17/32 |
+
+The constant projection keeps the comparison independent of which graph the engine encounters first. Change the outer LIMIT to 20 for the second row. For the flat control, remove the inner SELECT and keep its triple pattern. For all graph names, use `SELECT ?archive WHERE { GRAPH ?archive {} }`.
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT (1 AS ?found) WHERE {
+  GRAPH ?g {
+    { SELECT ?award WHERE { ?award pc:awardedTo ?supplier } LIMIT 1 }
+  }
+} LIMIT 1
+```
+
+Separate Java Flight Recorder runs counted calls to `LmdbContextIterator.getNextElement` for 50 evaluations of the nested LIMIT 1 query. Main made 50 calls. The PR made 409,650, including one end-of-input check per query. `NativeExecutionContext.readContextCatalog` eagerly detaches the whole catalog before returning the first graph. A single reader with bounded demand could stream the pinned index. A shared or repeated enumeration still benefits from cached names.
+
+With default compiler settings and the same eight-task budget, two more JVM pairs each ran 16 warmups and 24 timed rounds. The simpler `SELECT ?archive WHERE { GRAPH ?archive {} } LIMIT 1` took 3.31 ms on main and 6.07 ms on the PR, with the PR slower in 39 of 48 pairs. Returning the graph variable in the nested query took 3.18 ms and 5.92 ms respectively, with the PR slower in 46 of 48 pairs. Across 16 graphs the first comparison with a constant projection showed little difference.
+
+The original procurement report exercises a different change. Load 100,000 awards and 1,022,088 triples using the procurement fixture. Every evaluation below produced the same fingerprint for 600,000 solutions. Main submitted no tasks. The PR automatically started eight tasks in one parallel row round.
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?award ?supplier ?buyer ?value ?date ?certificate ?standard ?issuer ?accreditation WHERE {
+  ?award pc:awardedTo ?supplier ; pc:contractingAuthority ?buyer ;
+         pc:awardValue ?value ; pc:awardDate ?date .
+  OPTIONAL {
+    ?supplier pc:holdsCertificate ?certificate .
+    ?certificate pc:certifiesStandard ?standard .
+    OPTIONAL {
+      ?certificate pc:issuedBy ?issuer .
+      OPTIONAL { ?issuer pc:accreditedBy ?accreditation }
+    }
+  }
+}
+```
+
+The first two JVM pairs ran six warmups and eight timed rounds per route. The next three rotated main automatic, PR automatic and PR with workers disabled. Both PR routes used the same process. Each ran seven warmups and twelve timed rounds per route. The final pair used the default compiler settings. Each time is a median.
+
+| JVM pair | Main automatic | PR automatic | PR workers disabled | PR automatic slower than main |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 330.19 ms | 347.84 ms | — | 7/8 |
+| 2 | 314.41 ms | 358.61 ms | — | 8/8 |
+| 3 | 359.24 ms | 349.88 ms | 329.88 ms | 8/12 |
+| 4 | 370.78 ms | 511.02 ms | 360.81 ms | 10/12 |
+| 5 | 351.41 ms | 441.50 ms | 373.50 ms | 12/12 |
+
+The automatic PR route was slower than its worker-disabled control in 32 of 36 rounds. The size of the slowdown varied across JVMs. The cost of transporting and consuming the expanded output remains relevant when deciding whether to parallelize an OPTIONAL.
+
+Across 32 query and fixture combinations, all 2,164 timed results matched generic fingerprints. This includes repeated controls and the worker-disabled comparisons. For full GRAPH detail and count comparisons, the timed suite used 5,000 awards in 16 archives. The 50,000-award detail run stopped during warmup after main took 16 to 25 seconds per evaluation. A thread sample caught a spill write. The sample alone cannot attribute that entire delay to file I/O.
+
+Separate recordings of that large query showed 50,000 calls to `NativeLazyResultReplay.write` with just one reader on main. The estimated retained result occupied 89,088,200 bytes. Replay inherited a 64 MiB group limit even though the per-query memory budget was 1,691,143,372 bytes. Increasing only the group limit to 128 MiB eliminated the file on main. The PR's exclusive reader skipped replay entirely in both serial and automatic execution.
+
+### Query replay stays in memory
+
+The December 12 replay change supersedes the earlier spill implementation and its reader admission rules. The native engine streams exclusive subquery results when the parent consumes the input once. Readers of a shared evaluation use independent positions on the same immutable prefix. A lexical OPTIONAL drains an independent subquery or GRAPH before opening the left input and can reuse its physical columns. Binding conflicts, repeated output positions, correlated frames and exclusive GRAPH partitions keep their own compatibility checks.
+
+`NativeReplayRows` stores dictionary IDs from the matching source and generation, integer values and lexical lengths in pages. Other values retain their original RDF representation. Large generated labels can use a lossless in-memory block when the scratch space fits. Optional page growth and compression may only use spare regular memory. They cannot evict another operator or consume the completed-result allowance. The planner charges for publishing and revisiting rows. It no longer prices a file based on a group count limit.
+
+An unpublished candidate can decline on memory pressure. A required replay that cannot fit reports a query memory error. It cannot restart a volatile input after publishing a prefix. The terminal result allowance remains subject to the global limit. Sorting and reduction retain their existing external algorithms for oversized inputs.
+
+Generic GRAPH and path restrictions also retain their prefix in memory. The producer is opened lazily, and a probe that stops early leaves later rows unconsumed. The generic evaluator uses its own heap pages and has no LMDB ledger. The configured iteration cache overflow threshold still applies to spillable collections in other operators.
+
+In the 6.1.0 release tree the three replay classes are absent. Maven Central sources for `rdf4j-sail-lmdb` in 6.2.0-M2 through M4 include temp file creation in `NativeLazyResultReplay`. Both it and `NativeResultReplay` use temp files in the corresponding Git tags. The `rdf4j-queryalgebra-evaluation` sources and tags for the M3 and M4 previews also created the restriction replay map through the configured collection factory. The compiler entry points and telemetry key remain available. A replay has a known disk footprint of zero. These files were temporary per invocation, so there is no persisted store migration. No deployment or nightly inventory was examined.
+
+For the repeated reports use the archive store with 50,000 awards in 16 named graphs. The following query returns 100,000 mappings. In the second variant add `?archive` to the outer projection and wrap the inner SELECT in `GRAPH ?archive { ... }` inside OPTIONAL.
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?report ?buyer ?award ?supplier ?value ?certificate
+WHERE {
+  VALUES ?report { pc:audit pc:procurement }
+  OPTIONAL {
+    { SELECT ?buyer ?award ?supplier ?value ?certificate WHERE {
+        ?award pc:contractingAuthority ?buyer ; pc:awardedTo ?supplier ; pc:awardValue ?value .
+        OPTIONAL { ?supplier pc:holdsCertificate ?certificate }
+    } }
+  }
+}
+```
+
+The pre-change PR at `68998bea7d` called the lazy replay writer 50,000 times on each report. Flight Recorder on the new build counted 50,000 appends into a single replay per query and no replay file writes. The peak replay reservations were 4,022,720 bytes for the first query and 4,823,424 bytes for the GRAPH variant. The exclusive GRAPH control opened no replay in either serial or automatic execution.
+
+Each pass alternated the old and new implementations in two fresh pairs of JVMs. Each process ran four warmups and six timed evaluations per report. The second pair reversed the order. Use the same store and synchronous compilation settings as the comparison with main. All timed results matched generic evaluation by row count, sum and XOR. The first pass preceded the language-tag check. The final pass used the complete change and overlapped part of the selected test run. Both ran on a shared host. The old version's timings varied considerably, so the magnitude of the speedup depends on the environment.
+
+| Report | Pass | Previous PR median | In-memory median | In-memory faster | Tasks on both |
+| --- | --- | ---: | ---: | ---: | ---: |
+| OPTIONAL over subquery | First | 912.04 ms | 251.28 ms | 12/12 | 8 |
+| OPTIONAL over GRAPH | First | 842.50 ms | 433.26 ms | 12/12 | 0 |
+| OPTIONAL over subquery | Final | 3,624.20 ms | 224.76 ms | 12/12 | 8 |
+| OPTIONAL over GRAPH | Final | 4,491.90 ms | 435.24 ms | 12/12 | 0 |
+
+The final selected checks passed 959 tests in 61 LMDB classes and 169 tests in nine query-algebra classes, with no skips. These include hard memory refusal, cancellation, overlapping readers, nested OPTIONAL, aggregate ranking, GRAPH restrictions with MapDB enabled and external sort controls.
+
+The final build also repeated four of the main-branch comparisons above with the same warmup and sample counts. All 224 timed results matched generic evaluation. The short GRAPH controls still paid for catalog enumeration without using workers. The 600,000-row OPTIONAL still selected eight tasks on the branch and none on main.
+
+| Control | Main | Final build | Final slower |
+| --- | ---: | ---: | ---: |
+| Nested GRAPH, LIMIT 1 | 3.07 ms | 5.06 ms | 31/32 |
+| Nested GRAPH, LIMIT 20 | 5.49 ms | 8.27 ms | 31/32 |
+| Enumerate all graph names | 158.67 ms | 168.25 ms | 23/32 |
+| Procurement OPTIONAL | 347.10 ms | 376.35 ms | 13/16 |
+
+Keep the native term's ID and revision together. Equality can transfer a dictionary ID from a language tag spelled `en` to an equal term spelled `EN`. An initialized literal or triple without dictionary decode provenance must retain the supplied spelling. Generated decimals and integers also retain their numeric conversions when unpacked. The tests check both the advancing reader and a subsequent reader.
+
 ## Context and Orientation
 
 LMDB implementation files below are under `core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/` unless a different directory is named. `LmdbNativeKernelLowering` turns a slot plan, which stores bindings as indexed columns, into IR instructions. `LmdbNativeKernelExecution` lowers and binds those instructions. `LmdbNativeParallelKernelRows` streams bounded output pages, and `LmdbNativeParallelKernelAggregate` merges aggregate state before producing final groups. `LmdbNativeKernelPartitions` checks which IR root can split and rejects a split when it would restrict another reader of the same view. `NativeWorkerPlanBinder` makes independent evaluator state for workers. It supplies a way to execute an operator inside a worker, while partitioning decides which rows each worker may produce.
@@ -459,6 +595,8 @@ Use isolated Maven workspaces and separate scratch stores for experiments. Each 
 Retain the lowered root descriptor, selected and served tags, worker count and work distribution, benchmark query, result fingerprint and sample log for each milestone. The initial lexical guard in `LmdbNativeIrAggregateParallelTest` and the existing packed UNION schedule in `LmdbNativePackedMorsels` are the baseline evidence for the first three milestones. Link the measured artifacts here when implementing them.
 
 ## Interfaces and Dependencies
+
+The two new `@InternalUseOnly` methods are public for calls across LMDB packages. `NativeReplayRows` in evaluation asks `KernelRuntime.AggregateMemory.tryGrowIfAvailable` in codegen to grow its existing owner. That method calls `LmdbQueryMemoryManager.Reservation.tryGrowIfAvailable` in the store package, where checking both limits and growing the claim must be atomic. Other public cursor and resource methods implement their existing interfaces.
 
 The internal `GraphQueryEvaluationStep.evaluateCatalogPartition` overload crosses from LMDB into query-algebra evaluation so the native row consumer can receive the selected public graph name alongside a compatible child solution. The evaluator owns membership, active graph semantics, filtering and iteration cleanup. The LMDB caller imports the row immediately under its own term authority. The new rank and graph cost types are package-private. Their public iteration and close methods implement the existing row and resource interfaces. The benchmark's public WorkerSnapshot type and its accessors provide package access to counters for the harness. It lives under scripts and is outside the shipped libraries.
 

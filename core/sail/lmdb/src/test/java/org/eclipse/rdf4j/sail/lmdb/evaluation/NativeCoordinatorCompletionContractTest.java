@@ -376,8 +376,7 @@ class NativeCoordinatorCompletionContractTest {
 					new NativeResultCell[] {
 							NativeResultCell.term(SimpleValueFactory.getInstance().createLiteral("ok")) });
 			try (NativeResultReplay replay = new NativeResultReplay(schema, owner.source.executionContext(),
-					owner.token(), ledger,
-					12L << 10)) {
+					owner.token(), ledger)) {
 				replay.append(row);
 				replay.finish();
 				try (NativeResultCursor cursor = replay.cursor()) {
@@ -386,8 +385,7 @@ class NativeCoordinatorCompletionContractTest {
 				}
 			}
 			try (NativeResultReplay replay = new NativeResultReplay(schema, owner.source.executionContext(),
-					owner.token(), ledger,
-					12L << 10)) {
+					owner.token(), ledger)) {
 				replay.append(row);
 				owner.probe.trip();
 				try (LmdbNativeProbeDeadline.Scope scope = LmdbNativeProbeDeadline.inherit(owner.probe)) {

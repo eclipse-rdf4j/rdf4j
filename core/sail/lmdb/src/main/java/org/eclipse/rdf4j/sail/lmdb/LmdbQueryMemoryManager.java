@@ -308,11 +308,22 @@ public final class LmdbQueryMemoryManager {
 		}
 
 		public boolean tryGrow(long additionalBytes) {
+			return tryGrow(additionalBytes, false);
+		}
+
+		/** Optional capacity must fit in regular memory without reclaiming another owner's state. */
+		@InternalUseOnly
+		public boolean tryGrowIfAvailable(long additionalBytes) {
+			return tryGrow(additionalBytes, true);
+		}
+
+		private boolean tryGrow(long additionalBytes, boolean onlyAvailable) {
 			if (additionalBytes < 0L) {
 				throw new IllegalArgumentException("Growth size must not be negative");
 			}
 			synchronized (LmdbQueryMemoryManager.this) {
-				if (closed || owner.closed) {
+				if (closed || owner.closed
+						|| (onlyAvailable && (overflowBytes != 0L || !fits(owner, additionalBytes)))) {
 					return false;
 				}
 				if (completedResult) {

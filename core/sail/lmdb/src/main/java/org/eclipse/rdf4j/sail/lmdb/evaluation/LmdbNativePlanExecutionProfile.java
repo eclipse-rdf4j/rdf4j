@@ -268,7 +268,7 @@ final class LmdbNativePlanExecutionProfile {
 			return quotedChild(exclusive.lexical().physicalInput().operations());
 		}
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.physicalInput() != null) {
-			return quotedChild(lexical.physicalInput().replayed(lexical.outNames().length).operations());
+			return quotedChild(lexical.physicalInput().replayed().operations());
 		}
 		if (isIsland(plan)) {
 			return island(plan, mask);
@@ -382,12 +382,11 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()
 				&& lexical.physicalInput() != null) {
 			NativeAggregateCostQuotes.Input input = lexical.physicalInput();
-			int columns = lexical.outNames().length;
-			LmdbNativeCostVector first = quotedChild(input.replayed(columns).operations());
+			LmdbNativeCostVector first = quotedChild(input.replayed().operations());
 			var firstOpen = new LmdbNativeWork.RowBounds(Math.min(1D, prefixBounds.low()),
 					Math.min(1D, prefixBounds.high()));
 			return LmdbNativeCostVectors.repeated(first, Math.min(1D, prefixRows), firstOpen)
-					.plus(input.reread(columns, prefixRows, prefixBounds));
+					.plus(input.reread(prefixRows, prefixBounds));
 		}
 		if (isIsland(plan) && !correlated(plan, mask)) {
 			double replayed = rows(plan, mask);

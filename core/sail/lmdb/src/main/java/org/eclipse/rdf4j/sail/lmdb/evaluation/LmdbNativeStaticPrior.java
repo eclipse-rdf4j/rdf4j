@@ -56,13 +56,9 @@ final class LmdbNativeStaticPrior {
 		// end to end, consistently across strategies; the earlier 25 ns was a guess
 		result[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()] = 250D;
 		result[LmdbNativeCostVector.Feature.GENERATED_SOURCE_BYTE_CACHE_MISS.ordinal()] = 1.5D;
-		// Start by pricing replay's row copy like an output adapter and each codec cell like a batch row.
+		// Price in-memory row publication like an output adapter.
 		result[LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW
 				.ordinal()] = result[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()];
-		result[LmdbNativeCostVector.Feature.REPLAY_WRITE_CELL.ordinal()] = result[LmdbNativeCostVector.Feature.BATCH_ROW
-				.ordinal()];
-		result[LmdbNativeCostVector.Feature.REPLAY_READ_CELL.ordinal()] = result[LmdbNativeCostVector.Feature.BATCH_ROW
-				.ordinal()];
 		return result;
 	}
 

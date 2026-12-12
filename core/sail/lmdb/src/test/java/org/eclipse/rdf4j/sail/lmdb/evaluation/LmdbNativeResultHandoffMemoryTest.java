@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.math.BigInteger;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
@@ -70,24 +71,42 @@ class LmdbNativeResultHandoffMemoryTest {
 			try (var connection = repository.getConnection()) {
 				var values = connection.getValueFactory();
 				var predicate = values.createIRI("urn:result-handoff:p");
+				var number = values.createIRI("urn:result-handoff:number");
 				var expected = values.createLiteral("a".repeat(80_000));
+				BigInteger large = BigInteger.TEN.pow(40_000);
 				connection.begin();
+				connection.add(values.createIRI("urn:result-handoff:s0"), number, values.createLiteral(large));
 				for (int index = 0; index < 64; index++) {
-					connection.add(values.createIRI("urn:result-handoff:s" + index), predicate,
-							index == 0 ? expected : values.createLiteral("z" + index));
+					var subject = values.createIRI("urn:result-handoff:s" + index);
+					connection.add(subject, predicate, index == 0 ? expected : values.createLiteral("z" + index));
+					connection.add(subject, number, values.createLiteral(BigInteger.ONE));
 				}
 				connection.commit();
 
-				String aggregate = "SELECT (MIN(?value) AS ?min) WHERE { ?s <urn:result-handoff:p> ?value }";
+				// The large minimum already has a dictionary ID. The generated sum has no stored representation.
+				String minimum = "SELECT (MIN(?value) AS ?min) WHERE { ?s <urn:result-handoff:p> ?value }";
+				String sum = "SELECT (SUM(?value) AS ?total) WHERE { ?s <urn:result-handoff:number> ?value }";
+				var total = values.createLiteral(large.add(BigInteger.valueOf(64)));
 				for (boolean limited : new boolean[] { false, true }) {
+					String slice = limited ? " LIMIT 1" : "";
+					var compact = LmdbQueryMemoryManager.createForTesting(2L << 20, REGULAR_BUDGET);
+					LmdbNativeHashJoin.queryMemoryOverride = compact;
+					var stored = (SailTupleQuery) connection.prepareTupleQuery(minimum + slice);
+					stored.setForcedLmdbExecutionStrategy("parallelAggregation");
+					try (var rows = stored.evaluate()) {
+						assertThat(rows.hasNext()).isTrue();
+						assertThat(rows.next().getValue("min")).isEqualTo(expected);
+						assertThat(compact.peakUsedBytes()).isPositive().isLessThanOrEqualTo(REGULAR_BUDGET);
+					}
+					assertThat(compact.usedBytes()).isZero();
+
 					var memory = LmdbQueryMemoryManager.createForTesting(2L << 20, REGULAR_BUDGET);
 					LmdbNativeHashJoin.queryMemoryOverride = memory;
-					var query = (SailTupleQuery) connection
-							.prepareTupleQuery(limited ? aggregate + " LIMIT 1" : aggregate);
+					var query = (SailTupleQuery) connection.prepareTupleQuery(sum + slice);
 					query.setForcedLmdbExecutionStrategy("parallelAggregation");
 					try (var rows = query.evaluate()) {
 						assertThat(rows.hasNext()).isTrue();
-						assertThat(rows.next().getValue("min")).isEqualTo(expected);
+						assertThat(rows.next().getValue("total")).isEqualTo(total);
 						assertThat(memory.peakUsedBytes()).isGreaterThan(REGULAR_BUDGET);
 						// The public adapter can buffer the last row during hasNext(), closing the slice then.
 						if (limited) {
@@ -103,8 +122,8 @@ class LmdbNativeResultHandoffMemoryTest {
 				var memory = LmdbQueryMemoryManager.createForTesting(2L << 20, REGULAR_BUDGET);
 				LmdbNativeHashJoin.queryMemoryOverride = memory;
 				var intermediate = (SailTupleQuery) connection.prepareTupleQuery(
-						"SELECT ?s (MIN(?value) AS ?min) WHERE { ?s <urn:result-handoff:p> ?value }"
-								+ " GROUP BY ?s ORDER BY ?min");
+						"SELECT ?s (SUM(?value) AS ?total) WHERE { ?s <urn:result-handoff:number> ?value }"
+								+ " GROUP BY ?s ORDER BY ?total");
 				intermediate.setForcedLmdbExecutionStrategy("parallelAggregation");
 				assertThatThrownBy(() -> {
 					try (var rows = intermediate.evaluate()) {

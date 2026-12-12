@@ -363,32 +363,55 @@ class LmdbNativeIrKernelParallelTest {
 	}
 
 	@Test
+	void singleUseOrderedSubqueryDoesNotNeedReplayWorkspace() {
+		// The outer projection consumes the ordered slice once, even when replay would exhaust the budget.
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
+		assertFilteredSliceMatchesGeneric(8_192, 40, false);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).isEqualTo(publications);
+	}
+
+	@Test
 	void serialSubqueryKeepsRowsAcrossFilteredOptionalPages() {
-		// Serial replay needs a reader alongside the producer. At both budgets the scheduled projection
-		// declines. Losing a row when the inner producer resumes shifts the slice.
+		// Losing a row when the inner producer resumes shifts the slice.
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 		assertFilteredSliceMatchesGeneric(16_384, 40, false);
-		// At exactly 8 KiB of workspace plus 4 KiB for the reader, even the first retained row must spill.
-		long spills = NativeLazyResultReplay.SPILLS.get();
 		assertFilteredSliceMatchesGeneric(12_288, 40, false);
-		assertThat(NativeLazyResultReplay.SPILLS.get()).isGreaterThan(spills);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).isEqualTo(publications);
+	}
+
+	@Test
+	void repeatedOrderedSubqueryStillReplaysUnderMemoryPressure() {
+		// Both outer rows consume the entire slice. The second reader must see the same rows as the first.
+		String query = "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { VALUES ?marker { 42 43 } "
+				+ orderedSlice("?tag DESC(?v)", 40) + " }";
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
+		assertSliceMatchesGeneric(query, 12_288, 80, false);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).isGreaterThan(publications);
 	}
 
 	private static String filteredSlice(String order, int offset) {
 		return "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { "
-				+ "{ SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v ; e:q2 ?v2 . FILTER(?v != ?v2) "
+				+ orderedSlice(order, offset) + " BIND(42 AS ?marker) }";
+	}
+
+	private static String orderedSlice(String order, int offset) {
+		return "{ SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v ; e:q2 ?v2 . FILTER(?v != ?v2) "
 				+ "OPTIONAL { ?m e:r ?tag } } ORDER BY " + order + " OFFSET " + offset
-				+ " LIMIT 40 } BIND(42 AS ?marker) }";
+				+ " LIMIT 40 }";
 	}
 
 	private void assertFilteredSliceMatchesGeneric(int budget, int offset, boolean parallel) {
-		String query = filteredSlice("?tag DESC(?v)", offset);
+		assertSliceMatchesGeneric(filteredSlice("?tag DESC(?v)", offset), budget, 40, parallel);
+	}
+
+	private void assertSliceMatchesGeneric(String query, int budget, int expectedRows, boolean parallel) {
 		var previous = LmdbNativeHashJoin.queryMemoryOverride;
 		try {
 			var memory = LmdbQueryMemoryManager.createForTesting(budget, budget);
 			LmdbNativeHashJoin.queryMemoryOverride = memory;
 			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 			List<String> generic = rows(query);
-			assertThat(generic).hasSize(40);
+			assertThat(generic).hasSize(expectedRows);
 			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 			if (parallel) {
 				assertParallelSlice(query, generic, false);

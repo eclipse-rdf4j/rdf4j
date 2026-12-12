@@ -104,6 +104,56 @@ class LmdbNativeGraphBoundaryTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void optionalBorrowsTheIndependentGraphRelation(boolean factorized) throws Exception {
+		var vf = repository.getValueFactory();
+		var named = new SimpleDataset();
+		named.addNamedGraph(vf.createIRI("urn:g1"));
+		named.addNamedGraph(vf.createIRI("urn:g2"));
+		var input = EmptyBindingSet.getInstance();
+		try (var snapshot = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var source = SyntheticValueSource.forInvocation((NativeLmdbQuerySource) snapshot, input);
+			try (var execution = source.executionContext()) {
+				var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(vf, snapshot), named,
+						null, 0L, new EvaluationStatistics(), false);
+				var graph = new NativeGraphPlan(new Graph(Var.of("g"), new SingletonSet()),
+						new QueryEvaluationContext.Minimal(named), strategy, source,
+						new int[] { 0 }, new String[] { "g" }, new int[0], new String[0], Set.of(), Set.of());
+				var layout = new NativeSlotLayout(Map.of("g", 0), null);
+				layout.freeze(List.of("g"));
+				var row = new RowState(source, layout, input);
+				assertThat(NativeRowSeeder.seed(row.slots, layout, input, source)).isTrue();
+				row.recomputeBoundMask();
+				var expected = new ArrayList<Long>();
+				try (var cursor = graph.open(row)) {
+					while (cursor.next()) {
+						expected.add(row.id(0));
+					}
+				}
+				assertThat(expected).hasSize(2).doesNotHaveDuplicates();
+				var ledger = execution.memoryLedger();
+				long retained = ledger.usedBytes();
+				var empty = new ValuesRow(new int[0], new long[0]);
+				var left = SlotPlan.values(new ValuesRow[] { empty, empty });
+				var plan = new LeftJoinPlan(left, graph, new int[0]);
+				try (var cursor = factorized
+						? LmdbNativeFactorRows.asRows(LmdbNativeFactorAlgebra.open(plan, row), row)
+						: new LexicalLeftJoinCursor(left, graph, new int[0], row)) {
+					assertThat(ledger.usedBytes()).as("one owner for the GRAPH relation").isEqualTo(retained);
+					for (int copy = 0; copy < 2; copy++) {
+						for (var graphId : expected) {
+							assertThat(cursor.next()).isTrue();
+							assertThat(row.id(0)).isEqualTo(graphId);
+						}
+					}
+					assertThat(cursor.next()).isFalse();
+				}
+				assertThat(row.boundMask()).isZero();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void cancelledPartitionStopsAtFirstRejectedGraph(boolean explicitDataset) throws Exception {
 		var vf = repository.getValueFactory();
 		var named = new SimpleDataset();

@@ -1965,10 +1965,15 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					: directKernelInput;
 			SlotPlan quotedInput = planned != null && planned != arg
 					&& NativeAggregateCostQuotes.describe(planned, row, row.boundMask()) != null ? planned : arg;
+			// This terminal reducer opens its input once. If there is no selected recipe, keep the ordinary RDF
+			// adapter and its quote, but avoid publishing the independent child to a cache with no other reader.
+			SlotPlan sequentialInput = terminalResultHandoff && quotedInput == arg && !opaque
+					? NativeSubqueryPlan.forRowRoot(arg)
+					: quotedInput;
 			boolean reserveStartup = !LmdbNativeForceableStrategies.forces(forcedExecutionStrategy,
 					LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 			arbiter.offer(() -> estimatedProposal(
-					() -> evaluateSequential(row, sequentialContext, metrics, quotedInput, reserveStartup),
+					() -> evaluateSequential(row, sequentialContext, metrics, sequentialInput, reserveStartup),
 					LmdbNativeAttemptMetrics.PATH_NESTED_LOOP, quotedInput.estimateWork(row, row.boundMask()))
 							.withPlanningWork(LmdbNativeWork.planning(quotedInput, row, row.boundMask()))
 							// the input join's access work as the row site prices it, plus a group update per

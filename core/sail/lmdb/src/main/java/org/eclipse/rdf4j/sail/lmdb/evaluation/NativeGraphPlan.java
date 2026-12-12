@@ -280,19 +280,31 @@ final class NativeGraphPlan implements SlotPlan {
 				});
 	}
 
-	@Override
-	public RowCursor open(RowState row) throws IOException {
+	private static SyntheticValueSource evaluationSource(RowState row) {
 		if (!(row.source instanceof SyntheticValueSource synthetic) || synthetic.executionContext() == null) {
 			throw new IllegalStateException("native GRAPH evaluated without an evaluation-scoped term authority");
 		}
-		NativeExecutionContext execution = synthetic.executionContext();
-		if (catalogPartition != null && frameInputSlots.length == 0) {
-			// Only the exclusive terminal input or its single-site worker partition can consume the selected
-			// bodies without publishing them to the replay cache. Joined or frame-dependent readers still replay.
-			var step = graphStep(execution.genericContext(structural, strategy), row.source);
-			return new PartitionCursor(row, synthetic, step);
+		return synthetic;
+	}
+
+	@Override
+	public RowCursor open(RowState row) throws IOException {
+		NativeSubqueryPlan replay = replayPlan(row);
+		if (replay != null) {
+			return replay.open(row);
 		}
-		NativeSubqueryPlan delegate = execution.nativeState(this, () -> {
+		var synthetic = evaluationSource(row);
+		var step = graphStep(synthetic.executionContext().genericContext(structural, strategy), row.source);
+		return new PartitionCursor(row, synthetic, step);
+	}
+
+	/** Return the same lexical owner to readers and joins. Exclusive partitions do not publish a replay. */
+	NativeSubqueryPlan replayPlan(RowState row) {
+		if (catalogPartition != null && frameInputSlots.length == 0) {
+			return null;
+		}
+		var execution = evaluationSource(row).executionContext();
+		return execution.nativeState(this, () -> {
 			QueryEvaluationContext scoped = execution.genericContext(structural, strategy);
 			GraphQueryEvaluationStep graphStep = graphStep(scoped, row.source);
 			QueryEvaluationStep selected = catalogPartition == null ? graphStep
@@ -300,7 +312,6 @@ final class NativeGraphPlan implements SlotPlan {
 			return new NativeSubqueryPlan(selected, outSlots, outNames, frameInputSlots, frameInputNames,
 					frameInputNames, new String[0], null, scoped);
 		});
-		return delegate.open(row);
 	}
 
 	private final class PartitionCursor implements RowCursor {

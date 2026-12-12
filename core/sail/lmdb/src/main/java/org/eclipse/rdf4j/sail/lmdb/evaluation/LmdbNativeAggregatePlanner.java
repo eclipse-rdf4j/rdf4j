@@ -849,8 +849,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 		}
 		layout.freeze(slotNames);
-		if (rootEvaluationScoped && arg instanceof NativeGraphPlan graph) {
-			arg = graph.forRoot();
+		if (rootEvaluationScoped) {
+			arg = arg instanceof NativeGraphPlan graph ? graph.forRoot() : NativeSubqueryPlan.forRowRoot(arg);
 		}
 		NativeRowsStep rowsStep = new NativeRowsStep(stepSource, arg, layout, sourceSlots, targetNames, distinct,
 				orderSlots, orderAscending, offset, limit, strictCompare, strategy, expr, context, optionalOnlyNames,

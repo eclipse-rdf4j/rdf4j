@@ -143,6 +143,24 @@ public final class KernelRuntime {
 			return ledger == null ? Long.MAX_VALUE : ledger.maxBytes();
 		}
 
+		/** Grow an active owner for optional capacity without reclaiming memory or using result overflow. */
+		@InternalUseOnly
+		public boolean tryGrowIfAvailable(long bytes) {
+			if (bytes < 0L) {
+				throw new IllegalArgumentException("allocation size must not be negative");
+			}
+			if (closed || ledger == null) {
+				return !closed;
+			}
+			if (reservation == null || !reservation.tryGrowIfAvailable(bytes)) {
+				return false;
+			}
+			if (observeUsage) {
+				peakBytes = Math.max(peakBytes, reservation.bytes());
+			}
+			return true;
+		}
+
 		@Override
 		public boolean tryReserve(long bytes) {
 			if (bytes < 0L) {

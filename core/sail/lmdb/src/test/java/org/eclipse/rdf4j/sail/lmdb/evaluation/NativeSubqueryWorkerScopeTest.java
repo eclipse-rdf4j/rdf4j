@@ -48,8 +48,8 @@ class NativeSubqueryWorkerScopeTest {
 		var entry = EmptyBindingSet.getInstance();
 		source.executionContext().initializeQueryBase(entry);
 		var row = new RowState(source, new NativeSlotLayout(Map.of("value", 0), null), entry);
-		double groupCount = 1D + NativeLazyResultReplay.residentCapacity()
-				/ NativeLazyResultReplay.minimumRetainedBytes(1);
+		// More than the old 64 MiB threshold even for a one-column result.
+		double groupCount = 500_000D;
 		var production = new NativeAggregateCostQuotes.Input(groupCount, 17D, 0D, 0D, 0D);
 		NativeResultStep unopened = new NativeResultStep() {
 			@Override
@@ -77,8 +77,14 @@ class NativeSubqueryWorkerScopeTest {
 					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
 			assertThat(features.expected(LmdbNativeCostVector.Feature.SCANNED_ROW)).isEqualTo(17D);
 			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW)).isEqualTo(groupCount);
-			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_WRITE_CELL)).isEqualTo(groupCount);
-			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_READ_CELL)).isEqualTo(groupCount);
+			assertThat(production.replayed().operations()).isEqualTo(production.operations()
+					.plus(
+							LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW,
+									groupCount)));
+			assertThat(production.reread(2D, new LmdbNativeWork.RowBounds(2D, 2D))).isEqualTo(
+					LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INTERPRETED_ROW, groupCount));
+			assertThat(features.expected(LmdbNativeCostVector.Feature.INTERPRETED_ROW))
+					.isGreaterThanOrEqualTo(groupCount);
 		}
 	}
 
