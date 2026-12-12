@@ -20,9 +20,102 @@ import java.util.NoSuchElementException;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 
 class InterruptedIterationCloseTest {
+
+	@Test
+	void failedCloseDoesNotReplaceInterruptedNextFailure() {
+		var exhausted = new NoSuchElementException("cancelled during pull");
+		var cleanupFailure = new IllegalStateException("cleanup failed");
+		var source = new CloseableIteratorIteration<>(List.of(1).iterator()) {
+			@Override
+			public Integer next() {
+				Thread.currentThread().interrupt();
+				throw exhausted;
+			}
+
+			@Override
+			protected void handleClose() {
+				Thread.interrupted();
+				throw cleanupFailure;
+			}
+		};
+		try {
+			assertThatThrownBy(new IterationWrapper<>(source)::next)
+					.isSameAs(exhausted)
+					.hasSuppressedException(cleanupFailure);
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			assertThat(source.isClosed()).isTrue();
+		} finally {
+			Thread.interrupted();
+		}
+	}
+
+	@Test
+	void failedCloseDoesNotReplaceRemoveFailure() {
+		var invalidRemove = new IllegalStateException("remove before next");
+		var cleanupFailure = new IllegalStateException("cleanup failed");
+		var source = new CloseableIteratorIteration<>(List.of(1).iterator()) {
+			@Override
+			public void remove() {
+				throw invalidRemove;
+			}
+
+			@Override
+			protected void handleClose() {
+				throw cleanupFailure;
+			}
+		};
+		assertThatThrownBy(new IterationWrapper<>(source)::remove)
+				.isSameAs(invalidRemove)
+				.hasSuppressedException(cleanupFailure);
+		assertThat(source.isClosed()).isTrue();
+	}
+
+	@Test
+	void failedCloseDoesNotReplaceAlreadyInterruptedNextFailure() {
+		var cleanupFailure = new IllegalStateException("cleanup failed");
+		var source = new CloseableIteratorIteration<>(List.of(1).iterator()) {
+			@Override
+			protected void handleClose() {
+				Thread.interrupted();
+				throw cleanupFailure;
+			}
+		};
+		Thread.currentThread().interrupt();
+		try {
+			assertThatThrownBy(new IterationWrapper<>(source)::next)
+					.isInstanceOf(NoSuchElementException.class)
+					.hasMessage("The iteration has been interrupted.")
+					.hasSuppressedException(cleanupFailure);
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			assertThat(source.isClosed()).isTrue();
+		} finally {
+			Thread.interrupted();
+		}
+	}
+
+	@Test
+	void identicalCloseFailureIsNotSelfSuppressed() {
+		var exhausted = new NoSuchElementException("source exhausted");
+		var source = new CloseableIteratorIteration<>(List.of(1).iterator()) {
+			@Override
+			public Integer next() {
+				throw exhausted;
+			}
+
+			@Override
+			protected void handleClose() {
+				throw exhausted;
+			}
+		};
+		assertThatThrownBy(new IterationWrapper<>(source)::next)
+				.isSameAs(exhausted)
+				.hasNoSuppressedExceptions();
+		assertThat(source.isClosed()).isTrue();
+	}
 
 	@TestFactory
 	Stream<DynamicTest> interruptedRowPullKeepsItsExceptionAndCallerFlag() {

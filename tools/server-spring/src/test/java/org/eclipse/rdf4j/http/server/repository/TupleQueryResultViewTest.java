@@ -346,6 +346,41 @@ public class TupleQueryResultViewTest {
 	}
 
 	@Test
+	void committedJsonInterruptionAfterRowsAppendsAnInvalidationByteWithoutAProbe() throws Exception {
+		var request = new MockHttpServletRequest();
+		var response = new MockHttpServletResponse();
+		TupleQueryResult result = mock(TupleQueryResult.class);
+		when(result.getBindingNames()).thenReturn(List.of("value"));
+		MapBindingSet row = new MapBindingSet();
+		row.addBinding("value", SimpleValueFactory.getInstance().createLiteral("first-" + "x".repeat(100_000)));
+		when(result.hasNext()).thenReturn(true).thenAnswer(invocation -> {
+			response.flushBuffer();
+			throw new QueryInterruptedException("deadline");
+		});
+		when(result.next()).thenReturn(row);
+
+		QueryResponseHeartbeat heartbeat = new QueryResponseHeartbeat(response.getOutputStream(), Duration.ofHours(1),
+				() -> {
+				});
+		var factory = new SPARQLResultsJSONWriterFactory();
+		var writer = factory.getWriter(heartbeat.getOutputStream());
+		assertThat(heartbeat.start(writer)).isTrue();
+		Map<String, Object> model = new HashMap<>();
+		model.put(TupleQueryResultView.FACTORY_KEY, factory);
+		model.put(TupleQueryResultView.QUERY_RESULT_KEY, result);
+		model.put(TupleQueryResultView.RESPONSE_HEARTBEAT_KEY, heartbeat);
+		model.put(TupleQueryResultView.RESPONSE_WRITER_KEY, writer);
+
+		assertThatThrownBy(() -> view.render(model, request, response))
+				.isInstanceOf(QueryInterruptedException.class)
+				.hasMessage("deadline");
+		assertThat(heartbeat.hasPayload()).isTrue();
+		assertThat(heartbeat.hasProbed()).isFalse();
+		assertThat(response.getContentAsString()).contains("first-");
+		assertThat(response.getContentAsByteArray()).endsWith((byte) 0);
+	}
+
+	@Test
 	public void testRender_BinaryTupleTimeoutAfterRowsPreservesTypedTerminalError() throws Exception {
 		var request = new MockHttpServletRequest();
 		var response = new MockHttpServletResponse();

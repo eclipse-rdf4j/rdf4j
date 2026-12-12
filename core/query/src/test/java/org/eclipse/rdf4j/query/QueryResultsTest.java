@@ -29,6 +29,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -291,6 +292,46 @@ public class QueryResultsTest {
 				() -> QueryResults.report(result, new AbstractTupleQueryResultHandler() {
 				}))).isSameAs(exhausted);
 		assertFalse(Thread.currentThread().isInterrupted());
+	}
+
+	@Test
+	void interruptedWrappedPullReportsItsPrimaryFailure() {
+		var exhausted = new NoSuchElementException("cancelled during pull");
+		var cleanup = new QueryEvaluationException("cleanup failed");
+		var source = new CloseableIteration<BindingSet>() {
+			@Override
+			public boolean hasNext() {
+				return true;
+			}
+
+			@Override
+			public BindingSet next() {
+				Thread.currentThread().interrupt();
+				throw exhausted;
+			}
+
+			@Override
+			public void remove() {
+				throw new UnsupportedOperationException();
+			}
+
+			@Override
+			public void close() {
+				Thread.interrupted();
+				throw cleanup;
+			}
+		};
+		var result = new IteratingTupleQueryResult(twoBindingNames, source);
+		try {
+			var interrupted = assertThrows(QueryInterruptedException.class,
+					() -> QueryResults.report(result, new AbstractTupleQueryResultHandler() {
+					}));
+			assertThat(interrupted.getCause()).isSameAs(exhausted);
+			assertThat(exhausted.getSuppressed()).containsExactly(cleanup);
+			assertTrue(Thread.currentThread().isInterrupted());
+		} finally {
+			Thread.interrupted();
+		}
 	}
 
 	@Test

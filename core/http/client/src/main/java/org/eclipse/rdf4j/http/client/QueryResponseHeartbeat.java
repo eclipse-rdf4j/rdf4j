@@ -252,11 +252,11 @@ public final class QueryResponseHeartbeat implements AutoCloseable {
 	}
 
 	/**
-	 * Stops heartbeat writes and appends an invalid byte to a response that was already committed by a heartbeat.
+	 * Stops heartbeat writes and appends an invalid byte to a response that contains heartbeat or serializer bytes.
 	 * <p>
 	 * This method intentionally does not throw. The caller must preserve and propagate the original query or
-	 * serialization failure. The NUL byte prevents a whitespace-only committed response from being interpreted as a
-	 * valid empty Turtle or JSON document.
+	 * serialization failure. The NUL byte prevents a partial or whitespace-only response from being interpreted as a
+	 * valid result document.
 	 * </p>
 	 */
 	public void abort() {
@@ -268,7 +268,7 @@ public final class QueryResponseHeartbeat implements AutoCloseable {
 				return;
 			}
 			terminal = true;
-			if (probed) {
+			if (probed || payloadStarted) {
 				failure = invalidateLocked();
 			}
 		}
