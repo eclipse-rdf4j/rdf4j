@@ -710,7 +710,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (kernel.factorCountGuards != null) {
 				emitFactorPredicate(source);
-				if (kernel.compiledCountSpecialization) {
+				if (kernel.countSpecialization) {
 					emitFusedFactorSums(source);
 				}
 			}
@@ -4515,6 +4515,16 @@ final class LmdbNativeKernelEmitter {
 					.append("rn = (int) Math.min(rend - ")
 					.append(runState)
 					.append(", (long) KernelRuntime.VECTOR_SIZE);\n");
+			if (ctx) {
+				// Context reads may cross a physical span. Never request more than this fill can consume.
+				body.append(loop).append("rn = Math.min(rn, cap - sinkRows);\n");
+				if (kernel.terminal.mods.limit >= 0L) {
+					body.append(loop)
+							.append("rn = (int) Math.min((long) rn, ")
+							.append(kernel.terminal.mods.limit)
+							.append("L - streamReturned);\n");
+				}
+			}
 			emitVectorRead(body, producer, loop, a, keyRunCursor, runState, !vectorized.isEmpty());
 			body.append(loop).append("cnt = rn;\n");
 			boolean selected = false;
@@ -8887,29 +8897,14 @@ final class LmdbNativeKernelEmitter {
 		 */
 		private void emitFusedFactorSums(StringBuilder source) {
 			LmdbNativeKernelIr.FactorCountGuards spec = kernel.factorCountGuards;
-			java.util.LinkedHashSet<Long> regions = new java.util.LinkedHashSet<>();
-			regions.add((1L << spec.guards.length) - 1L);
-			for (int i = 0; i < spec.guards.length; i++) {
-				long region = 0L;
-				for (int j = 0; j < spec.guards.length; j++) {
-					if (spec.dependencies[i] == spec.dependencies[j]) {
-						region |= 1L << j;
-					}
-				}
-				regions.add(region);
-				regions.add(1L << i);
-			}
+			long[] regions = spec.fusedRegions();
 			StringBuilder helpers = new StringBuilder();
 			source.append(
 					"    public long sum(long guards, long[][] columns, long[] prefix, long[] weights, long[] selected, int size) {\n");
 			int regionId = 0;
-			for (long region : regions) {
-				long dependencies = 0L;
-				for (long rest = region; rest != 0L; rest &= rest - 1L) {
-					dependencies |= spec.dependencies[Long.numberOfTrailingZeros(rest)];
-				}
-				// A null column broadcasts a scalar. Partial tuple layouts with >2 columns stay generic.
-				if (dependencies == 0L || Long.bitCount(dependencies) > 2) {
+			for (int region = regions.length - 1; region > 0; region--) {
+				long dependencies = regions[region];
+				if (dependencies == 0L) {
 					continue;
 				}
 				int[] positions = new int[Long.bitCount(dependencies)];
@@ -8922,10 +8917,8 @@ final class LmdbNativeKernelEmitter {
 				for (int layout = (1 << positions.length) - 1; layout > 0; layout--) {
 					// Measurements favor separate vector passes for an unbounded range/inequality
 					// conjunction with a scalar broadcast. Keep finite-domain and zipped cases fused.
-					if (Integer.bitCount(layout) == 1 && Long.bitCount(region) > 1
-							&& hasCrossColumnInequality(region)
-							&& finiteFactorDomain(region, positions[Integer.numberOfTrailingZeros(layout)],
-									new java.util.LinkedHashMap<>()) == null) {
+					if (Integer.bitCount(layout) == 1
+							&& !spec.fuseUnary(region, positions[Integer.numberOfTrailingZeros(layout)])) {
 						continue;
 					}
 					source.append("            if (");
@@ -9053,50 +9046,26 @@ final class LmdbNativeKernelEmitter {
 					.append("        }\n        return total;\n    }\n");
 		}
 
-		private boolean hasCrossColumnInequality(long region) {
-			LmdbNativeKernelIr.FactorCountGuards spec = kernel.factorCountGuards;
-			for (long rest = region; rest != 0L; rest &= rest - 1L) {
-				int guard = Long.numberOfTrailingZeros(rest);
-				if (spec.guards[guard] instanceof FilterCompareId filter && filter.negated
-						&& Long.bitCount(spec.dependencies[guard]) == 2) {
-					return true;
-				}
-			}
-			return false;
-		}
-
-		/**
-		 * A sound finite superset of accepted IDs; null means no finite-domain specialization.
-		 */
 		private String[] finiteFactorDomain(long region, int varyingPosition,
 				java.util.LinkedHashMap<String, String> constants) {
-			LmdbNativeKernelIr.FactorCountGuards spec = kernel.factorCountGuards;
-			String[] best = null;
-			for (long rest = region; rest != 0L; rest &= rest - 1L) {
-				Node node = spec.guards[Long.numberOfTrailingZeros(rest)];
-				String[] domain = null;
-				if (node instanceof FilterInConstants filter && spec.position(filter.value) == varyingPosition) {
-					domain = new String[filter.constantIndices.length];
-					for (int i = 0; i < domain.length; i++) {
-						domain[i] = fusedFactorConstant("c" + filter.constantIndices[i], constants);
-					}
-				} else if (node instanceof FilterEntryCompatible filter
-						&& spec.position(filter.value) == varyingPosition) {
-					domain = new String[] { "-1L", fusedFactorConstant("c" + filter.constant, constants) };
-				} else if (node instanceof FilterCompareId filter && !filter.negated) {
-					if (spec.position(filter.left) == varyingPosition
-							&& spec.position(filter.right) != varyingPosition) {
-						domain = new String[] { fusedFactorOperand(filter.right, constants) };
-					} else if (spec.position(filter.right) == varyingPosition
-							&& spec.position(filter.left) != varyingPosition) {
-						domain = new String[] { fusedFactorOperand(filter.left, constants) };
-					}
+			var spec = kernel.factorCountGuards;
+			Node domain = spec.finiteDomain(region, varyingPosition);
+			if (domain instanceof FilterInConstants filter) {
+				String[] values = new String[filter.constantIndices.length];
+				for (int i = 0; i < values.length; i++) {
+					values[i] = fusedFactorConstant("c" + filter.constantIndices[i], constants);
 				}
-				if (domain != null && (best == null || domain.length < best.length)) {
-					best = domain;
-				}
+				return values;
 			}
-			return best;
+			if (domain instanceof FilterEntryCompatible filter) {
+				return new String[] { "-1L", fusedFactorConstant("c" + filter.constant, constants) };
+			}
+			if (domain instanceof FilterCompareId filter) {
+				return new String[] { fusedFactorOperand(spec.position(filter.left) == varyingPosition
+						? filter.right
+						: filter.left, constants) };
+			}
+			return null;
 		}
 
 		private String fusedFactorOperand(Operand operand, java.util.LinkedHashMap<String, String> constants) {
@@ -9145,19 +9114,6 @@ final class LmdbNativeKernelEmitter {
 						.append(')');
 			}
 			return mask.isEmpty() ? "0L" : mask.toString();
-		}
-
-		private boolean specializedScalarCount() {
-			if (!kernel.compiledCountSpecialization || !(kernel.terminal instanceof Aggregate aggregate)
-					|| aggregate.groupCols.length != 0) {
-				return false;
-			}
-			for (AggregateOutput output : aggregate.outputs) {
-				if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR || output.hookDistinct) {
-					return false;
-				}
-			}
-			return true;
 		}
 
 		/**
@@ -9310,7 +9266,7 @@ final class LmdbNativeKernelEmitter {
 					.append("        while ((n = ")
 					.append(cursor)
 					.append(".nextRowWindow()) != 0) {\n");
-			if (specializedScalarCount()) {
+			if (kernel.specializedScalarCount()) {
 				emitScalarCountWindow(body, plan, indent + "            ");
 			} else {
 				body.append(indent)

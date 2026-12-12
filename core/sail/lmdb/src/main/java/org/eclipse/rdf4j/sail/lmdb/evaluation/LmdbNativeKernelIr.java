@@ -789,6 +789,64 @@ final class LmdbNativeKernelIr {
 			this.terminalDependencies = terminalDependencies;
 		}
 
+		/** Indexed by the guard mask. Only small guard sets enter this proof, so there are at most 16 slots. */
+		long[] fusedRegions() {
+			long[] regions = new long[1 << guards.length];
+			for (int i = 0; i < guards.length; i++) {
+				int same = 0;
+				for (int j = 0; j < guards.length; j++) {
+					if (dependencies[i] == dependencies[j]) {
+						same |= 1 << j;
+					}
+				}
+				regions[1 << i] = regions[same] = dependencies[i];
+				regions[regions.length - 1] |= dependencies[i];
+			}
+			if (Long.bitCount(regions[regions.length - 1]) > 2) {
+				regions[regions.length - 1] = 0L;
+			}
+			return regions;
+		}
+
+		/** The smallest finite superset of IDs accepted by this conjunction for one varying column. */
+		Node finiteDomain(long region, int position) {
+			Node best = null;
+			int size = Integer.MAX_VALUE;
+			for (long rest = region; rest != 0L; rest &= rest - 1L) {
+				Node node = guards[Long.numberOfTrailingZeros(rest)];
+				int width;
+				if (node instanceof FilterInConstants filter && position(filter.value) == position) {
+					width = filter.constantIndices.length;
+				} else if (node instanceof FilterEntryCompatible filter && position(filter.value) == position) {
+					width = 2;
+				} else if (node instanceof FilterCompareId filter && !filter.negated
+						&& (position(filter.left) == position) != (position(filter.right) == position)) {
+					return node;
+				} else {
+					continue;
+				}
+				if (width < size) {
+					best = node;
+					size = width;
+				}
+			}
+			return best;
+		}
+
+		/** With one varying column, unbounded cross-column inequalities benefit from separate mask passes. */
+		boolean fuseUnary(long region, int position) {
+			if (Long.bitCount(region) > 1 && finiteDomain(region, position) == null) {
+				for (long rest = region; rest != 0L; rest &= rest - 1L) {
+					int guard = Long.numberOfTrailingZeros(rest);
+					if (guards[guard] instanceof FilterCompareId filter && filter.negated
+							&& Long.bitCount(dependencies[guard]) == 2) {
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+
 		int position(Operand operand) {
 			return operand.kind == Operand.COL ? positions[operand.index] : -1;
 		}
@@ -3484,7 +3542,7 @@ final class LmdbNativeKernelIr {
 		final AggregateProjections aggregateProjections;
 		final LmdbNativeProducerSchedule.Index producerSchedules;
 		/** Emission choice is captured once and participates in the compiler cache identity. */
-		final boolean compiledCountSpecialization;
+		final boolean countSpecialization;
 		/** Shared native top-K/spill sink; capture admission in the generated shape. */
 		final boolean boundedOrder;
 		final boolean boundedGroups;
@@ -3526,6 +3584,166 @@ final class LmdbNativeKernelIr {
 			return needsState;
 		}
 
+		/**
+		 * Index in the emitted tuple that partitions an outer DISTINCT. Both tiers must preserve the same physical key
+		 * order. A scheduled projection may scatter page fragments even when its ordinary fallback is ordered.
+		 */
+		int contiguousDistinctOutput(NativeLmdbQuerySource.NativeAdjacency[] views) {
+			if (!resumable || !(terminal instanceof Emit emit) || emit.distinct || emit.mods.orderKeys != null) {
+				return -1;
+			}
+			int column = contiguousDistinctColumn(pipeline, views);
+			if (column >= 0) {
+				for (int i = 0; i < emit.cols.length; i++) {
+					if (emit.cols[i] == column) {
+						return i;
+					}
+				}
+			}
+			return -1;
+		}
+
+		private int contiguousDistinctColumn(List<Node> nodes, NativeLmdbQuerySource.NativeAdjacency[] views) {
+			for (int i = 0; i < nodes.size(); i++) {
+				Node node = nodes.get(i);
+				if (isStatelessRowNode(node) || isSingleActivationNode(node)
+						|| node instanceof ProbeClose close && !close.multiplicity) {
+					continue;
+				}
+				if (producerSchedules.get(nodes, node) != null) {
+					return -1;
+				}
+				int column;
+				BitSet writes = new BitSet(columnCount);
+				if (node instanceof EnumerateAdjKeys keys && !keys.wildcard
+						&& distinctRoot(views[keys.adjacency], keys.keyCol, keys.valueCol, keys.ctxCol)) {
+					column = keys.keyCol;
+				} else if (node instanceof SipKeyProbe probe
+						&& distinctRoot(views[probe.domainAdjacency], probe.keyCol, probe.valueCol, probe.ctxCol)) {
+					column = probe.keyCol;
+				} else if (node instanceof LexicalFrameLeftJoin lexical) {
+					column = contiguousDistinctColumn(lexical.left, views);
+					// Every right row and the null extension must retain the current left key.
+					addColumns(writes, lexical.problemCols);
+					addFusedWrites(lexical.right, writes);
+				} else {
+					return -1;
+				}
+				if (column < 0) {
+					return -1;
+				}
+				addFusedWrites(nodes, i + 1, writes);
+				return writes.get(column) ? -1 : column;
+			}
+			return -1;
+		}
+
+		private static boolean distinctRoot(NativeLmdbQuerySource.NativeAdjacency view, int key, int value,
+				int context) {
+			return key != value && (context < 0 || context != key && context != value)
+					&& view != null && view.supportsKeyEnumeration();
+		}
+
+		static void addColumns(BitSet writes, int... columns) {
+			for (int column : columns) {
+				if (column >= 0) {
+					writes.set(column);
+				}
+			}
+		}
+
+		void addProjectionWrites(LmdbNativeProducerSchedule schedule, BitSet writes) {
+			var layout = schedule.layout;
+			addColumns(writes, layout.predicateCol(), layout.rootCol(), layout.neighborCol(), layout.contextCol());
+			for (int level = 0; level < schedule.savedColumns.length; level++) {
+				// open() captures INPUT from the activation row before any advancement, and enter(INPUT) can only
+				// replace it with values already covered by the layout, later-grain saves, or program writes below.
+				// A retained input therefore cannot change a column outside the enclosing and local write effects.
+				if (level != LmdbNativeProducerSchedule.INPUT) {
+					addColumns(writes, schedule.savedColumns[level]);
+				}
+				addFusedWrites(schedule.programs.get(level), writes);
+			}
+		}
+
+		private void addFusedWrites(List<Node> nodes, BitSet writes) {
+			addFusedWrites(nodes, 0, writes);
+		}
+
+		private void addFusedWrites(List<Node> nodes, int first, BitSet writes) {
+			for (int i = first; i < nodes.size(); i++) {
+				Node node = nodes.get(i);
+				// The ordinary program can execute when projection admission is refused.
+				addNodeWrites(node, writes);
+				LmdbNativeProducerSchedule schedule = producerSchedules.get(nodes, node);
+				if (schedule != null) {
+					addProjectionWrites(schedule, writes);
+				}
+			}
+		}
+
+		/** Register effects of audited native operations, including fused programs that share the pull register row. */
+		void addNodeWrites(Node node, BitSet writes) {
+			switch (node) {
+			case PlanRows plan -> {
+				// produced() excludes correlated columns and, for PlanFactors, non-scalar outputs.
+				addColumns(writes, plan.outCols);
+			}
+			case Exists exists -> addFusedWrites(exists.pipeline, writes);
+			case HashBuild hash -> addFusedWrites(hash.pipeline, writes);
+			case Union union -> {
+				addColumns(writes, union.resetColumns());
+				for (List<Node> branch : union.branches) {
+					addFusedWrites(branch, writes);
+				}
+			}
+			case LeftGroup left -> {
+				addColumns(writes, left.resetColumns());
+				addColumns(writes, left.restoreColumns());
+				addFusedWrites(left.arm, writes);
+			}
+			case LexicalFrameLeftJoin lexical -> {
+				addColumns(writes, lexical.problemCols);
+				addColumns(writes, lexical.resetColumns());
+				addFusedWrites(lexical.left, writes);
+				addFusedWrites(lexical.right, writes);
+			}
+			// Even some non-payload fused wildcard operations install a context register.
+			case EnumeratePredicates enumerate -> addWildcardWrites(enumerate, enumerate.ctxCol, writes);
+			case EnumerateWildcard enumerate -> addWildcardWrites(enumerate, enumerate.ctxCol, writes);
+			case SipDomainWildcard probe -> addWildcardWrites(probe, probe.ctxCol, writes);
+			case SipKeyWildcard probe -> addWildcardWrites(probe, probe.ctxCol, writes);
+			case EnumerateAdjKeys _,EnumerateDomain _,EnumerateNodeDomainIntersection _,EnumerateTerms _,SipDomainProbe _,SipKeyProbe _,Probe _,ProbeVariable _,ScanQuad _,Intersect _,LeftProbe _,PathExpand _,HashProbe _,BindAlias _,BindHook _ ->
+				node.produced(writes);
+			case EnumerateEntry _,ProbeClose _,FilterEntryCompatible _ -> {
+				// These guards and entry producers leave the row untouched.
+			}
+			default -> {
+				if (!LmdbNativeKernelIr.isFilter(node)) {
+					writes.set(0, columnCount);
+				}
+			}
+			}
+		}
+
+		private static void addWildcardWrites(Node node, int contextColumn, BitSet writes) {
+			node.produced(writes);
+			addColumns(writes, contextColumn);
+		}
+
+		boolean specializedScalarCount() {
+			if (!countSpecialization || !(terminal instanceof Aggregate aggregate)
+					|| aggregate.groupCols.length != 0) {
+				return false;
+			}
+			for (AggregateOutput output : aggregate.outputs) {
+				if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR || output.hookDistinct) {
+					return false;
+				}
+			}
+			return true;
+		}
+
 		Kernel(int columnCount, List<Node> pipeline, Terminal terminal) {
 			this(columnCount, pipeline, terminal, TelemetryMode.NONE);
 		}
@@ -3552,7 +3770,7 @@ final class LmdbNativeKernelIr {
 			this.terminal.requirements(requirements);
 			validateColumns();
 			this.factorCountGuards = factorCountGuards(this);
-			this.compiledCountSpecialization = factorCountGuards != null && factorCountGuards.guards.length > 0
+			this.countSpecialization = factorCountGuards != null && factorCountGuards.guards.length > 0
 					&& factorCountGuards.guards.length <= 4
 					&& !"false".equals(System.getProperty(COUNT_SPECIALIZATION_PROPERTY));
 			AggregateProperties aggregateProperties = aggregateProperties(this.pipeline, this.terminal);
@@ -3597,7 +3815,7 @@ final class LmdbNativeKernelIr {
 				key.append("bg1;");
 			if (factorCountGuards != null)
 				key.append("fw1;");
-			if (compiledCountSpecialization)
+			if (countSpecialization)
 				key.append("ff1;");
 			if (vectorTailIndex >= 0) {
 				key.append("vt").append(vectorTailIndex).append(';');

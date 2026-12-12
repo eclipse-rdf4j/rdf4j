@@ -18,6 +18,7 @@ import java.util.BitSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
@@ -95,7 +96,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
  * advanced past downstream demand.
  */
 @Experimental
-final class LmdbNativeKernelInterpreter implements JaninoKernel {
+final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPredicate {
 
 	static final String ENABLED_PROPERTY = "rdf4j.lmdb.kernelInterpreter.enabled";
 
@@ -212,8 +213,10 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 	}
 
 	private final Kernel kernel;
-	private int contiguousDistinctColumn = -1;
 	private final boolean factorCountFold;
+	private final long[] factorRegions;
+	private final long[] factorRow;
+	private final long[] factorIds;
 	/** Aggregate terminal, or null for a row (Emit) kernel. */
 	private final Aggregate aggregate;
 	private final boolean globalCountStar;
@@ -336,6 +339,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		this.kernel = kernel;
 		this.pullRestoreTestMode = pullRestoreTestMode;
 		this.factorCountFold = LmdbNativeKernelIr.foldFactorCounts(kernel);
+		factorRegions = kernel.countSpecialization ? kernel.factorCountGuards.fusedRegions() : null;
+		factorRow = factorRegions == null ? null : new long[LmdbNativeKernelIr.factorPlan(kernel).scalarOutputs.length];
+		factorIds = factorRegions == null ? null : new long[4];
 		this.aggregate = kernel.terminal instanceof Aggregate ? (Aggregate) kernel.terminal : null;
 		this.globalCountStar = aggregate != null && aggregate.groupCols.length == 0 && aggregate.outputs.length == 1
 				&& aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR;
@@ -387,7 +393,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		this.factorRejected = 0L;
 		this.pullAccepted = 0L;
 		this.pullDone = false;
-		this.contiguousDistinctColumn = -1;
 		this.hooks = context.hooks;
 		this.keyHooks = hooks == null ? null : hooks.keySemantics();
 		this.cancel = context.cancellation;
@@ -439,9 +444,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		optionalReplayBudget = KernelOptionalReplay.budgetFor(context, aggregateMemory);
 		if (demandDriven) {
 			this.pullRows = pullPipeline(kernel.pipeline);
-			if (!emit.distinct) {
-				contiguousDistinctColumn = pullRows.contiguousDistinctColumn();
-			}
 			pullRows.installRestores();
 		} else {
 			this.root = kernel.aggregateProjections != null
@@ -651,6 +653,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 	// Aggregates and ORDER BY are genuine blocking consumers and retain the original fused Op chain.
 	private PullPipeline pullRows;
 	private long pullAccepted;
+	private int pullRemaining;
 	private boolean pullDone;
 
 	/**
@@ -740,6 +743,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		KernelRuntime.checkCancelled(cancel);
 		int count = 0;
 		while (count < maximum) {
+			pullRemaining = maximum - count;
 			if (emitCutoffCap >= 0 && pullAccepted >= emitCutoffCap || !pullRows.next()) {
 				pullDone = true;
 				pullRows.close();
@@ -907,21 +911,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		return pullRows == null ? List.of() : pullRows.restoreSites();
 	}
 
-	/** Physical column grouped by the bound pull program, or -1 when no such column is proven. */
-	int contiguousDistinctColumn() {
-		return closed ? -1 : contiguousDistinctColumn;
-	}
-
 	int contiguousDistinctOutput() {
-		int column = contiguousDistinctColumn();
-		if (column >= 0) {
-			for (int i = 0; i < emit.cols.length; i++) {
-				if (emit.cols[i] == column) {
-					return i;
-				}
-			}
-		}
-		return -1;
+		return closed || pullRows == null ? -1 : kernel.contiguousDistinctOutput(context.adjacencies);
 	}
 
 	private static final class VerifiedPullRestore extends PullRestore {
@@ -956,88 +947,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		}
 	}
 
-	private static void addColumns(BitSet writes, int... columns) {
-		for (int column : columns) {
-			if (column >= 0) {
-				writes.set(column);
-			}
-		}
-	}
-
-	private void addProjectionWrites(LmdbNativeProducerSchedule schedule, BitSet writes) {
-		var layout = schedule.layout;
-		addColumns(writes, layout.predicateCol(), layout.rootCol(), layout.neighborCol(), layout.contextCol());
-		for (int level = 0; level < schedule.savedColumns.length; level++) {
-			// open() captures INPUT from the activation row before any advancement, and enter(INPUT) can only
-			// replace it with values already covered by the layout, later-grain saves, or program writes below.
-			// A retained input therefore cannot change a column outside the enclosing and local write effects.
-			if (level != LmdbNativeProducerSchedule.INPUT) {
-				addColumns(writes, schedule.savedColumns[level]);
-			}
-			addFusedWrites(schedule.programs.get(level), writes);
-		}
-	}
-
-	private void addFusedWrites(List<Node> nodes, BitSet writes) {
-		for (Node node : nodes) {
-			// The ordinary program can execute when projection admission is refused.
-			addNodeWrites(node, writes);
-			LmdbNativeProducerSchedule schedule = kernel.producerSchedules.get(nodes, node);
-			if (schedule != null) {
-				addProjectionWrites(schedule, writes);
-			}
-		}
-	}
-
-	/** Register effects of audited native operations, including fused programs that share the pull register row. */
-	private void addNodeWrites(Node node, BitSet writes) {
-		switch (node) {
-		case PlanRows plan -> {
-			// produced() excludes correlated columns and, for PlanFactors, non-scalar outputs.
-			addColumns(writes, plan.outCols);
-		}
-		case Exists exists -> addFusedWrites(exists.pipeline, writes);
-		case HashBuild hash -> addFusedWrites(hash.pipeline, writes);
-		case Union union -> {
-			addColumns(writes, union.resetColumns());
-			for (List<Node> branch : union.branches) {
-				addFusedWrites(branch, writes);
-			}
-		}
-		case LeftGroup left -> {
-			addColumns(writes, left.resetColumns());
-			addColumns(writes, left.restoreColumns());
-			addFusedWrites(left.arm, writes);
-		}
-		case LexicalFrameLeftJoin lexical -> {
-			addColumns(writes, lexical.problemCols);
-			addColumns(writes, lexical.resetColumns());
-			addFusedWrites(lexical.left, writes);
-			addFusedWrites(lexical.right, writes);
-		}
-		// Even some non-payload fused wildcard operations install a context register.
-		case EnumeratePredicates enumerate -> addWildcardWrites(enumerate, enumerate.ctxCol, writes);
-		case EnumerateWildcard enumerate -> addWildcardWrites(enumerate, enumerate.ctxCol, writes);
-		case SipDomainWildcard probe -> addWildcardWrites(probe, probe.ctxCol, writes);
-		case SipKeyWildcard probe -> addWildcardWrites(probe, probe.ctxCol, writes);
-		case EnumerateAdjKeys _,EnumerateDomain _,EnumerateNodeDomainIntersection _,EnumerateTerms _,SipDomainProbe _,SipKeyProbe _,Probe _,ProbeVariable _,ScanQuad _,Intersect _,LeftProbe _,PathExpand _,HashProbe _,BindAlias _,BindHook _ ->
-			node.produced(writes);
-		case EnumerateEntry _,ProbeClose _,FilterEntryCompatible _ -> {
-			// These guards and entry producers leave the row untouched.
-		}
-		default -> {
-			if (!LmdbNativeKernelIr.isFilter(node)) {
-				writes.set(0, kernel.columnCount);
-			}
-		}
-		}
-	}
-
-	private static void addWildcardWrites(Node node, int contextColumn, BitSet writes) {
-		node.produced(writes);
-		addColumns(writes, contextColumn);
-	}
-
 	private enum PullReset {
 		PRESERVES_ROW,
 		MAY_WRITE_ROW
@@ -1059,7 +968,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 
 		PullStage(Node node, PullReset reset) {
 			this(node, false, List.of(), reset);
-			addNodeWrites(node, writes);
+			kernel.addNodeWrites(node, writes);
 		}
 
 		/** Conservative default for a replay stage that materializes entire rows while resetting. */
@@ -1071,14 +980,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		PullStage(Node node, List<PullPipeline> children, PullReset reset, int[]... frameWrites) {
 			this(node, false, children, reset);
 			for (int[] columns : frameWrites) {
-				addColumns(writes, columns);
+				Kernel.addColumns(writes, columns);
 			}
 		}
 
 		PullStage(LmdbNativeProducerSchedule schedule, PullPipeline fallback) {
 			// Opening the physical projection can run a page callback that writes its registers.
 			this(schedule.producer, true, List.of(fallback), PullReset.MAY_WRITE_ROW);
-			addProjectionWrites(schedule, writes);
+			kernel.addProjectionWrites(schedule, writes);
 		}
 
 		private PullStage(Node node, boolean scheduled, List<PullPipeline> nested, PullReset reset) {
@@ -1179,67 +1088,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 			for (PullStage stage : stages) {
 				writes.or(stage.writes);
 			}
-		}
-
-		int contiguousDistinctColumn() {
-			for (int i = 0; i < stages.length; i++) {
-				PullStage stage = stages[i];
-				Node node = stage.node;
-				if (LmdbNativeKernelIr.isStatelessRowNode(node) || LmdbNativeKernelIr.isSingleActivationNode(node)
-						|| node instanceof ProbeClose close && !close.multiplicity) {
-					continue;
-				}
-				int column = distinctRootColumn(stage);
-				if (column < 0) {
-					return -1;
-				}
-				for (int suffix = i + 1; suffix < stages.length; suffix++) {
-					if (stages[suffix].writes.get(column)) {
-						return -1;
-					}
-				}
-				return column;
-			}
-			return -1;
-		}
-
-		private int distinctRootColumn(PullStage stage) {
-			if (stage.scheduled) {
-				// The projection can traverse physical page fragments. Its key-run fallback alone cannot certify
-				// that every root's fragments stay together in the selected projection.
-				return -1;
-			}
-			if (stage.node instanceof EnumerateAdjKeys keys && !keys.wildcard
-					&& separateRootColumn(keys.keyCol, keys.valueCol, keys.ctxCol)
-					&& enumeratesDistinctKeys(keys.adjacency)) {
-				return keys.keyCol;
-			}
-			if (stage.node instanceof SipKeyProbe probe
-					&& separateRootColumn(probe.keyCol, probe.valueCol, probe.ctxCol)
-					&& enumeratesDistinctKeys(probe.domainAdjacency)) {
-				return probe.keyCol;
-			}
-			if (stage.node instanceof LexicalFrameLeftJoin lexical) {
-				PullPipeline left = stage.nested.get(0);
-				PullPipeline right = stage.nested.get(1);
-				int column = left.contiguousDistinctColumn();
-				// The right pipeline and empty-right case finish before the next left row is pulled. They must
-				// preserve the left root, including when the container restores the incoming lexical bindings.
-				if (column >= 0 && !right.writes.get(column)
-						&& Arrays.stream(lexical.problemCols).noneMatch(problem -> problem == column)) {
-					return column;
-				}
-			}
-			return -1;
-		}
-
-		private static boolean separateRootColumn(int key, int value, int context) {
-			return key != value && (context < 0 || (context != key && context != value));
-		}
-
-		private boolean enumeratesDistinctKeys(int adjacency) {
-			var view = context.adjacencies[adjacency];
-			return view != null && view.supportsKeyEnumeration();
 		}
 
 		void installRestores() {
@@ -3393,6 +3241,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		private void load() {
 			KernelRuntime.checkCancelled(cancel);
 			int length = (int) Math.min(end - offset, KernelRuntime.VECTOR_SIZE);
+			// A graph lookup can force a new physical context span. Respect the caller's demand and LIMIT
+			// before fetching it, even when the buffered neighbor vector has more capacity.
+			if (contextActive && pullRows != null) {
+				length = Math.min(length, pullRemaining);
+				if (emitCutoffCap >= 0L) {
+					length = (int) Math.min(length, emitCutoffCap - pullAccepted);
+				}
+			}
 			batch.prepare(length);
 			int copied;
 			if (contextActive) {
@@ -4591,70 +4447,225 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		return position < 0 ? null : columns[position];
 	}
 
-	/** Dispatch per guard/window, sharing the exact primitive masks with generated code. */
-	private KernelFactorPredicate countPredicate(LmdbNativeKernelIr.FactorCountGuards spec) {
-		return new KernelFactorPredicate() {
-			@Override
-			public int guardCount() {
-				return spec.guards.length;
-			}
+	@Override
+	public int guardCount() {
+		return kernel.factorCountGuards == null ? 0 : kernel.factorCountGuards.guards.length;
+	}
 
-			@Override
-			public long dependencies(int guard) {
-				return spec.dependencies[guard];
-			}
+	@Override
+	public long dependencies(int guard) {
+		return kernel.factorCountGuards.dependencies[guard];
+	}
 
-			@Override
-			public boolean test(int guard, long[] prefix) {
-				Node node = spec.guards[guard];
-				if (node instanceof FilterCompareId filter) {
-					long a = guardScalar(filter.left, prefix, spec), b = guardScalar(filter.right, prefix, spec);
-					return filter.negated ? a != b : a == b;
+	@Override
+	public boolean test(int guard, long[] prefix) {
+		var spec = kernel.factorCountGuards;
+		Node node = spec.guards[guard];
+		if (node instanceof FilterCompareId filter) {
+			long a = guardScalar(filter.left, prefix, spec), b = guardScalar(filter.right, prefix, spec);
+			return filter.negated ? a != b : a == b;
+		}
+		if (node instanceof FilterEntryCompatible filter) {
+			long value = guardScalar(filter.value, prefix, spec);
+			return value == -1L || value == context.constants[filter.constant];
+		}
+		if (node instanceof FilterRangeUnsigned filter) {
+			long value = guardScalar(filter.value, prefix, spec);
+			return Long.compareUnsigned(value, context.constants[filter.lowConstant]) >= 0
+					&& Long.compareUnsigned(value, context.constants[filter.highConstant]) <= 0;
+		}
+		FilterInConstants filter = (FilterInConstants) node;
+		long value = guardScalar(filter.value, prefix, spec);
+		for (int constant : filter.constantIndices)
+			if (value == context.constants[constant])
+				return true;
+		return false;
+	}
+
+	@Override
+	public void filter(int guard, long[][] columns, long[] prefix, long[] selected, int size) {
+		var spec = kernel.factorCountGuards;
+		Node node = spec.guards[guard];
+		if (node instanceof FilterCompareId filter) {
+			KernelIdMasks.compare(guardColumn(filter.left, columns, spec),
+					guardScalar(filter.left, prefix, spec),
+					guardColumn(filter.right, columns, spec), guardScalar(filter.right, prefix, spec),
+					filter.negated, selected, size);
+		} else if (node instanceof FilterEntryCompatible filter) {
+			KernelIdMasks.compatible(guardColumn(filter.value, columns, spec),
+					guardScalar(filter.value, prefix, spec),
+					context.constants[filter.constant], selected, size);
+		} else if (node instanceof FilterRangeUnsigned filter) {
+			KernelIdMasks.range(guardColumn(filter.value, columns, spec),
+					guardScalar(filter.value, prefix, spec),
+					context.constants[filter.lowConstant], context.constants[filter.highConstant], selected,
+					size);
+		} else {
+			FilterInConstants filter = (FilterInConstants) node;
+			int[] indices = filter.constantIndices;
+			KernelIdMasks.in4(guardColumn(filter.value, columns, spec), guardScalar(filter.value, prefix, spec),
+					context.constants[indices[0]], context.constants[indices[indices.length > 1 ? 1 : 0]],
+					context.constants[indices[indices.length > 2 ? 2 : 0]],
+					context.constants[indices[indices.length > 3 ? 3 : 0]], selected, size);
+		}
+	}
+
+	/** Resolve the varying columns once per relation window, keeping the caller's prefix immutable. */
+	@Override
+	public long sum(long guards, long[][] columns, long[] prefix, long[] weights, long[] selected, int size) {
+		if (factorRegions == null || guards <= 0 || guards >= factorRegions.length
+				|| factorRegions[(int) guards] == 0L) {
+			return KernelFactorPredicate.sumGeneric(this, guards, columns, prefix, weights, selected, size);
+		}
+		long dependencies = factorRegions[(int) guards];
+		long varying = dependencies;
+		for (long rest = dependencies; rest != 0L; rest &= rest - 1L) {
+			int position = Long.numberOfTrailingZeros(rest);
+			if (columns[position] == null) {
+				factorRow[position] = prefix[position];
+				varying &= ~(1L << position);
+			} else {
+				Objects.checkFromIndexSize(0, size, columns[position].length);
+			}
+		}
+		Objects.checkFromIndexSize(0, size, weights.length);
+		if (varying == 0L) {
+			return KernelFactorPredicate.sumGeneric(this, guards, columns, prefix, weights, selected, size);
+		}
+		int first = Long.numberOfTrailingZeros(varying);
+		long[] x = columns[first];
+		long other = varying & (varying - 1L);
+		if (other == 0L) {
+			var spec = kernel.factorCountGuards;
+			if (!spec.fuseUnary(guards, first)) {
+				return KernelFactorPredicate.sumGeneric(this, guards, columns, prefix, weights, selected, size);
+			}
+			Node domain = spec.finiteDomain(guards, first);
+			if (domain != null) {
+				return finiteSum(guards, domain, first, x, weights, size);
+			}
+			if (Long.bitCount(guards) == 1) {
+				Node node = spec.guards[Long.numberOfTrailingZeros(guards)];
+				if (node instanceof FilterRangeUnsigned range) {
+					long low = context.constants[range.lowConstant];
+					long high = context.constants[range.highConstant];
+					if (Long.compareUnsigned(low, high) > 0) {
+						return 0L;
+					}
+					long width = high - low;
+					long total = 0L;
+					for (int i = 0; i < size; i++) {
+						total += weights[i] & ~KernelIdMasks.belowMask(width, x[i] - low);
+					}
+					return total;
 				}
-				if (node instanceof FilterEntryCompatible filter) {
-					long value = guardScalar(filter.value, prefix, spec);
-					return value == -1L || value == context.constants[filter.constant];
+				if (node instanceof FilterCompareId compare) {
+					if (spec.position(compare.left) == spec.position(compare.right)) {
+						return compare.negated ? 0L
+								: KernelFactorPredicate.sumGeneric(this, guards, columns, prefix, weights, selected,
+										size);
+					}
+					long scalar = guardScalar(spec.position(compare.left) == first ? compare.right : compare.left,
+							factorRow, spec);
+					long total = 0L;
+					for (int i = 0; i < size; i++) {
+						total += weights[i] & ~KernelIdMasks.equalMask(x[i], scalar);
+					}
+					return total;
 				}
-				if (node instanceof FilterRangeUnsigned filter) {
-					long value = guardScalar(filter.value, prefix, spec);
-					return Long.compareUnsigned(value, context.constants[filter.lowConstant]) >= 0
-							&& Long.compareUnsigned(value, context.constants[filter.highConstant]) <= 0;
-				}
-				FilterInConstants filter = (FilterInConstants) node;
-				long value = guardScalar(filter.value, prefix, spec);
-				for (int constant : filter.constantIndices)
-					if (value == context.constants[constant])
-						return true;
+			}
+		}
+		int second = other == 0L ? first : Long.numberOfTrailingZeros(other);
+		long[] y = columns[second];
+		if (other != 0L && Long.bitCount(guards) == 1
+				&& kernel.factorCountGuards.guards[Long
+						.numberOfTrailingZeros(guards)] instanceof FilterCompareId compare) {
+			long flip = compare.negated ? -1L : 0L;
+			long total = 0L;
+			for (int i = 0; i < size; i++) {
+				total += weights[i] & (KernelIdMasks.equalMask(x[i], y[i]) ^ flip);
+			}
+			return total;
+		}
+		long total = 0L;
+		for (int i = 0; i < size; i++) {
+			factorRow[first] = x[i];
+			factorRow[second] = y[i];
+			if (acceptFactor(guards)) {
+				total += weights[i];
+			}
+		}
+		return total;
+	}
+
+	private boolean acceptFactor(long guards) {
+		for (long remaining = guards; remaining != 0L; remaining &= remaining - 1L) {
+			if (!test(Long.numberOfTrailingZeros(remaining), factorRow)) {
 				return false;
 			}
+		}
+		return true;
+	}
 
-			@Override
-			public void filter(int guard, long[][] columns, long[] prefix, long[] selected, int size) {
-				Node node = spec.guards[guard];
-				if (node instanceof FilterCompareId filter) {
-					KernelIdMasks.compare(guardColumn(filter.left, columns, spec),
-							guardScalar(filter.left, prefix, spec),
-							guardColumn(filter.right, columns, spec), guardScalar(filter.right, prefix, spec),
-							filter.negated, selected, size);
-				} else if (node instanceof FilterEntryCompatible filter) {
-					KernelIdMasks.compatible(guardColumn(filter.value, columns, spec),
-							guardScalar(filter.value, prefix, spec),
-							context.constants[filter.constant], selected, size);
-				} else if (node instanceof FilterRangeUnsigned filter) {
-					KernelIdMasks.range(guardColumn(filter.value, columns, spec),
-							guardScalar(filter.value, prefix, spec),
-							context.constants[filter.lowConstant], context.constants[filter.highConstant], selected,
-							size);
-				} else {
-					FilterInConstants filter = (FilterInConstants) node;
-					int[] indices = filter.constantIndices;
-					KernelIdMasks.in4(guardColumn(filter.value, columns, spec), guardScalar(filter.value, prefix, spec),
-							context.constants[indices[0]], context.constants[indices[indices.length > 1 ? 1 : 0]],
-							context.constants[indices[indices.length > 2 ? 2 : 0]],
-							context.constants[indices[indices.length > 3 ? 3 : 0]], selected, size);
-				}
+	/** Evaluate the conjunction once per candidate. Duplicate constants must never multiply a bag weight. */
+	private long finiteSum(long guards, Node domain, int position, long[] column, long[] weights, int size) {
+		var spec = kernel.factorCountGuards;
+		int count;
+		if (domain instanceof FilterInConstants filter) {
+			count = filter.constantIndices.length;
+			for (int i = 0; i < count; i++) {
+				factorIds[i] = context.constants[filter.constantIndices[i]];
 			}
-		};
+		} else if (domain instanceof FilterEntryCompatible filter) {
+			count = 2;
+			factorIds[0] = -1L;
+			factorIds[1] = context.constants[filter.constant];
+		} else {
+			FilterCompareId filter = (FilterCompareId) domain;
+			count = 1;
+			factorIds[0] = guardScalar(spec.position(filter.left) == position ? filter.right : filter.left,
+					factorRow, spec);
+		}
+		int kept = 0;
+		for (int i = 0; i < count; i++) {
+			factorRow[position] = factorIds[i];
+			if (acceptFactor(guards)) {
+				factorIds[kept++] = factorIds[i];
+			}
+		}
+		if (kept == 0) {
+			return 0L;
+		}
+		long a = factorIds[0];
+		long total = 0L;
+		if (kept == 1) {
+			for (int i = 0; i < size; i++) {
+				total += weights[i] & KernelIdMasks.equalMask(column[i], a);
+			}
+		} else {
+			long b = factorIds[1], c = kept > 2 ? factorIds[2] : a, d = kept > 3 ? factorIds[3] : a;
+			for (int i = 0; i < size; i++) {
+				long value = column[i];
+				total += weights[i] & (KernelIdMasks.equalMask(value, a) | KernelIdMasks.equalMask(value, b)
+						| KernelIdMasks.equalMask(value, c) | KernelIdMasks.equalMask(value, d));
+			}
+		}
+		return total;
+	}
+
+	/** Scalar rows carry arbitrary weights. Only the accepted rows participate in the checked sum. */
+	private void countFactorWindow(PlanFactors plan, long[] rows, long[] weights, int size) {
+		long total = 0L;
+		long guards = factorRegions.length - 1L;
+		for (int i = 0, base = 0; i < size; i++, base += plan.outCols.length) {
+			for (int output = 0; output < plan.scalarOutputs.length; output++) {
+				factorRow[output] = rows[base + plan.scalarOutputs[output]];
+			}
+			if (acceptFactor(guards)) {
+				total = Math.addExact(total, weights[i]);
+			}
+		}
+		updateTerminalBy(total);
 	}
 
 	private Op buildAggregateProjections() {
@@ -4877,7 +4888,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 
 	private Op buildPlanFactors(PlanFactors plan, Op next) {
 		LmdbNativeKernelIr.FactorCountGuards spec = kernel.factorCountGuards;
-		KernelFactorPredicate predicate = spec == null ? null : countPredicate(spec);
+		boolean scalarCount = kernel.specializedScalarCount();
 		long[] terminalValues = spec == null ? null : new long[spec.terminalCols.length];
 		return () -> {
 			KernelPlan bound = context.plans[plan.plan];
@@ -4887,9 +4898,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 			factorCursor = cursor;
 			long[] values = cursor.values();
 			try {
-				if (cursor.grouped() && (factorCountFold || predicate != null)) {
+				if (cursor.grouped() && (factorCountFold || spec != null)) {
 					while (cursor.nextPrefix()) {
-						if (predicate != null) {
+						if (spec != null) {
 							boolean exact = false;
 							for (AggregateOutput output : ((Aggregate) kernel.terminal).outputs) {
 								if (output.kind == LmdbNativeKernelIr.AGG_COUNT_STAR) {
@@ -4901,7 +4912,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 										guardScalar(spec.terminalValues[index], values, spec)))
 									exact = true;
 							}
-							long reduced = cursor.reduceIndependent(predicate, spec.terminalDependencies, exact);
+							long reduced = cursor.reduceIndependent(this, spec.terminalDependencies, exact);
 							if (reduced >= 0L) {
 								for (int i = 0; i < terminalValues.length; i++)
 									terminalValues[i] = guardScalar(spec.terminalValues[i], values, spec);
@@ -4934,6 +4945,10 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 					long[] weights = cursor.rowWeights();
 					int n;
 					while ((n = cursor.nextRowWindow()) != 0) {
+						if (scalarCount) {
+							countFactorWindow(plan, rows, weights, n);
+							continue;
+						}
 						for (int i = 0; i < n; i++) {
 							int base = i * plan.outCols.length;
 							for (int output : plan.scalarOutputs)

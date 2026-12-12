@@ -87,17 +87,37 @@ class LmdbNativeProducerScheduleTest {
 	void theFirstVisibleRowDoesNotForceLaterRootContextAccess(boolean compiled) throws Exception {
 		PredicateHooks ordinaryHooks = new PredicateHooks(ignored -> true);
 		Kernel ordinary = contextWitnessKernel(false);
-		// The independent reference is the row-by-row interpreter. The legacy generated ordinary route may
-		// prefetch a bounded context batch; this test does not claim to change that separate route.
 		assertEquals(List.of("[10, 100, 10]"), firstRow(ordinary, firstVisibleThenForbiddenContext(), ordinaryHooks,
-				false));
-		assertEquals(1, ordinaryHooks.calls[0], "the row-by-row reference stops after its first visible row");
+				compiled));
+		assertEquals(1, ordinaryHooks.calls[0], "the ordinary route stops after its first visible row");
 		PredicateHooks hooks = new PredicateHooks(ignored -> true);
 
 		assertEquals(List.of("[10, 100, 10]"), assertDoesNotThrow(
 				() -> firstRow(contextWitnessKernel(true), firstVisibleThenForbiddenContext(), hooks, compiled)),
 				"a coarse predicate needs a visible witness, not an eager scan of every later context");
 		assertEquals(1, hooks.calls[0]);
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void streamLimitBoundsContextAccessEvenWithALargerBuffer(boolean compiled) throws Exception {
+		Kernel ir = new Kernel(3, contextWitnessKernel(false).pipeline,
+				new Emit(new int[] { 0, 1, 2 }, false, new OutputMods(null, null, false, 1L, 0L)));
+		PredicateHooks hooks = new PredicateHooks(ignored -> true);
+		JaninoKernel execution = compiled ? KernelCompilationTestSupport.compile(ir)
+				: LmdbNativeKernelInterpreter.forRows(ir);
+		assertNotNull(execution);
+		try {
+			execution.bind(new KernelContext(new NativeAdjacency[] { firstVisibleThenForbiddenContext() },
+					new long[] { 10 }, new long[0], new long[0][], hooks));
+			long[] buffer = new long[ir.stride() * 16];
+			assertEquals(1, execution.fill(buffer, 16));
+			assertArrayEquals(new long[] { 10, 100, 10 }, Arrays.copyOf(buffer, ir.stride()));
+			assertEquals(0, execution.fill(buffer, 16));
+			assertEquals(1, hooks.calls[0]);
+		} finally {
+			execution.close();
+		}
 	}
 
 	@ParameterizedTest(name = "compiled={0}")

@@ -1893,7 +1893,7 @@ final class LmdbNativeKernelExecution {
 				row.runtimePlan.activate(pathTag, actualOrder);
 			}
 
-			KernelRowCursor cursor = new KernelRowCursor(kernel, probe, scanner, hooks, views, row,
+			KernelRowCursor cursor = new KernelRowCursor(kernel, lowered.kernel, probe, scanner, hooks, views, row,
 					lowered.bindings.columnEngineSlots, lowered.bindings.residualFilters, hashReservation, route,
 					fillRows, initialBuffer, initialRows);
 			// Ownership has moved to the cursor. Null every local so the finally block cannot double-close it.
@@ -2388,6 +2388,7 @@ final class LmdbNativeKernelExecution {
 	/** Translates packed kernel rows and applies residual filters (plan-owned semantics). */
 	private static final class KernelRowCursor implements RowCursor {
 		private final JaninoKernel kernel;
+		private final LmdbNativeKernelIr.Kernel program;
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final LmdbNativeKernelScanner scanner;
 		private final RowState row;
@@ -2407,7 +2408,7 @@ final class LmdbNativeKernelExecution {
 		private final org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation hashReservation;
 		private final String route;
 
-		KernelRowCursor(JaninoKernel kernel, NativeLmdbQuerySource.NativeProbe probe,
+		KernelRowCursor(JaninoKernel kernel, LmdbNativeKernelIr.Kernel program, NativeLmdbQuerySource.NativeProbe probe,
 				LmdbNativeKernelScanner scanner, LmdbNativeKernelHooks hooks,
 				NativeLmdbQuerySource.NativeAdjacency[] views, RowState row, int[] columnSlots,
 				List<MaskedFilter> residualFilters,
@@ -2415,6 +2416,7 @@ final class LmdbNativeKernelExecution {
 				int fillRows, long[] initialBuffer, int initialRows) {
 			this.route = route;
 			this.kernel = kernel;
+			this.program = program;
 			this.probe = probe;
 			this.scanner = scanner;
 			this.hooks = hooks;
@@ -2430,10 +2432,7 @@ final class LmdbNativeKernelExecution {
 		}
 
 		private int distinctPartitionSlot() {
-			if (!(kernel instanceof LmdbNativeKernelInterpreter interpreter)) {
-				return -1;
-			}
-			int output = interpreter.contiguousDistinctOutput();
+			int output = program.contiguousDistinctOutput(views);
 			if (output < 0 || output >= columnSlots.length) {
 				return -1;
 			}
