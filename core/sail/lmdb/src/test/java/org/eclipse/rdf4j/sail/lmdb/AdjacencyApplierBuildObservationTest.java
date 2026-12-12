@@ -429,12 +429,14 @@ class AdjacencyApplierBuildObservationTest {
 				}, enabled -> LmdbAdjacencyBuildPressureSampler.References.NONE, true);
 				Fixture fixture = new Fixture();
 				var executor = Executors.newSingleThreadExecutor()) {
-			when(fixture.ops.beginBuildObservation()).thenAnswer(call -> {
+			doAnswer(call -> {
 				var observation = runtime.start("blocked-sinks", 1);
 				fixture.observations.add(observation);
 				return observation;
-			});
+			}).when(fixture.ops).beginBuildObservation();
+			assertThat(fixture.observations).as("configuring the factory must not start a build attempt").isEmpty();
 			fixture.startBuild();
+			assertThat(fixture.observations).hasSize(1);
 			try {
 				var close = executor.submit(() -> {
 					fixture.applier.requestClose();
