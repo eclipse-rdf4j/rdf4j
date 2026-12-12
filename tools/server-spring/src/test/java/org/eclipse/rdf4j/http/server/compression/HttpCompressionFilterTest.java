@@ -927,10 +927,11 @@ class HttpCompressionFilterTest {
 		}
 	}
 
-	@Test
-	void bufferingPreservesTheServletResizeContract() throws Exception {
+	@ParameterizedTest
+	@ValueSource(strings = { "identity", "gzip", "deflate", "br", "zstd" })
+	void bufferingPreservesTheServletResizeContract(String coding) throws Exception {
 		var request = new MockHttpServletRequest("GET", "/original");
-		request.addHeader("Accept-Encoding", "gzip");
+		request.addHeader("Accept-Encoding", coding);
 		var response = new MockHttpServletResponse();
 		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
 			resp.setContentType("application/sparql-results+json");
@@ -943,7 +944,14 @@ class HttpCompressionFilterTest {
 			resp.setBufferSize(8192);
 			output.write('b');
 		});
-		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo("b");
+		if (coding.equals("identity")) {
+			assertThat(response.getContentAsByteArray()).containsExactly((byte) 'b');
+		} else {
+			try (var decoded = HttpCompressionEncoding.requestContentEncoding(coding)
+					.decompressedInputStream(new ByteArrayInputStream(response.getContentAsByteArray()))) {
+				assertThat(decoded.readAllBytes()).containsExactly((byte) 'b');
+			}
+		}
 	}
 
 	@ParameterizedTest

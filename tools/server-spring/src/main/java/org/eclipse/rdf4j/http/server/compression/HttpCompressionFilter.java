@@ -808,7 +808,7 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public void setBufferSize(int size) {
-			if ((bufferedBody != null && bufferedBody.size() > 0) || (writer != null && writer.encoder.written)) {
+			if ((outputStream != null && outputStream.started) || (writer != null && writer.encoder.written)) {
 				throw new IllegalStateException("The response body has already been written");
 			}
 			super.setBufferSize(size);
