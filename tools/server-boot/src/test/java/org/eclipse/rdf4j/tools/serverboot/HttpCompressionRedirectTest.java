@@ -26,6 +26,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -33,6 +34,12 @@ import java.util.zip.GZIPOutputStream;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.coyote.AbstractProtocol;
 import org.eclipse.rdf4j.http.server.compression.HttpCompressionFilter;
+import org.eclipse.rdf4j.http.server.repository.QueryResultView;
+import org.eclipse.rdf4j.http.server.repository.TupleQueryResultView;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -72,7 +79,29 @@ class HttpCompressionRedirectTest {
 					var http = (HttpServletResponse) resp;
 					http.setContentType("application/sparql-results+json");
 					http.setHeader("Retry-After", "17");
+					http.setHeader("ETag", "\"export\"");
+					http.setHeader("Content-Range", "bytes 1-2/100");
+					http.setHeader("Content-Disposition", "attachment; filename=export.srj");
 					switch (request.getRequestURI()) {
+					case "/queries/timeout":
+						var result = new IteratingTupleQueryResult(List.of("x"), List.<BindingSet>of()) {
+							@Override
+							public boolean hasNext() {
+								throw new QueryInterruptedException();
+							}
+						};
+						TupleQueryResultView.getInstance()
+								.render(Map.of(QueryResultView.QUERY_RESULT_KEY, result,
+										QueryResultView.FACTORY_KEY, new SPARQLResultsJSONWriterFactory(),
+										QueryResultView.FILENAME_HINT_KEY, "query-result"), request, http);
+						break;
+					case "/queries/range":
+						http.setHeader("Content-Range", "bytes */100");
+						http.sendError(416);
+						break;
+					case "/queries/conditional":
+						http.sendError(304);
+						break;
 					case "/queries/error":
 					case "/queries/redirect":
 						http.setHeader("Content-Encoding", "gzip");
@@ -102,11 +131,15 @@ class HttpCompressionRedirectTest {
 		try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
 			tomcat.start();
 			URI base = URI.create("http://localhost:" + tomcat.getConnector().getLocalPort() + "/queries/");
-			for (String operation : List.of("error", "redirect")) {
+			for (String operation : List.of("error", "timeout", "redirect")) {
 				var result = get(client, base.resolve(operation), "identity");
-				assertThat(result.statusCode()).isEqualTo(operation.equals("error") ? 503 : 303);
+				assertThat(result.statusCode()).isEqualTo(operation.equals("redirect") ? 303 : 503);
 				assertThat(result.headers().allValues("Retry-After")).containsExactly("17");
 				assertThat(result.headers().firstValue("Content-Encoding")).isEmpty();
+				assertThat(result.headers().allValues("Content-Disposition")).isEmpty();
+				assertThat(result.headers().allValues("ETag")).isEmpty();
+				assertThat(result.headers().allValues("Content-Range")).isEmpty();
+				assertThat(result.headers().firstValue("Content-Type").orElse("")).doesNotContain("sparql-results");
 				assertThat(result.headers().allValues("Content-Length")).doesNotContain("101");
 				result.headers()
 						.firstValueAsLong("Content-Length")
@@ -116,10 +149,16 @@ class HttpCompressionRedirectTest {
 					assertThat(result.body().length).isGreaterThan(101);
 				}
 			}
+			assertThat(get(client, base.resolve("range"), "identity").headers().firstValue("Content-Range"))
+					.contains("bytes */100");
+			assertThat(get(client, base.resolve("conditional"), "identity").headers().firstValue("ETag"))
+					.contains("\"export\"");
 			for (String encoding : List.of("gzip", "identity")) {
 				var result = get(client, base.resolve("retain"), encoding);
 				assertThat(result.headers().firstValue("X-Committed-Before-Redirect")).contains("false");
 				assertThat(result.statusCode()).isEqualTo(303);
+				assertThat(result.headers().firstValue("Content-Disposition"))
+						.contains("attachment; filename=export.srj");
 				assertThat(result.headers().firstValue("Location"))
 						.contains(relative ? "next" : base.resolve("next").toString());
 				if ("gzip".equals(encoding)) {

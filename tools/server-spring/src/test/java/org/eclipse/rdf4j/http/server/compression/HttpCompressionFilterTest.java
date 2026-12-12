@@ -935,6 +935,8 @@ class HttpCompressionFilterTest {
 		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
 			resp.setContentType("application/sparql-results+json");
 			var output = resp.getOutputStream();
+			output.write(new byte[0]);
+			resp.setBufferSize(4096);
 			output.write('a');
 			assertThatThrownBy(() -> resp.setBufferSize(8192)).isInstanceOf(IllegalStateException.class);
 			resp.resetBuffer();
@@ -942,6 +944,93 @@ class HttpCompressionFilterTest {
 			output.write('b');
 		});
 		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo("b");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "write", "array", "string", "append", "print", "println" })
+	void bufferedCharacterWritesPreventResize(String operation) throws Exception {
+		var request = new MockHttpServletRequest("GET", "/query");
+		request.addHeader("Accept-Encoding", "gzip");
+		new HttpCompressionFilter().doFilter(request, new MockHttpServletResponse(), (req, resp) -> {
+			var writer = resp.getWriter();
+			writer.write("");
+			resp.setBufferSize(4096);
+			switch (operation) {
+			case "write" -> writer.write('x');
+			case "array" -> writer.write(new char[] { 'x' }, 0, 1);
+			case "string" -> writer.write("x");
+			case "append" -> writer.append('x');
+			case "print" -> writer.print("x");
+			default -> writer.println();
+			}
+			assertThatThrownBy(() -> resp.setBufferSize(8192)).isInstanceOf(IllegalStateException.class);
+			resp.resetBuffer();
+			assertThat(resp.getWriter()).isSameAs(writer);
+			resp.setBufferSize(8192);
+			writer.write('y');
+		});
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "remove,false", "remove,true", "identity,false", "identity,true",
+			"supplied,false", "supplied,true", "excluded,false", "excluded,true" })
+	void resetHonorsTheReplacementBodyCoding(String change, boolean empty) throws Exception {
+		var request = new MockHttpServletRequest("GET", "/query");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		var filter = new HttpCompressionFilter();
+		var config = new MockFilterConfig();
+		config.addInitParameter("excludeContentTypes", "image/png");
+		filter.init(config);
+		byte[] plain = (empty ? "" : "replacement").getBytes(StandardCharsets.UTF_8);
+		byte[] replacement = change.equals("supplied") ? gzip(empty ? "" : "replacement") : plain;
+		filter.doFilter(request, response, (req, resp) -> {
+			var http = (HttpServletResponse) resp;
+			http.setContentType("text/plain");
+			var stream = http.getOutputStream();
+			stream.write('a');
+			assertThat(http.getHeader("Content-Encoding")).isEqualTo("gzip");
+			http.resetBuffer();
+			assertThat(http.getOutputStream()).isSameAs(stream);
+			assertThat(http.getHeader("Content-Encoding")).isEqualTo("gzip");
+			switch (change) {
+			case "identity" -> http.setHeader("Content-Encoding", "identity");
+			case "supplied" -> http.setHeader("Content-Encoding", "gzip");
+			case "remove" -> http.setHeader("Content-Encoding", null);
+			default -> http.setContentType("image/png");
+			}
+			if (replacement.length > 0) {
+				stream.write(replacement);
+			}
+		});
+		assertThat(response.getContentAsByteArray()).containsExactly(replacement);
+		assertThat(response.getHeader("Content-Encoding")).isEqualTo(switch (change) {
+		case "identity" -> "identity";
+		case "supplied" -> "gzip";
+		default -> null;
+		});
+	}
+
+	@Test
+	void writerUsesApplicationCodingAfterRepeatedResets() throws Exception {
+		var request = new MockHttpServletRequest("GET", "/query");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		new HttpCompressionFilter().doFilter(request, response, (req, resp) -> {
+			var http = (HttpServletResponse) resp;
+			http.setBufferSize(128 * 1024);
+			var writer = http.getWriter();
+			writer.write("a".repeat(32 * 1024));
+			assertThat(http.getHeader("Content-Encoding")).isEqualTo("gzip");
+			http.resetBuffer();
+			http.addHeader("Content-Encoding", "identity");
+			writer.write("discard");
+			http.resetBuffer();
+			assertThat(http.getWriter()).isSameAs(writer);
+			writer.write("replacement");
+		});
+		assertThat(response.getHeaders("Content-Encoding")).containsExactly("identity");
+		assertThat(response.getContentAsString()).isEqualTo("replacement");
 	}
 
 	@Test
