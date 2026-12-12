@@ -242,7 +242,10 @@ public interface NativeLmdbQuerySource {
 		return null;
 	}
 
-	/** An exact store catalog and its immutable snapshot identity, shared by matching read siblings. */
+	/**
+	 * An exact store catalog and its immutable snapshot identity. Equal snapshots enumerate the same context index in
+	 * the same order, so a reader can resume by ordinal on its own transaction after a shared cache is reclaimed.
+	 */
 	@InternalUseOnly
 	record ContextCatalog(Object snapshot, Supplier<CloseableIteration<? extends Resource>> open) {
 	}

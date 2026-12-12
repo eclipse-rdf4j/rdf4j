@@ -98,7 +98,7 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 			NativeExecutionContext.Lease lease = context == null ? null : context.retainLease();
 			boolean reserved = false;
 			try {
-				if (!memory.tryReserve(READER_BYTES)) {
+				if (!reserveReader()) {
 					throw new QueryEvaluationException("Lazy result replay reader refused by query memory ledger");
 				}
 				reserved = true;
@@ -112,6 +112,27 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(lease, failure));
 				throw new AssertionError("unreachable");
 			}
+		}
+	}
+
+	private boolean reserveReader() {
+		if (memory.tryReserve(READER_BYTES)) {
+			return true;
+		}
+		// Reserve the shortfall before spilling. Keep the rest charged throughout the transfer so another
+		// worker cannot claim those bytes between releasing the prefix and admitting this reader.
+		long transfer = Math.min(residentBytes, READER_BYTES);
+		long shortfall = READER_BYTES - transfer;
+		if (transfer == 0L || !memory.tryReserve(shortfall)) {
+			return false;
+		}
+		try {
+			spill(transfer);
+			return true;
+		} catch (Throwable problem) {
+			memory.release(shortfall);
+			NativeContextClosingIteration.throwFailure(fail(problem));
+			throw new AssertionError("unreachable");
 		}
 	}
 
@@ -142,7 +163,7 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 			resident.add(row);
 			residentBytes = Math.addExact(residentBytes, retained);
 		} else {
-			spill();
+			spill(0L);
 			write(row);
 		}
 		cancellation.check();
@@ -152,7 +173,7 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 		return row;
 	}
 
-	private void spill() throws IOException {
+	private void spill(long transferToReader) throws IOException {
 		if (path != null) {
 			return;
 		}
@@ -174,7 +195,7 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 				}
 			}
 			resident = null;
-			memory.release(residentBytes);
+			memory.release(residentBytes - transferToReader);
 			residentBytes = 0L;
 			SPILLS.incrementAndGet();
 			phase.complete();
@@ -251,6 +272,18 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 		if (failure != null) {
 			NativeContextClosingIteration.throwFailure(failure);
 		}
+	}
+
+	private Throwable fail(Throwable problem) {
+		terminalFailure = problem;
+		Throwable failure = KernelRuntime.closeResource(producer, problem);
+		producer = null;
+		// Admission may fail before there is a reader to perform final cleanup.
+		if (readers.isEmpty()) {
+			failure = cleanup(failure);
+		}
+		terminalFailure = failure;
+		return failure;
 	}
 
 	private Throwable cleanup(Throwable failure) {
@@ -342,10 +375,7 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 					cancellation.check();
 					LmdbNativeProbeDeadline.poll(0);
 				} catch (Throwable problem) {
-					terminalFailure = problem;
-					failure = KernelRuntime.closeResource(producer, problem);
-					producer = null;
-					terminalFailure = failure;
+					failure = fail(problem);
 				}
 			}
 			if (failure != null) {

@@ -38,7 +38,7 @@ import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
-import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Resource;
@@ -525,32 +525,35 @@ final class NativeExecutionContext implements AutoCloseable {
 		CachedContextCatalog cached = queryScopeOwner.nativeState(new ContextCatalogKey(catalog.snapshot()),
 				() -> readContextCatalog(catalog, reader));
 		reader.check();
-		return cached.names == null ? catalog.open().get() : new CloseableIteratorIteration<>(cached.names.iterator());
+		return cached.open(catalog, reader);
 	}
 
 	private CachedContextCatalog readContextCatalog(NativeLmdbQuerySource.ContextCatalog catalog,
 			NativeCancellationToken reader) {
-		var memory = memoryLedger().reserve(64L, null);
+		// Only this initializer mutates the list, before nativeState publishes it. A concurrent reclamation
+		// can drop the reference even during construction, so never reinstall it after reserving memory.
+		List<Resource> names = new ArrayList<>();
+		var cached = new CachedContextCatalog(names);
+		var memory = memoryLedger().reserve(64L, cached);
 		if (memory == null) {
 			return CachedContextCatalog.STREAMING;
 		}
 		boolean retained = false;
 		try {
-			List<Resource> names = new ArrayList<>();
 			try (var cursor = catalog.open().get()) {
 				while (cursor.hasNext()) {
 					reader.check();
 					RdfTermKey key = RdfTermKey.of(cursor.next());
-					// Retain detached terms, including the lexical storage and both list reference arrays.
+					// Charge detached terms, lexical storage and spare list capacity.
 					if (!memory.tryGrow(96L + 2L * key.lexicalLength())) {
 						return CachedContextCatalog.STREAMING;
 					}
 					names.add((Resource) key.toValue());
 				}
 			}
-			var result = new CachedContextCatalog(List.copyOf(names), memory);
+			cached.memory = memory;
 			retained = true;
-			return result;
+			return cached;
 		} finally {
 			if (!retained) {
 				memory.close();
@@ -561,9 +564,65 @@ final class NativeExecutionContext implements AutoCloseable {
 	private record ContextCatalogKey(Object snapshot) {
 	}
 
-	private record CachedContextCatalog(List<Resource> names, LmdbQueryMemoryManager.Reservation memory)
-			implements AutoCloseable {
-		private static final CachedContextCatalog STREAMING = new CachedContextCatalog(null, null);
+	private static final class CachedContextCatalog implements LmdbQueryMemoryManager.Reclaimable, AutoCloseable {
+		private static final CachedContextCatalog STREAMING = new CachedContextCatalog(null);
+
+		private volatile List<Resource> names;
+		private LmdbQueryMemoryManager.Reservation memory;
+
+		private CachedContextCatalog(List<Resource> names) {
+			this.names = names;
+		}
+
+		@Override
+		public boolean shed() {
+			// Called under the process memory lock, possibly on another query's thread. Never touch a cursor
+			// here. Readers hold their next item and ordinal only, so the list can be released immediately.
+			names = null;
+			return true;
+		}
+
+		private CloseableIteration<? extends Resource> open(NativeLmdbQuerySource.ContextCatalog catalog,
+				NativeCancellationToken reader) {
+			if (names == null) {
+				return catalog.open().get();
+			}
+			return new LookAheadIteration<Resource>() {
+				private int position;
+				private CloseableIteration<? extends Resource> indexed;
+
+				@Override
+				protected Resource getNextElement() {
+					reader.check();
+					var current = names;
+					if (current != null) {
+						return position < current.size() ? current.get(position++) : null;
+					}
+					if (indexed == null) {
+						// The same snapshot enumerates the same index in the same order. Resume once on this
+						// reader's own transaction, including any item already returned to the lookahead buffer.
+						indexed = catalog.open().get();
+						for (int i = 0; i < position; i++) {
+							reader.check();
+							LmdbNativeProbeDeadline.poll(i);
+							if (!indexed.hasNext()) {
+								reader.check();
+								throw new IllegalStateException("Context catalog shortened within a pinned snapshot");
+							}
+							indexed.next();
+						}
+					}
+					return indexed.hasNext() ? indexed.next() : null;
+				}
+
+				@Override
+				protected void handleClose() {
+					if (indexed != null) {
+						indexed.close();
+					}
+				}
+			};
+		}
 
 		@Override
 		public void close() {

@@ -19,15 +19,156 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeLazyResultReplayTest {
+	@Test
+	void firstReaderCanReclaimTheInitialRowAtTheExactWorkspaceBudget() {
+		withBudget(12_288, context -> {
+			Producer producer = new Producer(context, 3);
+			var replay = context.nativeState(new Object(), () -> replay(context, producer));
+			var ledger = context.memoryLedger();
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			assertThat(ledger.usedBytes()).isGreaterThan(8192);
+			try (var pressure = ledger.reserve(1, null)) {
+				assertThat(pressure).isNotNull();
+				// Even spilling cannot buy the missing byte. Refuse just the reader, leaving the prefix intact.
+				assertThatThrownBy(() -> replay.cursor(context.cancellation()))
+						.isInstanceOf(QueryEvaluationException.class)
+						.hasMessageContaining("reader refused");
+				assertThat(NativeLazyResultReplay.SPILLS.get()).isEqualTo(spills);
+			}
+			try (var reader = replay.cursor(context.cancellation())) {
+				assertThat(ledger.usedBytes()).isEqualTo(12_288);
+				assertThat(NativeLazyResultReplay.SPILLS.get()).isEqualTo(spills + 1);
+				for (int i = 0; i < 3; i++) {
+					check(reader.next(), i);
+				}
+				assertThat(reader.next()).isNull();
+			}
+			assertThat(ledger.usedBytes()).isEqualTo(8192);
+			assertThat(producer.position).isEqualTo(3);
+			assertThat(producer.closes).hasValue(1);
+		});
+	}
+
+	@Test
+	void newReaderCanSpillAnActivePrefixWithoutMovingAnotherReader() {
+		withBudget(16_384, context -> {
+			Producer producer = new Producer(context, 4);
+			var replay = context.nativeState(new Object(), () -> replay(context, producer));
+			try (var first = replay.cursor(context.cancellation())) {
+				check(first.next(), 0);
+				assertThat(context.memoryLedger().usedBytes()).isGreaterThan(12_288);
+				try (var second = replay.cursor(context.cancellation())) {
+					assertThat(context.memoryLedger().usedBytes()).isEqualTo(16_384);
+					assertThatThrownBy(() -> replay.cursor(context.cancellation()))
+							.isInstanceOf(QueryEvaluationException.class)
+							.hasMessageContaining("reader refused");
+					check(second.next(), 0);
+					check(second.next(), 1);
+					check(first.next(), 1);
+				}
+				try (var retry = replay.cursor(context.cancellation())) {
+					for (int i = 0; i < 4; i++) {
+						check(retry.next(), i);
+					}
+					assertThat(retry.next()).isNull();
+				}
+				check(first.next(), 2);
+				check(first.next(), 3);
+				assertThat(first.next()).isNull();
+			}
+			assertThat(producer.position).isEqualTo(4);
+			assertThat(producer.closes).hasValue(1);
+		});
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "16384, 1", "20480, 3" })
+	void laterReaderCanSpillAnAlreadyCompletedStream(long budget, int rows) {
+		withBudget(budget, context -> {
+			Producer producer = new Producer(context, rows);
+			var replay = context.nativeState(new Object(), () -> replay(context, producer));
+			try (var first = replay.cursor(context.cancellation())) {
+				for (int i = 0; i < rows; i++) {
+					check(first.next(), i);
+				}
+				assertThat(first.next()).isNull();
+			}
+			assertThat(producer.closes).hasValue(1);
+			// The resident prefix can cover part or all of the reader charge.
+			assertThat(context.memoryLedger().usedBytes()).isGreaterThan(budget - 8192);
+			try (var pressure = context.memoryLedger().reserve(4096, null);
+					var next = replay.cursor(context.cancellation())) {
+				assertThat(pressure).isNotNull();
+				assertThat(context.memoryLedger().usedBytes()).isEqualTo(16_384);
+				for (int i = 0; i < rows; i++) {
+					check(next.next(), i);
+				}
+				assertThat(next.next()).isNull();
+			}
+			assertThat(producer.position).isEqualTo(rows);
+			assertThat(producer.closes).hasValue(1);
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void readerAdmissionSpillFailureIsTerminalAndReleasesAllResources(boolean activeReader) {
+		withBudget(activeReader ? 16_384 : 12_288, context -> {
+			Producer producer = new Producer(context, 3);
+			var failure = new IllegalStateException("unable to resolve a lazy literal during spill");
+			producer.firstTerm = new SimpleLiteral("stored") {
+				@Override
+				public CoreDatatype getCoreDatatype() {
+					throw failure;
+				}
+			};
+			var replay = context.nativeState(new Object(), () -> replay(context, producer));
+			try (var first = activeReader ? replay.cursor(context.cancellation()) : null) {
+				long before = context.memoryLedger().usedBytes();
+				assertThatThrownBy(() -> replay.cursor(context.cancellation())).isSameAs(failure);
+				if (first != null) {
+					assertThat(context.memoryLedger().usedBytes()).isEqualTo(before);
+					assertThatThrownBy(first::next).isSameAs(failure);
+				}
+			}
+			assertThatThrownBy(() -> replay.cursor(context.cancellation())).isSameAs(failure);
+			assertThat(context.memoryLedger().usedBytes()).isZero();
+			assertThat(producer.closes).hasValue(1);
+		});
+	}
+
+	private static void withBudget(long bytes, Consumer<NativeExecutionContext> test) {
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var memory = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+		long files = NativeLazyResultReplay.OPEN_FILES.get();
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try (var context = new NativeExecutionContext()) {
+			test.accept(context);
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+		assertThat(memory.usedBytes()).isZero();
+		assertThat(NativeLazyResultReplay.OPEN_FILES.get()).isEqualTo(files);
+	}
+
 	@Test
 	void independentReadersCrossSpillAndResumeAfterEarlyCloseWithoutReevaluating() {
 		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
@@ -203,6 +344,7 @@ class NativeLazyResultReplayTest {
 		private final AtomicInteger closes = new AtomicInteger();
 		private final IllegalStateException failure = new IllegalStateException("controlled spilled producer failure");
 		private CountDownLatch entered, release;
+		private Literal firstTerm;
 		private int position, failAt = -1, blockAt = 1;
 		private boolean closed;
 
@@ -230,8 +372,10 @@ class NativeLazyResultReplayTest {
 				}
 			}
 			int index = position++;
+			var term = index == 0 && firstTerm != null ? firstTerm
+					: SimpleValueFactory.getInstance().createLiteral(label(index));
 			return new NativeResultRow(new String[] { "term", "length", "error" }, new NativeResultCell[] {
-					NativeResultCell.term(SimpleValueFactory.getInstance().createLiteral(label(index))),
+					NativeResultCell.term(term),
 					NativeResultCell.lexicalLength(index), NativeResultCell.error() });
 		}
 
