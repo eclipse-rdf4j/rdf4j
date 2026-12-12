@@ -566,10 +566,10 @@ public class HttpCompressionFilter implements Filter {
 		private final HttpCompressionEncoding contentEncoding;
 		private final Set<String> excludedContentTypes;
 		private ServletOutputStream outputStream;
-		private PrintWriter writer;
+		private ResponseWriter writer;
+		private ServletOutputStream compressionTarget;
 		private OutputStream compressedOutputStream;
 		private boolean compressedOutputFinished;
-		private boolean compressionAborted;
 		private boolean outputDiscarded;
 		private int outputGeneration;
 		private int status = SC_OK;
@@ -594,12 +594,12 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public PrintWriter getWriter() throws IOException {
-			if (outputStream != null) {
-				throw new IllegalStateException("getOutputStream() has already been called");
-			}
 			if (writer == null) {
+				if (outputStream != null) {
+					throw new IllegalStateException("getOutputStream() has already been called");
+				}
 				outputStream = createOutputStream();
-				writer = new PrintWriter(new OutputStreamWriter(outputStream, Charset.forName(getCharacterEncoding())));
+				writer = new ResponseWriter(outputStream, Charset.forName(getCharacterEncoding()));
 			}
 			return writer;
 		}
@@ -654,33 +654,73 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public void sendError(int sc) throws IOException {
-			discardCurrentOutput();
-			resetResponseIfPossible();
-			status = sc;
+			prepareReplacement();
 			super.sendError(sc);
+			status = sc;
 		}
 
 		@Override
 		public void sendError(int sc, String msg) throws IOException {
-			discardCurrentOutput();
-			resetResponseIfPossible();
-			status = sc;
+			prepareReplacement();
 			super.sendError(sc, msg);
+			status = sc;
 		}
 
 		@Override
 		public void sendRedirect(String location) throws IOException {
-			discardCurrentOutput();
-			resetResponseIfPossible();
-			status = SC_FOUND;
+			prepareReplacement();
 			super.sendRedirect(location);
+			status = SC_FOUND;
+		}
+
+		@Override
+		public void sendRedirect(String location, int sc) throws IOException {
+			prepareReplacement();
+			super.sendRedirect(location, sc);
+			status = sc;
+		}
+
+		@Override
+		public void sendRedirect(String location, boolean clearBuffer) throws IOException {
+			if (clearBuffer) {
+				prepareReplacement();
+			}
+			super.sendRedirect(location, clearBuffer);
+			status = SC_FOUND;
+		}
+
+		@Override
+		public void sendRedirect(String location, int sc, boolean clearBuffer) throws IOException {
+			if (clearBuffer) {
+				prepareReplacement();
+			}
+			super.sendRedirect(location, sc, clearBuffer);
+			status = sc;
+		}
+
+		private void prepareReplacement() {
+			// If the container refuses a committed response, the original stream still needs its trailer.
+			if (!isCommitted()) {
+				super.reset();
+				resetCurrentOutput(true);
+			}
 		}
 
 		@Override
 		public void reset() {
 			super.reset();
-			resetCurrentOutput();
+			resetCurrentOutput(false);
 			status = SC_OK;
+		}
+
+		@Override
+		public void resetBuffer() {
+			super.resetBuffer();
+			// Keep the headers, encoding and handles. Only bytes belonging to the discarded body must go.
+			if (writer != null) {
+				writer.resetBuffer(outputStream);
+			}
+			discardCompressor();
 		}
 
 		void finish() throws IOException {
@@ -697,8 +737,7 @@ public class HttpCompressionFilter implements Filter {
 			ServletOutputStream delegate = getResponse().getOutputStream();
 			int generation = outputGeneration;
 			return new ServletOutputStream() {
-				private OutputStream target;
-				private boolean compressedTarget;
+				private boolean started;
 
 				@Override
 				public void write(int b) throws IOException {
@@ -718,26 +757,20 @@ public class HttpCompressionFilter implements Filter {
 
 				@Override
 				public void flush() throws IOException {
-					if (!isDiscarded()
-							&& target != null
-							&& !(compressionAborted && compressedTarget)
-							&& !compressedOutputFinished) {
-						target.flush();
+					if (!isDiscarded() && started && !compressedOutputFinished) {
+						target().flush();
 					}
 				}
 
 				@Override
 				public void close() throws IOException {
-					if (isDiscarded()) {
+					if (isDiscarded() || !started) {
 						return;
 					}
-					if (target == null) {
-						return;
-					}
-					if (compressedTarget) {
+					if (compressionTarget != null) {
 						finishCompressedOutput();
 					} else {
-						target.close();
+						delegate.close();
 					}
 				}
 
@@ -752,23 +785,15 @@ public class HttpCompressionFilter implements Filter {
 				}
 
 				private OutputStream target() throws IOException {
-					if (compressionAborted && compressedTarget) {
-						target = delegate;
-						compressedTarget = false;
-					}
-					if (target == null) {
+					if (!started) {
 						if (shouldCompress()) {
 							setHeader(CONTENT_ENCODING, contentEncoding.headerValue());
 							addVaryHeader();
-							compressedOutputStream = contentEncoding.compressedOutputStream(delegate,
-									normalizedMimeType(getContentType()));
-							target = compressedOutputStream;
-							compressedTarget = true;
-						} else {
-							target = delegate;
+							compressionTarget = delegate;
 						}
+						started = true;
 					}
-					return target;
+					return compressionTarget == null ? delegate : compressedStream();
 				}
 
 				private boolean isDiscarded() {
@@ -779,48 +804,64 @@ public class HttpCompressionFilter implements Filter {
 
 		private boolean shouldCompress() {
 			return contentEncoding != null
-					&& !compressionAborted
 					&& !containsHeader(CONTENT_ENCODING)
 					&& status != SC_NO_CONTENT
 					&& status != SC_NOT_MODIFIED
 					&& !excludedContentTypes.contains(normalizedMimeType(getContentType()));
 		}
 
-		private void finishCompressedOutput() throws IOException {
-			if (compressedOutputStream != null && !compressionAborted && !compressedOutputFinished) {
+		private OutputStream compressedStream() throws IOException {
+			if (compressedOutputStream == null) {
 				try {
-					contentEncoding.finish(compressedOutputStream);
+					compressedOutputStream = contentEncoding.compressedOutputStream(compressionTarget,
+							normalizedMimeType(getContentType()));
+				} finally {
+					// A failed constructor may already have written a partial header. Never retry it on close.
+					if (compressedOutputStream == null) {
+						resetCurrentOutput(true);
+					}
+				}
+			}
+			return compressedOutputStream;
+		}
+
+		private void finishCompressedOutput() throws IOException {
+			if (compressionTarget != null && !compressedOutputFinished) {
+				try {
+					// A reset buffer can leave an empty body with an existing Content-Encoding header.
+					contentEncoding.finish(compressedStream());
 				} finally {
 					compressedOutputFinished = true;
 				}
 			}
 		}
 
-		private void discardCurrentOutput() {
-			outputGeneration++;
-			outputStream = null;
-			writer = null;
-			outputDiscarded = true;
-			compressionAborted = true;
-			compressedOutputFinished = true;
+		private void discardCompressor() {
 			HttpCompressionEncoding.discard(compressedOutputStream);
 			compressedOutputStream = null;
-		}
-
-		private void resetCurrentOutput() {
-			outputGeneration++;
-			outputStream = null;
-			writer = null;
-			outputDiscarded = false;
-			compressionAborted = false;
 			compressedOutputFinished = false;
-			HttpCompressionEncoding.discard(compressedOutputStream);
-			compressedOutputStream = null;
 		}
 
-		private void resetResponseIfPossible() {
-			if (!isCommitted()) {
-				super.reset();
+		private void resetCurrentOutput(boolean discarded) {
+			outputGeneration++;
+			outputStream = null;
+			writer = null;
+			outputDiscarded = discarded;
+			compressionTarget = null;
+			discardCompressor();
+		}
+
+		private static final class ResponseWriter extends PrintWriter {
+			private final Charset encoding;
+
+			private ResponseWriter(OutputStream output, Charset encoding) {
+				super(new OutputStreamWriter(output, encoding));
+				this.encoding = encoding;
+			}
+
+			private void resetBuffer(OutputStream output) {
+				// Flushing the old character encoder would commit the very bytes the caller discarded.
+				out = new OutputStreamWriter(output, encoding);
 			}
 		}
 
