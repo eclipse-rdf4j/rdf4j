@@ -410,13 +410,29 @@ final class LmdbNativeProducerSchedule {
 		return false;
 	}
 
+	/** Only a context-free run can be counted without inspecting graph IDs or binding a varying graph. */
+	static int vectorCountColumn(Kernel kernel) {
+		int tail = kernel.vectorTailIndex;
+		if (tail < 0 || !(kernel.terminal instanceof Aggregate)) {
+			return -1;
+		}
+		Node producer = kernel.pipeline.get(tail);
+		if (producer instanceof Probe probe && probe.ctxActive()
+				|| producer instanceof ProbeVariable variable && variable.ctxActive()
+				|| producer instanceof EnumerateAdjKeys keys && keys.ctxActive()) {
+			return -1;
+		}
+		int column = tailValueColumn(producer);
+		return vectorCountSemantics(kernel, tail, column) ? column : -1;
+	}
+
 	/**
 	 * Shared structural proof for the generic vector count fold. The generated emitter and the schedule selector must
 	 * agree on the trailing filters, group columns, and aggregate channels; otherwise one tier can claim a bulk fold
 	 * that the other tier cannot execute. Hook-distinct channels remain accepted here for the pre-existing emitter
 	 * path; callers selecting between a projection and that path may apply a stricter policy.
 	 */
-	static boolean vectorCountSemantics(Kernel kernel, int tailIndex, int valueColumn) {
+	private static boolean vectorCountSemantics(Kernel kernel, int tailIndex, int valueColumn) {
 		if (!(kernel.terminal instanceof Aggregate aggregate)) {
 			return false;
 		}

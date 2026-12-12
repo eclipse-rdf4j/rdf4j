@@ -7856,22 +7856,6 @@ final class LmdbNativeKernelEmitter {
 			}
 		}
 
-		/**
-		 * The column a run-expanding node writes, for the three node kinds the vector tail can claim.
-		 */
-		private static int tailValueCol(Node producer) {
-			if (producer instanceof Probe) {
-				return ((Probe) producer).valueCol;
-			}
-			if (producer instanceof ProbeVariable) {
-				return ((ProbeVariable) producer).valueCol;
-			}
-			if (producer instanceof LeftProbe) {
-				return ((LeftProbe) producer).valueCol;
-			}
-			return ((EnumerateAdjKeys) producer).valueCol;
-		}
-
 		private static boolean isColumn(Operand operand, int column) {
 			return operand.kind == Operand.COL && operand.index == column;
 		}
@@ -7895,17 +7879,7 @@ final class LmdbNativeKernelEmitter {
 			if (wildcardMultiplicityTail()) {
 				return true;
 			}
-			if (kernel.vectorTailIndex < 0) {
-				return false;
-			}
-			Node producer = kernel.pipeline.get(kernel.vectorTailIndex);
-			if (ctxActive(producer)) {
-				// A context restriction must inspect every entry, and a projected context column varies within the
-				// slice — neither folds into a per-slice count.
-				return false;
-			}
-			int valueCol = tailValueCol(producer);
-			return LmdbNativeProducerSchedule.vectorCountSemantics(kernel, kernel.vectorTailIndex, valueCol);
+			return LmdbNativeProducerSchedule.vectorCountColumn(kernel) >= 0;
 		}
 
 		private boolean nodeDomainIntersectionBulkCount() {

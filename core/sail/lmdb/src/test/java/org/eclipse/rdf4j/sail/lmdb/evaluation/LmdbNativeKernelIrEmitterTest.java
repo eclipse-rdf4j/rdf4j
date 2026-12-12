@@ -1335,6 +1335,88 @@ class LmdbNativeKernelIrEmitterTest {
 	// ------------------------------------------------------------------
 
 	@Test
+	void interpreterCountsRunsWithoutReadingUnusedNeighbors() throws Exception {
+		Aggregate counts = new Aggregate(new int[] { 0 },
+				new AggregateOutput[] { AggregateOutput.countStar(), AggregateOutput.count(0),
+						AggregateOutput.countDistinct(0) },
+				null, OutputMods.none());
+		for (List<Node> pipeline : List.of(List.<Node>of(new EnumerateAdjKeys(0, 0, 1)),
+				List.<Node>of(new EnumerateDomain(0, 0), new Probe(0, Operand.col(0), 1)),
+				List.<Node>of(new EnumerateDomain(0, 0), new LeftProbe(0, Operand.col(0), 1)))) {
+			Kernel kernel = withVectorTail(true, () -> new Kernel(2, pipeline, counts));
+			long[][] data = { { 1, 2, 2, 3 }, { 4, 5 } };
+			long[] keys = { 1, 4, 9 };
+			boolean optional = pipeline.getLast() instanceof LeftProbe;
+			long[][] expected = optional ? new long[][] { { 1, 3, 3, 1 }, { 4, 1, 1, 1 }, { 9, 1, 1, 1 } }
+					: new long[][] { { 1, 3, 3, 1 }, { 4, 1, 1, 1 } };
+			assertRows(run(kernel, context().adjacencies(new FixtureAdjacency(data)).domains(keys)), expected);
+			FixtureAdjacency adjacency = new FixtureAdjacency(data);
+			assertRows(runInterpreted(kernel, context().adjacencies(adjacency).domains(keys)), expected);
+			assertEquals(0, adjacency.scalarReads + adjacency.bulkReads, kernel.shapeKey());
+		}
+	}
+
+	@Test
+	void interpreterFiltersCountSlicesWithoutScalarReads() throws Exception {
+		long[] row = new long[2 * KernelRuntime.VECTOR_SIZE + 4];
+		Arrays.fill(row, 8L);
+		row[0] = 7L;
+		row[1] = 7L;
+		row[row.length - 1] = Long.MIN_VALUE;
+		long[][] data = { row, { 8, 8 } };
+		Kernel kernel = withVectorTail(true, () -> new Kernel(2,
+				List.of(new EnumerateAdjKeys(0, 0, 1),
+						new FilterCompareId(true, Operand.col(0), Operand.col(1)),
+						new FilterRangeUnsigned(Operand.col(1), 0, 1),
+						new FilterCompareId(false, Operand.col(1), Operand.constant(0))),
+				new Aggregate(new int[] { 0 }, new AggregateOutput[] { AggregateOutput.countStar() }, null,
+						OutputMods.none())));
+		long[][] expected = { { 7, row.length - 3 } };
+		assertRows(run(kernel, context().adjacencies(new FixtureAdjacency(data)).constants(8, 9)), expected);
+		FixtureAdjacency adjacency = new FixtureAdjacency(data);
+		assertRows(runInterpreted(kernel, context().adjacencies(adjacency).constants(8, 9)), expected);
+		assertEquals(0, adjacency.scalarReads);
+		assertEquals(row.length, adjacency.bulkReads);
+	}
+
+	@Test
+	void filteredProbeCountsDistinguishRejectedMatchesFromMissingKeys() throws Exception {
+		for (boolean optional : new boolean[] { false, true }) {
+			Node probe = optional ? new LeftProbe(0, Operand.col(0), 1) : new Probe(0, Operand.col(0), 1);
+			Kernel kernel = withVectorTail(true, () -> new Kernel(2,
+					List.of(new EnumerateDomain(0, 0), probe,
+							new FilterCompareId(true, Operand.col(1), Operand.constant(0))),
+					new Aggregate(new int[] { 0 }, new AggregateOutput[] { AggregateOutput.countStar() }, null,
+							OutputMods.none()),
+					TelemetryMode.FULL));
+			long[][] data = { { 1, 2, 2, 3 }, { 4, 3 } };
+			long[] keys = { 1, 4, 9 };
+			long[][] expected = optional ? new long[][] { { 1, 2 }, { 9, 1 } } : new long[][] { { 1, 2 } };
+			assertRows(run(kernel, context().adjacencies(new FixtureAdjacency(data)).domains(keys).constants(3)),
+					expected);
+			FixtureAdjacency adjacency = new FixtureAdjacency(data);
+			assertRows(runInterpreted(kernel, context().adjacencies(adjacency).domains(keys).constants(3)), expected);
+			assertEquals(0, adjacency.scalarReads);
+			assertEquals(4, adjacency.bulkReads);
+		}
+	}
+
+	@Test
+	void interpreterKeepsContextChecksAndDistinctNeighborInputs() throws Exception {
+		Kernel kernel = withVectorTail(true, () -> new Kernel(2,
+				List.of(new EnumerateDomain(0, 0), new Probe(0, Operand.col(0), 1, -1, Operand.constant(0), false)),
+				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+						OutputMods.none())));
+		assertRows(runInterpreted(kernel,
+				context().adjacencies(followsWithContexts()).domains(new long[] { 1, 4 }).constants(10)),
+				new long[][] { { 2 } });
+		Kernel distinct = withVectorTail(true, () -> new Kernel(2, List.of(new EnumerateAdjKeys(0, 0, 1)),
+				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countDistinct(1) }, null,
+						OutputMods.none())));
+		assertRows(runInterpreted(distinct, context().adjacencies(followsWithContexts())), new long[][] { { 3 } });
+	}
+
+	@Test
 	void factorizedCountFoldsAWholeRunWithoutIteratingIt() throws Exception {
 		// GROUP BY key, COUNT(*) over the neighbors: the group is constant across the run, so the count is an addition.
 		Supplier<Kernel> shape = () -> new Kernel(2, List.of(new EnumerateAdjKeys(0, 0, 1)),
@@ -2101,6 +2183,8 @@ class LmdbNativeKernelIrEmitterTest {
 
 	/** In-memory CSR adjacency over literal {key, neighbor...} rows; dense ids follow row order. */
 	private static final class FixtureAdjacency implements NativeLmdbQuerySource.NativeAdjacency {
+		private int scalarReads;
+		private int bulkReads;
 		private final long[] keys;
 		private final int[] starts;
 		private final long[] neighbors;
@@ -2140,8 +2224,17 @@ class LmdbNativeKernelIrEmitterTest {
 
 		@Override
 		public long neighborAt(long runHandle, long runOffset) {
+			scalarReads++;
 			int dense = (int) runHandle - 1;
 			return neighbors[starts[dense] + (int) runOffset];
+		}
+
+		@Override
+		public int copyNeighbors(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			int count = (int) Math.min(length, size(runHandle) - runOffset);
+			System.arraycopy(neighbors, starts[(int) runHandle - 1] + (int) runOffset, target, targetOffset, count);
+			bulkReads += count;
+			return count;
 		}
 
 		@Override
