@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -70,6 +72,7 @@ class LmdbNativeIrKernelParallelTest {
 			LmdbNativeKernelLowering.HASH_JOIN_PROPERTY,
 			"rdf4j.lmdb.parallel.enabled",
 			"rdf4j.lmdb.parallel.threads",
+			"rdf4j.lmdb.parallel.maxTasks",
 			"rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.parallel.startupWork",
 			LmdbNativeParallelKernelRows.ENABLED_PROPERTY };
@@ -296,6 +299,121 @@ class LmdbNativeIrKernelParallelTest {
 		assertParallelKernelMatchesGeneric(query, expected,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED);
 		assertParallelKernelMatchesGeneric(query, expected, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL);
+	}
+
+	@Test
+	void rankedSubqueryMergesWorkerRunsBeforeApplyingOffset() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { "
+				+ "{ SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY DESC(?s) ?v OFFSET 75 LIMIT 40 } "
+				+ "BIND(42 AS ?marker) }";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		List<String> expected = rows(query);
+		assertThat(expected).hasSize(40);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL)) {
+			long before = NativeSortBuffer.SORTS.get();
+			assertParallelKernelMatchesGeneric(query, expected, route);
+			assertThat(NativeSortBuffer.SORTS.get() - before)
+					.as("the bounded subquery should merge independently ranked runs")
+					.isGreaterThanOrEqualTo(2L);
+		}
+	}
+
+	@Test
+	void rankedSubqueryPreservesEncounterOrderAtTiedSliceBoundaries() {
+		// Two values per subject, with both ends of this slice falling inside a tie.
+		String query = "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { "
+				+ "{ SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY ?s OFFSET 101 LIMIT 400 } "
+				+ "BIND(42 AS ?marker) }";
+		List<String> serial = rows(query, LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
+		assertThat(serial).hasSize(400);
+		long before = NativeParallelRank.RANK_RUNS.get();
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL)) {
+			assertThat(rows(query, route)).containsExactlyInAnyOrderElementsOf(serial);
+		}
+		assertThat(NativeParallelRank.RANK_RUNS.get()).isEqualTo(before + 2);
+	}
+
+	@Test
+	void automaticRankCountsRowsSurvivingTheJoinAndFilter() throws InterruptedException {
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var date = vf.createIRI(EX, "date");
+			var score = vf.createIRI(EX, "score");
+			var start = LocalDate.of(2020, 1, 1);
+			connection.begin();
+			for (int i = 0; i < 24_000; i++) {
+				var subject = vf.createIRI(EX, "award/" + i);
+				connection.add(subject, date, vf.createLiteral(start.plusDays(i % 401)));
+				connection.add(subject, score, vf.createLiteral(i));
+			}
+			connection.commit();
+		}
+		assertThat(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		String report = "PREFIX e: <" + EX + "> SELECT ?s ?n WHERE { "
+				+ "{ SELECT ?s ?n WHERE { ?s e:date ?date ; e:score ?n . %s } "
+				+ "ORDER BY DESC(?date) ?s OFFSET 2 LIMIT %d } }";
+		for (String control : List.of(report.formatted("FILTER(?n >= 23995)", 6_000), report.formatted("", 8))) {
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+			List<String> expected = rows(control);
+			assertThat(expected).isNotEmpty();
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+			long before = NativeParallelRank.RANK_RUNS.get();
+			assertThat(rows(control)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(NativeParallelRank.RANK_RUNS.get()).as(control).isEqualTo(before);
+		}
+
+		String query = report.formatted("", 6_000);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		List<String> expected = rows(query);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		long before = NativeParallelRank.RANK_RUNS.get();
+		long workers = NativeParallelRank.WORKER_RUNS.get();
+		assertThat(rows(query)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(NativeParallelRank.RANK_RUNS.get()).isEqualTo(before + 1);
+		assertThat(NativeParallelRank.WORKER_RUNS.get()).isEqualTo(workers + 4);
+	}
+
+	@Test
+	void rankedSubqueryReleasesWorkerStorageOnRefusalAndEarlyClose() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?s ?v ?marker WHERE { "
+				+ "{ SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY DESC(?s) ?v OFFSET 100 LIMIT 40 } "
+				+ "BIND(42 AS ?marker) }";
+		String route = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL;
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		List<String> expected = rows(query);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			// A 40-row outer result fits. Four independent 140-row sort arenas do not.
+			var small = LmdbQueryMemoryManager.createForTesting(8_192, 8_192);
+			LmdbNativeHashJoin.queryMemoryOverride = small;
+			long before = NativeParallelRank.RANK_RUNS.get();
+			assertThat(rows(query, route)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(NativeParallelRank.RANK_RUNS.get()).isEqualTo(before);
+			assertThat(small.usedBytes()).isZero();
+
+			var ample = LmdbQueryMemoryManager.createForTesting(16_000_000, 16_000_000);
+			LmdbNativeHashJoin.queryMemoryOverride = ample;
+			try (var connection = repository.getConnection()) {
+				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+				prepared.setForcedLmdbExecutionStrategy(route);
+				try (var results = prepared.evaluate()) {
+					assertThat(results.hasNext()).isTrue();
+				}
+			}
+			assertThat(NativeParallelRank.RANK_RUNS.get()).isEqualTo(before + 1);
+			assertThat(ample.usedBytes()).isZero();
+			assertThat(rows(query, route)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(NativeParallelRank.RANK_RUNS.get()).isEqualTo(before + 2);
+			assertThat(ample.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
 	}
 
 	@Test

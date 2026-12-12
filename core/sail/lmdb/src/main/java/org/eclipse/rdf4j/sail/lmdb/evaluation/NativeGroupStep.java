@@ -2178,6 +2178,19 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			LmdbNativeAttemptMetrics.captureDecline(tag, "union-work-unproven");
 			return null;
 		}
+		var shape = unionWork != null ? unionWork.shape() : admission.parallelShape(arg, row, groupSlots);
+		if (arg instanceof NativeGraphPlan graph && LmdbNativeComposedKernelPartitions
+				.graphRoot(admission.lowered().kernel, admission.lowered().bindings) >= 0) {
+			var graphShape = graph.parallelShape(row, workers, groupSlots);
+			if (graphShape == null && forcedExecutionStrategy == null) {
+				reservation.close();
+				LmdbNativeAttemptMetrics.captureDecline(tag, "graph-work-unproven");
+				return null;
+			}
+			if (graphShape != null) {
+				shape = graphShape;
+			}
+		}
 		var proposal = estimatedProposal(
 				() -> LmdbNativeKernelExecution.tryEvaluateAggregateParallel(arg, row, groupSlots, aggregates,
 						this, explainTarget, havingCondition, interpreted, allowFixedContexts, reservation),
@@ -2186,8 +2199,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.withParallelReservation(reservation)
 						.withPlanningWork(LmdbNativeKernelExecution.parallelProposalWork(serialPlanning, workers))
 						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(arg, row, true, workers));
-		proposal.withParallelShape(
-				unionWork != null ? unionWork.shape() : admission.parallelShape(arg, row, groupSlots));
+		proposal.withParallelShape(shape);
 		return withKernelQuote(proposal, arg, row, tag, workers, admission);
 	}
 

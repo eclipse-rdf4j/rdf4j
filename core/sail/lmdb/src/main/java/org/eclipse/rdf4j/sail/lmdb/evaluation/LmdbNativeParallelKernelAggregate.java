@@ -354,7 +354,9 @@ final class LmdbNativeParallelKernelAggregate {
 				&& SlotPlan.encounterOrderReplaySafe(arg);
 		boolean unionRoot = !orderedReplay && (composedForced || quotedReservation != null)
 				&& LmdbNativeComposedKernelPartitions.isLeadingUnion(lowered.kernel.pipeline);
-		int graphSite = composedForced
+		boolean automaticGraph = !orderedReplay && quotedReservation != null && arg instanceof NativeGraphPlan graph
+				&& graph.parallelShape(row, quotedReservation.grantedWorkers(), layout.groupEngineSlots) != null;
+		int graphSite = composedForced || automaticGraph
 				? LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings)
 				: -1;
 		int subquerySite = composedForced && graphSite < 0 && !unionRoot
@@ -576,7 +578,7 @@ final class LmdbNativeParallelKernelAggregate {
 						? LmdbNativeComposedKernelPartitions.prepareUnion(workerKernel, bindings, row, queryViews,
 								domains, queryVariableViews, desiredWorkers, totalWork, kernelFactory)
 						: LmdbNativeComposedKernelPartitions.prepareGraph(workerKernel, bindings, row, graphSite,
-								desiredWorkers, kernelFactory);
+								desiredWorkers, kernelFactory, !composedForced);
 			} catch (IOException e) {
 				return debugDecline(explainTarget, "union-scan-unplannable-" + e);
 			}

@@ -921,6 +921,23 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		return bindings -> evaluate(bindings, null, null, includes);
 	}
 
+	/**
+	 * Projects each compatible solution directly into a native consumer's representation. The projector receives the
+	 * captured public name and the body solution before the graph binding is copied into it. It must export the name
+	 * for a variable selector and consume the body before advancing. Selection and compatibility still belong here.
+	 */
+	@InternalUseOnly
+	public <T> CloseableIteration<T> evaluateCatalogPartition(BindingSet bindings, Predicate<Resource> includes,
+			BiFunction<Resource, BindingSet, T> project) {
+		return evaluate(bindings, null, null, includes,
+				(selected, row, existing, owned) -> Objects.requireNonNull(project.apply(selected, row)));
+	}
+
+	@FunctionalInterface
+	private interface GraphOutput<T> {
+		T project(Resource selected, BindingSet row, Value existing, boolean owned);
+	}
+
 	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, SelectedBodies restricted,
 			RestrictionFrame frame) {
 		return evaluate(bindings, restricted, frame, null);
@@ -928,6 +945,26 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, SelectedBodies restricted,
 			RestrictionFrame frame, Predicate<Resource> catalogPartition) {
+		Var graphName = graph.getGraphName();
+		BiConsumer<Value, MutableBindingSet> addGraph = context.addBinding(graphName.getName());
+		BiConsumer<Value, MutableBindingSet> setGraph = context.setBinding(graphName.getName());
+		return evaluate(bindings, restricted, frame, catalogPartition, (selected, row, existing, owned) -> {
+			if (graphName.isConstant()) {
+				return row;
+			}
+			MutableBindingSet result = owned ? (MutableBindingSet) row : context.createBindingSet(row);
+			// Pass the public graph name through the query's value ownership path before advancing the child.
+			if (existing == null) {
+				addGraph.accept(selected, result);
+			} else if (existing != selected) {
+				setGraph.accept(selected, result);
+			}
+			return result;
+		});
+	}
+
+	private <T> CloseableIteration<T> evaluate(BindingSet bindings, SelectedBodies restricted,
+			RestrictionFrame frame, Predicate<Resource> catalogPartition, GraphOutput<T> output) {
 		return new LookAheadIteration<>() {
 			private CloseableIteration<? extends Resource> candidates;
 			private CloseableIteration<BindingSet> child;
@@ -944,11 +981,9 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			private Resource selected;
 			private boolean initialized;
 			private final Var graphName = graph.getGraphName();
-			private final BiConsumer<Value, MutableBindingSet> addGraph = context.addBinding(graphName.getName());
-			private final BiConsumer<Value, MutableBindingSet> setGraph = context.setBinding(graphName.getName());
 
 			@Override
-			protected BindingSet getNextElement() {
+			protected T getNextElement() {
 				try {
 					if (isCancellationRequested()) {
 						return null;
@@ -1015,7 +1050,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							}
 							BindingSet row = child.next();
 							if (graphName.isConstant()) {
-								return row;
+								return output.project(selected, row, null, childOwnsBindings);
 							}
 							Value existing = row.getValue(graphName.getName());
 							if (existing != null && !sameGraphIdentity(existing, selected)) {
@@ -1033,16 +1068,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 								}
 								membershipPending = false;
 							}
-							MutableBindingSet result = childOwnsBindings ? (MutableBindingSet) row
-									: context.createBindingSet(row);
-							// Always pass the public graph name through the query's value ownership path before the
-							// context scan or child iterator can be closed or advanced.
-							if (existing == null) {
-								addGraph.accept(selected, result);
-							} else if (existing != selected) {
-								setGraph.accept(selected, result);
-							}
-							return result;
+							return output.project(selected, row, existing, childOwnsBindings);
 						}
 						closeChild();
 						if (isCancellationRequested() || candidates == null || !candidates.hasNext()) {

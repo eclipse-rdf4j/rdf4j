@@ -566,6 +566,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				? tryTypeMatrixStep(stepSource, arg, groupSlots, aggregates, originalExpr)
 				: null;
 		layout.freeze(slotNames);
+		if (rootEvaluationScoped && arg instanceof NativeGraphPlan graph) {
+			arg = graph.forRoot();
+		}
 		NativeGroupStep groupStep = new NativeGroupStep(stepSource, arg, layout, groupSlots, aggregates, strictCompare,
 				strategy, originalExpr, context, optionalOnlyNames, prefixRun == null ? null : prefixRun.pattern,
 				prefixRun == null ? null : prefixRun.plan, prefixRun != null && prefixRun.countRunRows,
@@ -846,6 +849,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 		}
 		layout.freeze(slotNames);
+		if (rootEvaluationScoped && arg instanceof NativeGraphPlan graph) {
+			arg = graph.forRoot();
+		}
 		NativeRowsStep rowsStep = new NativeRowsStep(stepSource, arg, layout, sourceSlots, targetNames, distinct,
 				orderSlots, orderAscending, offset, limit, strictCompare, strategy, expr, context, optionalOnlyNames,
 				prefixPattern, prefixRunPlan);

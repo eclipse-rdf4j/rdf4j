@@ -158,17 +158,22 @@ final class LmdbNativeComposedKernelPartitions {
 		}
 	}
 
+	static int graphBudget(int workers) {
+		return workers * WINDOWS_PER_WORKER;
+	}
+
 	static List<Morsel> prepareGraph(Kernel template, LmdbNativeKernelBindings bindings, RowState row, int graphSite,
-			int workers, Function<Kernel, JaninoKernel> kernelFactory) {
+			int workers, Function<Kernel, JaninoKernel> kernelFactory, boolean automatic) {
 		var graph = (NativeGraphPlan) bindings.planRequests[graphSite].plan;
-		var members = graph.partitionCatalog(row, workers);
+		var members = graph.partitionCatalog(row, workers, automatic);
 		if (members.size() < 2 || !LmdbNativeKernelExecution.prepareWorkerKernels(kernelFactory, template, true)) {
 			return List.of();
 		}
-		List<Morsel> work = new ArrayList<>(members.size());
-		for (int lane = 0; lane < members.size(); lane++) {
+		int lanes = Math.min(workers, members.size());
+		List<Morsel> work = new ArrayList<>(lanes);
+		for (int lane = 0; lane < lanes; lane++) {
 			work.add(new Morsel(template, Kind.GRAPH, graphSite, 0, 0, null,
-					new NativeGraphPlan.CatalogPartition(members, lane), null, null));
+					new NativeGraphPlan.CatalogPartition(members, lane, lanes), null, null));
 		}
 		return work;
 	}

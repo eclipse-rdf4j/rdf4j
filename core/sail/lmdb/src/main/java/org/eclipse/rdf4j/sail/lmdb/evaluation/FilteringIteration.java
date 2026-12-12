@@ -1009,33 +1009,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			boolean parallelInput) {
 		long emitCap = NativeSliceMath.limitPlusOffset(limit, Math.max(0L, offset));
 
-		// ORDER BY: pack slot rows into one reusable arena (keys may be unprojected), sort primitive row indexes,
-		// then project/dedup/slice in SPARQL pipeline order.
-		LmdbNativeValueCodec orderCodec = values.source.nativeValueCodec();
-		// Synthetic evaluation sources reuse the backing store codec for stored ids, but plan/runtime ids may have
-		// bits that look like the store's ordered inline encodings. Capture the authority once per evaluation so the
-		// hot comparator can keep the raw-id path exclusively for ids owned by that codec.
-		NativeTermAuthority orderAuthority = row.termAuthority();
-		PackedRowComparator comparator = (left, leftOffset, right, rightOffset) -> {
-			for (int k = 0; k < orderSlots.length; k++) {
-				long leftId = left[leftOffset + sortLayout.orderSlots[k]];
-				long rightId = right[rightOffset + sortLayout.orderSlots[k]];
-				int positionMask = layout.positionMask(orderSlots[k]);
-				Integer nativeCmp = orderCompare(leftId, rightId, orderCodec, orderAuthority, positionMask);
-				int cmp;
-				if (nativeCmp != null) {
-					cmp = nativeCmp;
-				} else {
-					Value leftValue = orderValue(leftId, values, positionMask);
-					Value rightValue = orderValue(rightId, values, positionMask);
-					cmp = values.comparator.compare(leftValue, rightValue);
-				}
-				if (cmp != 0) {
-					return orderAscending[k] ? cmp : -cmp;
-				}
-			}
-			return 0;
-		};
+		PackedRowComparator comparator = orderComparator(values);
 		SlotPlan orderedPrefix = orderedPrefix(row);
 		if (orderedPrefix != null) {
 			return evaluateOrderedPrefix(row, orderedPrefix, values, comparator, emitCap);
@@ -1078,6 +1052,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					"Bounded top-K capacity and DISTINCT ordering are safe");
 			LmdbNativeExplain.recordExecutionPath(originalExpr, LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K);
 			LmdbNativeAttemptMetrics sortMetrics = explainSortMetrics();
+			if (parallelInput && !distinct && !snapshotRows && SlotPlan.encounterOrderReplaySafe(arg)
+					&& !NativeGroupIteration.containsComputedValueCopy(arg)
+					&& NativeTopKBuffer.fitsMemoBudget(sortLayout.liveToPlan.length, (int) topK)) {
+				List<BindingSet> ranked = tryParallelRank(row, values, comparator, (int) topK);
+				if (ranked != null) {
+					return ranked;
+				}
+			}
 			return NativeTopKBuffer.fitsMemoBudget(sortLayout.liveToPlan.length, (int) topK)
 					? evaluateBudgetedTopK(row, values, comparator, (int) topK, emitCap, sortMetrics, parallelInput)
 					: evaluateReducingTopK(row, values, comparator, (int) topK, emitCap, sortMetrics, parallelInput);
@@ -1110,6 +1092,38 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		} catch (IOException e) {
 			throw new QueryEvaluationException(e);
 		}
+	}
+
+	PackedRowComparator orderComparator(AggContext values) {
+		// ORDER BY: pack slot rows into one reusable arena (keys may be unprojected), sort primitive row indexes,
+		// then project/dedup/slice in SPARQL pipeline order.
+		LmdbNativeValueCodec orderCodec = values.source.nativeValueCodec();
+		// Synthetic evaluation sources reuse the backing store codec for stored ids, but plan/runtime ids may have
+		// bits that look like the store's ordered inline encodings. Capture the authority once per evaluation so the
+		// hot comparator can keep the raw-id path exclusively for ids owned by that codec.
+		NativeTermAuthority orderAuthority = values.source instanceof SyntheticValueSource synthetic
+				? synthetic.authority()
+				: null;
+		return (left, leftOffset, right, rightOffset) -> {
+			for (int k = 0; k < orderSlots.length; k++) {
+				long leftId = left[leftOffset + sortLayout.orderSlots[k]];
+				long rightId = right[rightOffset + sortLayout.orderSlots[k]];
+				int positionMask = layout.positionMask(orderSlots[k]);
+				Integer nativeCmp = orderCompare(leftId, rightId, orderCodec, orderAuthority, positionMask);
+				int cmp;
+				if (nativeCmp != null) {
+					cmp = nativeCmp;
+				} else {
+					Value leftValue = orderValue(leftId, values, positionMask);
+					Value rightValue = orderValue(rightId, values, positionMask);
+					cmp = values.comparator.compare(leftValue, rightValue);
+				}
+				if (cmp != 0) {
+					return orderAscending[k] ? cmp : -cmp;
+				}
+			}
+			return 0;
+		};
 	}
 
 	private SlotPlan orderedPrefix(RowState row) {
@@ -1277,8 +1291,45 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 	}
 
+	private List<BindingSet> tryParallelRank(RowState row, AggContext values, PackedRowComparator comparator,
+			int topK) {
+		boolean forced = LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() != null;
+		if (!forced && (topK < LmdbNativeStaticPrior.PARALLEL_ROWS_PER_WORKER_FLOOR
+				|| row.boundMask() != 0L || !LmdbNativeParallelPipelines.enabled())) {
+			return null;
+		}
+		for (boolean interpreted : new boolean[] { false, true }) {
+			try (var rank = new NativeParallelRank(this, topK, forced);
+					var producer = wrapCursorProposal(row,
+							LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, interpreted, rank),
+							this::acceptKernel)) {
+				if (producer == null) {
+					continue;
+				}
+				NativeUnorderedInput opened = openDirectScalarFilterAttempt(row, producer);
+				if (opened == null) {
+					// Tier-independent admission has already inspected these same adjacency runs.
+					if (rank.evaluated()) {
+						return null;
+					}
+					continue;
+				}
+				// All ranked workers finish before handoff. Close their empty page stream before merging the
+				// packed runs so teardown errors propagate and the outer stage can reuse the full worker budget.
+				opened.materializedRows().close();
+				try (NativeSortedRows sorted = rank.merge(comparator)) {
+					return projectSortedRows(sorted, sortLayout, topK, values, false, row.cancellation);
+				}
+			} catch (IOException e) {
+				throw new QueryEvaluationException(e);
+			}
+		}
+		return null;
+	}
+
 	private RowCursor openSortInput(RowState row, boolean parallelInput) throws IOException {
-		if (parallelInput && SlotPlan.encounterOrderReplaySafe(arg)) {
+		if (parallelInput && LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() != null
+				&& SlotPlan.encounterOrderReplaySafe(arg)) {
 			for (boolean interpreted : new boolean[] { false, true }) {
 				try (var producer = wrapCursorProposal(row,
 						LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, interpreted),

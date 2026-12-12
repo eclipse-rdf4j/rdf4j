@@ -608,7 +608,9 @@ final class NativeSubqueryPlan implements SlotPlan {
 		NativeCancellationToken cancellation = row.cancellation;
 		NativeRowDemand demand = row.remainingDemand();
 		NativeResultCursor delegate = inLexicalScope(source, cancellation, () -> {
-			if (parallelInput && prepared instanceof NativeRowsStep rows) {
+			if (prepared instanceof NativeRowsStep rows && (parallelInput
+					|| rows.orderSlots.length != 0 && rows.limit > 0 && independentJoinOperand()
+							&& LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() == null)) {
 				return rows.evaluateNativeWithParallelInput(bodyInput, demand);
 			}
 			return columns != null && prepared instanceof NativeResultStep nativeStep
@@ -667,7 +669,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 				() -> lateralStepFactory.apply(originalDomain, execution));
 	}
 
-	private static <T> T inLexicalScope(NativeLmdbQuerySource source, NativeCancellationToken cancellation,
+	static <T> T inLexicalScope(NativeLmdbQuerySource source, NativeCancellationToken cancellation,
 			Supplier<T> action) {
 		try (NativeCancellationToken.Scope cancellationScope = cancellation.enter();
 				SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(source)) {

@@ -41,12 +41,18 @@ import org.eclipse.rdf4j.model.util.Statements;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -534,6 +540,15 @@ class LmdbNativeIrAggregateParallelTest {
 				LmdbNativeParallelKernelAggregate.REDUCTION_METRIC)).isEqualTo("completed-root-groups");
 	}
 
+	private void prepareAdmissionIndex() {
+		// These tests assert a physical worker decision. A scan can return the same bag while the direct index
+		// catches up with a bulk commit, and would make the skew controls pass without exercising admission.
+		LmdbStore store = (LmdbStore) repository.getSail();
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store))
+				.withFailMessage(() -> AdjacencyEngagementTestAccess.publicationDiagnostics(store))
+				.isTrue();
+	}
+
 	@Test
 	void automaticUnionUsesWorkersForLargeDistinctGroupsOnly() {
 		System.setProperty("rdf4j.lmdb.parallel.threads", "8");
@@ -572,6 +587,7 @@ class LmdbNativeIrAggregateParallelTest {
 			}
 			conn.commit();
 		}
+		prepareAdmissionIndex();
 		var serial = rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE);
 		assertThat(serial).hasSize(256);
 		long before = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
@@ -696,6 +712,113 @@ class LmdbNativeIrAggregateParallelTest {
 	}
 
 	@Test
+	void graphWorkDeclinesIncompleteAdjacencyCoverage() throws Exception {
+		var vf = repository.getValueFactory();
+		IRI purchase = vf.createIRI(EX, "purchase");
+		IRI status = vf.createIRI(EX, "status");
+		var work = NativeGraphWork.of(new Graph(Var.of("archive"), new LeftJoin(
+				new StatementPattern(Var.of("buyer"), Var.of("p", purchase), Var.of("item")),
+				new StatementPattern(Var.of("item"), Var.of("q", status), Var.of("label")))));
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(source.idOf(purchase)).thenReturn(1L);
+		when(source.idOf(status)).thenReturn(2L);
+		var required = domain(1, 50_000);
+		var optional = domain(1, 50_000);
+		when(probe.adjacency(1L, true)).thenReturn(required);
+		when(probe.adjacency(2L, true)).thenReturn(optional);
+		when(required.find(anyLong())).thenReturn(1L);
+		when(required.size(1L)).thenReturn(1L);
+		when(required.contextAt(1L, 0L)).thenReturn(3L);
+		when(required.neighborAt(1L, 0L)).thenReturn(4L);
+		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_FOUND);
+		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
+		assertThat(work.sample(row, 4)).containsEntry(3L, 50_000L);
+
+		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_COVERED);
+		assertThat(work.sample(row, 4)).isEmpty();
+		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_FOUND);
+		when(required.find(anyLong())).thenReturn(NativeAdjacency.NOT_COVERED, 1L);
+		assertThat(work.sample(row, 4)).isEmpty();
+	}
+
+	@Test
+	void automaticGraphUsesBalancedArchivesAndPreservesOptionalBindings() {
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var authority = vf.createIRI(EX, "authority");
+			var awarded = vf.createIRI(EX, "awarded");
+			var amount = vf.createIRI(EX, "amount");
+			var certified = vf.createIRI(EX, "certified");
+			var comparison = vf.createIRI(EX, "comparison");
+			conn.begin();
+			for (int i = 0; i < 32768; i++) {
+				IRI graph = vf.createIRI(EX, "archive" + i % 8);
+				IRI award = vf.createIRI(EX, "award" + i);
+				IRI supplier = vf.createIRI(EX, "supplier" + i % 71);
+				conn.add(award, authority, vf.createIRI(EX, "buyer" + i % 7), graph);
+				conn.add(award, awarded, supplier, graph);
+				conn.add(award, amount, vf.createLiteral(i), graph);
+				// Every archive contains the same number of comparison records. Only the first archive
+				// shares those records with the other two predicates of the mandatory join.
+				conn.add(i % 8 == 0 ? award : vf.createIRI(EX, "other" + i), comparison, vf.createLiteral(i), graph);
+				if (i % 71 < 35) {
+					conn.add(supplier, certified, vf.createIRI(EX, "certificate" + i % 71), graph);
+				}
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		String prefix = "PREFIX e: <" + EX + "> SELECT ?archive ";
+		String body = "WHERE { GRAPH ?archive { { SELECT ?buyer ?award ?supplier ?amount ?certificate WHERE { "
+				+ "?award e:authority ?buyer ; e:awarded ?supplier ; e:amount ?amount . "
+				+ "OPTIONAL { ?supplier e:certified ?certificate } } } } }";
+		String detail = prefix + "?buyer ?award ?supplier ?amount ?certificate " + body;
+		String grouped = prefix + "(COUNT(*) AS ?awards) (COUNT(DISTINCT ?supplier) AS ?suppliers) "
+				+ body + " GROUP BY ?archive";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rowBag(rows(detail));
+		var totals = rowBag(rows(grouped));
+		assertThat(expected).hasSize(32768);
+		assertThat(totals).hasSize(8);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		long before = NativeGraphPlan.WORKER_BINDINGS.get();
+		assertThat(rowBag(rows(detail))).containsExactlyInAnyOrderEntriesOf(expected);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get() - before).as("archive detail workers").isGreaterThan(1);
+		before = NativeGraphPlan.WORKER_BINDINGS.get();
+		assertThat(rowBag(rows(grouped))).containsExactlyInAnyOrderEntriesOf(totals);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get() - before).as("archive group workers").isGreaterThan(1);
+		before = NativeGraphPlan.WORKER_BINDINGS.get();
+		assertThat(rows(detail + " LIMIT 1")).hasSize(1);
+		assertThat(rows(grouped.replace("WHERE { GRAPH", "FROM NAMED e:archive0 WHERE { GRAPH"))).hasSize(1);
+		assertThat(rows(grouped.replace("e:amount", "e:comparison"))).hasSize(1);
+		assertThat(rows(detail.replace("e:amount", "e:missing"))).isEmpty();
+		assertThat(rows(detail.replace("?award e:authority ?buyer ; e:awarded ?supplier ; e:amount ?amount",
+				"?award e:authority ?buyer ; e:awarded ?supplier . ?unrelated e:missing ?amount"))).isEmpty();
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).isEqualTo(before);
+
+		// The mandatory rows remain balanced while one archive's OPTIONAL now produces most of the work.
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			conn.begin();
+			for (int supplier = 0; supplier < 71; supplier++) {
+				for (int certificate = 0; certificate < 16; certificate++) {
+					conn.add(vf.createIRI(EX, "supplier" + supplier), vf.createIRI(EX, "certified"),
+							vf.createIRI(EX, "extra" + certificate), vf.createIRI(EX, "archive0"));
+				}
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		assertThat(rows(grouped)).hasSize(8);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).as("skew from optional matches").isEqualTo(before);
+	}
+
+	@Test
 	void lexicalGraphRootPreservesNamedFrames() {
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			var vf = conn.getValueFactory();
@@ -716,6 +839,24 @@ class LmdbNativeIrAggregateParallelTest {
 		assertAllExecutionRungs(query);
 		assertAllExecutionRungs(query.replace("e:secondGraph", "<" + RDF4J.NIL + ">"));
 		assertAllExecutionRungs(query.replace("FROM NAMED e:graph FROM NAMED e:secondGraph ", ""));
+
+		// Project the selector twice across the lexical boundary. Only compatible pairs survive, and
+		// the computed tag and absent value exercise child-local interned IDs and unbound slots.
+		String projected = "PREFIX e: <" + EX + "> SELECT ?graph ?tag ?absent "
+				+ "FROM NAMED e:graph FROM NAMED e:secondGraph WHERE { GRAPH ?graph { "
+				+ "{ SELECT ?graph ?tag ?absent WHERE { VALUES ?graph { e:graph e:secondGraph } "
+				+ "?m e:q2 ?v BIND(CONCAT(\"tag\", STR(?v)) AS ?tag) OPTIONAL { ?m e:missing ?absent } } } } }";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rowBag(rows(projected));
+		assertThat(expected).isNotEmpty();
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED)) {
+			assertThat(rowBag(rows(projected, route))).as(route).containsExactlyInAnyOrderEntriesOf(expected);
+		}
 	}
 
 	@Test

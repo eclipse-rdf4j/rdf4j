@@ -34,8 +34,14 @@ The feature should also expose the next practical opportunities without making e
 - [x] Guard marginal wins and skewed groups.
 - [x] Recheck decisions across independent JVM runs.
 - [x] Prepare verified changes for draft PR.
+- [x] Profile GRAPH and subquery execution.
+- [x] Verify candidate algorithms and selection.
+- [x] Repeat matched benchmarks across forks.
+- [x] Prepare qualified schedules for publication.
 
 ## Surprises & Discoveries
+
+On the current UNION-qualified build, the 50,000-award ranked query recorded two worker rounds, but only 17 of 563 CPU samples landed on workers. The coordinator had 448 samples in NativeOrderedRows and 211 in NativeTopK. The agency archive GRAPH rows showed a different distribution. Of 816 worker CPU samples, 743 included NativeLazyResultReplay and 453 included the packed join. These are inclusive stack counts. Executing a worker round alone does not show that the expensive operator ran in parallel.
 
 The widest-domain schedule put all buyer groups in one worker window. Pooling ordinal samples from every arm split both buyers and suppliers. The forced party report at 200,000 awards improved from 93.29 ms to 48.74 ms, against 253.45 ms serial. A second fork took 40.40 ms against 239.92 ms. A count without DISTINCT over the same input improved only slightly at that size and lost at 50,000. The direct party query originally enumerated awards, losing whole-group ownership despite an available reverse index.
 
@@ -58,6 +64,12 @@ The first subquery implementation opens the original independent lexical boundar
 On the follow-up, the graph regression observed the worker constructing full statements from three term IDs solely to enumerate graph names. A separate regression showed the order-blind optimizer wrapper calling `getStatements` where it could have delegated the catalog. The bounded-subquery regression ran both outer parallel tiers with identical results and observed zero parallel inner row rounds. Verify the new admission and the original results together, since either observation by itself would miss a correctness or coverage failure.
 
 ## Decision Log
+
+2026-12-12. Give a GRAPH root with one consumer a direct path for importing child solutions. The graph evaluator still checks membership, selector compatibility and the identity of the active graph. Only copy native IDs between compatible term domains. Use the same improvement on the eligible serial root so the parallel comparison includes its benefit.
+
+2026-12-12. Rank rows on the workers reading the bounded subquery. A row outside a worker's first OFFSET + LIMIT positions cannot enter the global prefix. Keep stable order within each consecutive root range and break ties between ranges by their ordinal. Merge the range heads with the existing RDF term ordering and apply the global slice once. Keep memory for all runs charged until the merge closes. Check the work surviving joins and the size of the retained runs before automatic execution.
+
+2026-12-12. Qualify GRAPH and subqueries independently. Benchmark the original agency archive and ranked award reports, related queries, and small or skewed controls. Compare automatic execution against the best measured serial plan and verify worker participation. Restrict each automatic offer to work for which the scheduling boundary, downstream semantics and cost are established.
 
 2026-12-12. Offer automatic parallel execution for complete groups with one group key, COUNT outputs and a common DISTINCT input. Require canonical IDs, a preserved group key across all arms, exact size metadata and a known way to measure the matching runs. A simple arm can enumerate the grouping end of a fixed predicate using its reverse index. Keep the existing orientation choices inside joins. A nested SIP reader that enumerates a worker's driving adjacency invalidates ownership. A point lookup can still use the complete adjacency.
 
@@ -250,6 +262,76 @@ The 200,000-award report grouped by award exceeded the default 64 MiB group budg
 
 The selected Maven verification passed 375 tests in 14 classes, covering lowering, scheduling, selector costs, skew, memory, cancellation and group correctness. All 780 measured results on the final JAR matched the generic reference. The rule favors avoiding regressions near the crossover. For example, forced execution won on the 100,000-award direct report in the final run, but automatic parallel execution had lost in earlier testing. It is possible to miss a win or encounter a slower run on a different data distribution or host.
 
+### Automatic execution across named graphs
+
+The native GRAPH root can pass each compatible child solution directly to its sole consumer. The earlier path wrote bindings to a replay cache and resolved stored IDs back to RDF terms before importing the same terms into the outer row. The direct cursor imports compatible stored IDs and uses RDF values when the term domains differ. This also speeds up the serial root. The original six-second parallel profile recorded 15.93 cumulative worker-seconds entering the shared lazy-value lookup monitor. A recording with the direct cursor showed zero worker entries there. The packed join and correlated OPTIONAL body accounted for most remaining worker CPU.
+
+The planner prices mandatory patterns sharing a subject and correlated OPTIONAL lookups under a repeatable, unbound, enumerated GRAPH. A stratified sample of the smallest indexed subject domain checks that mandatory patterns match the same graph. It follows each OPTIONAL dependency and refuses uncovered lookups or observed fan-out outside the priced case. It estimates work by selected graph and assigns each graph to the currently lightest worker. Bounded demand, sparse or skewed matches and missing indexed evidence can all retain serial execution. The sample affects strategy selection only. The evaluator still visits every selected graph under the chosen plan. Rare outliers between sampled keys can escape the cost check.
+
+For the archive benchmark, load 50,000 awards across 16 named agency graphs. The detail report joins contracting authority, recipient and award value, with an optional certificate. The review report makes award value optional as well. The grouped versions return one aggregate row per archive. Use the example below for details and switch the query file and route names to `irAggregate` and its variants for the grouped reports.
+
+```sh
+bash scripts/lmdb-composed/run.sh --fixture archives --awards 50000 --graphs 16 \
+  --data /tmp/lmdb-agency-50000 --query scripts/lmdb-composed/agency-graph.rq \
+  --workers 8 --warmups 6 --samples 8 --forks 2 \
+  --routes serial,irKernel,irKernelInterpreted,irKernelParallel,irKernelParallelInterpreted,auto
+```
+
+These medians come from the repeat after the diagnostic Maven job exited. The host was shared. Each fresh JVM alternated serial automatic, compiled and interpreted serial IR, compiled and interpreted parallel IR, and automatic with workers available. The simple detail report returned 50,000 rows. Its grouped version returned 16. Each automatic evaluation started eight worker tasks and beat every paired serial route across all four reports and both JVMs.
+
+| GRAPH report | Fork | Fastest serial | Forced compiled parallel | Automatic | Serial / automatic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Archive details | 1 | 232.49 ms | 112.61 ms | 117.37 ms | 1.98× |
+| Archive details | 2 | 224.81 ms | 114.65 ms | 115.82 ms | 1.94× |
+| Archive counts | 1 | 153.42 ms | 60.68 ms | 51.11 ms | 3.00× |
+| Archive counts | 2 | 167.07 ms | 62.67 ms | 73.69 ms | 2.27× |
+| Review details | 1 | 194.68 ms | 74.26 ms | 73.45 ms | 2.65× |
+| Review details | 2 | 204.13 ms | 89.97 ms | 84.83 ms | 2.41× |
+| Review counts | 1 | 160.98 ms | 61.38 ms | 57.52 ms | 2.80× |
+| Review counts | 2 | 152.57 ms | 66.85 ms | 74.69 ms | 2.04× |
+
+An earlier pass overlapped diagnostic trace output and also recorded 64 of 64 automatic wins. Per-fork speedups in that pass ranged from 1.64× to 3.22×.
+
+The clean GRAPH pass checked 512 timed result fingerprints against the generic evaluator. All 64 automatic runs over the eight controls launched zero workers. Median time with workers disabled versus available was 29.74 versus 31.13 ms for 5,000 detail rows, 207.32 versus 215.54 ms for the skewed detail report, 11.48 versus 13.66 ms for sparse matches, and 8.33 versus 9.81 ms for the disconnected control. Availability can carry a planning cost even when the execution stays serial.
+
+### Parallel ranking inside independent subqueries
+
+On Linux ARM64 with Java 26 and eight workers, the original procurement report ranked 50,000 awards by descending date and ascending award IRI, skipped 100 and returned 20,000. A second report ranked 100,000 awards by ascending date and descending award IRI, skipped 25 and returned 10,000 with their buyer and commodity category. The checked-in harness reopens the same committed store in each JVM. Each fork alternates automatic, forced serial and forced parallel routes and validates the fully consumed row count and term fingerprints against generic evaluation. The serial controls disable all workers. Each program ran 12 warmups and 15 timed evaluations per route in each of two fresh JVMs. The fastest median of the three serial routes in each fork supplies the comparison.
+
+| Ranked child | Fork | Fastest serial | Forced parallel outer IR | Automatic | Serial / automatic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Recent awards | 1 | 192.70 ms | 89.44 ms | 93.81 ms | 2.05× |
+| Recent awards | 2 | 178.36 ms | 75.38 ms | 87.90 ms | 2.03× |
+| Awards by date and category | 1 | 163.62 ms | 93.56 ms | 94.57 ms | 1.73× |
+| Awards by date and category | 2 | 169.08 ms | 113.43 ms | 112.71 ms | 1.50× |
+
+Every automatic evaluation beat its paired serial route in both reports. Automatic used one child round with eight nonempty ranked runs and performed the outer projection serially. Explicitly forcing the outer kernel used a second worker round for output. Before and after JFR recordings showed the coordinator's NativeOrderedRows samples falling from 448 to 135. Worker samples rose from 17 to 880, including 856 rank samples. At least two workers were sampled in the same 10 ms interval 206 times. These inclusive stack counts describe where the work ran.
+
+All 540 measured results in this ranking comparison matched the generic evaluator. Automatic started zero worker tasks in each of three control cases across two forks. A 90-row limit and a date filter returning only 32 awards produced little retained sort work. The 10,000-award input also stayed serial. Forced parallel won there in both forks, at 37.37 and 52.24 ms against 48.82 and 59.82 ms serial. The work floor deliberately leaves this smaller opportunity unclaimed.
+
+On the final Maven-built candidate, one additional fresh JVM per ranked report ran nine warmups and ten timed evaluations per route. Automatic took 103.17 ms against 206.02 ms serial for recent awards and 98.71 ms against 192.78 ms serial for awards by date and category. It won all 20 pairs with eight child workers and zero outer workers. All 120 timed results matched generic evaluation.
+
+The second report used this query.
+
+```sparql
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?buyer ?award ?category WHERE {
+  { SELECT ?award ?buyer ?category WHERE {
+      ?award pc:contractingAuthority ?buyer ; pc:commodityCategory ?category ; pc:awardDate ?date .
+    } ORDER BY ?date DESC(?award) OFFSET 25 LIMIT 10000 }
+}
+```
+
+To repeat the original report after building the LMDB benchmark JAR, use a fresh store directory for the first run.
+
+```sh
+bash scripts/lmdb-composed/run.sh --fixture procurement --awards 50000 \
+  --data /tmp/lmdb-rank-50000 --query scripts/lmdb-composed/recent-awards-subquery.rq \
+  --routes serial,irKernel,irKernelInterpreted,irKernelParallel,irKernelParallelInterpreted,auto
+```
+
+The final verification ran 309 query-evaluation tests and 237 LMDB tests. All passed. The LMDB suite ran 22 focused classes in two forks. Its automatic-selection fixtures explicitly publish the direct adjacency index after bulk writes so a background rebuild cannot decide which route the test exercises. The final runtime matched the measured candidate byte for byte for all 2,935 LMDB and 1,061 query-evaluation class files. Across both qualifying suites and the ranked repeat, 1,172 timed result fingerprints matched generic evaluation.
+
 ## Context and Orientation
 
 LMDB implementation files below are under `core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/` unless a different directory is named. `LmdbNativeKernelLowering` turns a slot plan, which stores bindings as indexed columns, into IR instructions. `LmdbNativeKernelExecution` lowers and binds those instructions. `LmdbNativeParallelKernelRows` streams bounded output pages, and `LmdbNativeParallelKernelAggregate` merges aggregate state before producing final groups. `LmdbNativeKernelPartitions` checks which IR root can split and rejects a split when it would restrict another reader of the same view. `NativeWorkerPlanBinder` makes independent evaluator state for workers. It supplies a way to execute an operator inside a worker, while partitioning decides which rows each worker may produce.
@@ -331,5 +413,7 @@ Use isolated Maven workspaces and separate scratch stores for experiments. Each 
 Retain the lowered root descriptor, selected and served tags, worker count and work distribution, benchmark query, result fingerprint and sample log for each milestone. The initial lexical guard in `LmdbNativeIrAggregateParallelTest` and the existing packed UNION schedule in `LmdbNativePackedMorsels` are the baseline evidence for the first three milestones. Link the measured artifacts here when implementing them.
 
 ## Interfaces and Dependencies
+
+The internal `GraphQueryEvaluationStep.evaluateCatalogPartition` overload crosses from LMDB into query-algebra evaluation so the native row consumer can receive the selected public graph name alongside a compatible child solution. The evaluator owns membership, active graph semantics, filtering and iteration cleanup. The LMDB caller imports the row immediately under its own term authority. The new rank and graph cost types are package-private. Their public iteration and close methods implement the existing row and resource interfaces. The benchmark's public WorkerSnapshot type and its accessors provide package access to counters for the harness. It lives under scripts and is outside the shipped libraries.
 
 Keep partition and quote descriptors internal to the LMDB evaluation package. A descriptor identifies the occurrence being split, its optional lexical frame and ordinal, its input bounds, and the merger or continuation that owns completion. Quotation uses metadata only. Execution binds it on a pinned snapshot and returns independently owned work items. An item exposes one entry frame, one bounded producer and one completion owner. The internal `GraphQueryEvaluationStep.openEnumerationCatalog` and `catalogPartition` methods let LMDB's `NativeGraphPlan` schedule catalog members while query evaluation retains responsibility for selector origin and body preparation. The implementation reuses native result cursors, existing IR terminals, the task pool and the query memory ledger.
