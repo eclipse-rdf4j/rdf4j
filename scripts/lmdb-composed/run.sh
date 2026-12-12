@@ -20,14 +20,16 @@ Usage: bash scripts/lmdb-composed/run.sh --data DIRECTORY --query FILE.rq [optio
 
 Use a deterministic SELECT. The generic reference runs separately. Serial routes disable all native workers,
 including nested workers. Each forced parallel strategy must actually run. Use JAVA_TOOL_OPTIONS for heap sizing.
+Each sample times preparation, evaluation and compact SPARQL JSON serialization. Allow heap space for one
+response buffer per JVM. Validation runs outside the timer. Standard output is a JSON array of measurements.
 
 After the root quick install, package the benchmark JAR and run from the repository root.
   mvn -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -Pbenchmarks,quick package
   routes=serial,irKernel,irKernelInterpreted,irKernelParallel,irKernelParallelInterpreted,auto
   bash scripts/lmdb-composed/run.sh --fixture archives --data /tmp/agency-store --routes "$routes" \
-      --query scripts/lmdb-composed/agency-graph.rq > agency.csv
+      --query scripts/lmdb-composed/agency-graph.rq > agency.json
   bash scripts/lmdb-composed/run.sh --fixture procurement --data /tmp/award-store --routes "$routes" \
-      --query scripts/lmdb-composed/recent-awards-subquery.rq > awards.csv
+      --query scripts/lmdb-composed/recent-awards-subquery.rq > awards.json
 USAGE
 }
 
@@ -74,12 +76,15 @@ elif [[ ! -f $data/triples/data.mdb ]]; then
     exit 2
 fi
 
-# Keep logging and startup messages out of the CSV. pipefail propagates JVM failures through the filter.
-reference=$("${run[@]}" reference "$data" "$query" "$ordered" | sed -n 's/^reference,//p')
+# Keep JVM startup and logging messages out of the JSON document.
+reference=$("${run[@]}" reference "$data" "$query" "$ordered" | sed -n 's/^reference //p')
 [[ -n $reference ]] || exit 1
 echo "query=$query data=$data workers=$workers ordered=$ordered reference=$reference" >&2
-echo "fork,phase,round,route,ms,rows,sum,xor,sequence,row_rounds,aggregate_rounds,pool_tasks"
 for ((fork = 1; fork <= forks; fork++)); do
     "${run[@]}" measure "$data" "$query" "$ordered" "$reference" "$workers" "$routes" "$warmups" "$samples" "$fork" \
-        | sed -n 's/^result,//p'
-done
+        || exit 1
+done | awk '
+    BEGIN { print "[" }
+    /^result / { sub(/^result /, ""); printf "%s%s", separator, $0; separator = ",\n" }
+    END { print "\n]" }
+'
