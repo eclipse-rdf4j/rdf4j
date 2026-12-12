@@ -1086,9 +1086,11 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		return index - from;
 	}
 
-	Value value(int index) {
+	// Detached rows can be read by multiple consumers. Publish the decoded value once, without putting
+	// a lock on either ordinary native capture or the writer's direct access to the UTF-8 terms.
+	private synchronized Value utf8Value(int index) {
 		Value value = values[index];
-		if (value == null && utf8 != null) {
+		if (value == null) {
 			var factory = SimpleValueFactory.getInstance();
 			Term term = utf8[index];
 			String lexical = new String(term.lexical(), StandardCharsets.UTF_8);
@@ -1101,6 +1103,14 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			values[index] = value;
 			MATERIALIZED_VALUES.increment();
 		}
+		return value;
+	}
+
+	Value value(int index) {
+		if (utf8 != null) {
+			return utf8Value(index);
+		}
+		Value value = values[index];
 		if (value == null) {
 			long id = ids[index];
 			int[] entries = captureIndex;

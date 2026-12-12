@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -177,6 +178,44 @@ public class LmdbNativeLazyProjectedResultTest {
 		}
 		assertThat(detached.getValue("s").stringValue()).isEqualTo(EX + "sameTerm");
 		assertThat(detached.getValue("o")).isEqualTo(detached.getValue("s"));
+	}
+
+	@Test
+	void detachedUtf8ReadersShareOneMaterializationPerBinding() throws Exception {
+		var predicate = SimpleValueFactory.getInstance().createIRI(EX, "largeString");
+		String label = "detached UTF-8 \u00e9".repeat(32_768);
+		Utf8BindingSet row;
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.add(vf.createIRI(EX, "subject"), predicate, vf.createLiteral(label));
+			var query = connection.prepareTupleQuery("SELECT ?label WHERE { ?s <" + predicate + "> ?label }");
+			try (var rows = query.evaluate()) {
+				((Utf8BindingSet.Source) rows).enableUtf8Results();
+				row = (Utf8BindingSet) rows.next();
+				assertThat(row.utf8Terms()).isNotNull();
+			}
+		}
+		repository.shutDown();
+
+		int readers = 8;
+		var start = new CyclicBarrier(readers);
+		List<Future<Value>> values = new ArrayList<>();
+		try (var executor = Executors.newFixedThreadPool(readers)) {
+			for (int i = 0; i < readers; i++) {
+				boolean byName = i % 2 == 0;
+				values.add(executor.submit(() -> {
+					start.await(10, TimeUnit.SECONDS);
+					return byName ? row.getValue("label") : row.iterator().next().getValue();
+				}));
+			}
+			for (var value : values) {
+				assertThat(value.get(10, TimeUnit.SECONDS).stringValue()).isEqualTo(label);
+			}
+		}
+		assertThat(NativeProjectedBindingSet.MATERIALIZED_VALUES.get()).isEqualTo(1);
+		for (var value : values) {
+			assertThat(value.get()).isSameAs(row.getBinding("label").getValue());
+		}
 	}
 
 	@Test
