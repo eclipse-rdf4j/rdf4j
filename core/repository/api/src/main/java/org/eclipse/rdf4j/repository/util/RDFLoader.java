@@ -92,8 +92,9 @@ public class RDFLoader {
 	 * Parses the RDF data that can be found at the specified URL to the RDFHandler. This method uses the class
 	 * {@link URL} to resolve the provided <var>url</var>. This method honors
 	 * {@link HttpURLConnection#getFollowRedirects()} to determine if redirects are followed and if set to
-	 * <var>true</var> will also follow redirects from HTTP to HTTPS. The maximum number of redirects can be controlled
-	 * using system property <var>http.maxRedirects</var>.
+	 * <var>true</var> will also follow redirects from HTTP to HTTPS. A redirect to any other protocol, such as
+	 * <var>file</var>, is refused with a {@link java.net.ProtocolException}. The maximum number of redirects can be
+	 * controlled using system property <var>http.maxRedirects</var>.
 	 *
 	 * @param url        The URL of the RDF data.
 	 * @param baseURI    The base URI to resolve any relative URIs that are in the data against. This defaults to the
@@ -156,7 +157,13 @@ public class RDFLoader {
 						throw new IOException("Could not find redirection location for URL: " + url);
 					}
 
-					requestURL = new URL(requestURL, redirectionLocation);
+					URL redirectURL = new URL(requestURL, redirectionLocation);
+					String redirectProtocol = redirectURL.getProtocol();
+					if (!"http".equalsIgnoreCase(redirectProtocol) && !"https".equalsIgnoreCase(redirectProtocol)) {
+						throw new ProtocolException("Server redirected to the protocol " + redirectProtocol
+								+ ", which is not HTTP(S), for URL: " + url);
+					}
+					requestURL = redirectURL;
 
 					redirected = true;
 					if (++redirects >= maxRedirects) {
