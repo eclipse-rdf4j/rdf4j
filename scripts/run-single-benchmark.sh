@@ -545,7 +545,19 @@ find_benchmark_jar() {
                                         matching+=("${jar}")
                                 fi
                         done
-                        # A main can also come from the manifest Class-Path. Keep the ordinary fallback in that case.
+                        # The JDK resolves transitive manifest Class-Path entries for each candidate.
+                        if [[ ${#matching[@]} -eq 0 ]]; then
+                                if ! command -v javap >/dev/null 2>&1; then
+                                        echo "Error: javap is required to resolve a main class from a benchmark jar manifest." >&2
+                                        return 1
+                                fi
+                                for jar in "${candidates[@]}"; do
+                                        if [[ "${jar##*/}" != original-* ]] \
+                                                && javap -classpath "${jar}" "${main_class}" >/dev/null 2>&1; then
+                                                matching+=("${jar}")
+                                        fi
+                                done
+                        fi
                         if [[ ${#matching[@]} -gt 0 ]]; then
                                 candidates=("${matching[@]}")
                         fi

@@ -26,6 +26,8 @@ import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 import java.util.zip.ZipFile;
 
+import javax.tools.ToolProvider;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -71,6 +73,36 @@ class BenchmarkJarIT {
 		String custom = run(repository, List.of("bash", wrapper.toString(), "--no-build", "--dry-run", "--module",
 				"benchmark-module", "--main-class", "example.CustomMain"));
 		assertTrue(custom.contains("/benchmark-module/target/" + thinJar.getFileName()), custom);
+	}
+
+	@Test
+	void wrapperSelectsMainFromManifestClassPath(@TempDir Path repository) throws Exception {
+		Path wrapper = repository.resolve("scripts/run-single-benchmark.sh");
+		Files.createDirectories(wrapper.getParent());
+		Files.copy(Path.of("../../scripts/run-single-benchmark.sh"), wrapper);
+		Path target = Files.createDirectories(repository.resolve("benchmark-module/target"));
+		Path source = repository.resolve("ManifestMain.java");
+		Files.writeString(source, "package example; public class ManifestMain {"
+				+ " public static void main(String[] args) { System.out.println(\"manifest main launched\"); } } ");
+		assertEquals(0, ToolProvider.getSystemJavaCompiler()
+				.run(null, null, null, "-d", target.toString(),
+						source.toString()));
+		try (var support = new JarOutputStream(Files.newOutputStream(target.resolve("support.jar")))) {
+			support.putNextEntry(new JarEntry("example/ManifestMain.class"));
+			support.write(Files.readAllBytes(target.resolve("example/ManifestMain.class")));
+			support.closeEntry();
+		}
+		var manifest = new Manifest();
+		manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+		manifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, "support.jar");
+		try (var archive = new JarOutputStream(Files.newOutputStream(target.resolve("a-benchmark.jar")), manifest)) {
+		}
+		writeJar(target.resolve("b-benchmark.jar"), "org.openjdk.jmh.Main");
+
+		String output = run(repository, List.of("bash", wrapper.toString(), "--no-build", "--module",
+				"benchmark-module", "--main-class", "example.ManifestMain"));
+		assertTrue(output.contains("/benchmark-module/target/a-benchmark.jar"), output);
+		assertTrue(output.contains("manifest main launched"), output);
 	}
 
 	private static void writeJar(Path path, String mainClass) throws Exception {

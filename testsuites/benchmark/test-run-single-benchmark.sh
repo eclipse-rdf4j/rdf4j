@@ -187,7 +187,7 @@ public class CustomMain {
 JAVA
 javac -d "$fixture/custom" "$fixture/CustomMain.java"
 jar --update --file "$fixture/module/target/a-benchmark.jar" -C "$fixture/custom" example/CustomMain.class
-for tool in awk bash cat dirname find jar java mkdir mktemp rm sort tee; do
+for tool in awk bash cat dirname find jar java javap mkdir mktemp rm sort tee; do
     ln -s "$(command -v "$tool")" "$fixture/bin/$tool"
     if [[ "$tool" != jar ]]; then
         ln -s "$(command -v "$tool")" "$fixture/unzip-bin/$tool"
@@ -221,8 +221,20 @@ done
 # Once neither candidate contains the main, the executable archive can still supply it on its manifest Class-Path.
 write_jar a-benchmark.jar "$decoy_manifest"
 jar --create --file "$fixture/module/target/custom-main.jar" -C "$fixture/custom" example/CustomMain.class
-output="$(bash "$runner" --no-build --module module --main-class example.CustomMain)"
+if ! output="$(bash "$runner" --no-build --module module --main-class example.CustomMain 2>&1)"; then
+    printf 'Expected manifest class path to launch the custom main. Got %s\n' "$output" >&2
+    exit 1
+fi
 [[ "$output" == *"b-benchmark.jar"* && "$output" == *"custom main launched"* ]]
+write_jar a-benchmark.jar 'Manifest-Version: 1.0\r\nClass-Path: custom-main.jar\r\n\r\n'
+write_jar b-benchmark.jar 'Manifest-Version: 1.0\r\nMain-Class: org.openjdk.jmh.Main\r\n\r\n'
+for tool_path in "${archive_paths[@]}"; do
+    if ! output="$(PATH="$tool_path" bash "$runner" --no-build --module module --main-class example.CustomMain 2>&1)"; then
+        printf 'Expected the manifest class path candidate. Got %s\n' "$output" >&2
+        exit 1
+    fi
+    [[ "$output" == *"a-benchmark.jar"* && "$output" == *"custom main launched"* ]]
+done
 mv "$fixture/module/target/b-benchmark.jar" "$fixture/outside.jar"
 if output="$(bash "$runner" "${selection[@]}" 2>&1)" || [[ "$output" != *"$fixture/module/target"* || "$output" == *"Running benchmark with jar"* ]]; then
     printf 'Expected archive selection to diagnose the missing executable. Got %s\n' "$output" >&2
