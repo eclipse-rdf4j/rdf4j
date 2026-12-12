@@ -30,11 +30,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  *
  * <p>
  * A <em>bounded</em> site (one whose arm reads through direct LMDB scans) is bounded three ways: a retained-byte
- * ceiling shared by every site of the kernel ({@link Budget}), a smaller ceiling per site, and a row cap per entry. It
- * also watches its hit rate: every {@link #WINDOW} lookups it checks whether keys repeat and, if not, bypasses the
- * cache for a back-off period that doubles while samples stay poor, returning the memory of the useless window. An
- * unbounded site (arm over in-memory adjacency, where a probe is already cheap) keeps the original behaviour: only the
- * shared budget and a larger entry cap apply, and it never bypasses.
+ * ceiling shared by every site of the kernel ({@link Budget}), an initial ceiling per site, and a row cap per entry. A
+ * site that demonstrates repeated keys may use its share of the kernel budget beyond the initial ceiling. It also
+ * watches its hit rate: every {@link #WINDOW} lookups it checks whether keys repeat and, if not, bypasses the cache for
+ * a back-off period that doubles while samples stay poor, returning the memory of the useless window. An unbounded site
+ * (arm over in-memory adjacency, where a probe is already cheap) keeps the original behaviour: only the shared budget
+ * and a larger entry cap apply, and it never bypasses.
  */
 @Experimental
 @InternalUseOnly
@@ -63,13 +64,21 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 		private static final long MAX_BYTES = 8L << 20;
 		private final KernelRuntime.MemoryAccount memory;
 		private long bytes;
+		private int sites;
+		private long provenSiteLimit;
 
 		public Budget(KernelRuntime.MemoryAccount memory) {
 			this.memory = memory;
 		}
 
 		boolean reserve(long additional) {
-			if (additional > MAX_BYTES - bytes || !memory.tryReserve(additional)) {
+			if (additional > MAX_BYTES - bytes) {
+				return false;
+			}
+			boolean admitted = memory instanceof KernelRuntime.AggregateMemory aggregate
+					? aggregate.tryReserveIfAvailable(additional)
+					: memory.tryReserve(additional);
+			if (!admitted) {
 				return false;
 			}
 			bytes += additional;
@@ -117,10 +126,12 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 	private long bypassRemaining;
 	private long backoff = INITIAL_BACKOFF;
 	private boolean bypassed;
+	private boolean demonstratedReuse;
 
 	public KernelOptionalReplay(Budget budget, int[] inputs, int[] outputs, boolean bounded) {
 		super(inputs.clone(), TOO_LARGE);
 		this.budget = budget;
+		budget.provenSiteLimit = Math.max(SITE_MAX_BYTES, Budget.MAX_BYTES / ++budget.sites);
 		this.outputs = outputs.clone();
 		this.bounded = bounded;
 		// Allow for the map link and bucket, the key object and array header, and the replay descriptor.
@@ -203,11 +214,11 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 			release(arrayBytes(recording.length));
 			publish(recordingKey, EMPTY);
 		} else {
-			if (bounded && recording.length > length) {
-				// keep the entry compact: doubling growth must not stay charged as slack
-				long slack = arrayBytes(recording.length) - arrayBytes(length);
+			if (bounded && recording.length > length && reserve(arrayBytes(length))) {
+				// Both arrays are live during compaction.
+				long oldBytes = arrayBytes(recording.length);
 				recording = Arrays.copyOf(recording, length);
-				release(slack);
+				release(oldBytes);
 			}
 			publish(recordingKey, new Rows(recording, length));
 		}
@@ -245,7 +256,10 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 	private void closeWindow() {
 		if ((long) windowHits * MIN_HIT_RATE_DENOMINATOR >= windowLookups) {
 			backoff = INITIAL_BACKOFF;
+			demonstratedReuse = true;
+			noMoreAdmissions = false;
 		} else {
+			demonstratedReuse = false;
 			bypassRemaining = backoff;
 			backoff = Math.min(MAX_BACKOFF, backoff * 2);
 			// the entries of a window that did not pay for itself are dead weight; give the budget back
@@ -259,7 +273,8 @@ public final class KernelOptionalReplay extends NativeOptionalReplayCache<Kernel
 	}
 
 	private boolean reserve(long additional) {
-		if (bounded && additional > SITE_MAX_BYTES - siteBytes || !budget.reserve(additional)) {
+		long limit = demonstratedReuse ? budget.provenSiteLimit : SITE_MAX_BYTES;
+		if (bounded && additional > limit - siteBytes || !budget.reserve(additional)) {
 			return false;
 		}
 		siteBytes += additional;

@@ -960,7 +960,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		LmdbFusedSipFactorizedRuntime.Session inherited = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		boolean ownsSession = inherited == null;
 		LmdbFusedSipFactorizedRuntime.Session session = ownsSession
-				? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(arg), row.runtimePlan != null)
+				? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(arg), row)
 				: inherited;
 		boolean completed = false;
 		try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {
@@ -3076,7 +3076,7 @@ final class NativeExistsValueStep implements QueryValueEvaluationStep {
 		LmdbFusedSipFactorizedRuntime.Session inherited = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		boolean ownsSession = inherited == null;
 		LmdbFusedSipFactorizedRuntime.Session session = ownsSession
-				? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(step.arg), row.runtimePlan != null)
+				? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(step.arg), row)
 				: inherited;
 		boolean exists;
 		try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.attach(session);
@@ -3483,7 +3483,7 @@ final class NativeBareRowsIteration implements CloseableIteration<BindingSet>, C
 		LmdbFusedSipFactorizedRuntime.Session inherited = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		ownsFusedSession = inherited == null;
 		fusedSession = ownsFusedSession
-				? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(step.arg), row.runtimePlan != null)
+				? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(step.arg), row)
 				: inherited;
 		try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.attach(fusedSession)) {
 			if (step.bulk.constantFalseFor(base)) {

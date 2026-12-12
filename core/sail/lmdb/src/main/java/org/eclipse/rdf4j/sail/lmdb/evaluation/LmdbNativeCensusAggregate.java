@@ -65,6 +65,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -928,7 +929,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 						exactDistinct[field] = projection == null ? -1L : projection.nodeCount();
 						if (exactDistinct[field] < 0L) {
 							exactDistinct[field] = countRootDomain(probe, wildcard, views, field, telemetry,
-									cancellation);
+									cancellation, evaluation.executionContext().memoryLedger());
 						} else if (telemetry != null) {
 							telemetry.planeMetadataRead();
 						}
@@ -1076,7 +1077,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	}
 
 	private long countRootDomain(NativeProbe probe, WildcardAdjacency wildcard, NativeAdjacency[] outgoing,
-			int field, LmdbAdjacencyOptimizationTelemetry telemetry, NativeCancellationToken cancellation)
+			int field, LmdbAdjacencyOptimizationTelemetry telemetry, NativeCancellationToken cancellation,
+			LmdbQueryMemoryManager.QueryLedger ledger)
 			throws IOException {
 		NativeAdjacency[] rootViews = new NativeAdjacency[outgoing.length];
 		long[] predicates = new long[outgoing.length];
@@ -1092,7 +1094,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		rootViews = Arrays.copyOf(rootViews, width);
 		predicates = Arrays.copyOf(predicates, width);
 		LmdbNativeDistinctRootCount.Result reduced = LmdbNativeDistinctRootCount.count(source, predicates, rootViews,
-				field == S, cancellation);
+				field == S, cancellation, ledger);
 		if (reduced != null) {
 			if (telemetry != null) {
 				telemetry.grain(LmdbAdjacencyOptimizationTelemetry.Grain.ROOT);
@@ -1104,6 +1106,10 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				telemetry.peakScratchBytes(reduced.scratchBytes());
 			}
 			return reduced.count();
+		}
+		// An eligible counter declined for lack of memory. The regular bounded DISTINCT collector owns the fallback.
+		if (Arrays.stream(rootViews).allMatch(LmdbNativeDistinctRootCount::eligible)) {
+			return -1L;
 		}
 		List<LmdbNativeIdDomain> domains = new ArrayList<>();
 		try {

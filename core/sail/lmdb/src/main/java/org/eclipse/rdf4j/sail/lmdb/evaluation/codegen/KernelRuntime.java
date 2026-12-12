@@ -163,6 +163,16 @@ public final class KernelRuntime {
 
 		@Override
 		public boolean tryReserve(long bytes) {
+			return tryReserve(bytes, false);
+		}
+
+		/** Admits a cache entry without reclaiming other operators or spending completed-result overflow. */
+		@InternalUseOnly
+		public boolean tryReserveIfAvailable(long bytes) {
+			return tryReserve(bytes, true);
+		}
+
+		private boolean tryReserve(long bytes, boolean onlyAvailable) {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("allocation size must not be negative");
 			}
@@ -180,10 +190,11 @@ public final class KernelRuntime {
 			}
 			boolean admitted;
 			if (reservation == null) {
-				reservation = completedResult ? ledger.reserveCompletedResult(bytes) : ledger.reserve(bytes, null);
+				reservation = onlyAvailable ? ledger.reserveIfAvailable(bytes)
+						: completedResult ? ledger.reserveCompletedResult(bytes) : ledger.reserve(bytes, null);
 				admitted = reservation != null;
 			} else {
-				admitted = reservation.tryGrow(bytes);
+				admitted = onlyAvailable ? reservation.tryGrowIfAvailable(bytes) : reservation.tryGrow(bytes);
 			}
 			if (admitted) {
 				if (observeUsage) {

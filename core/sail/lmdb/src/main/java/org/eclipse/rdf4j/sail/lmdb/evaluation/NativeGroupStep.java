@@ -1280,7 +1280,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		LmdbFusedSipFactorizedRuntime.Session inherited = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		boolean ownsSession = inherited == null;
 		LmdbFusedSipFactorizedRuntime.Session session = ownsSession
-				? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(arg), row.runtimePlan != null)
+				? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(arg), row)
 				: inherited;
 		boolean completed = false;
 		try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {

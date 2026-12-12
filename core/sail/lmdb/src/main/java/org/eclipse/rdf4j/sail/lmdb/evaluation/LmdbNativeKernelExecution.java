@@ -197,8 +197,7 @@ final class LmdbNativeKernelExecution {
 					false, false, parallelExecution, tier, allowFixedContexts, quotedReservation);
 		}
 		LmdbFusedSipFactorizedRuntime.Session session = LmdbFusedSipFactorizedRuntime.create(
-				System.identityHashCode(arg), Long.getLong("rdf4j.lmdb.native.fused.maxBytes", 8L << 20),
-				row.runtimePlan != null);
+				System.identityHashCode(arg), row);
 		try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {
 			List<BindingSet> result = tryEvaluateAggregate(arg, row, groupSlots, aggregates, emitter, explainTarget,
 					havingCondition,
@@ -1391,7 +1390,7 @@ final class LmdbNativeKernelExecution {
 			return factory.open();
 		}
 		LmdbFusedSipFactorizedRuntime.Session session = LmdbFusedSipFactorizedRuntime.create(
-				System.identityHashCode(arg), row.runtimePlan != null);
+				System.identityHashCode(arg), row);
 		RowCursor cursor;
 		try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {
 			cursor = factory.open();

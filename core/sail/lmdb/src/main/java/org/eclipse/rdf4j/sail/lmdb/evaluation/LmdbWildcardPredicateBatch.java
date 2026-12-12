@@ -404,7 +404,7 @@ final class LmdbWildcardPredicateBatch {
 			LmdbFusedSipFactorizedRuntime.Session inherited = LmdbFusedSipFactorizedRuntime.currentOrNull();
 			boolean owns = inherited == null;
 			LmdbFusedSipFactorizedRuntime.Session session = owns
-					? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(shape), row.runtimePlan != null)
+					? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(shape), row)
 					: inherited;
 			RowCursor cursor;
 			try (var ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {

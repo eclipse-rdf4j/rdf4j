@@ -206,11 +206,21 @@ public final class LmdbQueryMemoryManager {
 		private boolean closed;
 
 		public Reservation reserve(long bytes, Reclaimable reclaimable) {
+			return reserve(bytes, reclaimable, false);
+		}
+
+		/** Claims regular query memory for optional work, without reclaiming another operator's state. */
+		@InternalUseOnly
+		public Reservation reserveIfAvailable(long bytes) {
+			return reserve(bytes, null, true);
+		}
+
+		private Reservation reserve(long bytes, Reclaimable reclaimable, boolean onlyAvailable) {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("Reservation size must not be negative");
 			}
 			synchronized (LmdbQueryMemoryManager.this) {
-				if (closed || !makeRoom(this, bytes, null)) {
+				if (closed || !(onlyAvailable ? fits(this, bytes) : makeRoom(this, bytes, null))) {
 					return null;
 				}
 				Reservation reservation = new Reservation(this, bytes, reclaimable);
