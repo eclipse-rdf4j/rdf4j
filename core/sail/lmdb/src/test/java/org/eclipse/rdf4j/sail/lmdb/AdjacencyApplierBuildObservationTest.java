@@ -427,7 +427,8 @@ class AdjacencyApplierBuildObservationTest {
 						}
 					}
 				}, enabled -> LmdbAdjacencyBuildPressureSampler.References.NONE, true);
-				Fixture fixture = new Fixture(); var executor = Executors.newSingleThreadExecutor()) {
+				Fixture fixture = new Fixture();
+				var executor = Executors.newSingleThreadExecutor()) {
 			when(fixture.ops.beginBuildObservation()).thenAnswer(call -> {
 				var observation = runtime.start("blocked-sinks", 1);
 				fixture.observations.add(observation);
@@ -488,7 +489,8 @@ class AdjacencyApplierBuildObservationTest {
 		}
 
 		List<RecordedEvent> finishAll() throws Exception {
-			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitEventDelivery(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitEventDelivery(10, TimeUnit.SECONDS))
+					.isTrue();
 			recording.stop();
 			Path path = directory.resolve("attempt-" + recording.getId() + ".jfr");
 			recording.dump(path);

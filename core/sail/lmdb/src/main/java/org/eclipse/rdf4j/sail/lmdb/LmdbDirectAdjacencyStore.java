@@ -1403,7 +1403,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 						if (logger.isInfoEnabled()) {
 							LmdbAdjacencyBuildTelemetryCoordinator.logInfo(logger,
 									"Creating in-memory adjacency structures: repository={}, format=paged-csf, "
-											+ "snapshotRevision={}, buildId={}, {}", account.repositoryId(), baseRevision,
+											+ "snapshotRevision={}, buildId={}, {}",
+									account.repositoryId(), baseRevision,
 									observation.id(), account.memoryUsageSummary());
 						}
 					} catch (RuntimeException | Error diagnosticFailure) {

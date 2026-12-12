@@ -235,7 +235,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				closeAdmissionWait();
 				boolean retainedBase = droppedBaseForRebuild && anyLiveBase() != null;
 				buildObservation.phase("WAITING_ADMISSION", retainedBase ? "RETAINED_BASE" : "APPLIER_QUEUE");
-				admissionWait = buildObservation.lifecycle().operation(retainedBase ? "MEMORY_WAIT" : "APPLIER_QUEUE_WAIT");
+				admissionWait = buildObservation.lifecycle()
+						.operation(retainedBase ? "MEMORY_WAIT" : "APPLIER_QUEUE_WAIT");
 			}
 			rebuildRequested = true;
 		});

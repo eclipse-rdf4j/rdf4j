@@ -122,8 +122,10 @@ class LmdbAdjacencyBuildJfrTest {
 		assertThat(ends.getFirst().getInt("encodersActive")).isEqualTo(-1);
 		assertThat(ends.getFirst().getLong("outputRows")).isEqualTo(-1);
 		assertThat(samples.stream().filter(e -> e.getString("sampleKind").equals("BUILD_TERMINAL"))).hasSize(1);
-		var terminal = samples.stream().filter(e -> e.getString("sampleKind").equals("BUILD_TERMINAL"))
-				.findFirst().orElseThrow();
+		var terminal = samples.stream()
+				.filter(e -> e.getString("sampleKind").equals("BUILD_TERMINAL"))
+				.findFirst()
+				.orElseThrow();
 		assertThat(terminal.getString("outcome")).isEqualTo("PUBLISHED");
 		assertThat(terminal.getBoolean("candidateBuilt")).isTrue();
 		var spans = all.stream()

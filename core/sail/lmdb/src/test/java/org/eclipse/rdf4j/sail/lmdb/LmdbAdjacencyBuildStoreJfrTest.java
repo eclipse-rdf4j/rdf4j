@@ -86,7 +86,8 @@ class LmdbAdjacencyBuildStoreJfrTest {
 				// Joins the owner and any late callbacks before the recording stops.
 				repository.shutDown();
 			}
-			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitEventDelivery(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitEventDelivery(10, TimeUnit.SECONDS))
+					.isTrue();
 			recording.stop();
 			recording.dump(recordingPath);
 		}
