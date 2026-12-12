@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MutableTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
@@ -146,6 +148,38 @@ public class QueryResultsTest {
 		for (BindingSet bs : list) {
 			assertTrue(bs.getValue("a").equals(foo));
 		}
+	}
+
+	@Test
+	void interruptedTupleReportDoesNotSignalCompletion() {
+		var result = new IteratingTupleQueryResult(twoBindingNames,
+				List.of(new ListBindingSet(twoBindingNames, foo, lit1),
+						new ListBindingSet(twoBindingNames, bar, lit2)));
+		var handler = new AbstractTupleQueryResultHandler() {
+			int rows;
+			boolean completed;
+
+			@Override
+			public void handleSolution(BindingSet bindingSet) {
+				rows++;
+				Thread.currentThread().interrupt();
+			}
+
+			@Override
+			public void endQueryResult() {
+				completed = true;
+			}
+		};
+
+		try {
+			assertThrows(QueryInterruptedException.class, () -> QueryResults.report(result, handler));
+			assertTrue(Thread.currentThread().isInterrupted());
+		} finally {
+			Thread.interrupted();
+		}
+		assertTrue(result.isClosed());
+		assertThat(handler.rows).isOne();
+		assertFalse(handler.completed);
 	}
 
 	@Test

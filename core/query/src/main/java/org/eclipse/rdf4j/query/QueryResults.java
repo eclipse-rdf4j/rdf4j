@@ -303,6 +303,10 @@ public class QueryResults extends Iterations {
 				handler.handleSolution(bindingSet);
 			}
 		}
+		// IterationWrapper.hasNext() can return false on interruption even when rows remain.
+		if (Thread.currentThread().isInterrupted()) {
+			throw new QueryInterruptedException();
+		}
 		handler.endQueryResult();
 	}
 
