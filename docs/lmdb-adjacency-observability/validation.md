@@ -2,6 +2,8 @@
 
 Validation date: 12 December 2026. Baseline: HASMAC-AS/rdf4j `main` at `68799c9526893999a6b97cd6bbd8477039ed4da8`. The baseline and changed production trees use the same Temurin Java 25.0.5+8 toolchain and checkout-local Maven dependencies.
 
+**Implementation and scoped evidence review are complete.** Production and Java benchmark source are unchanged since measured checkpoint `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`. Source/diff/evidence packaging is verified; the final delivery repeats identity checks against the pushed revision, as recorded in [exec-plan.md](exec-plan.md).
+
 ## Correctness and lifecycle
 
 The unmodified baseline passes 85 relevant tests. The implementation passes the expanded selection: **157 tests, zero failures, zero errors, zero skips**. `validation-results.json` records the individual test classes and results.
@@ -16,7 +18,7 @@ The unmodified baseline passes 85 relevant tests. The implementation passes the 
 | Actual JFR | Four recording/readback tests verify metadata, independent/overlapping recordings and slow-work behavior. A separate real-store test records opening through the winning `PUBLISHED` transition, with exactly one terminal sample and no retained registration. |
 | Linux pressure | Eighteen tests cover process/cgroup separation, mount and namespace resolution, limits, missing/malformed fields, group failures, resets, migration, source bounds and actual event metadata. |
 
-The real-store capture uses 4,096 explicit quads split between default and named contexts. Its two plane-end samples each contain 4,096 visits, and its attempt total contains 8,192 visits. This small integration capture verifies event behavior and publication; it does not establish periodic sampling overhead or production paging behavior.
+The [real-store capture](examples/store-publication/README.md) uses 4,096 explicit quads split between default and named contexts. Its two plane-end samples each contain 4,096 visits, and its attempt total contains 8,192 visits. The observed attempt lasts 108,185,803 ns, approximately 108 ms; this is distinct from test/JVM wall time. This small integration capture verifies event behavior and publication; it does not establish periodic sampling overhead or production paging behavior.
 
 ## Build and tooling
 
@@ -30,6 +32,48 @@ The decoder and JFR settings have ten passing synthetic recording tests. A start
 
 Independent review led to explicit fixes for terminal-phase races, unavailable timing that could lose a visit batch, interruption consumed by diagnostic hooks, post-publication candidate ownership, suspension/queue wait descriptions and residence, startup-registration rollback, and repository paths entering event payloads. Candidate-completion queue residence and resumed applier admission now remain observable until their actual handoff. The decoder orders compact count observations by producer sequence across JFR thread buffers and rejects ambiguous custom event names from independently loaded LMDB runtimes. New event repository identifiers are bounded opaque labels; the established lifecycle logs supply the build ID for correlation. Regression tests cover these fixes.
 
-## Performance status
+## Completed performance evidence
 
-The initial five-block comparison is complete: **35 measured builds**, each lasting at least 32.656 seconds, with exact output, physical construction and cleanup parity. The INFO and complete-custom-diagnostic comparisons meet the provisional 2% and 5% targets under the paired interval model. Disabled mode has a favorable point estimate but an interval crossing its strict 1% target. One fixed follow-up of five additional original/disabled pairs is predeclared; every initial result is retained. [benchmark-results.md](benchmark-results.md) records the protocol, initial data and uncertainty. Final performance acceptance remains pending that follow-up and the recording audit.
+The initial five-block comparison contains 35 measured builds. The fixed disabled-mode follow-up adds ten builds in five pairs, for **45 preserved timed constructions**. Every build lasts 32.474–39.362 seconds and has identical canonical output, physical construction, admitted-reader/range/source-visit metadata and zero account bytes after candidate teardown. The fixture contains 75 million statements, uses one reader and all-plane projection, and performs one real warmup per arm. These are construction measurements; actual applier publication is covered by the separate integration capture.
+
+The table reports treatment/control throughput ratios and nominal 95% intervals on paired log ratios. A ratio floor of 0.99, 0.98 or 0.95 corresponds to the declared 1%, 2% or 5% maximum regression target.
+
+| Comparison | Pairs | Geometric mean ratio | Nominal 95% interval | Assessment |
+| --- | ---: | ---: | --- | --- |
+| Initial disabled / original disabled | 5 | 1.060802 | [0.985290, 1.142101] | Inconclusive at the 0.99 floor; retained without exclusions |
+| Predeclared additional disabled / original disabled | 5 | 1.017585 | [0.991454, 1.044406] | Clears the 0.99 floor under the declared paired model |
+| Pooled disabled / original disabled | 10 | 1.038969 | [1.004322, 1.074812] | Descriptive after follow-up selection; clears the 0.99 floor |
+| INFO / original disabled | 5 | 1.058260 | [0.982459, 1.139909] | Clears the 0.98 floor under the declared paired model |
+| All custom events / matched ordinary JFR + INFO | 5 | 1.003546 | [0.984176, 1.023298] | Clears the 0.95 floor for the observed platform capabilities |
+
+The additional five-pair protocol was fixed after the initial inconclusive result and before collecting additional data. Its order is AB, BA, AB, BA, AB. Every initial result, including the unexplained 39.362-second first original control, is retained. Five-pair intervals use four degrees of freedom and `t = 2.776`; the pooled interval uses nine degrees of freedom and `t = 2.262`. The pooled nominal interval is descriptive under this model, not an unconditional sequential confidence guarantee or a general speedup claim. No further repetition is scheduled.
+
+The [benchmark report](benchmark-results.md), [manifest](benchmark-manifest.json), [follow-up summary](benchmark-disabled-followup.json) and [follow-up run table](benchmark-disabled-followup-runs.csv) preserve the exact settings, individual observations, statistical qualifications and separate initial/additional/pooled results. Retained telemetry byte peaks were not measured: cumulative allocation, modeled adjacency charges and source-derived live-slot capacities remain distinct quantities.
+
+## Final recording audit
+
+All **20 acceptance recordings pass** the independent readback audit. Counts agree across JFR summaries, run JSON and decoded tables. [benchmark-recording-audit.json](benchmark-recording-audit.json) preserves the per-recording evidence and checks.
+
+| Mode | Recordings | Build/plane samples | Pressure observations | Inclusive slow spans |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary JFR control | 5 | 0 | 0 | 0 |
+| Sample only | 5 | 243 | 0 | 0 |
+| Pressure only | 5 | 0 | 334 | 0 |
+| All custom events | 5 | 241 | 332 | 25 |
+| Total | 20 | 484 | 666 | 25 |
+
+The timelines preserve **442 exact pressure-reference joins**, referring to 332 distinct shared pressure rows; repeated references do not duplicate resource consumption. Required/forbidden event gates, terminal/plane counts, validity masks, independent acquisition windows and scope identities pass. Missing or ambiguous pressure references, inconsistent count ordering and gaps are zero. All four excluded environment/property/process/launch snapshot event types and `jdk.DataLoss` have zero recorded events.
+
+The audit records **333 process observations with source status `OK`** and **333 cgroup observations with resolution status `UNSUPPORTED`**. All 5,994 applicable cgroup metric cells remain unavailable; no parent or host value is substituted. Thus pressure-enabled timings measure process I/O acquisition and unsuccessful cgroup resolution. **They do not measure the additional overhead of successful cgroup metric-file reads**, and provide no cgroup refault, reclaim, PSI, local-limit or headroom measurement. Process storage-I/O deltas are shared process observations and do not attribute I/O to this build or establish absent paging/cache churn.
+
+## Final review outcome and post-merge work
+
+Independent implementation review, command/statistical verification and complete recording readback found no remaining implementation defect. WP0–WP7 and the scoped release review are complete. The selected regression tests, deterministic parity/gating checks and measured overhead evidence meet the documented acceptance criteria with the platform and statistical limitations above. The unrelated full-repository dependency blocker and unavailable attach workflow remain disclosed limitations, not successful checks.
+
+Final archive/diff/evidence identity verification and publication are delivery steps. A bounded recording of the actual large production workload is a separate post-merge diagnostic next step. Any proposed scheduling, reader-count, read-ahead or paging-policy experiment requires its own controlled evidence; this implementation does not claim a production paging diagnosis or policy improvement.
+
+## Delivery artifact verification
+
+The complete tracked-source archive contains 19,262 Git blobs. Packaging reads raw blob objects so Git's export-time line-ending conversions do not alter the committed Windows scripts. Every file content hash is checked against Git. The external website-theme submodule is represented by its existing `.gitmodules` entry and pinned commit in `SOURCE-MANIFEST.json`; its external contents are not vendored and it is not part of the Java build. Applying the full binary patch to the original base in an isolated temporary index reconstructs the exact target tree. Final delivery repeats these checks for the pushed revision.
+
+The separate raw evidence archive contains 351 files, including all 45 measured results/commands/logs, all 20 audited JFR recordings and decoded outputs, metadata provenance and test logs. All archive CRC and per-file SHA-256 checks pass. Its SHA-256 is `70c4ee27bcb9a9bc01212cacb27e6e285ba2e66f88555c5a0752b5517d41d158`. Earlier unaudited recordings, compiled classes and multi-gigabyte input files are excluded; deterministic regeneration inputs and hashes are retained.

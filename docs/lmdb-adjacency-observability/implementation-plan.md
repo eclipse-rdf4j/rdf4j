@@ -2,7 +2,9 @@
 
 **Plan date:** 11 December 2026
 
-**Implementation status (12 December 2026):** WP0–WP5 are implemented; correctness and capture tooling pass their focused checks. Repeated performance acceptance is in progress. See `exec-plan.md` and `validation.md` for current evidence.
+**Implementation status (12 December 2026):** WP0–WP7 are complete. Correctness, independent review, 45 measured builds and the audit of all 20 acceptance recordings pass their scoped checks. Source/diff/evidence packaging is verified and ready for the final branch and PR-link handoff. See [exec-plan.md](exec-plan.md), [validation.md](validation.md) and [benchmark-results.md](benchmark-results.md) for evidence and limitations.
+
+**Implemented baseline:** `68799c9526893999a6b97cd6bbd8477039ed4da8`. Production and Java benchmark source are unchanged since the measured checkpoint `5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf`.
 
 **Reviewed baseline:** `HASMAC-AS/rdf4j` and upstream `main`, commit `8a115d82fc5b30696dbdb9c902eeae41ef4bb8c8`.
 
@@ -155,6 +157,8 @@ Do not traverse ancestor cgroups in this patch. Label limits as local to the res
 
 **Purpose:** demonstrate that observability preserves behavior and meets the declared performance expectations under repeatable conditions.
 
+**Completed evidence:** the unmodified baseline passes 85 selected Java tests; the implementation passes 157 Java tests and ten decoder tests. All 45 timed constructions retain exact output, physical construction, admission/count and post-teardown charge parity, with individual durations of 32.474–39.362 seconds. The initial five disabled pairs were inconclusive at the 1% target. A fixed five-pair follow-up, declared before collecting its data, clears that target: geometric mean ratio 1.0175853512633897, nominal 95% interval `[0.9914535641634745, 1.044405895075387]`. Every initial result is retained; the pooled ten-pair interval is descriptive after that selection, not an unconditional sequential confidence guarantee. Initial INFO and full-custom comparisons clear their separate 2% and 5% targets under the declared model. No further follow-up is scheduled. [validation.md](validation.md) and [benchmark-results.md](benchmark-results.md) preserve the controls, all three disabled summaries and qualifications.
+
 Add focused telemetry tests and extend relevant existing suites after inspecting their fixtures: `AdjacencyApplierModelTest`, `AdjacencyApplierShutdownTest`, `AdjacencyApplierBuildUnavailableTest`, `LmdbAdjacencyBuildTxnFamilyTest`, `LmdbAdjacencyBuildInvalidationTest`, `LmdbPagedCsfParallelBaseBuilderTest`, `LmdbPagedCsfStreamingBuildTest`, `LmdbAdjacencyWeightedRangePlanTest`, `LmdbDirectAdjacencyBuildInterleavingTest`, `LmdbAdjacencyMemoryAccountTest` and executor-lifecycle tests. These are source touchpoints, not a requirement to edit every suite.
 
 Inject a failing counter provider, event emitter, logger adapter and coordinator task. Verify original exception/cancellation behavior, continued subsequent sampling, terminal deregistration, no resource retention and unchanged release of unpublished/temporary charges, followed by full release after published-state and reader teardown.
@@ -171,6 +175,8 @@ Record all runs, elapsed time/throughput, allocation per build or per source vis
 
 **Purpose:** make the next operational capture reproducible and interpretable without inventing data joins or missing-value rules.
 
+**Completed evidence:** settings, the decoder, ten recording tests, the operator guide and the actual store-publication example are available. All 20 long acceptance recordings pass independent count, gate, availability, window and join checks: 484 build/plane samples, 666 pressure observations, 25 slow spans and 442 exact pressure-reference joins. The 333 process observations have `OK` source status; all 333 cgroup observations report `UNSUPPORTED` resolution. Consequently, these overhead measurements cover process sampling and unsuccessful cgroup resolution, not successful cgroup metric-file acquisition. The [benchmark report](benchmark-results.md) distinguishes source-derived state capacity from unmeasured retained heap; the [manifest](benchmark-manifest.json) records separate filesystem/live-index/map-capacity measurements, and the [recording audit](benchmark-recording-audit.json) preserves capture checks and capability limits.
+
 Deliver versioned JFR settings, recording start/stop examples, a bounded-recording recipe and a decoder using the existing project/JDK tooling conventions. Verify commands against the implementation JDK before publishing the runbook.
 
 The decoded artifact should retain separate build, plane, pressure and slow-work tables, with an optional joined view that references shared pressure samples and never sums them once per build. Include validity/status columns and real window timestamps. Lifecycle records must survive short builds that never reach the periodic sample deadline.
@@ -183,21 +189,23 @@ The implementation handoff includes the complete changed/new source and tests, a
 
 ## 5. Production diagnostic run — after merge
 
+This is a separate operational next step, not unfinished implementation or an additional merge gate. The completed fixture evidence establishes the instrumentation's behavior and scoped overhead; it does not diagnose the original production slowdown or establish a paging-policy benefit.
+
 Use the next sufficiently large real build with the merged instrumentation and a bounded detailed recording. Preserve INFO logs, the recording, the exact manifest and decoded tables. A dedicated cgroup or quiet baseline improves attribution; if that cannot be obtained, retain the shared-workload limitation.
 
 First assess whether reduced throughput aligns with ongoing range work, CPU/GC pauses, genuine waits, pressure/refault changes or finalization. Correlation can prioritize an experiment; it cannot identify which LMDB file refaulted on its own.
 
 Only after observing repeatable relevant pressure should a separate policy experiment compare reader counts, barriers, windows, read-ahead or reverse-run construction. Those experiments require equal settings, all samples and output parity. They are outside this implementation patch.
 
-## 6. Implementation mechanics to resolve in WP0
+## 6. Implementation mechanics resolved during execution
 
-The measurement contract is already fixed by specification revision 2. Resolve only implementation mechanics:
+The measurement contract remained fixed by specification revision 2. The following implementation mechanics were resolved and are recorded with the resulting tests and decisions in [exec-plan.md](exec-plan.md):
 
-1. Choose the smallest package-private observer interface after checking the current applier hooks; favor callback-carried identity with no new resource owner.
-2. Choose a Java-memory-model-correct coherent slot snapshot mechanism, with bounded retries and explicit invalid observations. Exclusive interval residence including ongoing work remains a requirement.
-3. Select fixture scale and measurement tools sufficient to evaluate the provisional overhead budgets against repeatable matched controls.
-4. Place the decoder, settings and runbook according to existing repository maintenance conventions.
-5. Identify any existing permit, queue or wait added since the review; instrument real mechanisms without adding one.
+1. A callback-carried, package-private observation token connects the existing applier hooks without introducing a resource owner.
+2. Coherent worker-slot publication uses bounded three-attempt snapshots with explicit unavailable observations; residence includes the currently open state.
+3. The 75-million-statement fixture, one reader, all-plane projection and matched standalone controllers produced 35 initial and ten predeclared follow-up measured builds.
+4. The JDK decoder and comparison controllers live in `scripts/`; versioned settings, examples, evidence and the runbook live in this documentation directory.
+5. Retained-base waits and actual applier/worker/completion queues remain observable; no new permit, queue or admission policy was added.
 
 These choices do not reopen event scope, cadence, Linux sources, validity masks or the separation of build phase from plane activity.
 
@@ -223,16 +231,17 @@ These choices do not reopen event scope, cadence, Linux sources, validity masks 
 - [x] Source integration points and dependent work packages mapped.
 - [x] Required tests, provisional performance budgets and capture acceptance defined.
 
-### Required before the observability change is complete
+### Implementation and delivery
 
 - [x] WP0 records the actual branch base and validates hooks. See `exec-plan.md` for the implemented baseline.
 - [x] WP1–WP3 implement bounded observation, complete lifecycle and every scanner route.
 - [x] WP4–WP5 implement independent JFR events and scoped Linux collection.
-- [ ] WP6 demonstrates parity, cleanup, fault isolation, gating and measured overhead.
-- [x] WP7 delivers tested settings, a decoder, an actual publication recording, its manifest and a runbook.
-- [ ] Complete changed source/tests, diff, validation evidence and operator materials are available and checked for completeness.
+- [x] WP6 demonstrates parity, cleanup, fault isolation, gating and measured overhead with all 45 runs retained.
+- [x] WP7 delivers tested settings, a decoder, an actual publication recording, its manifest and a runbook; all 20 acceptance recordings pass audit.
+- [x] Independent implementation, command/statistics and recording reviews are complete; verified defects are fixed and no implementation issue remains under the documented scope.
+- [x] Final delivery packaging: complete-source archive, exact binary diff and evidence bundle verified; repeat identity checks for the final pushed revision and provide the PR creation link at handoff.
 
-### Required before making a production paging claim
+### Separate post-merge work required before making a production paging claim
 
 - [ ] A real large-build capture records the relevant slowdown with adequate signal coverage.
 - [ ] Interpretation preserves shared-scope, refault-history and retention limitations.

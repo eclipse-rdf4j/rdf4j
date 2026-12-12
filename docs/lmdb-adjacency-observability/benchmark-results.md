@@ -1,9 +1,11 @@
 # Adjacency build observability benchmark results
 
-**Status: the initial 35-run series is complete; the bounded disabled-mode follow-up and recording audit are pending.**
-All initial runs passed duration, output, event-gate and cleanup checks. INFO and complete custom diagnostics meet their
-provisional targets under the paired interval model. The disabled-mode estimate is favorable, but its interval crosses
-the strict 1% target; the fixed follow-up below addresses this uncertainty without excluding any initial result.
+**Status: all 45 measured constructions and the independent audit of all 20 recordings are complete.** All runs passed
+duration, output, event-gate and cleanup checks. The fixed five-pair disabled follow-up meets the provisional 1% target
+under the paired interval model; INFO and complete custom diagnostics meet their 2% and 5% targets in the initial series.
+The original disabled result remains inconclusive and is retained without exclusions. These are scoped, warmed,
+single-reader construction results. Process I/O sampling worked, but cgroup resolution was unsupported here: the
+pressure-enabled results do not establish the cost of successfully reading cgroup metric files.
 
 The experiment measures construction of an adjacency candidate over a reused deterministic LMDB fixture. It compares
 the original production implementation with the instrumented implementation using the same common test-harness source.
@@ -33,7 +35,7 @@ is fixed even if this report is completed in a later documentation commit.
 | Process isolation | A separate JVM for every arm |
 | Warmup | One complete real construction in the same JVM immediately before the measured construction |
 | Cache preparation | Reused fixture and a warmup construction; no OS cache eviction or guaranteed-residency claim |
-| Repetition | Five interleaved blocks containing seven arms each: 35 measured constructions and 35 warmups |
+| Repetition | Five interleaved seven-arm blocks, followed by a predeclared five-pair disabled follow-up: 45 measured constructions and 45 warmups |
 | Minimum measured duration | 30 seconds for every individual timed construction |
 | Per-arm process deadline | 300 seconds, including JVM startup, warmup, construction, verification and teardown |
 | Failed/interrupted child cleanup | Send termination to the controller's own child, allow ten seconds, then kill if needed |
@@ -76,6 +78,35 @@ The settings file records these source identities:
 | Common construction harness | `fc61edd3e5e8912c9861091510fe62f66e97f900fcb481657ffc70ae9f33ceb6` |
 | Instrumented adapter | `7a95ea7ddf69ea50c0b6c518fdf0fab223b712146c428ee7dd1a15e930d50b41` |
 | Comparison driver | `884c759480dfc815a65ba17291f09859123eb12067cdcec7c019cec8e06aaf0d` |
+
+The final [benchmark manifest](benchmark-manifest.json) records the protocol, file hashes, compiled-class fingerprints
+and fixture metadata. The compiled fingerprints were collected after timing, and all production class modification
+times precede the initial settings file. This supports the fixed-classpath account; it is not a cryptographic
+attestation of execution history. Production and measured-tooling sources are unchanged from the checkpoint above.
+
+### Actual fixture storage
+
+After every timed run finished, a read-only LMDB metadata helper inspected the four existing named databases using
+`mdb_stat`. It opened one read transaction, traversed no triples, and made no write transaction or commit. The evidence
+bundle preserves the helper, exact command, source hash, before/after file metadata and native result. The read
+transaction and last committed LMDB transaction were both 302. This native transaction identifier is distinct from
+the harness's logical adjacency snapshot revision 0.
+
+| Named tree | Entries | Branch pages | Leaf pages | Live tree bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `spocspoc` | 65,624,960 | 2,871 | 429,634 | 1,771,540,480 |
+| `spocspoc-inf` | 9,375,040 | 412 | 61,377 | 253,087,744 |
+| `poscposc` | 65,624,960 | 10,414 | 814,991 | 3,380,858,880 |
+| `poscposc-inf` | 9,375,040 | 1,488 | 116,423 | 482,963,456 |
+
+Each tree has 4,096-byte pages, depth four and zero overflow pages. Together the `spoc` trees use 2,024,628,224 live
+bytes and the `posc` trees use 3,863,822,336 live bytes. The four-tree total, 5,888,450,560 bytes, excludes free pages,
+the main catalog and other metadata; it is not a complete physical partition of the file.
+
+`data.mdb` has logical length **5,889,359,872 bytes** and filesystem allocation **5,889,363,968 bytes**. Its size,
+allocation, modification/change times, inode and device remained unchanged across metadata inspection. Normal reader
+registration changed `lock.mdb` bookkeeping. The **9,600,000,000-byte map capacity** is an address-space capacity, not
+file size, resident memory or a memory limit. No successful cgroup limit/headroom observation was available in these runs.
 
 ## Arms and matching controls
 
@@ -308,8 +339,9 @@ cleared its separate 0.98 threshold, so this follow-up concerns only the disable
 Before collecting any follow-up data, exactly five additional original/disabled pairs were selected to clarify that
 disabled-comparison uncertainty. This is a follow-up chosen after inspecting the initial inconclusive result. The
 pooled nominal interval is descriptive under the same paired log-ratio model, not an unconditional sequential
-confidence guarantee. No original result will be excluded, and no further follow-up is scheduled, including if the
-pooled interval remains inconclusive.
+confidence guarantee. No original result was excluded, and the fixed stopping rule was honored: exactly five additional
+pairs and no further repetition. The controller and protocol were pushed in commit
+`32ab65a5b5ee8180a2d8ca8f97a3a4bf7a1e468e` before any follow-up construction began.
 
 The dedicated [follow-up controller](../../scripts/run-adjacency-observability-disabled-followup.py) requires the
 original 35-arm summary to be complete and to pass duration, parity and event-gate validation before it starts any JVM.
@@ -323,11 +355,11 @@ Let A denote `original-disabled` and B denote `disabled`. The new pair order is 
 
 | Follow-up pair | Execution order | A elapsed / B elapsed / ratio |
 | --- | --- | --- |
-| 1 | A, B | Pending |
-| 2 | B, A | Pending |
-| 3 | A, B | Pending |
-| 4 | B, A | Pending |
-| 5 | A, B | Pending |
+| 1 | A, B | 33.510 s / 33.268 s / 1.007267 |
+| 2 | B, A | 34.039 s / 32.474 s / 1.048192 |
+| 3 | A, B | 34.110 s / 33.125 s / 1.029749 |
+| 4 | B, A | 33.360 s / 33.021 s / 1.010269 |
+| 5 | A, B | 33.229 s / 33.451 s / 0.993346 |
 
 Run this command only after the controller has been reviewed and committed and the original series has completed:
 
@@ -338,10 +370,80 @@ python3 scripts/run-adjacency-observability-disabled-followup.py \
   > ../benchmark-disabled-followup-driver.log 2>&1
 ```
 
-The final `followup-summary.json` will report the initial five, new five and pooled ten ratios and intervals separately.
+The final [follow-up JSON](benchmark-disabled-followup.json) reports the initial five, new five and pooled ten ratios
+and intervals separately; [the follow-up CSV](benchmark-disabled-followup-runs.csv) preserves all ten run rows.
 Each five-pair interval uses four degrees of freedom and `t = 2.776`; the pooled ten-pair interval uses nine degrees of
-freedom and `t = 2.262`. Pooling retains the initial five pairs followed by all five new pairs without selection. All
-follow-up measurements and the pooled conclusion remain pending.
+freedom and `t = 2.262`. Pooling retains the initial five pairs followed by all five new pairs without selection.
+
+| Disabled comparison | Pairs | Geometric mean throughput ratio | Nominal 95% interval | 1% target assessment |
+| --- | ---: | ---: | --- | --- |
+| Original series | 5 | 1.060802 | [0.985290, 1.142101] | Inconclusive; retained unchanged |
+| Fixed follow-up | 5 | 1.017585 | [0.991454, 1.044406] | Within target under paired interval model |
+| Pooled series | 10 | 1.038969 | [1.004322, 1.074812] | Within target under model; descriptive after follow-up selection |
+
+The follow-up alone supports the scoped disabled-mode target: its interval corresponds to a throughput change between
+**-0.85% and +4.44%**. The pooled interval also clears the threshold but must retain the selection qualification above.
+Neither point estimate establishes a general performance improvement. The shortest construction across all 45 runs was
+32.474429172 seconds and the longest 39.362355281 seconds. Every run retained the same complete output digest, four
+completed ranges, 150,000,000 source visits, physical/account values and zero charges after teardown.
+
+## Allocation and recording volume
+
+These are the medians of the five original runs in each arm. The JSON/CSV files retain every observation and endpoint.
+Allocation values are cumulative bytes across the construction window; recording sizes include ordinary JDK events.
+
+| Arm | Main-thread allocated bytes | All-thread allocated bytes | Recording bytes |
+| --- | ---: | ---: | ---: |
+| `original-disabled` | 40,329,176 | 40,332,704 | Not recorded |
+| `disabled` | 40,334,672 | 40,342,808 | Not recorded |
+| `info` | 40,344,176 | 40,412,432 | Not recorded |
+| `control` | 40,344,248 | 40,409,696 | 260,994 |
+| `sample` | 40,356,320 | 40,465,384 | 276,686 |
+| `pressure` | 40,344,248 | 43,510,904 | 291,208 |
+| `all` | 40,357,896 | 43,568,584 | 302,289 |
+
+Across all 45 constructions, the final modeled account was 1,024,596,128 bytes and its peak was 1,024,600,560 bytes;
+scratch peaked at 39,156,136 bytes. The identical primary CSF has 656,798,976 native bytes, 623,672 modeled Java bytes,
+146,528 pages and 931 shards. No run retained an account charge after close. The extra cumulative Java allocation in
+pressure-enabled arms includes polling and other JVM-thread allocation; it is not a retained telemetry heap peak.
+
+## Independent recording audit
+
+The [recording audit](benchmark-recording-audit.json) covers all 20 acceptance JFR files. After timing finished, the
+frozen decoder was compiled once and each recording was decoded sequentially in a JVM limited to 128 MiB heap and
+one active processor. Actual JFR counts agree with every run JSON and decoded table.
+
+| Arm | Recordings | Build/plane samples | Pressure observations | Slow spans |
+| --- | ---: | ---: | ---: | ---: |
+| `control` | 5 | 0 | 0 | 0 |
+| `sample` | 5 | 243 | 0 | 0 |
+| `pressure` | 5 | 0 | 334 | 0 |
+| `all` | 5 | 241 | 332 | 25 |
+| **Total** | **20** | **484** | **666** | **25** |
+
+Every recording contains zero events from the four excluded snapshot types and zero `jdk.DataLoss` events. All ten
+sample/all captures retain four plane ends totaling 150,000,000 source visits and the correct private-candidate terminal.
+All coverage-error counters are zero. Every one of the 442 nonempty timeline pressure references resolves exactly;
+110 repeated references reuse shared pressure rows without copying their resource consumption into the timeline.
+Validity/baseline/reset masks are disjoint and scope-correct, unavailable metric cells stay blank, and pressure
+sequences and acquisition windows are coherent. The 25 slow spans are 20 inclusive `SCAN_BUILD` spans and five
+`BUILD_FINALIZE` spans; they are not summed as exclusive worker or CPU time.
+
+There are 333 process observations, all with source status `OK`: ten counter baselines and 323 valid read-byte deltas.
+Of these deltas, 266 are zero and 57 are positive, totaling 1,093,632 bytes across independent process acquisition
+intervals. This is shared process storage I/O, with no attribution to an individual build or index. It does not show
+that cache churn is absent. Median process acquisition duration is 0.393302 ms, with a maximum of 24.724232 ms;
+collection spans include scheduling delay and must not be interpreted as disk busy time.
+
+All 333 cgroup observations report `UNSUPPORTED`. Their 5,994 applicable metric cells remain unavailable, masks are
+zero, and ancestor visibility is unknown. No host or ancestor metric is substituted. Thus **the pressure/all timings
+exercise process I/O sampling and unsuccessful cgroup resolution; successful cgroup metric-file acquisition cost is
+not measured**. These recordings provide no cgroup PSI, refault, reclaim, memory-limit or effective-headroom finding.
+Synthetic parser/resolver tests cover supported layouts and error cases separately.
+
+Pressure acquisition windows remain independent of count windows, including delayed plane boundaries. The decoder
+preserves both clocks, so an endpoint may precede or follow the associated count observation by approximately one tick.
+Numeric build/resource identities are interpreted within a recording/runtime and are never joined across JVMs.
 
 ## Source-derived observer state
 
@@ -382,21 +484,21 @@ threads; warmup initialization is outside both measured windows. Account peaks/f
 budget charges, `nativeBytes` and `modeledJavaBytes` describe the primary CSF object, and `recordingBytes` is a file size.
 None of these fields substitutes for an unmeasured retained telemetry byte peak.
 
-## Remaining evidence and limits
+## Completed evidence and limits
 
 | Required final evidence | Status |
 | --- | --- |
 | All 35 result files and complete `comparison-summary.json` | Complete; preserved in the initial comparison JSON and evidence bundle. |
-| Minimum actual timed duration; five blocks completed without rejected arms | Complete: 32.656 seconds minimum; 35 accepted arms. |
-| All-run canonical hash, physical construction and zero-release parity | Complete for the initial 35 runs. |
-| Per-run allocation, peak/final modeled memory, event counts and recording sizes | Complete in the initial JSON and CSV tables. |
-| Disabled-event absence and required sample/pressure/slow-work presence for long runs | Passed by the original controller; independent recording audit pending. |
-| Excluded environment/property/process/launch snapshot event counts in acceptance recordings | Pending |
-| Actual process/cgroup source availability, local limits and observation coverage | Pending |
-| Actual LMDB file-size and storage-context record in the final manifest | Pending |
-| Telemetry-state bound and whether any runtime retained-state peak was directly measured | Pending; modeled adjacency charges must not be substituted |
-| Paired ratios, uncertainty, target assessment and reviewed performance conclusion | Pending |
-| Reviewable evidence bundle and final source/artifact identity checks | Pending |
+| Minimum actual timed duration; all blocks/pairs completed without rejected arms | Complete: 32.474 seconds minimum; 45 accepted arms. |
+| All-run canonical hash, physical construction and zero-release parity | Complete for all 45 runs. |
+| Per-run allocation, peak/final modeled memory, event counts and recording sizes | Complete in the initial and follow-up JSON/CSV tables. |
+| Disabled-event absence and required sample/pressure/slow-work presence for long runs | Passed by controllers and the independent audit of all 20 recordings. |
+| Excluded environment/property/process/launch snapshot event counts in acceptance recordings | Zero in every recording; zero `jdk.DataLoss` events. |
+| Actual process/cgroup source availability, local limits and observation coverage | Process I/O available; cgroup metrics/limits unavailable; explicitly qualified above. |
+| Actual LMDB file-size and storage-context record in the final manifest | Read-only metadata captured after timing and included in the manifest. |
+| Telemetry-state bound and whether any runtime retained-state peak was directly measured | Source-derived fixed-slot capacities documented above; no retained-byte peak claimed. |
+| Paired ratios, uncertainty, target assessment and reviewed performance conclusion | Complete, with initial inconclusive result and postselection qualification retained. |
+| Reviewable evidence and source identities | Raw results, exact commands, logs, JFRs, decoded tables, provenance and checksums retained in the evidence bundle; measured source checkpoint fixed above. |
 
 This is one synthetic raw-ID fixture, one reader setting and an all-plane projection configuration. It does not bound
 performance for multi-reader construction, high fan-in, selected-predicate builds, lexical/literal resolution, live
@@ -409,4 +511,8 @@ LMDB-file I/O or memory consumption. Missing visibility, baseline/reset interval
 must remain explicit in the final interpretation. No controlled cold/pressured experiment or causal explanation of the
 original paging complaint is claimed by this series.
 
-**Final conclusion: pending completion and review of all acceptance evidence.**
+**Final conclusion:** the implementation meets the provisional disabled, INFO and complete-custom-event overhead
+targets under the declared paired model for this warmed 75M-statement, one-reader, all-plane construction workload.
+Correctness, event gates and teardown passed in every measured run, and the independent recording audit found no
+integrity issue. Cgroup acquisition cost, multi-reader overhead, first-use initialization cost, cold/pressured behavior
+and production paging diagnosis remain outside the measured conclusion. No additional repetition is scheduled.
