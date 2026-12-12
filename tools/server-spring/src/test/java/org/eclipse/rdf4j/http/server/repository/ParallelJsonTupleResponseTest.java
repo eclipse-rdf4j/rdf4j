@@ -64,6 +64,9 @@ class ParallelJsonTupleResponseTest {
 
 	private static final String WORKERS = "org.eclipse.rdf4j.server.json.workers";
 	private static final int SIZE = 9_217;
+	// Even the shortest full batch in these fixtures has 1,024 rows of more than 32 bytes each.
+	// A serial prefix can fill the entire Jackson buffer before any worker is admitted.
+	private static final int SERIAL_BUFFER_BYTES = 32 * 1024;
 
 	@Test
 	void startsWorkersOnlyAfterStreamingALargePrefixByDefault() throws Exception {
@@ -144,7 +147,7 @@ class ParallelJsonTupleResponseTest {
 			response.release.countDown();
 			ParallelJsonTupleResult.report(rows, writer(response.getOutputStream(), true, false, false),
 					availableProcessors, cpuLoad);
-			assertThat(response.largestWrite.get()).isPositive().isLessThan(16 * 1024);
+			assertThat(response.largestWrite.get()).isPositive().isLessThanOrEqualTo(SERIAL_BUFFER_BYTES);
 			assertThat(rows.read.get()).isEqualTo(rows.size);
 			assertThat(rows.closes.get()).isEqualTo(1);
 		} finally {
@@ -234,7 +237,7 @@ class ParallelJsonTupleResponseTest {
 
 		@Override
 		public void write(byte[] bytes, int offset, int length) {
-			if (length >= 16 * 1024 && bytes[offset] == ',') {
+			if (length > SERIAL_BUFFER_BYTES && bytes[offset] == ',') {
 				batchStarts.add(size());
 			}
 			super.write(bytes, offset, length);
@@ -326,7 +329,7 @@ class ParallelJsonTupleResponseTest {
 
 				@Override
 				public void write(byte[] bytes, int offset, int length) throws IOException {
-					if (length >= 16 * 1024) {
+					if (length > SERIAL_BUFFER_BYTES) {
 						throw new IOException("client disconnected");
 					}
 				}
@@ -342,7 +345,7 @@ class ParallelJsonTupleResponseTest {
 			var recovered = new SlowResponse();
 			recovered.release.countDown();
 			ParallelJsonTupleResult.report(surviving, writer(recovered.getOutputStream(), true, false, false));
-			assertThat(recovered.largestWrite.get()).isGreaterThanOrEqualTo(16 * 1024);
+			assertThat(recovered.largestWrite.get()).isGreaterThan(SERIAL_BUFFER_BYTES);
 			assertThat(surviving.read.get()).isEqualTo(SIZE);
 			assertThat(surviving.closes.get()).isEqualTo(1);
 		} finally {
@@ -370,7 +373,7 @@ class ParallelJsonTupleResponseTest {
 						: new ReusedRows(SIZE, "", -1);
 				ParallelJsonTupleResult.report(other, writer(fallback.getOutputStream(), true, false, false),
 						() -> 16, () -> 0.25);
-				assertThat(fallback.largestWrite.get()).isLessThan(16 * 1024);
+				assertThat(fallback.largestWrite.get()).isLessThanOrEqualTo(SERIAL_BUFFER_BYTES);
 				assertThat(other.read.get()).isEqualTo(other.size);
 				assertThat(other.closes.get()).isEqualTo(1);
 			} finally {
@@ -553,7 +556,8 @@ class ParallelJsonTupleResponseTest {
 			@Override
 			public void write(byte[] data, int offset, int length) throws IOException {
 				largestWrite.accumulateAndGet(length, Math::max);
-				if (length >= 16 * 1024 && blocked.getCount() != 0) {
+				if (length > SERIAL_BUFFER_BYTES && blocked.getCount() != 0) {
+					assertThat(data[offset]).as("leading batch separator").isEqualTo((byte) ',');
 					blocked.countDown();
 					try {
 						if (!release.await(5, TimeUnit.SECONDS)) {

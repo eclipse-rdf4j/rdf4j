@@ -59,9 +59,11 @@ import tools.jackson.core.TokenStreamFactory;
 import tools.jackson.core.io.SerializedString;
 import tools.jackson.core.json.JsonFactory;
 import tools.jackson.core.json.JsonWriteFeature;
+import tools.jackson.core.util.BufferRecycler;
 import tools.jackson.core.util.DefaultIndenter;
 import tools.jackson.core.util.DefaultPrettyPrinter;
 import tools.jackson.core.util.DefaultPrettyPrinter.Indenter;
+import tools.jackson.core.util.RecyclerPool;
 
 /**
  * An abstract class to implement the base functionality for both SPARQLBooleanJSONWriter and SPARQLResultsJSONWriter.
@@ -95,6 +97,13 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			.disable(StreamWriteFeature.FLUSH_PASSED_TO_STREAM)
 			.build();
 
+	private static final int LARGE_BUFFER_BYTES = 32 * 1024;
+
+	// Keep larger encoding buffers out of Jackson's shared pool used by small documents and parallel batches.
+	private static final JsonFactory LARGE_ROWS_FACTORY = DEFERRED_FLUSH_FACTORY.rebuild()
+			.recyclerPool(new LargeRowBufferPool())
+			.build();
+
 	private static final ObjectWriteContext FRAGMENT_CONTEXT = new ObjectWriteContext.Base() {
 		private final SerializedString separator = new SerializedString(",");
 
@@ -124,7 +133,9 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 	private final OutputStream output;
 	private final Writer characterTarget;
-	private BatchOutput batchOutput;
+	private CompactOutput compactOutput;
+	private boolean batchesEnabled;
+	private JsonGenerator documentGenerator;
 	private ExposedWriter exposedWriter;
 	private boolean directUtf8;
 	private boolean deferTargetFlush;
@@ -155,31 +166,26 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				|| getWriterConfig().isSet(BasicQueryWriterSettings.JSONP_CALLBACK)) {
 			return false;
 		}
-		batchOutput = new BatchOutput(output);
+		batchesEnabled = true;
 		return true;
 	}
 
 	final long compactPrefixBytes() {
-		if (batchOutput == null || !directUtf8 || !documentOpen) {
+		if (!batchesEnabled || !directUtf8 || !documentOpen) {
 			throw new IllegalStateException("The compact JSON result must be open");
 		}
-		return batchOutput.written + jg.streamWriteOutputBuffered();
+		return compactOutput.written + jg.streamWriteOutputBuffered();
 	}
 
 	final void appendBatch(byte[] bytes, int offset, int length) throws TupleQueryResultHandlerException {
 		Objects.checkFromIndexSize(offset, length, bytes.length);
-		if (batchOutput == null || !directUtf8 || !documentOpen || !tupleVariablesFound || !firstTupleWritten
+		if (!batchesEnabled || !directUtf8 || !documentOpen || !tupleVariablesFound || !firstTupleWritten
 				|| length == 0) {
 			throw new IllegalStateException("An encoded batch must follow the first row of a compact JSON result");
 		}
 		try {
 			// The normal first row establishes the separator state if serial rows follow this batch.
-			batchOutput.draining = true;
-			try {
-				jg.flush();
-			} finally {
-				batchOutput.draining = false;
-			}
+			compactOutput.drain(jg);
 			output.write(bytes, offset, length);
 		} catch (IOException | JacksonException e) {
 			throw new TupleQueryResultHandlerException(e);
@@ -301,8 +307,18 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			throw new IllegalStateException("Must call startQueryResult before handleSolution");
 		}
 
-		if (writeCompactIdentifiers && firstTupleWritten && compactIdentifiers == null) {
-			compactIdentifiers = new CompactJsonIdentifiers();
+		if (writeCompactIdentifiers && firstTupleWritten) {
+			if (compactIdentifiers == null) {
+				compactIdentifiers = new CompactJsonIdentifiers();
+			}
+			if (documentGenerator == null && compactOutput.written >= LARGE_BUFFER_BYTES) {
+				// Jackson fixes the buffer size at construction. Switch only between complete rows and
+				// retain the document generator to close the array and flush the target as configured.
+				compactOutput.drain(jg);
+				documentGenerator = jg;
+				jg = LARGE_ROWS_FACTORY.createGenerator(FRAGMENT_CONTEXT, compactOutput, JsonEncoding.UTF8);
+				jg.writeRaw(',');
+			}
 		}
 		if (columns != null) {
 			columns.startRow();
@@ -417,6 +433,11 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				throw new IllegalStateException("Could not end query result as startQueryResult was not called first.");
 			}
 
+			if (documentGenerator != null) {
+				jg.close();
+				jg = documentGenerator;
+				documentGenerator = null;
+			}
 			// bindings array
 			jg.writeEndArray();
 			// results braces
@@ -460,7 +481,10 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				writeCompactIdentifiers = directUtf8 && !pretty && !jsonp
 						&& getClass() == SPARQLResultsJSONWriter.class;
 				JsonFactory byteFactory = deferTargetFlush ? DEFERRED_FLUSH_FACTORY : JSON_FACTORY;
-				jg = directUtf8 ? byteFactory.createGenerator(context, batchOutput == null ? output : batchOutput,
+				if (writeCompactIdentifiers || batchesEnabled) {
+					compactOutput = new CompactOutput(output);
+				}
+				jg = directUtf8 ? byteFactory.createGenerator(context, compactOutput == null ? output : compactOutput,
 						JsonEncoding.UTF8)
 						: JSON_FACTORY.createGenerator(context,
 								output == null ? characterTarget : exposedWriter.delegate);
@@ -624,7 +648,8 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			jg.writeRaw(");");
 		}
 		jg.close();
-		batchOutput = null;
+		compactOutput = null;
+		batchesEnabled = false;
 		columns = null;
 		compactIdentifiers = null;
 		bindingTraversal.clear();
@@ -636,12 +661,39 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		linksFound = false;
 	}
 
-	private static final class BatchOutput extends FilterOutputStream {
+	private static final class LargeRowBufferPool extends RecyclerPool.BoundedPoolBase<BufferRecycler> {
+		private static final long serialVersionUID = 1L;
+
+		private LargeRowBufferPool() {
+			super(DEFAULT_CAPACITY);
+		}
+
+		@Override
+		public BufferRecycler createPooled() {
+			return new BufferRecycler() {
+				@Override
+				protected int byteBufferLength(int index) {
+					return index == BYTE_WRITE_ENCODING_BUFFER ? LARGE_BUFFER_BYTES : super.byteBufferLength(index);
+				}
+			};
+		}
+	}
+
+	private static final class CompactOutput extends FilterOutputStream {
 		private boolean draining;
 		private long written;
 
-		private BatchOutput(OutputStream output) {
+		private CompactOutput(OutputStream output) {
 			super(output);
+		}
+
+		private void drain(JsonGenerator generator) {
+			draining = true;
+			try {
+				generator.flush();
+			} finally {
+				draining = false;
+			}
 		}
 
 		@Override
@@ -714,6 +766,9 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			if (directUtf8 && documentOpen && jg != null) {
 				try {
 					jg.flush();
+					if (documentGenerator != null) {
+						documentGenerator.flush();
+					}
 				} catch (JacksonException e) {
 					throw new IOException(e);
 				}

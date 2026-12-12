@@ -43,6 +43,82 @@ class SPARQLJSONOutputStreamTest {
 	}
 
 	@Test
+	void growsOnlyLargeSerialResultsTo32KiB() {
+		var target = new RecordingOutput();
+		var writer = new SPARQLResultsJSONWriter(target);
+		writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+		var row = new MapBindingSet();
+		row.addBinding("x", SimpleValueFactory.getInstance().createIRI("urn:example:row"));
+
+		for (int rows : List.of(256, 4_096, 256)) {
+			target.reset();
+			writer.startQueryResult(List.of("x"));
+			int peak = 0;
+			for (int i = 0; i < rows; i++) {
+				writer.handleSolution(row);
+				peak = Math.max(peak, writer.jg.streamWriteOutputBuffered());
+				if (i == 255) {
+					assertThat(target.size()).as("stream the prefix promptly").isPositive();
+				}
+			}
+			writer.endQueryResult();
+			if (rows == 4_096) {
+				assertThat(peak).isBetween(32 * 1024 - 128, 32 * 1024);
+			} else {
+				assertThat(peak).isLessThanOrEqualTo(8 * 1024);
+			}
+			assertThat(target.closed).isFalse();
+		}
+	}
+
+	@Test
+	void largeSerialPrefixAndTailStayOrderedAcrossCompactBatches() throws Exception {
+		var row = new MapBindingSet();
+		row.addBinding("x", SimpleValueFactory.getInstance().createLiteral("line\n\"é\uD83D\uDCDA".repeat(24)));
+		byte[] batch = ",{}".getBytes(StandardCharsets.UTF_8);
+		var expected = new ByteArrayOutputStream();
+		var reference = new SPARQLResultsJSONWriter(new OutputStreamWriter(expected, StandardCharsets.UTF_8));
+		reference.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+		reference.startQueryResult(List.of("x"));
+		for (int i = 0; i < 256; i++) {
+			reference.handleSolution(row);
+		}
+		reference.jg.flush();
+		int prefixBytes = expected.size();
+		reference.handleSolution(new MapBindingSet());
+		reference.handleSolution(row);
+		reference.jg.flush();
+		int bodyBytes = expected.size();
+		reference.endQueryResult();
+
+		for (boolean deferred : List.of(false, true)) {
+			var target = new RecordingOutput();
+			var writer = new SPARQLResultsJSONWriter(target);
+			writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			if (deferred) {
+				writer.deferTargetFlush();
+			}
+			assertThat(writer.enableCompactBatches()).isTrue();
+			writer.startQueryResult(List.of("x"));
+			for (int i = 0; i < 256; i++) {
+				writer.handleSolution(row);
+			}
+			assertThat(writer.getCompactPrefixBytes()).isEqualTo(prefixBytes);
+			writer.appendCompactRows(batch, 0, batch.length);
+			assertThat(target.size()).isEqualTo(prefixBytes + batch.length);
+			assertThat(target.flushes).isZero();
+			writer.handleSolution(row);
+			writer.getWriter().flush();
+			assertThat(target.flushes).isOne();
+			assertThat(target.size()).isEqualTo(bodyBytes);
+			writer.endQueryResult();
+			assertThat(target.toByteArray()).isEqualTo(expected.toByteArray());
+			assertThat(target.flushes).isEqualTo(deferred ? 1 : 2);
+			assertThat(target.closed).isFalse();
+		}
+	}
+
+	@Test
 	void exposedWriterSupportsPassThroughAndKeepsActiveDocumentWritesOrdered() throws Exception {
 		var target = new ByteArrayOutputStream();
 		var writer = new SPARQLBooleanJSONWriter(target);
@@ -141,6 +217,12 @@ class SPARQLJSONOutputStreamTest {
 
 	private static final class RecordingOutput extends ByteArrayOutputStream {
 		private boolean closed;
+		private int flushes;
+
+		@Override
+		public void flush() {
+			flushes++;
+		}
 
 		@Override
 		public void close() {
