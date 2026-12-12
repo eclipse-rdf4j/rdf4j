@@ -23,13 +23,27 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream;
+import org.eclipse.rdf4j.http.client.QueryResponseHeartbeat;
+import org.eclipse.rdf4j.http.server.repository.BooleanQueryResultView;
+import org.eclipse.rdf4j.http.server.repository.QueryResultView;
+import org.eclipse.rdf4j.http.server.repository.TupleQueryResultView;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLBooleanJSONWriterFactory;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
 import org.eclipse.rdf4j.rio.helpers.RioCompression;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockFilterConfig;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -422,32 +436,98 @@ class HttpCompressionFilterTest {
 				.contains("<title>RDF4J Server - Home</title>");
 	}
 
-	@Test
-	void usesFastGzipForSparqlJsonResponses() throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void usesFastGzipForSparqlJsonResponses(boolean explicitFlush) throws Exception {
 		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
 		request.addHeader("Accept-Encoding", "gzip");
 		var response = new MockHttpServletResponse();
 		String row = "{\"x\":{\"type\":\"uri\",\"value\":\"https://example.org/record\"}},";
 		String json = "{\"head\":{\"vars\":[\"x\"]},\"results\":{\"bindings\":[" + row.repeat(3_000) + "{}]}}";
 		byte[] body = json.getBytes(StandardCharsets.UTF_8);
+		int mid = explicitFlush ? body.length / 2 : 0;
 		new HttpCompressionFilter().doFilter(request, response, (servletRequest, servletResponse) -> {
 			servletResponse.setContentType("application/sparql-results+json;charset=UTF-8");
-			servletResponse.getOutputStream().write(body);
+			var output = servletResponse.getOutputStream();
+			if (explicitFlush) {
+				output.write(body, 0, mid);
+				output.flush();
+				assertThat(response.getContentAsByteArray()).hasSizeGreaterThan(10);
+			}
+			output.write(body, mid, body.length - mid);
 		});
 
+		assertThat(response.getHeader("Content-Encoding")).isEqualTo("gzip");
+		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo(json);
+		assertThat(response.getContentAsByteArray()).isEqualTo(fastGzip(body, mid));
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void finishesHttpJsonWhenTheResponseStreamCloses(boolean ask, boolean heartbeat) throws Exception {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		new HttpCompressionFilter().doFilter(request, response, (servletRequest, servletResponse) -> {
+			var output = (HttpServletResponse) servletResponse;
+			var model = new HashMap<String, Object>();
+			model.put(QueryResultView.HEADERS_ONLY, false);
+			if (heartbeat) {
+				model.put(QueryResultView.RESPONSE_HEARTBEAT_KEY,
+						new QueryResponseHeartbeat(output.getOutputStream(), () -> {
+						}));
+			}
+			if (ask) {
+				model.put(QueryResultView.FACTORY_KEY, new SPARQLBooleanJSONWriterFactory());
+				model.put(QueryResultView.QUERY_RESULT_KEY, true);
+				BooleanQueryResultView.getInstance().render(model, request, output);
+			} else {
+				var names = List.of("x");
+				var row = new ListBindingSet(names, SimpleValueFactory.getInstance().createLiteral("café"));
+				model.put(QueryResultView.FACTORY_KEY, new SPARQLResultsJSONWriterFactory());
+				model.put(QueryResultView.QUERY_RESULT_KEY, new IteratingTupleQueryResult(names, List.of(row)));
+				TupleQueryResultView.getInstance().render(model, request, output);
+			}
+		});
+
+		String expected = ask ? "{\"head\":{},\"boolean\":true}"
+				: "{\"head\":{\"vars\":[\"x\"]},\"results\":{\"bindings\":[{\"x\":{\"type\":\"literal\",\"value\":\"café\"}}]}}";
+		assertThat(response.getHeader("Content-Encoding")).isEqualTo("gzip");
+		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo(expected);
+		assertThat(response.getContentAsByteArray()).isEqualTo(fastGzip(expected.getBytes(StandardCharsets.UTF_8), 0));
+	}
+
+	@Test
+	void committedResponseRetainsItsGzipStreamWhenResetFails() throws Exception {
+		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
+		request.addHeader("Accept-Encoding", "gzip");
+		var response = new MockHttpServletResponse();
+		new HttpCompressionFilter().doFilter(request, response, (servletRequest, servletResponse) -> {
+			servletResponse.setContentType("application/sparql-results+json");
+			var output = servletResponse.getOutputStream();
+			output.write("{\"head\":{},".getBytes(StandardCharsets.UTF_8));
+			output.flush();
+			servletResponse.flushBuffer();
+			assertThatThrownBy(servletResponse::reset).isInstanceOf(IllegalStateException.class);
+			output.write("\"boolean\":true}".getBytes(StandardCharsets.UTF_8));
+		});
+		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo("{\"head\":{},\"boolean\":true}");
+	}
+
+	private static byte[] fastGzip(byte[] body, int flushAt) throws IOException {
 		var expected = new ByteArrayOutputStream();
 		try (var gzip = new GZIPOutputStream(expected, 8192, true) {
 			{
 				def.setLevel(Deflater.BEST_SPEED);
 			}
 		}) {
-			gzip.write(body);
-			gzip.flush();
-			gzip.finish();
+			if (flushAt > 0) {
+				gzip.write(body, 0, flushAt);
+				gzip.flush();
+			}
+			gzip.write(body, flushAt, body.length - flushAt);
 		}
-		assertThat(response.getHeader("Content-Encoding")).isEqualTo("gzip");
-		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo(json);
-		assertThat(response.getContentAsByteArray()).isEqualTo(expected.toByteArray());
+		return expected.toByteArray();
 	}
 
 	@Test

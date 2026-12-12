@@ -66,11 +66,34 @@ enum HttpCompressionEncoding {
 			// JSON repeats the same structural field names in every row. Prefer throughput over ratio.
 			def.setLevel(Deflater.BEST_SPEED);
 		}
+
+		private void finishResponse() throws IOException {
+			try {
+				finish();
+			} finally {
+				def.end();
+			}
+			out.flush();
+		}
+
+		private void discard() {
+			def.end();
+		}
 	}
 
 	void finish(OutputStream outputStream) throws IOException {
-		outputStream.flush();
-		compression.finish(outputStream);
+		if (outputStream instanceof SparqlJsonGzipOutputStream json) {
+			json.finishResponse();
+		} else {
+			outputStream.flush();
+			compression.finish(outputStream);
+		}
+	}
+
+	static void discard(OutputStream outputStream) {
+		if (outputStream instanceof SparqlJsonGzipOutputStream json) {
+			json.discard();
+		}
 	}
 
 	static HttpCompressionEncoding requestContentEncoding(String contentEncoding) {

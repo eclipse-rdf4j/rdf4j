@@ -33,6 +33,8 @@ import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.resultio.BooleanQueryResultFormat;
 import org.eclipse.rdf4j.query.resultio.QueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLBooleanJSONWriter;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
@@ -60,6 +62,11 @@ public abstract class QueryResultView implements View {
 			if (!config.isSet(BasicWriterSettings.PRETTY_PRINT)) {
 				config.set(BasicWriterSettings.PRETTY_PRINT, false);
 			}
+		}
+		if (writer.getClass() == SPARQLResultsJSONWriter.class) {
+			((SPARQLResultsJSONWriter) writer).deferTargetFlush();
+		} else if (writer.getClass() == SPARQLBooleanJSONWriter.class) {
+			((SPARQLBooleanJSONWriter) writer).deferTargetFlush();
 		}
 	}
 

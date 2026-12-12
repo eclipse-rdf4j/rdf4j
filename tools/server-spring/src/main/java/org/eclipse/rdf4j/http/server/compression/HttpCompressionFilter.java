@@ -678,9 +678,9 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public void reset() {
+			super.reset();
 			resetCurrentOutput();
 			status = SC_OK;
-			super.reset();
 		}
 
 		void finish() throws IOException {
@@ -803,6 +803,7 @@ public class HttpCompressionFilter implements Filter {
 			outputDiscarded = true;
 			compressionAborted = true;
 			compressedOutputFinished = true;
+			HttpCompressionEncoding.discard(compressedOutputStream);
 			compressedOutputStream = null;
 		}
 
@@ -813,6 +814,7 @@ public class HttpCompressionFilter implements Filter {
 			outputDiscarded = false;
 			compressionAborted = false;
 			compressedOutputFinished = false;
+			HttpCompressionEncoding.discard(compressedOutputStream);
 			compressedOutputStream = null;
 		}
 

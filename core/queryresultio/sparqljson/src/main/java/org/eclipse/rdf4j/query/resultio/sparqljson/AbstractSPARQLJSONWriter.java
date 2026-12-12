@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.io.CharSink;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -90,6 +91,10 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			.disable(JsonWriteFeature.ESCAPE_FORWARD_SLASHES)
 			.build();
 
+	private static final JsonFactory DEFERRED_FLUSH_FACTORY = JSON_FACTORY.rebuild()
+			.disable(StreamWriteFeature.FLUSH_PASSED_TO_STREAM)
+			.build();
+
 	private static final ObjectWriteContext FRAGMENT_CONTEXT = new ObjectWriteContext.Base() {
 		private final SerializedString separator = new SerializedString(",");
 
@@ -122,6 +127,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	private BatchOutput batchOutput;
 	private ExposedWriter exposedWriter;
 	private boolean directUtf8;
+	private boolean deferTargetFlush;
 	private boolean writeCompactIdentifiers;
 	private CompactJsonIdentifiers compactIdentifiers;
 	private Map<String, SerializedString> projectionNames;
@@ -135,6 +141,12 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	protected AbstractSPARQLJSONWriter(Writer writer) {
 		this.output = null;
 		this.characterTarget = writer;
+	}
+
+	/** Lets the HTTP response owner flush the byte destination when it closes the response. */
+	@InternalUseOnly
+	public final void deferTargetFlush() {
+		deferTargetFlush = true;
 	}
 
 	final boolean prepareBatchOutput() {
@@ -401,7 +413,8 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				boolean jsonp = getWriterConfig().isSet(BasicQueryWriterSettings.JSONP_CALLBACK);
 				writeCompactIdentifiers = directUtf8 && !pretty && !jsonp
 						&& getClass() == SPARQLResultsJSONWriter.class;
-				jg = directUtf8 ? JSON_FACTORY.createGenerator(context, batchOutput == null ? output : batchOutput,
+				JsonFactory byteFactory = deferTargetFlush ? DEFERRED_FLUSH_FACTORY : JSON_FACTORY;
+				jg = directUtf8 ? byteFactory.createGenerator(context, batchOutput == null ? output : batchOutput,
 						JsonEncoding.UTF8)
 						: JSON_FACTORY.createGenerator(context,
 								output == null ? characterTarget : exposedWriter.delegate);
@@ -666,7 +679,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 		@Override
 		public void flush() throws IOException {
-			if (!drainByteGenerator()) {
+			if (!drainByteGenerator() || deferTargetFlush) {
 				delegate.flush();
 			}
 		}
