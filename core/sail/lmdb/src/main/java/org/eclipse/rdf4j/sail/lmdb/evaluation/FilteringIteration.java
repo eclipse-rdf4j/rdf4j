@@ -2657,10 +2657,15 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			workers = quotedWorkers > 0 ? quotedWorkers
 					: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());
 			var shape = LmdbNativeStaticPrior.ParallelShape.rows(arg, row, boundMask);
-			double speedup = ordinaryParallel && !shape.partitionable()
-					? LmdbNativeParallelKernelRows.composedRootSpeedup(arg, row, shape.rootRows(), workers,
-							rowFeature == LmdbNativeCostVector.Feature.INTERPRETED_ROW)
-					: LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
+			double speedup;
+			if (ordinaryParallel && !shape.partitionable()) {
+				var quote = LmdbNativeParallelKernelRows.composedRootQuote(arg, row, shape.rootRows(), workers,
+						rowFeature == LmdbNativeCostVector.Feature.INTERPRETED_ROW);
+				speedup = quote.speedup();
+				startup = startup.plus(quote.admission());
+			} else {
+				speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
+			}
 			streaming = streaming.scale(1D / speedup);
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		}

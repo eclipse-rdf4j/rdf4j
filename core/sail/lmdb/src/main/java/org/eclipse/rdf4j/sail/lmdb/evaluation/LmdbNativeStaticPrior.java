@@ -97,10 +97,15 @@ final class LmdbNativeStaticPrior {
 	 * checking complete group ownership and skew in place of merging partial tables.
 	 */
 	record ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut,
-			double completeGroupLookups) {
+			double completeGroupLookups, double admissionVisits) {
 
 		ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut) {
 			this(partitionable, rootRows, aggregate, groups, rowsOut, 0D);
+		}
+
+		ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut,
+				double completeGroupLookups) {
+			this(partitionable, rootRows, aggregate, groups, rowsOut, completeGroupLookups, 0D);
 		}
 
 		/** No shape known: the flat rule of {@link #measuredParallelSpeedup} applies. */
@@ -269,6 +274,11 @@ final class LmdbNativeStaticPrior {
 		}
 		double byRows = shape.rootRows() / PARALLEL_ROWS_PER_WORKER_FLOOR;
 		return Math.max(1D, Math.min(0.44D * workers, byRows));
+	}
+
+	static LmdbNativeCostVector parallelAdmission(ParallelShape shape) {
+		return shape == null || shape.admissionVisits() == 0D ? LmdbNativeCostVector.zero()
+				: LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INDEX_SEEK, shape.admissionVisits());
 	}
 
 	/**

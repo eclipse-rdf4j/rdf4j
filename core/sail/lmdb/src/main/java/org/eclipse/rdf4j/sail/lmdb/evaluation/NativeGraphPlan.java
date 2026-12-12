@@ -171,9 +171,13 @@ final class NativeGraphPlan implements SlotPlan {
 		if (grouped && (groupSlots.length != 1 || !groupsBySelector(groupSlots[0]))) {
 			return null;
 		}
+		long admissionVisits = work.admissionVisits(row, workers);
+		if (admissionVisits < 0L) {
+			return null;
+		}
 		// At most one group per selected graph. The binding pass verifies the catalog budget and actual balance.
 		return new LmdbNativeStaticPrior.ParallelShape(true, rows, groupSlots != null,
-				grouped ? LmdbNativeComposedKernelPartitions.graphBudget(workers) : 1, rows);
+				grouped ? LmdbNativeComposedKernelPartitions.graphBudget(workers) : 1, rows, 0D, admissionVisits);
 	}
 
 	private boolean groupsBySelector(int slot) {

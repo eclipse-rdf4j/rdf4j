@@ -159,9 +159,10 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 			spillRun();
 		}
 		releaseBuffer();
-		MergeWorkspace workspace = admitMergeWorkspace(Math.min(MAX_MERGE_FAN_IN, runs.size()));
+		MergeWorkspace workspace = admitMergeWorkspace(runs.size(), false);
 		mergeReservation = workspace.memory();
 		compactRange(0, runs.size(), workspace.readers(), 0, workspace);
+		mergeReservation.release(mergeReservation.bytes() - mergeBytes(runs.size(), workspace.ioBytes(), false));
 		merger = new RunMerger(runs, sortComponents, workspace.ioBytes());
 	}
 
@@ -240,7 +241,7 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 			return;
 		}
 		releaseBuffer();
-		var workspace = admitMergeWorkspace(RUNS_PER_LEVEL);
+		var workspace = admitMergeWorkspace(RUNS_PER_LEVEL, true);
 		try (var memory = workspace.memory()) {
 			do {
 				int end = runs.size();
@@ -322,11 +323,13 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		}
 	}
 
-	private MergeWorkspace admitMergeWorkspace(int readers) {
+	private MergeWorkspace admitMergeWorkspace(int runCount, boolean compaction) {
+		int readers = Math.min(MAX_MERGE_FAN_IN, runCount);
 		int minimumReaders = Math.min(2, readers);
 		for (int fanIn = readers; fanIn >= minimumReaders; fanIn = Math.max(minimumReaders, fanIn / 2)) {
 			for (int bytes = DEFAULT_IO_BYTES; bytes >= MIN_IO_BYTES; bytes /= 2) {
-				var reservation = memoryLedger.reserveIfAvailable(mergeBytes(fanIn, bytes));
+				var reservation = memoryLedger
+						.reserveIfAvailable(mergeBytes(fanIn, bytes, compaction || fanIn < runCount));
 				if (reservation != null) {
 					return new MergeWorkspace(fanIn, bytes, reservation);
 				}
@@ -335,7 +338,8 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 				break;
 			}
 		}
-		var reservation = memoryLedger.reserve(mergeBytes(minimumReaders, MIN_IO_BYTES), null);
+		var reservation = memoryLedger.reserve(
+				mergeBytes(minimumReaders, MIN_IO_BYTES, compaction || minimumReaders < runCount), null);
 		if (reservation == null) {
 			throw new IllegalStateException("Query memory limit refused adjacency sort merge state");
 		}
@@ -346,8 +350,8 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		return 4L * Long.BYTES;
 	}
 
-	private static long mergeBytes(int readers, int bufferBytes) {
-		return (readers + 1L) * bufferBytes + readers * (rowBytes() + Integer.BYTES + 256L);
+	private static long mergeBytes(int readers, int bufferBytes, boolean writesRun) {
+		return readers * (bufferBytes + rowBytes() + Integer.BYTES + 256L) + (writesRun ? bufferBytes : 0L);
 	}
 
 	private void sortBuffer() {

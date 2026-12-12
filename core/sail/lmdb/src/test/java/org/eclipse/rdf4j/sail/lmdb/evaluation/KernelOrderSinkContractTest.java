@@ -164,6 +164,55 @@ public class KernelOrderSinkContractTest {
 	}
 
 	@Test
+	void finalMergeNeedsOnlyReaderWorkspace() throws IOException {
+		var memory = LmdbQueryMemoryManager.createForTesting(1800, 1800);
+		try (var ledger = memory.openQuery();
+				var sort = new NativeSpillSort(1, 1, (a, ao, b, bo) -> Long.compare(a[ao], b[bo]), -1,
+						LmdbNativeAttemptMetrics.direct(), 1L << 20, null, 512, true, ledger, 0)) {
+			for (int i = 100; i > 0; i--) {
+				sort.add(new long[] { i }, 100 - i);
+			}
+			try (var sorted = sort.sortedRows()) {
+				eq(2, sort.runs.size());
+				var row = new long[1];
+				for (long i = 1; i <= 100; i++) {
+					check(sorted.next(row), "missing row");
+					eq(i, row[0]);
+				}
+				check(!sorted.next(row), "extra row");
+			}
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@Test
+	void prepaidArenaStillAdmitsMergeWorkspaceForSplitRuns() throws IOException {
+		var memory = LmdbQueryMemoryManager.createForTesting(12_288, 12_288);
+		try (var ledger = memory.openQuery();
+				var arena = ledger.reserve(4096L, null);
+				var sort = new NativeSpillSort(121, 59, (a, ao, b, bo) -> Long.compare(a[ao], b[bo]), -1,
+						LmdbNativeAttemptMetrics.direct(), 1L << 20, null, 512, true, ledger, arena.bytes())) {
+			var row = new long[121];
+			for (int i = 96; i > 0; i--) {
+				row[0] = i;
+				row[120] = i * 2L;
+				sort.add(row, 96 - i);
+			}
+			check(sort.spilledRows > 0, "expected split runs");
+			try (var sorted = sort.sortedRows()) {
+				for (long i = 1; i <= 96; i++) {
+					check(sorted.next(row), "missing row");
+					eq(i, row[0]);
+					eq(i * 2L, row[120]);
+				}
+				check(!sorted.next(row), "extra row");
+				check(ledger.usedBytes() > arena.bytes(), "live merge readers were never charged");
+			}
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@Test
 	public void randomizedTopKAndExternalOrderMatchStableOracle() {
 		Random random = new Random(18418);
 		for (int trial = 0; trial < 100; trial++) {

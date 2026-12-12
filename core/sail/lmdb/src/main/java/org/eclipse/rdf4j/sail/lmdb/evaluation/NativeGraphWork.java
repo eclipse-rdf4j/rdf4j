@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.SplittableRandom;
@@ -94,58 +95,94 @@ record NativeGraphWork(List<Lookup> lookups, int mandatory) {
 				&& !pattern.getObjectVar().hasValue();
 	}
 
-	/**
-	 * A sample can estimate how singleton matches are distributed across graphs. It cannot rule out a single key
-	 * producing a Cartesian product, or an unbound subject turning a dependent OPTIONAL into a scan. In those cases
-	 * check every driver key on the pinned index before crediting the split.
-	 */
+	private static long proofBudget(int workers) {
+		return (long) LmdbNativeParallelKernelRows.FILL_ROWS * workers;
+	}
+
+	/** Quote only shapes whose index metadata makes complete fanout checks affordable. */
+	long admissionVisits(RowState row, int workers) {
+		long remaining = proofBudget(workers);
+		double minKeys = workers * LmdbNativeStaticPrior.PARALLEL_ROWS_PER_WORKER_FLOOR;
+		for (int i = 0; i < lookups.size(); i++) {
+			var lookup = lookups.get(i);
+			long id = row.source.idOf(lookup.predicate());
+			if (id < 0L || lookup.subject() > mandatory) {
+				return -1L;
+			}
+			long keys = row.source.adjacencyKeyDomainCardinality(id, true).orElse(-1L);
+			long quads = row.source.exactPredicateCount(id).orElse(-1L);
+			long proof = fanoutProofVisits(i, keys, quads, minKeys, remaining);
+			if (proof < 0L) {
+				return -1L;
+			}
+			remaining -= proof;
+		}
+		return (long) LmdbNativeParallelKernelRows.FILL_ROWS * lookups.size() + proofBudget(workers) - remaining;
+	}
+
+	private long fanoutProofVisits(int lookupIndex, long keys, long quads, double minKeys, long remaining) {
+		if (keys < 0L || quads < keys) {
+			return -1L;
+		}
+		// A singleton mandatory run has no cross-product and gives the sample one graph per driver key.
+		if (lookupIndex < mandatory) {
+			return keys >= minKeys && keys == quads ? 0L : -1L;
+		}
+		// More than one quad per subject is safe for an OPTIONAL if each occurs in a different context.
+		if (keys == quads) {
+			return 0L;
+		}
+		return quads <= remaining && keys <= remaining - quads ? keys + quads : -1L;
+	}
+
+	/** Sample graph balance only after proving a bound on each complete run's fanout. */
 	Map<Long, Long> sample(RowState row, int workers) throws IOException {
 		// The probe owns all its views. Require immutable pages, since an overlay might rebuild complete runs.
 		try (var probe = row.source.newProbe(row.cursorCancellation())) {
 			List<NativeAdjacency> views = new ArrayList<>();
 			NativeAdjacency driver = null;
-			boolean needsEveryKey = false;
+			long remaining = proofBudget(workers);
+			double minKeys = workers * LmdbNativeStaticPrior.PARALLEL_ROWS_PER_WORKER_FLOOR;
 			for (var lookup : lookups) {
 				row.cancellation.check();
 				long id = row.source.idOf(lookup.predicate());
-				if (id < 0L) {
+				if (id < 0L || lookup.subject() > mandatory) {
 					return Map.of();
 				}
 				var view = probe.adjacency(id, true);
-				if (view == null || view.pageCount() < 0L) {
+				if (view == null || view.pageCount() < 0L || !view.supportsKeyEnumeration()
+						|| !view.keysImplyNonEmptyRuns()) {
 					return Map.of();
 				}
-				if (views.size() < mandatory) {
-					if (!view.supportsKeyEnumeration()
-							|| view.keyCount() < workers * LmdbNativeStaticPrior.PARALLEL_ROWS_PER_WORKER_FLOOR) {
-						return Map.of();
-					}
-					if (driver == null || view.keyCount() < driver.keyCount()) {
-						driver = view;
-					}
+				long keys = view.keyCount();
+				long quads = view.quadCount();
+				long proof = fanoutProofVisits(views.size(), keys, quads, minKeys, remaining);
+				if (proof < 0L || proof > 0L && !uniqueOptionalContexts(view, row, workers, keys, quads)) {
+					return Map.of();
 				}
-				// Equal counts prove exactly one quad per key only when the domain excludes empty runs.
-				needsEveryKey |= lookup.subject() > mandatory || !view.supportsKeyEnumeration()
-						|| !view.keysImplyNonEmptyRuns() || view.quadCount() != view.keyCount();
+				remaining -= proof;
+				if (views.size() < mandatory && (driver == null || keys < driver.keyCount())) {
+					driver = view;
+				}
 				views.add(view);
 			}
 			long count = driver.keyCount();
-			long strata = needsEveryKey ? count : LmdbNativeParallelKernelRows.FILL_ROWS;
+			long strata = Math.min(count, LmdbNativeParallelKernelRows.FILL_ROWS);
 			long baseWidth = count / strata;
 			long remainder = count % strata;
 			var random = new SplittableRandom(count);
 			var hits = new HashMap<Long, Long>();
-			long[] values = new long[views.size() + 1];
+			long[] values = new long[mandatory + 1];
 			long from = 0L;
 			for (long i = 0; i < strata; i++) {
 				row.cancellation.check();
 				LmdbNativeProbeDeadline.poll((int) i);
-				// Vary the offset to avoid aliasing periodic graph assignments. An exact pass uses unit strata.
+				// Vary the offset to avoid aliasing periodic graph assignments.
 				long width = baseWidth + (i < remainder ? 1 : 0);
 				values[0] = driver.keyAt(width == 1 ? from : from + random.nextLong(width));
 				from += width;
 				long context = matchingContext(views, values);
-				if (context < 0L || context > 0L && !boundedOptionals(views, values, context, workers)) {
+				if (context < 0L || context > 0L && !coveredOptionals(views, values)) {
 					return Map.of();
 				}
 				if (context > 0L) {
@@ -156,6 +193,33 @@ record NativeGraphWork(List<Lookup> lookups, int mandatory) {
 				}
 			}
 			return hits;
+		}
+	}
+
+	private static boolean uniqueOptionalContexts(NativeAdjacency view, RowState row, int workers, long keys,
+			long quads) {
+		int maxFanout = LmdbNativeComposedKernelPartitions.graphBudget(workers);
+		var contexts = new HashSet<Long>();
+		try (var runs = view.openKeyRunCursor()) {
+			if (runs == null) {
+				return false;
+			}
+			while (runs.advance()) {
+				row.cancellation.check();
+				LmdbNativeProbeDeadline.poll(0);
+				long size = runs.runSize();
+				if (keys-- <= 0L || runs.runHandle() <= 0L || size <= 0L || size > maxFanout || size > quads) {
+					return false;
+				}
+				quads -= size;
+				contexts.clear();
+				for (long offset = 0; offset < size; offset++) {
+					if (!contexts.add(runs.contextAt(offset))) {
+						return false;
+					}
+				}
+			}
+			return keys == 0L && quads == 0L;
 		}
 	}
 
@@ -181,33 +245,12 @@ record NativeGraphWork(List<Lookup> lookups, int mandatory) {
 		return context;
 	}
 
-	private boolean boundedOptionals(List<NativeAdjacency> views, long[] values, long context, int workers) {
+	private boolean coveredOptionals(List<NativeAdjacency> views, long[] values) {
 		for (int i = mandatory; i < views.size(); i++) {
 			var view = views.get(i);
-			long key = values[lookups.get(i).subject()];
-			values[i + 1] = -1L;
-			if (key < 0L) {
-				// An unbound subject turns a dependent OPTIONAL into an unpriced scan.
+			long run = view.find(values[lookups.get(i).subject()]);
+			if (run <= 0L && run != NativeAdjacency.NOT_FOUND) {
 				return false;
-			}
-			long run = view.find(key);
-			if (run == NativeAdjacency.NOT_FOUND) {
-				continue;
-			}
-			if (run <= 0L) {
-				return false;
-			}
-			long size = view.size(run);
-			if (size > LmdbNativeComposedKernelPartitions.graphBudget(workers)) {
-				return false;
-			}
-			for (long offset = 0; offset < size; offset++) {
-				if (view.contextAt(run, offset) == context) {
-					if (values[i + 1] >= 0L) {
-						return false;
-					}
-					values[i + 1] = view.neighborAt(run, offset);
-				}
 			}
 		}
 		return true;

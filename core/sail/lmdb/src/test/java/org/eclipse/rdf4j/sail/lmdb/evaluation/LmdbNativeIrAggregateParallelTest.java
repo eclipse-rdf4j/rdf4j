@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -23,6 +24,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Path;
@@ -750,6 +752,44 @@ class LmdbNativeIrAggregateParallelTest {
 		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_FOUND);
 		when(required.find(anyLong())).thenReturn(NativeAdjacency.NOT_COVERED, 1L);
 		assertThat(work.sample(row, 4)).isEmpty();
+	}
+
+	@Test
+	void graphWorkBoundsAdmissionWhenOptionalFanoutNeedsACompleteProof() throws IOException {
+		var vf = repository.getValueFactory();
+		IRI purchase = vf.createIRI(EX, "purchase");
+		IRI status = vf.createIRI(EX, "status");
+		var work = NativeGraphWork.of(new Graph(Var.of("archive"), new LeftJoin(
+				new StatementPattern(Var.of("award"), Var.of("p", purchase), Var.of("item")),
+				new StatementPattern(Var.of("award"), Var.of("q", status), Var.of("label")))));
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(source.idOf(purchase)).thenReturn(1L);
+		when(source.idOf(status)).thenReturn(2L);
+		long awards = 32_768L;
+		var required = domain(1, awards);
+		var optional = domain(1, awards);
+		for (var view : List.of(required, optional)) {
+			when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+			when(view.find(anyLong())).thenReturn(1L);
+			when(view.size(1L)).thenReturn(1L);
+			when(view.contextAt(1L, 0L)).thenReturn(3L);
+			when(view.neighborAt(1L, 0L)).thenReturn(4L);
+		}
+		when(required.quadCount()).thenReturn(awards);
+		when(optional.quadCount()).thenReturn(awards + 1);
+		when(optional.find(awards)).thenReturn(2L);
+		when(optional.size(2L)).thenReturn(2L);
+		when(optional.contextAt(2L, 0L)).thenReturn(3L);
+		when(optional.contextAt(2L, 1L)).thenReturn(3L);
+		when(probe.adjacency(1L, true)).thenReturn(required);
+		when(probe.adjacency(2L, true)).thenReturn(optional);
+		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
+
+		assertThat(work.sample(row, 4)).isEmpty();
+		verify(required, atMost(LmdbNativeParallelKernelRows.FILL_ROWS)).keyAt(anyLong());
+		verify(optional, atMost(LmdbNativeParallelKernelRows.FILL_ROWS)).keyAt(anyLong());
 	}
 
 	@Test

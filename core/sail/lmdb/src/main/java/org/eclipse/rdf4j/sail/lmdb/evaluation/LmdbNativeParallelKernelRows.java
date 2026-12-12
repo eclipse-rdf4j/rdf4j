@@ -119,11 +119,11 @@ final class LmdbNativeParallelKernelRows {
 	 * same independent partition as the opener. Quote with metadata only: views, range planning and worker setup remain
 	 * execution-time decisions.
 	 */
-	static double composedRootSpeedup(SlotPlan arg, RowState row, double estimatedRootRows, int workers,
+	static RootQuote composedRootQuote(SlotPlan arg, RowState row, double estimatedRootRows, int workers,
 			boolean interpreted) {
 		NativeLmdbQuerySource source = row.source;
 		if (source == null) {
-			return 1D;
+			return RootQuote.SERIAL;
 		}
 		var lowered = LmdbNativeKernelLowering.lowerRows(arg, row, null);
 		if (lowered != null && !interpreted && lowered.kernel.requirements.wildcardViews > 0
@@ -133,19 +133,21 @@ final class LmdbNativeParallelKernelRows {
 		if (lowered == null || !lowered.kernel.resumable
 				|| lowered.kernel.pipeline.getFirst() instanceof HashBuild) {
 			// The ordinary streaming quote cannot price the private build replay of a composed hash kernel.
-			return 1D;
+			return RootQuote.SERIAL;
 		}
 		var bindings = lowered.bindings;
 		if (!bindings.workerProducersBindable() || !LmdbNativeKernelPartitions.filterHooksForkable(bindings.filterHooks)
 				|| !LmdbNativeKernelPartitions.bindHooksForkable(bindings.bindHooks)
 				|| !LmdbNativeKernelPartitions.residualsForkable(bindings.residualFilters)) {
-			return 1D;
+			return RootQuote.SERIAL;
 		}
 		PartitionRoot root = PartitionRoot.find(lowered.kernel.pipeline);
 		if (arg instanceof NativeGraphPlan graph
 				&& LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings) >= 0) {
 			var shape = graph.parallelShape(row, workers, null);
-			return shape == null ? 1D : LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
+			return shape == null ? RootQuote.SERIAL
+					: new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(shape, workers),
+							LmdbNativeStaticPrior.parallelAdmission(shape));
 		}
 		double rootRows = estimatedRootRows;
 		if (root.adjacency >= 0) {
@@ -163,7 +165,7 @@ final class LmdbNativeParallelKernelRows {
 			}
 		} else if (root.wildcard >= 0) {
 			if (source.predicateDomainCardinality().orElse(workers) < workers) {
-				return 1D;
+				return RootQuote.SERIAL;
 			}
 		} else if (root.scan >= 0 && scanPartitionDecline(bindings, root.scan) == null) {
 			long[] quad = LmdbNativeKernelPartitions.rootScanQuad(
@@ -173,11 +175,17 @@ final class LmdbNativeParallelKernelRows {
 					target);
 			workers = (int) Math.min(workers, partitions.orElse(workers));
 		} else {
-			return 1D;
+			return RootQuote.SERIAL;
 		}
-		return workers < 2 || !Double.isFinite(rootRows) ? 1D
-				: LmdbNativeStaticPrior.parallelSpeedup(
-						new LmdbNativeStaticPrior.ParallelShape(true, rootRows, false, 1D, Double.NaN), workers);
+		if (workers < 2 || !Double.isFinite(rootRows)) {
+			return RootQuote.SERIAL;
+		}
+		var shape = new LmdbNativeStaticPrior.ParallelShape(true, rootRows, false, 1D, Double.NaN);
+		return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(shape, workers), LmdbNativeCostVector.zero());
+	}
+
+	record RootQuote(double speedup, LmdbNativeCostVector admission) {
+		private static final RootQuote SERIAL = new RootQuote(1D, LmdbNativeCostVector.zero());
 	}
 
 	private record PartitionRoot(int adjacency, int domain, int wildcard, int scan) {

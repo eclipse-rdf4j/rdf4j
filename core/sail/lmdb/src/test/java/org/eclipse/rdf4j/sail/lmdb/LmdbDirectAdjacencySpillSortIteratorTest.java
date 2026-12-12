@@ -78,6 +78,11 @@ class LmdbDirectAdjacencySpillSortIteratorTest {
 		assertSortAndCountRuns(4096, 2152, 24);
 	}
 
+	@Test
+	void finalMergeNeedsOnlyReaderWorkspace() throws IOException {
+		assertSortAndCountRuns(61, 1920, 2);
+	}
+
 	private static void assertSortAndCountRuns(int count, int available, int maxRunsAtEndOfInput) throws IOException {
 		var existing = sortFiles();
 		var filesAtEndOfInput = new AtomicInteger(-1);

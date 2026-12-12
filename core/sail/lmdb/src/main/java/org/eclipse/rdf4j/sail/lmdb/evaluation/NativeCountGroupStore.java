@@ -496,7 +496,7 @@ public final class NativeCountGroupStore implements AutoCloseable {
 		};
 		partials = new NativeSpillSort(recordWidth, recordWidth, keys, -1,
 				LmdbNativeAttemptMetrics.direct(), localBytes == Long.MAX_VALUE ? localBytes : runBudget,
-				this::checkCancelled, ioBytes, true, ledger, runBudget);
+				this::checkCancelled, ioBytes, true, ledger, runBudget, mergeWorkspaceBytes(ioBytes, recordWidth));
 		int outputWidth = 1 + groups + outputs;
 		if (!unorderedOutput)
 			ordered = new NativeSpillSort(outputWidth, outputWidth,
@@ -505,19 +505,19 @@ public final class NativeCountGroupStore implements AutoCloseable {
 						return Long.compare(a[ao], b[bo]);
 					}, -1,
 					LmdbNativeAttemptMetrics.direct(), localBytes == Long.MAX_VALUE ? localBytes : runBudget,
-					this::checkCancelled, ioBytes, true, ledger, runBudget);
+					this::checkCancelled, ioBytes, true, ledger, runBudget, mergeWorkspaceBytes(ioBytes, outputWidth));
 	}
 
 	private long spillWorkspaceBytes(long sorters, long runBudget) {
+		long maxWidth = Math.max(recordWidth, 1L + groups + outputs);
 		long overhead = ioBytes == DEFAULT_IO_BYTES
-				? sorters * (17L * ioBytes + 16L * (8L * recordWidth + 1024L)) + (128L << 10)
-				: sorters * mergeWorkspaceBytes(ioBytes, recordWidth) + 4096L;
+				? sorters * (mergeWorkspaceBytes(ioBytes, maxWidth) + 16L * 768L) + (128L << 10)
+				: sorters * mergeWorkspaceBytes(ioBytes, maxWidth) + 4096L;
 		return Math.addExact(overhead, Math.multiplyExact(sorters, runBudget));
 	}
 
 	static long mergeWorkspaceBytes(int ioBytes, long recordWidth) {
-		return (NativeSpillSort.MERGE_FAN_IN + 1L) * ioBytes
-				+ NativeSpillSort.MERGE_FAN_IN * (8L * recordWidth + 256L);
+		return NativeSpillSort.mergeWorkspaceBytes(NativeSpillSort.MERGE_FAN_IN, ioBytes, recordWidth, 1, true);
 	}
 
 	private void flushArena() throws IOException {

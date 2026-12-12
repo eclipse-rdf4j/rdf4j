@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.BindingSetQueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.InvocationOwner;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
@@ -46,6 +48,50 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeRestrictionReplayMemoryTest {
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void replayChargesSharedValuesOnceAcrossRowsAndGraphFrames(boolean suppliedGraph) {
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var memory = LmdbQueryMemoryManager.createForTesting(64L << 20, 64L << 20);
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try (var execution = new NativeExecutionContext()) {
+			var context = execution.genericContext(new QueryEvaluationContext.Minimal(null), null);
+			var assignment = new BindingSetAssignment();
+			assignment.setBindingNames(Set.of("x"));
+			var vf = SimpleValueFactory.getInstance();
+			var row = new QueryBindingSet();
+			Value shared;
+			if (suppliedGraph) {
+				shared = vf.createIRI("urn:graph:" + "g".repeat(262144));
+				GraphFrameBindings.supply(row, "x", shared);
+			} else {
+				shared = vf.createLiteral("v".repeat(262144));
+				row.setBinding("x", shared);
+			}
+			var input = Collections.<BindingSet>nCopies(1024, row);
+			var plan = RestrictionCompiler.replay("shared payload", assignment, context,
+					ignored -> new CloseableIteratorIteration<>(input.iterator()),
+					() -> {
+						throw new AssertionError("replay opened disk storage");
+					});
+			try (var invocation = plan.open(EmptyBindingSet.getInstance(), InvocationOwner.forExecution(context));
+					var rows = invocation.probe(plan.layout().unrestricted())) {
+				int count = 0;
+				while (rows.hasNext()) {
+					var replayed = rows.next();
+					assertThat(replayed.getValue("x")).isSameAs(shared);
+					assertThat(GraphFrameBindings.isSupplied(replayed, "x")).isEqualTo(suppliedGraph);
+					count++;
+				}
+				assertThat(count).isEqualTo(input.size());
+				assertThat(memory.peakUsedBytes()).isBetween(512L << 10, 2L << 20);
+			}
+			assertThat(memory.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

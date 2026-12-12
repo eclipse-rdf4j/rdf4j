@@ -3428,7 +3428,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup shared = csf
 					.sharedPartitionLookupIfPresent(basePredicateOrdinal, plane);
 			if (shared != null && shared.neighborsDecoded()) {
-				return new LmdbDecodedNativeAdjacency(csf, shared, base.keyDomain(basePredicateOrdinal, plane));
+				return new LmdbDecodedNativeAdjacency(csf, shared, base.keyDomain(basePredicateOrdinal, plane),
+						csf.quadCount(basePredicateOrdinal, plane));
 			}
 		}
 		return bindRetainedAdjacency(view, predicate, basePredicateOrdinal, bySubject, explicit);

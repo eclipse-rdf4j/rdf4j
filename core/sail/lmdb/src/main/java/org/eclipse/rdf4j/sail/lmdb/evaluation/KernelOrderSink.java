@@ -202,7 +202,7 @@ public final class KernelOrderSink implements AutoCloseable {
 		topMemory.release((long) old * Integer.BYTES);
 		spill = new NativeSpillSort(stride, stride, comparator, retain, LmdbNativeAttemptMetrics.direct(), maxBytes,
 				cancellation == null ? null : () -> KernelRuntime.checkCancelled(cancellation),
-				4096, true, topMemory, 0L, arena);
+				4096, true, topMemory, 0L, 0L, arena);
 	}
 
 	public void finish() {

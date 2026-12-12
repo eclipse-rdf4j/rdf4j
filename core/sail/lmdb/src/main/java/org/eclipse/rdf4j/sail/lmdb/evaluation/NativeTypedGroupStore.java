@@ -267,7 +267,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 
 	private NativeSpillSort sorter(int rowWidth, PackedRowComparator comparator, long runBytes) {
 		return new NativeSpillSort(rowWidth, rowWidth, comparator, -1, LmdbNativeAttemptMetrics.direct(), this.runBytes,
-				this::check, IO_BYTES, allowSpill, ledger, initialRunBytes(runBytes));
+				this::check, IO_BYTES, allowSpill, ledger, initialRunBytes(runBytes),
+				NativeCountGroupStore.mergeWorkspaceBytes(IO_BYTES, rowWidth));
 	}
 
 	void add(RowState row, long weight) {
