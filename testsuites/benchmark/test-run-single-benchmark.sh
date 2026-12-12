@@ -94,7 +94,7 @@ if [[ "${JFR_OUTPUT}" != *"-f 1"* ]]; then
         exit 1
 fi
 
-if [[ "${JFR_OUTPUT}" != *"-XX:StartFlightRecording=settings=profile\\,dumponexit=true"* ]]; then
+if [[ "${JFR_OUTPUT}" != *"-XX:StartFlightRecording:settings=profile\\,dumponexit=true"* ]]; then
         echo "Expected JFR run to enable JFR profiling" >&2
         exit 1
 fi
@@ -155,5 +155,51 @@ if [[ "${JMH_JFR_OUTPUT}" != *"-Drdf4j.benchmark.profiling=true"* ]]; then
         echo "Expected JMH JFR run to mark benchmark profiling mode" >&2
         exit 1
 fi
+
+# Supply two real JARs. The decoy contains the JMH class and a named-section
+# Main-Class attribute, but java -jar can only launch the second archive.
+fixture="$(mktemp -d)"
+trap 'rm -rf -- "$fixture"' EXIT
+mkdir -p "$fixture/scripts" "$fixture/module/target" "$fixture/bin" "$fixture/META-INF"
+cp "$SCRIPT" "$fixture/scripts/"
+cat > "$fixture/Main.java" <<'JAVA'
+package org.openjdk.jmh;
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("fixture benchmark launched");
+    }
+}
+JAVA
+javac -d "$fixture/classes" "$fixture/Main.java"
+write_jar() {
+    printf '%b' "$2" > "$fixture/META-INF/MANIFEST.MF"
+    jar --create --no-manifest --file "$fixture/module/target/$1" \
+        -C "$fixture" META-INF/MANIFEST.MF -C "$fixture/classes" .
+}
+write_jar a-benchmark.jar 'Manifest-Version: 1.0\r\n\r\nName: example\r\nMain-Class: org.openjdk.jmh.Main\r\n\r\n'
+write_jar b-benchmark.jar 'Manifest-Version: 1.0\r\nMain-Class: org.openjdk.jmh.\r\n Main\r\n\r\n'
+for tool in awk bash cat dirname find jar java mkdir mktemp rm sort tee; do
+    ln -s "$(command -v "$tool")" "$fixture/bin/$tool"
+done
+runner="$fixture/scripts/run-single-benchmark.sh"
+export RDF4J_BENCHMARK_PLAN_GUARD=false
+selection=(--no-build --module module --class Example --method selected --forks 0)
+for tool_path in "$fixture/bin" "$PATH"; do
+    if ! output="$(PATH="$tool_path" bash "$runner" "${selection[@]}" 2>&1)"; then
+        printf '%s\n' "$output" >&2
+        exit 1
+    fi
+    if [[ "$output" != *"b-benchmark.jar"* || "$output" != *"fixture benchmark launched"* ]]; then
+        printf 'Expected the executable benchmark JAR. Got %s\n' "$output" >&2
+        exit 1
+    fi
+done
+mv "$fixture/module/target/b-benchmark.jar" "$fixture/outside.jar"
+if output="$(bash "$runner" "${selection[@]}" 2>&1)" || [[ "$output" != *"$fixture/module/target"* || "$output" == *"Running benchmark with jar"* ]]; then
+    printf 'Expected archive selection to diagnose the missing executable. Got %s\n' "$output" >&2
+    exit 1
+fi
+output="$(bash "$runner" --no-build --module module --main-class org.openjdk.jmh.Main)"
+[[ "$output" == *"fixture benchmark launched"* ]]
 
 exit 0

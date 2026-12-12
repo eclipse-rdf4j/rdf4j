@@ -486,14 +486,35 @@ if [[ -z "${main_class}" ]]; then
         done
 fi
 
-is_jmh_jar() {
+read_manifest() (
         if command -v unzip >/dev/null 2>&1; then
-                unzip -p "$1" META-INF/MANIFEST.MF 2>/dev/null |
-                        awk '/^Main-Class: org[.]openjdk[.]jmh[.]Main[[:space:]]*$/ { found = 1 } END { exit !found }'
+                unzip -p "$1" META-INF/MANIFEST.MF 2>/dev/null
         else
-                jar tf "$1" 2>/dev/null |
-                        awk '$0 == "org/openjdk/jmh/Main.class" { found = 1 } END { exit !found }'
+                local directory
+                directory="$(mktemp -d)" || return 1
+                trap 'rm -rf -- "$directory"' EXIT
+                jar --extract --file "$1" --dir "$directory" META-INF/MANIFEST.MF 2>/dev/null || return 1
+                cat "$directory/META-INF/MANIFEST.MF" 2>/dev/null
         fi
+)
+
+is_jmh_jar() {
+        # Attributes can be folded over several lines. Only the main section supplies the entry point.
+        read_manifest "$1" | awk '
+                function attribute() {
+                        if (tolower(substr(line, 1, 12)) == "main-class: ") main = substr(line, 13)
+                }
+                !done {
+                        sub(/\r$/, "")
+                        if (/^ /) {
+                                line = line substr($0, 2)
+                        } else {
+                                attribute()
+                                line = $0
+                                if (line == "") done = 1
+                        }
+                }
+                END { attribute(); exit main != "org.openjdk.jmh.Main" }'
 }
 
 find_benchmark_jar() {
@@ -517,8 +538,12 @@ find_benchmark_jar() {
                                 return 0
                         fi
                 done
-                printf '%s\n' "${fallback:-${candidates[0]}}"
-                return 0
+                if [[ -n "${main_class}" || "${require_existing}" == "false" ]]; then
+                        printf '%s\n' "${fallback:-${candidates[0]}}"
+                        return 0
+                fi
+                echo "Error: No executable JMH benchmark jar in '${target_dir}'." >&2
+                return 1
         fi
 
         if [[ "${require_existing}" == "true" ]]; then
