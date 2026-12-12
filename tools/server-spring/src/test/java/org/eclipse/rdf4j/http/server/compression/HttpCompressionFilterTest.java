@@ -25,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -44,12 +45,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockFilterConfig;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.tukaani.xz.LZMA2Options;
 import org.tukaani.xz.XZOutputStream;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
@@ -464,37 +470,61 @@ class HttpCompressionFilterTest {
 
 	@ParameterizedTest
 	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
-	void finishesHttpJsonWhenTheResponseStreamCloses(boolean ask, boolean heartbeat) throws Exception {
+	void finishesHttpJsonBeforeLoggingCompletion(boolean ask, boolean heartbeat) throws Exception {
 		var request = new MockHttpServletRequest("POST", "/rdf4j-server/repositories/mem");
 		request.addHeader("Accept-Encoding", "gzip");
+		String query = ask ? "ASK {}" : "SELECT ?x WHERE {}";
+		request.setParameter("query", query);
+		String completionMessage = "Request for query " + query.hashCode() + " is finished";
 		var response = new MockHttpServletResponse();
-		new HttpCompressionFilter().doFilter(request, response, (servletRequest, servletResponse) -> {
-			var output = (HttpServletResponse) servletResponse;
-			var model = new HashMap<String, Object>();
-			model.put(QueryResultView.HEADERS_ONLY, false);
-			if (heartbeat) {
-				model.put(QueryResultView.RESPONSE_HEARTBEAT_KEY,
-						new QueryResponseHeartbeat(output.getOutputStream(), () -> {
-						}));
+		var view = ask ? BooleanQueryResultView.getInstance() : TupleQueryResultView.getInstance();
+		var logger = (Logger) LoggerFactory.getLogger(view.getClass());
+		var previousLevel = logger.getLevel();
+		var bytesAtLog = new AtomicReference<byte[]>();
+		var capture = new AppenderBase<ILoggingEvent>() {
+			@Override
+			protected void append(ILoggingEvent event) {
+				if (completionMessage.equals(event.getFormattedMessage())) {
+					bytesAtLog.set(response.getContentAsByteArray());
+				}
 			}
-			if (ask) {
-				model.put(QueryResultView.FACTORY_KEY, new SPARQLBooleanJSONWriterFactory());
-				model.put(QueryResultView.QUERY_RESULT_KEY, true);
-				BooleanQueryResultView.getInstance().render(model, request, output);
-			} else {
-				var names = List.of("x");
-				var row = new ListBindingSet(names, SimpleValueFactory.getInstance().createLiteral("café"));
-				model.put(QueryResultView.FACTORY_KEY, new SPARQLResultsJSONWriterFactory());
-				model.put(QueryResultView.QUERY_RESULT_KEY, new IteratingTupleQueryResult(names, List.of(row)));
-				TupleQueryResultView.getInstance().render(model, request, output);
-			}
-		});
+		};
+		capture.start();
+		logger.addAppender(capture);
+		logger.setLevel(Level.INFO);
+		try {
+			new HttpCompressionFilter().doFilter(request, response, (servletRequest, servletResponse) -> {
+				var output = (HttpServletResponse) servletResponse;
+				var model = new HashMap<String, Object>();
+				model.put(QueryResultView.HEADERS_ONLY, false);
+				if (heartbeat) {
+					model.put(QueryResultView.RESPONSE_HEARTBEAT_KEY,
+							new QueryResponseHeartbeat(output.getOutputStream(), () -> {
+							}));
+				}
+				if (ask) {
+					model.put(QueryResultView.FACTORY_KEY, new SPARQLBooleanJSONWriterFactory());
+					model.put(QueryResultView.QUERY_RESULT_KEY, true);
+				} else {
+					var names = List.of("x");
+					var row = new ListBindingSet(names, SimpleValueFactory.getInstance().createLiteral("café"));
+					model.put(QueryResultView.FACTORY_KEY, new SPARQLResultsJSONWriterFactory());
+					model.put(QueryResultView.QUERY_RESULT_KEY, new IteratingTupleQueryResult(names, List.of(row)));
+				}
+				view.render(model, request, output);
+			});
+		} finally {
+			logger.detachAppender(capture);
+			logger.setLevel(previousLevel);
+			capture.stop();
+		}
 
 		String expected = ask ? "{\"head\":{},\"boolean\":true}"
 				: "{\"head\":{\"vars\":[\"x\"]},\"results\":{\"bindings\":[{\"x\":{\"type\":\"literal\",\"value\":\"café\"}}]}}";
 		assertThat(response.getHeader("Content-Encoding")).isEqualTo("gzip");
 		assertThat(gunzip(response.getContentAsByteArray())).isEqualTo(expected);
 		assertThat(response.getContentAsByteArray()).isEqualTo(fastGzip(expected.getBytes(StandardCharsets.UTF_8), 0));
+		assertThat(bytesAtLog.get()).isEqualTo(response.getContentAsByteArray());
 	}
 
 	@Test

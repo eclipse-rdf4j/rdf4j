@@ -142,6 +142,7 @@ public class TupleQueryResultView extends QueryResultView {
 						reportingStarted = true;
 						ParallelJsonTupleResult.report(resultToReport, qrWriter);
 						heartbeat.complete();
+						heartbeat.close();
 					} catch (QueryInterruptedException e) {
 						handleHeartbeatFailure(model, response, e, "Query evaluation took too long");
 					} catch (QueryEvaluationException e) {

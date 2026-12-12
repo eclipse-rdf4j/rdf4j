@@ -91,6 +91,7 @@ public class BooleanQueryResultView extends QueryResultView {
 					boolean value = (Boolean) model.get(QUERY_RESULT_KEY);
 					qrWriter.handleBoolean(value);
 					heartbeat.complete();
+					heartbeat.close();
 				} catch (QueryResultHandlerException e) {
 					stopResponseHeartbeat(model);
 					if (responseWasCommitted(model, response) || isExplicitlyCancelled(model)) {
