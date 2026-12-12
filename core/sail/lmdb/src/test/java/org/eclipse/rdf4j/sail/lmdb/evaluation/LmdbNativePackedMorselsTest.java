@@ -325,6 +325,74 @@ class LmdbNativePackedMorselsTest {
 				"divide the five distinct object keys while retaining their weights, got " + partitions + " morsels");
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "?s", "?value", "*" })
+	void assuredCountsQuoteTheCompactRoot(String count) {
+		long predicate = 1L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(predicate, 1D, 1_000_000L)
+				.predicateByObject(predicate, 200_000D, 5L)
+				.adjacencyServed(true);
+		var input = LmdbNativeFactorizedQuoteTest.edge(0, predicate, 1, 1_000_000D);
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		var specs = new AggregateSpec[] { switch (count) {
+		case "?s" -> AggregateSpec.slot("n", 0, false, AggKind.COUNT);
+		case "?value" -> AggregateSpec.slot("n", 1, false, AggKind.COUNT);
+		default -> AggregateSpec.star("n", new int[] { 0, 1 });
+		} };
+		try (var capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, new int[0], specs)) {
+			assertNotNull(capacity);
+			assertEquals(5D, capacity.roots(), "COUNT(" + count + ") can use the weighted object keys");
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "?s", "?value", "*" })
+	void assuredCountsPartitionTheCompactRoots(String count) {
+		long runs = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag("SELECT (COUNT(" + count + ") AS ?n) "
+				+ "WHERE { { ?s ex:p ?value } UNION { ?s ex:p ?value } }",
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > runs);
+		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
+		assertTrue(partitions >= 2 && partitions <= 10,
+				"partition the five weighted object keys in each UNION arm, got " + partitions + " morsels");
+	}
+
+	@Test
+	void boundOptionalQuoteUsesWeightedCountsOnlyForAssuredArguments() {
+		long leftPredicate = 1L;
+		long rightPredicate = 2L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(101_000L)
+				.predicate(leftPredicate, 1D, 1_000L)
+				.predicate(rightPredicate, 100D, 1_000L)
+				.adjacencyServed(true);
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		var optional = new LeftJoinPlan(
+				LmdbNativeFactorizedQuoteTest.edge(0, leftPredicate, 1, 1_000D),
+				LmdbNativeFactorizedQuoteTest.edge(0, rightPredicate, 2, 100_000D), null, false, null);
+		int[] groups = {};
+		var wildcard = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, groups,
+				new AggregateSpec[] { AggregateSpec.star("n") }).streaming();
+		var assured = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, groups,
+				new AggregateSpec[] { AggregateSpec.slot("n", 0, false, AggKind.COUNT) }).streaming();
+		var nullable = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, groups,
+				new AggregateSpec[] { AggregateSpec.slot("n", 2, false, AggKind.COUNT) }).streaming();
+		var distinct = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, groups,
+				new AggregateSpec[] { AggregateSpec.slot("n", 0, true, AggKind.COUNT) }).streaming();
+		for (var feature : List.of(LmdbNativeCostVector.Feature.GROUP_UPDATE,
+				LmdbNativeCostVector.Feature.DECODED_ROW)) {
+			double weightedWork = wildcard.expected(feature);
+			assertEquals(1_000D, weightedWork);
+			assertTrue(nullable.expected(feature) > weightedWork, "nullable COUNT still needs its argument");
+			assertTrue(distinct.expected(feature) > weightedWork, "DISTINCT COUNT still needs its argument");
+			assertEquals(weightedWork, assured.expected(feature), "assured COUNT must match COUNT(*) for " + feature);
+		}
+	}
+
 	@Test
 	void weightedUnionArmsKeepTheirOwnCompactRoots() {
 		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:p ?value } UNION { ?s ex:q ?value } "

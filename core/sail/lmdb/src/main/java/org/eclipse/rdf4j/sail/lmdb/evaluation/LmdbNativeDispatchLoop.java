@@ -562,20 +562,14 @@ final class LmdbNativeDispatchLoop<C, T> {
 				}
 				if (value != null) {
 					int winner = ranking.winner();
-					LmdbNativeCandidate<T> observed = chosen;
 					double expected = ranking.expectedNanos()[winner];
-					double quoted = ranking.quotedExpectedNanos()[winner];
 					String route = chosen.id();
-					if (serving != null && serving.route != null) {
+					boolean compilerFallback = serving != null && serving.route != null;
+					if (compilerFallback) {
 						route = serving.route;
-						observed = admitted.candidates.stream()
-								.filter(candidate -> candidate.id().equals(serving.route))
-								.findFirst()
-								.orElse(null);
-						// A hidden or specialized interpreter can serve without an independent quote.
-						// In that case there is no calibrated candidate to credit.
-						quoted = observed == null ? Double.NaN : prior.expected(consumedQuote(observed));
-						expected = quoted;
+						// The independent interpreter quote may use a different producer or worker group.
+						// The fallback opener does not report a quote for the execution it bound.
+						expected = Double.NaN;
 						logSelected(explainTarget, decisionId, label, route, "compiler fallback", serving.reason);
 						NativeStrategyDecisionEvent.recordKernelFallback(decisionId, chosen.id(), route,
 								serving.reason);
@@ -591,7 +585,8 @@ final class LmdbNativeDispatchLoop<C, T> {
 							listener.selected(explainTarget, label, route, record);
 						}
 						return new Selection<>(value, route, expected, record,
-								observed == null ? null : observation(observed, quoted, openStarted));
+								compilerFallback ? null
+										: observation(chosen, ranking.quotedExpectedNanos()[winner], openStarted));
 					} catch (RuntimeException | Error failure) {
 						// The result has not been handed to the caller if cleanup or observation fails.
 						if (value instanceof AutoCloseable resource) {

@@ -116,11 +116,12 @@ final class LmdbNativePackedMorsels {
 	}
 
 	static Capacity quoteCapacity(SlotPlan plan, RowState row, int[] groups, AggregateSpec[] aggregates) {
-		long sharedBytes = usesOrderedAggregateStore(groups, aggregates)
-				? NativeTypedGroupStore.startupBytes(groups, aggregates, row)
+		AggregateSpec[] effective = LmdbNativeFactorAlgebra.normalizeWeightedCounts(plan, aggregates);
+		long sharedBytes = usesOrderedAggregateStore(groups, effective)
+				? NativeTypedGroupStore.startupBytes(groups, effective, row)
 				: 0L;
-		return quoteCapacity(plan, row, AggregateFootprint.forPlan(row, groups, aggregates), sharedBytes,
-				LmdbNativeFactorAlgebra.weightedAggregateReads(groups, aggregates));
+		return quoteCapacity(plan, row, AggregateFootprint.forPlan(row, groups, effective), sharedBytes,
+				LmdbNativeFactorAlgebra.weightedAggregateReads(groups, effective));
 	}
 
 	private static Capacity quoteCapacity(SlotPlan plan, RowState row, AggregateFootprint footprint,
@@ -783,26 +784,18 @@ final class LmdbNativePackedMorsels {
 		AggregateProgram(SlotPlan input, int[] groupSlots, AggregateSpec[] aggregates, NativeGroupIteration owner,
 				RowState row) {
 			this.groups = groupSlots.clone();
-			this.specs = aggregates.clone();
-			this.rootReads = LmdbNativeFactorAlgebra.weightedAggregateReads(groupSlots, aggregates);
+			AggregateSpec[] effective = LmdbNativeFactorAlgebra.normalizeWeightedCounts(input, aggregates);
+			this.specs = effective == aggregates ? aggregates.clone() : effective;
+			this.rootReads = LmdbNativeFactorAlgebra.weightedAggregateReads(groups, specs);
 			this.strict = owner.strictCompare;
 			this.owner = owner;
-			this.bounded = usesOrderedAggregateStore(groups, aggregates);
-			this.compactCount = usesCompactCountExchange(row, groups, aggregates);
-			this.ordered = Arrays.stream(aggregates)
+			this.bounded = usesOrderedAggregateStore(groups, specs);
+			this.compactCount = usesCompactCountExchange(row, groups, specs);
+			this.ordered = Arrays.stream(specs)
 					.anyMatch(spec -> spec.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.ORDERED_CONCAT);
-			this.scalarReplay = Arrays.stream(aggregates)
+			this.scalarReplay = Arrays.stream(specs)
 					.anyMatch(spec -> spec.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.ORDERED_CONCAT
 							&& !spec.distinct);
-			long assured = SlotPlan.assuredMask(input);
-			for (int i = 0; i < specs.length; i++) {
-				AggregateSpec spec = specs[i];
-				if (!spec.distinct && spec.kind == AggKind.COUNT
-						&& (spec.slot >= 0 && (assured & (1L << spec.slot)) != 0L
-								|| spec.isWildcardCount() && spec.rowSlots != null && spec.rowSlots.length != 0
-										&& spec.rowInputMask(assured) == 0L))
-					specs[i] = AggregateSpec.star(spec.name);
-			}
 			exchange = bounded ? new NativeReducerExchange(groups, specs) : null;
 			membership = AggregateDistinctChannels.allHash(specs);
 			marginal = !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
