@@ -1,0 +1,27 @@
+{
+  "formatVersion": 1,
+  "buildAndPlaneSamples": 15,
+  "sharedPressureObservations": 0,
+  "slowWorkSpans": 41,
+  "missingPressureReferences": 0,
+  "ambiguousPressureKeys": 0,
+  "ambiguousPressureReferences": 0,
+  "unavailableCountObservations": 0,
+  "staleCountWindows": 0,
+  "unknownCountFreshnessWindows": 0,
+  "outOfOrderCountObservations": 0,
+  "counterResets": 0,
+  "countWindowsAcrossGaps": 0,
+  "sourceStatuses": {
+  },
+  "interpretation": [
+    "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+    "Build and plane counts are alternative views, never additive.",
+    "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+    "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+    "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+    "Stale or unknown-age counts require a fresh baseline before rates resume; baseline/reset/unlimited/unavailable metrics stay blank.",
+    "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+    "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+  ]
+}

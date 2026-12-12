@@ -1,0 +1,2395 @@
+{
+  "capabilitiesObserved": {
+    "ancestorVisibility": "UNKNOWN",
+    "cgroupMemoryPsiRefaultReclaimAndLimitsAvailable": false,
+    "cgroupMetricCellsByState": {
+      "UNAVAILABLE": 5994
+    },
+    "cgroupResolutionStatusCounts": {
+      "UNSUPPORTED": 333
+    },
+    "effectiveMemoryHeadroomBytes": null,
+    "hostOrParentMetricsSubstituted": false,
+    "pagingCausalityEstablished": false,
+    "processIoSource": "/proc/self/io:read_bytes",
+    "processIoStatusCounts": {
+      "OK": 333
+    },
+    "processReadBytesMetricStates": {
+      "BASELINE": 10,
+      "VALID": 323
+    },
+    "successfulCgroupMetricAcquisitionExercised": false,
+    "successfulCgroupMetricAcquisitionOverheadMeasured": false
+  },
+  "code": {
+    "baselineRevision": "68799c9526893999a6b97cd6bbd8477039ed4da8",
+    "compiledProvenanceExact": {
+      "allProductionClassModificationTimesPrecedeInitialSettingsFile": true,
+      "capturedAfterAllMeasurements": true,
+      "initialSettingsModificationUnixNanos": 1797066071898845039,
+      "method": "SHA-256 over sorted UTF-8 relative class path, NUL byte, and SHA-256 class-content bytes; directories fingerprinted separately",
+      "trees": {
+        "baseline": {
+          "classpathSha256": "36bfcf415521a9f72f044a05f30f918e796e3d39f8e8558820ebb3da334a4454",
+          "harnessClassTreeSha256": "cac69ddc12f752b446d1bcc40a208bde4ab9af7532d34f183d5669395b9ee621",
+          "latestClassModificationUnixNanos": 1797061918977512118,
+          "productionClassCount": 2911,
+          "productionClassDirectory": "/workspace/scratch/fabc982db7ca/rdf4j-baseline/core/sail/lmdb/target/classes",
+          "productionClassTreeSha256": "7ca47bb8b5550917951fe034dfcd490750a25d474c5edcb4040bf8588738c3b9"
+        },
+        "current": {
+          "classpathSha256": "7dcf93273421bdb70a2b2bd23dc938c9830f97b1e819da44f67b3f5d6c9a418f",
+          "harnessClassTreeSha256": "22012b37bab5dad100b0c19ba18cc57bbaae9323eb305e47995229a604c08889",
+          "latestClassModificationUnixNanos": 1797065581514774208,
+          "productionClassCount": 2947,
+          "productionClassDirectory": "/workspace/scratch/fabc982db7ca/rdf4j/core/sail/lmdb/target/classes",
+          "productionClassTreeSha256": "55331e7c1c5da26d007edbdabf0b0e139c994b7307903959a5cf5e4f652b041a"
+        }
+      }
+    },
+    "compiledProvenanceQualification": "The provided class-tree fingerprints were captured after all measurements, with production class modification times preceding the initial settings file. This is post-measurement provenance, not a continuous integrity attestation.",
+    "measuredProductionRevision": "5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf",
+    "protocolAndFollowupControllerRevision": "32ab65a5b5ee8180a2d8ca8f97a3a4bf7a1e468e",
+    "repository": "HASMAC-AS/rdf4j",
+    "revisionMeaning": "Measured production remains fixed at 5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf. The later protocol/controller commit does not relabel that code. No final delivery commit is inferred.",
+    "sourceIdentities": {
+      "commonHarness": {
+        "repositoryRelativePath": "core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAdjacencyObservabilityBenchmark.java",
+        "sha256": "fc61edd3e5e8912c9861091510fe62f66e97f900fcb481657ffc70ae9f33ceb6"
+      },
+      "comparisonController": {
+        "repositoryRelativePath": "scripts/run-adjacency-observability-comparison.py",
+        "sha256": "884c759480dfc815a65ba17291f09859123eb12067cdcec7c019cec8e06aaf0d"
+      },
+      "decoder": {
+        "repositoryRelativePath": "scripts/AdjacencyBuildJfr.java",
+        "sha256": "e8135a7ca9966f744813054c656b7845d03024d841edfc9f996dd2348262e841"
+      },
+      "followupController": {
+        "repositoryRelativePath": "scripts/run-adjacency-observability-disabled-followup.py",
+        "sha256": "8fec1f72ba86dce1d4d8af028e73b1cb789d53a6a1a675a2539e59baa77613ad"
+      },
+      "observedAdapter": {
+        "repositoryRelativePath": "core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAdjacencyObservedBuildBenchmark.java",
+        "sha256": "7a95ea7ddf69ea50c0b6c518fdf0fab223b712146c428ee7dd1a15e930d50b41"
+      }
+    }
+  },
+  "dataset": {
+    "cacheCondition": "Reused fixture and one real construction warmup per JVM; no OS cache eviction or complete-residency claim.",
+    "canonicalHashMeaning": "Every primary plane/predicate/row and ordered neighbor/context pair, plus every supported projection row/membership, independently of physical page addresses.",
+    "canonicalHashVersion": 2,
+    "canonicalOutputSha256": "560d38eec9d16aff7eda6603ed6a07dd8f25ecdfcd174a51698d331be5410388",
+    "coverage": "full",
+    "distribution": "uniqueRows",
+    "explicitStatements": 65624960,
+    "filesystemMetadataExact": {
+      "after": {
+        "data.mdb": {
+          "changedTimeUnixNanos": 1797064429823418030,
+          "device": 65040,
+          "filesystemAllocatedBytes": 5889363968,
+          "inode": 395591,
+          "logicalBytes": 5889359872,
+          "modifiedTimeUnixNanos": 1797064429823418030
+        },
+        "lock.mdb": {
+          "changedTimeUnixNanos": 1797070746325664378,
+          "device": 65040,
+          "filesystemAllocatedBytes": 4096,
+          "inode": 395590,
+          "logicalBytes": 16512,
+          "modifiedTimeUnixNanos": 1797070746325664378
+        },
+        "observability-fixture.properties": {
+          "changedTimeUnixNanos": 1797064429847418433,
+          "device": 65040,
+          "filesystemAllocatedBytes": 4096,
+          "inode": 394414,
+          "logicalBytes": 263,
+          "modifiedTimeUnixNanos": 1797064429847418433
+        }
+      },
+      "before": {
+        "data.mdb": {
+          "changedTimeUnixNanos": 1797064429823418030,
+          "device": 65040,
+          "filesystemAllocatedBytes": 5889363968,
+          "inode": 395591,
+          "logicalBytes": 5889359872,
+          "modifiedTimeUnixNanos": 1797064429823418030
+        },
+        "lock.mdb": {
+          "changedTimeUnixNanos": 1797070592503087626,
+          "device": 65040,
+          "filesystemAllocatedBytes": 4096,
+          "inode": 395590,
+          "logicalBytes": 16512,
+          "modifiedTimeUnixNanos": 1797070592503087626
+        },
+        "observability-fixture.properties": {
+          "changedTimeUnixNanos": 1797064429847418433,
+          "device": 65040,
+          "filesystemAllocatedBytes": 4096,
+          "inode": 394414,
+          "logicalBytes": 263,
+          "modifiedTimeUnixNanos": 1797064429847418433
+        }
+      },
+      "dataFileMetadataUnchanged": true,
+      "fixtureDirectory": "/workspace/scratch/fabc982db7ca/benchmark-fixture-75m-unique",
+      "lockFileNote": "Normal read-only LMDB reader registration may update lock.mdb bookkeeping.",
+      "method": "Path.stat only; file contents were not read for filesystem metadata"
+    },
+    "fixtureDirectoryAtCapture": "/workspace/scratch/fabc982db7ca/benchmark-fixture-75m-unique",
+    "fixtureManifestSha256": "c31c4813214ae55926f62f2d8e38dbe099190020fad5544f27136961395e723e",
+    "fixtureManifestTextExact": "#Deterministic adjacency construction fixture; loading is outside timed arms\n#Sat Dec 12 09:33:49 CET 2026\ndistribution=uniqueRows\nfixtureVersion=1\nindexes=spoc,posc\ninputSha256=3627115bf38f64cc19cafc56afda2e9d95b69f78e7c7b6176dc3b1969ee85880\nstatements=75000000\n",
+    "fixtureVersion": 1,
+    "indexes": [
+      "spoc",
+      "posc"
+    ],
+    "inferredStatements": 9375040,
+    "inputHashMeaning": "SHA-256 over generated subject/predicate/object/context/explicit marker as little-endian longs in load order; not a data.mdb byte hash.",
+    "inputSha256": "3627115bf38f64cc19cafc56afda2e9d95b69f78e7c7b6176dc3b1969ee85880",
+    "inputStatements": 75000000,
+    "nativeDatabaseStatisticsExact": {
+      "allFourNamedTreesBytes": 5888450560,
+      "environmentLastCommittedTransactionId": 302,
+      "environmentLastPageNumber": 1437831,
+      "fixtureDirectory": "/workspace/scratch/fabc982db7ca/benchmark-fixture-75m-unique",
+      "logicalIndexes": {
+        "posc": {
+          "entries": 75000000,
+          "liveTreeBytes": 3863822336
+        },
+        "spoc": {
+          "entries": 75000000,
+          "liveTreeBytes": 2024628224
+        }
+      },
+      "mapCapacityBytes": 9600000000,
+      "method": "LMDB read-only metadata; four existing named DBIs; no triple traversal",
+      "namedDatabases": [
+        {
+          "branchPages": 2871,
+          "entries": 65624960,
+          "explicit": true,
+          "leafPages": 429634,
+          "liveTreeBytes": 1771540480,
+          "liveTreePages": 432505,
+          "logicalIndex": "spoc",
+          "name": "spocspoc",
+          "overflowPages": 0,
+          "pageSizeBytes": 4096,
+          "treeDepth": 4
+        },
+        {
+          "branchPages": 412,
+          "entries": 9375040,
+          "explicit": false,
+          "leafPages": 61377,
+          "liveTreeBytes": 253087744,
+          "liveTreePages": 61789,
+          "logicalIndex": "spoc",
+          "name": "spocspoc-inf",
+          "overflowPages": 0,
+          "pageSizeBytes": 4096,
+          "treeDepth": 4
+        },
+        {
+          "branchPages": 10414,
+          "entries": 65624960,
+          "explicit": true,
+          "leafPages": 814991,
+          "liveTreeBytes": 3380858880,
+          "liveTreePages": 825405,
+          "logicalIndex": "posc",
+          "name": "poscposc",
+          "overflowPages": 0,
+          "pageSizeBytes": 4096,
+          "treeDepth": 4
+        },
+        {
+          "branchPages": 1488,
+          "entries": 9375040,
+          "explicit": false,
+          "leafPages": 116423,
+          "liveTreeBytes": 482963456,
+          "liveTreePages": 117911,
+          "logicalIndex": "posc",
+          "name": "poscposc-inf",
+          "overflowPages": 0,
+          "pageSizeBytes": 4096,
+          "treeDepth": 4
+        }
+      ],
+      "nativeReadTransactionId": 302,
+      "observedAtUtc": "2026-12-12T10:19:06.332497488Z",
+      "schemaVersion": 1,
+      "scope": "Live named-tree pages exclude free pages, the main catalog and other metadata; they are not a complete physical partition of data.mdb. Map capacity is distinct from file size and filesystem allocated bytes."
+    },
+    "nativeTransactionIdMeaning": "The LMDB metadata transaction ID is distinct from the adjacency data snapshot revision; neither is substituted for the other.",
+    "projection": "ALL_PLANES",
+    "statisticsCaptureProvenanceExact": {
+      "captureScriptSha256": "7ca2b9a6b7d8e1de3129d249d79c8f8f0ce44cbf7f7bb55959248f1710afa64e",
+      "classpathFileSha256": "7dcf93273421bdb70a2b2bd23dc938c9830f97b1e819da44f67b3f5d6c9a418f",
+      "commandFile": "/workspace/scratch/fabc982db7ca/observability-evidence/fixture-statistics-command.json",
+      "elapsedSeconds": 1.1769785449996562,
+      "failure": null,
+      "helper": "/workspace/scratch/fabc982db7ca/observability-evidence/AdjacencyFixtureStats.java",
+      "helperSha256": "80c9cd1acc41ba5e085c56b708e1663894b45f10e1503855bf175ce454c4b538",
+      "returnCode": 0,
+      "startedAtUtc": "2026-12-12T10:19:05.218774+00:00",
+      "timeoutSeconds": 20,
+      "workingDirectory": "/workspace/scratch/fabc982db7ca/rdf4j"
+    },
+    "statisticsVerificationExact": {
+      "dataFileMetadataUnchanged": true,
+      "entryCountsVerified": true,
+      "expectedExplicitEntriesPerIndex": 65624960,
+      "expectedInferredEntriesPerIndex": 9375040,
+      "expectedTotalEntriesPerIndex": 75000000,
+      "liveTreeByteArithmeticVerified": true,
+      "nativeJsonSha256": "0fc00957f6dae37b1ee1102b8272cb7c0d57509f140516d3420c5371bc307a71"
+    }
+  },
+  "formatVersion": 1,
+  "limitations": [
+    "All cgroup resolution observations are UNSUPPORTED. Cgroup memory, refaults, faults, reclaim, PSI, limits, and memory events are unavailable; no host or parent values were substituted.",
+    "The pressure/all overhead measurements exercise process I/O acquisition and unsuccessful cgroup resolution, not successful cgroup metric acquisition. Performance conclusions apply to this capability set.",
+    "Process read_bytes deltas describe shared process storage I/O over their sampled intervals. Their median is zero, but positive deltas occur; these observations neither attribute I/O to a build nor prove absent cache churn or memory pressure.",
+    "Resource observations have independent acquisition windows. Joins preserve those windows and can refer to observations later than a delayed plane-end count snapshot; no equality of count and pressure windows is assumed.",
+    "Every custom ID is interpreted inside its recording/runtime. Numeric identities are never merged across JVM captures.",
+    "The ten custom-sampled benchmark builds end at a private candidate, CANCELLED/BENCHMARK_PRIVATE_CANDIDATE. Actual store publication is covered by the separate store-publication fixture.",
+    "Slow spans are inclusive and can overlap. No sum of their durations is presented as CPU or exclusive worker time.",
+    "The four named environment/property/process/launch snapshot event types were checked by event counts only; no JFR payload dump was produced.",
+    "This is one warmed synthetic 75-million-statement raw-ID fixture, one reader and all-plane projection; wider workloads and cold/pressured cases are not bounded.",
+    "This fixed follow-up was selected after the initial inconclusive result. Its five pairs were predeclared before follow-up data. The pooled nominal interval is descriptive under the paired log-ratio model, not an unconditional sequential confidence guarantee.",
+    "The unexplained slower first original control remains included; no result was excluded.",
+    "No retained telemetry byte peak was measured; modeled adjacency charges and cumulative allocation must not be substituted for it."
+  ],
+  "memoryInterpretation": {
+    "accountFields": "finalAccountBytes, peakAccountBytes and scratchPeakAccountBytes are modeled adjacency-budget charges, not retained telemetry heap.",
+    "allocationFields": "mainThreadAllocatedBytes and totalThreadAllocatedBytes are cumulative Java allocation deltas bracketing construction, not retained heap. Total includes worker/observer/other Java threads; warmup initialization is excluded.",
+    "boundExclusions": [
+      "JVM/JFR/logging buffers and metadata",
+      "thread stacks",
+      "GC-delayed garbage",
+      "registry backing capacity retained from historical concurrency"
+    ],
+    "oneBuildOneReaderSourceDerivedCapacity": {
+      "attemptContexts": 1,
+      "countLongCellsPerSlot": 4,
+      "currentEpochCells": 1,
+      "lifecycleSlots": 1,
+      "liveRegistryEntries": 1,
+      "maximumSnapshotAttemptsPerInspectedSlot": 3,
+      "milestoneCategoryLongCells": 13,
+      "observationReferenceCells": 14,
+      "observationReferencesMayAlias": true,
+      "pendingMemoryMilestones": 1,
+      "planeSummaries": 4,
+      "pressureBaselineLongCellsPerScope": 19,
+      "readerSlots": 1,
+      "residenceLongCellsPerSlot": 20,
+      "sharedPressureScopes": 2
+    },
+    "primaryCsfFields": "nativeBytes and modeledJavaBytes describe the primary CSF object.",
+    "recordingBytes": "File size, not recorder buffer/native memory.",
+    "retainedStateBound": "O(sum over active attempts of (admitted workers + 1) times four planes), with fixed bucket/category/pressure dimensions and no retained per-range or per-statement history.",
+    "retainedTelemetryBytePeak": null,
+    "retainedTelemetryBytePeakMeasured": false
+  },
+  "platform": {
+    "dedicatedCgroupBeforeWarmupEstablished": false,
+    "exclusiveHostOwnershipEstablished": false,
+    "javaRuntimeVersion": "25.0.5+8-LTS",
+    "jvmArguments": [
+      "-Xms1g",
+      "-Xmx2g",
+      "-XX:ActiveProcessorCount=2",
+      "--enable-native-access=ALL-UNNAMED"
+    ],
+    "kernel": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "maxHeapBytes": 2147483648,
+    "physicalCpuPinEstablished": false,
+    "physicalStorageTopology": null,
+    "reportedProcessors": 2,
+    "storageQualification": "Actual filesystem device/inode/file allocation and LMDB tree/map statistics are recorded below. Physical backing-device topology was not established."
+  },
+  "protocol": {
+    "additionalDisabledPairs": 5,
+    "exclusions": [],
+    "followupOrder": [
+      [
+        "original-disabled",
+        "disabled"
+      ],
+      [
+        "disabled",
+        "original-disabled"
+      ],
+      [
+        "original-disabled",
+        "disabled"
+      ],
+      [
+        "disabled",
+        "original-disabled"
+      ],
+      [
+        "original-disabled",
+        "disabled"
+      ]
+    ],
+    "followupSelection": "This fixed follow-up was selected after the initial inconclusive result. Its five pairs were predeclared before follow-up data. The pooled nominal interval is descriptive under the paired log-ratio model, not an unconditional sequential confidence guarantee.",
+    "followupTimedRuns": 10,
+    "initialPairedBlocks": 5,
+    "initialSettingsExact": {
+      "adapterSourceSha256": "7a95ea7ddf69ea50c0b6c518fdf0fab223b712146c428ee7dd1a15e930d50b41",
+      "allocationMeaning": "ThreadMXBean current and JVM total thread-allocated byte deltas",
+      "baseline_classpath_file": "../baseline-classpath.txt",
+      "baseline_revision": "68799c9526893999a6b97cd6bbd8477039ed4da8",
+      "budget": 4294967296,
+      "cacheMethod": "one real construction in the same JVM; no OS cache eviction or residency claim",
+      "controlMeaning": "control uses current production with INFO and ordinary JFR; custom events off",
+      "current_classpath_file": "../current-classpath.txt",
+      "current_revision": "5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf",
+      "distribution": "uniqueRows",
+      "driverSha256": "884c759480dfc815a65ba17291f09859123eb12067cdcec7c019cec8e06aaf0d",
+      "eventGateValidation": "reject disabled custom events; require samples when enabled; require pressure/slow events for applicable timed arms of at least 30 seconds",
+      "fixture": "/workspace/scratch/fabc982db7ca/benchmark-fixture-75m-unique",
+      "fixtureManifest": "#Deterministic adjacency construction fixture; loading is outside timed arms\n#Sat Dec 12 09:33:49 CET 2026\ndistribution=uniqueRows\nfixtureVersion=1\nindexes=spoc,posc\ninputSha256=3627115bf38f64cc19cafc56afda2e9d95b69f78e7c7b6176dc3b1969ee85880\nstatements=75000000\n",
+      "fixtureManifestSha256": "c31c4813214ae55926f62f2d8e38dbe099190020fad5544f27136961395e723e",
+      "harnessSourceSha256": "fc61edd3e5e8912c9861091510fe62f66e97f900fcb481657ffc70ae9f33ceb6",
+      "indexes": "spoc,posc",
+      "java": "/workspace/scratch/d0a0e51b9386/toolchain/jdk-25.0.5+8/bin/java",
+      "kernel": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "logging": "INFO enabled in info/control/sample/pressure/all, disabled in both disabled arms",
+      "minimum_seconds": 30.0,
+      "order": [
+        [
+          "original-disabled",
+          "disabled",
+          "info",
+          "control",
+          "sample",
+          "pressure",
+          "all"
+        ],
+        [
+          "control",
+          "all",
+          "pressure",
+          "sample",
+          "original-disabled",
+          "info",
+          "disabled"
+        ],
+        [
+          "info",
+          "original-disabled",
+          "disabled",
+          "pressure",
+          "all",
+          "control",
+          "sample"
+        ],
+        [
+          "pressure",
+          "sample",
+          "control",
+          "all",
+          "info",
+          "disabled",
+          "original-disabled"
+        ],
+        [
+          "disabled",
+          "info",
+          "original-disabled",
+          "control",
+          "sample",
+          "pressure",
+          "all"
+        ]
+      ],
+      "ordinaryRecording": "JDK default minus environment/property/process/launch snapshots; identical for control/sample/pressure/all",
+      "output": "/workspace/scratch/fabc982db7ca/benchmark-acceptance",
+      "processors": 2,
+      "projection": "all",
+      "rounds": 5,
+      "schemaVersion": 1,
+      "statements": 75000000,
+      "timeout_seconds": 300,
+      "warmupBuildsPerArm": 1,
+      "workers": 1,
+      "xms": "1g",
+      "xmx": "2g"
+    },
+    "initialTimedRuns": 35,
+    "minimumTimedArmNanos": 30000000000,
+    "notExercisedByMeasuredPath": [
+      "applier admission and completion handoffs",
+      "concurrent commit replay",
+      "actual store publication"
+    ],
+    "outsideTiming": [
+      "JVM startup",
+      "fixture loading",
+      "one real same-JVM warmup",
+      "recording stop/dump",
+      "canonical hashing",
+      "index/source teardown",
+      "JSON output"
+    ],
+    "perArmDeadlineSeconds": 300,
+    "realWarmupConstructions": 45,
+    "recordingSettings": {
+      "customStackTraces": false,
+      "excludedSnapshotEventTypes": [
+        "jdk.InitialEnvironmentVariable",
+        "jdk.InitialSystemProperty",
+        "jdk.JVMInformation",
+        "jdk.SystemProcess"
+      ],
+      "ordinary": "JDK default minus environment/property/process/launch snapshots; identical for control/sample/pressure/all",
+      "recordings": 20,
+      "retention": "fresh whole-construction recording per recording arm; warmup recordings are not dumped",
+      "slowWorkThresholdMillis": 100
+    },
+    "stoppingRule": "Exactly five additional pairs; no exclusions or further follow-up scheduled.",
+    "timedScope": "Source opening/pinning, planning, base and all-plane projection construction, and adapter diagnostic terminalization.",
+    "totalTimedRuns": 45
+  },
+  "rawEvidence": {
+    "exactRepositoryCopies": {
+      "benchmark-comparison.json": {
+        "bundleRelativePath": "benchmark-acceptance/comparison-summary.json",
+        "sha256": "49a9f6390478b016db5a5d08fe02b412ee08411fde28882427e312a88736d852",
+        "sizeBytes": 57292
+      },
+      "benchmark-disabled-followup.json": {
+        "bundleRelativePath": "benchmark-disabled-followup/followup-summary.json",
+        "sha256": "d96fa396f302009b08e7102759183c5d7fd3ab31e4e4ad457b29f6efc6750647",
+        "sizeBytes": 33361
+      },
+      "benchmark-recording-audit.json": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/audit.json",
+        "sha256": "6a7f2092b30140ef1d1d9e9f7d8dd9537c3f37d0ff37fc691359fcd35fe0f8e1",
+        "sizeBytes": 117732
+      }
+    },
+    "followupCsvRoundMeaning": "The round column is the follow-up pair ordinal 1 through 5, separate from initial blocks. Rows preserve the declared order within each pair.",
+    "pathBase": "All bundleRelativePath fields are relative to the raw evidence bundle root, which preserves benchmark-acceptance/, benchmark-disabled-followup/, and observability-evidence/.",
+    "recordingAnalysisSources": {
+      "analyze-acceptance-recordings.py": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/tools/analyze-acceptance-recordings.py",
+        "sha256": "e383e58b654a6931d61ae1ede67463c95b9241dc07f742e02da9d27e6699741a",
+        "sizeBytes": 21141
+      },
+      "audit-acceptance-recordings.py": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/tools/audit-acceptance-recordings.py",
+        "sha256": "b96c1a5435719b159fa595a6960d1f2f4c5911c0ea23ab66b8b8a9b5287c84e0",
+        "sizeBytes": 4903
+      }
+    },
+    "sourceArtifacts": {
+      "compiledProvenance": {
+        "bundleRelativePath": "observability-evidence/compiled-provenance.json",
+        "sha256": "b3ecc1575bbb8d608f21ebd348c5a01cc246e3521291969aefca20b8870afe13",
+        "sizeBytes": 1394
+      },
+      "fixtureCaptureProvenance": {
+        "bundleRelativePath": "observability-evidence/fixture-statistics-provenance.json",
+        "sha256": "61c825cfd82a5c79dbb6b2dbfa8dbd7794232e50e7f6755e087e00957a7b5b36",
+        "sizeBytes": 698
+      },
+      "fixtureFiles": {
+        "bundleRelativePath": "observability-evidence/fixture-statistics-files.json",
+        "sha256": "047ff9f34e0f42c32a95017dbbf9937450f4ef601b718660d3378e4c0e0fb2ac",
+        "sizeBytes": 1858
+      },
+      "fixtureNativeStatistics": {
+        "bundleRelativePath": "observability-evidence/fixture-statistics-native.json",
+        "sha256": "0fc00957f6dae37b1ee1102b8272cb7c0d57509f140516d3420c5371bc307a71",
+        "sizeBytes": 1650
+      },
+      "fixtureStatisticsCaptureScript": {
+        "bundleRelativePath": "observability-evidence/fixture-statistics-capture.py",
+        "sha256": "7ca2b9a6b7d8e1de3129d249d79c8f8f0ce44cbf7f7bb55959248f1710afa64e",
+        "sizeBytes": 4929
+      },
+      "fixtureStatisticsCommand": {
+        "bundleRelativePath": "observability-evidence/fixture-statistics-command.json",
+        "sha256": "702a08797b967c1f5a95853d5b7bb426ff327accc67852aa90c65b403164d9d1",
+        "sizeBytes": 15770
+      },
+      "fixtureStatisticsHelper": {
+        "bundleRelativePath": "observability-evidence/AdjacencyFixtureStats.java",
+        "sha256": "80c9cd1acc41ba5e085c56b708e1663894b45f10e1503855bf175ce454c4b538",
+        "sizeBytes": 7725
+      },
+      "fixtureVerification": {
+        "bundleRelativePath": "observability-evidence/fixture-statistics-verification.json",
+        "sha256": "db60f210a005d33007e43a016f36a73ffe61b240b6c14df1fdfc39c4db109cf6",
+        "sizeBytes": 340
+      },
+      "followupSettings": {
+        "bundleRelativePath": "benchmark-disabled-followup/followup-settings.json",
+        "sha256": "9983acfa51be66ec7b71baf8f53973ca56afaf586f749941f7bbc5d5c5cc8209",
+        "sizeBytes": 43286
+      },
+      "followupSummary": {
+        "bundleRelativePath": "benchmark-disabled-followup/followup-summary.json",
+        "sha256": "d96fa396f302009b08e7102759183c5d7fd3ab31e4e4ad457b29f6efc6750647",
+        "sizeBytes": 33361
+      },
+      "initialSettings": {
+        "bundleRelativePath": "benchmark-acceptance/comparison-settings.json",
+        "sha256": "2bc7791515235ae0b989986b8cbc0615bb9fa3f5dc055806051a93cf74d91c90",
+        "sizeBytes": 2877
+      },
+      "initialSummary": {
+        "bundleRelativePath": "benchmark-acceptance/comparison-summary.json",
+        "sha256": "49a9f6390478b016db5a5d08fe02b412ee08411fde28882427e312a88736d852",
+        "sizeBytes": 57292
+      },
+      "recordingAudit": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/audit.json",
+        "sha256": "6a7f2092b30140ef1d1d9e9f7d8dd9537c3f37d0ff37fc691359fcd35fe0f8e1",
+        "sizeBytes": 117732
+      },
+      "recordingCountAudit": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/recording-count-audit.json",
+        "sha256": "f7c41a517db860dfa05112fe1c0740bc397662b53704d3c713813dcd53f4658f",
+        "sizeBytes": 66647
+      }
+    }
+  },
+  "recordingAudit": {
+    "aggregateExact": {
+      "adjacentClockOriginDifferenceNanos": {
+        "count": 646,
+        "maximum": 107652,
+        "median": 0.0,
+        "minimum": -107742
+      },
+      "ambiguousPressureKeys": 0,
+      "ambiguousPressureReferences": 0,
+      "cgroupMetricCellsByState": {
+        "UNAVAILABLE": 5994
+      },
+      "checks": 48106,
+      "countWindowsAcrossGaps": 0,
+      "counterResets": 0,
+      "exactReferenceJoins": 442,
+      "excludedSnapshotEvents": 0,
+      "jfrDataLossEvents": 0,
+      "missingPressureReferences": 0,
+      "modes": {
+        "all": {
+          "buildAndPlaneSamples": 241,
+          "pressureObservations": 332,
+          "recordings": 5,
+          "slowWorkSpans": 25
+        },
+        "control": {
+          "buildAndPlaneSamples": 0,
+          "pressureObservations": 0,
+          "recordings": 5,
+          "slowWorkSpans": 0
+        },
+        "pressure": {
+          "buildAndPlaneSamples": 0,
+          "pressureObservations": 334,
+          "recordings": 5,
+          "slowWorkSpans": 0
+        },
+        "sample": {
+          "buildAndPlaneSamples": 243,
+          "pressureObservations": 0,
+          "recordings": 5,
+          "slowWorkSpans": 0
+        }
+      },
+      "outOfOrderCountObservations": 0,
+      "planeEndSourceVisits": {
+        "0": [
+          65624960
+        ],
+        "1": [
+          65624960
+        ],
+        "2": [
+          9375040
+        ],
+        "3": [
+          9375040
+        ]
+      },
+      "pressureAcquisitionDurationNanos": {
+        "CGROUP_V2": {
+          "count": 333,
+          "maximum": 3467935,
+          "median": 348425,
+          "minimum": 171137
+        },
+        "PROCESS": {
+          "count": 333,
+          "maximum": 24724232,
+          "median": 393302,
+          "minimum": 231899
+        }
+      },
+      "pressureIntervalNanos": {
+        "CGROUP_V2": {
+          "count": 323,
+          "maximum": 1039680618,
+          "median": 1001283765,
+          "minimum": 1000745479
+        },
+        "PROCESS": {
+          "count": 323,
+          "maximum": 1044425410,
+          "median": 1001279817,
+          "minimum": 1000727242
+        }
+      },
+      "pressureRows": 666,
+      "pressureWindowEndMinusBuildObservationNanos": {
+        "count": 442,
+        "maximum": 952282249,
+        "median": -38545.5,
+        "minimum": -996889068
+      },
+      "processReadBytesDelta": {
+        "count": 323,
+        "maximum": 438272,
+        "median": 0,
+        "minimum": 0
+      },
+      "processReadBytesMetricStates": {
+        "BASELINE": 10,
+        "VALID": 323
+      },
+      "processReadBytesPositiveDeltaIntervals": 57,
+      "processReadBytesZeroDeltaIntervals": 266,
+      "recordedProcessReadBytesDeltaSum": 1093632,
+      "referenceStates": {
+        "cgroup/ABSENT": 263,
+        "cgroup/FOUND": 221,
+        "process/ABSENT": 263,
+        "process/FOUND": 221
+      },
+      "reusedPressureReferences": 110,
+      "sampleRows": 484,
+      "slowOperations": {
+        "BUILD_FINALIZE": 5,
+        "SCAN_BUILD": 20
+      },
+      "slowRows": 25,
+      "sourceStatuses": {
+        "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 333,
+        "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 333,
+        "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 333,
+        "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 333,
+        "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 333,
+        "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 333,
+        "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 333,
+        "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 333,
+        "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 333,
+        "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 333,
+        "PROCESS/ioPsiStatus/NOT_APPLICABLE": 333,
+        "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 333,
+        "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 333,
+        "PROCESS/memoryHighStatus/NOT_APPLICABLE": 333,
+        "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 333,
+        "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 333,
+        "PROCESS/memoryStatStatus/NOT_APPLICABLE": 333,
+        "PROCESS/processIoStatus/OK": 333
+      },
+      "staleCountWindows": 0,
+      "terminalOutcomes": {
+        "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE": 10
+      },
+      "unavailableCountObservations": 0,
+      "uniquePressureRowsReferenced": 332,
+      "unknownCountFreshnessWindows": 0
+    },
+    "allPassed": true,
+    "identityScope": "Each recording is a separate JVM/runtime. Numeric build and pressure identifiers are never joined across captures.",
+    "limitationsExact": [
+      "All cgroup resolution observations are UNSUPPORTED. Cgroup memory, refaults, faults, reclaim, PSI, limits, and memory events are unavailable; no host or parent values were substituted.",
+      "The pressure/all overhead measurements exercise process I/O acquisition and unsuccessful cgroup resolution, not successful cgroup metric acquisition. Performance conclusions apply to this capability set.",
+      "Process read_bytes deltas describe shared process storage I/O over their sampled intervals. Their median is zero, but positive deltas occur; these observations neither attribute I/O to a build nor prove absent cache churn or memory pressure.",
+      "Resource observations have independent acquisition windows. Joins preserve those windows and can refer to observations later than a delayed plane-end count snapshot; no equality of count and pressure windows is assumed.",
+      "Every custom ID is interpreted inside its recording/runtime. Numeric identities are never merged across JVM captures.",
+      "The ten custom-sampled benchmark builds end at a private candidate, CANCELLED/BENCHMARK_PRIVATE_CANDIDATE. Actual store publication is covered by the separate store-publication fixture.",
+      "Slow spans are inclusive and can overlap. No sum of their durations is presented as CPU or exclusive worker time.",
+      "The four named environment/property/process/launch snapshot event types were checked by event counts only; no JFR payload dump was produced."
+    ],
+    "recordingCount": 20,
+    "source": {
+      "bundleRelativePath": "observability-evidence/acceptance-recording-audit/audit.json",
+      "sha256": "6a7f2092b30140ef1d1d9e9f7d8dd9537c3f37d0ff37fc691359fcd35fe0f8e1",
+      "sizeBytes": 117732
+    }
+  },
+  "repositoryDeliverables": {
+    "benchmark-comparison.json": {
+      "repositoryRelativePath": "docs/lmdb-adjacency-observability/benchmark-comparison.json",
+      "sha256": "49a9f6390478b016db5a5d08fe02b412ee08411fde28882427e312a88736d852",
+      "sizeBytes": 57292
+    },
+    "benchmark-disabled-followup-runs.csv": {
+      "repositoryRelativePath": "docs/lmdb-adjacency-observability/benchmark-disabled-followup-runs.csv",
+      "sha256": "df17d5497c90a80c88d096d20d7abd994f2dfb530fce996a679299a92eb975a1",
+      "sizeBytes": 2972
+    },
+    "benchmark-disabled-followup.json": {
+      "repositoryRelativePath": "docs/lmdb-adjacency-observability/benchmark-disabled-followup.json",
+      "sha256": "d96fa396f302009b08e7102759183c5d7fd3ab31e4e4ad457b29f6efc6750647",
+      "sizeBytes": 33361
+    },
+    "benchmark-recording-audit.json": {
+      "repositoryRelativePath": "docs/lmdb-adjacency-observability/benchmark-recording-audit.json",
+      "sha256": "6a7f2092b30140ef1d1d9e9f7d8dd9537c3f37d0ff37fc691359fcd35fe0f8e1",
+      "sizeBytes": 117732
+    },
+    "benchmark-runs.csv": {
+      "repositoryRelativePath": "docs/lmdb-adjacency-observability/benchmark-runs.csv",
+      "sha256": "db720422657ea71337a6307d6caa9a0062d109456ec6e1a72362e8e2a69395b8",
+      "sizeBytes": 9476
+    }
+  },
+  "results": {
+    "adjacencyBudgetBytes": 4294967296,
+    "all45AtLeast30Seconds": true,
+    "all45OutputAndCleanupParity": true,
+    "all45RecordedCodeAndConfigurationIdentitiesMatch": true,
+    "assessment": "Initial disabled evidence is inconclusive. The predeclared additional five disabled pairs clear the 1% target; pooled ten-pair nominal evidence also clears it with the post-selection qualification. Original INFO and all/control comparisons clear their 2% and 5% targets under the paired model for the measured workload and capability set.",
+    "commonConfiguredReaders": 1,
+    "commonMaximumBuildConcurrency": 1,
+    "commonParity": {
+      "buildSourceVisits": 150000000,
+      "canonicalHashVersion": 2,
+      "canonicalOutputSha256": "560d38eec9d16aff7eda6603ed6a07dd8f25ecdfcd174a51698d331be5410388",
+      "completedRanges": 4,
+      "finalAccountBytes": 1024596128,
+      "inputSha256": "3627115bf38f64cc19cafc56afda2e9d95b69f78e7c7b6176dc3b1969ee85880",
+      "modeledJavaBytes": 623672,
+      "nativeBytes": 656798976,
+      "pages": 146528,
+      "plannedRanges": 4,
+      "readersAdmitted": 1,
+      "readersPinned": 1,
+      "shards": 931
+    },
+    "commonPeakAccountBytes": 1024600560,
+    "commonScratchPeakAccountBytes": 39156136,
+    "commonSnapshotRevision": 0,
+    "disabledFollowupExact": {
+      "exclusions": [],
+      "followupFive": {
+        "assessment": "within target under paired interval model",
+        "control": "original-disabled",
+        "degreesOfFreedom": 4,
+        "geometricMeanRatio": 1.0175853512633897,
+        "maximumRatio": 1.048191943812499,
+        "maximumThroughputRegressionTarget": 0.01,
+        "medianRatio": 1.0102691143802751,
+        "minimumRatio": 0.9933456438539946,
+        "pairedCount": 5,
+        "pairedLogRatio95PercentInterval": [
+          0.9914535641634745,
+          1.044405895075387
+        ],
+        "tCritical": 2.776,
+        "throughputRatios": [
+          1.007267329354711,
+          1.048191943812499,
+          1.029748573730981,
+          1.0102691143802751,
+          0.9933456438539946
+        ],
+        "treatment": "disabled"
+      },
+      "initialFive": {
+        "assessment": "inconclusive",
+        "control": "original-disabled",
+        "degreesOfFreedom": 4,
+        "geometricMeanRatio": 1.0608022241833766,
+        "maximumRatio": 1.1736087928175376,
+        "maximumThroughputRegressionTarget": 0.01,
+        "medianRatio": 1.045279171255943,
+        "minimumRatio": 1.001702954613839,
+        "pairedCount": 5,
+        "pairedLogRatio95PercentInterval": [
+          0.9852903228713854,
+          1.1421013002066085
+        ],
+        "tCritical": 2.776,
+        "throughputRatios": [
+          1.1736087928175376,
+          1.0425903165167099,
+          1.045279171255943,
+          1.0484888476027643,
+          1.001702954613839
+        ],
+        "treatment": "disabled"
+      },
+      "pooledTen": {
+        "assessment": "within target under paired interval model",
+        "control": "original-disabled",
+        "degreesOfFreedom": 9,
+        "geometricMeanRatio": 1.038969106334075,
+        "maximumRatio": 1.1736087928175376,
+        "maximumThroughputRegressionTarget": 0.01,
+        "medianRatio": 1.0361694451238455,
+        "minimumRatio": 0.9933456438539946,
+        "pairedCount": 10,
+        "pairedLogRatio95PercentInterval": [
+          1.00432191112036,
+          1.0748115638664602
+        ],
+        "tCritical": 2.262,
+        "throughputRatios": [
+          1.1736087928175376,
+          1.0425903165167099,
+          1.045279171255943,
+          1.0484888476027643,
+          1.001702954613839,
+          1.007267329354711,
+          1.048191943812499,
+          1.029748573730981,
+          1.0102691143802751,
+          0.9933456438539946
+        ],
+        "treatment": "disabled"
+      },
+      "selection": "This fixed follow-up was selected after the initial inconclusive result. Its five pairs were predeclared before follow-up data. The pooled nominal interval is descriptive under the paired log-ratio model, not an unconditional sequential confidence guarantee.",
+      "stoppingRule": "Exactly five additional pairs; no exclusions or further follow-up scheduled."
+    },
+    "informationalInfoVersusCurrentDisabled": {
+      "control": "disabled",
+      "degreesOfFreedom": 4,
+      "geometricMeanRatio": 0.997603346681981,
+      "pairedCount": 5,
+      "pairedLogRatio95PercentInterval": [
+        0.9844979530706948,
+        1.0108831960564013
+      ],
+      "status": "informational, not the declared INFO acceptance comparison",
+      "tCritical": 2.776,
+      "throughputRatios": [
+        0.9986748961315919,
+        0.9978791723782492,
+        1.0088782063156292,
+        0.980386243116031,
+        1.0024239785793514
+      ],
+      "treatment": "info"
+    },
+    "initialComparisonsExact": {
+      "all": {
+        "assessment": "within target under paired interval model",
+        "control": "control",
+        "geometricMeanRatio": 1.003546319700393,
+        "maximumRatio": 1.021123930593621,
+        "maximumThroughputRegressionTarget": 0.05,
+        "medianRatio": 1.0064880598726733,
+        "minimumRatio": 0.9803142928080009,
+        "pairedLogRatio95PercentInterval": [
+          0.9841755805403036,
+          1.0232983175942159
+        ],
+        "throughputRatios": [
+          1.013012372675749,
+          0.9803142928080009,
+          1.021123930593621,
+          1.0064880598726733,
+          0.9972865161426415
+        ]
+      },
+      "disabled": {
+        "assessment": "inconclusive",
+        "control": "original-disabled",
+        "geometricMeanRatio": 1.0608022241833766,
+        "maximumRatio": 1.1736087928175376,
+        "maximumThroughputRegressionTarget": 0.01,
+        "medianRatio": 1.045279171255943,
+        "minimumRatio": 1.001702954613839,
+        "pairedLogRatio95PercentInterval": [
+          0.9852903228713854,
+          1.1421013002066085
+        ],
+        "throughputRatios": [
+          1.1736087928175376,
+          1.0425903165167099,
+          1.045279171255943,
+          1.0484888476027643,
+          1.001702954613839
+        ]
+      },
+      "info": {
+        "assessment": "within target under paired interval model",
+        "control": "original-disabled",
+        "geometricMeanRatio": 1.0582598490130255,
+        "maximumRatio": 1.1720536392661773,
+        "maximumThroughputRegressionTarget": 0.02,
+        "medianRatio": 1.0403791621752714,
+        "minimumRatio": 1.004131061118696,
+        "pairedLogRatio95PercentInterval": [
+          0.9824593153606083,
+          1.1399086868263966
+        ],
+        "throughputRatios": [
+          1.1720536392661773,
+          1.0403791621752714,
+          1.0545593753957831,
+          1.0279240422503306,
+          1.004131061118696
+        ]
+      },
+      "pressure": {
+        "assessment": "no separate budget",
+        "control": "control",
+        "geometricMeanRatio": 1.0050731679478846,
+        "maximumRatio": 1.030988214114475,
+        "maximumThroughputRegressionTarget": null,
+        "medianRatio": 0.9964977335850358,
+        "minimumRatio": 0.9758080113352493,
+        "pairedLogRatio95PercentInterval": [
+          0.9762292284582867,
+          1.0347693384719838
+        ],
+        "throughputRatios": [
+          0.9758080113352493,
+          0.9951906307471973,
+          1.030988214114475,
+          1.0279872325861146,
+          0.9964977335850358
+        ]
+      },
+      "sample": {
+        "assessment": "no separate budget",
+        "control": "control",
+        "geometricMeanRatio": 1.0066214753062876,
+        "maximumRatio": 1.036421793455318,
+        "maximumThroughputRegressionTarget": null,
+        "medianRatio": 1.003798468789226,
+        "minimumRatio": 0.9792428081837145,
+        "pairedLogRatio95PercentInterval": [
+          0.9797926957775406,
+          1.0341848831029365
+        ],
+        "throughputRatios": [
+          1.003798468789226,
+          0.9792428081837145,
+          1.0190838148366332,
+          1.036421793455318,
+          0.9955145155477335
+        ]
+      }
+    },
+    "maximumElapsedNanos": 39362355281,
+    "minimumElapsedNanos": 32474429172,
+    "releasedAccountBytesEachRun": 0
+  },
+  "runId": "lmdb-adjacency-observability-75m-2026-12-12",
+  "runs": [
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-original-disabled-command.json",
+        "sha256": "97e396da25298008a25859ccf765adee3112348be53bf388f61a684afbefc82e",
+        "sizeBytes": 17383
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 39362355281,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-original-disabled.log",
+        "sha256": "047b72785a7d26a54f85d8e42717a99e0d732c0984ef25f5ca087ab29de5277d",
+        "sizeBytes": 4582
+      },
+      "mainThreadAllocatedBytes": 40329176,
+      "ordinalWithinSeries": 1,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-original-disabled.json",
+        "sha256": "a545ba6c863ba71f7088151411355ea7cf95a772634b213820ea3514999edab9",
+        "sizeBytes": 1112
+      },
+      "runId": "round-01-original-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40336584
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-disabled-command.json",
+        "sha256": "68f9a31482248af6b5b14ee9d3f714f446b9dae35c2d2363f3be534f8c2b5dbb",
+        "sizeBytes": 16239
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33539587912,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-disabled.log",
+        "sha256": "32f81e4ec5b4ecb97926abf6440cbba7c73ac0c49c59d8fa72f03294f57f70b4",
+        "sizeBytes": 4564
+      },
+      "mainThreadAllocatedBytes": 40334672,
+      "ordinalWithinSeries": 1,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-disabled.json",
+        "sha256": "95aae0d3bcb1358a3d61730ac7365b10417d6adb366abed22b7dccc741e95fa3",
+        "sizeBytes": 1112
+      },
+      "runId": "round-01-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40342808
+    },
+    {
+      "arm": "info",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-info-command.json",
+        "sha256": "c1ce95628daa29325f23ac36aa114b414c4725154840f62e504e2ceb6e83117d",
+        "sizeBytes": 16231
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33584090320,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-info.log",
+        "sha256": "5a5d37f0b1db4e7909dda27c67d4b8d57f2613a604bd45d384019f988c4ffc79",
+        "sizeBytes": 15480
+      },
+      "mainThreadAllocatedBytes": 40344144,
+      "ordinalWithinSeries": 1,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-info.json",
+        "sha256": "5244f734e9cddebfa58cd7bf96e0f2519e7d4783773ed6c1dee32af633ecf432",
+        "sizeBytes": 1108
+      },
+      "runId": "round-01-info",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40412432
+    },
+    {
+      "arm": "control",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-control-command.json",
+        "sha256": "4dcee213450420ca6616bf8307911dc86cdef45b66f24e6efda18651add79324",
+        "sizeBytes": 16333
+      },
+      "customEventCounts": {},
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-01-control/decoded/coverage.json",
+        "sha256": "7a2f38f97d9c8bd12b8dcf2f79469c621d6f10ba8631419843803aa0dd260a22",
+        "sizeBytes": 1359
+      },
+      "elapsedNanos": 33137208040,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-control.log",
+        "sha256": "104dae89a29bf64f645aeaaadb00e531f4e3a1dbc4800a9fd5af8d9077de5a58",
+        "sizeBytes": 15533
+      },
+      "mainThreadAllocatedBytes": 40344248,
+      "ordinalWithinSeries": 1,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-control.jfr",
+        "sha256": "9a9c6e5d0661136766ba5b95b1b62ec629e43618f9226c00abf8464159ee530f",
+        "sizeBytes": 262903
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-control.json",
+        "sha256": "b379990620a9584ab7576d73c27317aba8276a86f9e5ae77807dd31c01e1a784",
+        "sizeBytes": 1158
+      },
+      "runId": "round-01-control",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40409696
+    },
+    {
+      "arm": "sample",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-sample-command.json",
+        "sha256": "ebb1ab8617533b683d6b2936f2ac4f692a86a3c795966da1ceeea5cbaa6994fe",
+        "sizeBytes": 16330
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-01-sample/decoded/coverage.json",
+        "sha256": "31f162982e43ab0eeba2d96905221ecd5e80ae2ca26c78059ea3d56f0813cd2f",
+        "sizeBytes": 1360
+      },
+      "elapsedNanos": 33011813696,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-sample.log",
+        "sha256": "5608bdde93e7d1e4359ae7ffadb35044fd30e630121f8f0564431aa62ef1543a",
+        "sizeBytes": 15579
+      },
+      "mainThreadAllocatedBytes": 40356680,
+      "ordinalWithinSeries": 1,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-sample.jfr",
+        "sha256": "7b6db0a89db1631e543f1232c535726504ed7faa40b810f571d5486ada062d27",
+        "sizeBytes": 278474
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-sample.json",
+        "sha256": "77a7a4346a3e6f5c073d4af178e2d4ba23fc1651dfdaef356ba68aad8acf2542",
+        "sizeBytes": 1205
+      },
+      "runId": "round-01-sample",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40463800
+    },
+    {
+      "arm": "pressure",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-pressure-command.json",
+        "sha256": "6364928b06eabf7db4f1ee6370cbdbb33ff02a864e3d2811b67559752f1eaae7",
+        "sizeBytes": 16336
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-01-pressure/decoded/coverage.json",
+        "sha256": "b5e7a5bcc6cde25d0bb714b5dd86df47e7c3f30f2967d31999a391727a8565d3",
+        "sizeBytes": 2286
+      },
+      "elapsedNanos": 33958737431,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-pressure.log",
+        "sha256": "27bb9cadba1e5391d8ae5edaab9301392838b396fccfbd65bc06b9f3ce72a730",
+        "sizeBytes": 15590
+      },
+      "mainThreadAllocatedBytes": 40344608,
+      "ordinalWithinSeries": 1,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-pressure.jfr",
+        "sha256": "2b6cdc0b2a7265096837b7b793a873ace60527899d7a06c5305995fb659253d2",
+        "sizeBytes": 291208
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-pressure.json",
+        "sha256": "57ee422daafa1ad6c3f53dff5912a52c5990441d2743d475bb33003d747865d4",
+        "sizeBytes": 1214
+      },
+      "runId": "round-01-pressure",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43605120
+    },
+    {
+      "arm": "all",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-all-command.json",
+        "sha256": "499ce9ff057d8bb25173184ffc6385e32d8181839641d3e03f67206ee8414128",
+        "sizeBytes": 16321
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 64,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 47,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-01-all/decoded/coverage.json",
+        "sha256": "6a0f86d6acf874eb3022ef4493629dfe46efbe175ac18c02cd85953bcc8ab577",
+        "sizeBytes": 2287
+      },
+      "elapsedNanos": 32711553120,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-all.log",
+        "sha256": "ede694966bf78b135833329c1b6bee204d88da6cf8f77922b0db054e05d38d8e",
+        "sizeBytes": 15679
+      },
+      "mainThreadAllocatedBytes": 40357640,
+      "ordinalWithinSeries": 1,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-all.jfr",
+        "sha256": "563b68e726c94d332ced844d0bc59f77613c257fb9eba64bd7fa329930ea53d0",
+        "sizeBytes": 296207
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-01-all.json",
+        "sha256": "789cb3f5f7a18f3ab75cc76275a5309afd233850f0ef70603f762fda820ba4e5",
+        "sizeBytes": 1308
+      },
+      "runId": "round-01-all",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43470736
+    },
+    {
+      "arm": "control",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-control-command.json",
+        "sha256": "b356393a1d95c75dff17a588bb2cc2420d27824d3c9a31bb7fdebf43864e8ab9",
+        "sizeBytes": 16333
+      },
+      "customEventCounts": {},
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-02-control/decoded/coverage.json",
+        "sha256": "7a2f38f97d9c8bd12b8dcf2f79469c621d6f10ba8631419843803aa0dd260a22",
+        "sizeBytes": 1359
+      },
+      "elapsedNanos": 33256040653,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-control.log",
+        "sha256": "4697019d707b7a9b2bc2dc5d1757ded491b6521ed1673e08788dbc3ef0996d47",
+        "sizeBytes": 15533
+      },
+      "mainThreadAllocatedBytes": 40344144,
+      "ordinalWithinSeries": 2,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-control.jfr",
+        "sha256": "54f02336e18593e08bfe4094f6296f53631e7238616cdc92aafb9b4b353d6f7e",
+        "sizeBytes": 260994
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-control.json",
+        "sha256": "3aa8a2489084da442c2f3936907a98a5b5c9238557fdf010cd46089687977f9a",
+        "sizeBytes": 1158
+      },
+      "runId": "round-02-control",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40409544
+    },
+    {
+      "arm": "all",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-all-command.json",
+        "sha256": "89ac5c4565550ea7e7c9417c66f71408d050a68178f44fcf957e7193113a7706",
+        "sizeBytes": 16321
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-02-all/decoded/coverage.json",
+        "sha256": "87e735620b663cd62fc7127b4b890ce60f8e3cae2126f68ad4ad7ec384b2b7ad",
+        "sizeBytes": 2287
+      },
+      "elapsedNanos": 33923855744,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-all.log",
+        "sha256": "0ef9c46051a9339e0eae8e6e7a2ff0693dd57204dae58bd425c483564b67f38a",
+        "sizeBytes": 15679
+      },
+      "mainThreadAllocatedBytes": 40357896,
+      "ordinalWithinSeries": 2,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-all.jfr",
+        "sha256": "0997df36191c29f3f9c52827514fbb80413c5c63d9b4ac28b27c61f383a153fb",
+        "sizeBytes": 302289
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-all.json",
+        "sha256": "db30da9b5018b0e3be201161cb59b684f8e01adec8ecdfc9cc5da2321ccbab75",
+        "sizeBytes": 1308
+      },
+      "runId": "round-02-all",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43661976
+    },
+    {
+      "arm": "pressure",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-pressure-command.json",
+        "sha256": "584db79df24e8d1908ea6ea8d46ed368b7cadd6bddd72616e48e070d9bcfe940",
+        "sizeBytes": 16336
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-02-pressure/decoded/coverage.json",
+        "sha256": "b5e7a5bcc6cde25d0bb714b5dd86df47e7c3f30f2967d31999a391727a8565d3",
+        "sizeBytes": 2286
+      },
+      "elapsedNanos": 33416754163,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-pressure.log",
+        "sha256": "62217d114c5d0f4371be8855c97ec6c3333000e75027e27671950186479539b1",
+        "sizeBytes": 15590
+      },
+      "mainThreadAllocatedBytes": 40344608,
+      "ordinalWithinSeries": 2,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-pressure.jfr",
+        "sha256": "9b97cbcb4e4622a2c7f6beb3b704432d7be241468fd8705729cf2397fee3b83b",
+        "sizeBytes": 287764
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-pressure.json",
+        "sha256": "44e43e1b325911d87bfa4866cfd8a8ee25b8c85429d915f7ebbbb4081f1b4844",
+        "sizeBytes": 1214
+      },
+      "runId": "round-02-pressure",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43605184
+    },
+    {
+      "arm": "sample",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-sample-command.json",
+        "sha256": "750110b41d69da5d695324fa110b7e014603b6e880fc29349f860b36a68fbe1d",
+        "sizeBytes": 16330
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-02-sample/decoded/coverage.json",
+        "sha256": "17ce6d94d40d8bf5a1772e02d4f5a6255e3ff0786dad1106065bdc773a9043e2",
+        "sizeBytes": 1360
+      },
+      "elapsedNanos": 33960975128,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-sample.log",
+        "sha256": "0ca680ed26de7e8e33ca8c5d666188f98c19a842705482ebebee729f4b4cd20c",
+        "sizeBytes": 15578
+      },
+      "mainThreadAllocatedBytes": 40356144,
+      "ordinalWithinSeries": 2,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-sample.jfr",
+        "sha256": "097db5f86fbd395fcc66c03d362af0ac0ea6f7600b4c115154889181df16f96d",
+        "sizeBytes": 277669
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-sample.json",
+        "sha256": "e730a1cdacf0dccbf73b32b915b6f57dda3998fbba04a46e74f90943d378f1d0",
+        "sizeBytes": 1204
+      },
+      "runId": "round-02-sample",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40466472
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-original-disabled-command.json",
+        "sha256": "ed4ace71c2da7fb51a9563790e4ac8ce11a98ef7ef1693e99611899502dbfe76",
+        "sizeBytes": 17383
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 34193246936,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-original-disabled.log",
+        "sha256": "027b4dcbdabc82a81c9facd92121b5b35396289dd63995508090ab5aec6e8043",
+        "sizeBytes": 4581
+      },
+      "mainThreadAllocatedBytes": 40329176,
+      "ordinalWithinSeries": 2,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-original-disabled.json",
+        "sha256": "927f3084894ced89e383c904d37061007324eab7744b1fdd15eb1d050a11ce76",
+        "sizeBytes": 1111
+      },
+      "runId": "round-02-original-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40330408
+    },
+    {
+      "arm": "info",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-info-command.json",
+        "sha256": "175fd494b81d1b109a4c8f5b68f780f4b1f16fcb22a70c764833dc940abcf157",
+        "sizeBytes": 16231
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 32866139749,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-info.log",
+        "sha256": "eea50af1ef7e800cbe0064755e8de1445f96b14d917093452a81baf3a3c8fb3c",
+        "sizeBytes": 15480
+      },
+      "mainThreadAllocatedBytes": 40344248,
+      "ordinalWithinSeries": 2,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-info.json",
+        "sha256": "005a7df822be94f1f06090d259e448f2d84912a21ac87b6bbbd88b4f9e18f2f5",
+        "sizeBytes": 1108
+      },
+      "runId": "round-02-info",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40406992
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-disabled-command.json",
+        "sha256": "d80b8eb5716b39ed6f9cc033a57dea3fcfc47927d7d1cbd17a93a94caa71f36e",
+        "sizeBytes": 16239
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 32796436332,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-disabled.log",
+        "sha256": "b6a25bb7b1585989f4f6f66641af9e76364110e33a145fe0f6034fc1e06832d0",
+        "sizeBytes": 4563
+      },
+      "mainThreadAllocatedBytes": 40334672,
+      "ordinalWithinSeries": 2,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-02-disabled.json",
+        "sha256": "5b075dc1162b2d765bb0704461003935bc3e69c2e337ee1d97609d20037641c5",
+        "sizeBytes": 1111
+      },
+      "runId": "round-02-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40341424
+    },
+    {
+      "arm": "info",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-info-command.json",
+        "sha256": "ee9deac2911ea67ed0e7478f815c0b224ec553bcfe7514a1554be3327f441203",
+        "sizeBytes": 16231
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 32927855313,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-info.log",
+        "sha256": "0d5ad771bf05659fef725815d1ef5afbad7737e18aee3f8d2518720231044888",
+        "sizeBytes": 15479
+      },
+      "mainThreadAllocatedBytes": 40344176,
+      "ordinalWithinSeries": 3,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-info.json",
+        "sha256": "17b4cdc02ab32917b13aa643d0f451415188072d74676160566f8b8f41d56eba",
+        "sizeBytes": 1107
+      },
+      "runId": "round-03-info",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40409328
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-original-disabled-command.json",
+        "sha256": "a6716b3a7fb13136cc8956c097bb0b450695bb43be20b1cf8e5e3584c8377334",
+        "sizeBytes": 17383
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 34724378532,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-original-disabled.log",
+        "sha256": "b0b4cadada543e9f6e3871c7f7d7a23c6d985d24473bfd98b90b15fa02b80f55",
+        "sizeBytes": 4581
+      },
+      "mainThreadAllocatedBytes": 40329176,
+      "ordinalWithinSeries": 3,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-original-disabled.json",
+        "sha256": "e6f053c9282b2df9708bf3012eec5cdb8e66a30bee45224c6bb2413ac02671d8",
+        "sizeBytes": 1111
+      },
+      "runId": "round-03-original-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40333800
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-disabled-command.json",
+        "sha256": "ed3a979916c9fa609fe1775fbd925493b1f485c55433dd2e9a2a26afb0b7f1ba",
+        "sizeBytes": 16239
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33220195606,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-disabled.log",
+        "sha256": "30b3ffe0e1beeb07dfc0b59b2b7f46842497bb0f1237da969fbdd9423451b9f2",
+        "sizeBytes": 4563
+      },
+      "mainThreadAllocatedBytes": 40334672,
+      "ordinalWithinSeries": 3,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-disabled.json",
+        "sha256": "3582d3b69aa4e4b0a5ca391a1d2f4a69480ce2d7e515ab6d99bd39f1f130d51d",
+        "sizeBytes": 1111
+      },
+      "runId": "round-03-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40344120
+    },
+    {
+      "arm": "pressure",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-pressure-command.json",
+        "sha256": "3affd30c5cb6f9bea996b9f0318e666d7d8371f1d502563d33c81a6eaff6a397",
+        "sizeBytes": 16336
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-03-pressure/decoded/coverage.json",
+        "sha256": "7a85e333c925cde86800db3cdc2ddf3e8006f1a53ff636bd167559fb825a2dfa",
+        "sizeBytes": 2286
+      },
+      "elapsedNanos": 33341001588,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-pressure.log",
+        "sha256": "f38fe389ab35a8bba7ad27e8db7be4034f845f1b06e6eca3b2ab794a860b2404",
+        "sizeBytes": 15590
+      },
+      "mainThreadAllocatedBytes": 40343360,
+      "ordinalWithinSeries": 3,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-pressure.jfr",
+        "sha256": "bf15a772c2d3dcfa77fc7276ceb1a11eb2305ff9cbe61652c6fe99fbd04480c7",
+        "sizeBytes": 297470
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-pressure.json",
+        "sha256": "2302a50c1aad3720d9f69a9152e5ea1805206372b8e17434150f669712155826",
+        "sizeBytes": 1214
+      },
+      "runId": "round-03-pressure",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43509760
+    },
+    {
+      "arm": "all",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-all-command.json",
+        "sha256": "d5ab3290a7a7891fb32af369c27ed61494765ce36c31e5ac75be25d44ba2915f",
+        "sizeBytes": 16321
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-03-all/decoded/coverage.json",
+        "sha256": "87e735620b663cd62fc7127b4b890ce60f8e3cae2126f68ad4ad7ec384b2b7ad",
+        "sizeBytes": 2287
+      },
+      "elapsedNanos": 33663083054,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-all.log",
+        "sha256": "8bf80d1911201ae65b7c7fea2908e8b171617690c0631eed744a9ad3d3a0421a",
+        "sizeBytes": 15679
+      },
+      "mainThreadAllocatedBytes": 40357896,
+      "ordinalWithinSeries": 3,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-all.jfr",
+        "sha256": "6f590661f604d2c7b0279ee278b4274a41c0031805d197c7754bbe470d098ad6",
+        "sizeBytes": 311179
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-all.json",
+        "sha256": "62b84918b684c6f6896ead8c1a6b7333c90ad2ffd2ef151cd3a06132e0e3e76d",
+        "sizeBytes": 1308
+      },
+      "runId": "round-03-all",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43662376
+    },
+    {
+      "arm": "control",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-control-command.json",
+        "sha256": "07408e0c1c5f614388d529a3e4475bdf174b86b177b65def176bf0a4c1c7ec66",
+        "sizeBytes": 16333
+      },
+      "customEventCounts": {},
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-03-control/decoded/coverage.json",
+        "sha256": "7a2f38f97d9c8bd12b8dcf2f79469c621d6f10ba8631419843803aa0dd260a22",
+        "sizeBytes": 1359
+      },
+      "elapsedNanos": 34374179684,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-control.log",
+        "sha256": "dd1a6f9042f2b78342c9be9372c11fe78318398f352d5eed1da9019b015e7651",
+        "sizeBytes": 15533
+      },
+      "mainThreadAllocatedBytes": 40344504,
+      "ordinalWithinSeries": 3,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-control.jfr",
+        "sha256": "01040f127bde8cc307817be62a244758b510e76c4a532116086ec851fe0a6759",
+        "sizeBytes": 267296
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-control.json",
+        "sha256": "1028770f6d7d5548f69e5ab2115256dcd8ef1c9af16c3da20a6e5fb410041cf1",
+        "sizeBytes": 1158
+      },
+      "runId": "round-03-control",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40411624
+    },
+    {
+      "arm": "sample",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-sample-command.json",
+        "sha256": "b50e5a2ef3c21b7776c7c25e597182c1c410b1a7cf334963b488b5c363830f46",
+        "sizeBytes": 16330
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-03-sample/decoded/coverage.json",
+        "sha256": "17ce6d94d40d8bf5a1772e02d4f5a6255e3ff0786dad1106065bdc773a9043e2",
+        "sizeBytes": 1360
+      },
+      "elapsedNanos": 33730473572,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-sample.log",
+        "sha256": "fbf571c3c1fefcb88cd492a06621443c320ff61f5acefc41939a030190268656",
+        "sizeBytes": 15578
+      },
+      "mainThreadAllocatedBytes": 40356320,
+      "ordinalWithinSeries": 3,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-sample.jfr",
+        "sha256": "daee2e011cd6e290bd46ee244c1d83ff6c34d55abe0dd9900b96c8fee9f34a1a",
+        "sizeBytes": 273291
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-03-sample.json",
+        "sha256": "b97665831ed645befdb4c8d36a26f7a76cc13b98f23f547345a690b50cad57c4",
+        "sizeBytes": 1204
+      },
+      "runId": "round-03-sample",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40465384
+    },
+    {
+      "arm": "pressure",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-pressure-command.json",
+        "sha256": "29d85a223f1a63a1d187b60549bd582740c0be368390491abf4afcdda73e8c6c",
+        "sizeBytes": 16336
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-04-pressure/decoded/coverage.json",
+        "sha256": "7a85e333c925cde86800db3cdc2ddf3e8006f1a53ff636bd167559fb825a2dfa",
+        "sizeBytes": 2286
+      },
+      "elapsedNanos": 32924079048,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-pressure.log",
+        "sha256": "3a5bcb317d119e645643e3854229d52bb3993e0e1ad60dbdeeefc30359d678e7",
+        "sizeBytes": 15591
+      },
+      "mainThreadAllocatedBytes": 40344248,
+      "ordinalWithinSeries": 4,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-pressure.jfr",
+        "sha256": "01f7a2479492769faa379d5b1209cf97d04c165a2ed4889c4b814fa37afa0fe1",
+        "sizeBytes": 293526
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-pressure.json",
+        "sha256": "e5ea947648b92a716b4d17326f734c7a55aa792ba49e057d341f0c95cc13740b",
+        "sizeBytes": 1215
+      },
+      "runId": "round-04-pressure",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43510904
+    },
+    {
+      "arm": "sample",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-sample-command.json",
+        "sha256": "ea2e8d625ee2ab496e16c6ede1bb339b2a310048ceb1449f668600bc9db96cdc",
+        "sizeBytes": 16330
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-04-sample/decoded/coverage.json",
+        "sha256": "31f162982e43ab0eeba2d96905221ecd5e80ae2ca26c78059ea3d56f0813cd2f",
+        "sizeBytes": 1360
+      },
+      "elapsedNanos": 32656137800,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-sample.log",
+        "sha256": "913202e0c26d4b0cd2299dc540a0ccebae11443de4e05042263b82e199db5988",
+        "sizeBytes": 15579
+      },
+      "mainThreadAllocatedBytes": 40356680,
+      "ordinalWithinSeries": 4,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-sample.jfr",
+        "sha256": "f972d23b1129b7db9083415d9748f04ec4be4f1feb285ec180fea81d77c4f977",
+        "sizeBytes": 272102
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-sample.json",
+        "sha256": "524ae1be861c49470c68280f74d976ab944f7d850ab7eb504f1f4092973b1052",
+        "sizeBytes": 1205
+      },
+      "runId": "round-04-sample",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40463672
+    },
+    {
+      "arm": "control",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-control-command.json",
+        "sha256": "4fa66da2122c56bcbb4a1ec3de77385147962f94ea58014525b05e972beecfc3",
+        "sizeBytes": 16333
+      },
+      "customEventCounts": {},
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-04-control/decoded/coverage.json",
+        "sha256": "7a2f38f97d9c8bd12b8dcf2f79469c621d6f10ba8631419843803aa0dd260a22",
+        "sizeBytes": 1359
+      },
+      "elapsedNanos": 33845532906,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-control.log",
+        "sha256": "11c2e4a072ee2ae2dbc698637dcb4ed2a8e96aa02885f97e3d27dd11438897e3",
+        "sizeBytes": 15533
+      },
+      "mainThreadAllocatedBytes": 40344248,
+      "ordinalWithinSeries": 4,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-control.jfr",
+        "sha256": "21ba63666110efb99c3c43b43e56ca7312eb5e427d17b4356175cf589aa0164b",
+        "sizeBytes": 260746
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-control.json",
+        "sha256": "1a7b2e8c9e2a864a4d3e30c4aa88b1dcf3ceca95061b4a4b944107da3d62f59c",
+        "sizeBytes": 1158
+      },
+      "runId": "round-04-control",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40411192
+    },
+    {
+      "arm": "all",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-all-command.json",
+        "sha256": "b7bae67895525cc22b152979e4923f0f0489d881d6b3421cf168effe98d1f642",
+        "sizeBytes": 16321
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-04-all/decoded/coverage.json",
+        "sha256": "5e7485e27ea329c1d5f33e44bf8ac84197e94af4e0d4989a246e1ce015539109",
+        "sizeBytes": 2287
+      },
+      "elapsedNanos": 33627356603,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-all.log",
+        "sha256": "a18c07458b668a848fb52f6451bcd7fe27a3996194bfd5679b8c6d864f003fce",
+        "sizeBytes": 15679
+      },
+      "mainThreadAllocatedBytes": 40357896,
+      "ordinalWithinSeries": 4,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-all.jfr",
+        "sha256": "b07c3e012ff5801f61037453fbf5f36ddd6350e58d7457a08d9fc7a50c525265",
+        "sizeBytes": 300722
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-all.json",
+        "sha256": "cfd50739ecccb1b9e6f60bde44e125ad2ad772e0322f3af6aeeb23beec76ce4d",
+        "sizeBytes": 1308
+      },
+      "runId": "round-04-all",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43565816
+    },
+    {
+      "arm": "info",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-info-command.json",
+        "sha256": "725cdcb06d61698516aecfcdbe5d3bc5512f80415547de74851fa11b36bb7f0d",
+        "sizeBytes": 16231
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33733144849,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-info.log",
+        "sha256": "d31fc766d390588749907b628f8dbd1735e98bf3405ea5c38eb019521fd58824",
+        "sizeBytes": 15480
+      },
+      "mainThreadAllocatedBytes": 40344176,
+      "ordinalWithinSeries": 4,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-info.json",
+        "sha256": "0a17f34c762a8b9d4512091b2f70b6c65f480ceaac50a61ba08f70b8d7a14066",
+        "sizeBytes": 1108
+      },
+      "runId": "round-04-info",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40413000
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-disabled-command.json",
+        "sha256": "70b36607bb722556a09188bca98b73ca58285f7e87420dc7ec24a41c1c3af1f9",
+        "sizeBytes": 16239
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33071511147,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-disabled.log",
+        "sha256": "e7bea9c3a10d6bd996843f2b890f8f148746e302d86186b15f43070709cdeb67",
+        "sizeBytes": 4563
+      },
+      "mainThreadAllocatedBytes": 40334568,
+      "ordinalWithinSeries": 4,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-disabled.json",
+        "sha256": "a22f4cfcb378341b55b1e2af70d22609315830a4da350c0986c566fd92206bf8",
+        "sizeBytes": 1111
+      },
+      "runId": "round-04-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40344736
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-original-disabled-command.json",
+        "sha256": "5c072a60ebc454276e8d9cb4576cc51d8ee1f0942ca2c1d6d5d515a648ca5f8c",
+        "sizeBytes": 17383
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 34675110611,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-original-disabled.log",
+        "sha256": "21de2f3e177db7e60cc3f0c669995c64e5e82ca85b3bfece1da410f9e17e47ac",
+        "sizeBytes": 4582
+      },
+      "mainThreadAllocatedBytes": 40329072,
+      "ordinalWithinSeries": 4,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-04-original-disabled.json",
+        "sha256": "38684b5cfd17a2d33b214fc7cefa3ab6c2adf0bfb9c4a426c4a087ffe66e178f",
+        "sizeBytes": 1112
+      },
+      "runId": "round-04-original-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40331848
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-disabled-command.json",
+        "sha256": "465184e308407f192486ab23b2f8fe0c04bed1b60843fdbc2b15bd43bd35f057",
+        "sizeBytes": 16239
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 34137216299,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-disabled.log",
+        "sha256": "074424a115b8081b725fa7700da11a123f47072d337ef06bc86d02e36a449fdf",
+        "sizeBytes": 4564
+      },
+      "mainThreadAllocatedBytes": 40334496,
+      "ordinalWithinSeries": 5,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-disabled.json",
+        "sha256": "c624930736ec82e40f1d1f78108e6cf4e7300dd0a6b31cfd6d3b86bc838431f0",
+        "sizeBytes": 1112
+      },
+      "runId": "round-05-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40338528
+    },
+    {
+      "arm": "info",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-info-command.json",
+        "sha256": "7ae030f8b2a4397ccf06855c1c37b2dc65500758a4a88801abe47294964af4ab",
+        "sizeBytes": 16231
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 34054668512,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-info.log",
+        "sha256": "63da8b4e36d890717a645a52f8f35b2f87fc0e9c8f2c1bb8c5b5c353ccfcf6c0",
+        "sizeBytes": 15479
+      },
+      "mainThreadAllocatedBytes": 40344248,
+      "ordinalWithinSeries": 5,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-info.json",
+        "sha256": "b55d7a35ec24918ecdf0f50e4043856610670d82a43d5509bedada3b05130b91",
+        "sizeBytes": 1107
+      },
+      "runId": "round-05-info",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40412952
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-original-disabled-command.json",
+        "sha256": "18fdd0951a0e832f2736e2d84e253c7d50a1c23d6c46968e494b92619e97cd1c",
+        "sizeBytes": 17383
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 34195350429,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-original-disabled.log",
+        "sha256": "4a160ef886006fc0de6700cede0804822379bc9e63619ecf18e40c109a7fe578",
+        "sizeBytes": 4581
+      },
+      "mainThreadAllocatedBytes": 40329104,
+      "ordinalWithinSeries": 5,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-original-disabled.json",
+        "sha256": "87a8b427f93e1eada108ddfd953c694eb42375aa4f939d21be6a18492c967b07",
+        "sizeBytes": 1111
+      },
+      "runId": "round-05-original-disabled",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40332704
+    },
+    {
+      "arm": "control",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-control-command.json",
+        "sha256": "c05c2be6a32174a04d0973d847c1aaa922d73f8cc11c745f67a8edb9baa81e7d",
+        "sizeBytes": 16333
+      },
+      "customEventCounts": {},
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-05-control/decoded/coverage.json",
+        "sha256": "7a2f38f97d9c8bd12b8dcf2f79469c621d6f10ba8631419843803aa0dd260a22",
+        "sizeBytes": 1359
+      },
+      "elapsedNanos": 33682148686,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-control.log",
+        "sha256": "a5175ea23b886995ca95ec904550fdc6d067b16eacae75be849f32976da6d7e3",
+        "sizeBytes": 15532
+      },
+      "mainThreadAllocatedBytes": 40343752,
+      "ordinalWithinSeries": 5,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-control.jfr",
+        "sha256": "fd789db7b9db610be938e4dfbdc653d8593e4969690987303101ea2c795e8ece",
+        "sizeBytes": 259864
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-control.json",
+        "sha256": "158d934d3df767e482b64d2902026bf5ad6fa7cbdd5bdf78ce5494aafb23c646",
+        "sizeBytes": 1157
+      },
+      "runId": "round-05-control",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40409264
+    },
+    {
+      "arm": "sample",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-sample-command.json",
+        "sha256": "ee5c2b09c884637b9e50097e35a9d2ff1e8a54364857b70f37080a2a02941274",
+        "sizeBytes": 16330
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-05-sample/decoded/coverage.json",
+        "sha256": "17ce6d94d40d8bf5a1772e02d4f5a6255e3ff0786dad1106065bdc773a9043e2",
+        "sizeBytes": 1360
+      },
+      "elapsedNanos": 33833910164,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-sample.log",
+        "sha256": "f2bf8d1809eed3cd2fd62f39e2b9d3858231a02b403c7114998454567609843b",
+        "sizeBytes": 15578
+      },
+      "mainThreadAllocatedBytes": 40355824,
+      "ordinalWithinSeries": 5,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-sample.jfr",
+        "sha256": "d6d45a5148481079190e75f00d7d3543a7dd66352853b5e21c844776320f2d50",
+        "sizeBytes": 276686
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-sample.json",
+        "sha256": "07b611d6250e7b114d0c7b516c809bec481009fa7bf55c76e9e491a1ab9bcec7",
+        "sizeBytes": 1204
+      },
+      "runId": "round-05-sample",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 40465528
+    },
+    {
+      "arm": "pressure",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-pressure-command.json",
+        "sha256": "a3e9d549dd1aae0835ecbe67dd68b2531ca40bf7eeecc6a38e834d013a818b94",
+        "sizeBytes": 16336
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-05-pressure/decoded/coverage.json",
+        "sha256": "7a85e333c925cde86800db3cdc2ddf3e8006f1a53ff636bd167559fb825a2dfa",
+        "sizeBytes": 2286
+      },
+      "elapsedNanos": 33800527137,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-pressure.log",
+        "sha256": "2efc38814d2f75cd0de1a9f6e5313741a660c7b5bf8ac14d43356b10e4ca418b",
+        "sizeBytes": 15591
+      },
+      "mainThreadAllocatedBytes": 40343720,
+      "ordinalWithinSeries": 5,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-pressure.jfr",
+        "sha256": "ccaee042b9fa78a18cc8df2766ef43101a8ac7f71ba7d317281ac128e47fc553",
+        "sizeBytes": 289544
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-pressure.json",
+        "sha256": "6a462018c09e82ceac33fa298fa301ca5d124bbcac0d52d12989e9a1103a6c0f",
+        "sizeBytes": 1215
+      },
+      "runId": "round-05-pressure",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43510504
+    },
+    {
+      "arm": "all",
+      "command": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-all-command.json",
+        "sha256": "a88ae7864f2b3cb3dc8d699b041e829f1ce31785ec0fa2c669b1c86c1897b522",
+        "sizeBytes": 16321
+      },
+      "customEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "decoderCoverage": {
+        "bundleRelativePath": "observability-evidence/acceptance-recording-audit/round-05-all/decoded/coverage.json",
+        "sha256": "5e7485e27ea329c1d5f33e44bf8ac84197e94af4e0d4989a246e1ce015539109",
+        "sizeBytes": 2287
+      },
+      "elapsedNanos": 33773793329,
+      "log": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-all.log",
+        "sha256": "9f5aeac531ad6439faa8f437f6f28dec927a24da4d8967e82dce06793a019e21",
+        "sizeBytes": 15680
+      },
+      "mainThreadAllocatedBytes": 40357640,
+      "ordinalWithinSeries": 5,
+      "recording": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-all.jfr",
+        "sha256": "bf1147973e6a09c73cb5c4c056d833722e40efa58bb57bfa42be7386b3450cf4",
+        "sizeBytes": 305954
+      },
+      "result": {
+        "bundleRelativePath": "benchmark-acceptance/round-05-all.json",
+        "sha256": "ff783a8fffe76069c6a710b91d4ce17a7eeaf83a4bd71a3cc90e65612015ffe4",
+        "sizeBytes": 1309
+      },
+      "runId": "round-05-all",
+      "series": "initial",
+      "totalThreadAllocatedBytes": 43568584
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-01-original-disabled-command.json",
+        "sha256": "14777e8024499053ac857fc15bfabb6517bc4bf6ddeefa70a5a344ba3d428ce0",
+        "sizeBytes": 17389
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33510252268,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-01-original-disabled.log",
+        "sha256": "586d63f20743df879fcf757dca3efe4f50ed52ff3679e760d991922a55f03c50",
+        "sizeBytes": 4580
+      },
+      "mainThreadAllocatedBytes": 40329176,
+      "ordinalWithinSeries": 1,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-01-original-disabled.json",
+        "sha256": "96ed5f44a979fc8456f18632cfd5aae8b3abdbb7bdc243e224ec60d3e49468de",
+        "sizeBytes": 1110
+      },
+      "runId": "pair-01-original-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40336344
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-01-disabled-command.json",
+        "sha256": "c6950b8203552831d66677a26a8fb06dd408011d6a5295e23b56cf0b9d28425b",
+        "sizeBytes": 16245
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33268479272,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-01-disabled.log",
+        "sha256": "c7d039b0b15e2997b04f6fb8b8b77bb092de9d2f527b30ef9f698102d3475631",
+        "sizeBytes": 4564
+      },
+      "mainThreadAllocatedBytes": 40334672,
+      "ordinalWithinSeries": 1,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-01-disabled.json",
+        "sha256": "95ce648b17322c81f0b18d4152ac79dbe4351a6ff9cfbd341970013dcae801fd",
+        "sizeBytes": 1112
+      },
+      "runId": "pair-01-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40341424
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-02-disabled-command.json",
+        "sha256": "ebeb11742da6cf3bee6623f34f641cbc646e9c20601894d2b0d6e2c1c9efdbc3",
+        "sizeBytes": 16245
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 32474429172,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-02-disabled.log",
+        "sha256": "7f27a31afda0f2631b41baed7d6a54c67af928705a35290e218c748e248f2f4c",
+        "sizeBytes": 4563
+      },
+      "mainThreadAllocatedBytes": 40334672,
+      "ordinalWithinSeries": 2,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-02-disabled.json",
+        "sha256": "b583850758fa4b7cd5e883feec83b2460a1f9af45604fdecbff3be59e810a600",
+        "sizeBytes": 1111
+      },
+      "runId": "pair-02-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40345632
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-02-original-disabled-command.json",
+        "sha256": "987e24507c456907535948d8c309b674073fd60ad836e4d360b8fddfb490d935",
+        "sizeBytes": 17389
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 34039435038,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-02-original-disabled.log",
+        "sha256": "5b248882bffbb3b982a73e0b231a1743ac73ecd9bc5deefce118721944dee426",
+        "sizeBytes": 4580
+      },
+      "mainThreadAllocatedBytes": 40329176,
+      "ordinalWithinSeries": 2,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-02-original-disabled.json",
+        "sha256": "9877750ea3e834316204127847cd3b0cdc8bfc896cd70733a91d9ce68e77d5c3",
+        "sizeBytes": 1110
+      },
+      "runId": "pair-02-original-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40336552
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-03-original-disabled-command.json",
+        "sha256": "46a1c2237dbfef63bf3ea7ea0b4b63e5e6b18ee8fdfa5aab3a32bb96c97453ab",
+        "sizeBytes": 17389
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 34110010872,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-03-original-disabled.log",
+        "sha256": "88ef373efac4bfebd17db36dad54c4b3d2fed3e1a77a9ad07ecfbb2de7af235a",
+        "sizeBytes": 4581
+      },
+      "mainThreadAllocatedBytes": 40329072,
+      "ordinalWithinSeries": 3,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-03-original-disabled.json",
+        "sha256": "e258a315fe5db92bc7f5a46315f157770a37fb0f49c114a6069a911daa3a68c2",
+        "sizeBytes": 1111
+      },
+      "runId": "pair-03-original-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40329296
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-03-disabled-command.json",
+        "sha256": "a5f583c14a720a2166ca524971442e8b89974d575b267bf3d8b39492e02d2487",
+        "sizeBytes": 16245
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33124601230,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-03-disabled.log",
+        "sha256": "b8059ba9c3ea08ec474f3eeae8447156fa47b5e12c28e454f503c25587c49913",
+        "sizeBytes": 4564
+      },
+      "mainThreadAllocatedBytes": 40334672,
+      "ordinalWithinSeries": 3,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-03-disabled.json",
+        "sha256": "eeb2ead9e7ead9af639ff66cea0673dc6e67eb1103f79b650adf525988675231",
+        "sizeBytes": 1112
+      },
+      "runId": "pair-03-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40342456
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-04-disabled-command.json",
+        "sha256": "779f0f56c55c371b35e77669ca8025db8b219972449538a9626885ddff08d89c",
+        "sizeBytes": 16245
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33021038567,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-04-disabled.log",
+        "sha256": "07f915e81b90a41b34f360b3d42c0d6d555108ded44bcdd9ecd9ad82e578c76c",
+        "sizeBytes": 4564
+      },
+      "mainThreadAllocatedBytes": 40334568,
+      "ordinalWithinSeries": 4,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-04-disabled.json",
+        "sha256": "2ce38b3aa1ba9f7dad1a9036e5dc9937af76c21fc9f3ecb8602c7a304512cdca",
+        "sizeBytes": 1112
+      },
+      "runId": "pair-04-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40339496
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-04-original-disabled-command.json",
+        "sha256": "9d57d41abbc98d6414e36496ececa52fd58616f2262e759f0cc455560fa22ef6",
+        "sizeBytes": 17389
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33360135389,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-04-original-disabled.log",
+        "sha256": "b77b5067cf62a235db82a26194437c26ee36c63bd1a5a6d41b344a2e17324b33",
+        "sizeBytes": 4581
+      },
+      "mainThreadAllocatedBytes": 40329072,
+      "ordinalWithinSeries": 4,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-04-original-disabled.json",
+        "sha256": "bd95026750694fbad92bca9b84125aa221c5094d90ccfadf9fa98834d034dc50",
+        "sizeBytes": 1111
+      },
+      "runId": "pair-04-original-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40333696
+    },
+    {
+      "arm": "original-disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-05-original-disabled-command.json",
+        "sha256": "9e0a5f70fbceb6088fa891a59764f28fc83e94380fadc16c5d7054caee3a74af",
+        "sizeBytes": 17389
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33228605248,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-05-original-disabled.log",
+        "sha256": "6d8d6dd4672ba0375a36e58e08e8ad6db6560358f8f2b48584a6ae13b0b15331",
+        "sizeBytes": 4581
+      },
+      "mainThreadAllocatedBytes": 40329072,
+      "ordinalWithinSeries": 5,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-05-original-disabled.json",
+        "sha256": "1b564b3c210406ce47d848fa1d3660ca6c38391fcfff7ecf0d576cefdb4dbf4c",
+        "sizeBytes": 1111
+      },
+      "runId": "pair-05-original-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40330304
+    },
+    {
+      "arm": "disabled",
+      "command": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-05-disabled-command.json",
+        "sha256": "6ee48f3332827230411aaca21d4a451037870f2b6b9796416bc695b857d1248d",
+        "sizeBytes": 16245
+      },
+      "customEventCounts": null,
+      "elapsedNanos": 33451201456,
+      "log": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-05-disabled.log",
+        "sha256": "a56b8935deb4b5c6de99e072be23317afdc3b561fd094da713aef1e8720bc7d7",
+        "sizeBytes": 4564
+      },
+      "mainThreadAllocatedBytes": 40334600,
+      "ordinalWithinSeries": 5,
+      "recording": null,
+      "result": {
+        "bundleRelativePath": "benchmark-disabled-followup/pair-05-disabled.json",
+        "sha256": "99138d53a852f7a7ad4f76809da5c220978646163afa96834a83b8bc8bce5fd8",
+        "sizeBytes": 1112
+      },
+      "runId": "pair-05-disabled",
+      "series": "disabled-followup",
+      "totalThreadAllocatedBytes": 40345816
+    }
+  ]
+}
