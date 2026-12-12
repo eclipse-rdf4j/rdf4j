@@ -16,7 +16,7 @@ A parallel query can run before its generated Java class is ready. On DBLP, Q13 
 - [x] (2026-12-12 21:39 CET) Verify the five focused result, data access and costing assertions.
 - [x] (2026-12-12 22:08 CET) Run 285 selected tests and 372 matched pairs spanning 45 DBLP queries.
 - [x] (2026-12-12 22:10 CET) Skip redundant register copies for terminal projections and repeat 139 tests.
-- [ ] Repeat the DBLP comparison and monitor the final commit in CI.
+- [x] Repeat the 45 parallel and 17 serial DBLP comparisons. Record follow-up measurements and CI status in the handoff.
 
 
 ## Surprises and discoveries
@@ -77,3 +77,7 @@ The 15-case instrumented run matched every result, read count, copy count and ca
 The factor predicate methods on the package-private interpreter implement the existing KernelFactorPredicate contract and make both tiers available to the same independent oracle. No new externally visible Java type, configuration option or persisted format is introduced.
 
 The retained vector still passed every output through the pull stack. The two-fill regression measured five restores for five outputs. The terminal row path now resumes the vector once and writes the selected rows directly into the caller buffer, observing the same callback order, offsets and limits. The expanded selection passed 561 tests across 23 classes. A timing harness must obtain a fresh kernel for each bind in accordance with the JaninoKernel contract.
+
+The first timing comparison exposed a remaining restore on every consumer pause. When the terminal vector still has selected rows, no downstream operator can have changed the outer bindings. Resume these rows directly across fills as well. A test with one-row fills, rejected callbacks and a change of key verifies that only the transition needs a restore. All 562 selected tests passed.
+
+In three JVMs per variant with rotating order, returning the same 4,099 rows one at a time took 58.8 microseconds before direct output, 57.1 with direct output inside a fill and 40.4 with direct resumption across fills. At 64 rows per fill the corresponding medians were 44.5, 25.5 and 23.7 microseconds. The generated kernel still has lower dispatch overhead on this in-memory fixture. The 15 instrumented cases matched between tiers on results, reads, copies and callbacks.

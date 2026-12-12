@@ -1147,6 +1147,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			if (done)
 				return false;
 			if (output) {
+				// A full caller buffer can suspend a terminal vector mid-batch. No downstream stage
+				// has changed the outer bindings, so resume exactly as for another lane in the same fill.
+				if (outputVector != null && outputVector.advanceSelected()) {
+					return true;
+				}
 				output = false;
 				depth--;
 			}

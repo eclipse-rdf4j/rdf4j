@@ -953,7 +953,7 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
-	void selectedVectorRowsResumeOncePerFillWithoutRestoringEveryLane() {
+	void selectedVectorRowsResumeWithoutRestoringRetainedLanes() {
 		for (boolean callback : new boolean[] { false, true }) {
 			var keys = new EnumerateAdjKeys(0, 0, 1);
 			var filter = new FilterValue(4, new Operand[] { Operand.col(1) });
@@ -977,11 +977,40 @@ class LmdbNativeKernelIrEmitterTest {
 						: new long[] { 5, 1, 5, 6, 1, 6 }, Arrays.copyOf(buffer, 6));
 				assertEquals(0, execution.fill(buffer, 3));
 				assertEquals(callback ? 11 : 0, hooks.filterCalls);
-				assertEquals(1, execution.pullRestoreSites().getFirst().restoreApplications(),
-						"only the second fill resumes the retained vector");
+				assertEquals(0, execution.pullRestoreSites().getFirst().restoreApplications(),
+						"both fills consume the same retained vector");
 			} finally {
 				execution.close();
 			}
+		}
+	}
+
+	@Test
+	void singleRowFillsRestoreOnlyWhenTheVectorChanges() {
+		var keys = new EnumerateAdjKeys(0, 0, 1);
+		var filter = new FilterValue(4, new Operand[] { Operand.col(1) });
+		Kernel ir = new Kernel(2, List.of(keys, filter),
+				new Emit(new int[] { 0, 1 }, false, OutputMods.none()));
+		FixtureAdjacency view = new FixtureAdjacency(new long[][] { { 1, 1, 2, 3, 4 }, { 2, 5, 6, 7 } });
+		TestHooks hooks = new TestHooks();
+		hooks.filterAccept = value -> value % 2 == 1;
+		var execution = LmdbNativeKernelInterpreter.forRows(ir,
+				LmdbNativeKernelInterpreter.PullRestoreTestMode.VERIFY);
+		assertNotNull(execution);
+		try {
+			execution.bind(context().adjacencies(view).hooks(hooks).build());
+			long[] buffer = new long[ir.stride()];
+			for (int value : new int[] { 1, 3, 5, 7 }) {
+				assertEquals(1, execution.fill(buffer, 1));
+				assertArrayEquals(new long[] { value < 5 ? 1 : 2, value }, buffer);
+				assertEquals(value, hooks.filterCalls, "no callback beyond the requested row");
+				assertEquals(value < 5 ? 0 : 1, execution.pullRestoreSites().getFirst().restoreApplications(),
+						"restore the outer bindings only when moving to the next key");
+			}
+			assertEquals(0, execution.fill(buffer, 1));
+			assertEquals(7, hooks.filterCalls);
+		} finally {
+			execution.close();
 		}
 	}
 
