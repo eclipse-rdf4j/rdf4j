@@ -26,9 +26,11 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -1039,6 +1041,48 @@ class HttpCompressionFilterTest {
 		});
 		assertThat(response.getHeaders("Content-Encoding")).containsExactly("identity");
 		assertThat(response.getContentAsString()).isEqualTo("replacement");
+	}
+
+	@Test
+	void replacedBodyDiscardsItsDigestAndTrailerSupplier() throws Exception {
+		for (String operation : List.of("error", "redirect", "retain")) {
+			var response = new MockHttpServletResponse() {
+				Supplier<Map<String, String>> trailers;
+
+				@Override
+				public void setTrailerFields(Supplier<Map<String, String>> supplier) {
+					trailers = supplier;
+				}
+
+				@Override
+				public Supplier<Map<String, String>> getTrailerFields() {
+					return trailers;
+				}
+			};
+			Supplier<Map<String, String>> original = () -> Map.of("Content-Digest", "original");
+			new HttpCompressionFilter().doFilter(new MockHttpServletRequest("GET", "/export"), response,
+					(req, resp) -> {
+						var http = (HttpServletResponse) resp;
+						http.setHeader("Digest", "original");
+						http.setHeader("Trailer", "Content-Digest");
+						http.setTrailerFields(original);
+						http.getOutputStream().write('a');
+						if (operation.equals("error")) {
+							http.sendError(503);
+						} else {
+							http.sendRedirect("next", 303, !operation.equals("retain"));
+						}
+					});
+			if (operation.equals("retain")) {
+				assertThat(response.getTrailerFields()).isSameAs(original);
+				assertThat(response.getHeader("Trailer")).isEqualTo("Content-Digest");
+				assertThat(response.getHeader("Digest")).isEqualTo("original");
+			} else {
+				assertThat(response.getTrailerFields()).as(operation).isNull();
+				assertThat(response.getHeader("Trailer")).as(operation).isNull();
+				assertThat(response.getHeader("Digest")).as(operation).isNull();
+			}
+		}
 	}
 
 	@Test

@@ -579,9 +579,9 @@ public class HttpCompressionFilter implements Filter {
 	private static final class CompressedHttpServletResponseWrapper extends HttpServletResponseWrapper
 			implements AutoCloseable {
 
-		private final boolean upstreamBodyStarted;
 		private final HttpCompressionEncoding contentEncoding;
 		private final Set<String> excludedContentTypes;
+		private boolean usingContainerOutput;
 		private ResponseOutputStream outputStream;
 		private ResponseWriter writer;
 		private BufferedBody bufferedBody;
@@ -600,8 +600,8 @@ public class HttpCompressionFilter implements Filter {
 		CompressedHttpServletResponseWrapper(HttpServletResponse response, HttpCompressionEncoding contentEncoding,
 				Set<String> excludedContentTypes) {
 			super(response);
-			upstreamBodyStarted = bodyAlreadyStarted(response);
-			this.contentEncoding = upstreamBodyStarted ? null : contentEncoding;
+			usingContainerOutput = bodyAlreadyStarted(response);
+			this.contentEncoding = contentEncoding;
 			this.excludedContentTypes = excludedContentTypes;
 		}
 
@@ -625,7 +625,7 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public ServletOutputStream getOutputStream() throws IOException {
-			if (upstreamBodyStarted) {
+			if (usingContainerOutput) {
 				return super.getOutputStream();
 			}
 			if (writer != null) {
@@ -639,14 +639,23 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public PrintWriter getWriter() throws IOException {
-			if (upstreamBodyStarted) {
+			if (usingContainerOutput) {
 				return super.getWriter();
 			}
 			if (writer == null) {
 				if (outputStream != null) {
 					throw new IllegalStateException("getOutputStream() has already been called");
 				}
-				outputStream = new ResponseOutputStream(getResponse().getOutputStream());
+				ServletOutputStream delegate;
+				try {
+					delegate = super.getOutputStream();
+				} catch (IllegalStateException writerAlreadySelected) {
+					// An upstream filter may have acquired the container writer without writing a prefix.
+					PrintWriter containerWriter = super.getWriter();
+					usingContainerOutput = true;
+					return containerWriter;
+				}
+				outputStream = new ResponseOutputStream(delegate);
 				writer = new ResponseWriter(outputStream, Charset.forName(getCharacterEncoding()));
 			}
 			return writer;
@@ -654,21 +663,21 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public void setContentLength(int len) {
-			if (contentEncoding == null) {
+			if (!canEncode()) {
 				super.setContentLength(len);
 			}
 		}
 
 		@Override
 		public void setContentLengthLong(long len) {
-			if (contentEncoding == null) {
+			if (!canEncode()) {
 				super.setContentLengthLong(len);
 			}
 		}
 
 		@Override
 		public void setHeader(String name, String value) {
-			if (contentEncoding == null || !isHeader(name, CONTENT_LENGTH)) {
+			if (!canEncode() || !isHeader(name, CONTENT_LENGTH)) {
 				applicationEncoding(name, false, value == null);
 				super.setHeader(name, value);
 			}
@@ -676,7 +685,7 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public void addHeader(String name, String value) {
-			if (contentEncoding == null || !isHeader(name, CONTENT_LENGTH)) {
+			if (!canEncode() || !isHeader(name, CONTENT_LENGTH)) {
 				if (value != null) {
 					applicationEncoding(name, true, false);
 				}
@@ -686,7 +695,7 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public void setIntHeader(String name, int value) {
-			if (contentEncoding == null || !isHeader(name, CONTENT_LENGTH)) {
+			if (!canEncode() || !isHeader(name, CONTENT_LENGTH)) {
 				applicationEncoding(name, false, false);
 				super.setIntHeader(name, value);
 			}
@@ -694,7 +703,7 @@ public class HttpCompressionFilter implements Filter {
 
 		@Override
 		public void addIntHeader(String name, int value) {
-			if (contentEncoding == null || !isHeader(name, CONTENT_LENGTH)) {
+			if (!canEncode() || !isHeader(name, CONTENT_LENGTH)) {
 				applicationEncoding(name, true, false);
 				super.addIntHeader(name, value);
 			}
@@ -792,6 +801,11 @@ public class HttpCompressionFilter implements Filter {
 				super.setHeader("Content-Language", null);
 				super.setHeader("Content-Digest", null);
 				super.setHeader("Content-MD5", null);
+				super.setHeader("Digest", null);
+				super.setHeader("Trailer", null);
+				if (super.getTrailerFields() != null) {
+					super.setTrailerFields(null);
+				}
 				if (sc != SC_NOT_MODIFIED) {
 					super.setHeader("ETag", null);
 					super.setHeader("Last-Modified", null);
@@ -818,6 +832,7 @@ public class HttpCompressionFilter implements Filter {
 		public void reset() {
 			super.reset();
 			resetCurrentOutput(false);
+			usingContainerOutput = false;
 			status = SC_OK;
 		}
 
@@ -988,8 +1003,12 @@ public class HttpCompressionFilter implements Filter {
 			}
 		}
 
+		private boolean canEncode() {
+			return contentEncoding != null && !usingContainerOutput;
+		}
+
 		private boolean shouldCompress() {
-			return contentEncoding != null
+			return canEncode()
 					&& !isCommitted()
 					&& !encodingRemoved
 					&& (filterOwnsEncoding || !containsHeader(CONTENT_ENCODING))

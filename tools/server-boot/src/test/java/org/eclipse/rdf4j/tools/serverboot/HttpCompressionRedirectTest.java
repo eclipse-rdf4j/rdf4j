@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import jakarta.servlet.ServletException;
@@ -50,6 +51,69 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 class HttpCompressionRedirectTest {
+
+	@ParameterizedTest
+	@CsvSource({
+			"writer,false,writer",
+			"writer,true,stream",
+			"writer,true,writer",
+			"stream,true,writer",
+			"stream,true,stream"
+	})
+	void respectsUpstreamOutputOwnershipAndFullReset(String upstream, boolean reset, String downstream,
+			@TempDir Path directory) throws Exception {
+		var tomcat = new Tomcat();
+		tomcat.setBaseDir(directory.toString());
+		tomcat.setPort(0);
+		((AbstractProtocol<?>) tomcat.getConnector().getProtocolHandler()).setAddress(InetAddress.getLoopbackAddress());
+		var context = tomcat.addContext("", directory.toString());
+		var filter = new HttpCompressionFilter();
+		String json = "{\"value\":\"replacement\"}";
+		Tomcat.addServlet(context, "response", new HttpServlet() {
+			@Override
+			protected void doGet(HttpServletRequest request, HttpServletResponse response)
+					throws ServletException, IOException {
+				if (upstream.equals("writer")) {
+					var writer = response.getWriter();
+					if (reset) {
+						writer.write("discard");
+					}
+				} else {
+					response.getOutputStream().write('x');
+				}
+				filter.doFilter(request, response, (req, resp) -> {
+					if (reset) {
+						resp.reset();
+					}
+					resp.setContentType("application/sparql-results+json;charset=UTF-8");
+					if (downstream.equals("writer")) {
+						resp.getWriter().write(json);
+					} else {
+						resp.getOutputStream().write(json.getBytes(StandardCharsets.UTF_8));
+					}
+				});
+			}
+		});
+		context.addServletMappingDecoded("/", "response");
+		try (var client = HttpClient.newHttpClient()) {
+			tomcat.start();
+			URI uri = URI.create("http://localhost:" + tomcat.getConnector().getLocalPort() + "/");
+			var result = get(client, uri, reset ? "gzip, identity;q=0" : "gzip");
+			assertThat(result.statusCode()).isEqualTo(200);
+			if (reset) {
+				assertThat(result.headers().firstValue("Content-Encoding")).contains("gzip");
+				try (var input = new GZIPInputStream(new ByteArrayInputStream(result.body()))) {
+					assertThat(new String(input.readAllBytes(), StandardCharsets.UTF_8)).isEqualTo(json);
+				}
+			} else {
+				assertThat(result.headers().firstValue("Content-Encoding")).isEmpty();
+				assertThat(new String(result.body(), StandardCharsets.UTF_8)).isEqualTo(json);
+			}
+		} finally {
+			tomcat.stop();
+			tomcat.destroy();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
