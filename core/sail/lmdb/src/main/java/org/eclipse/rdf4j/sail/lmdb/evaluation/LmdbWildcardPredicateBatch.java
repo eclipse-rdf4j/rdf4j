@@ -1673,6 +1673,7 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private boolean loadBatch() throws IOException {
+			restoreLastLeftRow();
 			batch.clear();
 			int count = 0;
 			while (count < batch.capacity && left.next()) {
@@ -1704,6 +1705,15 @@ final class LmdbWildcardPredicateBatch {
 			rowCount = count;
 			nextRow = 0;
 			return true;
+		}
+
+		private void restoreLastLeftRow() {
+			if (rowCount > 0) {
+				// The last consumed left row owns the mutable row when its cursor is advanced.
+				batch.copyToRow(rowCount - 1, row.slots);
+				row.recomputeBoundMask();
+				rowCount = 0;
+			}
 		}
 
 		private void selectScalarFallback(int eligibleCount, int rowCount) throws IOException {

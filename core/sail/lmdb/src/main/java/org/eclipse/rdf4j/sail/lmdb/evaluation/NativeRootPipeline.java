@@ -1220,6 +1220,9 @@ final class NativeRootPipeline {
 
 	private static final class OrderIteration extends DelayedIteration<BindingSet>
 			implements CooperativeCancellation, NativeExecutionContextCarrier {
+		private record OrderEntry(BindingSet row, Value[] values) {
+		}
+
 		private CloseableIteration<BindingSet> source;
 		private final OrderKey[] keys;
 		private final ValueComparator comparator;
@@ -1239,17 +1242,26 @@ final class NativeRootPipeline {
 
 		@Override
 		protected CloseableIteration<? extends BindingSet> createIteration() {
-			List<BindingSet> rows = new ArrayList<>();
+			List<OrderEntry> rows = new ArrayList<>();
 			try {
 				while (!cancellationRequested && source.hasNext()) {
-					rows.add(source.next());
+					BindingSet row = source.next();
+					Value[] values = new Value[keys.length];
+					for (int i = 0; i < keys.length; i++) {
+						values[i] = keys[i].value(row, executionContext);
+					}
+					rows.add(new OrderEntry(row, values));
 				}
 				if (!cancellationRequested) {
 					rows.sort(this::compare);
 				} else {
 					rows.clear();
 				}
-				return new CloseableIteratorIteration<>(rows.iterator());
+				List<BindingSet> result = new ArrayList<>(rows.size());
+				for (OrderEntry entry : rows) {
+					result.add(entry.row());
+				}
+				return new CloseableIteratorIteration<>(result.iterator());
 			} finally {
 				try {
 					releaseSource();
@@ -1259,15 +1271,14 @@ final class NativeRootPipeline {
 			}
 		}
 
-		private int compare(BindingSet left, BindingSet right) {
+		private int compare(OrderEntry left, OrderEntry right) {
 			if (cancellationRequested) {
 				return 0;
 			}
-			for (OrderKey key : keys) {
-				int comparison = comparator.compare(key.value(left, executionContext),
-						key.value(right, executionContext));
+			for (int i = 0; i < keys.length; i++) {
+				int comparison = comparator.compare(left.values()[i], right.values()[i]);
 				if (comparison != 0) {
-					return key.ascending() ? comparison : -comparison;
+					return keys[i].ascending() ? comparison : -comparison;
 				}
 			}
 			return 0;

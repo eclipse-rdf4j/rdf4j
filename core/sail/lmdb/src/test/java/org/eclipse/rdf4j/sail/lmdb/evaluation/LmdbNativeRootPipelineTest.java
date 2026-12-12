@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.MultiProjection;
@@ -83,6 +84,7 @@ public class LmdbNativeRootPipelineTest {
 	private static final CountingFunction COUNTING_FUNCTION = new CountingFunction();
 	private static final CountingTupleFunction COUNTING_TUPLE_FUNCTION = new CountingTupleFunction();
 	private static final ContractTupleFunction CONTRACT_TUPLE_FUNCTION = new ContractTupleFunction();
+	private static final VolatileOrderFunction VOLATILE_ORDER_FUNCTION = new VolatileOrderFunction();
 
 	@Test
 	void foreignFunctionOverrideKeepsItsOriginThroughNativeEnabledGroup() {
@@ -171,6 +173,61 @@ public class LmdbNativeRootPipelineTest {
 		Slice outerSlice = new Slice(order);
 		outerSlice.setLimit(outerSliceLimit);
 		return new QueryRoot(outerSlice);
+	}
+
+	private TupleExpr volatileFullSort() {
+		TupleExpr parsed = QueryParserUtil
+				.parseTupleQuery(QueryLanguage.SPARQL, "SELECT ?s ?o WHERE { ?s <" + EX + "p> ?o }", null)
+				.getTupleExpr();
+		TupleExpr projection = parsed instanceof QueryRoot ? ((QueryRoot) parsed).getArg() : parsed;
+		Order order = new Order(new Slice(projection.clone(), 1, -1));
+		FunctionCall key = new FunctionCall(VolatileOrderFunction.URI);
+		key.addArg(new Var("o"));
+		order.addElement(new OrderElem(key, true));
+		return new QueryRoot(order);
+	}
+
+	@Test
+	void fullSortEvaluatesVolatileKeyOncePerInputOccurrence() {
+		FunctionRegistry.getInstance().add(VOLATILE_ORDER_FUNCTION);
+		try {
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			List<String> genericRows = withNativeOff(() -> evaluate(volatileFullSort(), "o"));
+			int genericCalls = VOLATILE_ORDER_FUNCTION.invocations.get();
+			assertThat(genericCalls).isEqualTo(3);
+
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			long pipelinesBefore = LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get();
+			List<String> nativeRows = evaluate(volatileFullSort(), "o");
+			assertThat(LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get()).isGreaterThan(pipelinesBefore);
+			assertThat(VOLATILE_ORDER_FUNCTION.invocations).hasValue(genericCalls);
+			assertThat(nativeRows).isEqualTo(genericRows);
+		} finally {
+			FunctionRegistry.getInstance().remove(VOLATILE_ORDER_FUNCTION);
+		}
+	}
+
+	@Test
+	void distinctDoesNotPruneOccurrencesBeforeVolatileOrderKey() {
+		String query = "SELECT DISTINCT ?o WHERE { ?s <" + EX
+				+ "p> ?o . VALUES ?unused { 1 2 } } ORDER BY <"
+				+ VolatileOrderFunction.URI + ">(?o)";
+		FunctionRegistry.getInstance().add(VOLATILE_ORDER_FUNCTION);
+		try {
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			List<String> genericRows = withNativeOff(() -> values(query, "o"));
+			int genericCalls = VOLATILE_ORDER_FUNCTION.invocations.get();
+			assertThat(genericCalls).isEqualTo(8);
+
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
+			List<String> nativeRows = values(query, "o");
+			assertThat(LmdbNativeAggregateCompiler.COMPILED.get()).isGreaterThan(compiledBefore);
+			assertThat(VOLATILE_ORDER_FUNCTION.invocations).hasValue(genericCalls);
+			assertThat(nativeRows).isEqualTo(genericRows);
+		} finally {
+			FunctionRegistry.getInstance().remove(VOLATILE_ORDER_FUNCTION);
+		}
 	}
 
 	private List<String> evaluate(TupleExpr algebra) {
@@ -764,6 +821,27 @@ public class LmdbNativeRootPipelineTest {
 		public Value evaluate(ValueFactory valueFactory, Value... args) {
 			invocations.incrementAndGet();
 			return valueFactory.createLiteral("spi:" + args[0].stringValue());
+		}
+	}
+
+	private static final class VolatileOrderFunction implements Function {
+		private static final String URI = "urn:rdf4j:test:volatile-order-key";
+		private final AtomicInteger invocations = new AtomicInteger();
+
+		@Override
+		public String getURI() {
+			return URI;
+		}
+
+		@Override
+		public Determinism getDeterminism() {
+			return Determinism.VOLATILE;
+		}
+
+		@Override
+		@SuppressWarnings("deprecation")
+		public Value evaluate(ValueFactory valueFactory, Value... args) {
+			return valueFactory.createLiteral(invocations.incrementAndGet());
 		}
 	}
 

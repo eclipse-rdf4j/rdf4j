@@ -20,8 +20,10 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
@@ -110,6 +112,106 @@ public class LmdbNativeRowPathComputedBindTest {
 		assertThat(strings(rows(query, false), "k")).containsExactlyInAnyOrder("ALEXANDER", "BARTHOLOMEW",
 				"ALEXANDER");
 		assertDifferential(query);
+	}
+
+	@Test
+	public void iriRejectsNonSimpleLiteralArguments() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI predicate = vf.createIRI(EX, "iriInput");
+			conn.add(vf.createIRI(EX, "iri-lang"), predicate,
+					vf.createLiteral("http://example.com/lang", "en"));
+			conn.add(vf.createIRI(EX, "iri-typed"), predicate,
+					vf.createLiteral("http://example.com/typed", XSD.ANYURI));
+			conn.add(vf.createIRI(EX, "iri-string"), predicate,
+					vf.createLiteral("http://example.com/string"));
+			conn.add(vf.createIRI(EX, "iri-iri"), predicate,
+					vf.createIRI("http://example.com/iri"));
+		}
+
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT ?s ?iri WHERE { ?s ex:iriInput ?value . BIND(IRI(?value) AS ?iri) }";
+		List<BindingSet> generic = rows(query, false);
+		assertThat(generic).hasSize(4);
+		assertThat(generic).filteredOn(row -> row.getValue("s").stringValue().endsWith("iri-lang"))
+				.singleElement()
+				.satisfies(row -> assertThat(row.getValue("iri")).isNull());
+		assertThat(generic).filteredOn(row -> row.getValue("s").stringValue().endsWith("iri-typed"))
+				.singleElement()
+				.satisfies(row -> assertThat(row.getValue("iri")).isNull());
+		assertThat(generic).filteredOn(row -> row.getValue("s").stringValue().endsWith("iri-string"))
+				.singleElement()
+				.satisfies(row -> assertThat(row.getValue("iri"))
+						.isEqualTo(repository.getValueFactory().createIRI("http://example.com/string")));
+		assertThat(generic).filteredOn(row -> row.getValue("s").stringValue().endsWith("iri-iri"))
+				.singleElement()
+				.satisfies(row -> assertThat(row.getValue("iri"))
+						.isEqualTo(repository.getValueFactory().createIRI("http://example.com/iri")));
+		long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
+		assertDifferential(query);
+		assertThat(LmdbNativeAggregateCompiler.COMPILED.get()).isGreaterThan(compiledBefore);
+	}
+
+	@Test
+	public void integerIdentityFunctionsPreserveOriginalLiteral() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI predicate = vf.createIRI(EX, "integerInput");
+			conn.add(vf.createIRI(EX, "integer-noncanonical"), predicate,
+					vf.createLiteral("007", XSD.INTEGER));
+			conn.add(vf.createIRI(EX, "int-subtype"), predicate,
+					vf.createLiteral("0012", XSD.INT));
+			conn.add(vf.createIRI(EX, "integer-invalid"), predicate,
+					vf.createLiteral("invalid-number", XSD.INTEGER));
+		}
+
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT ?s ?value ?ceiling ?floor ?rounded ?nested ?label ?same WHERE { ?s ex:integerInput ?value . "
+				+ "BIND(CEIL(?value) AS ?ceiling) BIND(FLOOR(?value) AS ?floor) "
+				+ "BIND(ROUND(?value) AS ?rounded) BIND(CEIL(CEIL(?value)) AS ?nested) "
+				+ "BIND(STR(CEIL(?value)) AS ?label) BIND(SAMETERM(CEIL(?value), ?value) AS ?same) }";
+		List<BindingSet> generic = rows(query, false);
+		assertThat(generic).hasSize(3);
+		assertThat(generic).extracting(row -> row.getValue("value").stringValue())
+				.containsExactlyInAnyOrder("007", "0012", "invalid-number");
+		assertThat(generic).allSatisfy(row -> {
+			Value original = row.getValue("value");
+			assertThat(row.getValue("ceiling")).isEqualTo(original);
+			assertThat(row.getValue("floor")).isEqualTo(original);
+			assertThat(row.getValue("rounded")).isEqualTo(original);
+			assertThat(row.getValue("nested")).isEqualTo(original);
+			assertThat(row.getValue("label").stringValue()).isEqualTo(original.stringValue());
+			assertThat(row.getValue("same")).isEqualTo(repository.getValueFactory().createLiteral(true));
+		});
+		long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
+		assertDifferential(query);
+		assertThat(LmdbNativeAggregateCompiler.COMPILED.get()).isGreaterThan(compiledBefore);
+	}
+
+	@Test
+	public void nonIntegerNumericBuiltinsMatchGenericValueTerms() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI predicate = vf.createIRI(EX, "numericInput");
+			conn.add(vf.createIRI(EX, "decimal"), predicate, vf.createLiteral("2.75", XSD.DECIMAL));
+			conn.add(vf.createIRI(EX, "float"), predicate, vf.createLiteral("-1.25", XSD.FLOAT));
+			conn.add(vf.createIRI(EX, "double"), predicate, vf.createLiteral("1.5", XSD.DOUBLE));
+		}
+
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT ?s ?value ?ceiling ?floor ?rounded WHERE { ?s ex:numericInput ?value . "
+				+ "BIND(CEIL(?value) AS ?ceiling) BIND(FLOOR(?value) AS ?floor) "
+				+ "BIND(ROUND(?value) AS ?rounded) }";
+		List<BindingSet> generic = rows(query, false);
+		assertThat(generic).hasSize(3).allSatisfy(row -> {
+			IRI datatype = ((Literal) row.getValue("value")).getDatatype();
+			assertThat(((Literal) row.getValue("ceiling")).getDatatype()).isEqualTo(datatype);
+			assertThat(((Literal) row.getValue("floor")).getDatatype()).isEqualTo(datatype);
+			assertThat(((Literal) row.getValue("rounded")).getDatatype()).isEqualTo(datatype);
+		});
+		long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
+		assertDifferential(query);
+		assertThat(LmdbNativeAggregateCompiler.COMPILED.get()).isGreaterThan(compiledBefore);
 	}
 
 	@Test

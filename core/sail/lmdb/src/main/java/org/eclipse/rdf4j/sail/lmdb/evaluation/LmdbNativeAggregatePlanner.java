@@ -753,9 +753,17 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 		}
 		collectSyntheticValues(node);
-		// under DISTINCT, dropping an OPTIONAL branch that binds nothing projected or ordered never changes
-		// the row set, so the slot compiler may prune such branches (same rule as duplicate-insensitive
-		// aggregation)
+		// DISTINCT can discard duplicate input rows only after expressions that observe each occurrence have run.
+		// The ORDER wrapper has already been peeled from node, so inspect its keys separately as well.
+		boolean duplicateInsensitive = distinct && QueryEvaluationUtility.isRepeatableWithinPreparation(node);
+		if (duplicateInsensitive) {
+			for (OrderElem orderElem : orderElems) {
+				if (!QueryEvaluationUtility.isRepeatableWithinPreparation(orderElem.getExpr())) {
+					duplicateInsensitive = false;
+					break;
+				}
+			}
+		}
 		valueGuardsSupported = true;
 		SlotPlan arg;
 		boolean previousAllowComputedValueInterning = allowComputedValueInterning;
@@ -763,7 +771,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		// subtree; the synthetic-var guard keeps raw-id filter shortcuts away from interned target slots
 		allowComputedValueInterning = previousAllowComputedValueInterning || rowPathComputedInternEnabled;
 		try {
-			arg = compileTupleRoot(node, distinct);
+			arg = compileTupleRoot(node, duplicateInsensitive);
 		} finally {
 			allowComputedValueInterning = previousAllowComputedValueInterning;
 		}
@@ -2237,8 +2245,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (expr instanceof LeftJoin) {
 			LeftJoin leftJoin = (LeftJoin) expr;
 			boolean lexicalFrame = forcedIslandLeftJoins.contains(leftJoin);
+			Set<String> maybeFilledByRight = new HashSet<>(leftJoin.getRightArg().getBindingNames());
+			maybeFilledByRight.addAll(bindingAndExtensionNames(leftJoin.getRightArg()));
+			maybeFilledByRight.removeAll(leftJoin.getLeftArg().getAssuredBindingNames());
 			if (!lexicalFrame && duplicateInsensitive
-					&& Collections.disjoint(rightOnlyBindingNames(leftJoin), requiredAggregateNames)
+					&& Collections.disjoint(maybeFilledByRight, requiredAggregateNames)
 					&& (!islandsEnabled || canDiscardWithoutEvaluation(leftJoin.getRightArg()))) {
 				// The duplicate-insensitive OPTIONAL prune discards the right arm without evaluation; with islands
 				// enabled the arm may carry query-fatal effects the generic engine would raise, so the prune is
