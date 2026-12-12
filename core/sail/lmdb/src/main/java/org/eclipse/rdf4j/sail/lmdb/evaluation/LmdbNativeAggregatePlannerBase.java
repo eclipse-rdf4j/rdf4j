@@ -880,23 +880,13 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return union;
 	}
 
-	/**
-	 * Whether an aggregate argument variable reads its input slot. The shared ConstantOptimizer annotates an argument
-	 * with the constant it is proven to carry ({@code Var(name, value)}) while the group input still binds that name (a
-	 * single-valued VALUES, a constant BIND); that slot then holds exactly this term on every row, so the slot form
-	 * stays the authoritative, kernel-eligible encoding. Only a constant no input binding supplies is a true constant.
-	 */
-	static boolean readsInputSlot(Var var, Group group) {
-		return !var.hasValue() || group.getArg().getBindingNames().contains(var.getName());
-	}
-
 	Set<String> aggregateRequiredNames(Group group) {
 		java.util.HashSet<String> names = new java.util.HashSet<>(group.getGroupBindingNames());
 		for (GroupElem elem : group.getGroupElements()) {
 			AggregateOperator op = elem.getOperator();
 			if (op instanceof AbstractAggregateOperator aggregate) {
 				ValueExpr arg = aggregate.getArg();
-				if (arg instanceof Var var && readsInputSlot(var, group)) {
+				if (arg instanceof Var var && !var.hasValue()) {
 					names.add(var.getName());
 				} else if (arg != null) {
 					// aggregate over an expression: every variable the expression reads is required
@@ -1058,41 +1048,33 @@ abstract class LmdbNativeAggregatePlannerBase {
 				}
 				continue;
 			}
-			if (!(arg instanceof Var)) {
-				// M-F3 aggregates over expressions: evaluate the argument once per input solution into a hidden
-				// computed slot (error ⇒ slot unbound, matching the generic evaluator's null-on-error skip);
-				// DISTINCT then applies to the computed slot exactly like a plain variable argument.
-				int hidden = slot("#aggExpr" + i);
-				pendingAggregateExpressions.add(new PendingAggregateExpression(hidden, arg));
-				if (kind == AggKind.GROUP_CONCAT) {
-					String separator = groupConcatSeparator((org.eclipse.rdf4j.query.algebra.GroupConcat) op);
-					if (separator == null) {
-						return null;
+			int input;
+			// A valued Var is a constant expression, even if the input has a slot with the same name.
+			// That slot may be absent (OPTIONAL or UNDEF) or hold a different term (GRAPH or a subquery).
+			if (arg instanceof Var var && !var.hasValue()) {
+				input = slot(var.getName());
+			} else {
+				// Ordinary COUNT can count rows directly. DISTINCT needs an input column for the worker-set merge.
+				if (kind == AggKind.COUNT && !op.isDistinct() && arg instanceof Var constant) {
+					long id = idOf(constant.getValue());
+					if (id != UNKNOWN) {
+						specs[i] = AggregateSpec.constant(elem.getName(), id, false);
+						continue;
 					}
-					specs[i] = AggregateSpec.groupConcat(elem.getName(), hidden, op.isDistinct(), separator);
-				} else {
-					specs[i] = AggregateSpec.slot(elem.getName(), hidden, op.isDistinct(), kind);
 				}
-				continue;
+				// Evaluate once per solution into a private slot, including for constants absent from the store.
+				// Expression errors leave the slot unbound. DISTINCT observes the computed value as usual.
+				input = slot("#aggExpr" + i);
+				pendingAggregateExpressions.add(new PendingAggregateExpression(input, arg));
 			}
-			Var var = (Var) arg;
-			if (!readsInputSlot(var, group)) {
-				if (kind != AggKind.COUNT) {
-					return null;
-				}
-				long id = idOf(var.getValue());
-				if (id == UNKNOWN) {
-					return null;
-				}
-				specs[i] = AggregateSpec.constant(elem.getName(), id, op.isDistinct());
-			} else if (kind == AggKind.GROUP_CONCAT) {
+			if (kind == AggKind.GROUP_CONCAT) {
 				String separator = groupConcatSeparator((org.eclipse.rdf4j.query.algebra.GroupConcat) op);
 				if (separator == null) {
 					return null;
 				}
-				specs[i] = AggregateSpec.groupConcat(elem.getName(), slot(var.getName()), op.isDistinct(), separator);
+				specs[i] = AggregateSpec.groupConcat(elem.getName(), input, op.isDistinct(), separator);
 			} else {
-				specs[i] = AggregateSpec.slot(elem.getName(), slot(var.getName()), op.isDistinct(), kind);
+				specs[i] = AggregateSpec.slot(elem.getName(), input, op.isDistinct(), kind);
 			}
 		}
 		Map<String, Integer> inputPositions = strategy.valuePositionMasks(group.getArg());

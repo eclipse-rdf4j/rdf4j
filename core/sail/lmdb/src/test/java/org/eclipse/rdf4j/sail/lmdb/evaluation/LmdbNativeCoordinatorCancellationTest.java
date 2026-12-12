@@ -252,12 +252,18 @@ class LmdbNativeCoordinatorCancellationTest {
 	@ParameterizedTest
 	@EnumSource(value = Boundary.class, names = { "RENDER", "TYPE_MATRIX_RENDER" })
 	void parallelFullResultBudgetRefusalReleasesWorkersAndMemory(Boundary boundary) {
-		// Even one worker can retain all primitive groups. The coordinator's decoded replay cannot fit.
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(768L << 10));
 		long spills = NativeSpillSort.SPILL_RUNS.get();
 		try (Fixture fixture = new Fixture(boundary, false, false)) {
-			assertThat(fixture.run()).as("a private result replay refusal declines before publishing any rows")
-					.isNull();
+			// Admit the primitive groups. Only apply pressure when the coordinator reads the first RDF output.
+			var ledger = fixture.source.executionContext().memoryLedger();
+			try (var pressure = ledger.reserve(0L, null)) {
+				fixture.onFirstCoordinatorRead = () -> assertThat(pressure.tryGrow(ledger.regularRemainingBytes()))
+						.isTrue();
+				assertThat(fixture.run()).as("a private result replay refusal declines before publishing any rows")
+						.isNull();
+				assertThat(pressure.bytes()).isPositive();
+				assertThat(ledger.usedBytes()).isEqualTo(pressure.bytes());
+			}
 			assertThat(fixture.boundKernels.get()).isPositive();
 			assertThat(fixture.coordinatorReads.get()).as("the refusal must occur in result rendering").isPositive();
 			assertThat(fixture.closedSources).as("the same final replay budget does not warrant another worker run")
@@ -824,6 +830,7 @@ class LmdbNativeCoordinatorCancellationTest {
 		private final BoundDomains domains;
 		private final TypeMatrixContext[] matrices;
 		private boolean recordBoundary;
+		private Runnable onFirstCoordinatorRead;
 		private OrderedBoundary orderedBoundary;
 		private final Set<String> orderedMarkers = new HashSet<>();
 
@@ -1233,8 +1240,14 @@ class LmdbNativeCoordinatorCancellationTest {
 					fixture.orderedRead(id >= 100L ? "render" : "merge");
 					return fixture.values[Math.toIntExact(id)];
 				}
-				if (fixture.coordinatorReads.incrementAndGet() == 1 && fixture.recordBoundary) {
-					NativeExecutionPhaseEvent.mark("fixture-coordinator-read", fixture.emitter.cancellation, "READ");
+				if (fixture.coordinatorReads.incrementAndGet() == 1) {
+					if (fixture.onFirstCoordinatorRead != null) {
+						fixture.onFirstCoordinatorRead.run();
+					}
+					if (fixture.recordBoundary) {
+						NativeExecutionPhaseEvent.mark("fixture-coordinator-read", fixture.emitter.cancellation,
+								"READ");
+					}
 				}
 				if (fixture.interrupt && !fixture.workerMerge && fixture.boundary != Boundary.FINAL_PUBLICATION
 						&& fixture.boundary != Boundary.EMPTY_PUBLICATION) {

@@ -56,13 +56,9 @@ final class LmdbNativeStaticPrior {
 		// end to end, consistently across strategies; the earlier 25 ns was a guess
 		result[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()] = 250D;
 		result[LmdbNativeCostVector.Feature.GENERATED_SOURCE_BYTE_CACHE_MISS.ordinal()] = 1.5D;
-		// Start by pricing replay's row copy like an output adapter and each codec cell like a batch row.
+		// Price in-memory row publication like an output adapter.
 		result[LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW
 				.ordinal()] = result[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()];
-		result[LmdbNativeCostVector.Feature.REPLAY_WRITE_CELL.ordinal()] = result[LmdbNativeCostVector.Feature.BATCH_ROW
-				.ordinal()];
-		result[LmdbNativeCostVector.Feature.REPLAY_READ_CELL.ordinal()] = result[LmdbNativeCostVector.Feature.BATCH_ROW
-				.ordinal()];
 		return result;
 	}
 
@@ -97,11 +93,20 @@ final class LmdbNativeStaticPrior {
 	}
 
 	/**
-	 * The shape of the work a parallel strategy splits: whether its root can be partitioned at all (a pattern or a join
-	 * chain can, a UNION, OPTIONAL or island root cannot), how many root rows the workers share, and for an aggregate
-	 * how many groups each partial table holds and how many rows it folds.
+	 * Describes the split, shared root rows and aggregate group and input sizes. A positive lookup count prices
+	 * checking complete group ownership and skew in place of merging partial tables.
 	 */
-	record ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut) {
+	record ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut,
+			double completeGroupLookups, double admissionVisits) {
+
+		ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut) {
+			this(partitionable, rootRows, aggregate, groups, rowsOut, 0D);
+		}
+
+		ParallelShape(boolean partitionable, double rootRows, boolean aggregate, double groups, double rowsOut,
+				double completeGroupLookups) {
+			this(partitionable, rootRows, aggregate, groups, rowsOut, completeGroupLookups, 0D);
+		}
 
 		/** No shape known: the flat rule of {@link #measuredParallelSpeedup} applies. */
 		static final ParallelShape UNKNOWN = new ParallelShape(true, Double.NaN, false, Double.NaN, Double.NaN);
@@ -271,6 +276,11 @@ final class LmdbNativeStaticPrior {
 		return Math.max(1D, Math.min(0.44D * workers, byRows));
 	}
 
+	static LmdbNativeCostVector parallelAdmission(ParallelShape shape) {
+		return shape == null || shape.admissionVisits() == 0D ? LmdbNativeCostVector.zero()
+				: LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INDEX_SEEK, shape.admissionVisits());
+	}
+
 	/**
 	 * The merge of the workers' partial tables an aggregate pays before its first group: one group update per group of
 	 * every partial table but the first; the parallel aggregates measured 0.38 to 0.70x serial speed on the FOAF stores
@@ -279,6 +289,11 @@ final class LmdbNativeStaticPrior {
 	static LmdbNativeCostVector parallelMerge(ParallelShape shape, int workers) {
 		if (shape == null || !shape.aggregate() || workers < 2) {
 			return LmdbNativeCostVector.zero();
+		}
+		if (shape.completeGroupLookups() > 0) {
+			return LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INDEX_SEEK, shape.completeGroupLookups())
+					.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
+							shape.groups()));
 		}
 		double groups = Double.isNaN(shape.groups()) ? shape.rowsOut() : shape.groups();
 		double perTable = Double.isNaN(shape.rowsOut()) ? groups : Math.min(groups, shape.rowsOut());

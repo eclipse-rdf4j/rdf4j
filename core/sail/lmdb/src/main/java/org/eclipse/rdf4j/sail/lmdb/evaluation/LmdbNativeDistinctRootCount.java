@@ -21,6 +21,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ParallelSource;
@@ -33,7 +34,6 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledExcept
  */
 final class LmdbNativeDistinctRootCount {
 
-	static final long MEMORY_LIMIT = 256L * 1024 * 1024;
 	static final int WINDOW_BITS = 20;
 	static final int BATCH = 128;
 	private static final int MAX_WORKERS = 8;
@@ -51,7 +51,8 @@ final class LmdbNativeDistinctRootCount {
 	 * allowance. Store-owned immutable pages are shared, not temporary operator memory. No neighbor runs are decoded.
 	 */
 	static long scratchBytes(int domains, int workers) {
-		return 65536L + 64L * domains + workers * (65536L + 12L * (1 << (WINDOW_BITS - 6)) + 4096L * domains);
+		// The coordinator only needs State, its three array headers, and one head/index/key per input.
+		return 512L + 128L * domains + workers * (65536L + 12L * (1 << (WINDOW_BITS - 6)) + 4096L * domains);
 	}
 
 	static boolean eligible(NativeAdjacency view) {
@@ -62,19 +63,41 @@ final class LmdbNativeDistinctRootCount {
 
 	static Result count(NativeLmdbQuerySource source, long[] predicates, NativeAdjacency[] views, boolean outgoing,
 			NativeCancellationToken cancellation) throws IOException {
-		if (scratchBytes(views.length, 1) > MEMORY_LIMIT) {
-			return null;
+		var scope = cancellation.memoryScope();
+		var manager = LmdbNativeHashJoin.queryMemory();
+		if (scope != null) {
+			return count(source, predicates, views, outgoing, cancellation, scope.ledger(manager));
 		}
+		try (var ledger = manager.openQuery()) {
+			return count(source, predicates, views, outgoing, cancellation, ledger);
+		}
+	}
+
+	static Result count(NativeLmdbQuerySource source, long[] predicates, NativeAdjacency[] views, boolean outgoing,
+			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger) throws IOException {
+		check(cancellation, null);
 		for (NativeAdjacency view : views) {
 			check(cancellation, null);
 			if (!eligible(view)) {
 				return null;
 			}
 		}
+		long metadata = scratchBytes(views.length, 0);
+		try (var memory = ledger.reserveIfAvailable(metadata)) {
+			if (memory == null) {
+				return null;
+			}
+			return countAdmitted(source, predicates, views, outgoing, cancellation, memory, metadata);
+		}
+	}
+
+	private static Result countAdmitted(NativeLmdbQuerySource source, long[] predicates, NativeAdjacency[] views,
+			boolean outgoing, NativeCancellationToken cancellation, LmdbQueryMemoryManager.Reservation memory,
+			long metadata) throws IOException {
 		try (State state = new State(views, null, null, cancellation, null)) {
 			state.skipLeadingDomains();
 			if (state.size == 0) {
-				return state.result(1);
+				return state.result(metadata);
 			}
 			int workers = source != null && LmdbNativeParallelPipelines.enabled()
 					&& LmdbNativeParallelPipelines.rangePartitionEnabled()
@@ -84,27 +107,32 @@ final class LmdbNativeDistinctRootCount {
 			// Reuse the scheduler's minimum useful range size; tiny counts are faster on the query thread.
 			workers = (int) Math.max(1, Math.min(workers,
 					state.entries / LmdbNativeParallelPipelines.MIN_PARTITION_ROWS));
-			while (workers > 1 && scratchBytes(views.length, workers) > MEMORY_LIMIT) {
-				workers--;
+			while (!memory.tryGrowIfAvailable(scratchBytes(views.length, workers) - metadata)) {
+				if (--workers == 0) {
+					return null;
+				}
 			}
 			if (workers > 1) {
-				Result parallel = parallel(source, predicates, views, outgoing, workers, state, cancellation);
+				Result parallel = parallel(source, predicates, views, outgoing, workers, state, cancellation, memory);
 				if (parallel != null) {
 					return parallel;
 				}
+				memory.release(memory.bytes() - scratchBytes(views.length, 1));
 			}
 			state.scan();
-			return state.result(1);
+			return state.result(memory.bytes());
 		}
 	}
 
 	private static Result parallel(NativeLmdbQuerySource source, long[] predicates, NativeAdjacency[] views,
-			boolean outgoing, int workers, State coordinator, NativeCancellationToken cancellation) throws IOException {
+			boolean outgoing, int workers, State coordinator, NativeCancellationToken cancellation,
+			LmdbQueryMemoryManager.Reservation memory) throws IOException {
 		try (var reservation = LmdbNativeParallelPipelines.tryReserveTasks(false, workers)) {
 			if (reservation == null || reservation.grantedWorkers() < 2) {
 				return null;
 			}
 			workers = reservation.grantedWorkers();
+			memory.release(memory.bytes() - scratchBytes(views.length, workers));
 			ParallelSource[] sources = source.openParallelSources(workers);
 			if (sources == null) {
 				return null;
@@ -139,7 +167,7 @@ final class LmdbNativeDistinctRootCount {
 							try (State state = new State(workerViews, low, high, cancellation, abort)) {
 								state.skipLeadingDomains();
 								state.scan();
-								return state.result(1);
+								return state.result(scratchBytes(workerViews.length, 1));
 							}
 						} catch (Throwable failure) {
 							firstFailure.compareAndSet(null, failure);
@@ -350,9 +378,9 @@ final class LmdbNativeDistinctRootCount {
 			}
 		}
 
-		Result result(int workers) {
+		Result result(long scratch) {
 			check(cancellation, abort);
-			return new Result(count, decoded, metadata, skipped, scratchBytes(heads.length, workers), workers,
+			return new Result(count, decoded, metadata, skipped, scratch, 1,
 					new long[] { entries });
 		}
 

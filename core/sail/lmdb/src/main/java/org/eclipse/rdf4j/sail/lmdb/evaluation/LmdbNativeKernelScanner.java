@@ -120,6 +120,11 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 		this.rootPartition = partition;
 	}
 
+	void clearRootScanRestriction() {
+		rootScanId = -1;
+		rootPartition = null;
+	}
+
 	@Override
 	public KernelQuadCursor open(int scanId, long subj, long pred, long obj, long context) {
 		try {

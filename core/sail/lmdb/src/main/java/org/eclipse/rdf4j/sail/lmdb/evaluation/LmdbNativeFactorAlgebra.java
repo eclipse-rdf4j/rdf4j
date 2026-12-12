@@ -108,7 +108,12 @@ final class LmdbNativeFactorAlgebra {
 				// These two operators deliberately evaluate in a different binding frame. In particular, probing a
 				// non-well-designed OPTIONAL as an ordinary correlated left join would change its difference term.
 				SlotPlan left = new Boundary(optional.left);
-				SlotPlan right = new Boundary(optional.right);
+				// GRAPH and subqueries are already scalar boundaries. Keep them visible so the lexical join can
+				// borrow its once-evaluated rows instead of building a second replay.
+				SlotPlan right = optional.lexicalProblemSlots == null
+						&& (optional.right instanceof NativeSubqueryPlan || optional.right instanceof NativeGraphPlan)
+								? optional.right
+								: new Boundary(optional.right);
 				RowCursor cursor = optional.lexicalProblemSlots != null
 						? new LexicalFrameLeftJoinCursor(left, right, optional.lexicalProblemSlots, row)
 						: new LexicalLeftJoinCursor(left, right, optional.lexicalSharedSlots, row);

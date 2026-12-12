@@ -1,0 +1,12 @@
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?archive (COUNT(?certificate) AS ?certified) (COUNT(?amount) AS ?costed)
+WHERE {
+  GRAPH ?archive {
+    { SELECT ?award ?buyer ?supplier ?certificate ?amount WHERE {
+       ?award pc:awardedTo ?supplier ; pc:contractingAuthority ?buyer .
+       OPTIONAL { ?supplier pc:holdsCertificate ?certificate }
+       OPTIONAL { ?award pc:awardValue ?amount }
+    } }
+  }
+}
+GROUP BY ?archive

@@ -389,8 +389,9 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 					.as("the parallel merge must reuse the space released by consumed worker groups")
 					.containsExactlyInAnyOrderElementsOf(expected);
 			assertThat(constrained.peakUsedBytes())
-					.as("the completed replay can use its result allowance above the ordinary query budget")
-					.isGreaterThan(budget);
+					.as("compact groups and the completed replay fit without the terminal result allowance")
+					.isPositive()
+					.isLessThanOrEqualTo(budget);
 			assertThat(constrained.usedBytes()).isZero();
 		}
 	}
@@ -676,16 +677,37 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 
 	@ParameterizedTest(name = "type-matrix terminal={0}")
 	@ValueSource(booleans = { false, true })
-	void declinesWhenCompletedReplayExceedsItsOwnCap(boolean typeMatrix) {
+	void completedReplayUsesTheQueryLedgerIndependentlyOfTheGroupLimit(boolean typeMatrix) {
 		set("rdf4j.lmdb.parallel.threads", "4");
 		set("rdf4j.lmdb.parallel.maxTasks", "4");
 		set(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
 		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8192");
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 4_000_000L);
 		try (ExecutorService workers = Executors.newFixedThreadPool(4)) {
+			List<BindingSet> expected = runSyntheticGroups(manager, workers, 64, typeMatrix);
+			assertThat(expected).hasSize(64)
+					.doesNotHaveDuplicates()
+					.allSatisfy(mapping -> assertThat(mapping.getValue("count").stringValue()).isEqualTo("1"));
+			assertThat(manager.usedBytes()).isZero();
+
+			// A competing query can consume even the global space needed for a terminal result. Wait until
+			// the coordinator resolves an output term so worker admission and reduction have already succeeded.
+			long completed = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+			try (var other = manager.openQuery(); var pressure = other.reserve(0L, null)) {
+				assertThat(runSyntheticGroups(manager, workers, 64, typeMatrix, OutputMods.none(), 1, null, 0,
+						false, token -> {
+							long remaining = manager.maxBytes() - manager.usedBytes();
+							assertThat(pressure.tryGrow(remaining)).isTrue();
+						}))
+								.as("an unpublished result must decline when the ledger refuses replay")
+								.isNull();
+				assertThat(pressure.bytes()).as("the coordinator reached rendering").isPositive();
+				assertThat(manager.usedBytes()).isEqualTo(pressure.bytes());
+				assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(completed);
+			}
+			assertThat(manager.usedBytes()).isZero();
 			assertThat(runSyntheticGroups(manager, workers, 64, typeMatrix))
-					.as("the parallel route returns a clean decline when its completed replay cannot be published")
-					.isNull();
+					.containsExactlyInAnyOrderElementsOf(expected);
 			assertThat(manager.usedBytes()).isZero();
 		}
 	}
@@ -928,7 +950,7 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 	}
 
 	@Test
-	void parallelResultReplayRefusalFallsBackToSerial() {
+	void parallelResultIgnoresTheGroupLimitAndFallsBackUnderQueryPressure() {
 		set("rdf4j.lmdb.parallel.threads", "2");
 		set("rdf4j.lmdb.parallel.maxTasks", "2");
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(128_000_000L, 128_000_000L);
@@ -942,12 +964,23 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		assertThat(completed).isGreaterThan(before);
 		assertThat(manager.usedBytes()).isZero();
 
-		// Keep the same worker/merge ledger. The existing numeric fixture exceeds the replay cap with one row.
+		// The generated numeric values exceed the group arena even for a single result row.
 		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8192");
 		assertThat(numericAggregates(PARALLEL_THEN_SERIAL_RUNG))
 				.containsExactlyInAnyOrderElementsOf(expected);
-		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(completed);
+		long compact = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+		assertThat(compact).isGreaterThan(completed);
 		assertThat(manager.usedBytes()).isZero();
+
+		// A single ordered walk needs only the output and one live group. Parallel numeric hooks and their
+		// worker partials also retain the large input literals, so this budget requires a serial fallback.
+		var constrained = LmdbQueryMemoryManager.createForTesting(6L << 20, 6L << 20);
+		LmdbNativeHashJoin.queryMemoryOverride = constrained;
+		assertThat(numericAggregates(PARALLEL_THEN_SERIAL_RUNG + ","
+				+ LmdbNativeAttemptMetrics.PATH_ORDERED_SINGLE_PATTERN_GROUPS))
+						.containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(compact);
+		assertThat(constrained.usedBytes()).isZero();
 	}
 
 	@Test

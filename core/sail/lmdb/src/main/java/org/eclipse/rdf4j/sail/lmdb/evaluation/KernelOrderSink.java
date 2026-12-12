@@ -17,6 +17,8 @@ import java.io.UncheckedIOException;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -26,9 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  * external sorter through this sink; no complete IR output array is retained. Source Values and borrowed snapshots
  * remain owned by the evaluation.
  *
- * The budget is a local native-sort workspace budget, NOT a query-wide heap limit. It does not account for the
- * authority dictionary, DISTINCT/group state, comparator caches or I/O buffering. External merging bounds
- * simultaneously open readers and temporary-path state.
+ * A sort shares the query ledger with its input operators. External merging bounds simultaneously open readers.
  */
 @Experimental
 public final class KernelOrderSink implements AutoCloseable {
@@ -37,6 +37,8 @@ public final class KernelOrderSink implements AutoCloseable {
 	private final long offset, limit;
 	private final PackedRowComparator comparator;
 	private final long maxBytes;
+	private final LmdbQueryMemoryManager.QueryLedger ledger;
+	private final KernelRuntime.AggregateMemory topMemory;
 	private NativeTopKBuffer top;
 	private NativeSpillSort spill;
 	private NativeSortedRows result;
@@ -48,12 +50,25 @@ public final class KernelOrderSink implements AutoCloseable {
 
 	public KernelOrderSink(int stride, int[] keys, boolean[] descending, KernelHooks hooks,
 			KernelCancellation cancellation, long offset, long limit) {
-		this(stride, keys, descending, hooks, cancellation, offset, limit, false);
+		this(stride, keys, descending, hooks, cancellation, offset, limit, false, null);
+	}
+
+	/** Called by generated kernels to bind their ordering workspace to the enclosing query. */
+	@InternalUseOnly
+	public KernelOrderSink(int stride, int[] keys, boolean[] descending, KernelHooks hooks,
+			KernelCancellation cancellation, long offset, long limit, LmdbQueryMemoryManager.QueryLedger ledger) {
+		this(stride, keys, descending, hooks, cancellation, offset, limit, false, ledger);
 	}
 
 	/** Range ordinal and position within the range occupy the final two packed columns. */
 	KernelOrderSink(int stride, int[] keys, boolean[] descending, KernelHooks hooks,
 			KernelCancellation cancellation, long offset, long limit, boolean rangeOrdinals) {
+		this(stride, keys, descending, hooks, cancellation, offset, limit, rangeOrdinals, null);
+	}
+
+	KernelOrderSink(int stride, int[] keys, boolean[] descending, KernelHooks hooks,
+			KernelCancellation cancellation, long offset, long limit, boolean rangeOrdinals,
+			LmdbQueryMemoryManager.QueryLedger ledger) {
 		if (stride < 0 || offset < 0 || limit < -1)
 			throw new IllegalArgumentException("Invalid ordered slice");
 		int[] columns = Objects.requireNonNull(keys, "keys").clone();
@@ -68,7 +83,9 @@ public final class KernelOrderSink implements AutoCloseable {
 		this.offset = offset;
 		this.limit = limit;
 		this.cancellation = cancellation;
-		this.maxBytes = NativeSpillSort.configuredMaxBytes();
+		this.ledger = ledger == null ? LmdbNativeHashJoin.queryMemory().openQuery() : ledger;
+		topMemory = KernelRuntime.AggregateMemory.forLedger(this.ledger, "sort-top-k");
+		this.maxBytes = Math.min(this.ledger.maxBytes(), NativeSpillSort.configuredMaxBytes());
 		this.comparator = (left, lo, right, ro) -> {
 			if (cancellation != null && (++comparisonTick & 1023) == 0)
 				KernelRuntime.checkCancelled(cancellation);
@@ -112,6 +129,9 @@ public final class KernelOrderSink implements AutoCloseable {
 			if (top == null && spill == null)
 				initialize();
 			seen = Math.addExact(seen, 1L);
+			if (top != null && top.buffer.size == top.heap.length && top.buffer.size < top.capacity) {
+				growTopOrSwitchToRuns();
+			}
 			if (top != null) {
 				if (top.admit(row, ordinal) == NativeTopKBuffer.REJECTED)
 					return;
@@ -132,13 +152,6 @@ public final class KernelOrderSink implements AutoCloseable {
 		return 2L * (stride + 1L) * Long.BYTES + 3L * Integer.BYTES;
 	}
 
-	static long boundedWorkspace(int stride, long capacity) {
-		long maxBytes = NativeSpillSort.configuredMaxBytes();
-		long rowBytes = topKBytesPerRow(stride);
-		// Reserve the local workspace, including arena growth, heap and final sort scratch.
-		return capacity > maxBytes / rowBytes ? maxBytes : capacity * rowBytes;
-	}
-
 	static boolean fitsTopK(int stride, long capacity) {
 		return fitsTopK(stride, capacity, NativeSpillSort.configuredMaxBytes());
 	}
@@ -149,7 +162,10 @@ public final class KernelOrderSink implements AutoCloseable {
 
 	private void initialize() {
 		long cap = limit < 0 ? Long.MAX_VALUE : NativeSliceMath.limitPlusOffset(limit, offset);
-		if (limit >= 0 && fitsTopK(stride, cap, maxBytes)) {
+		int initial = (int) Math.min(NativeTopKBuffer.INITIAL_ROWS, cap);
+		if (limit >= 0 && cap <= (Integer.MAX_VALUE - 8L) / Math.max(1, stride)
+				&& retainedTopBytes(initial) <= maxBytes
+				&& topMemory.tryReserveIfAvailable(retainedTopBytes(initial))) {
 			top = new NativeTopKBuffer(stride, (int) cap, comparator);
 			if (cancellation != null) {
 				top.buffer.cancellationPoll(() -> KernelRuntime.checkCancelled(cancellation));
@@ -158,8 +174,35 @@ public final class KernelOrderSink implements AutoCloseable {
 			int retain = limit >= 0 && cap <= Integer.MAX_VALUE ? (int) cap : -1;
 			spill = new NativeSpillSort(stride, stride, comparator, retain,
 					LmdbNativeAttemptMetrics.direct(), maxBytes,
-					cancellation == null ? null : () -> KernelRuntime.checkCancelled(cancellation));
+					cancellation == null ? null : () -> KernelRuntime.checkCancelled(cancellation),
+					4096, true, ledger, 0L);
 		}
+	}
+
+	private long retainedTopBytes(int capacity) {
+		// Row arena, stable ordinals, heap, and the two permutation arrays needed at finish.
+		return capacity * ((stride + 1L) * Long.BYTES + 3L * Integer.BYTES);
+	}
+
+	private void growTopOrSwitchToRuns() {
+		int old = top.heap.length;
+		int next = top.buffer.grownCapacity(old + 1, top.capacity);
+		long retained = retainedTopBytes(next);
+		long peak = Math.max(retained, (next + (long) old) * ((stride + 1L) * Long.BYTES + Integer.BYTES));
+		if (peak <= maxBytes && topMemory.tryReserveIfAvailable(peak - retainedTopBytes(old))) {
+			top.tryEnsureCapacity(next);
+			topMemory.release(peak - retained);
+			return;
+		}
+		// The heap has never rejected a row before it reaches K. Transfer its arena and ordinals
+		// directly to the run sorter while retaining the charge for both sort-index arrays.
+		NativeSortBuffer arena = top.buffer;
+		int retain = top.capacity;
+		top = null;
+		topMemory.release((long) old * Integer.BYTES);
+		spill = new NativeSpillSort(stride, stride, comparator, retain, LmdbNativeAttemptMetrics.direct(), maxBytes,
+				cancellation == null ? null : () -> KernelRuntime.checkCancelled(cancellation),
+				4096, true, topMemory, 0L, 0L, arena);
 	}
 
 	public void finish() {
@@ -279,6 +322,7 @@ public final class KernelOrderSink implements AutoCloseable {
 			}
 		}
 		failure = KernelRuntime.closeResource(spill, failure);
+		failure = KernelRuntime.closeResource(topMemory, failure);
 		scratch = null;
 		KernelRuntime.rethrowCloseFailure(failure);
 	}

@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
@@ -284,6 +285,12 @@ public interface QueryEvaluationContext {
 	 * @return The dataset that this query is operation on.
 	 */
 	Dataset getDataset();
+
+	/** Opens the memory account owned by one generic restriction replay. */
+	@InternalUseOnly
+	default RestrictionReplayMemory openRestrictionReplayMemory() {
+		return RestrictionReplayMemory.forHeap();
+	}
 
 	/** Identity of the prepared execution, shared by its explicit context decorators. */
 	@InternalUseOnly

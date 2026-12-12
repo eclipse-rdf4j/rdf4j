@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -36,8 +37,11 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -467,7 +471,7 @@ final class NativeExecutionContext implements AutoCloseable {
 	private NativeExecutionContext(QueryExecutionPolicy policy, boolean memoryOnlyRuntimeValues,
 			LmdbQueryMemoryManager.QueryLedger runtimeValueLedger) {
 		this.queryScopeOwner = this;
-		this.cancellation = new NativeCancellationToken();
+		this.cancellation = new NativeCancellationToken(null, memoryScope);
 		this.queryFrameOwner = this;
 		this.termOwner = this;
 		this.queryExecutionPolicy = policy;
@@ -494,9 +498,14 @@ final class NativeExecutionContext implements AutoCloseable {
 	/** Creates an independent ID space for an operator that declines if its catalog needs to spill. */
 	static NativeExecutionContext memoryOnlyRuntimeValues(NativeExecutionContext parent,
 			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return operatorRuntimeValues(parent, ledger, true);
+	}
+
+	static NativeExecutionContext operatorRuntimeValues(NativeExecutionContext parent,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean memoryOnly) {
 		return parent == null
-				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, true, Objects.requireNonNull(ledger))
-				: new NativeExecutionContext(parent, true);
+				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, memoryOnly, Objects.requireNonNull(ledger))
+				: new NativeExecutionContext(parent, memoryOnly);
 	}
 
 	NativeCancellationToken cancellation() {
@@ -513,6 +522,180 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	LmdbQueryMemoryManager.QueryLedger memoryLedger() {
 		return memoryScope().ledger(LmdbNativeHashJoin.queryMemory());
+	}
+
+	CloseableIteration<? extends Resource> openContextCatalog(NativeLmdbQuerySource.ContextCatalog catalog,
+			NativeCancellationToken reader) {
+		reader.check();
+		CachedContextCatalog cached = queryScopeOwner.nativeState(new ContextCatalogKey(catalog.snapshot()),
+				() -> new CachedContextCatalog(memoryLedger()));
+		return cached.open(catalog, reader);
+	}
+
+	private record ContextCatalogKey(Object snapshot) {
+	}
+
+	private static final class CachedContextCatalog implements LmdbQueryMemoryManager.Reclaimable, AutoCloseable {
+		private volatile List<Resource> names = new ArrayList<>();
+		private final LmdbQueryMemoryManager.Reservation memory;
+		private volatile boolean complete;
+		// Amortize ledger updates during a scan. At most one page of regular memory is prepaid.
+		private long credit;
+
+		private CachedContextCatalog(LmdbQueryMemoryManager.QueryLedger ledger) {
+			// Register for shedding without evicting another operator to start an optional cache.
+			memory = ledger.reserve(0L, this);
+			if (memory == null || !memory.tryGrowIfAvailable(64L)) {
+				close();
+			}
+		}
+
+		@Override
+		public boolean shed() {
+			// Called under the memory manager lock. Never wait on a reader or touch its transaction here.
+			names = null;
+			return true;
+		}
+
+		private CloseableIteration<? extends Resource> open(NativeLmdbQuerySource.ContextCatalog catalog,
+				NativeCancellationToken reader) {
+			return new LookAheadIteration<Resource>() {
+				private int position;
+				private int indexedPosition;
+				private CloseableIteration<? extends Resource> indexed;
+
+				@Override
+				protected Resource getNextElement() {
+					reader.check();
+					if (isCancellationRequested()) {
+						return null;
+					}
+					// A completed list is immutable until shed. It is safe to read without a monitor.
+					if (complete) {
+						var snapshot = names;
+						if (snapshot != null) {
+							return position < snapshot.size() ? snapshot.get(position++) : null;
+						}
+					}
+					if ((indexed == null || indexedPosition != position) && names != null) {
+						synchronized (CachedContextCatalog.this) {
+							var prefix = names;
+							if (prefix != null && position < prefix.size()) {
+								return prefix.get(position++);
+							}
+						}
+					}
+					// A reader may have prefetched past its logical position before another operator shed
+					// the prefix. Restart only that reader, on its own pinned transaction.
+					if (indexedPosition > position) {
+						indexed.close();
+						indexed = null;
+						indexedPosition = 0;
+					}
+					boolean extendingReopenedPrefix = indexed == null && position > 0 && names != null;
+					if (indexed == null) {
+						indexed = catalog.open().get();
+					}
+					while (indexedPosition < position) {
+						if (isCancellationRequested()) {
+							return null;
+						}
+						checkCatalogProgress();
+						if (!indexed.hasNext()) {
+							reader.check();
+							throw new IllegalStateException("Context catalog shortened within a pinned snapshot");
+						}
+						indexed.next();
+						indexedPosition++;
+					}
+					Resource name = nextIndexed();
+					if (name != null) {
+						// The first scan stays lazy. When a fresh cursor had to reread a prefix of N
+						// names, replenish it to 2N while the cursor is positioned there. Another
+						// short scan can only repeat that work after crossing the larger prefix.
+						long end = 2L * position;
+						position++;
+						while (extendingReopenedPrefix && names != null && !complete && indexedPosition < end
+								&& !isCancellationRequested()) {
+							checkCatalogProgress();
+							if (nextIndexed() == null) {
+								break;
+							}
+						}
+					}
+					return isCancellationRequested() ? null : name;
+				}
+
+				private void checkCatalogProgress() {
+					reader.check();
+					LmdbNativeProbeDeadline.poll(indexedPosition);
+				}
+
+				private Resource nextIndexed() {
+					if (!indexed.hasNext()) {
+						reader.check();
+						synchronized (CachedContextCatalog.this) {
+							var prefix = names;
+							if (prefix != null && prefix.size() == indexedPosition) {
+								complete = true;
+							}
+						}
+						return null;
+					}
+					Resource name = indexed.next();
+					int ordinal = indexedPosition++;
+					return names == null ? name : retain(ordinal, name);
+				}
+
+				@Override
+				protected boolean forwardCancellation() {
+					return true; // The reader polls the request between indexed entries.
+				}
+
+				@Override
+				protected void handleClose() {
+					if (indexed != null) {
+						indexed.close();
+					}
+				}
+			};
+		}
+
+		private synchronized Resource retain(int position, Resource name) {
+			var prefix = names;
+			if (prefix == null) {
+				return name;
+			}
+			if (position < prefix.size()) {
+				return prefix.get(position);
+			}
+			RdfTermKey key = RdfTermKey.of(name);
+			long bytes = 96L + 2L * key.lexicalLength();
+			if (credit < bytes) {
+				long needed = bytes - credit;
+				long request = Math.max(needed, Math.min(4096L, position * 96L));
+				if (memory.tryGrowIfAvailable(request)) {
+					credit += request;
+				} else if (request > needed && memory.tryGrowIfAvailable(needed)) {
+					credit += needed;
+				} else {
+					close();
+					return name;
+				}
+			}
+			credit -= bytes;
+			Resource detached = (Resource) key.toValue();
+			prefix.add(detached);
+			return detached;
+		}
+
+		@Override
+		public void close() {
+			names = null;
+			if (memory != null) {
+				memory.close();
+			}
+		}
 	}
 
 	NativeExecutionContext(NativeExecutionContext parent, BindingSet projectedQueryBase) {
@@ -598,6 +781,9 @@ final class NativeExecutionContext implements AutoCloseable {
 				context = genericContext;
 				if (context == null) {
 					context = factory.get();
+					if (context instanceof EvaluationScopedQueryEvaluationContext scoped) {
+						scoped.installMemoryScope(memoryScope());
+					}
 					installRegistrar(context);
 					// Do not publish a context until its query-scope registrar is installed. Concurrent fast-path
 					// readers

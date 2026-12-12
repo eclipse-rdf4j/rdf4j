@@ -1001,6 +1001,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public ContextCatalog contextCatalog() {
+		return delegate.contextCatalog();
+	}
+
+	@Override
 	public ParallelSource[] openParallelSources(int count) throws IOException {
 		ParallelSource[] opened = delegate.openParallelSources(count);
 		if (opened == null) {

@@ -115,6 +115,7 @@ class LmdbAdjacencyPredicateFastPathTest {
 				LmdbAdjacencyReadView view = fixture.view(1L, fixture.tombstone(1L, Q, PLANE));
 				NativeAdjacency adjacency = fixture.store.adjacency(view, P, true, true)) {
 			assertThat(adjacency).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+			assertCleanPartition(adjacency);
 		}
 	}
 

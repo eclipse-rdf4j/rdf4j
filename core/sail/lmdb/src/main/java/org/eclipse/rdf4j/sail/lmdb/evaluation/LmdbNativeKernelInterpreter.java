@@ -421,7 +421,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		if (kernel.boundedOrder) {
 			OutputMods mods = kernel.terminal.mods;
 			this.orderedRows = new KernelOrderSink(stride, mods.orderKeys, mods.descending,
-					mods.valueOrder ? hooks : null, cancel, mods.offset, mods.limit);
+					mods.valueOrder ? hooks : null, cancel, mods.offset, mods.limit, context.groupMemoryLedger());
 		}
 		this.planCursors = new KernelPlan.Cursor[kernel.requirements.plans];
 		this.scanBuffers = new long[kernel.requirements.scans][];

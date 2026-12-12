@@ -26,12 +26,17 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordingFile;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeRankedGroupHandoffTest {
+	private static final String MEMORY_EVENT = "org.eclipse.rdf4j.lmdb.NativeAggregateMemoryUsage";
+
 	@TempDir
 	Path directory;
 
@@ -114,7 +119,7 @@ class LmdbNativeRankedGroupHandoffTest {
 			System.setProperty(property, "16384");
 			Path trace = directory.resolve("ranked-group.jfr");
 			try (Recording recording = new Recording()) {
-				recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO).withStackTrace();
+				recording.enable(MEMORY_EVENT);
 				recording.enable(NativeAggregateExecutionEvent.class).withThreshold(Duration.ZERO);
 				recording.start();
 				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query + " OFFSET 3 LIMIT 10");
@@ -128,22 +133,19 @@ class LmdbNativeRankedGroupHandoffTest {
 			assertThat(events.stream()
 					.filter(event -> event.hasField("strategy") && "OPEN_RETURNED".equals(event.getString("outcome")))
 					.map(event -> event.getString("strategy"))).contains(strategy);
-			// The completed-group archive exceeds its 16 KiB arena, while the rank retains ten rows and three
-			// offset candidates. An archive here always spills in NativeResultReplay.
-			var archivePhases = assertThat(events.stream()
-					.filter(event -> event.hasField("phase") && "spill".equals(event.getString("phase")))
-					.filter(event -> event.getStackTrace() != null && event.getStackTrace()
-							.getFrames()
-							.stream()
-							.anyMatch(frame -> frame.getMethod()
-									.getType()
-									.getName()
-									.equals(NativeResultReplay.class.getName())))
-					.map(event -> event.getString("phase")));
+			// A staged result retains the subject and count for every group. A direct handoff only owns the rank.
+			long archiveBytes = events.stream()
+					.filter(event -> event.getEventType().getName().equals(MEMORY_EVENT))
+					.filter(event -> "result-replay".equals(event.getString("owner"))
+							|| "completed-result".equals(event.getString("owner")))
+					.mapToLong(event -> event.getLong("peakBytes"))
+					.max()
+					.orElse(0L);
 			if (staged) {
-				archivePhases.as("effectful expressions must use the staged ranking input").isNotEmpty();
+				assertThat(archiveBytes).as("effectful expressions must use the staged ranking input")
+						.isGreaterThanOrEqualTo(2L * Long.BYTES * groupCount);
 			} else {
-				archivePhases.as("completed groups must go directly to ranking").isEmpty();
+				assertThat(archiveBytes).as("completed groups must go directly to ranking").isZero();
 			}
 		} finally {
 			if (previous == null) {

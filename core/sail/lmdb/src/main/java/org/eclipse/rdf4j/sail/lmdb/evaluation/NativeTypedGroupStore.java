@@ -45,7 +45,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	private final Aggregate finalAggregate;
 	private final int membershipWidth, tagOffset, membershipOffset, ordinalOffset, originalOffset, valueOffset,
 			weightOffset, width;
-	private final long runBytes;
+	private final long runBytes, sorterWorkspaceBytes;
 	private final boolean compactOnly;
 	private NativeCountGroupStore compact;
 	private int[] compactOffsets;
@@ -126,8 +126,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				: preclaimed;
 		NativeExecutionContext owner = source instanceof SyntheticValueSource synthetic ? synthetic.executionContext()
 				: null;
-		this.values = allowSpill ? owner == null ? new NativeExecutionContext() : new NativeExecutionContext(owner)
-				: NativeExecutionContext.memoryOnlyRuntimeValues(owner, ledger);
+		this.values = NativeExecutionContext.operatorRuntimeValues(owner, ledger, !allowSpill);
 		this.membershipWidth = membershipWidth(specs);
 		this.tagOffset = groups.length;
 		this.membershipOffset = tagOffset + 1;
@@ -137,7 +136,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		this.weightOffset = valueOffset + 1;
 		this.width = weightOffset + 1;
 		long localBytes = NativeCountGroupStore.configuredMaxBytes();
-		this.runBytes = runBytes;
+		this.sorterWorkspaceBytes = sorterWorkspaceBytes(groups.length, specs.length, width, row.base.size(), runBytes);
+		this.runBytes = localBytes == Long.MAX_VALUE ? Long.MAX_VALUE : runBytes;
 		// Direct input retains one encounter ordinal. Shared parallel collectors supply root/local pairs
 		// and keep the ordered event route using allowSpill=false.
 		int partialWidth = finalAggregate == null && allowSpill
@@ -256,15 +256,23 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	}
 
 	private static long startupBytes(int groups, int specs, int width, int entryBindings, long runBytes) {
+		return 4096L + 2L * sorterWorkspaceBytes(groups, specs, width, entryBindings, runBytes);
+	}
+
+	private static long sorterWorkspaceBytes(int groups, int specs, int width, int entryBindings, long runBytes) {
 		// At most two sorters are live. Include the wider physical output schema and fixed scratch.
 		long maxWidth = Math.max(width, 2L + 2L * (groups + (long) specs + entryBindings));
-		long overhead = 2L * NativeCountGroupStore.mergeWorkspaceBytes(IO_BYTES, maxWidth) + 4096L;
-		return Math.addExact(overhead, Math.multiplyExact(2L, runBytes));
+		return NativeCountGroupStore.mergeWorkspaceBytes(IO_BYTES, maxWidth) + initialRunBytes(runBytes);
+	}
+
+	private static long initialRunBytes(long runBytes) {
+		return Math.min(4096L, runBytes);
 	}
 
 	private NativeSpillSort sorter(int rowWidth, PackedRowComparator comparator, long runBytes) {
-		return new NativeSpillSort(rowWidth, rowWidth, comparator, -1, LmdbNativeAttemptMetrics.direct(), runBytes,
-				this::check, IO_BYTES, allowSpill);
+		return new NativeSpillSort(rowWidth, rowWidth, comparator, -1, LmdbNativeAttemptMetrics.direct(), this.runBytes,
+				this::check, IO_BYTES, allowSpill, ledger, initialRunBytes(runBytes),
+				NativeCountGroupStore.mergeWorkspaceBytes(IO_BYTES, rowWidth));
 	}
 
 	void add(RowState row, long weight) {
@@ -842,6 +850,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				return;
 			}
 			appendCompactGroups();
+			compact.close();
+			compact = null;
 		}
 		input = sorted(membership);
 		try (NativeExecutionPhaseEvent.Span merge = NativeExecutionPhaseEvent.start("merge", cancellation);
@@ -927,6 +937,10 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		input = null;
 		encounter.close();
 		encounter = null;
+		// Only the final output sorter can still need its prepaid arena and merge workspace.
+		// Input value lookups are complete before the result consumer starts retaining rows.
+		memory.release(sorterWorkspaceBytes);
+		context.releaseValueCache();
 		if (output != null) {
 			result = sorted(output);
 		}

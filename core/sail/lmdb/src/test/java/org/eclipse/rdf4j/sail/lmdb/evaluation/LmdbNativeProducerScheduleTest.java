@@ -592,6 +592,35 @@ class LmdbNativeProducerScheduleTest {
 
 	@ParameterizedTest(name = "compiled={0}")
 	@ValueSource(booleans = { false, true })
+	void declinedProjectionResumesInsideDownstreamFanout(boolean compiled) throws Exception {
+		List<Node> nodes = new ArrayList<>(programs());
+		nodes.add(new Probe(1, Operand.col(1), 5));
+		Kernel ir = new Kernel(6, nodes, emit(1, 4, 5));
+		assertNotNull(ir.producerSchedules.forNode(ir.pipeline.getFirst()));
+		Adjacency source = new Adjacency(new long[] { 10 }, new long[][] { { 100, 101 } },
+				new long[][] { { 1, 1 } });
+		Adjacency tail = new Adjacency(new long[] { 100, 101 }, new long[][] { { 7, 8 }, { 9 } },
+				new long[][] { { 0, 0 }, { 0 } });
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery(); var blocker = ledger.reserve(manager.maxBytes() - 1L, null)) {
+			assertNotNull(blocker);
+			JaninoKernel execution = compiled ? KernelCompilationTestSupport.compile(ir)
+					: LmdbNativeKernelInterpreter.forRows(ir);
+			assertNotNull(execution);
+			try {
+				execution.bind(new KernelContext(new NativeAdjacency[] { source, tail }, new long[0], new long[0],
+						new long[0][], new CountingHooks()).withMemoryLedger(ledger));
+				assertEquals(List.of("[100, 2100, 7]", "[100, 2100, 8]", "[101, 2101, 9]"),
+						fillRows(execution, ir.stride()));
+			} finally {
+				execution.close();
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
 	void unprovedComputedWorkRetainsPerMappingEvaluation(boolean compiled) throws Exception {
 		CountingHooks hooks = new CountingHooks();
 		List<Node> nodes = new ArrayList<>(programs());

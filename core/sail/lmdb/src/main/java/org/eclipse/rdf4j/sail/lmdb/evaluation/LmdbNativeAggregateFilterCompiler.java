@@ -373,6 +373,16 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		boolean strict = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		for (int i = 0; i < copies.length; i++) {
 			PendingAggregateExpression pending = pendingAggregateExpressions.get(i);
+			// Keep fixed arguments as ordinary constant aliases. Structural reducers can then recognize the
+			// constant, and workers can merge DISTINCT sets using the same private column as other expressions.
+			Value constant = constantValue(pending.expression);
+			if (constant != null) {
+				long id = idOfExtensionConstant(constant, slotNames.get(pending.slot));
+				if (id != UNKNOWN) {
+					copies[i] = CopyBinding.constant(pending.slot, id);
+					continue;
+				}
+			}
 			LmdbNativeCompiledInlineId computed = LmdbNativeExpressionCompiler
 					.compileInlineId(pending.expression, source, this::slot, strict);
 			if (computed != null) {

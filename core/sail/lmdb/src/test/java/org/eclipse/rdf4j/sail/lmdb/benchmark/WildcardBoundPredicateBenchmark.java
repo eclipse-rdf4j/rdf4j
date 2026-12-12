@@ -128,6 +128,7 @@ public class WildcardBoundPredicateBenchmark {
 		long batchesBefore = LmdbNativeKernelIrTestAccess.wildcardBatches();
 		long predicatesBefore = LmdbNativeKernelIrTestAccess.wildcardPredicatesTested();
 		long routesBefore = LmdbNativeKernelIrTestAccess.nodePredicateRouteBuilds();
+		long refusalsBefore = LmdbNativeKernelIrTestAccess.wildcardMemoryRefusals();
 		int rows = 0;
 		Set<Value> predicates = new HashSet<>();
 		try (RepositoryConnection connection = repository.getConnection();
@@ -144,10 +145,12 @@ public class WildcardBoundPredicateBenchmark {
 					+ PREDICATES + " predicates, got " + stages + " stages, " + batches + " batches, "
 					+ rows + " results and " + predicates.size() + " predicates");
 		}
-		System.out.printf("Wildcard chain: rows=%d, predicates=%d, stages=%d, batches=%d, tested=%d, routes=%d%n",
+		System.out.printf("Wildcard chain: rows=%d, predicates=%d, stages=%d, batches=%d, tested=%d, routes=%d, "
+				+ "memoryRefusals=%d%n",
 				rows, predicates.size(), stages, batches,
 				LmdbNativeKernelIrTestAccess.wildcardPredicatesTested() - predicatesBefore,
-				LmdbNativeKernelIrTestAccess.nodePredicateRouteBuilds() - routesBefore);
+				LmdbNativeKernelIrTestAccess.nodePredicateRouteBuilds() - routesBefore,
+				LmdbNativeKernelIrTestAccess.wildcardMemoryRefusals() - refusalsBefore);
 	}
 
 	@Benchmark

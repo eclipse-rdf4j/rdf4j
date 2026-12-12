@@ -19,11 +19,14 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CancellationSignal;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -79,7 +82,8 @@ public interface NativeLmdbQuerySource {
 		LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.currentOrNull();
 		return token == null && deadline == null && countCancellation == CancellationSignal.NONE
 				? null
-				: new CursorCancellation(token, deadline, countCancellation);
+				: new CursorCancellation(token, deadline, countCancellation,
+						token == null ? null : token.memoryScope());
 	}
 
 	/** Delivers a wrapper's already-published local stop on the consuming thread. */
@@ -102,6 +106,7 @@ public interface NativeLmdbQuerySource {
 	/** Cancellation for native work and synchronous counts, including any private probe deadline. */
 	final class CursorCancellation {
 		private final NativeCancellationToken token;
+		private final LmdbNativeQueryMemoryScope memoryScope;
 		private final Thread workThread;
 		private final NativeCancellationToken.CursorWork work;
 		private final LmdbNativeProbeDeadline deadline;
@@ -110,14 +115,26 @@ public interface NativeLmdbQuerySource {
 		private volatile Runnable graphContinuationPoll;
 
 		private CursorCancellation(NativeCancellationToken token, LmdbNativeProbeDeadline deadline,
-				CancellationSignal countCancellation) {
+				CancellationSignal countCancellation, LmdbNativeQueryMemoryScope memoryScope) {
 			this.token = token;
+			this.memoryScope = memoryScope;
 			this.workThread = Thread.currentThread();
 			this.countCancellation = countCancellation;
 			this.work = token != null ? token.cursorWork(workThread)
 					: countCancellation == CancellationSignal.NONE ? null : new NativeCancellationToken.CursorWork();
 			this.deadline = deadline;
 			this.deadlineWork = deadline == null ? null : deadline.cursorWork(workThread);
+		}
+
+		static CursorCancellation forRow(RowState row) {
+			return new CursorCancellation(row.cancellation, LmdbNativeProbeDeadline.currentOrNull(),
+					CancellationSignal.NONE, row.memoryScope);
+		}
+
+		/** Shared memory owner for statement cursors that must sort their input. */
+		@InternalUseOnly
+		public LmdbQueryMemoryManager.QueryLedger queryMemoryLedger() {
+			return memoryScope == null ? null : memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 		}
 
 		/** Returns the count signal when it can be polled on its own, or null when native polling is needed. */
@@ -202,7 +219,7 @@ public interface NativeLmdbQuerySource {
 		/** The same signals, with a work budget belonging to the worker that opens this scan. */
 		public CursorCancellation forWorker() {
 			return workThread == Thread.currentThread() ? this
-					: new CursorCancellation(token, deadline, countCancellation);
+					: new CursorCancellation(token, deadline, countCancellation, memoryScope);
 		}
 
 		/** Checks both signals on transfer of an already-open cursor, preserving both workers' countdowns. */
@@ -236,6 +253,19 @@ public interface NativeLmdbQuerySource {
 
 	/** Non-null only when this source preserves one statement and context relation across physical probes. */
 	default Runnable stableGraphRestrictionValidator() {
+		return null;
+	}
+
+	/**
+	 * An exact store catalog and its immutable snapshot identity. Equal snapshots enumerate the same context index in
+	 * the same order, so a reader can resume by ordinal on its own transaction after a shared cache is reclaimed.
+	 */
+	@InternalUseOnly
+	record ContextCatalog(Object snapshot, Supplier<CloseableIteration<? extends Resource>> open) {
+	}
+
+	/** Returns null when the source cannot supply the same named contexts as ordinary GRAPH enumeration. */
+	default ContextCatalog contextCatalog() {
 		return null;
 	}
 

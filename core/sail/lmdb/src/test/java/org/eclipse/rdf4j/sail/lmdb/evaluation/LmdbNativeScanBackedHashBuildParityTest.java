@@ -510,7 +510,7 @@ class LmdbNativeScanBackedHashBuildParityTest {
 				assertThat(refusal).isInstanceOf(KernelRuntime.HashBuildRefusedException.class);
 				AtomicInteger attempts = new AtomicInteger();
 				try (var ignored = mockStatic(LmdbNativeParallelKernelRows.class, invocation -> {
-					if (invocation.getMethod().getName().equals("tryOpen") && invocation.getArguments().length == 9) {
+					if (invocation.getMethod().getName().equals("tryOpen")) {
 						attempts.incrementAndGet();
 						throw refusal;
 					}
