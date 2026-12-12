@@ -74,6 +74,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -2095,6 +2096,77 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 	}
 
+	private boolean canPruneDuplicateInsensitiveOptional(LeftJoin leftJoin) {
+		if (requiredAggregateNames.isEmpty()) {
+			return true;
+		}
+		QueryAlgebraBindingAnalysis analysis = lexicalBindingAnalysis != null ? lexicalBindingAnalysis
+				: QueryAlgebraBindingAnalysis.withGuaranteedInputNames(leftJoin, Set.of());
+		QueryAlgebraBindingAnalysis.OutputFacts rightOutputs = analysis.outputFacts(leftJoin.getRightArg());
+		if (!rightOutputs.possibleOutputsKnown()) {
+			return false;
+		}
+		if (Collections.disjoint(rightOutputs.possibleOutputs(), requiredAggregateNames)) {
+			return true;
+		}
+		QueryAlgebraBindingAnalysis.OutputFacts leftOutputs = analysis.outputFacts(leftJoin.getLeftArg());
+		if (!leftOutputs.guaranteedOutputsKnown()) {
+			return false;
+		}
+		Set<String> leftGuaranteed = leftOutputs.guaranteedOutputs();
+		for (String name : rightOutputs.possibleOutputs()) {
+			if (requiredAggregateNames.contains(name)
+					&& (!leftGuaranteed.contains(name) || !preservesIncomingBinding(leftJoin.getRightArg(), name))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Proves that a right operand can only check an existing binding, never replace its value. */
+	private static boolean preservesIncomingBinding(TupleExpr expr, String name) {
+		if (expr instanceof StatementPattern pattern) {
+			for (Var var : pattern.getVarList()) {
+				if (name.equals(var.getName()) && var.hasValue() && !var.isConstant()) {
+					return false;
+				}
+			}
+			return true;
+		}
+		if (expr instanceof BindingSetAssignment || expr instanceof SingletonSet || expr instanceof EmptySet) {
+			return true;
+		}
+		if (expr instanceof Extension extension) {
+			for (ExtensionElem element : extension.getElements()) {
+				if (name.equals(element.getName()) && TupleExprs.isEvaluatedExtensionElement(element)) {
+					return false;
+				}
+			}
+			return preservesIncomingBinding(extension.getArg(), name);
+		}
+		if (expr instanceof Filter filter) {
+			return preservesIncomingBinding(filter.getArg(), name);
+		}
+		if (expr instanceof Join join) {
+			return preservesIncomingBinding(join.getLeftArg(), name)
+					&& preservesIncomingBinding(join.getRightArg(), name);
+		}
+		if (expr instanceof LeftJoin leftJoin) {
+			return preservesIncomingBinding(leftJoin.getLeftArg(), name)
+					&& preservesIncomingBinding(leftJoin.getRightArg(), name);
+		}
+		if (expr instanceof Union union) {
+			return preservesIncomingBinding(union.getLeftArg(), name)
+					&& preservesIncomingBinding(union.getRightArg(), name);
+		}
+		if (expr instanceof Distinct || expr instanceof Reduced || expr instanceof Order || expr instanceof Slice
+				|| expr instanceof QueryRoot) {
+			return preservesIncomingBinding(((UnaryTupleOperator) expr).getArg(), name);
+		}
+		// Projection, grouping, GRAPH and unknown operators need a separate overwrite proof.
+		return false;
+	}
+
 	SlotPlan compileTuple(TupleExpr expr, boolean duplicateInsensitive) {
 		if (OrderedEvaluation.isRequired(expr)) {
 			return null;
@@ -2245,12 +2317,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (expr instanceof LeftJoin) {
 			LeftJoin leftJoin = (LeftJoin) expr;
 			boolean lexicalFrame = forcedIslandLeftJoins.contains(leftJoin);
-			Set<String> maybeFilledByRight = new HashSet<>(leftJoin.getRightArg().getBindingNames());
-			maybeFilledByRight.addAll(bindingAndExtensionNames(leftJoin.getRightArg()));
-			maybeFilledByRight.removeAll(leftJoin.getLeftArg().getAssuredBindingNames());
 			if (!lexicalFrame && duplicateInsensitive
-					&& Collections.disjoint(maybeFilledByRight, requiredAggregateNames)
-					&& (!islandsEnabled || canDiscardWithoutEvaluation(leftJoin.getRightArg()))) {
+					&& (!islandsEnabled || canDiscardWithoutEvaluation(leftJoin.getRightArg()))
+					&& canPruneDuplicateInsensitiveOptional(leftJoin)) {
 				// The duplicate-insensitive OPTIONAL prune discards the right arm without evaluation; with islands
 				// enabled the arm may carry query-fatal effects the generic engine would raise, so the prune is
 				// gated on discardability and the arm otherwise compiles normally (as an island if unsupported).
@@ -2661,6 +2730,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		Set<String> lateral = new LinkedHashSet<>(inheritedLateralFrameInputNames);
 		lateral.addAll(lateralFrameInputNames);
 		requiresExecutionContext = true;
+		// The GRAPH body is compiled after its selector is known at evaluation time. A labeled callback in that
+		// deferred body cannot be certified by the root's native/generic label-scope admission check.
+		strategy.recordGenericLabelBridge(graph.getArg());
 		return new NativeGraphPlan(graph, context, strategy, source, outSlots, outNames, frameSlots, frameNames,
 				inheritedFrameInputNames, lateral);
 	}

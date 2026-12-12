@@ -151,6 +151,44 @@ class LmdbNativeValuesFilterFoldShapesTest {
 	}
 
 	@Test
+	void distinctPrunesReadOnlyOptionalThatReferencesNullableProjectedBinding() {
+		for (String condition : List.of("BOUND(?v)", "EXISTS { ?e ex:altCode ?v }")) {
+			String query = PREFIXES + "SELECT DISTINCT ?e ?v WHERE {"
+					+ " ?e a ex:Condition ."
+					+ " OPTIONAL { ?e ex:altCode ?v }"
+					+ " OPTIONAL { ?e ex:code ?ignored FILTER(" + condition + ") }"
+					+ " }";
+			List<String> expected = rows(memoryRepository, query);
+			assertThat(expected).as(query).isNotEmpty();
+			String rendered = explain(query);
+			assertThat(rows(lmdbRepository, query)).as("%s%n%s", query, rendered).isEqualTo(expected);
+			String physical = rendered.substring(0, rendered.indexOf("\nQuery explanation"));
+			assertThat(physical).as("the read-only OPTIONAL must be pruned:\n" + query)
+					.contains("NativeRows(arg=")
+					.doesNotContain("right=Filter(");
+		}
+	}
+
+	@Test
+	void distinctRetainsOptionalThatOverwritesAssuredProjectedBinding() {
+		for (String right : List.of(
+				"VALUES ?replacement { ex:c1 ex:c2 } BIND(?replacement AS ?e)",
+				"VALUES ?replacement { ex:c1 ex:c2 } OPTIONAL { BIND(?replacement AS ?e) }")) {
+			String query = PREFIXES + "SELECT DISTINCT ?e WHERE { ?e a ex:Condition . OPTIONAL { " + right + " } }";
+			List<String> expected = rows(memoryRepository, query);
+			assertThat(expected).as(query).hasSize(2);
+			long nativeBefore = KernelExecutionTestAccess.semanticNativeCompiles();
+			long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
+			List<String> actual = rows(lmdbRepository, query);
+			long nativeAfter = KernelExecutionTestAccess.semanticNativeCompiles();
+			long hostedAfter = KernelExecutionTestAccess.hostedGenericCompiles();
+			assertThat(actual).as("%s%n%s", query, explain(query)).isEqualTo(expected);
+			assertThat(nativeAfter).isEqualTo(nativeBefore);
+			assertThat(hostedAfter).isGreaterThan(hostedBefore);
+		}
+	}
+
+	@Test
 	void distinctDoesNotCollapseInputsBeforeUuid() {
 		for (String body : List.of("VALUES ?ignored { 1 1 }",
 				"ex:c4 a ex:Condition OPTIONAL { ex:c4 ex:code ?ignored }")) {

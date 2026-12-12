@@ -14,9 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -69,6 +72,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+
+import com.sun.management.ThreadMXBean;
 
 /**
  * The ordered root stage pipeline (M-A2): wrapper stacks the flat row-root parser cannot represent — notably
@@ -176,11 +181,18 @@ public class LmdbNativeRootPipelineTest {
 	}
 
 	private TupleExpr volatileFullSort() {
+		return volatileFullSort(false);
+	}
+
+	private TupleExpr volatileFullSort(boolean uniquePrimary) {
 		TupleExpr parsed = QueryParserUtil
 				.parseTupleQuery(QueryLanguage.SPARQL, "SELECT ?s ?o WHERE { ?s <" + EX + "p> ?o }", null)
 				.getTupleExpr();
 		TupleExpr projection = parsed instanceof QueryRoot ? ((QueryRoot) parsed).getArg() : parsed;
 		Order order = new Order(new Slice(projection.clone(), 1, -1));
+		if (uniquePrimary) {
+			order.addElement(new OrderElem(new Var("o"), true));
+		}
 		FunctionCall key = new FunctionCall(VolatileOrderFunction.URI);
 		key.addArg(new Var("o"));
 		order.addElement(new OrderElem(key, true));
@@ -205,6 +217,109 @@ public class LmdbNativeRootPipelineTest {
 		} finally {
 			FunctionRegistry.getInstance().remove(VOLATILE_ORDER_FUNCTION);
 		}
+	}
+
+	@Test
+	void fullSortAvoidsDiscardableSecondaryKeyWorkWhenPrimaryIsUnique() {
+		int extraRows = 8_192;
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI p = vf.createIRI(EX, "p");
+			conn.begin();
+			for (int i = 0; i < extraRows; i++) {
+				conn.add(vf.createIRI(EX, "order-s" + i), p, vf.createLiteral("order-" + i));
+			}
+			conn.commit();
+		}
+
+		String stem = "SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <" + EX + "p> ?o } GROUP BY ?o ORDER BY ?o";
+		String secondary = stem + " (STRLEN(CONCAT(STR(?o), STR(?n), STR(?o))))";
+		assertThat(explain(secondary)).contains("RootPipeline(stages=[Order(keys=2)], plan=NativeOrder(keys=2))");
+		List<String> expected = withNativeOff(() -> values(secondary, "o"));
+		assertThat(values(secondary, "o")).isEqualTo(expected).hasSize(extraRows + 4);
+
+		var platformBean = ManagementFactory.getThreadMXBean();
+		assumeTrue(platformBean instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platformBean;
+		assumeTrue(bean.isThreadAllocatedMemorySupported());
+		bean.setThreadAllocatedMemoryEnabled(true);
+		for (int i = 0; i < 3; i++) {
+			values(stem, "o");
+			values(secondary, "o");
+		}
+		long[] primarySamples = new long[3];
+		long[] secondarySamples = new long[3];
+		for (int i = 0; i < primarySamples.length; i++) {
+			primarySamples[i] = fullSortAllocatedBytes(bean, stem, extraRows + 4);
+			secondarySamples[i] = fullSortAllocatedBytes(bean, secondary, extraRows + 4);
+		}
+		Arrays.sort(primarySamples);
+		Arrays.sort(secondarySamples);
+		long primaryBytes = primarySamples[1];
+		long secondaryBytes = secondarySamples[1];
+		System.out.printf("Full ORDER allocation: primary=%d, secondary=%d, rows=%d%n", primaryBytes,
+				secondaryBytes, extraRows + 4);
+		assertThat(secondaryBytes - primaryBytes)
+				.as("discardable secondary key allocation per unique-primary row")
+				.isLessThan(extraRows * 256L);
+	}
+
+	private long fullSortAllocatedBytes(ThreadMXBean bean, String query, int expectedRows) {
+		long thread = Thread.currentThread().threadId();
+		long before = bean.getThreadAllocatedBytes(thread);
+		List<String> rows = values(query, "o");
+		long allocated = bean.getThreadAllocatedBytes(thread) - before;
+		assertThat(rows).hasSize(expectedRows);
+		return allocated;
+	}
+
+	@Test
+	void fullSortStillEvaluatesVolatileSecondaryKeyForEveryOccurrence() {
+		FunctionRegistry.getInstance().add(VOLATILE_ORDER_FUNCTION);
+		try {
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			List<String> genericRows = withNativeOff(() -> evaluate(volatileFullSort(true), "o"));
+			int genericCalls = VOLATILE_ORDER_FUNCTION.invocations.get();
+			assertThat(genericCalls).isEqualTo(3);
+
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			long pipelinesBefore = LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get();
+			List<String> nativeRows = evaluate(volatileFullSort(true), "o");
+			assertThat(LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get()).isGreaterThan(pipelinesBefore);
+			assertThat(VOLATILE_ORDER_FUNCTION.invocations).hasValue(genericCalls);
+			assertThat(nativeRows).isEqualTo(genericRows);
+		} finally {
+			FunctionRegistry.getInstance().remove(VOLATILE_ORDER_FUNCTION);
+		}
+	}
+
+	@Test
+	void fullSortStillEvaluatesExtensionSecondaryKeyForEveryOccurrence() {
+		String query = "SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <" + EX + "p> ?o } GROUP BY ?o "
+				+ "ORDER BY ?o <" + CountingFunction.URI + ">(?o)";
+		FunctionRegistry.getInstance().add(COUNTING_FUNCTION);
+		try {
+			COUNTING_FUNCTION.invocations.set(0);
+			List<String> genericRows = withNativeOff(() -> values(query, "o"));
+			int genericCalls = COUNTING_FUNCTION.invocations.get();
+			assertThat(genericCalls).isEqualTo(4);
+
+			COUNTING_FUNCTION.invocations.set(0);
+			assertThat(explain(query)).contains("RootPipeline(stages=[Order(keys=2)], plan=NativeOrder(keys=2))");
+			List<String> nativeRows = values(query, "o");
+			assertThat(COUNTING_FUNCTION.invocations).hasValue(genericCalls);
+			assertThat(nativeRows).isEqualTo(genericRows);
+		} finally {
+			FunctionRegistry.getInstance().remove(COUNTING_FUNCTION);
+		}
+	}
+
+	@Test
+	void fullSortUsesDiscardableSecondaryKeyToResolvePrimaryTies() {
+		String query = "SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <" + EX + "p> ?o } GROUP BY ?o "
+				+ "ORDER BY STRLEN(STR(?o)) (CONCAT(STR(?o), \"\"))";
+		assertThat(explain(query)).contains("RootPipeline(stages=[Order(keys=2)], plan=NativeOrder(keys=2))");
+		assertThat(values(query, "o")).isEqualTo(withNativeOff(() -> values(query, "o")));
 	}
 
 	@Test

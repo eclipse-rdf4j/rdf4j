@@ -77,6 +77,9 @@ final class GenericSubplanDescriptor {
 	static GenericSubplanDescriptor create(QueryModelNode expr, LmdbNativeEvaluationStrategy strategy) {
 		QueryModelNode pinned = QueryEvaluationUtility.pinPreparedFunctions(expr.clone());
 		NativeGraphFusion.preserveLexicalScopes(expr, pinned);
+		if (strategy != null) {
+			strategy.recordGenericLabelBridge(pinned);
+		}
 		NativeValuePositionAnalysis positions = strategy == null ? null : strategy.copyValuePositions(expr, pinned);
 		if (pinned instanceof TupleExpr) {
 			NativeTupleFacts facts = NativeTupleFacts.of((TupleExpr) pinned);

@@ -241,7 +241,7 @@ final class NativeRootPipeline {
 			String variable = expression instanceof Var var && !var.hasValue() ? var.getName() : null;
 			if (variable != null) {
 				keys.add(new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
-						element.isAscending(), variable, Set.of(variable)));
+						element.isAscending(), variable, Set.of(variable), false));
 			} else {
 				GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(expression, strategy);
 				ValueExpr pinned = descriptor.pinnedExpr();
@@ -249,7 +249,9 @@ final class NativeRootPipeline {
 				NativeBindingSetValueEvaluator evaluator = inputs == null
 						? NativeBindingSetValueCompiler.compile(expression, strategy, context)
 						: descriptor.prepare(() -> NativeBindingSetValueCompiler.compile(pinned, strategy, context));
-				keys.add(new OrderKey(evaluator, element.isAscending(), null, inputs));
+				// Only a pinned builtin scalar proved safe to discard may be skipped when an earlier sort key
+				// decides the comparison. Volatile and extension callbacks still run once per input occurrence.
+				keys.add(new OrderKey(evaluator, element.isAscending(), null, inputs, canDiscardScalar(pinned)));
 			}
 		}
 		return keys.toArray(OrderKey[]::new);
@@ -1203,7 +1205,7 @@ final class NativeRootPipeline {
 	}
 
 	private record OrderKey(NativeBindingSetValueEvaluator evaluator, boolean ascending, String variable,
-			Set<String> rankedInputs) {
+			Set<String> rankedInputs, boolean discardableSecondary) {
 		private Value value(NativeResultRow row, BindingSet bindings, NativeExecutionContext executionContext) {
 			if (variable == null) {
 				return value(bindings, executionContext);
@@ -1220,7 +1222,9 @@ final class NativeRootPipeline {
 
 	private static final class OrderIteration extends DelayedIteration<BindingSet>
 			implements CooperativeCancellation, NativeExecutionContextCarrier {
-		private record OrderEntry(BindingSet row, Value[] values) {
+		private static final Object DEFERRED_KEY = new Object();
+
+		private record OrderEntry(BindingSet row, Object[] values) {
 		}
 
 		private CloseableIteration<BindingSet> source;
@@ -1246,9 +1250,10 @@ final class NativeRootPipeline {
 			try {
 				while (!cancellationRequested && source.hasNext()) {
 					BindingSet row = source.next();
-					Value[] values = new Value[keys.length];
+					Object[] values = new Object[keys.length];
 					for (int i = 0; i < keys.length; i++) {
-						values[i] = keys[i].value(row, executionContext);
+						values[i] = i > 0 && keys[i].discardableSecondary() ? DEFERRED_KEY
+								: keys[i].value(row, executionContext);
 					}
 					rows.add(new OrderEntry(row, values));
 				}
@@ -1276,12 +1281,21 @@ final class NativeRootPipeline {
 				return 0;
 			}
 			for (int i = 0; i < keys.length; i++) {
-				int comparison = comparator.compare(left.values()[i], right.values()[i]);
+				int comparison = comparator.compare(keyValue(left, i), keyValue(right, i));
 				if (comparison != 0) {
 					return keys[i].ascending() ? comparison : -comparison;
 				}
 			}
 			return 0;
+		}
+
+		private Value keyValue(OrderEntry entry, int index) {
+			Object value = entry.values()[index];
+			if (value == DEFERRED_KEY) {
+				value = keys[index].value(entry.row(), executionContext);
+				entry.values()[index] = value;
+			}
+			return (Value) value;
 		}
 
 		@Override

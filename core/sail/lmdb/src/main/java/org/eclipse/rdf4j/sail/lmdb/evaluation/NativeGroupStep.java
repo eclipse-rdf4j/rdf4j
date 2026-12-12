@@ -47,6 +47,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -807,7 +808,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			}
 			return genericStep(synthetic.executionContext()).evaluate(bindings);
 		}, synthetic, !SyntheticValueSource.inheritedEvaluation(synthetic));
-		return applyScopedHaving(rows, synthetic, havingDescriptor);
+		// The generic fallback evaluates originalExpr. For Filter(Group), it has already applied HAVING.
+		return originalExpr instanceof Filter ? rows : applyScopedHaving(rows, synthetic, havingDescriptor);
 	}
 
 	/**

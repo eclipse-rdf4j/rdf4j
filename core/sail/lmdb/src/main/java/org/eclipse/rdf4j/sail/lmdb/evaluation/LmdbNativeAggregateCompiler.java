@@ -142,7 +142,19 @@ final class LmdbNativeAggregateCompiler {
 
 	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
-		return recordCompiledFragment(expr, compile(expr, context, strategy, source, false));
+		NativeBindingAssignmentGuardStep.Analysis assignments = NativeBindingAssignmentGuardStep.analyze(expr);
+		if (assignments.internallyOccupied()) {
+			return null;
+		}
+		CompileResult result = compile(expr, context, strategy, source, false);
+		if (result.step != null) {
+			if (!NativeBindingAssignmentGuardStep.canGuard(result.step, assignments)) {
+				return null;
+			}
+			result = new CompileResult(NativeBindingAssignmentGuardStep.guard(result.step, assignments, expr, context,
+					strategy, source), result.kind, result.capacityExceeded, result.sawIsland);
+		}
+		return recordCompiledFragment(expr, result);
 	}
 
 	static QueryEvaluationStep tryCompileSelectedGraphPath(TupleExpr expr, QueryEvaluationContext context,
@@ -259,9 +271,17 @@ final class LmdbNativeAggregateCompiler {
 			return null;
 		}
 		try {
+			NativeBindingAssignmentGuardStep.Analysis assignments = NativeBindingAssignmentGuardStep.analyze(expr);
+			if (assignments.internallyOccupied()) {
+				return null;
+			}
 			CompileResult result = compile(expr, context, strategy, source, false, inheritedFrameInputNames,
 					inheritedLateralFrameInputNames);
-			return result.step != null && !result.sawIsland ? result.step : null;
+			if (result.step == null || result.sawIsland
+					|| !NativeBindingAssignmentGuardStep.canGuard(result.step, assignments)) {
+				return null;
+			}
+			return NativeBindingAssignmentGuardStep.guard(result.step, assignments, expr, context, strategy, source);
 		} finally {
 			compileStack.remove(expr);
 			if (compileStack.isEmpty()) {
@@ -309,6 +329,10 @@ final class LmdbNativeAggregateCompiler {
 	 */
 	static CompileOutcome compileRoot(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
+		NativeBindingAssignmentGuardStep.Analysis assignments = NativeBindingAssignmentGuardStep.analyze(expr);
+		if (assignments.internallyOccupied()) {
+			return CompileOutcome.unsupported("bind-target-occupied");
+		}
 		CompileResult result = compile(expr, context, strategy, source, true);
 		if (result.step == null) {
 			if (result.capacityExceeded) {
@@ -316,14 +340,22 @@ final class LmdbNativeAggregateCompiler {
 			}
 			return CompileOutcome.unsupported("root-shape");
 		}
+		if (strategy.hasUnsafeLabeledRoot(expr)) {
+			return CompileOutcome.unsupported("labeled-generic-bridge");
+		}
+		if (!NativeBindingAssignmentGuardStep.canGuard(result.step, assignments)) {
+			return CompileOutcome.unsupported("bind-target-physical-result");
+		}
+		QueryEvaluationStep guarded = NativeBindingAssignmentGuardStep.guard(result.step, assignments, expr, context,
+				strategy, source);
 		if (LmdbNativeExplain.recordsExecutionPaths(expr)) {
-			LmdbNativeExplain.mark(expr, result.kind, physicalPlan(result.step));
+			LmdbNativeExplain.mark(expr, result.kind, physicalPlan(guarded));
 		}
 		if (!LmdbNativeExplain.KIND_BGP.equals(result.kind)) {
 			COMPILED.incrementAndGet();
 		}
-		LmdbNativeStrategyPreview.inspect(result.step);
-		return CompileOutcome.supported(result.step, result.kind);
+		LmdbNativeStrategyPreview.inspect(guarded);
+		return CompileOutcome.supported(guarded, result.kind);
 	}
 
 	/** Typed root compiler disposition; UNSUPPORTED is temporary and must be absent at the closure gate. */
@@ -412,6 +444,7 @@ final class LmdbNativeAggregateCompiler {
 				() -> compilePhysical(physical.expression(), context, strategy, source, rootEvaluation,
 						inheritedFrameInputNames, inheritedLateralFrameInputNames));
 		if (result.step != null && !physical.guardedSelectors().isEmpty()) {
+			strategy.recordGuardedSelector();
 			QueryEvaluationStep guarded = new NativeGraphAliasGuardStep(result.step, physical.guardedSelectors(),
 					() -> compile(expr, context, strategy, source, rootEvaluation, inheritedFrameInputNames,
 							inheritedLateralFrameInputNames).step);
