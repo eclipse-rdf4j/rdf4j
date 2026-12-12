@@ -137,17 +137,26 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 			return;
 		}
 		prepared = true;
-		int initialRows = Math.min(INITIAL_ROWS, maxRows);
-		while ((primitiveReservation = memoryLedger.reserve(initialRows * rowBytes(), null)) == null) {
-			if (initialRows == 1) {
-				throw new IllegalStateException("Query memory limit refused the adjacency sort buffer");
-			}
-			initialRows = Math.max(1, initialRows / 2);
-		}
 		long minimum = mergeBytes(mergeFanIn, ioBytes);
-		if (primitiveReservation.tryGrow(minimum)) {
-			mergeReserved = minimum;
+		int initialRows = reserveInitialRows(minimum);
+		if (initialRows == 0) {
+			primitiveReservation = memoryLedger.reserve(rowBytes() + minimum, null);
+			initialRows = 1;
+			if (primitiveReservation == null) {
+				// No merge is possible. Retain the largest available in-memory arena so a result
+				// that fits does not need extra memory to copy progressively larger arrays.
+				minimum = 0L;
+				initialRows = reserveInitialRows(0L);
+				if (initialRows == 0) {
+					primitiveReservation = memoryLedger.reserve(rowBytes(), null);
+					if (primitiveReservation == null) {
+						throw new IllegalStateException("Query memory limit refused the adjacency sort buffer");
+					}
+					initialRows = 1;
+				}
+			}
 		}
+		mergeReserved = minimum;
 		buffer = new long[Math.multiplyExact(initialRows, 4)];
 		long[] row;
 		while ((row = input.next()) != null) {
@@ -171,6 +180,18 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		selectMergeWorkspace();
 		compactRuns();
 		merger = new RunMerger(runs, sortComponents, ioBytes);
+	}
+
+	private int reserveInitialRows(long mergeBytes) {
+		long availableRows = Math.max(0L, memoryLedger.availableRegularBytes() - mergeBytes) / rowBytes();
+		int initial = (int) Math.min(availableRows, Math.min(INITIAL_ROWS, maxRows));
+		for (int capacity = initial; capacity > 0; capacity /= 2) {
+			primitiveReservation = memoryLedger.reserveIfAvailable(capacity * rowBytes() + mergeBytes);
+			if (primitiveReservation != null) {
+				return capacity;
+			}
+		}
+		return 0;
 	}
 
 	private void append(long[] row) throws IOException {

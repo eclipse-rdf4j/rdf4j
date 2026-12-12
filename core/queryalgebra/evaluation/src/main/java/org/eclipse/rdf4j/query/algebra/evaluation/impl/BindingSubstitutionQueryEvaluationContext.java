@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 
 /** An immutable EXISTS substitution domain, retaining the delegate's binding layout and shared query state. */
@@ -86,6 +87,11 @@ final class BindingSubstitutionQueryEvaluationContext implements QueryEvaluation
 	@Override
 	public Comparator<Value> getComparator() {
 		return delegate.getComparator();
+	}
+
+	@Override
+	public RestrictionReplayMemory openRestrictionReplayMemory() {
+		return delegate.openRestrictionReplayMemory();
 	}
 
 	@Override

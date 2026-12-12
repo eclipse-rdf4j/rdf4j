@@ -18,8 +18,47 @@ import static org.mockito.Mockito.when;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbDirectAdjacencySpillSortIteratorTest {
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 65536 })
+	void inputCanFitEvenWhenAMergeIsImpossible(int siblingBytes) {
+		int capacity = siblingBytes + 60 * 32;
+		var manager = LmdbQueryMemoryManager.createForTesting(capacity, capacity);
+		try (var other = manager.openQuery();
+				var held = other.reserve(siblingBytes, null);
+				var ledger = manager.openQuery()) {
+			var cursor = mock(CursorCancellation.class);
+			when(cursor.forWorker()).thenReturn(cursor);
+			when(cursor.queryMemoryLedger()).thenReturn(ledger);
+			try (var sorted = new LmdbDirectAdjacencySpillSortIterator(rows(60), StatementOrder.S, cursor)) {
+				for (int i = 1; i <= 60; i++) {
+					assertThat(sorted.next()[0]).isEqualTo(i);
+				}
+			}
+			assertThat(ledger.usedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void reservesSpaceForMergeWhileSizingTheFirstRun() {
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		try (var ledger = manager.openQuery(); var sibling = ledger.reserve((1L << 20) - 33 * 1024, null)) {
+			var cursor = mock(CursorCancellation.class);
+			when(cursor.forWorker()).thenReturn(cursor);
+			when(cursor.queryMemoryLedger()).thenReturn(ledger);
+			try (var sorted = new LmdbDirectAdjacencySpillSortIterator(rows(1025), StatementOrder.S, cursor)) {
+				for (int i = 1; i <= 1025; i++) {
+					assertThat(sorted.next()[0]).isEqualTo(i);
+				}
+				assertThat(sorted.next()).isNull();
+			}
+			assertThat(ledger.usedBytes()).isEqualTo(sibling.bytes());
+		}
+	}
 
 	@Test
 	void primitiveBufferIsChargedAndReleasedOnEarlyClose() {

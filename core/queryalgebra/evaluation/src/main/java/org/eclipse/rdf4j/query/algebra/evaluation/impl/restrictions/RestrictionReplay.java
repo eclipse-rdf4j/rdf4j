@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -35,6 +36,8 @@ final class RestrictionReplay implements RestrictedInvocation {
 	private final BindingSet originalInput;
 	private final Function<Value, Value> capture;
 	private final QueryModelNode metrics;
+	private final RestrictionReplayMemory memory;
+	private QueryEvaluationException refusal;
 	// Dense append-only positions need neither boxed keys nor a spillable map. Allocate pages on demand so a
 	// large prefix never requires copying the entire result or narrowing the row ordinal to an int.
 	private final List<List<BindingSet>> pages = new ArrayList<>();
@@ -45,10 +48,11 @@ final class RestrictionReplay implements RestrictedInvocation {
 	private boolean closed;
 
 	RestrictionReplay(QueryEvaluationStep producer, BindingSet originalInput,
-			Function<Value, Value> capture, QueryModelNode metrics) {
+			Function<Value, Value> capture, QueryModelNode metrics, RestrictionReplayMemory memory) {
 		this.producer = producer;
 		this.originalInput = originalInput;
 		this.capture = capture;
+		this.memory = memory;
 		this.metrics = metrics != null && metrics.isRuntimeTelemetryEnabled() ? metrics : null;
 	}
 
@@ -60,6 +64,9 @@ final class RestrictionReplay implements RestrictedInvocation {
 			@Override
 			protected BindingSet getNextElement() {
 				synchronized (RestrictionReplay.this) {
+					if (refusal != null) {
+						throw refusal;
+					}
 					while (!isCancellationRequested() && !cancelled && !Thread.currentThread().isInterrupted()) {
 						if (index >= rowCount && !readNext()) {
 							return null;
@@ -113,6 +120,24 @@ final class RestrictionReplay implements RestrictedInvocation {
 			}
 			GraphFrameBindings.preserve(row, owned);
 		}
+		// Include the binding map, entries, names, and amortized growth of both page arrays.
+		long bytes = 192L;
+		for (String name : owned.getBindingNames()) {
+			Value value = owned.getValue(name);
+			bytes = Math.addExact(bytes, 112L + 2L * name.length());
+			if (value != null) {
+				bytes = Math.addExact(bytes, memory.valueBytes(value));
+			}
+		}
+		if (!memory.tryReserve(bytes)) {
+			refusal = new QueryEvaluationException("Query memory limit refused restriction replay");
+			try {
+				close();
+			} catch (RuntimeException | Error cleanup) {
+				refusal.addSuppressed(cleanup);
+			}
+			throw refusal;
+		}
 		if (rowCount % PAGE_SIZE == 0L) {
 			pages.add(new ArrayList<>());
 		}
@@ -148,18 +173,21 @@ final class RestrictionReplay implements RestrictedInvocation {
 
 	@Override
 	public void close() {
-		requestCancellation();
-		synchronized (this) {
-			if (closed) {
-				return;
-			}
-			closed = true;
-			try {
-				closeSource();
-			} finally {
-				pages.clear();
-				if (metrics != null) {
-					metrics.setLongMetricActual(SPILL_FILE_BYTES, 0L);
+		try {
+			requestCancellation();
+		} finally {
+			synchronized (this) {
+				if (!closed) {
+					closed = true;
+					try {
+						closeSource();
+					} finally {
+						pages.clear();
+						memory.close();
+						if (metrics != null) {
+							metrics.setLongMetricActual(SPILL_FILE_BYTES, 0L);
+						}
+					}
 				}
 			}
 		}

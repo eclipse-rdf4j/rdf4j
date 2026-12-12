@@ -13,7 +13,10 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /**
  * One query-scoped {@link LmdbQueryMemoryManager.QueryLedger} shared by every operator under a root native iteration
@@ -40,6 +43,34 @@ final class LmdbNativeQueryMemoryScope {
 			ledger = requestedAuthority.openQuery();
 		}
 		return ledger;
+	}
+
+	/** Generic restriction inputs under this native query share its regular byte allowance. */
+	RestrictionReplayMemory openRestrictionReplayMemory() {
+		var reservation = ledger(LmdbNativeHashJoin.queryMemory()).reserve(0L, null);
+		return new RestrictionReplayMemory() {
+			@Override
+			public boolean tryReserve(long bytes) {
+				return reservation != null && reservation.tryGrow(bytes);
+			}
+
+			@Override
+			public long leafBytes(Value value) {
+				// A pinned dictionary handle retains its identifier and revision. Sizing that handle
+				// must not decode a value the producer and restriction would otherwise never inspect.
+				if (value instanceof LmdbValue stored && !stored.isInitialized()) {
+					return 128L;
+				}
+				return RestrictionReplayMemory.super.leafBytes(value);
+			}
+
+			@Override
+			public void close() {
+				if (reservation != null) {
+					reservation.close();
+				}
+			}
+		};
 	}
 
 	/** The evaluation owner invokes this only after accepted native work and leased consumers have finished. */

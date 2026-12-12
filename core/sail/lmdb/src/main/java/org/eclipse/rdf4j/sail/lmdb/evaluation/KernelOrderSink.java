@@ -129,6 +129,9 @@ public final class KernelOrderSink implements AutoCloseable {
 			if (top == null && spill == null)
 				initialize();
 			seen = Math.addExact(seen, 1L);
+			if (top != null && top.buffer.size == top.heap.length && top.buffer.size < top.capacity) {
+				growTopOrSwitchToRuns();
+			}
 			if (top != null) {
 				if (top.admit(row, ordinal) == NativeTopKBuffer.REJECTED)
 					return;
@@ -159,7 +162,10 @@ public final class KernelOrderSink implements AutoCloseable {
 
 	private void initialize() {
 		long cap = limit < 0 ? Long.MAX_VALUE : NativeSliceMath.limitPlusOffset(limit, offset);
-		if (limit >= 0 && fitsTopK(stride, cap, maxBytes) && topMemory.tryReserve(topKBytesPerRow(stride) * cap)) {
+		int initial = (int) Math.min(NativeTopKBuffer.INITIAL_ROWS, cap);
+		if (limit >= 0 && cap <= (Integer.MAX_VALUE - 8L) / Math.max(1, stride)
+				&& retainedTopBytes(initial) <= maxBytes
+				&& topMemory.tryReserveIfAvailable(retainedTopBytes(initial))) {
 			top = new NativeTopKBuffer(stride, (int) cap, comparator);
 			if (cancellation != null) {
 				top.buffer.cancellationPoll(() -> KernelRuntime.checkCancelled(cancellation));
@@ -171,6 +177,32 @@ public final class KernelOrderSink implements AutoCloseable {
 					cancellation == null ? null : () -> KernelRuntime.checkCancelled(cancellation),
 					4096, true, ledger, 0L);
 		}
+	}
+
+	private long retainedTopBytes(int capacity) {
+		// Row arena, stable ordinals, heap, and the two permutation arrays needed at finish.
+		return capacity * ((stride + 1L) * Long.BYTES + 3L * Integer.BYTES);
+	}
+
+	private void growTopOrSwitchToRuns() {
+		int old = top.heap.length;
+		int next = top.buffer.grownCapacity(old + 1, top.capacity);
+		long retained = retainedTopBytes(next);
+		long peak = Math.max(retained, (next + (long) old) * ((stride + 1L) * Long.BYTES + Integer.BYTES));
+		if (peak <= maxBytes && topMemory.tryReserveIfAvailable(peak - retainedTopBytes(old))) {
+			top.tryEnsureCapacity(next);
+			topMemory.release(peak - retained);
+			return;
+		}
+		// The heap has never rejected a row before it reaches K. Transfer its arena and ordinals
+		// directly to the run sorter while retaining the charge for both sort-index arrays.
+		NativeSortBuffer arena = top.buffer;
+		int retain = top.capacity;
+		top = null;
+		topMemory.release((long) old * Integer.BYTES);
+		spill = new NativeSpillSort(stride, stride, comparator, retain, LmdbNativeAttemptMetrics.direct(), maxBytes,
+				cancellation == null ? null : () -> KernelRuntime.checkCancelled(cancellation),
+				4096, true, topMemory, 0L, arena);
 	}
 
 	public void finish() {

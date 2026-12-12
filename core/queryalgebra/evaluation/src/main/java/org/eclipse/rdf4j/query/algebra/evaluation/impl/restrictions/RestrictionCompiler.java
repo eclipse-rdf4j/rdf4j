@@ -227,14 +227,21 @@ public final class RestrictionCompiler {
 			QueryEvaluationStep producer, Supplier<CollectionFactory> collections, Function<Value, Value> capture) {
 		RestrictionLayout layout = new RestrictionLayout(node.getBindingNames(), context);
 		return new PreparedRestrictionPlan(new RestrictionBlueprint(certificate, REPLAY), layout, context, Set.of(),
-				(input, owner) -> replayInvocation(producer, input, collections, capture, node));
+				(input, owner) -> replayInvocation(context, producer, input, capture, node));
 	}
 
 	public static RestrictedInvocation replayInvocation(QueryEvaluationStep producer, BindingSet originalInput,
 			Supplier<CollectionFactory> collections, Function<Value, Value> capture, QueryModelNode telemetry) {
 		// Keep the existing compiler entry point. A query's collection factory may move even tiny results to
 		// disk and must never be opened by replay.
-		return new RestrictionReplay(producer, originalInput, capture, telemetry);
+		return new RestrictionReplay(producer, originalInput, capture, telemetry, RestrictionReplayMemory.forHeap());
+	}
+
+	@InternalUseOnly
+	public static RestrictedInvocation replayInvocation(QueryEvaluationContext context, QueryEvaluationStep producer,
+			BindingSet originalInput, Function<Value, Value> capture, QueryModelNode telemetry) {
+		return new RestrictionReplay(producer, originalInput, capture, telemetry,
+				context.openRestrictionReplayMemory());
 	}
 
 	public static PreparedRestrictionPlan rows(String certificate, TupleExpr node, QueryEvaluationContext context,

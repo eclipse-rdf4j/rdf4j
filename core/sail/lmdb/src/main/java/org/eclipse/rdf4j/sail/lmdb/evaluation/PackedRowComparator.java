@@ -441,6 +441,7 @@ final class InMemorySortedRows implements NativeSortedRows {
 /** Fixed-capacity max heap whose rows share the same packed arena used by the final sort. */
 @Experimental
 final class NativeTopKBuffer {
+	static final int INITIAL_ROWS = 16;
 	static final int REJECTED = -1;
 	static final int BUDGET_REFUSED = -2;
 	static final AtomicLong REPLACEMENTS = new AtomicLong();
@@ -461,8 +462,8 @@ final class NativeTopKBuffer {
 	NativeTopKBuffer(int slotCount, int capacity, PackedRowComparator comparator,
 			LmdbNativeAttemptMetrics metrics) {
 		this.capacity = Math.max(0, capacity);
-		this.buffer = new NativeSortBuffer(slotCount, Math.max(1, Math.min(16, capacity)), metrics);
-		this.heap = new int[Math.max(1, Math.min(16, capacity))];
+		this.buffer = new NativeSortBuffer(slotCount, Math.max(1, Math.min(INITIAL_ROWS, capacity)), metrics);
+		this.heap = new int[Math.max(1, Math.min(INITIAL_ROWS, capacity))];
 		this.comparator = comparator;
 		this.budget = null;
 	}
@@ -550,7 +551,7 @@ final class NativeTopKBuffer {
 		}
 	}
 
-	private boolean tryEnsureCapacity(int requiredRows) {
+	boolean tryEnsureCapacity(int requiredRows) {
 		if (requiredRows <= buffer.ordinals.length && requiredRows <= heap.length) {
 			return true;
 		}
@@ -868,6 +869,13 @@ final class NativeSpillSort implements AutoCloseable {
 	NativeSpillSort(int slotCount, int keyCount, PackedRowComparator comparator, int retainRows,
 			LmdbNativeAttemptMetrics metrics, long configured, Runnable cancellationPoll, int ioBufferBytes,
 			boolean allowSpill, LmdbQueryMemoryManager.QueryLedger ledger, long prepaidBytes) {
+		this(slotCount, keyCount, comparator, retainRows, metrics, configured, cancellationPoll, ioBufferBytes,
+				allowSpill, KernelRuntime.AggregateMemory.forLedger(ledger, "sort-run"), prepaidBytes, null);
+	}
+
+	NativeSpillSort(int slotCount, int keyCount, PackedRowComparator comparator, int retainRows,
+			LmdbNativeAttemptMetrics metrics, long configured, Runnable cancellationPoll, int ioBufferBytes,
+			boolean allowSpill, KernelRuntime.AggregateMemory memory, long prepaidBytes, NativeSortBuffer retained) {
 		if (ioBufferBytes < 512 || ioBufferBytes > 64 * 1024)
 			throw new IllegalArgumentException("Invalid spill I/O buffer");
 		this.allowSpill = allowSpill;
@@ -892,7 +900,7 @@ final class NativeSpillSort implements AutoCloseable {
 				: Math.max(MIN_REDUCE_ROWS, Math.min(Integer.MAX_VALUE, 2L * retainRows));
 		this.maxRows = (int) Math.min(configuredRows, reduceRows);
 		this.prepaidBytes = prepaidBytes;
-		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger, "sort-run");
+		this.memory = memory;
 		try {
 			this.ioBufferBytes = ioBufferBytes;
 			if (allowSpill && prepaidBytes == 0L) {
@@ -902,14 +910,19 @@ final class NativeSpillSort implements AutoCloseable {
 					reservedMergeBytes = minimum;
 				}
 			}
-			int initial = Math.min(1024, maxRows);
-			while (!claimCapacity(initial, 0)) {
-				if (initial == 1) {
-					throw new KernelRuntime.AllocationDeniedException();
+			if (retained != null) {
+				this.buffer = retained;
+				claimedBytes = retainedBytes(retained.ordinals.length);
+			} else {
+				int initial = Math.min(1024, maxRows);
+				while (!claimCapacity(initial, 0)) {
+					if (initial == 1) {
+						throw new KernelRuntime.AllocationDeniedException();
+					}
+					initial = Math.max(1, initial / 2);
 				}
-				initial = Math.max(1, initial / 2);
+				this.buffer = new NativeSortBuffer(slotCount, initial, metrics, maxRows);
 			}
-			this.buffer = new NativeSortBuffer(slotCount, initial, metrics, maxRows);
 			buffer.cancellationPoll(this.cancellationPoll);
 		} catch (RuntimeException | Error failure) {
 			memory.close();
@@ -929,7 +942,7 @@ final class NativeSpillSort implements AutoCloseable {
 			}
 		}
 		if (buffer.size == buffer.ordinals.length) {
-			if (buffer.size == maxRows || !growBuffer()) {
+			if (buffer.size >= maxRows || !growBuffer()) {
 				if (retainRows > 0 && buffer.size > retainRows) {
 					reduceInMemory();
 					if (isOutsideBoundary(row, ordinal)) {

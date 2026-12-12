@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 
 /**
@@ -42,6 +43,7 @@ final class LmdbQueryEvaluationContext implements QueryEvaluationContext {
 
 	private final QueryEvaluationContext delegate;
 	private final QueryWideVarLayout layout;
+	private final LmdbNativeQueryMemoryScope memory = new LmdbNativeQueryMemoryScope();
 
 	LmdbQueryEvaluationContext(QueryEvaluationContext delegate, QueryWideVarLayout layout) {
 		this.delegate = delegate;
@@ -101,6 +103,11 @@ final class LmdbQueryEvaluationContext implements QueryEvaluationContext {
 	@InternalUseOnly
 	public GraphCatalog getGraphCatalog() {
 		return delegate.getGraphCatalog();
+	}
+
+	@Override
+	public RestrictionReplayMemory openRestrictionReplayMemory() {
+		return memory.openRestrictionReplayMemory();
 	}
 
 	@Override

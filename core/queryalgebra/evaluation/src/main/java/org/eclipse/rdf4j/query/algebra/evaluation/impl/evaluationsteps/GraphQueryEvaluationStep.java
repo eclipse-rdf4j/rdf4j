@@ -449,8 +449,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		return new PreparedRestrictionPlan(blueprint,
 				layout, context, seekNames, (input, owner) -> {
 					if (orderedMembers && !orderGuard.getAsBoolean()) {
-						return RestrictionCompiler.replayInvocation(this::evaluateCatalog, input,
-								strategy.getCollectionFactory(),
+						return RestrictionCompiler.replayInvocation(context, this::evaluateCatalog, input,
 								capturer, graph);
 					}
 					var view = sourcePlan.open(owner);
@@ -466,8 +465,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 					if (requiresRestriction()) {
 						throw new QueryEvaluationException("Required GRAPH source view could not be certified");
 					}
-					return RestrictionCompiler.replayInvocation(this::evaluateCatalog, input,
-							strategy.getCollectionFactory(), capturer,
+					return RestrictionCompiler.replayInvocation(context, this::evaluateCatalog, input, capturer,
 							graph);
 				});
 	}

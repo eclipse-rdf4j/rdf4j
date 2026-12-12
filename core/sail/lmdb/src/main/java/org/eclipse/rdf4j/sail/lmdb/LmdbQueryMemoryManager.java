@@ -269,6 +269,14 @@ public final class LmdbQueryMemoryManager {
 			}
 		}
 
+		/** Free regular bytes across both limits, for sizing an arena before attempting admission. */
+		long availableRegularBytes() {
+			synchronized (LmdbQueryMemoryManager.this) {
+				return Math.min(perQueryMaxBytes - regularUsedBytes(),
+						maxBytes - LmdbQueryMemoryManager.this.usedBytes);
+			}
+		}
+
 		private long regularUsedBytes() {
 			return usedBytes - overflowUsedBytes;
 		}

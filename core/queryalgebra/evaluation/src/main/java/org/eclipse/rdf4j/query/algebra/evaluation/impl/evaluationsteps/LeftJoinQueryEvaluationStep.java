@@ -161,7 +161,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 			if (!problemNames.isEmpty()) {
 				PreparedRestrictionPlan independentPlan = plan;
 				plan = plan.withOpener((input, owner) -> problemNames.stream().anyMatch(input::hasBinding)
-						? RestrictionCompiler.replayInvocation(standard, input, strategy.getCollectionFactory(),
+						? RestrictionCompiler.replayInvocation(context, standard, input,
 								restrictionCapturer, leftJoin)
 						: independentPlan.open(input, owner));
 			}

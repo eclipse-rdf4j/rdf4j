@@ -16,7 +16,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.model.Resource;
@@ -33,6 +37,43 @@ import org.junit.jupiter.api.parallel.Resources;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeContextCatalogTest {
+
+	@Test
+	void earlyCloseReadsOneNameAndFullScanStreamsUnderPressure() {
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var memory = LmdbQueryMemoryManager.createForTesting(2048, 2048);
+		var reads = new AtomicInteger();
+		var reclaims = new AtomicInteger();
+		var names = IntStream.range(0, 100)
+				.mapToObj(i -> (Resource) SimpleValueFactory.getInstance()
+						.createIRI("urn:g" + i))
+				.toList();
+		var catalog = new ContextCatalog(new Object(), () -> new CloseableIteratorIteration<>(
+				names.stream().peek(name -> reads.incrementAndGet()).iterator()));
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try (var owner = new NativeExecutionContext();
+				var other = memory.openQuery();
+				var held = other.reserve(1536, new LmdbQueryMemoryManager.Reclaimable() {
+					@Override
+					public boolean spill() {
+						reclaims.incrementAndGet();
+						return true;
+					}
+				})) {
+			try (var first = owner.openContextCatalog(catalog, owner.cancellation())) {
+				assertThat(first.next()).isEqualTo(names.getFirst());
+				assertThat(reads).hasValue(1);
+			}
+			try (var all = owner.openContextCatalog(catalog, owner.cancellation())) {
+				assertThat(all.stream().toList()).isEqualTo(names);
+			}
+			assertThat(reads.get()).isLessThanOrEqualTo(names.size() + 1);
+			assertThat(reclaims).hasValue(0);
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+		assertThat(memory.usedBytes()).isZero();
+	}
 
 	@Test
 	void activeReadersResumeIndependentlyWhenAnotherQueryReclaimsTheCatalog() throws Exception {
@@ -54,6 +95,7 @@ class NativeContextCatalogTest {
 					var second = sibling.openContextCatalog(secondSource, sibling.cancellation())) {
 				assertThat(first.next()).isEqualTo(names.getFirst());
 				assertThat(second.next()).isEqualTo(names.getFirst());
+				assertThat(first.hasNext()).isTrue();
 				assertThat(second.hasNext()).isTrue();
 				assertThat(firstOpens).hasSize(1);
 				assertThat(secondOpens).isEmpty();
@@ -70,12 +112,12 @@ class NativeContextCatalogTest {
 					assertThat(second.stream().toList()).isEqualTo(names.subList(1, 3));
 				}
 			}
-			assertThat(firstOpens).hasSize(2).allMatch(CloseableIteratorIteration::isClosed);
+			assertThat(firstOpens).hasSize(1).allMatch(CloseableIteratorIteration::isClosed);
 			assertThat(secondOpens).hasSize(1).allMatch(CloseableIteratorIteration::isClosed);
 			try (var again = owner.openContextCatalog(firstSource, owner.cancellation())) {
 				assertThat(again.stream().toList()).isEqualTo(names);
 			}
-			assertThat(firstOpens).hasSize(3).allMatch(CloseableIteratorIteration::isClosed);
+			assertThat(firstOpens).hasSize(2).allMatch(CloseableIteratorIteration::isClosed);
 			assertThat(memory.usedBytes()).isZero();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
@@ -90,6 +132,48 @@ class NativeContextCatalogTest {
 			opened.add(cursor);
 			return cursor;
 		});
+	}
+
+	@Test
+	void concurrentReadersExtendOneSnapshotUsingTheirOwnCursors() throws Exception {
+		var snapshot = new Object();
+		var names = IntStream.range(0, 100)
+				.mapToObj(i -> (Resource) SimpleValueFactory.getInstance()
+						.createIRI("urn:parallel:" + i))
+				.toList();
+		var opened = new CountDownLatch(2);
+		var opens = new AtomicInteger();
+		var catalog = new ContextCatalog(snapshot, () -> {
+			opens.incrementAndGet();
+			opened.countDown();
+			try {
+				assertThat(opened.await(10, TimeUnit.SECONDS)).isTrue();
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new AssertionError(interrupted);
+			}
+			return new CloseableIteratorIteration<>(names.iterator());
+		});
+		try (var owner = new NativeExecutionContext();
+				var sibling = new NativeExecutionContext(owner);
+				var workers = Executors.newFixedThreadPool(2)) {
+			var first = workers.submit(() -> {
+				try (var rows = owner.openContextCatalog(catalog, owner.cancellation())) {
+					return rows.stream().toList();
+				}
+			});
+			var second = workers.submit(() -> {
+				try (var rows = sibling.openContextCatalog(catalog, sibling.cancellation())) {
+					return rows.stream().toList();
+				}
+			});
+			assertThat(first.get()).isEqualTo(names);
+			assertThat(second.get()).isEqualTo(names);
+			try (var cached = owner.openContextCatalog(catalog, owner.cancellation())) {
+				assertThat(cached.stream().toList()).isEqualTo(names);
+			}
+			assertThat(opens).hasValue(2);
+		}
 	}
 
 	@Test
