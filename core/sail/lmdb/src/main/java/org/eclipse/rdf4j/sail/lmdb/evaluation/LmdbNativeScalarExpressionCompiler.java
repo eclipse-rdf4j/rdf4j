@@ -184,6 +184,19 @@ final class LmdbNativeScalarExpressionCompiler {
 				return null;
 			}
 			String uri = call.getURI();
+			if (integerIdentityBuiltin(uri) && call.getArgs().size() == 1) {
+				LmdbNativeCompiledValue operand = compileChildValue(call.getArgs().get(0));
+				if (operand != null) {
+					return value(operand.requiredMask, row -> {
+						LmdbNativeValueCodec.DecodedValue decoded = operand.evaluator.eval(row);
+						CoreDatatype.XSD datatype = decoded.coreDatatype().asXSDDatatypeOrNull();
+						if (decoded.literal() && datatype != null && datatype.isIntegerDatatype()) {
+							return decoded;
+						}
+						return applyNumericBuiltin(uri, LmdbNativeNumericValue.from(decoded)).asValue();
+					});
+				}
+			}
 			if (FN.STRING_LENGTH.stringValue().equals(uri) || numericBuiltin(uri)) {
 				LmdbNativeCompiledNumeric numeric = compileNumeric(expr);
 				return numeric == null ? null
@@ -540,6 +553,11 @@ final class LmdbNativeScalarExpressionCompiler {
 	private static boolean numericBuiltin(String uri) {
 		return FN.NUMERIC_ABS.stringValue().equals(uri) || FN.NUMERIC_CEIL.stringValue().equals(uri)
 				|| FN.NUMERIC_FLOOR.stringValue().equals(uri) || FN.NUMERIC_ROUND.stringValue().equals(uri);
+	}
+
+	private static boolean integerIdentityBuiltin(String uri) {
+		return FN.NUMERIC_CEIL.stringValue().equals(uri) || FN.NUMERIC_FLOOR.stringValue().equals(uri)
+				|| FN.NUMERIC_ROUND.stringValue().equals(uri);
 	}
 
 	private boolean assured(int slot) {

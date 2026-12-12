@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
@@ -87,6 +88,12 @@ final class NativeRootPipeline {
 
 	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped) {
+		return tryCompile(expr, context, strategy, source, rootEvaluationScoped, new HashSet<>());
+	}
+
+	static QueryEvaluationStep tryCompile(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped,
+			Set<ExtensionElem> semanticAssignments) {
 		TupleExpr node = expr;
 		if (node instanceof QueryRoot) {
 			node = ((QueryRoot) node).getArg();
@@ -119,9 +126,11 @@ final class NativeRootPipeline {
 				: null;
 		QueryEvaluationStep step = planner.compileAggregateModifierInput(node);
 		if (step == null) {
+			planner.semanticAssignments.clear();
 			step = planner.compileMultiProjectionRoot(node);
 		}
 		if (step == null) {
+			planner.semanticAssignments.clear();
 			step = planner.compileRowRoot(node);
 		}
 		if (step == null || planner.slotNames.size() > LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS) {
@@ -180,6 +189,7 @@ final class NativeRootPipeline {
 		if (topK) {
 			LmdbNativeAggregateCompiler.TOP_K_ROOTS.incrementAndGet();
 		}
+		semanticAssignments.addAll(planner.semanticAssignments);
 		String innerPlan = step instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
 				: step.getClass().getSimpleName();
 		return new PipelineStep(step, "RootPipeline(stages=[" + stages + "], plan=" + innerPlan + ")");
@@ -241,7 +251,7 @@ final class NativeRootPipeline {
 			String variable = expression instanceof Var var && !var.hasValue() ? var.getName() : null;
 			if (variable != null) {
 				keys.add(new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
-						element.isAscending(), variable, Set.of(variable)));
+						element.isAscending(), variable, Set.of(variable), false));
 			} else {
 				GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(expression, strategy);
 				ValueExpr pinned = descriptor.pinnedExpr();
@@ -249,7 +259,9 @@ final class NativeRootPipeline {
 				NativeBindingSetValueEvaluator evaluator = inputs == null
 						? NativeBindingSetValueCompiler.compile(expression, strategy, context)
 						: descriptor.prepare(() -> NativeBindingSetValueCompiler.compile(pinned, strategy, context));
-				keys.add(new OrderKey(evaluator, element.isAscending(), null, inputs));
+				// Only a pinned builtin scalar proved safe to discard may be skipped when an earlier sort key
+				// decides the comparison. Volatile and extension callbacks still run once per input occurrence.
+				keys.add(new OrderKey(evaluator, element.isAscending(), null, inputs, canDiscardScalar(pinned)));
 			}
 		}
 		return keys.toArray(OrderKey[]::new);
@@ -1203,7 +1215,7 @@ final class NativeRootPipeline {
 	}
 
 	private record OrderKey(NativeBindingSetValueEvaluator evaluator, boolean ascending, String variable,
-			Set<String> rankedInputs) {
+			Set<String> rankedInputs, boolean discardableSecondary) {
 		private Value value(NativeResultRow row, BindingSet bindings, NativeExecutionContext executionContext) {
 			if (variable == null) {
 				return value(bindings, executionContext);
@@ -1220,6 +1232,11 @@ final class NativeRootPipeline {
 
 	private static final class OrderIteration extends DelayedIteration<BindingSet>
 			implements CooperativeCancellation, NativeExecutionContextCarrier {
+		private static final Object DEFERRED_KEY = new Object();
+
+		private record OrderEntry(BindingSet row, Object[] values) {
+		}
+
 		private CloseableIteration<BindingSet> source;
 		private final OrderKey[] keys;
 		private final ValueComparator comparator;
@@ -1239,17 +1256,27 @@ final class NativeRootPipeline {
 
 		@Override
 		protected CloseableIteration<? extends BindingSet> createIteration() {
-			List<BindingSet> rows = new ArrayList<>();
+			List<OrderEntry> rows = new ArrayList<>();
 			try {
 				while (!cancellationRequested && source.hasNext()) {
-					rows.add(source.next());
+					BindingSet row = source.next();
+					Object[] values = new Object[keys.length];
+					for (int i = 0; i < keys.length; i++) {
+						values[i] = i > 0 && keys[i].discardableSecondary() ? DEFERRED_KEY
+								: keys[i].value(row, executionContext);
+					}
+					rows.add(new OrderEntry(row, values));
 				}
 				if (!cancellationRequested) {
 					rows.sort(this::compare);
 				} else {
 					rows.clear();
 				}
-				return new CloseableIteratorIteration<>(rows.iterator());
+				List<BindingSet> result = new ArrayList<>(rows.size());
+				for (OrderEntry entry : rows) {
+					result.add(entry.row());
+				}
+				return new CloseableIteratorIteration<>(result.iterator());
 			} finally {
 				try {
 					releaseSource();
@@ -1259,18 +1286,26 @@ final class NativeRootPipeline {
 			}
 		}
 
-		private int compare(BindingSet left, BindingSet right) {
+		private int compare(OrderEntry left, OrderEntry right) {
 			if (cancellationRequested) {
 				return 0;
 			}
-			for (OrderKey key : keys) {
-				int comparison = comparator.compare(key.value(left, executionContext),
-						key.value(right, executionContext));
+			for (int i = 0; i < keys.length; i++) {
+				int comparison = comparator.compare(keyValue(left, i), keyValue(right, i));
 				if (comparison != 0) {
-					return key.ascending() ? comparison : -comparison;
+					return keys[i].ascending() ? comparison : -comparison;
 				}
 			}
 			return 0;
+		}
+
+		private Value keyValue(OrderEntry entry, int index) {
+			Object value = entry.values()[index];
+			if (value == DEFERRED_KEY) {
+				value = keys[index].value(entry.row(), executionContext);
+				entry.values()[index] = value;
+			}
+			return (Value) value;
 		}
 
 		@Override
