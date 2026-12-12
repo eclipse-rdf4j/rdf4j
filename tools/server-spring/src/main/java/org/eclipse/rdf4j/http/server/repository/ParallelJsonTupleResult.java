@@ -89,6 +89,7 @@ final class ParallelJsonTupleResult {
 			if (literalSamples >= 0 && result.hasNext()) {
 				boolean eligible = !automatic || (literalSamples >= AUTO_MIN_LITERAL_SAMPLES
 						&& writer.getCompactPrefixBytes() >= AUTO_PREFIX_BYTES);
+				boolean finished = false;
 				if (eligible
 						&& names.size() <= MAX_COLUMNS
 						&& names.stream().allMatch(name -> name != null && name.length() <= MAX_COLUMN_LENGTH)
@@ -96,11 +97,12 @@ final class ParallelJsonTupleResult {
 						&& (!automatic || hasCpuHeadroom(processors, workers, cpuLoad.getAsDouble()))
 						&& Pool.ADMISSION.tryAcquire(workers)) {
 					try {
-						writeBatches(result, writer, List.copyOf(names), workers);
+						finished = writeBatches(result, writer, List.copyOf(names), workers, automatic);
 					} finally {
 						Pool.ADMISSION.release(workers);
 					}
-				} else {
+				}
+				if (!finished) {
 					writeSerialTail(result, writer);
 				}
 			}
@@ -190,8 +192,9 @@ final class ParallelJsonTupleResult {
 		return false;
 	}
 
-	private static void writeBatches(TupleQueryResult result, SPARQLResultsJSONWriter writer, List<String> names,
-			int workers) {
+	/** Returns false if the caller should release the worker permits and finish the result serially. */
+	private static boolean writeBatches(TupleQueryResult result, SPARQLResultsJSONWriter writer, List<String> names,
+			int workers, boolean automatic) {
 		boolean plainStrings = writer.getWriterConfig().get(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL);
 		var pending = new ArrayDeque<FutureTask<Batch>>(workers);
 		var available = new ArrayDeque<Batch>(workers);
@@ -199,12 +202,14 @@ final class ParallelJsonTupleResult {
 		// Publish the first batch before reading further into the result.
 		int window = 1;
 		try {
-			while (source.canBatch() || !pending.isEmpty()) {
+			while (!source.exhausted || !pending.isEmpty()) {
 				while (source.canBatch() && pending.size() < window) {
 					Batch reused = available.pollFirst();
 					var batch = reused == null ? new Batch(names) : reused;
 					source.capture(batch.rows);
-					if (batch.rows.size() != 0) {
+					if (batch.rows.size() == 0) {
+						available.addLast(batch);
+					} else {
 						var job = new FutureTask<>(() -> {
 							try {
 								batch.buffer.reset();
@@ -225,17 +230,24 @@ final class ParallelJsonTupleResult {
 					pending.removeFirst();
 					available.addLast(batch);
 					window = workers;
+				} else if (source.serial) {
+					// Earlier batches have reached the client. Emit the rejected row before advancing the iterator.
+					writer.handleSolution(source.next);
+					// Restarting workers for short rows can cost more than encoding the remaining rows directly.
+					if (automatic && !source.byteLimited) {
+						return false;
+					}
+					source.next = null;
+					source.serial = false;
+					window = 1;
 				}
 			}
+			return true;
 		} finally {
 			for (var job : pending) {
 				job.cancel(true);
 				Pool.ENCODERS.remove(job);
 			}
-		}
-		if (source.next != null) {
-			writer.handleSolution(source.next);
-			writeSerialTail(result, writer);
 		}
 	}
 
@@ -264,6 +276,7 @@ final class ParallelJsonTupleResult {
 		private BindingSet next;
 		private boolean serial;
 		private boolean exhausted;
+		private boolean byteLimited;
 
 		private Source(TupleQueryResult result) {
 			this.result = result;
@@ -274,6 +287,7 @@ final class ParallelJsonTupleResult {
 		}
 
 		void capture(CompactJsonBatch rows) {
+			boolean retry = next != null;
 			while (rows.size() < BATCH_ROWS) {
 				if (next == null) {
 					if (!result.hasNext()) {
@@ -288,6 +302,13 @@ final class ParallelJsonTupleResult {
 					break;
 				}
 				next = null;
+			}
+			// A retained row that fits an empty batch proves the previous batch ran out of bytes.
+			// An oversized or unsupported row fails the retry and gives no evidence about normal rows.
+			if (rows.size() == BATCH_ROWS) {
+				byteLimited = false;
+			} else if (retry && rows.size() != 0) {
+				byteLimited = true;
 			}
 		}
 	}

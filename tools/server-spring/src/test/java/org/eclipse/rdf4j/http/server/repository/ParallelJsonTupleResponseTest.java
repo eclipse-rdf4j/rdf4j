@@ -18,6 +18,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -167,6 +168,77 @@ class ParallelJsonTupleResponseTest {
 	void boundsReadAheadByBytesAndStreamsOversizedRowsInOrder() throws Exception {
 		// Each row requires more than 18 KiB of the conservative UTF-8 budget. The oversized row follows four batches.
 		assertOrderedResponse(4, new ReusedRows(347, "é\n\"".repeat(1_024), 290), 5, 2 + 4 * 57);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 4 })
+	void resumesBatchingAfterAnOversizedRow(int workers) {
+		String previous = System.setProperty(WORKERS, Integer.toString(workers));
+		try {
+			var output = new BatchOutput();
+			String padding = "é".repeat(2_500);
+			var rows = new ReusedRows(180, padding, 79);
+			ParallelJsonTupleResult.report(rows, writer(output, true, false, false));
+			var serial = new ByteArrayOutputStream();
+			QueryResults.report(new ReusedRows(180, padding, 79), writer(serial, true, false, false));
+			assertThat(output.toByteArray()).isEqualTo(serial.toByteArray());
+			assertThat(rows.closes.get()).isEqualTo(1);
+			// The prefix fills two batches. The remaining 100 rows require another two.
+			assertThat(output.batchStarts).hasSize(4);
+		} finally {
+			restoreWorkers(previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void automaticRestartRequiresByteLimitedBatches(boolean byteLimited) {
+		String previous = System.clearProperty(WORKERS);
+		try {
+			var names = List.of("x");
+			var prefix = literalRow("a".repeat(100));
+			var normal = byteLimited ? literalRow("b".repeat(600)) : prefix;
+			var oversized = literalRow("z".repeat(200_000));
+			var rows = new ArrayList<BindingSet>(Collections.nCopies(65_536, prefix));
+			rows.addAll(Collections.nCopies(1_024, normal));
+			rows.add(oversized);
+			rows.add(oversized);
+			rows.addAll(Collections.nCopies(1_024, normal));
+
+			var output = new BatchOutput();
+			ParallelJsonTupleResult.report(new IteratingTupleQueryResult(names, rows),
+					writer(output, true, false, false),
+					() -> 16, () -> 0.25);
+			var serial = new ByteArrayOutputStream();
+			QueryResults.report(new IteratingTupleQueryResult(names, rows), writer(serial, true, false, false));
+			assertThat(output.toByteArray()).isEqualTo(serial.toByteArray());
+
+			// All content is ASCII, so character and byte offsets match.
+			int marker = serial.toString(StandardCharsets.US_ASCII).indexOf("zzzz");
+			assertThat(marker).isPositive();
+			assertThat(output.batchStarts).anyMatch(offset -> offset < marker);
+			assertThat(output.batchStarts.stream().anyMatch(offset -> offset > marker)).isEqualTo(byteLimited);
+		} finally {
+			restoreWorkers(previous);
+		}
+	}
+
+	private static BindingSet literalRow(String label) {
+		var row = new MapBindingSet();
+		row.addBinding("x", SimpleValueFactory.getInstance().createLiteral(label));
+		return row;
+	}
+
+	private static final class BatchOutput extends ByteArrayOutputStream {
+		private final List<Integer> batchStarts = new ArrayList<>();
+
+		@Override
+		public void write(byte[] bytes, int offset, int length) {
+			if (length >= 16 * 1024 && bytes[offset] == ',') {
+				batchStarts.add(size());
+			}
+			super.write(bytes, offset, length);
+		}
 	}
 
 	@ParameterizedTest
