@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultParser;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriterFactory;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLBooleanJSONWriterFactory;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONParserFactory;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
 import org.eclipse.rdf4j.query.resultio.sparqlxml.SPARQLResultsXMLWriterFactory;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -378,6 +379,9 @@ public class TupleQueryResultViewTest {
 		assertThat(heartbeat.hasProbed()).isFalse();
 		assertThat(response.getContentAsString()).contains("first-");
 		assertThat(response.getContentAsByteArray()).endsWith((byte) 0);
+		var parser = new SPARQLResultsJSONParserFactory().getParser();
+		assertThatThrownBy(() -> parser.parseQueryResult(new ByteArrayInputStream(response.getContentAsByteArray())))
+				.isInstanceOf(QueryResultParseException.class);
 	}
 
 	@Test
