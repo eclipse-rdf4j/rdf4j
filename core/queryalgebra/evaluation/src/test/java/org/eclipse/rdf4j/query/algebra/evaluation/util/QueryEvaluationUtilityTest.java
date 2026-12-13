@@ -227,6 +227,79 @@ public class QueryEvaluationUtilityTest {
 	}
 
 	@Test
+	void unknownTimezonesRequireStrictSeparationAtTheFourteenHourBoundary() {
+		Literal local = f.createLiteral("12:00:00", XSD.TIME);
+		Literal earliest = f.createLiteral("00:00:00+02:00", XSD.TIME);
+		Literal latest = f.createLiteral("23:00:00-03:00", XSD.TIME);
+		Literal earlier = f.createLiteral("00:59:59.99999999999999999999+03:00", XSD.TIME);
+		Literal later = f.createLiteral("23:00:00.00000000000000000001-03:00", XSD.TIME);
+		for (Literal boundary : List.of(earliest, latest)) {
+			for (CompareOp op : CompareOp.values()) {
+				assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(local, boundary, op));
+				assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(boundary, local, op));
+			}
+		}
+		assertTrue(QueryEvaluationUtil.compare(earlier, local, LT));
+		assertTrue(QueryEvaluationUtil.compare(local, later, LT));
+		assertTrue(QueryEvaluationUtil.compare(later, local, CompareOp.GT));
+	}
+
+	@Test
+	void timeComparisonRetainsDayRolloverAcrossOffsets() {
+		// XPath op:time-equal uses a common date for both operands before normalizing the timezone.
+		Literal early = f.createLiteral("08:00:00+09:00", XSD.TIME);
+		Literal late = f.createLiteral("17:00:00-06:00", XSD.TIME);
+		Literal shifted = f.createLiteral("00:59:60+01:00", XSD.TIME);
+		Literal leap = f.createLiteral("23:59:60Z", XSD.TIME);
+		Literal same = f.createLiteral("18:59:60-05:00", XSD.TIME);
+		Literal local = f.createLiteral("23:59:59", XSD.TIME);
+		Literal fraction = f.createLiteral("18:59:60.00000000000000000001-05:00", XSD.TIME);
+		assertAll(
+				() -> assertFalse(QueryEvaluationUtil.compare(early, late, EQ)),
+				() -> assertTrue(QueryEvaluationUtility.compareLiterals(early, late, LT).orElse(false)),
+				() -> assertTrue(QueryEvaluationUtil.compare(shifted, leap, LT)),
+				() -> assertFalse(QueryEvaluationUtility.compareLiterals(shifted, leap, EQ).orElse(true)),
+				() -> assertTrue(QueryEvaluationUtil.compare(leap, same, EQ)),
+				() -> assertTrue(QueryEvaluationUtil.compare(leap, fraction, LT)),
+				() -> assertTrue(QueryEvaluationUtil.compare(shifted, local, LT)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(leap, local, CompareOp.GT)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(local, leap, EQ)),
+				() -> assertEquals(QueryEvaluationUtility.Order.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(local, leap, true)),
+				() -> assertTrue(new ValueComparator().compare(shifted, leap) < 0));
+	}
+
+	@Test
+	void leapSecondIsDistinctFromMidnightAcrossOffsets() {
+		Literal leap = f.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME);
+		Literal shifted = f.createLiteral("2017-01-01T00:59:60+01:00", XSD.DATETIME);
+		Literal midnight = f.createLiteral("2017-01-01T01:00:00+01:00", XSD.DATETIME);
+		Literal fractional = f.createLiteral("2016-12-31T18:59:60.25-05:00", XSD.DATETIME);
+		Literal local = f.createLiteral("2016-12-31T23:59:60", XSD.DATETIME);
+		Literal later = f.createLiteral("2017-01-02T00:00:00Z", XSD.DATETIME);
+		ValueComparator comparator = new ValueComparator();
+		assertAll(
+				() -> assertTrue(QueryEvaluationUtil.compare(local, later, LT)),
+				() -> assertFalse(QueryEvaluationUtil.compare(later, local, LT)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(leap, local, LT)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(local, leap, LT)),
+				() -> assertTrue(QueryEvaluationUtil.compare(leap, shifted, EQ)),
+				() -> assertFalse(QueryEvaluationUtil.compare(leap, midnight, EQ)),
+				() -> assertTrue(QueryEvaluationUtil.compare(leap, midnight, LT)),
+				() -> assertTrue(QueryEvaluationUtil.compare(shifted, fractional, LT)),
+				() -> assertTrue(QueryEvaluationUtility.compareLiterals(leap, shifted, EQ).orElse(false)),
+				() -> assertTrue(QueryEvaluationUtility.compareLiterals(fractional, midnight, LT).orElse(false)),
+				() -> assertTrue(comparator.compare(fractional, midnight) < 0),
+				() -> assertTrue(comparator.compare(midnight, leap) > 0));
+	}
+
+	@Test
 	void numericComparisonsValidateTheSourceBeforePromoting() {
 		for (Literal invalid : List.of(f.createLiteral("128", XSD.BYTE),
 				f.createLiteral(128L, CoreDatatype.XSD.BYTE), f.createLiteral("256", XSD.UNSIGNED_BYTE),

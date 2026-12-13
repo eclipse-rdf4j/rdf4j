@@ -412,10 +412,10 @@ public class QueryEvaluationUtil {
 					}
 
 					if (common.isCalendarDatatype()) {
-						int c = calendarValueForComparison(l).compare(calendarValueForComparison(r));
-						if (c == DatatypeConstants.INDETERMINATE &&
-								ld == CoreDatatype.XSD.DATETIME &&
-								rd == CoreDatatype.XSD.DATETIME) {
+						int c = QueryEvaluationUtility.compareCalendars(calendarValueForComparison(l),
+								calendarValueForComparison(r));
+						if (c == DatatypeConstants.INDETERMINATE && ld == rd
+								&& (ld == CoreDatatype.XSD.DATETIME || ld == CoreDatatype.XSD.TIME)) {
 							throw INDETERMINATE_DATE_TIME_EXCEPTION;
 						}
 						return _eq(c);
@@ -612,10 +612,10 @@ public class QueryEvaluationUtil {
 						return _lt(Boolean.compare(l.booleanValue(), r.booleanValue()));
 					}
 					if (common.isCalendarDatatype()) {
-						int c = calendarValueForComparison(l).compare(calendarValueForComparison(r));
-						if (c == DatatypeConstants.INDETERMINATE &&
-								ld == CoreDatatype.XSD.DATETIME &&
-								rd == CoreDatatype.XSD.DATETIME) {
+						int c = QueryEvaluationUtility.compareCalendars(calendarValueForComparison(l),
+								calendarValueForComparison(r));
+						if (c == DatatypeConstants.INDETERMINATE && ld == rd
+								&& (ld == CoreDatatype.XSD.DATETIME || ld == CoreDatatype.XSD.TIME)) {
 							throw INDETERMINATE_DATE_TIME_EXCEPTION;
 						}
 						return _lt(c);

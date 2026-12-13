@@ -209,23 +209,24 @@ class LmdbZeroFractionDateTimeTest {
 					for (Literal expected : inputs) {
 						var row = answers.next();
 						assertThat(row.getValue("stamp")).isEqualTo(expected);
-						try {
-							var calendar = expected.calendarValue();
-							assertThat(row.getValue("year"))
-									.isEqualTo(VF.createLiteral(Integer.toString(calendar.getYear()),
-											XSD.INTEGER));
-							assertThat(row.getValue("month"))
-									.isEqualTo(VF.createLiteral(Integer.toString(calendar.getMonth()),
-											XSD.INTEGER));
-						} catch (IllegalArgumentException malformed) {
+						// The Java calendar parser accepts an extra leading zero on an extended year.
+						// SPARQL must still preserve the RDF term and reject its invalid XSD lexical form.
+						if (expected == padded || expected == yearZero) {
 							assertThat(row.hasBinding("year")).isFalse();
 							assertThat(row.hasBinding("month")).isFalse();
+						} else {
+							var calendar = expected.calendarValue();
+							assertThat(row.getValue("year")).as("YEAR(%s)", expected)
+									.isEqualTo(VF.createLiteral(calendar.getEonAndYear()));
+							assertThat(row.getValue("month")).as("MONTH(%s)", expected)
+									.isEqualTo(VF.createLiteral(Integer.toString(calendar.getMonth()), XSD.INTEGER));
 						}
 					}
 					assertThat(answers.hasNext()).isFalse();
 				}
 			}
 			var values = (ValueStore) store.getValueFactory();
+			assertThat(((Literal) values.getValue(values.getId(padded))).calendarValue().getYear()).isOne();
 			long id = values.getId(inline);
 			assertThat(ValueIds.isInlined(id)).isTrue();
 			for (Literal dictionary : inputs.subList(1, inputs.size())) {

@@ -74,6 +74,28 @@ class CalendarFunctionOperandTest {
 	}
 
 	@Test
+	void calendarFieldsKeepRealLeapSecondsAcrossTimezoneOffsets() {
+		Literal utc = VF.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME);
+		Literal east = VF.createLiteral("2017-01-01T00:59:60+01:00", XSD.DATETIME);
+		Literal west = VF.createLiteral("18:59:60-05:00", XSD.TIME);
+		Literal seconds = VF.createLiteral("60", XSD.DECIMAL);
+		assertAll(
+				() -> assertEquals(integer("2016"), new Year().evaluate(VF, utc)),
+				() -> assertEquals(integer("2017"), new Year().evaluate(VF, east)),
+				() -> assertEquals(seconds, new Seconds().evaluate(VF, utc)),
+				() -> assertEquals(seconds, new Seconds().evaluate(VF, east)),
+				() -> assertEquals(seconds, new Seconds().evaluate(VF, west)),
+				() -> assertEquals(seconds, new Seconds().evaluate(VF,
+						VF.createLiteral("2016-12-31T23:59:60", XSD.DATETIME))),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> new Seconds().evaluate(VF, VF.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIMESTAMP))),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> new Seconds().evaluate(VF, VF.createLiteral("2016-02-15T23:59:60", XSD.DATETIME))),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> new Seconds().evaluate(VF, VF.createLiteral("2016-12-31T12:59:60Z", XSD.DATETIME))));
+	}
+
+	@Test
 	void validPartialCalendarDatatypesKeepTheirSupportedFields() {
 		assertAll(
 				() -> assertEquals(integer("-12345678901234567890"),

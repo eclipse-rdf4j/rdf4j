@@ -29,6 +29,7 @@ import java.util.TreeSet;
 import java.util.function.Supplier;
 
 import javax.xml.datatype.DatatypeConstants;
+import javax.xml.datatype.DatatypeFactory;
 import javax.xml.datatype.Duration;
 import javax.xml.datatype.XMLGregorianCalendar;
 
@@ -1967,7 +1968,8 @@ public class QueryEvaluationUtility {
 		boolean stamp = datatype == CoreDatatype.XSD.DATETIMESTAMP;
 		CoreDatatype.XSD shape = stamp ? CoreDatatype.XSD.DATETIME : datatype;
 		if (!shape.getIri().getLocalName().equals(calendar.getXMLSchemaType().getLocalPart())
-				|| (stamp && calendar.getTimezone() == DatatypeConstants.FIELD_UNDEFINED)
+				|| (stamp
+						&& (calendar.getTimezone() == DatatypeConstants.FIELD_UNDEFINED || calendar.getSecond() == 60))
 				|| invalidCalendarFields(lexical, calendar)) {
 			throw new IllegalArgumentException("Invalid lexical form for " + datatype.getIri() + ": " + lexical);
 		}
@@ -1988,8 +1990,108 @@ public class QueryEvaluationUtility {
 				return true;
 			}
 		}
-		return calendar.getSecond() == 60 || (calendar.getFractionalSecond() != null
-				&& calendar.getFractionalSecond().signum() != 0 && lexical.startsWith("24:", lexical.indexOf('T') + 1));
+		if (calendar.getSecond() == 60) {
+			return !possibleLeapSecond(calendar);
+		}
+		return calendar.getFractionalSecond() != null && calendar.getFractionalSecond().signum() != 0
+				&& lexical.startsWith("24:", lexical.indexOf('T') + 1);
+	}
+
+	// XML Schema 1.0, appendix D.2.1. Check possible UTC positions, without a table of historical leap seconds.
+	// An offset of at most 14 hours places the local date either on the UTC date or on the following day.
+	private static boolean possibleLeapSecond(XMLGregorianCalendar calendar) {
+		int zone = calendar.getTimezone();
+		int minute = calendar.getHour() * 60 + calendar.getMinute();
+		int sameDayOffset = minute - (23 * 60 + 59);
+		int nextDayOffset = minute + 1;
+		boolean unknown = zone == DatatypeConstants.FIELD_UNDEFINED;
+		boolean sameDay = unknown ? sameDayOffset >= -14 * 60 : sameDayOffset == zone;
+		boolean nextDay = unknown ? nextDayOffset <= 14 * 60 : nextDayOffset == zone;
+		int month = calendar.getMonth();
+		if (month == DatatypeConstants.FIELD_UNDEFINED) {
+			return sameDay || nextDay; // xsd:time
+		}
+		int day = calendar.getDay();
+		return (sameDay && (month == 3 || month == 12) && day == 31)
+				|| (sameDay && (month == 6 || month == 9) && day == 30)
+				|| (nextDay && month % 3 == 1 && day == 1);
+	}
+
+	static int compareCalendars(XMLGregorianCalendar left, XMLGregorianCalendar right) {
+		int leftZone = left.getTimezone();
+		int rightZone = right.getTimezone();
+		if (leftZone == rightZone) {
+			return left.compare(right);
+		}
+		if (timeWithoutDate(left) && timeWithoutDate(right)) {
+			return compareTimes(left, right, leftZone, rightZone);
+		}
+		if (left.getSecond() != 60 && right.getSecond() != 60) {
+			return left.compare(right);
+		}
+		// The JDK carries second 60 into the next minute when comparing different offsets.
+		if (leftZone == DatatypeConstants.FIELD_UNDEFINED) {
+			int reverse = compareCalendars(right, left);
+			return reverse == DatatypeConstants.INDETERMINATE ? reverse : -reverse;
+		}
+		XMLGregorianCalendar utc = normalizeCalendar(left, leftZone);
+		if (rightZone != DatatypeConstants.FIELD_UNDEFINED) {
+			return utc.compare(normalizeCalendar(right, rightZone));
+		}
+		if (utc.compare(normalizeCalendar(right, 14 * 60)) == DatatypeConstants.LESSER) {
+			return DatatypeConstants.LESSER;
+		}
+		if (utc.compare(normalizeCalendar(right, -14 * 60)) == DatatypeConstants.GREATER) {
+			return DatatypeConstants.GREATER;
+		}
+		return DatatypeConstants.INDETERMINATE;
+	}
+
+	private static boolean timeWithoutDate(XMLGregorianCalendar calendar) {
+		return calendar.getHour() != DatatypeConstants.FIELD_UNDEFINED
+				&& calendar.getDay() == DatatypeConstants.FIELD_UNDEFINED;
+	}
+
+	// XML Schema time comparison uses a common reference day. Keep signed minutes across midnight:
+	// normalizing a time-only XMLGregorianCalendar would discard the day and wrap by 24 hours.
+	private static int compareTimes(XMLGregorianCalendar left, XMLGregorianCalendar right, int leftZone,
+			int rightZone) {
+		int minutes = (left.getHour() - right.getHour()) * 60 + left.getMinute() - right.getMinute();
+		boolean unknownLeft = leftZone == DatatypeConstants.FIELD_UNDEFINED;
+		boolean unknownRight = rightZone == DatatypeConstants.FIELD_UNDEFINED;
+		minutes += (unknownRight ? 0 : rightZone) - (unknownLeft ? 0 : leftZone);
+		// Equal timezones, including two unspecified offsets, have already been handled.
+		int uncertainty = unknownLeft || unknownRight ? 14 * 60 : 0;
+		if (minutes < -uncertainty || minutes > uncertainty) {
+			return Integer.signum(minutes);
+		}
+		if (Math.abs(minutes) < uncertainty) {
+			return DatatypeConstants.INDETERMINATE;
+		}
+		int seconds = Integer.compare(left.getSecond(), right.getSecond());
+		if (seconds == 0) {
+			BigDecimal a = left.getFractionalSecond();
+			BigDecimal b = right.getFractionalSecond();
+			seconds = (a == null ? BigDecimal.ZERO : a).compareTo(b == null ? BigDecimal.ZERO : b);
+		}
+		// At a possible offset boundary only a strict separation determines the order.
+		return uncertainty == 0 || Integer.signum(minutes) == seconds ? seconds : DatatypeConstants.INDETERMINATE;
+	}
+
+	static XMLGregorianCalendar normalizeCalendar(XMLGregorianCalendar value, int timezoneMinutes) {
+		if (value.getSecond() != 60) {
+			XMLGregorianCalendar copy = (XMLGregorianCalendar) value.clone();
+			copy.setTimezone(timezoneMinutes);
+			return copy.normalize();
+		}
+		// clone() itself rejects some offset leap seconds. Normalize the preceding second in a separate
+		// calendar, then restore the leap second without mutating the operand or losing its fractional part.
+		XMLGregorianCalendar utc = DatatypeFactory.newDefaultInstance()
+				.newXMLGregorianCalendar(value.getEonAndYear(), value.getMonth(), value.getDay(), value.getHour(),
+						value.getMinute(), 59, value.getFractionalSecond(), timezoneMinutes)
+				.normalize();
+		utc.setSecond(60);
+		return utc;
 	}
 
 	/**
@@ -2333,14 +2435,13 @@ public class QueryEvaluationUtility {
 			XMLGregorianCalendar left = parseCalendarOperand(leftLit.getLabel(), leftCoreDatatype);
 			XMLGregorianCalendar right = parseCalendarOperand(rightLit.getLabel(), rightCoreDatatype);
 
-			int compare = left.compare(right);
+			int compare = compareCalendars(left, right);
 
 			// Note: XMLGregorianCalendar.compare() returns compatible values (-1, 0, 1) but INDETERMINATE
 			// needs special treatment
 			if (compare == DatatypeConstants.INDETERMINATE) {
-				// If we compare two CoreDatatype.XSD:dateTime we should use the specific comparison specified in SPARQL
-				// 1.1
-				if (leftCoreDatatype == CoreDatatype.XSD.DATETIME && rightCoreDatatype == CoreDatatype.XSD.DATETIME) {
+				if (leftCoreDatatype == rightCoreDatatype && (leftCoreDatatype == CoreDatatype.XSD.DATETIME
+						|| leftCoreDatatype == CoreDatatype.XSD.TIME)) {
 					return Order.incompatibleValueExpression;
 				}
 			} else {
