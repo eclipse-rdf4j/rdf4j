@@ -482,6 +482,90 @@ class ChunkUpdaterTest {
 		}
 	}
 
+	@Test
+	void flushSplitsAFullChunkEvenlyForAMiddleInsertion() throws Exception {
+		long[][] existing = new long[Chunks.MAX_CHUNK_SIZE][];
+		for (int i = 0; i < existing.length; i++) {
+			existing[i] = tuple(1, i * 2L);
+		}
+		seed(2, existing);
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal data = MDBVal.malloc(stack);
+			assertEquals(MDB_SUCCESS, updater.add(cursor, key, data, tuple(1, 31)));
+			updater.flush(cursor, key, data);
+		}
+		assertEquals(List.of(17, 16), chunkSizes(4, 2), "a middle insertion must not leave a single-tuple chunk");
+		List<long[]> expected = new ArrayList<>(List.of(existing));
+		expected.add(tuple(1, 31));
+		assertTuples(4, 2, expected.toArray(long[][]::new));
+	}
+
+	@Test
+	void flushLeavesAFullChunkUnchangedWhenAppendingPastIt() throws Exception {
+		long[][] existing = new long[Chunks.MAX_CHUNK_SIZE][];
+		for (int i = 0; i < existing.length; i++) {
+			existing[i] = tuple(1, i * 2L);
+		}
+		seed(2, existing);
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal data = MDBVal.malloc(stack);
+			assertEquals(MDB_SUCCESS, updater.add(cursor, key, data, tuple(1, 100)));
+			assertEquals(MDB_SUCCESS, updater.add(cursor, key, data, tuple(1, 101)));
+			updater.flush(cursor, key, data);
+		}
+		assertEquals(List.of(32, 2), chunkSizes(4, 2));
+		List<long[]> expected = new ArrayList<>(List.of(existing));
+		expected.add(tuple(1, 100));
+		expected.add(tuple(1, 101));
+		assertTuples(4, 2, expected.toArray(long[][]::new));
+	}
+
+	@Test
+	void randomBatchesKeepChunksAtLeastHalfFull() throws Exception {
+		List<long[]> additions = new ArrayList<>();
+		for (long value = 0; value < 3000; value++) {
+			additions.add(tuple(1, value * 3));
+		}
+		Collections.shuffle(additions, new Random(11));
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal data = MDBVal.malloc(stack);
+			for (int i = 0; i < additions.size(); i++) {
+				assertEquals(MDB_SUCCESS, updater.add(cursor, key, data, additions.get(i)));
+				if (i % 50 == 49) {
+					updater.flush(cursor, key, data);
+				}
+			}
+			updater.flush(cursor, key, data);
+		}
+		List<Integer> sizes = chunkSizes(4, 2);
+		assertEquals(3000, sizes.stream().mapToInt(Integer::intValue).sum());
+		assertTrue(3000.0 / sizes.size() >= Chunks.MAX_CHUNK_SIZE / 2.0,
+				"average chunk fill after random batches: " + 3000.0 / sizes.size());
+		assertTuples(4, 2, additions.toArray(long[][]::new));
+	}
+
+	private List<Integer> chunkSizes(int tupleLength, int splitPoint) throws IOException {
+		List<Integer> sizes = new ArrayList<>();
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal data = MDBVal.malloc(stack);
+			int rc = E(mdb_cursor_get(cursor, key, data, MDB_FIRST));
+			while (rc == MDB_SUCCESS) {
+				ChunkInput input = new ChunkInput(key.mv_data(), data.mv_data(), tupleLength, splitPoint);
+				int size = 0;
+				while (input.next() != null) {
+					size++;
+				}
+				sizes.add(size);
+				rc = E(mdb_cursor_get(cursor, key, data, MDB_NEXT));
+			}
+		}
+		return sizes;
+	}
+
 	private static long[] tuple(long prefix, long value) {
 		return new long[] { prefix, 1, 0, value };
 	}

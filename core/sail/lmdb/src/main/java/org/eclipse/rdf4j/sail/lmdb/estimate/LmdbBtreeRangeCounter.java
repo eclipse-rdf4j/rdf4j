@@ -602,7 +602,9 @@ final class LmdbBtreeRangeCounter {
 	 * As {@link #estimateRange(LmdbDb, byte[], int, byte[], int, GroupMatcher, int)}; a non-null {@code rowMeasure}
 	 * lets a sampled residual estimate be corrected to rows by decoding a bounded number of the sampled leaves (see
 	 * {@link #DECODED_LEAF_BUDGET}), and makes an exact same-leaf or small-range count exact in rows by decoding the
-	 * leaves it already measured. Matcher-free and DUPSORT routes ignore it.
+	 * leaves it already measured. A matcher-free sampled range is corrected the same way, because its records need not
+	 * hold the database's mean number of rows; the complement route, which estimates a range from the rest of the
+	 * database, and DUPSORT databases ignore it.
 	 */
 	RangeCountResult estimateRange(LmdbDb db, byte[] minKey, int minKeyLength, byte[] maxKey, int maxKeyLength,
 			GroupMatcher matcher, int residualFieldCount, ChunkRowMeasure rowMeasure) throws IOException {
@@ -638,7 +640,7 @@ final class LmdbBtreeRangeCounter {
 		PreparedPlan prepared = preparePlan(direct, matcher, dupSort, directMeasurements, localPages, result);
 		result.hardLowerBound = prepared.boundary.matchedEntries;
 		if (prepared.exact) {
-			long rows = matcher == null || dupSort || rowMeasure == null ? -1L
+			long rows = dupSort || rowMeasure == null ? -1L
 					: countRowsExactly(direct, prepared, rowMeasure, localPages, result);
 			if (rows >= 0L) {
 				result.entries = rows;
@@ -654,7 +656,7 @@ final class LmdbBtreeRangeCounter {
 		long estimate;
 		if (matcher == null) {
 			estimate = estimateMatcherFree(db, direct, prepared, dupSort, minKey, minKeyLength, maxKey,
-					maxKeyLength, localPages, result);
+					maxKeyLength, localPages, result, dupSort ? null : rowMeasure);
 		} else {
 			estimate = estimateResidual(db, direct, prepared, dupSort, minKey, minKeyLength, maxKey,
 					maxKeyLength, matcher, Math.max(1, residualFieldCount), directMeasurements,
@@ -702,7 +704,7 @@ final class LmdbBtreeRangeCounter {
 	private long estimateMatcherFree(LmdbDb db, RangePlan direct, PreparedPlan prepared, boolean dupSort,
 			byte[] minKey, int minKeyLength, byte[] maxKey, int maxKeyLength,
 			LocalPageCache localPages,
-			RangeCountResult result) throws IOException {
+			RangeCountResult result, ChunkRowMeasure rowMeasure) throws IOException {
 		int budget = physicalBudget(dupSort);
 		long baseSeed = samplingSeed(db, minKey, minKeyLength, maxKey, maxKeyLength);
 
@@ -739,9 +741,10 @@ final class LmdbBtreeRangeCounter {
 			return selected;
 		}
 
+		DecodeSample[] decode = rowMeasure == null ? null : new DecodeSample[1];
 		SampleAggregate aggregate = samplePhysicalWithConditionalEvidence(db, direct.spans, dupSort, budget,
 				mix64(baseSeed ^ STREAM_PHYSICAL), new LeafMeasurementCache(maxMeasurementCapacity()),
-				localPages, result);
+				localPages, result, decode);
 		double value = prepared.boundary.logicalEntries + aggregate.estimatedLogicalEntries;
 		result.mode = RangeCountResult.Mode.SAMPLED_DIRECT_RANGE;
 		result.exact = aggregate.exhaustive;
@@ -752,6 +755,22 @@ final class LmdbBtreeRangeCounter {
 		if (aggregate.exhaustive) {
 			result.hardLowerBound = rounded;
 			result.hardUpperBound = rounded;
+		}
+		if (decode != null) {
+			// Every record in the range matches, but records hold different numbers of rows in different parts of the
+			// database: count rows on decoded leaves of this range instead of relying on a database-wide mean.
+			DecodeSample leaves = aggregate.exhaustive
+					? spreadLeaves(direct, Math.max(budget, direct.spans.size()), localPages, result)
+					: decode[0];
+			if (leaves != null) {
+				long corrected = correctToRows(direct, leaves, rowMeasure, aggregate.estimatedLogicalEntries, -1L,
+						true, localPages, result);
+				if (corrected >= 0L) {
+					result.exact = false;
+					result.exhaustive = false;
+					return corrected;
+				}
+			}
 		}
 		return rounded;
 	}
@@ -859,9 +878,12 @@ final class LmdbBtreeRangeCounter {
 					|| result.lowEffectiveSample
 					|| result.disagreement > MAX_STREAM_DISAGREEMENT * MAX_STREAM_DISAGREEMENT;
 		}
+		long rangeRows = rowMeasure != null && coversWholeDatabase(direct.lower, direct.upper)
+				? rowMeasure.databaseRows()
+				: -1L;
 		if (decode != null && !sampled.exhaustive) {
-			long corrected = correctToRows(direct, decode, rowMeasure, middlePhysical, sampled.rawMatchedEntries > 0L,
-					localPages, result);
+			long corrected = correctToRows(direct, decode, rowMeasure, middlePhysical, rangeRows,
+					sampled.rawMatchedEntries > 0L, localPages, result);
 			if (corrected >= 0L) {
 				return corrected;
 			}
@@ -875,7 +897,7 @@ final class LmdbBtreeRangeCounter {
 				long exhaustiveUpperBound = result.hardUpperBound;
 				result.hardUpperBound = recordUpperBound;
 				long corrected = correctToRows(direct, spread, rowMeasure, sampled.estimatedLogicalEntries,
-						sampled.rawMatchedEntries > 0L, localPages, result);
+						rangeRows, sampled.rawMatchedEntries > 0L, localPages, result);
 				if (corrected >= 0L) {
 					result.exact = false;
 					result.exhaustive = false;
@@ -931,14 +953,16 @@ final class LmdbBtreeRangeCounter {
 	 * Re-expresses a sampled residual estimate in rows. The boundary slices are decoded exactly; the middle of the
 	 * range is the estimated physical record count times the matching rows per record observed on the decoded sampled
 	 * leaves, weighted like the sample itself. Records hold their first row as key, so matching only keys over- or
-	 * under-represents fields that sort early or late within a record; decoding removes that bias.
+	 * under-represents fields that sort early or late within a record; decoding removes that bias. When the rows of the
+	 * whole range are known ({@code rangeRows}), the middle is instead those rows outside the boundary slices times the
+	 * matching fraction of the decoded rows, which does not vary with how many rows the sampled records hold.
 	 *
 	 * @return the corrected row estimate, with {@code result}'s bounds now in rows, or {@code -1} (result untouched)
 	 *         when the decoded leaves contain no matching row or a record cannot be decoded inline
 	 */
 	private long correctToRows(RangePlan direct, DecodeSample decode, ChunkRowMeasure rowMeasure,
-			double middlePhysical, boolean sampleMatchedKeys, LocalPageCache localPages, RangeCountResult result)
-			throws IOException {
+			double middlePhysical, long rangeRows, boolean sampleMatchedKeys, LocalPageCache localPages,
+			RangeCountResult result) throws IOException {
 		long[] lower = decodeLeafSlice(direct.lower.leafPage, direct.lower.leafIndex, direct.lower.leafPage.numKeys,
 				rowMeasure);
 		long[] upper = decodeLeafSlice(direct.upper.leafPage, 0, direct.upper.leafIndex, rowMeasure);
@@ -949,6 +973,7 @@ final class LmdbBtreeRangeCounter {
 		long boundaryMatchingRows = lower[2] + upper[2];
 
 		double weightedKeys = 0.0d;
+		double weightedRows = 0.0d;
 		double weightedMatchingRows = 0.0d;
 		long distinctMatchingRows = 0L;
 		long decodedRows = boundaryRows;
@@ -980,6 +1005,7 @@ final class LmdbBtreeRangeCounter {
 			}
 			measured[i] = leaf;
 			weightedKeys += decode.weights[i] * leaf[0];
+			weightedRows += decode.weights[i] * leaf[1];
 			weightedMatchingRows += decode.weights[i] * leaf[2];
 		}
 		result.decodedLeaves += distinctLeaves;
@@ -989,7 +1015,10 @@ final class LmdbBtreeRangeCounter {
 		}
 
 		long upperRows = saturatingMultiply(result.hardUpperBound, Math.max(1, rowMeasure.maxRowsPerRecord()));
-		double rows = boundaryMatchingRows + middlePhysical * (weightedMatchingRows / weightedKeys);
+		double rows = rangeRows >= 0L && weightedRows > 0.0d
+				? boundaryMatchingRows
+						+ Math.max(0L, rangeRows - boundaryRows) * (weightedMatchingRows / weightedRows)
+				: boundaryMatchingRows + middlePhysical * (weightedMatchingRows / weightedKeys);
 		// a matching key is a matching row, so the record-based lower bound stays valid in rows
 		result.hardLowerBound = Math.max(result.hardLowerBound,
 				saturatedAdd(boundaryMatchingRows, distinctMatchingRows));
@@ -1629,9 +1658,23 @@ final class LmdbBtreeRangeCounter {
 	private SampleAggregate samplePhysicalWithConditionalEvidence(LmdbDb db, List<SiblingSpan> spans,
 			boolean dupSort, int budget, long seed, LeafMeasurementCache measurements,
 			LocalPageCache localPages, RangeCountResult result) throws IOException {
+		return samplePhysicalWithConditionalEvidence(db, spans, dupSort, budget, seed, measurements, localPages,
+				result, null);
+	}
+
+	/**
+	 * As above; when {@code decode} is not null, its single element receives the leaves retained for row decoding from
+	 * the stream whose aggregate is returned.
+	 */
+	private SampleAggregate samplePhysicalWithConditionalEvidence(LmdbDb db, List<SiblingSpan> spans,
+			boolean dupSort, int budget, long seed, LeafMeasurementCache measurements,
+			LocalPageCache localPages, RangeCountResult result, DecodeSample[] decode) throws IOException {
 		result.physicalProbeBudgetUsed += budget;
+		if (decode != null) {
+			decode[0] = new DecodeSample(budget);
+		}
 		SampleAggregate primary = sampleSpans(db, spans, null, dupSort, budget, seed, measurements, localPages,
-				result);
+				result, decode == null ? null : decode[0]);
 		Reliability primaryReliability = assessReliability(primary, false);
 		if (primary.exhaustive || !primaryReliability.difficult) {
 			recordReliability(result, primaryReliability);
@@ -1641,8 +1684,12 @@ final class LmdbBtreeRangeCounter {
 		int confirmationBudget = Math.max(budget, physicalConfirmationBudget(dupSort));
 		result.additionalEvidenceUsed = true;
 		result.conditionalProbeBudgetUsed += confirmationBudget;
+		if (decode != null) {
+			decode[0] = new DecodeSample(confirmationBudget);
+		}
 		SampleAggregate confirmation = sampleSpans(db, spans, null, dupSort, confirmationBudget,
-				mix64(seed ^ STREAM_PHYSICAL_CONFIRM), measurements, localPages, result);
+				mix64(seed ^ STREAM_PHYSICAL_CONFIRM), measurements, localPages, result,
+				decode == null ? null : decode[0]);
 		double disagreement = multiplicativeDisagreement(primary.estimatedLogicalEntries,
 				confirmation.estimatedLogicalEntries);
 		recordDisagreement(result, disagreement);

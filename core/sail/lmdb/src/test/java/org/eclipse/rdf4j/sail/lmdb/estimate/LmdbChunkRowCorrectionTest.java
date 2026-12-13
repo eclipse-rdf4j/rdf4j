@@ -81,6 +81,22 @@ class LmdbChunkRowCorrectionTest {
 	/** Few enough records that the whole range lies on one leaf. */
 	private static final String TINY = "tiny";
 	private static final int TINY_RECORDS = 50;
+	/**
+	 * Records whose row counts depend on where they sit: the first quarter holds 2 rows per record, the rest 30, so a
+	 * database-wide mean rows-per-record misjudges a range inside the first quarter by a factor of about 12.
+	 */
+	private static final String SKEWED = "skewed";
+	private static final int SKEWED_RECORDS = 100_000;
+	private static final int SKEWED_DENSE_START = SKEWED_RECORDS / 4;
+	/**
+	 * Every 10th key carries TARGET; half of every record's rows match. The first 95% of the records hold 2 rows, the
+	 * last 5% hold 30, so rows per record vary by region while the matching fraction does not.
+	 */
+	private static final String REGIONAL = "regional";
+	private static final int REGIONAL_RECORDS = 100_000;
+	private static final int REGIONAL_DENSE_START = REGIONAL_RECORDS * 95 / 100;
+	private static final long REGIONAL_ROWS = REGIONAL_DENSE_START * 2L
+			+ (REGIONAL_RECORDS - REGIONAL_DENSE_START) * 30L;
 	/** A predicate that no key carries. */
 	private static final long ABSENT = 3;
 
@@ -134,6 +150,28 @@ class LmdbChunkRowCorrectionTest {
 				putTargetEveryTenth(stack, writeTxn, SMALL, SMALL_RECORDS);
 				putTargetEveryTenth(stack, writeTxn, TINY, TINY_RECORDS);
 				putTargetEveryTenth(stack, writeTxn, MEDIUM, MEDIUM_RECORDS);
+				check(mdb_dbi_open(writeTxn, REGIONAL, MDB_CREATE, dbi));
+				int regional = dbi.get(0);
+				for (int record = 1; record <= REGIONAL_RECORDS; record++) {
+					byte recordRows = (byte) (record <= REGIONAL_DENSE_START ? 2 : 30);
+					try (MemoryStack frame = stack.push()) {
+						MDBVal key = MDBVal.calloc(frame)
+								.mv_data(frame.bytes(key(record, record % 10 == 0 ? TARGET : OTHER)));
+						MDBVal value = MDBVal.calloc(frame)
+								.mv_data(frame.bytes(new byte[] { recordRows, (byte) (recordRows / 2) }));
+						check(mdb_put(writeTxn, regional, key, value, 0));
+					}
+				}
+				check(mdb_dbi_open(writeTxn, SKEWED, MDB_CREATE, dbi));
+				int skewed = dbi.get(0);
+				for (int record = 1; record <= SKEWED_RECORDS; record++) {
+					byte recordRows = (byte) (record <= SKEWED_DENSE_START ? 2 : 30);
+					try (MemoryStack frame = stack.push()) {
+						MDBVal key = MDBVal.calloc(frame).mv_data(frame.bytes(key(record, OTHER)));
+						MDBVal value = MDBVal.calloc(frame).mv_data(frame.bytes(new byte[] { recordRows, recordRows }));
+						check(mdb_put(writeTxn, skewed, key, value, 0));
+					}
+				}
 				check(mdb_dbi_open(writeTxn, CLUSTERED, MDB_CREATE, dbi));
 				int clustered = dbi.get(0);
 				for (int record = 1; record <= CLUSTERED_RECORDS; record++) {
@@ -327,6 +365,87 @@ class LmdbChunkRowCorrectionTest {
 		assertThat(corrected.hardLowerBound).isLessThanOrEqualTo(exact);
 		assertThat(corrected.hardUpperBound).isGreaterThanOrEqualTo(exact);
 	}
+
+	@Test
+	void matcherFreeSampledRangeIsCorrectedToRows() throws IOException {
+		// records 1..20000 all lie in the 2-rows-per-record quarter of the database
+		int last = 20_000;
+		RangeCountResult plain = skewedRange(1, last, null);
+		RangeCountResult corrected = skewedRange(1, last, MEASURE30);
+
+		assertThat(plain.mode).isEqualTo(RangeCountResult.Mode.SAMPLED_DIRECT_RANGE);
+		assertThat(plain.rowsCorrected).isFalse();
+		assertThat(corrected.mode).isEqualTo(RangeCountResult.Mode.SAMPLED_DIRECT_RANGE);
+		assertThat(corrected.rowsCorrected).isTrue();
+		long exact = last * 2L;
+		double ratio = corrected.entries / (double) exact;
+		assertThat(ratio).as("corrected %d vs exact %d rows", corrected.entries, exact).isBetween(0.95, 1.05);
+		assertThat(corrected.hardLowerBound).isLessThanOrEqualTo(exact);
+		assertThat(corrected.hardUpperBound).isGreaterThanOrEqualTo(exact);
+		assertThat(corrected.decodedLeaves).isBetween(1L, (long) LmdbBtreeRangeCounter.DECODED_LEAF_BUDGET);
+	}
+
+	@Test
+	void matcherFreeExactRangeCountsRowsExactly() throws IOException {
+		RangeCountResult plain = skewedRange(10, 20, null);
+		RangeCountResult rows = skewedRange(10, 20, MEASURE30);
+
+		assertThat(plain.mode).isEqualTo(RangeCountResult.Mode.EXACT_SAME_LEAF);
+		assertThat(plain.entries).isEqualTo(11L);
+		assertExactRows(rows, RangeCountResult.Mode.EXACT_SAME_LEAF, 22L);
+	}
+
+	@Test
+	void wholeDatabaseRangeScalesTheMatchingRowFractionByTheKnownRowCount() throws IOException {
+		ChunkRowMeasure measure = new ChunkRowMeasure() {
+			@Override
+			public long measure(ByteBuffer key, ByteBuffer value) throws IOException {
+				return MEASURE.measure(key, value);
+			}
+
+			@Override
+			public int maxRowsPerRecord() {
+				return 30;
+			}
+
+			@Override
+			public long databaseRows() {
+				return REGIONAL_ROWS;
+			}
+		};
+		RangeCountResult corrected = detailed(REGIONAL, TARGET, measure);
+
+		assertThat(corrected.mode).isEqualTo(RangeCountResult.Mode.SAMPLED_RESIDUAL);
+		assertThat(corrected.rowsCorrected).isTrue();
+		long exact = REGIONAL_ROWS / 2;
+		double ratio = corrected.entries / (double) exact;
+		// rows per record vary 15-fold between regions, the matching fraction not at all
+		assertThat(ratio).as("corrected %d vs exact %d matching rows", corrected.entries, exact)
+				.isBetween(0.98,
+						1.02);
+		assertThat(corrected.hardLowerBound).isLessThanOrEqualTo(exact);
+		assertThat(corrected.hardUpperBound).isGreaterThanOrEqualTo(exact);
+	}
+
+	/** Matcher-free estimate of the {@link #SKEWED} records {@code first..last}. */
+	private RangeCountResult skewedRange(long first, long last, ChunkRowMeasure measure) throws IOException {
+		byte[] min = key(first, 0);
+		byte[] max = encode(last, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE);
+		return estimator.estimateEntriesDetailed(mdb_txn_id(readTxn), SKEWED, min, min.length, max, max.length, null,
+				0, measure);
+	}
+
+	private static final ChunkRowMeasure MEASURE30 = new ChunkRowMeasure() {
+		@Override
+		public long measure(ByteBuffer key, ByteBuffer value) throws IOException {
+			return MEASURE.measure(key, value);
+		}
+
+		@Override
+		public int maxRowsPerRecord() {
+			return 30;
+		}
+	};
 
 	private static void assertExactRows(RangeCountResult result, RangeCountResult.Mode mode, long rows) {
 		assertThat(result.mode).isEqualTo(mode);

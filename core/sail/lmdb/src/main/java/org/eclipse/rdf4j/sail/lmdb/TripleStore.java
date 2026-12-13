@@ -5117,32 +5117,33 @@ class TripleStore implements Closeable {
 	}
 
 	/**
-	 * Estimates the statement rows of a range from the page walker, which only sees chunk keys. With a residual matcher
-	 * the walker decodes a bounded number of its sampled leaves through {@link #chunkRowMeasure} and returns rows
-	 * directly: matching only chunk keys over-represents fields that sort first within a chunk. Otherwise, or when that
-	 * correction does not apply, the matching chunk keys are scaled by the database's mean rows per chunk, which the
-	 * logical statement count and the physical entry count give exactly.
+	 * Estimates the statement rows of a range from the page walker, which only sees chunk keys. The walker decodes a
+	 * bounded number of its sampled leaves through {@link #chunkRowMeasure} and returns rows directly: with a residual
+	 * matcher, matching only chunk keys over-represents fields that sort first within a chunk, and without one, chunk
+	 * fill differs between parts of the index (full where statements were appended, about half full where they were
+	 * inserted in random order). When that correction does not apply, the matching chunk keys are scaled by the
+	 * database's mean rows per chunk, which the logical statement count and the physical entry count give exactly.
 	 */
 	private LmdbPageCardinalityEstimator.Estimate estimateRowsFromChunkKeys(MemoryStack stack, long txn,
 			LmdbPageCardinalityEstimator.ReadView view, String dbName, boolean explicit, byte[] minKey, byte[] maxKey,
 			GroupMatcher matcher, int residualFieldCount, TripleIndex index, long[] pattern) throws IOException {
+		long statements = readStatementCount(stack, txn, explicit);
 		LmdbPageCardinalityEstimator.Estimate chunkKeys = view.estimateEntriesWithQuality(dbName, minKey,
 				minKey.length, maxKey, maxKey.length, matcher, residualFieldCount,
-				matcher == null ? null : chunkRowMeasure(index.getIndexSplitPosition(), pattern));
+				chunkRowMeasure(index.getIndexSplitPosition(), pattern, statements));
 		if (chunkKeys.rowsCorrected()) {
 			return chunkKeys;
 		}
 		long physicalEntries = view.totalEntries(dbName);
-		double rowsPerEntry = physicalEntries > 0
-				? (double) readStatementCount(stack, txn, explicit) / physicalEntries
-				: 0.0d;
+		double rowsPerEntry = physicalEntries > 0 ? (double) statements / physicalEntries : 0.0d;
 		return LmdbPageCardinalityEstimator.scaleToRows(chunkKeys, rowsPerEntry, Chunks.MAX_CHUNK_SIZE);
 	}
 
 	/**
-	 * Counts the rows of one chunk and those matching {@code pattern} (index order, negative components unbound).
+	 * Counts the rows of one chunk and those matching {@code pattern} (index order, negative components unbound). The
+	 * database holds {@code statements} rows in total.
 	 */
-	private static ChunkRowMeasure chunkRowMeasure(int splitPosition, long[] pattern) {
+	private static ChunkRowMeasure chunkRowMeasure(int splitPosition, long[] pattern, long statements) {
 		ChunkInput chunk = new ChunkInput();
 		return new ChunkRowMeasure() {
 			@Override
@@ -5155,6 +5156,11 @@ class TripleStore implements Closeable {
 			@Override
 			public int maxRowsPerRecord() {
 				return Chunks.MAX_CHUNK_SIZE;
+			}
+
+			@Override
+			public long databaseRows() {
+				return statements;
 			}
 		};
 	}

@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CREATE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
+import static org.lwjgl.util.lmdb.LMDB.MDB_KEYEXIST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
@@ -36,7 +37,10 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_txn_begin;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Random;
+import java.util.TreeSet;
 
 import org.eclipse.rdf4j.sail.lmdb.util.ChunkInput;
 import org.junit.jupiter.api.AfterEach;
@@ -144,6 +148,187 @@ class ChunksTest {
 
 		assertTuples(List.of(new long[] { 7, 1, 2, 4 }, new long[] { 7, 1, 2, 5 }));
 		assertEquals(1, physicalKeys(), "the old anchor key must not survive next to the rewritten chunk");
+	}
+
+	@Test
+	void insertIntoTheMiddleOfAFullChunkSplitsItEvenly() throws Exception {
+		List<long[]> expected = fillOneChunk();
+
+		insert(7, 1, 2, 31);
+		expected.add(16, new long[] { 7, 1, 2, 31 });
+
+		assertEquals(List.of(17, 16), chunkSizes(), "a middle insertion must not leave a single-tuple chunk");
+		assertTuples(expected);
+	}
+
+	@Test
+	void appendPastAFullChunkLeavesItUnchanged() throws Exception {
+		List<long[]> expected = fillOneChunk();
+		List<byte[]> before = physicalEntries();
+
+		insert(7, 1, 2, 100);
+		expected.add(new long[] { 7, 1, 2, 100 });
+
+		assertEquals(List.of(32, 1), chunkSizes(), "appends keep the full chunk and start a new one");
+		assertArrayEquals(before.get(0), physicalEntries().get(0));
+		assertTuples(expected);
+	}
+
+	@Test
+	void randomInsertsKeepChunksAtLeastHalfFull() throws Exception {
+		List<Long> values = new ArrayList<>();
+		for (long value = 0; value < 3000; value++) {
+			values.add(value * 3);
+		}
+		Collections.shuffle(values, new Random(7));
+		for (long value : values) {
+			insert(7, 1, 2, value);
+		}
+
+		List<Integer> sizes = chunkSizes();
+		assertEquals(3000, sizes.stream().mapToInt(Integer::intValue).sum());
+		assertTrue(3000.0 / sizes.size() >= Chunks.MAX_CHUNK_SIZE / 2.0,
+				"average chunk fill after random inserts: " + 3000.0 / sizes.size());
+	}
+
+	@Test
+	void deleteMergesAnUnderfullChunkWithItsSuccessor() throws Exception {
+		List<long[]> expected = splitIntoTwoChunks();
+		// Remove the anchor and nine followers of the 17-tuple first chunk, leaving 7 tuples.
+		for (int i = 0; i < 10; i++) {
+			long[] removed = expected.remove(0);
+			assertTrue(Chunks.deleteFromChunk(cursor, 4, SPLIT, keyVal, dataVal, removed, false, keyScratch,
+					valueScratch));
+		}
+
+		assertEquals(List.of(23), chunkSizes());
+		assertTuples(expected);
+	}
+
+	@Test
+	void deleteMergesTheLastUnderfullChunkIntoItsPredecessor() throws Exception {
+		List<long[]> expected = splitIntoTwoChunks();
+		// Remove nine tuples from the 16-tuple last chunk, leaving 7 tuples.
+		for (int i = 0; i < 9; i++) {
+			long[] removed = expected.remove(expected.size() - 2);
+			assertTrue(Chunks.deleteFromChunk(cursor, 4, SPLIT, keyVal, dataVal, removed, false, keyScratch,
+					valueScratch));
+		}
+
+		assertEquals(List.of(24), chunkSizes());
+		assertTuples(expected);
+	}
+
+	@Test
+	void prefixDeleteMergesAnUnderfullChunkWithItsSuccessor() throws Exception {
+		List<long[]> expected = splitIntoTwoChunks();
+		for (int i = 0; i < 10; i++) {
+			expected.remove(0);
+			assertTrue(delete(new long[] { 7, -1, -1, -1 }));
+		}
+
+		assertEquals(List.of(23), chunkSizes());
+		assertTuples(expected);
+	}
+
+	@Test
+	void deleteNeverMergesAcrossTheSplitPrefix() throws Exception {
+		insert(7, 1, 2, 3);
+		insert(7, 1, 2, 4);
+		insert(8, 1, 2, 3);
+		insert(8, 1, 2, 4);
+
+		assertTrue(Chunks.deleteFromChunk(cursor, 4, SPLIT, keyVal, dataVal, new long[] { 7, 1, 2, 4 }, false,
+				keyScratch, valueScratch));
+
+		assertEquals(List.of(1, 2), chunkSizes());
+		assertTuples(List.of(new long[] { 7, 1, 2, 3 }, new long[] { 8, 1, 2, 3 }, new long[] { 8, 1, 2, 4 }));
+	}
+
+	@Test
+	void randomInsertsAndDeletesMatchASortedSetAcrossPrefixes() throws Exception {
+		Random random = new Random(3);
+		TreeSet<List<Long>> model = new TreeSet<>((a, b) -> {
+			for (int i = 0; i < 4; i++) {
+				int cmp = Long.compare(a.get(i), b.get(i));
+				if (cmp != 0) {
+					return cmp;
+				}
+			}
+			return 0;
+		});
+		for (int step = 0; step < 20_000; step++) {
+			long[] tuple = { random.nextInt(4), 1, random.nextInt(3), random.nextInt(400) };
+			List<Long> key = List.of(tuple[0], tuple[1], tuple[2], tuple[3]);
+			// Grow first, then shrink, so both splits and merges are exercised at every fill level.
+			boolean add = random.nextInt(100) < (step < 10_000 ? 70 : 30);
+			if (add) {
+				int rc = Chunks.mergeChunk(cursor, 4, SPLIT, keyVal, dataVal, tuple, keyScratch, valueScratch);
+				assertEquals(model.add(key) ? MDB_SUCCESS : MDB_KEYEXIST, rc, "insert " + key);
+			} else {
+				assertEquals(model.remove(key), Chunks.deleteFromChunk(cursor, 4, SPLIT, keyVal, dataVal, tuple,
+						false, keyScratch, valueScratch), "delete " + key);
+			}
+			if (step % 1000 == 999) {
+				List<long[]> expected = new ArrayList<>();
+				for (List<Long> entry : model) {
+					expected.add(entry.stream().mapToLong(Long::longValue).toArray());
+				}
+				assertTuples(expected);
+				assertTrue(chunkSizes().stream().allMatch(size -> size >= 1 && size <= Chunks.MAX_CHUNK_SIZE));
+			}
+		}
+	}
+
+	/** Inserts 32 tuples {@code (7, 1, 2, 2i)} into one full chunk and returns them in order. */
+	private List<long[]> fillOneChunk() throws Exception {
+		List<long[]> expected = new ArrayList<>();
+		for (int i = 0; i < Chunks.MAX_CHUNK_SIZE; i++) {
+			long[] tuple = { 7, 1, 2, i * 2L };
+			insert(tuple);
+			expected.add(tuple);
+		}
+		assertEquals(List.of(Chunks.MAX_CHUNK_SIZE), chunkSizes());
+		return expected;
+	}
+
+	/** Builds a 17-tuple chunk followed by a 16-tuple chunk and returns all tuples in order. */
+	private List<long[]> splitIntoTwoChunks() throws Exception {
+		List<long[]> expected = fillOneChunk();
+		insert(7, 1, 2, 31);
+		expected.add(16, new long[] { 7, 1, 2, 31 });
+		assertEquals(List.of(17, 16), chunkSizes());
+		return expected;
+	}
+
+	private List<Integer> chunkSizes() {
+		List<Integer> sizes = new ArrayList<>();
+		int rc = mdb_cursor_get(cursor, keyVal, dataVal, MDB_FIRST);
+		while (rc == MDB_SUCCESS) {
+			ChunkInput input = new ChunkInput(keyVal.mv_data(), dataVal.mv_data(), 4, SPLIT);
+			int size = 0;
+			while (input.next() != null) {
+				size++;
+			}
+			sizes.add(size);
+			rc = mdb_cursor_get(cursor, keyVal, dataVal, MDB_NEXT);
+		}
+		return sizes;
+	}
+
+	private List<byte[]> physicalEntries() {
+		List<byte[]> entries = new ArrayList<>();
+		int rc = mdb_cursor_get(cursor, keyVal, dataVal, MDB_FIRST);
+		while (rc == MDB_SUCCESS) {
+			ByteBuffer key = keyVal.mv_data();
+			ByteBuffer data = dataVal.mv_data();
+			byte[] entry = new byte[key.remaining() + data.remaining()];
+			key.get(entry, 0, key.remaining());
+			data.get(entry, entry.length - data.remaining(), data.remaining());
+			entries.add(entry);
+			rc = mdb_cursor_get(cursor, keyVal, dataVal, MDB_NEXT);
+		}
+		return entries;
 	}
 
 	private void insert(long... tuple) throws Exception {

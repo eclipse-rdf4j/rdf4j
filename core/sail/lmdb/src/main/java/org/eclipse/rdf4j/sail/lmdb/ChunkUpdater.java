@@ -78,6 +78,12 @@ public final class ChunkUpdater {
 	private int tupleLength;
 	private int splitPoint;
 	private boolean sortedInsertion;
+	/** Whether the range being flushed is spread evenly over its output chunks instead of filling each one. */
+	private boolean balanced;
+	/** Tuples of the range being flushed that are not yet added to an output chunk. */
+	private int rangeRemaining;
+	/** Number of tuples after which the current output chunk is written. */
+	private int chunkTarget;
 
 	ChunkUpdater() {
 		this(DEFAULT_MAX_ANCHORS, DEFAULT_MAX_PENDING_TUPLES);
@@ -366,6 +372,11 @@ public final class ChunkUpdater {
 	/**
 	 * Merges all cached ranges into LMDB in anchor order and clears pending state. Existing anchors are overwritten in
 	 * place; additional output chunks are inserted without changing neighboring ranges.
+	 * <p>
+	 * A range whose tuples are only appended after its existing ones is packed into full chunks, and a full existing
+	 * chunk is then left untouched. Any other range that needs several chunks is spread evenly over the fewest chunks
+	 * that hold it, so later insertions do not immediately split them again.
+	 * </p>
 	 *
 	 * @throws IOException if writing an updated chunk fails
 	 */
@@ -388,10 +399,19 @@ public final class ChunkUpdater {
 			if (!anchor.ordered) {
 				indexes.sortThis(pendingOrder);
 			}
-			output.reset(tupleLength, splitPoint);
 			long[] existing = anchor.existingTuples;
 			int existingCount = anchor.existingCount;
 			int existingIndex = 0;
+			boolean appendOnly = existingCount == 0
+					|| compare(existing, (existingCount - 1) * TUPLE_STRIDE, tuples, indexes.get(0)) < 0;
+			if (appendOnly && existingCount == Chunks.MAX_CHUNK_SIZE) {
+				// The full existing chunk stays as it is; the appended tuples start new chunks after it.
+				existingIndex = existingCount;
+			}
+			balanced = !appendOnly;
+			rangeRemaining = existingCount - existingIndex + size;
+			output.reset(tupleLength, splitPoint);
+			chunkTarget = nextChunkTarget();
 			for (int j = 0; j < size; j++) {
 				int offset = indexes.get(j);
 				while (existingIndex < existingCount
@@ -408,13 +428,24 @@ public final class ChunkUpdater {
 		reset(tupleLength, splitPoint);
 	}
 
+	/** Size of the next output chunk of the current range, given the {@link #rangeRemaining} tuples still to write. */
+	private int nextChunkTarget() {
+		if (!balanced) {
+			return Chunks.MAX_CHUNK_SIZE;
+		}
+		int chunks = (rangeRemaining + Chunks.MAX_CHUNK_SIZE - 1) / Chunks.MAX_CHUNK_SIZE;
+		return (rangeRemaining + chunks - 1) / chunks;
+	}
+
 	private void append(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuples, int offset) throws IOException {
-		System.arraycopy(tuples, offset, tupleScratch, 0, tupleLength);
-		if (!output.addTuple(tupleScratch)) {
+		if (output.size() == chunkTarget) {
 			writeChunk(cursor, keyVal, dataVal);
 			output.reset(tupleLength, splitPoint);
-			output.addTuple(tupleScratch);
+			chunkTarget = nextChunkTarget();
 		}
+		System.arraycopy(tuples, offset, tupleScratch, 0, tupleLength);
+		output.addTuple(tupleScratch);
+		rangeRemaining--;
 	}
 
 	private void writeChunk(long cursor, MDBVal keyVal, MDBVal dataVal) throws IOException {

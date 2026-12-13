@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb.estimate;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Reports how many logical rows one physical LMDB record holds and how many of them match the estimated pattern. The
  * page estimator only sees physical keys; databases that pack several rows into one record (chunked statement indexes)
@@ -34,6 +36,16 @@ public interface ChunkRowMeasure {
 	/** Upper bound on the rows of one record, used for hard bounds. */
 	default int maxRowsPerRecord() {
 		return 1;
+	}
+
+	/**
+	 * The exact number of rows in the whole database, or a negative value when unknown. A range covering the whole
+	 * database is then estimated as this count times the matching fraction of the decoded rows, which does not depend
+	 * on how many rows the sampled records hold.
+	 */
+	@InternalUseOnly
+	default long databaseRows() {
+		return -1L;
 	}
 
 	static long pack(int rows, int matchingRows) {
