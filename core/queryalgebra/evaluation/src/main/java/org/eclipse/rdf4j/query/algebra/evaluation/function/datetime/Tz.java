@@ -17,7 +17,6 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
@@ -47,15 +46,20 @@ public class Tz implements Function {
 			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 
 			if (datatype != null && datatype.isCalendarDatatype()) {
-				String lexical = XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel());
+				String lexical = literal.getLabel();
 				try {
 					var calendar = QueryEvaluationUtility.parseCalendarOperand(lexical, datatype);
 					if (calendar.getTimezone() == DatatypeConstants.FIELD_UNDEFINED) {
 						return valueFactory.createLiteral("");
 					}
-					// TZ returns the original timezone spelling, including the sign of a zero offset.
-					return valueFactory.createLiteral(lexical.endsWith("Z") ? "Z"
-							: lexical.substring(lexical.length() - 6));
+					// Validation already collapsed XML whitespace. Read the suffix of the original label
+					// to keep the timezone spelling, including the sign of a zero offset.
+					int end = lexical.length();
+					while (" \t\r\n".indexOf(lexical.charAt(end - 1)) >= 0) {
+						end--;
+					}
+					return valueFactory.createLiteral(lexical.charAt(end - 1) == 'Z' ? "Z"
+							: lexical.substring(end - 6, end));
 				} catch (IllegalArgumentException e) {
 					throw new ValueExprEvaluationException("illegal calendar value: " + argValue, e);
 				}

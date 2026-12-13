@@ -1544,7 +1544,8 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 		this.codec = codec;
 		this.constantDecoded = constantDecoded;
 		this.constantIntegerValue = exactIntegerValue(constant, constantDecoded, constantStoreId);
-		this.inlineComparison = LmdbNativeInlineComparison.prepare(constantDecoded, op, constantOnLeft);
+		this.inlineComparison = LmdbNativeInlineComparison.prepare(constantDecoded, op, constantOnLeft,
+				codec != null && codec.supportsModernCalendars());
 		this.constantStoreId = constantStoreId;
 		this.checkBound = checkBound;
 	}

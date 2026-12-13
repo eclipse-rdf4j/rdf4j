@@ -638,7 +638,7 @@ public final class LmdbNativeExpressionCompiler {
 			StoredMetadata metadataSlot = storedMetadata(constantOnLeft ? compare.getRightArg() : compare.getLeftArg());
 			if (metadataSlot != null && metadataSlot.inlineLiterals()) {
 				var packed = LmdbNativeInlineComparison.prepare(LmdbNativeValueCodec.fromValue(literal), op,
-						constantOnLeft);
+						constantOnLeft, !metadataSlot.store().getFormat().isLegacy());
 				if (packed != null) {
 					return truth(mask, row -> {
 						long id = row.id(metadataSlot.slot());

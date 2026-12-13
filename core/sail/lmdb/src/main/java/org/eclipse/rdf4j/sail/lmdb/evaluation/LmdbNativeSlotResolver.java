@@ -583,7 +583,13 @@ final class LmdbNativeExpressionOps {
 		if (left.stringLiteral() && right.stringLiteral() && !left.language().equals(right.language())) {
 			return null;
 		}
-		return nativeCompare(left, right);
+		Integer ordering = nativeCompare(left, right);
+		if (ordering != null) {
+			return ordering;
+		}
+		Integer calendar = LmdbNativePackedCalendar.compare(left, right);
+		// ORDER BY can break equal timeline positions by lexical identity.
+		return calendar == null || calendar == 0 ? null : calendar;
 	}
 
 	static LmdbNativeTruth compareValues(LmdbNativeValueCodec.DecodedValue left,
@@ -618,6 +624,10 @@ final class LmdbNativeExpressionOps {
 			case GE -> cmp >= 0;
 			};
 			return result ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
+		}
+		Integer calendar = LmdbNativePackedCalendar.compare(left, right);
+		if (calendar != null) {
+			return compareOrdering(calendar, op) ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
 		}
 		if (equalityOp) {
 			return rdfTermCompare(left, right, op, strict);

@@ -23,11 +23,15 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.DecodedValue;
 interface LmdbNativeInlineComparison {
 	Boolean test(long id);
 
-	static LmdbNativeInlineComparison prepare(DecodedValue constant, CompareOp op, boolean constantOnLeft) {
+	static LmdbNativeInlineComparison prepare(DecodedValue constant, CompareOp op, boolean constantOnLeft,
+			boolean modernCalendarIds) {
 		if (constant == null) {
 			return null;
 		}
 		CompareOp operator = constantOnLeft ? reverse(op) : op;
+		if (modernCalendarIds && constant.coreDatatype() instanceof XSD type && type.isCalendarDatatype()) {
+			return LmdbNativePackedCalendar.prepare(constant, operator);
+		}
 		if (constant.coreDatatype() == XSD.BOOLEAN) {
 			Boolean bit = switch (constant.label()) {
 			case "true", "1" -> true;

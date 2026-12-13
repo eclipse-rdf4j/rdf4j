@@ -46,12 +46,13 @@ public class DateTimeCast extends CastFunction {
 			CoreDatatype datatype = literal.getCoreDatatype();
 			if (datatype == CoreDatatype.XSD.DATE || datatype == CoreDatatype.XSD.DATETIMESTAMP) {
 				try {
-					String lexical = XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel());
-					XMLGregorianCalendar calendar = QueryEvaluationUtility.parseCalendarOperand(lexical,
-							datatype.asXSDDatatypeOrNull());
 					if (datatype == CoreDatatype.XSD.DATETIMESTAMP) {
+						String lexical = XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel());
+						QueryEvaluationUtility.parseCalendarOperand(lexical, CoreDatatype.XSD.DATETIMESTAMP);
 						return vf.createLiteral(lexical, CoreDatatype.XSD.DATETIME);
 					}
+					XMLGregorianCalendar calendar = QueryEvaluationUtility.parseCalendarOperand(literal.getLabel(),
+							CoreDatatype.XSD.DATE);
 					calendar.setTime(0, 0, 0);
 					return vf.createLiteral(DateCast.formatConvertedCalendar(calendar), CoreDatatype.XSD.DATETIME);
 				} catch (IllegalArgumentException e) {

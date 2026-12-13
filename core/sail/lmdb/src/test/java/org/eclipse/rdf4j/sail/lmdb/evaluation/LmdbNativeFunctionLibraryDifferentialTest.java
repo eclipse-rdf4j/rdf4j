@@ -262,6 +262,23 @@ public class LmdbNativeFunctionLibraryDifferentialTest {
 	}
 
 	@Test
+	public void calendarCastsComposeWithDatePartsAndBind() {
+		assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?date ?midnight ?timezone ?seconds ?year WHERE { "
+				+ "?s ex:date ?d . BIND(xsd:date(?d) AS ?date) BIND(xsd:dateTime(?date) AS ?midnight) "
+				+ "BIND(TZ(xsd:dateTime(xsd:date(?d))) AS ?timezone) BIND(SECONDS(?midnight) AS ?seconds) "
+				+ "BIND(YEAR(xsd:dateTime(?d)) AS ?year) }");
+	}
+
+	@Test
+	public void packedCalendarConstantsCompareInFiltersAndBindings() {
+		String date = "\"2024-03-05T10:20:30+02:00\"^^xsd:dateTime";
+		assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?right ?left WHERE { ?s ex:date ?d . BIND(?d >= " + date
+				+ " AS ?right) BIND(" + date + " <= ?d AS ?left) }");
+		assertSameRowsNonEmpty(PREFIX + "SELECT ?s WHERE { ?s ex:date ?d . FILTER(?d >= " + date + ") }");
+		assertSameRowsNonEmpty(PREFIX + "SELECT ?s WHERE { ?s ex:date ?d . FILTER(" + date + " <= ?d) }");
+	}
+
+	@Test
 	public void datePartFastPathAgreesWithEvaluatorPath() {
 		// same queries with the inline bit-math fast path forced off must produce identical rows
 		String query = PREFIX + "SELECT ?s ?y ?mo ?d ?h ?mi ?sec ?tz WHERE { ?s ex:date ?dt . "
