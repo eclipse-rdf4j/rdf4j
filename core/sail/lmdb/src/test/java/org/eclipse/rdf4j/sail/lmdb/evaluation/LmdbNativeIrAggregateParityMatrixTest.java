@@ -460,6 +460,68 @@ class LmdbNativeIrAggregateParityMatrixTest {
 		return result;
 	}
 
+	@Test
+	void booleanIntegerAggregationMatchesEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI predicate = vf.createIRI(EX, "label");
+			connection.begin();
+			for (int i = 0; i < 96; i++) {
+				connection.add(vf.createIRI(EX, "repeat" + i), predicate,
+						vf.createLiteral(i < 80 ? "plain-repeated" : "other repeated label"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+		}
+		String query = "SELECT (SUM(xsd:integer(STRSTARTS(?label, 'plain-'))) AS ?sum) "
+				+ "WHERE { ?s ex:label ?label }";
+		List<String> expected = rows(query, Mode.GENERIC, null);
+		assertThat(expected).containsExactly("sum=\"144\"^^<" + XSD.INTEGER + ">");
+		for (Mode mode : List.of(Mode.GENERATED_SERIAL, Mode.INTERPRETED_SERIAL, Mode.GENERATED_PARALLEL,
+				Mode.INTERPRETED_PARALLEL)) {
+			String route = switch (mode) {
+			case GENERATED_SERIAL -> "irAggregate";
+			case INTERPRETED_SERIAL -> "irAggregateInterpreted";
+			case GENERATED_PARALLEL -> "irAggregateParallel";
+			case INTERPRETED_PARALLEL -> "irAggregateParallelInterpreted";
+			default -> throw new IllegalArgumentException(mode.name());
+			};
+			long priorParallelRuns = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+			LmdbNativeKernelExecution.resetMetrics();
+			assertThat(rows(query, mode, route)).as(route).isEqualTo(expected);
+			if (mode.parallel) {
+				assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).as(route)
+						.isGreaterThan(priorParallelRuns);
+			} else {
+				assertThat((mode.janino ? LmdbNativeKernelExecution.AGG_COMPILED_BINDS
+						: LmdbNativeKernelExecution.AGG_INTERPRETED_BINDS).get()).as(route).isPositive();
+			}
+		}
+	}
+
+	@Test
+	void booleanIntegerBindingsMatchGenericAcrossComposition() {
+		for (String query : List.of(
+				"SELECT (SUM(xsd:integer(STRSTARTS(?label, 'z'))) AS ?sum) WHERE { ?s ex:label ?label }",
+				"SELECT (SUM(xsd:integer(STRSTARTS(?v, 'a'))) AS ?sum) WHERE { ?s ex:value ?v }",
+				"SELECT (SUM(xsd:integer(STRSTARTS(?v, 'a'))) AS ?sum) WHERE { ?s ex:absent ?v }",
+				"SELECT ?s (SUM(?integer) AS ?sum) (SUM(DISTINCT ?integer) AS ?distinct) (AVG(?integer) AS ?avg) "
+						+ "WHERE { ?s ex:lexical ?v BIND(xsd:integer(STRENDS(?v, '1')) AS ?integer) } GROUP BY ?s "
+						+ "HAVING(COUNT(*) > 1)",
+				"SELECT ?integer (COUNT(*) AS ?count) WHERE { ?s ex:lexical ?v "
+						+ "BIND(xsd:integer(STRSTARTS(?v, 'plain-')) AS ?integer) } GROUP BY ?integer",
+				"SELECT (SUM(?value) AS ?sum) WHERE { "
+						+ "{ SELECT ?s ?value WHERE { ?s ex:label ?label "
+						+ "BIND(xsd:integer(STRSTARTS(?label, 'plain-')) AS ?value) } } "
+						+ "UNION { ?s ex:value ?value OPTIONAL { ?s ex:label ?label } } "
+						+ "FILTER EXISTS { ?s ex:label ?seen } MINUS { ?s ex:blocked ?blocked } }")) {
+			List<String> expected = rows(query, Mode.GENERIC, null);
+			for (Mode mode : List.of(Mode.GENERATED_PARALLEL, Mode.INTERPRETED_PARALLEL)) {
+				assertThat(rows(query, mode, null)).as("%s %s", mode, query).isEqualTo(expected);
+			}
+		}
+	}
+
 	private record Case(String name, String query) {
 	}
 

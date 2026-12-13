@@ -54,6 +54,12 @@ Each function entry describes arity, effect (`PURE`, `QUERY_STABLE`, or `VOLATIL
 
 The native triple-term evaluator can inspect subject/predicate/object and create a triple term when the triple-term gate is enabled. Components that cannot remain encoded are decoded at the semantic boundary, then re-imported through the value authority used by the current plan/source. Cross-authority ids must be imported by `Value`, never copied as if numeric ids were global.
 
+### Boolean casts and string aggregates
+
+When the query resolves the built-in `xsd:integer` cast and its operand provably produces a Boolean, the compiler can bind the store's exact integer IDs for zero and one. The operand runs once. An error leaves the extension unbound, and a projected binding still resolves to the canonical RDF integer. A string or numeric operand, a replacement cast or a store without the required inline representation keeps the ordinary cast.
+
+A non-distinct `SUM` can use those two IDs when the final IR program identifies the same producer through direct aliases or optional-input normalization. A true input contributes its full row weight and a false input contributes zero. Other aggregates still see the row. Both interpreters and generated kernels use the same accumulation hooks. Accumulation promotes to exact RDF integer arithmetic on overflow and uses the original numeric merge rules for partial results. A general numeric sum, `AVG` or a distinct sum uses its existing rules.
+
 ## Filter fragments and exact escape
 
 The separate `evaluation.fragment` subsystem recognizes a narrower raw-id fragment (`FragmentIR`) for filter predicates. It specializes cases such as bound checks, type guards, same-term identity, ordered integer comparisons/ranges and short boolean combinations. [`FragmentCompiler`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/fragment/FragmentCompiler.java) uses several small hand-written primitive implementations and otherwise returns an immutable interpreter closure. Its process-wide access-ordered cache is capped at 512 structural shapes; constants and plan-local hook IDs are represented by slots and bound separately.

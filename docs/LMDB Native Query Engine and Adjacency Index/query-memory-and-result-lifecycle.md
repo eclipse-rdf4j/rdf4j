@@ -42,6 +42,10 @@ A packed join worker reuses one set of windows across ordered intersections. Its
 
 A composed predicate with repeated pure inputs has a fixed number of temporary slots per invocation. The slots distinguish pending work, errors and valid results. Mutable results never live on a prepared plan. The UTF-8 matcher keeps an immutable encoded needle and, for substring search, a prefix table in the query execution context. It reserves their memory before allocating them. A refused reservation uses the decoded expression. Workers can share the read-only pattern. The scan position belongs to one label, and compressed reads copy bounded ranges into scratch storage. No borrowed record or native address escapes a callback. Projecting a matching label may still require materializing it.
 
+### Aggregate values
+
+An eligible Boolean-to-integer sum has one primitive total per resident group. The hook accounts for it with the numeric arrays and reserves replacement capacity before growth. Exact numeric partials use the usual reservation and release path. Worker binding supplies the two IDs, so a generated kernel can be reused without retaining a dictionary or its encoding.
+
 ### Dictionary reads during evaluation
 
 A source with a certified paired statement and dictionary snapshot can lend the executing thread a dictionary reader. Other sources can decline. The reader opens its native transaction on demand. It rotates after 1,024 payload lookups, yields under reader pressure and can retry a miss through ordinary fresh access. A composite source needs a single active owner. The scope restores the previous reader when closed.

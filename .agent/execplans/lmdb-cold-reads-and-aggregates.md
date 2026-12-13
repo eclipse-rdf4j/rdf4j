@@ -22,12 +22,14 @@ Use the existing LMDB read and query paths. Preserve indexes, file formats, impo
 - [x] (2026-12-13 16:59Z) Preserve baseline and verify dictionary lease.
 - [x] (2026-12-13 17:15Z) M1 Prove bounded dictionary access improvements.
 - [x] (2026-12-13 17:15Z) M1b Verify allocation-free native filter reads.
-- [ ] [in_progress] M2 Avoid per-row integer term resolution.
-- [ ] M3 Compare string extrema without full decoding.
+- [x] (2026-12-13 17:18Z) M2 Avoid per-row integer term resolution.
+- [ ] [in_progress] M3 Compare string extrema without full decoding.
 - [ ] M4 Separate projection from JSON encoding costs.
 - [ ] M5 Verify composition and repeat comparisons.
 
 ## Surprises & Discoveries
+
+A Boolean cast can change the computed-copy flag. Q77 still fails the independent count-only adjacency rule, bare-pattern prefix rule, distinct-count intersection rule and multi-join type-matrix rule. IR generated code needs no new operation. Both ordinary and weighted updates already dispatch to the same hook.
 
 The first inline-cast change left the weighted hook resolving IDs 32 and 288 into RDF numbers. The four-test run at 170936 exposed that remaining work. The MIN control at 170802 showed a cache hit after a losing candidate. Its label had already been decoded.
 
@@ -55,6 +57,8 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 
 ## Decision Log
 
+2026-12-13 17:18Z, Codex. Prove the producer after IR rewriting and follow direct aliases and nullable-input normalization only. Bind zero and one again from each worker source. Use the existing numeric memory reservation for the per-group total and the exact literal path for promoted results. Keep the original general integer-cast classification.
+
 2026-12-13 17:15Z, Codex. Keep the extra splits specific to lexical counts. The lazy ordinal allocator needs one pair of endpoints per worker even on the finer schedule. Keep the reader dispatch edit separate from the scheduling decision. Use the existing exact numeric state for overflow and merges.
 
 Decision 2026-12-13, Codex. Use a saturating lazy ordinal claim with exactly the same ordinary splits as the queue. The split adds no retained descriptors, so there is no optional reservation to refuse. Worker memory refusal and retry stay with the existing admission path. Retain the current 4,096-key scan floor, independently of statement multiplicity. A cost quote expressed in rows and worker starts needs no extra range multiplier.
@@ -78,6 +82,8 @@ Decision 2026-12-13, Codex. Keep M1 as the integration step while separate worke
 2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
 
 ## Outcomes & Retrospective
+
+The two work checks live in LmdbNativeBooleanIntegerSumTest to isolate source lookups and synthetic overflow. The original cast selector passed at 171456 and the weighted selector at 171802. Both saw zero unwanted term resolutions. Adding one and seven to Long.MAX_VALUE yielded the exact integer 9223372036854775815. The full scalar-plan and paired-reader classes passed 28 and 27 tests respectively. The detached projection control at 171825 passed on 2,048 ordered rows. The first combined extrema run (171531) found a distinct-term tie in the mixed test, under investigation. The integrated matrix will separately verify route choice.
 
 The same range selector passed at 171101 with 12 windows on the weighted lexical query and eight on its metadata control. The page and ordinal test passed at 171314 and read-ahead controls passed at 171255. The exact raw allocation selector passed at 171227 with zero median bytes within the primed lease. These are work checks. DBLP timing and the remaining integration checks are pending.
 
@@ -319,3 +325,5 @@ Revision 2026-12-13 17:00Z, Codex. Started execution, preserved the first report
 Revision 2026-12-13 17:09Z, Codex. Recorded the work-count failures, scope audit, worker scheduling design and direct allocation diagnosis.
 
 Revision 2026-12-13 17:15Z, Codex. Verified the two scheduling and raw allocation reproductions and moved the active step to Boolean aggregates.
+
+Revision 2026-12-13 17:18Z, Codex. Recorded Boolean work and exact arithmetic, with route checks in the integration gate.

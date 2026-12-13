@@ -299,10 +299,15 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 
 @Experimental
 final class LmdbNativeCompiledInlineId {
+	/** Exact store IDs for a Boolean-to-integer cast, bound to this evaluator's value format. */
+	record BooleanIntegerIds(long zero, long one) {
+	}
+
 	private final long requiredMask;
 	private final boolean encounterOrderReplaySafe;
 	private final LmdbNativeIdEvaluator evaluator;
 	private final NativeScalarPlan scalarPlan;
+	private final BooleanIntegerIds booleanIntegerIds;
 
 	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
 			LmdbNativeIdEvaluator evaluator) {
@@ -311,10 +316,16 @@ final class LmdbNativeCompiledInlineId {
 
 	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
 			LmdbNativeIdEvaluator evaluator, NativeScalarPlan scalarPlan) {
+		this(requiredMask, encounterOrderReplaySafe, evaluator, scalarPlan, null);
+	}
+
+	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
+			LmdbNativeIdEvaluator evaluator, NativeScalarPlan scalarPlan, BooleanIntegerIds booleanIntegerIds) {
 		this.requiredMask = requiredMask;
 		this.encounterOrderReplaySafe = encounterOrderReplaySafe;
 		this.evaluator = evaluator;
 		this.scalarPlan = scalarPlan;
+		this.booleanIntegerIds = booleanIntegerIds;
 	}
 
 	long requiredMask() {
@@ -327,6 +338,10 @@ final class LmdbNativeCompiledInlineId {
 
 	NativeScalarPlan scalarPlan() {
 		return scalarPlan;
+	}
+
+	BooleanIntegerIds booleanIntegerIds() {
+		return booleanIntegerIds;
 	}
 
 	boolean workerBindable() {

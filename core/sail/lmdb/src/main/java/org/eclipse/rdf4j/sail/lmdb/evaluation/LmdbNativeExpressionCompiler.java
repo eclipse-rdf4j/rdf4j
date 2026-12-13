@@ -191,22 +191,8 @@ public final class LmdbNativeExpressionCompiler {
 		if (codec == null) {
 			return null;
 		}
-		LmdbNativeCompiledInlineId constant = compileConstantInlineId(ownedExpression, source, codec, scalarPlan);
-		if (constant != null) {
-			return constant;
-		}
-		LmdbNativeExpressionCompiler compiler = new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare,
-				0L);
-		LmdbNativeCompiledValue value = compiler.compileValue(ownedExpression);
-		if (value == null) {
-			return null;
-		}
-		if (!compiler.guaranteedInline(ownedExpression)) {
-			return null;
-		}
-		return new LmdbNativeCompiledInlineId(value.requiredMask,
-				QueryEvaluationUtility.isRepeatableWithinPreparation(ownedExpression),
-				row -> codec.packInlineId(value.evaluator.eval(row)), scalarPlan);
+		return new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare, 0L)
+				.compileInlineId(ownedExpression, scalarPlan);
 	}
 
 	/**
@@ -262,25 +248,52 @@ public final class LmdbNativeExpressionCompiler {
 			return null;
 		}
 		LmdbNativeExpressionCompiler compiler = workerCompiler(plan, context);
-		if (compiler == null) {
-			return null;
-		}
-		LmdbNativeValueCodec codec = context.codec() == null ? context.source().nativeValueCodec() : context.codec();
-		if (codec == null) {
-			return null;
-		}
-		ValueExpr expression = plan.expression();
-		LmdbNativeCompiledInlineId constant = compileConstantInlineId(expression, context.source(), codec, plan);
+		return compiler == null ? null : compiler.compileInlineId(plan.expression(), plan);
+	}
+
+	private LmdbNativeCompiledInlineId compileInlineId(ValueExpr expression, NativeScalarPlan plan) {
+		LmdbNativeCompiledInlineId constant = compileConstantInlineId(expression, source, codec, plan);
 		if (constant != null) {
 			return constant;
 		}
-		LmdbNativeCompiledValue value = compiler.compileValue(expression);
-		if (value == null || !compiler.guaranteedInline(expression)) {
+		LmdbNativeCompiledInlineId booleanInteger = compileBooleanInteger(expression, plan);
+		if (booleanInteger != null) {
+			return booleanInteger;
+		}
+		LmdbNativeCompiledValue value = compileValue(expression);
+		return value == null || !guaranteedInline(expression) ? null
+				: new LmdbNativeCompiledInlineId(value.requiredMask,
+						QueryEvaluationUtility.isRepeatableWithinPreparation(expression),
+						row -> codec.packInlineId(value.evaluator.eval(row)), plan);
+	}
+
+	private LmdbNativeCompiledInlineId compileBooleanInteger(ValueExpr expression, NativeScalarPlan plan) {
+		if (!inlineResultsAvailable || !(expression instanceof FunctionCall cast)
+				|| !CoreDatatype.XSD.INTEGER.getIri().stringValue().equals(cast.getURI())
+				|| cast.getArgs().size() != 1 || LmdbNativeFunctionLibrary.entry(cast) == null) {
 			return null;
 		}
-		return new LmdbNativeCompiledInlineId(value.requiredMask,
+		ValueStore store = codec.storeForSource(source);
+		if (store == null) {
+			return null;
+		}
+		// This compiler accepts only Boolean-producing expressions here, not general typed values with an EBV.
+		LmdbNativeCompiledTruth input = compileTruth(cast.getArgs().getFirst());
+		if (input == null) {
+			return null;
+		}
+		long zero = store.getFormat().tryInline(AggContext.INTEGER_ZERO);
+		long one = store.getFormat().tryInline(AggContext.integerLiteral(1L));
+		if (zero == NativeLmdbQuerySource.UNKNOWN_ID || one == NativeLmdbQuerySource.UNKNOWN_ID) {
+			return null;
+		}
+		return new LmdbNativeCompiledInlineId(input.requiredMask,
 				QueryEvaluationUtility.isRepeatableWithinPreparation(expression),
-				row -> codec.packInlineId(value.evaluator.eval(row)), plan);
+				row -> switch (input.evaluator.eval(row)) {
+				case TRUE -> one;
+				case FALSE -> zero;
+				case ERROR -> NativeLmdbQuerySource.UNKNOWN_ID;
+				}, plan, new LmdbNativeCompiledInlineId.BooleanIntegerIds(zero, one));
 	}
 
 	static LmdbNativeCompiledTruth bindTruth(NativeScalarPlan plan, NativeScalarPlan.WorkerContext context) {
@@ -395,6 +408,7 @@ public final class LmdbNativeExpressionCompiler {
 		return entry != null && entry.guaranteedInlineResult;
 	}
 
+	/** Compiles Boolean-producing expressions, without applying the effective Boolean value of other result types. */
 	private LmdbNativeCompiledTruth compileTruth(ValueExpr expr) {
 		if (invocationCompiler != null || !(expr instanceof And || expr instanceof Or || expr instanceof If)) {
 			return compileTruthTree(expr);

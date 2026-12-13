@@ -145,6 +145,15 @@ final class LmdbNativeKernelBindings {
 			return new BindHook(computed, computedValue, copy, argSlots, true);
 		}
 
+		boolean normalizesNullableInput() {
+			return builtin == Builtin.NULL_PLACEHOLDER_TO_UNBOUND;
+		}
+
+		LmdbNativeCompiledInlineId.BooleanIntegerIds booleanIntegerIds() {
+			LmdbNativeCompiledInlineId inline = copy == null ? computed : copy.computed;
+			return inline == null ? null : inline.booleanIntegerIds();
+		}
+
 		NativeScalarPlan scalarPlan() {
 			if (copy != null) {
 				if (copy.computed != null) {
@@ -239,10 +248,17 @@ final class LmdbNativeKernelBindings {
 	static final class AggOut {
 		final AggregateSpec spec;
 		final int encoding;
+		/** The exact Boolean-integer producer in the per-attempt bind array, or -1 for the ordinary numeric path. */
+		final int booleanIntegerBind;
 
 		AggOut(AggregateSpec spec, int encoding) {
+			this(spec, encoding, -1);
+		}
+
+		AggOut(AggregateSpec spec, int encoding, int booleanIntegerBind) {
 			this.spec = spec;
 			this.encoding = encoding;
+			this.booleanIntegerBind = booleanIntegerBind;
 		}
 	}
 

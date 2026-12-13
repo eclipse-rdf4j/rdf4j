@@ -6435,6 +6435,17 @@ final class LmdbNativeKernelLowering {
 			sipPipeline = fuseSipBatchProbes(sipPipeline);
 			Kernel kernel = sipPipeline.equals(semanticKernel.pipeline) ? semanticKernel
 					: new Kernel(columnCount, sipPipeline, semanticKernel.terminal);
+			if (bindHooks.stream().anyMatch(bind -> bind.booleanIntegerIds() != null)) {
+				var aggregate = (LmdbNativeKernelIr.Aggregate) kernel.terminal;
+				for (int i = 0; i < outs.length; i++) {
+					if (aggregate.outputs[i].kind == LmdbNativeKernelIr.AGG_SUM) {
+						int producer = booleanIntegerBind(kernel, aggregate.outputs[i].col);
+						if (producer >= 0) {
+							outs[i] = new LmdbNativeKernelBindings.AggOut(outs[i].spec, outs[i].encoding, producer);
+						}
+					}
+				}
+			}
 			long[] constantArray = new long[constants.size()];
 			for (int i = 0; i < constantArray.length; i++) {
 				constantArray[i] = constants.get(i);
@@ -6454,6 +6465,33 @@ final class LmdbNativeKernelLowering {
 					new LmdbNativeKernelBindings.KernelGroupLayout(groupSlots.clone(), outs), hooksRequired,
 					distinctExpected, kernelResiduals.toArray(new MaskedFilter[0]));
 			return new Lowered(kernel, withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots())));
+		}
+
+		/** Follow exact aliases in the final program. Any other write must have its own producer proof. */
+		private int booleanIntegerBind(Kernel kernel, int column) {
+			BitSet writes = new BitSet();
+			for (int index = kernel.pipeline.size() - 1; index >= 0; index--) {
+				Node node = kernel.pipeline.get(index);
+				writes.clear();
+				kernel.addNodeWrites(node, writes);
+				if (!writes.get(column)) {
+					continue;
+				}
+				if (node instanceof LmdbNativeKernelIr.BindAlias alias && alias.source.kind == Operand.COL) {
+					column = alias.source.index;
+					continue;
+				}
+				if (node instanceof LmdbNativeKernelIr.BindHook hook) {
+					var binding = bindHooks.get(hook.bindId);
+					if (binding.normalizesNullableInput() && hook.args[0].kind == Operand.COL) {
+						column = hook.args[0].index;
+						continue;
+					}
+					return binding.booleanIntegerIds() == null ? -1 : hook.bindId;
+				}
+				return -1;
+			}
+			return -1;
 		}
 
 		// ------------------------------------------------------------------
