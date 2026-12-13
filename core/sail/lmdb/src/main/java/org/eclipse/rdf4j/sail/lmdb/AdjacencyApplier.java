@@ -66,6 +66,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private static final long MAX_FOLD_RETRY_MILLIS = 1_000;
 
 	private final AdjacencyCommitLog log;
+	private final AdjacencyCommitLog.Listener listener;
 	private final AdjacencyIndexOps<B, O, G> ops;
 	private final AdjacencyCompactionPolicy<B, O, G> policy;
 	private final AdjacencyWorkerPool workers;
@@ -92,6 +93,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private boolean closed;
 	private volatile boolean rebuildRequested;
 	private volatile boolean buildInFlight;
+	private long latestGapDuringBuild = -1;
 	private volatile boolean runningUnit;
 	private boolean droppedBaseForRebuild;
 	private volatile boolean retryScheduled;
@@ -122,7 +124,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				-1L, Status.UNAVAILABLE, Phase.EMPTY, null, this::onStateReleased);
 		this.published = new AtomicReference<>(initial);
 		liveStates.add(initial);
-		log.setListener(new AdjacencyCommitLog.Listener() {
+		listener = new AdjacencyCommitLog.Listener() {
 			@Override
 			public void changed() {
 				scheduler.wake();
@@ -137,7 +139,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					scheduler.wake();
 				}
 			}
-		});
+		};
+		log.setListener(listener);
 	}
 
 	/**
@@ -396,8 +399,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	// ------------------------------------------------------------------
 
 	/**
-	 * Finds the state that serves {@code snapshotRevision}. The state is retained before the log is read, because the
-	 * log's retention floor is derived from live states; the records in {@code (applied, snapshot]} therefore exist.
+	 * Retain one publication and the complete set of pending keys through the requested revision. A newer publication
+	 * may trim the log while we acquire those keys. In that case discard the partial result and try the same snapshot
+	 * again. Once captured, neither the state nor its pending keys depend on the log.
 	 */
 	AdjacencyAcquisition<B, O> acquire(long snapshotRevision) {
 		for (int attempt = 0; attempt < 8; attempt++) {
@@ -430,34 +434,47 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				state.release();
 				return AdjacencyAcquisition.fallback(snapshotRevision, FallbackReason.PENDING_ROW);
 			}
-			List<Object> pending = new ArrayList<>();
-			FallbackReason decline = null;
-			for (long revision = applied + 1; revision <= snapshotRevision; revision++) {
-				Record record = log.record(revision);
-				if (record == null || record.kind() == Kind.OVERFLOWED) {
-					decline = FallbackReason.REVISION_GAP;
-					break;
+			List<AdjacencyPending> pending = new ArrayList<>((int) (snapshotRevision - applied));
+			boolean acquired = false;
+			try {
+				FallbackReason decline = capturePending(applied, snapshotRevision, pending);
+				if (decline == null) {
+					AdjacencyAcquisition<B, O> result = AdjacencyAcquisition.exact(snapshotRevision, state, pending);
+					acquired = true;
+					return result;
 				}
-				if (!record.sealed()) {
-					decline = FallbackReason.PENDING_ROW;
-					break;
+				if (published.get() == state) {
+					return AdjacencyAcquisition.fallback(snapshotRevision, decline);
 				}
-				if (record.kind() == Kind.DELTA) {
-					Object keys = record.pending();
-					if (keys == null) {
-						decline = FallbackReason.REVISION_GAP; // gapped between the kind read and the payload read
-						break;
+			} finally {
+				if (!acquired) {
+					for (AdjacencyPending keys : pending) {
+						keys.release();
 					}
-					pending.add(keys);
+					state.release();
 				}
 			}
-			if (decline != null) {
-				state.release();
-				return AdjacencyAcquisition.fallback(snapshotRevision, decline);
-			}
-			return AdjacencyAcquisition.exact(snapshotRevision, state, pending);
 		}
 		return AdjacencyAcquisition.fallback(snapshotRevision, FallbackReason.STATE_CHURN);
+	}
+
+	private FallbackReason capturePending(long applied, long snapshotRevision, List<AdjacencyPending> pending) {
+		for (long revision = applied + 1; revision <= snapshotRevision; revision++) {
+			Record record = log.record(revision);
+			Kind kind = record == null ? Kind.OVERFLOWED : record.sealedKind();
+			if (kind == null) {
+				return FallbackReason.PENDING_ROW;
+			}
+			if (kind == Kind.EMPTY) {
+				continue;
+			}
+			AdjacencyPending keys = kind == Kind.DELTA ? record.retainPending() : null;
+			if (keys == null) {
+				return FallbackReason.REVISION_GAP;
+			}
+			pending.add(keys);
+		}
+		return null;
 	}
 
 	private static <B, O> FallbackReason unavailableReason(AdjacencyState<B, O> state) {
@@ -620,25 +637,26 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			}
 			return true;
 		}
-		if (record.kind() == Kind.OVERFLOWED) {
+		Kind kind = record.sealedKind();
+		if (kind == Kind.OVERFLOWED) {
 			if (!dryRun) {
 				degrade(next, "revision " + next + " is a gap");
 			}
 			return true;
 		}
-		if (!record.sealed()) {
+		if (kind == null) {
 			return false;
 		}
 		if (dryRun) {
 			return true;
 		}
-		if (record.kind() == Kind.EMPTY) {
+		if (kind == Kind.EMPTY) {
 			ops.retainBase(state.base());
 			if (state.overlays() != null) {
 				ops.retainOverlays(state.overlays());
 			}
-			publish(new AdjacencyState<>(nextEpoch(), state.base(), state.overlays(), next, Long.MAX_VALUE,
-					state.minSnapshotRevision(), Status.SERVING, Phase.ACTIVE, null, this::onStateReleased),
+			publish(new AdjacencyState<>(nextEpoch(), state.base(), state.overlays(), next, state.gapFromRevision(),
+					state.minSnapshotRevision(), Status.SERVING, state.phase(), state.reason(), this::onStateReleased),
 					Transition.noChange());
 			return true;
 		}
@@ -649,35 +667,24 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		if (ops.coalesces()) {
 			long head = log.headRevision();
 			long limit = ops.coalesceMaxBytes();
-			while (last < head && last - next + 1 < MAX_COALESCED_RECORDS) {
+			while (last < head && last + 1 < state.gapFromRevision() && last - next + 1 < MAX_COALESCED_RECORDS) {
 				Record candidate = log.record(last + 1);
-				if (candidate == null || !candidate.sealed() || candidate.kind() == Kind.OVERFLOWED) {
+				Kind candidateKind = candidate == null ? null : candidate.sealedKind();
+				if (candidateKind == null || candidateKind == Kind.OVERFLOWED) {
 					break;
 				}
-				if (candidate.kind() == Kind.DELTA && bytes + candidate.bytes() > limit) {
-					break;
+				if (candidateKind == Kind.DELTA) {
+					if (bytes + candidate.bytes() > limit) {
+						break;
+					}
+					if (run == null) {
+						run = new ArrayList<>();
+						run.add(record);
+					}
+					run.add(candidate);
+					bytes += candidate.bytes();
 				}
-				if (run == null) {
-					run = new ArrayList<>();
-					run.add(record);
-				}
-				run.add(candidate);
-				bytes += candidate.kind() == Kind.DELTA ? candidate.bytes() : 0L;
 				last++;
-			}
-		}
-		if (run != null) {
-			run.removeIf(r -> r.kind() != Kind.DELTA);
-			if (run.isEmpty()) {
-				// every record of the run was empty: the revisions advance without a generation
-				ops.retainBase(state.base());
-				if (state.overlays() != null) {
-					ops.retainOverlays(state.overlays());
-				}
-				publish(new AdjacencyState<>(nextEpoch(), state.base(), state.overlays(), last, Long.MAX_VALUE,
-						state.minSnapshotRevision(), Status.SERVING, Phase.ACTIVE, null, this::onStateReleased),
-						Transition.noChange());
-				return true;
 			}
 		}
 		if (!state.tryRetain()) {
@@ -701,9 +708,27 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			onPrepared(first, through, state, outcome);
 			return true;
 		}
-		workers.submit(() -> records == null ? ops.prepare(record, base, overlays)
-				: ops.prepare(records, base, overlays),
-				outcome -> enqueue(() -> onPrepared(first, through, state, outcome)));
+		// Inline work is serialized with publication. A queued worker, however, can be overtaken by a rebuild.
+		List<Record> inputs = records == null ? List.of(record) : records;
+		for (int i = 0; i < inputs.size(); i++) {
+			if (!inputs.get(i).tryPinRows()) {
+				for (int j = 0; j < i; j++) {
+					inputs.get(j).unpinRows();
+				}
+				onPrepared(first, through, state, Outcome.failure(new AdjacencyGapException(inputs.get(i).revision())));
+				return true;
+			}
+		}
+		try {
+			workers.submit(() -> records == null ? ops.prepare(record, base, overlays)
+					: ops.prepare(records, base, overlays), outcome -> {
+						inputs.forEach(Record::unpinRows);
+						enqueue(() -> onPrepared(first, through, state, outcome));
+					});
+		} catch (RuntimeException | Error failure) {
+			inputs.forEach(Record::unpinRows);
+			onPrepared(first, through, state, Outcome.failure(failure));
+		}
 		return true;
 	}
 
@@ -716,7 +741,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		prepareInFlight = -1;
 		predecessor.release();
 		G generation = outcome.succeeded() ? outcome.result() : null;
-		if (closed) {
+		AdjacencyState<B, O> current = published.get();
+		if (closed || current.status() != Status.SERVING || current.appliedRevision() != first - 1
+				|| current.gapFromRevision() <= revision || current.base() != predecessor.base()
+				|| current.overlays() != predecessor.overlays()) {
+			// Neither success nor failure against a superseded predecessor can change the replacement.
 			if (generation != null) {
 				ops.releaseGeneration(generation);
 			}
@@ -726,16 +755,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			for (long gapped = first; gapped <= revision; gapped++) {
 				log.markGap(gapped);
 			}
-			degrade(first, "preparing revision" + (first == revision ? " " + revision : "s " + first + "-" + revision)
-					+ " failed: " + describe(outcome.failure()));
-			return;
-		}
-		AdjacencyState<B, O> current = published.get();
-		if (current.status() != Status.SERVING || current.appliedRevision() != first - 1
-				|| current.base() != predecessor.base() || current.overlays() != predecessor.overlays()) {
-			// a rebuild, fold or compaction replaced the state the generation was prepared against; it is prepared
-			// again against the current state by the next applyNext
-			ops.releaseGeneration(generation);
+			degrade(first, revision,
+					"preparing revision" + (first == revision ? " " + revision : "s " + first + "-" + revision)
+							+ " failed: " + describe(outcome.failure()));
 			return;
 		}
 		ops.retainBase(current.base());
@@ -743,13 +765,18 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		O appended = ops.append(current.overlays(), generation);
 		// a prepared delta with no covered rows yields no generation: the overlays are unchanged
 		int appendedCount = appended == null ? 0 : ops.generationCount(appended);
-		publish(new AdjacencyState<>(nextEpoch(), current.base(), appended, revision, Long.MAX_VALUE,
-				current.minSnapshotRevision(), Status.SERVING, Phase.ACTIVE, null, this::onStateReleased),
+		publish(new AdjacencyState<>(nextEpoch(), current.base(), appended, revision, current.gapFromRevision(),
+				current.minSnapshotRevision(), Status.SERVING, current.phase(), current.reason(),
+				this::onStateReleased),
 				appendedCount == previousCount ? Transition.noChange() : Transition.append(previousCount));
 	}
 
 	/** Readers at or above {@code revision} fall back from now on; a rebuild is the only way to serve them again. */
 	private void degrade(long revision, String reason) {
+		degrade(revision, revision, reason);
+	}
+
+	private void degrade(long revision, long through, String reason) {
 		AdjacencyState<B, O> current = published.get();
 		if (current.status() == Status.CLOSED) {
 			return;
@@ -766,7 +793,10 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					current.status() == Status.SERVING ? Phase.DEGRADED_GAP : current.phase(), reason,
 					this::onStateReleased), Transition.noChange());
 		}
-		if (!buildInFlight) {
+		if (buildInFlight) {
+			// A worker may have pinned inside a failed run and already replayed its tail.
+			latestGapDuringBuild = Math.max(latestGapDuringBuild, through);
+		} else {
 			rebuildRequested = true;
 		}
 	}
@@ -844,6 +874,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		}
 		droppedBaseForRebuild = false;
 		buildInFlight = true; // raised before the request drops so idle() never sees neither
+		latestGapDuringBuild = -1;
 		rebuildRequested = false;
 		AdjacencyRetentionHold hold = new AdjacencyRetentionHold(log.headRevision());
 		holds.add(hold);
@@ -853,7 +884,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					current.gapFromRevision(), current.minSnapshotRevision(), Status.UNAVAILABLE, Phase.BUILDING,
 					null, this::onStateReleased), dropAll(current));
 		}
-		workers.submit(() -> ops.build(hold), outcome -> enqueue(() -> onBuilt(hold, outcome)));
+		try {
+			workers.submit(() -> ops.build(hold), outcome -> enqueue(() -> onBuilt(hold, outcome)));
+		} catch (RuntimeException | Error failure) {
+			onBuilt(hold, Outcome.failure(failure));
+		}
 	}
 
 	/** A base some reader still holds, or null when every previous base has been released. */
@@ -903,6 +938,14 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				return;
 			}
 			AdjacencyState<B, O> current = published.get();
+			if (candidate.appliedThrough() < current.appliedRevision()
+					|| latestGapDuringBuild > candidate.baseRevision()
+					|| (current.gapFromRevision() != Long.MAX_VALUE
+							&& current.gapFromRevision() > candidate.baseRevision())) {
+				// Discard stale replay, retaining the current publication and all gaps until the next pin.
+				rebuildRequested = true;
+				return;
+			}
 			publish(new AdjacencyState<>(nextEpoch(), candidate.base(), candidate.overlays(),
 					candidate.appliedThrough(), Long.MAX_VALUE, candidate.baseRevision(), Status.SERVING,
 					Phase.ACTIVE, null, this::onStateReleased),
@@ -1122,8 +1165,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	private void afterPublish() {
 		updateConsuming();
-		releaseAppliedRows();
-		trim();
+		if (!closed) {
+			long floor = retentionFloor();
+			log.releaseRowsThrough(floor);
+			log.trimThrough(floor);
+		}
 		signalChanged();
 		considerCompaction();
 	}
@@ -1132,23 +1178,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		consuming = published.get().status() == Status.SERVING || buildInFlight;
 	}
 
-	private void releaseAppliedRows() {
-		long limit = Math.min(published.get().appliedRevision(), lowestRetentionHold());
-		log.releaseRowsThrough(limit);
-	}
-
-	private void trim() {
-		long floor = Math.min(retentionFloor(), log.headRevision());
-		log.trimThrough(floor);
-	}
-
-	/** Records at or below this revision can be trimmed: no live state or build hold needs them. */
+	/** Completed acquisitions own their keys. Only a build can still need history below the current publication. */
 	long retentionFloor() {
-		long floor = Long.MAX_VALUE;
-		for (AdjacencyState<B, O> live : liveStates) {
-			floor = Math.min(floor, live.appliedRevision());
-		}
-		return Math.min(floor, lowestRetentionHold());
+		return Math.min(log.headRevision(), Math.min(published.get().appliedRevision(), lowestRetentionHold()));
 	}
 
 	long lowestRetentionHold() {
@@ -1167,7 +1199,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		if (state.base() != null) {
 			ops.releaseBase(state.base());
 		}
-		// the floor may have moved, and a rebuild waiting for the previous base may proceed
+		// A rebuild waiting for the previous base may proceed.
 		enqueue(() -> {
 			if (!closed) {
 				afterPublish();
@@ -1186,10 +1218,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		}
 		holds.clear();
 		AdjacencyState<B, O> current = published.get();
-		// nothing will apply the backlog any more: free its rows (a late seal releases its own rows)
-		for (long revision = current.appliedRevision() + 1; revision <= log.headRevision(); revision++) {
-			log.markGap(revision);
-		}
+		log.detach(listener);
 		publish(new AdjacencyState<>(nextEpoch(), null, null, current.appliedRevision(), current.gapFromRevision(),
 				current.minSnapshotRevision(), Status.CLOSED, Phase.CLOSED, null, this::onStateReleased),
 				dropAll(current));
