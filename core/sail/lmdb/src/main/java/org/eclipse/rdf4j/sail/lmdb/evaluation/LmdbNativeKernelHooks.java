@@ -62,7 +62,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	// The remaining six bits encode zero for integer or scale + 1 for decimal, including decimal scale zero.
 	private static final int SCALE_SHIFT = 2;
 	private static final int MAX_COMPACT_SCALE = (0xff >>> SCALE_SHIFT) - 1;
-	private static final int INTEGER_SCALE = -1;
+	private static final int INTEGER_SCALE = AggState.INTEGER_SCALE;
 
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
@@ -990,13 +990,6 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return (Byte.toUnsignedInt(state) >>> SCALE_SHIFT) - 1;
 	}
 
-	private static long raiseScale(long coefficient, int from, int to) {
-		for (int scale = Math.max(0, from); scale < to; scale++) {
-			coefficient = Math.multiplyExact(coefficient, 10L);
-		}
-		return coefficient;
-	}
-
 	private boolean accumulateCompact(int aggregateId, int groupId, long coefficient, int scale, long weight) {
 		if (numericSums[aggregateId][groupId] != null) {
 			return false;
@@ -1005,14 +998,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		int resultScale = Math.max(oldScale, scale);
 		long sum;
 		try {
-			long subtotal = numericSumOrBytes[aggregateId][groupId];
-			long term = Math.multiplyExact(coefficient, weight);
-			if (oldScale < scale) {
-				subtotal = raiseScale(subtotal, oldScale, scale);
-			} else if (scale < oldScale) {
-				term = raiseScale(term, scale, oldScale);
-			}
-			sum = Math.addExact(subtotal, term);
+			sum = AggState.addScaled(numericSumOrBytes[aggregateId][groupId], oldScale, coefficient, scale, weight);
 		} catch (ArithmeticException overflow) {
 			// No mutation yet. The exact path will add this contribution to the original subtotal once.
 			return false;
@@ -1407,10 +1393,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if ((state & COMPACT_SUM) == 0) {
 			return numericSums[aggregateId][groupId];
 		}
-		long coefficient = numericSumOrBytes[aggregateId][groupId];
-		int scale = compactScale(state);
-		return scale == INTEGER_SCALE ? AggContext.integerLiteral(coefficient)
-				: SimpleValueFactory.getInstance().createLiteral(BigDecimal.valueOf(coefficient, scale));
+		return AggState.compactSum(numericSumOrBytes[aggregateId][groupId], compactScale(state));
 	}
 
 	long numericCountAt(int aggregateId, int groupId) {

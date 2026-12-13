@@ -961,7 +961,7 @@ final class LmdbNativePackedMorsels {
 			long current = 0L;
 			if (table.single != null && table.single.sums != null) {
 				for (int index = 0; index < table.aggregates.length; index++) {
-					current = Math.addExact(current, AggContext.ownedValueBytes(table.single.sumValue(index)));
+					current = Math.addExact(current, table.single.retainedSumBytes(index));
 				}
 			}
 			if (current > previous) {

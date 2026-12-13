@@ -19,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
@@ -31,7 +33,12 @@ import java.util.Map;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -40,6 +47,96 @@ class NativeSerialReducerCorrectnessTest {
 	private static final SimpleValueFactory VALUES = SimpleValueFactory.getInstance();
 	private static final int[] GROUP_SLOTS = { 0 };
 	private static final int INPUT_SLOT = 1;
+
+	@Test
+	void weightedPackedIntegersAndDecimalsAvoidLiteralLookup() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		var source = packedSource(format);
+		var integer = VALUES.createLiteral("12", CoreDatatype.XSD.UNSIGNED_BYTE);
+		var decimal = VALUES.createLiteral("0.5", CoreDatatype.XSD.DECIMAL);
+		var negative = VALUES.createLiteral("-1", CoreDatatype.XSD.INTEGER);
+		long[] ids = { format.tryInline(integer), format.tryInline(decimal), format.tryInline(negative) };
+		for (long id : ids) {
+			assertTrue(ValueIds.isInlined(id));
+		}
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("sum", INPUT_SLOT, false, AggKind.SUM),
+				AggregateSpec.slot("avg", INPUT_SLOT, false, AggKind.AVG) };
+		var context = new AggContext(source, true);
+		try {
+			var state = new AggState(specs, 0, context, AggregateDistinctChannels.allHash(specs));
+			state.addWeighted(0, ids[0], 2L);
+			assertEquals(VALUES.createLiteral(BigInteger.valueOf(24L)), state.sumValue(0));
+			for (int i = 1; i < ids.length; i++) {
+				state.addWeighted(0, ids[i], 3L - i);
+			}
+			for (int i = 0; i < ids.length; i++) {
+				state.addWeighted(1, ids[i], i < 2 ? 2L : 1L);
+			}
+			assertEquals(VALUES.createLiteral(new BigDecimal("24.0")), state.sumValue(0));
+			assertEquals(VALUES.createLiteral(new BigDecimal("24.0")), state.sumValue(1));
+			assertEquals(5L, state.avgCounts[1]);
+			verify(source, never()).lazyValue(anyLong(), anyInt());
+		} finally {
+			context.close();
+		}
+	}
+
+	@Test
+	void mergingPackedSubtotalsWidensBeforeApplyingTheContribution() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		var source = packedSource(format);
+		long number = format.tryInline(VALUES.createLiteral("12", CoreDatatype.XSD.UNSIGNED_BYTE));
+		long fraction = format.tryInline(VALUES.createLiteral("0.5", CoreDatatype.XSD.DECIMAL));
+		AggregateSpec[] specs = { AggregateSpec.slot("avg", INPUT_SLOT, false, AggKind.AVG) };
+		AggregateDistinctChannels channels = AggregateDistinctChannels.allHash(specs);
+		var context = new AggContext(source, true);
+		try {
+			var combined = new AggState(specs, 0, context, channels);
+			var left = new AggState(specs, 0, context, channels);
+			var right = new AggState(specs, 0, context, channels);
+			left.addWeighted(0, number, 500_000_000_000_000_000L);
+			right.addWeighted(0, number, 500_000_000_000_000_000L);
+			combined.mergeFrom(left);
+			assertEquals(0L, combined.retainedSumBytes(0));
+			combined.mergeFrom(right);
+			assertEquals(VALUES.createLiteral(new BigInteger("12000000000000000000")), combined.sumValue(0));
+			assertTrue(combined.retainedSumBytes(0) > 0L);
+			combined.addWeighted(0, fraction, 1L);
+			assertEquals(VALUES.createLiteral(new BigDecimal("12000000000000000000.5")), combined.sumValue(0));
+			assertEquals(1_000_000_000_000_000_001L, combined.avgCounts[0]);
+			assertEquals(VALUES.createLiteral(new BigInteger("6000000000000000000")), left.sumValue(0));
+		} finally {
+			context.close();
+		}
+	}
+
+	@Test
+	void packedIntegersStillRoundEveryCopyAfterFloatingPromotion() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		var source = packedSource(format);
+		long one = format.tryInline(VALUES.createLiteral(BigInteger.ONE));
+		long large = format.tryInline(VALUES.createLiteral(16_777_216f));
+		long negative = format.tryInline(VALUES.createLiteral(-16_777_216f));
+		AggregateSpec[] specs = { AggregateSpec.slot("sum", INPUT_SLOT, false, AggKind.SUM) };
+		AggregateDistinctChannels channels = AggregateDistinctChannels.allHash(specs);
+		var context = new AggContext(source, true);
+		var unordered = new AggContext(source, true, true);
+		try {
+			var state = new AggState(specs, 0, context, channels);
+			state.addWeighted(0, one, 1L);
+			state.addWeighted(0, large, 1L);
+			state.addWeighted(0, one, 3L);
+			state.addWeighted(0, negative, 1L);
+			assertEquals(VALUES.createLiteral(0f), state.sumValue(0));
+			var parallel = new AggState(specs, 0, unordered, channels);
+			parallel.addWeighted(0, one, 1L);
+			assertThrows(EncounterOrderFallback.class, () -> parallel.addWeighted(0, large, 1L));
+		} finally {
+			unordered.close();
+			context.close();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -72,13 +169,24 @@ class NativeSerialReducerCorrectnessTest {
 		assertEquals(intermediate, result.cell("distinct").value());
 	}
 
-	@Test
-	void malformedNumericExtremaNeedEncounterOrderEvenWithoutTies() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void malformedNumericExtremaNeedEncounterOrderEvenWithoutTies(boolean maximum) {
+		Value two = VALUES.createLiteral(BigInteger.TWO);
+		Value ten = VALUES.createLiteral(BigInteger.TEN);
 		Value malformed = VALUES.createLiteral("15x", CoreDatatype.XSD.INTEGER);
-		var source = source(VALUES.createLiteral(BigInteger.TWO), VALUES.createLiteral(BigInteger.TEN), malformed);
-		AggregateSpec[] specs = { AggregateSpec.slot("min", INPUT_SLOT, false, AggKind.MIN) };
+		var source = source(two, ten, malformed);
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("extreme", INPUT_SLOT, false, maximum ? AggKind.MAX : AggKind.MIN) };
+		var comparator = new ValueComparator();
+		comparator.setStrict(true);
+		Value expected = List.of(two, ten, malformed)
+				.stream()
+				.min(maximum ? comparator.reversed() : comparator)
+				.orElseThrow();
 		NativeResultRow ordered = reduce(source, specs, false, new long[] { 2, 3, 4 }, new long[] { 1, 1, 1 });
-		assertEquals(malformed, ordered.cell("min").value());
+		assertEquals(maximum ? malformed : two, expected);
+		assertEquals(expected, ordered.cell("extreme").value());
 
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("group", 0, "value", INPUT_SLOT), null);
 		layout.freeze(List.of("group", "value"));
@@ -308,6 +416,17 @@ class NativeSerialReducerCorrectnessTest {
 		when(source.hasCanonicalIds()).thenReturn(true);
 		when(source.lazyValue(anyLong())).thenAnswer(call -> findValue(call.getArgument(0), input));
 		when(source.lazyValue(anyLong(), anyInt())).thenAnswer(call -> findValue(call.getArgument(0), input));
+		return source;
+	}
+
+	private static NativeLmdbQuerySource packedSource(LmdbStoreFormat format) {
+		var store = mock(ValueStore.class);
+		when(store.inlinesLiterals()).thenReturn(true);
+		when(store.getFormat()).thenReturn(format);
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.idSpace()).thenReturn(store);
+		when(source.lazyValue(anyLong(), anyInt()))
+				.thenAnswer(call -> format.unpackLiteral(call.getArgument(0), VALUES));
 		return source;
 	}
 
