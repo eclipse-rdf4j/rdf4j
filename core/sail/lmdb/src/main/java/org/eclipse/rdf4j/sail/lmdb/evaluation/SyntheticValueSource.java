@@ -920,6 +920,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public boolean supportsBorrowedFactorCounts() {
+		return delegate.supportsBorrowedFactorCounts();
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return synthetic(predicate) ? OptionalLong.empty()
 				: delegate.adjacencyKeyDomainCardinality(predicate, bySubject);

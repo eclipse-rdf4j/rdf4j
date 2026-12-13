@@ -67,9 +67,13 @@ For an aggregate, `FactorizedTail` splits a join into a prefix that supplies bin
 
 When the access estimate selects direct adjacency, the cached run contains raw neighbors. The ordinary branch reads it again for each prefix row, including the filter work. Grouped pairs have a separate memo. In parallel aggregation, each worker has its own memo and must independently reach the threshold for switching to a single sweep. The estimate allows each worker to encounter the same key, capped by the number of prefix rows. Both range partitions and queued batches fold branch counts into weighted updates at the prefix.
 
+Each uncached key requires a cursor open, including a miss. If a worker switches to a count table, it pays for the initial probes and a separate cursor for the sweep. A grouped tail that needs distinct values outside its group key has to read the branch for every prefix row.
+
 An existence check can stop on the first accepted record. With a branch filter the executor starts with a batch and can reject every candidate. The quote includes the initial batch in the estimate and allows for the full scan in its upper bound. These costs enter the same comparison with serial and parallel alternatives as the other aggregate work.
 
 ## Packed factorized trees
+
+For aggregate estimates, the source must support borrowing and report a resident key domain for the edge. An unrestricted terminal can then supply its count at the parent when no group or aggregate needs its member values. The planner charges for the parent lookup and keeps the full fallback cost in the upper bound. Only a successful export lets the runtime use that summary. A requested value, context restriction, filter, witness, intersection or further child keeps the usual lane costs.
 
 `LmdbNativePackedFtree` is a physical representation for supported fixed-predicate BGP regions, with composable bag algebra supplied by `LmdbNativeFactorAlgebra`. It is not a general replacement for the row engine. Its planner admits connected subject/object structures with constant endpoint restrictions, graph restrictions, duplicate statement multiplicity, and cyclic constraints. Tree edges expand child vectors; additional relations to an already-bound ancestor are enforced by ordered multi-way intersections. Variable-predicate shapes and other unsupported forms stay on general paths.
 

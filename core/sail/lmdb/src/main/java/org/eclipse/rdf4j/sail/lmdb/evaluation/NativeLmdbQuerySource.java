@@ -2782,6 +2782,15 @@ public interface NativeLmdbQuerySource {
 		return OptionalDouble.of(Math.min(1D, distinct / candidateKeys));
 	}
 
+	/**
+	 * Whether a covered, fixed-predicate adjacency view supports borrowing terminal counts for planning. This does not
+	 * establish coverage or guarantee that a particular run will export a descriptor.
+	 */
+	@InternalUseOnly
+	default boolean supportsBorrowedFactorCounts() {
+		return false;
+	}
+
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */
 	default OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return OptionalLong.empty();

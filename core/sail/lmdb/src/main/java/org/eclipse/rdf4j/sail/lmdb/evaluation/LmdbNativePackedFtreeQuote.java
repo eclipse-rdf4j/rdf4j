@@ -25,11 +25,11 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.UnaryPlan;
 /**
  * Prices a packed f-tree as its runtime works ({@link LmdbNativePackedFtree.Runtime}): the roots are enumerated once
  * (an adjacency key walk, one constant key's run, or a scan of the seed pattern), every tree edge is bound once per
- * parent lane and its neighbours copied as the child's lanes, a cycle-closing constraint edge is bound once per parent
- * lane and intersected against each candidate, unary and witness checks probe once per lane, filters run once per lane,
- * and every lane is packed once. Only an aggregate runs the subtree-count pass over those lanes. A row consumer pays
- * per logical row (the cursor replays the lanes' product); an aggregate pays one update per demanded lane that carries
- * a count, never per joined row.
+ * parent lane and its neighbours copied as the child's lanes unless an aggregate can use a borrowed terminal count. A
+ * cycle-closing constraint edge is bound once per parent lane and intersected against each candidate, unary and witness
+ * checks probe once per lane, filters run once per lane, and every lane is packed once. Only an aggregate runs the
+ * subtree-count pass over those lanes. A row consumer pays per logical row (the cursor replays the lanes' product); an
+ * aggregate pays one update per demanded lane that carries a count, never per joined row.
  */
 final class LmdbNativePackedFtreeQuote {
 
@@ -71,8 +71,11 @@ final class LmdbNativePackedFtreeQuote {
 		// a value-set filter on the root keeps one lane per accepted value
 		double rootLanes = Math.min(roots.count, acceptedValues(plan.root, roots.count));
 		lanes[plan.root.ordinal] = rootLanes;
+		long summarySlots = site == Site.AGGREGATE && LmdbNativePackedFtree.borrowedFactorsEnabled()
+				&& source.supportsBorrowedFactorCounts() ? plan.variableMask & ~demandedMask
+						: 0L;
 		LmdbNativeCostVector total = expand(plan.root, rootLanes, lanes, LmdbNativeCostVector.zero(), row, boundMask,
-				rootsPossible);
+				rootsPossible, summarySlots);
 		if (total == null) {
 			return null;
 		}
@@ -192,7 +195,7 @@ final class LmdbNativePackedFtreeQuote {
 
 	/** Expands every child of {@code node} given its {@code parentLanes}; null when a fan-out is unknown. */
 	private static LmdbNativeCostVector expand(NodePlan node, double parentLanes, double[] lanes,
-			LmdbNativeCostVector total, RowState row, long boundMask, boolean parentPossible) {
+			LmdbNativeCostVector total, RowState row, long boundMask, boolean parentPossible, long summarySlots) {
 		NativeLmdbQuerySource source = row.source;
 		for (NodePlan child : node.children) {
 			EdgePlan primary = child.primary;
@@ -205,9 +208,18 @@ final class LmdbNativePackedFtreeQuote {
 					primary.keyIsSubject);
 			boolean candidatesPossible = parentPossible && (primaryDomain.isEmpty() || primaryDomain.getAsLong() > 0L);
 			if (primaryDomain.isPresent()) {
-				// One directory lookup per parent lane, then a bulk copy of its neighbours.
-				total = total.plus(estimated(Feature.MEMBERSHIP_TEST, parentLanes, parentPossible))
-						.plus(estimated(Feature.SCANNED_ROW, parentLanes * degree, candidatesPossible));
+				total = total.plus(estimated(Feature.MEMBERSHIP_TEST, parentLanes, parentPossible));
+				if ((summarySlots & (1L << child.slot)) != 0L && child.borrowableTerminal()) {
+					// The parent reads the group count directly. No child lanes enter the subtree pass.
+					// Export can decline at bind time. Allow for a raw cursor and full materialization.
+					total = total.plus(estimated(Feature.BRANCH_OPEN, 0D, parentPossible))
+							.plus(estimated(Feature.INDEX_SEEK, 0D, parentPossible))
+							.plus(estimated(Feature.SCANNED_ROW, 0D, parentPossible))
+							.plus(estimated(Feature.DECODED_ROW, 0D, candidatesPossible))
+							.plus(estimated(Feature.BATCH_ROW, 0D, candidatesPossible));
+					continue;
+				}
+				total = total.plus(estimated(Feature.SCANNED_ROW, parentLanes * degree, candidatesPossible));
 			} else {
 				// a store cursor is opened and probed once per parent lane
 				total = total.plus(repeatedEstimate(LmdbNativeCostVectors.pattern(primary.pattern, row, mask)
@@ -248,7 +260,7 @@ final class LmdbNativePackedFtreeQuote {
 						: Math.min(accepted, values);
 			}
 			lanes[child.ordinal] = accepted;
-			total = expand(child, accepted, lanes, total, row, boundMask, candidatesPossible);
+			total = expand(child, accepted, lanes, total, row, boundMask, candidatesPossible, summarySlots);
 			if (total == null) {
 				return null;
 			}

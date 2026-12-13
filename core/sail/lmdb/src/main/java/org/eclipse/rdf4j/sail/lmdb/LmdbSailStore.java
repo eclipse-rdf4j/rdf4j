@@ -15344,6 +15344,11 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return directAdjacency != null;
+		}
+
+		@Override
 		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 			checkOpen();
 			if (!hasStatementsInSource()) {
@@ -17506,6 +17511,11 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> hasStatementsInSource()
 					? tripleStore.distinctFanOutKeys(predicate, bySubject, explicit)
 					: OptionalDouble.empty());
+		}
+
+		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return directAdjacency != null;
 		}
 
 		@Override

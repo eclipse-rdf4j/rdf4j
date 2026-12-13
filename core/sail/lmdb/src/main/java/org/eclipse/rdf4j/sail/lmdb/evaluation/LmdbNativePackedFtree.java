@@ -1862,6 +1862,11 @@ final class LmdbNativePackedFtree {
 			this.ordinal = ordinal;
 			this.slot = slot;
 		}
+
+		boolean borrowableTerminal() {
+			return primary != null && children.length == 0 && constraintEdges.length == 0 && unary.length == 0
+					&& filters.length == 0 && witnesses.length == 0 && contextFree(primary.pattern);
+		}
 	}
 
 	static final class EdgePlan {
@@ -4090,9 +4095,7 @@ final class LmdbNativePackedFtree {
 		}
 
 		private boolean borrowableTerminal(NodePlan node) {
-			return borrowEnabled && node.children.length == 0 && node.constraintEdges.length == 0
-					&& node.unary.length == 0 && node.filters.length == 0 && node.witnesses.length == 0
-					&& contextFree(node.primary.pattern);
+			return borrowEnabled && node.borrowableTerminal();
 		}
 
 		private static BorrowedFactorBatch ensureBorrowed(NodeData data, BorrowedFactorBatch.Source source,

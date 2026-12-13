@@ -735,6 +735,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public boolean supportsBorrowedFactorCounts() {
+		NativeLmdbQuerySource active = onlyActiveSource();
+		return active != null && active.supportsBorrowedFactorCounts();
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		if (activeSources.isEmpty()) {
 			return OptionalLong.of(0L);
@@ -1711,6 +1717,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public OptionalDouble matchProbability(long predicate, boolean bySubject, double candidateKeys) {
 			return delegate.matchProbability(predicate, bySubject, candidateKeys);
+		}
+
+		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return delegate.supportsBorrowedFactorCounts();
 		}
 
 		@Override
