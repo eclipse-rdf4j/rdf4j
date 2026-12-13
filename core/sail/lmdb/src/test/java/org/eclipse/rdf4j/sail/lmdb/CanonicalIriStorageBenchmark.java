@@ -72,6 +72,7 @@ import com.sun.management.ThreadMXBean;
  */
 public final class CanonicalIriStorageBenchmark {
 
+	private static final int CANONICAL_FORMAT = 8;
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final ThreadMXBean ALLOCATIONS = allocations();
 	private static final String CSV_HEADER = "format,path,workload,java_cache,iteration,input_records,elapsed_ns,"
@@ -90,6 +91,12 @@ public final class CanonicalIriStorageBenchmark {
 		int repetitions = args.length > 4 ? Integer.parseInt(args[4]) : 5;
 		if (size <= 0 || warmups < 0 || repetitions <= 0) {
 			throw new IllegalArgumentException("Positive input and repetitions, nonnegative warmups required");
+		}
+		// CURRENT_VERSION is inlined by javac. Check the loaded writer before creating any output or store.
+		int writerFormat = LmdbStoreFormat.forNewStore(config(false)).getVersion();
+		if (writerFormat != LmdbStoreFormat.CURRENT_VERSION
+				|| (writerFormat != 6 && writerFormat != CANONICAL_FORMAT)) {
+			throw new IllegalArgumentException("Incompatible LMDB benchmark writer format " + writerFormat);
 		}
 		Path output = Path.of(args[1]).toAbsolutePath();
 		Files.createDirectories(output.getParent());
@@ -212,11 +219,11 @@ public final class CanonicalIriStorageBenchmark {
 				}
 				elapsed = System.nanoTime() - start;
 				allocated = allocationDelta(beforeAllocation);
-				alternatives = LmdbStoreFormat.CURRENT_VERSION >= 7 ? store.alternatives : -1;
+				alternatives = LmdbStoreFormat.CURRENT_VERSION == CANONICAL_FORMAT ? store.alternatives : -1;
 				probes = store.probes;
 				seeks = store.seeks;
 				lookups = store.lookups;
-				if (selected.version() >= 7 && (alternatives != 0 || probes != 0 || seeks != 0)) {
+				if (selected.version() == CANONICAL_FORMAT && (alternatives != 0 || probes != 0 || seeks != 0)) {
 					throw new AssertionError("Canonical dictionary performed alternative-prefix work");
 				}
 				store.clearCaches();

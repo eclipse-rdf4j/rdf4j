@@ -37,7 +37,11 @@ The repository root contains `store.properties`. Every new, empty repository use
 
 Format 8 retains the existing writer capabilities, ID layout and `lmdbrdf.ver` marker. Both ordinary insertion and bulk loading check integer ranges before assigning inline IDs. For example, `"255"^^xsd:unsignedByte` can be inline. The out-of-range term `"256"^^xsd:unsignedByte` keeps its exact spelling and datatype in the dictionary. A dictionary reference may also represent a valid number that is too large or has a noncanonical spelling.
 
-Format 7 from the 6.2.0-M2 milestone is unsupported. To move data from an experimental format, export RDF with its original reader and load it into a new store. Editing the version number cannot validate existing IDs and will conflict with the native format check. The format and marker validation is in [`LmdbStoreFormat.java`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStoreFormat.java), with property accessors in [`StoreProperties.java`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/StoreProperties.java#L20).
+Raw statement and RDF-star bulk index writers also check integer ranges on pre-encoded object IDs. They reject invalid IDs because these streams have no original RDF label to store in the dictionary.
+
+An initial run import creates `.lmdb-initial-import-v8.incomplete` for format 8. Startup rejects foreign or conflicting import markers before resetting the interrupted generation. Restart an import from an unsupported writer in a fresh directory using its original input.
+
+Format 7 from milestone builds such as 6.2.0-M2 is unsupported. To move data from an experimental format, export RDF with its original reader and load it into a new store. Editing the version number cannot validate existing IDs and will conflict with the native format check. The format and marker validation is in [`LmdbStoreFormat.java`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStoreFormat.java), with property accessors in [`StoreProperties.java`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/StoreProperties.java#L20).
 
 ## Dictionary records
 

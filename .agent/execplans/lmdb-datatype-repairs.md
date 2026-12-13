@@ -42,9 +42,11 @@ Correct shared datatype errors in RDF4J and keep packed LMDB values typed throug
 - [x] (2026-12-13 22:20Z) Restore clean compilation of aggregate assertions.
 - [x] (2026-12-13 22:25Z) Verify current import and recovery markers.
 - [x] (2026-12-13 22:29Z) Validate pre-encoded bulk numeric object IDs.
-- [ ] [in_progress] Align format reporting and publication evidence.
+- [x] (2026-12-13 22:34Z) Align format reporting and publication evidence.
 
 ## Surprises & Discoveries
+
+The canonical IRI harness accepted a milestone jar and still described formats 2 and 7. The javac constant can disagree with the actual loaded writer. Locally cached 6.2.0-M2, M3 and M4 jars all report 7 and match their cached SHA-1 sidecars. Only M2 was checked against a local release tag. No publication claim is made for the other cached builds.
 
 Both statement index inputs and both RDF-star index inputs accepted IDs for out-of-range integers. These streams bypass literal admission and the evaluator trusts the format 8 range guarantee.
 
@@ -81,6 +83,8 @@ The direct cast range check and malformed-operand tests pass. A second review id
 
 ## Decision Log
 
+- 2026-12-13, Codex. Require the current and historical benchmark jars to report 8 and 6 respectively. Also verify the loaded writer against the compiled version before any output. Keep the isolated historical comparison independent of the current store policy. Retain format 7 only in negative checks and historical guidance.
+
 - 2026-12-13, Codex. Use one primitive range validator for the normal codec and raw bulk objects, selecting biased or ZigZag decoding from the ID. Values.hasValidInlineIntegerRange is public with @InternalUseOnly solely because ValueStore is in the parent package. The format 2 codec is unchanged. The only packCanonicalNumber caller already checks the exact input before packing.
 
 - 2026-12-13, Codex. Derive the incomplete marker from CURRENT_VERSION and refuse any foreign initial import marker before reset. The 6.2.0-M2 tag and cached milestone jar use 7. The supported 6.1.0 release uses 2. No nightly distribution was verified. Do not recover interrupted milestone imports as current ones.
@@ -114,6 +118,8 @@ The direct cast range check and malformed-operand tests pass. A second review id
 - 2026-12-13, Codex. Per user direction bump the current version to 8. Reject 7 through the existing version check. Leave the marker and bulk protocols alone. Keep format 2 readable and writable. Use the existing distinction between inline IDs and dictionary IDs, without consuming another bit.
 
 ## Outcomes & Retrospective
+
+The CLI check failed before the change and passed afterward. See cli-red.log, cli-review.log, milestones.log and packaged-review.log in logs/lmdb-format8-audit-20261213. Both runtime slots and the direct Java harness refused the milestone jar. No benchmark was run. Copyright, formatting, bash syntax and git diff --check passed. A clean compile caught a local-variable collision in the new harness guard, corrected before the successful serial module clean install. Combined verification at runs/20261213T223343.753462Z-core-sail-lmdb passed 233 tests across 18 classes with no failures, errors or skips. The final packaged jar rejected the archived v7 store without changing any of its eight files. Review covered current writers, import reset, metadata, bulk resume, prepared stores, query packing and the supported format 2 read/write/reopen path.
 
 Four bulk rejection assertions failed at 222628 and passed at 222723. Extended boundary and workspace checks passed 77 cases at 222803. Adding explicit format 7 resolver and bulk constructor refusals and inline codec coverage passed 149 at 222902, with zero skips. No query-time validation or storage layout was added.
 
