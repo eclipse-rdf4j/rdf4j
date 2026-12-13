@@ -38,25 +38,10 @@ public class StringCast extends CastFunction {
 					getXsdName() + " cast requires exactly 1 argument, got " + args.length);
 		}
 
-		if (args[0] instanceof Literal literal) {
-			CoreDatatype datatype = literal.getCoreDatatype();
-
-			// we override because unlike most other cast functions, xsd:string should not accept a language-tagged
-			// string literal.
-			if (QueryEvaluationUtility.isSimpleLiteral(literal)) {
-				String lexicalValue = XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel());
-				if (isValidForDatatype(lexicalValue)) {
-					return valueFactory.createLiteral(lexicalValue, getCoreXsdDatatype());
-				}
-			} else if (datatype != null) {
-				if (datatype == getCoreXsdDatatype()) {
-					return literal;
-				}
-			}
-			return convert(valueFactory, literal);
-		} else {
-			return convert(valueFactory, args[0]);
+		if (args[0] instanceof Literal literal && QueryEvaluationUtility.isSimpleLiteral(literal)) {
+			return literal;
 		}
+		return convert(valueFactory, args[0]);
 	}
 
 	@Override
