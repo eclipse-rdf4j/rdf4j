@@ -79,7 +79,7 @@ public class Values {
 		if (datatype == XSD.DATE || datatype == XSD.DATETIME || datatype == XSD.DATETIMESTAMP) {
 			return Dates.packLegacy(literal, datatype);
 		}
-		return packLiteral(literal, false, false);
+		return packUnchecked(literal, datatype, false, false);
 	}
 
 	/** Decodes calendar IDs with the original format 2 reader. Other inline encodings are unchanged. */
@@ -107,7 +107,32 @@ public class Values {
 	 */
 	@Experimental
 	public static long packLiteral(Literal literal, boolean orderedNumericIds, boolean zeroFractionDateTimeIds) {
-		XSD xsdDataType = literal.getCoreDatatype().asXSDDatatypeOrNull();
+		XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
+		long id = packUnchecked(literal, datatype, orderedNumericIds, zeroFractionDateTimeIds);
+		// A matching lexical round trip does not prove the range of a derived integer. Check the already
+		// encoded primitive so admission never parses the literal twice. Format 2 retains its original IDs.
+		return switch (ValueIds.getIdType(id)) {
+		case ValueIds.T_UNSIGNEDBYTE -> (ValueIds.getValue(id) & ~0xffL) == 0 ? id : 0L;
+		case ValueIds.T_UNSIGNEDSHORT -> (Integers.decodeZigZag(ValueIds.getValue(id)) & ~0xffffL) == 0 ? id : 0L;
+		case ValueIds.T_UNSIGNEDINT -> (Integers.decodeZigZag(ValueIds.getValue(id)) & ~0xffff_ffffL) == 0 ? id : 0L;
+		case ValueIds.T_POSITIVE_INTEGER, ValueIds.T_ORD_POSITIVE_INTEGER ->
+			signedInteger(id, orderedNumericIds) > 0 ? id : 0L;
+		case ValueIds.T_NEGATIVE_INTEGER, ValueIds.T_ORD_NEGATIVE_INTEGER ->
+			signedInteger(id, orderedNumericIds) < 0 ? id : 0L;
+		case ValueIds.T_NON_NEGATIVE_INTEGER, ValueIds.T_ORD_NON_NEGATIVE_INTEGER ->
+			signedInteger(id, orderedNumericIds) >= 0 ? id : 0L;
+		case ValueIds.T_NON_POSITIVE_INTEGER, ValueIds.T_ORD_NON_POSITIVE_INTEGER ->
+			signedInteger(id, orderedNumericIds) <= 0 ? id : 0L;
+		default -> id;
+		};
+	}
+
+	private static long signedInteger(long id, boolean ordered) {
+		return ordered ? ValueIds.orderedIntegerValue(id) : Integers.decodeZigZag(ValueIds.getValue(id));
+	}
+
+	private static long packUnchecked(Literal literal, XSD xsdDataType, boolean orderedNumericIds,
+			boolean zeroFractionDateTimeIds) {
 		if (xsdDataType == null) {
 			return 0L;
 		}

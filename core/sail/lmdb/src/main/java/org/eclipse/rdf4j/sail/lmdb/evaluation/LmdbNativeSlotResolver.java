@@ -562,8 +562,8 @@ final class LmdbNativeNumericValue {
 			return floating ? QueryEvaluationUtility.isFloatingPointLexical(lexical)
 					: XMLDatatypeUtil.isValidValue(lexical, type);
 		}
-		// A stored integer can round-trip even if its value is outside a derived datatype's range.
-		return !type.isIntegerDatatype() || LmdbNativeNumericCast.fitsInteger(decimal, type);
+		// Only validated inline numbers and typed results may omit their lexical source.
+		return true;
 	}
 
 	// BigDecimal discards the sign of zero. Only an original exact operand can carry that sign

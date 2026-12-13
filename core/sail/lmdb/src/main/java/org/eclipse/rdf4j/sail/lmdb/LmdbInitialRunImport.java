@@ -52,7 +52,7 @@ import org.slf4j.LoggerFactory;
 final class LmdbInitialRunImport implements Closeable {
 
 	// Older format-6 binaries delete their marker's generation before checking store.properties. They must not
-	// recognize an interrupted format-7 generation as their own, even when the lexical records happen to be simple.
+	// recognize an interrupted current generation as their own, even when the lexical records happen to be simple.
 	static final String MARKER_FILE_NAME = ".lmdb-initial-import-v7.incomplete";
 	static final String LEGACY_MARKER_FILE_NAME = ".lmdb-initial-import.incomplete";
 	static final String RUN_DIRECTORY_NAME = ".lmdb-initial-import-runs";
@@ -373,7 +373,8 @@ final class LmdbInitialRunImport implements Closeable {
 
 	static String markerFileName(LmdbStoreFormat format) {
 		if (format == null || !format.usesCanonicalIriEncoding()) {
-			throw new IllegalArgumentException("Initial import requires canonical LmdbStore format 7");
+			throw new IllegalArgumentException(
+					"Initial import requires canonical LmdbStore format " + LmdbStoreFormat.CURRENT_VERSION);
 		}
 		return MARKER_FILE_NAME;
 	}

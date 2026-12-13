@@ -82,6 +82,7 @@ final class LmdbNativeValueCodec {
 	};
 
 	private final ValueStore valueStore;
+
 	/**
 	 * Direct-mapped decode cache. Each slot holds ONE immutable (id, value) pair behind a single atomic reference: the
 	 * codec is shared by every parallel kernel worker of a query, so readers and writers race freely, and a
@@ -358,8 +359,12 @@ final class LmdbNativeValueCodec {
 		default -> {
 			long integer = inlineInteger(id);
 			if (integer != NO_INLINE_INTEGER) {
-				yield DecodedValue.decimal(BigDecimal.valueOf(integer),
-						Values.coreDatatypeOfInlined(id));
+				CoreDatatype.XSD type = Values.coreDatatypeOfInlined(id);
+				BigDecimal value = BigDecimal.valueOf(integer);
+				// Format 2 allowed out-of-range derived integers. Preserve their spelling for projection
+				// and send them through the same validation as an untrusted lexical operand.
+				yield validInlineInteger(value, type) ? DecodedValue.decimal(value, type)
+						: DecodedValue.decimal(Long.toString(integer), value, type);
 			}
 			if (ValueIds.getIdType(id) == ValueIds.T_UNSIGNEDLONG) {
 				long bits = decodeZigZag(ValueIds.getValue(id));
@@ -417,12 +422,28 @@ final class LmdbNativeValueCodec {
 				return LmdbNativeNumericValue.from(cached.value);
 			}
 		}
-		LmdbNativeNumericValue number = decimal ? LmdbNativeNumericValue.decimal(inlineDecimal(id))
-				: LmdbNativeNumericValue.decimal(BigDecimal.valueOf(integer), Values.coreDatatypeOfInlined(id));
+		LmdbNativeNumericValue number;
+		if (decimal) {
+			number = LmdbNativeNumericValue.decimal(inlineDecimal(id));
+		} else {
+			BigDecimal value = BigDecimal.valueOf(integer);
+			CoreDatatype.XSD type = Values.coreDatatypeOfInlined(id);
+			if (!validInlineInteger(value, type)) {
+				// Never cache an invalid legacy term as a label-free, validated number.
+				return null;
+			}
+			number = LmdbNativeNumericValue.decimal(value, type);
+		}
 		if (index >= 0) {
 			bank.set(index, new CachedNumber(id, number));
 		}
 		return number;
+	}
+
+	private boolean validInlineInteger(BigDecimal value, CoreDatatype.XSD type) {
+		LmdbStoreFormat format = valueStore == null ? null : valueStore.getFormat();
+		return format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION
+				|| LmdbNativeNumericCast.fitsInteger(value, type);
 	}
 
 	// The signed inline payload is narrower than a long, so Long.MIN_VALUE cannot be a valid result.
@@ -1202,7 +1223,7 @@ final class LmdbNativeValueCodec {
 					baseDirection);
 		}
 
-		// Only packed and computed numbers have a recoverable canonical spelling. For dictionary
+		// Only validated packed and computed numbers can omit the original spelling. For dictionary
 		// and supplied terms the original label remains authoritative, even for numerically equal values.
 		static DecodedValue decimal(BigDecimal value, CoreDatatype datatype) {
 			return decimal(null, value, datatype);

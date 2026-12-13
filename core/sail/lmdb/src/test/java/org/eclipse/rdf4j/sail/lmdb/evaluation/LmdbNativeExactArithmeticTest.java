@@ -122,16 +122,29 @@ class LmdbNativeExactArithmeticTest {
 	}
 
 	@Test
+	void certifiedInputsSkipSourceChecksButNarrowingStillChecksTheTarget() {
+		var number = new CountingDecimal("255");
+		var input = LmdbNativeValueCodec.DecodedValue.decimal(number, CoreDatatype.XSD.UNSIGNED_BYTE);
+		assertThat(LmdbNativeNumericValue.from(input).validFunctionOperand()).isTrue();
+		assertThat(LmdbNativeNumericCast.convert(input, CoreDatatype.XSD.DOUBLE).floatingValue()).isEqualTo(255d);
+		assertThat(number.rangeChecks).as("source range probes").isZero();
+		assertThat(LmdbNativeNumericCast.convert(input, CoreDatatype.XSD.BYTE).error()).isTrue();
+		assertThat(number.rangeChecks).as("target range probes").isOne();
+	}
+
+	@Test
 	void packedIntegersStillRequireValidSourceFacets() {
-		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
 		var codec = new LmdbNativeValueCodec(null, 0);
 		var compiler = new LmdbNativeScalarExpressionCompiler(null, codec, name -> 0);
 		for (var input : List.of(VF.createLiteral("1", XSD.NEGATIVE_INTEGER),
 				VF.createLiteral("256", XSD.UNSIGNED_BYTE), VF.createLiteral("0", XSD.POSITIVE_INTEGER))) {
-			long id = format.tryInline(input);
-			assertThat(id).as("%s can round-trip through the encoder", input)
-					.isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+			long id = Values.packLegacyLiteral(input);
+			assertThat(id).as("%s can round-trip through the legacy encoder", input).isNotZero();
 			assertThat(LmdbNativeValueCodec.toValue(codec.decode(id))).isEqualTo(input);
+			var cached = new LmdbNativeValueCodec(null);
+			assertThat(cached.inlineExactNumber(id, 0)).isNull();
+			assertThat(LmdbNativeValueCodec.toValue(cached.decode(id))).isEqualTo(input);
+			assertThat(cached.inlineExactNumber(id, 0).validFunctionOperand()).isFalse();
 			for (var type : List.of(input.getDatatype(), XSD.BOOLEAN, XSD.INTEGER, XSD.DOUBLE)) {
 				var cast = compiler.compileValue(new FunctionCall(type.stringValue(), Var.of("v")));
 				assertThat(cast.evaluator.eval(slot -> id).error()).as("%s cast to %s", input, type).isTrue();
@@ -247,9 +260,16 @@ class LmdbNativeExactArithmeticTest {
 	private static final class CountingDecimal extends BigDecimal {
 		private static final long serialVersionUID = 1L;
 		int conversions;
+		int rangeChecks;
 
 		CountingDecimal(String value) {
 			super(value);
+		}
+
+		@Override
+		public int precision() {
+			rangeChecks++;
+			return super.precision();
 		}
 
 		@Override

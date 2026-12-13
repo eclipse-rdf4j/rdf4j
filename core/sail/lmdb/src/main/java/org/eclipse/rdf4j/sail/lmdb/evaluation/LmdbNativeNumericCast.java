@@ -42,7 +42,7 @@ final class LmdbNativeNumericCast {
 			return null;
 		}
 		XSD source = input.coreDatatype().asXSDDatatypeOrNull();
-		if (source == null || source.isIntegerDatatype() && !fitsInteger(input.decimalValue(), source)) {
+		if (source == null) {
 			return DecodedValue.ERROR;
 		}
 		if (source == target) {

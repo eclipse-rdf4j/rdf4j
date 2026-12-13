@@ -58,7 +58,7 @@ class VersionedBulkWorkspaceFormatTest {
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {
 			Properties persisted = BulkLoadWorkspace.inspect(BulkLoadWorkspace.controlDirectory(target));
 			assertThat(persisted.getProperty("version")).isEqualTo("3");
-			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("7");
+			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("8");
 		}
 	}
 
@@ -83,7 +83,7 @@ class VersionedBulkWorkspaceFormatTest {
 		assumeTrue(originalClasspath != null && !originalClasspath.isBlank(),
 				"Run the pinned-binary compatibility script");
 		Path target = temporaryDirectory.resolve("old-binary-partial");
-		runChild(System.getProperty("java.class.path"), FormatSevenPartialWriter.class.getName(), target, 23,
+		runChild(System.getProperty("java.class.path"), CurrentFormatPartialWriter.class.getName(), target, 23,
 				temporaryDirectory.resolve("current-writer.log"));
 		assertThat(Files.exists(target.resolve(LmdbBulkLoadGeneration.MANIFEST_FILE_NAME))).isFalse();
 		// The child has exited and released its OS lock. Remove only that empty coordination file before taking
@@ -111,7 +111,7 @@ class VersionedBulkWorkspaceFormatTest {
 						RDFFormat.NTRIPLES);
 
 		assertThat(result.storedStatements()).isEqualTo(1);
-		assertThat(storeProperties(target).getProperty("version")).isEqualTo("7");
+		assertThat(storeProperties(target).getProperty("version")).isEqualTo("8");
 		assertThat(Files.exists(BulkLoadWorkspace.controlDirectory(target))).isFalse();
 		SailRepository repository = new SailRepository(new LmdbStore(target.toFile(), config()));
 		repository.init();
@@ -122,7 +122,7 @@ class VersionedBulkWorkspaceFormatTest {
 		} finally {
 			repository.shutDown();
 		}
-		assertThat(storeProperties(target).getProperty("version")).isEqualTo("7");
+		assertThat(storeProperties(target).getProperty("version")).isEqualTo("8");
 	}
 
 	@ParameterizedTest
@@ -194,7 +194,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "2", "8", "-1", "garbage", "", "+7", "07" })
+	@ValueSource(strings = { "2", "7", "9", "-1", "garbage", "", "+8", "08" })
 	void unknownOrMalformedWorkspaceFormatIsRejectedBeforeRecoveryChangesFiles(String version) throws Exception {
 		Path target = temporaryDirectory.resolve("unknown");
 		interruptAfter(target, BulkLoadPhase.BUILD_NATIVE_RUNS);
@@ -211,7 +211,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "3,missing", "2,7" })
+	@CsvSource({ "3,missing", "2,8" })
 	void workspaceSchemaAndFormatMustAgree(String schemaVersion, String encodedFormat) throws Exception {
 		Path target = temporaryDirectory.resolve("inconsistent-state");
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {
@@ -247,7 +247,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "6", "8", "broken" })
+	@ValueSource(strings = { "6", "7", "9", "broken" })
 	void unsupportedNativeFormatIsPreservedInsteadOfBeingDiscardedDuringRecovery(String version) throws Exception {
 		Path target = temporaryDirectory.resolve("unknown-native");
 		interruptPublication(target, LmdbBulkLoadGeneration.PublicationStage.MANIFEST_DURABLE);
@@ -408,8 +408,8 @@ class VersionedBulkWorkspaceFormatTest {
 		}
 	}
 
-	/** Leaves the real current publication marker around native format-7 files, without a publication manifest. */
-	public static final class FormatSevenPartialWriter {
+	/** Leaves the current publication marker around native files without a publication manifest. */
+	public static final class CurrentFormatPartialWriter {
 		public static void main(String[] args) throws Exception {
 			try (LmdbBulkLoadGeneration generation = LmdbBulkLoadGeneration.create(Path.of(args[0]))) {
 				SailRepository repository = new SailRepository(
