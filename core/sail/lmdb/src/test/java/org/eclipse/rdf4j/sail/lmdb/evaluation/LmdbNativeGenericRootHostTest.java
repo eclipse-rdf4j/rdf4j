@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -461,6 +462,50 @@ public class LmdbNativeGenericRootHostTest {
 			var context = new QueryEvaluationContext.Minimal(fixed, null);
 			var step = prepareHostedNow(strategy, context, decorated);
 
+			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
+			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void retainedHostedNowUsesCallerFactoryOncePerExecution(boolean decorated) {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var calls = new AtomicInteger();
+			var clock = new SimpleValueFactory() {
+				@Override
+				public Literal createLiteral(Date date) {
+					return createLiteral("2008-01-03T00:00:0" + calls.incrementAndGet() + "Z", XSD.DATETIME);
+				}
+			};
+			var context = new QueryEvaluationContext.Minimal(null, clock);
+			assertThat(context.getNow().getLabel()).isEqualTo("2008-01-03T00:00:01Z");
+			var step = prepareHostedNow(strategy, context, decorated);
+			assertThat(calls.get()).isOne();
+			assertThat(evaluateHostedNow(step).stringValue()).isEqualTo("2008-01-03T00:00:02Z");
+			assertThat(evaluateHostedNow(step).stringValue()).isEqualTo("2008-01-03T00:00:03Z");
+			assertThat(calls.get()).isEqualTo(3);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void retainedHostedNowRespectsOverriddenClock(boolean decorated) {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var fixed = values.createLiteral("2001-02-03T04:05:06Z", XSD.DATETIME);
+			var context = new QueryEvaluationContext.Minimal(null) {
+				@Override
+				public Literal getNow() {
+					return fixed;
+				}
+			};
+			var step = prepareHostedNow(strategy, context, decorated);
 			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
 			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
 		}

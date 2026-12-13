@@ -35,11 +35,19 @@ class QueryEvaluationContextAllocationScopeTest {
 			Function<QueryEvaluationContext, QueryEvaluationContext> wrap) {
 		var fixed = SimpleValueFactory.getInstance().createLiteral("2001-02-03T04:05:06Z", XSD.DATETIME);
 		var supplied = wrap.apply(new QueryEvaluationContext.Minimal(fixed, null));
-		assertThat(QueryEvaluationContext.getSuppliedNow(supplied)).as(name).isSameAs(fixed);
+		assertThat(QueryEvaluationContext.getNowForNewExecution(supplied)).as(name).isSameAs(fixed);
 
 		var automatic = wrap.apply(new QueryEvaluationContext.Minimal(null));
-		assertThat(automatic.getNow()).isNotNull();
-		assertThat(QueryEvaluationContext.getSuppliedNow(automatic)).as(name).isNull();
+		var cached = automatic.getNow();
+		assertThat(cached).isNotNull();
+		assertThat(QueryEvaluationContext.getNowForNewExecution(automatic)).as(name).isNotNull().isNotSameAs(cached);
+		assertThat(automatic.getNow()).as(name).isSameAs(cached);
+
+		var inherited = wrap.apply(new QueryEvaluationContext.Minimal(null) {
+		});
+		var previous = inherited.getNow();
+		assertThat(QueryEvaluationContext.getNowForNewExecution(inherited)).as(name).isNotSameAs(previous);
+		assertThat(inherited.getNow()).as(name).isSameAs(previous);
 	}
 
 	@ParameterizedTest(name = "{0}")

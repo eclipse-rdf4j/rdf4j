@@ -51,6 +51,7 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	/** Mutable query state is shared independently of each subtree's immutable structural context. */
 	private static final class QueryScope {
 		final QueryEvaluationContext values;
+		final QueryEvaluationContext clock;
 		LmdbNativeQueryMemoryScope memory;
 		Consumer<Value> registrar;
 		Function<Value, Value> capturer;
@@ -58,9 +59,10 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 		boolean nowRegistered;
 
 		QueryScope(QueryEvaluationContext structural, Function<Value, Value> capturer) {
+			clock = structural;
 			// Every outer evaluation owns fresh allocation state; only nested structural views share it.
 			try (var ignored = structural.getBlankNodeAllocationScope().newEvaluationScope().activate()) {
-				values = new QueryEvaluationContext.Minimal(QueryEvaluationContext.getSuppliedNow(structural), null);
+				values = new QueryEvaluationContext.Minimal(null);
 			}
 			this.capturer = capturer;
 		}
@@ -114,7 +116,7 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	public Literal getNow() {
 		synchronized (queryScope) {
 			if (queryScope.now == null) {
-				queryScope.now = queryScope.values.getNow();
+				queryScope.now = QueryEvaluationContext.getNowForNewExecution(queryScope.clock);
 				if (queryScope.capturer != null) {
 					queryScope.now = (Literal) queryScope.values.captureConstant(queryScope.now, queryScope.capturer);
 				}
