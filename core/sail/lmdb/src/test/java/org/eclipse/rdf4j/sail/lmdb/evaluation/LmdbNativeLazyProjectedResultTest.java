@@ -160,6 +160,59 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
+	void orderedProjectionReusesBoundedDictionaryWork() {
+		String query = "SELECT ?s ?o WHERE { ?s <" + EX + "type> ?o }";
+		List<String> ordinary = new ArrayList<>();
+		List<BindingSet> detached = new ArrayList<>();
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(EX, "type");
+			var type = vf.createIRI("urn:shared:type");
+			connection.begin();
+			for (int i = 0; i < 2048; i++) {
+				connection.add(vf.createIRI(i % 2 == 0 ? EX : "urn:other:", "row-" + i), predicate, type);
+			}
+			connection.commit();
+			var prepared = connection.prepareTupleQuery(query);
+			try (var rows = prepared.evaluate()) {
+				while (rows.hasNext()) {
+					var row = rows.next();
+					ordinary.add(row.getValue("s").stringValue());
+					assertThat(row.getValue("o")).isEqualTo(type);
+				}
+			}
+			NativeProjectedBindingSet.MATERIALIZED_VALUES.set(0);
+			try (var rows = prepared.evaluate()) {
+				((Utf8BindingSet.Source) rows).enableUtf8Results();
+				Utf8BindingSet.Term previous = null;
+				int reused = 0;
+				while (rows.hasNext()) {
+					var row = (Utf8BindingSet) rows.next();
+					var terms = row.utf8Terms();
+					assertThat(terms).isNotNull();
+					assertThat(new String(terms[0].lexical(), StandardCharsets.UTF_8))
+							.isEqualTo(ordinary.get(detached.size()));
+					assertThat(new String(terms[1].lexical(), StandardCharsets.UTF_8)).isEqualTo(type.stringValue());
+					if (previous == terms[1]) {
+						reused++;
+					}
+					previous = terms[1];
+					detached.add(row);
+				}
+				// A colliding subject may evict the object. Cross-pull reuse must still be observable.
+				assertThat(reused).isGreaterThan(MAX_READ_AHEAD);
+			}
+			assertThat(NativeProjectedBindingSet.MATERIALIZED_VALUES.get()).isZero();
+			connection.clear();
+		}
+		assertThat(detached).hasSize(2048);
+		for (int i = 0; i < detached.size(); i++) {
+			assertThat(detached.get(i).getValue("s").stringValue()).isEqualTo(ordinary.get(i));
+			assertThat(detached.get(i).getValue("o").stringValue()).isEqualTo("urn:shared:type");
+		}
+	}
+
+	@Test
 	void repeatedDictionaryIdsShareOnlyWithinTheOptedInResult() {
 		String sparql = "SELECT ?s ?o WHERE { ?s <" + EX + "same> ?o }";
 		BindingSet detached;

@@ -176,6 +176,18 @@ final class LmdbFilterComposition {
 						.extracting(row -> row.getValue("s").stringValue())
 						.containsExactly("urn:s5", "urn:s6");
 
+		String cast = "<" + XSD.INTEGER + ">(STRSTARTS(?label, 'R'))";
+		assertThat(parity(connection, "SELECT (SUM(" + cast + ") AS ?n) WHERE { " + CATEGORY + "}", false))
+				.singleElement()
+				.satisfies(row -> assertThat(row.getValue("n")).isEqualTo(vf.createLiteral("3", XSD.INTEGER)));
+		assertThat(parity(connection, "SELECT (MIN(?label) AS ?lo) (MAX(?label) AS ?hi) WHERE { " + CATEGORY
+				+ "FILTER(DATATYPE(?label) = <" + XSD.STRING + ">) }", false)).singleElement().satisfies(row -> {
+					assertThat(row.getValue("lo")).isEqualTo(vf.createLiteral("Energy services"));
+					assertThat(row.getValue("hi")).isEqualTo(vf.createLiteral("Renewable ENERGY companies"));
+				});
+		assertThat(parity(connection, "SELECT ?s ?label ?n WHERE { " + CATEGORY + "BIND(" + cast
+				+ " AS ?n) FILTER(?n >= 0) } ORDER BY ?s", true)).hasSize(6);
+
 		String inner = "?s <urn:category> ?v . FILTER(CONTAINS(LCASE(?v), \"energy\")) ";
 		String outer = "SELECT ?s ?label ?v WHERE { " + CATEGORY;
 		for (String query : List.of(
@@ -245,6 +257,10 @@ final class LmdbFilterComposition {
 		checkRoutes(connection, "SELECT ?s (CONCAT(STR(?label), '!') AS ?text)" + repeated,
 				List.of("irKernel", "irKernelInterpreted", "irKernelParallel", "irKernelParallelInterpreted"));
 		checkRoutes(connection, "SELECT (COUNT(*) AS ?n)" + repeated,
+				List.of("irAggregate", "irAggregateInterpreted", "irAggregateParallel",
+						"irAggregateParallelInterpreted"));
+		checkRoutes(connection, "SELECT (SUM(<" + XSD.INTEGER + ">(STRSTARTS(?label, 'Clean'))) AS ?n)"
+				+ " (MIN(?label) AS ?lo) (MAX(?label) AS ?hi) (COUNT(*) AS ?all) WHERE { ?s <urn:name> ?label }",
 				List.of("irAggregate", "irAggregateInterpreted", "irAggregateParallel",
 						"irAggregateParallelInterpreted"));
 		String wildcard = " WHERE { ?s <urn:member> <urn:group> . ?s ?p ?label . FILTER(" + ENERGY + ") }";

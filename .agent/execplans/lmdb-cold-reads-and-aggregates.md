@@ -30,6 +30,8 @@ Use the existing LMDB read and query paths. Preserve indexes, file formats, impo
 
 ## Surprises & Discoveries
 
+The projection control observes the same detached object term across pulls despite some evictions by colliding subjects. The dataset can be cleared and all returned rows still resolve in order.
+
 The mixed test's mock did not implement the two-argument lazy lookup used for typed comparisons. Correcting that fixture exposed a separate risk on a missing datatype reference. The decoder can retain literal bytes even when the datatype is unavailable. Converting that partial value to a string would bypass the source's missing-record semantics. Also, the warmed covered filter and the callback alone each allocated 144 bytes per lookup. The exact JFR recording attributes 72 to token access, 40 to the expiring record, 16 to the snapshot lease and 16 to the anonymous adapter.
 
 A Boolean cast can change the computed-copy flag. Q77 still fails the independent count-only adjacency rule, bare-pattern prefix rule, distinct-count intersection rule and multi-join type-matrix rule. IR generated code needs no new operation. Both ordinary and weighted updates already dispatch to the same hook.
@@ -60,6 +62,8 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 
 ## Decision Log
 
+2026-12-13 17:30Z, Codex. Keep the writer and projection production paths untouched while isolating their costs. Use the HTTP controls to decide whether an additional experiment is justified.
+
 2026-12-13 17:27Z, Codex. Compare candidate ASCII directly against the incumbent's UTF-16 code units only after proving store and record eligibility. Decode other text in the same callback. Retain only the existing winner ID and codec cache. Loan the existing bounded array for compressed comparisons, isolating reentrant reads until the loan ends. Resolve incomplete datatype metadata through the normal source. As an M1b follow-up, isolate the measured overlay adapter and keep expiration and lease ownership unchanged.
 
 2026-12-13 17:18Z, Codex. Prove the producer after IR rewriting and follow direct aliases and nullable-input normalization only. Bind zero and one again from each worker source. Use the existing numeric memory reservation for the per-group total and the exact literal path for promoted results. Keep the original general integer-cast classification.
@@ -87,6 +91,8 @@ Decision 2026-12-13, Codex. Keep M1 as the integration step while separate worke
 2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
 
 ## Outcomes & Retrospective
+
+At 17:29Z, 293 tests across 17 focused class selections passed, with no failures, errors or skips. Exact commands and report paths are in pre-overlay-tests.json. These include all nine IR matrix tests, nine filter composition tests, 31 projection tests and 41 JSON tests. The worker-overlay follow-up will repeat its affected selectors on the final source.
 
 The Boolean class at 171948 passed all four tests. The 172012 IR selector returned integer 144 with an 80-row repeated label on each forced route. The MIN work selector passed at 171845 and again at 172303. The malformed-reference guard was red at 172041 and green at 172131. The unfiltered extrema matrix passed at 172236, and all 13 raw, compressed, allocation, cancellation and fallback tests passed at 172650. Aggregate parallelism, memory and term identity passed 36, 39 and 10 tests. See allocation-overlay/profile/{exact,tlab} for 1,022 covered reads and the independent TLAB-enabled recording.
 
@@ -180,6 +186,10 @@ Use the measured allocation sites to choose a change. The initial result support
 The source contains a capturing transaction lambda in `WorkerDictionaryReader.read`, a `LiteralHeader` record in `readLiteralHeader`, and an adapter and lease on covered overlay lookups. The JVM can eliminate some temporary objects. A source allocation site alone is insufficient evidence. If the retained raw path already measures zero within a lease, preserve it and lock in the result. If a carrier survives, move only that state into the existing worker-owned reader or bound callback. Keep the shared checked header parser, let it deliver primitive fields to the active callback if needed, clear transient references in finally and retain the independent nested-read path. If transaction dispatch allocates, use a worker-owned reusable operation with the existing borrowed-context save and restore. Never store pending arguments in a shared plan or let nested reads overwrite them. Never retain a cursor, stack or mapping beyond its current owner. Reuse the existing `ValueDataReader` interface where possible and keep generated code free of raw pointers.
 
 Prove the normal raw path with the overlay disabled and then measure a known covered overlay separately. Require a single visit, correct raw-read accounting, valid UTF-8, exact language and direction handling and no materialization for eligible hits and misses. Preserve reentrancy, store ownership, locale fallback, nested Boolean error semantics, cancellation and deadlines. Do not promise zero allocation for decoded fallbacks, compressed leases, a complete worker lifetime, or a projected result. Measure both interpreted and generated serial and parallel consumers. Any allocation eliminated here affects CPU and garbage collection. It cannot remove the required cold pages.
+
+### M1c. Reuse the covered overlay callback adapter
+
+A second experiment in M1b measured the anonymous adapter in ValueStore.readData allocating on every covered read. Exercise a real paired worker with nested calls, a covered null result, an exception, a missed lookup and expired records. Reuse only the adapter within a synchronous worker lookup. Keep ordinary and nested lookups independent. Clear the function and its return value on every exit. Do not reuse records that have escaped their callbacks or change when a snapshot lease expires. Use the same callback, direct match and complete filter allocation probe before and after, including seven trials of 1,022 reads. Repeat the original raw controls. The DBLP fixture has no overlay and cannot establish any speed benefit for this change.
 
 ### M2. Avoid per-row integer term resolution for Boolean inputs
 
@@ -336,3 +346,5 @@ Revision 2026-12-13 17:15Z, Codex. Verified the two scheduling and raw allocatio
 Revision 2026-12-13 17:18Z, Codex. Recorded Boolean work and exact arithmetic, with route checks in the integration gate.
 
 Revision 2026-12-13 17:27Z, Codex. Verified both extrema kernels and added a measured overlay callback follow-up before M4.
+
+Revision 2026-12-13 17:30Z, Codex. Recorded the integrated pre-overlay checks for projections, JSON and kernel parity.
