@@ -293,9 +293,12 @@ python3 scripts/run-adjacency-observability-comparison.py \
 
 Substitute checkout-local paths on another machine and record its actual platform, JDK and limits. The driver compiles
 the identical common source into separate baseline/current harness directories, records source hashes and exact
-commands, and writes one result/log per arm plus a JFR file for recording arms. Reusing an output directory with
-different settings is rejected. Completed result files can be reused only under the same settings; failed logs are
-preserved. A timeout, output mismatch, gate mismatch or sub-thirty-second construction prevents completed acceptance.
+commands, and writes one result/log per arm plus a JFR file for recording arms. For new runs, the driver fingerprints
+the ordered classpaths, including the compiled harness, classes, resources and jars. It expands wildcard JAR entries in
+sorted order before compiling and launching. Keep these files and each arm's `-evidence.json` in place for resumption
+and the disabled follow-up. The driver verifies the settings, classpath fingerprints, commands and raw results before
+launching any missing arms. Start a new directory for older runs without fingerprints. Failed logs are preserved. A timeout,
+output mismatch, gate mismatch or sub-thirty-second construction prevents completed acceptance.
 
 ## Initial 35-run acceptance results
 

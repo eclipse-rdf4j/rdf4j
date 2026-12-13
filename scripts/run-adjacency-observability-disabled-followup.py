@@ -119,13 +119,16 @@ def main():
     reference = indexed[(1, CONTROL)]
     parity = tuple(reference[key] for key in PARITY_FIELDS)
     initial_pairs = [{} for _ in range(5)]
+    settings_hash = digest(settings_path)
     original_hashes = {}
     templates = {}
     for block in range(1, 6):
         for arm in helper.ARMS:
             stem = f"round-{block:02d}-{arm}"
             result_path = initial / (stem + ".json")
+            helper.check_evidence(result_path, settings_hash)
             result = read_json(result_path)
+            helper.validate_identity(arm, result, settings)
             require(indexed[(block, arm)] == {"round": block, "arm": arm, **result},
                     f"{stem}: original raw result and completed summary differ")
             validate_result(helper, arm, result, parity, stem)
@@ -140,10 +143,15 @@ def main():
                     templates[arm] = command
                 require(normalized == with_output(templates[arm], "<output>"),
                         f"{stem}: original paired command settings differ")
+    os.chdir(repository)
     for arm, command in templates.items():
         require(command[command.index("--mode") + 1] == "disabled"
                 and command[command.index("--warmup") + 1] == "1", f"{arm}: unexpected mode or warmup")
-        classes = Path(command[command.index("-cp") + 1].split(os.pathsep)[0])
+        classpath = command[command.index("-cp") + 1]
+        version = helper.ARMS[arm][0]
+        require(helper.classpath_digest(classpath) == settings["classpathSha256"][version],
+                f"{arm}: original classpath changed")
+        classes = Path(classpath.split(os.pathsep)[0])
         expected_classes = initial / ("harness-baseline" if arm == CONTROL else "harness-current")
         require(classes.resolve() == expected_classes and classes.is_dir(), f"{arm}: original harness classes missing")
 
@@ -157,31 +165,22 @@ def main():
             "stoppingRule": "Exactly five additional pairs; no exclusions or further follow-up scheduled."}
     output.mkdir(parents=True, exist_ok=True)
     plan_path = output / "followup-settings.json"
-    require(not plan_path.exists() or read_json(plan_path) == plan,
-            "follow-up output already contains different settings or original evidence")
-    helper.save(plan_path, plan)
-    os.chdir(repository)
-    followup_pairs = []
+    if plan_path.exists():
+        require(read_json(plan_path) == plan, "follow-up output already contains different settings or original evidence")
+    else:
+        require(not any(output.glob("pair-*.json")), "missing original follow-up settings")
+        helper.save(plan_path, plan)
+    jobs = []
     for block, order in enumerate(ORDER, 1):
-        pair = {}
         for arm in order:
             stem = f"pair-{block:02d}-{arm}"
             result_path = output / (stem + ".json")
-            log_path = output / (stem + ".log")
-            command_path = output / (stem + "-command.json")
-            command = with_output(templates[arm], result_path)
-            require(not command_path.exists() or read_json(command_path) == command,
-                    f"{stem}: saved command differs")
-            helper.save(command_path, command)
-            if not result_path.exists():
-                require(not log_path.exists(), f"{stem}: an incomplete prior attempt is preserved; no automatic retry")
-                print("BEGIN", stem, flush=True)
-                helper.run_arm(command, log_path, TIMEOUT_SECONDS)
-            result = read_json(result_path)
-            validate_result(helper, arm, result, parity, stem)
-            pair[arm] = result
-            print("END", stem, f"{result['elapsedNanos'] / 1e9:.3f}s", result["canonicalOutputSha256"], flush=True)
-        followup_pairs.append(pair)
+            jobs.append((block, arm, result_path, with_output(templates[arm], result_path)))
+    followup_pairs = [{} for _ in ORDER]
+    for block, arm, stem, result in helper.run_series(jobs, settings, plan_path, TIMEOUT_SECONDS, retry=False):
+        validate_result(helper, arm, result, parity, stem)
+        followup_pairs[block - 1][arm] = result
+        print("END", stem, f"{result['elapsedNanos'] / 1e9:.3f}s", result["canonicalOutputSha256"], flush=True)
 
     report = {"schemaVersion": 1, "complete": True, "initialOutput": str(initial), "output": str(output),
               "settingsSha256": digest(plan_path), "initialPairs": initial_pairs, "followupPairs": followup_pairs,

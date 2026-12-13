@@ -73,7 +73,91 @@ def save(path, value):
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    checksum = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def read_classpath(path):
+    # JVM wildcard expansion order is unspecified. Compile, launch and record the same explicit order.
+    entries = []
+    for entry in path.read_text().strip().split(os.pathsep):
+        if Path(entry).name == "*":
+            entries.extend(sorted(str(p) for p in Path(entry).parent.iterdir()
+                                  if p.is_file() and p.suffix.lower() == ".jar"))
+        else:
+            entries.append(entry)
+    return os.pathsep.join(entries)
+
+
+def classpath_digest(classpath):
+    """Bind the launch order, harness, dependency jars and loose classes/resources to the saved run."""
+    checksum = hashlib.sha256()
+    for entry in classpath.split(os.pathsep):
+        path = Path(entry)
+        checksum.update(json.dumps(["entry", entry]).encode())
+        files = (p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+        for file in sorted(files):
+            checksum.update(json.dumps([str(file), digest(file)]).encode())
+    return checksum.hexdigest()
+
+
+def evidence(result_path, plan_hash):
+    command_path = result_path.with_name(result_path.stem + "-command.json")
+    return {"settingsSha256": plan_hash, "commandSha256": digest(command_path), "resultSha256": digest(result_path)}
+
+
+def check_evidence(result_path, plan_hash):
+    path = result_path.with_name(result_path.stem + "-evidence.json")
+    if not path.exists() or json.loads(path.read_text()) != evidence(result_path, plan_hash):
+        raise RuntimeError(f"{result_path}: missing or inconsistent evidence for the original run")
+
+
+def run_series(jobs, settings, plan, timeout, *, retry):
+    # Check the entire saved series before launching a missing arm or writing any new command.
+    plan_hash = digest(plan)
+    cached = {}
+    for _, arm, path, command in jobs:
+        saved = path.with_name(path.stem + "-command.json")
+        if saved.exists() and json.loads(saved.read_text()) != command:
+            raise RuntimeError(f"{saved}: saved command differs")
+        if path.exists():
+            if not saved.exists():
+                raise RuntimeError(f"{path}: missing original command")
+            check_evidence(path, plan_hash)
+            cached[path] = json.loads(path.read_text())
+            validate_identity(arm, cached[path], settings)
+        elif not retry and path.with_suffix(".log").exists():
+            raise RuntimeError(f"{path}: an incomplete prior attempt is preserved; no automatic retry")
+
+    for block, arm, path, command in jobs:
+        if path in cached:
+            result = cached[path]
+        else:
+            saved = path.with_name(path.stem + "-command.json")
+            if not saved.exists():
+                save(saved, command)
+            print("BEGIN", path.stem, flush=True)
+            run_arm(command, path.with_suffix(".log"), timeout)
+            result = json.loads(path.read_text())
+            validate_identity(arm, result, settings)
+            save(path.with_name(path.stem + "-evidence.json"), evidence(path, plan_hash))
+        yield block, arm, path.stem, result
+
+
+def validate_identity(arm, result, settings):
+    version, mode = ARMS[arm]
+    expected = {"implementation": "original-api" if version == "baseline" else "observed-api",
+                "mode": mode, "revision": settings[version + "_revision"],
+                "statements": settings["statements"], "indexes": settings["indexes"].replace("_", ","),
+                "projection": "ALL_PLANES" if settings["projection"] == "all" else settings["projection"].upper(),
+                "distribution": settings["distribution"], "workersConfigured": settings["workers"],
+                "warmupBuilds": settings["warmupBuildsPerArm"]}
+    for key, value in expected.items():
+        if result.get(key) != value:
+            raise RuntimeError(f"{arm}: result differs from comparison settings for {key}")
 
 
 def run_arm(command, log_path, timeout):
@@ -178,11 +262,11 @@ def main():
     repository = Path(__file__).resolve().parents[1]
     source = repository / "core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb"
     args.output.mkdir(parents=True, exist_ok=True)
-    classpaths = {"baseline": args.baseline_classpath_file.read_text().strip(),
-                  "current": args.current_classpath_file.read_text().strip()}
+    classpaths = {"baseline": read_classpath(args.baseline_classpath_file),
+                  "current": read_classpath(args.current_classpath_file)}
     manifest = args.fixture / "observability-fixture.properties"
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
-    settings.update({"schemaVersion": 1, "kernel": platform.platform(),
+    settings.update({"schemaVersion": 2, "kernel": platform.platform(),
                      "fixtureManifest": manifest.read_text(), "fixtureManifestSha256": digest(manifest),
                      "harnessSourceSha256": digest(source / "LmdbAdjacencyObservabilityBenchmark.java"),
                      "adapterSourceSha256": digest(source / "LmdbAdjacencyObservedBuildBenchmark.java"),
@@ -197,20 +281,25 @@ def main():
                      "allocationMeaning": "ThreadMXBean current and JVM total thread-allocated byte deltas",
                      "order": [ordered_arms(index) for index in range(args.rounds)]})
     plan = args.output / "comparison-settings.json"
-    if plan.exists() and json.loads(plan.read_text()) != settings:
-        raise RuntimeError("output already contains different comparison settings; choose another output directory")
-    save(plan, settings)
+    if not plan.exists() and any(args.output.glob("round-*.json")):
+        raise RuntimeError("missing original comparison settings; choose another output directory")
     for version in ("baseline", "current"):
         classes = args.output / ("harness-" + version)
-        classes.mkdir(exist_ok=True)
-        files = [str(source / "LmdbAdjacencyObservabilityBenchmark.java")]
-        if version == "current":
-            files.append(str(source / "LmdbAdjacencyObservedBuildBenchmark.java"))
-        subprocess.run([str(args.java.with_name("javac")), "-cp", classpaths[version], "-d", str(classes), *files],
-                       check=True, timeout=120)
+        if not plan.exists():
+            classes.mkdir(exist_ok=True)
+            files = [str(source / "LmdbAdjacencyObservabilityBenchmark.java")]
+            if version == "current":
+                files.append(str(source / "LmdbAdjacencyObservedBuildBenchmark.java"))
+            subprocess.run([str(args.java.with_name("javac")), "-cp", classpaths[version], "-d", str(classes), *files],
+                           check=True, timeout=120)
         classpaths[version] = str(classes) + os.pathsep + classpaths[version]
-    results = {}
-    parity = None
+    settings["classpathSha256"] = {key: classpath_digest(value) for key, value in classpaths.items()}
+    if plan.exists():
+        if json.loads(plan.read_text()) != settings:
+            raise RuntimeError("comparison settings or classpath changed; choose another output directory")
+    else:
+        save(plan, settings)
+    jobs = []
     for block in range(args.rounds):
         for arm in ordered_arms(block):
             version, mode = ARMS[arm]
@@ -227,25 +316,23 @@ def main():
                        "--output", str(result_path)]
             if mode in ("control", "sample", "pressure", "all"):
                 command.extend(["--recording", str(args.output / (stem + ".jfr"))])
-            save(args.output / (stem + "-command.json"), command)
-            if not result_path.exists():
-                print("BEGIN", stem, flush=True)
-                run_arm(command, args.output / (stem + ".log"), args.timeout_seconds)
-            result = json.loads(result_path.read_text())
-            actual = tuple(result[key] for key in ("inputSha256", "canonicalOutputSha256", "canonicalHashVersion",
-                                                   "finalAccountBytes", "pages", "shards", "nativeBytes",
-                                                   "modeledJavaBytes", "readersPinned", "readersAdmitted",
-                                                   "plannedRanges", "completedRanges", "buildSourceVisits"))
-            if parity is None:
-                parity = actual
-            if actual != parity or result["releasedAccountBytes"] != 0:
-                raise RuntimeError(f"{stem}: output, physical construction or cleanup differs")
-            validate_event_gates(arm, result)
-            results[(block, arm)] = result
-            print("END", stem, f"{result['elapsedNanos'] / 1e9:.3f}s",
-                  result["canonicalOutputSha256"], flush=True)
-            if result["elapsedNanos"] < args.minimum_seconds * 1e9:
-                raise RuntimeError(f"{stem}: timed construction is below {args.minimum_seconds}s; scale fixture")
+            jobs.append((block, arm, result_path, command))
+    results = {}
+    parity = None
+    for block, arm, stem, result in run_series(jobs, settings, plan, args.timeout_seconds, retry=True):
+        actual = tuple(result[key] for key in ("inputSha256", "canonicalOutputSha256", "canonicalHashVersion",
+                                               "finalAccountBytes", "pages", "shards", "nativeBytes",
+                                               "modeledJavaBytes", "readersPinned", "readersAdmitted",
+                                               "plannedRanges", "completedRanges", "buildSourceVisits"))
+        if parity is None:
+            parity = actual
+        if actual != parity or result["releasedAccountBytes"] != 0:
+            raise RuntimeError(f"{stem}: output, physical construction or cleanup differs")
+        validate_event_gates(arm, result)
+        results[(block, arm)] = result
+        print("END", stem, f"{result['elapsedNanos'] / 1e9:.3f}s", result["canonicalOutputSha256"], flush=True)
+        if result["elapsedNanos"] < args.minimum_seconds * 1e9:
+            raise RuntimeError(f"{stem}: timed construction is below {args.minimum_seconds}s; scale fixture")
     minimum_elapsed = min(result["elapsedNanos"] for result in results.values()) / 1e9
     report = {"complete": True, "allTimedArmsAtLeastSeconds": args.minimum_seconds,
               "minimumObservedElapsedSeconds": minimum_elapsed,
