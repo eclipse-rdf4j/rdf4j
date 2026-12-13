@@ -212,13 +212,13 @@ final class LmdbNativeScalarExpressionCompiler {
 					if (input.coreDatatype() instanceof CoreDatatype.XSD type && type.isIntegerDatatype()) {
 						return input;
 					}
-					return applyNumericBuiltin(uri, LmdbNativeNumericValue.from(input)).asValue();
+					return applyNumericBuiltin(uri, LmdbNativeNumericValue.from(input)).asFunctionValue();
 				});
 			}
 			if (FN.STRING_LENGTH.stringValue().equals(uri) || numericBuiltin(uri)) {
 				LmdbNativeCompiledNumeric numeric = compileNumeric(expr);
 				return numeric == null ? null
-						: value(numeric.requiredMask, row -> numeric.evaluator.eval(row).asValue());
+						: value(numeric.requiredMask, row -> numeric.evaluator.eval(row).asFunctionValue());
 			}
 			return compileLibraryFunction(call);
 		}

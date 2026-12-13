@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.impl.GeneratedBNode;
@@ -345,12 +346,14 @@ final class LmdbNativeValueCodec {
 
 	private DecodedValue decodeInlined(long id) {
 		return switch (ValueIds.getIdType(id)) {
-		case ValueIds.T_DOUBLE -> DecodedValue.floating(Double.toString(decodeDouble(id)), decodeDouble(id),
-				CoreDatatype.XSD.DOUBLE);
+		case ValueIds.T_DOUBLE -> DecodedValue.floating(decodeDouble(id), CoreDatatype.XSD.DOUBLE);
 		case ValueIds.T_DECIMAL -> decodeInlinedDecimal(id);
 		case ValueIds.T_FLOAT -> {
 			float value = Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
-			yield DecodedValue.floating(Float.toString(value), value, CoreDatatype.XSD.FLOAT);
+			// LmdbLiteral.doubleValue() parses the stored lexical form. Widening the float directly
+			// would expose additional digits when promoted to double or passed to a scalar function.
+			String label = DecodedValue.floatingLabel(value, CoreDatatype.XSD.FLOAT);
+			yield DecodedValue.floating(label, DecodedValue.parseFloatingLabel(label), CoreDatatype.XSD.FLOAT);
 		}
 		case ValueIds.T_DATETIME -> dateLiteral(id, CoreDatatype.XSD.DATETIME);
 		case ValueIds.T_DATETIMESTAMP -> dateLiteral(id, CoreDatatype.XSD.DATETIMESTAMP);
@@ -1146,6 +1149,17 @@ final class LmdbNativeValueCodec {
 					Literal.BaseDirection.NONE);
 		}
 
+		static DecodedValue floating(double value, CoreDatatype datatype) {
+			return floating(floatingLabel(value, datatype), value, datatype);
+		}
+
+		private static String floatingLabel(double value, CoreDatatype datatype) {
+			if (Double.isInfinite(value)) {
+				return value > 0 ? XMLDatatypeUtil.POSITIVE_INFINITY : XMLDatatypeUtil.NEGATIVE_INFINITY;
+			}
+			return datatype == CoreDatatype.XSD.FLOAT ? Float.toString((float) value) : Double.toString(value);
+		}
+
 		static DecodedValue floating(String label, double value, CoreDatatype datatype) {
 			return new DecodedValue(Kind.LITERAL, label, null, datatype.getIri().stringValue(), datatype, null, value,
 					Literal.BaseDirection.NONE);
@@ -1276,13 +1290,22 @@ final class LmdbNativeValueCodec {
 			}
 		}
 
+		// Match AbstractLiteral.doubleValue(). Removing a leading plus before parsing would accept two signs.
+		private static double parseFloatingLabel(String label) {
+			return switch (label) {
+			case XMLDatatypeUtil.POSITIVE_INFINITY -> Double.POSITIVE_INFINITY;
+			case XMLDatatypeUtil.NEGATIVE_INFINITY -> Double.NEGATIVE_INFINITY;
+			default -> Double.parseDouble(label);
+			};
+		}
+
 		private static Double floatingValue(String label, CoreDatatype datatype) {
 			CoreDatatype.XSD xsd = datatype == null ? null : datatype.asXSDDatatypeOrNull();
 			if (xsd == null || !xsd.isFloatingPointDatatype()) {
 				return null;
 			}
 			try {
-				return Double.parseDouble(label);
+				return parseFloatingLabel(label);
 			} catch (NumberFormatException e) {
 				return null;
 			}

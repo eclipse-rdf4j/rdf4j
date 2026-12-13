@@ -490,6 +490,47 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	}
 
 	@Test
+	void infinitiesKeepTheirXmlSpellingInTermsAndArithmetic() {
+		for (IRI type : List.of(XSD.FLOAT, XSD.DOUBLE)) {
+			String name = type.getLocalName();
+			List<BindingSet> expected = new ArrayList<>();
+			try (SailRepositoryConnection conn = repository.getConnection()) {
+				for (String label : List.of("INF", "-INF", "NaN")) {
+					Literal term = VALUE_FACTORY.createLiteral(label, type);
+					addNumericValue(conn, VALUE_FACTORY, name, name + label, term);
+					MapBindingSet row = new MapBindingSet();
+					row.addBinding("text", VALUE_FACTORY.createLiteral(label));
+					row.addBinding("cast", term);
+					row.addBinding("sum", term);
+					expected.add(row);
+				}
+			}
+			assertNativeParity("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
+					+ "SELECT (STR(?v) AS ?text) (xsd:" + name + "(?v) AS ?cast) (?v + 0 AS ?sum) "
+					+ "WHERE { ?s ex:" + name + " ?v }", expected);
+			assertNativeParity(numericValueQuery(name, "STR(?value + 0) = STR(?value)"),
+					subjectRows(name + "INF", name + "-INF", name + "NaN"));
+		}
+	}
+
+	@Test
+	void floatBuiltinsPreserveRegisteredFunctionLabels() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "floatPrecision", "precision",
+					VALUE_FACTORY.createLiteral("16777217", XSD.FLOAT));
+		}
+		MapBindingSet expected = new MapBindingSet();
+		// RDF4J's scalar functions read the operand as a double and retain its declared datatype.
+		for (String name : List.of("up", "down", "nearest", "magnitude")) {
+			expected.addBinding(name, VALUE_FACTORY.createLiteral("1.6777217E7", XSD.FLOAT));
+		}
+		expected.addBinding("sum", VALUE_FACTORY.createLiteral("1.6777216E7", XSD.FLOAT));
+		assertNativeParity("PREFIX ex: <" + EX + "> SELECT (CEIL(?v) AS ?up) (FLOOR(?v) AS ?down) "
+				+ "(ROUND(?v) AS ?nearest) (ABS(?v) AS ?magnitude) (?v + 0 AS ?sum) "
+				+ "WHERE { ?s ex:floatPrecision ?v }", List.of(expected));
+	}
+
+	@Test
 	void booleanIdentityCastsRetainNumericSpellings() {
 		List<BindingSet> expected = new ArrayList<>();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
@@ -540,6 +581,69 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		}
 		assertNativeParity("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
 				+ "SELECT ?v (xsd:boolean(?v) AS ?cast) WHERE { ?s ex:booleanText ?v }", expected);
+	}
+
+	@Test
+	void floatOperandsUseTheirStoredLabelWhenPromotedToDouble() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "fraction", "float", VALUE_FACTORY.createLiteral("-0.49", XSD.FLOAT));
+		}
+		MapBindingSet expected = new MapBindingSet();
+		expected.addBinding("wide", VALUE_FACTORY.createLiteral("-0.49", XSD.DOUBLE));
+		expected.addBinding("magnitude", VALUE_FACTORY.createLiteral("0.49", XSD.FLOAT));
+		assertNativeParity("PREFIX ex: <" + EX + "> SELECT (?v + 0e0 AS ?wide) (ABS(?v) AS ?magnitude) "
+				+ "WHERE { ?s ex:fraction ?v }", List.of(expected));
+		// QueryEvaluationUtility compares xsd:float at float precision before widening, unlike MathUtil.
+		assertNativeParity(numericValueQuery("fraction", "?value = -0.49e0"), List.of());
+		assertNativeParity(numericValueQuery("fraction", "?value = -0.49000000953674316e0"), subjectRows("float"));
+	}
+
+	@Test
+	void floatComparisonsAndArithmeticRoundOnlyOnce() {
+		// Both values round to the same double, the midpoint between 1.0f and Math.nextUp(1.0f).
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "midpoint", "below",
+					VALUE_FACTORY.createLiteral("1.000000059604644775390624", XSD.FLOAT));
+			addNumericValue(conn, VALUE_FACTORY, "midpoint", "above",
+					VALUE_FACTORY.createLiteral("1.000000059604644775390626", XSD.FLOAT));
+		}
+		assertNativeParity(numericValueQuery("midpoint", "?value > 1"), subjectRows("above"));
+		assertNativeParity(numericValueQuery("midpoint", "1e0 < ?value"), subjectRows("above"));
+		assertNativeParity(numericValueQuery("midpoint", "?value + 0 > 1"), subjectRows("above"));
+		assertNativeParity(numericValueQuery("midpoint", "?value + 0e0 > 1"), subjectRows("below", "above"));
+	}
+
+	@Test
+	void floatingArithmeticHandlesInfinityConstantsAndOverflow() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "largeDouble", "finite",
+					VALUE_FACTORY.createLiteral(Double.MAX_VALUE));
+		}
+		MapBindingSet expected = new MapBindingSet();
+		expected.addBinding("constant", VALUE_FACTORY.createLiteral("-INF", XSD.DOUBLE));
+		expected.addBinding("overflow", VALUE_FACTORY.createLiteral("INF", XSD.DOUBLE));
+		assertNativeParity("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
+				+ "SELECT (?v + \"-INF\"^^xsd:double AS ?constant) (?v * 2 AS ?overflow) "
+				+ "WHERE { ?s ex:largeDouble ?v }", List.of(expected));
+	}
+
+	@Test
+	void malformedFloatingSignsStayErrorsInArithmetic() {
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (IRI type : List.of(XSD.FLOAT, XSD.DOUBLE)) {
+				for (String label : List.of("+-1.0", "++1.0", "invalid")) {
+					Literal input = VALUE_FACTORY.createLiteral(label, type);
+					addNumericValue(conn, VALUE_FACTORY, "malformed", "invalid" + expected.size(), input);
+					MapBindingSet row = new MapBindingSet();
+					row.addBinding("v", input);
+					row.addBinding("recovered", VALUE_FACTORY.createLiteral("error"));
+					expected.add(row);
+				}
+			}
+		}
+		assertNativeParity("PREFIX ex: <" + EX + "> SELECT ?v (?v + 0 AS ?result) "
+				+ "(COALESCE(?v + 0, 'error') AS ?recovered) WHERE { ?s ex:malformed ?v }", expected);
 	}
 
 	@Test

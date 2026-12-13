@@ -494,7 +494,7 @@ final class LmdbNativeCompiledId {
 
 @Experimental
 final class LmdbNativeNumericValue {
-	static final LmdbNativeNumericValue ERROR = new LmdbNativeNumericValue(true, null, 0D, false, null);
+	static final LmdbNativeNumericValue ERROR = new LmdbNativeNumericValue(true, null, 0D, false, null, null);
 
 	final boolean error;
 	final BigDecimal decimal;
@@ -502,8 +502,11 @@ final class LmdbNativeNumericValue {
 	final boolean floating;
 	final CoreDatatype coreDatatype;
 
+	private final String floatLabel;
+
 	private LmdbNativeNumericValue(boolean error, BigDecimal decimal, double doubleValue, boolean floating,
-			CoreDatatype coreDatatype) {
+			CoreDatatype coreDatatype, String floatLabel) {
+		this.floatLabel = floatLabel;
 		this.error = error;
 		this.decimal = decimal;
 		this.doubleValue = doubleValue;
@@ -516,7 +519,8 @@ final class LmdbNativeNumericValue {
 			return ERROR;
 		}
 		if (value.floatingValue() != null) {
-			return floating(value.floatingValue(), value.coreDatatype());
+			return new LmdbNativeNumericValue(false, null, value.floatingValue(), true, value.coreDatatype(),
+					value.coreDatatype() == CoreDatatype.XSD.FLOAT ? value.label() : null);
 		}
 		return decimal(value.decimalValue(), value.coreDatatype());
 	}
@@ -526,7 +530,7 @@ final class LmdbNativeNumericValue {
 	}
 
 	static LmdbNativeNumericValue decimal(BigDecimal value, CoreDatatype coreDatatype) {
-		return new LmdbNativeNumericValue(false, value, 0D, false, coreDatatype);
+		return new LmdbNativeNumericValue(false, value, 0D, false, coreDatatype, null);
 	}
 
 	static LmdbNativeNumericValue floating(double value) {
@@ -534,7 +538,29 @@ final class LmdbNativeNumericValue {
 	}
 
 	static LmdbNativeNumericValue floating(double value, CoreDatatype coreDatatype) {
-		return new LmdbNativeNumericValue(false, null, value, true, coreDatatype);
+		return new LmdbNativeNumericValue(false, null, value, true, coreDatatype, null);
+	}
+
+	float asFloat() {
+		return floating ? asFloat(doubleValue, floatLabel) : decimal.floatValue();
+	}
+
+	// Parsing the original label directly avoids double rounding at a float midpoint. Primitive float
+	// results are already exact. A scalar function with no stored label uses Double.toString below.
+	static float asFloat(double value, String label) {
+		float narrowed = (float) value;
+		if (narrowed == value || Double.isNaN(value)) {
+			return narrowed;
+		}
+		return Float.parseFloat(label != null ? label : Double.toString(value));
+	}
+
+	LmdbNativeValueCodec.DecodedValue asFunctionValue() {
+		// The registered numeric functions explicitly use Double.toString even for xsd:float.
+		// Arithmetic instead constructs a primitive literal at the promoted precision.
+		return floating
+				? LmdbNativeValueCodec.DecodedValue.floating(Double.toString(doubleValue), doubleValue, coreDatatype)
+				: asValue();
 	}
 
 	LmdbNativeValueCodec.DecodedValue asValue() {
@@ -542,10 +568,7 @@ final class LmdbNativeNumericValue {
 			return LmdbNativeValueCodec.DecodedValue.ERROR;
 		}
 		if (floating) {
-			// xsd:float renders through float precision like the generic value factory
-			String label = coreDatatype == CoreDatatype.XSD.FLOAT ? Float.toString((float) doubleValue)
-					: Double.toString(doubleValue);
-			return LmdbNativeValueCodec.DecodedValue.floating(label, doubleValue, coreDatatype);
+			return LmdbNativeValueCodec.DecodedValue.floating(doubleValue, coreDatatype);
 		}
 		return LmdbNativeValueCodec.DecodedValue.decimal(decimal.toPlainString(), decimal, coreDatatype);
 	}
@@ -728,8 +751,8 @@ final class LmdbNativeExpressionOps {
 			};
 		}
 		if (anyFloat) {
-			float l = left.floating ? (float) left.doubleValue : left.decimal.floatValue();
-			float r = right.floating ? (float) right.doubleValue : right.decimal.floatValue();
+			float l = left.asFloat();
+			float r = right.asFloat();
 			return switch (op) {
 			case PLUS -> LmdbNativeNumericValue.floating(l + r, CoreDatatype.XSD.FLOAT);
 			case MINUS -> LmdbNativeNumericValue.floating(l - r, CoreDatatype.XSD.FLOAT);
@@ -835,11 +858,16 @@ final class LmdbNativeExpressionOps {
 	}
 
 	private static double promoteToDouble(LmdbNativeValueCodec.DecodedValue value) {
+		// QueryEvaluationUtility compares a float at its declared precision even against a double.
+		if (value.coreDatatype() == CoreDatatype.XSD.FLOAT) {
+			return promoteToFloat(value);
+		}
 		return value.floatingValue() != null ? value.floatingValue() : value.decimalValue().doubleValue();
 	}
 
 	private static float promoteToFloat(LmdbNativeValueCodec.DecodedValue value) {
-		return value.floatingValue() != null ? value.floatingValue().floatValue() : value.decimalValue().floatValue();
+		return value.floatingValue() != null ? LmdbNativeNumericValue.asFloat(value.floatingValue(), value.label())
+				: value.decimalValue().floatValue();
 	}
 
 	private static boolean compareDoubleValues(double left, double right, Compare.CompareOp op) {
