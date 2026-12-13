@@ -42,9 +42,13 @@ A packed join worker reuses one set of windows across ordered intersections. Its
 
 A composed predicate with repeated pure inputs has a fixed number of temporary slots per invocation. The slots distinguish pending work, errors and valid results. Mutable results never live on a prepared plan. The UTF-8 matcher keeps an immutable encoded needle and, for substring search, a prefix table in the query execution context. It reserves their memory before allocating them. A refused reservation uses the decoded expression. Workers can share the read-only pattern. The scan position belongs to one label, and compressed reads copy bounded ranges into scratch storage. No borrowed record or native address escapes a callback. Projecting a matching label may still require materializing it.
 
+### Numeric operands
+
+The existing bounded decode cache can hold either an exact inline number or a complete decoded term in a position slot. Parallel readers publish the ID and value together as one immutable entry. A later lexical consumer can reconstruct the canonical inline spelling and replace that slot. A collision only requires another decode. A zero-capacity bank still permits direct evaluation without retaining the result.
+
 ### Aggregate values
 
-An eligible Boolean-to-integer sum has one primitive total per resident group. The hook accounts for it with the numeric arrays and reserves replacement capacity before growth. Exact numeric partials use the usual reservation and release path. Worker binding supplies the two IDs, so a generated kernel can be reused without retaining a dictionary or its encoding.
+The shared IR hooks store a fitting integer or scaled decimal subtotal in the same group slot that tracks the retained size of a promoted literal. A state byte identifies the representation, decimal scale and any type error. Only averages need a separate count array. The hooks reserve replacement capacity before growth and charge promoted values through the existing numeric memory account. Worker binding supplies the store and any Boolean-to-integer IDs so a reusable kernel retains neither.
 
 String extrema use the existing decoded-value cache for incumbents and replacements. There is no additional table of winning labels. The raw comparison borrows the current record. A compressed label of up to 64 KiB can borrow the decoder's thread-local byte array. The array is detached during the comparison so nested reads cannot overwrite it. The reader restores the array and clears references to the query on exit. Larger compressed labels follow ordinary decoding.
 
