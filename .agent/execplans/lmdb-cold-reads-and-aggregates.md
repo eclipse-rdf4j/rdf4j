@@ -30,6 +30,8 @@ Use the existing LMDB read and query paths. Preserve indexes, file formats, impo
 
 ## Surprises & Discoveries
 
+Q68 and Q77 each performed 12,935,230 raw dictionary visits on the direct runs. Q68 used 900 windows, Q77 and Q78 used 60. The two SUM queries are outside the count-only subdivision proof. Adding more workers did not account for the difference. Each used 15. The first mixed M4 call in the disabled arm followed an extra untimed reference download, so its latency cannot be compared with the first call in the other arms.
+
 The first projection harness completed the request but failed before digest verification due to a missing scratch import. The corrected harness persisted the digest first. Its verified response matched all 1,466,179,364 bytes for 10 million rows. The callback instrument observed 9,999,999 of those rows in 156,258 captures. It recorded 14,896,047 local hits, 64,110 shared hits, 5,039,841 native term gets, 463,458 namespace gets and 218,493,361 shared-copy bytes. All 5,039,268 first-column misses were in increasing order. Only 77,346 were on adjacent rows. Cache hits between successive misses leave an independent term cursor undisturbed. The allocation sample hit singleton callbacks only.
 
 The first unsupported-record fixture (172949) used an RDF triple term, which has a different lookup path. A valid long private-use language tag exercised the intended typed-overlay refusal. Review also showed that counting total cache hits did not prove reuse between captures.
@@ -66,6 +68,8 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 
 ## Decision Log
 
+2026-12-13 18:32Z, Codex. The user questioned the cost of another rotation. Stop after the two complete rotations. Exclude partial data, omit the separate prefix and cursor experiments and use the full ordered HTTP run to observe Q68 in context. Leave production projection and JSON policy in place. With two repeats per tier small differences are inconclusive.
+
 2026-12-13 17:57Z, Codex. Keep default JSON policy and production projection unchanged through M5. The JSON comparison involved one request at a time on separate JVMs. The remaining scoped-cursor control is isolated scratch work after the official run. It will compare consecutive misses in the same column even when repeated subjects separate them with intervening hits.
 
 2026-12-13 17:37Z, Codex. Use one lazy private visitor per worker only while a borrowed transaction is active. The nested lookup cannot enter this worker, and both the pending callback and result are cleared on all exits. Preserve the separate expiring record, token reader and snapshot lease. In the projection test force the same serial batch route and require an uninterrupted identity chain longer than the full read-ahead capacity.
@@ -99,6 +103,18 @@ Decision 2026-12-13, Codex. Keep M1 as the integration step while separate worke
 2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
 
 ## Outcomes & Retrospective
+
+All 20 fresh JVMs began on separate clones with zero resident dictionary and statement pages before launch. All 60 requests produced the required typed binding and used the requested parallel tier. The table below uses medians of the two observations in each cell, with the last of two repeats as warm. See m5-direct/rotation-{1,2}.csv. The pre-change Q68 comparison uses archived 60-window controls only. The interpreted median was 6.324 seconds across three cold trials. The single compiled control took 5.734 seconds. No old code ran.
+
+| Direct query | Interpreted cold / warm (s) | Generated cold / warm (s) | Process reads cold, interpreted / generated (GB) |
+| --- | --- | --- | --- |
+| Q68 CONTAINS | 2.995 / 0.444 | 3.219 / 0.501 | 8.65 / 8.62 |
+| Q77 STRSTARTS | 5.744 / 0.494 | 5.942 / 0.518 | 8.66 / 8.66 |
+| Q78 STRENDS | 5.795 / 0.541 | 5.783 / 0.558 | 8.65 / 8.63 |
+| Q58 MIN | 4.226 / 2.986 | 4.642 / 3.005 | 1.69 / 1.82 |
+| Q59 MAX | 4.235 / 3.281 | 4.432 / 3.024 | 1.71 / 1.86 |
+
+The first Q68 scan is still dominated by dictionary access. Moving 8.6 GB in 400 ms would require about 21.5 GB/s before accounting for the filter. Q58 and Q59 still visit about 30.7 million payloads. Measured JVM allocation on the last warm call was about 492 and 434 MB respectively, including all workers. The isolated zero-allocation result only describes eligible raw filter reads inside a primed lease.
 
 The 17 focused selections now total 294 passed with zero failures, errors or skips. Commands and Surefire paths are in verified-tests.json. The clean offline build at 8b28a6bed2bdd2f27fa7034a086c0190e64c2a0e preserved source hashes. Boot f3dce6ca383462b51cd499c6a961db4e0c246fd767d7d9747fa741e945daadab contained LMDB d30eb06544e7d27ac6b14e14bada74a2e4ff304c7351e75267a82a55d4e1270d and both exact HTTP modules. Across disabled, two, four and automatic encoder settings, all 52 M4 transfers matched byte hashes. Respective medians over three calls were 0.824, 0.416, 0.889 and 0.577 seconds for Q82 and 9.414, 4.653, 7.039 and 6.151 for Q83. The throttled mixed responses took 1.641–1.644 seconds. The first mixed request varied from 0.576 to 13.516 seconds across processes. These are diagnostic series under JFR, separate from the ordinary full run. See artifact-integrated/manifest.json, m4-http/workers-*/results.json and m4-projection/run-observe/totals.tsv.
 
@@ -364,3 +380,5 @@ Revision 2026-12-13 17:30Z, Codex. Recorded the integrated pre-overlay checks fo
 Revision 2026-12-13 17:37Z, Codex. Measured and removed the retained reader adapter allocation and tightened the projection work proof.
 
 Revision 2026-12-13 17:57Z, Codex. Verified the new executable and initial projection controls. Keep the cursor experiment independent of the M5 measurements.
+
+Revision 2026-12-13 18:32Z, Codex. Shortened the remaining measurements per user feedback. Report only two complete matched rotations and one official run.
