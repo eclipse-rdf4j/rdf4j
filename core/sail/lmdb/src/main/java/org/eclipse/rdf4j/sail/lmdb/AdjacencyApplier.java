@@ -96,16 +96,19 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private boolean closeRequested;
 	private boolean closed;
 	private volatile boolean rebuildRequested;
+	private boolean waitingForBuildableSource;
 	private volatile boolean buildInFlight;
 	private long latestGapDuringBuild = -1;
 	private volatile boolean runningUnit;
 	private volatile boolean droppedBaseForRebuild;
 	/** One diagnostic token across the existing retained-base wait, worker, and completion handoff. */
-	private volatile LmdbAdjacencyBuildTelemetry buildObservation;
+	private final AtomicReference<LmdbAdjacencyBuildTelemetry> buildObservation = new AtomicReference<>();
+	private volatile boolean buildObservationAdmissionClosed;
 	private LmdbAdjacencyBuildTelemetry.Scope admissionWait;
 	/** One diagnostic slot follows the existing worker queue and completion inbox, without owning their work. */
 	private AtomicReference<LmdbAdjacencyBuildTelemetry.Scope> buildHandoffWait;
-	private volatile boolean retryScheduled;
+	private volatile boolean retryRequested;
+	private boolean retryTimerArmed;
 	private volatile boolean foldRetryScheduled;
 	private volatile long prepareInFlight = -1;
 	private volatile boolean compactionInFlight;
@@ -137,6 +140,17 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			@Override
 			public void changed() {
 				scheduler.wake();
+			}
+
+			@Override
+			public void sourceBecameBuildable() {
+				// Serialize with build completion. If cutover wins the race, buildInvalidated handles the stale
+				// pin. If the unavailable outcome already settled, wake just that build, without a retry timer.
+				enqueue(() -> {
+					if (!closed && waitingForBuildableSource) {
+						rebuildRequested = true;
+					}
+				});
 			}
 
 			@Override
@@ -218,10 +232,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				return;
 			}
 			suspended = true;
-			if (buildObservation != null && !buildInFlight) {
+			LmdbAdjacencyBuildTelemetry observation = buildObservation.get();
+			if (observation != null && !buildInFlight) {
 				closeAdmissionWait();
-				buildObservation.phase("WAITING_ADMISSION", "MAINTENANCE_DEFERRED");
-				admissionWait = buildObservation.lifecycle().operation("MAINTENANCE_DEFERRED_WAIT");
+				observation.phase("WAITING_ADMISSION", "MAINTENANCE_DEFERRED");
+				admissionWait = observation.lifecycle().operation("MAINTENANCE_DEFERRED_WAIT");
 			}
 			AdjacencyState<B, O> current = published.get();
 			publish(new AdjacencyState<>(nextEpoch(), null, null, current.appliedRevision(),
@@ -236,11 +251,12 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				return;
 			}
 			suspended = false;
-			if (buildObservation != null && !buildInFlight) {
+			LmdbAdjacencyBuildTelemetry observation = buildObservation.get();
+			if (observation != null && !buildInFlight) {
 				closeAdmissionWait();
 				boolean retainedBase = droppedBaseForRebuild && anyLiveBase() != null;
-				buildObservation.phase("WAITING_ADMISSION", retainedBase ? "RETAINED_BASE" : "APPLIER_QUEUE");
-				admissionWait = buildObservation.lifecycle()
+				observation.phase("WAITING_ADMISSION", retainedBase ? "RETAINED_BASE" : "APPLIER_QUEUE");
+				admissionWait = observation.lifecycle()
 						.operation(retainedBase ? "MEMORY_WAIT" : "APPLIER_QUEUE_WAIT");
 			}
 			rebuildRequested = true;
@@ -299,15 +315,13 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				logger.warn("Adjacency applier unit failed after close", failure);
 			}
 		}
-		LmdbAdjacencyBuildTelemetry unfinished = buildObservation;
+		// An interrupted or timed-out scheduler shutdown can return while the applier is still creating a token.
+		// Publish this limit before claiming the slot so a late installer can claim and clean up its own token.
+		buildObservationAdmissionClosed = true;
+		LmdbAdjacencyBuildTelemetry unfinished = buildObservation.getAndSet(null);
 		if (unfinished != null) {
 			// The bounded close wait expired or was interrupted before completion delivery.
-			// Record an incomplete observation rather than asserting exact final work.
-			unfinished.requestCancellation();
-			if (unfinished.abandon("CLOSE_WITHOUT_WORKER_COMPLETION")) {
-				releaseBuildObservation(unfinished);
-			}
-			buildObservation = null;
+			abandonBuildObservation(unfinished);
 		}
 	}
 
@@ -561,7 +575,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	 * Whether a delayed maintenance retry is scheduled; idle() may be true meanwhile, but the index can still change.
 	 */
 	boolean retryPending() {
-		return retryScheduled || foldRetryScheduled;
+		return retryRequested || foldRetryScheduled;
 	}
 
 	/** Whether maintenance is deferred (initial import); the index changes again once resumed. */
@@ -905,10 +919,20 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	}
 
 	private void startRebuild() {
-		if (buildObservation == null) {
-			buildObservation = beginBuildObservation();
+		if (buildObservationAdmissionClosed) {
+			return;
 		}
-		LmdbAdjacencyBuildTelemetry observation = buildObservation;
+		LmdbAdjacencyBuildTelemetry observation = buildObservation.get();
+		if (observation == null) {
+			observation = beginBuildObservation();
+			buildObservation.set(observation);
+		}
+		if (buildObservationAdmissionClosed) {
+			if (buildObservation.compareAndSet(observation, null)) {
+				abandonBuildObservation(observation);
+			}
+			return;
+		}
 		try {
 			startRebuild(observation);
 		} catch (RuntimeException | Error failure) {
@@ -916,10 +940,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				admissionWait.failed(failure);
 				closeAdmissionWait();
 			}
-			finishBuildObservation(observation, "FAILED", "ADMISSION_OR_SUBMISSION_FAILED");
+			if (buildObservation.compareAndSet(observation, null)) {
+				finishBuildObservation(observation, "FAILED", "ADMISSION_OR_SUBMISSION_FAILED");
+			}
 			closeBuildHandoffWait(buildHandoffWait, failure, false);
 			buildHandoffWait = null;
-			buildObservation = null;
 			throw failure;
 		}
 	}
@@ -939,6 +964,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		observation.phase("WAITING_ADMISSION", "WORKER_QUEUE");
 		droppedBaseForRebuild = false;
 		buildInFlight = true; // raised before the request drops so idle() never sees neither
+		waitingForBuildableSource = false;
+		// This attempt also satisfies any older delayed retry. The one armed timer can serve a new failure.
+		retryRequested = false;
 		latestGapDuringBuild = -1;
 		rebuildRequested = false;
 		AdjacencyRetentionHold hold = new AdjacencyRetentionHold(log.headRevision());
@@ -1046,6 +1074,13 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		}
 	}
 
+	private void abandonBuildObservation(LmdbAdjacencyBuildTelemetry observation) {
+		observation.requestCancellation();
+		if (observation.abandon("CLOSE_WITHOUT_WORKER_COMPLETION")) {
+			releaseBuildObservation(observation);
+		}
+	}
+
 	private void releaseBuildObservation(LmdbAdjacencyBuildTelemetry observation) {
 		boolean interrupted = Thread.currentThread().isInterrupted();
 		try {
@@ -1083,9 +1118,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			buildHandoffWait = null;
 		}
 		buildInFlight = false;
-		if (buildObservation == observation) {
-			buildObservation = null;
-		}
+		boolean ownsObservation = buildObservation.compareAndSet(observation, null);
 		Candidate<B, O> candidate = outcome.succeeded() ? outcome.result() : null;
 		String terminal = "FAILED";
 		String detail = "BUILD_FAILED";
@@ -1112,6 +1145,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					}
 				}
 				boolean unavailable = ops.buildUnavailable(failure);
+				waitingForBuildableSource = unavailable;
 				boolean refused = ops.transientRefusal(failure);
 				boolean cancelled = observation.cancellationObserved() || cancelledBuild(failure);
 				terminal = unavailable ? "UNAVAILABLE"
@@ -1177,7 +1211,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				updateConsuming();
 				afterPublish();
 			} finally {
-				finishBuildObservation(observation, terminal, detail);
+				if (ownsObservation) {
+					finishBuildObservation(observation, terminal, detail);
+				}
 			}
 		}
 	}
@@ -1188,13 +1224,20 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	}
 
 	private void scheduleRetry() {
-		if (retryScheduled || closed) {
+		if (closed) {
 			return;
 		}
-		retryScheduled = true;
+		retryRequested = true;
+		if (retryTimerArmed) {
+			return;
+		}
+		retryTimerArmed = true;
 		scheduler.schedule(() -> enqueue(() -> {
-			retryScheduled = false;
-			rebuildRequested = true;
+			retryTimerArmed = false;
+			if (retryRequested) {
+				rebuildRequested = true;
+				retryRequested = false;
+			}
 		}), rebuildRetryMillis);
 	}
 
@@ -1449,12 +1492,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			admissionWait.outcome("CANCELLED");
 		}
 		closeAdmissionWait();
-		LmdbAdjacencyBuildTelemetry observation = buildObservation;
+		LmdbAdjacencyBuildTelemetry observation = buildObservation.get();
 		if (observation != null) {
 			observation.requestCancellation();
-			if (!buildInFlight) {
+			if (!buildInFlight && buildObservation.compareAndSet(observation, null)) {
 				finishBuildObservation(observation, "CANCELLED", "CLOSED");
-				buildObservation = null;
 			}
 			// A submitted build retains its observation until its completion callback. Its remaining visits
 			// and resource release belong to that attempt even though publication is no longer possible.

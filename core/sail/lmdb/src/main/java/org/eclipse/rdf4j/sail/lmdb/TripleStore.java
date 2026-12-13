@@ -3343,8 +3343,9 @@ class TripleStore implements Closeable {
 			next.add(Objects.requireNonNull(indexHandles.get(spec), "Missing committed statement index " + spec));
 		}
 		IndexGeneration generation = new IndexGeneration(next);
+		IndexGeneration previous = queryGeneration;
 		indexCutoverTransactionId = firstNewReader;
-		previousQueryGeneration = queryGeneration;
+		previousQueryGeneration = previous;
 		indexes = generation.indexes;
 		queryGeneration = generation;
 		bestIndexByBoundMask = generation.best;
@@ -3353,6 +3354,9 @@ class TripleStore implements Closeable {
 		resetAlignedWriteCursorState();
 		if (pageEstimator != null) {
 			pageEstimator.configureIndexes(indexes.stream().map(TripleIndex::toString).toList());
+		}
+		if (supportsAdjacencyBuild(generation) && !supportsAdjacencyBuild(previous)) {
+			adjacencyCommitLog.sourceBecameBuildable();
 		}
 	}
 
@@ -3725,6 +3729,24 @@ class TripleStore implements Closeable {
 
 	String getIndexName(Txn txn, StatementOrder order, long subj, long pred, long obj, long context) {
 		return selectGeneration(txn, generation -> orderedIndexName(generation, order, subj, pred, obj, context));
+	}
+
+	boolean supportsOrderedAdjacencyScan(Txn txn, boolean outgoing) {
+		return selectGeneration(txn, generation -> supportsOrderedAdjacencyScan(generation, outgoing));
+	}
+
+	/** Whether a new snapshot can stream both directions of an adjacency build. */
+	boolean supportsAdjacencyBuild() {
+		return supportsAdjacencyBuild(queryGeneration);
+	}
+
+	private static boolean supportsAdjacencyBuild(IndexGeneration generation) {
+		return supportsOrderedAdjacencyScan(generation, true) && supportsOrderedAdjacencyScan(generation, false);
+	}
+
+	private static boolean supportsOrderedAdjacencyScan(IndexGeneration generation, boolean outgoing) {
+		StatementOrder order = outgoing ? StatementOrder.S : StatementOrder.P;
+		return orderedIndexName(generation, order, -1, -1, -1, -1).startsWith(outgoing ? "sp" : "po");
 	}
 
 	/** Snapshot-local index shapes and entry count, captured once during native plan compilation. */

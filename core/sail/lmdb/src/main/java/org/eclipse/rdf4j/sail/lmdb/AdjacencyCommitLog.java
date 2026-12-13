@@ -40,12 +40,17 @@ final class AdjacencyCommitLog {
 		OVERFLOWED
 	}
 
-	/** Notified, on an arbitrary thread, whenever the head advances or a record's seal completes. */
+	/** Notified on an arbitrary thread about commits, completed seals and changes in source availability. */
 	interface Listener {
 		void changed();
 
 		/** A record was confirmed on the committing thread; by default the same as any other change. */
 		default void confirmed() {
+			changed();
+		}
+
+		/** A statement index cutover made both adjacency grouping orders available without a data commit. */
+		default void sourceBecameBuildable() {
 			changed();
 		}
 	}
@@ -290,6 +295,13 @@ final class AdjacencyCommitLog {
 		Listener current = listener;
 		if (current != null) {
 			current.changed();
+		}
+	}
+
+	void sourceBecameBuildable() {
+		Listener current = listener;
+		if (current != null) {
+			current.sourceBecameBuildable();
 		}
 	}
 

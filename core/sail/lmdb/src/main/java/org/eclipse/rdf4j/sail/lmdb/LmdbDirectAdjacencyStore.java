@@ -1865,6 +1865,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 		@Override
 		public boolean buildInvalidated(Throwable failure) {
+			if (failure instanceof LmdbAdjacencyBuildUnavailableException) {
+				// A cutover can supply the grouping orders missing from the pinned source. Retry with a fresh pin.
+				return tripleStore.supportsAdjacencyBuild();
+			}
 			return failure instanceof LmdbAdjacencyBuildInvalidatedException
 					|| failure instanceof LmdbSailStore.MapResizeConflictException;
 		}

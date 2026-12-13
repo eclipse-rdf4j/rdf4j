@@ -44,6 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -341,6 +342,92 @@ class TripleStoreBackgroundReindexTest {
 			}
 			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS), store.indexRebuildStatus());
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "spoc", "posc" })
+	void adjacencyBuildRetriesWhenCutoverProvidesMissingOrder(String initialIndexes, @TempDir Path directory)
+			throws Exception {
+		seed(directory, 20, initialIndexes);
+		String targetIndexes = "spoc,posc";
+		var options = adjacencyOptions(targetIndexes);
+		var buildPinned = new CountDownLatch(1);
+		var resumeBuild = new CountDownLatch(1);
+		try (ControlledStore store = new ControlledStore(directory, targetIndexes) {
+			@Override
+			boolean hasTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit)
+					throws IOException {
+				boolean hasTriples = super.hasTriples(txn, subj, pred, obj, context, explicit);
+				if (!explicit && buildPinned.getCount() > 0) {
+					buildPinned.countDown();
+					awaitUninterruptibly(resumeBuild);
+				}
+				return hasTriples;
+			}
+		}; var adjacency = new LmdbDirectAdjacencyStore(store, null, new AtomicBoolean(), options)) {
+			store.setDirectAdjacencyCommitHooks(adjacency.commitListener(), adjacency.newCommitDelta());
+			store.pauseRead = true;
+			try {
+				store.startBackgroundIndexRebuild();
+				await(store.read);
+				adjacency.triggerBuild();
+				await(buildPinned);
+				store.release.countDown();
+				await(store.published);
+			} finally {
+				store.release.countDown();
+				resumeBuild.countDown();
+			}
+			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS), store::indexRebuildStatus);
+			assertTrue(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS), adjacency::publicationDiagnostics);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "spoc", "posc" })
+	void adjacencyBuildRestartsAfterMissingOrderFailureSettlesBeforeCutover(String initialIndexes,
+			@TempDir Path directory) throws Exception {
+		seed(directory, 20, initialIndexes);
+		String targetIndexes = "spoc,posc";
+		var options = adjacencyOptions(targetIndexes);
+		try (ControlledStore store = new ControlledStore(directory, targetIndexes);
+				var adjacency = new LmdbDirectAdjacencyStore(store, null, new AtomicBoolean(), options)) {
+			store.setDirectAdjacencyCommitHooks(adjacency.commitListener(), adjacency.newCommitDelta());
+			store.pauseRead = true;
+			try {
+				store.startBackgroundIndexRebuild();
+				await(store.read);
+
+				adjacency.triggerBuild();
+				assertFalse(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS),
+						"the old index generation is missing one grouping order");
+				assertEquals(LmdbDirectAdjacencyStore.MaintenanceState.EMPTY, adjacency.maintenanceState());
+				assertTrue(adjacency.lastBuildFailureDescription().contains("NOT_BUILDABLE_WITH_INDEX_CONFIG"),
+						adjacency::publicationDiagnostics);
+				var failed = adjacency.snapshotMetrics();
+				assertEquals(1, failed.buildsStarted);
+				assertEquals(1, failed.buildsAborted);
+				assertEquals(0, failed.buildsCompleted);
+			} finally {
+				store.release.countDown();
+			}
+
+			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS), store::indexRebuildStatus);
+			assertTrue(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS), adjacency::publicationDiagnostics);
+			var rebuilt = adjacency.snapshotMetrics();
+			assertEquals(2, rebuilt.buildsStarted);
+			assertEquals(1, rebuilt.buildsAborted);
+			assertEquals(1, rebuilt.buildsCompleted);
+		}
+	}
+
+	private static LmdbDirectAdjacencyOptions adjacencyOptions(String targetIndexes) {
+		LmdbStoreConfig adjacencyConfig = config(targetIndexes)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(512L << 20);
+		return LmdbDirectAdjacencyOptions.resolve(adjacencyConfig, 8L << 30,
+				key -> LmdbDirectAdjacencyOptions.BUILD_RETRY_MILLIS_PROPERTY.equals(key) ? "50" : null, 4);
 	}
 
 	@Test
@@ -890,7 +977,7 @@ class TripleStoreBackgroundReindexTest {
 		assertTrue(latch.await(10, TimeUnit.SECONDS), "The background worker must reach the explicit rendezvous");
 	}
 
-	private static final class ControlledStore extends TripleStore {
+	private static class ControlledStore extends TripleStore {
 		final Object writerLock = new Object();
 		final CountDownLatch read = new CountDownLatch(1);
 		final CountDownLatch release = new CountDownLatch(1);

@@ -131,8 +131,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 
 	@Override
 	public boolean supportsOrderedScan(boolean outgoing) {
-		String indexName = scanIndexName(outgoing ? StatementOrder.S : StatementOrder.P, -1);
-		return indexName.startsWith(outgoing ? "sp" : "po");
+		return tripleStore.supportsOrderedAdjacencyScan(txn, outgoing);
 	}
 
 	@Override

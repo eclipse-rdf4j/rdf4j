@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class AdjacencyApplierBuildUnavailableTest {
 	@Test
@@ -44,6 +46,61 @@ class AdjacencyApplierBuildUnavailableTest {
 			assertThat(fixture.applier.state().phase()).isEqualTo(AdjacencyState.Phase.ACTIVE);
 			assertThat(fixture.applier.state().base()).isSameAs(base);
 			verify(fixture.ops, times(2)).build(any());
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void cutoverRetrySupersedesAnOlderTimer(boolean cutoverBeforeCompletion) throws Exception {
+		try (Fixture fixture = new Fixture()) {
+			Object base = new Object();
+			var refusal = new IllegalStateException("temporarily refused");
+			when(fixture.ops.transientRefusal(refusal)).thenReturn(true);
+			when(fixture.ops.buildInvalidated(fixture.unavailable)).thenReturn(cutoverBeforeCompletion);
+			when(fixture.ops.build(any())).thenThrow(refusal)
+					.thenThrow(fixture.unavailable)
+					.thenReturn(new AdjacencyIndexOps.Candidate<>(base, null, 0, 0));
+			fixture.build();
+			assertThat(fixture.applier.retryPending()).isTrue();
+
+			fixture.applier.requestRebuild();
+			fixture.scheduler.drain();
+			if (cutoverBeforeCompletion) {
+				fixture.log.sourceBecameBuildable();
+			}
+			assertThat(fixture.workers.runNext()).isTrue();
+			fixture.scheduler.drain();
+			if (!cutoverBeforeCompletion) {
+				fixture.log.sourceBecameBuildable();
+				fixture.scheduler.drain();
+			}
+			assertThat(fixture.workers.runNext()).isTrue();
+			fixture.scheduler.drain();
+			assertThat(fixture.applier.state().base()).isSameAs(base);
+			fixture.scheduler.fireTimers();
+			fixture.scheduler.drain();
+			assertThat(fixture.workers.hasWork()).as("the old retry must not rebuild the published base").isFalse();
+			assertThat(fixture.applier.retryPending()).isFalse();
+		}
+	}
+
+	@Test
+	void aNewTransientFailureCanUseTheAlreadyArmedTimer() throws Exception {
+		try (Fixture fixture = new Fixture()) {
+			Object base = new Object();
+			when(fixture.ops.build(any())).thenThrow(new IllegalStateException("first attempt"))
+					.thenThrow(new IllegalStateException("second attempt"))
+					.thenReturn(new AdjacencyIndexOps.Candidate<>(base, null, 0, 0));
+			fixture.build();
+			fixture.build();
+			assertThat(fixture.applier.retryPending()).isTrue();
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			assertThat(fixture.scheduler.hasTimers()).isFalse();
+			fixture.scheduler.drain();
+			assertThat(fixture.workers.runNext()).isTrue();
+			fixture.scheduler.drain();
+			assertThat(fixture.applier.state().base()).isSameAs(base);
+			assertThat(fixture.applier.retryPending()).isFalse();
 		}
 	}
 

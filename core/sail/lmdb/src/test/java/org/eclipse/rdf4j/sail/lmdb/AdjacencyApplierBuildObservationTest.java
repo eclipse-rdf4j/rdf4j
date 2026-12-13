@@ -98,6 +98,61 @@ class AdjacencyApplierBuildObservationTest {
 	}
 
 	@Test
+	void interruptedCloseTerminatesAnObservationRegisteredDuringAdmission() throws Exception {
+		try (Capture capture = new Capture(); var executor = Executors.newSingleThreadExecutor()) {
+			var registered = new CountDownLatch(1);
+			var resumeAdmission = new CountDownLatch(1);
+			var observation = new AtomicReference<LmdbAdjacencyBuildTelemetry>();
+			var applierThread = new AtomicReference<Thread>();
+			@SuppressWarnings("unchecked")
+			AdjacencyIndexOps<Object, Object, Object> ops = mock(AdjacencyIndexOps.class);
+			when(ops.beginBuildObservation()).thenAnswer(call -> {
+				applierThread.set(Thread.currentThread());
+				var started = LmdbAdjacencyBuildTelemetry.start("close-during-build-admission", 1);
+				observation.set(started);
+				registered.countDown();
+				assertThat(resumeAdmission.await(10, TimeUnit.SECONDS)).isTrue();
+				return started;
+			});
+			var scheduler = new ThreadApplierScheduler("adjacency-build-admission-test");
+			var workers = new ExecutorAdjacencyWorkerPool(executor);
+			var applier = new AdjacencyApplier<>(new AdjacencyCommitLog(0), ops,
+					(b, o, index) -> AdjacencyCompactionPlan.none(), workers, scheduler, Long.MAX_VALUE, 1_000);
+			try {
+				applier.start();
+				try {
+					applier.requestRebuild();
+					assertThat(registered.await(10, TimeUnit.SECONDS)).isTrue();
+					assertThat(observation.get().id()).isPositive();
+					Thread.currentThread().interrupt();
+					try {
+						applier.close();
+						assertThat(Thread.currentThread().isInterrupted()).isTrue();
+						assertThat(applierThread.get().isAlive()).isTrue();
+					} finally {
+						Thread.interrupted();
+					}
+				} finally {
+					resumeAdmission.countDown();
+					scheduler.shutdown();
+				}
+				applierThread.get().join(TimeUnit.SECONDS.toMillis(10));
+				assertThat(applierThread.get().isAlive()).isFalse();
+				assertThat(workers.awaitIdle(10, TimeUnit.SECONDS)).isTrue();
+				assertThat(observation.get().isTerminal()).as("observer registered before interrupted close").isTrue();
+				verify(ops).endBuildObservation(observation.get());
+				verify(ops, never()).build(any(), any(LmdbAdjacencyBuildTelemetry.class));
+				assertTerminal(capture.finish(observation.get().id()), "CANCELLED", false);
+			} finally {
+				LmdbAdjacencyBuildTelemetry unfinished = observation.get();
+				if (unfinished != null && !unfinished.isTerminal()) {
+					unfinished.abandon("TEST_CLEANUP");
+				}
+			}
+		}
+	}
+
+	@Test
 	void closingAfterConstructionBeforeCompletionHandoffReleasesTheLateCandidate() throws Exception {
 		try (Capture capture = new Capture(); Fixture fixture = new Fixture()) {
 			doAnswer(call -> {
