@@ -26,6 +26,12 @@ Native plan objects describe execution shape. Per-open bind state, scanners, adj
 
 Close must cascade through the result wrapper to its input cursor, close native scanner/probe/adjacency leases, cancel or drain worker tasks where that execution family requires it, and release memory reservations. Snapshot/generation leases are separate: storage code owns their retention and release, and a query cannot hold an adjacency cursor past the source's snapshot contract. Inspect operator-specific close paths before adding another buffer or asynchronous continuation.
 
+### Native operator state and join buffers
+
+A native execution context publishes operator state in a concurrent map. A hit reads the map and checks for terminal close. A miss rechecks under the admission lock before starting a factory or waiting for another initializer. The execution scope or attempt still governs the lifetime of the returned value. For `EXISTS`, each worker's filter has its own state key. Reusing a prepared plan in another evaluation cannot reuse that state.
+
+A packed join worker reuses one set of windows across ordered intersections. Its widest intersection determines the neighbor capacity, with up to 256 IDs per simultaneous run. The maximum number of context-sensitive runs determines the separate context capacity. The worker reserves the arrays against the query budget before allocating them. On refusal it reads individual IDs for the rest of that runtime. Changing parents invalidates both the previous window and the previous context span. Closing the runtime releases the reservation, including after a partial read.
+
 ### String expression state
 
 A composed predicate with repeated pure inputs has a fixed number of temporary slots per invocation. The slots distinguish pending work, errors and valid results. Mutable results never live on a prepared plan. The UTF-8 matcher keeps an immutable encoded needle and, for substring search, a prefix table in the query execution context. It reserves their memory before allocating them. A refused reservation uses the decoded expression. Workers can share the read-only pattern. The scan position belongs to one label, and compressed reads copy bounded ranges into scratch storage. No borrowed record or native address escapes a callback. Projecting a matching label may still require materializing it.

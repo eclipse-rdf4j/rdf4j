@@ -11,11 +11,15 @@ Repeated EXISTS checks should reuse published state without making unrelated wor
 - [x] (2026-12-13 12:51Z) Review recorded DBLP calls and profiles.
 - [x] (2026-12-13 13:00Z) Prove and remove admission on hits.
 - [x] (2026-12-13 13:06Z) Price aggregate alternatives using actual work.
-- [ ] [in_progress] Bound repeated neighbor intersection scratch storage.
-- [ ] Verify results across execution modes.
+- [x] (2026-12-13 13:11Z) Bound repeated neighbor intersection scratch storage.
+- [x] (2026-12-13 13:13Z) Verify results across execution modes.
+- [ ] [in_progress] Check resident and worker branch costs.
+- [ ] Recheck integrated modes after review.
 - [ ] Measure changed builds and review results.
 
 ## Surprises & Discoveries
+
+Review found two differences between planned and actual work. Branch.result bypasses its result memo on direct adjacency access. A cached neighbor run still needs its predicates evaluated again. LmdbNativeParallelAggregation selects a factorized tail for each eligible worker but had priced a group update per fully joined row.
 
 The existing native state table already publishes values through a concurrent map. The slow path still entered a monitor on every hit and the two EXISTS implementations constructed bound state factories on each call. The regression checks the monitor at the actual key lookup.
 
@@ -25,6 +29,10 @@ The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic se
 
 ## Decision Log
 
+2026-12-13, Codex. Before measuring, exercise both review findings with dedicated cost assertions. Reuse the tail calculation across eligible worker and serial paths. Keep work estimates separate from actual execution and do not add a new cache.
+
+2026-12-13, Codex. Let each packed runtime reuse a neighbor array sized to its widest ordered intersection, plus context storage for the maximum simultaneous context-sensitive runs. Charge the optional windows once. If the memory ledger declines them, keep using scalar reads. Bind the edge set once per node and reset the valid span and window at each parent.
+
 2026-12-13, Codex. Pass the actual filter placement and branch memo keys to LmdbNativeCostVectors.factorizedTail from NativeGroupStep.java. Reuse the sequential predicate pricing in LmdbNativePlanExecutionProfile.java. Distinguish prefix rows, prefix-only gates and branch scan candidates. Preserve a full-scan ceiling for witnesses that reject all records. Leave the selector margin unchanged.
 
 2026-12-13, Codex. Read already published values from the concurrent map, then check the volatile close flag. Misses still recheck under the admission monitor before creating a state. Each EXISTS recipe holds a constructor reference. Mutable state remains scoped to its original execution context and key.
@@ -32,6 +40,10 @@ The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic se
 2026-12-13, Codex. Keep the general worker margin and memory limits. Target the work that is priced and executed. Avoid special cases for the benchmark and keep the original probes and generic comparison semantics. Use the previous matched trials as baselines so only changed builds need new timings.
 
 ## Outcomes & Retrospective
+
+The first integrated selection passed 59 tests including the compiled and interpreted aggregate matrix, row parity, intersections and state lifecycle. See integrated/evidence.txt. Final verification will also include a brace-only formatting correction.
+
+LmdbNativePackedFtreeIntersectionTest failed on the original eight buffers. All seven tests passed with the bounded implementation, including unsigned extremes, context-sensitive duplicates, early close and memory refusal. The combined packed, planner and cancellation selection passed 142 tests with no failures, errors or skips. See q47-red, q47-green and packed-parity under the local evidence directory. The state and planner fixes were published as 443dadd705 and 86cc1abd58.
 
 The focused planner test observed zero dispatches instead of 128 on the original quote and passed after the change. Its filtered count is 192, versus 384 without the filter. See cost-red and cost-green for commands and reports.
 
@@ -80,3 +92,5 @@ Revision 2026-12-13. Began a focused implementation after the matched DBLP inves
 Revision 2026-12-13 13:00Z. Recorded the state lookup change and captured the two independent regressions before changing their implementations.
 
 Revision 2026-12-13 13:07Z. Documented aggregate filter costs after the focused reproduction passed.
+
+Revision 2026-12-13 13:11Z. Recorded bounded staging and its focused and combined checks.
