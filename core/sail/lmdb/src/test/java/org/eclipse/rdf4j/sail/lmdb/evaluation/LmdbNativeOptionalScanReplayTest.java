@@ -228,7 +228,7 @@ class LmdbNativeOptionalScanReplayTest {
 	}
 
 	@Test
-	void adjacencySitesNeverBypassTheCache() {
+	void uniqueAdjacencyKeysBypassReplayAndProbeEachKeyOnce() {
 		int n = 5_000;
 		long[][] rows = new long[n][];
 		long[] roots = new long[n];
@@ -241,7 +241,8 @@ class LmdbNativeOptionalScanReplayTest {
 		AdjacencyRun run = runAdjacency(adjacencyOptional(), roots, view, 1L << 24);
 
 		assertEquals(n, run.rows);
-		assertEquals(0, run.bypasses, "unique adjacency keys must not trigger the scan-site bypass");
+		assertTrue(run.bypasses > 0, "after observing unique adjacency keys the kernel must bypass replay");
+		assertEquals(0, run.armReplays);
 		assertEquals(n, view.finds);
 	}
 

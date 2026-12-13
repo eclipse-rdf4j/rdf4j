@@ -27,14 +27,18 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeKernelGroupedDistinctTest {
 
 	private static final String NS = "urn:kernel-grouped-distinct:";
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
-	private static final String PATH = "irKernelInterpreted";
+	private static final String COMPILED = "irKernel";
+	private static final String INTERPRETED = "irKernelInterpreted";
 	private static final String HOUSE = """
 			WHERE {
 			  ?award :buyer ?buyer ; :supplier ?supplier ; :category ?category ; :publication ?channel .
@@ -45,22 +49,40 @@ class LmdbNativeKernelGroupedDistinctTest {
 	private static final String PREFIX = "PREFIX : <" + NS + "> SELECT DISTINCT ";
 	private static final String RETAINED = "?buyer ?supplier ?category ?site ?email ?contact ";
 
+	private static final String SYNCHRONOUS = "rdf4j.lmdb.janinoCodegen.synchronous";
+	private String previousSynchronous;
+
+	@BeforeEach
+	void awaitForcedCompilation() {
+		previousSynchronous = System.setProperty(SYNCHRONOUS, "true");
+	}
+
+	@AfterEach
+	void restoreCompilationMode() {
+		if (previousSynchronous == null) {
+			System.clearProperty(SYNCHRONOUS);
+		} else {
+			System.setProperty(SYNCHRONOUS, previousSynchronous);
+		}
+	}
+
 	@TempDir
 	Path directory;
 
-	@Test
-	void selectedInterpretedKernelPartitionsNestedOptionalRows() {
+	@ParameterizedTest
+	@ValueSource(strings = { INTERPRETED, COMPILED })
+	void selectedKernelPartitionsNestedOptionalRows(String strategy) {
 		SailRepository repository = repository();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			fixture(connection);
 			String query = PREFIX + "?award " + RETAINED + HOUSE;
-			GenericPlanNode plan = explain(connection, query);
-			assertThat(executionPath(plan)).isEqualTo(PATH);
+			GenericPlanNode plan = explain(connection, query, strategy);
+			assertThat(executionPath(plan)).isEqualTo(strategy);
 
-			List<BindingSet> nativeRows = rows(connection, query, true);
+			List<BindingSet> nativeRows = rows(connection, query, strategy);
 			assertThat(nativeRows).hasSize(9).containsExactlyInAnyOrderElementsOf(genericRows(connection, query));
 			assertThat(nativeRows.stream().filter(row -> !row.hasBinding("site"))).hasSize(1);
-			assertThat(rows(connection, query + "OFFSET 2 LIMIT 4", true))
+			assertThat(rows(connection, query + "OFFSET 2 LIMIT 4", strategy))
 					.containsExactlyElementsOf(nativeRows.subList(2, 6));
 
 			assertThat(metric(plan, "nativeDistinctPartitionWidth")).isEqualTo(1);
@@ -70,15 +92,16 @@ class LmdbNativeKernelGroupedDistinctTest {
 		}
 	}
 
-	@Test
-	void unprojectedRootUsesGlobalHashAcrossAwards() {
+	@ParameterizedTest
+	@ValueSource(strings = { INTERPRETED, COMPILED })
+	void unprojectedRootUsesGlobalHashAcrossAwards(String strategy) {
 		SailRepository repository = repository();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			fixture(connection);
 			String query = PREFIX + RETAINED + HOUSE;
-			GenericPlanNode plan = explain(connection, query);
-			assertThat(executionPath(plan)).isEqualTo(PATH);
-			assertThat(rows(connection, query, true)).hasSize(5)
+			GenericPlanNode plan = explain(connection, query, strategy);
+			assertThat(executionPath(plan)).isEqualTo(strategy);
+			assertThat(rows(connection, query, strategy)).hasSize(5)
 					.containsExactlyInAnyOrderElementsOf(genericRows(connection, query));
 			assertThat(metric(plan, "nativeDistinctPartitionWidth")).isZero();
 			assertThat(metric(plan, "nativeDistinctPeakKeys")).isEqualTo(5);
@@ -122,18 +145,18 @@ class LmdbNativeKernelGroupedDistinctTest {
 		connection.add(subject, vf.createIRI(NS, predicate), vf.createIRI(NS, object));
 	}
 
-	private static GenericPlanNode explain(SailRepositoryConnection connection, String query) {
-		return prepare(connection, query, true).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+	private static GenericPlanNode explain(SailRepositoryConnection connection, String query, String strategy) {
+		return prepare(connection, query, strategy).explain(Explanation.Level.Telemetry).toGenericPlanNode();
 	}
 
-	private static List<BindingSet> rows(SailRepositoryConnection connection, String query, boolean forceKernel) {
-		return QueryResults.asList(prepare(connection, query, forceKernel).evaluate());
+	private static List<BindingSet> rows(SailRepositoryConnection connection, String query, String strategy) {
+		return QueryResults.asList(prepare(connection, query, strategy).evaluate());
 	}
 
-	private static SailTupleQuery prepare(SailRepositoryConnection connection, String query, boolean forceKernel) {
+	private static SailTupleQuery prepare(SailRepositoryConnection connection, String query, String strategy) {
 		SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
-		if (forceKernel) {
-			prepared.setForcedLmdbExecutionStrategy(PATH);
+		if (strategy != null) {
+			prepared.setForcedLmdbExecutionStrategy(strategy);
 		}
 		return prepared;
 	}
@@ -142,7 +165,7 @@ class LmdbNativeKernelGroupedDistinctTest {
 		String previous = System.getProperty(NATIVE_FLAG);
 		System.setProperty(NATIVE_FLAG, "false");
 		try {
-			return rows(connection, query, false);
+			return rows(connection, query, null);
 		} finally {
 			if (previous == null) {
 				System.clearProperty(NATIVE_FLAG);

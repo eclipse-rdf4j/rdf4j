@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.xml.datatype.DatatypeFactory;
 import javax.xml.datatype.XMLGregorianCalendar;
@@ -241,6 +242,31 @@ public class ValueComparatorTest {
 				}
 				assertEquals(-datatypeOrder,
 						Integer.signum(comparator.compare(sameInstantDifferentDatatype, utc)), profile);
+			}
+		}
+	}
+
+	@Test
+	void sortScopedCalendarKeysPreserveOrderingAfterBudgetRefusal() {
+		var terms = List.of(vf.createLiteral("2001-01-01", XSD.DATE), vf.createLiteral("1999-12-31Z", XSD.DATE),
+				vf.createLiteral("2000-01-01T01:00:00+01:00", XSD.DATETIME),
+				vf.createLiteral("2000-01-01T00:00:00Z", XSD.DATETIMESTAMP),
+				vf.createLiteral("invalid", XSD.DATE), vf.createLiteral("invalid", XSD.DATETIME));
+		for (var policy : List.of(QueryExecutionPolicy.DEFAULT, QueryExecutionPolicy.EXPERIMENTAL)) {
+			var reference = new ValueComparator(policy);
+			var requests = new AtomicInteger();
+			var cached = new ValueComparator(policy, bytes -> requests.incrementAndGet() <= 2);
+			for (boolean strict : new boolean[] { true, false }) {
+				cached.setStrict(strict);
+				reference.setStrict(strict);
+				for (var left : terms) {
+					for (var right : terms) {
+						assertEquals(reference.compare(left, right), cached.compare(left, right));
+					}
+				}
+				int previous = requests.get();
+				cached.compare(vf.createLiteral("2001-01-01", XSD.DATE), vf.createLiteral("1999-12-31Z", XSD.DATE));
+				assertEquals(previous, requests.get());
 			}
 		}
 	}

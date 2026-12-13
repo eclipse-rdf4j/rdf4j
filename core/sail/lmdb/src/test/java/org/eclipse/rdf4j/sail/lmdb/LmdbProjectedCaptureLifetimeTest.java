@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
@@ -35,6 +36,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -50,6 +52,45 @@ import org.junit.jupiter.params.provider.ValueSource;
 /** The live connection wrapper owns source handles through capture, even when its public result is closed. */
 @Timeout(30)
 class LmdbProjectedCaptureLifetimeTest {
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1024 })
+	void compactOutputReusesCommittedBytesWithinTheValueCacheEpoch(int cacheSize, @TempDir Path directory)
+			throws IOException {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setValueCacheSize(cacheSize);
+		var store = new ObservedStore(directory.toFile(), config);
+		var repository = new SailRepository(store);
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:capture:subject");
+		var predicate = vf.createIRI("urn:capture:property");
+		var object = vf.createLiteral("stored dictionary value");
+		try (var connection = repository.getConnection()) {
+			connection.add(subject, predicate, object);
+			var query = connection.prepareTupleQuery("SELECT ?o WHERE { ?s <urn:capture:property> ?o }");
+			store.values.watchedId = store.values.getId(object);
+			for (int attempt = 0; attempt < 2; attempt++) {
+				try (var rows = query.evaluate()) {
+					((Utf8BindingSet.Source) rows).enableUtf8Results();
+					var row = assertInstanceOf(Utf8BindingSet.class, rows.next());
+					assertEquals(object, row.getValue("o"));
+					assertFalse(rows.hasNext());
+					assertEquals(attempt == 0 || cacheSize == 0 ? attempt + 1 : 1, store.values.recordReads);
+				}
+			}
+			connection.clear();
+			var replacement = vf.createLiteral("replacement dictionary value");
+			connection.add(subject, predicate, replacement);
+			try (var rows = query.evaluate()) {
+				((Utf8BindingSet.Source) rows).enableUtf8Results();
+				assertEquals(replacement, rows.next().getValue("o"));
+				assertFalse(rows.hasNext());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -257,6 +298,16 @@ class LmdbProjectedCaptureLifetimeTest {
 		private volatile boolean armed;
 		private volatile boolean pauseFirstCapture;
 		private boolean batchCapture = true;
+		private long watchedId;
+		private int recordReads;
+
+		@Override
+		protected ByteBuffer id2data(ByteBuffer buffer, long id) {
+			if (watchedId != 0 && watchedId == id) {
+				recordReads++;
+			}
+			return super.id2data(buffer, id);
+		}
 
 		private CapturingValueStore(File directory, StoreProperties properties, LmdbStoreConfig config)
 				throws IOException {
@@ -275,6 +326,9 @@ class LmdbProjectedCaptureLifetimeTest {
 		@Override
 		boolean withProjectedValueAccess(ReadSnapshot snapshot, ValueResolutionScope scope,
 				Predicate<ProjectedValueAccess> capture) throws IOException {
+			if (watchedId != 0) {
+				return super.withProjectedValueAccess(snapshot, scope, capture);
+			}
 			return batchCapture && super.withProjectedValueAccess(snapshot, scope,
 					access -> capture.test(new ProjectedValueAccess() {
 						@Override

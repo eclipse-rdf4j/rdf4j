@@ -87,17 +87,37 @@ class LmdbNativeProducerScheduleTest {
 	void theFirstVisibleRowDoesNotForceLaterRootContextAccess(boolean compiled) throws Exception {
 		PredicateHooks ordinaryHooks = new PredicateHooks(ignored -> true);
 		Kernel ordinary = contextWitnessKernel(false);
-		// The independent reference is the row-by-row interpreter. The legacy generated ordinary route may
-		// prefetch a bounded context batch; this test does not claim to change that separate route.
 		assertEquals(List.of("[10, 100, 10]"), firstRow(ordinary, firstVisibleThenForbiddenContext(), ordinaryHooks,
-				false));
-		assertEquals(1, ordinaryHooks.calls[0], "the row-by-row reference stops after its first visible row");
+				compiled));
+		assertEquals(1, ordinaryHooks.calls[0], "the ordinary route stops after its first visible row");
 		PredicateHooks hooks = new PredicateHooks(ignored -> true);
 
 		assertEquals(List.of("[10, 100, 10]"), assertDoesNotThrow(
 				() -> firstRow(contextWitnessKernel(true), firstVisibleThenForbiddenContext(), hooks, compiled)),
 				"a coarse predicate needs a visible witness, not an eager scan of every later context");
 		assertEquals(1, hooks.calls[0]);
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void streamLimitBoundsContextAccessEvenWithALargerBuffer(boolean compiled) throws Exception {
+		Kernel ir = new Kernel(3, contextWitnessKernel(false).pipeline,
+				new Emit(new int[] { 0, 1, 2 }, false, new OutputMods(null, null, false, 1L, 0L)));
+		PredicateHooks hooks = new PredicateHooks(ignored -> true);
+		JaninoKernel execution = compiled ? KernelCompilationTestSupport.compile(ir)
+				: LmdbNativeKernelInterpreter.forRows(ir);
+		assertNotNull(execution);
+		try {
+			execution.bind(new KernelContext(new NativeAdjacency[] { firstVisibleThenForbiddenContext() },
+					new long[] { 10 }, new long[0], new long[0][], hooks));
+			long[] buffer = new long[ir.stride() * 16];
+			assertEquals(1, execution.fill(buffer, 16));
+			assertArrayEquals(new long[] { 10, 100, 10 }, Arrays.copyOf(buffer, ir.stride()));
+			assertEquals(0, execution.fill(buffer, 16));
+			assertEquals(1, hooks.calls[0]);
+		} finally {
+			execution.close();
+		}
 	}
 
 	@ParameterizedTest(name = "compiled={0}")
@@ -588,6 +608,35 @@ class LmdbNativeProducerScheduleTest {
 				"[20, 200, 1020, 2200, 11]"), run(ir, new NativeAdjacency[] { fixture(), tail }, hooks, compiled));
 		assertEquals(2, hooks.rootCalls);
 		assertEquals(3, hooks.fiberCalls);
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void declinedProjectionResumesInsideDownstreamFanout(boolean compiled) throws Exception {
+		List<Node> nodes = new ArrayList<>(programs());
+		nodes.add(new Probe(1, Operand.col(1), 5));
+		Kernel ir = new Kernel(6, nodes, emit(1, 4, 5));
+		assertNotNull(ir.producerSchedules.forNode(ir.pipeline.getFirst()));
+		Adjacency source = new Adjacency(new long[] { 10 }, new long[][] { { 100, 101 } },
+				new long[][] { { 1, 1 } });
+		Adjacency tail = new Adjacency(new long[] { 100, 101 }, new long[][] { { 7, 8 }, { 9 } },
+				new long[][] { { 0, 0 }, { 0 } });
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery(); var blocker = ledger.reserve(manager.maxBytes() - 1L, null)) {
+			assertNotNull(blocker);
+			JaninoKernel execution = compiled ? KernelCompilationTestSupport.compile(ir)
+					: LmdbNativeKernelInterpreter.forRows(ir);
+			assertNotNull(execution);
+			try {
+				execution.bind(new KernelContext(new NativeAdjacency[] { source, tail }, new long[0], new long[0],
+						new long[0][], new CountingHooks()).withMemoryLedger(ledger));
+				assertEquals(List.of("[100, 2100, 7]", "[100, 2100, 8]", "[101, 2101, 9]"),
+						fillRows(execution, ir.stride()));
+			} finally {
+				execution.close();
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
 	}
 
 	@ParameterizedTest(name = "compiled={0}")

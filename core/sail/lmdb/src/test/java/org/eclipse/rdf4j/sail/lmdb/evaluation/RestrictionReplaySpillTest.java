@@ -17,13 +17,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -51,14 +46,13 @@ import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestReporter;
 
 class RestrictionReplaySpillTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final String SPILL_FILE_BYTES = "graphRestrictionReplaySpillFileBytes";
 
 	@Test
-	void replaySpillPreservesTransportAndGraphFrameAuthority(TestReporter reporter) {
+	void replayPreservesTransportAndGraphFrameAuthorityWithoutOpeningMapDb() {
 		var context = new QueryEvaluationContext.Minimal(null);
 		Object authority = new Object();
 		var scope = RemoteBNode.newResponseScope(context.getBlankNodeAllocationScope(), VF, authority, true);
@@ -84,13 +78,13 @@ class RestrictionReplaySpillTest {
 		assignment.setBindingSets(List.of());
 		assignment.setRuntimeTelemetryEnabled(true);
 		var factory = new ObservedMapDbFactory();
-		var plan = RestrictionCompiler.replay("test/physical-spill", assignment, context, producer, () -> factory);
-		long fileBytesBeforeClose;
-		try (var invocation = plan.open(EmptyBindingSet.getInstance(), InvocationOwner.forExecution(context))) {
+		var plan = RestrictionCompiler.replay("test/memory", assignment, context, producer, () -> factory);
+		try (factory;
+				var invocation = plan.open(EmptyBindingSet.getInstance(), InvocationOwner.forExecution(context))) {
 			try (var rows = invocation.probe(plan.layout().unrestricted())) {
 				assertEquals(4, QueryResults.asList(rows).size());
 			}
-			assertTrue(factory.spilled(), "replay must have crossed the physical disk threshold");
+			assertFalse(factory.spilled(), "even a one-row overflow threshold must leave replay in memory");
 			var frame = plan.layout().unrestricted().restrict(plan.layout().slot("key"), VF.createLiteral(2));
 			try (var rows = invocation.probe(frame)) {
 				List<BindingSet> replayed = QueryResults.asList(rows);
@@ -104,18 +98,15 @@ class RestrictionReplaySpillTest {
 				assertTrue(((GeneratedBNode) row.getValue("generated"))
 						.isAdmittedTo(context.getBlankNodeAllocationScope()));
 			}
-			fileBytesBeforeClose = factory.observedFileBytes();
+			assertFalse(factory.spilled());
 		}
 		assertEquals(1, factory.closes);
 		assertEquals(4, assignment.getLongMetricActual("graphRestrictionReplayRows"));
-		assertTrue(fileBytesBeforeClose > 0, "a physical spill backing file must be present before close");
-		long reportedFileBytes = assignment.getLongMetricActual(SPILL_FILE_BYTES);
-		assertEquals(fileBytesBeforeClose, reportedFileBytes);
-		reporter.publishEntry(SPILL_FILE_BYTES, Long.toString(reportedFileBytes));
+		assertEquals(0L, assignment.getLongMetricActual(SPILL_FILE_BYTES));
 	}
 
 	@Test
-	void replaySpillKeepsDeepTripleTermsWithTrustedBlankNodes() {
+	void replayKeepsDeepTripleTermsWithTrustedBlankNodesInMemory() {
 		var context = new QueryEvaluationContext.Minimal(null);
 		var subject = VF.createIRI("urn:test:subject");
 		var predicate = VF.createIRI("urn:test:predicate");
@@ -132,15 +123,15 @@ class RestrictionReplaySpillTest {
 		var assignment = new BindingSetAssignment();
 		assignment.setBindingNames(Set.of("nested"));
 		var factory = new ObservedMapDbFactory();
-		var plan = RestrictionCompiler.replay("test/deep-spill", assignment, context,
+		var plan = RestrictionCompiler.replay("test/deep-replay", assignment, context,
 				input -> new CloseableIteratorIteration<>(List.<BindingSet>of(row, row, row).iterator()),
 				() -> factory);
 		var input = EmptyBindingSet.getInstance();
-		try (var invocation = plan.open(input, InvocationOwner.forExecution(context))) {
+		try (factory; var invocation = plan.open(input, InvocationOwner.forExecution(context))) {
 			try (var rows = invocation.probe(plan.layout().unrestricted())) {
 				assertEquals(3, QueryResults.asList(rows).size());
 			}
-			assertTrue(factory.spilled());
+			assertFalse(factory.spilled());
 			try (var rows = invocation.probe(plan.layout().unrestricted())) {
 				TripleTerm restored = (TripleTerm) rows.next().getValue("nested");
 				Resource subjectTerm = restored.getSubject();
@@ -174,31 +165,40 @@ class RestrictionReplaySpillTest {
 	}
 
 	@Test
-	void replayReportsZeroForMapDbWithoutSpillAndOmitsUnknownFootprint() {
-		var mapDb = replayOneRow(() -> new MapDb3CollectionFactory(100), true);
-		assertEquals(0, mapDb.getLongMetricActual(SPILL_FILE_BYTES));
-		var unknown = replayOneRow(DefaultCollectionFactory::new, true);
-		assertFalse(unknown.getLongMetricsActual().containsKey(SPILL_FILE_BYTES));
+	void configuredOverflowStillAppliesToOtherCollections() {
+		var factory = new ObservedMapDbFactory();
+		try (factory) {
+			var map = factory.<Integer, Integer>createMap();
+			for (int key = 0; key < 4; key++) {
+				map.put(key, key);
+			}
+			assertTrue(factory.spilled());
+			assertTrue(factory.observedFileBytes() > 0L);
+		}
+		assertEquals(1, factory.closes);
 	}
 
 	@Test
-	void unavailableFootprintLeavesReplayAndFactoryCleanupIntact() {
-		var factory = new FailingFootprintFactory();
-		var assignment = replayOneRow(() -> factory, true);
-		assertFalse(assignment.getLongMetricsActual().containsKey(SPILL_FILE_BYTES));
-		assertEquals(1, factory.observations);
-		assertEquals(1, factory.clears);
-		assertEquals(1, factory.closes);
+	void replayReportsZeroEvenWithAnUnknownFactoryFootprint() {
+		var mapDb = replayOneRow(() -> new MapDb3CollectionFactory(100), true);
+		assertEquals(0L, mapDb.getLongMetricActual(SPILL_FILE_BYTES));
+		var unknown = replayOneRow(DefaultCollectionFactory::new, true);
+		assertEquals(0L, unknown.getLongMetricActual(SPILL_FILE_BYTES));
+	}
+
+	@Test
+	void replayNeverRequestsAFootprintOrAStorageOwner() {
+		assertEquals(0L, replayOneRow(() -> {
+			throw new AssertionError("Unexpected collection factory access");
+		}, true).getLongMetricActual(SPILL_FILE_BYTES));
 	}
 
 	@Test
 	void replaySkipsFootprintObservationWithoutTelemetry() {
-		var factory = new FailingFootprintFactory();
-		var assignment = replayOneRow(() -> factory, false);
+		var assignment = replayOneRow(() -> {
+			throw new AssertionError("Unexpected collection factory access");
+		}, false);
 		assertTrue(assignment.getLongMetricsActual().isEmpty());
-		assertEquals(0, factory.observations);
-		assertEquals(1, factory.clears);
-		assertEquals(1, factory.closes);
 	}
 
 	private static BindingSetAssignment replayOneRow(Supplier<CollectionFactory> collections, boolean telemetry) {
@@ -215,34 +215,6 @@ class RestrictionReplaySpillTest {
 			assertEquals(1, QueryResults.asList(rows).size());
 		}
 		return assignment;
-	}
-
-	private static final class FailingFootprintFactory extends DefaultCollectionFactory {
-		private int observations;
-		private int clears;
-		private int closes;
-
-		@Override
-		public OptionalLong getSpillFileBytes() {
-			observations++;
-			throw new UncheckedIOException(new IOException("unavailable spill file"));
-		}
-
-		@Override
-		public <K, V> Map<K, V> createMap() {
-			return new HashMap<>() {
-				@Override
-				public void clear() {
-					clears++;
-					super.clear();
-				}
-			};
-		}
-
-		@Override
-		public void close() {
-			closes++;
-		}
 	}
 
 	private static final class ObservedMapDbFactory extends MapDb3CollectionFactory {

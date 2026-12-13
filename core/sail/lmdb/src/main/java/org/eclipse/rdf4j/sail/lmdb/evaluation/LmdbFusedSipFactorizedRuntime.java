@@ -17,8 +17,9 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 
 /**
  * Query-owned runtime shared by generated SIP guards, factorized batches and bind-time filter placement.
@@ -32,7 +33,11 @@ final class LmdbFusedSipFactorizedRuntime {
 
 	private static final int DEFAULT_SLOTS = 16;
 	private static final int MAX_DOMAIN_ID = 1 << 20;
-	private static final long DEFAULT_QUERY_BUDGET = Long.getLong("rdf4j.lmdb.native.fused.maxBytes", 8L << 20);
+
+	private static long configuredMaxBytes() {
+		return Long.getLong("rdf4j.lmdb.native.fused.maxBytes", Long.MAX_VALUE);
+	}
+
 	private static final ThreadLocal<Session> CURRENT = new ThreadLocal<>();
 	private static final LmdbRuntimeFilterRelocator RELOCATOR = new LmdbRuntimeFilterRelocator();
 	private static final Session NOOP = Session.noop();
@@ -41,7 +46,7 @@ final class LmdbFusedSipFactorizedRuntime {
 	}
 
 	static Scope enter(long queryKey) {
-		return enter(queryKey, DEFAULT_QUERY_BUDGET, true);
+		return enter(queryKey, configuredMaxBytes(), true);
 	}
 
 	static Scope enter(long queryKey, long maximumBytes) {
@@ -54,11 +59,15 @@ final class LmdbFusedSipFactorizedRuntime {
 	}
 
 	static Session create(long queryKey, boolean telemetryEnabled) {
-		return create(queryKey, DEFAULT_QUERY_BUDGET, telemetryEnabled);
+		return create(queryKey, configuredMaxBytes(), telemetryEnabled);
+	}
+
+	static Session create(long queryKey, RowState row) {
+		return new Session(queryKey, row.runtimePlan != null, null, row.memoryScope, configuredMaxBytes());
 	}
 
 	static Session create(long queryKey, long maximumBytes, boolean telemetryEnabled) {
-		return new Session(queryKey, maximumBytes, telemetryEnabled, null);
+		return new Session(queryKey, telemetryEnabled, null, new LmdbNativeQueryMemoryScope(), maximumBytes);
 	}
 
 	/** Attaches an existing session to the current thread without taking ownership of it. */
@@ -69,7 +78,7 @@ final class LmdbFusedSipFactorizedRuntime {
 	/** Creates a worker-confined child whose counters and immutable domains are shared with {@code parent}. */
 	static Scope inherit(Session parent) {
 		Session child = parent == null || parent.noop ? NOOP
-				: new Session(parent.queryKey, parent.maximumBytes, parent.shared.telemetryEnabled, parent);
+				: new Session(parent.queryKey, parent.shared.telemetryEnabled, parent, null, 0L);
 		return new Scope(CURRENT.get(), child, child != NOOP);
 	}
 
@@ -122,26 +131,25 @@ final class LmdbFusedSipFactorizedRuntime {
 
 	static final class Session implements AutoCloseable {
 		private final long queryKey;
-		private final long maximumBytes;
 		private final Session parent;
 		private final Shared shared;
 		private final boolean noop;
 		private LmdbFactorizedBatch batch;
+		private long batchBytes;
 		private LmdbRuntimeFilterRelocator.Schedule schedule;
 		private boolean closed;
 
-		private Session(long queryKey, long maximumBytes, boolean telemetryEnabled, Session parent) {
+		private Session(long queryKey, boolean telemetryEnabled, Session parent, LmdbNativeQueryMemoryScope scope,
+				long maximumBytes) {
 			this.queryKey = queryKey;
-			this.maximumBytes = Math.max(0, maximumBytes);
 			this.parent = parent;
 			this.noop = false;
-			this.shared = parent == null ? new Shared(this.maximumBytes, telemetryEnabled) : parent.shared;
+			this.shared = parent == null ? new Shared(scope, maximumBytes, telemetryEnabled) : parent.shared;
 			this.schedule = parent == null ? new LmdbRuntimeFilterRelocator.Schedule(DEFAULT_SLOTS) : parent.schedule;
 		}
 
 		private Session() {
 			queryKey = 0L;
-			maximumBytes = 0L;
 			parent = null;
 			noop = true;
 			shared = Shared.noop();
@@ -164,22 +172,12 @@ final class LmdbFusedSipFactorizedRuntime {
 			if (noop || bytes <= 0) {
 				return true;
 			}
-			for (;;) {
-				long current = shared.usedBytes.get();
-				long next = current + bytes;
-				if (next < current || next > maximumBytes) {
-					shared.memoryRefusals.increment();
-					return false;
-				}
-				if (shared.usedBytes.compareAndSet(current, next)) {
-					return true;
-				}
-			}
+			return shared.claim(bytes);
 		}
 
 		/** Query-ledger bytes not currently claimed; advisory because sibling workers may claim concurrently. */
 		long remainingBytes() {
-			return noop ? Long.MAX_VALUE : Math.max(0L, maximumBytes - shared.usedBytes.get());
+			return noop ? Long.MAX_VALUE : shared.remainingBytes();
 		}
 
 		/** Allocation refusals within this query's shared budget, including its child sessions. */
@@ -189,7 +187,7 @@ final class LmdbFusedSipFactorizedRuntime {
 
 		void release(long bytes) {
 			if (!noop && bytes > 0) {
-				shared.usedBytes.addAndGet(-bytes);
+				shared.release(bytes);
 			}
 		}
 
@@ -200,6 +198,7 @@ final class LmdbFusedSipFactorizedRuntime {
 		void installDomain(int domainId, String label, String producer, LmdbNativeSipFilter.Domain domain,
 				long buildNanos, long claimedBytes) {
 			if (noop || domainId < 0 || domainId >= MAX_DOMAIN_ID) {
+				release(claimedBytes);
 				return;
 			}
 			LmdbNativeSipFilter.Domain installed = domain == null ? LmdbNativeSipFilter.ALL : domain;
@@ -332,7 +331,22 @@ final class LmdbFusedSipFactorizedRuntime {
 			}
 			if (batch == null) {
 				try {
-					batch = new LmdbFactorizedBatch(rootCapacity, levels, this::claim);
+					batch = new LmdbFactorizedBatch(rootCapacity, levels, new LmdbFactorizedBatch.MemoryAccount() {
+						@Override
+						public boolean claim(long bytes) {
+							if (!Session.this.claim(bytes)) {
+								return false;
+							}
+							batchBytes += bytes;
+							return true;
+						}
+
+						@Override
+						public void release(long bytes) {
+							Session.this.release(bytes);
+							batchBytes -= bytes;
+						}
+					});
 					markFactorizationMode("CSR_BATCH");
 				} catch (LmdbFactorizedBatch.FactorizationRefused refused) {
 					shared.factorizationRefusals.increment();
@@ -451,6 +465,8 @@ final class LmdbFusedSipFactorizedRuntime {
 			if (!closed) {
 				closed = true;
 				batch = null;
+				release(batchBytes);
+				batchBytes = 0L;
 				if (parent == null && !noop) {
 					shared.clear();
 				}
@@ -460,9 +476,13 @@ final class LmdbFusedSipFactorizedRuntime {
 
 	private static final class Shared {
 		private final boolean telemetryEnabled;
-		private final AtomicLong usedBytes = new AtomicLong();
+		private final long maximumBytes;
+		private final LmdbNativeQueryMemoryScope scope;
+		private LmdbQueryMemoryManager.Reservation reservation;
+		private volatile long usedBytes;
 		private final LongAdder memoryRefusals = new LongAdder();
-		private volatile DomainStats[] domains = new DomainStats[DEFAULT_SLOTS];
+		private static final DomainStats[] EMPTY_DOMAINS = new DomainStats[0];
+		private volatile DomainStats[] domains = EMPTY_DOMAINS;
 		private final ConcurrentHashMap<String, DomainStats> implicitDomains = new ConcurrentHashMap<>();
 		private final LongAdder sipTests = new LongAdder();
 		private final LongAdder sipRejects = new LongAdder();
@@ -486,12 +506,45 @@ final class LmdbFusedSipFactorizedRuntime {
 		/** Bind counts per {@code "<kernel identity> route=<route>"}; workers share the query's map. */
 		private final ConcurrentHashMap<String, LongAdder> kernelBinds = new ConcurrentHashMap<>();
 
-		private Shared(long maximumBytes, boolean telemetryEnabled) {
+		private Shared(LmdbNativeQueryMemoryScope scope, long maximumBytes, boolean telemetryEnabled) {
+			this.scope = scope;
+			this.maximumBytes = Math.max(0L, maximumBytes);
 			this.telemetryEnabled = telemetryEnabled;
 		}
 
+		private synchronized boolean claim(long bytes) {
+			if (bytes <= maximumBytes - usedBytes) {
+				if (reservation == null) {
+					reservation = scope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
+					if (reservation != null) {
+						usedBytes = bytes;
+						return true;
+					}
+				} else if (reservation.tryGrowIfAvailable(bytes)) {
+					usedBytes += bytes;
+					return true;
+				}
+			}
+			memoryRefusals.increment();
+			return false;
+		}
+
+		private synchronized long remainingBytes() {
+			var manager = LmdbNativeHashJoin.queryMemory();
+			return Math.min(maximumBytes - usedBytes,
+					Math.min(scope.ledger(manager).regularRemainingBytes(), manager.maxBytes() - manager.usedBytes()));
+		}
+
+		private synchronized void release(long bytes) {
+			reservation.release(bytes);
+			usedBytes -= bytes;
+			if (usedBytes == 0L) {
+				reservation = null;
+			}
+		}
+
 		private static Shared noop() {
-			return new Shared(0L, false);
+			return new Shared(null, 0L, false);
 		}
 
 		private synchronized void installDomain(int domainId, String label, String producer,
@@ -502,11 +555,22 @@ final class LmdbFusedSipFactorizedRuntime {
 				// installation owns the counters and full-domain metadata; replacing it would erase already observed
 				// tests/rejections and a worker's ordinal window could accidentally narrow the no-false-negative
 				// filter.
+				if (claimedBytes > 0L) {
+					release(claimedBytes);
+				}
 				return;
 			}
-			int next = current.length;
+			int next = Math.max(DEFAULT_SLOTS, current.length);
 			while (next <= domainId && next < MAX_DOMAIN_ID) {
 				next = Math.min(MAX_DOMAIN_ID, next << 1);
+			}
+			// The published directory and the replacement coexist. Refusing this optional filter allows all rows.
+			long directoryBytes = 16L + (long) next * Long.BYTES;
+			if (!claim(directoryBytes + 192L)) {
+				if (claimedBytes > 0L) {
+					release(claimedBytes);
+				}
+				return;
 			}
 			DomainStats[] updated = Arrays.copyOf(current, next);
 			updated[domainId] = new DomainStats(domainId,
@@ -515,6 +579,9 @@ final class LmdbFusedSipFactorizedRuntime {
 			// Copy-on-write publication keeps the membership hot path lock-free while giving worker threads a
 			// proper volatile happens-before edge for newly installed immutable domain descriptors.
 			domains = updated;
+			if (current.length != 0) {
+				release(16L + (long) current.length * Long.BYTES);
+			}
 		}
 
 		private DomainStats domain(int domainId) {
@@ -559,15 +626,19 @@ final class LmdbFusedSipFactorizedRuntime {
 			java.util.TreeMap<String, Long> binds = new java.util.TreeMap<>();
 			kernelBinds.forEach((key, count) -> binds.put(key, count.sum()));
 			return new Telemetry(queryKey, sipTests.sum(), sipRejects.sum(), sipBypasses.sum(),
-					sipDrivenRows.sum(), usedBytes.get(), memoryRefusals.sum(), List.copyOf(domainTelemetry), factor,
+					sipDrivenRows.sum(), usedBytes, memoryRefusals.sum(), List.copyOf(domainTelemetry), factor,
 					List.copyOf(filterTelemetry), relocatedFilterTests.sum(), filtersRelocated.sum(),
 					java.util.Collections.unmodifiableMap(binds));
 		}
 
 		private synchronized void clear() {
-			domains = new DomainStats[DEFAULT_SLOTS];
+			domains = EMPTY_DOMAINS;
 			implicitDomains.clear();
-			usedBytes.set(0L);
+			if (reservation != null) {
+				reservation.close();
+				reservation = null;
+				usedBytes = 0L;
+			}
 			filters.clear();
 			factorizationModes.clear();
 			kernelBinds.clear();

@@ -494,8 +494,8 @@ class AdjacencyApplierEagerFoldTest {
 		}
 
 		@Override
-		public Object pending() {
-			return this;
+		public AdjacencyPending pending() {
+			return null; // this fixture exercises publication without pending readers
 		}
 
 		@Override
