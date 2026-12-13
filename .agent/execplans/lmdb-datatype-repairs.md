@@ -40,11 +40,13 @@ Correct shared datatype errors in RDF4J and keep packed LMDB values typed throug
 - [x] (2026-12-13 22:14Z) Confirm affected routes and publish results.
 
 - [x] (2026-12-13 22:20Z) Restore clean compilation of aggregate assertions.
-- [ ] [in_progress] Verify current import and recovery markers.
-- [ ] Validate pre-encoded bulk numeric object IDs.
+- [x] (2026-12-13 22:25Z) Verify current import and recovery markers.
+- [ ] [in_progress] Validate pre-encoded bulk numeric object IDs.
 - [ ] Align format reporting and publication evidence.
 
 ## Surprises & Discoveries
+
+The initial import marker still named v7 while the reset state carried 8. A foreign marker could authorize removal or be ignored alongside a current marker. javap also confirmed that incrementally compiled tests retained the inlined v7 filename after the constant changed.
 
 The clean install at 2279ab2154 exposed four stale literal accesses in LmdbNativeMarginalAggregateStateTest. Incremental compilation in the typed evaluation follow-up had left this test uncompiled against the compact accumulator. The new format audit also found that the initial import still emitted a marker with the milestone generation's name.
 
@@ -77,6 +79,8 @@ The direct cast range check and malformed-operand tests pass. A second review id
 
 ## Decision Log
 
+- 2026-12-13, Codex. Derive the incomplete marker from CURRENT_VERSION and refuse any foreign initial import marker before reset. The 6.2.0-M2 tag and cached milestone jar use 7. The supported 6.1.0 release uses 2. No nightly distribution was verified. Do not recover interrupted milestone imports as current ones.
+
 - 2026-12-13, Codex. Read aggregate results through sumValue so the assertions keep the same expected integers for compact and promoted states. A clean reactor build must compile the entire LMDB test tree before selecting individual tests.
 
 - 2026-12-13, Codex. Preserve a detached calendar literal for a lexical constant. For a packed constant in a cached filter wait for the first fallback in that worker. Keep the original ID for inline comparisons and worker rebinding. The existing eight-entry thread-local calendar cache may evict parsed operands.
@@ -106,6 +110,8 @@ The direct cast range check and malformed-operand tests pass. A second review id
 - 2026-12-13, Codex. Per user direction bump the current version to 8. Reject 7 through the existing version check. Leave the marker and bulk protocols alone. Keep format 2 readable and writable. Use the existing distinction between inline IDs and dictionary IDs, without consuming another bit.
 
 ## Outcomes & Retrospective
+
+The marker reproducer at 222059 had five failures in ten cases. The same cases passed at 222139. After a stale test bytecode failure at 222204, a clean module install and the same eight-class selection at 222445 passed all 164 cases, including the 6.1.0 process checks. The archived format 7 fixture was rejected before opening storage and all eight copied files had unchanged SHA-256 hashes. See logs/lmdb-format8-audit-20261213/v7-rejection.log and m2-versions.log.
 
 The format audit starts at 2279ab2154. The initial test compilation report and serial clean install are in logs/lmdb-format8-audit-20261213/initial-build.log and serial-build.log. The latter succeeded. LmdbNativeMarginalAggregateStateTest passed both methods at 221913. Each selector under logs/lmdb-format8-audit-20261213/runs has its exact command, Surefire reports, exit code, evidence.txt and verify.log.
 

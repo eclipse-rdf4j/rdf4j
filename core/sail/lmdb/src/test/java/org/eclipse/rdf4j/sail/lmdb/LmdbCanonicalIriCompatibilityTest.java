@@ -126,7 +126,7 @@ class LmdbCanonicalIriCompatibilityTest {
 					.getProperty("version"));
 			if (interrupted) {
 				// The distinct marker also protects interrupted canonical generations from historical startup paths.
-				Files.createFile(directory.resolve(".lmdb-initial-import-v7.incomplete"));
+				Files.createFile(directory.resolve(LmdbInitialRunImport.MARKER_FILE_NAME));
 			}
 			var before = LmdbCompatibilityFixtures.snapshot(directory);
 			runOriginal(classpath, "reject", directory, temporaryDirectory.resolve("unused.properties"));

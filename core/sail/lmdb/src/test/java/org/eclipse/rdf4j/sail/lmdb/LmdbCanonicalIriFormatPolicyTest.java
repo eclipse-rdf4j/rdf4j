@@ -377,7 +377,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 		byte[] metadata = Files.readAllBytes(directory.resolve(StoreProperties.FILE_NAME));
 		byte[] compatibility = Files.readAllBytes(directory.resolve(LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE));
 		assertThat(LmdbInitialRunImport.resetInterruptedImport(directory, format)).isTrue();
-		assertThat(marker).exists();
+		assertThat(Files.readString(marker)).isEqualTo("rdf4j-lmdb-initial-import-reset-v1:8\n");
 		assertThat(Files.readAllBytes(directory.resolve(StoreProperties.FILE_NAME))).isEqualTo(metadata);
 		assertThat(Files.readAllBytes(directory.resolve(LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE)))
 				.isEqualTo(compatibility);
@@ -400,6 +400,17 @@ class LmdbCanonicalIriFormatPolicyTest {
 				.containsExactly((byte) version);
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "7,false", "7,true", "9,false", "9,true" })
+	void foreignImportMarkerCannotAuthorizeRecovery(int version, boolean currentMarker) throws Exception {
+		createGeneration(8);
+		Files.createFile(directory.resolve(".lmdb-initial-import-v" + version + ".incomplete"));
+		if (currentMarker) {
+			Files.createFile(directory.resolve(".lmdb-initial-import-v8.incomplete"));
+		}
+		assertRejectedWithoutMutation();
+	}
+
 	@Test
 	void currentFormatCannotUseTheOldBinarysDestructiveRecoveryMarker() throws Exception {
 		createGeneration(8);
@@ -408,7 +419,8 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "rdf4j-lmdb-initial-import-reset-v1:6\n", "garbage", "future-reset-version" })
+	@ValueSource(strings = { "rdf4j-lmdb-initial-import-reset-v1:6\n", "rdf4j-lmdb-initial-import-reset-v1:7\n",
+			"garbage", "future-reset-version" })
 	void malformedOrMismatchedResetStateRejectsBeforeMutation(String markerState) throws Exception {
 		createGeneration(8);
 		Files.writeString(directory.resolve(LmdbInitialRunImport.MARKER_FILE_NAME), markerState);
