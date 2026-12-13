@@ -65,6 +65,8 @@ defaults and read scopes.
 
 For an aggregate, `FactorizedTail` splits a join into a prefix that supplies bindings and trailing branches that can reuse results by key. Filter placement determines the work the planner charges. A filter inside the prefix runs on the rows reaching its join depth. A filter delayed until the tail that needs only prefix bindings runs once per prefix row. A branch filter runs on candidate records when the branch needs to scan a key. Any extra prefix slots it reads belong to that key, so a probe-key statistic alone can overstate reuse.
 
+When the access estimate selects direct adjacency, the cached run contains raw neighbors. The ordinary branch reads it again for each prefix row, including the filter work. Grouped pairs have a separate memo. In parallel aggregation, each worker has its own memo and must independently reach the threshold for switching to a single sweep. The estimate allows each worker to encounter the same key, capped by the number of prefix rows. Both range partitions and queued batches fold branch counts into weighted updates at the prefix.
+
 An existence check can stop on the first accepted record. With a branch filter the executor starts with a batch and can reject every candidate. The quote includes the initial batch in the estimate and allows for the full scan in its upper bound. These costs enter the same comparison with serial and parallel alternatives as the other aggregate work.
 
 ## Packed factorized trees

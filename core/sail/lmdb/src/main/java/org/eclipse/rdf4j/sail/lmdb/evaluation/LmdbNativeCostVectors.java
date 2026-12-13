@@ -833,10 +833,10 @@ final class LmdbNativeCostVectors {
 	 * by its filters as well as the pattern's probe key.
 	 */
 	record TailBranch(BranchRole role, int scanOnceSlot, int valueSpecs, int distinctSpecs,
-			NativeBooleanFilter[] filters, int[] memoKeySlots) {
+			NativeBooleanFilter[] filters, int[] memoKeySlots, boolean groupedPairs) {
 
-		double memoKeys(LmdbNativeFanOutFacts.Depth depth, long entryMask) {
-			long probeKeyMask = depth.child().producedMask() | entryMask;
+		double probes(LmdbNativeFanOutFacts.Depth depth, RowState row, int workers) {
+			long probeKeyMask = depth.child().producedMask() | row.boundMask();
 			for (int slot : memoKeySlots) {
 				if ((probeKeyMask & (1L << slot)) == 0L) {
 					// The filter reads a prefix slot outside the pattern's probe key. No joint statistic
@@ -844,7 +844,19 @@ final class LmdbNativeCostVectors {
 					return depth.prefixRows();
 				}
 			}
-			return depth.distinctKeys();
+			// Workers have independent memos. A key may reach each worker, but no more than once per row.
+			double probes = Math.min(depth.prefixRows(), multiply(depth.distinctKeys(), workers));
+			if (!groupedPairs && probes < depth.prefixRows() && depth.child() instanceof PatternPlan pattern) {
+				// Branch.result bypasses its memo on cached adjacency runs. Only the raw neighbors are
+				// cached, so even a repeated key pays for another scan and its predicates. Grouped pairs
+				// have a separate memo which remains eligible on either access path.
+				LmdbNativeAccessFacts access = LmdbNativeAccessFacts.forPattern(pattern, row.source);
+				if (access != null && access.quote(pattern.physicalMask(depth.maskBefore()))
+						.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY) {
+					return depth.prefixRows();
+				}
+			}
+			return probes;
 		}
 	}
 
@@ -861,7 +873,7 @@ final class LmdbNativeCostVectors {
 	 */
 	static LmdbNativeCostVector factorizedTail(MultiJoinPlan.OrderedPlan ordered, MaskedFilter[] filters,
 			NativeBooleanFilter[] gates, TailBranch[] branches, int rowSpecs, boolean grouped,
-			double rowsOut, RowState row) {
+			double rowsOut, RowState row, int workers) {
 		SlotPlan[] order = ordered.order;
 		int prefixLength = order.length - branches.length;
 		if (prefixLength < 1 || branches.length == 0) {
@@ -891,14 +903,14 @@ final class LmdbNativeCostVectors {
 						facts.depth(prefixLength).maskBefore(), facts.prefixRowsAfterPrefix(), prefixBounds));
 				prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
 			}
+		}
+		if (!facts.priceable()) {
 			for (int b = 0; b < branches.length; b++) {
 				LmdbNativeFanOutFacts.Depth depth = facts.depth(prefixLength + b);
 				TailBranch branch = branches[b];
-				double hitting = multiply(branch.memoKeys(depth, boundMask), depth.hitProbability());
+				double hitting = multiply(branch.probes(depth, row, workers), depth.hitProbability());
 				filterWork = filterWork.plus(tailBranchFilters(depth, branch, hitting, row, prefixBounds));
 			}
-		}
-		if (!facts.priceable()) {
 			return factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW)
 					.plus(filterWork)
 					.plus(perRow(Feature.GROUP_UPDATE, rowsOut, row));
@@ -913,22 +925,25 @@ final class LmdbNativeCostVectors {
 		for (int b = prefixLength; b < order.length; b++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(b);
 			TailBranch consumer = branches[b - prefixLength];
-			double keys = consumer.memoKeys(depth, boundMask);
+			double keys = consumer.probes(depth, row, workers);
 			double hitting = multiply(keys, depth.hitProbability());
 			LmdbNativeCostVector probe = branchProbe(order[b], row, depth.maskBefore());
+			total = total.plus(tailBranchFilters(depth, consumer, hitting, row, prefixBounds));
 			LmdbNativeCostVector memoForm = consumer.role() == BranchRole.EXISTS && consumer.filters().length > 0
 					? filteredTailExistenceAccess(probe, depth, keys, hitting, prefixBounds.high(), row)
 					: branchAccess(probe, consumer.role(), keys, hitting, prefixRows);
 			LmdbNativeCostVector access = memoForm;
+			// Each worker must independently reach the distinct-key floor before it may sweep.
+			double paidKeys = (double) workers * Branch.SCAN_ONCE_MIN_MISSES;
 			if (consumer.scanOnceSlot() >= 0 && consumer.role() == BranchRole.COUNT
-					&& keys > Branch.SCAN_ONCE_MIN_MISSES && order[b] instanceof PatternPlan pattern) {
-				double paidKeys = Branch.SCAN_ONCE_MIN_MISSES;
+					&& depth.distinctKeys() > Branch.SCAN_ONCE_MIN_MISSES && keys > paidKeys
+					&& order[b] instanceof PatternPlan pattern) {
 				double rowsPerPaidProbe = probe.expected(Feature.SCANNED_ROW) * depth.hitProbability();
 				double probeWork = paidKeys
 						* (probe.expected(Feature.INDEX_SEEK) * RuntimeBuildAdmission.SEEK_WORK_UNITS
 								+ rowsPerPaidProbe);
 				LmdbNativeCostVector plane = pattern(pattern, row,
-						depth.maskBefore() & ~(1L << consumer.scanOnceSlot()));
+						depth.maskBefore() & ~(1L << consumer.scanOnceSlot())).scale(workers);
 				double planeWork = plane.expected(Feature.SCANNED_ROW)
 						+ plane.expected(Feature.INDEX_SEEK) * RuntimeBuildAdmission.SEEK_WORK_UNITS;
 				if (planeWork <= 2D * probeWork) {

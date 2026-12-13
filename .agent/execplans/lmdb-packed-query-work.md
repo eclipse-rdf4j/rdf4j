@@ -13,9 +13,9 @@ Repeated EXISTS checks should reuse published state without making unrelated wor
 - [x] (2026-12-13 13:06Z) Price aggregate alternatives using actual work.
 - [x] (2026-12-13 13:11Z) Bound repeated neighbor intersection scratch storage.
 - [x] (2026-12-13 13:13Z) Verify results across execution modes.
-- [ ] [in_progress] Check resident and worker branch costs.
-- [ ] Recheck integrated modes after review.
-- [ ] Measure changed builds and review results.
+- [x] (2026-12-13 13:20Z) Check resident and worker branch costs.
+- [x] (2026-12-13 13:24Z) Recheck integrated modes after review.
+- [ ] [in_progress] Measure changed builds and review results.
 
 ## Surprises & Discoveries
 
@@ -29,6 +29,8 @@ The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic se
 
 ## Decision Log
 
+2026-12-13, Codex. Use the selected source from LmdbNativeAccessFacts when pricing repeated branch keys. Preserve the separate grouped-pair memo. Count independent worker memos up to the prefix row count, and account for each worker's own scan admission and full sweep. Keep the ordinary pipeline quote for a declined tail.
+
 2026-12-13, Codex. Before measuring, exercise both review findings with dedicated cost assertions. Reuse the tail calculation across eligible worker and serial paths. Keep work estimates separate from actual execution and do not add a new cache.
 
 2026-12-13, Codex. Let each packed runtime reuse a neighbor array sized to its widest ordered intersection, plus context storage for the maximum simultaneous context-sensitive runs. Charge the optional windows once. If the memory ledger declines them, keep using scalar reads. Bind the edge set once per node and reset the valid span and window at each parent.
@@ -40,6 +42,10 @@ The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic se
 2026-12-13, Codex. Keep the general worker margin and memory limits. Target the work that is priced and executed. Avoid special cases for the benchmark and keep the original probes and generic comparison semantics. Use the previous matched trials as baselines so only changed builds need new timings.
 
 ## Outcomes & Retrospective
+
+The resident fixture explicitly selected adjacency and still priced 200 filter evaluations for 600 candidates. The parallel proposal priced 600 updates for six prefix rows. Both assertions failed before the correction and passed afterward, including the four scans expected from two distinct keys seen by two workers. The exact selector is LmdbNativeFactorizedTailFilterQuoteTest#residentRunsRepeatTheirFiltersEvenWhenTheProbeKeyRepeats+parallelWorkersFoldCountsPerPrefixAndOwnSeparateMemos. See review-access-red and review-green. The bounded windows were published in eb10712075.
+
+The final combined run passed all 299 tests in 24 selected classes, with no skips, failures or errors. The command, XML reports and retained Maven log are recorded in final-gate/evidence.txt and logs/mvnf/20261213-132250-verify.log. The selection exercises correlated and lexical witnesses, string filters, generated and interpreted serial and parallel execution, worker rebinds, cancellation and early close. Copyright, formatting and whitespace checks passed. The tracked patch did not change during formatting or verification. The measured LMDB JAR has SHA-256 48f9960da5d8a958e41fb4ae960031c8cc64dbd867a8b47c85baacdbca938571.
 
 The first integrated selection passed 59 tests including the compiled and interpreted aggregate matrix, row parity, intersections and state lifecycle. See integrated/evidence.txt. Final verification will also include a brace-only formatting correction.
 
@@ -94,3 +100,5 @@ Revision 2026-12-13 13:00Z. Recorded the state lookup change and captured the tw
 Revision 2026-12-13 13:07Z. Documented aggregate filter costs after the focused reproduction passed.
 
 Revision 2026-12-13 13:11Z. Recorded bounded staging and its focused and combined checks.
+
+Revision 2026-12-13 13:25Z. Integrated the two review corrections and checked the final executable.

@@ -17,7 +17,9 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTe
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -32,6 +34,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVectors.BranchRole;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess.Captured;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess.CapturedDecision;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexAccessProfile;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -120,6 +123,52 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 	}
 
 	@Test
+	void residentRunsRepeatTheirFiltersEvenWhenTheProbeKeyRepeats() {
+		MaskedFilter branch = new MaskedFilter(candidate -> false, 1L << 2);
+		LmdbNativeCostVector quote = tailQuote(branch, false, true);
+		assertThat(quote.expected(Feature.INTERPRETED_ROW)).isEqualTo((double) PREFIX_ROWS * BRANCH_DEGREE);
+	}
+
+	@Test
+	void parallelWorkersFoldCountsPerPrefixAndOwnSeparateMemos() {
+		Map<String, String> settings = Map.of("rdf4j.lmdb.parallel.enabled", "true",
+				"rdf4j.lmdb.parallel.rangePartition.enabled", "false",
+				"rdf4j.lmdb.parallel.threads", "2", "rdf4j.lmdb.parallel.maxTasks", "2",
+				LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY, "0");
+		Map<String, String> previous = new HashMap<>();
+		StatsSource source = new StatsSource(100_000L).predicate(1L, 3D, 2L).predicate(2L, BRANCH_DEGREE, 2L);
+		RowState row = row(source);
+		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] {
+				edge(0, 1L, 1, PREFIX_ROWS), edge(0, 2L, 2, 2D * BRANCH_DEGREE)
+		}, new MaskedFilter[0]);
+		AggregateSpec[] specs = { AggregateSpec.star("n") };
+		try (var owner = new NativeGroupIteration(source, plan, row.layout, new int[0], specs, false, row.base,
+				null, null, false, null)) {
+			settings.forEach((key, value) -> previous.put(key, System.setProperty(key, value)));
+			try (var proposal = LmdbNativeParallelAggregation.propose(owner, plan, row,
+					LmdbNativeAttemptMetrics.direct())) {
+				assertThat(proposal).isNotNull();
+				LmdbNativeCostVector quote = LmdbNativeStrategyProposal.quote(proposal).streaming();
+				assertThat(quote.expected(Feature.GROUP_UPDATE)).isEqualTo(PREFIX_ROWS);
+				assertThat(quote.expected(Feature.HASH_PROBE)).isEqualTo(PREFIX_ROWS);
+				// Two distinct keys can be seen by each of two independent workers.
+				assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(PREFIX_ROWS + 4D * BRANCH_DEGREE);
+			} finally {
+				owner.aggContext.close();
+			}
+		} finally {
+			previous.forEach((key, value) -> {
+				if (value == null) {
+					System.clearProperty(key);
+				} else {
+					System.setProperty(key, value);
+				}
+			});
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void aFilterReadingAnotherPrefixSlotWidensTheBranchMemoKey() {
 		MaskedFilter branch = new MaskedFilter(candidate -> false, (1L << 1) | (1L << 2));
 		LmdbNativeCostVector quote = tailQuote(branch, false);
@@ -136,21 +185,36 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 	}
 
 	private static LmdbNativeCostVector tailQuote(MaskedFilter filter, boolean distinct) {
-		StatsSource source = new StatsSource(100_000L).predicate(1L, 3D, 2L).predicate(2L, BRANCH_DEGREE, 2L);
+		return tailQuote(filter, distinct, false);
+	}
+
+	private static LmdbNativeCostVector tailQuote(MaskedFilter filter, boolean distinct, boolean resident) {
+		StatsSource source = new StatsSource(100_000L).predicate(1L, 3D, 2L)
+				.predicate(2L, BRANCH_DEGREE, 2L)
+				.adjacencyServed(resident);
 		RowState row = row(source);
+		PatternPlan branch = edge(0, 2L, 2, 2D * BRANCH_DEGREE);
+		if (resident) {
+			IndexAccessProfile profile = new IndexAccessProfile(100_000L, 1, branch.accessProfile.prefixes(),
+					true, 2L, 2L, 2L);
+			branch = new PatternPlan(branch.s, branch.p, branch.o, branch.c, branch.contexts, false,
+					null, "", null, 2D * BRANCH_DEGREE, profile);
+		}
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] {
-				edge(0, 1L, 1, PREFIX_ROWS), edge(0, 2L, 2, 2D * BRANCH_DEGREE)
+				edge(0, 1L, 1, PREFIX_ROWS), branch
 		}, new MaskedFilter[] { filter });
 		MultiJoinPlan.OrderedPlan ordered = plan.deriveExplicit(row.boundMask(), plan.children);
 		AggregateSpec[] specs = { AggregateSpec.slot("count", 1, distinct, AggKind.COUNT) };
 		FactorizedTail tail = FactorizedTail.probe(ordered, plan.filters, row.boundMask(), new int[0], specs);
 		try {
 			assertThat(tail).isNotNull();
+			assertThat(LmdbNativeAccessFacts.forPattern(branch, source).quote(branch.physicalMask(1L)).selectedSource())
+					.isEqualTo(resident ? LmdbNativeAccessFacts.Source.ADJACENCY : LmdbNativeAccessFacts.Source.LMDB);
 			LmdbNativeCostVectors.TailBranch[] branches = tail.costBranches();
 			assertThat(branches).extracting(LmdbNativeCostVectors.TailBranch::role)
 					.containsExactly(distinct ? BranchRole.EXISTS : BranchRole.COUNT);
 			return LmdbNativeCostVectors.factorizedTail(ordered, plan.filters, tail.prefixOnlyTailFilters, branches,
-					tail.rowSpecs(), false, PREFIX_ROWS * (double) BRANCH_DEGREE, row);
+					tail.rowSpecs(), false, PREFIX_ROWS * (double) BRANCH_DEGREE, row, 1);
 		} finally {
 			if (tail != null) {
 				tail.discardUnopenedProbe();

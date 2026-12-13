@@ -176,7 +176,7 @@ final class FactorizedTail {
 			}
 			consumers[b] = new LmdbNativeCostVectors.TailBranch(role,
 					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, valueSpecs, distinctSpecs,
-					branch.filters, branch.memoKeySlots);
+					branch.filters, branch.memoKeySlots, groupsByTail());
 		}
 		return consumers;
 	}
@@ -304,6 +304,12 @@ final class FactorizedTail {
 		Selection(MultiJoinPlan.OrderedPlan derived, FactorizedTail tail) {
 			this.derived = derived;
 			this.tail = tail;
+		}
+
+		LmdbNativeCostVector tailWork(MaskedFilter[] filters, RowState row, boolean grouped, double rowsOut,
+				int workers) {
+			return LmdbNativeCostVectors.factorizedTail(derived, filters, tail.prefixOnlyTailFilters,
+					tail.costBranches(), tail.rowSpecs(), grouped || tail.groupsByTail(), rowsOut, row, workers);
 		}
 	}
 

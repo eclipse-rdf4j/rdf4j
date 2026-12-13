@@ -156,7 +156,7 @@ class LmdbNativeFactorizedQuoteTest {
 	private static LmdbNativeCostVectors.TailBranch tail(BranchRole role, int scanOnceSlot, int valueSpecs,
 			int distinctSpecs) {
 		return new LmdbNativeCostVectors.TailBranch(role, scanOnceSlot, valueSpecs, distinctSpecs,
-				new NativeBooleanFilter[0], new int[0]);
+				new NativeBooleanFilter[0], new int[0], false);
 	}
 
 	private static LmdbNativeCostVector tailQuote(StatsSource source, SlotPlan branch,
@@ -164,7 +164,7 @@ class LmdbNativeFactorizedQuoteTest {
 		SlotPlan[] order = { star(P1, A, 9_000D), branch };
 		return LmdbNativeCostVectors.factorizedTail(new MultiJoinPlan.OrderedPlan(order, new int[0]),
 				new MaskedFilter[0], new NativeBooleanFilter[0], new LmdbNativeCostVectors.TailBranch[] { consumer },
-				rowSpecs, false, 27_000D, row(source));
+				rowSpecs, false, 27_000D, row(source), 1);
 	}
 
 	@Test
