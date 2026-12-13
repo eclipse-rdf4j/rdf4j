@@ -350,10 +350,13 @@ final class LmdbNativeValueCodec {
 		case ValueIds.T_DECIMAL -> decodeInlinedDecimal(id);
 		case ValueIds.T_FLOAT -> {
 			float value = Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
-			// LmdbLiteral.doubleValue() parses the stored lexical form. Widening the float directly
-			// would expose additional digits when promoted to double or passed to a scalar function.
 			String label = DecodedValue.floatingLabel(value, CoreDatatype.XSD.FLOAT);
-			yield DecodedValue.floating(label, DecodedValue.parseFloatingLabel(label), CoreDatatype.XSD.FLOAT);
+			// A fixed-notation integer below 10^7 is exact as both a float and a double.
+			// Other labels, such as "0.1", can parse to a double different from the widened float.
+			double lexicalValue = Math.abs(value) < 10_000_000 && label.endsWith(".0")
+					? value
+					: DecodedValue.parseFloatingLabel(label);
+			yield DecodedValue.floating(label, lexicalValue, CoreDatatype.XSD.FLOAT);
 		}
 		case ValueIds.T_DATETIME -> dateLiteral(id, CoreDatatype.XSD.DATETIME);
 		case ValueIds.T_DATETIMESTAMP -> dateLiteral(id, CoreDatatype.XSD.DATETIMESTAMP);

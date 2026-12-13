@@ -559,14 +559,29 @@ final class LmdbNativeNumericValue {
 		return negativeZero() ? -0.0f : decimal.floatValue();
 	}
 
-	// Parsing the original label directly avoids double rounding at a float midpoint. Primitive float
-	// results are already exact. A scalar function with no stored label uses Double.toString below.
+	// All float rounding midpoints are exactly representable as doubles. The initial parse to
+	// double can hide which side of a midpoint the original label was on only at the midpoint.
 	static float asFloat(double value, String label) {
 		float narrowed = (float) value;
 		if (narrowed == value || Double.isNaN(value)) {
 			return narrowed;
 		}
-		return Float.parseFloat(label != null ? label : Double.toString(value));
+
+		double magnitude = Math.abs(value);
+		float roundedMagnitude = Math.abs(narrowed);
+		double midpoint;
+		if (magnitude >= Float.MAX_VALUE) {
+			// The overflow boundary is half a float ULP above the largest finite float.
+			midpoint = 0x1.ffffffp127;
+		} else {
+			float adjacent = magnitude < roundedMagnitude
+					? Math.nextDown(roundedMagnitude)
+					: Math.nextUp(roundedMagnitude);
+			midpoint = ((double) roundedMagnitude + adjacent) * 0.5d;
+		}
+		return magnitude == midpoint
+				? Float.parseFloat(label != null ? label : Double.toString(value))
+				: narrowed;
 	}
 
 	LmdbNativeValueCodec.DecodedValue asFunctionValue() {
@@ -881,7 +896,8 @@ final class LmdbNativeExpressionOps {
 	}
 
 	private static float promoteToFloat(LmdbNativeValueCodec.DecodedValue value) {
-		return value.floatingValue() != null ? LmdbNativeNumericValue.asFloat(value.floatingValue(), value.label())
+		Double floating = value.floatingValue();
+		return floating != null ? LmdbNativeNumericValue.asFloat(floating, value.label())
 				: value.decimalValue().floatValue();
 	}
 
