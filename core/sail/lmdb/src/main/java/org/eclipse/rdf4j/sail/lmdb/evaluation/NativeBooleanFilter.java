@@ -1486,6 +1486,7 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 	final Predicate<BindingSet> fallback;
 	final LmdbNativeValueCodec codec;
 	final LmdbNativeValueCodec.DecodedValue constantDecoded;
+	private LmdbNativeValueCodec.DecodedValue comparisonOperand;
 	final Long constantIntegerValue;
 	private final LmdbNativeInlineComparison inlineComparison;
 	final boolean constantStoreId;
@@ -1701,9 +1702,14 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 			LmdbNativeValueCodec.DecodedValue value = idKind == NativeIdKind.STORE
 					? codec.decode(id, row.positionMask(slot))
 					: decodeAuthoritative(authority, id);
+			// Keep the packed constant for inline comparisons and worker forks. Only the first fallback in
+			// this worker needs its spelling, and the calendar parser can then reuse the literal identity.
+			if (comparisonOperand == null) {
+				comparisonOperand = constantDecoded.asConstant();
+			}
 			Boolean result = constantOnLeft
-					? LmdbNativeExpressionCompiler.compareAsBoolean(constantDecoded, value, op, strict)
-					: LmdbNativeExpressionCompiler.compareAsBoolean(value, constantDecoded, op, strict);
+					? LmdbNativeExpressionCompiler.compareAsBoolean(comparisonOperand, value, op, strict)
+					: LmdbNativeExpressionCompiler.compareAsBoolean(value, comparisonOperand, op, strict);
 			if (result != null) {
 				if (stableAcrossEvaluations) {
 					memo.memoPut(id, result);

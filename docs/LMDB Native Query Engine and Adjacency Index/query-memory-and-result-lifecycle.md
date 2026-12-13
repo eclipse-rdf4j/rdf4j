@@ -42,11 +42,13 @@ A packed join worker reuses one set of windows across ordered intersections. Its
 
 A composed predicate with repeated pure inputs has a fixed number of temporary slots per invocation. The slots distinguish pending work, errors and valid results. Mutable results never live on a prepared plan. The UTF-8 matcher keeps an immutable encoded needle and, for substring search, a prefix table in the query execution context. It reserves their memory before allocating them. A refused reservation uses the decoded expression. Workers can share the read-only pattern. The scan position belongs to one label, and compressed reads copy bounded ranges into scratch storage. No borrowed record or native address escapes a callback. Projecting a matching label may still require materializing it.
 
-### Numeric operands
+### Numeric and calendar operands
 
-The existing bounded decode cache can hold either an exact inline number or a complete decoded term in a position slot. Parallel readers publish the ID and value together as one immutable entry. A later lexical consumer can reconstruct the canonical inline spelling and replace that slot. A collision only requires another decode. A zero-capacity bank still permits direct evaluation without retaining the result.
+The existing bounded decode cache can hold a validated exact number from an inline ID or dictionary record, or a complete decoded term in a position slot. Parallel readers publish the ID and value together as one immutable entry. A later lexical consumer can reconstruct a canonical inline spelling. For a dictionary number it reads the original record, preserving signs, whitespace, scale and leading zeros. Either operation upgrades the slot to a full decoded term. A collision only requires another decode. A zero-capacity bank still permits direct evaluation without retaining the result.
 
-A numeric dictionary callback borrows the raw address or the compressed record only for its synchronous call. The per-thread reader can retain a 4 KiB overlay buffer and a 4,096-character buffer for exact decimal parsing. Both are allocated on demand. Validity tests scan longer labels in chunks. Arithmetic on longer labels uses ordinary decoding. Nested reads use an independent reader. The callback clears the borrowed address and record on every exit. Numeric-only results never replace the original lexical term in the cache.
+A numeric dictionary callback borrows the raw address or the compressed record only for its synchronous call. The per-thread reader can retain a 4 KiB overlay buffer and a 4,096-character buffer for exact decimal parsing. Both are allocated on demand. Validity tests scan longer labels in chunks. Arithmetic on longer labels uses ordinary decoding. Nested reads use an independent reader. The callback clears the borrowed address and record on every exit. A number alone never supplies the spelling of a dictionary term.
+
+A lexical calendar constant carries a detached literal so the existing thread-local parser cache can reuse it while resident. A cached comparison keeps a packed constant in its original representation until the first fallback. Each worker can then reuse one detached operand without retaining the dictionary or a reader.
 
 ### Aggregate values
 

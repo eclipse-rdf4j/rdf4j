@@ -19,9 +19,7 @@ import java.util.Objects;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -565,8 +563,6 @@ final class LmdbNativeExpressionOps {
 	private LmdbNativeExpressionOps() {
 	}
 
-	private static final ValueFactory TERM_FACTORY = SimpleValueFactory.getInstance();
-
 	static Boolean compareAsBoolean(LmdbNativeValueCodec.DecodedValue left,
 			LmdbNativeValueCodec.DecodedValue right, Compare.CompareOp op, boolean strict) {
 		LmdbNativeTruth truth = compareValues(left, right, op, strict);
@@ -692,16 +688,7 @@ final class LmdbNativeExpressionOps {
 	}
 
 	private static Literal asLiteral(LmdbNativeValueCodec.DecodedValue value) {
-		if (value.language().isPresent()) {
-			if (value.baseDirection() != Literal.BaseDirection.NONE) {
-				return TERM_FACTORY.createLiteral(value.label(), value.language().get(), value.baseDirection());
-			}
-			return TERM_FACTORY.createLiteral(value.label(), value.language().get());
-		}
-		if (value.datatypeIri() != null) {
-			return TERM_FACTORY.createLiteral(value.label(), TERM_FACTORY.createIRI(value.datatypeIri()));
-		}
-		return TERM_FACTORY.createLiteral(value.label());
+		return (Literal) LmdbNativeValueCodec.toValue(value);
 	}
 
 	/**

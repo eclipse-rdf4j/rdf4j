@@ -34,9 +34,16 @@ Correct shared datatype errors in RDF4J and keep packed LMDB values typed throug
 - [x] (2026-12-13 21:54Z) Read exact arithmetic operands from dictionary bytes.
 - [x] (2026-12-13 21:54Z) Compare packed calendar fields without reparsing.
 - [x] (2026-12-13 21:58Z) Preserve malformed metadata errors during verification.
-- [ ] [in_progress] Verify kernel parity and review measurements.
+- [x] (2026-12-13 22:01Z) Verify kernel parity and review measurements.
+- [x] (2026-12-13 22:03Z) Reuse dictionary numbers across repeated consumers.
+- [x] (2026-12-13 22:08Z) Preserve identity of comparison calendar constants.
+- [ ] [in_progress] Confirm affected routes and publish results.
 
 ## Surprises & Discoveries
+
+A high-precision dateTime comparison took 48.94 ms before and 52.65 ms after the first integration in a separate check. The fallback rebuilt a fresh literal for the threshold. The shared calendar parser checks object identity and parsed it three times in three rows. A stored packed threshold also formatted twice for two high-precision inputs.
+
+The matched 0d04978e5b run improved distinct high-precision decimal isNumeric from 21.46 to 12.10 ms for 32,768 inputs, but repeated wide-integer filter plus BIND rose from 41.13 to 47.56 ms on 65,536 rows. The byte path bypassed the decode bank, so two consumers of a stored exact term could parse its digits independently. Verify that reusing the existing bank still recovers original labels on lexical access.
 
 A follow-up fixture deliberately paired a numeric ID with a date reference. At 215004 the outer tag alone gave a false positive. At 215137 both the raw and overlay tests passed after checking the record reference through the datatype IRI memo. The first occurrence may read metadata before subsequent calls require just the one lexical callback. The retained label is never replaced by the scratch representation.
 
@@ -62,6 +69,10 @@ The direct cast range check and malformed-operand tests pass. A second review id
 
 ## Decision Log
 
+- 2026-12-13, Codex. Preserve a detached calendar literal for a lexical constant. For a packed constant in a cached filter wait for the first fallback in that worker. Keep the original ID for inline comparisons and worker rebinding. The existing eight-entry thread-local calendar cache may evict parsed operands.
+
+- 2026-12-13, Codex. The repeat-read reproduction at 220149 justifies using the existing position-specific cache for exact dictionary numbers. Require inline ownership before reconstructing a label from a cached number. A dictionary lexical consumer upgrades the entry from the actual record.
+
 - 2026-12-13, Codex. Use the existing numeric facets for the byte view and the generic evaluator. The new internal CharSequence overload crosses from LMDB into query evaluation. The internal canonical number encoder crosses from the native evaluator to the inline codecs and preserves the numeric ID mode. No persisted layout or API for applications changes.
 - 2026-12-13, Codex. Accumulate exact coefficients using the existing group state. Check weight, rescaling and addition before committing, so promotion receives the prior subtotal plus the pending input exactly once.
 
@@ -85,6 +96,8 @@ The direct cast range check and malformed-operand tests pass. A second review id
 - 2026-12-13, Codex. Per user direction bump the current version to 8. Reject 7 through the existing version check. Leave the marker and bulk protocols alone. Keep format 2 readable and writable. Use the existing distinction between inline IDs and dictionary IDs, without consuming another bit.
 
 ## Outcomes & Retrospective
+
+LmdbNativeValueOverlayTest#storedArithmeticReusesNumbersWithoutChangingOriginalSpelling passed at 220306 and 220608 after the failure at 220149. It observes one dictionary read for repeated arithmetic, comparison and validation before a lexical consumer requests the original term, on raw and compressed records. The calendarFallbackRetainsTheComparisonConstant method went from three parses at 220246 to one at 220549. The cachedCalendarFormatsPackedConstantOnlyOnFallback method failed at 220718 and passed at 220806, with zero threshold formats for packed inputs and one across two fallback rows.
 
 LmdbNativeValueOverlayTest#exactArithmeticAndComparisonsUseStoredDigits went from one failure at 214824 to green at 215414. A review then found that a malformed URI record could bypass the literal callback's error handling. LmdbNativeValueOverlayTest#malformedNumericDatatypeMetadataRemainsAnExpressionError reproduced BufferUnderflowException at 215704 and passed at 215738 after covering both records. Cancellation, deadlines and storage I/O remain independent signals. The 215625 rerun of storedNumericTestsReadLexicalBytes passed. The 215457 calendar query checked exact counts 64, 64, 32 and 96 with generic RDF4J and four IR paths, including the actual two workers on each parallel route.
 

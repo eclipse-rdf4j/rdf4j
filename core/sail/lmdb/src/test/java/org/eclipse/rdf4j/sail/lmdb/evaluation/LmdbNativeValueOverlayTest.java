@@ -20,6 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 
 import java.io.File;
 import java.nio.ByteBuffer;
@@ -27,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -34,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -45,12 +50,15 @@ import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.junit.jupiter.api.AfterEach;
@@ -170,6 +178,95 @@ class LmdbNativeValueOverlayTest {
 			for (boolean overlay : List.of(false, true)) {
 				dictionary.injectRecord(ids[0], Arrays.copyOf(record.array(), record.position()), overlay);
 				probe.expectFallback(numeric, ids[0], false);
+			}
+		}
+	}
+
+	@Test
+	void cachedCalendarFormatsPackedConstantOnlyOnFallback() throws Exception {
+		var inline = new ValueStore(new File(directory, "calendar-inline"),
+				new LmdbStoreConfig().setInlineLiterals(true));
+		try {
+			inline.startTransaction(true);
+			long threshold = inline.storeValue(VF.createLiteral("2024-01-02T00:00:00Z", XSD.DATETIME));
+			long early = inline.storeValue(VF.createLiteral("2024-01-01T00:00:00Z", XSD.DATETIME));
+			long before = inline.storeValue(VF.createLiteral("2024-01-01T23:59:59.999999999Z", XSD.DATETIME));
+			long after = inline.storeValue(VF.createLiteral("2024-01-02T00:00:00.000000001Z", XSD.DATETIME));
+			inline.commit();
+			assertTrue(ValueIds.isInlined(threshold));
+			assertTrue(ValueIds.isInlined(early));
+			assertFalse(ValueIds.isInlined(before));
+			assertFalse(ValueIds.isInlined(after));
+			var layout = new NativeSlotLayout(Map.of("v", 0), null);
+			layout.freeze(List.of("v"));
+			var row = new RowState(null, layout, EmptyBindingSet.getInstance());
+			try (var formatter = mockStatic(Dates.class, CALLS_REAL_METHODS)) {
+				var filter = new CachedCompareFilter(0, threshold, false, Compare.CompareOp.LT, true,
+						bindings -> fail("Unexpected generic filter"), new LmdbNativeValueCodec(inline));
+				row.slots[0] = early;
+				row.recomputeBoundMask();
+				assertTrue(filter.accept(row));
+				formatter.verify(() -> Dates.formatDateTime(ValueIds.getValue(threshold), CoreDatatype.XSD.DATETIME),
+						never());
+				row.slots[0] = before;
+				assertTrue(filter.accept(row));
+				row.slots[0] = after;
+				assertFalse(filter.accept(row));
+				formatter.verify(() -> Dates.formatDateTime(ValueIds.getValue(threshold), CoreDatatype.XSD.DATETIME));
+			}
+		} finally {
+			inline.close();
+		}
+	}
+
+	@Test
+	void calendarFallbackRetainsTheComparisonConstant() throws Exception {
+		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "calendar"), false);
+				var probe = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
+			long[] ids = dictionary
+					.insert(List.of(VF.createLiteral("2024-01-01T00:00:00.123456789+01:00", XSD.DATETIME),
+							VF.createLiteral("2024-01-02T00:00:00.123456789+01:00", XSD.DATETIME),
+							VF.createLiteral("2024-01-03T00:00:00.123456789+01:00", XSD.DATETIME)));
+			String threshold = "2024-01-02T00:00:00.00000002Z";
+			var compare = new Compare(Var.of("v"), new ValueConstant(VF.createLiteral(threshold, XSD.DATETIME)),
+					Compare.CompareOp.LT);
+			var filter = probe.compile(compare);
+			try (var parser = mockStatic(QueryEvaluationUtility.class, CALLS_REAL_METHODS)) {
+				assertTrue(probe.accept(filter, ids[0]));
+				assertTrue(probe.accept(filter, ids[1]));
+				assertFalse(probe.accept(filter, ids[2]));
+				parser.verify(() -> QueryEvaluationUtility.parseCalendarOperand(threshold, CoreDatatype.XSD.DATETIME));
+			}
+		}
+	}
+
+	@Test
+	void storedArithmeticReusesNumbersWithoutChangingOriginalSpelling() throws Exception {
+		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "reuse"), false)) {
+			long[] ids = dictionary.insert(List.of(VF.createLiteral(" +00042 ", XSD.INTEGER),
+					VF.createLiteral("42.0000000000000000001", XSD.DECIMAL)));
+			for (boolean overlay : List.of(false, true)) {
+				if (overlay) {
+					dictionary.warmOverlay();
+				}
+				// One entry per position forces an eviction between the two dictionary terms.
+				try (var probe = new LmdbNativeStringMatcherTest.Probe(dictionary, 5)) {
+					var one = new ValueConstant(VF.createLiteral(1));
+					var greater = probe.compile(new Compare(Var.of("v"), one, Compare.CompareOp.GT));
+					var sum = new MathExpr(Var.of("v"), one.clone(), MathExpr.MathOp.PLUS);
+					var equality = probe.compile(new Compare(sum, new ValueConstant(VF.createLiteral(43)),
+							Compare.CompareOp.EQ));
+					var numeric = probe.compile(new IsNumeric(Var.of("v")));
+					var lexical = probe.compile(predicate(FN.CONTAINS, new Str(Var.of("v")), " +00042 "));
+					for (long id : new long[] { ids[0], ids[1], ids[0] }) {
+						assertTrue(probe.accept(greater, id));
+						dictionary.onNextRead(() -> fail("arithmetic re-read a validated dictionary number"));
+						assertEquals(id == ids[0], probe.accept(equality, id));
+						assertTrue(probe.accept(numeric, id));
+						dictionary.onNextRead(null);
+						assertEquals(id == ids[0], probe.accept(lexical, id));
+					}
+				}
 			}
 		}
 	}

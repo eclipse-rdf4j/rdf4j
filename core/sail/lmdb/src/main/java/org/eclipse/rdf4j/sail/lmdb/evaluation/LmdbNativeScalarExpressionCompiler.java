@@ -127,7 +127,8 @@ final class LmdbNativeScalarExpressionCompiler {
 		if (expr instanceof Var) {
 			Var var = (Var) expr;
 			if (var.hasValue()) {
-				LmdbNativeValueCodec.DecodedValue constant = LmdbNativeValueCodec.fromValue(var.getValue());
+				LmdbNativeValueCodec.DecodedValue constant = LmdbNativeValueCodec.fromValue(var.getValue())
+						.asConstant();
 				return value(0L, row -> constant);
 			}
 			int slot = slots.slot(var.getName());
@@ -138,7 +139,8 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 		if (expr instanceof ValueConstant) {
 			LmdbNativeValueCodec.DecodedValue constant = LmdbNativeValueCodec
-					.fromValue(((ValueConstant) expr).getValue());
+					.fromValue(((ValueConstant) expr).getValue())
+					.asConstant();
 			return value(0L, row -> constant);
 		}
 		if (expr instanceof Str) {

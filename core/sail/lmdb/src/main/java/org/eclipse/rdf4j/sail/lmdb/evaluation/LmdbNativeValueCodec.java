@@ -188,7 +188,8 @@ final class LmdbNativeValueCodec {
 		if (entry instanceof CachedDecode cached && cached.id == id) {
 			return cached.value;
 		}
-		DecodedValue decoded = entry instanceof CachedNumber cached && cached.id == id
+		// Only an inline ID proves a canonical spelling. Dictionary numbers retain their source label on disk.
+		DecodedValue decoded = entry instanceof CachedNumber cached && cached.id == id && ValueIds.isInlined(id)
 				? cached.number.asValue()
 				: decodeUncached(id, positionMask);
 		bank.set(cacheIndex, new CachedDecode(id, decoded));
@@ -902,16 +903,25 @@ final class LmdbNativeValueCodec {
 	/** The caller has checked the slot's owner, reference format and numeric datatype tag. */
 	Decision storedNumericValidity(LmdbNativeSlotReader row, int slot, CoreDatatype.XSD type) {
 		long id = row.id(slot);
-		if (row.summaryCell(slot) != null || row.hasDecodedValue(slot, this)
-				|| cachedDecodeExists(id, row.positionMask(slot))) {
+		if (row.summaryCell(slot) != null || row.hasDecodedValue(slot, this)) {
 			return Decision.DECLINE;
+		}
+		var bank = cache[ValuePosition.cacheBank(row.positionMask(slot))];
+		if (bank.length() != 0) {
+			CacheEntry entry = bank.get(cacheIndex(id, bank.length()));
+			if (entry instanceof CachedNumber cached && cached.id == id) {
+				return Decision.TRUE;
+			}
+			if (entry instanceof CachedDecode cached && cached.id == id) {
+				return Decision.DECLINE;
+			}
 		}
 		return readNumeric(id, type, numericReader(), false);
 	}
 
 	/**
-	 * A numeric-only consumer may discard the source spelling. Never put the result into the full decode bank, since a
-	 * later STR, sameTerm, DISTINCT or projection must still see the original spelling.
+	 * Reuse the position bank for exact arithmetic and comparison. A numeric entry is not a full decode. Later STR,
+	 * sameTerm, DISTINCT or projection still resolve the original dictionary spelling.
 	 */
 	LmdbNativeNumericValue storedExactNumber(LmdbNativeSlotReader row, int slot, long id) {
 		if (!ValueIds.isCoreLiteralReference(id)
@@ -920,14 +930,30 @@ final class LmdbNativeValueCodec {
 				|| valueStore == null || !valueStore.getFormat().usesCoreDatatypeLiteralReferences()
 				|| !(row.termAuthority() instanceof LmdbNativeTermAuthority authority)
 				|| !authority.ownsStoreIds(valueStore) || authority.kind(id) != NativeIdKind.STORE
-				|| row.summaryCell(slot) != null || row.hasDecodedValue(slot, this)
-				|| cachedDecodeExists(id, row.positionMask(slot))) {
+				|| row.summaryCell(slot) != null || row.hasDecodedValue(slot, this)) {
 			return null;
+		}
+		var bank = cache[ValuePosition.cacheBank(row.positionMask(slot))];
+		int index = bank.length() == 0 ? -1 : cacheIndex(id, bank.length());
+		if (index >= 0) {
+			CacheEntry entry = bank.get(index);
+			if (entry instanceof CachedNumber cached && cached.id == id) {
+				return cached.number;
+			}
+			if (entry instanceof CachedDecode cached && cached.id == id) {
+				return null;
+			}
 		}
 		var reader = numericReader();
 		try {
 			return switch (readNumeric(id, type, reader, true)) {
-			case TRUE -> LmdbNativeNumericValue.decimal(reader.exact, type);
+			case TRUE -> {
+				var number = LmdbNativeNumericValue.decimal(reader.exact, type);
+				if (index >= 0) {
+					bank.set(index, new CachedNumber(id, number));
+				}
+				yield number;
+			}
 			case ERROR, FALSE -> LmdbNativeNumericValue.ERROR;
 			case DECLINE -> null;
 			};
@@ -1478,7 +1504,7 @@ final class LmdbNativeValueCodec {
 		private final BigDecimal decimalValue;
 		private final Double floatingValue;
 		private final Literal.BaseDirection baseDirection;
-		/** Carries a lazy triple term or a blank node whose admitted authority must survive a scalar operation. */
+		/** Retains admitted triple or blank node authority, or a detached calendar literal for constant comparisons. */
 		private final Value termValue;
 
 		private DecodedValue(Kind kind, String label, String language, String datatypeIri, CoreDatatype coreDatatype,
@@ -1498,6 +1524,17 @@ final class LmdbNativeValueCodec {
 			this.floatingValue = floatingValue;
 			this.baseDirection = baseDirection == null ? Literal.BaseDirection.NONE : baseDirection;
 			this.termValue = termValue;
+		}
+
+		/** Give the generic calendar parser a stable literal identity without retaining a store-backed input. */
+		DecodedValue asConstant() {
+			if (!literal() || language != null || termValue != null
+					|| !(coreDatatype instanceof CoreDatatype.XSD type) || !type.isCalendarDatatype()) {
+				return this;
+			}
+			String lexical = label();
+			return new DecodedValue(kind, lexical, null, datatypeIri, type, null, null, baseDirection,
+					TERM_FACTORY.createLiteral(lexical, type));
 		}
 
 		/** A SPARQL 1.2 triple term (RDF-star). The carried value is typically a lazy store-backed TripleTerm. */
@@ -1589,10 +1626,12 @@ final class LmdbNativeValueCodec {
 			if (error()) {
 				return 0L;
 			}
-			if (termValue != null) {
+			long bytes = OBJECT_BYTES;
+			if (termValue instanceof Literal) {
+				bytes = Math.addExact(bytes, AggContext.ownedValueBytes(termValue));
+			} else if (termValue != null) {
 				return UNKNOWN_OWNERSHIP;
 			}
-			long bytes = OBJECT_BYTES;
 			bytes = Math.addExact(bytes, stringBytes(label));
 			bytes = Math.addExact(bytes, stringBytes(language));
 			bytes = Math.addExact(bytes, stringBytes(datatypeIri));
