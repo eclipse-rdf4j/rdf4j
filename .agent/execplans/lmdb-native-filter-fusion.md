@@ -33,10 +33,18 @@ Deliver this entirely in the read and query evaluation paths. The existing index
 - [x] (2026-12-13 10:05Z) Verify both kernels on isolated DBLP.
 - [x] (2026-12-13 10:11Z) Bound speculative reads on short runs.
 - [x] (2026-12-13 10:21Z) Recheck final candidate across both kernels.
+- [x] (2026-12-13 12:01Z) Separate Q68 dictionary residency from compilation.
+- [x] (2026-12-13 12:49Z) Compare four SPARQLoscope queries against main.
 
 All ten original milestones and the Q68 follow-up are complete. The focused Maven selections ran one at a time. Review and follow-up verification covered generated and interpreted kernels, including serial and parallel variants.
 
 ## Surprises & Discoveries
+
+Limiting Q39 to four workers changed the winning strategy on both builds. The selector priced parallel packed execution at 11.190 s and `factorizedTail` at 12.373 s. The four-worker rule requires the parallel price to be at most 70% of the best serial price. At 90% the packed proposal was eliminated. The actual difference was much larger and favored the packed plan.
+
+The earlier comparison used e3898a97fb. On the current branch and clean main, the four queries had the same strategy decisions and prices across 252 measured calls. The three packed queries chose different strategies when run under extra telemetry. The normal executions recorded zero raw dictionary payload reads in the codec and no adjacency declines.
+
+The full DBLP run and the isolated Q68 experiments measure different starting states. After Q1–67, only 25.8% of the dictionary pages in a reference Q68 scan were resident. The next request read 6.35 GB even though adjacency was ready. The four other queries flagged in that run selected packed aggregation or an adjacency census.
 
 The final fresh-clone reads used about 8.68 GB on each kernel, 9.6% above the archived 7.92 GB, down from roughly 9.6 GB with the full initial window. The striped diagnostic counter and ramped window were measured together, so the timings cannot isolate either individual effect.
 
@@ -115,6 +123,10 @@ M10 (2026-12-12 23:50Z) — The node-domain intersection has its own structural 
 
 ## Decision Log
 
+2026-12-13. Balance which build runs first. Use one query per fresh JVM and DBLP clone after adjacency becomes ready. Include query preparation and result close, keep call two as the transition, and use the median of calls three through seven for each JVM's warm value. Leave OS caches alone. Check the normal projection separately over HTTP. Keep profiler sessions and diagnostic settings out of the comparison.
+
+2026-12-13. At the user's request, follow the deterministic checks with separate DBLP measurements. Compare the verified LMDB build from 3ced312616 with clean upstream f6bf7e16c8. Report JVM startup state, page residency and HTTP order separately. Keep the diagnostic preload outside measured requests and report its cost. Use the strategy log from each measured query because telemetry can change dispatch.
+
 2026-12-13. Keep the four-page ramp capped at 256 KiB and the striped quiescent read count. Both kernels completed the fresh scan about a quarter sooner, with less read amplification than the initial implementation. Existing noReadahead opt-out, snapshot checks, transaction lifetimes, term ownership, malformed input handling, and ordinary reads on declined leases remain in effect. No public API or format change.
 
 Follow-up at 10:06Z. Test an initial four-page hint that grows only on a continuing physical run. Keep the existing one-increment-per-native-payload contract with a striped sum for the diagnostic counter, observing deltas after all workers finish. Recheck the same selections and compare a fresh pair of runs, never rerunning the old code.
@@ -184,6 +196,23 @@ M6 follow-up (2026-12-13 UTC) — Use the existing shared cost arbitration and p
 - Decision — Exercise the complete scalar matrix in every eligible execution family. Check specialist routes on their own eligible shapes. Keep allocation assertions separate from reader costs and report work by scan. No elapsed-time inference is warranted. Date/author — 2026-12-12 23:50Z, Codex.
 
 ## Outcomes & Retrospective
+
+Four-query follow-up against f6bf7e16c8. Java 27.0.1, 32 GiB maximum heap, 613,629,327 statements. All direct counts matched. The following medians are seconds across 36 JVMs with direct adjacency enabled and the optional node-predicate projection disabled. The default parallel worker limit was 15.
+
+| Query | Count | Pairs | Main cold | Branch cold | Main warm | Branch warm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q39 EXISTS | 61,961,860 | 6 | 2.3516 | 2.4416 | 2.0302 | 2.0033 |
+| Q104 literal count | 171,292,732 | 4 | 0.6686 | 0.6712 | 0.0650 | 0.0643 |
+| Q47 multicolumn join | 30,807,854 | 4 | 0.9059 | 0.9392 | 0.2454 | 0.2453 |
+| Q45 restrictive UNION | 0 | 4 | 1.6642 | 1.6890 | 1.1489 | 1.1839 |
+
+One default server per build ran five sweeps of Q39, Q45, Q47 and Q104. All 20 paired response bodies matched. First-request differences ranged from −2.9% to +2.4%. The large historical differences did not recur at the original magnitude. Small changes remain uncertain. Q47 was slower cold in three of four direct pairs and on HTTP. Q45 was slower warm in two of four direct pairs and on HTTP.
+
+On both builds Q39 spent over 99% of recorded lock-wait time in the state lookup from `StatementPatternExistsFilter.accept`. Q47 allocated about 19.3 GB per warm call. In one diagnostic JVM per build, disabling bulk runs reduced this to 1.76 GB and warm time to 0.137–0.138 s with the same packed route. Q45 spent about 87% of sampled query CPU expanding rows before equality filtering. Q104 counted 449,506 pages from headers in a separate census explanation. The earlier server logs put 147 ms of its 153 ms increase before strategy selection. The logs cannot identify the cause within that interval. See local `logs/q39-q104-q47-q45-20261213/report.html`, `pairs.csv`, `http-phases.csv` and `results.json`.
+
+Q39 diagnostic at four workers, one JVM per build and strategy. The automatic choice took 33.876 s warm on main and 33.807 s on the branch. Forcing `packedFtreeAggregate(parallel)` took 1.446 and 1.428 s respectively. Every call returned 61,961,860. The four-worker packed run also beat the 15-worker default. Investigate the cost estimates and synchronization together before changing a general selection threshold. The controls used existing settings and made no changes to production code.
+
+DBLP follow-up. All 105 requests completed in the candidate run, with 67.057 s summed client time and 3.546 s for Q68. In 24 fresh JVMs, all 216 isolated Q68 evaluations returned 521,800. Cold medians fell from 7.527 to 5.794 s for interpreted parallel IR and from 7.573 to 5.913 s for compiled parallel IR. Warm medians fell from 0.953 to 0.459 s for both. The candidate read about 9% more bytes on cold files. In two separate HTTP replays, interpreted Q68 took 3.866 s on the ordinary prefix and 0.574 s after 3.268 s of dictionary preparation. A separate startup query took 6.071 s and brought the first Q68 after Q1–67 to 0.428 s. That shifts work into startup. See the local logs in `logs/sparqloscope-dblp-adaptive-20261213/` and `logs/q68-isolation-20261213/report.md`.
 
 Final follow-up evidence at 2026-12-13 10:21Z. The archived JAR SHA-256 is 61d788b581467391624bfd2d9e8a1786cc57b675957791ee05395d402646536a. See logs/q68-opt-20261213/adaptive-gate/commands.txt and evidence.txt for the copyright and format checks, root quick clean install and selected LMDB verify. All 117 tests passed without skips. The matcher-only allocation check observed zero bytes. All eleven changed Java files matched the archived measurement source. The previous executions were not repeated on an older binary.
 
