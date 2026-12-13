@@ -351,9 +351,7 @@ final class LmdbNativeValueCodec {
 		case ValueIds.T_DOUBLE -> DecodedValue.floating(decodeDouble(id), CoreDatatype.XSD.DOUBLE);
 		case ValueIds.T_DECIMAL -> DecodedValue.decimal(inlineDecimal(id), CoreDatatype.XSD.DECIMAL);
 		case ValueIds.T_FLOAT -> DecodedValue.floating(decodeFloat(id), CoreDatatype.XSD.FLOAT);
-		case ValueIds.T_DATETIME -> dateLiteral(id, CoreDatatype.XSD.DATETIME);
-		case ValueIds.T_DATETIMESTAMP -> dateLiteral(id, CoreDatatype.XSD.DATETIMESTAMP);
-		case ValueIds.T_DATE -> dateLiteral(id, CoreDatatype.XSD.DATE);
+		case ValueIds.T_DATETIME, ValueIds.T_DATETIMESTAMP, ValueIds.T_DATE -> dateLiteral(id);
 		case ValueIds.T_BOOLEAN -> DecodedValue.bool(ValueIds.getValue(id) != 0);
 		case ValueIds.T_SHORTSTRING -> DecodedValue.literal(decodeShortString(id), null,
 				CoreDatatype.XSD.STRING.getIri().stringValue(), CoreDatatype.XSD.STRING);
@@ -367,9 +365,7 @@ final class LmdbNativeValueCodec {
 						: DecodedValue.decimal(Long.toString(integer), null, type);
 			}
 			if (ValueIds.getIdType(id) == ValueIds.T_UNSIGNEDLONG) {
-				long bits = decodeZigZag(ValueIds.getValue(id));
-				BigInteger magnitude = BigInteger.valueOf(bits & Long.MAX_VALUE).setBit(Long.SIZE - 1);
-				yield DecodedValue.decimal(new BigDecimal(magnitude), CoreDatatype.XSD.UNSIGNED_LONG);
+				yield DecodedValue.decimal(wideUnsignedLong(id), CoreDatatype.XSD.UNSIGNED_LONG);
 			}
 			yield DecodedValue.ERROR;
 		}
@@ -408,7 +404,8 @@ final class LmdbNativeValueCodec {
 		}
 		boolean decimal = ValueIds.getIdType(id) == ValueIds.T_DECIMAL;
 		long integer = decimal ? 0L : inlineInteger(id);
-		if (integer == NO_INLINE_INTEGER) {
+		boolean wideUnsigned = integer == NO_INLINE_INTEGER && ValueIds.getIdType(id) == ValueIds.T_UNSIGNEDLONG;
+		if (integer == NO_INLINE_INTEGER && !wideUnsigned) {
 			return null;
 		}
 		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
@@ -425,6 +422,8 @@ final class LmdbNativeValueCodec {
 		LmdbNativeNumericValue number;
 		if (decimal) {
 			number = LmdbNativeNumericValue.decimal(inlineDecimal(id));
+		} else if (wideUnsigned) {
+			number = LmdbNativeNumericValue.decimal(wideUnsignedLong(id), CoreDatatype.XSD.UNSIGNED_LONG);
 		} else {
 			BigDecimal value = BigDecimal.valueOf(integer);
 			CoreDatatype.XSD type = Values.coreDatatypeOfInlined(id);
@@ -470,6 +469,12 @@ final class LmdbNativeValueCodec {
 		};
 	}
 
+	/** The upper end of unsignedLong can fit in the signed ZigZag payload as a negative bit pattern. */
+	private static BigDecimal wideUnsignedLong(long id) {
+		long bits = decodeZigZag(ValueIds.getValue(id));
+		return new BigDecimal(BigInteger.valueOf(bits & Long.MAX_VALUE).setBit(Long.SIZE - 1));
+	}
+
 	private static BigDecimal inlineDecimal(long id) {
 		return BigDecimal.valueOf(inlineDecimalCoefficient(id), inlineDecimalScale(id));
 	}
@@ -482,12 +487,11 @@ final class LmdbNativeValueCodec {
 		return (byte) ValueIds.getValue(id);
 	}
 
-	private DecodedValue dateLiteral(long id, CoreDatatype datatype) {
+	private DecodedValue dateLiteral(long id) {
 		if (valueStore != null && valueStore.getFormat().isLegacy()) {
 			return fromValue(valueStore.getFormat().unpackLiteral(id, SimpleValueFactory.getInstance()));
 		}
-		return DecodedValue.literal(Dates.formatDateTime(ValueIds.getValue(id), datatype), null,
-				datatype.getIri().stringValue(), datatype);
+		return DecodedValue.packedCalendar(id);
 	}
 
 	private DecodedValue decodeStoredLiteral(StoredPayload data) throws IOException {
@@ -1147,7 +1151,7 @@ final class LmdbNativeValueCodec {
 				|| datatype == CoreDatatype.RDF.DIRLANGSTRING;
 	}
 
-	static final class DecodedValue implements ExtremaCandidate {
+	static sealed class DecodedValue implements ExtremaCandidate {
 		private static final long OBJECT_BYTES = 64L;
 		private static final long STRING_BYTES = 40L;
 		private static final long NUMERIC_OBJECT_BYTES = 96L;
@@ -1159,6 +1163,61 @@ final class LmdbNativeValueCodec {
 		private static final DecodedValue FALSE = literal("false", null,
 				CoreDatatype.XSD.BOOLEAN.getIri().stringValue(),
 				CoreDatatype.XSD.BOOLEAN);
+
+		static DecodedValue packedCalendar(long id) {
+			return new PackedCalendar(id, false);
+		}
+
+		static DecodedValue convertedCalendar(long id) {
+			// A cast across calendar types spells UTC as -00:00. Identity casts retain the source spelling.
+			return new PackedCalendar(id, ((ValueIds.getValue(id) >>> 49) & 0x7f) == 64);
+		}
+
+		long packedCalendarId() {
+			return 0L;
+		}
+
+		boolean calendarHasNegativeZeroOffset() {
+			return false;
+		}
+
+		/** Carry the payload through nested date functions without enlarging ordinary numeric or string values. */
+		private static final class PackedCalendar extends DecodedValue {
+			private final long id;
+			private final boolean negativeZero;
+
+			private PackedCalendar(long id, boolean negativeZero) {
+				this(id, negativeZero, Values.coreDatatypeOfInlined(id));
+			}
+
+			private PackedCalendar(long id, boolean negativeZero, CoreDatatype.XSD type) {
+				super(Kind.LITERAL, null, null, type.getIri().stringValue(), type, null, null,
+						Literal.BaseDirection.NONE);
+				this.id = id;
+				this.negativeZero = negativeZero;
+			}
+
+			@Override
+			long packedCalendarId() {
+				return id;
+			}
+
+			@Override
+			boolean calendarHasNegativeZeroOffset() {
+				return negativeZero;
+			}
+
+			@Override
+			String label() {
+				String text = Dates.formatDateTime(ValueIds.getValue(id), coreDatatype());
+				return negativeZero ? text.substring(0, text.length() - 1) + "-00:00" : text;
+			}
+
+			@Override
+			long ownedBytes() {
+				return super.ownedBytes() + 16L;
+			}
+		}
 
 		static DecodedValue bool(boolean value) {
 			return value ? TRUE : FALSE;

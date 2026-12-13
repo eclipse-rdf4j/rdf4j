@@ -26,7 +26,16 @@ Correct shared datatype errors in RDF4J and keep packed LMDB values typed throug
 - [x] (2026-12-13 21:21Z) Verify stored and temporary term parity.
 - [x] (2026-12-13 21:22Z) Review changes and publish focused commits.
 
+- [x] (2026-12-13 21:41Z) Reproduce remaining lexical conversions and lookups.
+- [ ] [in_progress] Validate stored numeric lexicals without decoding.
+- [x] (2026-12-13 21:42Z) Preserve packed calendars and unsigned operands.
+- [ ] Accumulate packed numeric subtotals without literals.
+- [ ] Avoid textual conversion during casts and rebinding.
+- [ ] Verify kernel parity and review measurements.
+
 ## Surprises & Discoveries
+
+The 21:39 UTC follow-up on 3808657b6b found that numeric lexical validation allocated 1,190,400 bytes for 128 checks and weighted packed subtotals requested lazy values. The initial arithmetic selection passed all ten tests, followed by a Spotless failure on a newly added aggregate test.
 
 Review identified that normalizing xsd:time loses the date carry, even for ordinary times. The XML Schema time ordering uses an arbitrary common date. Confirm the XPath example 08:00:00+09:00 versus 17:00:00-06:00, plus leap seconds and unknown offsets.
 
@@ -46,6 +55,8 @@ The direct cast range check and malformed-operand tests pass. A second review id
 
 ## Decision Log
 
+- 2026-12-13, Codex. Measure each remaining conversion at the boundary where it occurs. Keep arbitrary precision and RDF lexical identity even when a compact representation is unavailable.
+
 - 2026-12-13 21:17Z. Use signed minute differences for xsd:time to retain day carry without creating full calendar values. Compare seconds and arbitrary precision fractions at a timezone boundary. When only one timezone is known and the possible intervals overlap, propagate an expression error.
 
 - 2026-12-13 21:13Z. Two new QueryEvaluationUtility methods have public visibility with @InternalUseOnly because their callers span packages. The LMDB codec and evaluator share isValidNumericLexical to check a collapsed numeric operand. Date-part functions, casts and comparators share parseCalendarOperand to validate the declared calendar shape before using fields. Neither method is intended as an external API.
@@ -64,6 +75,10 @@ The direct cast range check and malformed-operand tests pass. A second review id
 - 2026-12-13, Codex. Per user direction bump the current version to 8. Reject 7 through the existing version check. Leave the marker and bulk protocols alone. Keep format 2 readable and writable. Use the existing distinction between inline IDs and dictionary IDs, without consuming another bit.
 
 ## Outcomes & Retrospective
+
+LmdbNativeExactArithmeticTest#packedCalendarsDeferFormattingUntilLexicalAccess+numericSlotsAvoidDecodingInlineExactTerms failed twice in the 214114 report and passed both assertions at 214205. Packed dates retain their bits until lexical access and adding one to the largest unsignedLong produces 18446744073709551616 with zero full term decodes. LmdbNativeValueOverlayTest#storedNumericTestsReadLexicalBytes failed at 214033 due to a full codec decode.
+
+Follow-up evidence goes under logs/lmdb-typed-fusion-20261213/runs. Each selection retains its command, console, verify log and Surefire report. The initial offline JDK 27 build succeeded.
 
 Final follow-up from 95cd428df7 through db04f5a6aa on 2026-12-13. The 44 Java sources passed the header check, offline formatter and git diff --check. All 611 selected tests passed with zero failures, errors or skips. The 211755 selector found no report, so it is excluded. The actual QueryEvaluationUtilityTest#unknownTimezonesRequireStrictSeparationAtTheFourteenHourBoundary run at 211957 executed and passed one test before the integrated checks. The final report directories under logs/lmdb-datatype-audit-20261213/runs each contain command.txt, verify.log and surefire-reports with the individual XML and text reports.
 

@@ -97,7 +97,22 @@ class LmdbNativeExactArithmeticTest {
 		var row = new CountingRow(Values.packLiteral(unsigned));
 		assertThat(row.id).isNotZero();
 		assertThat(plus.evaluator.eval(row).decimal).isEqualTo(new BigDecimal("18446744073709551616"));
-		assertThat(row.decodes).isOne();
+		assertThat(row.decodes).isZero();
+	}
+
+	@Test
+	void packedCalendarsDeferFormattingUntilLexicalAccess() {
+		var codec = new LmdbNativeValueCodec(null, 0);
+		for (Literal term : List.of(VF.createLiteral("2024-02-29", XSD.DATE),
+				VF.createLiteral("2024-02-29T12:34:56.120Z", XSD.DATETIME),
+				VF.createLiteral("2024-02-29T12:34:56+05:30", XSD.DATETIMESTAMP))) {
+			long id = Values.packLiteral(term, true, true);
+			assertThat(id).as("%s", term).isNotZero();
+			var decoded = codec.decode(id);
+			assertThat(decoded.originalLabel()).as("%s", term).isNull();
+			assertThat(decoded.label()).isEqualTo(term.getLabel());
+			assertThat(LmdbNativeValueCodec.toValue(decoded)).isEqualTo(term);
+		}
 	}
 
 	@Test
