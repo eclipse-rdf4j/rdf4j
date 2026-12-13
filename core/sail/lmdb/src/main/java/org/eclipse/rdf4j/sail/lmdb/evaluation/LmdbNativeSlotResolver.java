@@ -46,6 +46,11 @@ interface LmdbNativeSlotReader {
 		return 0;
 	}
 
+	/** Whether the existing decoded path can reuse an input already memoized by this reader. */
+	default boolean hasDecodedValue(int slot, LmdbNativeValueCodec codec) {
+		return false;
+	}
+
 	/** Resolves one scalar input through this reader's authority before consulting a stored-value codec. */
 	default LmdbNativeValueCodec.DecodedValue decodedValue(int slot, LmdbNativeValueCodec codec, boolean assured) {
 		long id = id(slot);
@@ -118,6 +123,10 @@ interface LmdbNativeValueEvaluator {
 @Experimental
 interface LmdbNativeStringEvaluator {
 	String eval(LmdbNativeSlotReader row);
+
+	default boolean invocationShared() {
+		return false;
+	}
 }
 
 @Experimental
@@ -342,19 +351,30 @@ final class LmdbNativeCompiledTruth {
 	final long requiredMask;
 	final LmdbNativeTruthEvaluator evaluator;
 	private final NativeScalarPlan scalarPlan;
+	private final boolean invocationShared;
 
 	LmdbNativeCompiledTruth(long requiredMask, LmdbNativeTruthEvaluator evaluator) {
 		this(requiredMask, evaluator, null);
 	}
 
 	LmdbNativeCompiledTruth(long requiredMask, LmdbNativeTruthEvaluator evaluator, NativeScalarPlan scalarPlan) {
+		this(requiredMask, evaluator, scalarPlan, false);
+	}
+
+	LmdbNativeCompiledTruth(long requiredMask, LmdbNativeTruthEvaluator evaluator, NativeScalarPlan scalarPlan,
+			boolean invocationShared) {
 		this.requiredMask = requiredMask;
 		this.evaluator = evaluator;
 		this.scalarPlan = scalarPlan;
+		this.invocationShared = invocationShared;
 	}
 
 	NativeScalarPlan scalarPlan() {
 		return scalarPlan;
+	}
+
+	boolean invocationShared() {
+		return invocationShared;
 	}
 
 }
@@ -406,6 +426,10 @@ final class LmdbNativeCompiledString {
 
 	NativeScalarPlan scalarPlan() {
 		return scalarPlan;
+	}
+
+	boolean invocationShared() {
+		return evaluator.invocationShared();
 	}
 }
 
@@ -825,7 +849,7 @@ final class LmdbNativeExpressionOps {
 		};
 	}
 
-	private static boolean compareOrdering(int comparison, Compare.CompareOp op) {
+	static boolean compareOrdering(int comparison, Compare.CompareOp op) {
 		return switch (op) {
 		case EQ -> comparison == 0;
 		case NE -> comparison != 0;

@@ -34,6 +34,7 @@ import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
 import static org.lwjgl.util.lmdb.LMDB.MDB_PREV;
 import static org.lwjgl.util.lmdb.LMDB.MDB_RDONLY;
 import static org.lwjgl.util.lmdb.LMDB.MDB_RESERVE;
+import static org.lwjgl.util.lmdb.LMDB.MDB_SET;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
@@ -6936,11 +6937,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (context.workerDictionaryReader != null && context.borrowedTxn == 0L && !isWriteTransactionOwner()) {
 			return context.workerDictionaryReader.read(id, reader, overlayReader);
 		}
-		return readTransaction(context, env, (stack, txn) -> readData(stack, txn, id, reader, overlayReader, false));
+		return readTransaction(context, env, (stack, txn) -> readData(stack, txn, id, reader, overlayReader, null));
 	}
 
 	private <T> T readData(MemoryStack stack, long txn, long id, ValueDataReader<T> reader,
-			Function<ValueStoreRecordVisitor.Record, T> overlayReader, boolean retained) throws IOException {
+			Function<ValueStoreRecordVisitor.Record, T> overlayReader, WorkerDictionaryReader worker)
+			throws IOException {
 		if (overlayReader != null) {
 			try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
 				if (overlay != null) {
@@ -6958,14 +6960,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 			}
 		}
+		if (worker != null) {
+			return worker.readNative(id, reader);
+		}
 		MDBVal keyData = MDBVal.calloc(stack);
 		LmdbUtil.setMDBValData(keyData, id2data(idBuffer(stack), id).flip());
 		MDBVal valueData = MDBVal.calloc(stack);
 		if (mdb_get(txn, dbi, keyData, valueData) == MDB_SUCCESS) {
 			return reader.read(LmdbUtil.mdbValDataAddress(valueData), LmdbUtil.mdbValSize(valueData));
-		}
-		if (retained) {
-			throw new MissingRetainedValueException(id);
 		}
 		return null;
 	}
@@ -12054,6 +12056,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private int reads;
 		private MemoryStack workerStack;
 
+		private ReadCursorPool.Cursor cursor;
+		private long cursorVersion;
+		private ByteBuffer encodedKey;
+		private MDBVal key;
+		private MDBVal data;
+		private DictionaryReadAhead ahead;
+
 		private WorkerDictionaryReader(ReadContext context, ValueStoreRevision.Lazy revision, EpochReservation epoch) {
 			this.context = context;
 			this.previous = context.workerDictionaryReader;
@@ -12087,7 +12096,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						}
 						context.stack = workerStack;
 						return withBorrowedReadContext(context, reader.get(), revision, true,
-								(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, true));
+								(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, this));
 					} catch (MissingRetainedValueException missing) {
 						// Code running in a worker can ask for an ID appended after its retained dictionary snapshot.
 						// Use the ordinary fresh lookup only after returning ownership and the read barrier.
@@ -12107,7 +12116,70 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 			}
 			return readTransaction(context, env,
-					(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, false));
+					(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, null));
+		}
+
+		/**
+		 * The worker owns this read-only transaction under the read barrier and its ownership lock. Exact seeks let
+		 * LMDB reuse the cursor's current leaf for nearby IDs without assuming that the next key is the requested ID.
+		 * Nested lookups use the borrowed transaction's ordinary path, leaving these descriptors private to the worker.
+		 */
+		private <T> T readNative(long id, ValueDataReader<T> consumer) throws IOException {
+			if (cursor == null || cursorVersion != reader.version()) {
+				synchronized (reader) {
+					releaseCursor();
+					cursor = reader.recordCursors.acquire(dbi);
+					cursorVersion = reader.version();
+					encodedKey = reader.getValuePool().getKeyBuffer();
+					key = reader.getValuePool().getVal();
+					data = reader.getValuePool().getVal();
+					if (!noReadahead && DictionaryReadAhead.supported()) {
+						ahead = new DictionaryReadAhead();
+					}
+				}
+			}
+			LmdbUtil.setMDBValData(key, id2data(encodedKey.clear(), id).flip());
+			int rc = E(mdb_cursor_get(cursor.handle, key, data, MDB_SET));
+			if (rc == MDB_NOTFOUND) {
+				throw new MissingRetainedValueException(id);
+			}
+			long address = LmdbUtil.mdbValDataAddress(data);
+			int length = LmdbUtil.mdbValSize(data);
+			if (ahead != null && ahead.advancing(address)) {
+				if (ahead.needsBound()) {
+					// The last key is only a second point known to lie inside this same mapping. It need not be
+					// physically last. Hint nothing beyond it, even on a fragmented database. Moving a read-only
+					// cursor does not invalidate the payload, which remains borrowed until the transaction ends.
+					if (E(mdb_cursor_get(cursor.handle, key, data, MDB_LAST)) == MDB_SUCCESS) {
+						ahead.boundBy(LmdbUtil.mdbValDataAddress(key));
+					}
+				}
+				ahead.advise();
+			}
+			return consumer.read(address, length);
+		}
+
+		/** Caller holds the lease's transaction monitor. */
+		private void releaseCursor() {
+			if (cursor != null) {
+				reader.recordCursors.release(cursor, false);
+				cursor = null;
+				ahead = null;
+			}
+			// A store shutdown can have retired the transaction while this worker was idle. Its pool also
+			// disposes of late returns, whereas the transaction has already drained its private spares.
+			if (encodedKey != null) {
+				reader.getValuePool().free(encodedKey);
+				encodedKey = null;
+			}
+			if (key != null) {
+				reader.getValuePool().free(key);
+				key = null;
+			}
+			if (data != null) {
+				reader.getValuePool().free(data);
+				data = null;
+			}
 		}
 
 		/** Called under the native read barrier by ordinary reader admission when the pool is under pressure. */
@@ -12127,10 +12199,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		private void releaseReader() {
-			Txn released = reader;
-			reader = null;
 			reads = 0;
-			if (released != null) {
+			if (reader != null) {
+				synchronized (reader) {
+					releaseCursor();
+				}
+				Txn released = reader;
+				reader = null;
 				released.close();
 			}
 		}

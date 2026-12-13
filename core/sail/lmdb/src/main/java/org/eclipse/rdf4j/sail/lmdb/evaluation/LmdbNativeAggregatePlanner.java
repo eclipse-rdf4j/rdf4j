@@ -1016,6 +1016,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		boolean countRunRows = false;
 		boolean distinctRuns = false;
 		boolean wholePlaneCount = false;
+		boolean countIncomingRuns = false;
 		if (groupSlots.length > 0) {
 			if (aggregates.length == 0) {
 				prefixSlots = groupSlots;
@@ -1033,9 +1034,15 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		} else {
 			if (aggregates.length == 1 && isCountDistinctSlot(aggregates[0])) {
 				prefixSlots = new int[] { aggregates[0].slot };
-			} else if (aggregates.length >= 1 && allCountEveryPatternRow(aggregates, pattern)
-					&& pattern.s.hasSlot()) {
-				prefixSlots = new int[] { pattern.s.slot };
+			} else if (aggregates.length >= 1 && allCountEveryPatternRow(aggregates, pattern)) {
+				countIncomingRuns = objectOnlyRunFilter(pattern, runFilter, filterMask);
+				if (countIncomingRuns) {
+					prefixSlots = new int[] { pattern.o.slot };
+				} else if (pattern.s.hasSlot()) {
+					prefixSlots = new int[] { pattern.s.slot };
+				} else {
+					return null;
+				}
 				countRunRows = true;
 				// A run filter is evaluated once on the run representative, which is only sound when every
 				// row of the run agrees on the filter's inputs. The whole-plane collapse merges ALL subject
@@ -1050,6 +1057,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		LmdbPrefixRunPlan plan = tryPrefixRunPlan(stepSource, pattern, prefixSlots);
 		if (plan == null) {
+			return null;
+		}
+		if (countIncomingRuns && (!plan.usesAdjacency() || plan.fieldSequence()[0] != 'o' || plan.wholePlaneCount())) {
 			return null;
 		}
 		if (wholePlaneCount) {
@@ -1067,6 +1077,14 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new PrefixRunGroupCandidate(pattern, plan, countRunRows, distinctRuns, runFilter, rootKindFilter,
 				minRunCount);
+	}
+
+	private static boolean objectOnlyRunFilter(PatternPlan pattern, NativeBooleanFilter filter, long mask) {
+		if (filter == null || !pattern.o.hasSlot() || mask != 1L << pattern.o.slot) {
+			return false;
+		}
+		NativePredicateCapabilities capability = filter.capabilities();
+		return !capability.fixedPlacement() && capability.replaySafe() && capability.groupedReadMask(mask) == mask;
 	}
 
 	/**

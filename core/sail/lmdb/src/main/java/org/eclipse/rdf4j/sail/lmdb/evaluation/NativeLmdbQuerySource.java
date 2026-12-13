@@ -58,8 +58,7 @@ public interface NativeLmdbQuerySource {
 
 	/** Poll the current native evaluation and speculative probe from an LMDB source operation. */
 	static void checkpointCancellation() {
-		NativeCancellationToken.checkCurrent();
-		LmdbNativeProbeDeadline.poll(0);
+		NativeCancellationToken.checkpoint();
 	}
 
 	/** Capture the active owner once when entering a native scan session. */
@@ -294,6 +293,15 @@ public interface NativeLmdbQuerySource {
 	}
 
 	Value lazyValue(long id) throws QueryEvaluationException;
+
+	/**
+	 * Installs a thread-confined dictionary reader scope for synchronous input evaluation. A null result leaves
+	 * ordinary access in place. Close the scope on the calling thread before handing control to the consumer.
+	 */
+	@InternalUseOnly
+	default SailClosable openWorkerDictionaryReader() {
+		return null;
+	}
 
 	/** Materializes a value using the complete static position mask of its lexical binding. */
 	default Value lazyValue(long id, int positionMask) throws QueryEvaluationException {
@@ -2887,13 +2895,6 @@ public interface NativeLmdbQuerySource {
 	interface ParallelSource extends NativeLmdbQuerySource, java.io.Closeable {
 
 		long UNKNOWN_SNAPSHOT_ID = Long.MIN_VALUE;
-
-		/** Borrows a dictionary reader on the calling worker thread while it evaluates this source. */
-		@InternalUseOnly
-		default SailClosable openWorkerDictionaryReader() {
-			return () -> {
-			};
-		}
 
 		/**
 		 * Internal snapshot token used to reject mixed-epoch composite sibling families when available. Tokens are

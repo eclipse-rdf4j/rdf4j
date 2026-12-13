@@ -4483,14 +4483,7 @@ final class LmdbNativeKernelLowering {
 								consumer, enumerate.sortedKeys));
 					} else {
 						LmdbNativeKernelIr.EnumerateAdjKeys enumerate = (LmdbNativeKernelIr.EnumerateAdjKeys) node;
-						pipeline.set(at, enumerate.wildcard
-								? new LmdbNativeKernelIr.EnumerateAdjKeys(enumerate.adjacency,
-										enumerate.bySubject, enumerate.runtimePredicate, enumerate.keyCol,
-										enumerate.valueCol, enumerate.ctxCol, enumerate.ctxMatch,
-										enumerate.ctxExcludeDefault, true, consumer)
-								: new LmdbNativeKernelIr.EnumerateAdjKeys(enumerate.adjacency,
-										enumerate.keyCol, enumerate.valueCol, enumerate.ctxCol,
-										enumerate.ctxMatch, enumerate.ctxExcludeDefault, true, consumer));
+						pipeline.set(at, enumerate.withSipConsumer(consumer));
 					}
 				}
 			}
@@ -6618,14 +6611,15 @@ final class LmdbNativeKernelLowering {
 						columnDomain(), d, barrierCountBefore(d, 0));
 			}
 			pipeline.addAll(terminalCompatibility);
-			markDomainDrivenEnumerations(pipeline);
-			pipeline = new ArrayList<>(fuseSipBatchProbes(pipeline));
 			int[] emitColumns = IntStream.range(0, columnDomain())
 					.filter(column -> columnEngineSlots.get(column) >= 0)
 					.toArray();
 			if (!row.encounterOrderRequired) {
 				pipeline = orientReusableProducers(pipeline, columnDomain(), -1);
 			}
+			// The domain-to-probe relationship depends on which endpoint is the final root.
+			markDomainDrivenEnumerations(pipeline);
+			pipeline = fuseSipBatchProbes(pipeline);
 			Kernel kernel = new Kernel(columnDomain(), pipeline,
 					new LmdbNativeKernelIr.Emit(emitColumns, false, LmdbNativeKernelIr.OutputMods.none()));
 

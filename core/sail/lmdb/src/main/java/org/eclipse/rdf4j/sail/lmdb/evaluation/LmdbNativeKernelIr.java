@@ -515,6 +515,11 @@ final class LmdbNativeKernelIr {
 					ctxCol, ctxMatch, ctxExcludeDefault, sipDriven, sipConsumer);
 		}
 
+		EnumerateAdjKeys withSipConsumer(String consumer) {
+			return new EnumerateAdjKeys(adjacency, wildcard, runtimePredicate, bySubject, keyCol, valueCol,
+					ctxCol, ctxMatch, ctxExcludeDefault, true, consumer);
+		}
+
 		@Override
 		void key(StringBuilder key) {
 			key.append(wildcard ? "EA(w" : "EA(a")

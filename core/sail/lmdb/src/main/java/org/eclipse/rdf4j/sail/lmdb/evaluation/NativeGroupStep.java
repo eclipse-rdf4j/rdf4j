@@ -1715,6 +1715,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
 					prefixPattern.estimateWork(row, row.boundMask()))
 							.withCostQuote(prefixRunQuote(row))
+							.withOptionalAggregatePhysicalPlan(filteredCountRunPlan(row))
 							// The unfiltered walk answers without decoding rows. A correlated guard can
 							// open its own cursors, so its strategy competes on the work quote.
 							.withDominates(prefixRunFilter == null
@@ -2244,6 +2245,53 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
 								LmdbNativeWork.rowsOut(input, row, boundMask), row)),
 				groupSlots.length == 0 && havingCondition == null ? 1D : Double.NaN);
+	}
+
+	/**
+	 * A directional count can bind and test one representative per key, then add its multiplicity. Only a complete,
+	 * unrestricted plane has the same key domain as the source's revision-pinned adjacency metadata.
+	 */
+	private NativeAggregatePhysicalPlan filteredCountRunPlan(RowState row) {
+		if (prefixRunFilter == null || groupSlots.length != 0 || !prefixCountRunRows || prefixDistinctRuns
+				|| !prefixRunPlan.usesAdjacency() || prefixRunPlan.wholePlaneCount()
+				|| prefixRunPlan.prefixLength() != 1
+				|| prefixRunPlan.hasKeyRange() || prefixRunPlan.acceptedContexts() != null
+				|| prefixRunPlan.namedContextsOnly()
+				|| prefixPattern.s.lookup(row.slots) != UNKNOWN || prefixPattern.o.lookup(row.slots) != UNKNOWN
+				|| prefixPattern.c.lookup(row.slots) != UNKNOWN) {
+			return null;
+		}
+		long predicate = prefixPattern.p.lookup(row.slots);
+		char root = prefixRunPlan.fieldSequence()[0];
+		if (predicate == UNKNOWN || root != 's' && root != 'o') {
+			return null;
+		}
+		NativeScalarCosts.ScalarWork guard = prefixRunFilter.scalarWork();
+		if (guard == null) {
+			return null;
+		}
+		long keys = row.source.adjacencyKeyDomainCardinality(predicate, root == 's').orElse(-1L);
+		return keys < 0L ? null
+				: new NativeAggregatePhysicalPlan(arg,
+						NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, new FilteredCountRuns(root, keys, guard));
+	}
+
+	private record FilteredCountRuns(char root, long keys, NativeScalarCosts.ScalarWork guard)
+			implements NativeAggregatePhysicalPlan.Producer {
+		@Override
+		public NativeAggregatePhysicalPlan.Work quote(RowState row) {
+			// Bind the representative and dispatch its guard once. The scalar program can short-circuit.
+			// The common reducer quote charges a weighted update only for surviving runs (zero to keys).
+			var input = new NativeAggregateCostQuotes.Input(keys, keys, 1D, 0D, 0D)
+					.expressions(2)
+					.filtered(guard.features());
+			return new NativeAggregatePhysicalPlan.Work(input, LmdbNativeCostVector.zero());
+		}
+
+		@Override
+		public String properties() {
+			return "FILTERED_COUNT_RUNS[direction=" + Character.toUpperCase(root) + ']';
+		}
 	}
 
 	private LmdbNativeCostQuote prefixRunQuote(RowState row) {
@@ -2785,7 +2833,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				: row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(prefixPattern, row.layout));
 		try (NativeReplayBindingList.Builder results = collectResults()) {
 			try (LmdbPrefixRunCursor cursor = source.prefixRuns(prefixRunPlan, subj, pred, obj, context,
-					prefixCountRunRows, observer, row.cursorCancellation())) {
+					prefixCountRunRows, observer, row.cursorCancellation());
+					var dictionaryReader = cursor != null && prefixRunFilter != null
+							? source.openWorkerDictionaryReader()
+							: null) {
 				if (cursor == null) {
 					return null;
 				}
@@ -2922,7 +2973,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			optimization.trackPayloadDecodes();
 			optimization.source("ROOT_DOMAIN_MERGE");
 		}
-		try (NativeReplayBindingList.Builder results = collectResults()) {
+		try (NativeReplayBindingList.Builder results = collectResults();
+				var dictionaryReader = prefixRunFilter == null ? null : source.openWorkerDictionaryReader()) {
 			boolean synopsisHandled = false;
 			try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe(row.cursorCancellation())) {
 				NativeLmdbQuerySource.NodeDomainSynopsis synopsis = probe.nodeDomainSynopsis(bySubject);

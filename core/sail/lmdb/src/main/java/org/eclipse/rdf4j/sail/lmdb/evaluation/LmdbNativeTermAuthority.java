@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.Value;
 final class LmdbNativeTermAuthority implements NativeTermAuthority {
 
 	private final NativeLmdbQuerySource store;
+	private final Object storeIdSpace;
 	private final PlanValueCatalog catalog;
 	private final NativeExecutionContext context;
 	private final NativeCanonicalTermKeys canonicalKeys;
@@ -43,6 +44,7 @@ final class LmdbNativeTermAuthority implements NativeTermAuthority {
 	LmdbNativeTermAuthority(NativeLmdbQuerySource store, PlanValueCatalog catalog, NativeExecutionContext context,
 			Object completeSyntheticIdSpace) {
 		this.store = store;
+		this.storeIdSpace = store instanceof SyntheticValueSource ? null : store.idSpace();
 		this.catalog = catalog;
 		this.context = context;
 		this.completeSyntheticIdSpace = completeSyntheticIdSpace;
@@ -55,6 +57,11 @@ final class LmdbNativeTermAuthority implements NativeTermAuthority {
 
 	NativeExecutionContext executionContext() {
 		return context;
+	}
+
+	/** Only a directly owned store namespace certifies the interpretation of its stored ID bits. */
+	boolean ownsStoreIds(Object idSpace) {
+		return storeIdSpace != null && storeIdSpace == idSpace && !context.isClosed();
 	}
 
 	@Override

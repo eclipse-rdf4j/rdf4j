@@ -26,6 +26,20 @@ Native plan objects describe execution shape. Per-open bind state, scanners, adj
 
 Close must cascade through the result wrapper to its input cursor, close native scanner/probe/adjacency leases, cancel or drain worker tasks where that execution family requires it, and release memory reservations. Snapshot/generation leases are separate: storage code owns their retention and release, and a query cannot hold an adjacency cursor past the source's snapshot contract. Inspect operator-specific close paths before adding another buffer or asynchronous continuation.
 
+### String expression state
+
+A composed predicate with repeated pure inputs has a fixed number of temporary slots per invocation. The slots distinguish pending work, errors and valid results. Mutable results never live on a prepared plan. The UTF-8 matcher keeps an immutable encoded needle and, for substring search, a prefix table in the query execution context. It reserves their memory before allocating them. A refused reservation uses the decoded expression. Workers can share the read-only pattern. The scan position belongs to one label, and compressed reads copy bounded ranges into scratch storage. No borrowed record or native address escapes a callback. Projecting a matching label may still require materializing it.
+
+### Dictionary reads during evaluation
+
+A source with a certified paired statement and dictionary snapshot can lend the executing thread a dictionary reader. Other sources can decline. The reader opens its native transaction on demand. It rotates after 1,024 payload lookups, yields under reader pressure and can retry a miss through ordinary fresh access. A composite source needs a single active owner. The scope restores the previous reader when closed.
+
+A retained dictionary reader reuses an exact-seek cursor and its key and value descriptors for the current lease. Nested reads keep using the borrowed transaction independently. Cursor state and any read-ahead window are discarded on rotation, pressure, snapshot change or close. Overlay hits do not advance the raw cursor.
+
+When successive payloads reach adjacent physical pages, the reader can ask the operating system for four pages ahead. The window grows with the observed run up to 256 KiB and resets on a jump. A second key address from the same read-only transaction bounds the request. If its page lies behind the scan, no forward hint is possible. This uses the existing memory mapping and creates no application-side payload cache. Hints are optional on 64-bit macOS and Linux with native access enabled. The existing `noReadahead` setting suppresses them. An unavailable hint leaves exact lookups in place.
+
+Parallel workers close the scope before releasing their source. Serial input batches, buffered row and aggregate kernel fills, bounded top-k evaluation and filtered prefix runs close it before returning control to the caller, including on cancellation and failure. Type-matrix execution checks predicates on the coordinator and closes its reader before handing the selected edges to a kernel. No native transaction or thread-local stack follows a result iterator across pulls. A projected value retains its own resolution authority, so accessing it later can still require a separate read.
+
 ## Cancellation and first-result boundary
 
 [`NativeCancellationToken`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeCancellationToken.java) observes explicit cancellation, interruption of the evaluation-creating thread, interruption of a worker, and an optional parent token. Parallel pipelines may create a child token so a failed/trial pipeline can stop its workers without cancelling a separate fallback or the enclosing evaluation. Generated kernels poll through `KernelCancellation`; interpreters/cursors poll at their own operator boundaries. Cancellation responsiveness is therefore determined by that route's poll points, not guaranteed between every two low-level index records.

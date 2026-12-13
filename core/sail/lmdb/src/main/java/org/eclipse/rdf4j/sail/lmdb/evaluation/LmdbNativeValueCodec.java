@@ -14,12 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.nio.ByteBuffer;
+import java.nio.BufferUnderflowException;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.LongAccumulator;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.BNode;
@@ -28,6 +29,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
@@ -37,8 +39,11 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Decision;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
+import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordView;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.lwjgl.system.MemoryUtil;
 
@@ -58,7 +63,9 @@ final class LmdbNativeValueCodec {
 	/** Shared across codec instances, retaining only bounded byte storage per decoding thread. */
 	private static final ThreadLocal<byte[]> UTF8_SCRATCH = new ThreadLocal<>();
 
-	static final AtomicLong ZERO_COPY_READS = new AtomicLong();
+	// Diagnostic deltas are observed after the workers finish. Stripe their updates so independent readers
+	// do not contend on a single cache line for every payload.
+	static final LongAccumulator ZERO_COPY_READS = new LongAccumulator(Long::sum, 0L);
 
 	private final ValueStore valueStore;
 	/**
@@ -125,6 +132,13 @@ final class LmdbNativeValueCodec {
 		return valueStore != null && valueStore == idSpace;
 	}
 
+	ValueStore storeForSource(NativeLmdbQuerySource source) {
+		while (source instanceof SyntheticValueSource synthetic) {
+			source = synthetic.delegate;
+		}
+		return decodesIdSpace(source.idSpace()) ? valueStore : null;
+	}
+
 	DecodedValue decode(long id) {
 		return decode(id, ValuePosition.NONE);
 	}
@@ -189,6 +203,8 @@ final class LmdbNativeValueCodec {
 			};
 		} catch (IOException e) {
 			throw new SailException(e);
+		} catch (KernelQueryCancelledException | LmdbNativeProbeDeadlineExceeded | QueryInterruptedException signal) {
+			throw signal;
 		} catch (RuntimeException e) {
 			return DecodedValue.ERROR;
 		}
@@ -463,42 +479,253 @@ final class LmdbNativeValueCodec {
 		return (int) ((id * 0x9E3779B97F4A7C15L) >>> 58) & (META_CACHE_SIZE - 1);
 	}
 
+	Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, boolean strAccess,
+			LmdbNativeStringMatcher.Recipe recipe) {
+		if (row.summaryCell(slot) != null) {
+			return Decision.DECLINE;
+		}
+		long id = row.id(slot);
+		if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID) {
+			return Decision.ERROR;
+		}
+		if (valueStore == null || valueStore.getFormat().isLegacy()) {
+			return Decision.DECLINE;
+		}
+		NativeTermAuthority authority = row.termAuthority();
+		if (!(authority instanceof LmdbNativeTermAuthority owned) || !owned.ownsStoreIds(valueStore)
+				|| owned.kind(id) != NativeIdKind.STORE || !ValueIds.isLiteralReference(id)) {
+			return Decision.DECLINE;
+		}
+		boolean tagged = ValueIds.isCoreLiteralReference(id);
+		if (tagged && !valueStore.getFormat().usesCoreDatatypeLiteralReferences()) {
+			return Decision.DECLINE;
+		}
+		CoreDatatype datatype = tagged ? ValueIds.coreDatatypeOfCoreLiteral(id) : CoreDatatype.NONE;
+		if ((tagged && datatype == CoreDatatype.NONE)
+				|| (!strAccess && datatype != CoreDatatype.NONE && !stringDatatype(datatype))) {
+			return Decision.DECLINE;
+		}
+		if (row.hasDecodedValue(slot, this) || cachedDecodeExists(id, row.positionMask(slot))) {
+			return Decision.DECLINE;
+		}
+		// LCASE and UCASE consult the current default even when a prepared plan is reused.
+		if (!recipe.supportsDefaultLocale()) {
+			return Decision.DECLINE;
+		}
+		SyntheticValueSource scope = row.evaluationScope();
+		NativeExecutionContext execution = scope == null ? null : scope.executionContext();
+		if (execution == null || execution.isClosed()) {
+			return Decision.DECLINE;
+		}
+		LmdbNativeStringMatcher matcher = execution.stringMatcher(recipe);
+		if (!matcher.admitted()) {
+			return Decision.DECLINE;
+		}
+		// A nested store callback must not overwrite an outer invocation's pending arguments.
+		LiteralReader reader = LITERAL_READER.get();
+		if (reader.matcher != null) {
+			reader = new LiteralReader();
+		}
+		reader.matcher = matcher;
+		reader.datatype = datatype;
+		reader.strAccess = strAccess;
+		try {
+			return literalDecision(id, reader, reader);
+		} finally {
+			reader.matcher = null;
+			reader.datatype = null;
+		}
+	}
+
+	// A codec can be shared by workers. Keep only an empty callback carrier between reads, never a query or a
+	// payload. Both callback interfaces are invoked synchronously by withData on the calling thread.
+	private static final ThreadLocal<LiteralReader> LITERAL_READER = ThreadLocal.withInitial(LiteralReader::new);
+
+	private static final class LiteralReader
+			implements ValueStore.ValueDataReader<Decision>, Function<ValueStoreRecordVisitor.Record, Decision> {
+		private LmdbNativeStringMatcher matcher;
+		private CoreDatatype datatype;
+		private boolean strAccess;
+
+		@Override
+		public Decision read(long address, int length) {
+			return matchRawLiteral(address, length, datatype, strAccess, matcher);
+		}
+
+		@Override
+		public Decision apply(ValueStoreRecordVisitor.Record record) {
+			return matchOverlayLiteral(record, datatype, strAccess, matcher);
+		}
+	}
+
+	/** The caller has certified a stored language datatype. Only the record header proves tag presence. */
+	Decision storedLanguagePresence(LmdbNativeSlotReader row, int slot) {
+		long id = row.id(slot);
+		if (row.hasDecodedValue(slot, this) || cachedDecodeExists(id, row.positionMask(slot))) {
+			return Decision.DECLINE;
+		}
+		return literalDecision(id, (address, length) -> {
+			if (length == 0) {
+				return Decision.ERROR;
+			}
+			if (rawType(address) != LITERAL_VALUE) {
+				return Decision.DECLINE;
+			}
+			return readLiteralHeader(address, length).languageLength > 0 ? Decision.TRUE : Decision.FALSE;
+		}, record -> {
+			if (record.kind() != ValueStoreRecordView.Kind.LITERAL) {
+				return Decision.DECLINE;
+			}
+			return record.languageByteLength() > 0 ? Decision.TRUE : Decision.FALSE;
+		});
+	}
+
+	private Decision literalDecision(long id, ValueStore.ValueDataReader<Decision> raw,
+			Function<ValueStoreRecordVisitor.Record, Decision> overlay) {
+		try {
+			Decision result = valueStore.withData(id, raw, overlay);
+			return result == null ? Decision.ERROR : result;
+		} catch (IOException e) {
+			throw new SailException(e);
+		} catch (IllegalStateException | IllegalArgumentException | ArithmeticException | IndexOutOfBoundsException
+				| BufferUnderflowException malformed) {
+			// As in decodeUncached, invalid token offsets, lengths or commands are expression errors.
+			// Storage failures, query cancellation and speculative deadlines must still unwind the scan.
+			return Decision.ERROR;
+		}
+	}
+
+	private boolean cachedDecodeExists(long id, int positionMask) {
+		AtomicReferenceArray<CachedDecode> bank = cache[ValuePosition.cacheBank(positionMask)];
+		if (bank.length() == 0) {
+			return false;
+		}
+		CachedDecode entry = bank.get(cacheIndex(id, bank.length()));
+		return entry != null && entry.id == id;
+	}
+
+	private static Decision matchRawLiteral(long address, int length, CoreDatatype datatype, boolean strAccess,
+			LmdbNativeStringMatcher matcher) {
+		if (length == 0) {
+			return Decision.ERROR;
+		}
+		if (rawType(address) != LITERAL_VALUE) {
+			return Decision.DECLINE;
+		}
+		LiteralHeader header;
+		try {
+			header = readLiteralHeader(address, length);
+		} catch (BufferUnderflowException | ArithmeticException | IllegalArgumentException malformed) {
+			// Keep the regular decoder in charge of errors from malformed record headers.
+			return Decision.DECLINE;
+		}
+		if (!canMatchLiteral(datatype, header.referenceId, header.direction, header.languageLength, strAccess)) {
+			return Decision.DECLINE;
+		}
+		int lexical = header.languageOffset + header.languageLength;
+		return matcher.match(address + lexical, length - lexical);
+	}
+
+	private static Decision matchOverlayLiteral(ValueStoreRecordVisitor.Record record, CoreDatatype datatype,
+			boolean strAccess, LmdbNativeStringMatcher matcher) {
+		if (record.kind() != ValueStoreRecordView.Kind.LITERAL
+				|| !canMatchLiteral(datatype, record.referenceId(), record.direction(), record.languageByteLength(),
+						strAccess)) {
+			return Decision.DECLINE;
+		}
+		// The matcher completes synchronously under this callback. Only its decision can escape the record lease.
+		return matcher.match(record,
+				utf8Scratch(Math.min(record.lexicalByteLength(), LmdbNativeStringMatcher.CHUNK_BYTES)));
+	}
+
+	private static boolean canMatchLiteral(CoreDatatype datatype, long datatypeId, int direction,
+			int languageLength, boolean strAccess) {
+		if (datatypeId < 0L || (datatypeId != 0L && ValueIds.getIdType(datatypeId) != ValueIds.T_URI)
+				|| direction > 2) {
+			return false;
+		}
+		if (languageLength > 0) {
+			// The decoder derives the datatype of a language-tagged literal from its header.
+			CoreDatatype languageDatatype = direction == 0 ? CoreDatatype.RDF.LANGSTRING
+					: CoreDatatype.RDF.DIRLANGSTRING;
+			return datatype == CoreDatatype.NONE || datatype == languageDatatype;
+		}
+		if (direction != 0 || datatype == CoreDatatype.RDF.LANGSTRING || datatype == CoreDatatype.RDF.DIRLANGSTRING) {
+			return false;
+		}
+		if (datatypeId == 0L) {
+			return datatype == CoreDatatype.NONE || datatype == CoreDatatype.XSD.STRING;
+		}
+		return datatype != CoreDatatype.NONE && (strAccess || datatype == CoreDatatype.XSD.STRING);
+	}
+
+	/** Called exactly once per nonempty native payload, inside its read callback. */
+	private static byte rawType(long address) {
+		ZERO_COPY_READS.accumulate(1L);
+		return MemoryUtil.memGetByte(address);
+	}
+
+	// Validate the entire encoded width before using Varint's native reader. Noncanonical widths must advance
+	// by the stored width, not by the length of the decoded value.
+	private static int checkedWidth(long address, int remaining) {
+		if (remaining <= 0) {
+			throw new BufferUnderflowException();
+		}
+		int width = Varint.lengthAt(address);
+		if (width > remaining) {
+			throw new BufferUnderflowException();
+		}
+		return width;
+	}
+
+	private static LiteralHeader readLiteralHeader(long address, int length) {
+		int offset = 1 + checkedWidth(address + 1, length - 1);
+		if (offset == length) {
+			throw new BufferUnderflowException();
+		}
+		long referenceId = Varint.readUnsigned(address + 1);
+		int directionAndLangLength = MemoryUtil.memGetByte(address + offset++) & 0xff;
+		int direction = directionAndLangLength >>> 6;
+		int languageLength;
+		if (direction == 3) {
+			direction = directionAndLangLength & 0x3f;
+			int width = checkedWidth(address + offset, length - offset);
+			languageLength = Math.toIntExact(Varint.readUnsigned(address + offset));
+			offset += width;
+		} else {
+			languageLength = directionAndLangLength & 0x3f;
+		}
+		if (languageLength < 0 || languageLength > length - offset) {
+			throw new IllegalArgumentException("Invalid stored language length: " + languageLength);
+		}
+		return new LiteralHeader(referenceId, direction, languageLength, offset);
+	}
+
+	private record LiteralHeader(long referenceId, int direction, int languageLength, int languageOffset) {
+	}
+
 	private StoredPayload readStoredPayload(long id) throws IOException {
 		return valueStore.withData(id, (address, length) -> {
 			if (length == 0) {
 				return null;
 			}
-			ZERO_COPY_READS.incrementAndGet();
-			ByteBuffer buffer = MemoryUtil.memByteBuffer(address, length);
-			byte type = buffer.get();
+			byte type = rawType(address);
 			return switch (type) {
 			case URI_VALUE -> {
-				long namespaceId = Varint.readUnsigned(buffer);
+				int offset = 1 + checkedWidth(address + 1, length - 1);
+				long namespaceId = Varint.readUnsigned(address + 1);
 				yield new StoredPayload(type, namespaceId, 0, null,
-						decodeUtf8(buffer, buffer.position(), buffer.remaining()));
+						decodeUtf8(address + offset, length - offset));
 			}
 			case BNODE_VALUE, NAMESPACE_VALUE -> new StoredPayload(type, 0L, 0, null,
-					decodeUtf8(buffer, buffer.position(), buffer.remaining()));
+					decodeUtf8(address + 1, length - 1));
 			case LITERAL_VALUE -> {
-				long datatypeId = Varint.readUnsigned(buffer);
-				int directionAndLangLength = buffer.get() & 0xFF;
-				int direction = directionAndLangLength >>> 6;
-				int languageLength;
-				if (direction == 3) {
-					// The develop writer already uses this extended header for tags longer than 63 bytes.
-					direction = directionAndLangLength & 0x3F;
-					languageLength = Math.toIntExact(Varint.readUnsigned(buffer));
-				} else {
-					languageLength = directionAndLangLength & 0x3F;
-				}
-				if (languageLength < 0 || languageLength > buffer.remaining()) {
-					throw new IllegalArgumentException("Invalid stored language length: " + languageLength);
-				}
-				String language = languageLength == 0 ? null
-						: decodeUtf8(buffer, buffer.position(), languageLength);
-				buffer.position(buffer.position() + languageLength);
-				yield new StoredPayload(type, datatypeId, direction, language,
-						decodeUtf8(buffer, buffer.position(), buffer.remaining()));
+				LiteralHeader header = readLiteralHeader(address, length);
+				String language = header.languageLength == 0 ? null
+						: decodeUtf8(address + header.languageOffset, header.languageLength);
+				int lexical = header.languageOffset + header.languageLength;
+				yield new StoredPayload(type, header.referenceId, header.direction, language,
+						decodeUtf8(address + lexical, length - lexical));
 			}
 			default -> null;
 			};
@@ -545,16 +772,13 @@ final class LmdbNativeValueCodec {
 		return bytes;
 	}
 
-	private static String decodeUtf8(ByteBuffer buffer, int offset, int length) {
-		// Share the overlay decoder's bounded staging bytes. The String constructor specializes
-		// ASCII/Latin-1 and malformed UTF-8 without allocating a CharsetDecoder and CharBuffer.
-		// Absolute bulk get preserves the caller's position/limit/mark and checks the full range.
-		java.util.Objects.checkFromIndexSize(offset, length, buffer.limit());
-		if (buffer.hasArray()) {
-			return new String(buffer.array(), buffer.arrayOffset() + offset, length, StandardCharsets.UTF_8);
+	/** The caller has checked the interval against the borrowed payload. Only the owned string escapes. */
+	private static String decodeUtf8(long address, int length) {
+		if (length == 0) {
+			return "";
 		}
 		byte[] scratch = utf8Scratch(length);
-		buffer.get(offset, scratch, 0, length);
+		MemoryUtil.memCopy(address, scratch, 0, length);
 		return new String(scratch, 0, length, StandardCharsets.UTF_8);
 	}
 
@@ -623,6 +847,11 @@ final class LmdbNativeValueCodec {
 		}
 
 		return CoreDatatype.fromString(iri);
+	}
+
+	private static boolean stringDatatype(CoreDatatype datatype) {
+		return datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.RDF.LANGSTRING
+				|| datatype == CoreDatatype.RDF.DIRLANGSTRING;
 	}
 
 	static final class DecodedValue {
@@ -804,9 +1033,7 @@ final class LmdbNativeValueCodec {
 		}
 
 		boolean stringLiteral() {
-			return literal() && (coreDatatype == CoreDatatype.XSD.STRING
-					|| coreDatatype == CoreDatatype.RDF.LANGSTRING
-					|| coreDatatype == CoreDatatype.RDF.DIRLANGSTRING);
+			return literal() && stringDatatype(coreDatatype);
 		}
 
 		String stringValue() {

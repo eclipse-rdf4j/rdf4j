@@ -20,6 +20,8 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
@@ -119,8 +121,8 @@ final class NativeScalarPlan {
 
 	/**
 	 * A compact, immutable structural key. Variables are represented by their frozen slot rather than their spelling,
-	 * so two aliases that resolve to the same slot compare as the same expression. Values remain RDF-term values in the
-	 * key, retaining datatype, language, direction, and nested triple identity through the model's value equality.
+	 * so two aliases that resolve to the same slot compare as the same expression. Constant keys also retain language
+	 * tag spelling, which LANG can observe even when two literals denote the same RDF term.
 	 */
 	private record StructuralKey(String operator, Object attribute, List<StructuralKey> children) {
 		StructuralKey {
@@ -197,7 +199,8 @@ final class NativeScalarPlan {
 			dependencyMask |= 1L << slot;
 		}
 		return new NativeScalarPlan(ownedExpression, mapping, dependencyMask, effect(ownedExpression), resultKind,
-				strictCompare, assuredMask, allowVolatile, scopedEvaluation, structuralKey(ownedExpression, mapping));
+				strictCompare, assuredMask, allowVolatile, scopedEvaluation,
+				structuralKey(ownedExpression, name -> mapping.getOrDefault(name, -1)));
 	}
 
 	static NativeScalarPlan value(ValueExpr expression, LmdbNativeSlotResolver slots, boolean strictCompare,
@@ -437,7 +440,7 @@ final class NativeScalarPlan {
 				+ Long.toHexString(dependencyMask) + "]";
 	}
 
-	private static EffectClass effect(ValueExpr expression) {
+	static EffectClass effect(ValueExpr expression) {
 		if (expression == null) {
 			return EffectClass.PURE;
 		}
@@ -605,16 +608,40 @@ final class NativeScalarPlan {
 		};
 	}
 
-	private static StructuralKey structuralKey(ValueExpr expression, Map<String, Integer> slots) {
+	static Object sharingKey(ValueExpr expression, LmdbNativeSlotResolver slots) {
+		// Direct constants already capture their value in the evaluator. Only pure expressions can use a shared result.
+		return expression instanceof ValueConstant || expression instanceof Var v && v.hasValue()
+				|| effect(expression) != EffectClass.PURE ? null : structuralKey(expression, slots);
+	}
+
+	private record LanguageConstant(Value literal, String language) {
+	}
+
+	private record TripleConstant(Object subject, Object predicate, Object object) {
+	}
+
+	private static Object constantKey(Value value) {
+		if (value instanceof Literal literal && literal.getLanguage().isPresent()) {
+			return new LanguageConstant(literal, literal.getLanguage().get());
+		}
+		if (value instanceof TripleTerm triple) {
+			return new TripleConstant(constantKey(triple.getSubject()), constantKey(triple.getPredicate()),
+					constantKey(triple.getObject()));
+		}
+		return value;
+	}
+
+	private static StructuralKey structuralKey(ValueExpr expression, LmdbNativeSlotResolver slots) {
 		if (expression == null) {
 			return leaf("null", null);
 		}
 		if (expression instanceof Var) {
 			Var var = (Var) expression;
-			return var.hasValue() ? leaf("bound-var", var.getValue()) : leaf("var", slots.get(var.getName()));
+			return var.hasValue() ? leaf("bound-var", constantKey(var.getValue()))
+					: leaf("var", slots.slot(var.getName()));
 		}
 		if (expression instanceof ValueConstant) {
-			return leaf("constant", ((ValueConstant) expression).getValue());
+			return leaf("constant", constantKey(((ValueConstant) expression).getValue()));
 		}
 		if (expression instanceof FunctionCall) {
 			FunctionCall function = (FunctionCall) expression;
@@ -709,7 +736,7 @@ final class NativeScalarPlan {
 		return leaf("opaque", new OpaqueExpressionKey(expression));
 	}
 
-	private static List<StructuralKey> keys(List<? extends ValueExpr> expressions, Map<String, Integer> slots) {
+	private static List<StructuralKey> keys(List<? extends ValueExpr> expressions, LmdbNativeSlotResolver slots) {
 		List<StructuralKey> result = new ArrayList<>(expressions.size());
 		for (ValueExpr expression : expressions) {
 			result.add(structuralKey(expression, slots));

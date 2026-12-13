@@ -698,6 +698,14 @@ final class NativeExecutionContext implements AutoCloseable {
 		}
 	}
 
+	LmdbNativeStringMatcher stringMatcher(LmdbNativeStringMatcher.Recipe recipe) {
+		// A matcher's immutable pattern is shared across workers and released with the query's native states.
+		// Only the first evaluation needs the synchronized state initialization path.
+		NativeExecutionContext owner = queryScopeOwner;
+		LmdbNativeStringMatcher prepared = (LmdbNativeStringMatcher) owner.nativeStates.get(recipe);
+		return prepared == null ? owner.nativeState(recipe, () -> recipe.prepare(owner.memoryLedger())) : prepared;
+	}
+
 	NativeExecutionContext(NativeExecutionContext parent, BindingSet projectedQueryBase) {
 		this(parent, projectedQueryBase, true);
 	}

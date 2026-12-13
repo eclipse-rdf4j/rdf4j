@@ -420,6 +420,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public SailClosable openWorkerDictionaryReader() {
+		return delegate.openWorkerDictionaryReader();
+	}
+
+	@Override
 	public LmdbNativeValueCodec nativeValueCodec() {
 		// Synthetic ids are resolved by this facade, but stored ids still need the worker's backing dictionary codec.
 		// Delegate once here so WorkerContext.forSource can bind every worker evaluator to its own sibling codec.
@@ -1081,11 +1086,6 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 			// themselves
 			// stay in the shared id space and therefore remain valid when partial results are merged before close.
 			installGeneratedKeyPolicy(generatedKeyPlan);
-		}
-
-		@Override
-		public SailClosable openWorkerDictionaryReader() {
-			return owned.openWorkerDictionaryReader();
 		}
 
 		@Override

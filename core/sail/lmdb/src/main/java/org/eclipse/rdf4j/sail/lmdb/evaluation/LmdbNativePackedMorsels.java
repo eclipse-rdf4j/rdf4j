@@ -988,6 +988,7 @@ final class LmdbNativePackedMorsels {
 		final LmdbNativeProbeDeadline probeDeadline;
 		final NativeFilterLease owners;
 		final List<Job> jobs;
+		final boolean dictionaryInput;
 		final NativeLmdbQuerySource.ParallelSource[] sources;
 		final LmdbNativeParallelPipelines.TaskReservation reservation;
 		final LmdbNativeMorselExecutor<Page> execution;
@@ -1026,6 +1027,8 @@ final class LmdbNativePackedMorsels {
 			probeDeadline = LmdbNativeProbeDeadline.currentOrNull();
 			this.owners = owners;
 			this.jobs = jobs;
+			this.dictionaryInput = aggregate != null
+					|| jobs.stream().anyMatch(job -> SlotPlan.mayReadDictionary(job.template));
 			this.sources = sources;
 			this.reservation = reservation;
 			outputMemory = memory;
@@ -1218,7 +1221,7 @@ final class LmdbNativePackedMorsels {
 			started = true;
 			execution.start(LmdbNativeParallelPipelines.pool(), (index, executor) -> {
 				try (var noSpill = aggregate == null ? null : NativeExecutionContext.refuseAggregateSpill();
-						var dictionaryReader = aggregate == null ? null : sources[index].openWorkerDictionaryReader();
+						var dictionaryReader = dictionaryInput ? sources[index].openWorkerDictionaryReader() : null;
 						LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline.inherit(probeDeadline);
 						NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
 								.inputScope(execution.cancellation);

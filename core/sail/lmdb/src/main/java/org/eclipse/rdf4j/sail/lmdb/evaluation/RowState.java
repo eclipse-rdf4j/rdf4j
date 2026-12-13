@@ -223,6 +223,12 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	@Override
+	public boolean hasDecodedValue(int slot, LmdbNativeValueCodec codec) {
+		return decodedValues != null && decodedValues[slot] != null && decodedIds[slot] == slots[slot]
+				&& decodedCodec == codec && decodedAuthority == termAuthority();
+	}
+
+	@Override
 	public LmdbNativeValueCodec.DecodedValue decodedValue(int slot, LmdbNativeValueCodec codec, boolean assured) {
 		requireRdfTerm(slot);
 		long id = slots[slot];
@@ -1475,6 +1481,10 @@ final class CopyBinding {
 					: UNKNOWN;
 		}
 		return computed != null ? computed.id(row) : sourceSlot >= 0 ? row.id(sourceSlot) : constant;
+	}
+
+	boolean mayReadDictionary() {
+		return computed != null || computedValue != null || semanticValue != null || termChecked;
 	}
 
 	/** Slots read to produce this binding, or {@code -1} when the semantic evaluator has no native read mask. */

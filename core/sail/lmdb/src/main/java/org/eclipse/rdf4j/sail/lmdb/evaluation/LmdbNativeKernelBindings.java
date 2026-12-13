@@ -455,6 +455,25 @@ final class LmdbNativeKernelBindings {
 	/** Engine-side residual predicates run in-kernel through {@code hooks.testResidual} (M10 aggregate tier). */
 	final MaskedFilter[] kernelResiduals;
 
+	boolean mayReadDictionary() {
+		if (hooksRequired || filterHooks.length != 0 || kernelResiduals.length != 0 || !residualFilters.isEmpty()) {
+			return true;
+		}
+		for (BindHook hook : bindHooks) {
+			if (hook.builtin == BindHook.Builtin.NONE
+					&& (hook.computed != null || hook.computedValue != null
+							|| hook.copy != null && hook.copy.mayReadDictionary())) {
+				return true;
+			}
+		}
+		for (PlanRequest request : planRequests) {
+			if (SlotPlan.mayReadDictionary(request.plan)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	LmdbNativeKernelBindings(AdjacencyRequest[] adjacencies, long[] constants, int[] entrySlotIds,
 			DomainRequest[] keyDomains, FilterHook[] filterHooks, int[] columnEngineSlots,
 			List<MaskedFilter> residualFilters) {
@@ -745,35 +764,39 @@ final class LmdbNativeKernelBindings {
 					.predicateCount()];
 			long[] predicateIds = new long[edges.length];
 			int accepted = 0;
-			for (int ordinal = 0; ordinal < candidates.predicateCount(); ordinal++) {
-				long predicate = candidates.predicateAt(ordinal);
-				int mark = row.mark();
-				boolean pass = false;
-				try {
-					if (row.bind(request.edgePredicateSlot(), predicate)) {
-						pass = true;
-						for (MaskedFilter filter : request.predicateFilters()) {
-							if (!filter.filter.accept(row)) {
-								pass = false;
-								break;
+			MaskedFilter[] predicateFilters = request.predicateFilters();
+			// Both serial and parallel kernels consume the predicate selection made by the coordinator.
+			try (var dictionaryReader = predicateFilters.length == 0 ? null : row.source.openWorkerDictionaryReader()) {
+				for (int ordinal = 0; ordinal < candidates.predicateCount(); ordinal++) {
+					long predicate = candidates.predicateAt(ordinal);
+					int mark = row.mark();
+					boolean pass = false;
+					try {
+						if (row.bind(request.edgePredicateSlot(), predicate)) {
+							pass = true;
+							for (MaskedFilter filter : predicateFilters) {
+								if (!filter.filter.accept(row)) {
+									pass = false;
+									break;
+								}
 							}
 						}
+					} finally {
+						row.rollback(mark);
 					}
-				} finally {
-					row.rollback(mark);
-				}
-				if (pass) {
-					NativeLmdbQuerySource.NativeAdjacency edge = probe.adjacency(predicate, true);
-					if (edge == null || !edge.runsNeighborOrdered() || !edge.supportsKeyEnumeration()) {
-						return null;
+					if (pass) {
+						NativeLmdbQuerySource.NativeAdjacency edge = probe.adjacency(predicate, true);
+						if (edge == null || !edge.runsNeighborOrdered() || !edge.supportsKeyEnumeration()) {
+							return null;
+						}
+						if (targetTypes != null && !mayContainResourceNeighbors(edge)) {
+							edge.close();
+							continue;
+						}
+						edges[accepted] = edge;
+						predicateIds[accepted] = predicate;
+						accepted++;
 					}
-					if (targetTypes != null && !mayContainResourceNeighbors(edge)) {
-						edge.close();
-						continue;
-					}
-					edges[accepted] = edge;
-					predicateIds[accepted] = predicate;
-					accepted++;
 				}
 			}
 			candidates.close();

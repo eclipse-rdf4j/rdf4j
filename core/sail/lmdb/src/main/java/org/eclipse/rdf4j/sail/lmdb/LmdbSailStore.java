@@ -16269,6 +16269,15 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			if (closed.get() || storeTxnStarted.get()) {
+				return null;
+			}
+			// The read snapshot reserves its epoch independently, including when the dataset retires mid-scan.
+			return readView.valueSnapshot().openWorkerDictionaryReader();
+		}
+
+		@Override
 		public Value lazyValue(long id, int positionMask) throws QueryEvaluationException {
 			// No dataset-open assertion. The snapshot controls whether its dictionary remains readable.
 			return lookupNativeLazyValue(readView, id, positionMask, null, false);

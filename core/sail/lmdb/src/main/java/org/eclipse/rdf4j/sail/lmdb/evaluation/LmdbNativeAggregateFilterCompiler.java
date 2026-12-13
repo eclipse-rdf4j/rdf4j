@@ -480,6 +480,10 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	}
 
 	NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask) {
+		return compileBoolean(expr, assuredMask, true);
+	}
+
+	private NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask, boolean considerSharing) {
 		// EXISTS-bearing expressions are exempt from the synthetic-var short-circuit (plan 22, Step 0): the guard's
 		// purpose — never raw-id-compare a plan-local synthetic id against store ids — is enforced recursively at every
 		// non-EXISTS leaf compiler. Exempting only an EXISTS at the root poisoned a surrounding AND/OR into one
@@ -499,15 +503,24 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				return comparison.plannedBy(recipe);
 			}
 		}
-		if (expr instanceof And) {
-			NativeBooleanFilter left = compileBoolean(((And) expr).getLeftArg(), assuredMask);
-			NativeBooleanFilter right = compileBoolean(((And) expr).getRightArg(), assuredMask);
-			return left == null || right == null ? null : new BooleanCombinationFilter(left, right, true);
-		}
-		if (expr instanceof Or) {
-			NativeBooleanFilter left = compileBoolean(((Or) expr).getLeftArg(), assuredMask);
-			NativeBooleanFilter right = compileBoolean(((Or) expr).getRightArg(), assuredMask);
-			return left == null || right == null ? null : new BooleanCombinationFilter(left, right, false);
+		if (expr instanceof And || expr instanceof Or) {
+			BinaryValueOperator booleanExpr = (BinaryValueOperator) expr;
+			boolean checkChildren = considerSharing;
+			// A direct ID-only child cannot share text with its sibling. A nested comparison, however, can
+			// sit between two users of the same text and must not prevent compiling their common parent.
+			if (considerSharing && !isIdComparison(booleanExpr.getLeftArg())
+					&& !isIdComparison(booleanExpr.getRightArg())) {
+				var shared = LmdbNativeExpressionCompiler.compileSharedBoolean(expr, source, this::existingSlot,
+						strictCompare(), assuredMask);
+				if (shared.filter() != null) {
+					return fragmentBacked(expr, shared.filter());
+				}
+				checkChildren = !shared.compiledWithoutSharing();
+			}
+			NativeBooleanFilter left = compileBoolean(booleanExpr.getLeftArg(), assuredMask, checkChildren);
+			NativeBooleanFilter right = compileBoolean(booleanExpr.getRightArg(), assuredMask, checkChildren);
+			return left == null || right == null ? null
+					: new BooleanCombinationFilter(left, right, expr instanceof And);
 		}
 		if (expr instanceof Not && cannotProduceError(((Not) expr).getArg())) {
 			// Native leaves collapse type errors to false at the row gate. Negation is safe only when the
@@ -560,6 +573,17 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 
 		return guardConstantFalse(expr, fragmentBacked(expr, compileSemanticBoolean(expr)));
+	}
+
+	/** Keep a dedicated ID comparison available when it is a leaf in the planner's Boolean tree. */
+	private static boolean isIdComparison(ValueExpr expr) {
+		if (expr instanceof Compare compare) {
+			ValueExpr left = compare.getLeftArg();
+			ValueExpr right = compare.getRightArg();
+			return (left instanceof Var || left instanceof ValueConstant) && (right instanceof Var
+					|| right instanceof ValueConstant);
+		}
+		return false;
 	}
 
 	/**
