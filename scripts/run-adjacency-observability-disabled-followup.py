@@ -111,6 +111,13 @@ def main():
     spec = importlib.util.spec_from_file_location("adjacency_comparison", driver)
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
+    require(settings.get("schemaVersion") == helper.SETTINGS_VERSION,
+            "original comparison settings predate working directory and JVM validation")
+    working_directory = Path(settings["workingDirectory"])
+    environment = helper.java_environment()
+    launch_settings = helper.java_launch_settings(settings, working_directory, environment)
+    require(all(settings.get(key) == value for key, value in launch_settings.items()),
+            "original Java launcher or effective JVM settings changed")
 
     runs = original["runs"]
     indexed = {(run["round"], run["arm"]): run for run in runs}
@@ -143,10 +150,11 @@ def main():
                     templates[arm] = command
                 require(normalized == with_output(templates[arm], "<output>"),
                         f"{stem}: original paired command settings differ")
-    os.chdir(repository)
+    java_command = helper.java_command(settings)
     for arm, command in templates.items():
         require(command[command.index("--mode") + 1] == "disabled"
                 and command[command.index("--warmup") + 1] == "1", f"{arm}: unexpected mode or warmup")
+        require(command[:len(java_command) + 1] == [*java_command, "-cp"], f"{arm}: original JVM arguments changed")
         classpath = command[command.index("-cp") + 1]
         version = helper.ARMS[arm][0]
         require(helper.classpath_digest(classpath) == settings["classpathSha256"][version],
@@ -160,7 +168,7 @@ def main():
             "initialRawFileSha256": original_hashes, "controllerSha256": digest(Path(__file__)),
             "commandTemplates": templates, "order": ORDER, "additionalPairs": 5,
             "minimumSeconds": MINIMUM_SECONDS, "timeoutSeconds": TIMEOUT_SECONDS, "warmupBuildsPerArm": 1,
-            "parityReference": dict(zip(PARITY_FIELDS, parity)), "workingDirectory": str(repository),
+            "parityReference": dict(zip(PARITY_FIELDS, parity)), "workingDirectory": str(working_directory),
             "selection": SEQUENTIAL_CAVEAT,
             "stoppingRule": "Exactly five additional pairs; no exclusions or further follow-up scheduled."}
     output.mkdir(parents=True, exist_ok=True)
@@ -177,7 +185,9 @@ def main():
             result_path = output / (stem + ".json")
             jobs.append((block, arm, result_path, with_output(templates[arm], result_path)))
     followup_pairs = [{} for _ in ORDER]
-    for block, arm, stem, result in helper.run_series(jobs, settings, plan_path, TIMEOUT_SECONDS, retry=False):
+    for block, arm, stem, result in helper.run_series(jobs, settings, plan_path, TIMEOUT_SECONDS,
+                                                     working_directory=working_directory, environment=environment,
+                                                     retry=False):
         validate_result(helper, arm, result, parity, stem)
         followup_pairs[block - 1][arm] = result
         print("END", stem, f"{result['elapsedNanos'] / 1e9:.3f}s", result["canonicalOutputSha256"], flush=True)

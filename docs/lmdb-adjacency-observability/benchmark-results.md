@@ -295,10 +295,17 @@ Substitute checkout-local paths on another machine and record its actual platfor
 the identical common source into separate baseline/current harness directories, records source hashes and exact
 commands, and writes one result/log per arm plus a JFR file for recording arms. For new runs, the driver fingerprints
 the ordered classpaths, including the compiled harness, classes, resources and jars. It expands wildcard JAR entries in
-sorted order before compiling and launching. Keep these files and each arm's `-evidence.json` in place for resumption
-and the disabled follow-up. The driver verifies the settings, classpath fingerprints, commands and raw results before
-launching any missing arms. Start a new directory for older runs without fingerprints. Failed logs are preserved. A timeout,
-output mismatch, gate mismatch or sub-thirty-second construction prevents completed acceptance.
+sorted order and resolves relative classpath entries from the original working directory. Resumption and the disabled
+follow-up use that directory for the measured JVMs, including when the controller is started from elsewhere.
+
+The controllers run Java with their explicit JVM arguments and omit `JDK_JAVA_OPTIONS`, `JAVA_TOOL_OPTIONS` and
+`_JAVA_OPTIONS` from the subprocess environment. They fingerprint the launcher, record the Java installation path and
+verify the effective runtime version, maximum heap and processor count against every recorded arm.
+
+Keep the original output directory and each arm's `-evidence.json` in place. The driver verifies the settings, classpath
+fingerprints, commands and raw results before launching any missing arms. Start a new directory for older runs without
+working-directory and JVM metadata. Failed logs are preserved. A timeout, output mismatch, gate mismatch or
+sub-thirty-second construction prevents completed acceptance.
 
 ## Initial 35-run acceptance results
 

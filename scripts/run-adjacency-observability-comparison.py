@@ -11,8 +11,10 @@ import math
 import os
 from pathlib import Path
 import platform
+import shutil
 import statistics
 import subprocess
+import tempfile
 
 
 COMMON_MAIN = "org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyObservabilityBenchmark"
@@ -35,6 +37,8 @@ COMPARISONS = {
 }
 EVENT_PREFIX = "org.eclipse.rdf4j.lmdb.AdjacencyBuild"
 EVENTS = {name: EVENT_PREFIX + name for name in ("Sample", "PressureSample", "SlowWork")}
+SETTINGS_VERSION = 3
+JAVA_OPTION_VARIABLES = {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"}
 
 
 def arguments():
@@ -80,15 +84,16 @@ def digest(path):
     return checksum.hexdigest()
 
 
-def read_classpath(path):
+def read_classpath(path, working_directory):
     # JVM wildcard expansion order is unspecified. Compile, launch and record the same explicit order.
     entries = []
     for entry in path.read_text().strip().split(os.pathsep):
-        if Path(entry).name == "*":
-            entries.extend(sorted(str(p) for p in Path(entry).parent.iterdir()
+        entry_path = working_directory / entry
+        if entry_path.name == "*":
+            entries.extend(sorted(str(p) for p in entry_path.parent.iterdir()
                                   if p.is_file() and p.suffix.lower() == ".jar"))
         else:
-            entries.append(entry)
+            entries.append(str(entry_path))
     return os.pathsep.join(entries)
 
 
@@ -104,6 +109,38 @@ def classpath_digest(classpath):
     return checksum.hexdigest()
 
 
+def java_environment():
+    # The launcher echoes these variables. Keep both the options and their values out of the experiment.
+    return {name: value for name, value in os.environ.items() if name not in JAVA_OPTION_VARIABLES}
+
+
+def java_command(settings):
+    return [settings["java"], "-Xms" + settings["xms"], "-Xmx" + settings["xmx"],
+            f"-XX:ActiveProcessorCount={settings['processors']}", "--enable-native-access=ALL-UNNAMED"]
+
+
+def java_launch_settings(settings, working_directory, environment):
+    # Use the same flags as the measured child so heap alignment and VM defaults are measured directly.
+    with tempfile.TemporaryDirectory(prefix="rdf4j-observability-jvm-") as temporary:
+        source = Path(temporary) / "AdjacencyBenchmarkJvmSettings.java"
+        source.write_text("""class AdjacencyBenchmarkJvmSettings {
+    public static void main(String[] args) {
+        System.out.println(System.getProperty("java.runtime.version"));
+        System.out.println(Runtime.getRuntime().maxMemory());
+        System.out.println(Runtime.getRuntime().availableProcessors());
+        System.out.println(System.getProperty("java.home"));
+    }
+}
+""", encoding="utf-8")
+        probe = subprocess.run([*java_command(settings), str(source)], cwd=working_directory, env=environment,
+                               check=True, timeout=30, stdout=subprocess.PIPE, text=True)
+    version, heap, processors, home = probe.stdout.splitlines()
+    if int(processors) != settings["processors"]:
+        raise RuntimeError("Java runtime did not apply the requested processor count")
+    return {"javaLauncherSha256": digest(Path(settings["java"])), "javaHome": str(Path(home).resolve()),
+            "effectiveJvm": {"javaVersion": version, "maxHeapBytes": int(heap), "availableProcessors": int(processors)}}
+
+
 def evidence(result_path, plan_hash):
     command_path = result_path.with_name(result_path.stem + "-command.json")
     return {"settingsSha256": plan_hash, "commandSha256": digest(command_path), "resultSha256": digest(result_path)}
@@ -115,7 +152,7 @@ def check_evidence(result_path, plan_hash):
         raise RuntimeError(f"{result_path}: missing or inconsistent evidence for the original run")
 
 
-def run_series(jobs, settings, plan, timeout, *, retry):
+def run_series(jobs, settings, plan, timeout, *, working_directory, environment, retry):
     # Check the entire saved series before launching a missing arm or writing any new command.
     plan_hash = digest(plan)
     cached = {}
@@ -140,7 +177,7 @@ def run_series(jobs, settings, plan, timeout, *, retry):
             if not saved.exists():
                 save(saved, command)
             print("BEGIN", path.stem, flush=True)
-            run_arm(command, path.with_suffix(".log"), timeout)
+            run_arm(command, path.with_suffix(".log"), timeout, working_directory, environment)
             result = json.loads(path.read_text())
             validate_identity(arm, result, settings)
             save(path.with_name(path.stem + "-evidence.json"), evidence(path, plan_hash))
@@ -154,17 +191,18 @@ def validate_identity(arm, result, settings):
                 "statements": settings["statements"], "indexes": settings["indexes"].replace("_", ","),
                 "projection": "ALL_PLANES" if settings["projection"] == "all" else settings["projection"].upper(),
                 "distribution": settings["distribution"], "workersConfigured": settings["workers"],
-                "warmupBuilds": settings["warmupBuildsPerArm"]}
+                "warmupBuilds": settings["warmupBuildsPerArm"], **settings["effectiveJvm"]}
     for key, value in expected.items():
         if result.get(key) != value:
             raise RuntimeError(f"{arm}: result differs from comparison settings for {key}")
 
 
-def run_arm(command, log_path, timeout):
+def run_arm(command, log_path, timeout, working_directory, environment):
     # The controller owns this child directly. A bad fixture cannot leave a JVM running after this controller exits.
     # Append when resuming so a failed arm's original log remains reviewable.
     with log_path.open("a") as log:
-        with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as child:
+        with subprocess.Popen(command, cwd=working_directory, env=environment, stdout=log,
+                              stderr=subprocess.STDOUT) as child:
             try:
                 code = child.wait(timeout=timeout)
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -261,12 +299,29 @@ def main():
     args = arguments()
     repository = Path(__file__).resolve().parents[1]
     source = repository / "core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb"
+    java = shutil.which(str(args.java))
+    if java is None:
+        raise RuntimeError(f"Java launcher not found: {args.java}")
+    args.java = Path(java).resolve()
+    args.output = args.output.resolve()
+    args.fixture = args.fixture.resolve()
+    args.baseline_classpath_file = args.baseline_classpath_file.resolve()
+    args.current_classpath_file = args.current_classpath_file.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
-    classpaths = {"baseline": read_classpath(args.baseline_classpath_file),
-                  "current": read_classpath(args.current_classpath_file)}
+    plan = args.output / "comparison-settings.json"
+    original_settings = json.loads(plan.read_text()) if plan.exists() else None
+    if original_settings is not None and original_settings.get("schemaVersion") != SETTINGS_VERSION:
+        raise RuntimeError("comparison settings predate working directory and JVM validation; choose another output directory")
+    if original_settings is None and any(args.output.glob("round-*.json")):
+        raise RuntimeError("missing original comparison settings; choose another output directory")
+    working_directory = Path.cwd() if original_settings is None else Path(original_settings["workingDirectory"])
+    environment = java_environment()
+    classpaths = {"baseline": read_classpath(args.baseline_classpath_file, working_directory),
+                  "current": read_classpath(args.current_classpath_file, working_directory)}
     manifest = args.fixture / "observability-fixture.properties"
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
-    settings.update({"schemaVersion": 2, "kernel": platform.platform(),
+    settings.update({"schemaVersion": SETTINGS_VERSION, "kernel": platform.platform(),
+                     "workingDirectory": str(working_directory),
                      "fixtureManifest": manifest.read_text(), "fixtureManifestSha256": digest(manifest),
                      "harnessSourceSha256": digest(source / "LmdbAdjacencyObservabilityBenchmark.java"),
                      "adapterSourceSha256": digest(source / "LmdbAdjacencyObservedBuildBenchmark.java"),
@@ -280,23 +335,22 @@ def main():
                      "controlMeaning": "control uses current production with INFO and ordinary JFR; custom events off",
                      "allocationMeaning": "ThreadMXBean current and JVM total thread-allocated byte deltas",
                      "order": [ordered_arms(index) for index in range(args.rounds)]})
-    plan = args.output / "comparison-settings.json"
-    if not plan.exists() and any(args.output.glob("round-*.json")):
-        raise RuntimeError("missing original comparison settings; choose another output directory")
+    settings.update(java_launch_settings(settings, working_directory, environment))
     for version in ("baseline", "current"):
         classes = args.output / ("harness-" + version)
-        if not plan.exists():
+        if original_settings is None:
             classes.mkdir(exist_ok=True)
             files = [str(source / "LmdbAdjacencyObservabilityBenchmark.java")]
             if version == "current":
                 files.append(str(source / "LmdbAdjacencyObservedBuildBenchmark.java"))
-            subprocess.run([str(args.java.with_name("javac")), "-cp", classpaths[version], "-d", str(classes), *files],
-                           check=True, timeout=120)
+            javac = args.java.with_name("javac" + args.java.suffix)
+            subprocess.run([str(javac), "-cp", classpaths[version], "-d", str(classes), *files],
+                           cwd=working_directory, env=environment, check=True, timeout=120)
         classpaths[version] = str(classes) + os.pathsep + classpaths[version]
     settings["classpathSha256"] = {key: classpath_digest(value) for key, value in classpaths.items()}
-    if plan.exists():
-        if json.loads(plan.read_text()) != settings:
-            raise RuntimeError("comparison settings or classpath changed; choose another output directory")
+    if original_settings is not None:
+        if original_settings != settings:
+            raise RuntimeError("comparison settings, JVM or classpath changed; choose another output directory")
     else:
         save(plan, settings)
     jobs = []
@@ -305,8 +359,7 @@ def main():
             version, mode = ARMS[arm]
             stem = f"round-{block + 1:02d}-{arm}"
             result_path = args.output / (stem + ".json")
-            command = [str(args.java), "-Xms" + args.xms, "-Xmx" + args.xmx,
-                       f"-XX:ActiveProcessorCount={args.processors}", "--enable-native-access=ALL-UNNAMED",
+            command = [*java_command(settings),
                        "-cp", classpaths[version], COMMON_MAIN if version == "baseline" else OBSERVED_MAIN,
                        "--action", "run", "--directory", str(args.fixture), "--statements", str(args.statements),
                        "--indexes", args.indexes, "--distribution", args.distribution,
@@ -319,7 +372,8 @@ def main():
             jobs.append((block, arm, result_path, command))
     results = {}
     parity = None
-    for block, arm, stem, result in run_series(jobs, settings, plan, args.timeout_seconds, retry=True):
+    for block, arm, stem, result in run_series(jobs, settings, plan, args.timeout_seconds,
+                                              working_directory=working_directory, environment=environment, retry=True):
         actual = tuple(result[key] for key in ("inputSha256", "canonicalOutputSha256", "canonicalHashVersion",
                                                "finalAccountBytes", "pages", "shards", "nativeBytes",
                                                "modeledJavaBytes", "readersPinned", "readersAdmitted",
