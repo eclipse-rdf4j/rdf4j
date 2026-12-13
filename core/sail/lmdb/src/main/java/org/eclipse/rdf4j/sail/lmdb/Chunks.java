@@ -473,7 +473,7 @@ public class Chunks {
 	}
 
 	/** Whether the chunk {@code key}/{@code data} shares {@code anchor}'s prefix and fits with {@code size} tuples. */
-	private static boolean fitsWith(int size, ByteBuffer key, ByteBuffer data, long[] anchor, int elements,
+	static boolean fitsWith(int size, ByteBuffer key, ByteBuffer data, long[] anchor, int elements,
 			int splitPoint) throws IOException {
 		int position = key.position();
 		for (int i = 0; i < splitPoint; i++) {

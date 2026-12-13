@@ -28,7 +28,8 @@ get faster. Measurements on this branch showed that time is spent mostly before 
 ## Progress
 
 - [x] (2026-12-13 21:30Z) Research and design (this document).
-- [ ] Milestone 1: `ChunkRemover` streaming remover with tests against a sorted-set model.
+- [x] (2026-12-13 23:05Z) Milestone 1: `ChunkRemover` streaming remover; `ChunkRemoverTest` 8/8, including 60 random
+  batches per split point against a `TreeSet` model.
 - [ ] Milestone 2: `TripleStore.removeQuadsBatched` and its use in `removeTriplesByContext`, with
   `TripleStoreBatchedRemoveTest`.
 - [ ] Milestone 3: map-full recovery and journal ordering tests for batched removal.
@@ -46,6 +47,12 @@ get faster. Measurements on this branch showed that time is spent mostly before 
   keep that tolerance (see Decision Log).
 
 ## Decision Log
+
+- Decision: the plan's predecessor-merge and successor-absorb rules hold for a whole range, but the random test only
+  asserts chunk sizes of 1..32 and a mean fill above 14, not "only the last chunk of a prefix is under 8".
+  Rationale: random inserts through `Chunks.mergeChunk` leave small chunks by themselves (an append past a full
+  chunk starts a singleton), so that stricter invariant does not hold even before any removal.
+  Date/Author: 2026-12-13, Claude Code.
 
 - Decision: implement a new, separate streaming class `ChunkRemover` rather than adding a delete mode to
   `ChunkUpdater`.
