@@ -174,8 +174,12 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdDouble(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		double left = leftLit.doubleValue();
-		double right = rightLit.doubleValue();
+		// Promote the typed float, including any rounding or overflow at its declared precision.
+		// A literal backed by text may otherwise parse the original digits directly as a double.
+		double left = leftLit.getCoreDatatype() == CoreDatatype.XSD.FLOAT ? leftLit.floatValue()
+				: leftLit.doubleValue();
+		double right = rightLit.getCoreDatatype() == CoreDatatype.XSD.FLOAT ? rightLit.floatValue()
+				: rightLit.doubleValue();
 
 		switch (op) {
 		case PLUS:
