@@ -1679,11 +1679,8 @@ final class LmdbNativePackedFtree {
 		switch (state.specs[index].kind) {
 		case COUNT:
 			break;
-		case SUM:
-			state.addSum(index, id);
-			break;
-		case AVG:
-			state.addAvg(index, id);
+		case SUM, AVG:
+			state.addWeighted(index, id, 1L);
 			break;
 		case MIN:
 			state.addExtreme(index, id, true);

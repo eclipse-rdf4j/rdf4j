@@ -952,13 +952,16 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			numericStates[aggregateId][groupId] |= NUMERIC_ERROR;
 			return;
 		}
-		Literal term = weight == 1L ? literal
-				: MathUtil.compute(literal, AggContext.integerLiteral(weight),
-						MathExpr.MathOp.MULTIPLY);
-		Literal sum = AggState.addNumeric(numericSumAt(aggregateId, groupId), term);
-		long count = numericCountAfter(aggregateId, groupId, weight);
-		replaceNumericSum(aggregateId, groupId, sum);
-		setNumericCount(aggregateId, groupId, count);
+		try {
+			Literal term = weight == 1L ? literal
+					: MathUtil.compute(literal, AggContext.integerLiteral(weight), MathExpr.MathOp.MULTIPLY);
+			Literal sum = AggState.addNumeric(numericSumAt(aggregateId, groupId), term);
+			long count = numericCountAfter(aggregateId, groupId, weight);
+			replaceNumericSum(aggregateId, groupId, sum);
+			setNumericCount(aggregateId, groupId, count);
+		} catch (ValueExprEvaluationException typeError) {
+			numericStates[aggregateId][groupId] |= NUMERIC_ERROR;
+		}
 	}
 
 	private boolean accumulateInlineNumber(int aggregateId, int groupId, long valueId, long weight) {
