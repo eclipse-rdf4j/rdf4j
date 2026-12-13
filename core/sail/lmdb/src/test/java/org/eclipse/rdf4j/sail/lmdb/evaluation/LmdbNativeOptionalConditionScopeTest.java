@@ -96,6 +96,81 @@ class LmdbNativeOptionalConditionScopeTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "?s", "DISTINCT ?s", "(COUNT(DISTINCT ?s) AS ?count)" })
+	void outerBoundFilterPreservesFailureBeforeAnUnmatchedOptionalProbe(String projection, @TempDir Path directory) {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			connection.add(factory.createIRI("urn:a"), factory.createIRI("urn:p"),
+					factory.createLiteral("INF", XSD.DOUBLE));
+			// Direct precompilation keeps the filter on the OPTIONAL condition, where it can fail before probing.
+			var parsed = new SPARQLParser().parseQuery("""
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					SELECT %s WHERE {
+					  ?s <urn:p> ?o
+					  OPTIONAL { ?s <urn:absent> ?m FILTER(xsd:integer(?o) > 0) }
+					  FILTER(BOUND(?m))
+					}
+					""".formatted(projection), null);
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = new SailDatasetTripleTermSource(factory, dataset);
+				for (var strategy : List.of(new DefaultEvaluationStrategy(source, null),
+						new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false))) {
+					var step = strategy.precompile(parsed.getTupleExpr().clone());
+					assertThatThrownBy(() -> QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
+							.as(strategy.getClass().getSimpleName())
+							.isInstanceOf(NumberFormatException.class);
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void outerBoundFilterHonorsNestedOptionalCondition(@TempDir Path directory) {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var subject = factory.createIRI("urn:a");
+			var object = factory.createIRI("urn:b");
+			connection.add(subject, factory.createIRI("urn:p"), factory.createLiteral(1));
+			connection.add(subject, factory.createIRI("urn:q"), object);
+			connection.add(factory.createIRI("urn:c"), factory.createIRI("urn:witness"), factory.createLiteral(2));
+			var parsed = new SPARQLParser().parseQuery("""
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					SELECT DISTINCT ?s WHERE {
+					  ?s <urn:p> ?o
+					  OPTIONAL {
+					    ?s <urn:q> ?m
+					    FILTER EXISTS {
+					      ?m <urn:witness> ?v
+					      OPTIONAL { ?m <urn:inner> ?extra FILTER(xsd:integer(?v) > 0) }
+					    }
+					  }
+					  FILTER(BOUND(?m))
+					}
+					""", null);
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = new SailDatasetTripleTermSource(factory, dataset);
+				for (var strategy : List.of(new DefaultEvaluationStrategy(source, null),
+						new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false))) {
+					var step = strategy.precompile(parsed.getTupleExpr().clone());
+					assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
+							.as(strategy.getClass().getSimpleName())
+							.isEmpty();
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	void volatilePreconditionRunsOncePerLeftRowRegardlessOfFanout(@TempDir Path directory) {
 		List<Value> calls = new ArrayList<>();

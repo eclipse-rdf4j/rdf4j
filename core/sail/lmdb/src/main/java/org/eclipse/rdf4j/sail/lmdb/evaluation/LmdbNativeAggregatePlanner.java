@@ -2147,13 +2147,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	private boolean canPruneDuplicateInsensitiveOptional(LeftJoin leftJoin) {
-		ValueExpr condition = leftJoin.getCondition();
-		TupleExpr right = leftJoin.getRightArg();
-		// Pruning skips both the right operand and the separate join condition.
-		if ((condition != null && !canDiscardOptionalOperand(condition)) || !canDiscardOptionalOperand(right)) {
-			return false;
-		}
-		return optionalPreservesBindings(leftJoin, right, requiredAggregateNames);
+		return canSkipOptionalEvaluation(leftJoin)
+				&& optionalPreservesBindings(leftJoin, leftJoin.getRightArg(), requiredAggregateNames);
+	}
+
+	private boolean canSkipOptionalEvaluation(LeftJoin leftJoin) {
+		return (!leftJoin.hasCondition() || canDiscardOptionalOperand(leftJoin.getCondition()))
+				&& canDiscardOptionalOperand(leftJoin.getRightArg());
 	}
 
 	private boolean optionalPreservesBindings(LeftJoin leftJoin, TupleExpr right, Set<String> observed) {
@@ -2590,8 +2590,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			if (!lexicalFrame && duplicateInsensitive && !forceInteriorIslands) {
 				conditionInput = optionalConditionInput(leftJoin, checkBeforeRight);
 			}
-			if (checkBeforeRight && conditionInput == null && (!canDiscardOptionalOperand(leftJoin.getCondition())
-					|| !canDiscardOptionalOperand(leftJoin.getRightArg()))) {
+			if (checkBeforeRight && conditionInput == null && !canSkipOptionalEvaluation(leftJoin)) {
 				// A per-match filter cannot preserve a precondition's effects. Decline native compilation so
 				// the caller can choose a scoped island or fall back for the entire expression.
 				return null;
@@ -2822,13 +2821,18 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 					return pushedIntoPattern;
 				}
 			}
-			SlotPlan innerJoined = compileLeftJoinFilterAsInnerJoin(filter, duplicateInsensitive);
-			if (innerJoined != null) {
-				return innerJoined;
-			}
-			SlotPlan factorized = compileFactorizedLeftJoinFilter(filter, duplicateInsensitive);
-			if (factorized != null) {
-				return factorized;
+			// Rejecting unbound rows proves result equivalence only. Moving a precondition behind the
+			// probe can suppress it on a miss or open a right operand that it would have skipped.
+			if (filter.getArg() instanceof LeftJoin optional
+					&& (!optional.hasCondition() || canSkipOptionalEvaluation(optional))) {
+				SlotPlan innerJoined = compileLeftJoinFilterAsInnerJoin(filter, duplicateInsensitive);
+				if (innerJoined != null) {
+					return innerJoined;
+				}
+				SlotPlan factorized = compileFactorizedLeftJoinFilter(filter, duplicateInsensitive);
+				if (factorized != null) {
+					return factorized;
+				}
 			}
 			Set<String> previousRequired = requiredAggregateNames;
 			java.util.HashSet<String> filterRequired = new java.util.HashSet<>(previousRequired);

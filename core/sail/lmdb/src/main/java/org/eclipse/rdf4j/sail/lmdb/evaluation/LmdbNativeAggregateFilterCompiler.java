@@ -428,7 +428,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		LeftJoin leftJoin = (LeftJoin) filter.getArg();
-		if (leftJoin.hasCondition() && !isNativeRepeatable(leftJoin.getCondition())) {
+		// The witness below tests only the outer filter. A separate join condition must also hold.
+		if (leftJoin.hasCondition()) {
 			return null;
 		}
 		Set<String> rightNames = rightOnlyBindingNames(leftJoin);
