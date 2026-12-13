@@ -139,12 +139,13 @@ public interface QueryEvaluationContext {
 			}
 		}
 
-		private final Literal suppliedNow;
 		// The now time as a literal, lazy set if not yet known. We use a VarHandle to access this field. By convention
 		// this field is volatile, as a precaution in case we call it directly.
 		private volatile Literal now;
 		private final Dataset dataset;
-		private final ValueFactory valueFactory;
+		// Only automatically generated NOW values need a factory. Keep it after the first read so
+		// subsequent executions can distinguish a cached timestamp from a caller-supplied literal.
+		private final ValueFactory nowFactory;
 		private final Comparator<Value> comparator;
 		private final BlankNodeAllocationScope blankNodes = BlankNodeAllocationScope.currentOrNew();
 		private final Map<Function<Value, Value>, Map<Value, Value>> constantValues = new IdentityHashMap<>();
@@ -158,10 +159,9 @@ public interface QueryEvaluationContext {
 		 */
 		public Minimal(Literal now, Dataset dataset, Comparator<Value> comparator) {
 			super();
-			this.suppliedNow = now;
 			this.now = now;
 			this.dataset = dataset;
-			this.valueFactory = SimpleValueFactory.getInstance();
+			this.nowFactory = now == null ? SimpleValueFactory.getInstance() : null;
 			this.comparator = comparator;
 		}
 
@@ -197,9 +197,8 @@ public interface QueryEvaluationContext {
 		 *
 		 */
 		public Minimal(Dataset dataset, ValueFactory valueFactory, Comparator<Value> comparator) {
-			this.suppliedNow = null;
 			this.dataset = dataset;
-			this.valueFactory = valueFactory;
+			this.nowFactory = valueFactory;
 			this.comparator = comparator;
 		}
 
@@ -234,7 +233,7 @@ public interface QueryEvaluationContext {
 			// creating a new date is expensive because it uses the XMLGregorianCalendar implementation which is very
 			// complex.
 			if (now == null) {
-				now = valueFactory.createLiteral(new Date());
+				now = nowFactory.createLiteral(new Date());
 				boolean success = NOW.compareAndSet(this, null, now);
 				if (!success) {
 					now = (Literal) NOW.getAcquire(this);
@@ -277,7 +276,7 @@ public interface QueryEvaluationContext {
 	/** Returns the constructor-supplied NOW value of the prepared execution, if present. */
 	@InternalUseOnly
 	static Literal getSuppliedNow(QueryEvaluationContext context) {
-		return context.getExecutionIdentity() instanceof Minimal owner ? owner.suppliedNow : null;
+		return context.getExecutionIdentity() instanceof Minimal owner && owner.nowFactory == null ? owner.now : null;
 	}
 
 	/**

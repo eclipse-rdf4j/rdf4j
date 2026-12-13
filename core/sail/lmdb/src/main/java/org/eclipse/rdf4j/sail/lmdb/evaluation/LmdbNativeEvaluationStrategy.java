@@ -31,30 +31,36 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
+import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
+import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Now;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -112,13 +118,21 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 	private final ScopedValue<ScopeRestrictionBoundaries> scopeRestrictionBoundaries = ScopedValue.newInstance();
 	private final ScopedValue<RootAdmission> rootAdmission = ScopedValue.newInstance();
 
+	private enum LabeledScope {
+		NONE,
+		SINGLE_EXTENSION,
+		UNPROVEN
+	}
+
 	private static final class RootAdmission extends NativeBindingAssignmentGuardStep.AssignmentCollector {
 		private final TupleExpr expression;
 		private final Dataset dataset;
 		private boolean hasOrder;
 		private boolean nullableDefaultContext;
+		private LmdbPreparedFunctions.TupleCalls tupleCalls = LmdbPreparedFunctions.TupleCalls.NONE;
+		private boolean insideService;
 		private boolean mayHaveLabeledEffects;
-		private Boolean labeledEffects;
+		private LabeledScope labeledScope;
 		private boolean genericBridge;
 		private boolean guardedSelector;
 
@@ -144,6 +158,25 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 		}
 
 		@Override
+		public void meet(Service service) {
+			boolean previous = insideService;
+			insideService = true;
+			try {
+				super.meet(service);
+			} finally {
+				insideService = previous;
+			}
+		}
+
+		@Override
+		public void meetOther(QueryModelNode node) {
+			if (node instanceof TupleFunctionCall call) {
+				tupleCalls = tupleCalls.include(call, insideService);
+			}
+			super.meetOther(node);
+		}
+
+		@Override
 		protected void meetNode(QueryModelNode node) {
 			mayHaveLabeledEffects = mayHaveLabeledEffects || node instanceof BlankNodeEffects.Provider
 					|| node instanceof BNodeGenerator || node instanceof FunctionCall
@@ -152,15 +185,19 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 			super.meetNode(node);
 		}
 
-		private boolean hasLabeledEffects() {
+		private LabeledScope labeledScope() {
 			if (!mayHaveLabeledEffects) {
-				return false;
+				return LabeledScope.NONE;
 			}
 			// Defer resolving extension effects until ORDER or a generic boundary needs them.
-			if (labeledEffects == null) {
-				labeledEffects = containsLabeledEffects(expression);
+			if (labeledScope == null) {
+				labeledScope = analyzeLabeledScope(expression);
 			}
-			return labeledEffects;
+			return labeledScope;
+		}
+
+		private boolean hasLabeledEffects() {
+			return labeledScope() != LabeledScope.NONE;
 		}
 	}
 
@@ -516,6 +553,11 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 	}
 
 	@Override
+	protected QueryEvaluationStep prepare(TupleFunctionCall call, QueryEvaluationContext context) {
+		return prepareResolvedTupleFunction(call, context, LmdbPreparedFunctions.resolveRequired(call));
+	}
+
+	@Override
 	@InternalUseOnly
 	protected QueryValueEvaluationStep prepare(Now node, QueryEvaluationContext context) {
 		return GenericRootPlan.usesInvocationTime(context) ? GenericRootPlan.invocationTime()
@@ -729,8 +771,9 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 	 */
 	private QueryEvaluationStep compileHostedPlan(TupleExpr expr, QueryEvaluationContext context) {
 		RootAdmission admission = forceRootGeneric ? null : new RootAdmission(expr, context.getDataset());
-		// Native row materialization does not carry labelled BNODE occurrences into later ORDER callbacks.
-		boolean labeledOrderScope = admission != null && admission.hasOrder && admission.hasLabeledEffects();
+		// Sorting transports completed bindings. Any label lookups must remain inside the producing BIND stage.
+		boolean labeledOrderScope = admission != null && admission.hasOrder
+				&& admission.labeledScope() == LabeledScope.UNPROVEN;
 		boolean nullableContextScope = admission != null && admission.nullableDefaultContext;
 		LmdbNativeAggregateCompiler.CompileOutcome outcome;
 		if (forceRootGeneric) {
@@ -765,6 +808,24 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 		return hosted;
 	}
 
+	LmdbPreparedFunctions.TupleCalls tupleCalls(TupleExpr expr) {
+		if (rootAdmission.isBound()) {
+			RootAdmission admission = rootAdmission.get();
+			if (admission.expression == expr) {
+				return admission.tupleCalls;
+			}
+			if (admission.tupleCalls == LmdbPreparedFunctions.TupleCalls.NONE) {
+				for (QueryModelNode ancestor = expr.getParentNode(); ancestor != null; ancestor = ancestor
+						.getParentNode()) {
+					if (ancestor == admission.expression) {
+						return LmdbPreparedFunctions.TupleCalls.NONE;
+					}
+				}
+			}
+		}
+		return LmdbPreparedFunctions.tupleCalls(expr);
+	}
+
 	NativeBindingAssignmentGuardStep.AssignmentCollector assignmentCandidates(TupleExpr expr) {
 		if (rootAdmission.isBound()) {
 			RootAdmission admission = rootAdmission.get();
@@ -779,7 +840,7 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 	void recordGenericLabelBridge(QueryModelNode subtree) {
 		if (rootAdmission.isBound()) {
 			RootAdmission admission = rootAdmission.get();
-			admission.genericBridge = admission.genericBridge || containsLabeledEffects(subtree);
+			admission.genericBridge = admission.genericBridge || analyzeLabeledScope(subtree) != LabeledScope.NONE;
 		}
 	}
 
@@ -797,46 +858,91 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 		return admission.genericBridge || (admission.guardedSelector && admission.hasLabeledEffects());
 	}
 
-	private static boolean containsLabeledEffects(QueryModelNode expr) {
+	private static LabeledScope analyzeLabeledScope(QueryModelNode expr) {
 		class LabelFinder extends AbstractQueryModelVisitor<RuntimeException> {
-			boolean hasLabels;
+			private Extension extension;
+			private boolean unproven;
 
 			@Override
 			protected void meetNode(QueryModelNode node) {
-				hasLabels |= BlankNodeEffects.of(node).usesSolutionOccurrence();
+				unproven |= BlankNodeEffects.of(node).usesSolutionOccurrence();
 				if (node instanceof TupleFunctionCall call && call.getURI() != null) {
-					hasLabels |= QueryEvaluationUtility.resolveTupleFunction(call, TupleFunctionRegistry.getInstance())
-							.map(BlankNodeEffects::of)
-							.orElse(BlankNodeEffects.NONE)
-							.usesSolutionOccurrence();
+					unproven |= BlankNodeEffects.of(LmdbPreparedFunctions.resolve(call)).usesSolutionOccurrence();
 				}
 				if (node instanceof AggregateFunctionCall call && call.getIRI() != null) {
 					var unary = CustomAggregateFunctionRegistry.getInstance().get(call.getIRI());
 					var nAry = CustomAggregateNAryFunctionRegistry.getInstance().get(call.getIRI());
 					Object selected = call.getArguments().size() == 1 && unary.isPresent() ? unary.get()
 							: nAry.orElse(null);
-					hasLabels |= BlankNodeEffects.of(selected).usesSolutionOccurrence();
+					unproven |= BlankNodeEffects.of(selected).usesSolutionOccurrence();
 				}
 				super.meetNode(node);
 			}
 
 			@Override
 			public void meet(BNodeGenerator node) {
-				hasLabels |= node.getNodeIdExpr() != null;
+				if (node.getNodeIdExpr() != null && !unproven) {
+					Extension owner = labeledExtension(node);
+					unproven = owner == null || extension != null && extension != owner;
+					extension = owner;
+				}
 				super.meet(node);
 			}
 
 			@Override
 			public void meet(FunctionCall node) {
 				var function = QueryEvaluationUtility.resolveFunction(node).orElse(null);
-				hasLabels |= QueryEvaluationUtility.functionEffects(node, function).usesSolutionOccurrence();
+				unproven |= QueryEvaluationUtility.functionEffects(node, function).usesSolutionOccurrence();
 				super.meet(node);
 			}
 
 		}
 		LabelFinder labels = new LabelFinder();
 		expr.visit(labels);
-		return labels.hasLabels;
+		if (labels.unproven) {
+			return LabeledScope.UNPROVEN;
+		}
+		if (labels.extension == null) {
+			return LabeledScope.NONE;
+		}
+		// The assignment must own a stage in the root row stream. Keep the existing execution boundary when
+		// that stream comes from an effectful producer such as an asynchronous SERVICE.
+		TupleExpr input = labels.extension.getArg();
+		boolean confined = hasOnlyRowModifiersAbove(labels.extension, expr)
+				&& !QueryEvaluationUtility.hasUnpinnedFunctions(input) && QueryEvaluationUtility.isRepeatable(input);
+		return confined ? LabeledScope.SINGLE_EXTENSION : LabeledScope.UNPROVEN;
+	}
+
+	private static Extension labeledExtension(BNodeGenerator generator) {
+		QueryModelNode parent = generator.getParentNode();
+		while (parent instanceof ValueExpr && !(parent instanceof AggregateOperator || parent instanceof TupleExpr)) {
+			parent = parent.getParentNode();
+		}
+		if (generator.getClass() == BNodeGenerator.class && parent instanceof ExtensionElem element
+				&& element.getParentNode() instanceof Extension extension && extension.getClass() == Extension.class) {
+			return extension;
+		}
+		return null;
+	}
+
+	private static boolean hasOnlyRowModifiersAbove(Extension extension, QueryModelNode root) {
+		QueryModelNode child = extension;
+		while (child != root) {
+			if (!(child.getParentNode() instanceof UnaryTupleOperator parent) || parent.getArg() != child
+					|| TupleExprs.isVariableScopeChange(parent)) {
+				return false;
+			}
+			Class<?> operator = parent.getClass();
+			// These operators receive completed rows. The label finder has already ruled out any consumer
+			// of the Extension's label table outside that Extension, including an ORDER key or subquery.
+			if (operator != QueryRoot.class && operator != Projection.class && operator != Order.class
+					&& operator != Slice.class && operator != Distinct.class && operator != Reduced.class
+					&& operator != Filter.class && operator != Extension.class) {
+				return false;
+			}
+			child = parent;
+		}
+		return true;
 	}
 
 	@Override

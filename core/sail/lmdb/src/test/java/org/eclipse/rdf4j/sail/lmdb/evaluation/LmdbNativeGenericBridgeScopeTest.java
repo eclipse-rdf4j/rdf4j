@@ -426,6 +426,75 @@ public class LmdbNativeGenericBridgeScopeTest {
 	}
 
 	@Test
+	void bindOverKnownInputsAvoidsRecomputingAllOutputFacts() {
+		var reads = new AtomicInteger();
+		var input = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o")) {
+			@Override
+			public List<Var> getVarList() {
+				reads.incrementAndGet();
+				return super.getVarList();
+			}
+		};
+		var assignment = new ExtensionElem(Var.of("o"), "alias");
+		var root = new QueryRoot(new Projection(new Extension(input, assignment),
+				new ProjectionElemList(new ProjectionElem("alias"))));
+		var candidates = NativeBindingAssignmentGuardStep.collectAssignments(root);
+		reads.set(0);
+		var analysis = NativeBindingAssignmentGuardStep.analyze(root, candidates, Set.of(), root);
+		assertThat(analysis.assignmentTargets()).containsExactly("alias");
+		assertThat(analysis.internallyOccupied()).isFalse();
+		assertThat(reads.get()).as("known inputs do not require full output facts").isZero();
+
+		assignment.setName("s");
+		assertThat(NativeBindingAssignmentGuardStep.analyze(root, candidates, Set.of(), root).internallyOccupied())
+				.isTrue();
+	}
+
+	@Test
+	void bindOverKnownInputsStillSeesCorrelatedAndEarlierTargets() {
+		var input = new StatementPattern(Var.of("assigned"), Var.of("p"), Var.of("o"));
+		var right = new Extension(new SingletonSet(), new ExtensionElem(Var.of("o"), "assigned"));
+		var join = new Join(input, right);
+		join.setAlgorithm("JoinIterator");
+		var correlated = NativeBindingAssignmentGuardStep.collectAssignments(join);
+		assertThat(NativeBindingAssignmentGuardStep.analyze(join, correlated, Set.of(), join).internallyOccupied())
+				.isTrue();
+
+		var repeated = new Extension(new SingletonSet(), new ExtensionElem(Var.of("x"), "assigned"),
+				new ExtensionElem(Var.of("y"), "assigned"));
+		var assignments = NativeBindingAssignmentGuardStep.collectAssignments(repeated);
+		assertThat(NativeBindingAssignmentGuardStep.analyze(repeated, assignments, Set.of(), repeated)
+				.internallyOccupied()).isTrue();
+	}
+
+	@Test
+	void occupiedBindReusesTheCompilerOwnedSnapshot() {
+		var clones = new AtomicInteger();
+		var values = repository.getValueFactory();
+		var original = values.createLiteral("original");
+		var assignment = new ExtensionElem(new ValueConstant(original), "assigned");
+		var root = new QueryRoot(new Extension(new SingletonSet(), assignment)) {
+			@Override
+			public QueryRoot clone() {
+				clones.incrementAndGet();
+				return super.clone();
+			}
+		};
+		var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+				null, null, 0L, new EvaluationStatistics(), false);
+		var prepared = root.clone();
+		var analysis = new NativeBindingAssignmentGuardStep.Analysis(Set.of("assigned"), false, prepared, false);
+		var guarded = NativeBindingAssignmentGuardStep.guard(input -> new SingletonIteration<>(input), analysis,
+				root, new QueryEvaluationContext.Minimal(null), strategy, (NativeLmdbQuerySource) dataset);
+		assertThat(clones.get()).as("one snapshot for both plans").isEqualTo(1);
+		assignment.setExpr(new ValueConstant(values.createLiteral("changed")));
+		var occupied = new MapBindingSet();
+		occupied.addBinding("assigned", values.createLiteral("supplied"));
+		assertThat(evaluateStep(guarded, occupied)).singleElement()
+				.satisfies(row -> assertThat(row.getValue("assigned")).isEqualTo(original));
+	}
+
+	@Test
 	void unoccupiedBindSkipsFallbackAnalysisAndKeepsOriginalAssignment() {
 		var values = repository.getValueFactory();
 		var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),

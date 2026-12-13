@@ -192,6 +192,66 @@ class LmdbNativeFatalErrorPreservationTest {
 		}
 	}
 
+	@Test
+	void duplicateInsensitiveOptionalPrunesSubstringWithKnownIndex() {
+		assertDuplicateInsensitiveOptionalPruned("VALUES ?x { UNDEF } FILTER(SUBSTR(STR(?s), 1) = STR(?s))");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"SUBSTR(STR(?s), -2, ?o) = STR(?s)",
+			"xsd:integer(STR(?o)) > 0",
+			"xsd:boolean(?o)"
+	})
+	void duplicateInsensitiveOptionalPrunesProvenSafeConditions(String condition) {
+		assertDuplicateInsensitiveOptionalPruned("VALUES ?x { UNDEF } FILTER(" + condition + ")");
+	}
+
+	@Test
+	void duplicateInsensitiveOptionalPrunesSubstringWithFixedColumnInsideUnion() {
+		assertDuplicateInsensitiveOptionalPruned("""
+				{ %s . VALUES (?start ?tag) { (1 11) (1 12) } FILTER(SUBSTR(STR(?o), ?start) = STR(?o)) }
+				UNION { VALUES ?x { UNDEF } }
+				""".formatted(OPTIONAL_LEFT_PATTERN));
+	}
+
+	private void assertDuplicateInsensitiveOptionalPruned(String optionalBody) {
+		try (RepositoryConnection connection = open(false)) {
+			addOptionalDriver(connection);
+			String sparql = "PREFIX xsd: <" + XSD.NAMESPACE + ">\nSELECT DISTINCT ?x WHERE { " + OPTIONAL_LEFT_PATTERN
+					+ " OPTIONAL { " + optionalBody + " } }";
+			var query = connection.prepareTupleQuery(sparql);
+			assertThat(QueryResults.asList(query.evaluate())).singleElement()
+					.satisfies(row -> assertThat(row.hasBinding("x")).isFalse());
+			assertThat(query.explain(Explanation.Level.Optimized).toString()).contains("NativeRows(arg=Pattern(");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "2147483648", "not-an-integer" })
+	void duplicateInsensitiveOptionalPreservesUncheckedSubstringStartFailure(String lexicalValue) {
+		try (RepositoryConnection connection = open(false)) {
+			ValueFactory factory = connection.getValueFactory();
+			connection.add(factory.createIRI("urn:rdf4j:test:optional-s"),
+					factory.createIRI("urn:rdf4j:test:optional-p"), factory.createLiteral(lexicalValue, XSD.INTEGER));
+			String sparql = "SELECT DISTINCT ?x WHERE { " + OPTIONAL_LEFT_PATTERN
+					+ " OPTIONAL { VALUES ?x { UNDEF } FILTER(SUBSTR(STR(?s), ?o) = STR(?s)) } }";
+			assertThatThrownBy(() -> QueryResults.asList(connection.prepareTupleQuery(sparql).evaluate()))
+					.isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@Test
+	void duplicateInsensitiveOptionalStillBindsRequiredName() {
+		try (RepositoryConnection connection = open(false)) {
+			addOptionalDriver(connection);
+			String sparql = "SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { " + OPTIONAL_LEFT_PATTERN
+					+ " OPTIONAL { VALUES ?x { <urn:bound> } FILTER(SUBSTR(STR(?s), 1) = STR(?s)) } }";
+			assertThat(QueryResults.asList(connection.prepareTupleQuery(sparql).evaluate())).singleElement()
+					.satisfies(row -> assertThat(row.getValue("n").stringValue()).isEqualTo("1"));
+		}
+	}
+
 	private static void addOptionalDriver(RepositoryConnection connection) {
 		ValueFactory factory = connection.getValueFactory();
 		connection.add(factory.createIRI("urn:rdf4j:test:optional-s"), factory.createIRI("urn:rdf4j:test:optional-p"),

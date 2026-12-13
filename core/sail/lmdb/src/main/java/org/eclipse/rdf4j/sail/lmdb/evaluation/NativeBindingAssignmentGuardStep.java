@@ -19,17 +19,20 @@ import java.util.TreeSet;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -60,13 +63,16 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 		this.assignmentTargets = analysis.assignmentTargets();
 		this.strategy = strategy;
 		this.enclosingProjection = ProjectionIterator.hasEnclosingProjection(expr, context);
-		// Snapshot the caller's mutable tree before the first collision. Native preparation already pins
-		// local calls, but its safety analysis stops at SERVICE. Freeze those bodies for local resolvers too.
-		TupleExpr snapshot = analysis.prepared().clone();
-		this.pinned = analysis.hasService() ? QueryEvaluationUtility.pinPreparedFunctions(snapshot) : snapshot;
-		this.positions = NativeValuePositionAnalysis.copyForFallback(expr, pinned, strategy.valuePositionSnapshot());
+		// Function preparation already detaches an owned tree before physical GRAPH lowering. Only
+		// caller-owned algebra still needs a snapshot. Local resolvers can also execute SERVICE bodies.
+		TupleExpr snapshot = analysis.prepared() == expr ? expr.clone() : analysis.prepared();
+		this.pinned = analysis.hasService() ? LmdbPreparedFunctions.pin(snapshot) : snapshot;
 		this.context = context;
 		this.root = expr instanceof QueryRoot && expr.getParentNode() == null;
+		// A complete root retains its entire lexical environment. A detached fragment must copy the
+		// enclosing FILTER scopes and value demands before its caller can mutate the original tree.
+		this.positions = root ? null
+				: NativeValuePositionAnalysis.copyForFallback(expr, pinned, strategy.valuePositionSnapshot());
 		this.source = source;
 	}
 
@@ -112,18 +118,38 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 			if (semanticAssignments.contains(assignment)) {
 				continue;
 			}
-			if (targets == null) {
-				targets = new TreeSet<>();
-				bindingAnalysis = QueryAlgebraBindingAnalysis.withBindingValues(expr, EmptyBindingSet.getInstance());
-			}
 			String name = assignment.getName();
+			if (targets == null) {
+				bindingAnalysis = QueryAlgebraBindingAnalysis.withGuaranteedInputNames(expr, Set.of());
+				if (candidates.assignments.size() == 1) {
+					return new Analysis(Set.of(name), mayOverwrite(bindingAnalysis, assignment), prepared,
+							candidates.hasService);
+				}
+				targets = new TreeSet<>();
+			}
 			targets.add(name);
-			QueryAlgebraBindingAnalysis.ReadOnlyContext frame = bindingAnalysis.contextAt(assignment);
-			internallyOccupied |= !frame.bindingDomainKnown() || frame.maybeBoundNames().contains(name);
+			internallyOccupied = internallyOccupied || mayOverwrite(bindingAnalysis, assignment);
 		}
 		return targets == null ? Analysis.NONE
 				: new Analysis(Collections.unmodifiableSet(targets), internallyOccupied, prepared,
 						candidates.hasService);
+	}
+
+	private static boolean mayOverwrite(QueryAlgebraBindingAnalysis analysis, ExtensionElem assignment) {
+		String name = assignment.getName();
+		QueryModelNode position = assignment;
+		if (assignment.getParentNode() instanceof Extension extension
+				&& extension.getElements().getFirst() == assignment) {
+			// These inputs cannot introduce names other than their declared outputs. The first element
+			// sees no earlier assignments, but still inherits the enclosing join or subquery frame.
+			TupleExpr input = extension.getArg();
+			if ((input instanceof StatementPattern || input instanceof SingletonSet || input instanceof EmptySet)
+					&& !input.getBindingNames().contains(name)) {
+				position = extension;
+			}
+		}
+		var frame = analysis.contextAt(position);
+		return !frame.bindingDomainKnown() || frame.maybeBoundNames().contains(name);
 	}
 
 	/** A plain self-copy reads the target's current value and leaves its binding state unchanged. */
@@ -189,7 +215,9 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 				result = fallback;
 				if (result == null) {
 					var generic = strategy.genericOnlyView();
-					result = new Fallback(GenericSubplanDescriptor.fromSnapshot(pinned, generic, positions), generic,
+					var fallbackPositions = root ? NativeValuePositionAnalysis.analyze(pinned) : positions;
+					result = new Fallback(GenericSubplanDescriptor.fromSnapshot(pinned, generic, fallbackPositions),
+							generic,
 							new SyntheticValueSource(source, PlanValueCatalog.EMPTY, strategy.getQueryExecutionPolicy(),
 									context));
 					fallback = result;

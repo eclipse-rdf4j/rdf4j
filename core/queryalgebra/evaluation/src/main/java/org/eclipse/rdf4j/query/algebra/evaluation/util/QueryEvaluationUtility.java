@@ -110,8 +110,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Day;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Hours;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Minutes;
@@ -334,7 +332,7 @@ public class QueryEvaluationUtility {
 		return snapshotFor(node).isRepeatable(node);
 	}
 
-	/** Whether preparing a detached evaluator still requires resolving scalar or tuple extension slots. */
+	/** Whether preparing a detached evaluator still requires resolving scalar extension slots. */
 	public static boolean hasUnpinnedFunctions(QueryModelNode node) {
 		QuerySafetySnapshot snapshot = snapshotFor(node);
 		return snapshot.summaries.get(snapshot.ensureNode(node)).hasUnpinnedFunctions;
@@ -577,16 +575,6 @@ public class QueryEvaluationUtility {
 			return Optional.empty();
 		}
 		return FunctionRegistry.getInstance().get(node.getURI());
-	}
-
-	/** Use the same tuple implementation for every preparation of an owned tree, including its fallback plans. */
-	@InternalUseOnly
-	public static Optional<TupleFunction> resolveTupleFunction(TupleFunctionCall call, TupleFunctionRegistry registry) {
-		PinnedTupleFunction pinned = PinnedTupleFunction.get(call);
-		if (pinned != null && registry == TupleFunctionRegistry.getInstance()) {
-			return Optional.ofNullable(pinned.function);
-		}
-		return registry.get(call.getURI());
 	}
 
 	@InternalUseOnly
@@ -1042,8 +1030,7 @@ public class QueryEvaluationUtility {
 					|| unknownNodes.contains(node);
 			boolean containsLateral = node instanceof Lateral;
 			boolean containsExtension = node instanceof Extension;
-			boolean hasUnpinnedFunctions = node instanceof FunctionCall && !(node instanceof PinnedFunctionCall)
-					|| node instanceof TupleFunctionCall call && PinnedTupleFunction.get(call) == null;
+			boolean hasUnpinnedFunctions = node instanceof FunctionCall && !(node instanceof PinnedFunctionCall);
 			boolean hasScopedExtensionFunctions = false;
 			boolean mayUseSourceValueFactory = node instanceof FunctionCall || node instanceof BNodeGenerator
 					|| node instanceof ValueExpr scalar && usesSourceValueFactory(scalar);
@@ -1921,21 +1908,6 @@ public class QueryEvaluationUtility {
 		}
 
 		@Override
-		public void meetOther(QueryModelNode node) {
-			super.meetOther(node);
-			if (captureAll && node instanceof TupleFunctionCall call && PinnedTupleFunction.get(call) == null) {
-				String uri = call.getURI();
-				TupleFunction function = TupleFunctionRegistry.getInstance().get(uri).orElse(null);
-				call.setQueryModelMetadata(PinnedTupleFunction.class, new PinnedTupleFunction(uri, function));
-				// An already classified tree keeps its node identities when only the captured implementation changes.
-				SafetyPhase active = ACTIVE_SAFETY_PHASE.get();
-				if (active != null && active.snapshot != null && active.snapshot.summaries.containsKey(call)) {
-					active.snapshot.refreshFactsFrom(call);
-				}
-			}
-		}
-
-		@Override
 		public void meet(FunctionCall node) {
 			if (node instanceof PinnedFunctionCall || node.getParentNode() == null) {
 				super.meet(node);
@@ -1950,14 +1922,6 @@ public class QueryEvaluationUtility {
 			PinnedFunctionCall pinned = new PinnedFunctionCall(node, function, effects);
 			node.replaceWith(pinned);
 			super.meet(pinned);
-		}
-	}
-
-	/** Clone-copied metadata preserves custom tuple node types and distinguishes a captured absence from no pin. */
-	private record PinnedTupleFunction(String uri, TupleFunction function) {
-		private static PinnedTupleFunction get(TupleFunctionCall call) {
-			return call.getQueryModelMetadata(PinnedTupleFunction.class) instanceof PinnedTupleFunction pinned
-					&& Objects.equals(pinned.uri, call.getURI()) ? pinned : null;
 		}
 	}
 

@@ -421,10 +421,15 @@ final class LmdbNativeAggregateCompiler {
 		if (!context.allowsDirectVariableReads() || QueryEvaluationUtility.hasScopedExtensionFunctions(expr)) {
 			return fallback;
 		}
-		if (!QueryEvaluationUtility.hasUnpinnedFunctions(expr)) {
+		var tupleCalls = strategy.tupleCalls(expr);
+		if (tupleCalls != LmdbPreparedFunctions.TupleCalls.UNPINNED_LOCAL
+				&& !QueryEvaluationUtility.hasUnpinnedFunctions(expr)) {
 			return prepare.apply(expr);
 		}
-		TupleExpr bound = QueryEvaluationUtility.pinPreparedFunctions(expr.clone());
+		TupleExpr copy = expr.clone();
+		TupleExpr bound = tupleCalls == LmdbPreparedFunctions.TupleCalls.NONE
+				? QueryEvaluationUtility.pinPreparedFunctions(copy)
+				: LmdbPreparedFunctions.pin(copy);
 		if (QueryEvaluationUtility.hasScopedExtensionFunctions(bound)) {
 			return fallback;
 		}

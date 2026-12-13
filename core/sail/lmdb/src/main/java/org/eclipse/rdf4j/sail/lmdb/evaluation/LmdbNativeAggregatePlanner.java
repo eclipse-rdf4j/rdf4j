@@ -34,10 +34,10 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -84,7 +84,6 @@ import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Concat;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Contains;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.EncodeForUri;
@@ -94,7 +93,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.string.StrBefore;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.StrEnds;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.StrLen;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.StrStarts;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Substring;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.UpperCase;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.BooleanCast;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.IntegerCastFunction;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.BindingSetQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LateralQueryEvaluationStep;
@@ -120,8 +122,8 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler {
 	// These implementations report invalid RDF operands as row-local expression errors.
 	private static final Set<Class<?>> OPTIONAL_DISCARDABLE_FUNCTIONS = Set.of(
-			Concat.class, Contains.class, EncodeForUri.class, LowerCase.class, StrAfter.class, StrBefore.class,
-			StrEnds.class, StrLen.class, StrStarts.class, UpperCase.class);
+			BooleanCast.class, Concat.class, Contains.class, EncodeForUri.class, LowerCase.class, StrAfter.class,
+			StrBefore.class, StrEnds.class, StrLen.class, StrStarts.class, UpperCase.class);
 
 	/** Every general-path compilation owns its frontier slots, including recursive and sibling paths. */
 	private int nextGeneralPathScope;
@@ -2175,7 +2177,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return true;
 	}
 
-	private static boolean canDiscardOptionalOperand(QueryModelNode operand) {
+	private boolean canDiscardOptionalOperand(QueryModelNode operand) {
 		if (!QueryEvaluationUtility.canDiscardWithoutEvaluation(operand)
 				|| !QueryEvaluationUtility.isRepeatable(operand)) {
 			return false;
@@ -2185,11 +2187,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 
 			@Override
 			public void meet(FunctionCall call) {
-				// Repeatable functions, including built-in casts, can raise query-fatal errors.
-				if (QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)
-						&& QueryEvaluationUtility.resolveFunction(call)
-								.map(function -> OPTIONAL_DISCARDABLE_FUNCTIONS.contains(function.getClass()))
-								.orElse(false)) {
+				if (canDiscardOptionalFunction(call)) {
 					super.meet(call);
 				} else {
 					discardable = false;
@@ -2203,6 +2201,50 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		};
 		operand.visit(check);
 		return check.discardable;
+	}
+
+	private boolean canDiscardOptionalFunction(FunctionCall call) {
+		if (!QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)) {
+			return false;
+		}
+		var implementation = QueryEvaluationUtility.resolveFunction(call).orElseThrow();
+		if (OPTIONAL_DISCARDABLE_FUNCTIONS.contains(implementation.getClass())) {
+			return true;
+		}
+		List<ValueExpr> arguments = call.getArgs();
+		if (implementation.getClass() == Substring.class && (arguments.size() == 2 || arguments.size() == 3)) {
+			// SUBSTR wraps length conversion and substring bounds errors. Start conversion can throw unchecked.
+			return hasSafeSubstringStart(knownOptionalValue(arguments.get(1)));
+		}
+		if (implementation instanceof IntegerCastFunction && arguments.size() == 1) {
+			// String inputs only perform lexical validation. Numeric inputs can fail in the unchecked
+			// literal conversions (for example, xsd:integer applied to a double INF).
+			ValueExpr input = arguments.getFirst();
+			return input.getClass() == Str.class || knownOptionalValue(input) instanceof Literal literal
+					&& QueryEvaluationUtility.isStringLiteral(literal);
+		}
+		return false;
+	}
+
+	private Value knownOptionalValue(ValueExpr expression) {
+		Value constant = constantValue(expression);
+		if (constant == null && lexicalBindingAnalysis != null && expression instanceof Var variable) {
+			return lexicalBindingAnalysis.contextAt(variable).fixedValues().get(variable.getName());
+		}
+		return constant;
+	}
+
+	private static boolean hasSafeSubstringStart(Value value) {
+		if (!(value instanceof Literal literal) || !(literal.getCoreDatatype() instanceof CoreDatatype.XSD datatype)
+				|| !datatype.isIntegerDatatype()) {
+			return false;
+		}
+		try {
+			Integer.parseInt(literal.getLabel());
+			return true;
+		} catch (NumberFormatException invalid) {
+			return false;
+		}
 	}
 
 	/** Proves that a right operand can only check an existing binding, never replace its value. */
@@ -2974,8 +3016,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	private SlotPlan compileTupleFunction(TupleFunctionCall call) {
-		TupleFunction function = QueryEvaluationUtility.resolveTupleFunction(call, TupleFunctionRegistry.getInstance())
-				.orElseThrow(() -> new QueryEvaluationException("Unknown tuple function '" + call.getURI() + "'"));
+		TupleFunction function = LmdbPreparedFunctions.resolveRequired(call);
 		if (!BlankNodeEffects.of(function).isEmpty()) {
 			return null;
 		}

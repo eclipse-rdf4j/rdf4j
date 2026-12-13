@@ -30,11 +30,13 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Order;
@@ -48,6 +50,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -88,6 +91,111 @@ class LmdbNativeLabeledBNodeScopeTest {
 		String query = "SELECT ?row ?b WHERE { ?s <urn:p> ?row . BIND(BNODE(\"x\") AS ?b) } "
 				+ "ORDER BY IF(sameTerm(?b, BNODE(\"x\")), ?row, -?row)";
 		assertOrder(List.of(1, 2, 3), repository -> evaluateParsed(repository, query));
+	}
+
+	@Test
+	void independentOrderKeepsSingleLabeledBindNative() {
+		String query = "SELECT ?s ?row ?b WHERE { ?s <urn:p> ?row . BIND(BNODE(\"x\") AS ?b) } ORDER BY DESC(?s)";
+		assertNativeLabeledOrder(query, List.of(3, 2, 1), LmdbNativeLabeledBNodeScopeTest::assertDistinctBlankNodes);
+	}
+
+	@Test
+	void limitedOrderKeepsLabelEqualityWithinOneBind() {
+		String query = """
+				SELECT ?row ?same WHERE {
+				  ?s <urn:p> ?row .
+				  BIND(sameTerm(BNODE("x"), BNODE("x")) AS ?same)
+				}
+				ORDER BY DESC(?row) LIMIT 2
+				""";
+		assertNativeLabeledOrder(query, List.of(3, 2), rows -> assertThat(rows)
+				.extracting(row -> ((Literal) row.getValue("same")).booleanValue())
+				.containsOnly(true));
+	}
+
+	@Test
+	void limitedOrderRetainsLabelsInAnUnsupportedNativeScalar() {
+		String query = """
+				SELECT ?row ?b WHERE {
+				  ?s <urn:p> ?row .
+				  BIND(IF(sameTerm(BNODE("x"), BNODE("x")), BNODE("y"), ?unbound) AS ?b)
+				}
+				ORDER BY DESC(?row) LIMIT 2
+				""";
+		assertOrder(List.of(3, 2), repository -> {
+			try (var connection = repository.getConnection()) {
+				var rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+				assertDistinctBlankNodes(rows);
+				return rowNumbers(rows);
+			}
+		});
+	}
+
+	private static void assertDistinctBlankNodes(List<BindingSet> rows) {
+		assertThat(rows).extracting(row -> row.getValue("b")).allMatch(BNode.class::isInstance).doesNotHaveDuplicates();
+	}
+
+	@Test
+	void labelObserverAboveIndependentOrderKeepsTheGenericOccurrence() {
+		assertOrder(List.of(3, 2, 1), repository -> {
+			ValueFactory vf = repository.getValueFactory();
+			var label = new ValueConstant(vf.createLiteral("x"));
+			var pattern = new StatementPattern(Var.of("s"), Var.of("p", vf.createIRI("urn:p")), Var.of("row"));
+			var extension = new Extension(pattern, new ExtensionElem(new BNodeGenerator(label.clone()), "b"));
+			var order = new Order(extension, new OrderElem(Var.of("row"), false));
+			var filter = new Filter(order, new SameTerm(Var.of("b"), new BNodeGenerator(label)));
+			return evaluate(repository, new QueryRoot(filter));
+		});
+	}
+
+	@Test
+	void orderedLabelCallbackSharesOccurrenceWithProducer() {
+		class LabelFunction implements org.eclipse.rdf4j.query.algebra.evaluation.function.Function,
+				BlankNodeEffects.Provider {
+			@Override
+			public String getURI() {
+				return "urn:rdf4j:test:order-label";
+			}
+
+			@Override
+			public BlankNodeEffects blankNodeEffects() {
+				return BlankNodeEffects.LABELLED;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				return factory.createBNode("x");
+			}
+		}
+		var function = new LabelFunction();
+		var registry = FunctionRegistry.getInstance();
+		var previous = registry.add(function);
+		try {
+			String query = "SELECT ?row ?b WHERE { ?s <urn:p> ?row . BIND(BNODE(\"x\") AS ?b) } "
+					+ "ORDER BY IF(sameTerm(?b, <" + function.getURI() + ">()), ?row, -?row)";
+			assertOrder(List.of(1, 2, 3), repository -> evaluateParsed(repository, query));
+		} finally {
+			registry.remove(function);
+			previous.ifPresent(registry::add);
+		}
+	}
+
+	private void assertNativeLabeledOrder(String query, List<Integer> expectedOrder, Consumer<List<BindingSet>> check) {
+		SailRepository repository = new SailRepository(new LmdbStore(dataDir,
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)));
+		repository.init();
+		try {
+			load(repository);
+			long nativeRowsBefore = NativeBatch.ROOT_ITERATIONS.get();
+			try (var connection = repository.getConnection()) {
+				var rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+				assertThat(rowNumbers(rows)).containsExactlyElementsOf(expectedOrder);
+				check.accept(rows);
+			}
+			assertThat(NativeBatch.ROOT_ITERATIONS.get()).isGreaterThan(nativeRowsBefore);
+		} finally {
+			repository.shutDown();
+		}
 	}
 
 	@Test
