@@ -150,11 +150,37 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 
 		@Override
 		public void meet(StatementPattern pattern) {
-			nullableDefaultContext = nullableDefaultContext
-					|| pattern.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS
-							&& TupleExprs.contextOnlyBindingName(pattern) != null
-							&& TupleExprs.canScanDefaultContext(pattern, dataset);
+			if (!nullableDefaultContext && pattern.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS) {
+				String name = TupleExprs.contextOnlyBindingName(pattern);
+				nullableDefaultContext = name != null && TupleExprs.canScanDefaultContext(pattern, dataset)
+						&& !hidesContextAtOutput(pattern, name);
+			}
 			super.meet(pattern);
+		}
+
+		/** A direct projection can drop the nullable slot before any operator can read or fill it. */
+		private boolean hidesContextAtOutput(StatementPattern pattern, String name) {
+			if (!(pattern.getParentNode() instanceof Projection projection) || projection.getArg() != pattern
+					|| projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
+				return false;
+			}
+			for (var element : projection.getProjectionElemList().getElements()) {
+				if (name.equals(element.getName()) || name.equals(element.getProjectionAlias().orElse(null))
+						|| element.getSourceExpression() != null) {
+					return false;
+				}
+			}
+			// Keep the generic route across joins, subqueries and callbacks, including hidden inputs.
+			QueryModelNode child = projection;
+			while (child != expression) {
+				if (!(child.getParentNode() instanceof UnaryTupleOperator parent) || parent.getArg() != child
+						|| !(parent instanceof QueryRoot || parent instanceof Distinct || parent instanceof Reduced
+								|| parent instanceof Slice)) {
+					return false;
+				}
+				child = parent;
+			}
+			return true;
 		}
 
 		@Override
@@ -925,7 +951,8 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 		return null;
 	}
 
-	private static boolean hasOnlyRowModifiersAbove(Extension extension, QueryModelNode root) {
+	/** No operator on this argument path can supply additional input bindings to the extension. */
+	static boolean hasOnlyRowModifiersAbove(Extension extension, QueryModelNode root) {
 		QueryModelNode child = extension;
 		while (child != root) {
 			if (!(child.getParentNode() instanceof UnaryTupleOperator parent) || parent.getArg() != child
@@ -933,8 +960,6 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 				return false;
 			}
 			Class<?> operator = parent.getClass();
-			// These operators receive completed rows. The label finder has already ruled out any consumer
-			// of the Extension's label table outside that Extension, including an ORDER key or subquery.
 			if (operator != QueryRoot.class && operator != Projection.class && operator != Order.class
 					&& operator != Slice.class && operator != Distinct.class && operator != Reduced.class
 					&& operator != Filter.class && operator != Extension.class) {

@@ -47,6 +47,58 @@ class LmdbNativeNullableContextOptionalPruneTest {
 	Path directory;
 
 	@Test
+	void projectionHidingUnusedDefaultContextKeepsTheNativeScan() {
+		var factory = SimpleValueFactory.getInstance();
+		IRI subject = factory.createIRI("urn:subject");
+		IRI predicate = factory.createIRI("urn:predicate");
+		IRI graph = factory.createIRI("urn:graph");
+		var repository = new SailRepository(new LmdbStore(directory.toFile(),
+				new LmdbStoreConfig("spoc,posc,cspo").setNativeEvaluationEnabled(true)));
+		try (var connection = repository.getConnection()) {
+			connection.add(subject, predicate, factory.createLiteral(1));
+			connection.add(subject, predicate, factory.createLiteral(2), graph);
+			var pattern = new StatementPattern(StatementPattern.Scope.DEFAULT_CONTEXTS, Var.of("s"),
+					TupleExprs.createConstVar(predicate), Var.of("o"), Var.of("g"));
+			var query = new QueryRoot(new Projection(pattern,
+					new ProjectionElemList(new ProjectionElem("s"), new ProjectionElem("o"))));
+			long before = KernelExecutionTestAccess.semanticNativeCompiles();
+			try (var rows = connection.getSailConnection()
+					.evaluate(query.clone(), null,
+							EmptyBindingSet.getInstance(), false)) {
+				assertThat(Iterations.asList(rows)).allSatisfy(row -> {
+					assertThat(row.hasBinding("g")).isFalse();
+					assertThat(row.getValue("s")).isEqualTo(subject);
+				})
+						.extracting(row -> row.getValue("o"))
+						.containsExactlyInAnyOrder(factory.createLiteral(1), factory.createLiteral(2));
+			}
+			assertThat(KernelExecutionTestAccess.semanticNativeCompiles()).isGreaterThan(before);
+
+			// Projecting the nullable context, including under an alias, must retain both binding states.
+			for (var element : List.of(new ProjectionElem("g"), new ProjectionElem("g", "graph"))) {
+				String output = element.getProjectionAlias().orElse(element.getName());
+				var visible = new QueryRoot(new Distinct(new Projection(pattern.clone(),
+						new ProjectionElemList(new ProjectionElem("s"), element))));
+				try (var rows = connection.getSailConnection()
+						.evaluate(visible, null,
+								EmptyBindingSet.getInstance(), false)) {
+					assertThat(Iterations.asList(rows)).extracting(row -> row.getValue(output))
+							.containsExactlyInAnyOrder(null, graph);
+				}
+			}
+
+			var bindings = new MapBindingSet();
+			bindings.addBinding("g", graph);
+			try (var rows = connection.getSailConnection().evaluate(query.clone(), null, bindings, false)) {
+				assertThat(Iterations.asList(rows)).extracting(row -> row.getValue("o"))
+						.containsExactly(factory.createLiteral(2));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void distinctOptionalFillsContextUnboundByDefaultStatement() {
 		var factory = SimpleValueFactory.getInstance();
 		IRI subject = factory.createIRI("urn:subject");

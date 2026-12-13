@@ -91,7 +91,7 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 			for (ExtensionElem element : extension.getElements()) {
 				if (isPotentiallyOverwriting(element)) {
 					if (assignments.isEmpty()) {
-						assignments = new ArrayList<>();
+						assignments = new ArrayList<>(1);
 					}
 					assignments.add(element);
 				}
@@ -119,37 +119,44 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 				continue;
 			}
 			String name = assignment.getName();
+			if (!internallyOccupied) {
+				QueryModelNode position = assignmentInput(assignment);
+				// With only row modifiers above it, a fresh target can only be occupied by the caller.
+				// The invocation guard checks that case, so there is no lexical frame to reconstruct.
+				if (!(position instanceof Extension extension
+						&& LmdbNativeEvaluationStrategy.hasOnlyRowModifiersAbove(extension, expr))) {
+					if (bindingAnalysis == null) {
+						bindingAnalysis = QueryAlgebraBindingAnalysis.withGuaranteedInputNames(expr, Set.of());
+					}
+					var frame = bindingAnalysis.contextAt(position);
+					internallyOccupied = !frame.bindingDomainKnown() || frame.maybeBoundNames().contains(name);
+				}
+			}
 			if (targets == null) {
-				bindingAnalysis = QueryAlgebraBindingAnalysis.withGuaranteedInputNames(expr, Set.of());
 				if (candidates.assignments.size() == 1) {
-					return new Analysis(Set.of(name), mayOverwrite(bindingAnalysis, assignment), prepared,
-							candidates.hasService);
+					return new Analysis(Set.of(name), internallyOccupied, prepared, candidates.hasService);
 				}
 				targets = new TreeSet<>();
 			}
 			targets.add(name);
-			internallyOccupied = internallyOccupied || mayOverwrite(bindingAnalysis, assignment);
 		}
 		return targets == null ? Analysis.NONE
 				: new Analysis(Collections.unmodifiableSet(targets), internallyOccupied, prepared,
 						candidates.hasService);
 	}
 
-	private static boolean mayOverwrite(QueryAlgebraBindingAnalysis analysis, ExtensionElem assignment) {
-		String name = assignment.getName();
-		QueryModelNode position = assignment;
+	private static QueryModelNode assignmentInput(ExtensionElem assignment) {
 		if (assignment.getParentNode() instanceof Extension extension
 				&& extension.getElements().getFirst() == assignment) {
 			// These inputs cannot introduce names other than their declared outputs. The first element
 			// sees no earlier assignments, but still inherits the enclosing join or subquery frame.
 			TupleExpr input = extension.getArg();
 			if ((input instanceof StatementPattern || input instanceof SingletonSet || input instanceof EmptySet)
-					&& !input.getBindingNames().contains(name)) {
-				position = extension;
+					&& !input.getBindingNames().contains(assignment.getName())) {
+				return extension;
 			}
 		}
-		var frame = analysis.contextAt(position);
-		return !frame.bindingDomainKnown() || frame.maybeBoundNames().contains(name);
+		return assignment;
 	}
 
 	/** A plain self-copy reads the target's current value and leaves its binding state unchanged. */
