@@ -52,9 +52,10 @@ public class Floor implements Function {
 				} else if (datatype.isDecimalDatatype()) {
 					BigDecimal floor = literal.decimalValue().setScale(0, RoundingMode.FLOOR);
 					return valueFactory.createLiteral(floor.toPlainString(), datatype);
-				} else if (datatype.isFloatingPointDatatype()) {
-					double floor = Math.floor(literal.doubleValue());
-					return valueFactory.createLiteral(Double.toString(floor), datatype);
+				} else if (datatype == CoreDatatype.XSD.FLOAT) {
+					return valueFactory.createLiteral((float) Math.floor(literal.floatValue()));
+				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
+					return valueFactory.createLiteral(Math.floor(literal.doubleValue()));
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}

@@ -54,12 +54,10 @@ public class Seconds implements Function {
 					int seconds = calValue.getSecond();
 					if (DatatypeConstants.FIELD_UNDEFINED != seconds) {
 						BigDecimal fraction = calValue.getFractionalSecond();
-						String str = fraction == null ? String.valueOf(seconds)
-								: String.valueOf(fraction.doubleValue() + seconds);
-
-						return valueFactory.createLiteral(str, CoreDatatype.XSD.DECIMAL);
+						BigDecimal wholeSeconds = BigDecimal.valueOf(seconds);
+						return valueFactory.createLiteral(fraction == null ? wholeSeconds : wholeSeconds.add(fraction));
 					} else {
-						throw new ValueExprEvaluationException("can not determine minutes from value: " + argValue);
+						throw new ValueExprEvaluationException("can not determine seconds from value: " + argValue);
 					}
 				} catch (IllegalArgumentException e) {
 					throw new ValueExprEvaluationException("illegal calendar value: " + argValue);

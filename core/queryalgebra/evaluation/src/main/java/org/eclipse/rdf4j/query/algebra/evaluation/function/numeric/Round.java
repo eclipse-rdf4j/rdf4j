@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.numeric;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -50,11 +51,11 @@ public class Round implements Function {
 				if (datatype.isIntegerDatatype()) {
 					return literal;
 				} else if (datatype.isDecimalDatatype()) {
-					BigDecimal rounded = literal.decimalValue().setScale(0, RoundingMode.HALF_UP);
-					return valueFactory.createLiteral(rounded.toPlainString(), datatype);
-				} else if (datatype.isFloatingPointDatatype()) {
-					double ceilingValue = Math.round(literal.doubleValue());
-					return valueFactory.createLiteral(Double.toString(ceilingValue), datatype);
+					return valueFactory.createLiteral(round(literal.decimalValue()));
+				} else if (datatype == CoreDatatype.XSD.FLOAT) {
+					return valueFactory.createLiteral((float) round(literal.floatValue()));
+				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
+					return valueFactory.createLiteral(round(literal.doubleValue()));
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}
@@ -65,6 +66,26 @@ public class Round implements Function {
 			throw new ValueExprEvaluationException("unexpected input value for function: " + args[0]);
 		}
 
+	}
+
+	/** Rounds to a whole decimal, resolving ties toward positive infinity. */
+	@InternalUseOnly
+	public static BigDecimal round(BigDecimal value) {
+		return value.setScale(0, value.signum() < 0 ? RoundingMode.HALF_DOWN : RoundingMode.HALF_UP);
+	}
+
+	/** Rounds at floating-point precision without narrowing through an integer type. */
+	@InternalUseOnly
+	public static double round(double value) {
+		if (!Double.isFinite(value) || value == 0.0) {
+			return value;
+		}
+		if (value < 0.0 && value >= -0.5) {
+			return -0.0;
+		}
+		double lower = Math.floor(value);
+		// Inspect the distance to the lower integer. Adding 0.5 to the input could move it across a tie.
+		return value - lower >= 0.5 ? lower + 1.0 : lower;
 	}
 
 }

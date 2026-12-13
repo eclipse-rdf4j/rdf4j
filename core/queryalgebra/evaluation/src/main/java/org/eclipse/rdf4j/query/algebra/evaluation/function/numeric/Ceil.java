@@ -52,9 +52,10 @@ public class Ceil implements Function {
 				} else if (datatype.isDecimalDatatype()) {
 					BigDecimal ceilingValue = literal.decimalValue().setScale(0, RoundingMode.CEILING);
 					return valueFactory.createLiteral(ceilingValue.toPlainString(), datatype);
-				} else if (datatype.isFloatingPointDatatype()) {
-					double ceilingValue = Math.ceil(literal.doubleValue());
-					return valueFactory.createLiteral(Double.toString(ceilingValue), datatype);
+				} else if (datatype == CoreDatatype.XSD.FLOAT) {
+					return valueFactory.createLiteral((float) Math.ceil(literal.floatValue()));
+				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
+					return valueFactory.createLiteral(Math.ceil(literal.doubleValue()));
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}
