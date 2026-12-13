@@ -1949,6 +1949,58 @@ public class QueryEvaluationUtility {
 
 	}
 
+	/** Checks the floating-point lexical grammar after XML whitespace has been collapsed. */
+	@InternalUseOnly
+	public static boolean isFloatingPointLexical(String lexicalValue) {
+		if (XMLDatatypeUtil.POSITIVE_INFINITY.equals(lexicalValue)
+				|| XMLDatatypeUtil.NEGATIVE_INFINITY.equals(lexicalValue)
+				|| XMLDatatypeUtil.NaN.equals(lexicalValue)) {
+			return true;
+		}
+		int length = lexicalValue.length();
+		int start = skipFloatingSign(lexicalValue, 0);
+		int end = skipFloatingDigits(lexicalValue, start);
+		int digits = end - start;
+		if (end < length && lexicalValue.charAt(end) == '.') {
+			start = end + 1;
+			end = skipFloatingDigits(lexicalValue, start);
+			digits += end - start;
+		}
+		if (digits == 0) {
+			return false;
+		}
+		if (end == length) {
+			return true;
+		}
+		char exponent = lexicalValue.charAt(end);
+		if (exponent != 'e' && exponent != 'E') {
+			return false;
+		}
+		start = skipFloatingSign(lexicalValue, end + 1);
+		return start < length && skipFloatingDigits(lexicalValue, start) == length;
+	}
+
+	private static int skipFloatingSign(String lexicalValue, int index) {
+		if (index < lexicalValue.length()) {
+			char sign = lexicalValue.charAt(index);
+			if (sign == '+' || sign == '-') {
+				return index + 1;
+			}
+		}
+		return index;
+	}
+
+	private static int skipFloatingDigits(String lexicalValue, int index) {
+		while (index < lexicalValue.length()) {
+			char digit = lexicalValue.charAt(index);
+			if (digit < '0' || digit > '9') {
+				break;
+			}
+			index++;
+		}
+		return index;
+	}
+
 	/**
 	 * Determines the effective boolean value (EBV) of the supplied value as defined in the
 	 * <a href="http://www.w3.org/TR/rdf-sparql-query/#ebv">SPARQL specification</a>:
@@ -2013,12 +2065,18 @@ public class QueryEvaluationUtility {
 					return Result.fromBoolean(false);
 				}
 			} else if (datatype != null && datatype.isFloatingPointDatatype()) {
-				try {
-					String normFP = XMLDatatypeUtil.normalize(label, datatype);
-					return Result.fromBoolean(!normFP.equals("0.0E0") && !normFP.equals("NaN"));
-				} catch (IllegalArgumentException e) {
-					return Result.fromBoolean(false);
+				String lexical = XMLDatatypeUtil.collapseWhiteSpace(label);
+				if (XMLDatatypeUtil.POSITIVE_INFINITY.equals(lexical)
+						|| XMLDatatypeUtil.NEGATIVE_INFINITY.equals(lexical)) {
+					return Result._true;
 				}
+				if (!isFloatingPointLexical(lexical)) {
+					return Result._false;
+				}
+				double number = datatype == CoreDatatype.XSD.FLOAT
+						? Float.parseFloat(lexical)
+						: Double.parseDouble(lexical);
+				return Result.fromBoolean(number != 0.0 && !Double.isNaN(number));
 			}
 
 		}

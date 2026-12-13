@@ -17,6 +17,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
@@ -45,14 +46,30 @@ public abstract class CastFunction implements Function {
 
 		if (args[0] instanceof Literal literal) {
 			CoreDatatype datatype = literal.getCoreDatatype();
+			CoreDatatype.XSD target = getCoreXsdDatatype();
 
 			if (QueryEvaluationUtility.isStringLiteral(literal)) {
 				String lexicalValue = XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel());
 				if (isValidForDatatype(lexicalValue)) {
-					return valueFactory.createLiteral(lexicalValue, getCoreXsdDatatype());
+					return valueFactory.createLiteral(lexicalValue, target);
 				}
-			} else if (datatype != null) {
-				if (datatype == getCoreXsdDatatype()) {
+			} else {
+				if ((target.isNumericDatatype() || target == CoreDatatype.XSD.BOOLEAN)
+						&& datatype instanceof CoreDatatype.XSD source
+						&& (source.isNumericDatatype() || source == CoreDatatype.XSD.BOOLEAN)) {
+					String label = literal.getLabel();
+					String lexicalValue = XMLDatatypeUtil.collapseWhiteSpace(label);
+					boolean valid = source.isFloatingPointDatatype()
+							? isFloatingPointLexical(lexicalValue)
+							: XMLDatatypeUtil.isValidValue(lexicalValue, source);
+					if (!valid) {
+						throw typeError(literal, null);
+					}
+					if (datatype != target && lexicalValue != label) {
+						literal = SimpleValueFactory.getInstance().createLiteral(lexicalValue, source);
+					}
+				}
+				if (datatype == target) {
 					return literal;
 				}
 			}
@@ -101,6 +118,14 @@ public abstract class CastFunction implements Function {
 	 * @return true if the lexical value is valid for the datatype, false otherwise.
 	 */
 	protected abstract boolean isValidForDatatype(String lexicalValue);
+
+	static boolean isFloatingPointLexical(String lexicalValue) {
+		return QueryEvaluationUtility.isFloatingPointLexical(lexicalValue);
+	}
+
+	static double floatingPointValue(Literal literal, CoreDatatype.XSD datatype) {
+		return datatype == CoreDatatype.XSD.FLOAT ? literal.floatValue() : literal.doubleValue();
+	}
 
 	/**
 	 * Creates a {@link ValueExprEvaluationException} that signals a type error.

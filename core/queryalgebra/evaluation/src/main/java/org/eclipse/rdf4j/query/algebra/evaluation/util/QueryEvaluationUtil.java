@@ -22,7 +22,6 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
-import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -58,54 +57,15 @@ public class QueryEvaluationUtil {
 			.withInitial(CalendarValueCache::new);
 
 	/*
-	 * ======================================================================= EBV helper (unchanged)
+	 * ======================================================================= EBV helper
 	 * =====================================================================
 	 */
 	public static boolean getEffectiveBooleanValue(Value value) throws ValueExprEvaluationException {
-		if (value == BooleanLiteral.TRUE) {
-			return true;
-		}
-		if (value == BooleanLiteral.FALSE) {
-			return false;
-		}
-
-		if (value != null && value.isLiteral()) {
-			Literal lit = (Literal) value;
-			String label = lit.getLabel();
-			CoreDatatype.XSD dt = lit.getCoreDatatype().asXSDDatatypeOrNull();
-
-			if (dt == CoreDatatype.XSD.STRING) {
-				return !label.isEmpty();
-			}
-			if (dt == CoreDatatype.XSD.BOOLEAN) {
-				if ("true".equals(label) || "1".equals(label)) {
-					return true;
-				} else if ("false".equals(label) || "0".equals(label)) {
-					return false;
-				} else {
-					// ill-typed literal — "z"^^xsd:boolean must be a type error per SPARQL spec
-					throw new ValueExprEvaluationException();
-				}
-			}
-
-			try {
-				if (dt == CoreDatatype.XSD.DECIMAL) {
-					return !"0.0".equals(XMLDatatypeUtil.normalizeDecimal(label));
-				}
-
-				if (dt != null && dt.isIntegerDatatype()) {
-					return !"0".equals(XMLDatatypeUtil.normalize(label, dt));
-				}
-
-				if (dt != null && dt.isFloatingPointDatatype()) {
-					String n = XMLDatatypeUtil.normalize(label, dt);
-					return !("0.0E0".equals(n) || "NaN".equals(n));
-				}
-			} catch (IllegalArgumentException ignore) {
-				return false;
-			}
-		}
-		throw new ValueExprEvaluationException();
+		return switch (QueryEvaluationUtility.getEffectiveBooleanValue(value)) {
+		case _true -> true;
+		case _false -> false;
+		default -> throw new ValueExprEvaluationException();
+		};
 	}
 
 	/*

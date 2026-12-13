@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.util;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.EQ;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.LT;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.NE;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -73,6 +74,55 @@ import org.junit.jupiter.api.Test;
  * @author Håvard M. Ottestad
  */
 public class QueryEvaluationUtilityTest {
+
+	@Test
+	void floatingEffectiveBooleanValueUsesTheDeclaredPrecision() {
+		assertNumericEbv(XSD.FLOAT, "1E-50", false);
+		assertNumericEbv(XSD.FLOAT, "-1E-50", false);
+		assertNumericEbv(XSD.DOUBLE, "1E-50", true);
+		assertNumericEbv(XSD.FLOAT, "7E-46", false);
+		assertNumericEbv(XSD.FLOAT, "7.1E-46", true);
+		assertNumericEbv(XSD.DOUBLE, "2.4E-324", false);
+		assertNumericEbv(XSD.DOUBLE, "2.5E-324", true);
+		assertNumericEbv(XSD.FLOAT, "3.5E38", true);
+		assertNumericEbv(XSD.DOUBLE, "-1.8E308", true);
+		for (IRI type : List.of(XSD.FLOAT, XSD.DOUBLE)) {
+			assertNumericEbv(type, "-0.0E12", false);
+			assertNumericEbv(type, "+0", false);
+			assertNumericEbv(type, "NaN", false);
+			assertNumericEbv(type, "INF", true);
+			assertNumericEbv(type, "-INF", true);
+			assertNumericEbv(type, "\t+1.E+2\n", true);
+			assertNumericEbv(type, "10E999999999999999999999", true);
+			assertNumericEbv(type, "-10E-999999999999999999999", false);
+			for (String invalid : List.of("Infinity", "0x1p0", "1.0f", "++1.0", "1 E2", "1E", "1.2.3")) {
+				assertNumericEbv(type, invalid, false);
+			}
+		}
+	}
+
+	@Test
+	void exactNumericEffectiveBooleanValuePreservesPrecisionAndDatatypeBounds() {
+		assertNumericEbv(XSD.DECIMAL, "0." + "0".repeat(400) + "1", true);
+		assertNumericEbv(XSD.DECIMAL, "-0." + "0".repeat(400), false);
+		assertNumericEbv(XSD.DECIMAL, "1E-2", false);
+		assertNumericEbv(XSD.INTEGER, "123456789012345678901234567890", true);
+		assertNumericEbv(XSD.INTEGER, "-000", false);
+		assertNumericEbv(XSD.UNSIGNED_LONG, "18446744073709551615", true);
+		assertNumericEbv(XSD.UNSIGNED_LONG, "18446744073709551616", false);
+		assertNumericEbv(XSD.LONG, "-9223372036854775808", true);
+		assertNumericEbv(XSD.LONG, "-9223372036854775809", false);
+		assertNumericEbv(XSD.BYTE, "128", false);
+		assertNumericEbv(XSD.POSITIVE_INTEGER, "-1", false);
+	}
+
+	private void assertNumericEbv(IRI type, String label, boolean expected) {
+		Literal input = f.createLiteral(label, type);
+		assertAll(input.toString(),
+				() -> assertSame(QueryEvaluationUtility.Result.fromBoolean(expected),
+						QueryEvaluationUtility.getEffectiveBooleanValue(input)),
+				() -> assertEquals(expected, QueryEvaluationUtil.getEffectiveBooleanValue(input)));
+	}
 
 	@Test
 	void pinnedFunctionCallsKeepTheirExplicitReads() {
