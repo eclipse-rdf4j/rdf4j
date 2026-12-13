@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.E;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.compareRegion;
+import static org.lwjgl.util.lmdb.LMDB.MDB_CURRENT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_KEYEXIST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
@@ -110,17 +111,15 @@ public class Chunks {
 
 		keyVal.mv_data(keyScratch);
 
-		// Position cursor at the anchor key.
-		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET));
-		if (rc == MDB_SUCCESS) {
-			return MDB_KEYEXIST;
-		}
-
+		// One range seek finds both an equal anchor key and, through its predecessor, the chunk to insert into.
 		boolean hasExistingChunk = false;
 		ByteBuffer existingKey = null;
-		rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
+		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
 		if (rc == MDB_SUCCESS) {
-			E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
+			if (keyVal.mv_data().equals(keyScratch)) {
+				return MDB_KEYEXIST;
+			}
+			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
 		} else {
 			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
 		}
@@ -156,7 +155,8 @@ public class Chunks {
 			while ((existingTuple = existing.next()) != null) {
 				chunk.addTuple(existingTuple);
 			}
-			putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch);
+			// The anchor stays the first tuple and the cursor is still on its chunk.
+			putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch, MDB_CURRENT);
 			chunkPool.offer(chunk);
 			return MDB_SUCCESS;
 		}
@@ -186,8 +186,9 @@ public class Chunks {
 		while ((existingTuple = existing.next()) != null) {
 			split.accept(existingTuple);
 		}
-		putChunk(cursor, keyVal, dataVal, split.first, keyScratch, valueScratch);
-		putChunk(cursor, keyVal, dataVal, split.second, keyScratch, valueScratch);
+		// The first half keeps the anchor of the chunk under the cursor; the second half gets a new key.
+		putChunk(cursor, keyVal, dataVal, split.first, keyScratch, valueScratch, MDB_CURRENT);
+		putChunk(cursor, keyVal, dataVal, split.second, keyScratch, valueScratch, 0);
 		chunkPool.offer(split.first);
 		chunkPool.offer(split.second);
 		return MDB_SUCCESS;
@@ -211,15 +212,19 @@ public class Chunks {
 		}
 	}
 
-	/** Writes {@code chunk} under its anchor tuple, replacing an existing chunk with the same anchor. */
+	/**
+	 * Writes {@code chunk} under its anchor tuple, replacing an existing chunk with the same anchor. With
+	 * {@code MDB_CURRENT} the cursor must be on that chunk, which LMDB then overwrites without searching the tree
+	 * again; the statement databases hold no duplicates, so the new value may differ in size.
+	 */
 	private static void putChunk(long cursor, MDBVal keyVal, MDBVal dataVal, ChunkOutput chunk, ByteBuffer keyScratch,
-			ByteBuffer valueScratch) throws IOException {
+			ByteBuffer valueScratch, int flags) throws IOException {
 		keyScratch.clear();
 		valueScratch.clear();
 		chunk.write(keyScratch, valueScratch);
 		keyVal.mv_data(keyScratch.flip());
 		dataVal.mv_data(valueScratch.flip());
-		E(mdb_cursor_put(cursor, keyVal, dataVal, 0));
+		E(mdb_cursor_put(cursor, keyVal, dataVal, flags));
 	}
 
 	static String chunkToString(ByteBuffer keyBuffer, ByteBuffer valueBuffer, int tupleLength, int splitPoint) {
@@ -288,9 +293,9 @@ public class Chunks {
 		ByteBuffer existingKey = null;
 		ByteBuffer existingData = null;
 		boolean isAnchorKey = false;
-		// Position cursor at the anchor key. If the data value is empty, delete the key and return true.
-		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET));
-		if (rc == MDB_SUCCESS) {
+		// One range seek lands on the tuple's own anchor key if there is one, else past the chunk that may hold it.
+		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
+		if (rc == MDB_SUCCESS && keyVal.mv_data().equals(keyScratch)) {
 			existingKey = keyVal.mv_data();
 			existingData = dataVal.mv_data();
 			if (existingData.remaining() == 0) {
@@ -302,9 +307,8 @@ public class Chunks {
 
 		if (!isAnchorKey) {
 			boolean hasExistingChunk = false;
-			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
 			if (rc == MDB_SUCCESS) {
-				E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
+				rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
 			} else {
 				rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
 			}
@@ -462,7 +466,9 @@ public class Chunks {
 			}
 			E(mdb_cursor_del(cursor, 0));
 		}
-		putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch);
+		// Only an unmoved cursor on a surviving anchor can be overwritten in place.
+		putChunk(cursor, keyVal, dataVal, chunk, keyScratch, valueScratch,
+				cursorOnOld && !removesAnchor ? MDB_CURRENT : 0);
 		chunkPool.offer(chunk);
 	}
 
