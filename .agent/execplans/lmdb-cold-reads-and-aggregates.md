@@ -26,9 +26,11 @@ Use the existing LMDB read and query paths. Preserve indexes, file formats, impo
 - [x] (2026-12-13 17:27Z) M3 Compare string extrema without full decoding.
 - [x] (2026-12-13 17:37Z) M1c Reuse the covered overlay callback adapter.
 - [x] (2026-12-13 17:57Z) M4 Separate projection from JSON encoding costs.
-- [ ] [in_progress] M5 Verify composition and repeat comparisons.
+- [x] (2026-12-13 18:39Z) M5 Verify composition and repeat comparisons.
 
 ## Surprises & Discoveries
+
+Q68 took 1.877 s in the ordered suite with 5.95 GB of process reads. It started with less dictionary work left than either isolated cold scan. Its CPU time was 7.62 s versus 7.35 s in the previous unprofiled run. Q77 and Q78 dropped from about 15.2 s of CPU each on that run to 6.69 and 5.78 s. The large isolated SUM cold scans still use the coarser schedule. No observed route was outside the set seen for that query in the three previous branch runs.
 
 Q68 and Q77 each performed 12,935,230 raw dictionary visits on the direct runs. Q68 used 900 windows, Q77 and Q78 used 60. The two SUM queries are outside the count-only subdivision proof. Adding more workers did not account for the difference. Each used 15. The first mixed M4 call in the disabled arm followed an extra untimed reference download, so its latency cannot be compared with the first call in the other arms.
 
@@ -68,9 +70,11 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 
 ## Decision Log
 
-2026-12-13 18:32Z, Codex. The user questioned the cost of another rotation. Stop after the two complete rotations. Exclude partial data, omit the separate prefix and cursor experiments and use the full ordered HTTP run to observe Q68 in context. Leave production projection and JSON policy in place. With two repeats per tier small differences are inconclusive.
+2026-12-13 18:39Z, Codex. Keep the verified scheduling and aggregation changes. Keep the automatic identifier-only writer policy unchanged. All six Q83 requests with explicitly enabled workers exhibited encoder activity or waits, and no such activity was sampled for the other six. Explicitly setting org.eclipse.rdf4j.server.json.workers=2 won the isolated sweeps, but the fixture does not establish a concurrency-safe default. No change to the storage format, generic SPARQL functions, transaction protocol or public interfaces was required.
 
-2026-12-13 17:57Z, Codex. Keep default JSON policy and production projection unchanged through M5. The JSON comparison involved one request at a time on separate JVMs. The remaining scoped-cursor control is isolated scratch work after the official run. It will compare consecutive misses in the same column even when repeated subjects separate them with intervening hits.
+2026-12-13 18:32Z, Codex. Limit the comparison to two complete rotations as requested. Exclude partial data, omit the separate prefix and cursor experiments and use the full ordered HTTP run to observe Q68 in context. Leave production projection and JSON policy in place. With two repeats per tier small differences are inconclusive.
+
+2026-12-13 17:57Z, Codex. Keep default JSON policy and production projection unchanged through M5. The JSON comparison involved one request at a time on separate JVMs. The planned cursor control would compare consecutive misses in the same column even when repeated subjects separate them with intervening hits. The later decision to shorten the run superseded that experiment.
 
 2026-12-13 17:37Z, Codex. Use one lazy private visitor per worker only while a borrowed transaction is active. The nested lookup cannot enter this worker, and both the pending callback and result are cleared on all exits. Preserve the separate expiring record, token reader and snapshot lease. In the projection test force the same serial batch route and require an uninterrupted identity chain longer than the full read-ahead capacity.
 
@@ -103,6 +107,30 @@ Decision 2026-12-13, Codex. Keep M1 as the integration step while separate worke
 2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
 
 ## Outcomes & Retrospective
+
+The complete ordered download took 64.557 seconds of summed client time. All 105 responses passed binding checks against the archived suite, including Q51 membership verification, with 92 identical hashes and 13 equivalent responses. All 16 subsequent warm controls passed. There were no restarts. All 105 row counts also matched the uploaded results. The previous three full branch runs took 81.414, 65.090 and 65.544 seconds. The new run is 1.5% below their median and 12.3% below the uploaded file's 73.617 seconds. It is 3.7% below the adaptive run's 67.057 seconds. The improvement is concentrated in the string queries. Only 41 of 105 queries beat their previous branch median.
+
+| Query | Uploaded (s) | Previous branch median (s) | New (s) | Change from branch median |
+| --- | --- | --- | --- | --- |
+| Q68 CONTAINS | 3.740 | 3.742 | 1.877 | -49.8% |
+| Q77 STRSTARTS sum | 3.100 | 2.576 | 0.550 | -78.6% |
+| Q78 STRENDS sum | 3.048 | 2.167 | 0.566 | -73.9% |
+| Q58 String MIN | 3.615 | 3.545 | 3.349 | -5.5% |
+| Q59 String MAX | 3.086 | 2.802 | 3.122 | +11.4% |
+| Q60 GROUP_CONCAT length | 2.910 | 2.854 | 3.560 | +24.7% |
+| Q66 Transitive join | 3.223 | 2.795 | 3.513 | +25.7% |
+| Q69 Fixed regex | 0.994 | 0.481 | 0.487 | +1.2% |
+| Q70 Regex expression | 1.140 | 0.987 | 1.064 | +7.8% |
+| Q82 Export 1M | 0.705 | 0.856 | 0.788 | -7.9% |
+| Q83 Export 10M | 6.453 | 7.232 | 7.036 | -2.7% |
+| Q39 EXISTS chain | 2.233 | 0.250 | 0.258 | +2.9% |
+| Q45 Restrictive UNION | 1.358 | 1.352 | 1.369 | +1.3% |
+| Q47 Multicolumn join | 0.604 | 0.235 | 0.315 | +33.9% |
+| Q104 Literal count | 0.198 | 0.206 | 0.203 | -1.1% |
+
+Q60 and Q66 account for the largest increases against the three-run branch medians. Neither enters the new lexical count split or Boolean sum. Q60 still selected groupedLengthFold, and Q66 used interpreted parallel IR on a transitive path. Both recorded zero process read bytes. Q60 and Q59 remain inside the earlier three-run ranges. Q66 exceeded that range but was faster than the separate previous unprofiled run of 4.434 seconds. Q47 cost 0.080 seconds more than the prior median on the same packed plan. The four warm control medians for Q39, Q45, Q47 and Q104 were 0.163, 1.539, 0.138 and 0.105 seconds, all higher than their previous warm medians. The one-minute load sample at Q66 was 42 versus 19 in the previous instrumented run. These observations flag variation worth following up. They do not isolate a causal slowdown. No claim of a general speedup, a cold 400 ms scan or a faster default export follows from this experiment.
+
+The independent review checked range arithmetic and ownership, the binding proof, error propagation, exact promotion, worker merges and nested overlay lifetimes. It led to the unresolved-datatype guard and a stronger cross-capture identity test. The verified source passed the copyright check, formatting, scoped diff check, clean build and 294 selected tests. The two balanced rotations, full suite and JSON controls are the completed measurement scope. An in-flight third-rotation case was preserved separately and excluded. The optional cursor comparison and extra prefix pass were omitted after the user shortened the measurement request.
 
 All 20 fresh JVMs began on separate clones with zero resident dictionary and statement pages before launch. All 60 requests produced the required typed binding and used the requested parallel tier. The table below uses medians of the two observations in each cell, with the last of two repeats as warm. See m5-direct/rotation-{1,2}.csv. The pre-change Q68 comparison uses archived 60-window controls only. The interpreted median was 6.324 seconds across three cold trials. The single compiled control took 5.734 seconds. No old code ran.
 
@@ -262,7 +290,7 @@ Recheck Q68, Q69, Q70, Q77, Q78, Q58, Q59, Q82 and Q83. Include pure counts, sel
 
 ## Concrete Steps
 
-These steps describe future implementation. Use JDK 25 or newer, Python 3, Maven and the repository-local dependency cache. Preserve untracked work, previous build logs, reports and initial evidence in separate dated paths before the first clean. The reference diagnostics used Java 27.0.1, a 32 GiB heap, 15 workers and a 16 KiB operating-system page. Use the same settings for comparisons. Begin with the normal quick install, with at least 60 seconds allowed.
+These steps describe how to reproduce the implementation checks. Use JDK 25 or newer, Python 3, Maven and the repository-local dependency cache. Preserve untracked work, previous build logs, reports and initial evidence in separate dated paths before the first clean. The reference diagnostics used Java 27.0.1, a 32 GiB heap, 15 workers and a 16 KiB operating-system page. Use the same settings for comparisons. Begin with the normal quick install, with at least 60 seconds allowed.
 
     git status --short --untracked-files=no
     git diff --stat
@@ -351,6 +379,8 @@ Use isolated temporary stores, snapshot clones and unique measurement directorie
 
 ## Artifacts and Notes
 
+The implementation evidence directory is `logs/lmdb-cold-implementation-20261213/`. The downloadable comparison is `m5-http/comparison.csv` with each query, its prior routes and its changes against the upload, the adaptive run and the prior branch. `m5-http/results.json` identifies the measured artifacts. Response files and the original client YAML are under `m5-http/official/`. The combined diagnostic report is `workflow-integrated-full/report/report.md`. Raw probes, Java Flight Recorder files and repository clones stay outside Git.
+
 The traced run used a scratch copy of ValueStore with private buffered per-worker callbacks and a verified unmodified candidate JAR for the remaining engine. The experiment varied the existing aggregate range constant in separately compiled scratch copies. No production source, default or persisted data changed.
 
 For the new evidence, read `trace/demand.csv`, `trace/windows.csv`, `lanes.csv`, `overlap.csv`, `neighbors/retry/summary.json`, `replay/dblp-q68/trials.jsonl`, `range-trials.csv` and `allocation/run-{2,3}.tsv` under `logs/lmdb-cold-order-20261213`. The allocation probe initially assumed insertion order matched IDs. The two successful runs pair each ID with its own label and sort those pairs before timing. The first bounded neighbor probe reached its 512-step limit. The diagnostic retry allowed 4,096 and verified every endpoint. These changes were confined to diagnostics.
@@ -382,3 +412,5 @@ Revision 2026-12-13 17:37Z, Codex. Measured and removed the retained reader adap
 Revision 2026-12-13 17:57Z, Codex. Verified the new executable and initial projection controls. Keep the cursor experiment independent of the M5 measurements.
 
 Revision 2026-12-13 18:32Z, Codex. Shortened the remaining measurements per user feedback. Report only two complete matched rotations and one official run.
+
+Revision 2026-12-13 18:39Z, Codex. Finished verification and review. The measured executable is 8b28a6bed2. Later commits record evidence only.
