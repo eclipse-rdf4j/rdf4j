@@ -16127,6 +16127,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		throw new IOException("ValueStore map remained full after repeated bulk transaction growth");
 	}
 
+	// Raw index streams bypass LmdbStoreFormat.tryInline. A query may trust the integer facets of current IDs.
+	void requireValidBulkObject(long id) throws IOException {
+		if (!format.isLegacy() && !Values.hasValidInlineIntegerRange(id)) {
+			throw new IOException("Invalid inline integer ID " + id + " for LmdbStore format " + format.getVersion());
+		}
+	}
+
 	/**
 	 * Populate every configured RDF-star term index from exact assigned IDs.
 	 */
@@ -16153,6 +16160,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			throw new IOException("RDF-star term index was already appended by this bulk load: " + specification);
 		}
 
+		int objectPosition = specification.indexOf('o');
 		long[] batch = new long[Math.multiplyExact(batchRecords, 4)];
 		long[] tuple = new long[4];
 		long[] previousTuple = new long[4];
@@ -16167,6 +16175,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					exhausted = true;
 					break;
 				}
+				requireValidBulkObject(tuple[objectPosition]);
 				if (hasPreviousTuple) {
 					int comparison = compareUnsignedBulkTuple(previousTuple, tuple);
 					if (comparison > 0) {
@@ -16321,6 +16330,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					exhausted = true;
 					break;
 				}
+				requireValidBulkObject(batch[count][TripleIndex.OBJ_IDX]);
 				count++;
 			}
 			if (count == 0) {

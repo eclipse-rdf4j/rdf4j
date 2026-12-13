@@ -146,7 +146,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "2,missing", "3,6" })
+	@CsvSource({ "2,missing", "3,6", "3,7" })
 	void unreleasedWorkspaceCannotFallBackToAnOlderCanonicalRevision(String schemaVersion, String encodedFormat)
 			throws Exception {
 		Path target = temporaryDirectory.resolve("unsupported-current-revision");

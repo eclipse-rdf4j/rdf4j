@@ -42,15 +42,17 @@ class LmdbCanonicalIriFormatPolicyTest {
 		assertThat(LmdbStoreFormat.fromProperties(new StoreProperties(), config()).getVersion()).isEqualTo(8);
 	}
 
-	@Test
-	void unreleasedFormatSixIsRejectedByFormatResolvers() {
-		assertThatThrownBy(() -> LmdbStoreFormat.fromProperties(new StoreProperties().setVersion("6"), config()))
+	@ParameterizedTest
+	@ValueSource(ints = { 6, 7 })
+	void unsupportedFormatsAreRejectedByFormatResolvers(int version) {
+		StoreProperties properties = new StoreProperties().setVersion(Integer.toString(version));
+		assertThatThrownBy(() -> LmdbStoreFormat.fromProperties(properties, config()))
 				.isInstanceOf(SailException.class)
-				.hasMessageContaining("Unsupported LmdbStore version: 6");
-		assertThatThrownBy(() -> LmdbStoreFormat.forBulkGeneration(6, config()))
+				.hasMessageContaining("Unsupported LmdbStore version: " + version);
+		assertThatThrownBy(() -> LmdbStoreFormat.forBulkGeneration(version, config()))
 				.isInstanceOf(SailException.class);
-		assertThat(LmdbStoreFormat.isSupportedVersion(6)).isFalse();
-		assertThat(LmdbStoreFormat.isSupportedModernVersion(6)).isFalse();
+		assertThat(LmdbStoreFormat.isSupportedVersion(version)).isFalse();
+		assertThat(LmdbStoreFormat.isSupportedModernVersion(version)).isFalse();
 	}
 
 	@ParameterizedTest

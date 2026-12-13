@@ -1198,6 +1198,9 @@ class TripleStore implements Closeable {
 				long predicate = batch[offset + predicatePosition];
 				long object = batch[offset + objectPosition];
 				long context = batch[offset + contextPosition];
+				if (valueStore != null) {
+					valueStore.requireValidBulkObject(object);
+				}
 				keyBuffer.clear();
 				index.toKey(keyBuffer, subject, predicate, object, context);
 				keyBuffer.flip();

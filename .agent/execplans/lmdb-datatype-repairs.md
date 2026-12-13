@@ -41,10 +41,12 @@ Correct shared datatype errors in RDF4J and keep packed LMDB values typed throug
 
 - [x] (2026-12-13 22:20Z) Restore clean compilation of aggregate assertions.
 - [x] (2026-12-13 22:25Z) Verify current import and recovery markers.
-- [ ] [in_progress] Validate pre-encoded bulk numeric object IDs.
-- [ ] Align format reporting and publication evidence.
+- [x] (2026-12-13 22:29Z) Validate pre-encoded bulk numeric object IDs.
+- [ ] [in_progress] Align format reporting and publication evidence.
 
 ## Surprises & Discoveries
+
+Both statement index inputs and both RDF-star index inputs accepted IDs for out-of-range integers. These streams bypass literal admission and the evaluator trusts the format 8 range guarantee.
 
 The initial import marker still named v7 while the reset state carried 8. A foreign marker could authorize removal or be ignored alongside a current marker. javap also confirmed that incrementally compiled tests retained the inlined v7 filename after the constant changed.
 
@@ -79,6 +81,8 @@ The direct cast range check and malformed-operand tests pass. A second review id
 
 ## Decision Log
 
+- 2026-12-13, Codex. Use one primitive range validator for the normal codec and raw bulk objects, selecting biased or ZigZag decoding from the ID. Values.hasValidInlineIntegerRange is public with @InternalUseOnly solely because ValueStore is in the parent package. The format 2 codec is unchanged. The only packCanonicalNumber caller already checks the exact input before packing.
+
 - 2026-12-13, Codex. Derive the incomplete marker from CURRENT_VERSION and refuse any foreign initial import marker before reset. The 6.2.0-M2 tag and cached milestone jar use 7. The supported 6.1.0 release uses 2. No nightly distribution was verified. Do not recover interrupted milestone imports as current ones.
 
 - 2026-12-13, Codex. Read aggregate results through sumValue so the assertions keep the same expected integers for compact and promoted states. A clean reactor build must compile the entire LMDB test tree before selecting individual tests.
@@ -110,6 +114,8 @@ The direct cast range check and malformed-operand tests pass. A second review id
 - 2026-12-13, Codex. Per user direction bump the current version to 8. Reject 7 through the existing version check. Leave the marker and bulk protocols alone. Keep format 2 readable and writable. Use the existing distinction between inline IDs and dictionary IDs, without consuming another bit.
 
 ## Outcomes & Retrospective
+
+Four bulk rejection assertions failed at 222628 and passed at 222723. Extended boundary and workspace checks passed 77 cases at 222803. Adding explicit format 7 resolver and bulk constructor refusals and inline codec coverage passed 149 at 222902, with zero skips. No query-time validation or storage layout was added.
 
 The marker reproducer at 222059 had five failures in ten cases. The same cases passed at 222139. After a stale test bytecode failure at 222204, a clean module install and the same eight-class selection at 222445 passed all 164 cases, including the 6.1.0 process checks. The archived format 7 fixture was rejected before opening storage and all eight copied files had unchanged SHA-256 hashes. See logs/lmdb-format8-audit-20261213/v7-rejection.log and m2-versions.log.
 

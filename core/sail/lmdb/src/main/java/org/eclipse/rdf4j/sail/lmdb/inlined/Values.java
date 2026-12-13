@@ -114,20 +114,29 @@ public class Values {
 		long id = packUnchecked(literal, datatype, orderedNumericIds, zeroFractionDateTimeIds);
 		// A matching lexical round trip does not prove the range of a derived integer. Check the already
 		// encoded primitive so admission never parses the literal twice. Format 2 retains its original IDs.
+		return hasValidInlineIntegerRange(id) ? id : 0L;
+	}
+
+	/** Check the facet encoded by an inline integer tag, including IDs supplied directly by a bulk loader. */
+	@InternalUseOnly
+	public static boolean hasValidInlineIntegerRange(long id) {
 		return switch (ValueIds.getIdType(id)) {
-		case ValueIds.T_UNSIGNEDBYTE -> (ValueIds.getValue(id) & ~0xffL) == 0 ? id : 0L;
-		case ValueIds.T_UNSIGNEDSHORT -> (Integers.decodeZigZag(ValueIds.getValue(id)) & ~0xffffL) == 0 ? id : 0L;
-		case ValueIds.T_UNSIGNEDINT -> (Integers.decodeZigZag(ValueIds.getValue(id)) & ~0xffff_ffffL) == 0 ? id : 0L;
-		case ValueIds.T_POSITIVE_INTEGER, ValueIds.T_ORD_POSITIVE_INTEGER ->
-			signedInteger(id, orderedNumericIds) > 0 ? id : 0L;
-		case ValueIds.T_NEGATIVE_INTEGER, ValueIds.T_ORD_NEGATIVE_INTEGER ->
-			signedInteger(id, orderedNumericIds) < 0 ? id : 0L;
-		case ValueIds.T_NON_NEGATIVE_INTEGER, ValueIds.T_ORD_NON_NEGATIVE_INTEGER ->
-			signedInteger(id, orderedNumericIds) >= 0 ? id : 0L;
-		case ValueIds.T_NON_POSITIVE_INTEGER, ValueIds.T_ORD_NON_POSITIVE_INTEGER ->
-			signedInteger(id, orderedNumericIds) <= 0 ? id : 0L;
-		default -> id;
+		case ValueIds.T_BYTE, ValueIds.T_UNSIGNEDBYTE -> (ValueIds.getValue(id) & ~0xffL) == 0;
+		case ValueIds.T_UNSIGNEDSHORT -> (Integers.decodeZigZag(ValueIds.getValue(id)) & ~0xffffL) == 0;
+		case ValueIds.T_UNSIGNEDINT -> (Integers.decodeZigZag(ValueIds.getValue(id)) & ~0xffff_ffffL) == 0;
+		case ValueIds.T_ORD_BYTE -> inRange(ValueIds.orderedIntegerValue(id), Byte.MIN_VALUE, Byte.MAX_VALUE);
+		case ValueIds.T_SHORT, ValueIds.T_ORD_SHORT -> inRange(signedInteger(id), Short.MIN_VALUE, Short.MAX_VALUE);
+		case ValueIds.T_INT, ValueIds.T_ORD_INT -> inRange(signedInteger(id), Integer.MIN_VALUE, Integer.MAX_VALUE);
+		case ValueIds.T_POSITIVE_INTEGER, ValueIds.T_ORD_POSITIVE_INTEGER -> signedInteger(id) > 0;
+		case ValueIds.T_NEGATIVE_INTEGER, ValueIds.T_ORD_NEGATIVE_INTEGER -> signedInteger(id) < 0;
+		case ValueIds.T_NON_NEGATIVE_INTEGER, ValueIds.T_ORD_NON_NEGATIVE_INTEGER -> signedInteger(id) >= 0;
+		case ValueIds.T_NON_POSITIVE_INTEGER, ValueIds.T_ORD_NON_POSITIVE_INTEGER -> signedInteger(id) <= 0;
+		default -> true;
 		};
+	}
+
+	private static boolean inRange(long value, long min, long max) {
+		return value >= min && value <= max;
 	}
 
 	/**
@@ -184,8 +193,9 @@ public class Values {
 				: Integers.encodeZigZag(number));
 	}
 
-	private static long signedInteger(long id, boolean ordered) {
-		return ordered ? ValueIds.orderedIntegerValue(id) : Integers.decodeZigZag(ValueIds.getValue(id));
+	private static long signedInteger(long id) {
+		return ValueIds.isOrderedInteger(id) ? ValueIds.orderedIntegerValue(id)
+				: Integers.decodeZigZag(ValueIds.getValue(id));
 	}
 
 	private static long packUnchecked(Literal literal, XSD xsdDataType, boolean orderedNumericIds,
