@@ -23,6 +23,10 @@ configuration/admission/occupancy. It does not require JFR. Its count is source-
 discarded by coverage filtering. A statement visited in both directions contributes once to each direction. A seek past
 unvisited records does not count them. Compare rates only within compatible observations.
 
+Configure build progress with the `org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTelemetry` logger. Memory milestones
+use the independent `org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount` logger, including during a build.
+Use `buildId` to correlate the two.
+
 INFO retains coherent cumulative counts even when their publication is stale or its age is unknown. In those cases
 `scanStatementsPerSecond` is `unavailable`; the first fresh endpoint establishes a baseline and only a subsequent
 compatible fresh endpoint supplies a rate. An observed INFO-disabled period breaks the baseline too. This avoids
@@ -150,7 +154,8 @@ producer order.
 
 The derived `countWindowNanos` uses the actual two count-observation endpoints. If an intermediate retained record is
 missing, a compatible cumulative count difference can span the gap; `countWindowSpansMissingInterval` labels that wider
-window. The decoder never interpolates missing samples. Missing/invalid count observations break their baseline; a new
+window. Each endpoint must still be fresh within its own recorded sampling interval, even across a gap.
+The decoder never interpolates missing samples. Missing/invalid count observations break their baseline; a new
 epoch starts a new baseline. Out-of-order observations are retained but do not receive an invented rate. A stale count
 observation or one with unknown observation age has a labelled count difference and no derived rate. A timing-only
 invalid observation does not erase usable count evidence. After a stale or unknown-age observation, the first fresh

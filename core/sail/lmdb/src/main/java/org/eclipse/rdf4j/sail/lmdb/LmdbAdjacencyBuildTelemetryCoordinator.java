@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 	static final long INFO_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
 	private static final Logger LOG = LoggerFactory.getLogger(LmdbAdjacencyBuildTelemetry.class);
+	private static final Logger MEMORY_LOG = LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
 
 	interface Clock {
 		long nanoTime();
@@ -383,6 +384,17 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 		}
 	}
 
+	boolean memoryInfoEnabled() {
+		boolean interrupted = Thread.currentThread().isInterrupted();
+		try {
+			return MEMORY_LOG.isInfoEnabled();
+		} catch (Throwable diagnosticFailure) {
+			return false;
+		} finally {
+			preserveInterrupt(interrupted);
+		}
+	}
+
 	void emit(LmdbAdjacencyBuildSampleEvent event) {
 		boolean interrupted = Thread.currentThread().isInterrupted();
 		try {
@@ -414,6 +426,10 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 		} finally {
 			preserveInterrupt(interrupted);
 		}
+	}
+
+	void memoryInfo(String format, Object... arguments) {
+		deliver(logDelivery, () -> MEMORY_LOG.info(format, arguments));
 	}
 
 	private record InterruptPreservingClock(Clock delegate) implements Clock {

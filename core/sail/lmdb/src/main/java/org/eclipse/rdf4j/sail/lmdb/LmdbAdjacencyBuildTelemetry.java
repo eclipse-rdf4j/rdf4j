@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -75,6 +76,7 @@ final class LmdbAdjacencyBuildTelemetry {
 	private volatile int readersAdmitted = -1;
 	private volatile long adjacencyAccountBytes = -1;
 	private volatile boolean infoEnabled;
+	private volatile boolean memoryInfoEnabled;
 	private long sequence;
 	private Observation previousBuild;
 	private Observation previousInfo;
@@ -107,6 +109,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		}
 		this.lifecycle = new Worker(this, true);
 		this.infoEnabled = coordinator.infoEnabled();
+		this.memoryInfoEnabled = coordinator.memoryInfoEnabled();
 		this.previousInfo = infoEnabled
 				? new Observation(-1, 0, createdNanos, coordinator.clock.epochMillis(), phase, null)
 				: null;
@@ -167,7 +170,7 @@ final class LmdbAdjacencyBuildTelemetry {
 	}
 
 	boolean wantsMilestones() {
-		return coordinator != null && !terminal.get() && infoEnabled;
+		return coordinator != null && !terminal.get() && memoryInfoEnabled;
 	}
 
 	void pinned(long revision) {
@@ -388,6 +391,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		try {
 			Epoch observed = observeSampleGate();
 			infoEnabled = coordinator.infoEnabled();
+			memoryInfoEnabled = coordinator.memoryInfoEnabled();
 			if (!infoEnabled) {
 				previousInfo = null;
 				previousInfoFresh = false;
@@ -435,6 +439,8 @@ final class LmdbAdjacencyBuildTelemetry {
 			if (infoEnabled) {
 				flushPlaneNotices(false);
 				emitInfo(observed);
+			}
+			if (memoryMilestone.get() != null) {
 				flushMemoryMilestone();
 			}
 		} catch (Throwable diagnosticFailure) {
@@ -484,8 +490,9 @@ final class LmdbAdjacencyBuildTelemetry {
 		Observation before = previousInfo;
 		boolean beforeFresh = previousInfoFresh;
 		long interval = before != null && current.nanos > before.nanos ? current.nanos - before.nanos : -1;
+		long countAge = current.countAge();
 		boolean fresh = current.countsValid && !current.unknownCountAge
-				&& (interval > 0 ? current.countAge < interval : current.countAge == 0);
+				&& (interval > 0 ? countAge < interval : countAge == 0);
 		// A coherent cumulative count remains useful even when too old to seed an interval rate.
 		previousInfo = current.countsValid ? current : null;
 		previousInfoFresh = fresh;
@@ -553,7 +560,7 @@ final class LmdbAdjacencyBuildTelemetry {
 
 	private void flushMemoryMilestone() {
 		MemoryMilestone pending = memoryMilestone.getAndSet(null);
-		if (pending != null && coordinator.infoEnabled()) {
+		if (pending != null && coordinator.memoryInfoEnabled()) {
 			LmdbAdjacencyMemoryAccount.MemoryKind[] kinds = LmdbAdjacencyMemoryAccount.MemoryKind.values();
 			String kind = pending.kind >= 0 && pending.kind < kinds.length ? kinds[pending.kind].name() : "UNKNOWN";
 			StringJoiner categories = new StringJoiner(", ", "{", "}");
@@ -562,7 +569,7 @@ final class LmdbAdjacencyBuildTelemetry {
 					categories.add(kinds[index].name() + '=' + pending.byKind[index]);
 				}
 			}
-			coordinator.info("In-memory adjacency structures memory milestone reached: repository={}, "
+			coordinator.memoryInfo("In-memory adjacency structures memory milestone reached: repository={}, "
 					+ "usedBytes={} ({} MiB), maxBytes={} ({} MiB), kind={}, allocationBytes={}, byKind={}, buildId={}",
 					repository, pending.used, pending.used / (1024 * 1024), pending.maximum,
 					pending.maximum / (1024 * 1024), kind, pending.allocation, categories.toString(), buildId);
@@ -584,19 +591,39 @@ final class LmdbAdjacencyBuildTelemetry {
 	}
 
 	private Observation observe(int plane, Epoch observed) {
-		Observation result = capture(plane, observed.number, coordinator.clock.nanoTime(),
-				coordinator.clock.epochMillis());
+		// Once the plane is sealed, its counts and timings describe the closing boundary even if copying
+		// a different plane's worker state takes longer. Terminal fallback also has no reliable live interval.
+		boolean closingPlane = plane >= 0 && (planes[plane].allRangesEnded() || terminal.get());
+		Observation result = capture(plane, observed.number,
+				closingPlane ? coordinator.clock.nanoTime() : UNOBSERVED, -1);
 		Worker[] current = workers;
+		WorkerSnapshot[] snapshots = new WorkerSnapshot[current.length + (plane < 0 ? 1 : 0)];
 		result.timeVersions = new long[current.length + 1];
-		for (int index = 0; index < current.length; index++) {
-			WorkerSnapshot snapshot = current[index].snapshot(observed);
-			result.timeVersions[index] = snapshot == null ? -1 : snapshot.timeVersion;
-			addWorker(result, snapshot, false);
+		int lastSnapshot = -1;
+		for (int index = 0; index < snapshots.length; index++) {
+			Worker worker = index < current.length ? current[index] : lifecycle;
+			WorkerSnapshot snapshot = worker.snapshot(observed);
+			snapshots[index] = snapshot;
+			if (!closingPlane && snapshot != null
+					&& (result.nanos == UNOBSERVED || snapshot.nanos - result.nanos >= 0)) {
+				result.nanos = snapshot.nanos;
+				lastSnapshot = index;
+			}
 		}
-		if (plane < 0) {
-			WorkerSnapshot snapshot = lifecycle.snapshot(observed);
-			result.timeVersions[current.length] = snapshot == null ? -1 : snapshot.timeVersion;
-			addWorker(result, snapshot, true);
+		for (int index = 0; index < snapshots.length; index++) {
+			boolean lifecycleSlot = index == current.length;
+			WorkerSnapshot snapshot = snapshots[index];
+			result.timeVersions[index] = snapshot == null ? -1 : snapshot.timeVersion;
+			if (!closingPlane && snapshot != null && index != lastSnapshot) {
+				Worker worker = lifecycleSlot ? lifecycle : current[index];
+				if (!worker.alignSnapshot(snapshot, result.nanos)) {
+					// Individually coherent counts remain useful. Live state and intervals require each
+					// affected slot to be valid at the common endpoint.
+					result.timingValid = false;
+					result.unknownCountAge |= !lifecycleSlot;
+				}
+			}
+			addWorker(result, snapshot, lifecycleSlot);
 		}
 		for (int index = 0; index < PLANES; index++) {
 			if (plane < 0 || index == plane) {
@@ -606,6 +633,7 @@ final class LmdbAdjacencyBuildTelemetry {
 				result.furthest = Math.max(result.furthest, state.furthest.get());
 			}
 		}
+		alignWallTime(result);
 		if (incompleteTerminal) {
 			result.countsValid = false;
 			result.timingValid = false;
@@ -631,6 +659,31 @@ final class LmdbAdjacencyBuildTelemetry {
 			result.order = planes[plane].order();
 		}
 		return result;
+	}
+
+	private void alignWallTime(Observation result) {
+		long before = coordinator.clock.nanoTime();
+		long wall = coordinator.clock.epochMillis();
+		long after = coordinator.clock.nanoTime();
+		long resolution = TimeUnit.MILLISECONDS.toNanos(1);
+		// Retry once when the paired reads span the wall time's resolution. Keep the narrower bracket
+		// and omit wall time if neither read can place it at that resolution.
+		if (after - before >= resolution) {
+			long laterWall = coordinator.clock.epochMillis();
+			long laterNanos = coordinator.clock.nanoTime();
+			if (laterNanos - after < after - before) {
+				before = after;
+				wall = laterWall;
+				after = laterNanos;
+			}
+		}
+		long anchor = before + (after - before) / 2;
+		if (result.nanos == UNOBSERVED) {
+			result.nanos = anchor;
+		}
+		if (after - before < resolution && wall != -1) {
+			result.millis = wall - TimeUnit.NANOSECONDS.toMillis(anchor - result.nanos);
+		}
 	}
 
 	private static void addWorker(Observation result, WorkerSnapshot snapshot, boolean lifecycle) {
@@ -682,10 +735,12 @@ final class LmdbAdjacencyBuildTelemetry {
 			result.active++;
 		}
 		if (snapshot.range >= 0) {
-			if (snapshot.progressNanos != UNOBSERVED) {
-				result.countAge = Math.max(result.countAge, Math.max(0, snapshot.nanos - snapshot.progressNanos));
-			} else {
+			long progressNanos = snapshot.progressNanos;
+			if (progressNanos == UNOBSERVED) {
 				result.unknownCountAge = true;
+			} else if (result.oldestProgressNanos == UNOBSERVED
+					|| progressNanos - result.oldestProgressNanos < 0) {
+				result.oldestProgressNanos = progressNanos;
 			}
 		}
 		if (lifecycle && result.oldest < 0 && snapshot.operation != null) {
@@ -717,7 +772,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		event.observationEpochMillis = current.millis;
 		event.scannedStatements = current.count;
 		event.countsValid = current.countsValid;
-		event.countsObservationAgeNanos = current.countsValid && !current.unknownCountAge ? current.countAge : -1;
+		event.countsObservationAgeNanos = current.countsValid && !current.unknownCountAge ? current.countAge() : -1;
 		event.claimedRanges = current.claimed;
 		event.completedRanges = current.completed;
 		event.readersConfigured = readersConfigured;
@@ -810,8 +865,8 @@ final class LmdbAdjacencyBuildTelemetry {
 	private static final class Observation {
 		private final int plane;
 		private final long epoch;
-		private final long nanos;
-		private final long millis;
+		private long nanos;
+		private long millis;
 		private final String phase;
 		private final String detail;
 		private String order;
@@ -824,7 +879,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		private long accountBytes = -1;
 		private long count;
 		private boolean countsValid = true;
-		private long countAge;
+		private long oldestProgressNanos = UNOBSERVED;
 		private boolean unknownCountAge;
 		private long claimed;
 		private long completed;
@@ -853,6 +908,10 @@ final class LmdbAdjacencyBuildTelemetry {
 			this.millis = millis;
 			this.phase = phase;
 			this.detail = detail;
+		}
+
+		private long countAge() {
+			return oldestProgressNanos == UNOBSERVED ? 0 : Math.max(0, nanos - oldestProgressNanos);
 		}
 	}
 
@@ -891,13 +950,17 @@ final class LmdbAdjacencyBuildTelemetry {
 				Epoch epoch = owner.observeSampleGate();
 				boolean timed = epoch.enabled || owner.coordinator.slowEnabled();
 				long now = timed ? clockTime() : UNOBSERVED;
-				long millis = epoch.enabled ? wallTime() : -1;
 				Plane state = owner.planes[plane];
 				state.index(order);
 				if (state.claimed.getAndIncrement() == 0) {
 					try {
 						if (epoch.enabled && now != UNOBSERVED) {
-							Observation initial = owner.capture(plane, epoch.number, now, millis);
+							Observation initial = owner.capture(plane, epoch.number, now, -1);
+							try {
+								owner.alignWallTime(initial);
+							} catch (Throwable diagnosticFailure) {
+								// The initial visit count and monotonic baseline do not require wall time.
+							}
 							initial.order = state.order();
 							initial.timeVersions = new long[owner.workers.length + 1];
 							for (int index = 0; index < owner.workers.length; index++) {
@@ -1030,7 +1093,8 @@ final class LmdbAdjacencyBuildTelemetry {
 							// All ranges are terminal. Counts are exact even if another plane contends.
 							end.count = state.closedVisits.get();
 							end.countsValid = !owner.incompleteTerminal;
-							end.countAge = 0;
+							end.oldestProgressNanos = UNOBSERVED;
+							end.unknownCountAge = false;
 							state.end = end;
 						}
 					} finally {
@@ -1072,14 +1136,6 @@ final class LmdbAdjacencyBuildTelemetry {
 				return owner.coordinator.clock.nanoTime();
 			} catch (Throwable diagnosticFailure) {
 				return UNOBSERVED;
-			}
-		}
-
-		private long wallTime() {
-			try {
-				return owner.coordinator.clock.epochMillis();
-			} catch (Throwable diagnosticFailure) {
-				return -1;
 			}
 		}
 
@@ -1160,6 +1216,7 @@ final class LmdbAdjacencyBuildTelemetry {
 				if (sequence != before) {
 					continue;
 				}
+				snapshot.sequence = before;
 				if (observedTimeEpoch > epoch.number) {
 					snapshot.timingValid = false;
 					return snapshot;
@@ -1170,8 +1227,9 @@ final class LmdbAdjacencyBuildTelemetry {
 							: Math.max(epoch.startedNanos, snapshot.stateStarted);
 				}
 				if (epoch.enabled && snapshot.operation != null && observedResidence != UNOBSERVED) {
-					snapshot.times[(snapshot.plane < 0 ? LIFECYCLE_PLANE : snapshot.plane) * BUCKETS
-							+ bucket(snapshot.operation)] += Math.max(0, snapshot.nanos - observedResidence);
+					snapshot.openBucket = (snapshot.plane < 0 ? LIFECYCLE_PLANE : snapshot.plane) * BUCKETS
+							+ bucket(snapshot.operation);
+					snapshot.times[snapshot.openBucket] += Math.max(0, snapshot.nanos - observedResidence);
 				}
 				snapshot.coverage = snapshot.stateStarted < epoch.startedNanos
 						|| snapshot.range >= 0 && snapshot.rangeStarted < epoch.startedNanos
@@ -1180,6 +1238,19 @@ final class LmdbAdjacencyBuildTelemetry {
 				return snapshot;
 			}
 			return null;
+		}
+
+		private boolean alignSnapshot(WorkerSnapshot snapshot, long nanos) {
+			// The observer has already measured the common endpoint. A matching sequence now proves the
+			// tuple remained valid up to that endpoint. Do not extend a tuple whose worker has moved on.
+			if (sequence != snapshot.sequence) {
+				return false;
+			}
+			if (snapshot.openBucket >= 0) {
+				snapshot.times[snapshot.openBucket] += nanos - snapshot.nanos;
+			}
+			snapshot.nanos = nanos;
+			return true;
 		}
 	}
 
@@ -1198,7 +1269,9 @@ final class LmdbAdjacencyBuildTelemetry {
 	private static final class WorkerSnapshot {
 		private boolean readerActive;
 		private boolean timingValid = true;
+		private long sequence;
 		private long timeVersion;
+		private int openBucket = -1;
 		private int plane;
 		private long range;
 		private String operation;

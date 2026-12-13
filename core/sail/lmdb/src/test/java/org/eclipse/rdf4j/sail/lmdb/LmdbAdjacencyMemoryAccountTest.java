@@ -24,6 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
 import ch.qos.logback.classic.Level;
@@ -324,6 +326,56 @@ class LmdbAdjacencyMemoryAccountTest {
 		} finally {
 			logger.detachAppender(appender);
 			logger.setLevel(previousLevel);
+			appender.stop();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void attachedBuildMilestonesFollowTheMemoryAccountLogger(boolean memoryInfo) {
+		long interval = 128L << 20;
+		Logger accountLogger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
+		Logger buildLogger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyBuildTelemetry.class);
+		Level previousAccountLevel = accountLogger.getLevel();
+		Level previousBuildLevel = buildLogger.getLevel();
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		accountLogger.setLevel(memoryInfo ? Level.INFO : Level.WARN);
+		buildLogger.setLevel(memoryInfo ? Level.WARN : Level.INFO);
+		accountLogger.addAppender(appender);
+		buildLogger.addAppender(appender);
+		try {
+			LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(interval * 2, "milestone-category");
+			LmdbAdjacencyBuildTelemetry build = LmdbAdjacencyBuildTelemetry.start(account.repositoryId(), 1);
+			try {
+				assertThat(build).isNotSameAs(LmdbAdjacencyBuildTelemetry.NONE);
+				account.observeBuild(build);
+				account.beginProgressLogging();
+				try (Charge charge = account.tryCharge(MemoryKind.BASE, interval)) {
+					assertThat(charge).isNotNull();
+					build.terminal("PUBLISHED", null);
+					awaitLogs();
+					var milestones = appender.list.stream()
+							.filter(event -> event.getFormattedMessage().contains("memory milestone"))
+							.toList();
+					if (memoryInfo) {
+						assertThat(milestones).singleElement().satisfies(event -> {
+							assertThat(event.getLoggerName()).isEqualTo(accountLogger.getName());
+							assertThat(event.getFormattedMessage()).contains("buildId=" + build.id());
+						});
+					} else {
+						assertThat(milestones).isEmpty();
+					}
+				}
+			} finally {
+				build.terminal("CANCELLED", "TEST_CLEANUP");
+				account.endBuildObservation(build);
+			}
+		} finally {
+			accountLogger.detachAppender(appender);
+			buildLogger.detachAppender(appender);
+			accountLogger.setLevel(previousAccountLevel);
+			buildLogger.setLevel(previousBuildLevel);
 			appender.stop();
 		}
 	}

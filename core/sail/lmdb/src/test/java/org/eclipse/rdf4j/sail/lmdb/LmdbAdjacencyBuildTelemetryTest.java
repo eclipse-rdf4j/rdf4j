@@ -545,8 +545,8 @@ class LmdbAdjacencyBuildTelemetryTest {
 						.isEqualTo(-1);
 				assertThat(invalid.oldestRangeOrdinal).isEqualTo(-1);
 				assertThat(f.clock.hookCalls)
-						.as("one observation timestamp, three bounded retries, one coherent sibling")
-						.isEqualTo(5);
+						.as("three bounded retries, one coherent sibling, and two reads bracketing wall time")
+						.isEqualTo(6);
 				f.clock.duringRead = null;
 				f.advance(1);
 				f.runtime.tick();

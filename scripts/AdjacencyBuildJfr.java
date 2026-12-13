@@ -270,8 +270,10 @@ public final class AdjacencyBuildJfr {
 			} else {
 				long interval = previous == null || current.baseline || current.nonInterval ? current.interval
 						: current.observed - previous.observed;
-				boolean stale = interval >= 0 && current.age >= interval;
-				boolean fresh = current.age >= 0 && (interval >= 0 ? !stale : current.age == 0);
+				// A missing event can widen the count window, but cannot make a stale publication fresh.
+				long freshnessInterval = Math.min(interval, current.interval);
+				boolean stale = freshnessInterval >= 0 && current.age >= freshnessInterval;
+				boolean fresh = current.age >= 0 && (freshnessInterval >= 0 ? !stale : current.age == 0);
 				if (current.nonInterval) {
 					window = CountWindow.empty("NON_INTERVAL");
 				} else if (previous == null || current.baseline) {

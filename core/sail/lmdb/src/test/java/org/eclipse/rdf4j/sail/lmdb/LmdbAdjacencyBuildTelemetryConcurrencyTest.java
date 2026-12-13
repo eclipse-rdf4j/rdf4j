@@ -22,8 +22,145 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class LmdbAdjacencyBuildTelemetryConcurrencyTest {
+
+	@ParameterizedTest
+	@EnumSource(value = ReadPoint.class, names = { "WALL_START", "WALL" })
+	void pausedSamplingKeepsSingleReaderCountsAndResidenceAlignedWithObservationTime(ReadPoint point) throws Exception {
+		long second = TimeUnit.SECONDS.toNanos(1);
+		try (Fixture f = new Fixture(); var executor = Executors.newSingleThreadExecutor()) {
+			var worker = f.build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				f.clock.now += 10 * second;
+				worker.visits(8_192);
+				f.runtime.tick();
+
+				f.clock.now += second;
+				ReadPause pause = f.clock.pause(point);
+				var sampling = executor.submit(() -> {
+					pause.target = Thread.currentThread();
+					f.runtime.tick();
+				});
+				try {
+					assertThat(pause.entered.await(10, TimeUnit.SECONDS)).isTrue();
+					f.clock.now += 3 * second;
+					worker.visits(24_576);
+				} finally {
+					pause.released.countDown();
+					sampling.get(10, TimeUnit.SECONDS);
+				}
+
+				f.clock.now += second;
+				worker.visits(8_192);
+				f.runtime.tick();
+			}
+			worker.finished(true);
+
+			var intervals = f.samples.stream()
+					.filter(event -> event.plane == 0 && "PLANE_INTERVAL".equals(event.sampleKind))
+					.toList();
+			assertThat(intervals).hasSize(3);
+			var first = intervals.getFirst();
+			assertThat(first.buildElapsedNanos).isEqualTo(10 * second);
+			assertThat(first.scannedStatements).isEqualTo(8_192);
+			assertThat(intervals).allSatisfy(sample -> {
+				assertThat(sample.countsValid).isTrue();
+				assertThat(sample.readersActive).isOne();
+				assertThat(sample.timingCoverage).isEqualTo("FULL");
+				assertThat(sample.scanBuildWorkerNanos).isEqualTo(sample.intervalNanos);
+				assertThat(sample.oldestRangeAgeNanos).isEqualTo(sample.buildElapsedNanos);
+				assertThat(sample.observationEpochMillis - first.observationEpochMillis)
+						.isEqualTo(TimeUnit.NANOSECONDS.toMillis(sample.buildElapsedNanos - first.buildElapsedNanos));
+			});
+			assertThat(intervals.get(1)).satisfiesAnyOf(sample -> {
+				assertThat(sample.buildElapsedNanos).isEqualTo(11 * second);
+				assertThat(sample.scannedStatements).isEqualTo(8_192);
+			}, sample -> {
+				assertThat(sample.buildElapsedNanos).isEqualTo(14 * second);
+				assertThat(sample.scannedStatements).isEqualTo(32_768);
+			});
+			assertThat(intervals.getLast().buildElapsedNanos).isEqualTo(15 * second);
+			assertThat(intervals.getLast().scannedStatements).isEqualTo(40_960);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, 3", "true, 3", "true, 0" })
+	void alignsMultipleReadersOnlyWhileTheirAcquiredStatesRemainValid(boolean handoff, int pauseSeconds)
+			throws Exception {
+		long second = TimeUnit.SECONDS.toNanos(1);
+		try (Fixture f = new Fixture(2); var executor = Executors.newSingleThreadExecutor()) {
+			var earlierReader = f.build.worker(0);
+			var laterReader = f.build.worker(1);
+			earlierReader.claim(0, 0, "spoc");
+			var earlierScan = earlierReader.operation("SCAN_BUILD");
+			LmdbAdjacencyBuildTelemetry.Scope laterScan = null;
+			try (earlierScan) {
+				if (!handoff) {
+					laterReader.claim(0, 1, "spoc");
+					laterScan = laterReader.operation("SCAN_BUILD");
+				}
+				f.clock.now += 10 * second;
+				earlierReader.visits(128);
+				laterReader.visits(128);
+				f.runtime.tick();
+
+				f.clock.now += second;
+				ReadPause pause = f.clock.pause(ReadPoint.MONOTONIC, 2);
+				var sampling = executor.submit(() -> {
+					pause.target = Thread.currentThread();
+					f.runtime.tick();
+				});
+				try {
+					assertThat(pause.entered.await(10, TimeUnit.SECONDS)).isTrue();
+					f.clock.now += pauseSeconds * second;
+					if (handoff) {
+						earlierReader.visits(128);
+						earlierScan.close();
+						earlierReader.finished(true);
+						laterReader.claim(0, 1, "spoc");
+						laterScan = laterReader.operation("SCAN_BUILD");
+						laterReader.visits(128);
+					}
+				} finally {
+					pause.released.countDown();
+					sampling.get(10, TimeUnit.SECONDS);
+				}
+
+				var skewed = f.lastInterval();
+				long interval = (1 + pauseSeconds) * second;
+				assertThat(skewed.buildElapsedNanos).isEqualTo(10 * second + interval);
+				assertThat(skewed.intervalNanos).isEqualTo(interval);
+				assertThat(skewed.readersActive).isEqualTo(handoff ? -1 : 2);
+				assertThat(skewed.lowestUnfinishedRangeOrdinal).isEqualTo(handoff ? -1 : 0);
+				assertThat(skewed.timingCoverage).isEqualTo(handoff ? "UNAVAILABLE" : "FULL");
+				assertThat(skewed.countsValid).isTrue();
+				assertThat(skewed.scannedStatements).isEqualTo(256);
+				assertThat(skewed.countsObservationAgeNanos).isEqualTo(handoff ? -1 : interval);
+				assertThat(skewed.scanBuildWorkerNanos).isEqualTo(handoff ? -1 : 2 * interval);
+
+				f.clock.now += second;
+				earlierReader.visits(128);
+				laterReader.visits(128);
+				f.runtime.tick();
+				assertThat(f.lastInterval().scanBuildWorkerNanos).isEqualTo(handoff ? -1 : 2 * second);
+				f.clock.now += second;
+				f.runtime.tick();
+				assertThat(f.lastInterval().scanBuildWorkerNanos).isEqualTo(handoff ? second : 2 * second);
+			} finally {
+				if (laterScan != null) {
+					laterScan.close();
+				}
+			}
+			earlierReader.finished(true);
+			laterReader.finished(true);
+		}
+	}
 
 	@Test
 	void finalObservationCapturedBeforeAPeriodicTickKeepsItsClosingInterval() throws Exception {
@@ -85,6 +222,7 @@ class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 
 	private enum ReadPoint {
 		MONOTONIC,
+		WALL_START,
 		WALL
 	}
 
@@ -92,14 +230,16 @@ class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 		private final ReadPoint point;
 		private final CountDownLatch entered = new CountDownLatch(1);
 		private final CountDownLatch released = new CountDownLatch(1);
+		private int readsUntilPause;
 		private volatile Thread target;
 
-		private ReadPause(ReadPoint point) {
+		private ReadPause(ReadPoint point, int readsUntilPause) {
 			this.point = point;
+			this.readsUntilPause = readsUntilPause;
 		}
 
 		private void await(ReadPoint current) {
-			if (current == point && Thread.currentThread() == target) {
+			if (current == point && Thread.currentThread() == target && --readsUntilPause == 0) {
 				target = null;
 				entered.countDown();
 				try {
@@ -119,7 +259,11 @@ class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 		private volatile ReadPause pause;
 
 		private ReadPause pause(ReadPoint point) {
-			ReadPause created = new ReadPause(point);
+			return pause(point, 1);
+		}
+
+		private ReadPause pause(ReadPoint point, int readsUntilPause) {
+			ReadPause created = new ReadPause(point, readsUntilPause);
 			pause = created;
 			return created;
 		}
@@ -135,8 +279,11 @@ class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 
 		@Override
 		public long epochMillis() {
-			long observed = 1_800_000_000_000L + now / 1_000_000;
 			ReadPause current = pause;
+			if (current != null) {
+				current.await(ReadPoint.WALL_START);
+			}
+			long observed = 1_800_000_000_000L + now / 1_000_000;
 			if (current != null) {
 				current.await(ReadPoint.WALL);
 			}
@@ -182,12 +329,24 @@ class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 					public void info(String format, Object... arguments) {
 					}
 				}, enabled -> LmdbAdjacencyBuildPressureSampler.References.NONE, false);
-		private final LmdbAdjacencyBuildTelemetry build = runtime.start("completion-race", 1);
+		private final LmdbAdjacencyBuildTelemetry build;
 
 		private Fixture() {
-			build.admitted(1);
-			build.plannedRanges(new int[] { 1, 0, 0, 0 });
+			this(1);
+		}
+
+		private Fixture(int readers) {
+			build = runtime.start("completion-race", readers);
+			build.admitted(readers);
+			build.plannedRanges(new int[] { readers, 0, 0, 0 });
 			build.phase("SCANNING", null);
+		}
+
+		private LmdbAdjacencyBuildSampleEvent lastInterval() {
+			return samples.stream()
+					.filter(event -> event.plane == 0 && "PLANE_INTERVAL".equals(event.sampleKind))
+					.toList()
+					.getLast();
 		}
 
 		private void assertOrderedClosingInterval() {

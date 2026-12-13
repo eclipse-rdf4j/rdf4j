@@ -197,6 +197,19 @@ public class AdjacencyBuildJfrFixture {
                 end.intervalNanos = build == 26 ? 50 : -1;
                 end.commit();
             }
+            // Sequence 2 is absent. Observation 3 still has its original one-second sampling interval.
+            for (long build : new long[] {27, 28, 29}) {
+                sample(build, 1, 1, 0, 0, "PLANE_BASELINE").commit();
+                Sample retained = sample(build, 1, 3, 2_000_000_000L, 100, "PLANE_INTERVAL");
+                retained.countsObservationAgeNanos = switch ((int) build) {
+                    case 27 -> 1_500_000_000L;
+                    case 28 -> 1_000_000_000L;
+                    default -> 999_999_999L;
+                };
+                retained.commit();
+                sample(build, 1, 4, 3_000_000_000L, 300, "PLANE_INTERVAL").commit();
+                sample(build, 1, 5, 4_000_000_000L, 400, "PLANE_END").commit();
+            }
             Slow slow = new Slow();
             slow.begin();
             slow.end();
@@ -428,6 +441,21 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
 
     def test_unknown_age_first_retained_observation_cannot_supply_a_rate_baseline(self):
         self.assert_fresh_count_recovery(22)
+
+    def test_missing_sample_does_not_extend_count_freshness(self):
+        for build in (27, 28):
+            with self.subTest(build=build):
+                retained = self.rows("plane-samples", build)[1]
+                self.assertEqual(retained["countState"], "STALE_COUNTS")
+                self.assertEqual(retained["countWindowSpansMissingInterval"], "true")
+                self.assertEqual(retained["countWindowNanos"], "2000000000")
+                self.assertEqual(retained["scannedStatementsDelta"], "100")
+                self.assertEqual(retained["scanStatementsPerSecond"], "")
+                self.assert_fresh_count_recovery(build)
+        fresh = self.rows("plane-samples", 29)[1]
+        self.assertEqual(fresh["countState"], "VALID")
+        self.assertEqual(fresh["countWindowSpansMissingInterval"], "true")
+        self.assertEqual(float(fresh["scanStatementsPerSecond"]), 50.0)
 
     def test_slow_spans_preserve_inclusive_semantics_and_unknown_epoch(self):
         slow = self.tables["slow-work"][0]
