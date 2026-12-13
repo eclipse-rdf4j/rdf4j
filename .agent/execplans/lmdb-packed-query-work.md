@@ -28,8 +28,14 @@ Repeated EXISTS checks should reuse published state without making unrelated wor
 - [x] (2026-12-13 15:06Z) Assess repeatability with request counters.
 - [x] (2026-12-13 15:14Z) Check string aggregate order effects.
 - [x] (2026-12-13 15:14Z) Review results and publish evidence.
+- [x] (2026-12-13 15:44Z) Recheck four increases in suite order.
+- [x] (2026-12-13 15:59Z) Compare recorded and prepared dictionary pages.
+- [x] (2026-12-13 16:05Z) Trace projection and resolution across kernels.
+- [x] (2026-12-13 16:09Z) Review the controlled timing evidence.
 
 ## Surprises & Discoveries
+
+Q77's calculation of integer values 0 and 1 repeatedly reaches the shared snapshot transaction monitor. Disabling the computed-value cache moves that contention from ValueStore.valueLookupScope to ValueStore.getId. Q68 uses the short ASCII matcher on both execution paths. Q58 can be slower with almost no reads when less parallel CPU time is available. Q83 still has a substantial cost on fully resident data.
 
 Q77 and Q78 traded places across repeated pairs. Recompilation followed the first integer-cast aggregate and the first suffix match. The first aggregate was sometimes faster. The slowest suffix call overlapped 1.736 s of JVM safepoints.
 
@@ -58,6 +64,8 @@ The serial factorized plan charged for zero predicate dispatches on a 128-row pr
 The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic serial plan versus 1.428 s with packed parallel execution. At the default 15-worker limit, Q39 spent 66% of sampled query CPU in nativeState. Q47 allocated 19.3 GB per invocation with bulk reads, 1.76 GB without them. These costs also exist on clean main.
 
 ## Decision Log
+
+2026-12-13, Codex. Keep the diagnostic cache change local to one process. It shifts locking and increases sampled allocation. The next optimization to test is a typed aggregate input for proven Boolean-to-integer casts. Preserve errors, multiplicities, numeric semantics, source identity, grouping and function overrides. Keep materialization for values used elsewhere. Do not apply a general SUM-to-COUNT rewrite.
 
 2026-12-13, Codex. Retain the observed Q77 and Q83 increases as open timing differences. Reversing the predicates and measuring the same exports warm failed to isolate a stable predicate or execution regression. Avoid changing unrelated operators on that evidence.
 
@@ -90,6 +98,29 @@ The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic se
 2026-12-13, Codex. Keep the general worker margin and memory limits. Target the work that is priced and executed. Avoid special cases for the benchmark and keep the original probes and generic comparison semantics. Use the previous matched trials as baselines so only changed builds need new timings.
 
 ## Outcomes & Retrospective
+
+### Follow-up on the four timings
+
+The additional full SPARQLoscope run took 68.857 s on the same a3f4aa5492 binary. It matched 100 responses by hash and five by equivalence. The other 230 checks were separate warm controls, profiles and paired experiments. Six JVMs ran sequentially on separate APFS clones. No older binary was rerun. Across the archived run and four current suite runs the four queries kept the same candidate counts, prices, routes and adjacency counts. The single older observation lacks request-level CPU, I/O and pause counters. The following results explain current costs. They cannot identify the commit responsible for each historical difference.
+
+| Query | Prior run | Earlier three-run median | Additional run | Warm median of four |
+| --- | ---: | ---: | ---: | ---: |
+| Q83 | 6.401 s | 7.232 s | 6.930 s | 6.904 s |
+| Q77 | 2.165 s | 2.576 s | 2.685 s | 2.743 s |
+| Q58 | 3.306 s | 3.545 s | 3.303 s | 4.200 s |
+| Q68 | 3.546 s | 3.742 s | 4.057 s | 0.454 s |
+
+Q77 returned integer 72 in both compiled parallel controls. The cast and sum took 2.369 s at the median against 0.497 s for a filtered count in three interleaved sweeps. Each cast sends 0 or 1 through computed-term resolution and numeric aggregation. Both interpreted and generated workers contend for the shared dictionary transaction while checking scope before a possible cache hit. Disabling the cache moved waits to direct lookups and raised estimated median allocation from 4.11 to 5.60 GB per compiled request. Wait counts overlap across workers. The older implementation has the same locking code.
+
+Q68 used the short ASCII matcher in both parallel kernels. Holding the interpreted route constant, preparing dictionary pages reduced process reads from 6.373 GB to 144 MB and request time from 4.282 to 0.992 s. Preparation itself took 3.389 s. This shifts the cost and leaves the cold 400 ms target open.
+
+Q58 returned to within 3 ms of the older run. Decoding candidates dominates the warm comparison profile. Three requests used 43.3 to 43.9 CPU seconds while elapsed time ranged from 4.225 to 6.594 s. Any comparison shortcut must preserve RDF semantics and Java UTF-16 ordering.
+
+Q83 matched all 1,466,179,364 bytes by hash. Projection and JSON writing run on the request thread for this export. Automatic parallel JSON encoding requires literal samples. Two warm downloads took 6.971 and 8.478 s with zero page-ins and CPU times within 0.105 s. The available measurements cannot distinguish descheduling from output backpressure.
+
+The local report and diagnostic archive are in logs/lmdb-regressions-20261213. The tables attempts.csv, controls.csv, residency.csv and cache-profile.csv separate route selection, repeated requests, page preparation and monitor observations. The investigation changes no production behavior or defaults.
+
+### Previous implementation review
 
 The completed review covered state publication and close, worker rebinding, correlation and graph restrictions, memory refusal, and the cost of terminal groups and uncached probes. The source and binary check succeeded on a3f4aa5492. Only this plan changed after the final measurements. The local witness/report.html, witness/http-comparison.csv and witness/dblp-iteration.zip capture the results. All 151 file checksums, the archive integrity check and the report row counts passed. The supplied JSON matches the archived input by SHA-256. No older build was rerun in this iteration.
 
@@ -237,3 +268,5 @@ Revision 2026-12-13 14:05Z. Reproduced and corrected the regression in star join
 Revision 2026-12-13 14:39Z. Traced the Q37 plan and the Q39 control on the measured JAR. Corrected witness recognition and pricing, then verified the related kernels, groups and worker ownership.
 
 Revision 2026-12-13 15:14Z. Added the verified direct comparison, three complete HTTP runs, the order reversal and the limits on timing attribution. Reviewed the final changes and retained the evidence bundle outside Git.
+
+Revision 2026-12-13 16:09Z. Verified four reported timing increases against the archived run. Added separate measurements for page residency, aggregate inputs, shared transaction waits and export variance.
