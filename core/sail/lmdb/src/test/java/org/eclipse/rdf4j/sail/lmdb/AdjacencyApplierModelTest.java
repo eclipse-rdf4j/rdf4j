@@ -196,6 +196,7 @@ class AdjacencyApplierModelTest {
 				ModelPending firstKeys = (ModelPending) view.pending().get(0);
 				ModelPending lastKeys = (ModelPending) view.pending().get(1);
 				assertEquals(new PendingSubjects(revision, Set.of(cancelled.subject())), lastKeys.keys());
+				int wakeups;
 				try (AdjacencyAcquisition<ModelBase, ModelOverlays> overlapping = harness.applier
 						.acquire(firstRevision)) {
 					Harness.LiveView capturedOverlap = harness.capture(overlapping, firstRevision);
@@ -208,8 +209,10 @@ class AdjacencyApplierModelTest {
 					assertEquals(1, lastKeys.lifetime.refs);
 					harness.checkView(capturedOverlap);
 					harness.checkView(captured);
+					wakeups = harness.scheduler.wakeups();
 				}
 				assertEquals(1, firstKeys.lifetime.refs);
+				assertEquals(wakeups, harness.scheduler.wakeups(), "no rebuild is waiting for memory");
 				harness.checkView(captured);
 			}
 		}
@@ -239,6 +242,37 @@ class AdjacencyApplierModelTest {
 				assertEquals(revision + 1, view.state().appliedRevision());
 				assertTrue(view.pending().isEmpty());
 				harness.capture(view, revision);
+			}
+		}
+	}
+
+	@Test
+	void discardingPartiallyCapturedKeysWakesAWaitingRebuild() {
+		try (Harness harness = new Harness(3, false)) {
+			harness.settle();
+			try (var old = harness.applier.acquire(0)) {
+				harness.commitImmediately(Set.of(new Quad(1, 1, 1)));
+				ModelPending first = (ModelPending) harness.log.record(1).pending();
+				harness.commitImmediately(Set.of(new Quad(2, 1, 1)));
+				ModelPending second = (ModelPending) harness.log.record(2).pending();
+				int[] wakeups = new int[1];
+				second.beforeRetain = () -> {
+					harness.settle();
+					assertEquals(1, first.lifetime.refs, "only the partial capture owns the first key");
+					harness.ops.blockingKeys = first;
+					harness.applier.requestRebuild();
+					harness.scheduler.drain();
+					assertEquals(Status.UNAVAILABLE, harness.applier.state().status());
+					assertFalse(harness.applier.hasWork());
+					wakeups[0] = harness.scheduler.wakeups();
+				};
+				try (var retry = harness.applier.acquire(2)) {
+					assertEquals(FallbackReason.BUILDING, retry.reason());
+					assertTrue(first.lifetime.closed);
+					assertTrue(harness.scheduler.wakeups() > wakeups[0]);
+					harness.settleAndAssertLive();
+					harness.capture(old, 0);
+				}
 			}
 		}
 	}
@@ -809,6 +843,7 @@ class AdjacencyApplierModelTest {
 	final class ModelOps implements AdjacencyIndexOps<ModelBase, ModelOverlays, ModelGeneration> {
 		final Harness harness;
 		boolean secondBaseFits = true;
+		ModelPending blockingKeys;
 		int failBuilds;
 		int failPrepares;
 		boolean commitDuringNextScan;
@@ -1018,7 +1053,7 @@ class AdjacencyApplierModelTest {
 
 		@Override
 		public boolean secondBaseFits(ModelBase currentBase) {
-			return secondBaseFits;
+			return secondBaseFits && (blockingKeys == null || blockingKeys.lifetime.closed);
 		}
 
 		@Override

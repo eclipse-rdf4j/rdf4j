@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 
@@ -27,24 +28,30 @@ final class AdjacencyAcquisition<B, O> implements AutoCloseable {
 	private final long snapshotRevision;
 	private AdjacencyState<B, O> state;
 	private List<AdjacencyPending> pending;
+	private Consumer<List<AdjacencyPending>> releasePending;
 	private final FallbackReason reason;
 	private final AtomicBoolean closed = new AtomicBoolean();
 
 	private AdjacencyAcquisition(long snapshotRevision, AdjacencyState<B, O> state, List<AdjacencyPending> pending,
-			FallbackReason reason) {
+			Consumer<List<AdjacencyPending>> releasePending, FallbackReason reason) {
 		this.snapshotRevision = snapshotRevision;
 		this.state = state;
 		this.pending = pending;
+		this.releasePending = releasePending;
 		this.reason = reason;
 	}
 
+	static <B, O> AdjacencyAcquisition<B, O> exact(long snapshotRevision, AdjacencyState<B, O> state) {
+		return new AdjacencyAcquisition<>(snapshotRevision, state, List.of(), null, null);
+	}
+
 	static <B, O> AdjacencyAcquisition<B, O> exact(long snapshotRevision, AdjacencyState<B, O> state,
-			List<AdjacencyPending> pending) {
-		return new AdjacencyAcquisition<>(snapshotRevision, state, List.copyOf(pending), null);
+			List<AdjacencyPending> pending, Consumer<List<AdjacencyPending>> releasePending) {
+		return new AdjacencyAcquisition<>(snapshotRevision, state, List.copyOf(pending), releasePending, null);
 	}
 
 	static <B, O> AdjacencyAcquisition<B, O> fallback(long snapshotRevision, FallbackReason reason) {
-		return new AdjacencyAcquisition<>(snapshotRevision, null, List.of(), reason);
+		return new AdjacencyAcquisition<>(snapshotRevision, null, List.of(), null, reason);
 	}
 
 	long snapshotRevision() {
@@ -77,8 +84,10 @@ final class AdjacencyAcquisition<B, O> implements AutoCloseable {
 			state = null;
 			List<AdjacencyPending> keys = pending;
 			pending = List.of();
-			for (int i = 0; i < keys.size(); i++) {
-				keys.get(i).release();
+			Consumer<List<AdjacencyPending>> release = releasePending;
+			releasePending = null;
+			if (!keys.isEmpty()) {
+				release.accept(keys);
 			}
 			retained.release();
 		}

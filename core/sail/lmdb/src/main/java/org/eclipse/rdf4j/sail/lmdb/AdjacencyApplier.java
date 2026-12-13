@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyCommitLog.Kind;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyCommitLog.Record;
@@ -71,6 +72,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private final AdjacencyCompactionPolicy<B, O, G> policy;
 	private final AdjacencyWorkerPool workers;
 	private final ApplierScheduler scheduler;
+	private final Consumer<List<AdjacencyPending>> pendingReleaser = this::releasePending;
 	private final long backlogMaxBytes;
 	private final long rebuildRetryMillis;
 
@@ -95,7 +97,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private volatile boolean buildInFlight;
 	private long latestGapDuringBuild = -1;
 	private volatile boolean runningUnit;
-	private boolean droppedBaseForRebuild;
+	private volatile boolean droppedBaseForRebuild;
 	private volatile boolean retryScheduled;
 	private volatile boolean foldRetryScheduled;
 	private volatile long prepareInFlight = -1;
@@ -428,7 +430,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					state.release();
 					return AdjacencyAcquisition.fallback(snapshotRevision, FallbackReason.PENDING_ROW);
 				}
-				return AdjacencyAcquisition.exact(snapshotRevision, state, List.of());
+				return AdjacencyAcquisition.exact(snapshotRevision, state);
 			}
 			if (snapshotRevision - applied > MAX_PENDING_RECORDS) {
 				state.release();
@@ -439,7 +441,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			try {
 				FallbackReason decline = capturePending(applied, snapshotRevision, pending);
 				if (decline == null) {
-					AdjacencyAcquisition<B, O> result = AdjacencyAcquisition.exact(snapshotRevision, state, pending);
+					AdjacencyAcquisition<B, O> result = AdjacencyAcquisition.exact(snapshotRevision, state, pending,
+							pendingReleaser);
 					acquired = true;
 					return result;
 				}
@@ -448,14 +451,23 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				}
 			} finally {
 				if (!acquired) {
-					for (AdjacencyPending keys : pending) {
-						keys.release();
-					}
+					releasePending(pending);
 					state.release();
 				}
 			}
 		}
 		return AdjacencyAcquisition.fallback(snapshotRevision, FallbackReason.STATE_CHURN);
+	}
+
+	private void releasePending(List<AdjacencyPending> pending) {
+		for (int i = 0; i < pending.size(); i++) {
+			pending.get(i).release();
+		}
+		// A reader can free the last pending-key charge while another reader still pins the same base.
+		// Even a failed capture can drop a provisional reference inside Record.retainPending().
+		if (droppedBaseForRebuild) {
+			scheduler.wake();
+		}
 	}
 
 	private FallbackReason capturePending(long applied, long snapshotRevision, List<AdjacencyPending> pending) {
@@ -849,8 +861,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	// ------------------------------------------------------------------
 
 	/**
-	 * A rebuild can start, or take its first step (dropping a base that cannot coexist with the new one). While readers
-	 * still hold a dropped base there is nothing to do; their last release enqueues a unit that re-evaluates this.
+	 * A rebuild can start, or take its first step (dropping a base that cannot coexist with the new one). Releasing a
+	 * retained base or pending keys wakes the applier to check whether there is now room for the replacement.
 	 */
 	private boolean rebuildStartable() {
 		if (!rebuildRequested || buildInFlight || suspended) {
@@ -1209,6 +1221,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	private void doClose() {
 		closed = true;
+		droppedBaseForRebuild = false;
 		DeferredFold<B, O> pending = deferredFold;
 		if (pending != null) {
 			deferredFold = null;
