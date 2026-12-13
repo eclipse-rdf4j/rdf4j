@@ -25,10 +25,12 @@ Use the existing LMDB read and query paths. Preserve indexes, file formats, impo
 - [x] (2026-12-13 17:18Z) M2 Avoid per-row integer term resolution.
 - [x] (2026-12-13 17:27Z) M3 Compare string extrema without full decoding.
 - [x] (2026-12-13 17:37Z) M1c Reuse the covered overlay callback adapter.
-- [ ] [in_progress] M4 Separate projection from JSON encoding costs.
-- [ ] M5 Verify composition and repeat comparisons.
+- [x] (2026-12-13 17:57Z) M4 Separate projection from JSON encoding costs.
+- [ ] [in_progress] M5 Verify composition and repeat comparisons.
 
 ## Surprises & Discoveries
+
+The first projection harness completed the request but failed before digest verification due to a missing scratch import. The corrected harness persisted the digest first. Its verified response matched all 1,466,179,364 bytes for 10 million rows. The callback instrument observed 9,999,999 of those rows in 156,258 captures. It recorded 14,896,047 local hits, 64,110 shared hits, 5,039,841 native term gets, 463,458 namespace gets and 218,493,361 shared-copy bytes. All 5,039,268 first-column misses were in increasing order. Only 77,346 were on adjacent rows. Cache hits between successive misses leave an independent term cursor undisturbed. The allocation sample hit singleton callbacks only.
 
 The first unsupported-record fixture (172949) used an RDF triple term, which has a different lookup path. A valid long private-use language tag exercised the intended typed-overlay refusal. Review also showed that counting total cache hits did not prove reuse between captures.
 
@@ -64,6 +66,8 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 
 ## Decision Log
 
+2026-12-13 17:57Z, Codex. Keep default JSON policy and production projection unchanged through M5. The JSON comparison involved one request at a time on separate JVMs. The remaining scoped-cursor control is isolated scratch work after the official run. It will compare consecutive misses in the same column even when repeated subjects separate them with intervening hits.
+
 2026-12-13 17:37Z, Codex. Use one lazy private visitor per worker only while a borrowed transaction is active. The nested lookup cannot enter this worker, and both the pending callback and result are cleared on all exits. Preserve the separate expiring record, token reader and snapshot lease. In the projection test force the same serial batch route and require an uninterrupted identity chain longer than the full read-ahead capacity.
 
 2026-12-13 17:30Z, Codex. Keep the writer and projection production paths untouched while isolating their costs. Use the HTTP controls to decide whether an additional experiment is justified.
@@ -95,6 +99,8 @@ Decision 2026-12-13, Codex. Keep M1 as the integration step while separate worke
 2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
 
 ## Outcomes & Retrospective
+
+The 17 focused selections now total 294 passed with zero failures, errors or skips. Commands and Surefire paths are in verified-tests.json. The clean offline build at 8b28a6bed2bdd2f27fa7034a086c0190e64c2a0e preserved source hashes. Boot f3dce6ca383462b51cd499c6a961db4e0c246fd767d7d9747fa741e945daadab contained LMDB d30eb06544e7d27ac6b14e14bada74a2e4ff304c7351e75267a82a55d4e1270d and both exact HTTP modules. Across disabled, two, four and automatic encoder settings, all 52 M4 transfers matched byte hashes. Respective medians over three calls were 0.824, 0.416, 0.889 and 0.577 seconds for Q82 and 9.414, 4.653, 7.039 and 6.151 for Q83. The throttled mixed responses took 1.641–1.644 seconds. The first mixed request varied from 0.576 to 13.516 seconds across processes. These are diagnostic series under JFR, separate from the ordinary full run. See artifact-integrated/manifest.json, m4-http/workers-*/results.json and m4-projection/run-observe/totals.tsv.
 
 The exact worker test passed before (173041) and after (173229). The strengthened projection selector passed at 173120 and the class passed all 31 tests at 173155. With the same probe over 1,022 covered reads, warmed allocation decreased from 147,168 to 130,816 bytes. The independent 16,384-read check fell from 2,360,320 to 2,098,176 bytes. Both eliminated 16 bytes per lookup. The raw filter retained zero allocations in the 1,022-read window. See allocation-overlay/profile-after/{exact,tlab}. Formatting and copyright checks passed. M4 and M5 will use only the newly built server.
 
@@ -356,3 +362,5 @@ Revision 2026-12-13 17:27Z, Codex. Verified both extrema kernels and added a mea
 Revision 2026-12-13 17:30Z, Codex. Recorded the integrated pre-overlay checks for projections, JSON and kernel parity.
 
 Revision 2026-12-13 17:37Z, Codex. Measured and removed the retained reader adapter allocation and tightened the projection work proof.
+
+Revision 2026-12-13 17:57Z, Codex. Verified the new executable and initial projection controls. Keep the cursor experiment independent of the M5 measurements.
