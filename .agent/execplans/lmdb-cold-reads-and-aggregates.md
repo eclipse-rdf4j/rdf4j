@@ -23,11 +23,14 @@ Use the existing LMDB read and query paths. Preserve indexes, file formats, impo
 - [x] (2026-12-13 17:15Z) M1 Prove bounded dictionary access improvements.
 - [x] (2026-12-13 17:15Z) M1b Verify allocation-free native filter reads.
 - [x] (2026-12-13 17:18Z) M2 Avoid per-row integer term resolution.
-- [ ] [in_progress] M3 Compare string extrema without full decoding.
+- [x] (2026-12-13 17:27Z) M3 Compare string extrema without full decoding.
+- [ ] [in_progress] M1c Reuse the covered overlay callback adapter.
 - [ ] M4 Separate projection from JSON encoding costs.
 - [ ] M5 Verify composition and repeat comparisons.
 
 ## Surprises & Discoveries
+
+The mixed test's mock did not implement the two-argument lazy lookup used for typed comparisons. Correcting that fixture exposed a separate risk on a missing datatype reference. The decoder can retain literal bytes even when the datatype is unavailable. Converting that partial value to a string would bypass the source's missing-record semantics. Also, the warmed covered filter and the callback alone each allocated 144 bytes per lookup. The exact JFR recording attributes 72 to token access, 40 to the expiring record, 16 to the snapshot lease and 16 to the anonymous adapter.
 
 A Boolean cast can change the computed-copy flag. Q77 still fails the independent count-only adjacency rule, bare-pattern prefix rule, distinct-count intersection rule and multi-join type-matrix rule. IR generated code needs no new operation. Both ordinary and weighted updates already dispatch to the same hook.
 
@@ -57,6 +60,8 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 
 ## Decision Log
 
+2026-12-13 17:27Z, Codex. Compare candidate ASCII directly against the incumbent's UTF-16 code units only after proving store and record eligibility. Decode other text in the same callback. Retain only the existing winner ID and codec cache. Loan the existing bounded array for compressed comparisons, isolating reentrant reads until the loan ends. Resolve incomplete datatype metadata through the normal source. As an M1b follow-up, isolate the measured overlay adapter and keep expiration and lease ownership unchanged.
+
 2026-12-13 17:18Z, Codex. Prove the producer after IR rewriting and follow direct aliases and nullable-input normalization only. Bind zero and one again from each worker source. Use the existing numeric memory reservation for the per-group total and the exact literal path for promoted results. Keep the original general integer-cast classification.
 
 2026-12-13 17:15Z, Codex. Keep the extra splits specific to lexical counts. The lazy ordinal allocator needs one pair of endpoints per worker even on the finer schedule. Keep the reader dispatch edit separate from the scheduling decision. Use the existing exact numeric state for overflow and merges.
@@ -82,6 +87,8 @@ Decision 2026-12-13, Codex. Keep M1 as the integration step while separate worke
 2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
 
 ## Outcomes & Retrospective
+
+The Boolean class at 171948 passed all four tests. The 172012 IR selector returned integer 144 with an 80-row repeated label on each forced route. The MIN work selector passed at 171845 and again at 172303. The malformed-reference guard was red at 172041 and green at 172131. The unfiltered extrema matrix passed at 172236, and all 13 raw, compressed, allocation, cancellation and fallback tests passed at 172650. Aggregate parallelism, memory and term identity passed 36, 39 and 10 tests. See allocation-overlay/profile/{exact,tlab} for 1,022 covered reads and the independent TLAB-enabled recording.
 
 The two work checks live in LmdbNativeBooleanIntegerSumTest to isolate source lookups and synthetic overflow. The original cast selector passed at 171456 and the weighted selector at 171802. Both saw zero unwanted term resolutions. Adding one and seven to Long.MAX_VALUE yielded the exact integer 9223372036854775815. The full scalar-plan and paired-reader classes passed 28 and 27 tests respectively. The detached projection control at 171825 passed on 2,048 ordered rows. The first combined extrema run (171531) found a distinct-term tie in the mixed test, under investigation. The integrated matrix will separately verify route choice.
 
@@ -327,3 +334,5 @@ Revision 2026-12-13 17:09Z, Codex. Recorded the work-count failures, scope audit
 Revision 2026-12-13 17:15Z, Codex. Verified the two scheduling and raw allocation reproductions and moved the active step to Boolean aggregates.
 
 Revision 2026-12-13 17:18Z, Codex. Recorded Boolean work and exact arithmetic, with route checks in the integration gate.
+
+Revision 2026-12-13 17:27Z, Codex. Verified both extrema kernels and added a measured overlay callback follow-up before M4.

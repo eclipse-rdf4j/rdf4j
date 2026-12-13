@@ -191,16 +191,7 @@ final class LmdbNativeValueCodec {
 				Value term = valueStore.getLazyValue(id, positionMask);
 				return term == null ? DecodedValue.ERROR : DecodedValue.triple(term);
 			}
-			StoredPayload data = readStoredPayload(id);
-			if (data == null) {
-				return DecodedValue.ERROR;
-			}
-			return switch (data.type) {
-			case URI_VALUE -> DecodedValue.iri(namespace(data.referenceId) + data.text);
-			case BNODE_VALUE -> DecodedValue.bnode(data.text);
-			case LITERAL_VALUE -> decodeStoredLiteral(data);
-			default -> DecodedValue.ERROR;
-			};
+			return decodeStoredPayload(readStoredPayload(id));
 		} catch (IOException e) {
 			throw new SailException(e);
 		} catch (KernelQueryCancelledException | LmdbNativeProbeDeadlineExceeded | QueryInterruptedException signal) {
@@ -558,6 +549,223 @@ final class LmdbNativeValueCodec {
 		}
 	}
 
+	private DecodedValue decodeStoredPayload(StoredPayload data) throws IOException {
+		if (data == null) {
+			return DecodedValue.ERROR;
+		}
+		return switch (data.type) {
+		case URI_VALUE -> DecodedValue.iri(namespace(data.referenceId) + data.text);
+		case BNODE_VALUE -> DecodedValue.bnode(data.text);
+		case LITERAL_VALUE -> decodeStoredLiteral(data);
+		default -> DecodedValue.ERROR;
+		};
+	}
+
+	/**
+	 * A stored literal ID is only a preliminary check. The scoped record reader still proves the datatype from the same
+	 * payload metadata as the ordinary decoder before comparing lexical bytes.
+	 */
+	boolean supportsStoredStringExtrema(NativeTermAuthority authority, long candidate, long incumbent, int position) {
+		if (valueStore == null || !(authority instanceof LmdbNativeTermAuthority owned)
+				|| !owned.ownsStoreIds(valueStore) || cacheBankCapacity(ValuePosition.cacheBank(position)) == 0) {
+			return false;
+		}
+		LmdbStoreFormat format = valueStore.getFormat();
+		return !format.isLegacy() && mayBeStoredString(candidate, format) && mayBeStoredString(incumbent, format);
+	}
+
+	private static boolean mayBeStoredString(long id, LmdbStoreFormat format) {
+		return ValueIds.isLiteralReference(id) && (!ValueIds.isCoreLiteralReference(id)
+				|| format.usesCoreDatatypeLiteralReferences()
+						&& ValueIds.coreDatatypeOfCoreLiteral(id) == CoreDatatype.XSD.STRING);
+	}
+
+	sealed interface ExtremaCandidate permits DecodedValue, ExtremaOrder {
+	}
+
+	enum ExtremaOrder implements ExtremaCandidate {
+		BEFORE(-1),
+		EQUAL(0),
+		AFTER(1);
+
+		final int comparison;
+
+		ExtremaOrder(int comparison) {
+			this.comparison = comparison;
+		}
+	}
+
+	/**
+	 * The caller has checked store ownership and has an authoritative decoded plain-string incumbent. Preserve the
+	 * candidate's decoded result when comparison must fall back. Also cache a replacing candidate under its own
+	 * dictionary ID in the current callback, so the next comparison can use it without visiting its payload again.
+	 */
+	ExtremaCandidate compareStoredStringCandidate(long id, int position, String incumbent, boolean min,
+			Runnable cancellationPoll) {
+		AtomicReferenceArray<CachedDecode> bank = cache[ValuePosition.cacheBank(position)];
+		int slot = cacheIndex(id, bank.length());
+		CachedDecode cached = bank.get(slot);
+		if (cached != null && cached.id == id) {
+			return cached.value;
+		}
+		ExtremaReader reader = EXTREMA_READER.get();
+		if (reader.codec != null) {
+			reader = new ExtremaReader();
+		}
+		reader.codec = this;
+		reader.incumbent = incumbent;
+		reader.cancellationPoll = cancellationPoll;
+		reader.min = min;
+		try {
+			ExtremaCandidate result = valueStore.withData(id, reader, reader);
+			if (result == null) {
+				result = DecodedValue.ERROR;
+			}
+			DecodedValue decoded = result instanceof DecodedValue value ? value : reader.replacement;
+			if (decoded != null) {
+				bank.set(slot, new CachedDecode(id, decoded));
+			}
+			return result;
+		} catch (IOException e) {
+			throw new SailException(e);
+		} finally {
+			reader.codec = null;
+			reader.incumbent = null;
+			reader.cancellationPoll = null;
+			reader.replacement = null;
+			reader.comparison = 0;
+		}
+	}
+
+	// As with LiteralReader, the result outlives the callback, but the borrowed payload and the query do not.
+	private static final ThreadLocal<ExtremaReader> EXTREMA_READER = ThreadLocal.withInitial(ExtremaReader::new);
+
+	private static final class ExtremaReader
+			implements ValueStore.ValueDataReader<ExtremaCandidate>,
+			Function<ValueStoreRecordVisitor.Record, ExtremaCandidate> {
+		private LmdbNativeValueCodec codec;
+		private String incumbent;
+		private Runnable cancellationPoll;
+		private DecodedValue replacement;
+		private boolean min;
+		private int comparison;
+
+		@Override
+		public ExtremaCandidate read(long address, int length) throws IOException {
+			if (length == 0) {
+				return DecodedValue.ERROR;
+			}
+			LiteralHeader header;
+			try {
+				byte type = rawType(address);
+				if (type != LITERAL_VALUE) {
+					return codec.decodeStoredPayload(readRawPayload(type, address, length));
+				}
+				header = readLiteralHeader(address, length);
+				if (!codec.isStoredSimpleString(header.referenceId, header.direction, header.languageLength)) {
+					return codec.decodeStoredLiteral(readRawLiteral(address, length, header));
+				}
+			} catch (BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException
+					| ArithmeticException | IllegalStateException malformed) {
+				return DecodedValue.ERROR;
+			}
+			long lexical = address + header.languageOffset;
+			int lexicalLength = length - header.languageOffset;
+			for (int i = 0; i < lexicalLength; i++) {
+				if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
+					cancellationPoll.run();
+				}
+				if (!compareAsciiByte(MemoryUtil.memGetByte(lexical + i), i)) {
+					return plainString(decodeUtf8(lexical, lexicalLength));
+				}
+			}
+			ExtremaOrder order = order(lexicalLength);
+			if (replaces(order)) {
+				replacement = plainString(decodeUtf8(lexical, lexicalLength));
+			}
+			return order;
+		}
+
+		@Override
+		public ExtremaCandidate apply(ValueStoreRecordVisitor.Record record) {
+			int length;
+			try {
+				if (record.kind() != ValueStoreRecordView.Kind.LITERAL
+						|| !codec.isStoredSimpleString(record.referenceId(), record.direction(),
+								record.languageByteLength())) {
+					return codec.decodeStoredPayload(readOverlayPayload(record));
+				}
+				length = record.lexicalByteLength();
+				if (length > MAX_UTF8_SCRATCH_BYTES) {
+					return codec.decodeStoredLiteral(readOverlayPayload(record));
+				}
+			} catch (IOException e) {
+				throw new SailException(e);
+			} catch (IllegalStateException | IndexOutOfBoundsException | IllegalArgumentException
+					| ArithmeticException malformed) {
+				return DecodedValue.ERROR;
+			}
+			byte[] bytes = utf8Scratch(length);
+			// A poll can enter another decoder. Its scratch must remain independent until this comparison ends.
+			UTF8_SCRATCH.set(null);
+			try {
+				try {
+					// One bounded copy avoids restarting a compressed token stream for its final chunk.
+					record.copyLexical(0, bytes, 0, length);
+				} catch (IllegalStateException | IndexOutOfBoundsException | IllegalArgumentException
+						| ArithmeticException malformed) {
+					return DecodedValue.ERROR;
+				}
+				for (int i = 0; i < length; i++) {
+					if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
+						cancellationPoll.run();
+					}
+					if (!compareAsciiByte(bytes[i], i)) {
+						return plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
+					}
+				}
+				ExtremaOrder order = order(length);
+				if (replaces(order)) {
+					replacement = plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
+				}
+				return order;
+			} finally {
+				UTF8_SCRATCH.set(bytes);
+			}
+		}
+
+		private boolean compareAsciiByte(byte next, int offset) {
+			if (next < 0) {
+				return false;
+			}
+			if (comparison == 0 && offset < incumbent.length()) {
+				// ASCII UTF-8 bytes are the same numbers as the corresponding UTF-16 code units.
+				comparison = next - incumbent.charAt(offset);
+			}
+			return true;
+		}
+
+		private ExtremaOrder order(int length) {
+			int result = comparison == 0 ? Integer.compare(length, incumbent.length()) : comparison;
+			return result < 0 ? ExtremaOrder.BEFORE : result > 0 ? ExtremaOrder.AFTER : ExtremaOrder.EQUAL;
+		}
+
+		private boolean replaces(ExtremaOrder order) {
+			return min ? order == ExtremaOrder.BEFORE : order == ExtremaOrder.AFTER;
+		}
+
+		private static DecodedValue plainString(String label) {
+			return DecodedValue.literal(label, null, CoreDatatype.XSD.STRING.getIri().stringValue(),
+					CoreDatatype.XSD.STRING);
+		}
+	}
+
+	private boolean isStoredSimpleString(long referenceId, int direction, int languageLength) throws IOException {
+		return direction == 0 && languageLength == 0
+				&& (referenceId == 0L || referenceId > 0L && ValueIds.getIdType(referenceId) == ValueIds.T_URI
+						&& CoreDatatype.XSD.STRING.getIri().stringValue().equals(datatypeIri(referenceId)));
+	}
+
 	/** The caller has certified a stored language datatype. Only the record header proves tag presence. */
 	Decision storedLanguagePresence(LmdbNativeSlotReader row, int slot) {
 		long id = row.id(slot);
@@ -705,31 +913,31 @@ final class LmdbNativeValueCodec {
 	}
 
 	private StoredPayload readStoredPayload(long id) throws IOException {
-		return valueStore.withData(id, (address, length) -> {
-			if (length == 0) {
-				return null;
-			}
-			byte type = rawType(address);
-			return switch (type) {
-			case URI_VALUE -> {
-				int offset = 1 + checkedWidth(address + 1, length - 1);
-				long namespaceId = Varint.readUnsigned(address + 1);
-				yield new StoredPayload(type, namespaceId, 0, null,
-						decodeUtf8(address + offset, length - offset));
-			}
-			case BNODE_VALUE, NAMESPACE_VALUE -> new StoredPayload(type, 0L, 0, null,
-					decodeUtf8(address + 1, length - 1));
-			case LITERAL_VALUE -> {
-				LiteralHeader header = readLiteralHeader(address, length);
-				String language = header.languageLength == 0 ? null
-						: decodeUtf8(address + header.languageOffset, header.languageLength);
-				int lexical = header.languageOffset + header.languageLength;
-				yield new StoredPayload(type, header.referenceId, header.direction, language,
-						decodeUtf8(address + lexical, length - lexical));
-			}
-			default -> null;
-			};
-		}, LmdbNativeValueCodec::readOverlayPayload);
+		return valueStore.withData(id,
+				(address, length) -> length == 0 ? null : readRawPayload(rawType(address), address, length),
+				LmdbNativeValueCodec::readOverlayPayload);
+	}
+
+	private static StoredPayload readRawPayload(byte type, long address, int length) {
+		return switch (type) {
+		case URI_VALUE -> {
+			int offset = 1 + checkedWidth(address + 1, length - 1);
+			long namespaceId = Varint.readUnsigned(address + 1);
+			yield new StoredPayload(type, namespaceId, 0, null, decodeUtf8(address + offset, length - offset));
+		}
+		case BNODE_VALUE, NAMESPACE_VALUE -> new StoredPayload(type, 0L, 0, null,
+				decodeUtf8(address + 1, length - 1));
+		case LITERAL_VALUE -> readRawLiteral(address, length, readLiteralHeader(address, length));
+		default -> null;
+		};
+	}
+
+	private static StoredPayload readRawLiteral(long address, int length, LiteralHeader header) {
+		String language = header.languageLength == 0 ? null
+				: decodeUtf8(address + header.languageOffset, header.languageLength);
+		int lexical = header.languageOffset + header.languageLength;
+		return new StoredPayload(LITERAL_VALUE, header.referenceId, header.direction, language,
+				decodeUtf8(address + lexical, length - lexical));
 	}
 
 	private static StoredPayload readOverlayPayload(ValueStoreRecordVisitor.Record record) {
@@ -854,7 +1062,7 @@ final class LmdbNativeValueCodec {
 				|| datatype == CoreDatatype.RDF.DIRLANGSTRING;
 	}
 
-	static final class DecodedValue {
+	static final class DecodedValue implements ExtremaCandidate {
 		private static final long OBJECT_BYTES = 64L;
 		private static final long STRING_BYTES = 40L;
 		private static final long NUMERIC_OBJECT_BYTES = 96L;

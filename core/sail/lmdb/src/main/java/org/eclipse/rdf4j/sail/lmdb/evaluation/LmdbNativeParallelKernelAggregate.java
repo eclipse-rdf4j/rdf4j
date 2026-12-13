@@ -3983,15 +3983,7 @@ final class LmdbNativeParallelKernelAggregate {
 			return;
 		}
 		int positionMask = hooks.aggregatePositionMask(out);
-		int comparison = hooks.compareExtrema(candidate, positionMask, partial.winners[out], positionMask);
-		if (comparison == 0 && candidate != partial.winners[out]
-				&& !hooks.sameRdfTerm(candidate, partial.winners[out])) {
-			// Two distinct terms compare equal: the surviving representative would depend on partition and merge
-			// order. The interpreted parallel engine refuses exactly this tie (AggContext.preserveExtremaRepresentative
-			// with encounterOrderChanging); declining to the sequential drain keeps the representative deterministic.
-			throw EncounterOrderFallback.distinctTermExtremaTie();
-		}
-		if (min ? comparison < 0 : comparison > 0) {
+		if (hooks.replacesWinner(candidate, partial.winners[out], min, positionMask)) {
 			partial.winners[out] = candidate;
 		}
 	}

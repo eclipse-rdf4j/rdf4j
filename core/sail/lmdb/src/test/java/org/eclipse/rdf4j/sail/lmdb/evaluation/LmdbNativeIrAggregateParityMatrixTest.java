@@ -306,6 +306,54 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	}
 
 	@Test
+	void unfilteredStringExtremaRetainTheirTermsAcrossKernelRungs() {
+		String predicate = "https://dblp.org/rdf/schema#signatureDblpName";
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI name = vf.createIRI(predicate);
+			IRI candidate = vf.createIRI(EX, "extremaCandidate");
+			IRI mixed = vf.createIRI(EX, "mixedExtrema");
+			connection.begin();
+			for (int i = 0; i < 192; i++) {
+				IRI subject = vf.createIRI(EX, "signature" + i);
+				connection.add(subject, candidate, vf.createLiteral(true));
+				connection.add(subject, name, vf.createLiteral("Stored author signature " + i));
+				if (i % 3 == 0) {
+					connection.add(subject, mixed, vf.createLiteral("Comparable English text " + i, "en"));
+				} else if (i % 3 == 1) {
+					connection.add(subject, mixed, vf.createLiteral("Comparable generic text " + i));
+				}
+			}
+			connection.add(vf.createIRI(EX, "signature0"), name, vf.createLiteral("Stored author signature \uE000"));
+			connection.add(vf.createIRI(EX, "signature0"), name,
+					vf.createLiteral("Stored author signature \uD800\uDC00"));
+			connection.add(vf.createIRI(EX, "signature0"), mixed,
+					vf.createLiteral("001", vf.createIRI("urn:unproved-datatype")));
+			connection.commit();
+		}
+		for (String aggregate : List.of("MIN", "MAX")) {
+			String query = "SELECT (" + aggregate + "(?o) AS ?extreme) WHERE { ?s <" + predicate + "> ?o }";
+			List<String> generic = rows(query, Mode.GENERIC, null);
+			assertThat(generic).hasSize(1);
+			assertThat(rows(query, Mode.GENERATED_SERIAL, "irAggregate")).isEqualTo(generic);
+			assertThat(rows(query, Mode.INTERPRETED_SERIAL, "irAggregateInterpreted")).isEqualTo(generic);
+			long before = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+			assertThat(rows(query, Mode.GENERATED_PARALLEL, "irAggregateParallel")).isEqualTo(generic);
+			assertThat(rows(query, Mode.INTERPRETED_PARALLEL, "irAggregateParallelInterpreted")).isEqualTo(generic);
+			assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isGreaterThanOrEqualTo(before + 2);
+		}
+		String mixedQuery = """
+				SELECT (MIN(?o) AS ?min) (MAX(?o) AS ?max) WHERE {
+				  ?s ex:extremaCandidate true .
+				  OPTIONAL { ?s ex:mixedExtrema ?o . }
+				}
+				""";
+		List<String> genericMixed = rows(mixedQuery, Mode.GENERIC, null);
+		assertThat(rows(mixedQuery, Mode.GENERATED_PARALLEL, null)).isEqualTo(genericMixed);
+		assertThat(rows(mixedQuery, Mode.INTERPRETED_PARALLEL, null)).isEqualTo(genericMixed);
+	}
+
+	@Test
 	void clearPureAggregateReportsCompiledAndInterpretedNativeWork() {
 		Case testCase = cases().stream()
 				.filter(candidate -> candidate.name().equals("grouped-numeric"))

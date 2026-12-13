@@ -46,6 +46,8 @@ A composed predicate with repeated pure inputs has a fixed number of temporary s
 
 An eligible Boolean-to-integer sum has one primitive total per resident group. The hook accounts for it with the numeric arrays and reserves replacement capacity before growth. Exact numeric partials use the usual reservation and release path. Worker binding supplies the two IDs, so a generated kernel can be reused without retaining a dictionary or its encoding.
 
+String extrema use the existing decoded-value cache for incumbents and replacements. There is no additional table of winning labels. The raw comparison borrows the current record. A compressed label of up to 64 KiB can borrow the decoder's thread-local byte array. The array is detached during the comparison so nested reads cannot overwrite it. The reader restores the array and clears references to the query on exit. Larger compressed labels follow ordinary decoding.
+
 ### Dictionary reads during evaluation
 
 A source with a certified paired statement and dictionary snapshot can lend the executing thread a dictionary reader. Other sources can decline. The reader opens its native transaction on demand. It rotates after 1,024 payload lookups, yields under reader pressure and can retry a miss through ordinary fresh access. A composite source needs a single active owner. The scope restores the previous reader when closed.

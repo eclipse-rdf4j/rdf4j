@@ -20,6 +20,7 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -569,7 +570,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public boolean replacesWinner(long candidate, long incumbent, boolean min, int positionMask) {
-		int comparison = compareExtrema(candidate, positionMask, incumbent, positionMask);
+		int comparison = compareValues(candidate, positionMask, incumbent, positionMask, true, min);
 		if (comparison == 0 && candidate != incumbent && !sameRdfTerm(candidate, incumbent)) {
 			throw EncounterOrderFallback.distinctTermExtremaTie();
 		}
@@ -657,26 +658,43 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public int compareValues(long left, int leftPositionMask, long right, int rightPositionMask) {
-		return compareValues(left, leftPositionMask, right, rightPositionMask, false);
-	}
-
-	int compareExtrema(long left, int leftPositionMask, long right, int rightPositionMask) {
-		return compareValues(left, leftPositionMask, right, rightPositionMask, true);
+		return compareValues(left, leftPositionMask, right, rightPositionMask, false, false);
 	}
 
 	private int compareValues(long left, int leftPositionMask, long right, int rightPositionMask,
-			boolean requireExtremaDomain) {
+			boolean requireExtremaDomain, boolean min) {
 		NativeTermAuthority authority = scratch.termAuthority();
 		NativeIdKind leftKind = idKind(authority, left);
 		NativeIdKind rightKind = idKind(authority, right);
+		Value leftValue = null;
+		Value rightValue = null;
 		if (codec != null && leftKind == NativeIdKind.STORE && rightKind == NativeIdKind.STORE
 				&& left != UNKNOWN && left != NULL_CONTEXT_ID && right != UNKNOWN
 				&& right != NULL_CONTEXT_ID) {
 			if (ValueIds.isOrderedInteger(left) && ValueIds.isOrderedInteger(right)) {
 				return ValueIds.compareOrderedIntegers(left, right);
 			}
-			var leftDecoded = codec.decode(left, leftPositionMask);
-			var rightDecoded = codec.decode(right, rightPositionMask);
+			LmdbNativeValueCodec.DecodedValue leftDecoded;
+			LmdbNativeValueCodec.DecodedValue rightDecoded;
+			boolean storedStringComparison = requireExtremaDomain
+					&& codec.supportsStoredStringExtrema(authority, left, right, leftPositionMask);
+			if (storedStringComparison) {
+				rightDecoded = codec.decode(right, rightPositionMask);
+				storedStringComparison = rightDecoded.plainStringLiteral();
+				if (storedStringComparison) {
+					var outcome = codec.compareStoredStringCandidate(left, leftPositionMask, rightDecoded.label(),
+							min, cancellationPoll);
+					if (outcome instanceof LmdbNativeValueCodec.ExtremaOrder order) {
+						return order.comparison;
+					}
+					leftDecoded = (LmdbNativeValueCodec.DecodedValue) outcome;
+				} else {
+					leftDecoded = codec.decode(left, leftPositionMask);
+				}
+			} else {
+				leftDecoded = codec.decode(left, leftPositionMask);
+				rightDecoded = codec.decode(right, rightPositionMask);
+			}
 			if (!requireExtremaDomain
 					|| supportsUnorderedExtrema(leftDecoded) && supportsUnorderedExtrema(rightDecoded)) {
 				Integer decoded = LmdbNativeExpressionCompiler.compareDecoded(leftDecoded, rightDecoded);
@@ -684,14 +702,32 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					return decoded;
 				}
 			}
+			// The comparison borrowed the candidate's actual record. Reuse an authoritative decoded literal for
+			// the ordinary extrema comparison when the two decoded datatypes are not directly comparable.
+			if (storedStringComparison && canReuseComparedLiteral(left, leftDecoded)) {
+				leftValue = LmdbNativeValueCodec.toValue(leftDecoded);
+				rightValue = LmdbNativeValueCodec.toValue(rightDecoded);
+			}
 		}
-		Value leftValue = valueForComparison(left, authority, leftKind, leftPositionMask);
-		Value rightValue = valueForComparison(right, authority, rightKind, rightPositionMask);
+		if (leftValue == null) {
+			leftValue = valueForComparison(left, authority, leftKind, leftPositionMask);
+			rightValue = valueForComparison(right, authority, rightKind, rightPositionMask);
+		}
 		if (requireExtremaDomain && (!NativeReducerCapabilities.supportsUnorderedExtrema(leftValue)
 				|| !NativeReducerCapabilities.supportsUnorderedExtrema(rightValue))) {
 			throw EncounterOrderFallback.extremaOrderUnproved();
 		}
 		return comparator.compare(leftValue, rightValue);
+	}
+
+	private static boolean canReuseComparedLiteral(long id, LmdbNativeValueCodec.DecodedValue value) {
+		if (!value.literal() || value.datatypeIri() == null || value.datatypeIri().isEmpty()) {
+			// Leave incomplete datatype metadata to the authoritative source.
+			return false;
+		}
+		CoreDatatype datatype = value.coreDatatype();
+		return (!ValueIds.isCoreLiteralReference(id) || datatype == ValueIds.coreDatatypeOfCoreLiteral(id))
+				&& (datatype != CoreDatatype.RDF.DIRLANGSTRING || value.baseDirection() != Literal.BaseDirection.NONE);
 	}
 
 	private static boolean supportsUnorderedExtrema(LmdbNativeValueCodec.DecodedValue value) {
