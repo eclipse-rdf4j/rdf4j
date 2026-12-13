@@ -21,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
@@ -36,6 +38,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -70,6 +73,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.StringCast;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import com.sun.management.ThreadMXBean;
 
 /**
  * @author Jeen Broekstra
@@ -357,6 +362,82 @@ public class QueryEvaluationUtilityTest {
 			Literal valid = f.createLiteral(lexical, XSD.DECIMAL);
 			assertSame(valid, QueryEvaluationUtility.validatedNumericOperand(valid, CoreDatatype.XSD.DECIMAL), lexical);
 		}
+	}
+
+	@Test
+	void validatesExactNumericLexicalsWithoutAllocatingNormalizedStrings() {
+		var managementBean = ManagementFactory.getThreadMXBean();
+		assumeTrue(managementBean instanceof ThreadMXBean);
+		var allocationBean = (ThreadMXBean) managementBean;
+		assumeTrue(
+				allocationBean.isThreadAllocatedMemorySupported() && allocationBean.isThreadAllocatedMemoryEnabled());
+		String decimal = "+.0" + "123456789".repeat(512) + "00";
+		String integer = "-000" + "123456789".repeat(512);
+		for (int i = 0; i < 10; i++) {
+			assertTrue(QueryEvaluationUtility.isValidNumericLexical(decimal, CoreDatatype.XSD.DECIMAL));
+			assertTrue(QueryEvaluationUtility.isValidNumericLexical(integer, CoreDatatype.XSD.NEGATIVE_INTEGER));
+		}
+		long before = allocationBean.getCurrentThreadAllocatedBytes();
+		int valid = 0;
+		for (int i = 0; i < 64; i++) {
+			valid += QueryEvaluationUtility.isValidNumericLexical(decimal, CoreDatatype.XSD.DECIMAL) ? 1 : 0;
+			valid += QueryEvaluationUtility.isValidNumericLexical(integer, CoreDatatype.XSD.NEGATIVE_INTEGER) ? 1 : 0;
+		}
+		long allocated = allocationBean.getCurrentThreadAllocatedBytes() - before;
+		assertEquals(128, valid);
+		assertTrue(allocated < 64 * 1024, () -> "Validation allocated " + allocated + " bytes");
+	}
+
+	@Test
+	void validatesBoundedNumericSequencesWithoutMaterializingThem() {
+		for (CoreDatatype.XSD type : CoreDatatype.XSD.values()) {
+			if (!type.isIntegerDatatype() && type != CoreDatatype.XSD.DECIMAL) {
+				continue;
+			}
+			for (String label : List.of("", "\t \r", "0", "-0", " +0001\r", "-0001", "72 8", "1\u00a0", "١", ".",
+					"+.", "+.5", "5.", "-.000", "1E3", "128", "-128", "-129", "255", "256", "32767", "32768",
+					"-32768", "-32769", "65535", "65536", "2147483647", "2147483648", "-2147483648",
+					"-2147483649", "4294967295", "4294967296", "9223372036854775807", "9223372036854775808",
+					"-9223372036854775808", "-9223372036854775809", "18446744073709551615", "18446744073709551616",
+					"-18446744073709551615", "+00018446744073709551615", "-" + "0".repeat(30))) {
+				assertEquals(XMLDatatypeUtil.isValidValue(label, type),
+						QueryEvaluationUtility.isValidNumericLexical(characterOnly(label), type), type + " " + label);
+			}
+		}
+		for (CoreDatatype.XSD type : List.of(CoreDatatype.XSD.FLOAT, CoreDatatype.XSD.DOUBLE)) {
+			for (String label : List.of("INF", "-INF", "NaN", "1e+60", "-.42E-20", "1.E9", "+0000", "\tINF\r\n",
+					" \t+1.25e-7\n")) {
+				assertTrue(QueryEvaluationUtility.isValidNumericLexical(characterOnly(label), type), label);
+			}
+			for (String label : List.of("", ".", "+.", "+INF", "-NaN", "Infinity", "1e+", "1f", "１", "1 E2",
+					"\u000bINF", "1e\t-7", "\u00a0-1.2")) {
+				assertFalse(QueryEvaluationUtility.isValidNumericLexical(characterOnly(label), type), label);
+			}
+		}
+	}
+
+	private static CharSequence characterOnly(String label) {
+		return new CharSequence() {
+			@Override
+			public int length() {
+				return label.length();
+			}
+
+			@Override
+			public char charAt(int index) {
+				return label.charAt(index);
+			}
+
+			@Override
+			public CharSequence subSequence(int start, int end) {
+				throw new AssertionError("Requested a subsequence");
+			}
+
+			@Override
+			public String toString() {
+				throw new AssertionError("Materialized the character sequence");
+			}
+		};
 	}
 
 	@Test

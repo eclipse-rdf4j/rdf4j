@@ -156,9 +156,10 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdFloat(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		float left = promoteToFloat(leftLit);
-		float right = promoteToFloat(rightLit);
+		return computeForXsdFloat(promoteToFloat(leftLit), promoteToFloat(rightLit), op, vf);
+	}
 
+	private static Literal computeForXsdFloat(float left, float right, MathOp op, ValueFactory vf) {
 		switch (op) {
 		case PLUS:
 			return vf.createLiteral(left + right);
@@ -174,9 +175,10 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdDouble(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		double left = promoteToDouble(leftLit);
-		double right = promoteToDouble(rightLit);
+		return computeForXsdDouble(promoteToDouble(leftLit), promoteToDouble(rightLit), op, vf);
+	}
 
+	private static Literal computeForXsdDouble(double left, double right, MathOp op, ValueFactory vf) {
 		switch (op) {
 		case PLUS:
 			return vf.createLiteral(left + right);
@@ -257,20 +259,27 @@ public class MathUtil {
 			CoreDatatype.XSD subtotalType = subtotal == null ? value.getCoreDatatype().asXSDDatatypeOrNull()
 					: subtotal instanceof BigDecimal ? CoreDatatype.XSD.DECIMAL : CoreDatatype.XSD.INTEGER;
 			CoreDatatype.XSD datatype = determineCommonDatatype(MathOp.PLUS, subtotalType, addendType);
-			if (datatype != CoreDatatype.XSD.INTEGER && datatype != CoreDatatype.XSD.DECIMAL) {
-				value = compute(sum(), operand, MathOp.PLUS, VALUES, datatype);
-				subtotal = null;
-				return;
-			}
 			try {
-				if (datatype == CoreDatatype.XSD.INTEGER) {
-					addInteger(operand);
-				} else {
-					addDecimal(operand);
+				switch (datatype) {
+				case INTEGER -> addInteger(operand);
+				case DECIMAL -> addDecimal(operand);
+				case FLOAT, DOUBLE -> addFloatingPoint(operand, datatype);
+				default -> throw new AssertionError(datatype);
 				}
 			} catch (NumberFormatException | ArithmeticException e) {
 				throw new ValueExprEvaluationException(e);
 			}
+		}
+
+		private void addFloatingPoint(Literal addend, CoreDatatype.XSD datatype) {
+			if (subtotal == null) {
+				value = compute(value, addend, MathOp.PLUS, VALUES, datatype);
+			} else if (datatype == CoreDatatype.XSD.FLOAT) {
+				value = computeForXsdFloat(subtotal.floatValue(), promoteToFloat(addend), MathOp.PLUS, VALUES);
+			} else {
+				value = computeForXsdDouble(subtotal.doubleValue(), promoteToDouble(addend), MathOp.PLUS, VALUES);
+			}
+			subtotal = null;
 		}
 
 		private void addInteger(Literal addend) {

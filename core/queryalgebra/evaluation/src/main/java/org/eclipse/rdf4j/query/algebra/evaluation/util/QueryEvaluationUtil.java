@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.IntegerLiteral;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -495,28 +496,40 @@ public class QueryEvaluationUtil {
 
 	static int compareIntegerLiterals(Literal left, Literal right, CoreDatatype.XSD leftType,
 			CoreDatatype.XSD rightType) {
+		if (leftType == CoreDatatype.XSD.INTEGER && rightType == CoreDatatype.XSD.INTEGER
+				&& left.getClass() == IntegerLiteral.class && right.getClass() == IntegerLiteral.class) {
+			BigInteger l = left.integerValue();
+			BigInteger r = left == right ? l : right.integerValue();
+			if (l.getClass() == BigInteger.class && r.getClass() == BigInteger.class) {
+				return l.compareTo(r);
+			}
+		}
 		String leftLabel = left.getLabel();
 		String rightLabel = left == right ? leftLabel : right.getLabel();
-		String leftLexical = XMLDatatypeUtil.collapseWhiteSpace(leftLabel);
-		String rightLexical = left == right ? leftLexical : XMLDatatypeUtil.collapseWhiteSpace(rightLabel);
-		long leftLong = parseLongFast(leftLexical);
-		long rightLong = left == right ? leftLong : parseLongFast(rightLexical);
-		if (!validIntegerOperand(leftLong, leftLexical, leftType)
-				|| left != right && !validIntegerOperand(rightLong, rightLexical, rightType)) {
+		int leftStart = NumericLexical.start(leftLabel);
+		int leftEnd = NumericLexical.end(leftLabel, leftStart);
+		int rightStart = left == right ? leftStart : NumericLexical.start(rightLabel);
+		int rightEnd = left == right ? leftEnd : NumericLexical.end(rightLabel, rightStart);
+		long leftLong = parseLongFast(leftLabel, leftStart, leftEnd);
+		long rightLong = left == right ? leftLong : parseLongFast(rightLabel, rightStart, rightEnd);
+		if (!validIntegerOperand(leftLong, leftLabel, leftStart, leftEnd, leftType)
+				|| left != right && !validIntegerOperand(rightLong, rightLabel, rightStart, rightEnd, rightType)) {
 			throw new NumberFormatException("Invalid integer comparison operand");
 		}
 		if (leftLong != Long.MIN_VALUE && rightLong != Long.MIN_VALUE) {
 			return Long.compare(leftLong, rightLong);
 		}
-		BigInteger l = leftLexical == leftLabel ? left.integerValue() : new BigInteger(leftLexical);
-		BigInteger r = rightLexical == rightLabel ? right.integerValue() : new BigInteger(rightLexical);
+		BigInteger l = leftStart == 0 && leftEnd == leftLabel.length() ? left.integerValue()
+				: new BigInteger(leftLabel.substring(leftStart, leftEnd));
+		BigInteger r = rightStart == 0 && rightEnd == rightLabel.length() ? right.integerValue()
+				: new BigInteger(rightLabel.substring(rightStart, rightEnd));
 		return l.compareTo(r);
 	}
 
-	private static boolean validIntegerOperand(long value, String lexical, CoreDatatype.XSD type) {
+	private static boolean validIntegerOperand(long value, String lexical, int start, int end, CoreDatatype.XSD type) {
 		if (value == Long.MIN_VALUE) {
 			// The sentinel may represent Long.MIN_VALUE, another wide integer or an invalid lexical form.
-			return QueryEvaluationUtility.isValidNumericLexical(lexical, type);
+			return NumericLexical.isValid(lexical, start, end, type);
 		}
 		return switch (type) {
 		case INTEGER, LONG -> true;
@@ -534,27 +547,25 @@ public class QueryEvaluationUtil {
 		};
 	}
 
-	private static long parseLongFast(String label) {
-		int length = label.length();
-		if (length == 0) {
+	private static long parseLongFast(String label, int index, int end) {
+		if (index == end) {
 			return Long.MIN_VALUE;
 		}
 
-		int index = 0;
 		boolean negative = false;
-		char first = label.charAt(0);
+		char first = label.charAt(index);
 		if (first == '-' || first == '+') {
 			negative = first == '-';
-			index = 1;
-			if (index == length) {
+			index++;
+			if (index == end) {
 				return Long.MIN_VALUE;
 			}
 		}
 
 		// A magnitude of at most 18 decimal digits fits in a long.
-		if (length - index <= 18) {
+		if (end - index <= 18) {
 			long magnitude = 0;
-			while (index < length) {
+			while (index < end) {
 				int digit = label.charAt(index++) - '0';
 				if (digit < 0 || digit > 9) {
 					return Long.MIN_VALUE;
@@ -567,7 +578,7 @@ public class QueryEvaluationUtil {
 		long limit = negative ? Long.MIN_VALUE : -Long.MAX_VALUE;
 		long multmin = limit / 10;
 		long result = 0;
-		while (index < length) {
+		while (index < end) {
 			int digit = label.charAt(index++) - '0';
 			if (digit < 0 || digit > 9 || result < multmin) {
 				return Long.MIN_VALUE;

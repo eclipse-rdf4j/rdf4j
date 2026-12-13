@@ -2113,72 +2113,42 @@ public class QueryEvaluationUtility {
 			return input;
 		}
 		String label = input.getLabel();
+		if (type.isNumericDatatype()) {
+			int start = NumericLexical.start(label);
+			int end = NumericLexical.end(label, start);
+			if (!NumericLexical.isValid(label, start, end, type)) {
+				return null;
+			}
+			return start == 0 && end == label.length() ? input
+					: SimpleValueFactory.getInstance().createLiteral(label.substring(start, end), type);
+		}
 		String lexical = XMLDatatypeUtil.collapseWhiteSpace(label);
-		boolean valid = type.isNumericDatatype() ? isValidNumericLexical(lexical, type)
-				: XMLDatatypeUtil.isValidValue(lexical, type);
-		if (!valid) {
+		if (!XMLDatatypeUtil.isValidValue(lexical, type)) {
 			return null;
 		}
 		return lexical.equals(label) ? input : SimpleValueFactory.getInstance().createLiteral(lexical, type);
 	}
 
-	/** Checks a numeric lexical form and its datatype facets after XML whitespace has been collapsed. */
+	/** Checks a numeric lexical form and its datatype facets, including the XML whitespace facet. */
 	@InternalUseOnly
 	public static boolean isValidNumericLexical(String lexicalValue, CoreDatatype.XSD type) {
-		return type.isFloatingPointDatatype() ? isFloatingPointLexical(lexicalValue)
-				: type.isNumericDatatype() && XMLDatatypeUtil.isValidValue(lexicalValue, type);
+		return isValidNumericLexical((CharSequence) lexicalValue, type);
+	}
+
+	/** Checks a numeric lexical sequence and its facets without materializing the sequence as a string. */
+	@InternalUseOnly
+	public static boolean isValidNumericLexical(CharSequence lexicalValue, CoreDatatype.XSD type) {
+		if (!type.isNumericDatatype()) {
+			return false;
+		}
+		int start = NumericLexical.start(lexicalValue);
+		return NumericLexical.isValid(lexicalValue, start, NumericLexical.end(lexicalValue, start), type);
 	}
 
 	/** Checks the floating-point lexical grammar after XML whitespace has been collapsed. */
 	@InternalUseOnly
 	public static boolean isFloatingPointLexical(String lexicalValue) {
-		if (XMLDatatypeUtil.POSITIVE_INFINITY.equals(lexicalValue)
-				|| XMLDatatypeUtil.NEGATIVE_INFINITY.equals(lexicalValue)
-				|| XMLDatatypeUtil.NaN.equals(lexicalValue)) {
-			return true;
-		}
-		int length = lexicalValue.length();
-		int start = skipFloatingSign(lexicalValue, 0);
-		int end = skipFloatingDigits(lexicalValue, start);
-		int digits = end - start;
-		if (end < length && lexicalValue.charAt(end) == '.') {
-			start = end + 1;
-			end = skipFloatingDigits(lexicalValue, start);
-			digits += end - start;
-		}
-		if (digits == 0) {
-			return false;
-		}
-		if (end == length) {
-			return true;
-		}
-		char exponent = lexicalValue.charAt(end);
-		if (exponent != 'e' && exponent != 'E') {
-			return false;
-		}
-		start = skipFloatingSign(lexicalValue, end + 1);
-		return start < length && skipFloatingDigits(lexicalValue, start) == length;
-	}
-
-	private static int skipFloatingSign(String lexicalValue, int index) {
-		if (index < lexicalValue.length()) {
-			char sign = lexicalValue.charAt(index);
-			if (sign == '+' || sign == '-') {
-				return index + 1;
-			}
-		}
-		return index;
-	}
-
-	private static int skipFloatingDigits(String lexicalValue, int index) {
-		while (index < lexicalValue.length()) {
-			char digit = lexicalValue.charAt(index);
-			if (digit < '0' || digit > '9') {
-				break;
-			}
-			index++;
-		}
-		return index;
+		return NumericLexical.isFloatingPoint(lexicalValue, 0, lexicalValue.length());
 	}
 
 	/**
@@ -2226,7 +2196,7 @@ public class QueryEvaluationUtility {
 				default -> Result.incompatibleValueExpression;
 				};
 			} else if (datatype != null && datatype.isNumericDatatype()) {
-				return numericEffectiveBooleanValue(XMLDatatypeUtil.collapseWhiteSpace(label), datatype);
+				return numericEffectiveBooleanValue(label, datatype);
 			}
 
 		}
@@ -2235,12 +2205,14 @@ public class QueryEvaluationUtility {
 	}
 
 	private static Result numericEffectiveBooleanValue(String lexical, CoreDatatype.XSD datatype) {
-		if (!isValidNumericLexical(lexical, datatype)) {
+		int start = NumericLexical.start(lexical);
+		int end = NumericLexical.end(lexical, start);
+		if (!NumericLexical.isValid(lexical, start, end, datatype)) {
 			return Result._false;
 		}
 		if (datatype.isFloatingPointDatatype()) {
-			if (XMLDatatypeUtil.POSITIVE_INFINITY.equals(lexical)
-					|| XMLDatatypeUtil.NEGATIVE_INFINITY.equals(lexical)) {
+			if (NumericLexical.matches(lexical, start, end, XMLDatatypeUtil.POSITIVE_INFINITY)
+					|| NumericLexical.matches(lexical, start, end, XMLDatatypeUtil.NEGATIVE_INFINITY)) {
 				return Result._true;
 			}
 			double number = datatype == CoreDatatype.XSD.FLOAT ? Float.parseFloat(lexical)
@@ -2248,7 +2220,7 @@ public class QueryEvaluationUtility {
 			return Result.fromBoolean(number != 0.0 && !Double.isNaN(number));
 		}
 		// An integer or decimal has no exponent, so any nonzero digit makes the value nonzero.
-		for (int i = 0; i < lexical.length(); i++) {
+		for (int i = start; i < end; i++) {
 			char digit = lexical.charAt(i);
 			if (digit >= '1' && digit <= '9') {
 				return Result._true;

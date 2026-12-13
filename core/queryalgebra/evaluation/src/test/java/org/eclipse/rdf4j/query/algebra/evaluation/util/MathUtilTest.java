@@ -15,7 +15,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -26,6 +30,8 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.junit.jupiter.api.Test;
+
+import com.sun.management.ThreadMXBean;
 
 /**
  * @author Jerven Bolleman
@@ -98,6 +104,35 @@ public class MathUtilTest {
 		Literal divisor = vf.createLiteral(tiny + "3", XSD.DECIMAL);
 		assertComputeEquals(vf.createLiteral("0." + "3".repeat(MathUtil.DEFAULT_DECIMAL_EXPANSION_SCALE), XSD.DECIMAL),
 				dividend, divisor, MathOp.DIVIDE);
+	}
+
+	@Test
+	void promotesAnExactSubtotalWithoutFormattingIt() {
+		var managementBean = ManagementFactory.getThreadMXBean();
+		assumeTrue(managementBean instanceof ThreadMXBean);
+		var allocationBean = (ThreadMXBean) managementBean;
+		assumeTrue(
+				allocationBean.isThreadAllocatedMemorySupported() && allocationBean.isThreadAllocatedMemoryEnabled());
+		Literal tiny = vf.createLiteral(new BigDecimal(BigInteger.ONE.negate(), 8192));
+		Literal negativeZero = vf.createLiteral(-0.0f);
+		for (int i = 0; i < 16; i++) {
+			assertEquals(Integer.MIN_VALUE, promotedSubtotalBits(tiny, negativeZero));
+		}
+		long before = allocationBean.getCurrentThreadAllocatedBytes();
+		int negativeZeros = 0;
+		for (int i = 0; i < 64; i++) {
+			negativeZeros += promotedSubtotalBits(tiny, negativeZero) == Integer.MIN_VALUE ? 1 : 0;
+		}
+		long allocated = allocationBean.getCurrentThreadAllocatedBytes() - before;
+		assertEquals(64, negativeZeros);
+		assertTrue(allocated < 128 * 1024, () -> "Promotion allocated " + allocated + " bytes");
+	}
+
+	private int promotedSubtotalBits(Literal exact, Literal floating) {
+		var subtotal = new MathUtil.NumericSubtotal(vf);
+		subtotal.add(exact);
+		subtotal.add(floating);
+		return Float.floatToRawIntBits(subtotal.sum().floatValue());
 	}
 
 	@Test
