@@ -25,17 +25,21 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -51,13 +55,221 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledExcept
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeResultReplayTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void optionalReplaySpaceNeverForcesAnotherOperatorToSpill(boolean wide) {
+		var manager = LmdbQueryMemoryManager.createForTesting(65_536L, 65_536L);
+		var schema = new NativeResultRow.Schema("term");
+		var vf = SimpleValueFactory.getInstance();
+		var spills = new AtomicInteger();
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			int prefix = wide ? 0 : 63;
+			var small = new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.lexicalLength(42L) });
+			for (int i = 0; i < prefix; i++) {
+				replay.append(small);
+			}
+			// Enough for one row, but not a speculative full page or a compression buffer.
+			long free = wide ? 12_288L : 512L;
+			try (var work = ledger.reserve(ledger.regularRemainingBytes() - free,
+					new LmdbQueryMemoryManager.Reclaimable() {
+						@Override
+						public boolean spill() {
+							spills.incrementAndGet();
+							return true;
+						}
+					})) {
+				assertTrue(work.bytes() > 0L);
+				replay.append(wide ? new NativeResultRow(schema, new NativeResultCell[] {
+						NativeResultCell.term(vf.createLiteral("λ".repeat(4096))) }) : small);
+				replay.finish();
+				assertEquals(prefix + 1, replay.size());
+				assertEquals(0, spills.get(), "optional replay growth must leave other reservations intact");
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void repeatedCompressedLiteralsShareOneBlockPerIdentity() {
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		var schema = new NativeResultRow.Schema("left", "right");
+		var factory = SimpleValueFactory.getInstance();
+		var random = new Random(42);
+		StringBuilder label = new StringBuilder();
+		for (int i = 0; i < 16_000; i++) {
+			label.append((char) ('a' + random.nextInt(26)));
+		}
+		var first = factory.createLiteral(label.toString());
+		var second = factory.createLiteral(label.toString(), "en");
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			for (int i = 0; i < 512; i++) {
+				replay.append(new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(first),
+						NativeResultCell.term(second) }));
+			}
+			replay.finish();
+			assertTrue(manager.usedBytes() < 256L << 10, "512 rows with only two distinct payloads");
+			try (var reader = replay.cursor()) {
+				for (int i = 0; i < 512; i++) {
+					var row = reader.next();
+					assertEquals(first, row.cell(0).value());
+					assertEquals(second, row.cell(1).value());
+				}
+				assertNull(reader.next());
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void replayPreservesNumericConversionsAndExactLabels() {
+		var manager = LmdbQueryMemoryManager.createForTesting(128L << 10, 128L << 10);
+		var vf = SimpleValueFactory.getInstance();
+		var schema = new NativeResultRow.Schema("amount");
+		var amounts = List.of(vf.createLiteral(new BigDecimal("123." + "7".repeat(8192))),
+				vf.createLiteral(new BigInteger("8".repeat(4096))),
+				vf.createLiteral(BigInteger.valueOf(Long.MAX_VALUE)));
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			for (var value : amounts) {
+				replay.append(new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(value) }));
+			}
+			replay.finish();
+			try (var cursor = replay.cursor()) {
+				for (var value : amounts) {
+					var restored = (Literal) cursor.next().cell(0).value();
+					assertEquals(value, restored);
+					assertEquals(value.decimalValue(), restored.decimalValue());
+					assertEquals(value.intValue(), restored.intValue());
+				}
+				assertNull(cursor.next());
+			}
+		}
+		assertEquals(0, manager.usedBytes());
+	}
+
+	@Test
+	void largeGeneratedLiteralLabelsFitWithoutLosingTheirSpellingOrDirection() {
+		var manager = LmdbQueryMemoryManager.createForTesting(128L << 10, 128L << 10);
+		var schema = new NativeResultRow.Schema("term");
+		var vf = SimpleValueFactory.getInstance();
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			for (int i = 0; i < 32; i++) {
+				var term = vf.createLiteral(i + "😀λ".repeat(1024), "he", Literal.BaseDirection.RTL);
+				replay.append(new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(term) }));
+			}
+			replay.finish();
+			try (var first = replay.cursor(); var second = replay.cursor()) {
+				for (var cursor : List.of(first, second)) {
+					for (int i = 0; i < 32; i++) {
+						var term = (Literal) cursor.next().cell(0).value();
+						assertEquals(i + "😀λ".repeat(1024), term.getLabel());
+						assertEquals("he", term.getLanguage().orElseThrow());
+						assertEquals(Literal.BaseDirection.RTL, term.getBaseDirection());
+					}
+					assertNull(cursor.next());
+				}
+			}
+		}
+		assertTrue(manager.peakUsedBytes() <= manager.maxBytes());
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void materializedReplayUsesTheQueryLedgerInsteadOfTheGroupLimit(@TempDir Path directory) throws IOException {
+		String old = System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8192");
+		Path path = directory.resolve("materialized-replay.jfr");
+		try (var context = new NativeExecutionContext(); var recording = new Recording()) {
+			var ledger = context.memoryLedger();
+			var schema = new NativeResultRow.Schema("term");
+			recording.enable("jdk.FileWrite").withThreshold(Duration.ZERO).withStackTrace();
+			recording.start();
+			try (var replay = new NativeResultReplay(schema, context, context.cancellation(), ledger)) {
+				for (int i = 0; i < 64; i++) {
+					replay.append(new NativeResultRow(schema, new NativeResultCell[] {
+							NativeResultCell.term(SimpleValueFactory.getInstance().createLiteral(label(i))) }));
+				}
+				replay.finish();
+				assertTrue(ledger.usedBytes() > 8192L);
+				try (var reader = replay.cursor()) {
+					for (int i = 0; i < 64; i++) {
+						assertEquals(label(i), reader.next().cell(0).value().stringValue());
+					}
+					assertNull(reader.next());
+				}
+			}
+			assertEquals(0L, ledger.usedBytes());
+			recording.stop();
+			recording.dump(path);
+			assertFalse(hasReplayFileWrite(path));
+		} finally {
+			if (old == null) {
+				System.clearProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+			} else {
+				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, old);
+			}
+		}
+	}
+
+	@Test
+	void sharedPayloadsAreChargedOnceAcrossColumnsPagesAndTripleTerms() {
+		var manager = LmdbQueryMemoryManager.createForTesting(256L << 10, 256L << 10);
+		var schema = new NativeResultRow.Schema("left", "right", "nested");
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:predicate");
+		var first = vf.createLiteral("a".repeat(40_000));
+		var second = vf.createLiteral("b".repeat(40_000));
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			for (int i = 0; i < 64; i++) {
+				var left = (i & 1) == 0 ? first : second;
+				var right = (i & 1) == 0 ? second : first;
+				var triple = vf.createTripleTerm(vf.createIRI("urn:s" + i), predicate, left);
+				replay.append(new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(left),
+						NativeResultCell.term(right), NativeResultCell.term(triple) }));
+			}
+			replay.finish();
+			try (var reader = replay.cursor()) {
+				for (int i = 0; i < 64; i++) {
+					var row = reader.next();
+					assertEquals((i & 1) == 0 ? first : second, row.cell(0).value());
+					assertEquals((i & 1) == 0 ? second : first, row.cell(1).value());
+					assertEquals(row.cell(0).value(), ((TripleTerm) row.cell(2).value()).getObject());
+				}
+				assertNull(reader.next());
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void equalButSeparatelyAllocatedLabelsStillConsumeMemory() {
+		var manager = LmdbQueryMemoryManager.createForTesting(128L << 10, 128L << 10);
+		var schema = new NativeResultRow.Schema("term");
+		var vf = SimpleValueFactory.getInstance();
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			replay.append(new NativeResultRow(schema, new NativeResultCell[] {
+					NativeResultCell.term(vf.createLiteral("a".repeat(40_000))) }));
+			assertThrows(NativeResultReplay.MemoryRefusal.class, () -> replay.append(new NativeResultRow(schema,
+					new NativeResultCell[] { NativeResultCell.term(vf.createLiteral("a".repeat(40_000))) })));
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
 	@Test
 	void smallResidentReplayDoesNotReserveSpillWorkspace() {
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(5_000L, 5_000L);
@@ -66,13 +278,12 @@ class NativeResultReplayTest {
 		Value term = SimpleValueFactory.getInstance().createLiteral("tiny😀", "en");
 		try (context; var ledger = memory.openQuery()) {
 			NativeResultReplay replay = assertDoesNotThrow(
-					() -> new NativeResultReplay(schema, context, context.cancellation(), ledger, 8_192L),
+					() -> new NativeResultReplay(schema, context, context.cancellation(), ledger),
 					"a resident-only replay must not reserve spill workspace it never uses");
 			try (replay) {
 				replay.append(new NativeResultRow(schema, new NativeResultCell[] {
 						NativeResultCell.term(term), NativeResultCell.lexicalLength(5L) }));
 				replay.finish();
-				assertFalse(replay.spilled(), "the tiny exact row must remain resident");
 				assertTrue(memory.usedBytes() > 0L, "resident cells remain accounted while the replay is owned");
 				try (NativeResultCursor reader = replay.cursor()) {
 					NativeResultRow actual = reader.next();
@@ -87,6 +298,56 @@ class NativeResultReplayTest {
 		assertEquals(0L, memory.usedBytes(), "closing the resident owner releases all query memory");
 	}
 
+	@ParameterizedTest
+	@EnumSource(NativeResultReplay.Mode.class)
+	void hardRefusalDiscardsEveryUnpublishedRow(NativeResultReplay.Mode mode) {
+		var manager = LmdbQueryMemoryManager.createForTesting(8192L, 8192L);
+		var schema = new NativeResultRow.Schema("term");
+		var vf = SimpleValueFactory.getInstance();
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger, false, mode)) {
+			replay.append(new NativeResultRow(schema, new NativeResultCell[] {
+					NativeResultCell.term(vf.createLiteral("first")) }));
+			assertEquals(1L, replay.size());
+			NativeResultRow oversized = new NativeResultRow(schema, new NativeResultCell[] {
+					NativeResultCell.term(vf.createLiteral("λ".repeat(8192))) });
+			Class<? extends RuntimeException> refusal = switch (mode) {
+			case REQUIRED, TERMINAL_REQUIRED -> NativeResultReplay.MemoryRefusal.class;
+			case CANDIDATE, TERMINAL_CANDIDATE -> KernelRuntime.AllocationDeniedException.class;
+			};
+			assertThrows(refusal, () -> replay.append(oversized));
+			assertThrows(IllegalStateException.class, replay::finish);
+			assertThrows(IllegalStateException.class, replay::cursor);
+			assertEquals(0L, ledger.usedBytes());
+		}
+		assertTrue(manager.peakUsedBytes() <= manager.maxBytes());
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void aFullLedgerCanStillReadAnAdmittedResultAndRetryAnotherReader() {
+		var manager = LmdbQueryMemoryManager.createForTesting(8192L, 8192L);
+		var schema = new NativeResultRow.Schema("length");
+		try (var ledger = manager.openQuery();
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger)) {
+			replay.append(new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.lexicalLength(42) }));
+			replay.finish();
+			try (var pressure = ledger.reserve(ledger.regularRemainingBytes(), null);
+					var first = replay.cursor()) {
+				assertEquals(ledger.maxBytes(), ledger.usedBytes());
+				assertThrows(NativeResultReplay.MemoryRefusal.class, replay::cursor);
+				assertEquals(42L, first.next().cell(0).codePointLength());
+				pressure.close();
+				try (var second = replay.cursor()) {
+					assertEquals(42L, second.next().cell(0).codePointLength());
+					assertNull(second.next());
+				}
+				assertNull(first.next());
+			}
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
 	@Test
 	void completedReplayKeepsItsAllowanceUntilTheLastReaderCloses() {
 		var manager = LmdbQueryMemoryManager.createForTesting(8_192L, 256L);
@@ -95,11 +356,10 @@ class NativeResultReplayTest {
 				SimpleValueFactory.getInstance().createLiteral("finished")) });
 		try (var ledger = manager.openQuery();
 				var work = ledger.reserve(256L, null);
-				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger, 8_192L,
-						false, false, true)) {
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger,
+						false, NativeResultReplay.Mode.TERMINAL_REQUIRED)) {
 			replay.append(row);
 			replay.finish();
-			assertFalse(replay.spilled());
 			try (var first = replay.cursor(); var last = replay.cursor()) {
 				replay.close();
 				first.close();
@@ -119,10 +379,9 @@ class NativeResultReplayTest {
 				SimpleValueFactory.getInstance().createLiteral("large".repeat(256))) });
 		try (var ledger = manager.openQuery();
 				var work = ledger.reserve(256L, null);
-				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger, 8_192L,
-						false, false, true)) {
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger,
+						false, NativeResultReplay.Mode.TERMINAL_CANDIDATE)) {
 			assertThrows(KernelRuntime.AllocationDeniedException.class, () -> replay.append(oversized));
-			assertFalse(replay.spilled());
 			assertEquals(0L, replay.size());
 			assertEquals(work.bytes(), ledger.usedBytes());
 		}
@@ -138,8 +397,8 @@ class NativeResultReplayTest {
 		var cancellation = new NativeCancellationToken();
 		try (var ledger = manager.openQuery();
 				var work = ledger.reserve(256L, null);
-				var replay = new NativeResultReplay(schema, null, cancellation, ledger, 8_192L,
-						false, false, true)) {
+				var replay = new NativeResultReplay(schema, null, cancellation, ledger,
+						false, NativeResultReplay.Mode.TERMINAL_CANDIDATE)) {
 			replay.append(row);
 			cancellation.requestCancellation();
 			assertThrows(KernelQueryCancelledException.class, replay::finish);
@@ -149,7 +408,7 @@ class NativeResultReplayTest {
 	}
 
 	@Test
-	void spillRestoresScopedBlankNodesInsideNestedTermsWithoutTrustingEqualLabels() {
+	void replayPreservesScopedBlankNodesInsideNestedTermsWithoutTrustingEqualLabels() {
 		var vf = SimpleValueFactory.getInstance();
 		var epoch = new Object();
 		var allocation = new BlankNodeAllocationScope();
@@ -161,17 +420,17 @@ class NativeResultReplayTest {
 		var predicate = vf.createIRI("urn:p");
 		TripleTerm nested = vf.createTripleTerm(remote, predicate,
 				vf.createTripleTerm(generated, predicate, repository));
-		var memory = LmdbQueryMemoryManager.createForTesting(64L << 10, 64L << 10);
+		var memory = LmdbQueryMemoryManager.createForTesting(256L << 10, 256L << 10);
 		var schema = new NativeResultRow.Schema("term", "raw", "padding");
 		try (var context = new NativeExecutionContext();
 				var ledger = memory.openQuery();
-				var replay = new NativeResultReplay(schema, context, context.cancellation(), ledger, 12L << 10)) {
+				var replay = new NativeResultReplay(schema, context, context.cancellation(), ledger)) {
 			for (int i = 0; i < 64; i++) {
 				replay.append(new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(nested),
 						NativeResultCell.term(raw), NativeResultCell.term(vf.createLiteral("a".repeat(512))) }));
 			}
 			replay.finish();
-			assertTrue(replay.spilled());
+			assertTrue(ledger.usedBytes() > 64L << 10);
 			try (var first = replay.cursor(); var second = replay.cursor()) {
 				for (NativeResultCursor reader : List.of(first, second)) {
 					NativeResultRow row = reader.next();
@@ -188,7 +447,7 @@ class NativeResultReplayTest {
 	}
 
 	@Test
-	void fullIrResultRowsRetainABoundedSpillOwnerUntilRelease(@TempDir Path directory) throws Exception {
+	void fullIrResultRowsRemainInMemoryUntilRelease(@TempDir Path directory) throws Exception {
 		String oldBudget = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager oldMemory = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(4L << 20, 4L << 20);
@@ -216,15 +475,14 @@ class NativeResultReplayTest {
 				owner.cancellation);
 		assertTrue(owner.initialize(row), "bounded FULL fixture must admit its real native input");
 		long binds = LmdbNativeKernelExecution.AGG_INTERPRETED_BINDS.get();
-		Path recordingPath = directory.resolve("full-result-spill.jfr");
+		Path recordingPath = directory.resolve("full-result-replay.jfr");
 		try (Recording recording = new Recording()) {
-			recording.enable("org.eclipse.rdf4j.lmdb.NativeExecutionPhase")
-					.withThreshold(Duration.ZERO)
-					.withStackTrace();
+			recording.enable("jdk.FileWrite").withThreshold(Duration.ZERO).withStackTrace();
 			recording.start();
 			List<BindingSet> rows = LmdbNativeKernelExecution.tryEvaluateAggregateSerial(plan, row,
 					new int[] { 0 }, specs, owner, null, null, true, true);
-			assertTrue(rows != null && rows.size() == inputs.length, "the full IR aggregate must publish all64groups");
+			assertTrue(rows != null && rows.size() == inputs.length,
+					"the full IR aggregate must publish all 64 groups");
 			for (BindingSet binding : rows) {
 				assertEquals(payload, binding.getValue("cat").stringValue());
 			}
@@ -250,21 +508,19 @@ class NativeResultReplayTest {
 			}
 		}
 		assertEquals(0L, memory.usedBytes(), "all source, replay and kernel ownership must release exactly once");
-		assertTrue(
-				RecordingFile.readAllEvents(recordingPath)
+		assertFalse(hasReplayFileWrite(recordingPath), "reducer spills must never write the result replay");
+	}
+
+	static boolean hasReplayFileWrite(Path recording) throws IOException {
+		return RecordingFile.readAllEvents(recording)
+				.stream()
+				.filter(event -> event.getEventType().getName().equals("jdk.FileWrite"))
+				.anyMatch(event -> event.getStackTrace() != null && event.getStackTrace()
+						.getFrames()
 						.stream()
-						.anyMatch(event -> event.getEventType()
-								.getName()
-								.equals("org.eclipse.rdf4j.lmdb.NativeExecutionPhase")
-								&& event.getString("phase").equals("spill") && event.getStackTrace() != null
-								&& event.getStackTrace()
-										.getFrames()
-										.stream()
-										.anyMatch(frame -> frame.getMethod()
-												.getType()
-												.getName()
-												.equals(NativeResultReplay.class.getName()))),
-				"the actual result replay must spill independently of reducer-state spills");
+						.map(frame -> frame.getMethod().getType().getName())
+						.anyMatch(type -> type.equals(NativeResultReplay.class.getName())
+								|| type.equals(NativeReplayRows.class.getName())));
 	}
 
 	@ParameterizedTest
@@ -466,20 +722,19 @@ class NativeResultReplayTest {
 	}
 
 	@Test
-	void independentSpilledReadersRetainTypedCellsAndTheEvaluationLease() {
-		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(64L << 10, 64L << 10);
+	void independentReadersRetainTypedCellsAndTheEvaluationLease() {
+		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(512L << 10, 512L << 10);
 		NativeExecutionContext context = new NativeExecutionContext();
 		NativeResultRow.Schema schema = new NativeResultRow.Schema("term", "summary", "missing");
 		try (var ledger = memory.openQuery();
-				NativeResultReplay replay = new NativeResultReplay(schema, context, context.cancellation(), ledger,
-						12L << 10)) {
+				NativeResultReplay replay = new NativeResultReplay(schema, context, context.cancellation(), ledger)) {
 			for (int index = 0; index < 200; index++) {
 				replay.append(new NativeResultRow(schema, new NativeResultCell[] {
 						NativeResultCell.term(SimpleValueFactory.getInstance().createLiteral(label(index), "EN")),
 						NativeResultCell.lexicalLength(300L + index), NativeResultCell.error() }));
 			}
 			replay.finish();
-			assertTrue(replay.spilled());
+			assertTrue(ledger.usedBytes() > 64L << 10);
 			try (NativeResultCursor first = replay.cursor(); NativeResultCursor second = replay.cursor()) {
 				replay.close();
 				context.close();
@@ -505,8 +760,8 @@ class NativeResultReplayTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void projectedReplayReadersRetainSharedFrameAndTermOwners(boolean spill) {
+	@ValueSource(ints = { 2, 40 })
+	void projectedReplayReadersRetainSharedFrameAndTermOwners(int rowCount) {
 		LmdbQueryMemoryManager previous = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(64L << 10, 64L << 10);
 		LmdbNativeHashJoin.queryMemoryOverride = memory;
@@ -531,15 +786,14 @@ class NativeResultReplayTest {
 					"a projected frame resolves generated IDs through its shared term owner");
 
 			NativeResultRow.Schema schema = new NativeResultRow.Schema("term", "summary", "unbound", "error");
-			replay = new NativeResultReplay(schema, child, child.cancellation(), child.memoryLedger(), 12L << 10);
-			int rowCount = spill ? 40 : 2;
+			replay = new NativeResultReplay(schema, child, child.cancellation(), child.memoryLedger());
 			for (int index = 0; index < rowCount; index++) {
 				replay.append(new NativeResultRow(schema, new NativeResultCell[] {
 						NativeResultCell.term(generatedValue), NativeResultCell.lexicalLength(5L + index),
 						NativeResultCell.unbound(), NativeResultCell.error() }));
 			}
 			replay.finish();
-			assertEquals(spill, replay.spilled(), "each projection must exercise its intended replay storage mode");
+			assertEquals(rowCount, replay.size());
 			first = replay.cursor();
 			second = replay.cursor();
 			assertTrue(memory.usedBytes() > 0L, "accepted replay readers retain their query-owned storage");
@@ -714,7 +968,7 @@ class NativeResultReplayTest {
 		try (NativeExecutionContext context = new NativeExecutionContext();
 				var ledger = memory.openQuery();
 				NativeResultReplay replay = new NativeResultReplay(new NativeResultRow.Schema("summary"), context,
-						context.cancellation(), ledger, 12L << 10)) {
+						context.cancellation(), ledger)) {
 			replay.append(new NativeResultRow(new String[] { "summary" },
 					new NativeResultCell[] { NativeResultCell.lexicalLength(0L) }));
 			replay.finish();

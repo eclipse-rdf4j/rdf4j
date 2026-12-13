@@ -279,15 +279,16 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
-	void compiledOptionalCountPricesOneWeightedUpdatePerLeftMapping() {
+	void optionalCountPricesOneWeightedUpdatePerLeftMapping() {
 		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o "
 				+ "OPTIONAL { ?other <" + EX + "p1> ?o } }";
-		String compiled = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
-		assertEquals(genericRows(query), rows(query, compiled));
-		JsonNode quote = candidate(quotes(explain(query, compiled)), compiled);
-		assertNotNull(quote);
-		assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
-		assertEquals(SUBJECTS, expected(quote, GROUP_UPDATE), quote::toString);
+		for (String strategy : serialIrStrategies()) {
+			assertEquals(genericRows(query), rows(query, strategy));
+			JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(SUBJECTS, expected(quote, GROUP_UPDATE), quote::toString);
+		}
 	}
 
 	@Test

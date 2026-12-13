@@ -17,16 +17,108 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.SplittableRandom;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.PendingTable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.SealedDirectDelta;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbDirectAdjacencyCommitDeltaSortTest {
 
 	private static final long[] UNSIGNED_BOUNDARIES = { 0, Long.MAX_VALUE, Long.MIN_VALUE, -1 };
+
+	@ParameterizedTest
+	@CsvSource({ "1,1,2", "12,10,24", "12,1,2", "600,600,1200", "600,1,2" })
+	void sealRetainsEventAndKeyColumnCapacityOnly(int events, int distinctEvents, int retainedRows) {
+		LmdbAdjacencyMemoryAccount parent = new LmdbAdjacencyMemoryAccount(1L << 30);
+		LmdbAdjacencyMemoryAccount child = parent.childBudget(1L << 20);
+		LmdbDirectAdjacencyCommitDelta delta = new LmdbDirectAdjacencyCommitDelta(child, child.maxBytes());
+		delta.begin(1);
+		for (int i = 0; i < events; i++) {
+			int key = i % distinctEvents;
+			delta.recordAdd(1_000 + key, 7, 5_000 + key, 0, true);
+		}
+		long eventBytes = child.chargedBytes(MemoryKind.PENDING);
+		long expectedBytes = eventBytes + (2L * Long.BYTES + Byte.BYTES) * retainedRows + 256;
+
+		try (SealedDirectDelta sealed = delta.seal(2)) {
+			assertThat(sealed.isOverflowed()).isFalse();
+			assertThat(sealed.pendingTable().rowCount()).isEqualTo(2L * distinctEvents);
+			assertThat(child.chargedBytes(MemoryKind.PENDING)).isEqualTo(expectedBytes);
+			assertThat(parent.chargedBytes(MemoryKind.PENDING)).isEqualTo(expectedBytes);
+		}
+		assertThat(child.totalChargedBytes()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void releasedSortWorkspaceLeavesHeadroomForSealedMetadata() {
+		int events = 12;
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(16 * 33L + events * 64L);
+		LmdbDirectAdjacencyCommitDelta delta = new LmdbDirectAdjacencyCommitDelta(account, 1L << 20);
+		delta.begin(1);
+		for (int i = 0; i < events; i++) {
+			delta.recordAdd(1_000 + i, 7, 5_000 + i, 0, true);
+		}
+
+		try (SealedDirectDelta sealed = delta.seal(2)) {
+			assertThat(sealed.isOverflowed()).isFalse();
+			assertThat(sealed.eventCount).isEqualTo(events);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void refusedSealedMetadataReleasesEventAndKeyCharges() {
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(16 * 33L + 64);
+		LmdbDirectAdjacencyCommitDelta delta = new LmdbDirectAdjacencyCommitDelta(account, 1L << 20);
+		delta.begin(1);
+		delta.recordAdd(1, 7, 2, 0, true);
+
+		try (SealedDirectDelta sealed = delta.seal(2)) {
+			assertThat(sealed.isOverflowed()).isTrue();
+			assertThat(account.refusedCount()).isEqualTo(1);
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void pendingKeysStayChargedUntilTheFinalReaderReleasesThem() {
+		LmdbAdjacencyMemoryAccount parent = new LmdbAdjacencyMemoryAccount(1L << 30);
+		LmdbAdjacencyMemoryAccount child = parent.childBudget(1L << 20);
+		LmdbDirectAdjacencyCommitDelta delta = new LmdbDirectAdjacencyCommitDelta(child, child.maxBytes());
+		delta.begin(1);
+		delta.recordAdd(1, 7, 2, 0, true);
+		long keyBytes = 2L * (2L * Long.BYTES + Byte.BYTES);
+
+		try (SealedDirectDelta sealed = delta.seal(2)) {
+			PendingTable keys = sealed.pendingTable();
+			assertThat(keys.tryRetain()).as("commit log").isTrue();
+			assertThat(keys.tryRetain()).as("first reader").isTrue();
+			assertThat(keys.tryRetain()).as("second reader").isTrue();
+			sealed.releaseRows();
+			sealed.close();
+
+			assertThat(child.chargedBytes(MemoryKind.PENDING)).isEqualTo(keyBytes);
+			assertThat(parent.chargedBytes(MemoryKind.PENDING)).isEqualTo(keyBytes);
+
+			keys.logReleased();
+			assertThat(child.chargedBytes(MemoryKind.PENDING)).isZero();
+			assertThat(parent.chargedBytes(MemoryKind.PENDING)).isZero();
+			assertThat(child.chargedBytes(MemoryKind.RETAINED_PENDING_KEYS)).isEqualTo(keyBytes);
+			assertThat(parent.chargedBytes(MemoryKind.RETAINED_PENDING_KEYS)).isEqualTo(keyBytes);
+			keys.release();
+			assertThat(parent.totalChargedBytes()).isEqualTo(keyBytes);
+			assertThat(keys.touches(1, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 7)).isTrue();
+			keys.release();
+			assertThat(keys.tryRetain()).isFalse();
+		}
+		assertThat(child.totalChargedBytes()).isZero();
+		assertThat(parent.totalChargedBytes()).isZero();
+	}
 
 	@ParameterizedTest(name = "{0} events")
 	@ValueSource(ints = { 1, 7, 8, 9, 511, 512, 513, 767, 768, 769, 1023, 1024, 1025, 4095, 4096, 4097 })

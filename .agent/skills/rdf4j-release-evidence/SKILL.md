@@ -1,11 +1,19 @@
 ---
 name: rdf4j-release-evidence
-description: Verify which RDF4J releases shipped specific behavior, APIs, files, or data formats. Start with the final source tree of a published release tag and check artifacts or deployment records when the answer depends on distribution.
+description: Verify which RDF4J releases shipped specific behavior, APIs, files, or data formats. Use only official releases as compatibility baselines. Public milestones are feedback builds.
 ---
 
 # RDF4J release evidence
 
-Start with the final tree of a known upstream tag for a published release. When that tree answers a source-visible question, it is sufficient evidence. Compare the relevant versions and include maintenance lines or previews when they could change the answer.
+## Compatibility policy
+
+Only official RDF4J releases establish compatibility baselines. RDF4J publishes milestones such as `6.2.0-M1`, `6.2.0-M2` and `6.2.0-M3` to get early user feedback. They are not official releases, even when available on Maven Central. Later milestones and official releases may change or remove features without preserving compatibility with earlier milestones.
+
+When deciding what to preserve or migrate, compare the relevant official releases directly. If an official release wrote format A, a milestone wrote B and the next release writes C, test A to C. Skip B-specific readers, migrations and compatibility tests unless B also shipped in an official release or an independent published specification requires that behavior.
+
+## Verify what shipped
+
+Start with the final tree of a known upstream tag for an official release. When that tree answers a source-visible question, it is sufficient evidence. Check relevant maintenance lines. If investigating a report from a milestone, identify that build separately from the official release baseline.
 
 ```sh
 git grep -n -F -e 'stringValue()' refs/tags/5.1.3 -- core/model-api/src/main/java/org/eclipse/rdf4j/model/Value.java
@@ -32,4 +40,4 @@ Use `--archive sources` (the default), `jar`, or `war` and the exact archive ent
 
 Inspect nested archives separately and use `javap -classpath <released.jar> <class>` for compiled signatures. For SDK and onejar releases, see the [RDF4J download catalog](https://rdf4j.org/download/). For previews, snapshots, and deployed services, use the relevant channel's artifacts or records.
 
-Report the version, channel, tag and source path or artifact and entry, result, and any gaps. Apply the channel's support policy and published contracts separately from whether a version was exposed. If releases shipped formats A and C and B only existed in intermediate commits, verify A-to-C migration. Add B-to-C coverage when a supported distribution or published contract exposed B.
+Report the version, channel, tag and source path or artifact and entry, result, and any gaps. Keep any evidence about intermediate commits or milestone builds separate from the compatibility decision.

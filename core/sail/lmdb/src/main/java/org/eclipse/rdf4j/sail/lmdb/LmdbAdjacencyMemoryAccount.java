@@ -36,6 +36,8 @@ final class LmdbAdjacencyMemoryAccount {
 		BASE,
 		DELTA,
 		PENDING,
+		/** Pending-key arrays still held by a reader after their commit-log record releases them. */
+		RETAINED_PENDING_KEYS,
 		RETAINED_SNAPSHOT,
 		BUILD_COUNTERS,
 		BUILD_OUTPUT,
@@ -166,8 +168,9 @@ final class LmdbAdjacencyMemoryAccount {
 				throw new IllegalArgumentException(
 						"split of " + childBytes + " bytes exceeds remaining charge of " + bytes);
 			}
+			Charge child = new Charge(account, kind, childBytes);
 			bytes -= childBytes;
-			return new Charge(account, kind, childBytes);
+			return child;
 		}
 
 		@Override

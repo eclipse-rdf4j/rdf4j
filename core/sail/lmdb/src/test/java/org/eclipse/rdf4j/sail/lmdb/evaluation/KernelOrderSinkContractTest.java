@@ -15,10 +15,14 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Actual shared native sorting primitives; independent stable collection oracle. */
 public class KernelOrderSinkContractTest {
@@ -73,6 +77,188 @@ public class KernelOrderSinkContractTest {
 			return 0;
 		});
 		return sorted.stream().skip(offset).limit(limit < 0 ? Long.MAX_VALUE : limit).map(Arrays::toString).toList();
+	}
+
+	@Test
+	void oversizedLimitChargesOnlyCurrentCapacity() {
+		var manager = LmdbQueryMemoryManager.createForTesting(256L << 20, 256L << 20);
+		var reclaims = new AtomicInteger();
+		try (var ledger = manager.openQuery();
+				var other = manager.openQuery();
+				var held = other.reserve(100L << 20, new LmdbQueryMemoryManager.Reclaimable() {
+					@Override
+					public boolean spill() {
+						reclaims.incrementAndGet();
+						return true;
+					}
+				});
+				var sink = new KernelOrderSink(1, new int[] { 0 }, null, null, null, 0, 4_000_000, ledger)) {
+			sink.add(new long[] { 42 });
+			eq(0, reclaims.get());
+			check(ledger.usedBytes() > 0 && ledger.usedBytes() < 4096, "initial top-K reservation");
+			long first = ledger.usedBytes();
+			for (int i = 0; i < 32; i++) {
+				sink.add(new long[] { i });
+			}
+			check(ledger.usedBytes() > first, "resize charged");
+			sink.finish();
+			eq(33, drain(sink, 1, 16).size());
+		}
+		eq(0L, manager.usedBytes());
+	}
+
+	@Test
+	void transferredArenaKeepsTiedRowsByOrdinalWhenOnlyTheSortIndexesFit() {
+		var memory = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		// The transferred two-column arena can grow from 256 to 512 rows only after releasing the heap.
+		try (var ledger = memory.openQuery();
+				var sibling = ledger.reserve((1L << 20) - 18_432L, null);
+				var sink = new KernelOrderSink(2, new int[] { 0 }, null, null, null, 7, 505, ledger)) {
+			var expected = new ArrayList<long[]>();
+			for (int i = 0; i < 4_000; i++) {
+				expected.add(new long[] { i % 5, i });
+			}
+			for (int i = expected.size() - 1; i >= 0; i--) {
+				sink.addWithOrdinal(expected.get(i), i);
+			}
+			sink.finish();
+			eq(0L, sink.spilledRows());
+			eq(oracle(expected, new int[] { 0 }, null, 7, 505), drain(sink, 2, 17));
+			eq(sibling.bytes(), ledger.usedBytes());
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@Test
+	void growthRefusalTransfersEveryRowAndItsStableOrdinalToRuns() {
+		var memory = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		try (var ledger = memory.openQuery();
+				var held = ledger.reserve((1L << 20) - (16L << 10), null);
+				var sink = new KernelOrderSink(2, new int[] { 0 }, null, null, null, 3, 1000, ledger)) {
+			var expected = new ArrayList<long[]>();
+			for (int i = 0; i < 4000; i++) {
+				expected.add(new long[] { i % 13, i });
+			}
+			for (int i = expected.size() - 1; i >= 0; i--) {
+				sink.addWithOrdinal(expected.get(i), i);
+			}
+			check(sink.spilledRows() > 0, "adopted top-K arena must spill under pressure");
+			sink.finish();
+			eq(oracle(expected, new int[] { 0 }, null, 3, 1000), drain(sink, 2, 17));
+			eq(held.bytes(), ledger.usedBytes());
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1023, 1024 })
+	void topKUsesLogarithmicUpdatesWhenTheLimitJustFits(int k) throws IOException {
+		int rows = 20_000;
+		long[] comparisons = { 0L };
+		// A one-column arena with 1,024 slots. Every new candidate improves on the previous worst.
+		try (var sort = new NativeSpillSort(1, 1, (a, i, b, j) -> {
+			comparisons[0]++;
+			return Long.compare(a[i], b[j]);
+		}, k, LmdbNativeAttemptMetrics.direct(), 40_960L, null, 4096)) {
+			for (int i = rows; i > 0; i--) {
+				sort.add(new long[] { i }, rows - i);
+			}
+			try (var sorted = sort.sortedRows()) {
+				long[] result = new long[1];
+				for (int i = 1; i <= k; i++) {
+					check(sorted.next(result), "missing top-K row");
+					eq((long) i, result[0]);
+				}
+				check(!sorted.next(result), "extra top-K row");
+			}
+			eq(0L, sort.spilledRows);
+			int levels = Integer.SIZE - Integer.numberOfLeadingZeros(k);
+			check(comparisons[0] <= 3L * rows * levels, "excessive comparisons: " + comparisons[0]);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 3072, 4096, 8192 })
+	void topKCanSpillWhenTheTransferredArenaLeavesNoRoomForAMerge(int availableBytes) {
+		var memory = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		try (var ledger = memory.openQuery();
+				var sibling = ledger.reserve((1L << 20) - availableBytes, null);
+				var sink = new KernelOrderSink(1, new int[] { 0 }, null, null, null, 7, 500, ledger)) {
+			List<long[]> input = new ArrayList<>();
+			for (int value = 1500; value > 0; value--) {
+				var row = new long[] { value };
+				input.add(row);
+				sink.add(row);
+			}
+			sink.finish();
+			eq(oracle(input, new int[] { 0 }, null, 7, 500), drain(sink, 1, 16));
+			check(sink.spilledRows() > 0L, "input exceeded the available memory");
+			eq(sibling.bytes(), ledger.usedBytes());
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 2063, 2064, 2087, 2088 })
+	void aOneRowSortDoesNotNeedMergeWorkspace(int availableBytes) {
+		var memory = LmdbQueryMemoryManager.createForTesting(availableBytes, availableBytes);
+		try (var ledger = memory.openQuery();
+				var sink = new KernelOrderSink(1, new int[] { 0 }, null, null, null, 0, -1, ledger)) {
+			sink.add(new long[] { 42 });
+			sink.finish();
+			eq(List.of("[42]"), drain(sink, 1, 16));
+			eq(0L, sink.spilledRows());
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@Test
+	void finalMergeNeedsOnlyReaderWorkspace() throws IOException {
+		var memory = LmdbQueryMemoryManager.createForTesting(1800, 1800);
+		try (var ledger = memory.openQuery();
+				var sort = new NativeSpillSort(1, 1, (a, ao, b, bo) -> Long.compare(a[ao], b[bo]), -1,
+						LmdbNativeAttemptMetrics.direct(), 1L << 20, null, 512, true, ledger, 0)) {
+			for (int i = 100; i > 0; i--) {
+				sort.add(new long[] { i }, 100 - i);
+			}
+			try (var sorted = sort.sortedRows()) {
+				eq(2, sort.runs.size());
+				var row = new long[1];
+				for (long i = 1; i <= 100; i++) {
+					check(sorted.next(row), "missing row");
+					eq(i, row[0]);
+				}
+				check(!sorted.next(row), "extra row");
+			}
+		}
+		eq(0L, memory.usedBytes());
+	}
+
+	@Test
+	void prepaidArenaStillAdmitsMergeWorkspaceForSplitRuns() throws IOException {
+		var memory = LmdbQueryMemoryManager.createForTesting(12_288, 12_288);
+		try (var ledger = memory.openQuery();
+				var arena = ledger.reserve(4096L, null);
+				var sort = new NativeSpillSort(121, 59, (a, ao, b, bo) -> Long.compare(a[ao], b[bo]), -1,
+						LmdbNativeAttemptMetrics.direct(), 1L << 20, null, 512, true, ledger, arena.bytes())) {
+			var row = new long[121];
+			for (int i = 96; i > 0; i--) {
+				row[0] = i;
+				row[120] = i * 2L;
+				sort.add(row, 96 - i);
+			}
+			check(sort.spilledRows > 0, "expected split runs");
+			try (var sorted = sort.sortedRows()) {
+				for (long i = 1; i <= 96; i++) {
+					check(sorted.next(row), "missing row");
+					eq(i, row[0]);
+					eq(i * 2L, row[120]);
+				}
+				check(!sorted.next(row), "extra row");
+				check(ledger.usedBytes() > arena.bytes(), "live merge readers were never charged");
+			}
+		}
+		eq(0L, memory.usedBytes());
 	}
 
 	@Test

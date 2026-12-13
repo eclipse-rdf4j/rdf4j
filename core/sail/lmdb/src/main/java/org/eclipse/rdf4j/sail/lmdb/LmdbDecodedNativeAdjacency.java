@@ -30,7 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.factor.HeapFactorSource;
  * bound-run cursors.
  * <p>
  * Positive handles are {@code rowOrdinal + 1}. The mapping and neighbor arrays belong to the immutable base and are
- * admitted through the global adaptive-memory budget; this query-owned wrapper adds only three references. Contexts are
+ * admitted through the global adaptive-memory budget. The wrapper retains the exact base quad count. Contexts are
  * deliberately not duplicated. A context-reading consumer lazily resolves the original CSF row through one caller-local
  * {@link ImmutablePagedQuadCsfIndex.RowCursor}.
  */
@@ -41,6 +41,7 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	private final ImmutablePagedQuadCsfIndex csf;
 	private final ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup;
 	private final ImmutablePagedQuadCsfIndex.KeyDomain keys;
+	private final long quadCount;
 
 	/** Lazily allocated only for context/lower-bound consumers; neighbor-only generated kernels never pay for it. */
 	private ImmutablePagedQuadCsfIndex.RowCursor rowCursor;
@@ -49,10 +50,12 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	private ImmutablePagedQuadCsfIndex.SharedPartitionLookup.DecodedRunCursor borrowedSliceCursor;
 
 	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
-			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys) {
+			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
+			long quadCount) {
 		this.csf = Objects.requireNonNull(csf, "csf");
 		this.lookup = Objects.requireNonNull(lookup, "lookup");
 		this.keys = Objects.requireNonNull(keys, "keys");
+		this.quadCount = quadCount;
 		if (!lookup.neighborsDecoded()) {
 			throw new IllegalArgumentException("decoded adjacency requires an installed decoded neighbor CSR");
 		}
@@ -75,6 +78,11 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	@Override
 	public long pageCount() {
 		return keys.pageCount();
+	}
+
+	@Override
+	public long quadCount() {
+		return quadCount;
 	}
 
 	@Override

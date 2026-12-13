@@ -691,8 +691,18 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	String publicationDiagnostics() {
 		StringBuilder records = new StringBuilder();
-		log.forEachAfter(log.floorRevision(), log.headRevision(), record -> records.append(' ').append(record));
-		return " applier=" + applierState() + ", logHead=" + log.headRevision() + ", logFloor=" + log.floorRevision()
+		long floor = log.floorRevision();
+		long head = log.headRevision();
+		long last = floor + Math.min(head - floor, AdjacencyApplier.MAX_PENDING_RECORDS);
+		log.forEachAfter(floor, last, record -> records.append(' ').append(record));
+		if (last < head) {
+			records.append(" ...");
+		}
+		long hold = applier.lowestRetentionHold();
+		return " applier=" + applierState() + ", logHead=" + head + ", logFloor=" + floor
+				+ ", oldestBuildHold=" + (hold == Long.MAX_VALUE ? "none" : hold) + ", activeViews=" + activeViews.get()
+				+ ", pendingBytes=" + account.chargedBytes(MemoryKind.PENDING)
+				+ ", retainedPendingKeyBytes=" + account.chargedBytes(MemoryKind.RETAINED_PENDING_KEYS)
 				+ ", unappliedBytes=" + log.unappliedBytes() + ", buildsStarted=" + snapshotMetrics().buildsStarted
 				+ ", buildsCompleted=" + snapshotMetrics().buildsCompleted + ", records=[" + records + " ]";
 	}
@@ -1440,17 +1450,24 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					}
 					for (long revision = baseRevision + 1; revision <= log.headRevision(); revision++) {
 						AdjacencyCommitLog.Record record = log.record(revision);
-						if (record == null) {
-							throw new IllegalStateException("commit log record " + revision + " vanished under a hold");
-						}
-						if (record.kind() == AdjacencyCommitLog.Kind.OVERFLOWED) {
+						AdjacencyCommitLog.Kind kind = record == null ? AdjacencyCommitLog.Kind.OVERFLOWED
+								: record.sealedKind();
+						if (kind == AdjacencyCommitLog.Kind.OVERFLOWED) {
 							throw new AdjacencyGapException(revision);
 						}
-						if (!record.sealed()) {
+						if (kind == null) {
 							break;
 						}
-						if (record.kind() == AdjacencyCommitLog.Kind.DELTA) {
-							PreparedApply prepared = prepare(record, index, overlays);
+						if (kind == AdjacencyCommitLog.Kind.DELTA) {
+							if (!record.tryPinRows()) {
+								throw new AdjacencyGapException(revision);
+							}
+							PreparedApply prepared;
+							try {
+								prepared = prepare(record, index, overlays);
+							} finally {
+								record.unpinRows();
+							}
 							LmdbAdjacencyOverlaySet appended = append(overlays, prepared);
 							if (overlays != null) {
 								overlays.release();
@@ -3515,7 +3532,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup shared = csf
 					.sharedPartitionLookupIfPresent(basePredicateOrdinal, plane);
 			if (shared != null && shared.neighborsDecoded()) {
-				return new LmdbDecodedNativeAdjacency(csf, shared, base.keyDomain(basePredicateOrdinal, plane));
+				return new LmdbDecodedNativeAdjacency(csf, shared, base.keyDomain(basePredicateOrdinal, plane),
+						csf.quadCount(basePredicateOrdinal, plane));
 			}
 		}
 		return bindRetainedAdjacency(view, predicate, basePredicateOrdinal, bySubject, explicit);
