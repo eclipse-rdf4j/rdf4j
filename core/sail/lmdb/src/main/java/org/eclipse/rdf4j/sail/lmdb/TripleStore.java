@@ -239,6 +239,8 @@ class TripleStore implements Closeable {
 	private final Map<String, TripleIndex> indexHandles = new LinkedHashMap<>();
 	private volatile IndexGeneration queryGeneration;
 	private volatile IndexGeneration previousQueryGeneration;
+	/** Indexes selected by a newly admitted snapshot. Reconciliation can publish a later generation early. */
+	private volatile IndexGeneration readableQueryGeneration;
 	private volatile long indexCutoverTransactionId;
 	private volatile List<TripleIndex> stagingIndexes = List.of();
 	private volatile StatementIndexBuild indexBuild;
@@ -818,6 +820,7 @@ class TripleStore implements Closeable {
 
 			Set<String> requestedIndexSpecs = TripleIndex.parseIndexSpecList(indexSpecStr);
 			queryGeneration = new IndexGeneration(indexes);
+			readableQueryGeneration = queryGeneration;
 			indexes = queryGeneration.indexes;
 			for (TripleIndex index : indexes) {
 				indexHandles.put(index.toString(), index);
@@ -3022,6 +3025,7 @@ class TripleStore implements Closeable {
 							}
 						} else {
 							previousQueryGeneration = null;
+							admitQueryGeneration();
 						}
 					} finally {
 						txnManager.lockManager().unlockWrite(stamp);
@@ -3343,9 +3347,8 @@ class TripleStore implements Closeable {
 			next.add(Objects.requireNonNull(indexHandles.get(spec), "Missing committed statement index " + spec));
 		}
 		IndexGeneration generation = new IndexGeneration(next);
-		IndexGeneration previous = queryGeneration;
 		indexCutoverTransactionId = firstNewReader;
-		previousQueryGeneration = previous;
+		previousQueryGeneration = queryGeneration;
 		indexes = generation.indexes;
 		queryGeneration = generation;
 		bestIndexByBoundMask = generation.best;
@@ -3355,8 +3358,23 @@ class TripleStore implements Closeable {
 		if (pageEstimator != null) {
 			pageEstimator.configureIndexes(indexes.stream().map(TripleIndex::toString).toList());
 		}
-		if (supportsAdjacencyBuild(generation) && !supportsAdjacencyBuild(previous)) {
-			adjacencyCommitLog.sourceBecameBuildable();
+	}
+
+	private void admitCommittedQueryGeneration(long committedTransactionId) {
+		if (queryGeneration != readableQueryGeneration && committedTransactionId >= indexCutoverTransactionId) {
+			admitQueryGeneration();
+		}
+	}
+
+	/** Fresh readers can select this generation after a native commit crosses the cutover or the old cohort retires. */
+	private void admitQueryGeneration() {
+		IndexGeneration current = queryGeneration;
+		IndexGeneration previouslyReadable = readableQueryGeneration;
+		if (current != previouslyReadable) {
+			readableQueryGeneration = current;
+			if (supportsAdjacencyBuild(current) && !supportsAdjacencyBuild(previouslyReadable)) {
+				adjacencyCommitLog.sourceBecameBuildable();
+			}
 		}
 	}
 
@@ -3400,7 +3418,11 @@ class TripleStore implements Closeable {
 					nativeMutation = false;
 					tripleMutation = false;
 					unjournaledMutation = false;
-					txnManager.reset();
+					try {
+						txnManager.reset();
+					} finally {
+						admitCommittedQueryGeneration(committedTransactionId);
+					}
 				}
 			}
 		} finally {
@@ -3737,7 +3759,7 @@ class TripleStore implements Closeable {
 
 	/** Whether a new snapshot can stream both directions of an adjacency build. */
 	boolean supportsAdjacencyBuild() {
-		return supportsAdjacencyBuild(queryGeneration);
+		return supportsAdjacencyBuild(readableQueryGeneration);
 	}
 
 	private static boolean supportsAdjacencyBuild(IndexGeneration generation) {
@@ -6801,7 +6823,8 @@ class TripleStore implements Closeable {
 	/**
 	 * Every authoritative commit completes bookkeeping and retires pooled readers, even when derived publication fails.
 	 */
-	private void completeCommittedTransaction(DerivedCommit derived, boolean advanceDataRevision) throws IOException {
+	private void completeCommittedTransaction(DerivedCommit derived, boolean advanceDataRevision, long committedTxnId)
+			throws IOException {
 		Throwable failure = null;
 		try {
 			if (advanceDataRevision && tripleMutation) {
@@ -6827,6 +6850,7 @@ class TripleStore implements Closeable {
 		} catch (IOException | RuntimeException | Error cleanupFailure) {
 			failure = retainCleanupFailure(failure, cleanupFailure);
 		}
+		admitCommittedQueryGeneration(committedTxnId);
 		rethrowCloseFailure(failure);
 	}
 
@@ -8376,7 +8400,7 @@ class TripleStore implements Closeable {
 										}
 									}
 									committed = true;
-									completeCommittedTransaction(preparedDirect, advanceDataRevision);
+									completeCommittedTransaction(preparedDirect, advanceDataRevision, committedTxnId);
 								}
 							} finally {
 								lockManager.unlockWrite(stamp);

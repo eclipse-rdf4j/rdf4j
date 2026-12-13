@@ -35,6 +35,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -418,6 +419,121 @@ class TripleStoreBackgroundReindexTest {
 			assertEquals(2, rebuilt.buildsStarted);
 			assertEquals(1, rebuilt.buildsAborted);
 			assertEquals(1, rebuilt.buildsCompleted);
+		}
+	}
+
+	private enum ReadabilityAdvance {
+		DESCRIPTOR_COMMIT,
+		NAMESPACE_COMMIT,
+		DATA_COMMIT,
+		RETIRE_OLD_READERS
+	}
+
+	@ParameterizedTest
+	@EnumSource(ReadabilityAdvance.class)
+	void adjacencyBuildWaitsForReconciledGenerationToBecomeReadable(ReadabilityAdvance advance,
+			@TempDir Path directory) throws Exception {
+		seed(directory, 20);
+		String targetIndexes = "spoc,posc";
+		AtomicBoolean failManifestPublication = new AtomicBoolean(true);
+		AtomicInteger recoveryWrites = new AtomicInteger();
+		CountDownLatch beforeCleanup = new CountDownLatch(1);
+		CountDownLatch resumeCleanup = new CountDownLatch(1);
+		CountDownLatch cleanupCommitted = new CountDownLatch(1);
+		CountDownLatch beforeRetirementCommit = new CountDownLatch(1);
+		CountDownLatch resumeRetirementCommit = new CountDownLatch(1);
+		try (TripleStore store = new TripleStore(directory.toFile(), config(targetIndexes), null) {
+			@Override
+			protected void afterIndexManifestCommitBeforePublication() throws IOException {
+				if (failManifestPublication.getAndSet(false)) {
+					throw new IOException("controlled post-manifest publication failure");
+				}
+			}
+
+			@Override
+			boolean commitReindexTransaction() throws IOException {
+				if (advance == ReadabilityAdvance.RETIRE_OLD_READERS && recoveryWrites.get() == 2) {
+					beforeRetirementCommit.countDown();
+					awaitUninterruptibly(resumeRetirementCommit);
+				}
+				return super.commitReindexTransaction();
+			}
+		};
+				var adjacency = new LmdbDirectAdjacencyStore(store, null, new AtomicBoolean(),
+						adjacencyOptions(targetIndexes));
+				Txn old = store.getTxnManager().createReadTxnUntracked()) {
+			store.setDirectAdjacencyCommitHooks(adjacency.commitListener(), adjacency.newCommitDelta());
+			adjacency.triggerBuild();
+			assertFalse(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS));
+			assertEquals(1L, adjacency.snapshotMetrics().buildsAborted);
+			assertTrue(adjacency.lastBuildFailureDescription().contains("NOT_BUILDABLE_WITH_INDEX_CONFIG"));
+
+			store.startBackgroundIndexRebuild();
+			assertFalse(store.awaitIndexRebuild(10, TimeUnit.SECONDS));
+			assertTrue(store.indexRebuildStatus().contains("post-manifest publication failure"));
+			long dataRevision = store.getDataRevision();
+
+			store.setIndexRebuildWriter(work -> {
+				if (recoveryWrites.incrementAndGet() == 2) {
+					beforeCleanup.countDown();
+					awaitUninterruptibly(resumeCleanup);
+					work.run();
+					cleanupCommitted.countDown();
+				} else {
+					work.run();
+				}
+			});
+			try {
+				adjacency.pauseApplierForTest(true);
+				try {
+					store.startBackgroundIndexRebuild();
+					await(beforeCleanup);
+					try (Txn gap = store.getTxnManager().createReadTxnUntracked()) {
+						assertFalse(store.supportsOrderedAdjacencyScan(gap, false));
+					}
+					while (adjacency.stepApplierForTest() && !adjacency.buildInFlightForTest()) {
+						// Drain cutover notifications while every new reader still sees the old generation.
+					}
+					assertFalse(adjacency.buildInFlightForTest(), "no build can use the reconciled indexes yet");
+				} finally {
+					adjacency.pauseApplierForTest(false);
+				}
+
+				switch (advance) {
+				case NAMESPACE_COMMIT -> store.commitNamespaceSnapshot(Map.of("ex", "urn:reconciled:"));
+				case DATA_COMMIT -> {
+					store.startTransaction();
+					store.storeTriple(21, 2, 1_021, 0, true);
+					store.commit();
+				}
+				case DESCRIPTOR_COMMIT -> {
+					resumeCleanup.countDown();
+					await(cleanupCommitted);
+				}
+				case RETIRE_OLD_READERS -> {
+					old.close();
+					resumeCleanup.countDown();
+					await(beforeRetirementCommit);
+				}
+				}
+				assertEquals(advance == ReadabilityAdvance.DATA_COMMIT ? dataRevision + 1 : dataRevision,
+						store.getDataRevision());
+				try (Txn current = store.getTxnManager().createReadTxnUntracked()) {
+					assertTrue(store.supportsOrderedAdjacencyScan(current, false));
+					if (advance != ReadabilityAdvance.RETIRE_OLD_READERS) {
+						assertFalse(store.supportsOrderedAdjacencyScan(old, false));
+					}
+				}
+				assertTrue(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS),
+						adjacency::publicationDiagnostics);
+				var builds = adjacency.snapshotMetrics();
+				assertEquals(2L, builds.buildsStarted);
+				assertEquals(1L, builds.buildsAborted);
+				assertEquals(1L, builds.buildsCompleted);
+			} finally {
+				resumeCleanup.countDown();
+				resumeRetirementCommit.countDown();
+			}
 		}
 	}
 
