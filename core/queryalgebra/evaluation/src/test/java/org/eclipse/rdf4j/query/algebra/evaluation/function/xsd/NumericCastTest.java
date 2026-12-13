@@ -91,6 +91,17 @@ class NumericCastTest {
 	}
 
 	@Test
+	void decimalCastsRejectDigitlessMantissas() {
+		for (String lexical : new String[] { ".", "+.", "-.", " \t.\n" }) {
+			assertThrows(ValueExprEvaluationException.class, () -> cast(XSD.DECIMAL, VF.createLiteral(lexical)));
+			assertThrows(ValueExprEvaluationException.class,
+					() -> cast(XSD.DECIMAL, VF.createLiteral(lexical, XSD.DECIMAL)));
+		}
+		assertEquals(VF.createLiteral(".0", XSD.DECIMAL), cast(XSD.DECIMAL, VF.createLiteral(".0")));
+		assertEquals(VF.createLiteral("0.", XSD.DECIMAL), cast(XSD.DECIMAL, VF.createLiteral("0.")));
+	}
+
+	@Test
 	void floatingStringCastsUseTheXmlLexicalGrammar() {
 		for (IRI datatype : new IRI[] { XSD.FLOAT, XSD.DOUBLE }) {
 			for (String valid : new String[] { "INF", "-INF", "NaN", ".1E-2", "-10.", "+1E+2222222222" }) {
