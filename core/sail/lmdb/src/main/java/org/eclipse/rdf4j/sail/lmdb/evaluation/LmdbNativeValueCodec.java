@@ -299,7 +299,7 @@ final class LmdbNativeValueCodec {
 	}
 
 	static long packInline(DecodedValue value, LmdbStoreFormat format) {
-		if (value.error() || !value.literal() || value.language().isPresent() || value.label() == null) {
+		if (value.error() || !value.literal() || value.language().isPresent()) {
 			return NativeLmdbQuerySource.UNKNOWN_ID;
 		}
 		CoreDatatype datatype = value.coreDatatype();
@@ -319,8 +319,7 @@ final class LmdbNativeValueCodec {
 
 	static long packInline(DecodedValue value, boolean inlineLiterals, boolean orderedNumericIds,
 			boolean zeroFractionDateTimeIds) {
-		if (!inlineLiterals || value.error() || !value.literal() || value.language().isPresent()
-				|| value.label() == null) {
+		if (!inlineLiterals || value.error() || !value.literal() || value.language().isPresent()) {
 			return NativeLmdbQuerySource.UNKNOWN_ID;
 		}
 		CoreDatatype coreDatatype = value.coreDatatype();
@@ -348,39 +347,49 @@ final class LmdbNativeValueCodec {
 	private DecodedValue decodeInlined(long id) {
 		return switch (ValueIds.getIdType(id)) {
 		case ValueIds.T_DOUBLE -> DecodedValue.floating(decodeDouble(id), CoreDatatype.XSD.DOUBLE);
-		case ValueIds.T_DECIMAL -> {
-			BigDecimal value = inlineDecimal(id);
-			yield DecodedValue.decimal(value.toPlainString(), value, CoreDatatype.XSD.DECIMAL);
-		}
-		case ValueIds.T_FLOAT -> {
-			float value = Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
-			String label = DecodedValue.floatingLabel(value, CoreDatatype.XSD.FLOAT);
-			// A fixed-notation integer below 10^7 is exact as both a float and a double.
-			// Other labels, such as "0.1", can parse to a double different from the widened float.
-			double lexicalValue = Math.abs(value) < 10_000_000 && label.endsWith(".0")
-					? value
-					: DecodedValue.parseFloatingLabel(label);
-			yield DecodedValue.floating(label, lexicalValue, CoreDatatype.XSD.FLOAT);
-		}
+		case ValueIds.T_DECIMAL -> DecodedValue.decimal(inlineDecimal(id), CoreDatatype.XSD.DECIMAL);
+		case ValueIds.T_FLOAT -> DecodedValue.floating(decodeFloat(id), CoreDatatype.XSD.FLOAT);
 		case ValueIds.T_DATETIME -> dateLiteral(id, CoreDatatype.XSD.DATETIME);
 		case ValueIds.T_DATETIMESTAMP -> dateLiteral(id, CoreDatatype.XSD.DATETIMESTAMP);
 		case ValueIds.T_DATE -> dateLiteral(id, CoreDatatype.XSD.DATE);
-		case ValueIds.T_BOOLEAN -> DecodedValue.literal(Boolean.toString(ValueIds.getValue(id) != 0), null,
-				CoreDatatype.XSD.BOOLEAN.getIri().stringValue(), CoreDatatype.XSD.BOOLEAN);
+		case ValueIds.T_BOOLEAN -> DecodedValue.bool(ValueIds.getValue(id) != 0);
 		case ValueIds.T_SHORTSTRING -> DecodedValue.literal(decodeShortString(id), null,
 				CoreDatatype.XSD.STRING.getIri().stringValue(), CoreDatatype.XSD.STRING);
 		default -> {
 			long integer = inlineInteger(id);
 			if (integer != NO_INLINE_INTEGER) {
-				yield DecodedValue.decimal(Long.toString(integer), BigDecimal.valueOf(integer),
+				yield DecodedValue.decimal(BigDecimal.valueOf(integer),
 						Values.coreDatatypeOfInlined(id));
 			}
 			if (ValueIds.getIdType(id) == ValueIds.T_UNSIGNEDLONG) {
-				String label = Long.toUnsignedString(decodeZigZag(ValueIds.getValue(id)));
-				yield DecodedValue.decimal(label, new BigDecimal(label), CoreDatatype.XSD.UNSIGNED_LONG);
+				long bits = decodeZigZag(ValueIds.getValue(id));
+				BigInteger magnitude = BigInteger.valueOf(bits & Long.MAX_VALUE).setBit(Long.SIZE - 1);
+				yield DecodedValue.decimal(new BigDecimal(magnitude), CoreDatatype.XSD.UNSIGNED_LONG);
 			}
 			yield DecodedValue.ERROR;
 		}
+		};
+	}
+
+	/** A plan or runtime ID can have the same bits as an inlined term. Only the owning store may interpret it. */
+	boolean ownsInlineId(LmdbNativeSlotReader row, long id) {
+		return inlinesLiterals() && ownsInlineId(row, id, valueStore);
+	}
+
+	static boolean ownsInlineId(LmdbNativeSlotReader row, long id, ValueStore store) {
+		if (id == 0 || id == NativeLmdbQuerySource.UNKNOWN_ID || !ValueIds.isInlined(id)) {
+			return false;
+		}
+		NativeTermAuthority authority = row.termAuthority();
+		return authority == null || authority instanceof LmdbNativeTermAuthority lmdb && lmdb.ownsStoreIds(store)
+				&& authority.kind(id) == NativeIdKind.STORE;
+	}
+
+	LmdbNativeNumericValue inlineNumber(long id, int positionMask) {
+		return switch (ValueIds.getIdType(id)) {
+		case ValueIds.T_FLOAT -> LmdbNativeNumericValue.floating(decodeFloat(id), CoreDatatype.XSD.FLOAT);
+		case ValueIds.T_DOUBLE -> LmdbNativeNumericValue.floating(decodeDouble(id));
+		default -> inlineExactNumber(id, positionMask);
 		};
 	}
 
@@ -1081,7 +1090,11 @@ final class LmdbNativeValueCodec {
 		return (encoded >>> 1) ^ -(encoded & 0x1);
 	}
 
-	private static double decodeDouble(long id) {
+	static float decodeFloat(long id) {
+		return Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
+	}
+
+	static double decodeDouble(long id) {
 		int sign = (int) ((id >> 1) & 1);
 		long mantissa = (id >> 2) & 0x000fffffffffffffL;
 		int exponent9 = (int) ((id >>> 54) & 0x1FF);
@@ -1119,6 +1132,16 @@ final class LmdbNativeValueCodec {
 		private static final long NUMERIC_OBJECT_BYTES = 96L;
 		private static final long FLOATING_OBJECT_BYTES = 24L;
 		private static final long UNKNOWN_OWNERSHIP = -1L;
+
+		private static final DecodedValue TRUE = literal("true", null, CoreDatatype.XSD.BOOLEAN.getIri().stringValue(),
+				CoreDatatype.XSD.BOOLEAN);
+		private static final DecodedValue FALSE = literal("false", null,
+				CoreDatatype.XSD.BOOLEAN.getIri().stringValue(),
+				CoreDatatype.XSD.BOOLEAN);
+
+		static DecodedValue bool(boolean value) {
+			return value ? TRUE : FALSE;
+		}
 
 		static final DecodedValue ERROR = new DecodedValue(Kind.ERROR, null, null, null, CoreDatatype.NONE, null,
 				null, Literal.BaseDirection.NONE);
@@ -1179,13 +1202,20 @@ final class LmdbNativeValueCodec {
 					baseDirection);
 		}
 
+		// Only packed and computed numbers have a recoverable canonical spelling. For dictionary
+		// and supplied terms the original label remains authoritative, even for numerically equal values.
+		static DecodedValue decimal(BigDecimal value, CoreDatatype datatype) {
+			return decimal(null, value, datatype);
+		}
+
 		static DecodedValue decimal(String label, BigDecimal value, CoreDatatype datatype) {
 			return new DecodedValue(Kind.LITERAL, label, null, datatype.getIri().stringValue(), datatype, value, null,
 					Literal.BaseDirection.NONE);
 		}
 
 		static DecodedValue floating(double value, CoreDatatype datatype) {
-			return floating(floatingLabel(value, datatype), value, datatype);
+			return new DecodedValue(Kind.LITERAL, null, null, datatype.getIri().stringValue(), datatype, null,
+					datatype == CoreDatatype.XSD.FLOAT ? (float) value : value, Literal.BaseDirection.NONE);
 		}
 
 		private static String floatingLabel(double value, CoreDatatype datatype) {
@@ -1193,11 +1223,6 @@ final class LmdbNativeValueCodec {
 				return value > 0 ? XMLDatatypeUtil.POSITIVE_INFINITY : XMLDatatypeUtil.NEGATIVE_INFINITY;
 			}
 			return datatype == CoreDatatype.XSD.FLOAT ? Float.toString((float) value) : Double.toString(value);
-		}
-
-		static DecodedValue floating(String label, double value, CoreDatatype datatype) {
-			return new DecodedValue(Kind.LITERAL, label, null, datatype.getIri().stringValue(), datatype, null, value,
-					Literal.BaseDirection.NONE);
 		}
 
 		static DecodedValue iri(String iri) {
@@ -1238,7 +1263,7 @@ final class LmdbNativeValueCodec {
 			if (decimalValue != null) {
 				// The lexical form bounds the decimal's digit storage. Four bytes per character covers the unscaled
 				// magnitude and object headers without materializing BigInteger or its byte array for this estimate.
-				long lexicalLength = label == null ? 0L : label.length();
+				long lexicalLength = label == null ? decimalValue.precision() : label.length();
 				bytes = Math.addExact(bytes, NUMERIC_OBJECT_BYTES);
 				bytes = Math.addExact(bytes, Math.multiplyExact(4L, lexicalLength));
 			}
@@ -1265,6 +1290,16 @@ final class LmdbNativeValueCodec {
 		}
 
 		String label() {
+			if (label != null) {
+				return label;
+			}
+			if (decimalValue != null) {
+				return decimalValue.toPlainString();
+			}
+			return floatingValue == null ? null : floatingLabel(floatingValue, coreDatatype);
+		}
+
+		String originalLabel() {
 			return label;
 		}
 
@@ -1307,7 +1342,7 @@ final class LmdbNativeValueCodec {
 		}
 
 		String stringValue() {
-			return label;
+			return label();
 		}
 
 		private static BigDecimal decimalValue(String label, CoreDatatype datatype) {
@@ -1326,11 +1361,11 @@ final class LmdbNativeValueCodec {
 		}
 
 		// Match AbstractLiteral.doubleValue(). Removing a leading plus before parsing would accept two signs.
-		private static double parseFloatingLabel(String label) {
+		private static double parseFloatingLabel(String label, CoreDatatype.XSD type) {
 			return switch (label) {
 			case XMLDatatypeUtil.POSITIVE_INFINITY -> Double.POSITIVE_INFINITY;
 			case XMLDatatypeUtil.NEGATIVE_INFINITY -> Double.NEGATIVE_INFINITY;
-			default -> Double.parseDouble(label);
+			default -> type == CoreDatatype.XSD.FLOAT ? Float.parseFloat(label) : Double.parseDouble(label);
 			};
 		}
 
@@ -1340,7 +1375,7 @@ final class LmdbNativeValueCodec {
 				return null;
 			}
 			try {
-				return parseFloatingLabel(label);
+				return parseFloatingLabel(label, xsd);
 			} catch (NumberFormatException e) {
 				return null;
 			}

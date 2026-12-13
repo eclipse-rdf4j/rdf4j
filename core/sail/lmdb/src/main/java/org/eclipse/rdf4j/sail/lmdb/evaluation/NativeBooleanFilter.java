@@ -1487,6 +1487,7 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 	final LmdbNativeValueCodec codec;
 	final LmdbNativeValueCodec.DecodedValue constantDecoded;
 	final Long constantIntegerValue;
+	private final LmdbNativeInlineComparison inlineComparison;
 	final boolean constantStoreId;
 	final boolean checkBound;
 	final KeyedMatches memo = new KeyedMatches(1, 512).withVerdicts();
@@ -1543,6 +1544,7 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 		this.codec = codec;
 		this.constantDecoded = constantDecoded;
 		this.constantIntegerValue = exactIntegerValue(constant, constantDecoded, constantStoreId);
+		this.inlineComparison = LmdbNativeInlineComparison.prepare(constantDecoded, op, constantOnLeft);
 		this.constantStoreId = constantStoreId;
 		this.checkBound = checkBound;
 	}
@@ -1670,6 +1672,12 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 			case EQ -> cmp == 0;
 			case NE -> cmp != 0;
 			};
+		}
+		if (inlineComparison != null && idKind == NativeIdKind.STORE && codec != null && codec.ownsInlineId(row, id)) {
+			Boolean match = inlineComparison.test(id);
+			if (match != null) {
+				return match;
+			}
 		}
 		if (stableAcrossEvaluations) {
 			Boolean cached = memo.memoGet(id);

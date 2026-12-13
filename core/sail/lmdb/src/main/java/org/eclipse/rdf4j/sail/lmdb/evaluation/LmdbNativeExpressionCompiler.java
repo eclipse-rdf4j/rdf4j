@@ -623,13 +623,38 @@ public final class LmdbNativeExpressionCompiler {
 		}
 		LmdbNativeCompiledValue left = compileValue(compare.getLeftArg());
 		LmdbNativeCompiledValue right = compileValue(compare.getRightArg());
-		if (left == null || right == null || !anchoredComparison(compare.getLeftArg(), compare.getRightArg())) {
+		if (left == null || right == null) {
 			return null;
 		}
-		Compare.CompareOp op = compare.getOperator();
+		CompareOp op = compare.getOperator();
 		boolean strict = strictCompare;
-		return truth(left.requiredMask | right.requiredMask, row -> LmdbNativeExpressionOps
-				.compareValues(left.evaluator.eval(row), right.evaluator.eval(row), op, strict));
+		long mask = left.requiredMask | right.requiredMask;
+		LmdbNativeTruthEvaluator fallback = row -> LmdbNativeExpressionOps.compareValues(left.evaluator.eval(row),
+				right.evaluator.eval(row), op, strict);
+		boolean constantOnLeft = LmdbNativeScalarExpressionCompiler.constantOperand(compare.getLeftArg()) != null;
+		Value constant = LmdbNativeScalarExpressionCompiler.constantOperand(
+				constantOnLeft ? compare.getLeftArg() : compare.getRightArg());
+		if (constant instanceof Literal literal && codec != null && source != null) {
+			StoredMetadata metadataSlot = storedMetadata(constantOnLeft ? compare.getRightArg() : compare.getLeftArg());
+			if (metadataSlot != null && metadataSlot.inlineLiterals()) {
+				var packed = LmdbNativeInlineComparison.prepare(LmdbNativeValueCodec.fromValue(literal), op,
+						constantOnLeft);
+				if (packed != null) {
+					return truth(mask, row -> {
+						long id = row.id(metadataSlot.slot());
+						if (LmdbNativeValueCodec.ownsInlineId(row, id, metadataSlot.store())
+								&& !row.hasDecodedValue(metadataSlot.slot(), codec)) {
+							Boolean match = packed.test(id);
+							if (match != null) {
+								return match ? TRUE : FALSE;
+							}
+						}
+						return fallback.eval(row);
+					});
+				}
+			}
+		}
+		return anchoredComparison(compare.getLeftArg(), compare.getRightArg()) ? truth(mask, fallback) : null;
 	}
 
 	private LmdbNativeCompiledTruth compileMetadataComparison(Compare compare) {
@@ -767,13 +792,7 @@ public final class LmdbNativeExpressionCompiler {
 		} else if (comparison.getRightArg() instanceof FunctionCall right) {
 			call = right;
 			constant = comparison.getLeftArg();
-			operator = switch (operator) {
-			case LT -> CompareOp.GT;
-			case LE -> CompareOp.GE;
-			case GT -> CompareOp.LT;
-			case GE -> CompareOp.LE;
-			case EQ, NE -> operator;
-			};
+			operator = LmdbNativeInlineComparison.reverse(operator);
 		} else {
 			return null;
 		}

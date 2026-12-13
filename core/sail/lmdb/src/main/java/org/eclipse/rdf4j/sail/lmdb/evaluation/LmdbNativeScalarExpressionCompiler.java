@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
@@ -42,6 +43,8 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Abs;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Round;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -210,16 +213,17 @@ final class LmdbNativeScalarExpressionCompiler {
 					var input = arg.evaluator.eval(row);
 					// Like the registered functions, return integer operands unchanged. Rebuilding the number
 					// would discard signs and leading zeros visible to STR, sameTerm and DISTINCT.
+					var number = LmdbNativeNumericValue.functionOperand(input);
 					if (input.coreDatatype() instanceof CoreDatatype.XSD type && type.isIntegerDatatype()) {
-						return input;
+						return number.validFunctionOperand() ? input : LmdbNativeValueCodec.DecodedValue.ERROR;
 					}
-					return applyNumericBuiltin(uri, LmdbNativeNumericValue.from(input)).asFunctionValue();
+					return applyNumericBuiltin(uri, number).asValue();
 				});
 			}
 			if (FN.STRING_LENGTH.stringValue().equals(uri) || numericBuiltin(uri)) {
 				LmdbNativeCompiledNumeric numeric = compileNumeric(expr);
 				return numeric == null ? null
-						: value(numeric.requiredMask, row -> numeric.evaluator.eval(row).asFunctionValue());
+						: value(numeric.requiredMask, row -> numeric.evaluator.eval(row).asValue());
 			}
 			return compileLibraryFunction(call);
 		}
@@ -303,19 +307,34 @@ final class LmdbNativeScalarExpressionCompiler {
 			}
 		}
 		LmdbNativeFunctionLibrary.FunctionEvaluator evaluator = entry.evaluator;
+		if (args.size() == 1 && entry.uri.startsWith(XSD.NAMESPACE)) {
+			CoreDatatype.XSD target = CoreDatatype.fromString(entry.uri).asXSDDatatypeOrNull();
+			if (target != null && (target.isNumericDatatype() || target == CoreDatatype.XSD.BOOLEAN)) {
+				var input = compileChildValue(args.getFirst());
+				return input == null ? null : value(input.requiredMask, row -> {
+					var argument = input.evaluator.eval(row);
+					var result = LmdbNativeNumericCast.convert(argument, target);
+					return result != null ? result
+							: evaluator.apply(new LmdbNativeValueCodec.DecodedValue[] { argument });
+				});
+			}
+		}
 		if (entry.inlineFastPath != null && LmdbNativeFunctionLibrary.inlineFastPathEnabled() && args.size() == 1
 				&& args.get(0) instanceof Var && !((Var) args.get(0)).hasValue()) {
 			// raw-id fast path: decide date parts from the inline id's bits, skipping the decode entirely; a null
 			// fast-path answer falls through to the normative evaluator over the decoded value
 			int slot = slots.slot(((Var) args.get(0)).getName());
-			if (slot != NO_SLOT) {
+			ValueStore store = slot == NO_SLOT || source == null || codec == null ? null : codec.storeForSource(source);
+			if (store != null && store.inlinesLiterals() && !store.getFormat().isLegacy()) {
 				LmdbNativeFunctionLibrary.InlineFastPath fastPath = entry.inlineFastPath;
 				boolean assured = assured(slot);
 				return value(1L << slot, row -> {
 					long id = row.id(slot);
-					LmdbNativeValueCodec.DecodedValue fast = fastPath.apply(id);
-					if (fast != null) {
-						return fast;
+					if (LmdbNativeValueCodec.ownsInlineId(row, id, store) && !row.hasDecodedValue(slot, codec)) {
+						LmdbNativeValueCodec.DecodedValue fast = fastPath.apply(id);
+						if (fast != null) {
+							return fast;
+						}
 					}
 					LmdbNativeValueCodec.DecodedValue decoded = decode(row, slot, assured);
 					return evaluator.apply(new LmdbNativeValueCodec.DecodedValue[] { decoded });
@@ -595,6 +614,10 @@ final class LmdbNativeScalarExpressionCompiler {
 	}
 
 	LmdbNativeCompiledNumeric compileNumeric(ValueExpr expr) {
+		return compileNumeric(expr, false);
+	}
+
+	private LmdbNativeCompiledNumeric compileNumeric(ValueExpr expr, boolean functionOperand) {
 		if (expr instanceof FunctionCall call && LmdbNativeFunctionLibrary.entry(call) == null) {
 			return null;
 		}
@@ -629,13 +652,16 @@ final class LmdbNativeScalarExpressionCompiler {
 			if (args.size() != 1) {
 				return null;
 			}
-			LmdbNativeCompiledNumeric arg = compileNumeric(args.get(0));
+			LmdbNativeCompiledNumeric arg = compileNumeric(args.get(0), true);
 			return arg == null ? null
 					: numeric(arg.requiredMask, row -> applyNumericBuiltin(call.getURI(), arg.evaluator.eval(row)));
 		}
+		Function<LmdbNativeValueCodec.DecodedValue, LmdbNativeNumericValue> convert = functionOperand
+				? LmdbNativeNumericValue::functionOperand
+				: LmdbNativeNumericValue::from;
 		Value constant = constantOperand(expr);
 		if (constant != null) {
-			LmdbNativeNumericValue number = LmdbNativeNumericValue.from(LmdbNativeValueCodec.fromValue(constant));
+			LmdbNativeNumericValue number = convert.apply(LmdbNativeValueCodec.fromValue(constant));
 			return numeric(0L, row -> number);
 		}
 		LmdbNativeCompiledValue value = compileChildValue(expr);
@@ -647,25 +673,19 @@ final class LmdbNativeScalarExpressionCompiler {
 			ValueStore store = slot == NO_SLOT ? null : codec.storeForSource(source);
 			if (store != null && codec.inlinesLiterals()) {
 				return numeric(value.requiredMask, row -> {
-					LmdbNativeNumericValue inline = inlineExactNumber(row, slot, store);
-					return inline != null ? inline : LmdbNativeNumericValue.from(value.evaluator.eval(row));
+					LmdbNativeNumericValue inline = inlineNumber(row, slot, store);
+					return inline != null ? inline : convert.apply(value.evaluator.eval(row));
 				});
 			}
 		}
-		return numeric(value.requiredMask, row -> LmdbNativeNumericValue.from(value.evaluator.eval(row)));
+		return numeric(value.requiredMask, row -> convert.apply(value.evaluator.eval(row)));
 	}
 
-	private LmdbNativeNumericValue inlineExactNumber(LmdbNativeSlotReader row, int slot, ValueStore store) {
+	private LmdbNativeNumericValue inlineNumber(LmdbNativeSlotReader row, int slot, ValueStore store) {
 		long id = row.id(slot);
-		if (id == NativeLmdbQuerySource.UNKNOWN_ID || id == 0L || row.hasDecodedValue(slot, codec)) {
-			return null;
-		}
-		NativeTermAuthority authority = row.termAuthority();
-		if (authority != null && (!(authority instanceof LmdbNativeTermAuthority lmdb) || !lmdb.ownsStoreIds(store)
-				|| authority.kind(id) != NativeIdKind.STORE)) {
-			return null;
-		}
-		return codec.inlineExactNumber(id, row.positionMask(slot));
+		return LmdbNativeValueCodec.ownsInlineId(row, id, store) && !row.hasDecodedValue(slot, codec)
+				? codec.inlineNumber(id, row.positionMask(slot))
+				: null;
 	}
 
 	static final long LENGTH_ERROR = -1L;
@@ -769,13 +789,20 @@ final class LmdbNativeScalarExpressionCompiler {
 	}
 
 	private static LmdbNativeNumericValue applyNumericBuiltin(String uri, LmdbNativeNumericValue value) {
-		if (value.error) {
+		if (!value.validFunctionOperand()) {
 			return LmdbNativeNumericValue.ERROR;
 		}
 		if (FN.NUMERIC_ABS.stringValue().equals(uri)) {
-			return value.floating
-					? LmdbNativeNumericValue.floating(Math.abs(value.doubleValue), value.coreDatatype)
-					: LmdbNativeNumericValue.decimal(value.decimal.abs(), value.coreDatatype);
+			if (value.floating) {
+				return LmdbNativeNumericValue.floating(Math.abs(value.doubleValue), value.coreDatatype);
+			}
+			BigDecimal magnitude = value.decimal.abs();
+			CoreDatatype resultType = value.coreDatatype;
+			if (value.decimal.signum() < 0 && resultType instanceof CoreDatatype.XSD type
+					&& type != CoreDatatype.XSD.INTEGER && type.isIntegerDatatype()) {
+				resultType = Abs.resultDatatype(type, magnitude.toBigIntegerExact());
+			}
+			return LmdbNativeNumericValue.decimal(magnitude, resultType);
 		}
 		if (value.coreDatatype instanceof CoreDatatype.XSD type && type.isIntegerDatatype()) {
 			return value;
@@ -793,8 +820,8 @@ final class LmdbNativeScalarExpressionCompiler {
 							value.coreDatatype);
 		}
 		return value.floating
-				? LmdbNativeNumericValue.floating((double) Math.round(value.doubleValue), value.coreDatatype)
-				: LmdbNativeNumericValue.decimal(value.decimal.setScale(0, RoundingMode.HALF_UP),
+				? LmdbNativeNumericValue.floating(Round.round(value.doubleValue), value.coreDatatype)
+				: LmdbNativeNumericValue.decimal(Round.round(value.decimal),
 						value.coreDatatype);
 	}
 

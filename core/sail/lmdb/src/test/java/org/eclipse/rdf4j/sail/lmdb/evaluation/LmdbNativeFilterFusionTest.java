@@ -26,6 +26,7 @@ import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -62,6 +63,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -284,6 +286,104 @@ class LmdbNativeFilterFusionTest {
 		} finally {
 			store.close();
 		}
+	}
+
+	@Test
+	void cachedFiltersComparePackedValuesWithoutDecoding(@TempDir File directory) throws Exception {
+		ValueStore store = new ValueStore(new File(directory, "cached"), new LmdbStoreConfig().setInlineLiterals(true));
+		try {
+			var source = querySource();
+			when(source.idSpace()).thenReturn(store);
+			when(source.queryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
+			var codec = spy(new LmdbNativeValueCodec(store, 0));
+			var layout = new NativeSlotLayout(Map.of("v", 0), null);
+			layout.freeze(List.of("v"));
+			var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			store.startTransaction(true);
+			long operand = store.storeValue(VF.createLiteral(0.1f));
+			long constant = store.storeValue(VF.createLiteral(0.1d));
+			store.commit();
+			row.slots[0] = operand;
+			row.recomputeBoundMask();
+			var filter = new CachedCompareFilter(0, constant, false, CompareOp.GT, true, ignored -> false, codec);
+			assertThat(filter.accept(row)).isTrue();
+			assertThat(filter.forkForParallelWorker().accept(row)).isTrue();
+			verify(codec, never()).decode(operand, ValuePosition.NONE);
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void packedNumbersCompareWithoutDecodingOrFormatting(@TempDir File directory) throws Exception {
+		ValueStore store = new ValueStore(new File(directory, "typed"), new LmdbStoreConfig().setInlineLiterals(true));
+		try {
+			NativeLmdbQuerySource source = querySource();
+			when(source.idSpace()).thenReturn(store);
+			when(source.queryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
+			var codec = spy(new LmdbNativeValueCodec(store, 0));
+			var worker = new NativeScalarPlan.WorkerContext(source, codec, null);
+			store.startTransaction(true);
+			for (Literal input : List.of(VF.createLiteral(0.1f), VF.createLiteral(1.5d), VF.createLiteral(-0.0f),
+					VF.createLiteral((byte) -128), VF.createLiteral(123456789L), VF.createLiteral("12.34", XSD.DECIMAL),
+					VF.createLiteral(true), VF.createLiteral(false))) {
+				long id = store.storeValue(input);
+				assertThat(ValueIds.isInlined(id)).as("inline input %s", input).isTrue();
+				for (CompareOp op : CompareOp.values()) {
+					var expected = switch (op) {
+					case EQ, LE, GE -> LmdbNativeTruth.TRUE;
+					default -> LmdbNativeTruth.FALSE;
+					};
+					assertThat(evaluate(new Compare(Var.of("label"), new ValueConstant(input), op), worker, id))
+							.as("%s %s itself", input, op)
+							.isEqualTo(expected);
+					assertThat(evaluate(new Compare(new ValueConstant(input), Var.of("label"), op), worker, id))
+							.as("reversed %s %s itself", input, op)
+							.isEqualTo(expected);
+				}
+				verify(codec, never()).decode(anyLong(), anyInt());
+			}
+			long fraction = store.storeValue(VF.createLiteral(0.1f));
+			long original = store.storeValue(VF.createLiteral("00042", XSD.INTEGER));
+			store.commit();
+			var positive = new Compare(Var.of("label"), new ValueConstant(VF.createLiteral(0.1d)), CompareOp.GT);
+			assertThat(evaluate(positive, worker, fraction)).isEqualTo(LmdbNativeTruth.TRUE);
+			verify(codec, never()).decode(anyLong(), anyInt());
+			assertThat(evaluate(positive, worker, original)).isEqualTo(LmdbNativeTruth.TRUE);
+			verify(codec).decode(original, ValuePosition.NONE);
+			NativeTermAuthority temporary = mock(NativeTermAuthority.class);
+			when(temporary.kind(fraction)).thenReturn(NativeIdKind.RUNTIME);
+			when(temporary.valueOf(fraction)).thenReturn(VF.createLiteral(-1));
+			assertThat(truth(positive, worker).evaluator.eval(new LmdbNativeSlotReader() {
+				@Override
+				public long id(int slot) {
+					return fraction;
+				}
+
+				@Override
+				public NativeTermAuthority termAuthority() {
+					return temporary;
+				}
+			})).isEqualTo(LmdbNativeTruth.FALSE);
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void typedBuiltinsPreservePrecisionAndLexicalScale() {
+		var codec = new LmdbNativeValueCodec(null, 0);
+		var worker = worker(codec);
+		for (var pair : List.of(
+				List.of(VF.createLiteral("-2.5", XSD.DECIMAL), VF.createLiteral("-2", XSD.DECIMAL)),
+				List.of(VF.createLiteral(-0.5f), VF.createLiteral(-0.0f)),
+				List.of(VF.createLiteral(Double.POSITIVE_INFINITY), VF.createLiteral(Double.POSITIVE_INFINITY)))) {
+			var rounded = value(call(FN.NUMERIC_ROUND, new ValueConstant(pair.get(0))), worker);
+			assertThat(LmdbNativeValueCodec.toValue(rounded.evaluator.eval(slot -> 0L))).isEqualTo(pair.get(1));
+		}
+		var magnitude = value(call(FN.NUMERIC_ABS, new ValueConstant(VF.createLiteral(Byte.MIN_VALUE))), worker);
+		assertThat(LmdbNativeValueCodec.toValue(magnitude.evaluator.eval(slot -> 0L)))
+				.isEqualTo(VF.createLiteral("128", XSD.INTEGER));
 	}
 
 	@Test

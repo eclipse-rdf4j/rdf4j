@@ -23,11 +23,14 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.junit.jupiter.api.Test;
 
@@ -84,6 +87,90 @@ class LmdbNativeExactArithmeticTest {
 		assertThat(row.id).isNotZero();
 		assertThat(plus.evaluator.eval(row).decimal).isEqualTo(new BigDecimal("18446744073709551616"));
 		assertThat(row.decodes).isOne();
+	}
+
+	@Test
+	void numericSlotsConsumePackedIeeeBits() {
+		ValueStore store = mock(ValueStore.class);
+		when(store.inlinesLiterals()).thenReturn(true);
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		when(source.idSpace()).thenReturn(store);
+		var compiler = new LmdbNativeScalarExpressionCompiler(source, new LmdbNativeValueCodec(store), name -> 0);
+		var numeric = compiler.compileNumeric(Var.of("v"));
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		for (Literal term : List.of(VF.createLiteral(0.1f), VF.createLiteral(-0.0f), VF.createLiteral(0.0d),
+				VF.createLiteral(1.5d),
+				VF.createLiteral(Float.MIN_VALUE), VF.createLiteral(Float.NaN),
+				VF.createLiteral(Double.NEGATIVE_INFINITY))) {
+			var row = new CountingRow(format.tryInline(term));
+			assertThat(row.id).isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+			var result = numeric.evaluator.eval(row);
+			double expected = term.getDatatype().equals(XSD.FLOAT) ? (double) term.floatValue() : term.doubleValue();
+			assertThat(Double.doubleToLongBits(result.asDouble())).isEqualTo(Double.doubleToLongBits(expected));
+			assertThat(result.asValue().label()).isEqualTo(term.getLabel());
+			assertThat(row.decodes).as("%s", term).isZero();
+		}
+		// The store round-trip guard rejects a double encoding that would discard the sign.
+		var minusZero = VF.createLiteral(-0.0d);
+		assertThat(format.tryInline(minusZero)).isEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+		var stored = new CountingRow(7);
+		stored.cached = LmdbNativeValueCodec.fromValue(minusZero);
+		var result = numeric.evaluator.eval(stored);
+		assertThat(Double.doubleToRawLongBits(result.asDouble())).isEqualTo(Long.MIN_VALUE);
+		assertThat(result.asValue().label()).isEqualTo("-0.0");
+		assertThat(stored.decodes).isOne();
+	}
+
+	@Test
+	void packedIntegersStillRequireValidSourceFacets() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		var codec = new LmdbNativeValueCodec(null, 0);
+		var compiler = new LmdbNativeScalarExpressionCompiler(null, codec, name -> 0);
+		for (var input : List.of(VF.createLiteral("1", XSD.NEGATIVE_INTEGER),
+				VF.createLiteral("256", XSD.UNSIGNED_BYTE), VF.createLiteral("0", XSD.POSITIVE_INTEGER))) {
+			long id = format.tryInline(input);
+			assertThat(id).as("%s can round-trip through the encoder", input)
+					.isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+			assertThat(LmdbNativeValueCodec.toValue(codec.decode(id))).isEqualTo(input);
+			for (var type : List.of(input.getDatatype(), XSD.BOOLEAN, XSD.INTEGER, XSD.DOUBLE)) {
+				var cast = compiler.compileValue(new FunctionCall(type.stringValue(), Var.of("v")));
+				assertThat(cast.evaluator.eval(slot -> id).error()).as("%s cast to %s", input, type).isTrue();
+			}
+		}
+	}
+
+	@Test
+	void castsOfPackedAndComputedNumbersStayTyped() {
+		ValueStore store = mock(ValueStore.class);
+		when(store.inlinesLiterals()).thenReturn(true);
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		when(source.idSpace()).thenReturn(store);
+		var compiler = new LmdbNativeScalarExpressionCompiler(source, new LmdbNativeValueCodec(store), name -> 0);
+		for (var pair : List.of(
+				List.of(VF.createLiteral(0.1f), VF.createLiteral((double) 0.1f)),
+				List.of(VF.createLiteral(127.99d), VF.createLiteral((byte) 127)),
+				List.of(VF.createLiteral(-17.5f), VF.createLiteral(-17L)),
+				List.of(VF.createLiteral(1.5d), VF.createLiteral("1.5", XSD.DECIMAL)),
+				List.of(VF.createLiteral(9007199254740993L), VF.createLiteral("9007199254740993", XSD.INTEGER)),
+				List.of(VF.createLiteral("1.250", XSD.DECIMAL), VF.createLiteral(1.25f)),
+				List.of(VF.createLiteral(true), VF.createLiteral((short) 1)))) {
+			var row = new CountingRow(Values.packLiteral(pair.get(0)));
+			assertThat(row.id).as("packed %s", pair.get(0)).isNotZero();
+			var cast = new FunctionCall(pair.get(1).getDatatype().stringValue(), Var.of("v"));
+			var result = compiler.compileValue(cast).evaluator.eval(row);
+			assertThat(result.originalLabel()).as("no lexical intermediate for %s", pair).isNull();
+			assertThat(LmdbNativeValueCodec.toValue(result)).isEqualTo(pair.get(1));
+		}
+		var cast = new FunctionCall(XSD.BYTE.stringValue(),
+				new FunctionCall(XSD.INTEGER.stringValue(), Var.of("v")));
+		var nested = compiler.compileValue(cast);
+		for (double input : new double[] { -129d, 128d, Double.NaN, Double.POSITIVE_INFINITY }) {
+			var row = new CountingRow(Values.packLiteral(VF.createLiteral(input)));
+			assertThat(nested.evaluator.eval(row).error()).as("byte overflow for %s", input).isTrue();
+		}
+		var row = new CountingRow(Values.packLiteral(VF.createLiteral(-128.99d)));
+		assertThat(nested.evaluator.eval(row).originalLabel()).isNull();
+		assertThat(nested.evaluator.eval(row).label()).isEqualTo("-128");
 	}
 
 	@Test

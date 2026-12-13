@@ -12,7 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
@@ -27,12 +27,9 @@ class LmdbNativeFloatingNarrowingTest {
 
 	@Test
 	void ordinaryValuesDoNotNeedTheOriginalLexicalForm() {
-		// The caller already validated the numeric payload. A sentinel shows whether narrowing
-		// consults the original lexical form a second time.
-		String unreadLexicalForm = "must not be parsed";
 		for (double value : new double[] { 0.1, -0.1, 0x1p-151, -0x1p-151, 0x1p128, -0x1p128, -0.0,
 				Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NaN }) {
-			assertFloatBits((float) value, LmdbNativeNumericValue.asFloat(value, unreadLexicalForm));
+			assertFloatBits((float) value, LmdbNativeNumericValue.floating(value).asFloat());
 		}
 	}
 
@@ -46,7 +43,7 @@ class LmdbNativeFloatingNarrowingTest {
 	}
 
 	@Test
-	void inlineFloatRetainsLexicalDoubleAndDeclaredFloat() {
+	void inlineFloatPreservesTermAndPromotesAtDeclaredPrecision() {
 		var vf = SimpleValueFactory.getInstance();
 		var codec = new LmdbNativeValueCodec(null);
 		for (float value : new float[] { 0.0f, -0.0f, 9999999.0f, -9999999.0f, 10000000.0f, 10000001.0f, 0.1f,
@@ -55,10 +52,10 @@ class LmdbNativeFloatingNarrowingTest {
 			long id = Values.packLiteral(term, false, true);
 			assertTrue(ValueIds.getIdType(id) == ValueIds.T_FLOAT, term::toString);
 			var decoded = codec.decode(id);
-			var genericLexical = vf.createLiteral(term.getLabel(), CoreDatatype.XSD.FLOAT);
+			assertNull(decoded.originalLabel());
 			assertEquals(term.getLabel(), decoded.label());
-			assertEquals(Double.doubleToLongBits(genericLexical.doubleValue()),
-					Double.doubleToLongBits(decoded.floatingValue()));
+			assertEquals(Double.doubleToLongBits(value),
+					Double.doubleToLongBits(LmdbNativeNumericValue.from(decoded).asDouble()));
 			assertFloatBits(value, LmdbNativeNumericValue.from(decoded).asFloat());
 		}
 	}
@@ -70,12 +67,12 @@ class LmdbNativeFloatingNarrowingTest {
 			String lexical = value.toPlainString();
 			assertEquals(midpoint, Double.parseDouble(lexical));
 			float expected = Float.parseFloat(lexical);
-			assertFloatBits(expected, LmdbNativeNumericValue.asFloat(midpoint, lexical));
-			var computed = LmdbNativeValueCodec.DecodedValue.floating(lexical, midpoint, CoreDatatype.XSD.FLOAT);
+			var computed = LmdbNativeValueCodec.fromValue(
+					SimpleValueFactory.getInstance().createLiteral(lexical, CoreDatatype.XSD.FLOAT));
+			assertEquals(lexical, computed.label());
+			assertEquals((double) expected, LmdbNativeNumericValue.from(computed).asDouble());
 			assertFloatBits(expected, LmdbNativeNumericValue.from(computed).asFloat());
 		}
-		assertThrows(NumberFormatException.class, () -> LmdbNativeNumericValue.asFloat(midpoint, "not numeric"));
-		assertFloatBits(Float.parseFloat(Double.toString(midpoint)), LmdbNativeNumericValue.asFloat(midpoint, null));
 	}
 
 	private static void assertFloatBits(float expected, float actual) {

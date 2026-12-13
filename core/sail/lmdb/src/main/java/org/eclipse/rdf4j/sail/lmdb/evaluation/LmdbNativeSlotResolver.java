@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
@@ -28,6 +29,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 @Experimental
@@ -514,13 +516,25 @@ final class LmdbNativeNumericValue {
 		this.coreDatatype = coreDatatype;
 	}
 
+	/** Numeric functions accept XML whitespace, but ROUND, CEIL and FLOOR can return the original integer term. */
+	static LmdbNativeNumericValue functionOperand(LmdbNativeValueCodec.DecodedValue value) {
+		if (!value.numeric() && value.originalLabel() != null && value.coreDatatype() instanceof CoreDatatype.XSD type
+				&& type.isNumericDatatype()) {
+			String lexical = XMLDatatypeUtil.collapseWhiteSpace(value.originalLabel());
+			if (!lexical.equals(value.originalLabel())) {
+				return from(LmdbNativeValueCodec.DecodedValue.literal(lexical, null, value.datatypeIri(), type));
+			}
+		}
+		return from(value);
+	}
+
 	static LmdbNativeNumericValue from(LmdbNativeValueCodec.DecodedValue value) {
 		if (value.error() || !value.numeric()) {
 			return ERROR;
 		}
 		Double floating = value.floatingValue();
 		return new LmdbNativeNumericValue(false, value.decimalValue(), floating == null ? 0D : floating,
-				floating != null, value.coreDatatype(), value.label());
+				floating != null, value.coreDatatype(), value.originalLabel());
 	}
 
 	static LmdbNativeNumericValue decimal(BigDecimal value) {
@@ -539,6 +553,19 @@ final class LmdbNativeNumericValue {
 		return new LmdbNativeNumericValue(false, null, value, true, coreDatatype, null);
 	}
 
+	boolean validFunctionOperand() {
+		if (error || !(coreDatatype instanceof CoreDatatype.XSD type)) {
+			return false;
+		}
+		if (inputLabel != null) {
+			String lexical = XMLDatatypeUtil.collapseWhiteSpace(inputLabel);
+			return floating ? QueryEvaluationUtility.isFloatingPointLexical(lexical)
+					: XMLDatatypeUtil.isValidValue(lexical, type);
+		}
+		// A stored integer can round-trip even if its value is outside a derived datatype's range.
+		return !type.isIntegerDatatype() || LmdbNativeNumericCast.fitsInteger(decimal, type);
+	}
+
 	// BigDecimal discards the sign of zero. Only an original exact operand can carry that sign
 	// through floating-point promotion. Computed decimals have their own lexical representation.
 	private boolean negativeZero() {
@@ -554,42 +581,9 @@ final class LmdbNativeNumericValue {
 
 	float asFloat() {
 		if (floating) {
-			return asFloat(doubleValue, inputLabel);
+			return (float) doubleValue;
 		}
 		return negativeZero() ? -0.0f : decimal.floatValue();
-	}
-
-	// All float rounding midpoints are exactly representable as doubles. The initial parse to
-	// double can hide which side of a midpoint the original label was on only at the midpoint.
-	static float asFloat(double value, String label) {
-		float narrowed = (float) value;
-		if (narrowed == value || Double.isNaN(value)) {
-			return narrowed;
-		}
-
-		double magnitude = Math.abs(value);
-		float roundedMagnitude = Math.abs(narrowed);
-		double midpoint;
-		if (magnitude >= Float.MAX_VALUE) {
-			// The overflow boundary is half a float ULP above the largest finite float.
-			midpoint = 0x1.ffffffp127;
-		} else {
-			float adjacent = magnitude < roundedMagnitude
-					? Math.nextDown(roundedMagnitude)
-					: Math.nextUp(roundedMagnitude);
-			midpoint = ((double) roundedMagnitude + adjacent) * 0.5d;
-		}
-		return magnitude == midpoint
-				? Float.parseFloat(label != null ? label : Double.toString(value))
-				: narrowed;
-	}
-
-	LmdbNativeValueCodec.DecodedValue asFunctionValue() {
-		// The registered numeric functions explicitly use Double.toString even for xsd:float.
-		// Arithmetic instead constructs a primitive literal at the promoted precision.
-		return floating
-				? LmdbNativeValueCodec.DecodedValue.floating(Double.toString(doubleValue), doubleValue, coreDatatype)
-				: asValue();
 	}
 
 	LmdbNativeValueCodec.DecodedValue asValue() {
@@ -599,7 +593,7 @@ final class LmdbNativeNumericValue {
 		if (floating) {
 			return LmdbNativeValueCodec.DecodedValue.floating(doubleValue, coreDatatype);
 		}
-		return LmdbNativeValueCodec.DecodedValue.decimal(decimal.toPlainString(), decimal, coreDatatype);
+		return LmdbNativeValueCodec.DecodedValue.decimal(decimal, coreDatatype);
 	}
 }
 
@@ -879,20 +873,16 @@ final class LmdbNativeExpressionOps {
 	}
 
 	private static double promoteToDouble(LmdbNativeValueCodec.DecodedValue value) {
-		// QueryEvaluationUtility compares a float at its declared precision even against a double.
-		if (value.coreDatatype() == CoreDatatype.XSD.FLOAT) {
-			return promoteToFloat(value);
-		}
 		return value.floatingValue() != null ? value.floatingValue() : value.decimalValue().doubleValue();
 	}
 
 	private static float promoteToFloat(LmdbNativeValueCodec.DecodedValue value) {
 		Double floating = value.floatingValue();
-		return floating != null ? LmdbNativeNumericValue.asFloat(floating, value.label())
+		return floating != null ? floating.floatValue()
 				: value.decimalValue().floatValue();
 	}
 
-	private static boolean compareDoubleValues(double left, double right, Compare.CompareOp op) {
+	static boolean compareDoubleValues(double left, double right, Compare.CompareOp op) {
 		return switch (op) {
 		case EQ -> left == right;
 		case NE -> left != right;
