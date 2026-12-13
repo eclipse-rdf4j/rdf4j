@@ -14,6 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -24,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
@@ -64,16 +68,21 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -93,6 +102,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Query-scope correctness of generic bridges embedded in compiled native plans (M-A1a): a retained compiled step must
@@ -415,6 +426,143 @@ public class LmdbNativeGenericBridgeScopeTest {
 	}
 
 	@Test
+	void unoccupiedBindSkipsFallbackAnalysisAndKeepsOriginalAssignment() {
+		var values = repository.getValueFactory();
+		var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+				null, null, 0L, new EvaluationStatistics(), false);
+		var reads = new AtomicInteger();
+		var original = values.createLiteral("original");
+		var assignment = new ExtensionElem(new ValueConstant(original), "assigned");
+		var root = new QueryRoot(new Extension(new SingletonSet(), assignment)) {
+			@Override
+			public Set<String> getBindingNames() {
+				reads.incrementAndGet();
+				return super.getBindingNames();
+			}
+		};
+		var analysis = new NativeBindingAssignmentGuardStep.Analysis(Set.of("assigned"), false, root, false);
+		var result = new MapBindingSet();
+		result.addBinding("assigned", original);
+		var guarded = NativeBindingAssignmentGuardStep.guard(input -> new SingletonIteration<>(result), analysis,
+				root, new QueryEvaluationContext.Minimal(null), strategy, (NativeLmdbQuerySource) dataset);
+		assertThat(evaluateStep(guarded)).containsExactly(result);
+		assertThat(reads.get()).as("unused fallback should not compute tuple facts").isZero();
+
+		// The first collision can occur after the caller has reused its mutable algebra.
+		assignment.setExpr(new ValueConstant(values.createLiteral("changed")));
+		var occupied = new MapBindingSet();
+		occupied.addBinding("assigned", values.createLiteral("supplied"));
+		assertThat(evaluateStep(guarded, occupied)).containsExactly(result);
+		assertThat(evaluateStep(guarded, occupied)).containsExactly(result);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void occupiedBindTargetRetainsPreparedTupleFunction(boolean replace) {
+		record Emit(int value) implements TupleFunction {
+			@Override
+			public String getURI() {
+				return EX + "guardedTupleFunction";
+			}
+
+			@Override
+			public CloseableIteration<? extends List<? extends Value>> evaluate(ValueFactory factory, Value... args) {
+				return new SingletonIteration<>(List.of(factory.createLiteral(value)));
+			}
+		}
+
+		var original = new Emit(1);
+		var replacement = new Emit(2);
+		var registry = TupleFunctionRegistry.getInstance();
+		var previous = registry.add(original);
+		try {
+			var values = repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var call = new TupleFunctionCall();
+			call.setURI(original.getURI());
+			call.addResultVar(Var.of("o"));
+			var extension = new Extension(call, new ExtensionElem(Var.of("o"), "assigned"));
+			var root = new QueryRoot(new Projection(extension,
+					new ProjectionElemList(new ProjectionElem("o"), new ProjectionElem("assigned"))));
+			var step = strategy.precompile(root);
+			assertThat(step).isInstanceOf(NativeBindingAssignmentGuardStep.class);
+			var occupied = new MapBindingSet();
+			occupied.addBinding("assigned", values.createLiteral(1));
+			var expected = evaluateStep(step);
+			assertThat(expected).singleElement().satisfies(row -> {
+				assertThat(row.getValue("o")).isEqualTo(values.createLiteral(1));
+				assertThat(row.getValue("assigned")).isEqualTo(values.createLiteral(1));
+			});
+			registry.remove(original);
+			if (replace) {
+				registry.add(replacement);
+			}
+			assertThat(evaluateStep(step, occupied)).isEqualTo(expected);
+			assertThat(evaluateStep(step)).isEqualTo(expected);
+			assertThat(evaluateStep(step, occupied)).isEqualTo(expected);
+		} finally {
+			registry.remove(original);
+			registry.remove(replacement);
+			previous.ifPresent(registry::add);
+		}
+	}
+
+	@Test
+	void occupiedBindTargetRetainsPreparedServiceFunction() {
+		record Emit(int value) implements Function {
+			@Override
+			public String getURI() {
+				return EX + "guardedServiceFunction";
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... args) {
+				return factory.createLiteral(value);
+			}
+		}
+
+		var original = new Emit(1);
+		var replacement = new Emit(2);
+		var registry = FunctionRegistry.getInstance();
+		var previous = registry.add(original);
+		try {
+			var values = repository.getValueFactory();
+			var source = new SailDatasetTripleTermSource(values, dataset);
+			var endpoint = new DefaultEvaluationStrategy(source, null, null);
+			var service = mock(FederatedService.class);
+			when(service.select(any(), any(), any(), any(), any())).thenAnswer(invocation -> {
+				Service algebra = invocation.getArgument(0);
+				BindingSet input = invocation.getArgument(2);
+				return endpoint.precompile(algebra.getServiceExpr()).evaluate(input);
+			});
+			var strategy = new LmdbNativeEvaluationStrategy(source, null, url -> service, 0L,
+					new EvaluationStatistics(), false);
+			String query = """
+					SELECT ?assigned WHERE {
+						SERVICE <%sguardedService> { BIND(<%s>() AS ?remote) }
+						BIND(?remote AS ?assigned)
+					}
+					""".formatted(EX, original.getURI());
+			var root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+			var step = strategy.precompile(root);
+			assertThat(step).isInstanceOf(NativeBindingAssignmentGuardStep.class);
+			var expected = evaluateStep(step);
+			assertThat(expected).extracting(row -> row.getValue("assigned")).containsExactly(values.createLiteral(1));
+
+			registry.add(replacement);
+			assertThat(evaluateStep(step)).isEqualTo(expected);
+			var occupied = new MapBindingSet();
+			occupied.addBinding("assigned", values.createLiteral(99));
+			assertThat(evaluateStep(step, occupied)).isEqualTo(expected);
+		} finally {
+			registry.remove(original);
+			registry.remove(replacement);
+			previous.ifPresent(registry::add);
+		}
+	}
+
+	@Test
 	public void apiBindingOnFailingBindTargetIsRemovedAtNativeRoot() {
 		ValueFactory vf = repository.getValueFactory();
 		StatementPattern pattern = new StatementPattern(Var.of("s"), Var.of("link", vf.createIRI(EX, "link")),
@@ -517,6 +665,59 @@ public class LmdbNativeGenericBridgeScopeTest {
 		assertThat(guarded.genericDispatched()).isFalse();
 		assertThat(evaluateStep(nativeStep, input)).containsExactlyInAnyOrderElementsOf(expected);
 		assertThat(guarded.genericDispatched()).isTrue();
+	}
+
+	@Test
+	void occupiedBindTargetPreservesOuterBindingsUnderWideProjection() {
+		// Exceed the native slot budget so that the generic host evaluates a guarded native subquery.
+		StringBuilder query = new StringBuilder("SELECT ?assigned (BOUND(?foreign) AS ?hasForeign)");
+		for (int i = 2; i <= LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS; i++) {
+			query.append(" ?extra").append(i);
+		}
+		query.append(" WHERE { { SELECT ?assigned WHERE { ?s <")
+				.append(EX)
+				.append("link> ?o . BIND(?o AS ?assigned) } } }");
+		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query.toString(), null).getTupleExpr();
+		ValueFactory vf = repository.getValueFactory();
+		MapBindingSet input = new MapBindingSet();
+		input.addBinding("assigned", vf.createIRI(EX, "o0"));
+		input.addBinding("foreign", vf.createIRI(EX, "s0"));
+		var tripleSource = new SailDatasetTripleTermSource(vf, dataset);
+		DefaultEvaluationStrategy generic = new DefaultEvaluationStrategy(tripleSource, null, null);
+		List<BindingSet> expected = evaluateStep(generic.precompile(root.clone()), input);
+		assertThat(expected).hasSize(3)
+				.allSatisfy(row -> assertThat(row.getValue("hasForeign")).isEqualTo(BooleanLiteral.TRUE));
+		LmdbNativeEvaluationStrategy nativeStrategy = new LmdbNativeEvaluationStrategy(tripleSource, null, null,
+				0L, new EvaluationStatistics(), false);
+		assertThat(evaluateStep(nativeStrategy.precompile(root), input)).containsExactlyInAnyOrderElementsOf(expected);
+	}
+
+	@Test
+	void occupiedBindTargetRetainsParentBindingsOnlyForNestedProjections() {
+		String query = "SELECT ?assigned WHERE { ?s <" + EX + "link> ?o . BIND(?o AS ?assigned) }";
+		QueryRoot root = (QueryRoot) QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		Projection top = (Projection) root.getArg();
+		Projection outer = new Projection(top.clone(), new ProjectionElemList(new ProjectionElem("assigned")));
+		ValueFactory vf = repository.getValueFactory();
+		MapBindingSet input = new MapBindingSet();
+		input.addBinding("assigned", vf.createIRI(EX, "o0"));
+		input.addBinding("foreign", vf.createIRI(EX, "s0"));
+		var tripleSource = new SailDatasetTripleTermSource(vf, dataset);
+		LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(tripleSource, null, null,
+				0L, new EvaluationStatistics(), false);
+		QueryEvaluationContext context = new QueryEvaluationContext.Minimal(null);
+		var source = (NativeLmdbQuerySource) dataset;
+		var evaluation = SyntheticValueSource.forInvocation(source, input);
+		try (var execution = evaluation.executionContext();
+				var ignored = SyntheticValueSource.attachEvaluation(evaluation)) {
+			for (TupleExpr expr : List.of(outer.getArg(), top)) {
+				QueryEvaluationStep step = LmdbNativeAggregateCompiler.tryCompile(expr, context, strategy, source);
+				assertThat(step).isInstanceOf(NativeBindingAssignmentGuardStep.class);
+				assertThat(evaluateStep(step, input)).hasSize(3)
+						.allSatisfy(row -> assertThat(row.getValue("foreign"))
+								.isEqualTo(expr == top ? null : input.getValue("foreign")));
+			}
+		}
 	}
 
 	@Test

@@ -341,7 +341,7 @@ final class LmdbNativeAggregateCompiler {
 			}
 			return CompileOutcome.unsupported("root-shape");
 		}
-		if (strategy.hasUnsafeLabeledRoot(expr)) {
+		if (strategy.hasUnsafeLabeledRoot()) {
 			return CompileOutcome.unsupported("labeled-generic-bridge");
 		}
 		if (!NativeBindingAssignmentGuardStep.canGuard(result.step, assignments, expr)) {
@@ -424,8 +424,7 @@ final class LmdbNativeAggregateCompiler {
 		if (!QueryEvaluationUtility.hasUnpinnedFunctions(expr)) {
 			return prepare.apply(expr);
 		}
-		TupleExpr bound = expr.clone();
-		QueryEvaluationUtility.pinPreparedFunctions(bound);
+		TupleExpr bound = QueryEvaluationUtility.pinPreparedFunctions(expr.clone());
 		if (QueryEvaluationUtility.hasScopedExtensionFunctions(bound)) {
 			return fallback;
 		}
@@ -442,7 +441,7 @@ final class LmdbNativeAggregateCompiler {
 		}
 		NativeGraphFusion.Prepared physical = NativeGraphFusion.prepare(expr, context, strategy);
 		CompileResult result = strategy.withValuePositions(physical.positions(),
-				() -> compilePhysical(physical.expression(), context, strategy, source, rootEvaluation,
+				() -> compilePhysical(physical.expression(), expr, context, strategy, source, rootEvaluation,
 						inheritedFrameInputNames, inheritedLateralFrameInputNames));
 		if (result.step != null && !physical.guardedSelectors().isEmpty()) {
 			strategy.recordGuardedSelector();
@@ -455,7 +454,7 @@ final class LmdbNativeAggregateCompiler {
 		return result;
 	}
 
-	private static CompileResult compilePhysical(TupleExpr expr, QueryEvaluationContext context,
+	private static CompileResult compilePhysical(TupleExpr expr, TupleExpr prepared, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
 			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
 		LmdbNativeAggregatePlanner compiler = new LmdbNativeAggregatePlanner(context, strategy, source);
@@ -465,7 +464,7 @@ final class LmdbNativeAggregateCompiler {
 		compiler.terminalResultGroup = rootEvaluation ? terminalResultGroup(expr) : null;
 		compiler.inheritedFrameInputNames = inheritedFrameInputNames;
 		compiler.inheritedLateralFrameInputNames = inheritedLateralFrameInputNames;
-		Set<ExtensionElem> semanticAssignments = Collections.newSetFromMap(new IdentityHashMap<>());
+		Set<ExtensionElem> semanticAssignments = Set.of();
 		QueryEvaluationStep step = null;
 		String kind = LmdbNativeExplain.KIND_ROW;
 		if (expr instanceof Filter && ((Filter) expr).getArg() instanceof Group) {
@@ -479,9 +478,7 @@ final class LmdbNativeAggregateCompiler {
 			if (step == null) {
 				step = compiler.compileAggregateRoot(expr);
 				if (step != null) {
-					semanticAssignments.addAll(compiler.semanticAssignments);
-				} else {
-					compiler.semanticAssignments.clear();
+					semanticAssignments = compiler.semanticAssignments();
 				}
 			}
 			if (step == null) {
@@ -503,8 +500,11 @@ final class LmdbNativeAggregateCompiler {
 			if (step == null && NativeRootPipeline.enabled()) {
 				// Modifier stacks are peeled before the ordinary row compiler: an aggregate projection beneath
 				// ORDER/SLICE must reach the aggregate entry point, not be mistaken for computed BIND expressions.
-				step = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation,
-						semanticAssignments);
+				var pipeline = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation);
+				if (pipeline != null) {
+					step = pipeline.step();
+					semanticAssignments = pipeline.semanticAssignments();
+				}
 			}
 			if (step == null && !rowRootAttempted) {
 				step = compiler.compileRowRoot(expr);
@@ -530,7 +530,8 @@ final class LmdbNativeAggregateCompiler {
 		}
 		return new CompileResult(step, kind, compiler.slotBudgetExceeded, compiler.sawIsland,
 				step == null ? NativeBindingAssignmentGuardStep.Analysis.NONE
-						: NativeBindingAssignmentGuardStep.analyze(expr, semanticAssignments));
+						: NativeBindingAssignmentGuardStep.analyze(expr, strategy.assignmentCandidates(expr),
+								semanticAssignments, prepared));
 	}
 
 	/** Only a Group feeding the outer result through non-buffering wrappers may fund completed output. */

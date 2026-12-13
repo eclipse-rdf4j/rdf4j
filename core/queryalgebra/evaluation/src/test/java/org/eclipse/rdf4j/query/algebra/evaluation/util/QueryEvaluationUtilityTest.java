@@ -64,6 +64,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.IntegerCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.StringCast;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.tuple.SplitTupleFunction;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -399,6 +401,64 @@ public class QueryEvaluationUtilityTest {
 				null, false);
 
 		assertFalse(QueryEvaluationUtility.isRepeatable(service));
+	}
+
+	@Test
+	void pinningTupleFunctionsPreservesCustomCallType() {
+		class CustomCall extends TupleFunctionCall {
+		}
+		var call = new CustomCall();
+		call.setURI(new SplitTupleFunction().getURI());
+		QueryEvaluationUtility.withQuerySafetySnapshot(call, () -> {
+			assertTrue(QueryEvaluationUtility.hasUnpinnedFunctions(call));
+			CustomCall prepared = QueryEvaluationUtility.pinPreparedFunctions(call);
+			assertSame(CustomCall.class, prepared.getClass());
+			assertFalse(QueryEvaluationUtility.hasUnpinnedFunctions(prepared));
+			return null;
+		});
+	}
+
+	@Test
+	void preparedTupleCallsKeepTheirArgumentsAndRegistryAcrossClones() {
+		var custom = new TupleFunctionRegistry();
+		var local = new SplitTupleFunction();
+		custom.add(local);
+		var defaults = TupleFunctionRegistry.getInstance();
+		var builtin = defaults.get(local.getURI()).orElseThrow();
+		var call = new TupleFunctionCall();
+		call.setURI(local.getURI());
+		call.addArg(new FunctionCall(FN.LOWER_CASE.stringValue(), Var.of("input")));
+		call.addArg(new ValueConstant(f.createLiteral(",")));
+		call.addResultVar(Var.of("part"));
+		assertTrue(QueryEvaluationUtility.hasUnpinnedFunctions(call));
+		var prepared = QueryEvaluationUtility.pinPreparedFunctions(call).clone();
+		assertFalse(QueryEvaluationUtility.hasUnpinnedFunctions(prepared));
+		assertSame(prepared, prepared.getArgs().getFirst().getParentNode());
+		assertSame(prepared, prepared.getResultVars().getFirst().getParentNode());
+		assertSame(builtin, QueryEvaluationUtility.resolveTupleFunction(prepared, defaults).orElseThrow());
+		assertSame(local, QueryEvaluationUtility.resolveTupleFunction(prepared, custom).orElseThrow());
+	}
+
+	@Test
+	void preparingAnUnknownTupleFunctionRetainsItsAbsence() {
+		var late = new SplitTupleFunction() {
+			@Override
+			public String getURI() {
+				return "urn:test:late-tuple-registration";
+			}
+		};
+		var registry = TupleFunctionRegistry.getInstance();
+		var call = new TupleFunctionCall();
+		call.setURI(late.getURI());
+		var prepared = QueryEvaluationUtility.pinPreparedFunctions(call.clone());
+		var previous = registry.add(late);
+		try {
+			assertTrue(QueryEvaluationUtility.resolveTupleFunction(prepared, registry).isEmpty());
+			assertSame(late, QueryEvaluationUtility.resolveTupleFunction(call, registry).orElseThrow());
+		} finally {
+			registry.remove(late);
+			previous.ifPresent(registry::add);
+		}
 	}
 
 	@Test

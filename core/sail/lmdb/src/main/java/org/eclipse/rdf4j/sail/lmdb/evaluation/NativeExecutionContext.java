@@ -396,9 +396,12 @@ final class NativeExecutionContext implements AutoCloseable {
 	}
 
 	private static final AtomicLong NEXT_EXECUTION_ID = new AtomicLong();
+	private static final ScopedValue<Object> LEXICAL_EXECUTION_IDENTITY = ScopedValue.newInstance();
 
 	/** Owner of query-wide state; nested synthetic catalogs retain separate runtime-id maps but share this owner. */
 	private final NativeExecutionContext queryScopeOwner;
+	/** The prepared operator that opened this execution, shared with workers and nested frames. */
+	private final PreparedEntry entry;
 	/** One terminal query signal; operator-local and worker tokens retain it as their parent. */
 	private final NativeCancellationToken cancellation;
 	/** Owned by the root evaluation and released only after the last retained consumer finishes. */
@@ -444,8 +447,10 @@ final class NativeExecutionContext implements AutoCloseable {
 	private final ThreadLocal<Set<Object>> initializingNativeStates = ThreadLocal.withInitial(HashSet::new);
 	/** The evaluation-local generic context (owns the query scope: NOW, BNODE labels); created lazily at first use. */
 	private volatile QueryEvaluationContext genericContext;
+	/** A retained generic root can prepare additional expressions while its input is being consumed. */
+	private volatile Object hostedExecutionIdentity;
 	/** Structural identity, rather than context equality or first-use order, selects a subtree's view. */
-	private final Map<QueryEvaluationContext, QueryEvaluationContext> genericContexts = new IdentityHashMap<>();
+	private final Map<QueryEvaluationContext, EvaluationScopedQueryEvaluationContext> genericContexts = new IdentityHashMap<>();
 	/** The root synthetic source's authority callback for retaining query-scoped representatives such as NOW. */
 	private volatile Consumer<Value> queryScopedValueRegistrar;
 	/** Caller-supplied bindings at the outermost query evaluation, distinct from nested correlation inputs. */
@@ -465,12 +470,17 @@ final class NativeExecutionContext implements AutoCloseable {
 	}
 
 	NativeExecutionContext(QueryExecutionPolicy policy) {
-		this(policy, false, null);
+		this(policy, null);
 	}
 
-	private NativeExecutionContext(QueryExecutionPolicy policy, boolean memoryOnlyRuntimeValues,
-			LmdbQueryMemoryManager.QueryLedger runtimeValueLedger) {
+	NativeExecutionContext(QueryExecutionPolicy policy, PreparedEntry entry) {
+		this(policy, entry, false, null);
+	}
+
+	private NativeExecutionContext(QueryExecutionPolicy policy, PreparedEntry entry,
+			boolean memoryOnlyRuntimeValues, LmdbQueryMemoryManager.QueryLedger runtimeValueLedger) {
 		this.queryScopeOwner = this;
+		this.entry = entry;
 		this.cancellation = new NativeCancellationToken(null, memoryScope);
 		this.queryFrameOwner = this;
 		this.termOwner = this;
@@ -486,6 +496,7 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	private NativeExecutionContext(NativeExecutionContext parent, boolean memoryOnlyRuntimeValues) {
 		this.queryScopeOwner = parent.queryScopeOwner;
+		this.entry = parent.entry;
 		this.cancellation = new NativeCancellationToken(parent.cancellation);
 		this.queryFrameOwner = parent.queryFrameOwner;
 		this.termOwner = this;
@@ -504,7 +515,8 @@ final class NativeExecutionContext implements AutoCloseable {
 	static NativeExecutionContext operatorRuntimeValues(NativeExecutionContext parent,
 			LmdbQueryMemoryManager.QueryLedger ledger, boolean memoryOnly) {
 		return parent == null
-				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, memoryOnly, Objects.requireNonNull(ledger))
+				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, null, memoryOnly,
+						Objects.requireNonNull(ledger))
 				: new NativeExecutionContext(parent, memoryOnly);
 	}
 
@@ -704,6 +716,7 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	NativeExecutionContext(NativeExecutionContext parent, BindingSet input, boolean shareTermSpace) {
 		this.queryScopeOwner = parent.queryScopeOwner;
+		this.entry = parent.entry;
 		this.cancellation = new NativeCancellationToken(parent.cancellation);
 		this.queryFrameOwner = this;
 		this.termOwner = shareTermSpace ? parent.termOwner : this;
@@ -796,7 +809,8 @@ final class NativeExecutionContext implements AutoCloseable {
 	}
 
 	/** Shares query scalar state while retaining the exact structural context of this compiled subtree. */
-	QueryEvaluationContext genericContext(QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy) {
+	EvaluationScopedQueryEvaluationContext genericContext(QueryEvaluationContext structural,
+			LmdbNativeEvaluationStrategy strategy) {
 		if (queryScopeOwner != this) {
 			return queryScopeOwner.genericContext(structural, strategy);
 		}
@@ -804,7 +818,7 @@ final class NativeExecutionContext implements AutoCloseable {
 			if (closed) {
 				throw new IllegalStateException("execution context is closed");
 			}
-			QueryEvaluationContext existing = genericContexts.get(structural);
+			EvaluationScopedQueryEvaluationContext existing = genericContexts.get(structural);
 			if (existing != null) {
 				return existing;
 			}
@@ -813,7 +827,7 @@ final class NativeExecutionContext implements AutoCloseable {
 			if (!(shared instanceof EvaluationScopedQueryEvaluationContext scoped)) {
 				throw new IllegalStateException("generic query scope must preserve structural views");
 			}
-			QueryEvaluationContext view = scoped.withStructuralContext(structural);
+			EvaluationScopedQueryEvaluationContext view = scoped.withStructuralContext(structural);
 			genericContexts.put(structural, view);
 			return view;
 		}
@@ -822,6 +836,49 @@ final class NativeExecutionContext implements AutoCloseable {
 	/** Returns the already-created query scope without allocating one for a worker that cannot supply its factory. */
 	QueryEvaluationContext genericContextOrNull() {
 		return queryScopeOwner == this ? genericContext : queryScopeOwner.genericContextOrNull();
+	}
+
+	void initializeHostedScope(QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy) {
+		genericContext(structural, strategy);
+		hostedExecutionIdentity = structural.getExecutionIdentity();
+	}
+
+	boolean hosts(QueryEvaluationContext context) {
+		return hostedExecutionIdentity != null && hostedExecutionIdentity == context.getExecutionIdentity();
+	}
+
+	/** Prepared operators in one query share a structural identity but have distinct entry points. */
+	static final class PreparedEntry {
+		private final Object identity;
+
+		PreparedEntry(QueryEvaluationContext context) {
+			identity = context.getExecutionIdentity();
+		}
+	}
+
+	/** A low-level coordinator can quote a lexical child before a prepared root has opened. */
+	<T> T withLexicalScope(QueryEvaluationContext context, Supplier<T> action) {
+		if (entry != null || context == null) {
+			return action.get();
+		}
+		return ScopedValue.where(LEXICAL_EXECUTION_IDENTITY, context.getExecutionIdentity()).call(action::get);
+	}
+
+	boolean sharesQueryScope(PreparedEntry child) {
+		// Re-entering the very step that opened this evaluation starts a new invocation of the retained plan.
+		if (entry == child) {
+			return false;
+		}
+		if (entry != null && entry.identity == child.identity) {
+			return true;
+		}
+		if (entry == null && LEXICAL_EXECUTION_IDENTITY.isBound()
+				&& LEXICAL_EXECUTION_IDENTITY.get() == child.identity) {
+			return true;
+		}
+		// Subplans prepared lazily against an evaluation-local view use that view's execution identity.
+		QueryEvaluationContext scope = genericContextOrNull();
+		return scope != null && scope.getExecutionIdentity() == child.identity;
 	}
 
 	/**
@@ -1471,6 +1528,7 @@ final class NativeExecutionContext implements AutoCloseable {
 			queryBase = null;
 			evaluationSource = null;
 		}
+		hostedExecutionIdentity = null;
 		if (queryScopeOwner == this) {
 			genericContext = null;
 			genericContexts.clear();

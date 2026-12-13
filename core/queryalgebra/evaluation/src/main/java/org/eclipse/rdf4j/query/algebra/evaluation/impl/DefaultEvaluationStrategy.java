@@ -1713,7 +1713,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	@InternalUseOnly
 	protected final QueryEvaluationStep prepareTupleFunction(TupleFunctionCall expr, QueryEvaluationContext context,
 			TupleFunctionRegistry registry) {
-		TupleFunction func = registry.get(expr.getURI())
+		TupleFunction func = QueryEvaluationUtility.resolveTupleFunction(expr, registry)
 				.orElseThrow(() -> new QueryEvaluationException("Unknown tuple function '" + expr.getURI() + "'"));
 
 		List<ValueExpr> args = expr.getArgs();

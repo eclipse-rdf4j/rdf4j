@@ -139,6 +139,7 @@ public interface QueryEvaluationContext {
 			}
 		}
 
+		private final Literal suppliedNow;
 		// The now time as a literal, lazy set if not yet known. We use a VarHandle to access this field. By convention
 		// this field is volatile, as a precaution in case we call it directly.
 		private volatile Literal now;
@@ -157,6 +158,7 @@ public interface QueryEvaluationContext {
 		 */
 		public Minimal(Literal now, Dataset dataset, Comparator<Value> comparator) {
 			super();
+			this.suppliedNow = now;
 			this.now = now;
 			this.dataset = dataset;
 			this.valueFactory = SimpleValueFactory.getInstance();
@@ -195,6 +197,7 @@ public interface QueryEvaluationContext {
 		 *
 		 */
 		public Minimal(Dataset dataset, ValueFactory valueFactory, Comparator<Value> comparator) {
+			this.suppliedNow = null;
 			this.dataset = dataset;
 			this.valueFactory = valueFactory;
 			this.comparator = comparator;
@@ -270,6 +273,12 @@ public interface QueryEvaluationContext {
 	 * @return the shared now;
 	 */
 	Literal getNow();
+
+	/** Returns the constructor-supplied NOW value of the prepared execution, if present. */
+	@InternalUseOnly
+	static Literal getSuppliedNow(QueryEvaluationContext context) {
+		return context.getExecutionIdentity() instanceof Minimal owner ? owner.suppliedNow : null;
+	}
 
 	/**
 	 * Captures a demanded constant result for this query. Contexts owning shared scalar state reuse captures by value

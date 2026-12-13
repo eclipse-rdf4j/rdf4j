@@ -18,6 +18,7 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
@@ -27,6 +28,19 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 class QueryEvaluationContextAllocationScopeTest {
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("wrappers")
+	void decoratorsKeepOnlyTheCallerSuppliedTimeForNewExecutions(String name,
+			Function<QueryEvaluationContext, QueryEvaluationContext> wrap) {
+		var fixed = SimpleValueFactory.getInstance().createLiteral("2001-02-03T04:05:06Z", XSD.DATETIME);
+		var supplied = wrap.apply(new QueryEvaluationContext.Minimal(fixed, null));
+		assertThat(QueryEvaluationContext.getSuppliedNow(supplied)).as(name).isSameAs(fixed);
+
+		var automatic = wrap.apply(new QueryEvaluationContext.Minimal(null));
+		assertThat(automatic.getNow()).isNotNull();
+		assertThat(QueryEvaluationContext.getSuppliedNow(automatic)).as(name).isNull();
+	}
 
 	@ParameterizedTest(name = "{0}")
 	@MethodSource("wrappers")

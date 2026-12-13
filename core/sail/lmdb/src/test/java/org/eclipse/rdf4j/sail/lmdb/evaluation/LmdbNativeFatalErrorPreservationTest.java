@@ -21,9 +21,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -31,6 +37,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -53,6 +60,8 @@ class LmdbNativeFatalErrorPreservationTest {
 	private static final String EX = "http://example.com/";
 	private static final String SCOPED_FILTER = "{ ?endpoint <" + EX + "p> ?value "
 			+ "FILTER(?endpoint IN (<" + EX + "missing1>, <" + EX + "missing2>)) }";
+	private static final String OPTIONAL_FUNCTION = "urn:rdf4j:test:fatal-optional";
+	private static final String OPTIONAL_LEFT_PATTERN = "?s <urn:rdf4j:test:optional-p> ?o";
 
 	static Stream<Arguments> cases() {
 		Stream.Builder<Arguments> cases = Stream.builder();
@@ -77,6 +86,26 @@ class LmdbNativeFatalErrorPreservationTest {
 						Arguments.of(experimental, "variableGraph", "GRAPH ?g { " + SVC + " }")));
 	}
 
+	static Stream<Arguments> optionalCallbackCases() {
+		return Stream.of("SELECT DISTINCT ?x", "SELECT (COUNT(DISTINCT ?x) AS ?n)")
+				.flatMap(select -> Stream.of(
+						Arguments.of(select, "condition",
+								"VALUES ?x { UNDEF } FILTER(<" + OPTIONAL_FUNCTION + ">(?s))"),
+						Arguments.of(select, "nested right arm", """
+								{ VALUES (?x ?y) { (UNDEF 1) } FILTER(<%s>(?y)) }
+								UNION { VALUES ?x { UNDEF } }
+								""".formatted(OPTIONAL_FUNCTION))));
+	}
+
+	static Stream<Arguments> optionalCastCases() {
+		return Stream.of("SELECT DISTINCT ?x", "SELECT (COUNT(DISTINCT ?x) AS ?n)")
+				.flatMap(select -> Stream.of(false, true)
+						.flatMap(inUnion -> Stream.of(
+								Arguments.of(select, "INF", "integer", inUnion),
+								Arguments.of(select, "NaN", "integer", inUnion),
+								Arguments.of(select, "-INF", "positiveInteger", inUnion))));
+	}
+
 	@TempDir
 	File directory;
 	private SailRepository repository;
@@ -86,6 +115,87 @@ class LmdbNativeFatalErrorPreservationTest {
 		if (repository != null) {
 			repository.shutDown();
 		}
+	}
+
+	@ParameterizedTest(name = "{0} with a callback in the {1}")
+	@MethodSource("optionalCallbackCases")
+	void duplicateInsensitiveOptionalPreservesFailure(String select, String location, String optionalBody) {
+		String message = "Required OPTIONAL callback failed";
+		Function callback = new Function() {
+			@Override
+			public String getURI() {
+				return OPTIONAL_FUNCTION;
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.DETERMINISTIC;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				throw new QueryEvaluationException(message);
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		var previous = registry.add(callback);
+		try (RepositoryConnection connection = open(false)) {
+			addOptionalDriver(connection);
+			String sparql = select + " WHERE { " + OPTIONAL_LEFT_PATTERN + " OPTIONAL { " + optionalBody + " } }";
+			assertThatThrownBy(() -> QueryResults.asList(connection.prepareTupleQuery(sparql).evaluate()))
+					.as("callback in OPTIONAL %s", location)
+					.isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining(message);
+		} finally {
+			registry.remove(callback);
+			previous.ifPresent(registry::add);
+		}
+	}
+
+	@ParameterizedTest(name = "{0} with xsd:{2}({1}), inUnion={3}")
+	@MethodSource("optionalCastCases")
+	void duplicateInsensitiveOptionalPreservesCastFailure(String select, String lexicalValue, String targetType,
+			boolean inUnion) {
+		try (RepositoryConnection connection = open(false)) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI subject = factory.createIRI("urn:rdf4j:test:optional-s");
+			connection.add(subject, factory.createIRI("urn:rdf4j:test:optional-p"),
+					factory.createLiteral(lexicalValue, XSD.DOUBLE));
+			connection.add(subject, factory.createIRI("urn:rdf4j:test:optional-driver"), subject);
+
+			String filter = "FILTER(xsd:" + targetType + "(?o) > 0)";
+			String body = inUnion
+					? """
+							?s <urn:rdf4j:test:optional-driver> ?s .
+							OPTIONAL {
+								{ %s . VALUES ?x { UNDEF } %s }
+								UNION { VALUES ?x { UNDEF } }
+							}
+							""".formatted(OPTIONAL_LEFT_PATTERN, filter)
+					: OPTIONAL_LEFT_PATTERN + " . OPTIONAL { VALUES ?x { UNDEF } " + filter + " }";
+			String sparql = "PREFIX xsd: <" + XSD.NAMESPACE + ">\n" + select + " WHERE { " + body + " }";
+			assertThatThrownBy(() -> QueryResults.asList(connection.prepareTupleQuery(sparql).evaluate()))
+					.isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@Test
+	void duplicateInsensitiveOptionalStillPrunesDiscardableCondition() {
+		try (RepositoryConnection connection = open(false)) {
+			addOptionalDriver(connection);
+			String sparql = "SELECT DISTINCT ?x WHERE { " + OPTIONAL_LEFT_PATTERN
+					+ " OPTIONAL { VALUES ?x { UNDEF } FILTER(STRLEN(STR(?s)) > 0) } }";
+			var query = connection.prepareTupleQuery(sparql);
+			assertThat(QueryResults.asList(query.evaluate())).singleElement()
+					.satisfies(row -> assertThat(row.hasBinding("x")).isFalse());
+			assertThat(query.explain(Explanation.Level.Optimized).toString()).contains("NativeRows(arg=Pattern(");
+		}
+	}
+
+	private static void addOptionalDriver(RepositoryConnection connection) {
+		ValueFactory factory = connection.getValueFactory();
+		connection.add(factory.createIRI("urn:rdf4j:test:optional-s"), factory.createIRI("urn:rdf4j:test:optional-p"),
+				factory.createLiteral(1));
 	}
 
 	@ParameterizedTest(name = "experimental={0} {1}")

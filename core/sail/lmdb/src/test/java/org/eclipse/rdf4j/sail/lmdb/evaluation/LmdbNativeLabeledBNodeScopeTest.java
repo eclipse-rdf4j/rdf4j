@@ -18,14 +18,20 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
@@ -35,19 +41,29 @@ import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sparql.federation.RepositoryFederatedService;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @Isolated("Reads the native pipeline compilation counter")
 class LmdbNativeLabeledBNodeScopeTest {
@@ -79,6 +95,129 @@ class LmdbNativeLabeledBNodeScopeTest {
 		String query = "SELECT ?row WHERE { ?s <urn:p> ?row . BIND(BNODE(\"x\") AS ?a) "
 				+ "FILTER(sameTerm(?a, BNODE(\"x\"))) }";
 		assertGenericParsedParity(query, List.of(1, 2, 3));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "", "ORDER BY ?row", "ORDER BY IF(sameTerm(?b, BNODE(\"x\")), ?row, -?row)" })
+	void retainedLabeledRootSharesLabelsAndRefreshesNow(String order) {
+		String query = """
+				SELECT ?row ?b ?observed (NOW() AS ?projected) WHERE {
+				  ?s <urn:p> ?row .
+				  BIND(NOW() AS ?observed)
+				  BIND(BNODE("x") AS ?b)
+				  FILTER(sameTerm(?b, BNODE("x")))
+				}
+				""" + order;
+		assertHostedNowPerEvaluation(query, 3, repository -> null, results -> {
+			List<Integer> expectedOrder = order.isEmpty() ? List.of(1, 2, 3) : rowNumbers(results.generic().get());
+			assertThat(expectedOrder).containsExactlyInAnyOrder(1, 2, 3);
+			for (var rows : results.evaluations()) {
+				if (order.isEmpty()) {
+					assertThat(rowNumbers(rows)).containsExactlyInAnyOrderElementsOf(expectedOrder);
+				} else {
+					assertThat(rowNumbers(rows)).containsExactlyElementsOf(expectedOrder);
+				}
+				assertThat(rows).allSatisfy(row -> assertThat(row.getValue("b")).isInstanceOf(BNode.class));
+				assertThat(rows).extracting(row -> row.getValue("b")).doesNotHaveDuplicates();
+			}
+		});
+	}
+
+	@Test
+	void retainedHostedNowCrossesAsynchronousServiceHandoff() {
+		String query = """
+				SELECT ?row ?b ?observed (NOW() AS ?projected) WHERE {
+				  ?s <urn:p> ?row .
+				  BIND(NOW() AS ?observed)
+				  SERVICE <urn:async-service> { ?s <urn:remote> ?remote }
+				  BIND(BNODE("x") AS ?b)
+				}
+				ORDER BY ?row
+				""";
+		Thread caller = Thread.currentThread();
+		AtomicInteger serviceCalls = new AtomicInteger();
+		assertHostedNowPerEvaluation(query, 3, repository -> {
+			var service = new RepositoryFederatedService(repository, false) {
+				@Override
+				protected CloseableIteration<BindingSet> evaluateInternal(Service node,
+						CloseableIteration<BindingSet> bindings, String baseUri) {
+					assertThat(Thread.currentThread()).isNotSameAs(caller);
+					serviceCalls.incrementAndGet();
+					return bindings;
+				}
+			};
+			service.setPartitionToleranceDeclared(true);
+			return endpoint -> service;
+		}, null);
+		assertThat(serviceCalls).hasValue(2);
+	}
+
+	@Test
+	void retainedHostedNowIsSharedWithDeferredAggregateArguments() {
+		String query = """
+				SELECT (MAX(NOW()) AS ?observed) (NOW() AS ?projected) WHERE {
+				  ?s <urn:p> ?row .
+				  BIND(BNODE("x") AS ?b)
+				  FILTER(sameTerm(?b, BNODE("x")))
+				}
+				ORDER BY ?projected
+				""";
+		assertHostedNowPerEvaluation(query, 1, repository -> null, null);
+	}
+
+	private void assertHostedNowPerEvaluation(String query, int expectedRows,
+			Function<SailRepository, FederatedServiceResolver> resolver, Consumer<HostedNowResults> assertRows) {
+		LmdbStore store = new LmdbStore(dataDir,
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			load(repository);
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
+				var strategy = new LmdbNativeEvaluationStrategy(source, null, resolver.apply(repository), 0L,
+						new EvaluationStatistics(), false);
+				TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+				TupleExpr genericRoot = assertRows == null ? null : root.clone();
+				var input = EmptyBindingSet.getInstance();
+				long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
+				long nativeRowsBefore = NativeBatch.ROOT_ITERATIONS.get();
+				var step = strategy.precompile(root);
+				assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get()).isGreaterThan(hostedBefore);
+				List<BindingSet> first = QueryResults.asList(step.evaluate(input));
+				List<BindingSet> second = QueryResults.asList(step.evaluate(input));
+				assertThat(NativeBatch.ROOT_ITERATIONS.get()).isEqualTo(nativeRowsBefore);
+				var evaluations = List.of(first, second);
+				for (var rows : evaluations) {
+					assertThat(rows).hasSize(expectedRows);
+					Value now = rows.getFirst().getValue("observed");
+					assertThat(now).isInstanceOf(Literal.class);
+					assertThat(rows).allSatisfy(row -> {
+						assertThat(row.getValue("observed")).isSameAs(now);
+						assertThat(row.getValue("projected")).isSameAs(now);
+					});
+				}
+				assertThat(second.getFirst().getValue("observed"))
+						.as("each evaluation of a retained root owns a fresh NOW value")
+						.isNotSameAs(first.getFirst().getValue("observed"));
+				if (assertRows != null) {
+					assertRows.accept(new HostedNowResults(evaluations, () -> {
+						var generic = new DefaultEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(),
+								false);
+						return QueryResults.asList(generic.precompile(genericRoot).evaluate(input));
+					}));
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private record HostedNowResults(List<List<BindingSet>> evaluations, Supplier<List<BindingSet>> generic) {
+	}
+
+	private static List<Integer> rowNumbers(List<BindingSet> rows) {
+		return rows.stream().map(row -> ((Literal) row.getValue("row")).intValue()).toList();
 	}
 
 	@Test

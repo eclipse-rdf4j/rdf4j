@@ -23,10 +23,13 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -41,49 +44,86 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 
 	private final QueryEvaluationStep nativeStep;
 	private final Set<String> assignmentTargets;
-	private final GenericSubplanDescriptor genericDescriptor;
-	private final LmdbNativeEvaluationStrategy genericStrategy;
+	private final TupleExpr pinned;
+	private final NativeValuePositionAnalysis positions;
+	private final LmdbNativeEvaluationStrategy strategy;
 	private final QueryEvaluationContext context;
+	private final boolean enclosingProjection;
+	private final boolean root;
 	private final NativeLmdbQuerySource source;
+	private volatile Fallback fallback;
 	private volatile boolean genericDispatched;
 
 	private NativeBindingAssignmentGuardStep(QueryEvaluationStep nativeStep, Analysis analysis, TupleExpr expr,
 			QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
 		this.nativeStep = nativeStep;
 		this.assignmentTargets = analysis.assignmentTargets();
-		this.genericStrategy = strategy.genericOnlyView();
-		this.genericDescriptor = GenericSubplanDescriptor.create(expr, genericStrategy);
+		this.strategy = strategy;
+		this.enclosingProjection = ProjectionIterator.hasEnclosingProjection(expr, context);
+		// Snapshot the caller's mutable tree before the first collision. Native preparation already pins
+		// local calls, but its safety analysis stops at SERVICE. Freeze those bodies for local resolvers too.
+		TupleExpr snapshot = analysis.prepared().clone();
+		this.pinned = analysis.hasService() ? QueryEvaluationUtility.pinPreparedFunctions(snapshot) : snapshot;
+		this.positions = NativeValuePositionAnalysis.copyForFallback(expr, pinned, strategy.valuePositionSnapshot());
 		this.context = context;
+		this.root = expr instanceof QueryRoot && expr.getParentNode() == null;
 		this.source = source;
 	}
 
-	static Analysis analyze(TupleExpr expr, Set<ExtensionElem> semanticAssignments) {
-		List<ExtensionElem> assignments = new ArrayList<>();
-		expr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(Extension extension) {
-				for (ExtensionElem element : extension.getElements()) {
-					if (isPotentiallyOverwriting(element) && !semanticAssignments.contains(element)) {
-						assignments.add(element);
+	static class AssignmentCollector extends AbstractQueryModelVisitor<RuntimeException> {
+		private List<ExtensionElem> assignments = List.of();
+		private boolean hasService;
+
+		@Override
+		public void meet(Service service) {
+			hasService = true;
+			super.meet(service);
+		}
+
+		@Override
+		public void meet(Extension extension) {
+			for (ExtensionElem element : extension.getElements()) {
+				if (isPotentiallyOverwriting(element)) {
+					if (assignments.isEmpty()) {
+						assignments = new ArrayList<>();
 					}
+					assignments.add(element);
 				}
-				super.meet(extension);
 			}
-		});
-		if (assignments.isEmpty()) {
+			super.meet(extension);
+		}
+	}
+
+	static AssignmentCollector collectAssignments(TupleExpr expr) {
+		var collector = new AssignmentCollector();
+		expr.visit(collector);
+		return collector;
+	}
+
+	static Analysis analyze(TupleExpr expr, AssignmentCollector candidates, Set<ExtensionElem> semanticAssignments,
+			TupleExpr prepared) {
+		if (candidates.assignments.isEmpty()) {
 			return Analysis.NONE;
 		}
-		Set<String> targets = new TreeSet<>();
-		QueryAlgebraBindingAnalysis bindingAnalysis = QueryAlgebraBindingAnalysis.withBindingValues(expr,
-				EmptyBindingSet.getInstance());
+		Set<String> targets = null;
+		QueryAlgebraBindingAnalysis bindingAnalysis = null;
 		boolean internallyOccupied = false;
-		for (ExtensionElem assignment : assignments) {
+		for (ExtensionElem assignment : candidates.assignments) {
+			if (semanticAssignments.contains(assignment)) {
+				continue;
+			}
+			if (targets == null) {
+				targets = new TreeSet<>();
+				bindingAnalysis = QueryAlgebraBindingAnalysis.withBindingValues(expr, EmptyBindingSet.getInstance());
+			}
 			String name = assignment.getName();
 			targets.add(name);
 			QueryAlgebraBindingAnalysis.ReadOnlyContext frame = bindingAnalysis.contextAt(assignment);
 			internallyOccupied |= !frame.bindingDomainKnown() || frame.maybeBoundNames().contains(name);
 		}
-		return new Analysis(Collections.unmodifiableSet(targets), internallyOccupied);
+		return targets == null ? Analysis.NONE
+				: new Analysis(Collections.unmodifiableSet(targets), internallyOccupied, prepared,
+						candidates.hasService);
 	}
 
 	/** A plain self-copy reads the target's current value and leaves its binding state unchanged. */
@@ -122,6 +162,9 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 	}
 
 	final boolean occupied(BindingSet bindings) {
+		if (bindings == EmptyBindingSet.getInstance()) {
+			return false;
+		}
 		for (String target : assignmentTargets) {
 			if (bindings.hasBinding(target)) {
 				return true;
@@ -134,14 +177,43 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 		return nativeStep;
 	}
 
+	private record Fallback(GenericSubplanDescriptor descriptor, LmdbNativeEvaluationStrategy strategy,
+			SyntheticValueSource source) {
+	}
+
+	/** Concurrent invocations share the immutable recipe, never the evaluation's generic step. */
+	private Fallback fallback() {
+		Fallback result = fallback;
+		if (result == null) {
+			synchronized (this) {
+				result = fallback;
+				if (result == null) {
+					var generic = strategy.genericOnlyView();
+					result = new Fallback(GenericSubplanDescriptor.fromSnapshot(pinned, generic, positions), generic,
+							new SyntheticValueSource(source, PlanValueCatalog.EMPTY, strategy.getQueryExecutionPolicy(),
+									context));
+					fallback = result;
+				}
+			}
+		}
+		return result;
+	}
+
 	final CloseableIteration<BindingSet> evaluateGeneric(BindingSet bindings, NativeRowDemand demand) {
-		SyntheticValueSource evaluation = SyntheticValueSource.forEvaluation(source);
+		Fallback recipe = fallback();
+		SyntheticValueSource source = recipe.source();
+		GenericSubplanDescriptor genericDescriptor = recipe.descriptor();
+		LmdbNativeEvaluationStrategy genericStrategy = recipe.strategy();
+		// A root fallback executes the entire query on the generic-only strategy. Its native alternative
+		// can be active in a reentrant caller, but never runs as a child of this fallback (or vice versa).
+		SyntheticValueSource evaluation = root ? source.independentEvaluation() : source.forEvaluation();
 		boolean closeContext = !SyntheticValueSource.inheritedEvaluation(evaluation);
 		return NativeExecutionContextCarrier.evaluate(() -> {
 			NativeExecutionContext execution = evaluation.executionContext();
 			QueryEvaluationStep generic = execution.genericStep(genericDescriptor,
 					() -> genericDescriptor.genericPrecompile(genericStrategy,
-							execution.genericContext(context, genericStrategy)));
+							execution.genericContext(context, genericStrategy)
+									.withEnclosingProjection(enclosingProjection)));
 			genericDispatched = true;
 			return NativeResultSteps.evaluate(generic, bindings, demand);
 		}, evaluation, closeContext);
@@ -164,8 +236,13 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 		LmdbNativeStrategyPreview.inspect(nativeStep, demand);
 	}
 
-	record Analysis(Set<String> assignmentTargets, boolean internallyOccupied) {
-		static final Analysis NONE = new Analysis(Set.of(), false);
+	/** The fallback needs the same function bindings as the native plan, before any physical GRAPH rewrites. */
+	record Analysis(Set<String> assignmentTargets, boolean internallyOccupied, TupleExpr prepared, boolean hasService) {
+		static final Analysis NONE = new Analysis(Set.of(), false, null, false);
+	}
+
+	private boolean hasSameAssignmentTargets(NativeBindingAssignmentGuardStep other) {
+		return assignmentTargets.equals(other.assignmentTargets);
 	}
 
 	/** Keep typed native cursors and physical alternatives available when the invocation has no collision. */
@@ -212,22 +289,36 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 
 		@Override
 		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
-			return occupied(bindings) ? null : nativeResult.boundedLexicalPlan(bindings);
+			return occupied(bindings) ? null : withGuardedRebind(nativeResult.boundedLexicalPlan(bindings));
 		}
 
 		@Override
 		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
-			return occupied(bindings) ? null : nativeResult.boundedLexicalPlan(bindings, demand);
+			return occupied(bindings) ? null : withGuardedRebind(nativeResult.boundedLexicalPlan(bindings, demand));
 		}
 
 		@Override
 		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
-			return occupied(bindings) ? null : nativeResult.physicalPlan(bindings);
+			return occupied(bindings) ? null : withGuardedRebind(nativeResult.physicalPlan(bindings));
 		}
 
 		@Override
 		public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
-			return occupied(bindings) ? null : nativeResult.physicalPlan(bindings, demand);
+			return occupied(bindings) ? null : withGuardedRebind(nativeResult.physicalPlan(bindings, demand));
+		}
+
+		private NativePhysicalResultPlan withGuardedRebind(NativePhysicalResultPlan plan) {
+			if (plan == null || plan.rebindRecipe() == null) {
+				return plan;
+			}
+			// The worker prepares the guard again. Its child recipe expects the actual worker's native delegate.
+			return new NativePhysicalResultPlan(plan.step(), plan.input(), (prepared, worker, bindings) -> {
+				if (!(prepared instanceof NativeResultGuard actual) || !super.hasSameAssignmentTargets(actual)
+						|| actual.occupied(bindings)) {
+					return null;
+				}
+				return actual.withGuardedRebind(plan.rebind(actual.nativeResult, worker, bindings));
+			}, plan.physicalProperties(), plan.outputEvidence());
 		}
 	}
 }

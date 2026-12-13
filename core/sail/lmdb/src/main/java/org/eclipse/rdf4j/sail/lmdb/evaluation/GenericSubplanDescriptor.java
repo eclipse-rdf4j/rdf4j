@@ -81,6 +81,12 @@ final class GenericSubplanDescriptor {
 			strategy.recordGenericLabelBridge(pinned);
 		}
 		NativeValuePositionAnalysis positions = strategy == null ? null : strategy.copyValuePositions(expr, pinned);
+		return fromSnapshot(pinned, strategy, positions);
+	}
+
+	/** Classify an owned, already pinned snapshot with its original lexical environment. */
+	static GenericSubplanDescriptor fromSnapshot(QueryModelNode pinned, LmdbNativeEvaluationStrategy strategy,
+			NativeValuePositionAnalysis positions) {
 		if (pinned instanceof TupleExpr) {
 			NativeTupleFacts facts = NativeTupleFacts.of((TupleExpr) pinned);
 			return new GenericSubplanDescriptor(pinned, facts.shareableAcrossEvaluations(), facts.repeatable(),
