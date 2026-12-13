@@ -23,9 +23,19 @@ Repeated EXISTS checks should reuse published state without making unrelated wor
 - [x] (2026-12-13 14:10Z) Remeasure revised candidate and compare bindings.
 - [x] (2026-12-13 14:31Z) Reproduce the remaining witness pricing regression.
 - [x] (2026-12-13 14:39Z) Verify witness work across admitted kernels.
-- [ ] [in_progress] Rerun HTTP and fresh process comparisons.
+- [x] (2026-12-13 14:46Z) Verify full suite and warm controls.
+- [x] (2026-12-13 14:55Z) Measure fresh processes and forced routes.
+- [x] (2026-12-13 15:06Z) Assess repeatability with request counters.
+- [x] (2026-12-13 15:14Z) Check string aggregate order effects.
+- [x] (2026-12-13 15:14Z) Review results and publish evidence.
 
 ## Surprises & Discoveries
+
+Q77 and Q78 traded places across repeated pairs. Recompilation followed the first integer-cast aggregate and the first suffix match. The first aggregate was sometimes faster. The slowest suffix call overlapped 1.736 s of JVM safepoints.
+
+The final build's total on three processes ranged from 65.090 to 81.414 s despite identical selected routes. Each repeat had 105 matched process observations. Q83 recorded 310 to 360 MB of disk reads, 18,976 to 21,991 page-ins and 5.94 to 6.02 CPU seconds. The first run has no equivalent request-level evidence. Q77 ran compiled on every pass at 2.515 to 2.611 s versus the preceding 2.165 s. The next query has an almost identical shape and ran in 2.157 and 2.167 s in the repeats.
+
+The first complete run of a3f4aa5492 used the archived adaptive strategies for every query. The ten-million-row export still increased from 6.401 to 12.891 s. Three extra digest-checked requests took 5.943, 6.026 and 6.363 s, and a separate null sink took 6.078 s for the same byte count. The control phase did not reproduce the first request cost. It cannot establish the cause of the original spike.
 
 A debugger on the measured JAR confirmed that Q37 has a subject in slot 6 and a fresh object in slot 5. The latter is absent from the filter mask and unbound at entry. Q39 uses slots 5 and 6 respectively. Both endpoints have a slot number, so packed planning rejects the direct witness. Worker rebinding also encounters a close-once wrapper before it sees the predicate. On Q37 all 15 workers entered the generic filter, with 2,344 MB of allocation versus 2.65 MB under forced IR. In contrast to Q37's direct IR Exists, Q39 has a PlanRows bridge. The aggregate's physical IR quote takes precedence over its logical profile.
 
@@ -48,6 +58,12 @@ The serial factorized plan charged for zero predicate dispatches on a 128-row pr
 The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic serial plan versus 1.428 s with packed parallel execution. At the default 15-worker limit, Q39 spent 66% of sampled query CPU in nativeState. Q47 allocated 19.3 GB per invocation with bulk reads, 1.76 GB without them. These costs also exist on clean main.
 
 ## Decision Log
+
+2026-12-13, Codex. Retain the observed Q77 and Q83 increases as open timing differences. Reversing the predicates and measuring the same exports warm failed to isolate a stable predicate or execution regression. Avoid changing unrelated operators on that evidence.
+
+2026-12-13, Codex. Reverse the order of the prefix and suffix string aggregates in two fresh processes after identical label requests. Both expressions cast a Boolean string predicate to an integer and sum the result. Isolate their shared first-call work before drawing conclusions about prefix matching. Keep diagnostic requests outside all suite totals.
+
+2026-12-13, Codex. Retain the initial full run and add two complete repeats of the identical verified JAR in fresh processes, with request-boundary counters and pause logs. Keep the suite order and file-backed client intact. Report the median of the totals separately from individual query medians. Do not rerun older builds.
 
 2026-12-13, Codex. Let only the packed witness recognizer inspect a worker's close-once wrapper. Recheck the actual entry row, dependency mask and every produced slot at worker binding. Restrict the direct lookup to fresh local endpoints, wildcards and the existing constant cases. The general predicate cost now uses the bindings installed by the packed runtime. No learned weights, query-specific thresholds or kernel changes were needed.
 
@@ -74,6 +90,53 @@ The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic se
 2026-12-13, Codex. Keep the general worker margin and memory limits. Target the work that is priced and executed. Avoid special cases for the benchmark and keep the original probes and generic comparison semantics. Use the previous matched trials as baselines so only changed builds need new timings.
 
 ## Outcomes & Retrospective
+
+The completed review covered state publication and close, worker rebinding, correlation and graph restrictions, memory refusal, and the cost of terminal groups and uncached probes. The source and binary check succeeded on a3f4aa5492. Only this plan changed after the final measurements. The local witness/report.html, witness/http-comparison.csv and witness/dblp-iteration.zip capture the results. All 151 file checksums, the archive integrity check and the report row counts passed. The supplied JSON matches the archived input by SHA-256. No older build was rerun in this iteration.
+
+### Verified HTTP comparison
+
+All three runs used a3f4aa5492 and the same LMDB jar SHA-256, 559e6838689dd825c1e5344bb935cff45a4e2a1b72879296f5af75a04598236d. Each used Java 27.0.1, a 32 GiB heap and its own APFS clone of 613,629,327 DBLP statements. Adjacency with the node-predicate projection occupied 6,025,479,664 bytes. All 615 other server entries were unchanged. Timings cover HTTP POST through complete response download after adjacency readiness. See witness/http/{final,repeat-1,repeat-2}, witness/http-comparison.csv, witness/warm-http.csv and witness/three-runs.json.
+
+| Run | HTTP total (s) | Geometric mean (s) | Identical responses | Equivalent responses | Route changes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 81.414 | 0.2103 | 93 | 12 | 0 |
+| Repeat one | 65.090 | 0.1899 | 103 | 2 | 0 |
+| Repeat two | 65.544 | 0.1905 | 103 | 2 | 0 |
+
+All 315 full responses and 48 subsequent warm counts passed. Q51 chose different SAMPLE values in the repeats. The harness verified membership in the respective groups on the same snapshot. No process restarted. The median of suite totals was 65.544 s, down 11.0% from the supplied 73.617 s and 2.3% from the preceding adaptive 67.057 s. The median geometric mean was 3.8% lower than the preceding run. Only 42 of 105 individual medians were lower. The previous single runs are historical controls. Small differences cannot establish causality.
+
+| Query | Supplied (s) | Prior (s) | Median in order (s) | Warm (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Q39 EXISTS chain | 2.233 | 2.478 | 0.250 | 0.132 |
+| Q45 UNION | 1.358 | 1.473 | 1.352 | 1.127 |
+| Q47 multicolumn join | 0.604 | 0.738 | 0.235 | 0.113 |
+| Q104 literal count | 0.198 | 0.350 | 0.206 | 0.077 |
+
+Warm is the median of the four additional calls on each server, then the median across servers. Q3, Q4, Q5 and Q7 stayed on packed parallel execution at 0.274, 0.122, 0.103 and 2.601 s. Q37 used interpreted parallel IR at 0.402 s in suite order. These choices match the adaptive run. The revised costs corrected the intermediate plan regressions without moving these other queries to a different strategy.
+
+The largest median increases against the preceding run were Q83 (+831 ms), Q77 (+411 ms), Q58 (+239 ms), Q68 (+197 ms), Q60 (+145 ms) and Q82 (+135 ms). Q58 also ran slightly faster once. Q82 and Q83 both use a simple batch projection without packed intersections or EXISTS checks. Q83's first export took 7.232 and 6.890 s in the repeats. Overlapping GC pauses lasted at most 2.743 ms. Neither repeat reproduced 12.891 s. Q68 took 3.742 s in suite order and 0.416 s warmed on the first server. Its two measured first requests read 6.316 and 6.352 GB, with roughly 365,000 page-ins each and no overlapping pause. Both used interpreted parallel IR pending compilation. The earlier isolation in logs/q68-isolation-20261213/report.md independently varied dictionary residency and compilation. First access on cold pages remains far above 400 ms.
+
+On the same verified JAR, two further JVMs executed Q68–76 then four pairs of Q77 and Q78, reversing their order on the second server. All 34 responses matched. All 16 measured aggregates used compiled parallel IR. The first pair took 2.112 s for Q77 then 2.739 s for Q78. The reverse order took 2.800 s for Q78 then 2.767 s for Q77. Later pairs crossed over. Compilation events occurred in both orders and do not establish the cause of the full-run timing difference. See witness/order/findings.md and witness/order/comparison.csv.
+
+### Verified direct comparison
+
+All 91 timed calls in 13 new processes on a3f4aa5492 returned the expected integer binding. Q39, Q45 and Q47 used packed parallel aggregation and Q104 used adjacencyCensus. The harness verified all code sources, distinct cloned data files, positive adjacency use, zero raw dictionary reads and no declines to LMDB. The following table gives seconds for first and warm calls. Two control queries had two processes each. All baselines came from the archived comparison. The four-worker baselines each used a single process.
+
+| Query | Workers | New JVMs | Main first / warm | Prior first / warm | Verified first / warm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q39 | 4 | 3 | 34.864 / 33.876 | 34.381 / 33.807 | 0.945 / 0.354 |
+| Q39 | 15 | 3 | 2.352 / 2.030 | 2.442 / 2.003 | 0.692 / 0.207 |
+| Q45 | 15 | 2 | 1.664 / 1.149 | 1.689 / 1.184 | 1.650 / 1.147 |
+| Q47 | 15 | 3 | 0.906 / 0.245 | 0.939 / 0.245 | 0.585 / 0.110 |
+| Q104 | 15 | 2 | 0.669 / 0.065 | 0.671 / 0.064 | 0.620 / 0.061 |
+
+The warm Q47 allocation per call dropped from 19,317 MB on the previous branch to 600 MB, including all JVM threads. At 15 workers Q39 had 1,628 involuntary context switches per warm call versus 307,187 on the preceding branch. Each fresh JVM opened a fresh filesystem clone. The clock starts after adjacency readiness and includes query preparation. No OS cache flush was performed. Warm is the median over calls three through seven in each JVM and then across JVMs. The direct harness disabled the optional node-predicate projection. See witness/direct-summary.txt, witness/comparison.csv and witness/direct-calls.csv.
+
+### Intermediate results and verification
+
+The measured source matches commit a3f4aa5492878c32c631d1c15a8d34e30573a837. See witness/tested-equality.json. In the follow-up forced comparison Q37's packed execution took 0.393 s, 5.394 CPU seconds and 306.3 MB allocated per call versus 2.253 s, 33.305 CPU seconds and 2,344.4 MB on f7e27e2fa1. All cases returned 61,961,860. Compiled and interpreted parallel IR medians were 0.381 and 0.442 s. The automatic offer priced packed at 2.710 s and compiled IR at 2.637 s. It used the interpreter during compilation, then the compiled kernel. See witness/q37/features-run.
+
+The first a3f4aa5492 HTTP pass took 81.414 s. All 105 responses matched the archived adaptive build, 93 byte for byte and 12 by binding comparison. All 16 ordinary warm calls and 21 additional binding checks passed. Q37 and Q39 took 0.433 and 0.304 s. The seven controls ran after the suite. The raw Darwin CPU times require conversion by 125/3 ns per Mach tick. See witness/http/final/control/derived-cpu.csv. GC attachment failed during these extra controls.
 
 All three focused regressions passed after the change. An unbound witness-local endpoint can use the direct check in both orientations. The test returned two assignments in one direction and one in the reverse direction. The worker retained its own predicate. For a fully correlated pair the planner charged 9,000 accesses and 9,000 dispatches. See witness/shape-green and witness/filter-green. Copyright, formatting and whitespace checks passed. The integrated run under witness/verified/evidence.txt and logs/mvnf/20261213-143715-verify.log passed 478 tests across 39 selected classes with no skipped tests. The tested LMDB JAR has SHA-256 559e6838689dd825c1e5344bb935cff45a4e2a1b72879296f5af75a04598236d.
 
@@ -172,3 +235,5 @@ Revision 2026-12-13 13:31Z. Recorded the fresh-process decisions, result checks 
 Revision 2026-12-13 14:05Z. Reproduced and corrected the regression in star joins, required explicit borrowing capability and preserved cursor ceilings under worker skew. Verified the revised candidate before the full comparison.
 
 Revision 2026-12-13 14:39Z. Traced the Q37 plan and the Q39 control on the measured JAR. Corrected witness recognition and pricing, then verified the related kernels, groups and worker ownership.
+
+Revision 2026-12-13 15:14Z. Added the verified direct comparison, three complete HTTP runs, the order reversal and the limits on timing attribution. Reviewed the final changes and retained the evidence bundle outside Git.
