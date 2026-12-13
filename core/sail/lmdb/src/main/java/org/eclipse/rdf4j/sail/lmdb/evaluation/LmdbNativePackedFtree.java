@@ -2127,7 +2127,7 @@ final class LmdbNativePackedFtree {
 			if (root.seed == null && row.slots[root.slot] == UNKNOWN) {
 				return null;
 			}
-			if (!placeFilters(multiJoin.filters, nodes, root)) {
+			if (!placeFilters(multiJoin, nodes, root, row)) {
 				return null;
 			}
 			for (int slot : demandedSlots) {
@@ -2165,7 +2165,7 @@ final class LmdbNativePackedFtree {
 		 * therefore retain the parent's ordinals, orientations, and selected root seed; only filter and witness
 		 * placement is rebuilt over the worker-owned filter facades.
 		 */
-		static Plan rebindForWorker(Plan parent, MultiJoinPlan workerPlan) {
+		static Plan rebindForWorker(Plan parent, MultiJoinPlan workerPlan, RowState row) {
 			if (parent == null || workerPlan == null) {
 				return null;
 			}
@@ -2202,7 +2202,7 @@ final class LmdbNativePackedFtree {
 			}
 			Plan rebound = new Plan(workerPlan, nodes[parent.root.ordinal], nodes, constants, parent.variableMask,
 					parent.fixedSlots.clone(), parent.fixedValues.clone(), parent.structuralScore);
-			if (!placeFilters(workerPlan.filters, rebound.bySlot, rebound.root)) {
+			if (!placeFilters(workerPlan, rebound.bySlot, rebound.root, row)) {
 				return null;
 			}
 			return rebound;
@@ -2433,14 +2433,15 @@ final class LmdbNativePackedFtree {
 			return Double.isFinite(best) ? best : 1024D;
 		}
 
-		private static boolean placeFilters(MaskedFilter[] filters, Map<Integer, NodePlan> nodes, NodePlan root) {
+		private static boolean placeFilters(MultiJoinPlan join, Map<Integer, NodePlan> nodes, NodePlan root,
+				RowState row) {
 			Map<NodePlan, List<MaskedFilter>> placed = new HashMap<>();
 			Map<NodePlan, List<WitnessPlan>> placedWitnesses = new HashMap<>();
 			long localVariableMask = 0L;
 			for (int slot : nodes.keySet()) {
 				localVariableMask |= 1L << slot;
 			}
-			for (MaskedFilter filter : filters) {
+			for (MaskedFilter filter : join.filters) {
 				// A packed lane can represent several duplicate solution mappings. Evaluating a volatile expression
 				// once
 				// for that lane would change RAND/UUID-style semantics, so those filters remain on the general row
@@ -2466,7 +2467,7 @@ final class LmdbNativePackedFtree {
 				if ((filter.mask & localVariableMask & ~pathMask) != 0L) {
 					return false;
 				}
-				WitnessPlan witness = tryConvertWitness(filter, deepest);
+				WitnessPlan witness = tryConvertWitness(filter, deepest, join.producedMask(), row);
 				if (witness != null) {
 					placedWitnesses.computeIfAbsent(deepest, ignored -> new ArrayList<>()).add(witness);
 					continue;
@@ -2490,11 +2491,14 @@ final class LmdbNativePackedFtree {
 		 * Context-restricted patterns, named-graph scope, edge witnesses reading two slots, and combination conditions
 		 * all decline back to the ordinary filter placement.
 		 */
-		private static WitnessPlan tryConvertWitness(MaskedFilter filter, NodePlan target) {
+		private static WitnessPlan tryConvertWitness(MaskedFilter filter, NodePlan target, long producedMask,
+				RowState row) {
 			NativeBooleanFilter inner = NativeFilterLease.inspect(filter.filter);
 			boolean negated = false;
 			while (true) {
-				if (inner instanceof RecordingNativeBooleanFilter recording) {
+				if (inner instanceof CloseOnceNativeBooleanFilter owner) {
+					inner = NativeFilterLease.inspect(owner.inspectDelegate());
+				} else if (inner instanceof RecordingNativeBooleanFilter recording) {
 					inner = NativeFilterLease.inspect(recording.delegate);
 				} else if (inner instanceof NegatedNativeBooleanFilter negation) {
 					inner = NativeFilterLease.inspect(negation.delegate);
@@ -2513,18 +2517,25 @@ final class LmdbNativePackedFtree {
 			Term key;
 			Term other;
 			boolean keyIsSubject;
-			if (exists.s.hasSlot() && !exists.o.hasSlot()) {
+			if (exists.s.slot == target.slot) {
 				key = exists.s;
 				other = exists.o;
 				keyIsSubject = true;
-			} else if (exists.o.hasSlot() && !exists.s.hasSlot()) {
+			} else if (exists.o.slot == target.slot) {
 				key = exists.o;
 				other = exists.s;
 				keyIsSubject = false;
 			} else {
 				return null;
 			}
-			if (key.isConstant() || key.slot != target.slot) {
+			if (key.isConstant()) {
+				return null;
+			}
+			// A witness-local variable can have a slot in the shared layout. It is a wildcard only when
+			// neither the entry row nor the packed join (including fixed bindings) can supply its value.
+			// Check this again against each worker's own row when rebuilding the witness.
+			if (other.hasSlot() && (other.isConstant() || ((filter.mask | producedMask) & (1L << other.slot)) != 0L
+					|| row.slots[other.slot] != UNKNOWN)) {
 				return null;
 			}
 			long otherConstant = other.isConstant() ? other.constant : UNKNOWN;

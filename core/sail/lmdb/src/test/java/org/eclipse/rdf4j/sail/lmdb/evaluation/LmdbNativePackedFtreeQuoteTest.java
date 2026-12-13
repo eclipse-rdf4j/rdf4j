@@ -93,6 +93,32 @@ class LmdbNativePackedFtreeQuoteTest {
 	}
 
 	@Test
+	void aCorrelatedFilterPaysForAccessAlongThePackedPath() {
+		RowState row = borrowableStar();
+		try {
+			// Both endpoints come from the outer path. The predicate must still inspect the actual pair.
+			NativeBooleanFilter condition = new ExistsFilter(edge(S, P, A, 9_000D));
+			long mask = (1L << S) | (1L << A);
+			MultiJoinPlan join = new MultiJoinPlan(new PatternPlan[] { edge(S, P1, A, 9_000D), edge(S, P2, B, 9_000D) },
+					new MaskedFilter[] { new MaskedFilter(condition, mask) });
+			var plan = LmdbNativePackedFtree.Planner.plan(join, row, new int[0]);
+			assertThat(plan).isNotNull();
+			assertThat(plan.bySlot.get(A).filters).hasSize(1);
+			LmdbNativeCostVector probe = LmdbNativePlanExecutionProfile.nativeFilter(condition, row, mask, 9_000D,
+					LmdbNativeWork.RowBounds.UNKNOWN);
+			assertThat(probe.expected(Feature.INDEX_SEEK)).isPositive();
+			for (Site site : new Site[] { Site.AGGREGATE, Site.ROWS }) {
+				var quote = LmdbNativePackedFtreeQuote.quote(plan, row, site, 0L, 27_000D).total();
+				assertThat(quote.expected(Feature.INTERPRETED_ROW)).isEqualTo(9_000D);
+				assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(probe.expected(Feature.INDEX_SEEK));
+				assertThat(quote.high(Feature.INDEX_SEEK)).isEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void countOnlyStillPacksFilteredAndNonresidentLeaves() {
 		RowState row = borrowableStar();
 		LmdbNativePackedFtree.Plan plan = starPlan(row);

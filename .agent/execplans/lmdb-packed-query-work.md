@@ -20,9 +20,16 @@ Repeated EXISTS checks should reuse published state without making unrelated wor
 - [x] (2026-12-13 13:48Z) Reproduce and correct star join estimates.
 - [x] (2026-12-13 13:59Z) Reproduce uncertain branch cursor ceilings.
 - [x] (2026-12-13 14:05Z) Verify packed counts and execution parity.
-- [ ] [in_progress] Remeasure revised candidate and compare bindings.
+- [x] (2026-12-13 14:10Z) Remeasure revised candidate and compare bindings.
+- [x] (2026-12-13 14:31Z) Reproduce the remaining witness pricing regression.
+- [x] (2026-12-13 14:39Z) Verify witness work across admitted kernels.
+- [ ] [in_progress] Rerun HTTP and fresh process comparisons.
 
 ## Surprises & Discoveries
+
+A debugger on the measured JAR confirmed that Q37 has a subject in slot 6 and a fresh object in slot 5. The latter is absent from the filter mask and unbound at entry. Q39 uses slots 5 and 6 respectively. Both endpoints have a slot number, so packed planning rejects the direct witness. Worker rebinding also encounters a close-once wrapper before it sees the predicate. On Q37 all 15 workers entered the generic filter, with 2,344 MB of allocation versus 2.65 MB under forced IR. In contrast to Q37's direct IR Exists, Q39 has a PlanRows bridge. The aggregate's physical IR quote takes precedence over its logical profile.
+
+In the f7e27e2fa1 HTTP run only Q37 changed strategy relative to the adaptive baseline. Its packed aggregate took 2.416 s after the 0.391 s interpreted parallel IR run. The aggregate IR had lowered EXISTS to a direct probe. An initial hypothesis concerned extra filter dispatch on IR. The admitted compiled route has zero interpreted rows, which rules out that explanation. The packed route has interpreted filters and no index seeks. Capture the actual planning shapes before changing any pricing rule.
 
 Review found two more cases where estimated key counts cannot bound cursor opens. An individual worker may attempt a sweep even if the mean falls below admission. An opaque prefix can prevent a point estimate without eliminating the branch.
 
@@ -41,6 +48,12 @@ The serial factorized plan charged for zero predicate dispatches on a 128-row pr
 The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic serial plan versus 1.428 s with packed parallel execution. At the default 15-worker limit, Q39 spent 66% of sampled query CPU in nativeState. Q47 allocated 19.3 GB per invocation with bulk reads, 1.76 GB without them. These costs also exist on clean main.
 
 ## Decision Log
+
+2026-12-13, Codex. Let only the packed witness recognizer inspect a worker's close-once wrapper. Recheck the actual entry row, dependency mask and every produced slot at worker binding. Restrict the direct lookup to fresh local endpoints, wildcards and the existing constant cases. The general predicate cost now uses the bindings installed by the packed runtime. No learned weights, query-specific thresholds or kernel changes were needed.
+
+2026-12-13, Codex. Establish the local-endpoint and worker failures independently. Preserve correlation, bound slots, fixed terms, named graphs and ownership. Test the estimate for remaining generic packed witnesses separately. Keep the physical aggregate estimate for structured IR.
+
+2026-12-13, Codex. Keep the independent IR dispatch hypothesis as an unrun scratch test only. Its targeted feature does not explain this workload. Compare the actual execution inputs and features before deciding which estimate to change. Keep HTTP transport and export controls separate from timed repository calls.
 
 2026-12-13, Codex. A worker's observed workload decides admission. Keep one possible extra cursor per eligible worker even if the expected plan has no sweep. Retain an unknown upper bound for branch opens when the fan-out cannot be estimated.
 
@@ -61,6 +74,14 @@ The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic se
 2026-12-13, Codex. Keep the general worker margin and memory limits. Target the work that is priced and executed. Avoid special cases for the benchmark and keep the original probes and generic comparison semantics. Use the previous matched trials as baselines so only changed builds need new timings.
 
 ## Outcomes & Retrospective
+
+All three focused regressions passed after the change. An unbound witness-local endpoint can use the direct check in both orientations. The test returned two assignments in one direction and one in the reverse direction. The worker retained its own predicate. For a fully correlated pair the planner charged 9,000 accesses and 9,000 dispatches. See witness/shape-green and witness/filter-green. Copyright, formatting and whitespace checks passed. The integrated run under witness/verified/evidence.txt and logs/mvnf/20261213-143715-verify.log passed 478 tests across 39 selected classes with no skipped tests. The tested LMDB JAR has SHA-256 559e6838689dd825c1e5344bb935cff45a4e2a1b72879296f5af75a04598236d.
+
+The two conversion tests each expected one direct witness and found zero. The separate quote test expected 9,000 correlated lookups on a child and found zero. See witness/shape-red and witness/filter-red for exact selectors and reports. Debugger evidence is under q37-diagnostic/jdi/terms. The source probe did not alter the measured JAR.
+
+On f7e27e2fa1 the direct Q37 comparison reproduced the route difference. Repeated medians were 2.253 s packed, 0.317 s compiled IR and 0.388 s interpreted IR. Every count was 61,961,860. The automatic offer priced these routes at 2.269, 2.637 and 2.730 s. The first forced compiled attempt declined while compilation was pending. The separate diagnostic used synchronous compilation and retained first-call costs. See q37-diagnostic/sync-run/results.json and q37-diagnostic/features-run.
+
+The second candidate f7e27e2fa1 took 68.965 s over HTTP versus 67.057 s for the preceding adaptive run. All 105 responses matched, 101 byte for byte, three by binding multiset and Q51 by validating its SAMPLE choices in each group. All 16 warm probes passed. Q3, Q4, Q5 and Q7 returned to packed parallel aggregation at 0.261, 0.114, 0.104 and 2.544 s respectively. Q37 added 2.025 s on a new route. Q83's ten-million-row export added 1.789 s on the same batch route. Preserve candidate/http/final and investigate the changed decision before fresh-process measurements.
 
 The revised build passed 422 tests across 35 selected classes with zero failures, errors or skips. The retained command and reports are under candidate/verified/evidence.txt and logs/mvnf/20261213-140310-verify.log. The source patch SHA-256 was unchanged after formatting and verification. The archived JAR has SHA-256 11268752076c36789e522b73ab875e8fe1fb37be2d3ca3c5d8430e7418d1a928.
 
@@ -149,3 +170,5 @@ Revision 2026-12-13 13:25Z. Integrated the two review corrections and checked th
 Revision 2026-12-13 13:31Z. Recorded the fresh-process decisions, result checks and median timings.
 
 Revision 2026-12-13 14:05Z. Reproduced and corrected the regression in star joins, required explicit borrowing capability and preserved cursor ceilings under worker skew. Verified the revised candidate before the full comparison.
+
+Revision 2026-12-13 14:39Z. Traced the Q37 plan and the Q39 control on the measured JAR. Corrected witness recognition and pricing, then verified the related kernels, groups and worker ownership.

@@ -488,6 +488,11 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 		this.delegate = delegate;
 	}
 
+	/** Planning may inspect the predicate. Its caller still owns and closes this wrapper. */
+	NativeBooleanFilter inspectDelegate() {
+		return delegate;
+	}
+
 	@Override
 	public void explainStrategies() {
 		LmdbNativeStrategyPreview.inspect(delegate);

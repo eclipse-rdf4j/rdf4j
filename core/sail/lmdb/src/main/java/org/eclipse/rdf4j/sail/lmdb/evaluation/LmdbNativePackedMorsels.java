@@ -713,7 +713,7 @@ final class LmdbNativePackedMorsels {
 				return null;
 			}
 			MultiJoinPlan owned = bindMulti(job.specialized);
-			Plan packed = LmdbNativePackedFtree.Planner.rebindForWorker(job.packed, owned);
+			Plan packed = LmdbNativePackedFtree.Planner.rebindForWorker(job.packed, owned, row);
 			if (packed == null || packed.root.slot != job.packed.root.slot) {
 				throw new QueryEvaluationException("packed worker root differs from the planned morsel domain");
 			}

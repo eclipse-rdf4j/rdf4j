@@ -66,7 +66,7 @@ final class LmdbNativePackedFtreeQuote {
 				: plan.constants.length == 0 ? roots.access : withoutFloor(roots.access);
 		LmdbNativeCostVector rootWork = rootConstruction
 				.plus(LmdbNativeCostVectors.boundedRows(Feature.BATCH_ROW, roots.count, rootBounds))
-				.plus(checks(plan.root, roots.count, rootsPossible))
+				.plus(checks(plan, plan.root, roots.count, rootsPossible, row))
 				.plus(unaryChecks(plan.root, roots.count, roots.coveredPattern, row, boundMask, rootsPossible));
 		// a value-set filter on the root keeps one lane per accepted value
 		double rootLanes = Math.min(roots.count, acceptedValues(plan.root, roots.count));
@@ -74,7 +74,8 @@ final class LmdbNativePackedFtreeQuote {
 		long summarySlots = site == Site.AGGREGATE && LmdbNativePackedFtree.borrowedFactorsEnabled()
 				&& source.supportsBorrowedFactorCounts() ? plan.variableMask & ~demandedMask
 						: 0L;
-		LmdbNativeCostVector total = expand(plan.root, rootLanes, lanes, LmdbNativeCostVector.zero(), row, boundMask,
+		LmdbNativeCostVector total = expand(plan, plan.root, rootLanes, lanes, LmdbNativeCostVector.zero(), row,
+				boundMask,
 				rootsPossible, summarySlots);
 		if (total == null) {
 			return null;
@@ -194,7 +195,8 @@ final class LmdbNativePackedFtreeQuote {
 	}
 
 	/** Expands every child of {@code node} given its {@code parentLanes}; null when a fan-out is unknown. */
-	private static LmdbNativeCostVector expand(NodePlan node, double parentLanes, double[] lanes,
+	private static LmdbNativeCostVector expand(LmdbNativePackedFtree.Plan plan, NodePlan node, double parentLanes,
+			double[] lanes,
 			LmdbNativeCostVector total, RowState row, long boundMask, boolean parentPossible, long summarySlots) {
 		NativeLmdbQuerySource source = row.source;
 		for (NodePlan child : node.children) {
@@ -248,7 +250,7 @@ final class LmdbNativePackedFtreeQuote {
 				accepted *= Math.min(1D, Math.max(0D, probability));
 			}
 			total = total.plus(unaryChecks(child, accepted, null, row, boundMask, candidatesPossible));
-			total = total.plus(checks(child, accepted, candidatesPossible))
+			total = total.plus(checks(plan, child, accepted, candidatesPossible, row))
 					.plus(estimated(Feature.BATCH_ROW, accepted, candidatesPossible));
 			// a value-set filter on this node keeps the lanes whose value is accepted: its share of the slot's
 			// domain (medical q2, 2026-11-03: a two-date filter at the root left 280 lanes of 50000)
@@ -260,7 +262,7 @@ final class LmdbNativePackedFtreeQuote {
 						: Math.min(accepted, values);
 			}
 			lanes[child.ordinal] = accepted;
-			total = expand(child, accepted, lanes, total, row, boundMask, candidatesPossible, summarySlots);
+			total = expand(plan, child, accepted, lanes, total, row, boundMask, candidatesPossible, summarySlots);
 			if (total == null) {
 				return null;
 			}
@@ -305,14 +307,27 @@ final class LmdbNativePackedFtreeQuote {
 	}
 
 	/** Witness probes and filters of a node, once per lane. */
-	private static LmdbNativeCostVector checks(NodePlan node, double lanes, boolean possible) {
+	private static LmdbNativeCostVector checks(LmdbNativePackedFtree.Plan plan, NodePlan node, double lanes,
+			boolean possible, RowState row) {
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		if (node.witnesses.length > 0) {
 			total = total.plus(estimated(Feature.INDEX_SEEK, lanes * node.witnesses.length, possible))
 					.plus(estimated(Feature.MEMBERSHIP_TEST, lanes * node.witnesses.length, possible));
 		}
-		if (node.filters.length > 0) {
-			total = total.plus(estimated(Feature.INTERPRETED_ROW, lanes * node.filters.length, possible));
+		if (possible && node.filters.length > 0) {
+			// Runtime.filtersAccept installs the fixed slots and the entire path before calling a predicate.
+			long available = row.boundMask();
+			for (int slot : plan.fixedSlots) {
+				available |= 1L << slot;
+			}
+			for (NodePlan current = node; current != null; current = current.parent) {
+				available |= 1L << current.slot;
+			}
+			double candidates = Double.isFinite(lanes) ? Math.max(0D, lanes) : Double.MAX_VALUE;
+			for (MaskedFilter filter : node.filters) {
+				total = total.plus(LmdbNativePlanExecutionProfile.nativeFilter(filter.filter, row, available,
+						candidates, LmdbNativeWork.RowBounds.UNKNOWN));
+			}
 		}
 		return total;
 	}
