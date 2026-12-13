@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -157,6 +158,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
+	@InternalUseOnly
 	public static ASTUpdateContainer parseDataBlock(String source) throws ParseException {
 		SyntaxTreeBuilder parser = new SyntaxTreeBuilder(new UnicodeEscapeStream(source, 1));
 		parser.setRawSource(source);
@@ -2498,7 +2500,7 @@ public class SyntaxTreeBuilder
 
 // Shorthand CONSTRUCT uses template syntax, not a general graph pattern.
 // Reuse the WHERE AST shape and original-source offsets needed by binding serialization.
-	final public void ShorthandConstructWhereClause() throws ParseException {/* @bgen(jjtree) WhereClause */
+	final private void ShorthandConstructWhereClause() throws ParseException {/* @bgen(jjtree) WhereClause */
 		ASTWhereClause jjtn000 = new ASTWhereClause(JJTWHERECLAUSE);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -2533,7 +2535,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public Token ShorthandConstructGraphPattern() throws ParseException {/* @bgen(jjtree) GraphPatternGroup */
+	final private Token ShorthandConstructGraphPattern() throws ParseException {/* @bgen(jjtree) GraphPatternGroup */
 		ASTGraphPatternGroup jjtn000 = new ASTGraphPatternGroup(JJTGRAPHPATTERNGROUP);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -2603,7 +2605,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void ShorthandConstructTriples() throws ParseException {/* @bgen(jjtree) BasicGraphPattern */
+	final private void ShorthandConstructTriples() throws ParseException {/* @bgen(jjtree) BasicGraphPattern */
 		ASTBasicGraphPattern jjtn000 = new ASTBasicGraphPattern(JJTBASICGRAPHPATTERN);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -5548,6 +5550,7 @@ public class SyntaxTreeBuilder
 			case DECIMAL_POSITIVE:
 			case DOUBLE_POSITIVE: {
 				NumericLiteralPositive();
+				MultiplicativeSuffix();
 				ASTMath jjtn003 = new ASTMath(JJTMATH);
 				boolean jjtc003 = true;
 				jjtree.openNodeScope(jjtn003);
@@ -5566,6 +5569,7 @@ public class SyntaxTreeBuilder
 			case DECIMAL_NEGATIVE:
 			case DOUBLE_NEGATIVE: {
 				NumericLiteralNegative();
+				MultiplicativeSuffix();
 				ASTMath jjtn004 = new ASTMath(JJTMATH);
 				boolean jjtc004 = true;
 				jjtree.openNodeScope(jjtn004);
@@ -5590,6 +5594,10 @@ public class SyntaxTreeBuilder
 
 	final public void MultiplicativeExpression() throws ParseException {
 		UnaryExpression();
+		MultiplicativeSuffix();
+	}
+
+	final private void MultiplicativeSuffix() throws ParseException {
 		label_33: while (true) {
 			switch ((jj_ntk == -1) ? jj_ntk_f() : jj_ntk) {
 			case STAR:
@@ -9259,7 +9267,7 @@ public class SyntaxTreeBuilder
 	}
 
 	@Experimental
-	final public void StableIndexFunctionIRI() throws ParseException {/* @bgen(jjtree) IRI */
+	final private void StableIndexFunctionIRI() throws ParseException {/* @bgen(jjtree) IRI */
 		ASTIRI jjtn000 = new ASTIRI(JJTIRI);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -10206,7 +10214,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void BNodeRef() throws ParseException {/* @bgen(jjtree) BNodeRef */
+	final private void BNodeRef() throws ParseException {/* @bgen(jjtree) BNodeRef */
 		ASTBNodeRef jjtn000 = new ASTBNodeRef(JJTBNODEREF);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -10223,7 +10231,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void ResourceName() throws ParseException {
+	final private void ResourceName() throws ParseException {
 		switch ((jj_ntk == -1) ? jj_ntk_f() : jj_ntk) {
 		case Q_IRI_REF:
 		case PNAME_NS:
@@ -10242,7 +10250,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void VarOrResourceName() throws ParseException {
+	final private void VarOrResourceName() throws ParseException {
 		switch ((jj_ntk == -1) ? jj_ntk_f() : jj_ntk) {
 		case VAR1:
 		case VAR2: {
@@ -10263,7 +10271,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void AnnotationSuffix(boolean path) throws ParseException {/* @bgen(jjtree) AnnotationSuffix */
+	final private void AnnotationSuffix(boolean path) throws ParseException {/* @bgen(jjtree) AnnotationSuffix */
 		ASTAnnotationSuffix jjtn000 = new ASTAnnotationSuffix(JJTANNOTATIONSUFFIX);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -10387,7 +10395,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public ASTUpdateContainer DataBlockContainer() throws ParseException {/* @bgen(jjtree) UpdateContainer */
+	final private ASTUpdateContainer DataBlockContainer() throws ParseException {/* @bgen(jjtree) UpdateContainer */
 		ASTUpdateContainer jjtn000 = new ASTUpdateContainer(JJTUPDATECONTAINER);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -10523,7 +10531,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void DataQuads() throws ParseException {
+	final private void DataQuads() throws ParseException {
 		boolean needsSeparator = false;
 		label_39: while (true) {
 			if (jj_2_13()) {
@@ -10626,7 +10634,7 @@ public class SyntaxTreeBuilder
 
 // DATA historically accepts TriG graph blocks, including omitted GRAPH and default graph braces.
 // Keep these forms separate from the SPARQL query and update-template quad productions.
-	final public void DataGraphBlock() throws ParseException {/* @bgen(jjtree) QuadsNotTriples */
+	final private void DataGraphBlock() throws ParseException {/* @bgen(jjtree) QuadsNotTriples */
 		ASTQuadsNotTriples jjtn000 = new ASTQuadsNotTriples(JJTQUADSNOTTRIPLES);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -10750,7 +10758,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void DataDirective() throws ParseException {
+	final private void DataDirective() throws ParseException {
 		switch ((jj_ntk == -1) ? jj_ntk_f() : jj_ntk) {
 		case BASE: {
 			BaseDecl();
@@ -10779,7 +10787,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void TurtleDataBaseDecl() throws ParseException {/* @bgen(jjtree) BaseDecl */
+	final private void TurtleDataBaseDecl() throws ParseException {/* @bgen(jjtree) BaseDecl */
 		ASTBaseDecl jjtn000 = new ASTBaseDecl(JJTBASEDECL);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -10800,7 +10808,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void TurtleDataPrefixDecl() throws ParseException {/* @bgen(jjtree) PrefixDecl */
+	final private void TurtleDataPrefixDecl() throws ParseException {/* @bgen(jjtree) PrefixDecl */
 		ASTPrefixDecl jjtn000 = new ASTPrefixDecl(JJTPREFIXDECL);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
@@ -10838,7 +10846,7 @@ public class SyntaxTreeBuilder
 		}
 	}
 
-	final public void TurtleDataVersionDecl() throws ParseException {/* @bgen(jjtree) VersionDecl */
+	final private void TurtleDataVersionDecl() throws ParseException {/* @bgen(jjtree) VersionDecl */
 		ASTVersionDecl jjtn000 = new ASTVersionDecl(JJTVERSIONDECL);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);

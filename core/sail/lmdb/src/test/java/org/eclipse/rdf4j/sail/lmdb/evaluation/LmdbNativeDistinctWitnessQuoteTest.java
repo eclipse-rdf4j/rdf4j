@@ -362,6 +362,7 @@ class LmdbNativeDistinctWitnessQuoteTest {
 						record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
 			});
 			long emittedBefore = LmdbNativeKernelExecution.KERNEL_ROWS.get();
+			fixture.row.demand = step.inputDemand(NativeRowDemand.ALL);
 			try (NativeUnorderedInput input = step.openUnorderedInput(fixture.row)) {
 				assertThat(input.advance()).isTrue();
 				assertThat(fixture.source.witnessProbes).as("the first bridge fill already visits every root")

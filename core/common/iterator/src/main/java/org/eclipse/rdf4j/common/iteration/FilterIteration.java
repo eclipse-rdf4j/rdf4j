@@ -16,6 +16,7 @@ package org.eclipse.rdf4j.common.iteration;
 import java.util.NoSuchElementException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * A CloseableIteration that wraps another Iteration, applying a filter on the objects that are returned. Subclasses
@@ -191,6 +192,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 	 * Closes the filter and retains cleanup failures on the supplied failure. With no supplied failure, throws the
 	 * first cleanup failure with later failures suppressed.
 	 */
+	@InternalUseOnly
 	protected final void closeWithSuppressed(Throwable primary) {
 		if (closed) {
 			return;

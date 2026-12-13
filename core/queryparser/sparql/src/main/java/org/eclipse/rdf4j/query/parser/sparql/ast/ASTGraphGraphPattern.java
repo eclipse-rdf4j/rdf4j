@@ -13,41 +13,47 @@
 
 package org.eclipse.rdf4j.query.parser.sparql.ast;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 public class ASTGraphGraphPattern extends SimpleNode {
 	private int selectorStartOffset = -1;
 	private int selectorEndOffset = -1;
 	private int groupStartOffset = -1;
 	private int groupEndOffset = -1;
 
+	@InternalUseOnly
 	public int getSelectorStartOffset() {
 		return selectorStartOffset;
 	}
 
-	public void setSelectorStartOffset(int offset) {
+	void setSelectorStartOffset(int offset) {
 		selectorStartOffset = offset;
 	}
 
+	@InternalUseOnly
 	public int getSelectorEndOffset() {
 		return selectorEndOffset;
 	}
 
-	public void setSelectorEndOffset(int offset) {
+	void setSelectorEndOffset(int offset) {
 		selectorEndOffset = offset;
 	}
 
+	@InternalUseOnly
 	public int getGroupStartOffset() {
 		return groupStartOffset;
 	}
 
-	public void setGroupStartOffset(int offset) {
+	void setGroupStartOffset(int offset) {
 		groupStartOffset = offset;
 	}
 
+	@InternalUseOnly
 	public int getGroupEndOffset() {
 		return groupEndOffset;
 	}
 
-	public void setGroupEndOffset(int offset) {
+	void setGroupEndOffset(int offset) {
 		groupEndOffset = offset;
 	}
 

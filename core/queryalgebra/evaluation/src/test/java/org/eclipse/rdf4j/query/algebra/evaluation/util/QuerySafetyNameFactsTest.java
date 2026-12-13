@@ -12,8 +12,12 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.util;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
@@ -26,17 +30,25 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
+import org.eclipse.rdf4j.query.algebra.QueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.junit.jupiter.api.Test;
 
@@ -61,6 +73,112 @@ class QuerySafetyNameFactsTest {
 		assertThat(snapshot.permitsBindingInjection(query, Set.of("extensionTarget"))).isFalse();
 		assertThat(snapshot.permitsBindingInjection(query, Set.of("subject"))).isTrue();
 		assertThat(snapshot.retainedNameFactStorageUnits()).isPositive();
+	}
+
+	@Test
+	void positiveSubtreeDefersNameSetsUntilAnEnclosingFilterNeedsThem() {
+		var union = new Union(statementPattern("subject", "predicate", "object"), values("possible"));
+		var optional = new LeftJoin(statementPattern("anchor", "optionalPredicate", "optionalObject"),
+				statementPattern("rightSubject", "rightPredicate", "rightObject"));
+		var positive = new Extension(new Join(union, optional));
+		var subquery = new Projection(new Filter(values("nested"), new Bound(Var.of("outside"))),
+				new ProjectionElemList(new ProjectionElem("nested")), true);
+		var guarded = new Filter(positive, new And(new Bound(Var.of("anchor")), new Exists(subquery)));
+		var snapshot = QueryEvaluationUtility.querySafetySnapshot(guarded);
+
+		assertThat(snapshot.permitsBindingInjection(positive, Set.of("anchor", "outside"))).isTrue();
+		assertThat(snapshot.retainedNameFactStorageUnits()).as("unconstrained injection demand").isZero();
+		assertThat(snapshot.permitsBindingInjection(guarded, Set.of("anchor"))).isTrue();
+		assertThat(snapshot.permitsBindingInjection(guarded, Set.of("outside"))).isFalse();
+		assertThat(snapshot.retainedNameFactStorageUnits()).isPositive();
+	}
+
+	@Test
+	void refreshedParentsInheritAddedAndRemovedInjectionConstraints() {
+		var optional = new LeftJoin(statementPattern("subject", "predicate", "object"), values("right"));
+		var extension = new Extension(optional);
+		var root = new Join(values("left"), new Union(extension, values("alternative")));
+		var retained = QueryEvaluationUtility.querySafetySnapshot(root);
+		var refreshed = QueryEvaluationUtility.querySafetySnapshot(root);
+		assertThat(refreshed.permitsBindingInjection(root, Set.of("optionalGuard", "written"))).isTrue();
+
+		optional.setCondition(new Bound(Var.of("optionalGuard")));
+		refreshed.refreshFrom(optional);
+		assertThat(refreshed.permitsBindingInjection(root, Set.of("optionalGuard"))).isFalse();
+		assertThat(retained.permitsBindingInjection(root, Set.of("optionalGuard"))).isTrue();
+
+		optional.setCondition(null);
+		refreshed.refreshFrom(optional);
+		extension.addElement(extensionElement("written"));
+		refreshed.refreshFrom(extension);
+		assertThat(refreshed.permitsBindingInjection(root, Set.of("optionalGuard"))).isTrue();
+		assertThat(refreshed.permitsBindingInjection(root, Set.of("written"))).isFalse();
+		assertThat(retained.permitsBindingInjection(root, Set.of("written"))).isTrue();
+	}
+
+	@Test
+	void statementSubclassCanVisitATupleChildWithAnInjectionConstraint() {
+		var guarded = new Filter(statementPattern("innerSubject", "innerPredicate", "innerObject"),
+				new Bound(Var.of("outside")));
+		var pattern = new StatementPattern(Var.of("subject"), Var.of("predicate"), Var.of("object")) {
+			@Override
+			public <X extends Exception> void visitChildren(QueryModelVisitor<X> visitor) throws X {
+				super.visitChildren(visitor);
+				guarded.visit(visitor);
+			}
+		};
+		guarded.setParentNode(pattern);
+		var snapshot = QueryEvaluationUtility.querySafetySnapshot(pattern);
+
+		assertThat(snapshot.permitsBindingInjection(pattern, Set.of("outside"))).isFalse();
+		assertThat(snapshot.permitsBindingInjection(pattern, Set.of("unrelated"))).isTrue();
+	}
+
+	@Test
+	void emptyConstraintSetsPreserveBothCallerTraversalsAndReentrantDemand() {
+		var positive = values("plain");
+		var guarded = new Filter(statementPattern("subject", "predicate", "object"), new Bound(Var.of("outside")));
+		var snapshot = QueryEvaluationUtility.querySafetySnapshot(new Join(positive, guarded));
+		var events = new ArrayList<String>();
+		var secondTraversalFailure = new IllegalStateException("second traversal");
+		var callerNames = new AbstractSet<String>() {
+			private int traversals;
+
+			@Override
+			public Iterator<String> iterator() {
+				events.add("iterator " + ++traversals);
+				if (traversals == 2) {
+					throw secondTraversalFailure;
+				}
+				assertThat(snapshot.permitsBindingInjection(guarded, Set.of("outside"))).isFalse();
+				events.add("nested demand");
+				return List.of("plain").iterator();
+			}
+
+			@Override
+			public int size() {
+				return 1;
+			}
+		};
+
+		assertThatThrownBy(() -> snapshot.permitsBindingInjection(positive, callerNames))
+				.isSameAs(secondTraversalFailure);
+		assertThat(events).containsExactly("iterator 1", "nested demand", "iterator 2");
+	}
+
+	@Test
+	void deepPositiveJoinsRetainTheSubqueryInjectionBoundary() {
+		TupleExpr deep = statementPattern("subject", "predicate", "object");
+		for (int index = 0; index < 384; index++) {
+			deep = new Join(deep, new SingletonSet());
+		}
+		var subquery = new Projection(new Extension(new Filter(values("subquery"), new Bound(Var.of("outside"))),
+				extensionElement("written")), new ProjectionElemList(new ProjectionElem("subquery")), true);
+		var root = new Join(subquery, deep);
+		var snapshot = QueryEvaluationUtility.querySafetySnapshot(root);
+
+		assertThat(snapshot.permitsBindingInjection(deep, Set.of("outside"))).isTrue();
+		assertThat(snapshot.permitsBindingInjection(root, Set.of("outside"))).isFalse();
 	}
 
 	@Test
@@ -128,6 +246,48 @@ class QuerySafetyNameFactsTest {
 		assertThat(snapshot.permitsBindingInjection(root, Set.of("guard"))).isTrue();
 		assertThat(snapshot.permitsBindingInjection(root, Set.of("newFilterRead"))).isFalse();
 		assertCheapFlags(root, snapshot);
+	}
+
+	@Test
+	void wideUnionAndJoinMatchTheAssuredNameSetsAfterRefresh() {
+		List<String> names = new ArrayList<>();
+		Set<String> leftNames = new HashSet<>();
+		Set<String> rightNames = new HashSet<>();
+		for (int index = 1; index <= 300; index++) {
+			String name = "name-" + index;
+			names.add(name);
+			if (index % 3 != 0) {
+				leftNames.add(name);
+			}
+			if (index % 5 != 0) {
+				rightNames.add(name);
+			}
+		}
+		ValueExpr condition = new Bound(Var.of(names.getFirst()));
+		for (String name : names.subList(1, names.size())) {
+			condition = new And(condition, new Bound(Var.of(name)));
+		}
+		var left = values(leftNames.toArray(String[]::new));
+		var right = values(rightNames.toArray(String[]::new));
+		var query = new Filter(new Union(left, right), condition);
+		var snapshot = QueryEvaluationUtility.querySafetySnapshot(query);
+		Set<String> assuredByBoth = new HashSet<>(leftNames);
+		assuredByBoth.retainAll(rightNames);
+		assertInjectionMatches(snapshot, query, names, assuredByBoth);
+
+		query.setArg(new Join(left.clone(), right.clone()));
+		snapshot.refreshFrom(query);
+		Set<String> assuredByEither = new HashSet<>(leftNames);
+		assuredByEither.addAll(rightNames);
+		assertInjectionMatches(snapshot, query, names, assuredByEither);
+	}
+
+	private static void assertInjectionMatches(QueryEvaluationUtility.QuerySafetySnapshot snapshot, TupleExpr query,
+			List<String> names, Set<String> assured) {
+		for (String name : names) {
+			assertThat(snapshot.permitsBindingInjection(query, Set.of(name))).as("injection of %s", name)
+					.isEqualTo(assured.contains(name));
+		}
 	}
 
 	@Test

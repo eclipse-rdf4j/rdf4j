@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -30,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 
 /** A triple source for extension code whose returned values must survive the owning store access scope. */
+@InternalUseOnly
 public class ExternalValueTripleSource implements TripleSource {
 
 	private final TripleSource delegate;
@@ -66,6 +68,12 @@ public class ExternalValueTripleSource implements TripleSource {
 			Resource... contexts) {
 		var result = delegate.getStatements(subj, pred, obj, contexts);
 		return initializer == null ? result : initialize(result, this::initializeStatement);
+	}
+
+	@Override
+	public CloseableIteration<Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		return delegate.tryGetStatementMatches(subj, pred, obj, contexts);
 	}
 
 	@Override

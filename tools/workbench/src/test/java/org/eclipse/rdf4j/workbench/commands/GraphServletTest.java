@@ -169,7 +169,7 @@ class GraphServletTest {
 			long cacheHits = store.getQueryResultCacheHits();
 			for (boolean inferred : List.of(false, true)) {
 				for (boolean namedOnly : List.of(true, false)) {
-					String text = committedGraphQuery(namedOnly ? "labels-named" : "labels-all");
+					String text = committedGraphQuery(namedOnly ? "labels-named" : "labels-default");
 					List<JsonNode> expected = expectedLabels(namedOnly, inferred);
 					for (int repeat = 0; repeat < 2; repeat++) {
 						JsonNode json = runGeneratedLabels(graph, text, inferred, null);
@@ -183,7 +183,7 @@ class GraphServletTest {
 					}
 				}
 			}
-			JsonNode limited = runGeneratedLabels(graph, committedGraphQuery("labels-all"), true, "1");
+			JsonNode limited = runGeneratedLabels(graph, committedGraphQuery("labels-default"), true, "1");
 			assertThat(limited.path("results").path("bindings")).hasSize(1);
 			assertThat(expectedLabels(false, true)).contains(limited.path("results").path("bindings").get(0));
 			assertThat(limited.path("rdf4j:truncated").asBoolean()).isTrue();

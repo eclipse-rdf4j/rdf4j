@@ -88,6 +88,9 @@ import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateNAryFunction;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateNAryFunctionFactory;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateFunctionRegistry;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateNAryFunctionRegistry;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUpdateContainer;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ParseException;
+import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilder;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.StatementCollector;
@@ -99,6 +102,25 @@ import org.junit.jupiter.api.Test;
  * @author jeen
  */
 public class SPARQLParserTest {
+
+	@Test
+	public void signedAdditiveTermRetainsMultiplicativePrecedence() {
+		SPARQLParser parser = new SPARQLParser();
+		for (List<String> expressions : List.of(
+				List.of("1+1*2", "1 + +1 * 2"),
+				List.of("10-4/2", "10 + -4 / 2"),
+				List.of("10-4/2*3+1", "10 + -4 / 2 * 3 + +1"),
+				List.of("1+1e0*2", "1 + +1e0 * 2"),
+				List.of("8-.5*2", "8 + -.5 * 2"),
+				List.of("2+3*-4/2", "2 + +3 * -4 / 2"))) {
+			String compact = expressions.get(0);
+			String spaced = expressions.get(1);
+			TupleExpr expected = parser.parseQuery("SELECT (" + spaced + " AS ?v) WHERE {}", null).getTupleExpr();
+			TupleExpr actual = parser.parseQuery("SELECT (" + compact + " AS ?v) WHERE {}", null).getTupleExpr();
+
+			assertEquals(expected, actual, compact);
+		}
+	}
 
 	@Test
 	public void acceptsZeroArgumentConcat() {
@@ -198,6 +220,18 @@ public class SPARQLParserTest {
 		ParsedQuery q = parser.parseQuery(simpleSparqlQuery, null);
 
 		assertThat(q.getSourceString()).isEqualTo(simpleSparqlQuery);
+	}
+
+	@Test
+	void updateContainersRetainTheOriginalRequest() throws ParseException {
+		String update = """
+				DROP ALL;
+				INSERT { ?s <urn:copy> ?o } WHERE { SERVICE <urn:service> { ?s <urn:p> ?o } };
+				CLEAR DEFAULT
+				""";
+		assertThat(SyntaxTreeBuilder.parseUpdateSequence(update).getUpdateContainers())
+				.extracting(ASTUpdateContainer::getSourceString)
+				.containsExactly(update, update, update);
 	}
 
 	@Test

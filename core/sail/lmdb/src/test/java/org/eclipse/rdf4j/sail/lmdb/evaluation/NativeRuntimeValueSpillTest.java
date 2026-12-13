@@ -37,7 +37,9 @@ import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbTripleTerm;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -45,6 +47,107 @@ import org.junit.jupiter.api.parallel.Resources;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeRuntimeValueSpillTest {
+	@Test
+	void firstCatalogWorkspaceRefusalCanFallBackAfterWorkerMemoryIsReleased() {
+		String previousBudget = setBudget();
+		var previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		long filesBefore = NativeRuntimeValueSpill.CREATED.get();
+		try (var context = new NativeExecutionContext()) {
+			var ledger = context.memoryLedger();
+			try (var workers = ledger.reserve(ledger.maxBytes(), null);
+					var noSpill = NativeExecutionContext.refuseAggregateSpill()) {
+				assertTrue(workers != null);
+				assertThrows(KernelRuntime.AllocationDeniedException.class, context::runtimeValueTable);
+				assertEquals(ledger.maxBytes(), ledger.usedBytes());
+				assertEquals(filesBefore, NativeRuntimeValueSpill.CREATED.get());
+			}
+			assertEquals(0L, ledger.usedBytes());
+			var value = SimpleValueFactory.getInstance().createLiteral("serial");
+			assertEquals(value, context.valueOf(context.internGeneratedKey(value)));
+			assertEquals(filesBefore, NativeRuntimeValueSpill.CREATED.get());
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+			restoreBudget(previousBudget);
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void memoryOnlyChildRefusesWithoutSpillingParentAndReleasesItsBudget() {
+		String previous = setBudget();
+		var retained = SimpleValueFactory.getInstance().createLiteral("x".repeat(17_000));
+		long created = NativeRuntimeValueSpill.CREATED.get();
+		try (var parent = new NativeExecutionContext()) {
+			long id = parent.internGeneratedKey(retained);
+			long parentBytes = parent.runtimeValueAccountedBytes();
+			try (var child = NativeExecutionContext.memoryOnlyRuntimeValues(parent, parent.memoryLedger())) {
+				var table = child.runtimeValueTable();
+				assertEquals(parentBytes + table.accountedBytes(), parent.queryRuntimeValueAccountedBytes());
+				assertThrows(KernelRuntime.AllocationDeniedException.class, () -> table.internString("child value"));
+				assertEquals(created, NativeRuntimeValueSpill.CREATED.get());
+				assertEquals(parentBytes, parent.runtimeValueAccountedBytes());
+				assertSame(retained, parent.valueOf(id));
+			}
+			assertEquals(parentBytes, parent.queryRuntimeValueAccountedBytes());
+			try (var sibling = new NativeExecutionContext(parent)) {
+				sibling.runtimeValueTable();
+				assertTrue(NativeRuntimeValueSpill.CREATED.get() > created,
+						"ordinary catalog admission can still reclaim spillable siblings");
+				assertEquals(retained, parent.valueOf(id));
+			}
+		} finally {
+			restoreBudget(previous);
+		}
+	}
+
+	@Test
+	void memoryOnlyRootBorrowsTheLedgerWithoutClosingIt() {
+		var manager = LmdbQueryMemoryManager.createForTesting(65_536L, 65_536L);
+		try (var ledger = manager.openQuery(); var other = ledger.reserve(512L, null)) {
+			assertTrue(other != null);
+			try (var catalog = NativeExecutionContext.memoryOnlyRuntimeValues(null, ledger)) {
+				catalog.runtimeValueTable().internString("generated value");
+				assertEquals(512L + catalog.runtimeValueAccountedBytes(), ledger.usedBytes());
+			}
+			assertEquals(512L, ledger.usedBytes());
+			assertTrue(other.tryGrow(512L));
+		}
+	}
+
+	@Test
+	void spillRefusalIsScopedToTheCurrentThreadAndAllowsReadingSpilledValues() throws Exception {
+		String previous = setBudget();
+		var factory = SimpleValueFactory.getInstance();
+		var retained = factory.createLiteral("retained");
+		var large = factory.createLiteral("x".repeat(50_000));
+		var added = factory.createLiteral("added after scope");
+		long created = NativeRuntimeValueSpill.CREATED.get();
+		try (var context = new NativeExecutionContext(); var otherThread = Executors.newSingleThreadExecutor()) {
+			long retainedId = context.internGeneratedKey(retained);
+			try (var ignored = NativeExecutionContext.refuseAggregateSpill()) {
+				try (var nested = NativeExecutionContext.refuseAggregateSpill()) {
+					assertThrows(KernelRuntime.AllocationDeniedException.class,
+							() -> context.internGeneratedKey(large));
+				}
+				assertThrows(KernelRuntime.AllocationDeniedException.class, () -> context.internGeneratedKey(large));
+				assertEquals(created, NativeRuntimeValueSpill.CREATED.get());
+				assertSame(retained, context.valueOf(retainedId));
+				long largeId = otherThread.submit(() -> context.internGeneratedKey(large)).get(10L, TimeUnit.SECONDS);
+				assertTrue(NativeRuntimeValueSpill.CREATED.get() > created);
+				assertEquals(large, context.valueOf(largeId));
+				assertEquals(retained, context.valueOf(retainedId));
+				assertThrows(KernelRuntime.AllocationDeniedException.class, () -> context.internGeneratedKey(added));
+				assertThrows(KernelRuntime.AllocationDeniedException.class,
+						() -> context.runtimeValueTable().internString(added.getLabel()));
+			}
+			assertEquals(added, context.valueOf(context.internGeneratedKey(added)));
+		} finally {
+			restoreBudget(previous);
+		}
+	}
+
 	@Test
 	void spilledTriplesRetainRegisteredQueryScopedRepresentatives() {
 		String previous = setBudget();

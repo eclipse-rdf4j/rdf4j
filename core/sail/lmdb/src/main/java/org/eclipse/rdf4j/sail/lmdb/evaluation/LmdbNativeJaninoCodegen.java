@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -126,12 +127,33 @@ final class LmdbNativeJaninoCodegen {
 		return kernelAttempt(shapeKey, className, sourceSupplier, observedRows, null).kernel();
 	}
 
-	/** The kernel and its availability belong to one lookup, not to a later mutable cache inspection. */
-	record KernelAttempt(JaninoKernel kernel, String declineReason) {
+	/** A serving decision and a factory pinned to that decision for sibling worker cursors. */
+	record KernelAttempt(JaninoKernel kernel, String declineReason, Supplier<JaninoKernel> factory) {
+		private KernelAttempt(JaninoKernel kernel, String declineReason) {
+			this(kernel, declineReason, null);
+		}
+
+		boolean interpreted() {
+			return kernel != null && declineReason != null;
+		}
 	}
 
 	static KernelAttempt kernelAttempt(String shapeKey, String className, Supplier<String> sourceSupplier,
 			long observedRows, String route) {
+		return kernelAttempt(shapeKey, className, sourceSupplier, observedRows, route, null);
+	}
+
+	/** Automatic dispatch uses the exact interpreter whenever compiled code is unavailable. */
+	static KernelAttempt kernelAttempt(String shapeKey, String className, Supplier<String> sourceSupplier,
+			long observedRows, String route, Supplier<JaninoKernel> interpreter) {
+		boolean strict = interpreter == null || LmdbNativeDispatchLoop.requiresCompiledKernel(route);
+		KernelAttempt attempt = compiledAttempt(shapeKey, className, sourceSupplier, observedRows, route, strict);
+		return attempt.kernel() != null || strict ? attempt
+				: new KernelAttempt(interpreter.get(), attempt.declineReason(), interpreter);
+	}
+
+	private static KernelAttempt compiledAttempt(String shapeKey, String className, Supplier<String> sourceSupplier,
+			long observedRows, String route, boolean strict) {
 		long threshold = Long.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
 		if (!enabled()) {
 			return new KernelAttempt(null, "FEATURE_DISABLED[" + ENABLED_PROPERTY + "=false,route=" + route + "]");
@@ -170,7 +192,7 @@ final class LmdbNativeJaninoCodegen {
 			if (synchronous()) {
 				awaitReady(entry.ready);
 			}
-			return instantiateAttempt(entry, route);
+			return instantiateAttempt(entry, route, strict);
 		} finally {
 			COMPILER_LIFECYCLE_READ.unlock();
 		}
@@ -255,15 +277,17 @@ final class LmdbNativeJaninoCodegen {
 	}
 
 	private static JaninoKernel instantiate(Entry entry) {
-		return instantiateAttempt(entry, null).kernel();
+		return instantiateAttempt(entry, null, true).kernel();
 	}
 
-	private static KernelAttempt instantiateAttempt(Entry entry, String route) {
+	private static KernelAttempt instantiateAttempt(Entry entry, String route, boolean strict) {
 		Constructor<?> constructor = entry.constructor;
 		if (constructor == null) {
 			FALLBACKS.incrementAndGet();
-			if (failOnError() && entry.ready.getCount() == 0L && entry.compileProblem != null) {
-				throw new ValidationException("compile", entry.shapeKey, entry.compileProblem);
+			Throwable problem = entry.compileProblem;
+			rethrowFatalKernelFailure(problem);
+			if (strict && failOnError() && entry.ready.getCount() == 0L && problem != null) {
+				throw new ValidationException("compile", entry.shapeKey, problem);
 			}
 			String compileFailure = entry.compileFailure;
 			// No constructor and no compile failure was the pending lookup, even if publication races this
@@ -281,16 +305,27 @@ final class LmdbNativeJaninoCodegen {
 //					+ EVICTIONS.get() + " evictions, " + COMPILATIONS.get() + " compilations, "
 //					+ COMPILE_FAILURES.get() + " failures, " + KERNEL_INSTANTIATIONS.get() + " instantiations, "
 //					+ FALLBACKS.get() + " fallbacks");
-			return new KernelAttempt(kernel, null);
+			return new KernelAttempt(kernel, null, () -> instantiateAttempt(entry, route, strict).kernel());
 		} catch (ReflectiveOperationException | LinkageError | ClassCastException problem) {
+			rethrowFatalKernelFailure(problem);
 			entry.instantiationFailure = problem.toString();
 			FALLBACKS.incrementAndGet();
 			logger.debug("kernel instantiation failed", problem);
-			if (failOnError()) {
+			if (strict && failOnError()) {
 				throw new ValidationException("construction", entry.shapeKey, problem);
 			}
 			return new KernelAttempt(null, "INSTANTIATION_FAILED[route=" + route + ",shape=" + entry.shapeKey
 					+ ",cause=" + singleLine(problem.toString()) + "]");
+		}
+	}
+
+	private static void rethrowFatalKernelFailure(Throwable problem) {
+		// Both the compiler's validation instance and the cached constructor are invoked through reflection.
+		while (problem instanceof InvocationTargetException || problem instanceof ExceptionInInitializerError) {
+			problem = problem.getCause();
+		}
+		if (problem instanceof VirtualMachineError fatal) {
+			throw fatal;
 		}
 	}
 
@@ -325,8 +360,8 @@ final class LmdbNativeJaninoCodegen {
 //						+ COMPILE_FAILURES.get() + " failures, " + KERNEL_INSTANTIATIONS.get() + " instantiations, "
 //						+ FALLBACKS.get() + " fallbacks");
 		} catch (Throwable problem) {
-			entry.compileFailure = problem.toString();
 			entry.compileProblem = problem;
+			entry.compileFailure = problem.toString();
 			COMPILE_FAILURES.incrementAndGet();
 			dump(className, source, problem);
 			logger.debug("Janino kernel compile failed for shape {}: {}", shapeKey, problem.toString());

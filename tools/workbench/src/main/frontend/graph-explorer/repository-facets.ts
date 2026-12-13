@@ -358,7 +358,7 @@ export class RepositoryFacetStore {
     let length = 64;
     for (const [id, idRank] of this.queued) {
       if (idRank !== rank) continue;
-      const cost = 160 + id.length * (this.scope === "all" ? 2 : 1);
+      const cost = 160 + id.length;
       if (ids.length && (ids.length >= this.batchSize || length + cost > this.maxQueryLength)) break;
       ids.push(id);
       length += cost;
@@ -520,7 +520,7 @@ export class RepositoryFacetStore {
     };
     for (const [predicate, count] of [...census].sort((left, right) => left[1] - right[1])) {
       const cost = Math.min(count, VALUES_PER_CELL + 1);
-      const size = 200 + predicate.length * 2 + id.length * (this.scope === "all" ? 2 : 1);
+      const size = 200 + predicate.length * 2 + id.length;
       if (chunk.length && (rows + cost >= this.maxRows || length + size > this.maxQueryLength)) await flush();
       chunk.push(predicate);
       rows += cost;

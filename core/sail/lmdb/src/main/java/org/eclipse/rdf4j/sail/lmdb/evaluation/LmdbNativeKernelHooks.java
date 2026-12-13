@@ -71,6 +71,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final boolean[][] numericErrors;
 	private final AggContext numericContext;
 	private final LmdbNativeKernelBindings.KernelGroupLayout groupLayout;
+	private NativeExecutionContext completedAggregateValues;
+	private Value[] completedRankValues;
+	private int completedRankOffset;
 	private final int[] columnSlots;
 	private final int[] outputSlots;
 	private final AggState[][] rowStates;
@@ -565,7 +568,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public boolean replacesWinner(long candidate, long incumbent, boolean min, int positionMask) {
-		int comparison = compareValues(candidate, positionMask, incumbent, positionMask);
+		int comparison = compareExtrema(candidate, positionMask, incumbent, positionMask);
 		if (comparison == 0 && candidate != incumbent && !sameRdfTerm(candidate, incumbent)) {
 			throw EncounterOrderFallback.distinctTermExtremaTie();
 		}
@@ -603,6 +606,47 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				: ValuePosition.NONE;
 	}
 
+	void completedAggregateValues(NativeExecutionContext values) {
+		completedAggregateValues = values;
+	}
+
+	void completedRankValues(Value[] values, int offset) {
+		completedRankValues = values;
+		completedRankOffset = offset;
+	}
+
+	Value numericOutputValue(int aggregate, long value) {
+		if (completedRankValues != null) {
+			return completedRankValues[completedRankOffset + aggregate];
+		}
+		return completedAggregateValues == null ? numericResult(aggregate, Math.toIntExact(value))
+				: completedAggregateValues.valueOf(value);
+	}
+
+	Value rowOutputValue(int aggregate, long value) {
+		if (completedRankValues != null) {
+			return completedRankValues[completedRankOffset + aggregate];
+		}
+		return completedAggregateValues == null ? rowAggregateResult(aggregate, Math.toIntExact(value))
+				: completedAggregateValues.valueOf(value);
+	}
+
+	@Override
+	public int compareOutputValues(long left, long right, int column) {
+		if (groupLayout != null && column >= groupLayout.groupEngineSlots.length) {
+			int output = column - groupLayout.groupEngineSlots.length;
+			return switch (groupLayout.outs[output].encoding) {
+			case LmdbNativeKernelBindings.ENC_LONG_COUNT -> Long.compare(left, right);
+			case LmdbNativeKernelBindings.ENC_ROW_STATE ->
+				comparator.compare(rowOutputValue(output, left), rowOutputValue(output, right));
+			case LmdbNativeKernelBindings.ENC_EXACT_NUMERIC ->
+				comparator.compare(numericOutputValue(output, left), numericOutputValue(output, right));
+			default -> KernelHooks.super.compareOutputValues(left, right, column);
+			};
+		}
+		return KernelHooks.super.compareOutputValues(left, right, column);
+	}
+
 	@Override
 	public int aggregatePositionMask(int aggregate) {
 		return groupLayout != null && aggregate >= 0 && aggregate < groupLayout.outs.length
@@ -612,6 +656,15 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public int compareValues(long left, int leftPositionMask, long right, int rightPositionMask) {
+		return compareValues(left, leftPositionMask, right, rightPositionMask, false);
+	}
+
+	int compareExtrema(long left, int leftPositionMask, long right, int rightPositionMask) {
+		return compareValues(left, leftPositionMask, right, rightPositionMask, true);
+	}
+
+	private int compareValues(long left, int leftPositionMask, long right, int rightPositionMask,
+			boolean requireExtremaDomain) {
 		NativeTermAuthority authority = scratch.termAuthority();
 		NativeIdKind leftKind = idKind(authority, left);
 		NativeIdKind rightKind = idKind(authority, right);
@@ -621,15 +674,29 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (ValueIds.isOrderedInteger(left) && ValueIds.isOrderedInteger(right)) {
 				return ValueIds.compareOrderedIntegers(left, right);
 			}
-			Integer decoded = LmdbNativeExpressionCompiler.compareDecoded(codec.decode(left, leftPositionMask),
-					codec.decode(right, rightPositionMask));
-			if (decoded != null) {
-				return decoded;
+			var leftDecoded = codec.decode(left, leftPositionMask);
+			var rightDecoded = codec.decode(right, rightPositionMask);
+			if (!requireExtremaDomain
+					|| supportsUnorderedExtrema(leftDecoded) && supportsUnorderedExtrema(rightDecoded)) {
+				Integer decoded = LmdbNativeExpressionCompiler.compareDecoded(leftDecoded, rightDecoded);
+				if (decoded != null) {
+					return decoded;
+				}
 			}
 		}
 		Value leftValue = valueForComparison(left, authority, leftKind, leftPositionMask);
 		Value rightValue = valueForComparison(right, authority, rightKind, rightPositionMask);
+		if (requireExtremaDomain && (!NativeReducerCapabilities.supportsUnorderedExtrema(leftValue)
+				|| !NativeReducerCapabilities.supportsUnorderedExtrema(rightValue))) {
+			throw EncounterOrderFallback.extremaOrderUnproved();
+		}
 		return comparator.compare(leftValue, rightValue);
+	}
+
+	private static boolean supportsUnorderedExtrema(LmdbNativeValueCodec.DecodedValue value) {
+		return value.resource()
+				|| value.literal()
+						&& NativeReducerCapabilities.supportsUnorderedExtrema(value.coreDatatype(), value.label());
 	}
 
 	@Override
@@ -775,6 +842,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return;
 		}
 		rowState(aggregateId, groupId).setExtremeValue(0, value);
+	}
+
+	/** Replaces the result when the parallel publisher reuses an ordinal for another merged group. */
+	void replaceMergedSample(int aggregateId, int groupId, Value value) {
+		if (value != null || sampleAt(aggregateId, groupId) != null) {
+			rowState(aggregateId, groupId).setExtremeValue(0, value);
+		}
 	}
 
 	Value rowAggregateResult(int aggregateId, int groupId) {
@@ -1079,7 +1153,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		@Override
 		public void reserve(long bytes) {
 			if (!tryReserve(bytes)) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("kernel-hook-memory");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("kernel-hook-memory");
 			}
 		}
 
@@ -1095,7 +1169,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 		private void reserveOrThrow(long bytes, String reason) {
 			if (!tryReserve(bytes)) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline(reason);
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory(reason);
 			}
 		}
 
@@ -1290,7 +1364,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		long previousBytes = numericSumBytes[aggregateId][groupId];
 		long replacementBytes = AggContext.ownedValueBytes(sum);
 		if (replacementBytes < 0L) {
-			throw new LmdbNativeKernelPartitions.ParallelKernelDecline("kernel-numeric-value-memory");
+			throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("kernel-numeric-value-memory");
 		}
 		long additionalBytes = replacementBytes > previousBytes ? replacementBytes - previousBytes : 0L;
 		if (additionalBytes > 0L) {

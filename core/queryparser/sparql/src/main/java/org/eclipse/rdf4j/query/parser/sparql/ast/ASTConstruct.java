@@ -13,20 +13,23 @@
 
 package org.eclipse.rdf4j.query.parser.sparql.ast;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 public class ASTConstruct extends SimpleNode {
 	private int templateInsertionOffset = -1;
 	private boolean explicitTemplate;
 
 	/** Raw source offset immediately after the CONSTRUCT keyword. */
+	@InternalUseOnly
 	public int getTemplateInsertionOffset() {
 		return templateInsertionOffset;
 	}
 
-	public void setTemplateInsertionOffset(int offset) {
+	void setTemplateInsertionOffset(int offset) {
 		templateInsertionOffset = offset;
 	}
 
-	public void setExplicitTemplate(boolean explicitTemplate) {
+	void setExplicitTemplate(boolean explicitTemplate) {
 		this.explicitTemplate = explicitTemplate;
 	}
 

@@ -18,6 +18,7 @@ import java.io.Reader;
 import java.net.URL;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.TransactionSetting;
@@ -105,6 +106,7 @@ public interface RepositoryConnection extends AutoCloseable {
 	 *
 	 * @return true if the connection does not interpret the query algebra used for evaluation
 	 */
+	@InternalUseOnly
 	default boolean isQueryTextTransport() {
 		return false;
 	}

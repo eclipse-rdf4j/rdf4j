@@ -30,13 +30,17 @@ final class LmdbNativeStrategyPreview {
 	}
 
 	static void inspect(QueryEvaluationStep step) {
+		inspect(step, NativeRowDemand.ALL);
+	}
+
+	static void inspect(QueryEvaluationStep step, NativeRowDemand demand) {
 		if (step instanceof NativeSelectedResultPreview selected) {
 			if (QueryExplanationContext.inspectOnce(selected.previewIdentity())) {
 				selected.explainSelected();
 			}
 		} else if (step instanceof LmdbNativePhysicalPlan physical && QueryExplanationContext.inspectOnce(
 				step instanceof NativeGroupStep group ? group.previewIdentity() : step)) {
-			physical.explainStrategies();
+			physical.explainStrategies(demand);
 		}
 	}
 
@@ -70,55 +74,59 @@ final class LmdbNativeStrategyPreview {
 	}
 
 	static void inspect(SlotPlan plan) {
+		inspect(plan, NativeRowDemand.ALL);
+	}
+
+	static void inspect(SlotPlan plan, NativeRowDemand demand) {
 		if (!QueryExplanationContext.inspectOnce(plan)) {
 			return;
 		}
 		if (plan instanceof NativeGraphPlan graph) {
 			graph.explainStrategies();
 		} else if (plan instanceof NativeLogicalResultTransferPlan transfer) {
-			inspect(transfer.input);
+			inspect(transfer.input, demand);
 		} else if (plan instanceof NativeSubqueryPlan subquery) {
-			subquery.explainStrategies();
+			subquery.explainStrategies(demand);
 		} else if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
-			inspect(keyed.probe);
+			inspect(keyed.probe, demand);
 			inspect(keyed.subPlan);
 		} else if (plan instanceof MultiJoinPlan join) {
 			for (SlotPlan child : join.children) {
-				inspect(child);
+				inspect(child, demand);
 			}
 			for (MaskedFilter filter : join.filters) {
 				inspect(filter.filter);
 			}
 		} else if (plan instanceof JoinPlan join) {
-			inspect(join.left);
-			inspect(join.right);
+			inspect(join.left, demand);
+			inspect(join.right, demand);
 		} else if (plan instanceof LeftJoinPlan join) {
-			inspect(join.left);
-			inspect(join.right);
+			inspect(join.left, demand);
+			inspect(join.right, demand);
 		} else if (plan instanceof LateralPlan join) {
-			inspect(join.left);
+			inspect(join.left, demand);
 			QueryExplanationContext.withRuntimeCondition("Outer LATERAL row bindings are required",
-					() -> inspect(join.right));
+					() -> inspect(join.right, demand));
 		} else if (plan instanceof UnionPlan union) {
-			inspect(union.left);
-			inspect(union.right);
+			inspect(union.left, demand);
+			inspect(union.right, demand);
 		} else if (plan instanceof OrderedUnionPlan union) {
 			inspect(union.left);
 			inspect(union.right);
 		} else if (plan instanceof MinusPlan minus) {
-			inspect(minus.left);
-			inspect(minus.right);
+			inspect(minus.left, demand);
+			inspect(minus.right, NativeRowDemand.FIRST);
 		} else if (plan instanceof FilterPlan filter) {
-			inspect(filter.arg);
+			inspect(filter.arg, demand);
 			inspect(filter.filter);
 		} else if (plan instanceof ExtensionPlan extension) {
-			inspect(extension.arg);
+			inspect(extension.arg, demand);
 		} else if (plan instanceof EntryBindingCompatibilityPlan entry) {
-			inspect(entry.arg);
+			inspect(entry.arg, demand);
 		} else if (plan instanceof MergeOrderedJoinPlan merge) {
 			inspect(merge.join);
 		} else if (plan instanceof DrainGuardPlan guard) {
-			inspect(guard.delegate);
+			inspect(guard.delegate, demand);
 			inspect(guard.drained);
 		}
 	}
@@ -128,7 +136,7 @@ final class LmdbNativeStrategyPreview {
 			return;
 		}
 		if (filter instanceof ExistsFilter exists) {
-			inspect(exists.subPlan);
+			inspect(exists.subPlan, NativeRowDemand.FIRST);
 		} else if (filter instanceof RecordingNativeBooleanFilter recording) {
 			inspect(recording.delegate);
 		} else if (filter instanceof NegatedNativeBooleanFilter negated) {

@@ -88,6 +88,67 @@ class NativeResultReplayTest {
 	}
 
 	@Test
+	void completedReplayKeepsItsAllowanceUntilTheLastReaderCloses() {
+		var manager = LmdbQueryMemoryManager.createForTesting(8_192L, 256L);
+		var schema = new NativeResultRow.Schema("value");
+		var row = new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(
+				SimpleValueFactory.getInstance().createLiteral("finished")) });
+		try (var ledger = manager.openQuery();
+				var work = ledger.reserve(256L, null);
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger, 8_192L,
+						false, false, true)) {
+			replay.append(row);
+			replay.finish();
+			assertFalse(replay.spilled());
+			try (var first = replay.cursor(); var last = replay.cursor()) {
+				replay.close();
+				first.close();
+				assertTrue(ledger.usedBytes() > work.bytes());
+				assertEquals(row.cell(0).value(), last.next().cell(0).value());
+			}
+			assertEquals(work.bytes(), ledger.usedBytes());
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void completedReplayReturnsAllowanceAfterUnpublishedOutputFails() {
+		var manager = LmdbQueryMemoryManager.createForTesting(1_024L, 256L);
+		var schema = new NativeResultRow.Schema("value");
+		var oversized = new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(
+				SimpleValueFactory.getInstance().createLiteral("large".repeat(256))) });
+		try (var ledger = manager.openQuery();
+				var work = ledger.reserve(256L, null);
+				var replay = new NativeResultReplay(schema, null, new NativeCancellationToken(), ledger, 8_192L,
+						false, false, true)) {
+			assertThrows(KernelRuntime.AllocationDeniedException.class, () -> replay.append(oversized));
+			assertFalse(replay.spilled());
+			assertEquals(0L, replay.size());
+			assertEquals(work.bytes(), ledger.usedBytes());
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
+	void cancellationBeforePublicationReturnsCompletedReplayAllowance() {
+		var manager = LmdbQueryMemoryManager.createForTesting(8_192L, 256L);
+		var schema = new NativeResultRow.Schema("value");
+		var row = new NativeResultRow(schema, new NativeResultCell[] { NativeResultCell.term(
+				SimpleValueFactory.getInstance().createLiteral("finished")) });
+		var cancellation = new NativeCancellationToken();
+		try (var ledger = manager.openQuery();
+				var work = ledger.reserve(256L, null);
+				var replay = new NativeResultReplay(schema, null, cancellation, ledger, 8_192L,
+						false, false, true)) {
+			replay.append(row);
+			cancellation.requestCancellation();
+			assertThrows(KernelQueryCancelledException.class, replay::finish);
+			assertEquals(work.bytes(), ledger.usedBytes());
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
 	void spillRestoresScopedBlankNodesInsideNestedTermsWithoutTrustingEqualLabels() {
 		var vf = SimpleValueFactory.getInstance();
 		var epoch = new Object();

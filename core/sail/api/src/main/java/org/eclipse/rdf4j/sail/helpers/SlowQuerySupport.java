@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.helpers;
 import java.io.File;
 import java.nio.file.Path;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 public final class SlowQuerySupport {
 
 	private SlowQuerySupport() {
@@ -28,16 +30,19 @@ public final class SlowQuerySupport {
 	}
 
 	/** Captures the thresholds and output destination together for one query execution. */
+	@InternalUseOnly
 	public static Configuration snapshot(AbstractSail sail) {
 		return sail.snapshotSlowQueryLogConfiguration();
 	}
 
 	/** Writes using the configuration captured when the query started, even if the Sail was reconfigured meanwhile. */
+	@InternalUseOnly
 	public static void log(AbstractSail sail, Configuration configuration, String logEntry) {
 		sail.writeSlowQueryLogEntry(configuration, logEntry);
 	}
 
 	/** Immutable slow-query logging settings and repository data directory for a single query execution. */
+	@InternalUseOnly
 	public record Configuration(long thresholdSeconds, long firstResultThresholdSeconds, String logFile, File dataDir) {
 	}
 
@@ -50,6 +55,7 @@ public final class SlowQuerySupport {
 	 * @throws IllegalArgumentException if the path is invalid, rooted, escapes its base directory or does not end in
 	 *                                  {@code .log}
 	 */
+	@InternalUseOnly
 	public static void validateLogFile(String logFile) {
 		if (logFile != null && !logFile.isBlank()) {
 			getLogFilePath(logFile);

@@ -117,6 +117,7 @@ class LmdbUniversalAdjacencyCandidateTest {
 
 	@Test
 	void predicateSweepCoversOverlayReplacementDeletionAndHistoricalSnapshot() throws Exception {
+		store.eagerFoldingForTest(false); // retain the overlay history this predicate sweep must resolve
 		long baseRevision = tripleStore.getDataRevision();
 		long p3 = uri(103);
 		long s3 = uri(3);
@@ -134,11 +135,13 @@ class LmdbUniversalAdjacencyCandidateTest {
 		tripleStore.commit();
 		store.applyCommitted(tripleStore.drainDirectAdjacencyCommitDelta());
 		store.pauseApplierForTest(false);
+		store.awaitCompactionForTest();
 
 		try (LmdbAdjacencyReadView historical = store.acquire(baseRevision);
 				LmdbAdjacencyReadView latest = store.acquire(tripleStore.getDataRevision())) {
 			assertThat(historical.isExact()).isTrue();
 			assertThat(latest.isExact()).isTrue();
+			assertThat(latest.state().overlays()).as("the latest sweep resolves the committed overlay").isNotNull();
 			assertThat(rows(store.tryOpen(historical, null, -1, -1, -1, -1, true)))
 					.containsExactlyInAnyOrder(
 							List.of(S1, P1, O1, 0L),

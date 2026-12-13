@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.common.iteration.TimeLimitIteration;
@@ -101,6 +102,7 @@ public class SailUpdateExecutor {
 	private final ParserConfig loadConfig;
 	private BlankNodeAllocationScope blankNodes = BlankNodeAllocationScope.currentOrNew();
 
+	@InternalUseOnly
 	public void setBlankNodeAllocationScope(BlankNodeAllocationScope scope) {
 		blankNodes = Objects.requireNonNull(scope);
 	}

@@ -726,6 +726,7 @@ final class AdjacencyIntersectionProbe implements java.io.Closeable {
 		private boolean exhausted;
 		private boolean disabled;
 		private int backwards;
+		private int forwardLimit;
 
 		int test(NativeLmdbQuerySource.NativeAdjacency candidateView, long target) {
 			if (disabled || !candidateView.supportsKeyEnumeration()) {
@@ -752,6 +753,7 @@ final class AdjacencyIntersectionProbe implements java.io.Closeable {
 						disabled = true;
 						return PatternMembershipProbe.NOT_APPLICABLE;
 					}
+					forwardLimit = Long.SIZE - Long.numberOfLeadingZeros(count);
 					long ordinal = candidateView.lowerBoundKeyOrdinal(target);
 					cursor = candidateView.openKeyRunCursor(ordinal, count);
 					if (cursor == null) {
@@ -760,7 +762,14 @@ final class AdjacencyIntersectionProbe implements java.io.Closeable {
 					}
 					advance();
 				}
+				int remaining = forwardLimit;
 				while (current && Long.compareUnsigned(currentKey, target) < 0) {
+					if (remaining-- == 0) {
+						// A monotone stream can become sparse. Stop before a single probe walks
+						// more keys than binary search and let the caller use an exact point lookup.
+						resetCursor();
+						return PatternMembershipProbe.NOT_APPLICABLE;
+					}
 					advance();
 				}
 				if (!current) {

@@ -146,6 +146,27 @@ class LmdbDirectAdjacencyIteratorTest {
 	}
 
 	@Test
+	void boundMatchChargesEachReturnedRowToTheWorker() {
+		var cancellation = mock(CursorCancellation.class);
+		var worker = mock(CursorCancellation.class);
+		when(cancellation.forWorker()).thenReturn(cancellation);
+		when(cancellation.transferToWorker()).thenReturn(worker);
+		when(worker.transferToWorker()).thenReturn(worker);
+		try (var iterator = new LmdbDirectAdjacencyIterator()) {
+			iterator.initBoundNeighbor(null, catalog, contexts, handle, KEY, PRED, 10, -1,
+					LmdbDirectAdjacencyIterator.BY_SUBJECT, "direct", cancellation);
+			clearInvocations(cancellation);
+			assertThat(iterator.nextBoundMatch()).isTrue();
+			verify(worker).poll();
+			clearInvocations(worker);
+			assertThat(iterator.nextBoundMatch()).isTrue();
+			verify(worker).poll();
+			verify(cancellation, never()).poll();
+			assertThat(iterator.nextBoundMatch()).isFalse();
+		}
+	}
+
+	@Test
 	void exhaustedSelectionRejectsCancellationBeforeAndAfterReuse() {
 		try (var iterator = new LmdbDirectAdjacencyIterator()) {
 			iterator.init(null, catalog, contexts, handle, KEY, PRED, G1, LmdbDirectAdjacencyIterator.BY_SUBJECT,

@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.ValueKind;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
@@ -63,15 +64,18 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
 		QueryAlgebraBindingAnalysis bindingAnalysis = QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr,
 				bindings);
-		tupleExpr.visit(new SameTermFilterVisitor(bindingAnalysis));
+		tupleExpr.visit(new SameTermFilterVisitor(bindingAnalysis,
+				QueryEvaluationUtility.observesPreservedLanguageTags(tupleExpr)));
 	}
 
 	private static class SameTermFilterVisitor extends AbstractSimpleQueryModelVisitor<RuntimeException> {
 		private final QueryAlgebraBindingAnalysis bindingAnalysis;
+		private final boolean preserveLanguageSpelling;
 
-		private SameTermFilterVisitor(QueryAlgebraBindingAnalysis bindingAnalysis) {
+		private SameTermFilterVisitor(QueryAlgebraBindingAnalysis bindingAnalysis, boolean preserveLanguageSpelling) {
 			super(false);
 			this.bindingAnalysis = bindingAnalysis;
+			this.preserveLanguageSpelling = preserveLanguageSpelling;
 		}
 
 		@Override
@@ -164,6 +168,13 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 				}
 			}
 
+			// Do not shadow a binding that may already be supplied by the caller.
+			// A later filter simplification can otherwise mistake the replacement for a proof of equality.
+			var incoming = bindingAnalysis.contextAt(filter);
+			if (isIncomingVar(leftArg, incoming) || isIncomingVar(rightArg, incoming)) {
+				return;
+			}
+
 			// Binding or renaming removes the filter, so each variable must be bound by the filter's own argument. A
 			// variable supplied only by an incoming row (OPTIONAL left side, EXISTS correlation) would otherwise lose
 			// its constraint and be overwritten.
@@ -181,10 +192,23 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 				bindVar((Var) rightArg, leftValue, hasApiInputOrigin(leftArg), filter);
 			} else if (rightValue != null && leftArg instanceof Var) {
 				bindVar((Var) leftArg, rightValue, hasApiInputOrigin(rightArg), filter);
-			} else if (leftArg instanceof Var && rightArg instanceof Var) {
+			} else if (leftArg instanceof Var leftVar && rightArg instanceof Var rightVar) {
 				// Two unbound variables, rename rightArg to leftArg
-				renameVar((Var) rightArg, (Var) leftArg, filter);
+				if (!preserveLanguageSpelling || leftVar.equals(rightVar)
+						|| !mayCarryLanguageTag(leftVar, context) || !mayCarryLanguageTag(rightVar, context)) {
+					renameVar(rightVar, leftVar, filter);
+				}
 			}
+		}
+
+		private boolean mayCarryLanguageTag(Var var, QueryAlgebraBindingAnalysis.ReadOnlyContext context) {
+			Set<ValueKind> kinds = context.valueKinds().get(var.getName());
+			return kinds == null || kinds.isEmpty() || kinds.contains(ValueKind.LITERAL)
+					|| kinds.contains(ValueKind.TRIPLE) || kinds.contains(ValueKind.UNKNOWN);
+		}
+
+		private boolean isIncomingVar(ValueExpr expression, QueryAlgebraBindingAnalysis.ReadOnlyContext input) {
+			return expression instanceof Var var && !var.hasValue() && input.maybeBoundNames().contains(var.getName());
 		}
 
 		private boolean isProvenUnbound(ValueExpr valueExpr, QueryAlgebraBindingAnalysis.OutputFacts facts,
@@ -270,6 +294,9 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 		}
 
 		private void bindVar(Var var, Value value, boolean apiInputOrigin, Filter filter) {
+			if (preserveLanguageSpelling && QueryAlgebraBindingAnalysis.containsLanguageTaggedLiteral(value)) {
+				return;
+			}
 			// Set the value on all occurences of the variable
 			filter.getArg().visit(new VarBinder(var, value, apiInputOrigin));
 			bindingAnalysis.invalidate();

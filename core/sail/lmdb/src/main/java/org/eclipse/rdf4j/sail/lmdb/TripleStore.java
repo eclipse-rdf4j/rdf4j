@@ -268,6 +268,7 @@ class TripleStore implements Closeable {
 	private long indexRebuildSignal;
 	private volatile IndexRebuildWriter indexRebuildWriter = IndexRebuildWork::run;
 	private static final int INDEX_REBUILD_BATCH_SIZE = 256;
+	private static final int COUNT_BATCH_ROWS = 256;
 
 	@FunctionalInterface
 	interface IndexRebuildWork {
@@ -302,6 +303,8 @@ class TripleStore implements Closeable {
 		final IndexResolutionPlan[] plans = new IndexResolutionPlan[16];
 		final IndexResolutionPlan[][] orderedPlans = new IndexResolutionPlan[StatementOrder.values().length][16];
 		final Map<TripleIndex, IndexResolutionPlan[]> physicalPlans = new HashMap<>();
+		/** Prefix masks per statement order and binding mask; a function of the indexes alone, computed once. */
+		private volatile int[][] accessPrefixes;
 
 		IndexGeneration(List<TripleIndex> indexes, List<PartialIndex> partialIndexes) {
 			this.indexes = List.copyOf(indexes);
@@ -969,6 +972,13 @@ class TripleStore implements Closeable {
 					"Invalid " + StoreProperties.INDEXES_KEY + " found in " + StoreProperties.FILE_NAME + " file");
 		}
 		return indexSpecs;
+	}
+
+	/** Repository data directory used to identify background adjacency logs. */
+	String repositoryId() {
+		File repositoryDir = properties.propertiesFile == null ? dir
+				: properties.propertiesFile.getAbsoluteFile().getParentFile();
+		return repositoryDir.getAbsolutePath();
 	}
 
 	TxnManager getTxnManager() {
@@ -2958,6 +2968,23 @@ class TripleStore implements Closeable {
 		return new LmdbContextIdIterator(this.contextsDbi, txn);
 	}
 
+	long namedGraphCount() throws IOException {
+		return txnManager.doWithPriority((stack, txn) -> {
+			MDBStat stat = MDBStat.malloc(stack);
+			E(mdb_stat(txn, contextsDbi, stat));
+			MDBVal key = MDBVal.malloc(stack);
+			ByteBuffer encoded = stack.malloc(1);
+			Varint.writeUnsigned(encoded, 0);
+			key.mv_data(encoded.flip());
+			int status = mdb_get(txn, contextsDbi, key, MDBVal.malloc(stack));
+			if (status == MDB_NOTFOUND) {
+				return stat.ms_entries();
+			}
+			E(status);
+			return stat.ms_entries() - 1; // Context 0 is the default graph.
+		});
+	}
+
 	/**
 	 * If a full or resolving partial index can provide context order, use it; otherwise return null.
 	 *
@@ -3103,40 +3130,51 @@ class TripleStore implements Closeable {
 	NativeLmdbQuerySource.IndexAccessProfile indexAccessProfile(Txn txn, boolean explicit, boolean adjacencyPossible,
 			long adjacencyPredicateWork, long outgoingAdjacencyWork, long incomingAdjacencyWork) {
 		return selectGeneration(txn, generation -> {
-			int[][] prefixes = new int[StatementOrder.values().length + 1][16];
-			for (int orderIndex = 0; orderIndex < prefixes.length; orderIndex++) {
-				StatementOrder order = orderIndex == 0 ? null : StatementOrder.values()[orderIndex - 1];
-				for (int mask = 0; mask < 16; mask++) {
-					long subj = (mask & 1) != 0 ? 1L : -1L;
-					long pred = (mask & 2) != 0 ? 1L : -1L;
-					long obj = (mask & 4) != 0 ? 1L : -1L;
-					long context = (mask & 8) != 0 ? 1L : -1L;
-					IndexResolutionPlan plan = order == null ? generation.plans[mask]
-							: generation.orderedPlans[order.ordinal()][mask];
-					if (plan == null) {
-						prefixes[orderIndex][mask] = -1;
-						continue;
-					}
-					int prefix = 0;
-					for (char field : plan.indexName().toCharArray()) {
-						int bit = switch (field) {
-						case 's' -> 1;
-						case 'p' -> 2;
-						case 'o' -> 4;
-						case 'c' -> 8;
-						default -> throw new IllegalStateException("Unknown index field " + field);
-						};
-						if ((mask & bit) == 0) {
-							break;
-						}
-						prefix |= bit;
-					}
-					prefixes[orderIndex][mask] = prefix;
-				}
+			int[][] prefixes = generation.accessPrefixes;
+			if (prefixes == null) {
+				// The profile copies the table, so every query shares this one.
+				prefixes = accessPrefixes(generation);
+				generation.accessPrefixes = prefixes;
 			}
 			return new NativeLmdbQuerySource.IndexAccessProfile(statementCount(txn, explicit), 1, prefixes,
 					adjacencyPossible, adjacencyPredicateWork, outgoingAdjacencyWork, incomingAdjacencyWork);
 		});
+	}
+
+	private static int[][] accessPrefixes(IndexGeneration generation) {
+		StatementOrder[] orders = StatementOrder.values();
+		int[][] prefixes = new int[orders.length + 1][16];
+		for (int orderIndex = 0; orderIndex < prefixes.length; orderIndex++) {
+			StatementOrder order = orderIndex == 0 ? null : orders[orderIndex - 1];
+			for (int mask = 0; mask < 16; mask++) {
+				long subj = (mask & 1) != 0 ? 1L : -1L;
+				long pred = (mask & 2) != 0 ? 1L : -1L;
+				long obj = (mask & 4) != 0 ? 1L : -1L;
+				long context = (mask & 8) != 0 ? 1L : -1L;
+				IndexResolutionPlan plan = order == null ? generation.plans[mask]
+						: generation.orderedPlans[order.ordinal()][mask];
+				if (plan == null) {
+					prefixes[orderIndex][mask] = -1;
+					continue;
+				}
+				int prefix = 0;
+				for (char field : plan.indexName().toCharArray()) {
+					int bit = switch (field) {
+					case 's' -> 1;
+					case 'p' -> 2;
+					case 'o' -> 4;
+					case 'c' -> 8;
+					default -> throw new IllegalStateException("Unknown index field " + field);
+					};
+					if ((mask & bit) == 0) {
+						break;
+					}
+					prefix |= bit;
+				}
+				prefixes[orderIndex][mask] = prefix;
+			}
+		}
+		return prefixes;
 	}
 
 	private static String orderedIndexName(IndexGeneration generation, StatementOrder order, long subj, long pred,
@@ -3270,11 +3308,11 @@ class TripleStore implements Closeable {
 			scanCancellation.checkpoint();
 		}
 		return withGeneration(txn, selectedGeneration -> {
-			List<TripleIndex> indexes = selectedGeneration.indexes;
-			if (subj < 0 && pred < 0 && obj < 0 && context < 0) {
-				return countAllTriples(txn, explicit);
-			}
-			if (subj < 0 && pred < 0 && obj < 0 && context >= 0) {
+			boolean contextOnly = subj < 0 && pred < 0 && obj < 0;
+			if (contextOnly) {
+				if (context < 0) {
+					return countAllTriples(txn, explicit);
+				}
 				long count = countContextIfAuthoritative(txn, context, explicit);
 				if (count >= 0) {
 					return count;
@@ -3291,13 +3329,25 @@ class TripleStore implements Closeable {
 			if (exact >= 0L) {
 				return exact;
 			}
+			// A zero in the snapshot's combined context catalog proves both statement planes are empty here.
+			if (context >= 0 && !contextOnly && txn.isReadOnly() && contextStatementCount(txn, context) == 0) {
+				return 0L;
+			}
 
 			long count = 0;
 			boolean rangeSearch = selectedGeneration.range[mask];
 			try (RecordIterator records = getTriplesUsingIndex(txn, subj, pred, obj, context, explicit, index,
 					rangeSearch ? index.getPatternScore(subj, pred, obj, context) : 0, scanCancellation)) {
-				while (records.next() != null) {
-					count++;
+				if (records instanceof LmdbRecordIterator lmdbRecords) {
+					int batch;
+					do {
+						batch = lmdbRecords.countBatch(COUNT_BATCH_ROWS);
+						count += batch;
+					} while (batch == COUNT_BATCH_ROWS);
+				} else {
+					while (records.next() != null) {
+						count++;
+					}
 				}
 			}
 			return count;
@@ -3538,8 +3588,9 @@ class TripleStore implements Closeable {
 	}
 
 	private static BooleanSupplier exactIndexCancellation(CursorCancellation cancellation) {
+		var replay = QueryExecutionContext.replayCheckpoint();
 		return () -> {
-			QueryExecutionContext.checkpointReplaySafepoint();
+			replay.checkpointNow();
 			if (cancellation != null) {
 				cancellation.checkpointNow();
 			}
@@ -3552,6 +3603,19 @@ class TripleStore implements Closeable {
 
 	boolean hasTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit) throws IOException {
 		return hasTriples(txn, subj, pred, obj, context, explicit, null);
+	}
+
+	record ExactStatementMatch(String indexName, boolean matched) {
+	}
+
+	/** Checks one physical quad key and identifies the index used. */
+	ExactStatementMatch exactStatementMatch(Txn txn, long subj, long pred, long obj, long context, boolean explicit)
+			throws IOException {
+		return withGeneration(txn, generation -> {
+			TripleIndex index = generation.indexes.getFirst();
+			boolean matched = exactTripleExists(txn, index, subj, pred, obj, context, explicit, null);
+			return new ExactStatementMatch(index.toString(), matched);
+		});
 	}
 
 	boolean hasTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
@@ -4845,6 +4909,46 @@ class TripleStore implements Closeable {
 			return null;
 		} catch (IOException | RuntimeException e) {
 			logger.debug("Approximate predicate statement counts unavailable on index {}", predicateLeading, e);
+			return null;
+		}
+	}
+
+	/** Estimates the work of disjoint ranges on a single ordered adjacency source index. */
+	long[] approximateAdjacencyRangeCounts(long snapshotId, boolean explicit,
+			AdjacencySourceScanner.ScanRange[] ranges) {
+		LmdbPageCardinalityEstimator estimator = pageEstimator;
+		if (estimator == null || ranges.length == 0) {
+			return null;
+		}
+		String index = ranges[0].keyRange().indexFieldSeq();
+		List<byte[]> boundaries = new ArrayList<>(2 * ranges.length);
+		for (AdjacencySourceScanner.ScanRange range : ranges) {
+			LmdbKeyRange keys = range.keyRange();
+			if (!index.equals(keys.indexFieldSeq())) {
+				return null;
+			}
+			if (keys.lowKey() != null) {
+				boundaries.add(keys.lowKey());
+			}
+			if (keys.highKeyExclusive() != null) {
+				boundaries.add(keys.highKeyExclusive());
+			}
+		}
+		try {
+			String dbName = TripleIndex.nativeDatabaseName(index, explicit);
+			long total = estimator.totalEntries(snapshotId, dbName);
+			long[] ranks = estimator.estimateEntryRanks(snapshotId, dbName, boundaries.toArray(byte[][]::new));
+			long[] counts = new long[ranges.length];
+			int boundary = 0;
+			for (int i = 0; i < ranges.length; i++) {
+				LmdbKeyRange keys = ranges[i].keyRange();
+				long low = keys.lowKey() == null ? 0 : ranks[boundary++];
+				long high = keys.highKeyExclusive() == null ? total : ranks[boundary++];
+				counts[i] = high - low;
+			}
+			return counts;
+		} catch (IOException e) {
+			logger.debug("Approximate adjacency range counts unavailable on index {}", index, e);
 			return null;
 		}
 	}

@@ -438,9 +438,15 @@ test.describe('the large renderer', () => {
         await explorer.getByRole('button', { name: 'Run query' }).click();
         await expect(explorer.getByRole('button', { name: 'Run query' })).toBeEnabled({ timeout: 30000 });
         await explorer.getByRole('button', { name: 'Close query editor' }).click();
-        await expect(explorer.locator('canvas.large-graph-interactive')).toBeVisible({ timeout: 30000 });
-        await expect(explorer.locator('.large-graph-hint')).not.toContainText('Arranging', { timeout: 30000 });
+        await expect(explorer.locator('.graph-node, canvas.large-graph-interactive').first()).toBeAttached({ timeout: 30000 });
+        await expect(explorer.locator('.large-graph-hint[aria-busy="true"]')).toHaveCount(0, { timeout: 30000 });
         await page.waitForTimeout(1000);
+        // The zoom chooses the renderer: the fitted graph may show cards, from far out it is the large renderer's.
+        const interactive = explorer.locator('canvas.large-graph-interactive');
+        for (let presses = 0; presses < 8 && !(await interactive.isVisible()); presses++) {
+            await explorer.getByRole('button', { name: 'Zoom out', exact: true }).click();
+        }
+        await expect(interactive).toBeVisible();
         return explorer;
     }
 

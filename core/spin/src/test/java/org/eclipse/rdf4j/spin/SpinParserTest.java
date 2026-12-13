@@ -770,9 +770,7 @@ public class SpinParserTest {
 		Service original = newService("?s ex:predicate ?o .", Map.of("ex", "urn:original:"), "urn:original-base:");
 		Set<String> callerOwnedIDs = new LinkedHashSet<>(Set.of("original-id"));
 		Set<String> callerOwnedVars = new LinkedHashSet<>(Set.of("originalVar"));
-		original.setReservedBNodeIDs(callerOwnedIDs);
-		original.setBNodeReferenceVarNames(callerOwnedVars);
-		original.setContainsBNodeReferenceSyntax(true);
+		original.setBNodeReferenceMetadata(callerOwnedIDs, callerOwnedVars, true);
 		callerOwnedIDs.add("caller-mutated-id");
 		callerOwnedVars.add("callerMutatedVar");
 		assertThrows(UnsupportedOperationException.class,
@@ -792,9 +790,7 @@ public class SpinParserTest {
 		clone.setExpressionString("?s ex:clonePredicate ?o .");
 		clone.setPrefixDeclarations(Map.of("ex", "urn:clone:"));
 		clone.setBaseURI("urn:clone-base:");
-		clone.setReservedBNodeIDs(Set.of());
-		clone.setBNodeReferenceVarNames(Set.of());
-		clone.setContainsBNodeReferenceSyntax(false);
+		clone.setBNodeReferenceMetadata(Set.of(), Set.of(), false);
 
 		assertEquals(originalExpression, original.getServiceExpressionString());
 		assertEquals(originalAsk, original.getAskQueryString());

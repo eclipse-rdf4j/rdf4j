@@ -13,25 +13,29 @@
 
 package org.eclipse.rdf4j.query.parser.sparql.ast;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 public class ASTWhereClause extends SimpleNode {
 	private int groupStartOffset = -1;
 	private int groupEndOffset = -1;
 
 	/** Raw source offset of this WHERE group's opening brace. */
+	@InternalUseOnly
 	public int getGroupStartOffset() {
 		return groupStartOffset;
 	}
 
-	public void setGroupStartOffset(int offset) {
+	void setGroupStartOffset(int offset) {
 		groupStartOffset = offset;
 	}
 
 	/** Raw source offset of this WHERE group's closing brace. */
+	@InternalUseOnly
 	public int getGroupEndOffset() {
 		return groupEndOffset;
 	}
 
-	public void setGroupEndOffset(int offset) {
+	void setGroupEndOffset(int offset) {
 		groupEndOffset = offset;
 	}
 

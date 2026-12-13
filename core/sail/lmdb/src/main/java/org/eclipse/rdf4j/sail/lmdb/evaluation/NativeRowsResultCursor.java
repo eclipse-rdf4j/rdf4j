@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -31,6 +32,17 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	private final NativeExecutionPhaseEvent.InputOwner inputPhases;
 	private final NativeResultRow.Schema schema;
 	private final int[] targets;
+	private final NativeLogicalResultTransferPlan.AliasProjection aliasProjection;
+	private final Set<String> observedColumns;
+	private final boolean selectedInput;
+	private final NativeRowDemand demand;
+	private final NativeTupleDistinctPlan distinctPlan;
+	private final LmdbWildcardPredicateBatch.PredicateSet predicateSet;
+	private boolean membershipHandled;
+	private NativeOrderedDistinctTracker distinctFrontier;
+	private AggContext distinctContext;
+	private NativeBoundedDistinct distinctMembership;
+	private NativeResultCursor aliasInput;
 	private RowState row;
 	private RowCursor input;
 	private NativeResultRow repeated;
@@ -38,8 +50,16 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	private boolean initialized, active, closeRequested, cleanupStarted, completed;
 
 	NativeRowsResultCursor(NativeRowsStep step, NativeLmdbQuerySource source, BindingSet base,
-			NativeExecutionContext context, boolean closeContext) {
+			NativeExecutionContext context, boolean closeContext,
+			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns,
+			LmdbWildcardPredicateBatch.PredicateSet predicateSet, boolean selectedInput, NativeRowDemand demand) {
 		this.step = step;
+		this.demand = demand;
+		this.aliasProjection = aliasProjection;
+		this.observedColumns = observedColumns;
+		this.selectedInput = selectedInput;
+		this.distinctPlan = step.distinct ? step.distinctPlan : null;
+		this.predicateSet = predicateSet;
 		this.source = source;
 		this.base = base;
 		this.context = context;
@@ -125,11 +145,36 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 		if (!initialized) {
 			initialized = true;
 			row = new RowState(source, step.layout, base, step.originalExpr, cancellation);
+			row.demand = step.inputDemand(demand);
 			if (!LmdbNativeAggregateCompiler.initializeRow(row, base, source, step.layout)) {
 				return null;
 			}
-			input = step.arg.open(row);
+			if (distinctPlan != null && distinctPlan.strategy != NativeDistinctStrategy.GLOBAL_HASH) {
+				int[] frontierSlots = distinctPlan.strategy == NativeDistinctStrategy.ADJACENT
+						? distinctPlan.keySlots
+						: distinctPlan.partitionSlots;
+				distinctFrontier = new NativeOrderedDistinctTracker(
+						new NativeTupleDistinctPlan(step.arg, NativeDistinctStrategy.ADJACENT, frontierSlots,
+								frontierSlots, new int[0]),
+						row.keyAuthority());
+			}
+			if (aliasProjection == null) {
+				if (predicateSet != null) {
+					input = predicateSet.open(row);
+					membershipHandled = input != null;
+				}
+				if (input == null) {
+					SlotPlan direct = selectedInput ? step.arg
+							: NativeLogicalResultTransferPlan.bindExclusiveInput(step.arg, row);
+					input = (direct == null ? step.arg : direct).open(row);
+				}
+			} else {
+				aliasInput = aliasProjection.open(row, observedColumns);
+			}
 			LmdbNativeExplain.recordExecutionPath(step.originalExpr, "nativePhysicalCells");
+		}
+		if (aliasInput != null) {
+			return aliasInput.next();
 		}
 		for (;;) {
 			cancellation.check();
@@ -140,22 +185,46 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 					return null;
 				}
 				cancellation.check();
-				remainingCopies = input instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
-				if (remainingCopies <= 0L) {
+				long copies = input instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+				if (copies <= 0L) {
 					throw new IllegalStateException("Physical row multiplicity must be positive");
 				}
+				if (distinctPlan != null && !membershipHandled && !acceptDistinct()) {
+					continue;
+				}
+				remainingCopies = distinctPlan == null ? copies : 1L;
 				repeated = project();
 			}
 			if (remainingOffset != 0L) {
 				long skip = Math.min(remainingOffset, remainingCopies);
 				remainingCopies -= skip;
 				remainingOffset -= skip;
+				row.consumedDemandRows(skip);
 				continue;
 			}
 			remainingCopies--;
 			remainingLimit--;
+			row.consumedDemandRow();
 			return repeated;
 		}
+	}
+
+	private boolean acceptDistinct() {
+		if (distinctPlan.strategy == NativeDistinctStrategy.ADJACENT) {
+			return distinctFrontier.add(row.slots);
+		}
+		if (distinctFrontier != null && distinctFrontier.add(row.slots) && distinctMembership != null) {
+			distinctMembership.close();
+			distinctMembership = null;
+		}
+		if (distinctMembership == null) {
+			if (distinctContext == null) {
+				distinctContext = new AggContext(source, step.strictCompare);
+			}
+			distinctMembership = new NativeBoundedDistinct(distinctContext, distinctPlan.residualSlots,
+					cancellation, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+		}
+		return distinctMembership.add(row.slots);
 	}
 
 	private NativeResultRow project() {
@@ -205,7 +274,12 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	}
 
 	private Throwable cleanup(Throwable failure) {
+		failure = KernelRuntime.closeResource(aliasInput, failure);
 		failure = KernelRuntime.closeResource(input, failure);
+		failure = KernelRuntime.closeResource(distinctMembership, failure);
+		if (distinctContext != null) {
+			failure = KernelRuntime.closeResource(distinctContext::close, failure);
+		}
 		if (row != null) {
 			failure = KernelRuntime.closeResource(row::closeDecodedInputs, failure);
 		}

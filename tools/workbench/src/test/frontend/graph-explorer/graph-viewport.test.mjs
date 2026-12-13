@@ -14,7 +14,7 @@ import test from "node:test";
 
 import { clientPointToViewport } from "../../../main/frontend/graph-explorer/graph-viewport.ts";
 import { fitBoxes } from '../../../main/frontend/graph-explorer/graph-geometry.ts';
-import { zoomTransformAt } from '../../../main/frontend/graph-explorer/graph-viewport.ts';
+import { revealBoxesIncrementally, zoomTransformAt } from '../../../main/frontend/graph-explorer/graph-viewport.ts';
 
 test('Fit includes distant nodes even in a graph below 500 nodes', () => {
   const boxes = [{x: -5000, y: -5000, width: 280, height: 46}, {x: 5000, y: 5000, width: 280, height: 46}];
@@ -87,4 +87,13 @@ test("revealing a node on the canvas moves it only as far as it takes to clear t
 test("a node wider than the visible area is centred in it", () => {
   const area = { left: 0, top: 0, right: 300, bottom: 780 };
   assert.deepEqual(revealBox({ x: 900, y: 300, width: 400, height: 46 }, { x: 0, y: 0, k: 1 }, area, 24), { x: 150 - 900, y: 0, k: 1 });
+});
+
+test('revealing new cards does not zoom out past a minimum scale', () => {
+  const current = {x: 0, y: 0, k: 0.21}, anchor = {x: 0, y: 0};
+  const boxes = [{x: -20000, y: 0, width: 280, height: 46}, {x: 20000, y: 0, width: 280, height: 46}];
+  assert.ok(revealBoxesIncrementally(current, anchor, anchor, boxes).k < 0.2, 'without a minimum the view zooms out to show them');
+  assert.equal(revealBoxesIncrementally(current, anchor, anchor, boxes, 0, 0.2).k, 0.2);
+  // A view already below the minimum is not zoomed in.
+  assert.equal(revealBoxesIncrementally({...current, k: 0.1}, anchor, anchor, boxes, 0, 0.2).k, 0.1);
 });

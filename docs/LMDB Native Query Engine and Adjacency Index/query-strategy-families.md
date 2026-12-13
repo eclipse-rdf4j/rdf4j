@@ -61,6 +61,12 @@ Parallel aggregation and parallel IR are separate candidates; one is not an alia
 
 [`LmdbNativeForceableStrategies`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeForceableStrategies.java) is the curated legal force list for row, ORDER BY, and group dispatch. Examples of forceable families include `nestedLoop`, `wcoj`, `packedFtree`, `factorizedRows`, `batch`, `parallelPipelines`, `irKernel`, `irAggregate`, `packedFtreeAggregate`, and `adjacencyAggregate`. It accepts no-force spellings `null`, blank, and `NOT_ACTIVATED`.
 
+The selectable packed F-tree strategies are `packedFtree(serial)` and
+`packedFtree(parallel)` for rows, and `packedFtreeAggregate(serial)` and
+`packedFtreeAggregate(parallel)` for aggregation. Existing requests can still
+use `packedFtree` or `packedFtreeAggregate` to let the engine choose a variant
+within that family.
+
 The execution vocabulary contains more labels than the forceable catalog. `limitZero`, `bareDirect`, `bareExists`, `orderedTopK`, `orderedFullSort`, `typeMatrix`, and group-table representation labels are structural/internal routes rather than candidates at every dispatch point. `hashJoin` and `mergeJoin` are internal batch subdecisions, not independent top-level candidates. `chunkPipeline` remains in the vocabulary and preference order, but no standalone proposal is tagged with it, so it cannot be independently selected or forced. The `factorizedRows` path may still use the chunk pipeline internally for its prefix when eligible. The generic fallback is a root compiler/hosting decision, not an offered row/group candidate.
 
 The configuration and exact tuning properties belong to

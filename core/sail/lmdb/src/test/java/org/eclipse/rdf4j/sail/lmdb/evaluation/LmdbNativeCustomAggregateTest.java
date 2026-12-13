@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -37,12 +38,14 @@ import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -85,6 +88,7 @@ public class LmdbNativeCustomAggregateTest {
 
 	private static final String EX = "http://example.com/";
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final String FAIL_ON_UNKNOWN_FUNCTION_PROPERTY = "org.eclipse.rdf4j.query.failOnUnknownFunction";
 	private static final String PREFIX = "PREFIX ex: <" + EX + ">\n";
 	private static final String NARY_IRI = "http://example.com/aggregate#weightedSum";
 	private static final String NOW_IRI = "http://example.com/aggregate#recordNow";
@@ -380,6 +384,25 @@ public class LmdbNativeCustomAggregateTest {
 		assertThat(rows(query, true))
 				.as("native vs generic rows for:\n%s", query)
 				.containsExactlyInAnyOrderElementsOf(generic);
+	}
+
+	private void assertUnknownFunctionFailure(String query, String expectedMessage) {
+		String previous = System.getProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY);
+		System.setProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY, "true");
+		try {
+			for (boolean nativeEnabled : List.of(false, true)) {
+				assertThatThrownBy(() -> rows(query, nativeEnabled))
+						.as("unknown-function failure with native engine enabled=%s", nativeEnabled)
+						.isInstanceOf(QueryEvaluationException.class)
+						.hasMessageContaining(expectedMessage);
+			}
+		} finally {
+			if (previous == null) {
+				System.clearProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY);
+			} else {
+				System.setProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY, previous);
+			}
+		}
 	}
 
 	@Test
@@ -788,13 +811,83 @@ public class LmdbNativeCustomAggregateTest {
 	}
 
 	@Test
-	public void unknownCustomAggregateStillErrorsLikeGeneric() {
+	public void unknownCustomAggregateIsUnboundLikeGeneric() {
+		// DISTINCT makes the unregistered IRI an aggregate call. It is an expression error for its group, so only
+		// its own result stays unbound.
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertThat(rows(query, false)).containsExactly("{}");
+		assertThat(rows(query, true)).containsExactly("{}");
+
+		String withCount = PREFIX + "SELECT ?g (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) "
+				+ "(COUNT(?v) AS ?n) WHERE { ?s ex:group ?g ; ex:value ?v . } GROUP BY ?g";
+		assertThat(rows(withCount, false)).isNotEmpty()
+				.allSatisfy(row -> assertThat(row).contains("g=", "n=").doesNotContain("x="));
+		assertSameRows(withCount);
+	}
+
+	@Test
+	public void unknownFunctionOverSolutionsIsUnboundLikeGeneric() {
+		// without DISTINCT the unregistered IRI is an ordinary function call, which fails once per solution
 		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(?v) AS ?x) WHERE { "
 				+ "?s ex:value ?v . }";
-		org.assertj.core.api.Assertions.assertThatThrownBy(() -> rows(query, true))
-				.hasMessageContaining("aggregate");
-		org.assertj.core.api.Assertions.assertThatThrownBy(() -> rows(query, false))
-				.hasMessageContaining("aggregate");
+		assertThat(rows(query, false)).hasSizeGreaterThan(1).containsOnly("{}");
+		assertSameRows(query);
+	}
+
+	@Test
+	void failOnUnknownFunctionPropertyFailsForUnregisteredScalarProjection() {
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertUnknownFunctionFailure(query, "Unknown function");
+	}
+
+	@Test
+	void failOnUnknownFunctionPropertyFailsForUnregisteredDistinctAggregate() {
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertUnknownFunctionFailure(query, "Unknown aggregate function");
+	}
+
+	@Test
+	void unregisteredFunctionInLazyExpressionsMatchesGeneric() {
+		String query = PREFIX + """
+				SELECT (COALESCE(<urn:unregistered>(?v), "fallback") AS ?coalesced)
+				       (IF(BOUND(?v), "selected", <urn:unregistered>(?v)) AS ?selected)
+				WHERE { ?s ex:value ?v }
+				""";
+		assertThat(rows(query, false)).isNotEmpty().containsOnly("{coalesced=\"fallback\", selected=\"selected\"}");
+		assertSameRows(query);
+	}
+
+	@Test
+	void unregisteredCallWithDemandedExecutionFailureMatchesGeneric() {
+		var callback = new org.eclipse.rdf4j.query.algebra.evaluation.function.Function() {
+			@Override
+			public String getURI() {
+				return "urn:lmdb:test:unregistered-argument-execution-failure";
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				throw new QueryEvaluationException("registered argument execution failure");
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		registry.add(callback);
+		try {
+			for (String modifier : List.of("", "DISTINCT ")) {
+				String query = PREFIX + "SELECT (COALESCE(<urn:unregistered>(" + modifier
+						+ "COALESCE(<" + callback.getURI() + ">(), 41)), 42) AS ?result) "
+						+ "WHERE { ?s ex:value ?v }";
+				assertThatThrownBy(() -> rows(query, false))
+						.hasStackTraceContaining("registered argument execution failure");
+				assertThatThrownBy(() -> rows(query, true))
+						.hasStackTraceContaining("registered argument execution failure");
+			}
+		} finally {
+			registry.remove(callback);
+		}
 	}
 
 	private static List<BindingSet> evaluate(QueryEvaluationStep step) {

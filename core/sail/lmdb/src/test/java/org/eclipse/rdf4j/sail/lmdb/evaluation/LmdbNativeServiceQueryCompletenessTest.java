@@ -54,6 +54,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Full-module SPARQL/parser/federation integration contracts. No public network is used: real SERVICE algebra calls
@@ -253,6 +254,21 @@ class LmdbNativeServiceQueryCompletenessTest {
 				+ "?s :p ?k . SERVICE :broken { ?k :q ?v } }";
 		for (String route : Arrays.asList(null, "irAggregateInterpreted", "irAggregate")) {
 			assertThrows(QueryEvaluationException.class, () -> evaluate(query, route != null, route));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void zeroLimitPreservesEagerServiceFailure(boolean nativeEnabled) {
+		String endpoint = "urn:query-boundary:unregistered";
+		String service = "SERVICE <" + endpoint + "> { ?s ?p ?o }";
+		for (String query : List.of(
+				"SELECT ?s WHERE { " + service + " } LIMIT 0",
+				"SELECT ?s WHERE { " + service + " } ORDER BY ?s LIMIT 0 OFFSET 3",
+				"SELECT ?s WHERE { VALUES ?driver {} { SELECT ?s WHERE { " + service + " } LIMIT 0 } }")) {
+			var failure = assertThrows(QueryEvaluationException.class, () -> evaluate(query, nativeEnabled, null),
+					query);
+			assertTrue(failure.getMessage().contains("Unknown fixture endpoint: " + endpoint), failure.getMessage());
 		}
 	}
 

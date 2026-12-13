@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 
 /**
@@ -47,6 +48,9 @@ public final class DistinctBindingSetKey implements Serializable {
 
 	@Override
 	public int hashCode() {
+		if (bindings.getClass() == ArrayBindingSet.class) {
+			return ((ArrayBindingSet) bindings).sumBindingHashes();
+		}
 		int hash = 0;
 		for (Binding binding : bindings) {
 			hash += binding.getName().hashCode() ^ binding.getValue().hashCode();

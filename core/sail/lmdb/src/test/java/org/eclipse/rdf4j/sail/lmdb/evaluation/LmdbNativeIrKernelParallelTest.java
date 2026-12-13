@@ -65,7 +65,6 @@ class LmdbNativeIrKernelParallelTest {
 			"rdf4j.lmdb.wcoj.enabled",
 			"rdf4j.lmdb.packedFtree.enabled",
 			"rdf4j.lmdb.kernelInterpreter.enabled",
-			"rdf4j.lmdb.kernelInterpreter.warmup",
 			"rdf4j.lmdb.adaptiveFilterPlacement.enabled",
 			"rdf4j.lmdb.nativeHashJoin.minRows",
 			LmdbNativeKernelLowering.HASH_JOIN_PROPERTY,
@@ -246,7 +245,6 @@ class LmdbNativeIrKernelParallelTest {
 		// LmdbNativeHashJoinBatchTest. This class asserts the resumable two-pattern row kernel's parallel rung.
 		System.setProperty(LmdbNativeKernelLowering.HASH_JOIN_PROPERTY, "false");
 		System.setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "true");
-		System.setProperty("rdf4j.lmdb.kernelInterpreter.warmup", "true");
 		System.setProperty("rdf4j.lmdb.adaptiveFilterPlacement.enabled", "false");
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "true");
 		System.setProperty("rdf4j.lmdb.parallel.threads", "4");

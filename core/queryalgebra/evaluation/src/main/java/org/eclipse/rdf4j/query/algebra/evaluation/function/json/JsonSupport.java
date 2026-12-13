@@ -107,7 +107,7 @@ public final class JsonSupport {
 		}
 	}
 
-	public static Object parseCached(String json) {
+	private static Object parseCached(String json) {
 		if (json.length() > PARSE_CACHE_MAX_LABEL_LENGTH) {
 			return parse(json);
 		}
@@ -400,14 +400,14 @@ public final class JsonSupport {
 
 	// ------------------------------------------------------------------ writing
 
-	public static String write(Object json) {
+	static String write(Object json) {
 		StringBuilder sb = new StringBuilder(64);
 		write(json, sb);
 		return sb.toString();
 	}
 
 	@SuppressWarnings("unchecked")
-	public static void write(Object json, StringBuilder sb) {
+	private static void write(Object json, StringBuilder sb) {
 		if (json == null || json == NULL) {
 			sb.append("null");
 		} else if (json instanceof String string) {
@@ -455,7 +455,7 @@ public final class JsonSupport {
 		}
 	}
 
-	public static void writeString(String s, StringBuilder sb) {
+	private static void writeString(String s, StringBuilder sb) {
 		sb.append('"');
 		int start = 0;
 		int length = s.length();
@@ -668,7 +668,7 @@ public final class JsonSupport {
 	}
 
 	@SuppressWarnings("unchecked")
-	public static Object deepCopy(Object json) {
+	static Object deepCopy(Object json) {
 		if (json instanceof Map) {
 			Map<String, Object> copy = new LinkedHashMap<>();
 			for (Map.Entry<String, Object> entry : ((Map<String, Object>) json).entrySet()) {
@@ -687,7 +687,7 @@ public final class JsonSupport {
 		return json;
 	}
 
-	public static boolean isScalar(Object json) {
+	static boolean isScalar(Object json) {
 		return !(json instanceof Map) && !(json instanceof List);
 	}
 
@@ -784,7 +784,7 @@ public final class JsonSupport {
 	}
 
 	/** The xsd datatype IRI used for a JSON number mapped back to RDF; exposed for tests. */
-	public static IRI numberDatatype(Object json) {
+	private static IRI numberDatatype(Object json) {
 		if (json instanceof BigInteger) {
 			return XSD.INTEGER;
 		}

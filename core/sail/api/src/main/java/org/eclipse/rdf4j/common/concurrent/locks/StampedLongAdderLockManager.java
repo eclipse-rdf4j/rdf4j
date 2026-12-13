@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.StampedLock;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * A lightweight read/write lock manager that avoids allocating per-lock objects. Readers are tracked using two
  * {@link LongAdder LongAdders} while writers rely on a {@link StampedLock}. The read-lock method returns a constant
@@ -101,6 +103,7 @@ public class StampedLongAdderLockManager {
 	 * @return {@link #READ_LOCK_STAMP} when acquired, or {@code 0} when the timeout expires
 	 * @throws InterruptedException if interrupted while waiting for an active writer
 	 */
+	@InternalUseOnly
 	public long tryReadLock(long timeout, TimeUnit unit) throws InterruptedException {
 		Objects.requireNonNull(unit, "unit");
 		long stamp = tryReadLock();

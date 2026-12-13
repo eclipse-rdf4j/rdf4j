@@ -44,8 +44,8 @@ export function strongestLinks(weights: ReadonlyMap<string, number>, perCluster:
  * All real nodes/edges survive. Within large neighborhoods use topology-ordered
  * compact rows; only their quotient graph enters the rectangle-aware solver.
  */
-export function computeMultilevelLayout(graph: Graph, options: LayoutOptions = {}) {
-  const {topology, partition} = layoutCommunities(graph);
+export function computeMultilevelLayout(graph: Graph, options: LayoutOptions = {}, organize = false) {
+  const {topology, partition} = layoutCommunities(graph, organize);
   const visited = new Uint8Array(graph.nodes.length), owner = new Uint32Array(graph.nodes.length);
   const clusters: number[][] = [];
   for (let seed = 0; seed < graph.nodes.length; seed++) {

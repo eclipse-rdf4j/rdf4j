@@ -195,6 +195,16 @@ Base Sail implementations are responsible for persistence of data and handling o
 Base Sails commonly take the following parameter:
 
 - `config:sail.defaultQueryEvaluationMode` (string). Specifies the default query evaluation mode used for SPARQL queries on this store. Expected values are `STRICT` or `STANDARD`. 
+- `config:sail.langTagCase` (string, default `PRESERVE`). Selects the spelling returned by SPARQL `LANG`.
+  With `PRESERVE`, `LANG("bonjour"@fr-CA)` returns `"fr-CA"`, matching the literal's tag spelling. With
+  `LOWERCASE`, it returns `"fr-ca"`. With `BCP47`, `LANG("中文"@zh-hans)` returns `"zh-Hans"`. Configure the
+  base Sail before initializing the repository. Java applications can use
+  `BaseSailConfig.setLangTagCase(QueryExecutionPolicy.LangTagCase.LOWERCASE)` or choose `PRESERVE` or `BCP47`.
+  For a stored binding, `PRESERVE` returns the spelling delivered by the store. Newer LMDB formats store language
+  tags in lowercase, so those bindings return lowercase tags; changing this query setting does not migrate stored data.
+  To override the setting for every repository in a JVM, start it with the system property
+  `-Dorg.eclipse.rdf4j.query.langTagCase=BCP47`, `LOWERCASE`, or `PRESERVE`. The property takes precedence over
+  each repository's `config:sail.langTagCase`.
 - `config:sail.experimentalQueryOptimizations` (boolean, default `false`). Enables optional query planning, learned
   estimates, additional shared ordered access, seek hints, eager indexed replay and extra calendar exact-term ordering
   ties. Existing backend ordering and explicitly enabled native-engine physical operators remain available. Correctness
@@ -214,6 +224,11 @@ For example, add the option to the base Sail configuration node:
 Java applications can call `store.setExperimentalQueryOptimizations(true)` before initializing a MemoryStore,
 NativeStore, ElasticsearchStore or LMDB store. The corresponding `BaseSailConfig` setting also applies when a repository
 manager creates the store. Custom evaluation strategies must support the experimental policy explicitly to accept it.
+
+Set `-Dorg.eclipse.rdf4j.query.failOnUnknownFunction=true` on the JVM to restore legacy handling of unregistered
+SPARQL functions. Direct projections with an unregistered scalar function can fail during preparation, and an
+unregistered aggregate can fail when the group initializes. Context-specific recovery, such as `COALESCE`,
+still applies. The property defaults to `false`, which treats unregistered calls as SPARQL expression errors.
 
 #### Memory Store
 

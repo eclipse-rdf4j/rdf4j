@@ -144,7 +144,7 @@ public final class OriginalPathDescriptor {
 				: null;
 	}
 
-	public Syntax syntax() {
+	Syntax syntax() {
 		return syntax;
 	}
 

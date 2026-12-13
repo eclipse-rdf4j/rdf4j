@@ -15,10 +15,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,6 +54,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep.ReplayValueCapturer;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ProjectionQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.Test;
@@ -72,6 +81,273 @@ class IndexedOptionalReplayTest {
 		assertEquals(Set.of("root", "child", "selected"), projected.getBindingNames());
 		assertEquals(0, fixture.destination.ownershipChecks, "projection should accept the slot's same-snapshot proof");
 		assertEquals(0, fixture.destination.captures);
+	}
+
+	@Test
+	void completeWideCertificateReadsTheLiveOwnerOnce() {
+		String[] slots = IntStream.range(0, Long.SIZE).mapToObj(i -> "column" + i).toArray(String[]::new);
+		var owner = new TokenReadingCapturer();
+		var context = captureInSlots(owner, slots);
+		var layout = context.indexedBindingLayout();
+		var row = (ArrayBindingSet) context.createBindingSet();
+		var first = VF.createIRI("urn:first");
+		var last = VF.createIRI("urn:last");
+		assertTrue(layout.setOwned(row, 0, first, owner.token));
+		assertTrue(layout.setOwned(row, 63, last, owner.token));
+		row.getDirectSetBinding("column5").accept(null, row);
+		row.setBinding("column62", VF.createIRI("urn:discard"));
+		var projection = layout.prepareOwnedIdentityProjection(new int[] { 0, 5, 23, 63 });
+
+		assertSame(row, projection.apply(row));
+		assertEquals(1, owner.tokenReads);
+		assertEquals(0, owner.checkedValues);
+		assertEquals(Set.of("column0", "column63"), row.getBindingNames());
+		assertEquals(2, row.size());
+		assertSame(first, row.getValue("column0"));
+		assertSame(last, row.getValue("column63"));
+		assertFalse(row.hasBinding("column5"));
+		assertFalse(row.hasBinding("column23"));
+		assertFalse(row.hasBinding("column62"));
+		var snapshots = new ArrayBindingSet.ResultSnapshotLayout(row);
+		snapshots.snapshot(row);
+		var normalized = snapshots.snapshotValues();
+		snapshots.snapshot(row);
+		assertSame(normalized, snapshots.snapshotValues(), "explicitly unbound slots should already be normalized");
+	}
+
+	@Test
+	void completeCertificateKeepsSharedValuesUntilAWriteIsNeeded() {
+		var owner = new TokenReadingCapturer();
+		var context = captureInSlots(owner, "first", "second", "unbound");
+		var layout = context.indexedBindingLayout();
+		var row = (ArrayBindingSet) context.createBindingSet();
+		var first = VF.createIRI("urn:first");
+		var second = VF.createIRI("urn:second");
+		assertTrue(layout.setOwned(row, 0, first, owner.token));
+		assertTrue(layout.setOwned(row, 1, second, owner.token));
+		var snapshots = new ArrayBindingSet.ResultSnapshotLayout(row);
+		var published = snapshots.snapshot(row);
+		var sharedValues = snapshots.snapshotValues();
+
+		assertSame(row, layout.prepareOwnedIdentityProjection(new int[] { 0, 1 }).apply(row));
+		snapshots.snapshot(row);
+		assertSame(sharedValues, snapshots.snapshotValues(), "projection should not copy unchanged values");
+		row.setBinding("first", VF.createIRI("urn:later"));
+		assertSame(first, published.getValue("first"));
+		assertSame(second, published.getValue("second"));
+	}
+
+	@Test
+	void completeCertificateStillDetachesSharedRowsWhenDiscardingBindings() {
+		var owner = new TokenReadingCapturer();
+		var context = captureInSlots(owner, "keep", "drop");
+		var layout = context.indexedBindingLayout();
+		var row = (ArrayBindingSet) context.createBindingSet();
+		var keep = VF.createIRI("urn:keep");
+		var drop = VF.createIRI("urn:drop");
+		assertTrue(layout.setOwned(row, 0, keep, owner.token));
+		row.setBinding("drop", drop);
+		var snapshots = new ArrayBindingSet.ResultSnapshotLayout(row);
+		var published = snapshots.snapshot(row);
+		var sharedValues = snapshots.snapshotValues();
+
+		assertSame(row, layout.prepareOwnedIdentityProjection(new int[] { 0 }).apply(row));
+		snapshots.snapshot(row);
+		assertNotSame(sharedValues, snapshots.snapshotValues());
+		assertSame(drop, published.getValue("drop"));
+		assertSame(keep, row.getValue("keep"));
+		assertFalse(row.hasBinding("drop"));
+	}
+
+	@Test
+	void projectionDoesNotHoistAChangingLegacyOwnerSupplier() {
+		var context = new ArrayBindingBasedQueryEvaluationContext(new QueryEvaluationContext.Minimal((Dataset) null),
+				new String[] { "first", "second" }, null);
+		Object certificate = new Object();
+		var reads = new AtomicInteger();
+		var replacement = VF.createIRI("urn:replacement");
+		var layout = context.indexedBindingLayout()
+				.withCapture(ignored -> replacement, () -> reads.incrementAndGet() == 1 ? certificate : null);
+		var row = (ArrayBindingSet) context.createBindingSet();
+		var first = VF.createIRI("urn:first");
+		assertTrue(layout.setOwned(row, 0, first, certificate));
+		assertTrue(layout.setOwned(row, 1, VF.createIRI("urn:second"), certificate));
+
+		assertSame(row, layout.prepareOwnedIdentityProjection(new int[] { 0, 1 }).apply(row));
+		assertEquals(2, reads.get());
+		assertSame(first, row.getValue("first"));
+		assertSame(replacement, row.getValue("second"));
+	}
+
+	private static ValueCapturingQueryEvaluationContext captureInSlots(OwnedValueCapturer owner, String... names) {
+		var context = new ArrayBindingBasedQueryEvaluationContext(new QueryEvaluationContext.Minimal((Dataset) null),
+				names, null);
+		return new ValueCapturingQueryEvaluationContext(context, owner);
+	}
+
+	private static final class TokenReadingCapturer implements OwnedValueCapturer {
+		private final Object token = new Object();
+		private int tokenReads;
+		private int checkedValues;
+
+		@Override
+		public Object replayOwnershipToken() {
+			tokenReads++;
+			return token;
+		}
+
+		@Override
+		public boolean owns(Value value) {
+			checkedValues++;
+			return true;
+		}
+
+		@Override
+		public Value apply(Value value) {
+			return value;
+		}
+	}
+
+	@Test
+	void terminalIdentityProjectionReusesOnlyFreshMemoRows() {
+		var fixture = new ReplayFixture();
+		var consumed = new ArrayList<BindingSet>();
+		var source = spy(fixture.evaluateOptional());
+		doAnswer(invocation -> {
+			BindingSet row = (BindingSet) invocation.callRealMethod();
+			consumed.add(row);
+			return row;
+		}).when(source).next();
+		Projection projection = new Projection(new SingletonSet(),
+				new ProjectionElemList(new ProjectionElem("root"), new ProjectionElem("child"),
+						new ProjectionElem("value")));
+		var step = new ProjectionQueryEvaluationStep(projection, ignored -> source, fixture.context);
+
+		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			BindingSet first = rows.next();
+			BindingSet replayed = rows.next();
+			assertFalse(rows.hasNext());
+			assertEquals(1, fixture.rightEvaluations.get());
+			assertNotSame(consumed.get(0), first, "the captured miss must use ordinary projection");
+			assertTrue(consumed.get(0).hasBinding("key"));
+			assertEquals(Set.of("root", "child", "value"), replayed.getBindingNames());
+			assertSame(fixture.firstRoot, first.getValue("root"));
+			assertSame(fixture.secondRoot, replayed.getValue("root"));
+			assertSame(fixture.captured, replayed.getValue("value"));
+			assertSame(consumed.get(1), replayed, "projection should reuse the fresh memo replay row");
+		}
+	}
+
+	@Test
+	void terminalReplayProjectionKeepsCaptureOnNext() {
+		var fixture = new ReplayFixture();
+		var evaluation = fixture.projectOptional(new ProjectionElem("root"), new ProjectionElem("value"));
+		try (var rows = evaluation.rows()) {
+			rows.next();
+			var failure = new IllegalStateException("projection failed");
+			fixture.destination.onOwnershipCheck = value -> {
+				throw failure;
+			};
+			assertTrue(rows.hasNext());
+			assertTrue(rows.hasNext());
+			assertSame(failure, assertThrows(IllegalStateException.class, rows::next));
+			assertEquals(1, fixture.rightEvaluations.get());
+		}
+	}
+
+	@Test
+	void terminalReplayProjectionRechecksOwnerAfterCaptureCallback() {
+		var fixture = new ReplayFixture();
+		var evaluation = fixture.projectOptional(new ProjectionElem("root"), new ProjectionElem("value"));
+		try (var rows = evaluation.rows()) {
+			rows.next();
+			assertTrue(rows.hasNext());
+			fixture.destination.onOwnershipCheck = value -> {
+				if (value == fixture.secondRoot) {
+					fixture.destination.token = null;
+				}
+			};
+			BindingSet replayed = rows.next();
+			assertSame(evaluation.inputs().get(1), replayed);
+			assertEquals(fixture.captured, replayed.getValue("value"));
+			assertNotSame(fixture.captured, replayed.getValue("value"));
+		}
+	}
+
+	@Test
+	void terminalAliasProjectsWithoutChangingTheReplayRow() {
+		var fixture = new ReplayFixture();
+		var evaluation = fixture.projectOptional(new ProjectionElem("root"), new ProjectionElem("value", "selected"));
+		try (var rows = evaluation.rows()) {
+			rows.next();
+			BindingSet replayed = rows.next();
+			assertNotSame(evaluation.inputs().get(1), replayed);
+			assertEquals(Set.of("root", "key", "child", "value"), evaluation.inputs().get(1).getBindingNames());
+			assertEquals(Set.of("root", "selected"), replayed.getBindingNames());
+			assertSame(fixture.captured, replayed.getValue("selected"));
+		}
+	}
+
+	@Test
+	void memoizedMissCannotTransferTheLeftRow() {
+		var fixture = new ReplayFixture();
+		fixture.emptyRight = true;
+		var evaluation = fixture.projectOptional(new ProjectionElem("root"), new ProjectionElem("value"));
+		try (var rows = evaluation.rows()) {
+			for (int i = 0; i < 2; i++) {
+				BindingSet projected = rows.next();
+				BindingSet leftInput = evaluation.inputs().get(i);
+				assertNotSame(leftInput, projected);
+				assertTrue(leftInput.hasBinding("key"));
+				assertEquals(Set.of("root"), projected.getBindingNames());
+			}
+			assertFalse(rows.hasNext());
+			assertEquals(1, fixture.rightEvaluations.get());
+		}
+	}
+
+	@Test
+	void graphFrameRetainsOrdinaryProjection() {
+		var fixture = new ReplayFixture();
+		fixture.withGraphFrame = true;
+		var evaluation = fixture.projectOptional(new ProjectionElem("root"), new ProjectionElem("value"));
+		try (var rows = evaluation.rows()) {
+			rows.next();
+			BindingSet projected = rows.next();
+			BindingSet scopedInput = evaluation.inputs().get(1);
+			assertNotSame(scopedInput, projected);
+			assertTrue(GraphFrameBindings.isSupplied(scopedInput, "key"));
+			assertSame(GraphFrameBindings.EMPTY, GraphFrameBindings.from(projected));
+			assertEquals(Set.of("root", "value"), projected.getBindingNames());
+			assertEquals(2, fixture.rightEvaluations.get());
+		}
+	}
+
+	@Test
+	void wideProjectedFanoutRowsSurviveFurtherPullsAndDistinctSerialization() throws Exception {
+		var fixture = new ReplayFixture(true);
+		fixture.rightRowsPerKey = 2;
+		var evaluation = fixture.projectOptional(new ProjectionElem("root"), new ProjectionElem("value"));
+		try (var rows = evaluation.rows()) {
+			rows.next();
+			rows.next();
+			BindingSet held = rows.next();
+			assertSame(evaluation.inputs().get(2), held);
+			assertEquals(Set.of("root", "value"), held.getBindingNames());
+			var serialized = new ByteArrayOutputStream();
+			try (var output = new ObjectOutputStream(serialized)) {
+				output.writeObject(new DistinctBindingSetKey(held));
+			}
+			BindingSet following = rows.next();
+			assertNotSame(held, following);
+			assertEquals(held, following);
+			assertFalse(rows.hasNext());
+			try (var input = new ObjectInputStream(new ByteArrayInputStream(serialized.toByteArray()))) {
+				var restored = (DistinctBindingSetKey) input.readObject();
+				assertEquals(held, restored.bindings());
+				assertEquals(Set.of("root", "value"), restored.bindings().getBindingNames());
+			}
+		}
 	}
 
 	@Test
@@ -177,10 +453,39 @@ class IndexedOptionalReplayTest {
 		private final Value rawChild = VF.createIRI("urn:child");
 		private final Value capturedChild = VF.createIRI("urn:child");
 		private final RecordingCapturer destination = new RecordingCapturer();
-		private final ArrayBindingBasedQueryEvaluationContext layout = new ArrayBindingBasedQueryEvaluationContext(
-				new QueryEvaluationContext.Minimal((Dataset) null),
-				new String[] { "root", "key", "child", "value", "selected" }, null);
-		private final QueryEvaluationContext context = new ValueCapturingQueryEvaluationContext(layout, destination);
+		private final ArrayBindingBasedQueryEvaluationContext layout;
+		private final QueryEvaluationContext context;
+		private final boolean wide;
+		private boolean emptyRight;
+		private boolean withGraphFrame;
+
+		ReplayFixture() {
+			this(false);
+		}
+
+		ReplayFixture(boolean wide) {
+			this.wide = wide;
+			var names = new ArrayList<>(List.of("root", "key", "child", "value", "selected"));
+			if (wide) {
+				IntStream.range(0, Long.SIZE).forEach(i -> names.add("extra" + i));
+			}
+			layout = new ArrayBindingBasedQueryEvaluationContext(new QueryEvaluationContext.Minimal((Dataset) null),
+					names.toArray(String[]::new), null);
+			context = new ValueCapturingQueryEvaluationContext(layout, destination);
+		}
+
+		private ProjectedRows projectOptional(ProjectionElem... elements) {
+			var consumed = new ArrayList<BindingSet>();
+			var source = spy(evaluateOptional());
+			doAnswer(invocation -> {
+				BindingSet row = (BindingSet) invocation.callRealMethod();
+				consumed.add(row);
+				return row;
+			}).when(source).next();
+			var projection = new Projection(new SingletonSet(), new ProjectionElemList(elements));
+			var step = new ProjectionQueryEvaluationStep(projection, ignored -> source, context);
+			return new ProjectedRows(step.evaluate(EmptyBindingSet.getInstance()), consumed);
+		}
 
 		private ArrayBindingSet replaySecondRow() {
 			try (var rows = evaluateOptional()) {
@@ -202,6 +507,9 @@ class IndexedOptionalReplayTest {
 			QueryEvaluationStep readLeft = ignored -> iterate(leftRow(firstRoot), leftRow(secondRoot));
 			QueryEvaluationStep readRight = incoming -> {
 				rightEvaluations.incrementAndGet();
+				if (emptyRight) {
+					return QueryEvaluationStep.EMPTY_ITERATION;
+				}
 				ArrayBindingSet row = layout.createBindingSet(incoming);
 				row.setBinding("child", rawChild);
 				row.setBinding("value", raw);
@@ -239,6 +547,12 @@ class IndexedOptionalReplayTest {
 			ArrayBindingSet row = layout.createBindingSet();
 			row.setBinding("root", root);
 			row.setBinding("key", key);
+			if (wide) {
+				row.setBinding("extra63", key);
+			}
+			if (withGraphFrame) {
+				GraphFrameBindings.supply(row, "key", key);
+			}
 			return row;
 		}
 
@@ -286,6 +600,9 @@ class IndexedOptionalReplayTest {
 				return VF.createLiteral(value.stringValue());
 			}
 		}
+	}
+
+	private record ProjectedRows(CloseableIteration<BindingSet> rows, List<BindingSet> inputs) {
 	}
 
 	private static CloseableIteration<BindingSet> iterate(BindingSet... rows) {

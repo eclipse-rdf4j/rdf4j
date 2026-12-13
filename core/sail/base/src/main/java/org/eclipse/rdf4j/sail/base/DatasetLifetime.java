@@ -103,7 +103,7 @@ final class DatasetLifetime {
 		CloseableIteration<? extends T> cursor = null;
 		try {
 			cursor = operation.get();
-			if (!(cursor instanceof EmptyIteration)) {
+			if (cursor != null && !(cursor instanceof EmptyIteration)) {
 				return new RetainedCursor<>(cursor);
 			}
 		} catch (RuntimeException | Error failure) {
@@ -119,8 +119,7 @@ final class DatasetLifetime {
 			release(failure);
 			throw failure;
 		}
-		// A resource-free empty cursor holds nothing of the dataset: release the admission now and keep the
-		// EmptyIteration visible so unions can elide it. A disposal failure here propagates as-is.
+		// A declined operation or a resource-free empty cursor needs no lease.
 		release();
 		return cursor;
 	}

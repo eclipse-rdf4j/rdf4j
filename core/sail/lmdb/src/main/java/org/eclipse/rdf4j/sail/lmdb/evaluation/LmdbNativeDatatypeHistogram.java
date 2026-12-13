@@ -40,13 +40,14 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancel
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
- * Physical plan for the literal datatype histogram shape — {@code GROUP BY DATATYPE(?o)} with {@code COUNT(*)} under a
- * {@code FILTER(isLiteral(?o))} over one statement pattern: the scan runs as prefix runs on the value position, so the
- * datatype is resolved once per DISTINCT value id (not once per row) and each run contributes its row count to the
- * histogram bucket. Value ids embed the value type: non-literals are dismissed with one bit test, inlined literals map
- * to their datatype through a tiny per-type-code cache (one representative value resolved per code), and only
- * non-inlined literal references pay a dictionary lookup — once per distinct literal. Large scans run partitioned on
- * the shared pool with run-aligned boundaries and per-worker histograms merged at the end.
+ * Physical plan for the literal datatype histogram shape — {@code GROUP BY DATATYPE(?o)} with {@code COUNT(*)} or
+ * {@code COUNT(DISTINCT ?o)} under a {@code FILTER(isLiteral(?o))} over one statement pattern: the scan runs as prefix
+ * runs on the value position, so the datatype is resolved once per DISTINCT value id (not once per row) and each run
+ * contributes its row count, or one distinct object, to the histogram bucket. Value ids embed the value type:
+ * non-literals are dismissed with one bit test, inlined literals map to their datatype through a tiny per-type-code
+ * cache (one representative value resolved per code), and only non-inlined literal references pay a dictionary lookup —
+ * once per distinct literal. Large scans run partitioned on the shared pool with run-aligned boundaries and per-worker
+ * histograms merged at the end.
  */
 @Experimental
 final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
@@ -90,6 +91,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 	private final int positionMask;
 	private final String keyName;
 	private final String countName;
+	private final boolean distinctObjects;
 	private final LmdbNativeEvaluationStrategy strategy;
 	private final NativeValuePositionAnalysis valuePositions;
 	private final TupleExpr originalExpr;
@@ -99,6 +101,13 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 	LmdbNativeDatatypeHistogram(NativeLmdbQuerySource source, LmdbPrefixRunPlan plan, long subj, long pred, long obj,
 			int valueField, int positionMask, String keyName, String countName, LmdbNativeEvaluationStrategy strategy,
 			TupleExpr originalExpr, QueryEvaluationContext context) {
+		this(source, plan, subj, pred, obj, valueField, positionMask, keyName, countName, false, strategy, originalExpr,
+				context);
+	}
+
+	LmdbNativeDatatypeHistogram(NativeLmdbQuerySource source, LmdbPrefixRunPlan plan, long subj, long pred, long obj,
+			int valueField, int positionMask, String keyName, String countName, boolean distinctObjects,
+			LmdbNativeEvaluationStrategy strategy, TupleExpr originalExpr, QueryEvaluationContext context) {
 		this.source = source;
 		this.plan = plan;
 		this.subj = subj;
@@ -108,6 +117,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 		this.positionMask = positionMask;
 		this.keyName = keyName;
 		this.countName = countName;
+		this.distinctObjects = distinctObjects;
 		this.strategy = strategy;
 		this.valuePositions = strategy.valuePositionSnapshot();
 		this.originalExpr = originalExpr;
@@ -125,6 +135,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 		positionMask = original.positionMask;
 		keyName = original.keyName;
 		countName = original.countName;
+		distinctObjects = original.distinctObjects;
 		strategy = original.strategy;
 		valuePositions = original.valuePositions;
 		originalExpr = original.originalExpr;
@@ -238,7 +249,9 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 		try {
 			try (NativeLmdbQuerySource.NativeProbe probe = source
 					.newProbe(NativeLmdbQuerySource.captureCursorCancellation(cancellation))) {
-				NativeLmdbQuerySource.DatatypeSummary summary = probe.nodeDomainDatatypeSummary(false, uniform -> {
+				NativeStructuralCounts summaryHistogram = new NativeStructuralCounts(source, cancellation, 1, false);
+				acquired = summaryHistogram;
+				try (NativeLmdbQuerySource.DatatypeSummary summary = probe.nodeDomainDatatypeSummary(false, uniform -> {
 					cancellation.check();
 					BULK_LITERAL_HEADER_BATCHES.incrementAndGet();
 					if (telemetry != null) {
@@ -247,31 +260,41 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 					if (uniform) {
 						UNIFORM_LITERAL_DATATYPE_BATCHES.incrementAndGet();
 					}
-				});
-				if (summary != null) {
-					NativeStructuralCounts histogram = new NativeStructuralCounts(source, cancellation, 1, false);
-					acquired = histogram;
-					DatatypeResolver resolver = new DatatypeResolver(source, telemetry, cancellation, histogram);
-					NativeLmdbQuerySource.DatatypeSummary.GroupCursor groups = summary.cursor();
-					while (groups.next()) {
-						cancellation.check();
-						if (telemetry != null) {
-							telemetry.rootMetadataRead();
+				}, summaryHistogram.ledger())) {
+					if (summary != null) {
+						DatatypeResolver resolver = new DatatypeResolver(source, telemetry, cancellation,
+								summaryHistogram);
+						NativeLmdbQuerySource.DatatypeSummary.GroupCursor groups = summary.cursor();
+						boolean exactCounts = true;
+						while (groups.next()) {
+							cancellation.check();
+							long count = distinctObjects ? groups.distinctObjectCount() : groups.quadMultiplicity();
+							if (count < 0L) {
+								exactCounts = false;
+								break;
+							}
+							if (telemetry != null) {
+								telemetry.rootMetadataRead();
+							}
+							IRI datatype = groups.referenced()
+									? resolver.referencedDatatype(groups.representativeId(), groups.datatypeId())
+									: resolver.datatypeOf(groups.representativeId());
+							if (datatype != null) {
+								addMultiplicity(summaryHistogram, datatype, count);
+							}
 						}
-						IRI datatype = groups.referenced()
-								? resolver.referencedDatatype(groups.representativeId(), groups.datatypeId())
-								: resolver.datatypeOf(groups.representativeId());
-						if (datatype != null) {
-							addMultiplicity(histogram, datatype, groups.quadMultiplicity());
+						if (exactCounts) {
+							ADJACENCY_DATATYPE_SUMMARY_RUNS.incrementAndGet();
+							ADJACENCY_DOMAIN_RUNS.incrementAndGet();
+							if (telemetry != null) {
+								telemetry.source("DATATYPE_SUMMARY");
+							}
+							return summaryHistogram;
 						}
 					}
-					ADJACENCY_DATATYPE_SUMMARY_RUNS.incrementAndGet();
-					ADJACENCY_DOMAIN_RUNS.incrementAndGet();
-					if (telemetry != null) {
-						telemetry.source("DATATYPE_SUMMARY");
-					}
-					return histogram;
 				}
+				summaryHistogram.close();
+				acquired = null;
 				NativeLmdbQuerySource.NodeDomainSynopsis synopsis = probe.nodeDomainSynopsis(false);
 				if (synopsis != null) {
 					NativeStructuralCounts histogram = new NativeStructuralCounts(source, cancellation, 1, false);
@@ -286,7 +309,8 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 							telemetry.rootMetadataRead();
 							telemetry.rootsVisited(1L);
 						}
-						collectRoot(resolver, literalHeaders, histogram, roots.rootId(), roots.quadMultiplicity());
+						collectRoot(resolver, literalHeaders, histogram, roots.rootId(),
+								distinctObjects ? 1L : roots.quadMultiplicity());
 					}
 					literalHeaders.flush(resolver, histogram);
 					ADJACENCY_DOMAIN_RUNS.incrementAndGet();
@@ -296,7 +320,8 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 					return histogram;
 				}
 			}
-			return tryAdjacencyPlaneHistogram(telemetry, cancellation);
+			// A literal may be rooted in several predicate planes. Only global roots prove DISTINCT here.
+			return distinctObjects ? null : tryAdjacencyPlaneHistogram(telemetry, cancellation);
 		} catch (IOException e) {
 			throw new QueryEvaluationException(KernelRuntime.closeResource(acquired, e));
 		} catch (RuntimeException | Error failure) {
@@ -634,7 +659,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 		while (cursor.next()) {
 			resolver.cancellation.poll(tick++);
 			long valueId = cursor.prefixValue(valueField);
-			long multiplicity = cursor.runRowCount();
+			long multiplicity = distinctObjects ? 1L : cursor.runRowCount();
 			if (resolver.telemetry != null) {
 				resolver.telemetry.rootIdDecoded();
 				resolver.telemetry.rootMetadataRead();

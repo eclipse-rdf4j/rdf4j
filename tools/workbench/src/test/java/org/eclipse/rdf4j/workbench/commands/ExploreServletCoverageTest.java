@@ -23,6 +23,8 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.repository.Repository;
@@ -126,6 +128,32 @@ class ExploreServletCoverageTest {
 		servlet.service(count, total);
 		assertThat(total.getContentAsString()).contains("\"explore-count\":\"1\"");
 		assertThat(queries).hasValue(2);
+	}
+
+	@Test
+	void visibilityReportsOptionalSectionsUsingTheSameGraphAndSelfMatchRules() throws Exception {
+		var factory = store.getValueFactory();
+		var resource = factory.createIRI("urn:test:resource");
+		try (RepositoryConnection connection = store.getConnection()) {
+			connection.add(resource, RDF.TYPE, factory.createIRI("urn:test:type"),
+					factory.createIRI("urn:test:named"));
+			connection.add(resource, RDFS.SUBCLASSOF, resource);
+			connection.add(factory.createIRI("urn:test:property"), RDFS.DOMAIN, resource);
+		}
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/explore");
+		request.addHeader("Accept", "application/json");
+		request.addParameter("resource", "<urn:test:resource>");
+		request.addParameter("section", "visibility");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		servlet.service(request, response);
+
+		assertThat(response.getStatus()).isEqualTo(200);
+		assertThat(response.getContentType()).startsWith("application/json");
+		assertThat(response.getContentAsString()).contains("\"types\":true", "\"properties\":true",
+				"\"superClasses\":false", "\"subClasses\":false", "\"range\":false")
+				.doesNotContain("\"outgoing\"", "\"incoming\"", "\"predicate\"", "\"graph\"");
+		assertThat(queries).hasValue(0);
 	}
 
 	@Test

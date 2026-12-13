@@ -139,3 +139,21 @@ test("an immediate replacement request survives cancellation of the previous act
   assert.equal(calls, 2);
   loader.dispose();
 });
+
+test("a topology change cancels a whole metadata round with one signal listener per loader", async () => {
+  const controller = new AbortController();
+  const {signal} = controller;
+  let registered = 0;
+  const add = signal.addEventListener.bind(signal);
+  signal.addEventListener = (...args) => { registered++; add(...args); };
+  const loader = new AdaptiveBatchLoader(async keys => ({values: new Map(keys.map(key => [key, key]))}),
+    {windowMs: 0});
+  const waiting = Array.from({length: 128}, (_, i) => loader.load(String(i), signal));
+  const shared = loader.load('42');
+  const cancelled = Promise.allSettled(waiting);
+  controller.abort();
+  assert.ok((await cancelled).every(item => item.status === 'rejected' && item.reason.name === 'AbortError'));
+  assert.equal(await shared, '42');
+  assert.equal(registered, 1);
+  loader.dispose();
+});

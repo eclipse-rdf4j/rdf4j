@@ -83,6 +83,20 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 	@InternalUseOnly
 	public ProjectionIterator(Projection projection, CloseableIteration<BindingSet> iter,
 			BindingSet parentBindings, QueryEvaluationContext context, boolean ownsIdentityRows) {
+		this(projection, iter, parentBindings, context, ownsIdentityRows, null);
+	}
+
+	/** The compiled projection is the immediate consumer of its input. */
+	@InternalUseOnly
+	public static ProjectionIterator forPrepared(Projection projection, CloseableIteration<BindingSet> iter,
+			BindingSet parentBindings, QueryEvaluationContext context, boolean ownsIdentityRows) {
+		LeftJoinIterator replaySource = iter.getClass() == LeftJoinIterator.class ? (LeftJoinIterator) iter : null;
+		return new ProjectionIterator(projection, iter, parentBindings, context, ownsIdentityRows, replaySource);
+	}
+
+	private ProjectionIterator(Projection projection, CloseableIteration<BindingSet> iter,
+			BindingSet parentBindings, QueryEvaluationContext context, boolean ownsIdentityRows,
+			LeftJoinIterator replaySource) {
 		super(iter);
 		trackClearedSiblingInputs = ScopedUnionInput.tracksClearedSiblingInputs();
 		ProjectionElemList projectionElemList = projection.getProjectionElemList();
@@ -90,7 +104,8 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 		boolean includeAllParentBindings = !isOuterProjection;
 		this.indexedProjector = isOuterProjection && parentBindings == EmptyBindingSet.getInstance()
 				&& projection.getInheritedGraphParameter() == null
-						? indexedProjector(projectionElemList, context, ownsIdentityRows && !trackClearedSiblingInputs)
+						? indexedProjector(projectionElemList, context, ownsIdentityRows && !trackClearedSiblingInputs,
+								trackClearedSiblingInputs ? null : replaySource)
 						: null;
 		BindingSet accessorParent = trackClearedSiblingInputs ? GraphFrameBindings.contextRow(parentBindings)
 				: parentBindings;
@@ -148,7 +163,7 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 	}
 
 	private static Function<BindingSet, ArrayBindingSet> indexedProjector(ProjectionElemList projection,
-			QueryEvaluationContext context, boolean ownsIdentityRows) {
+			QueryEvaluationContext context, boolean ownsIdentityRows, LeftJoinIterator replaySource) {
 		IndexedLayout layout = context.indexedBindingLayout();
 		if (layout == null || context.getActiveGraph() != null) {
 			return null;
@@ -157,6 +172,7 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 		int[] sources = new int[elements.size()];
 		int[] targets = new int[elements.size()];
 		Set<Integer> usedTargets = HashSet.newHashSet(elements.size());
+		boolean identity = true;
 		for (int i = 0; i < elements.size(); i++) {
 			ProjectionElem element = elements.get(i);
 			int source = layout.slot(element.getName());
@@ -166,9 +182,17 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 			}
 			sources[i] = source;
 			targets[i] = target;
+			identity &= source == target;
 		}
-		return ownsIdentityRows ? row -> layout.projectOwnedIdentity(row, sources)
-				: row -> layout.project(row, sources, targets);
+		if (ownsIdentityRows) {
+			return row -> layout.projectOwnedIdentity(row, sources);
+		}
+		if (identity && replaySource != null) {
+			var ownedProjection = layout.prepareOwnedIdentityProjection(sources);
+			return row -> replaySource.ownsCurrentRightRow() ? ownedProjection.apply(row)
+					: layout.project(row, sources, targets);
+		}
+		return row -> layout.project(row, sources, targets);
 	}
 
 	/**

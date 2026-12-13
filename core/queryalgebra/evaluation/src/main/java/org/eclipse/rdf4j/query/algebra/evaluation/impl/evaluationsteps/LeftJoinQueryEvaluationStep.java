@@ -24,19 +24,22 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.UnregisteredFunctionException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.values.ScopedQueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBindJoinIteration;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionModifierRules;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.BadlyDesignedLeftJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.HashJoinIteration;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.LeftJoinIterator;
@@ -81,6 +84,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		return supply(strategy, leftJoin, context, null);
 	}
 
+	@InternalUseOnly
 	public static QueryEvaluationStep supply(EvaluationStrategy strategy, LeftJoin leftJoin,
 			QueryEvaluationContext context, Function<Value, Value> capturer) {
 		return supply(strategy, leftJoin, context, capturer, null, null);
@@ -91,6 +95,14 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 	public static QueryEvaluationStep supply(EvaluationStrategy strategy, LeftJoin leftJoin,
 			QueryEvaluationContext context, Function<Value, Value> restrictionCapturer, Runnable checkReplaySnapshot,
 			Function<Value, Value> captureReplayValue) {
+		return supply(strategy, leftJoin, context, restrictionCapturer, checkReplaySnapshot, captureReplayValue,
+				new EvaluationStatistics());
+	}
+
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(EvaluationStrategy strategy, LeftJoin leftJoin,
+			QueryEvaluationContext context, Function<Value, Value> restrictionCapturer, Runnable checkReplaySnapshot,
+			Function<Value, Value> captureReplayValue, EvaluationStatistics statistics) {
 		boolean tracking = strategy.isTrackResultSize() || strategy.isTrackTime();
 		QueryEvaluationStep leftRaw = strategy.precompile(leftJoin.getLeftArg(), context);
 		QueryEvaluationStep rightRaw = strategy.precompile(leftJoin.getRightArg(), context);
@@ -118,7 +130,9 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 						|| minusObservesInjectedBindings(rightArg, leftNames));
 		QueryEvaluationStep standard = supplyStandard(strategy, leftJoin, context, left, right, rightRaw,
 				graphInputs, independent, replay, checkReplaySnapshot, captureReplayValue);
+		// An independent OPTIONAL can probe compatible buckets only with stable bag consumers.
 		if (!RestrictionCompiler.enabled(strategy, context)
+				|| independent && !RestrictionModifierRules.hasStableBagConsumers(leftJoin)
 				|| !QueryEvaluationUtility.canDiscardWithoutEvaluation(leftJoin)
 				|| leftJoin.hasCondition() && !RestrictionCompiler.movable(leftJoin.getCondition())
 				|| GraphFrameMapping.forSubqueries(leftJoin.getRightArg(), leftJoin.getLeftArg()).length > 0) {
@@ -152,7 +166,15 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 						: independentPlan.open(input, owner));
 			}
 		}
-		return RestrictionCompiler.attach(standard, plan);
+		QueryEvaluationStep selected = independent
+				? RestrictionCompiler.witnessEvaluation(leftJoin, context, standard, left,
+						RestrictionCompiler.decorate(rightRaw,
+								step -> JoinMetricsTracking.wrapRightInput(step, leftJoin,
+										rightArg, tracking)),
+						statistics, strategy.getQueryExecutionPolicy().graphJoinOptimization(),
+						restrictionCapturer, condition)
+				: standard;
+		return RestrictionCompiler.attach(selected, plan);
 	}
 
 	private static QueryEvaluationStep supplyStandard(EvaluationStrategy strategy, LeftJoin leftJoin,
@@ -298,9 +320,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		QueryValueEvaluationStep condition;
 		try {
 			condition = scopedOccurrence(strategy.precompile(leftJoin.getCondition(), context), context);
-		} catch (QueryEvaluationException e) {
-			// A condition that fails to compile can never be true, so the OPTIONAL never matches (as in
-			// FilterIterator).
+		} catch (ValueExprEvaluationException | UnregisteredFunctionException e) {
 			condition = new QueryValueEvaluationStep.ConstantQueryValueEvaluationStep(BooleanLiteral.FALSE);
 		}
 		// Like the ordinary OPTIONAL path, the condition only sees the operands' bindings; incoming bindings of other

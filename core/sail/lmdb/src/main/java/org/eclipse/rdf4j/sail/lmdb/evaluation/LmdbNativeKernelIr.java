@@ -3048,6 +3048,33 @@ final class LmdbNativeKernelIr {
 			this.op = op;
 			this.threshold = threshold;
 		}
+
+		boolean accepts(long count) {
+			return switch (op) {
+			case OP_EQ -> count == threshold;
+			case OP_NE -> count != threshold;
+			case OP_LT -> count < threshold;
+			case OP_LE -> count <= threshold;
+			case OP_GT -> count > threshold;
+			case OP_GE -> count >= threshold;
+			default -> throw new IllegalArgumentException("Unknown HAVING comparison: " + op);
+			};
+		}
+
+		/** Both guards describe the same count. Prefer a narrower bound when one is known. */
+		boolean implies(Having other) {
+			if (op == OP_EQ) {
+				return other.accepts(threshold);
+			}
+			return switch (other.op) {
+			case OP_NE -> !accepts(other.threshold);
+			case OP_GT, OP_GE -> (op == OP_GT || op == OP_GE)
+					&& (other.accepts(threshold) || threshold == other.threshold && op == OP_GT);
+			case OP_LT, OP_LE -> (op == OP_LT || op == OP_LE)
+					&& (other.accepts(threshold) || threshold == other.threshold && op == OP_LT);
+			default -> false;
+			};
+		}
 	}
 
 	/**

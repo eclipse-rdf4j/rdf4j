@@ -106,7 +106,6 @@ public class LmdbNativeExpressionFilterTest {
 		LmdbNativeExpressionCompiler.COMPILED_FILTERS.set(0);
 		LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.set(0);
 		LmdbNativeValueCodec.ZERO_COPY_READS.set(0);
-		LmdbNativeValueCodec.CACHE_HITS.set(0);
 	}
 
 	@Test

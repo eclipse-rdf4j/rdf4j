@@ -27,7 +27,7 @@ function loadWorkbench() {
     const workbench = {};
     const window = {};
     installDetailDisclosureTemplateRuntime(workbench);
-    const context = vm.createContext({ console, URL, Promise, window, workbench, setTimeout });
+    const context = vm.createContext({ console, URL, Promise, window, workbench, setTimeout, clearTimeout });
     for (const filename of ['workbenchViews.js', 'workbenchRoutes.js', 'queryStream.js', 'workbenchApp.js', 'explore.js']) {
         vm.runInContext(fs.readFileSync(path.join(scripts, filename), 'utf8'), context, { filename });
     }
@@ -912,7 +912,10 @@ test('Explore requests localized scalar sections in browser language order and r
     const { workbench, window, context: sandbox } = loadWorkbench();
     sandbox.AbortController = AbortController;
     window.navigator = { languages: ['de-DE', 'en'] };
-    window.fetch = async () => ({ ok: true });
+    window.fetch = async rawUrl => {
+        assert.equal(new URL(rawUrl).searchParams.get('section'), 'visibility');
+        return { ok: true, json: async () => ({ types: false }) };
+    };
     const requests = [];
     workbench.app = { loadModel: async (_fetcher, rawUrl) => {
         const url = new URL(rawUrl);
@@ -948,6 +951,8 @@ test('Explore requests localized scalar sections in browser language order and r
         assert.deepEqual(request.searchParams.getAll('language'), ['de-DE', 'en'], `${key} preference order`);
     }
     const markup = flatten(sectionHost.template);
+    assert.doesNotMatch(markup, /data-explore-section=types/);
+    assert.match(markup, /data-explore-section=outgoing/);
     assert.match(markup, /<h2 title=http:\/\/example.org\/cat>Katze<\/h2>/, 'the scalar label is supplied by its section response');
     assert.match(markup, /class="explore-resource-card__comment workbench-prose">Eine Katze</,
         'the scalar comment is displayed with the resource card');

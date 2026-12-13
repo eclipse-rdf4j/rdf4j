@@ -70,6 +70,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
@@ -353,8 +354,10 @@ class StatementPatternQueryEvaluationStepTest {
 				MapBindingSet result = new MapBindingSet();
 				result.addBinding("o", value);
 				FederatedService remote = mock(FederatedService.class);
-				when(remote.select(any(), anySet(), any(), any())).thenAnswer(call -> new SingletonIteration<>(result));
-				when(remote.evaluate(any(), any(), any())).thenAnswer(call -> new SingletonIteration<>(result));
+				when(remote.select(any(), anySet(), any(), any(), any(ServiceEvaluationContext.class)))
+						.thenAnswer(call -> new SingletonIteration<>(result));
+				when(remote.evaluate(any(), any(), any(), any(ServiceEvaluationContext.class)))
+						.thenAnswer(call -> new SingletonIteration<>(result));
 				strategy.setFederatedServiceResolver(uri -> remote);
 				Service service = new Service(
 						Var.of("service", SimpleValueFactory.getInstance().createIRI("urn:test:remote")),
@@ -762,7 +765,7 @@ class StatementPatternQueryEvaluationStepTest {
 	}
 
 	@Test
-	void repeatedFullyBoundEvaluateReusesDirectStatementLookup() {
+	void repeatedFullyBoundEvaluateLooksUpEachInput() {
 		InstrumentedQueryEvaluationContext context = new InstrumentedQueryEvaluationContext();
 		CountingFullyBoundTripleSource tripleSource = new CountingFullyBoundTripleSource();
 		StatementPattern statementPattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
@@ -797,11 +800,11 @@ class StatementPatternQueryEvaluationStepTest {
 			assertThat(iteration.hasNext()).isFalse();
 		}
 
-		assertThat(tripleSource.lookupCount.get()).isOne();
+		assertThat(tripleSource.lookupCount.get()).isEqualTo(2);
 	}
 
 	@Test
-	void cachedFullyBoundEvaluateDoesNotCopyUnchangedBindings() {
+	void repeatedFullyBoundEvaluateDoesNotCopyUnchangedBindings() {
 		InstrumentedQueryEvaluationContext context = new InstrumentedQueryEvaluationContext();
 		CountingFullyBoundTripleSource tripleSource = new CountingFullyBoundTripleSource();
 		StatementPattern statementPattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
@@ -833,7 +836,7 @@ class StatementPatternQueryEvaluationStepTest {
 		}
 
 		assertThat(context.bindingSetCopies.get()).isZero();
-		assertThat(tripleSource.lookupCount.get()).isOne();
+		assertThat(tripleSource.lookupCount.get()).isEqualTo(2);
 	}
 
 	@Test

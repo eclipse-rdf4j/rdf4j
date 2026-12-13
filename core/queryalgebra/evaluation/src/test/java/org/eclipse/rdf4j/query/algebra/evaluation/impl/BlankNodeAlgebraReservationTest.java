@@ -147,8 +147,7 @@ class BlankNodeAlgebraReservationTest {
 		var body = new StatementPattern(reference, new Var("predicate", VF.createIRI("urn:p")), new Var("o"));
 		var service = new Service(new Var("endpoint", VF.createIRI("urn:endpoint")), body,
 				"<_:fresh-0> <urn:p> ?o .", Map.of(), null, false);
-		service.setBNodeReferenceVarNames(Set.of("remote"));
-		service.setReservedBNodeIDs(Set.of("fresh-0"));
+		service.setBNodeReferenceMetadata(Set.of("fresh-0"), Set.of("remote"), true);
 		try (var ignored = new BlankNodeAllocationScope("fresh-", id -> false).activate()) {
 			var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
 			strategy.precompile(service);

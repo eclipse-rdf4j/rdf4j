@@ -64,6 +64,26 @@ class LuceneGraphAlgebraFallbackTest {
 				assertFalse(rows.hasNext());
 			}
 
+			String scopedSearch = """
+					PREFIX search: <http://www.openrdf.org/contrib/lucenesail#>
+					SELECT * WHERE {
+					  VALUES (?s ?term) { (<urn:subject> "outside") (<urn:subject> "outside") }
+					  { SELECT ?s WHERE {
+					    VALUES ?term { "needle" }
+					    ?s search:matches [ search:query "needle" ]
+					  } }
+					}
+					""";
+			try (var rows = connection.prepareTupleQuery(scopedSearch).evaluate()) {
+				for (int i = 0; i < 2; i++) {
+					assertTrue(rows.hasNext());
+					var row = rows.next();
+					assertEquals(subject, row.getValue("s"));
+					assertEquals(vf.createLiteral("outside"), row.getValue("term"));
+				}
+				assertFalse(rows.hasNext());
+			}
+
 			String absent = "SELECT ?x WHERE { GRAPH <urn:missing> { BIND(1 AS ?x) } }";
 			var automatic = connection.prepareTupleQuery(QueryLanguage.SPARQL, absent, null);
 			assertEquals(GraphAlgebraMode.LEGACY, automatic.getParsedQuery().getParseOptions().graphAlgebraMode());

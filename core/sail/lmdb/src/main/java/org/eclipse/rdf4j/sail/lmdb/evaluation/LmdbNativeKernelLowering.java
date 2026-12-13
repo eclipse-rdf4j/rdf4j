@@ -1412,19 +1412,34 @@ final class LmdbNativeKernelLowering {
 
 	/**
 	 * Recognizes a HAVING condition (or one conjunct of it) the aggregate kernel can enforce in its terminal: a
-	 * comparison between one aggregate output variable and one exact-integer constant. Sinking a single conjunct is
-	 * sound because the guard is a strict pre-filter — the engine's outer HAVING filter still applies the full
-	 * condition — and a count/integer comparison reduces to one long compare with no value semantics left over. The
-	 * count-kind requirement is enforced where the outputs exist, in {@code buildAggregate}; every unrecognized shape
-	 * returns null and never declines the kernel.
+	 * comparison between one aggregate output variable and one exact-integer constant. A guard from a later conjunct
+	 * can discard a group before earlier conjuncts are evaluated. Sink it only when skipping those evaluations is safe.
+	 * The outer HAVING still evaluates the full condition for the surviving groups. The count-kind requirement is
+	 * enforced where the outputs exist, in {@code buildAggregate}.
 	 */
 	static LmdbNativeKernelIr.Having recognizeHaving(ValueExpr condition, AggregateSpec[] aggregates) {
 		if (condition == null || !havingSinkEnabled()) {
 			return null;
 		}
-		if (condition instanceof And) {
-			LmdbNativeKernelIr.Having left = recognizeHaving(((And) condition).getLeftArg(), aggregates);
-			return left != null ? left : recognizeHaving(((And) condition).getRightArg(), aggregates);
+		if (condition instanceof And and) {
+			ValueExpr preceding = and.getLeftArg();
+			var left = recognizeHaving(preceding, aggregates);
+			var right = recognizeHaving(and.getRightArg(), aggregates);
+			if (right == null) {
+				return left;
+			}
+			if (left != null) {
+				var first = aggregates[left.outputIndex];
+				var second = aggregates[right.outputIndex];
+				boolean sameCount = first.kind == AggKind.COUNT && second.kind == AggKind.COUNT
+						&& first.slot == second.slot && first.constant == second.constant
+						&& first.distinct == second.distinct
+						&& Arrays.equals(first.rowSlots, second.rowSlots);
+				if (!sameCount || !right.implies(left)) {
+					return left;
+				}
+			}
+			return NativeRootPipeline.canDiscardScalar(preceding) ? right : left;
 		}
 		if (!(condition instanceof Compare)) {
 			return null;
@@ -2622,13 +2637,13 @@ final class LmdbNativeKernelLowering {
 				List<MaskedFilter> multiFilters = java.util.Arrays.asList(multiJoin.filters);
 				List<MaskedFilter> filterContext = new ArrayList<>(filters);
 				filterContext.addAll(multiFilters);
-				if (tryLowerHashJoin(multiJoin, row)) {
+				boolean exclusive = NativeLogicalResultTransferPlan.hasSelectedExclusiveInput(multiJoin);
+				if (!exclusive && (tryLowerHashJoin(multiJoin, row) || tryLowerCyclicCore(multiJoin, row))) {
 					return lowerRegisteredFilters(multiFilters);
 				}
-				if (tryLowerCyclicCore(multiJoin, row)) {
-					return lowerRegisteredFilters(multiFilters);
-				}
-				SlotPlan[] order = multiJoin.derivedPlanForLowering(row, availableBindings()).order;
+				// A selected one-shot subquery must remain on the driving edge when lowering this chain.
+				SlotPlan[] order = exclusive ? multiJoin.derivedPlan(row.boundMask() | availableBindings()).order
+						: multiJoin.derivedPlanForLowering(row, availableBindings()).order;
 				// Under DISTINCT sinking (plan 32 M4), branches whose fresh variables are all projected away
 				// contribute existence only — they lower to Exists semijoins AFTER the spine has produced their
 				// anchor variables, instead of multiplying rows the DISTINCT would collapse anyway.
@@ -2715,6 +2730,7 @@ final class LmdbNativeKernelLowering {
 			}
 			if (plan instanceof GeneralPathPlan || plan instanceof ZeroLengthPathPlan
 					|| plan instanceof NativeSubqueryPlan || plan instanceof NativeKeyedSubqueryJoinPlan
+					|| plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput
 					|| plan instanceof NativeGraphPlan || plan instanceof RowDistinctPlan
 					|| plan instanceof LateralPlan || plan instanceof TripleTermScanPlan) {
 				return lowerNativeOperator(plan);
@@ -6346,11 +6362,19 @@ final class LmdbNativeKernelLowering {
 					hooksRequired = true;
 					break;
 				case MIN:
+					if (spec.distinct) {
+						reason = "agg:extrema-distinct-membership";
+						return null;
+					}
 					outputs[i] = LmdbNativeKernelIr.AggregateOutput.minId(col);
 					outs[i] = new LmdbNativeKernelBindings.AggOut(spec, LmdbNativeKernelBindings.ENC_VALUE_ID);
 					hooksRequired = true;
 					break;
 				case MAX:
+					if (spec.distinct) {
+						reason = "agg:extrema-distinct-membership";
+						return null;
+					}
 					outputs[i] = LmdbNativeKernelIr.AggregateOutput.maxId(col);
 					outs[i] = new LmdbNativeKernelBindings.AggOut(spec, LmdbNativeKernelBindings.ENC_VALUE_ID);
 					hooksRequired = true;

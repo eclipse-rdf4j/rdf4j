@@ -98,7 +98,8 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 
 		long startedNanos = System.nanoTime();
 		int planeMask = options.planeMask();
-		logger.info("Building LMDB node-predicate projection: predicates={}, planeMask=0x{}", predicates.size(),
+		logger.info("Building LMDB node-predicate projection: repository={}, predicates={}, planeMask=0x{}",
+				account.repositoryId(), predicates.size(),
 				Integer.toHexString(planeMask));
 		ImmutablePagedQuadCsfIndex.BuildPlan plan;
 		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {
@@ -106,8 +107,8 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 			plan = builder.finishPlan();
 		}
 		logger.info(
-				"Sized LMDB node-predicate projection: nativeBytes={}, modeledJavaBytes={}, elapsedMillis={}",
-				plan.nativeBytes(), plan.modeledJavaBytes(), elapsedMillis(startedNanos));
+				"Sized LMDB node-predicate projection: repository={}, nativeBytes={}, modeledJavaBytes={}, elapsedMillis={}",
+				account.repositoryId(), plan.nativeBytes(), plan.modeledJavaBytes(), elapsedMillis(startedNanos));
 
 		Charge nativeCharge = account.tryCharge(MemoryKind.NODE_PREDICATE_NATIVE, plan.nativeBytes());
 		if (nativeCharge == null) {
@@ -140,8 +141,10 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 					incidences = Math.addExact(incidences, result.incidenceCount(plane));
 				}
 				logger.info(
-						"Built LMDB node-predicate projection: rows={}, incidences={}, nativeBytes={}, modeledJavaBytes={}, elapsedMillis={}",
-						rows, incidences, result.nativeBytes(), result.modeledJavaBytes(), elapsedMillis(startedNanos));
+						"Built LMDB node-predicate projection: repository={}, rows={}, incidences={}, nativeBytes={}, "
+								+ "modeledJavaBytes={}, elapsedMillis={}",
+						account.repositoryId(), rows, incidences, result.nativeBytes(), result.modeledJavaBytes(),
+						elapsedMillis(startedNanos));
 				transferred = true;
 				return result;
 			} finally {

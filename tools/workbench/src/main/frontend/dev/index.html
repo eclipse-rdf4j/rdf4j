@@ -12,7 +12,8 @@
     <link rel="stylesheet" href="/rdf4j-workbench/styles/workbench-refresh.css" />
   </head>
   <body class="workbench-body">
-    <div id="workbench-outlet"><div data-graph-explorer-mount></div></div>
+    <!-- The Workbench body is a sidebar + content grid; without a sidebar the island takes the full width. -->
+    <div id="workbench-outlet" style="grid-column: 1 / -1; min-width: 0"><div data-graph-explorer-mount></div></div>
     <script type="module">
       import { mount } from "../graph-explorer/main.tsx";
       const params = new URLSearchParams(window.location.search);

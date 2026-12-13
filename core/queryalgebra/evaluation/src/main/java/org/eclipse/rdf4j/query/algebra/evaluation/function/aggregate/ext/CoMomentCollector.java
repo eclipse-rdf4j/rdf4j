@@ -21,9 +21,9 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
  * Streaming (Welford) accumulation of the co-moment of two numeric series, behind {@code agg:corr},
  * {@code agg:covarPop} and {@code agg:covarSamp}. Numerically stable and single pass.
  */
-public class CoMomentCollector extends ExtensionCollector {
+class CoMomentCollector extends ExtensionCollector {
 
-	public enum Statistic {
+	enum Statistic {
 		CORRELATION,
 		POPULATION_COVARIANCE,
 		SAMPLE_COVARIANCE
@@ -37,7 +37,7 @@ public class CoMomentCollector extends ExtensionCollector {
 	private double m2y;
 	private double coMoment;
 
-	public CoMomentCollector(Statistic statistic) {
+	CoMomentCollector(Statistic statistic) {
 		this.statistic = statistic;
 	}
 

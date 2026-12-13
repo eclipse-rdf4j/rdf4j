@@ -60,6 +60,24 @@ class StatementPatternHasStatementTest {
 	}
 
 	@Test
+	void repeatedMissingFullyBoundLookupConsultsTheSourceEachTime() {
+		ExistsProbeTripleSource tripleSource = new ExistsProbeTripleSource();
+		QueryEvaluationContext context = new QueryEvaluationContext.Minimal((Dataset) null);
+		StatementPatternQueryEvaluationStep step = new StatementPatternQueryEvaluationStep(
+				new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o")), context, tripleSource);
+		MutableBindingSet bindings = context.createBindingSet();
+		bindings.addBinding("s", tripleSource.statement.getSubject());
+		bindings.addBinding("p", tripleSource.statement.getPredicate());
+		bindings.addBinding("o", tripleSource.valueFactory.createLiteral("missing"));
+
+		assertThat(step.hasStatement(bindings)).isFalse();
+		assertThat(Iterations.asList(step.evaluate(bindings))).isEmpty();
+		assertThat(step.hasStatement(bindings)).isFalse();
+		assertThat(tripleSource.hasStatementLookups.get()).isEqualTo(2);
+		assertThat(tripleSource.materializingLookups.get()).isOne();
+	}
+
+	@Test
 	void fullyBoundMultiContextPatternUsesExistenceProbeAndReturnsOneRowPerMatchingGraph() {
 		ExistsProbeTripleSource tripleSource = new ExistsProbeTripleSource();
 		SimpleDataset dataset = new SimpleDataset();

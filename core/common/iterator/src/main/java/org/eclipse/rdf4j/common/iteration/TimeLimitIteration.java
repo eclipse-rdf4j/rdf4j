@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -83,6 +84,7 @@ public abstract class TimeLimitIteration<E> extends IterationWrapper<E> {
 	 * @param interruptGraceMillis how long cooperative cancellation may take before active calls are interrupted
 	 * @param closeGraceMillis     how long an interrupt may take before the wrapped iteration is closed
 	 */
+	@InternalUseOnly
 	protected TimeLimitIteration(CloseableIteration<? extends E> iter, long timeLimit, long interruptGraceMillis,
 			long closeGraceMillis) {
 		super(iter);
@@ -252,7 +254,7 @@ public abstract class TimeLimitIteration<E> extends IterationWrapper<E> {
 	 * Called once after the wrapped iteration has been closed, including when that close was deferred until an active
 	 * call returned or was performed by timeout cleanup.
 	 */
-	protected void handleDelegateClosed() {
+	void handleDelegateClosed() {
 	}
 
 	/** Waits for a delegate close started by timeout cleanup; a close deferred behind an active call is not awaited. */

@@ -16,6 +16,7 @@ import { bindingsToTriples } from "../../../main/frontend/graph-explorer/graph-t
 import {
   RELATION_CONFIRM_LINKS,
   loadedRelationLinks,
+  mergeRelationExpansion,
   relationChunks,
   relationCountCap,
   relationLimits,
@@ -164,4 +165,33 @@ test("a relation that brings no value Values would show leaves Values as it is",
   const labels = { revision: 2, nodes: [film, title],
     edges: [{ id: "l", source: film.id, target: title.id, predicate: "http://www.w3.org/2000/01/rdf-schema#label", label: "label" }] };
   assert.equal(valuesRevealedBy(before, labels), null, "a label that repeats the card's title is not drawn with Values either");
+});
+
+test("the lists loaded whole with a relation are not its links, and their items do not turn Values on", () => {
+  const RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+  const blank = (value) => ({ type: "bnode", value }), literal = (value) => ({ type: "literal", value });
+  const row = (source, predicate, target) => ({ source, predicate: uri(predicate), target });
+  const before = mergeTriples({ nodes: [], edges: [], revision: 0 },
+    bindingsToTriples([row(uri("urn:shape"), "urn:sh:property", uri("urn:prop"))]));
+  // The relation answers one statement, to the head of a list; the list is loaded whole with it.
+  const own = [row(uri("urn:prop"), "urn:sh:in", blank("c0"))];
+  const list = [row(blank("c0"), `${RDF}first`, literal("red")), row(blank("c0"), `${RDF}rest`, blank("c1")),
+    row(blank("c1"), `${RDF}first`, literal("green")), row(blank("c1"), `${RDF}rest`, uri(`${RDF}nil`))];
+  const result = mergeRelationExpansion(before, own, list, "batch-1", false);
+  assert.equal(result.added, 1, "one sh:in link, not the five statements that came with its list");
+  assert.equal(result.revealed, null, "a list card shows its items as rows without Values");
+  assert.equal(result.merged.edges.length, before.edges.length + 5, "the list is in the graph all the same");
+  assert.equal(result.changed, true);
+
+  // A value the relation itself brings still turns Values on, with or without a list beside it.
+  const value = mergeRelationExpansion(before, [row(uri("urn:prop"), "urn:sh:maxCount", literal("3"))], list, "batch-1", false);
+  assert.equal(value.added, 1);
+  assert.ok(value.revealed?.size, "the value needs Values on");
+  assert.equal(mergeRelationExpansion(before, [row(uri("urn:prop"), "urn:sh:maxCount", literal("3"))], [], "batch-1", true).revealed, null,
+    "nothing to reveal when Values are on");
+
+  // Links that are all there already, with a list that is new: nothing to report for the relation, but a change.
+  const again = mergeRelationExpansion(mergeRelationExpansion(before, own, [], "batch-1", false).merged, own, list, "batch-2", false);
+  assert.equal(again.added, 0);
+  assert.equal(again.changed, true);
 });

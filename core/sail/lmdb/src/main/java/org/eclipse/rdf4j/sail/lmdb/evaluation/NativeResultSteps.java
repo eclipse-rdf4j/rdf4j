@@ -13,9 +13,11 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.NoSuchElementException;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -27,10 +29,23 @@ final class NativeResultSteps {
 	}
 
 	static NativeResultCursor open(QueryEvaluationStep step, BindingSet bindings) {
-		if (step instanceof NativeResultStep nativeStep) {
-			return nativeStep.evaluateNative(bindings);
+		return open(step, bindings, NativeRowDemand.ALL);
+	}
+
+	static CloseableIteration<BindingSet> evaluate(QueryEvaluationStep step, BindingSet bindings,
+			NativeRowDemand demand) {
+		if (demand.empty()) {
+			return new EmptyIteration<>();
 		}
-		CloseableIteration<BindingSet> delegate = step.evaluate(bindings);
+		return step instanceof NativeDemandStep nativeStep ? nativeStep.evaluate(bindings, demand)
+				: step.evaluate(bindings);
+	}
+
+	static NativeResultCursor open(QueryEvaluationStep step, BindingSet bindings, NativeRowDemand demand) {
+		if (!demand.empty() && step instanceof NativeResultStep nativeStep) {
+			return nativeStep.evaluateNative(bindings, demand);
+		}
+		CloseableIteration<BindingSet> delegate = evaluate(step, bindings, demand);
 		NativeExecutionContext context = NativeExecutionContextCarrier.contextOf(delegate);
 		return new NativeResultCursor() {
 			private final NativeCancellationToken cancellation = new NativeCancellationToken(
@@ -88,12 +103,66 @@ final class NativeResultSteps {
 	}
 
 	static NativeResultCursor map(NativeResultCursor delegate, Function<NativeResultRow, NativeResultRow> mapper) {
+		return forward(delegate, cursor -> {
+			NativeResultRow row = cursor.next();
+			return row == null ? null : mapper.apply(row);
+		});
+	}
+
+	static NativeResultCursor filter(NativeResultCursor delegate, Predicate<NativeResultRow> predicate) {
+		return forward(delegate, cursor -> {
+			NativeResultRow row;
+			while ((row = cursor.next()) != null) {
+				cursor.cancellation().check();
+				if (predicate.test(row)) {
+					return row;
+				}
+			}
+			return null;
+		});
+	}
+
+	static NativeResultCursor slice(NativeResultCursor delegate, long offset, long limit) {
+		return forward(delegate, new Function<>() {
+			private long skip = offset;
+			private long remaining = limit;
+
+			@Override
+			public NativeResultRow apply(NativeResultCursor cursor) {
+				if (remaining == 0L) {
+					return null;
+				}
+				while (skip > 0L) {
+					if (cursor.next() == null) {
+						return null;
+					}
+					skip--;
+				}
+				NativeResultRow row = cursor.next();
+				if (row != null && remaining > 0L) {
+					remaining--;
+				}
+				return row;
+			}
+		});
+	}
+
+	private static NativeResultCursor forward(NativeResultCursor delegate,
+			Function<NativeResultCursor, NativeResultRow> pull) {
 		return new NativeResultCursor() {
+			private boolean closed;
+
 			@Override
 			public NativeResultRow next() {
+				if (closed) {
+					return null;
+				}
 				try {
-					NativeResultRow row = delegate.next();
-					return row == null ? null : mapper.apply(row);
+					NativeResultRow row = pull.apply(delegate);
+					if (row == null) {
+						close();
+					}
+					return row;
 				} catch (Throwable failure) {
 					NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));
 					throw new AssertionError("unreachable");
@@ -117,7 +186,10 @@ final class NativeResultSteps {
 
 			@Override
 			public void close() {
-				delegate.close();
+				if (!closed) {
+					closed = true;
+					delegate.close();
+				}
 			}
 		};
 	}

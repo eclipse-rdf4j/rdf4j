@@ -46,6 +46,7 @@ public class TripleIndex {
 	static final int KEY_MATCH = 0;
 	static final int KEY_FILTERED = 1;
 	static final int KEY_OUT_OF_RANGE = 2;
+	private static final int[] INDEX_ORDER = { 0, 1, 2, 3 };
 	private static final ConcurrentMap<String, IndexKeyWriters.KeyWriter> STATIC_KEY_WRITERS = new ConcurrentHashMap<>();
 
 	// triples are represented by 4 varints for subject, predicate, object and context
@@ -606,11 +607,48 @@ public class TripleIndex {
 			keyValues[i] = Varint.readUnsigned(fieldAddress, firstByte);
 			offset += Varint.firstToLength(firstByte);
 		}
+		return skipTargetFromValues(rangePrefixLength, matchSubj, matchPred, matchObj, matchContext, keyValues,
+				INDEX_ORDER, targetQuad);
+	}
+
+	/**
+	 * Uses the prefix already decoded by the stock matcher. It populated every field through the first mismatch before
+	 * reporting KEY_FILTERED. Carry never moves past that mismatch, and later fields come from the bindings.
+	 */
+	int skipTargetFromDecoded(int rangePrefixLength, long matchSubj, long matchPred, long matchObj, long matchContext,
+			long[] decodedQuad, long[] targetQuad) {
+		return skipTargetFromValues(rangePrefixLength, matchSubj, matchPred, matchObj, matchContext, decodedQuad,
+				indexMap, targetQuad);
+	}
+
+	/**
+	 * Computes a seek target when all bound statement fields are in the range prefix and only the final context field
+	 * rejects the key. If the context is too high, the field immediately before it is the only carry needed.
+	 */
+	int skipTargetFromTrailingContext(int rangePrefixLength, long matchContext, long[] decodedQuad, long[] targetQuad) {
+		System.arraycopy(decodedQuad, 0, targetQuad, 0, CONTEXT_IDX);
+		targetQuad[CONTEXT_IDX] = matchContext;
+		if (Long.compareUnsigned(decodedQuad[CONTEXT_IDX], matchContext) < 0) {
+			return SKIP_SEEK;
+		}
+		if (rangePrefixLength == 3) {
+			return SKIP_EXHAUSTED;
+		}
+		int carry = indexMap[2];
+		if (decodedQuad[carry] == -1L) {
+			return SKIP_NONE;
+		}
+		targetQuad[carry]++;
+		return SKIP_SEEK;
+	}
+
+	private int skipTargetFromValues(int rangePrefixLength, long matchSubj, long matchPred, long matchObj,
+			long matchContext, long[] keyValues, int[] valueOrder, long[] targetQuad) {
 		int pos = -1;
 		long expectedAtPos = -1;
 		for (int i = rangePrefixLength; i < indexMap.length; i++) {
 			long expected = expectedValue(indexMap[i], matchSubj, matchPred, matchObj, matchContext);
-			if (expected != -1 && keyValues[i] != expected) {
+			if (expected != -1 && keyValues[valueOrder[i]] != expected) {
 				pos = i;
 				expectedAtPos = expected;
 				break;
@@ -621,7 +659,7 @@ public class TripleIndex {
 		}
 		int carry = pos;
 		// ids are unsigned varints compared bytewise by LMDB: all ordering here must be unsigned
-		if (Long.compareUnsigned(keyValues[pos], expectedAtPos) > 0) {
+		if (Long.compareUnsigned(keyValues[valueOrder[pos]], expectedAtPos) > 0) {
 			carry = -1;
 			for (int i = pos - 1; i >= rangePrefixLength; i--) {
 				if (expectedValue(indexMap[i], matchSubj, matchPred, matchObj, matchContext) == -1) {
@@ -634,7 +672,7 @@ public class TripleIndex {
 				// from here on: no later key in this range can match
 				return SKIP_EXHAUSTED;
 			}
-			if (keyValues[carry] == -1L) {
+			if (keyValues[valueOrder[carry]] == -1L) {
 				// unsigned max cannot be incremented
 				return SKIP_NONE;
 			}
@@ -642,9 +680,9 @@ public class TripleIndex {
 		for (int i = 0; i < indexMap.length; i++) {
 			long value;
 			if (i < carry) {
-				value = keyValues[i];
+				value = keyValues[valueOrder[i]];
 			} else if (i == carry) {
-				value = carry == pos ? expectedAtPos : keyValues[carry] + 1;
+				value = carry == pos ? expectedAtPos : keyValues[valueOrder[carry]] + 1;
 			} else {
 				long expected = expectedValue(indexMap[i], matchSubj, matchPred, matchObj, matchContext);
 				value = expected != -1 ? expected : 0L;

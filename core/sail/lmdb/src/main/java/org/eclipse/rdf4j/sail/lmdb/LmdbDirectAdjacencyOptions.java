@@ -155,8 +155,9 @@ final class LmdbDirectAdjacencyOptions {
 		long supernodeChunkEdges = positiveLongProperty(properties, SUPERNODE_CHUNK_EDGES_PROPERTY, 4_096L);
 		long supernodeTargetBytes = positiveLongProperty(properties, SUPERNODE_TARGET_BYTES_PROPERTY, 65_536L);
 		int visibleProcessors = Math.max(1, availableProcessors);
-		int buildThreads = boundedIntProperty(properties, BUILD_THREADS_PROPERTY,
-				Math.max(1, visibleProcessors - 1), 1, visibleProcessors);
+		int workerLimit = Math.max(1, visibleProcessors - 1);
+		int buildThreads = Math.min(workerLimit,
+				boundedIntProperty(properties, BUILD_THREADS_PROPERTY, workerLimit, 1, visibleProcessors));
 		long buildTargetMillis = positiveLongProperty(properties, BUILD_TARGET_MILLIS_PROPERTY, 43_200_000L);
 		long buildRetryMillis = positiveLongProperty(properties, BUILD_RETRY_MILLIS_PROPERTY, 60_000L);
 		long shadowSampleEvery = positiveLongProperty(properties, SHADOW_SAMPLE_EVERY_PROPERTY, 10_000L);

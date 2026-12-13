@@ -37,6 +37,7 @@ import java.util.OptionalLong;
 import org.codehaus.janino.SimpleCompiler;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.PackedFtreeContext;
@@ -44,6 +45,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.PackedFtreeKernel;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 import org.eclipse.rdf4j.sail.lmdb.factor.HeapFactorSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativePackedFtreeTest {
 
@@ -723,6 +726,45 @@ class LmdbNativePackedFtreeTest {
 			assertEquals(LmdbNativeAggregateCompiler.UNKNOWN, value);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void packedOptionalReusesIndependentBoundRuns(boolean incoming) throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.borrow = true;
+		graph.add(P1, 1L, 10L, 0L);
+		graph.add(P1, 1L, 11L, 0L);
+		graph.add(P1, 2L, 20L, 0L);
+		graph.add(P1, 3L, 30L, 0L);
+		graph.add(P2, 1L, 100L, 0L);
+		graph.add(P2, 1L, 101L, 0L);
+		graph.add(P2, 2L, 200L, 0L);
+		graph.add(P3, incoming ? 110L : 1L, incoming ? 1L : 110L, 0L);
+		graph.add(P3, incoming ? 111L : 1L, incoming ? 1L : 111L, 0L);
+		graph.add(P3, incoming ? 300L : 3L, incoming ? 3L : 300L, 0L);
+		RowState row = row(graph.source(), "s", "a", "b", "c");
+		SlotPlan left = pattern(0, P1, 1);
+		SlotPlan optional = new LeftJoinPlan(left,
+				join(pattern(0, P2, 2), incoming ? pattern(3, P3, 0) : pattern(0, P3, 3)));
+		var quote = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, new int[0],
+				new AggregateSpec[] { AggregateSpec.star("count") });
+		assertEquals(2D, quote.startup().expected(Feature.OPEN));
+		assertEquals(0D, quote.streaming().expected(Feature.BRANCH_OPEN));
+		assertEquals(LmdbNativeCostVectors.rows(left, row, 0L), quote.streaming().expected(Feature.GROUP_UPDATE));
+		Map<Long, Long> counts = new HashMap<>();
+		try (RowCursor cursor = LmdbNativeFactorRows.asRows(LmdbNativeFactorAlgebra.open(optional, row), row)) {
+			while (cursor.next()) {
+				counts.merge(row.slots[0], ((FactorizedRowCursor) cursor).multiplicity(), Long::sum);
+				if (row.slots[0] != 1L) {
+					assertEquals(LmdbNativeAggregateCompiler.UNKNOWN, row.slots[2]);
+					assertEquals(LmdbNativeAggregateCompiler.UNKNOWN, row.slots[3]);
+				}
+			}
+		}
+		assertEquals(Map.of(1L, 8L, 2L, 1L, 3L, 1L), counts);
+		assertEquals(1, graph.adjacencyOpens.get(new AdjacencyKey(P2, true)));
+		assertEquals(1, graph.adjacencyOpens.get(new AdjacencyKey(P3, !incoming)));
+	}
+
 	@Test
 	void boundPackedLeafKeepsEntryBindingsAndClosesEarly() throws Exception {
 		TestGraph graph = pathGraph();
@@ -893,6 +935,7 @@ class LmdbNativePackedFtreeTest {
 		long neighborPayloadReads;
 		int disjointPayloadReads;
 		long failExportKey = -1L;
+		private final Map<AdjacencyKey, Integer> adjacencyOpens = new HashMap<>();
 		private final Map<AdjacencyKey, MutableAdjacency> mutable = new HashMap<>();
 		private NativeLmdbQuerySource source;
 
@@ -917,8 +960,11 @@ class LmdbNativePackedFtreeTest {
 				when(result.newProbe()).thenReturn(probe);
 				when(probe.adjacency(anyLong(), anyBoolean())).thenAnswer(invocation -> adjacencies
 						.get(new AdjacencyKey(invocation.getArgument(0), invocation.getArgument(1))));
-				when(probe.adjacency(anyLong(), anyBoolean(), any())).thenAnswer(invocation -> adjacencies
-						.get(new AdjacencyKey(invocation.getArgument(0), invocation.getArgument(1))));
+				when(probe.adjacency(anyLong(), anyBoolean(), any())).thenAnswer(invocation -> {
+					AdjacencyKey key = new AdjacencyKey(invocation.getArgument(0), invocation.getArgument(1));
+					adjacencyOpens.merge(key, 1, Integer::sum);
+					return adjacencies.get(key);
+				});
 			} catch (Exception e) {
 				throw new AssertionError(e);
 			}

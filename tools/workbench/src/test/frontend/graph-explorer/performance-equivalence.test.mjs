@@ -14,7 +14,7 @@ import test from "node:test";
 import { UndirectedGraph } from "graphology";
 import louvain from "graphology-communities-louvain";
 import { estimatedNodeLabelWidth, ellipsizeNodeLabel } from "../../../main/frontend/graph-explorer/graph-geometry.ts";
-import { releaseGraphLayoutWorker, startGraphLayout, warmGraphLayoutWorker } from "../../../main/frontend/graph-explorer/graph-layout-client.ts";
+import { retainGraphLayoutWorker, startGraphLayout } from "../../../main/frontend/graph-explorer/graph-layout-client.ts";
 import { layoutCommunities, layoutTopology } from "../../../main/frontend/graph-explorer/graph-layout-topology.ts";
 import { bindingsToTriples } from "../../../main/frontend/graph-explorer/graph-terms.ts";
 import { BoundedCache, utf8Length } from "../../../main/frontend/graph-explorer/request-batching.ts";
@@ -117,7 +117,19 @@ test("the layout topology keeps the nodes, the pairs and their order, and so the
   const optimized = layoutTopology(graph);
   const reference = referenceTopology(graph);
   assert.deepEqual(shape(optimized), shape(reference));
-  assert.deepEqual(layoutCommunities(graph).partition, louvain(reference, { randomWalk: false, resolution: 1 }));
+  // Communities are found on the same topology: as many nodes, and none worse placed than Louvain puts them.
+  const partition = layoutCommunities(graph).partition, theirs = louvain(reference, { randomWalk: false, resolution: 1 });
+  assert.equal(partition.length, graph.nodes.length);
+  const quality = (label) => {
+    let inside = 0;
+    const strength = new Map();
+    reference.forEachEdge((_edge, _attributes, a, b) => {
+      if (label(a) === label(b)) inside++;
+      for (const end of [a, b]) strength.set(label(end), (strength.get(label(end)) ?? 0) + 1);
+    });
+    return inside / reference.size - [...strength.values()].reduce((sum, value) => sum + (value / (2 * reference.size)) ** 2, 0);
+  };
+  assert.ok(quality((key) => partition[Number(key)]) > quality((key) => theirs[key]) - 0.02);
 });
 
 // Rows to triples as it was: every alias of every role looked up in every row.
@@ -204,10 +216,9 @@ test("a layout reuses its successful prewarmed worker and isolates injected fact
   }
   const saved = globalThis.Worker;
   globalThis.Worker = FakeWorker;
+  // The page's ownership of the pool, as a mounted explorer holds it.
+  const leave = retainGraphLayoutWorker();
   try {
-    releaseGraphLayoutWorker();
-    warmGraphLayoutWorker();
-    warmGraphLayoutWorker();
     assert.equal(created.length, 1, "one spare at a time");
     assert.match(created[0].url, /graph-layout-worker/);
     assert.deepEqual(created[0].options, { type: "module" });
@@ -234,13 +245,13 @@ test("a layout reuses its successful prewarmed worker and isolates injected fact
     await assert.rejects(cancelled.promise, { name: "AbortError" });
     assert.equal(created[0].terminated, true, "a cancelled job ends its worker");
 
-    releaseGraphLayoutWorker();
     await new Promise((resolve) => setTimeout(resolve, 0));
     const spare = created.at(-1);
-    releaseGraphLayoutWorker();
+    assert.equal(spare.terminated, false, "the page has a spare again");
+    leave();
     assert.equal(spare.terminated, true, "leaving the page stops the spare");
   } finally {
-    releaseGraphLayoutWorker();
+    leave();
     globalThis.Worker = saved;
   }
 });

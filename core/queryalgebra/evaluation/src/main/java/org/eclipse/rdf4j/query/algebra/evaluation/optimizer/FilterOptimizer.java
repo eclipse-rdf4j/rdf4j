@@ -99,6 +99,7 @@ public class FilterOptimizer implements QueryOptimizer {
 	private final boolean mergeAdjacentFilters;
 	private final boolean considerJoinPlacementCost;
 	private final EvaluationStrategy strategy;
+	private final boolean sourceValueFactoryIsTrusted;
 
 	public FilterOptimizer() {
 		this(null, true, true);
@@ -115,10 +116,16 @@ public class FilterOptimizer implements QueryOptimizer {
 
 	public FilterOptimizer(EvaluationStatistics statistics, boolean mergeAdjacentFilters,
 			boolean considerJoinPlacementCost, EvaluationStrategy strategy) {
+		this(statistics, mergeAdjacentFilters, considerJoinPlacementCost, strategy, false);
+	}
+
+	FilterOptimizer(EvaluationStatistics statistics, boolean mergeAdjacentFilters,
+			boolean considerJoinPlacementCost, EvaluationStrategy strategy, boolean sourceValueFactoryIsTrusted) {
 		this.statistics = statistics;
 		this.mergeAdjacentFilters = mergeAdjacentFilters;
 		this.considerJoinPlacementCost = considerJoinPlacementCost;
 		this.strategy = strategy;
+		this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
 	}
 
 	@Override
@@ -189,7 +196,8 @@ public class FilterOptimizer implements QueryOptimizer {
 
 		// 2) run the three filter passes for *this* scope
 		expr.visit(new FilterUnMerger(analysis));
-		expr.visit(new FilterOrganizer(statistics, considerJoinPlacementCost, analysis, strategy));
+		expr.visit(new FilterOrganizer(statistics, considerJoinPlacementCost, analysis, strategy,
+				sourceValueFactoryIsTrusted));
 		if (mergeAdjacentFilters) {
 			expr.visit(new FilterMerger(statistics, analysis));
 		}
@@ -397,20 +405,24 @@ public class FilterOptimizer implements QueryOptimizer {
 		private final boolean considerJoinPlacementCost;
 		private final QueryAlgebraBindingAnalysis analysis;
 		private final EvaluationStrategy strategy;
+		private final boolean sourceValueFactoryIsTrusted;
 
-		public FilterOrganizer(EvaluationStatistics statistics, boolean considerJoinPlacementCost,
-				QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy) {
+		private FilterOrganizer(EvaluationStatistics statistics, boolean considerJoinPlacementCost,
+				QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy,
+				boolean sourceValueFactoryIsTrusted) {
 			super(false);
 			this.statistics = statistics;
 			this.considerJoinPlacementCost = considerJoinPlacementCost;
 			this.analysis = analysis;
 			this.strategy = strategy;
+			this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
 		}
 
 		@Override
 		public void meet(Filter filter) {
 			super.meet(filter);
-			FilterRelocator.optimize(filter, statistics, considerJoinPlacementCost, analysis, strategy);
+			FilterRelocator.optimize(filter, statistics, considerJoinPlacementCost, analysis, strategy,
+					sourceValueFactoryIsTrusted);
 			FilterSelectivityTelemetry.annotate(filter, statistics);
 		}
 	}
@@ -423,33 +435,41 @@ public class FilterOptimizer implements QueryOptimizer {
 		private final QueryAlgebraBindingAnalysis analysis;
 		private final FilterPlacementRules placementRules;
 		private final EvaluationStrategy strategy;
+		private final boolean sourceValueFactoryIsTrusted;
 
 		private FilterRelocator(Filter filter, EvaluationStatistics statistics, boolean considerJoinPlacementCost,
-				QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy) {
+				QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy,
+				boolean sourceValueFactoryIsTrusted) {
 			this.filter = filter;
 			this.statistics = statistics;
 			this.considerJoinPlacementCost = considerJoinPlacementCost;
 			this.analysis = analysis;
 			this.placementRules = new FilterPlacementRules(filter, analysis);
 			this.strategy = strategy;
+			this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
 		}
 
-		public static void optimize(Filter filter, EvaluationStatistics statistics, boolean considerJoinPlacementCost,
-				QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy) {
-			if (filter.getParentNode() == null || simplify(filter, analysis, strategy)) {
+		private static void optimize(Filter filter, EvaluationStatistics statistics, boolean considerJoinPlacementCost,
+				QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy,
+				boolean sourceValueFactoryIsTrusted) {
+			if (filter.getParentNode() == null
+					|| simplify(filter, analysis, strategy, sourceValueFactoryIsTrusted)) {
 				return;
 			}
 			if (filter.getParentNode() != null && AlgebraEvaluationSafety.isRepeatable(filter.getCondition())) {
-				filter.visit(new FilterRelocator(filter, statistics, considerJoinPlacementCost, analysis, strategy));
+				filter.visit(new FilterRelocator(filter, statistics, considerJoinPlacementCost, analysis, strategy,
+						sourceValueFactoryIsTrusted));
 			}
 		}
 
 		private static boolean simplify(Filter filter, QueryAlgebraBindingAnalysis analysis,
-				EvaluationStrategy strategy) {
+				EvaluationStrategy strategy, boolean sourceValueFactoryIsTrusted) {
 			// This is the argument's output before this filter. Filter output facts already include BOUND/type
 			// refinements and would make a proof that the same condition is redundant circular.
 			var input = analysis.childInput(filter, filter.getCondition(), analysis.contextAt(filter));
-			var simplified = new FilterConditionSimplifier(analysis, strategy).simplify(filter.getCondition(), input);
+			boolean insideGraph = GraphScopeOptimizer.isWithinGraph(filter);
+			var simplified = new FilterConditionSimplifier(analysis, strategy, sourceValueFactoryIsTrusted, insideGraph)
+					.simplify(filter.getCondition(), input);
 			if (simplified.verdict() == FilterConditionSimplifier.FilterVerdict.ALWAYS_REJECTS
 					&& QueryEvaluationUtility.isRepeatable(filter.getArg())
 					&& QueryEvaluationUtility.canDiscardWithoutEvaluation(filter.getArg())) {
@@ -549,8 +569,10 @@ public class FilterOptimizer implements QueryOptimizer {
 
 			relocate(filter, union.getLeftArg());
 
-			FilterRelocator.optimize(filter, statistics, considerJoinPlacementCost, analysis, strategy);
-			FilterRelocator.optimize(clone, statistics, considerJoinPlacementCost, analysis, strategy);
+			FilterRelocator.optimize(filter, statistics, considerJoinPlacementCost, analysis, strategy,
+					sourceValueFactoryIsTrusted);
+			FilterRelocator.optimize(clone, statistics, considerJoinPlacementCost, analysis, strategy,
+					sourceValueFactoryIsTrusted);
 			collapseEmptyUnion(union);
 		}
 
@@ -590,7 +612,8 @@ public class FilterOptimizer implements QueryOptimizer {
 				// and
 				// changes whether a compatible right row removes the left row.
 				relocate(filter, node.getLeftArg());
-				FilterRelocator.optimize(filter, statistics, considerJoinPlacementCost, analysis, strategy);
+				FilterRelocator.optimize(filter, statistics, considerJoinPlacementCost, analysis, strategy,
+						sourceValueFactoryIsTrusted);
 			} else {
 				relocate(filter, node);
 			}
@@ -614,8 +637,10 @@ public class FilterOptimizer implements QueryOptimizer {
 
 			relocate(filter, node.getLeftArg());
 
-			FilterRelocator.optimize(filter, statistics, considerJoinPlacementCost, analysis, strategy);
-			FilterRelocator.optimize(clone, statistics, considerJoinPlacementCost, analysis, strategy);
+			FilterRelocator.optimize(filter, statistics, considerJoinPlacementCost, analysis, strategy,
+					sourceValueFactoryIsTrusted);
+			FilterRelocator.optimize(clone, statistics, considerJoinPlacementCost, analysis, strategy,
+					sourceValueFactoryIsTrusted);
 		}
 
 		@Override

@@ -49,8 +49,19 @@ final class LmdbNativeKernelPartitions {
 	static final class ParallelKernelDecline extends RuntimeException {
 		private static final long serialVersionUID = 1L;
 
+		final boolean memoryRefusal;
+
 		ParallelKernelDecline(String reason) {
+			this(reason, false);
+		}
+
+		private ParallelKernelDecline(String reason, boolean memoryRefusal) {
 			super(reason, null, true, false);
+			this.memoryRefusal = memoryRefusal;
+		}
+
+		static ParallelKernelDecline memory(String reason) {
+			return new ParallelKernelDecline(reason, true);
 		}
 	}
 

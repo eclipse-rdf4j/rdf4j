@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRun;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRunBuffer;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -135,9 +136,12 @@ class LmdbExactIndexNativeTest {
 				AtomicBoolean cancelled = new AtomicBoolean();
 				var cursor = view.prefixRunsExact("records", null, 0, true, null, 0, true, 1, cancelled::get);
 				assertNotNull(cursor);
+				var buffer = new PrefixRunBuffer();
 				try (cursor) {
 					try (var worker = Executors.newSingleThreadExecutor()) {
 						worker.submit(() -> assertThrows(IllegalStateException.class, cursor::next)).get();
+						worker.submit(() -> assertThrows(IllegalStateException.class, () -> cursor.nextInto(buffer)))
+								.get();
 					}
 					long boundaryPages = cursor.work().leafPagesRead();
 					do {
@@ -147,9 +151,11 @@ class LmdbExactIndexNativeTest {
 					} while (cursor.work().leafPagesRead() == boundaryPages);
 					cancelled.set(true);
 					assertThrows(CancellationException.class, cursor::next);
+					assertThrows(CancellationException.class, () -> cursor.nextInto(buffer));
 					cancelled.set(false);
 					view.close();
 					assertThrows(IllegalStateException.class, cursor::next);
+					assertThrows(IllegalStateException.class, () -> cursor.nextInto(buffer));
 					cursor.close();
 					cursor.close();
 				}

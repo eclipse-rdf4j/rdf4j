@@ -258,8 +258,13 @@ public class QueryEvaluationUtilityTest {
 
 	@Test
 	public void querySafetySummaryNameStorageGrowsLinearlyWithDistinctFacts() {
-		TupleExpr smallTree = treeWithDistinctSafetyNames(32);
-		TupleExpr largeTree = treeWithDistinctSafetyNames(64);
+		assertNameFactStorageGrowth(32);
+		assertNameFactStorageGrowth(256);
+	}
+
+	private void assertNameFactStorageGrowth(int branchCount) {
+		TupleExpr smallTree = treeWithDistinctSafetyNames(branchCount);
+		TupleExpr largeTree = treeWithDistinctSafetyNames(2 * branchCount);
 		QueryEvaluationUtility.QuerySafetySnapshot small = QueryEvaluationUtility.querySafetySnapshot(smallTree);
 		QueryEvaluationUtility.QuerySafetySnapshot large = QueryEvaluationUtility.querySafetySnapshot(largeTree);
 

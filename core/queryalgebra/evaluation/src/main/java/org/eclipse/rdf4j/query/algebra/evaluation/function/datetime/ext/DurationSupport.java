@@ -42,7 +42,7 @@ public final class DurationSupport {
 			return months == 0 && nanos == 0;
 		}
 
-		public boolean hasMonths() {
+		boolean hasMonths() {
 			return months != 0;
 		}
 
@@ -76,7 +76,7 @@ public final class DurationSupport {
 	}
 
 	/** Parses an XSD duration lexical form, returning {@code null} when malformed. */
-	public static Duration parse(String s) {
+	static Duration parse(String s) {
 		if (!XMLDatatypeUtil.isValidDuration(s)) {
 			return null;
 		}
@@ -186,7 +186,7 @@ public final class DurationSupport {
 	}
 
 	/** Canonical XSD lexical form of a duration with the given components (all carrying the same sign). */
-	public static String format(long years, long months, long days, long hours, long minutes, BigDecimal seconds,
+	static String format(long years, long months, long days, long hours, long minutes, BigDecimal seconds,
 			boolean negative) {
 		StringBuilder sb = new StringBuilder(24);
 		if (negative) {

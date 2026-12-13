@@ -25,6 +25,7 @@ import java.util.PriorityQueue;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @FunctionalInterface
 interface PackedRowComparator {
@@ -256,6 +257,12 @@ final class NativeSortBuffer {
 			width *= 2;
 		}
 		return order;
+	}
+
+	NativeSortedRows sortedRowsWithinSort(PackedRowComparator comparator) {
+		int[] order = sortedOrderUnmeasured(comparator);
+		cancellationPoll.run();
+		return new InMemorySortedRows(this, order);
 	}
 
 	NativeSortedRows sortedRows(PackedRowComparator comparator) {
@@ -772,6 +779,7 @@ final class TopKPayloadStore implements AutoCloseable {
 @Experimental
 final class NativeSpillSort implements AutoCloseable {
 	final int ioBufferBytes;
+	private final boolean allowSpill;
 
 	static final String MAX_BYTES_PROPERTY = "rdf4j.lmdb.nativeSort.maxBytes";
 	static final long DEFAULT_MAX_BYTES = 64L << 20;
@@ -842,9 +850,16 @@ final class NativeSpillSort implements AutoCloseable {
 
 	NativeSpillSort(int slotCount, int keyCount, PackedRowComparator comparator, int retainRows,
 			LmdbNativeAttemptMetrics metrics, long configured, Runnable cancellationPoll, int ioBufferBytes) {
+		this(slotCount, keyCount, comparator, retainRows, metrics, configured, cancellationPoll, ioBufferBytes, true);
+	}
+
+	NativeSpillSort(int slotCount, int keyCount, PackedRowComparator comparator, int retainRows,
+			LmdbNativeAttemptMetrics metrics, long configured, Runnable cancellationPoll, int ioBufferBytes,
+			boolean allowSpill) {
 		if (ioBufferBytes < 512 || ioBufferBytes > 64 * 1024)
 			throw new IllegalArgumentException("Invalid spill I/O buffer");
 		this.ioBufferBytes = ioBufferBytes;
+		this.allowSpill = allowSpill;
 		this.cancellationPoll = cancellationPoll == null ? new NativeCancellationToken()::check : cancellationPoll;
 		if (slotCount < 0 || configured < 1 || retainRows < -1) {
 			throw new IllegalArgumentException("Invalid native sort dimensions or budget");
@@ -913,6 +928,9 @@ final class NativeSpillSort implements AutoCloseable {
 	}
 
 	private void spillRun() throws IOException {
+		if (!allowSpill) {
+			throw new KernelRuntime.AllocationDeniedException();
+		}
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.startNested("spill",
 				buffer.diagnosticCancellation)) {
 			spillRunUnmeasured();

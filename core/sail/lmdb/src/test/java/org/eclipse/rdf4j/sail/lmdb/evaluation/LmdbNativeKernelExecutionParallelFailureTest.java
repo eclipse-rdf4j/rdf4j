@@ -57,6 +57,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Acceptance coverage for real worker failures, cancellation drains, and unavailable parallel sources. */
 @Isolated("The tests use the shared bounded native parallel executor and source-lifetime tripwires")
@@ -415,8 +416,9 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		assertThat(result.get()).isNull();
 	}
 
-	@Test
-	void ambientProbeDeadlineAfterPeerStopRemainsTerminal() throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void ambientProbeDeadlineAfterPeerStopRemainsTerminal(boolean pollKernel) throws Exception {
 		ProbeSource source = new ProbeSource(null, false);
 		Scenario scenario = scenario(source);
 		CountDownLatch workersEntered = new CountDownLatch(2);
@@ -438,7 +440,8 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 							scenario.row,
 							scenario.emitter, null,
 							ignoredKernel -> new ProbeDeadlineAfterPeerKernel(workerNumber.getAndIncrement() == 0,
-									workersEntered, declinePublished, peerStopped, probeRequested, workersFinished),
+									workersEntered, declinePublished, peerStopped, probeRequested, workersFinished,
+									pollKernel),
 							workers));
 				} catch (Throwable problem) {
 					failure.set(problem);
@@ -1753,17 +1756,19 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		private final CountDownLatch peerStopped;
 		private final AtomicBoolean probeRequested;
 		private final CountDownLatch finished;
+		private final boolean pollKernel;
 		private KernelContext context;
 
 		private ProbeDeadlineAfterPeerKernel(boolean declining, CountDownLatch entered,
 				CountDownLatch declinePublished, CountDownLatch peerStopped, AtomicBoolean probeRequested,
-				CountDownLatch finished) {
+				CountDownLatch finished, boolean pollKernel) {
 			this.declining = declining;
 			this.entered = entered;
 			this.declinePublished = declinePublished;
 			this.peerStopped = peerStopped;
 			this.probeRequested = probeRequested;
 			this.finished = finished;
+			this.pollKernel = pollKernel;
 		}
 
 		@Override
@@ -1792,7 +1797,12 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 				awaitCancellation(context.cancellation, "capability decline did not stop the peer worker");
 				peerStopped.countDown();
 				awaitFlag(probeRequested, "probe deadline was not tripped after the peer stopped");
-				LmdbNativeProbeDeadline.poll(1024);
+				if (pollKernel) {
+					// Let the kernel report the private timeout before the coordinator observes the same deadline.
+					KernelRuntime.checkCancelled(LmdbNativeProbeDeadline.currentKernelCancellation());
+				} else {
+					LmdbNativeProbeDeadline.poll(1024);
+				}
 				throw new AssertionError("the ambient probe deadline did not unwind the worker");
 			} finally {
 				finished.countDown();

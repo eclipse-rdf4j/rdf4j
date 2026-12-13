@@ -18,6 +18,7 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.BNodeIdResolver;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.StoredBNodeIdResolver;
 import org.eclipse.rdf4j.model.TripleTerm;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.model.vocabulary.RDF;
  * @author Arjohn Kampman
  * @author David Huynh
  */
+@PureValueFactoryTermConstruction
 public class MemValueFactory extends AbstractValueFactory implements BNodeIdResolver, StoredBNodeIdResolver {
 	@Override
 	public boolean hasStoredBNodeId(String id) {

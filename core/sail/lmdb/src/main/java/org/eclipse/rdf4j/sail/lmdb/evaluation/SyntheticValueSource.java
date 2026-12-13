@@ -15,11 +15,14 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.util.Objects;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -28,10 +31,12 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
@@ -73,7 +78,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 
 	/** Compile-scoped carrier: catalog resolution only, no runtime interning. */
 	SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog) {
-		this(delegate, catalog, QueryExecutionPolicy.DEFAULT);
+		this(delegate, catalog, fallbackPolicy(delegate));
 	}
 
 	SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog, QueryExecutionPolicy policy) {
@@ -150,11 +155,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 
 	/** Returns the active source for a nested raw-source operator, or creates an empty-catalog evaluation source. */
 	static SyntheticValueSource forEvaluation(NativeLmdbQuerySource source) {
-		SyntheticValueSource active = ACTIVE_EVALUATION.get();
-		QueryExecutionPolicy policy = source instanceof SyntheticValueSource synthetic
-				? synthetic.queryExecutionPolicy
-				: active == null ? QueryExecutionPolicy.DEFAULT : active.queryExecutionPolicy;
-		return forEvaluation(source, policy);
+		return forEvaluation(source, invocationPolicy(source));
 	}
 
 	static SyntheticValueSource forEvaluation(NativeLmdbQuerySource source, QueryExecutionPolicy policy) {
@@ -176,11 +177,22 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	static SyntheticValueSource forInvocation(NativeLmdbQuerySource source, BindingSet bindings) {
+		return forInvocation(source, invocationPolicy(source), bindings);
+	}
+
+	private static QueryExecutionPolicy invocationPolicy(NativeLmdbQuerySource source) {
+		if (source instanceof SyntheticValueSource synthetic) {
+			return synthetic.queryExecutionPolicy;
+		}
 		SyntheticValueSource active = ACTIVE_EVALUATION.get();
-		QueryExecutionPolicy policy = source instanceof SyntheticValueSource synthetic
-				? synthetic.queryExecutionPolicy
-				: active == null ? QueryExecutionPolicy.DEFAULT : active.queryExecutionPolicy;
-		return forInvocation(source, policy, bindings);
+		if (active != null && (active.delegate == source || active.delegate.idSpace() == source.idSpace())) {
+			return active.queryExecutionPolicy;
+		}
+		return fallbackPolicy(source);
+	}
+
+	private static QueryExecutionPolicy fallbackPolicy(NativeLmdbQuerySource source) {
+		return Objects.requireNonNullElse(source.queryExecutionPolicy(), QueryExecutionPolicy.DEFAULT);
 	}
 
 	/** Activate once, before evaluation: no first-batch guesses, property changes or mutable plan flags. */
@@ -251,7 +263,10 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 
 	/** Makes this evaluation's context inheritable by semantic-native steps invoked recursively on the same thread. */
 	static EvaluationScope attachEvaluation(NativeLmdbQuerySource source) {
-		SyntheticValueSource active = source instanceof SyntheticValueSource ? (SyntheticValueSource) source : null;
+		// A compile-scoped value catalog has no context for a nested preview or evaluation to inherit.
+		SyntheticValueSource active = source instanceof SyntheticValueSource synthetic && synthetic.context != null
+				? synthetic
+				: null;
 		SyntheticValueSource previous = ACTIVE_EVALUATION.get();
 		if (active != null) {
 			ACTIVE_EVALUATION.set(active);
@@ -412,6 +427,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	@InternalUseOnly
+	public QueryExecutionPolicy queryExecutionPolicy() {
+		return queryExecutionPolicy;
+	}
+
+	@Override
 	public Value lazyValue(long id) throws QueryEvaluationException {
 		return lazyValue(id, 0);
 	}
@@ -478,6 +499,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public LongSupplier detachedProjectionEpochSource() {
+			return context.isClosed() || context.mayShadowProjectedStoreValues() ? null
+					: backing.detachedProjectionEpochSource();
+		}
+
+		@Override
 		public Value lookupDetached(long id, int positionMask, ValueResolutionScope scope) {
 			return context.isClosed() || context.mayShadowProjectedStoreValues() ? null
 					: backing.lookupDetached(id, positionMask, scope);
@@ -488,13 +515,13 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		if (context != null) {
 			Value interned = context.valueOf(id);
 			if (interned != null) {
-				LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.incrementAndGet();
+				LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.increment();
 				return interned;
 			}
 		}
 		Value planConstant = catalog.valueOf(id);
 		if (planConstant != null) {
-			LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.incrementAndGet();
+			LmdbNativeExpressionCompiler.LAZY_VALUE_CALLS.increment();
 			return planConstant;
 		}
 		return explicitScope ? delegate.lazyValue(id, positionMask, valueScope) : delegate.lazyValue(id, positionMask);
@@ -802,6 +829,13 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 			}
 
 			@Override
+			public DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
+					DatatypeSummaryBuildObserver observer, LmdbQueryMemoryManager.QueryLedger ledger)
+					throws IOException {
+				return inner.nodeDomainDatatypeSummary(bySubject, observer, ledger);
+			}
+
+			@Override
 			public NodePredicates nodePredicates(boolean bySubject) throws IOException {
 				return inner.nodePredicates(bySubject);
 			}
@@ -1042,6 +1076,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 			// themselves
 			// stay in the shared id space and therefore remain valid when partial results are merged before close.
 			installGeneratedKeyPolicy(generatedKeyPlan);
+		}
+
+		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			return owned.openWorkerDictionaryReader();
 		}
 
 		@Override

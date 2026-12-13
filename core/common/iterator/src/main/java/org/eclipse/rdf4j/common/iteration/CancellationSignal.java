@@ -20,10 +20,13 @@ import java.util.List;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * A monotonic workload cancellation signal. Capture it once at execution admission, then poll the captured reference at
  * existing bounded checkpoints. It carries no connection, store, thread, or reusable query plan.
  */
+@InternalUseOnly
 public final class CancellationSignal implements BooleanSupplier {
 
 	/** Used when no cancellable workload is scoped; cancellation cannot change this shared instance. */

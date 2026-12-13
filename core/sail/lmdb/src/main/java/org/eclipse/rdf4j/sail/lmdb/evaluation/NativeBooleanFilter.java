@@ -50,6 +50,10 @@ interface NativeBooleanFilter {
 		return plan == null ? this : new PlannedNativeBooleanFilter(this, plan);
 	}
 
+	default NativeScalarCosts.ScalarWork scalarWork() {
+		return null;
+	}
+
 	default NativePredicateCapabilities capabilities() {
 		return NativePredicateCapabilities.opaque(batchReadMask());
 	}
@@ -127,6 +131,11 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
 	PlannedNativeBooleanFilter(NativeBooleanFilter delegate, NativeScalarPlan plan) {
 		this.delegate = delegate;
 		this.plan = plan;
+	}
+
+	@Override
+	public NativeScalarCosts.ScalarWork scalarWork() {
+		return NativeScalarCosts.filterWork(plan);
 	}
 
 	@Override
@@ -308,6 +317,11 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	@Override
+	public NativeScalarCosts.ScalarWork scalarWork() {
+		return delegate.scalarWork();
+	}
+
+	@Override
 	public NativePredicateCapabilities capabilities() {
 		return delegate.capabilities();
 	}
@@ -482,6 +496,11 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public boolean accept(RowState row) {
 		return delegate.accept(row);
+	}
+
+	@Override
+	public NativeScalarCosts.ScalarWork scalarWork() {
+		return delegate.scalarWork();
 	}
 
 	@Override
@@ -1224,8 +1243,12 @@ final class ExistsFilter implements NativeBooleanFilter {
 					return cursor.exists();
 				}
 			}
+			NativeRowDemand previousDemand = row.demand;
+			row.demand = NativeRowDemand.FIRST;
 			try (RowCursor cursor = subPlan.open(row)) {
 				return cursor.next();
+			} finally {
+				row.demand = previousDemand;
 			}
 		} catch (IOException e) {
 			throw new SailException(e);
@@ -1465,6 +1488,11 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 	public NativeBooleanFilter plannedBy(NativeScalarPlan plan) {
 		scalarPlan = plan;
 		return this;
+	}
+
+	@Override
+	public NativeScalarCosts.ScalarWork scalarWork() {
+		return NativeScalarCosts.filterWork(scalarPlan);
 	}
 
 	@Override
@@ -1770,6 +1798,13 @@ final class BooleanCombinationFilter implements NativeBooleanFilter {
 	}
 
 	@Override
+	public NativeScalarCosts.ScalarWork scalarWork() {
+		NativeScalarCosts.ScalarWork leftWork = left.scalarWork();
+		NativeScalarCosts.ScalarWork rightWork = right.scalarWork();
+		return leftWork == null || rightWork == null ? null : leftWork.booleanCombination(rightWork);
+	}
+
+	@Override
 	public NativePredicateCapabilities capabilities() {
 		return left.capabilities().and(right.capabilities());
 	}
@@ -1901,6 +1936,11 @@ final class OrderedSlotCompareFilter implements NativeBooleanFilter {
 	public NativeBooleanFilter plannedBy(NativeScalarPlan plan) {
 		scalarPlan = plan;
 		return this;
+	}
+
+	@Override
+	public NativeScalarCosts.ScalarWork scalarWork() {
+		return NativeScalarCosts.filterWork(scalarPlan);
 	}
 
 	@Override

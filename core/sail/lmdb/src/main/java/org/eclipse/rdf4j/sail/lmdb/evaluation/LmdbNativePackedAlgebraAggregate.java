@@ -36,17 +36,27 @@ final class LmdbNativePackedAlgebraAggregate {
 		return evaluate(plan, row, groupSlots, aggregates, owner, explainTarget, false);
 	}
 
+	static boolean requiresOrderedInput(SlotPlan plan, RowState row, AggregateSpec[] aggregates) {
+		// A selected exclusive cursor cannot be published to workers or reopened after speculative reduction.
+		if (row.encounterOrderRequired || NativeLogicalResultTransferPlan.hasSelectedExclusiveInput(plan)
+				|| !SlotPlan.encounterOrderReplaySafe(plan)) {
+			return true;
+		}
+		for (AggregateSpec aggregate : aggregates) {
+			if (aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private static List<BindingSet> evaluate(SlotPlan plan, RowState row, int[] groupSlots, AggregateSpec[] aggregates,
 			NativeGroupIteration owner, TupleExpr explainTarget, boolean allowParallel) throws IOException {
 		if (!LmdbNativeFactorAlgebra.candidate(plan))
 			return null;
-		boolean ordered = row.encounterOrderRequired || !SlotPlan.encounterOrderReplaySafe(plan);
-		for (AggregateSpec aggregate : aggregates)
-			ordered |= aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE;
 		List<BindingSet> results;
-		if (ordered) {
-			// Never speculatively evaluate, then replay, a volatile BIND or a custom aggregate. Its input is
-			// expanded and replayed one logical mapping at a time from the outset.
+		if (requiresOrderedInput(plan, row, aggregates)) {
+			// Use the original mapping order from the first advance. Only this cursor owns a selected child.
 			results = collect(plan, row, groupSlots, aggregates, owner, true);
 		} else {
 			NativeFilterLease lease = new NativeFilterLease();
@@ -89,23 +99,8 @@ final class LmdbNativePackedAlgebraAggregate {
 
 	private static List<BindingSet> collect(SlotPlan plan, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, NativeGroupIteration owner, boolean ordered) throws IOException {
-		AggregateSpec[] effective = aggregates;
-		if (!ordered) {
-			long assured = SlotPlan.assuredMask(plan);
-			for (int i = 0; i < aggregates.length; i++) {
-				AggregateSpec spec = aggregates[i];
-				if (!spec.distinct && spec.kind == AggKind.COUNT
-						&& (spec.slot >= 0 && (assured & (1L << spec.slot)) != 0L
-								|| spec.isWildcardCount() && spec.rowSlots != null && spec.rowSlots.length != 0
-										&& spec.rowInputMask(assured) == 0L)) {
-					// An assured visible binding proves non-emptiness. COUNT(*) needs the relation's weight,
-					// not all of its visible values. Full-row DISTINCT never uses this simplification.
-					if (effective == aggregates)
-						effective = aggregates.clone();
-					effective[i] = AggregateSpec.star(spec.name);
-				}
-			}
-		}
+		AggregateSpec[] effective = ordered ? aggregates
+				: LmdbNativeFactorAlgebra.normalizeWeightedCounts(plan, aggregates);
 		if (!ordered && row.exactValuesMetrics == null
 				&& !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
 				&& Arrays.stream(effective).allMatch(spec -> spec.reducer.supportsMarginal()))

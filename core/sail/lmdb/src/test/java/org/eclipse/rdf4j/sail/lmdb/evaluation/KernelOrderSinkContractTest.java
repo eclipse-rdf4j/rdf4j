@@ -16,6 +16,7 @@ import java.io.*;
 import java.nio.file.*;
 import java.util.*;
 
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.*;
 import org.junit.jupiter.api.Test;
 
@@ -133,6 +134,32 @@ public class KernelOrderSinkContractTest {
 					eq(oracle(rows, new int[] { 0 }, null, 3, limit), drain(sink, 2, 3));
 				}
 		});
+	}
+
+	@Test
+	public void rankUsesRangeAndPagePositionWhenTiedBatchesArriveOutOfOrder() {
+		List<long[]> rows = List.of(
+				new long[] { 7L, 14L, Long.MAX_VALUE - 1L },
+				new long[] { 7L, 2L, 260L },
+				new long[] { 7L, 0L, 255L },
+				new long[] { 7L, 2L, 256L },
+				new long[] { 7L, 2L, 254L });
+		try (KernelOrderSink packed = new KernelOrderSink(3, new int[] { 0 }, null, null, null, 1, 2, true)) {
+			rows.forEach(packed::add);
+			packed.finish();
+			eq(List.of("[7, 2, 254]", "[7, 2, 256]"), drain(packed, 3, 1));
+		}
+
+		var rdf = new NativeTopKSelection<long[]>(3, new boolean[] { true }, new ValueComparator(), null, () -> {
+		});
+		for (long[] row : rows) {
+			rdf.candidate().integer(0, row[0]);
+			var admitted = rdf.admit(row[1], row[2]);
+			if (admitted != null) {
+				admitted.payload = row;
+			}
+		}
+		eq(List.of("[7, 2, 254]", "[7, 2, 256]"), rdf.results(1, Arrays::toString));
 	}
 
 	@Test

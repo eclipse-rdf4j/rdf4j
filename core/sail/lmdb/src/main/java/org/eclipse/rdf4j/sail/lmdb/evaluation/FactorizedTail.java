@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
 final class FactorizedTail {
@@ -40,6 +41,10 @@ final class FactorizedTail {
 	static final int MAX_CACHED_VALUES = 1 << 14;
 	static final int MEMO_MAX_ENTRIES = 1 << 16;
 	static final long MEMO_MAX_STORED_VALUES = 1L << 20;
+	// Match the conservative owner and entry envelopes used by the alias join memo.
+	private static final long GROUPED_MEMO_OWNER_BYTES = 512L;
+	private static final long GROUPED_MEMO_ENTRY_BYTES = 256L;
+	private static final long ARRAY_HEADER_BYTES = 16L;
 	/** Hard ceiling for any single in-memory value batch: the maximum safe array length. */
 	static final long MAX_COLLECTED_VALUES = Integer.MAX_VALUE - 8;
 	static final BranchResult TOO_LARGE = new BranchResult(-1, null);
@@ -106,11 +111,13 @@ final class FactorizedTail {
 	boolean engagementRecorded;
 	boolean closed;
 	String prefixStrategy = "chain";
-	/** Sentinel (compared by identity) for grouped results too large to cache. */
+	/** Identity sentinel for probes that must stream because building a grouped memo was refused. */
 	static final long[] GROUPED_TOO_LARGE = new long[] { -1 };
 	static final int[] NO_SLOTS = new int[0];
 	HashMap<GroupKey, long[]> groupedMemo;
 	GroupKey groupedProbe;
+	private KernelRuntime.AggregateMemory groupedMemoMemory;
+	private boolean groupedMemoAdmissionRefused;
 
 	FactorizedTail(Branch[] branches, MemoBudget memoBudget, AggregateSpec[] specs, int[] specBranch,
 			int[] specValueColumn, int tailGroupPos, boolean groupedMemoEnabled,
@@ -254,6 +261,8 @@ final class FactorizedTail {
 				}
 			}
 		}
+		failure = KernelRuntime.closeResource(groupedMemoMemory, failure);
+		groupedMemoMemory = null;
 		rethrowCloseFailure(failure);
 	}
 
@@ -806,45 +815,104 @@ final class FactorizedTail {
 	 * rows sharing a hub replay the bucketed contributions from memory instead of re-scanning.
 	 */
 	void aggregateGrouped(RowState row, LongAggStateMap groups, AggContext context) throws IOException {
+		row.cancellation.check();
 		if (!groupedMemoEnabled) {
 			aggregateGroupedDirect(row, groups, context);
 			return;
 		}
-		Branch branch = branches[0];
-		if (groupedMemo == null) {
-			groupedMemo = new HashMap<>();
-			groupedProbe = new GroupKey(new long[branch.memoKeySlots.length]);
+		int[] keySlots = branches[0].memoKeySlots;
+		long[] pairs = groupedMemo == null ? null : groupedMemo.get(groupedProbe.refill(row.slots, keySlots));
+		if (pairs == null && !groupedMemoAdmissionRefused && memoBudget.tryReserve(1, 0L)) {
+			pairs = buildGroupedMemo(row, keySlots);
 		}
-		groupedProbe.refill(row.slots, branch.memoKeySlots);
-		long[] pairs = groupedMemo.get(groupedProbe);
-		if (pairs == GROUPED_TOO_LARGE) {
-			pairs = scanGroupedPairs(row);
-		} else if (pairs == null) {
-			pairs = scanGroupedPairs(row);
-			if (pairs.length / 2 > MAX_CACHED_VALUES) {
-				if (memoBudget.tryReserve(1, 0)) {
-					putGroupedMemo(groupedProbe.storedCopy(), GROUPED_TOO_LARGE, 0L);
+		if (pairs == null || pairs == GROUPED_TOO_LARGE) {
+			aggregateGroupedDirect(row, groups, context);
+		} else {
+			applyGroupedPairs(pairs, row, groups, context);
+		}
+	}
+
+	private long[] buildGroupedMemo(RowState row, int[] keySlots) throws IOException {
+		long reservedValues = 0L;
+		long reservedBytes = 0L;
+		boolean stored = false;
+		try {
+			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+			if (groupedMemoMemory == null) {
+				groupedMemoMemory = KernelRuntime.AggregateMemory.forLedger(ledger, "factorized-tail-grouped-memo");
+			}
+			long keyBytes = longArrayBytes(keySlots.length);
+			long entryBytes = GROUPED_MEMO_ENTRY_BYTES + keyBytes;
+			if (groupedMemo == null) {
+				entryBytes += GROUPED_MEMO_OWNER_BYTES + keyBytes;
+			}
+			if (!groupedMemoMemory.tryReserve(entryBytes)) {
+				groupedMemoAdmissionRefused = true;
+				return null;
+			}
+			reservedBytes = entryBytes;
+			long[] pairs = GROUPED_TOO_LARGE;
+			// Scratch never contributes to the result. Its cursor and reservation close before streaming can reopen.
+			try (LongCountMap buckets = new LongCountMap(memoBudget, ledger)) {
+				if (buckets.isAllocated() && scanGroupedCounts(row, buckets)) {
+					int pairLength = buckets.size * 2;
+					if (memoBudget.tryReserve(0, pairLength)) {
+						reservedValues = pairLength;
+						long pairBytes = longArrayBytes(pairLength);
+						if (groupedMemoMemory.tryReserve(pairBytes)) {
+							reservedBytes += pairBytes;
+							pairs = copyGroupedPairs(row, buckets, pairLength);
+						} else {
+							memoBudget.release(0, reservedValues);
+							reservedValues = 0L;
+						}
+					}
 				}
-			} else if (memoBudget.tryReserve(1, pairs.length)) {
-				putGroupedMemo(groupedProbe.storedCopy(), pairs, pairs.length);
+			}
+			HashMap<GroupKey, long[]> memo = groupedMemo == null ? new HashMap<>() : groupedMemo;
+			GroupKey probe = groupedProbe == null ? new GroupKey(new long[keySlots.length]) : groupedProbe;
+			GroupKey key = probe.refill(row.slots, keySlots).storedCopy();
+			try {
+				memo.put(key, pairs);
+			} catch (RuntimeException | Error problem) {
+				// The insertion may have linked its node before attempting to resize.
+				memo.remove(key);
+				throw problem;
+			}
+			groupedMemo = memo;
+			groupedProbe = probe;
+			stored = true;
+			return pairs;
+		} finally {
+			if (!stored) {
+				memoBudget.release(1, reservedValues);
+				if (reservedBytes != 0L) {
+					groupedMemoMemory.release(reservedBytes);
+				}
 			}
 		}
-		applyGroupedPairs(pairs, row, groups, context);
 	}
 
-	private void putGroupedMemo(GroupKey key, long[] pairs, long reservedValues) {
-		try {
-			groupedMemo.put(key, pairs);
-		} catch (RuntimeException | Error problem) {
-			memoBudget.release(1, reservedValues);
-			throw problem;
+	private static long longArrayBytes(int length) {
+		return ARRAY_HEADER_BYTES + (long) length * Long.BYTES;
+	}
+
+	private static long[] copyGroupedPairs(RowState row, LongCountMap buckets, int pairLength) {
+		long[] pairs = new long[pairLength];
+		int next = 0;
+		for (int index = 0; index < buckets.keys.length; index++) {
+			row.cancellation.poll(index);
+			if (buckets.occupied(index)) {
+				pairs[next++] = buckets.keys[index];
+				pairs[next++] = buckets.counts[index];
+			}
 		}
+		return pairs;
 	}
 
-	long[] scanGroupedPairs(RowState row) throws IOException {
+	private boolean scanGroupedCounts(RowState row, LongCountMap buckets) throws IOException {
 		Branch branch = branches[0];
 		long[] batch = branch.batch;
-		LongCountMap buckets = new LongCountMap();
 		try (PatternCursor cursor = branch.pattern.openRaw(row, branch.probe(row))) {
 			int rows;
 			while ((rows = cursor.fill(batch, FILL_ROWS)) > 0) {
@@ -854,23 +922,18 @@ final class FactorizedTail {
 							&& batch[offset + TripleIndex.CONTEXT_IDX] == NULL_CONTEXT_ID) {
 						continue;
 					}
-					buckets.increment(batch[offset + tailGroupPos]);
+					if (!buckets.tryAdd(batch[offset + tailGroupPos], 1L, MAX_CACHED_VALUES)) {
+						return false;
+					}
 				}
 			}
+			return true;
 		}
-		long[] pairs = new long[buckets.size * 2];
-		int n = 0;
-		for (int i = 0; i < buckets.used.length; i++) {
-			if (buckets.used[i]) {
-				pairs[n++] = buckets.keys[i];
-				pairs[n++] = buckets.counts[i];
-			}
-		}
-		return pairs;
 	}
 
 	void applyGroupedPairs(long[] pairs, RowState row, LongAggStateMap groups, AggContext context) {
 		for (int pair = 0; pair < pairs.length; pair += 2) {
+			row.cancellation.poll(pair);
 			long groupKey = pairs[pair];
 			long recordCount = pairs[pair + 1];
 			AggState state = groups.get(groupKey);
@@ -880,28 +943,18 @@ final class FactorizedTail {
 			}
 			for (int k = 0; k < specs.length; k++) {
 				AggregateSpec spec = specs[k];
-				if (specBranch[k] >= 0) {
-					// grouped-memo eligibility guarantees DISTINCT branch specs target the key position
-					if (spec.distinct) {
-						state.distinctSets[k].add(groupKey);
-					} else {
-						state.counts[k] = addCounts(state.counts[k], recordCount);
-					}
-				} else {
-					long value = spec.value(row);
-					if (value != UNKNOWN) {
-						if (spec.distinct) {
-							state.distinctSets[k].add(value);
-						} else {
-							state.counts[k] = addCounts(state.counts[k], recordCount);
-						}
-					}
+				boolean branchInput = specBranch[k] >= 0;
+				if (spec.distinct) {
+					// A DISTINCT branch spec can use the memo only when its value is the group key.
+					addDistinct(state, k, branchInput ? groupKey : spec.value(row));
+				} else if (branchInput || spec.hasInput(row)) {
+					state.counts[k] = addCounts(state.counts[k], recordCount);
 				}
 			}
 		}
 	}
 
-	/** Per-record fallback when a DISTINCT aggregate needs branch values other than the group key. */
+	/** Streams exact contributions whenever per-record inputs are required or the optional memo is unavailable. */
 	void aggregateGroupedDirect(RowState row, LongAggStateMap groups, AggContext context) throws IOException {
 		Branch branch = branches[0];
 		long[] batch = branch.batch;
@@ -922,22 +975,14 @@ final class FactorizedTail {
 					}
 					for (int k = 0; k < specs.length; k++) {
 						AggregateSpec spec = specs[k];
-						if (specBranch[k] >= 0) {
-							int pos = branch.pattern.quadPositionOfSlot(spec.slot);
-							if (spec.distinct) {
-								state.distinctSets[k].add(batch[offset + pos]);
-							} else {
-								state.counts[k]++;
-							}
-						} else {
-							long value = spec.value(row);
-							if (value != UNKNOWN) {
-								if (spec.distinct) {
-									state.distinctSets[k].add(value);
-								} else {
-									state.counts[k]++;
-								}
-							}
+						boolean branchInput = specBranch[k] >= 0;
+						if (spec.distinct) {
+							long value = branchInput
+									? batch[offset + branch.pattern.quadPositionOfSlot(spec.slot)]
+									: spec.value(row);
+							addDistinct(state, k, value);
+						} else if (branchInput || spec.hasInput(row)) {
+							state.counts[k] = addCounts(state.counts[k], 1L);
 						}
 					}
 				}

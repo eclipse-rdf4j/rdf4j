@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.model.util.ModelBuilder;
 import org.eclipse.rdf4j.model.vocabulary.CONFIG;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphRestrictionMode;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.sail.config.SailConfigException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -37,6 +38,34 @@ public class BaseSailConfigTest {
 	private static final String USE_LEGACY_CONFIG = "org.eclipse.rdf4j.model.vocabulary.useLegacyConfig";
 	private static final IRI MODERN_GRAPH_JOIN_OPTIMIZATION = iri(CONFIG.NAMESPACE, "sail.graphJoinOptimization");
 	private static final IRI LEGACY_GRAPH_JOIN_OPTIMIZATION = iri(BaseSailSchema.NAMESPACE, "graphJoinOptimization");
+
+	@Test
+	void langTagCaseRoundTripsAndRejectsUnknownModes() {
+		var predicate = iri(CONFIG.NAMESPACE, "sail.langTagCase");
+		var config = new BaseSailConfig("stub") {
+		};
+		assertThat(config.getLangTagCase()).isEqualTo(LangTagCase.PRESERVE);
+		assertThat(config.getQueryExecutionPolicy().langTagCase()).isEqualTo(LangTagCase.PRESERVE);
+		var defaultExport = new LinkedHashModel();
+		var defaultNode = config.export(defaultExport);
+		assertThat(defaultExport.contains(defaultNode, predicate, null)).isFalse();
+		var input = bnode();
+		config.parse(new ModelBuilder().add(input, CONFIG.Sail.type, literal("stub")).build(), input);
+		assertThat(config.getLangTagCase()).isEqualTo(LangTagCase.PRESERVE);
+		var graph = new ModelBuilder().add(input, predicate, literal("BCP47")).build();
+		config.parse(graph, input);
+		var exported = new LinkedHashModel();
+		assertThat(exported.contains(config.export(exported), predicate, literal("BCP47"))).isTrue();
+		graph.remove(input, predicate, null);
+		graph.add(input, predicate, literal("LOWERCASE"));
+		config.parse(graph, input);
+		assertThat(config.getLangTagCase()).isEqualTo(LangTagCase.LOWERCASE);
+		var lowercaseExport = new LinkedHashModel();
+		assertThat(lowercaseExport.contains(config.export(lowercaseExport), predicate, literal("LOWERCASE"))).isTrue();
+		graph.remove(input, predicate, null);
+		graph.add(input, predicate, literal("unknown"));
+		assertThatExceptionOfType(SailConfigException.class).isThrownBy(() -> config.parse(graph, input));
+	}
 
 	@Test
 	public void testHistoricGraphRestrictionPredicatesExportUsingGraphJoinOptimization() {

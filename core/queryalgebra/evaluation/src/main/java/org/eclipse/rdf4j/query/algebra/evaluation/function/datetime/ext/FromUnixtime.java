@@ -19,6 +19,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
  * dtf:fromUnixtime(seconds): the UTC {@code xsd:dateTime} for a number of (possibly fractional) seconds since the
  * epoch.
  */
+@InternalUseOnly
 public class FromUnixtime extends DateTimeFunction {
 
 	@Override

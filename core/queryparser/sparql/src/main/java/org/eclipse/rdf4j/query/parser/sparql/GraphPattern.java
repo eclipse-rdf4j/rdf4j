@@ -82,7 +82,7 @@ public class GraphPattern {
 	}
 
 	/** Inherits the active graph, without importing the caller's ordinary variable bindings. */
-	public void enterSubquery() {
+	void enterSubquery() {
 		if (contextVar != null) {
 			projectionContext = contextVar.clone();
 			contextVar = contextVar.clone();
@@ -90,7 +90,7 @@ public class GraphPattern {
 		}
 	}
 
-	public Var getProjectionContext() {
+	Var getProjectionContext() {
 		return projectionContext;
 	}
 

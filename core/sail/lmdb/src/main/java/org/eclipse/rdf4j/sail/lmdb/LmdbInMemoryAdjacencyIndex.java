@@ -41,7 +41,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final long baseRevision;
 	private final LmdbAdjacencyArenaCatalog arenaCatalog;
 	private final LmdbAdjacencyPredicateCatalog predicateCatalog;
-	private final LmdbAdjacencyContextCatalog contextCatalog;
+	private final LmdbAdjacencyContextCatalog contextCatalog; // owning; suffix overlays may retain copied extensions
 	private final LmdbAdjacencyCoverage coverage;
 	private final ImmutablePagedQuadCsfIndex csfBase; // non-owning; retained by arenaCatalog
 	private final LmdbNodePredicateIndex nodePredicateIndex; // owning, FULL bases only
@@ -120,6 +120,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		for (Charge charge : ownedNativeCharges) {
 			bytes = saturatingAdd(bytes, charge.bytes());
 		}
+		bytes = saturatingAdd(bytes, contextCatalog.ownedBytes());
 		bytes = saturatingAdd(bytes, metadataCharge.bytes());
 		if (nodePredicateIndex != null) {
 			bytes = saturatingAdd(bytes, nodePredicateIndex.nativeBytes());
@@ -214,6 +215,35 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 	}
 
+	/** Returns an already-built exact root domain without allocating routing state or scanning the base. */
+	synchronized LmdbNodeDomainSynopsis cachedNodeDomainSynopsis(int plane) {
+		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT
+				|| nodeDomainSynopsisStates == null) {
+			return null;
+		}
+		return nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis ? synopsis : null;
+	}
+
+	/** Reuses a cached full synopsis before a membership-only cache; never constructs either representation. */
+	synchronized NativeLmdbQuerySource.NodeDomainPresence cachedNodeDomainPresence(int plane) {
+		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT) {
+			return null;
+		}
+		if (nodeDomainSynopsisStates != null
+				&& nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis) {
+			return synopsis;
+		}
+		return nodeDomainPresenceStates != null
+				&& nodeDomainPresenceStates[plane] instanceof LmdbNodeDomainPresence presence ? presence : null;
+	}
+
+	/** Returns only an existing datatype total; sparse repairs must not first build a whole-domain histogram. */
+	synchronized NativeLmdbQuerySource.DatatypeSummary cachedNodeDomainDatatypeSummary(int plane,
+			ValueStoreRevision valueRevision) {
+		LmdbNodeDomainSynopsis synopsis = cachedNodeDomainSynopsis(plane);
+		return synopsis == null ? null : synopsis.cachedDatatypeSummary(valueRevision);
+	}
+
 	/**
 	 * Lazily builds the exact union of every predicate's root domain for one plane. Root IDs and their total quad
 	 * multiplicities are retained; neighbor and context columns are never decoded. Refusal is memoized and leaves the
@@ -268,14 +298,15 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	synchronized NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(int plane,
-			LmdbAdjacencyMemoryAccount account, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
+			LmdbAdjacencyMemoryAccount account, ValueStoreRevision valueRevision,
+			LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
 		LmdbNodeDomainSynopsis synopsis = nodeDomainSynopsis(plane, account);
 		if (synopsis == null) {
 			return null;
 		}
 		long remaining = remainingSynopsisBytes(account);
-		return synopsis.datatypeSummary(lookup, observer, account, remaining);
+		return synopsis.datatypeSummary(valueRevision, lookup, observer, account, remaining);
 	}
 
 	private boolean allocateNodeDomainSynopsisRouting(LmdbAdjacencyMemoryAccount account) {
@@ -516,6 +547,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				nodePredicateIndex.close();
 			}
 			arenaCatalog.close();
+			contextCatalog.release();
 			sharedBaseCharge.close();
 			for (Charge nativeCharge : ownedNativeCharges) {
 				nativeCharge.close();

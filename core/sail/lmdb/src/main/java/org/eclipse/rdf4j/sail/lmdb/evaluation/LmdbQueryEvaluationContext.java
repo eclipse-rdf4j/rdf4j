@@ -20,6 +20,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -81,6 +82,12 @@ final class LmdbQueryEvaluationContext implements QueryEvaluationContext {
 	}
 
 	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return delegate.getBlankNodeAllocationScope();
 	}
@@ -88,6 +95,12 @@ final class LmdbQueryEvaluationContext implements QueryEvaluationContext {
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return delegate.getActiveGraph();
+	}
+
+	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
 	}
 
 	@Override

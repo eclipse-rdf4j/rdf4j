@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 
 /** Shared semantic laws; physical routes must additionally supply the stated ordering and ownership proofs. */
 final class NativeReducerCapabilities {
@@ -56,8 +57,8 @@ final class NativeReducerCapabilities {
 	private NativeReducerCapabilities(AggregateSpec spec) {
 		inputDomain = spec.custom != null ? InputDomain.CUSTOM_BINDINGS
 				: spec.rowSlots != null ? InputDomain.VISIBLE_MAPPING : InputDomain.RDF_TERM;
-		boolean idempotent = spec.kind == AggKind.SAMPLE || spec.kind == AggKind.MIN || spec.kind == AggKind.MAX;
-		membership = !spec.distinct || idempotent ? Membership.NONE
+		boolean sample = spec.kind == AggKind.SAMPLE;
+		membership = !spec.distinct || sample ? Membership.NONE
 				: spec.rowSlots != null ? Membership.VISIBLE_MAPPING : Membership.RDF_TERM;
 		mergeLaw = switch (spec.kind) {
 		case COUNT -> MergeLaw.EXACT_COUNT;
@@ -71,9 +72,10 @@ final class NativeReducerCapabilities {
 		};
 		spillEncoding = mergeLaw == MergeLaw.OPAQUE ? SpillEncoding.OPAQUE
 				: mergeLaw == MergeLaw.ORDERED_CONCAT ? SpillEncoding.ORDERED_SEGMENTS : SpillEncoding.EXACT_EVENTS;
-		weightSensitive = !spec.distinct && !idempotent;
+		weightSensitive = !spec.distinct && !sample && mergeLaw != MergeLaw.EXTREMA_REPRESENTATIVE;
 		requiresEncounterReplay = mergeLaw == MergeLaw.EXACT_NUMERIC || mergeLaw == MergeLaw.EXTREMA_REPRESENTATIVE
-				|| mergeLaw == MergeLaw.ORDERED_CONCAT || mergeLaw == MergeLaw.OPAQUE;
+				|| mergeLaw == MergeLaw.ORDERED_CONCAT || mergeLaw == MergeLaw.OPAQUE
+				|| mergeLaw == MergeLaw.LEXICAL_LENGTH && !separatesCodePoints(spec.separator);
 		rowState = spec.kind == AggKind.SAMPLE || spec.kind == AggKind.GROUP_CONCAT || spec.kind == AggKind.CUSTOM;
 	}
 
@@ -85,6 +87,28 @@ final class NativeReducerCapabilities {
 		return !requiresEncounterReplay;
 	}
 
+	/** Width of an exact additive partial, with term membership supplied separately for DISTINCT counts. */
+	int additiveLongs() {
+		return switch (mergeLaw) {
+		case EXACT_COUNT -> membership == Membership.VISIBLE_MAPPING ? 0 : 1;
+		case LEXICAL_LENGTH -> membership == Membership.NONE && canReorderInput() ? 2 : 0;
+		default -> 0;
+		};
+	}
+
+	/** Exact additive payloads that do not replace term or mapping membership. */
+	int exchangeAdditiveLongs() {
+		return membership == Membership.NONE ? additiveLongs() : 0;
+	}
+
+	/** A producer that owns the whole group can export the final value without an order-changing merge. */
+	boolean supportsCompletedRange() {
+		return switch (mergeLaw) {
+		case EXACT_COUNT, EXACT_NUMERIC, EXTREMA_REPRESENTATIVE, ELIGIBLE_SAMPLE -> true;
+		default -> false;
+		};
+	}
+
 	boolean supportsMarginal() {
 		return supportsMarginal(false);
 	}
@@ -94,19 +118,61 @@ final class NativeReducerCapabilities {
 				|| nonemptyMappingProved && inputDomain == InputDomain.VISIBLE_MAPPING
 						&& mergeLaw == MergeLaw.EXACT_COUNT && membership == Membership.NONE;
 		return inputProved && mergeLaw != MergeLaw.ORDERED_CONCAT
-				&& mergeLaw != MergeLaw.OPAQUE;
+				&& mergeLaw != MergeLaw.OPAQUE && (mergeLaw != MergeLaw.LEXICAL_LENGTH || canReorderInput());
 	}
 
-	/** Duplicate copies are contiguous in the source's declared logical order when text order matters. */
+	/** Duplicate copies are contiguous in the source's declared logical order when the fold observes order. */
 	boolean canFoldWeight(Value value, boolean contiguousCopies) {
-		if (mergeLaw == MergeLaw.OPAQUE || mergeLaw == MergeLaw.ORDERED_CONCAT && !contiguousCopies) {
+		return canFoldWeight(null, value, contiguousCopies);
+	}
+
+	boolean canFoldWeight(Value subtotal, Value value, boolean contiguousCopies) {
+		if (mergeLaw == MergeLaw.OPAQUE
+				|| requiresEncounterReplay && mergeLaw != MergeLaw.EXACT_NUMERIC && !contiguousCopies) {
 			return false;
 		}
-		if (mergeLaw != MergeLaw.EXACT_NUMERIC || !(value instanceof Literal literal)) {
-			return true;
+		return mergeLaw != MergeLaw.EXACT_NUMERIC || !isFloating(subtotal) && !isFloating(value);
+	}
+
+	static boolean isFloating(Value value) {
+		if (!(value instanceof Literal literal)) {
+			return false;
 		}
 		CoreDatatype.XSD type = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		return type != CoreDatatype.XSD.FLOAT && type != CoreDatatype.XSD.DOUBLE;
+		return type == CoreDatatype.XSD.FLOAT || type == CoreDatatype.XSD.DOUBLE;
+	}
+
+	/**
+	 * Values admitted to unordered extrema have a consistent comparison domain. Floating promotion can create
+	 * nontransitive ties, and malformed numeric operands can mix value ordering with lexical ordering.
+	 */
+	static boolean supportsUnorderedExtrema(Value value) {
+		if (value == null || value.isIRI() || value.isBNode()) {
+			return true;
+		}
+		return value instanceof Literal literal
+				&& supportsUnorderedExtrema(literal.getCoreDatatype(), literal.getLabel());
+	}
+
+	static boolean supportsUnorderedExtrema(CoreDatatype coreDatatype, String label) {
+		if (coreDatatype == CoreDatatype.RDF.LANGSTRING || coreDatatype == CoreDatatype.RDF.DIRLANGSTRING) {
+			return true;
+		}
+		CoreDatatype.XSD type = coreDatatype.asXSDDatatypeOrNull();
+		if (type == null) {
+			return false;
+		}
+		if (type == CoreDatatype.XSD.STRING || type.isCalendarDatatype()) {
+			return true;
+		}
+		return (type == CoreDatatype.XSD.BOOLEAN || type.isDecimalDatatype())
+				&& XMLDatatypeUtil.isValidValue(label, type);
+	}
+
+	static boolean separatesCodePoints(String separator) {
+		String text = String.valueOf(separator);
+		return !text.isEmpty() && !Character.isLowSurrogate(text.charAt(0))
+				&& !Character.isHighSurrogate(text.charAt(text.length() - 1));
 	}
 
 	String description() {

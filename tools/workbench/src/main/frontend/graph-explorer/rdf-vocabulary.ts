@@ -16,7 +16,14 @@ export type LabelCandidate = {
   language: string;
   property: string;
 };
-export type GraphScope = "default" | "all" | string;
+/** The default graph, or the IRI (or fixed blank-node reference) of one named graph. */
+export type GraphScope = "default" | string;
+/**
+ * What a new exploration covers: the default graph, which in an RDF4J store holds the statements of every named
+ * graph too. (A stored workspace keeps the scope it was saved with.)
+ */
+export const INITIAL_GRAPH_SCOPE: GraphScope = "default";
+
 export const RDFS_LABEL = "http://www.w3.org/2000/01/rdf-schema#label";
 const RDF_TYPE_IRI = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 export const SKOS_XL = "http://www.w3.org/2008/05/skos-xl#";
@@ -195,19 +202,10 @@ export function iriToken(iri: string) {
   if (!isSafeSparqlIri(iri)) throw new Error("Invalid RDF IRI.");
   return `<${iri}>`;
 }
-/**
- * Scope one pattern. Independent all-graph scans joined in one solution need distinct internal graph variables;
- * reuse a variable only when the same named graph must match both patterns. Callers supply safe generated names.
- */
-export function scoped(pattern: string, scope: GraphScope = "default", graphVariable = "__graph") {
+/** Scope one pattern: as it is for the default graph, inside GRAPH for one named graph. */
+export function scoped(pattern: string, scope: GraphScope = "default") {
   if (scope === "default") {
     return pattern;
-  }
-  if (scope === "all") {
-    if (!/^[A-Za-z_][A-Za-z_0-9]*$/.test(graphVariable)) {
-      throw new Error("Invalid internal SPARQL graph variable.");
-    }
-    return `{ ${pattern} } UNION { GRAPH ?${graphVariable} { ${pattern} } }`;
   }
   return `GRAPH ${resourceToken(scope)} { ${pattern} }`;
 }
@@ -224,7 +222,7 @@ export function anchors(ids: string[], variable: string, fence = false) {
 }
 /**
  * A pattern about the given nodes in the graph scope, with the nodes' VALUES inside the scoped pattern: RDF4J
- * evaluates a GRAPH pattern (and each branch of the all-graphs union) on its own, so VALUES outside it would not
+ * evaluates a GRAPH pattern on its own, so VALUES outside it would not
  * restrict it and the join would read every statement of the scope. Keep FILTERs after the result: inside, they open
  * a scope of their own with the same effect. GraphExplorerQueryTest checks the plans.
  */
@@ -234,9 +232,8 @@ export function anchoredScoped(
   pattern: string,
   scope: GraphScope,
   fence = false,
-  graphVariable?: string,
 ) {
-  return scoped(`${anchors(ids, variable, fence)} ${pattern}`, scope, graphVariable);
+  return scoped(`${anchors(ids, variable, fence)} ${pattern}`, scope);
 }
 export function labelQuery(
   ids: string[],
@@ -265,7 +262,7 @@ export function valueLabelQuery(ids: string[], properties: readonly string[], sc
   const direct = `${values} VALUES ?labelProperty { ${predicates} } ?resource ?labelProperty ?label .`;
   const xl = `${values} VALUES ?labelProperty { <${SKOS_XL}prefLabel> <${SKOS_XL}altLabel> } ?resource ?labelProperty ?labelNode . ?labelNode <${SKOS_XL}literalForm> ?label .`;
   return `SELECT DISTINCT ?resource ?labelProperty ?label WHERE {
- { ${scoped(direct, scope)} } UNION { ${scoped(xl, scope, "__labelGraph")} }
+ { ${scoped(direct, scope)} } UNION { ${scoped(xl, scope)} }
  FILTER(isLiteral(?label) && STRLEN(STR(?label)) > 0 && STRLEN(STR(?label)) <= 512)
 } LIMIT 4096`;
 }
@@ -281,17 +278,13 @@ export function vocabularyQuery(properties: string[], scope: GraphScope) {
 export function discoveryQuery(
   ids: string[],
   scope: GraphScope,
-  wikidata = false,
   fence = false,
 ) {
-  const filter = wikidata
-    ? 'FILTER(STRSTARTS(STR(?predicate), "http://www.wikidata.org/prop/direct/"))'
-    : "";
   const parts = ids.flatMap((id) =>
     ["outgoing", "incoming"].map(
       (direction) => `{ SELECT DISTINCT ?selected ?predicate ?direction WHERE {
  ${anchoredScoped([id], "selected", direction === "outgoing" ? "?selected ?predicate ?neighbor ." : "?neighbor ?predicate ?selected .", scope, fence)}
- ${filter} BIND("${direction}" AS ?direction)
+  BIND("${direction}" AS ?direction)
  } LIMIT 512 }`,
     ),
   );
@@ -312,12 +305,9 @@ export const GENERIC_TYPES: readonly string[] = [
 export function typesQuery(
   ids: string[],
   scope: GraphScope,
-  wikidata = false,
   fence = false,
 ) {
-  const property = wikidata
-    ? "http://www.wikidata.org/prop/direct/P31"
-    : "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+  const property = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
   return `SELECT ?node ?type WHERE { ${ids.map((id) => `{ SELECT DISTINCT ?node ?type WHERE { ${anchoredScoped([id], "node", `?node <${property}> ?type .`, scope, fence)} FILTER(isIRI(?type)) } ORDER BY (IF(?type IN (${GENERIC_TYPES.map((type) => `<${type}>`).join(", ")}), 1, 0)) ?type LIMIT ${NODE_TYPE_LIMIT} }`).join(" UNION ")} }`;
 }
 /**
@@ -615,9 +605,9 @@ export function linkCountQuery(ids: string[], cap: number, scope: GraphScope, fe
 /**
  * The Filters panel's repository values (repository-facets.ts) ask for one node at a time inside a UNION, like the
  * builders above, with two differences: the node's VALUES sits inside the scoped pattern, because RDF4J evaluates a
- * GRAPH pattern or subquery on its own and would scan it unrestricted, and every subquery is DISTINCT, because the
- * "all" scope reads a named-graph statement twice (the default graph already includes it). Triple-term objects are
- * left out: the panel cannot list them as values.
+ * GRAPH pattern or subquery on its own and would scan it unrestricted, and every subquery is DISTINCT (the default
+ * graph gives a statement once for each graph that holds it). Triple-term objects are left out: the panel cannot
+ * list them as values.
  */
 function nodeStatements(id: string, predicate: string, scope: GraphScope) {
   // The FILTER stays outside the scoped pattern: inside it, it opens a scope that RDF4J hash-joins.

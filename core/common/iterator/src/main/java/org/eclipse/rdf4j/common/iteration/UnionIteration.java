@@ -22,6 +22,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.ToLongFunction;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * An Iteration that returns the bag union of the results of a number of Iterations. 'Bag union' means that the
  * UnionIteration does not filter duplicate objects.
@@ -169,6 +171,7 @@ public class UnionIteration<E> extends LookAheadIteration<E> implements IndexRep
 		return found ? total : -1L;
 	}
 
+	@InternalUseOnly
 	@Override
 	protected boolean forwardCancellation() {
 		// Arguments that have not been started yet are closed instead once this iteration stops.

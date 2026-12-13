@@ -48,14 +48,21 @@ public final class KernelOrderSink implements AutoCloseable {
 
 	public KernelOrderSink(int stride, int[] keys, boolean[] descending, KernelHooks hooks,
 			KernelCancellation cancellation, long offset, long limit) {
+		this(stride, keys, descending, hooks, cancellation, offset, limit, false);
+	}
+
+	/** Range ordinal and position within the range occupy the final two packed columns. */
+	KernelOrderSink(int stride, int[] keys, boolean[] descending, KernelHooks hooks,
+			KernelCancellation cancellation, long offset, long limit, boolean rangeOrdinals) {
 		if (stride < 0 || offset < 0 || limit < -1)
 			throw new IllegalArgumentException("Invalid ordered slice");
 		int[] columns = Objects.requireNonNull(keys, "keys").clone();
 		boolean[] reverse = descending == null ? null : descending.clone();
 		if (reverse != null && reverse.length != columns.length)
 			throw new IllegalArgumentException("Order arity mismatch");
+		int outputWidth = rangeOrdinals ? stride - 2 : stride;
 		for (int key : columns)
-			if (key < 0 || key >= stride)
+			if (key < 0 || key >= outputWidth)
 				throw new IllegalArgumentException("Order key outside row");
 		this.stride = stride;
 		this.offset = offset;
@@ -73,7 +80,11 @@ public final class KernelOrderSink implements AutoCloseable {
 				if (cmp != 0)
 					return reverse != null && reverse[k] ? (cmp < 0 ? 1 : -1) : (cmp < 0 ? -1 : 1);
 			}
-			return 0;
+			if (!rangeOrdinals) {
+				return 0;
+			}
+			int range = Long.compare(left[lo + outputWidth], right[ro + outputWidth]);
+			return range == 0 ? Long.compare(left[lo + outputWidth + 1], right[ro + outputWidth + 1]) : range;
 		};
 	}
 
@@ -117,12 +128,28 @@ public final class KernelOrderSink implements AutoCloseable {
 		}
 	}
 
+	private static long topKBytesPerRow(int stride) {
+		return 2L * (stride + 1L) * Long.BYTES + 3L * Integer.BYTES;
+	}
+
+	static long boundedWorkspace(int stride, long capacity) {
+		long maxBytes = NativeSpillSort.configuredMaxBytes();
+		long rowBytes = topKBytesPerRow(stride);
+		// Reserve the local workspace, including arena growth, heap and final sort scratch.
+		return capacity > maxBytes / rowBytes ? maxBytes : capacity * rowBytes;
+	}
+
+	static boolean fitsTopK(int stride, long capacity) {
+		return fitsTopK(stride, capacity, NativeSpillSort.configuredMaxBytes());
+	}
+
+	private static boolean fitsTopK(int stride, long capacity, long bytes) {
+		return capacity <= Math.min((Integer.MAX_VALUE - 8L) / Math.max(1, stride), bytes / topKBytesPerRow(stride));
+	}
+
 	private void initialize() {
 		long cap = limit < 0 ? Long.MAX_VALUE : NativeSliceMath.limitPlusOffset(limit, offset);
-		// Includes arena growth, heap and final sort scratch; cap arithmetic must never wrap.
-		long bytesPerRow = 2L * (stride + 1L) * Long.BYTES + 3L * Integer.BYTES;
-		long maxTop = Math.min((Integer.MAX_VALUE - 8L) / Math.max(1, stride), maxBytes / bytesPerRow);
-		if (limit >= 0 && cap <= maxTop) {
+		if (limit >= 0 && fitsTopK(stride, cap, maxBytes)) {
 			top = new NativeTopKBuffer(stride, (int) cap, comparator);
 			if (cancellation != null) {
 				top.buffer.cancellationPoll(() -> KernelRuntime.checkCancelled(cancellation));
@@ -136,13 +163,21 @@ public final class KernelOrderSink implements AutoCloseable {
 	}
 
 	public void finish() {
+		finish(false);
+	}
+
+	void finishWithinSort() {
+		finish(true);
+	}
+
+	private void finish(boolean withinSort) {
 		if (closed || finished)
 			return;
 		try {
 			KernelRuntime.checkCancelled(cancellation);
 			finished = true;
 			if (top != null)
-				result = top.buffer.sortedRows(comparator);
+				result = withinSort ? top.buffer.sortedRowsWithinSort(comparator) : top.buffer.sortedRows(comparator);
 			else if (spill != null)
 				result = spill.sortedRows();
 			scratch = new long[stride];

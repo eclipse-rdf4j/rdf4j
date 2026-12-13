@@ -162,6 +162,7 @@ class LmdbNativeParallelDistinctPrefetchQuoteTest {
 			double speedup = LmdbNativeStaticPrior.parallelSpeedup(
 					LmdbNativeStaticPrior.ParallelShape.rows(fixture.join, fixture.row, fixture.row.boundMask()), 2);
 			int consumed = 0;
+			fixture.row.demand = step.inputDemand(NativeRowDemand.ALL);
 			try (NativeUnorderedInput input = step.openUnorderedInput(fixture.row)) {
 				while ((demand < 0L || consumed < demand) && input.advance()) {
 					assertThat(fixture.row.slots[0]).isBetween(1L, 16L);

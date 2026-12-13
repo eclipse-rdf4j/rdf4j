@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.function.BiFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.BNode;
@@ -54,6 +55,7 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Intersection;
@@ -88,9 +90,11 @@ import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.StatementPatternVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -165,6 +169,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			return;
 		}
 		JoinVisitor visitor = createJoinVisitor(dataset, bindings);
+		visitor.graphPriority = GraphJoinPriority.classify(tupleExpr, tripleSource, policy.graphJoinOptimization());
 		// The safety classification of the tree is only consulted when a join group is reordered, so it is built on
 		// first use instead of for every query.
 		visitor.initialize(tupleExpr, dataset, bindings, null);
@@ -277,6 +282,9 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 		private Set<StatementPattern> filterDiscountedPatterns;
 		private List<TupleExpr> pendingValuesConsumers;
 		private QueryEvaluationUtility.QuerySafetySnapshot safetySnapshot;
+		private GraphJoinPriority graphPriority;
+		private Set<TupleExpr> ordinaryGraphs = Set.of();
+		private Set<Join> pathJoins = Set.of();
 		/** The tree whose safety snapshot is created when it is first needed; null when a snapshot was supplied. */
 		private TupleExpr safetyRoot;
 		private final Map<TupleExpr, Set<String>> externalServiceVariableCache = new IdentityHashMap<>();
@@ -286,6 +294,15 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 		protected JoinVisitor() {
 			this(QueryAlgebraBindingAnalysis.withBindingValues(null, EmptyBindingSet.getInstance()), null, null);
+		}
+
+		/**
+		 * Allows a certified restriction to choose an alternative to priority-subselect ordering. Custom visitors
+		 * retain their ordering policy unless they explicitly opt into this alternative.
+		 */
+		@InternalUseOnly
+		protected boolean supportsScopeAwareJoinOrdering() {
+			return getClass() == JoinVisitor.class;
 		}
 
 		private JoinVisitor(boolean estimateOnly) {
@@ -476,6 +493,13 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 		@Override
 		public void meet(Join node) {
+			if (pathJoins.contains(node)) {
+				// The parser's endpoint certificate describes this exact lowering. Its internal joins are
+				// part of one path access, even when an endpoint is cheap to probe.
+				visitAt(node.getLeftArg());
+				visitAt(node.getRightArg());
+				return;
+			}
 			initializeFilterDiscounts(node);
 			if (containsLateral(node) || !isRepeatable(node) && !canReorderNonRepeatableJoin(node)) {
 				// This join keeps its order, but its operands are still optimized; the right operand is evaluated
@@ -493,12 +517,15 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			}
 
 			PhysicalCostPrefix origBoundVars = boundVars;
+			Set<TupleExpr> enclosingOrdinaryGraphs = ordinaryGraphs;
 			try {
 				boundVars = boundVars.copy();
 				Set<String> initialBoundVars = boundVars.snapshot();
 
 				// Recursively get the join arguments
 				List<TupleExpr> joinArgs = getJoinArgs(node, new ArrayList<>());
+				ordinaryGraphs = graphPriority == null ? Set.of()
+						: graphPriority.ordinaryGraphs(node, joinArgs, bindingAnalysis);
 				if (hasUnsafeOptionalReorder(node, joinArgs)) {
 					// Without reordering, a group-level BIND is not moved ahead of its siblings, so it must be
 					// evaluated in its own scope to keep sibling bindings out of its expressions.
@@ -513,14 +540,29 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 					return;
 				}
 
+				ScopeJoinOrdering scopeOrdering = graphPriority == null ? null : graphPriority.scopeOrdering();
+				if (scopeOrdering != null && supportsScopeAwareJoinOrdering()
+						&& !scopeOrdering.order(node, joinArgs, bindingAnalysis, statistics).isEmpty()) {
+					optimizeInNewScope(joinArgs);
+					// Child optimizations may replace an operand or invalidate its seek evidence. Price the actual
+					// operands again while the original enclosing join tree is still available.
+					joinArgs = getJoinArgs(node, new ArrayList<>());
+					List<TupleExpr> order = scopeOrdering.order(node, joinArgs, bindingAnalysis, statistics);
+					if (!order.isEmpty()) {
+						replacePreservingScope(node, ScopeJoinOrdering.build(node, order, bindingAnalysis, statistics));
+						bindingAnalysis.invalidate();
+						return;
+					}
+					ordinaryGraphs = graphPriority.ordinaryGraphs(node, joinArgs, bindingAnalysis);
+				}
+
 				// get all extensions (BIND clause)
 				List<TupleExpr> orderedExtensions = getExtensionTupleExprs(joinArgs);
 				optimizeInNewScope(orderedExtensions);
 				joinArgs.removeAll(orderedExtensions);
 
 				// get all subselects and order them
-				List<TupleExpr> subSelects = getSubSelects(joinArgs);
-				optimizeInNewScope(subSelects);
+				List<TupleExpr> subSelects = optimizePriorityOperands(getSubSelects(joinArgs), joinArgs);
 				List<TupleExpr> orderedSubselects = reorderSubselects(subSelects);
 				joinArgs.removeAll(orderedSubselects);
 
@@ -597,7 +639,13 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 						// Recursively optimize join arguments
 						Join parent = (Join) tupleExpr.getParentNode();
 						boolean leftArgument = parent.getLeftArg() == tupleExpr;
-						tupleExpr.visit(this);
+						if (tupleExpr instanceof Graph graph && ordinaryGraphs.contains(graph)) {
+							Set<String> probeKeys = new HashSet<>(boundVars.snapshot());
+							probeKeys.retainAll(RestrictionCompiler.potentialSeeks(graph.getArg()));
+							optimizeInNewScope(graph, probeKeys);
+						} else {
+							tupleExpr.visit(this);
+						}
 						// Optimizing a nested join can replace its root. Retain the actual optimized operand.
 						tupleExpr = leftArgument ? parent.getLeftArg() : parent.getRightArg();
 						orderedJoinArgs.addLast(tupleExpr);
@@ -729,6 +777,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 					bindingAnalysis.invalidate();
 				}
 			} finally {
+				ordinaryGraphs = enclosingOrdinaryGraphs;
 				boundVars = origBoundVars;
 			}
 		}
@@ -878,7 +927,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				if (!(candidate instanceof LeftJoin leftJoin)) {
 					// Priority arguments are evaluated first. Any other argument may be evaluated with a sibling's row
 					// injected by JoinIterator, which changes nested BIND inputs and sub-select/MINUS/GROUP scopes.
-					if (!priorityArgs.contains(candidate)) {
+					if (!ordinaryGraphs.contains(candidate) && !priorityArgs.contains(candidate)) {
 						Set<String> sensitiveNames = new HashSet<>();
 						collectInjectionSensitiveNames(candidate, sensitiveNames);
 						if (!sensitiveNames.isEmpty() && siblingChangesNames(candidate, joinArgs, joinInput,
@@ -1497,21 +1546,79 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 		private void optimizeInNewScope(List<TupleExpr> subSelects) {
 			for (TupleExpr subSelect : subSelects) {
-				QueryAlgebraBindingAnalysis.ReadOnlyContext originalContext = currentContext;
-				PhysicalCostPrefix originalBoundVars = boundVars;
-				double originalHighestCost = currentHighestCost;
-				try {
-					currentContext = bindingAnalysis.contextAt(subSelect);
-					boundVars = new PhysicalCostPrefix(currentContext.scopeIdentity(),
-							currentContext.guaranteedNames());
-					currentHighestCost = 1;
-					subSelect.visit(this);
-				} finally {
-					currentContext = originalContext;
-					boundVars = originalBoundVars;
-					currentHighestCost = originalHighestCost;
+				optimizeInNewScope(subSelect, Set.of());
+			}
+		}
+
+		private List<TupleExpr> optimizePriorityOperands(List<TupleExpr> priority, List<TupleExpr> joinArgs) {
+			List<TupleExpr> optimized = priority;
+			for (int i = 0; i < priority.size(); i++) {
+				TupleExpr operand = priority.get(i);
+				QueryModelNode parent = operand.getParentNode();
+				boolean left = parent instanceof Join join && join.getLeftArg() == operand;
+				optimizeInNewScope(operand, Set.of());
+				if (parent instanceof Join join) {
+					TupleExpr replacement = left ? join.getLeftArg() : join.getRightArg();
+					if (replacement != operand) {
+						// A scoped join can be rebuilt in its own frame. Both lists must refer to the retained
+						// replacement, since the detached original's children already belong to the new tree.
+						if (optimized == priority) {
+							optimized = new ArrayList<>(priority);
+						}
+						optimized.set(i, replacement);
+						for (int j = 0; j < joinArgs.size(); j++) {
+							if (joinArgs.get(j) == operand) {
+								joinArgs.set(j, replacement);
+								break;
+							}
+						}
+					}
 				}
 			}
+			return optimized;
+		}
+
+		private void optimizeInNewScope(TupleExpr operand, Set<String> probeKeys) {
+			QueryAlgebraBindingAnalysis.ReadOnlyContext originalContext = currentContext;
+			PhysicalCostPrefix originalBoundVars = boundVars;
+			double originalHighestCost = currentHighestCost;
+			Set<Join> enclosingPathJoins = pathJoins;
+			try {
+				if (!probeKeys.isEmpty()) {
+					pathJoins = joinsWithinPaths(operand);
+				}
+				currentContext = bindingAnalysis.contextAt(operand);
+				boundVars = new PhysicalCostPrefix(currentContext.scopeIdentity(), currentContext.guaranteedNames());
+				// Probe keys price statement accesses. Filters and binding analysis still see the original scope.
+				boundVars.addAll(probeKeys);
+				currentHighestCost = 1;
+				operand.visit(this);
+			} finally {
+				pathJoins = enclosingPathJoins;
+				currentContext = originalContext;
+				boundVars = originalBoundVars;
+				currentHighestCost = originalHighestCost;
+			}
+		}
+
+		private Set<Join> joinsWithinPaths(TupleExpr operand) {
+			Set<Join> joins = Collections.newSetFromMap(new IdentityHashMap<>());
+			operand.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				private boolean inPath;
+
+				@Override
+				protected void meetNode(QueryModelNode node) {
+					boolean enclosingPath = inPath;
+					inPath = inPath
+							|| node instanceof TupleExpr tuple && OriginalPathDescriptor.forRegion(tuple) != null;
+					if (inPath && node instanceof Join join) {
+						joins.add(join);
+					}
+					super.meetNode(node);
+					inPath = enclosingPath;
+				}
+			});
+			return joins;
 		}
 
 		private boolean joinSizeIsTooDifferent(double cardinality, double second) {
@@ -1551,7 +1658,8 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 		}
 
 		private <L extends List<TupleExpr>> L getJoinArgs(TupleExpr tupleExpr, L joinArgs, boolean rootJoin) {
-			if (tupleExpr instanceof Join join && (rootJoin || !join.isVariableScopeChange())) {
+			if (tupleExpr instanceof Join join && !pathJoins.contains(join)
+					&& (rootJoin || !join.isVariableScopeChange())) {
 				// Optimize this join's children together, while retaining a nested operand's independent input frame.
 				getJoinArgs(join.getLeftArg(), joinArgs, false);
 				getJoinArgs(join.getRightArg(), joinArgs, false);
@@ -1629,7 +1737,8 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 			List<TupleExpr> subselects = List.of();
 			for (TupleExpr expr : expressions) {
-				if (TupleExprs.containsSubquery(expr) || TupleExprs.containsGraphBoundary(expr)) {
+				if (TupleExprs.containsSubquery(expr)
+						|| TupleExprs.containsGraphBoundary(expr) && !ordinaryGraphs.contains(expr)) {
 					if (subselects.isEmpty()) {
 						subselects = List.of(expr);
 					} else {

@@ -25,7 +25,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -43,18 +45,27 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.ActiveGraphQueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext.ActiveGraph;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext.GraphCatalog;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.GraphBodyMembership;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.InvocationOwner;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictedInvocation;
@@ -62,15 +73,48 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionB
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionFrame;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionModifierRules;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionPlanProvider;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourcePlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourceProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Selects an active graph without introducing its name into the body's solution domain. */
+@InternalUseOnly
 public final class GraphQueryEvaluationStep implements QueryEvaluationStep, RestrictionPlanProvider {
 
 	private static final int PREPARED_BODY_CACHE_SIZE = 32;
+	private static final RestrictionBlueprint NAMED_QUAD_BLUEPRINT = new RestrictionBlueprint("graph/named-quads",
+			RestrictionBlueprint.Realization.STABLE);
+	private static final RestrictionBlueprint LOCAL_NAMED_QUAD_BLUEPRINT = new RestrictionBlueprint(
+			"graph/named-quads/local-values", RestrictionBlueprint.Realization.STABLE);
+
+	/** The original statement and optional local VALUES in a supported GRAPH body shape. */
+	@InternalUseOnly
+	public record NamedQuadAccessShape(StatementPattern statement, BindingSetAssignment localValues) {
+	}
+
+	/** Returns the shape of an operand prepared to seek original quads without enumerating the catalog. */
+	@InternalUseOnly
+	public static NamedQuadAccessShape namedQuadAccessShape(Graph graph, PreparedRestrictionPlan plan) {
+		return plan != null && (plan.blueprint() == NAMED_QUAD_BLUEPRINT || hasLocalNamedQuadAccess(plan))
+				? NamedGraphQuadAccess.shape(graph)
+				: null;
+	}
+
+	/** Whether the graph can also make selective quad reads from local VALUES alone. */
+	@InternalUseOnly
+	public static boolean hasLocalNamedQuadAccess(PreparedRestrictionPlan plan) {
+		return plan != null && plan.blueprint() == LOCAL_NAMED_QUAD_BLUEPRINT;
+	}
+
+	private record PreparedGraphAccess(PreparedRestrictionPlan plan, StatementRestrictionSourcePlan selectorSource,
+			NamedGraphQuadAccess quads) {
+	}
 
 	private final Graph graph;
 	private final BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer;
@@ -80,8 +124,9 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	private final Function<Value, Value> capturer;
 	private final EvaluationStrategy strategy;
 	private final BodyRestrictionSpecializer specializer;
-	private final PreparedRestrictionPlan restrictionPlan;
+	private final PreparedGraphAccess preparedAccess;
 	private final Runnable fixedBodyValidator;
+	private final Function<BindingSet, GraphBindingPlan> bindingPlan;
 	private volatile Optional<Resource> cachedFixedSelection;
 	private volatile QueryEvaluationStep fixedBody;
 
@@ -98,7 +143,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	public static QueryEvaluationStep supply(Graph graph, TripleSource source, QueryEvaluationContext context,
 			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer) {
-		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, null, null, null);
+		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, null, null, null, false);
 	}
 
 	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
@@ -109,15 +154,22 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	@InternalUseOnly
 	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
 			QueryEvaluationContext context, BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator) {
+		return supply(graph, strategy, source, context, specializer, fixedBodyValidator, false);
+	}
+
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
+			QueryEvaluationContext context, BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator,
+			boolean standardGraphBodyEvaluation) {
 		return new GraphQueryEvaluationStep(graph, source, context,
 				(operand, operandContext) -> precompileWithAdmittedInputs(strategy, operand, operandContext), strategy,
-				specializer, fixedBodyValidator);
+				specializer, fixedBodyValidator, standardGraphBodyEvaluation);
 	}
 
 	private GraphQueryEvaluationStep(Graph graph, TripleSource source, QueryEvaluationContext context,
 			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer,
 			EvaluationStrategy strategy,
-			BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator) {
+			BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator, boolean standardGraphBodyEvaluation) {
 		this.graph = graph;
 		this.childPreparer = childPreparer;
 		this.source = source;
@@ -135,6 +187,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			this.namedGraphs = Set.copyOf(names);
 		}
 		this.capturer = source.getValueCapturer();
+		GraphPreparationSafety preparation = GraphPreparationSafety.from(source);
 		this.strategy = strategy;
 		this.specializer = specializer;
 		this.fixedBodyValidator = fixedBodyValidator != null && graph.getClass() == Graph.class
@@ -142,7 +195,31 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 				&& graph.getGraphName().getValue() instanceof IRI && !graph.getGraphName().hasApiInputOrigin()
 				&& !graph.isRuntimeTelemetryEnabled() && !strategy.isTrackTime() && !strategy.isTrackResultSize()
 				&& isReusableFixedBody(graph.getArg()) ? fixedBodyValidator : null;
-		this.restrictionPlan = prepareRestrictionPlan();
+		this.bindingPlan = GraphBindingPlan.prepare(graph,
+				standardGraphBodyEvaluation && !graph.getGraphName().isConstant()
+						&& context.allowsGraphBodySpeculation()
+						&& source instanceof StatementRestrictionSourceProvider provider
+						&& provider.statementContextsWitnessGraphMembership(),
+				strategy != null && (strategy.isTrackTime() || strategy.isTrackResultSize()),
+				preparation);
+		this.preparedAccess = prepareRestrictionPlan(standardGraphBodyEvaluation, preparation);
+	}
+
+	private boolean canProbeContext(GraphBindingPlan plan, Resource name) {
+		return namedGraphs == null && plan.membership() != GraphBodyMembership.UNSUPPORTED && name instanceof IRI
+				&& !isDefaultAlias(name);
+	}
+
+	private BindingSet bodyInput(GraphBindingPlan plan, BindingSet original, Resource selected) {
+		String name = graph.getGraphName().getName();
+		if (!(selected instanceof IRI) || isDefaultAlias(selected) || original.hasBinding(name)
+				|| !plan.permitsMerge().test(selected)) {
+			return original;
+		}
+		MutableBindingSet merged = GraphFrameBindings.preserve(original, context.createBindingSet(original));
+		context.addBinding(name).accept(selected, merged);
+		graph.incrementLongMetricActual("graphEarlyBindingMerges");
+		return merged;
 	}
 
 	private static boolean isReusableFixedBody(TupleExpr body) {
@@ -162,9 +239,10 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 				&& pattern.getObjectVar().getClass() == Var.class;
 	}
 
-	private QueryEvaluationStep ordinaryBody(Resource selected, SelectorOrigin origin) {
+	private QueryEvaluationStep ordinaryBody(GraphBindingPlan plan, Resource selected, SelectorOrigin origin) {
 		if (fixedBodyValidator == null || origin != SelectorOrigin.CONSTANT) {
-			return prepareBody(selection(selected, origin != SelectorOrigin.ENUMERATED));
+			return childPreparer.apply(plan.body(), new ActiveGraphQueryEvaluationContext(context,
+					selection(selected, origin != SelectorOrigin.ENUMERATED)));
 		}
 		if (namedGraphs != null) {
 			fixedBodyValidator.run();
@@ -220,13 +298,22 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	}
 
 	private boolean isMember(Resource graphName) {
+		return isMember(graphName, sharedCatalog());
+	}
+
+	private boolean isMember(Resource graphName, SelectedBodies shared) {
 		if (namedGraphs != null) {
-			return namedGraphs.stream().anyMatch(candidate -> sameGraphIdentity(graphName, candidate));
+			return graphName instanceof IRI ? namedGraphs.contains(graphName)
+					: namedGraphs.stream().anyMatch(candidate -> sameGraphIdentity(graphName, candidate));
 		}
 		if (isDefaultAlias(graphName)) {
 			return true;
 		}
-		try (CloseableIteration<? extends Resource> names = source.getContextIDs()) {
+		if (shared != null && graphName instanceof IRI iri) {
+			return shared.contains(iri);
+		}
+		try (CloseableIteration<? extends Resource> names = shared == null ? source.getContextIDs()
+				: shared.openReader()) {
 			while (names.hasNext()) {
 				if (sameGraphIdentity(graphName, names.next())) {
 					return true;
@@ -234,6 +321,15 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			}
 		}
 		return false;
+	}
+
+	private SelectedBodies sharedCatalog() {
+		return context.getGraphCatalog() instanceof SelectedBodies shared && shared.source() == source ? shared : null;
+	}
+
+	private CloseableIteration<? extends Resource> openCatalog() {
+		SelectedBodies shared = sharedCatalog();
+		return shared == null ? source.getContextIDs() : shared.openReader();
 	}
 
 	private static boolean sameGraphIdentity(Value first, Value second) {
@@ -246,11 +342,13 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	@Override
 	public PreparedRestrictionPlan restrictionPlan() {
-		return restrictionPlan;
+		return preparedAccess == null ? null : preparedAccess.plan();
 	}
 
-	private PreparedRestrictionPlan prepareRestrictionPlan() {
-		if (strategy == null || !RestrictionCompiler.enabled(strategy, context)) {
+	private PreparedGraphAccess prepareRestrictionPlan(boolean standardBody, GraphPreparationSafety preparation) {
+		if (strategy == null || !RestrictionCompiler.enabled(strategy)
+				|| !AdaptiveFilterEvaluationStep.includesGraphRestrictionRegion(
+						AdaptiveFilterEvaluationStep.planningContext(graph, context, source))) {
 			return null;
 		}
 		if (!QueryEvaluationUtility.canDiscardWithoutEvaluation(graph.getArg())) {
@@ -272,20 +370,132 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			graph.setStringMetricPlanned("graphRestrictionRefusal", "no-useful-seek");
 			return null;
 		}
-		return new PreparedRestrictionPlan(
-				new RestrictionBlueprint("graph/original-selector", RestrictionBlueprint.Realization.REPLAY),
+		boolean bodyMayOpenCatalog = namedGraphs == null && hasNestedGraph(graph.getArg());
+		NamedGraphQuadAccess quads = standardBody ? prepareNamedQuadAccess(provider, layout, preparation) : null;
+		PreparedRestrictionPlan plan = selectorPlan(layout, sourcePlan, seekNames, bodyMayOpenCatalog, null, quads);
+		Var selector = graph.getGraphName();
+		if (!standardBody || !preparation.pureValueFactory() || !context.allowsGraphBodySpeculation()
+				|| selector.hasValue() || selector.isConstant()) {
+			return new PreparedGraphAccess(plan, sourcePlan, quads);
+		}
+		// Pruning the original catalog needs a pure body. Only bypassing membership requires a statement witness.
+		var safety = QueryEvaluationUtility.querySafetySnapshot(graph.getArg(), QueryExecutionPolicy.EXPERIMENTAL);
+		if (!safety.isRepeatable(graph.getArg()) || safety.mayRaiseQueryFatalError(graph.getArg())
+				|| safety.containsLateral(graph.getArg())) {
+			return new PreparedGraphAccess(plan, sourcePlan, quads);
+		}
+		BooleanSupplier stable = RestrictionCompiler.repeatableOperandGuard(graph.getArg());
+		if (stable != null) {
+			plan = plan.withOrderedVariant(
+					selectorPlan(layout, sourcePlan, Set.of(selector.getName()), bodyMayOpenCatalog, stable, null));
+		}
+		return new PreparedGraphAccess(plan, sourcePlan, quads);
+	}
+
+	private NamedGraphQuadAccess prepareNamedQuadAccess(StatementRestrictionSourceProvider provider,
+			RestrictionLayout layout, GraphPreparationSafety preparation) {
+		if (!(strategy instanceof DefaultEvaluationStrategy standard) || source.scopeJoinOrderingOwner() != source
+				|| !provider.supportsNamedQuadGraphAccess() || !provider.statementContextsWitnessGraphMembership()
+				|| !preparation.pureValueFactory() || !context.allowsGraphBodySpeculation()
+				|| !context.allowsDirectVariableReads()
+				|| namedGraphs != null && (namedGraphs.isEmpty()
+						|| namedGraphs.stream().anyMatch(name -> !(name instanceof IRI) || isDefaultAlias(name)))) {
+			return null;
+		}
+		NamedQuadAccessShape shape = NamedGraphQuadAccess.shape(graph);
+		if (shape == null) {
+			return null;
+		}
+		BindingSetAssignment local = shape.localValues();
+		if (local != null && !NamedGraphQuadAccess.acceptsValues(local, graph.getGraphName().getName())
+				|| !RestrictionModifierRules.hasStableBagConsumers(graph)
+				|| GraphBodyMembership.of(graph.getArg(), preparation) != GraphBodyMembership.WITNESSED) {
+			return null;
+		}
+		StatementPattern original = shape.statement();
+		var physical = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS, original.getSubjectVar().clone(),
+				original.getPredicateVar().clone(), original.getObjectVar().clone(), graph.getGraphName().clone());
+		var quadSource = provider.prepareStatementRestriction(physical, context, layout);
+		if (quadSource == null) {
+			return null;
+		}
+		var workSource = AdaptiveFilterEvaluationStep.workSource(source, context);
+		var quads = StatementPatternQueryEvaluationStep.namedQuad(physical, original, context, workSource, namedGraphs);
+		QueryEvaluationStep values = local == null ? null : childPreparer.apply(local, context);
+		return new NamedGraphQuadAccess(quadSource, original, quads, local, values, standard, layout);
+	}
+
+	private PreparedRestrictionPlan selectorPlan(RestrictionLayout layout, StatementRestrictionSourcePlan sourcePlan,
+			Set<String> seekNames, boolean bodyMayOpenCatalog, BooleanSupplier orderGuard, NamedGraphQuadAccess quads) {
+		boolean orderedMembers = orderGuard != null;
+		var blueprint = quads == null
+				? new RestrictionBlueprint(orderedMembers ? "graph/original-member-order" : "graph/original-selector",
+						RestrictionBlueprint.Realization.REPLAY)
+				: quadBlueprint(quads);
+		return new PreparedRestrictionPlan(blueprint,
 				layout, context, seekNames, (input, owner) -> {
+					if (orderedMembers && !orderGuard.getAsBoolean()) {
+						return RestrictionCompiler.replayInvocation(this::evaluateCatalog, input,
+								strategy.getCollectionFactory(),
+								capturer, graph);
+					}
 					var view = sourcePlan.open(owner);
 					if (view != null && view.source() == source) {
-						return new SelectedBodies(input, owner, layout, seekNames);
+						var admittedQuads = quads != null
+								&& quads.canOpen(input, graph.getGraphName().getName(), owner, view)
+										? quads
+										: null;
+						return new SelectedBodies(input, owner, layout, seekNames, bodyMayOpenCatalog, orderedMembers,
+								admittedQuads);
 					}
 					graph.setStringMetricActual("graphRestrictionRefusal", "source-capability-missing");
 					if (requiresRestriction()) {
 						throw new QueryEvaluationException("Required GRAPH source view could not be certified");
 					}
-					return RestrictionCompiler.replayInvocation(this, input, strategy.getCollectionFactory(), capturer,
+					return RestrictionCompiler.replayInvocation(this::evaluateCatalog, input,
+							strategy.getCollectionFactory(), capturer,
 							graph);
 				});
+	}
+
+	private static RestrictionBlueprint quadBlueprint(NamedGraphQuadAccess quads) {
+		return quads.hasLocalSeek() ? LOCAL_NAMED_QUAD_BLUEPRINT : NAMED_QUAD_BLUEPRINT;
+	}
+
+	private CloseableIteration<BindingSet> probeQuads(NamedGraphQuadAccess quads, BindingSet input,
+			RestrictionFrame frame) {
+		var rows = quads.probe(input, frame);
+		if (rows != null) {
+			graph.setStringMetricActual("graphRestrictionBodyCertificate", quadBlueprint(quads).certificate());
+			graph.incrementLongMetricActual("graphNamedQuadProbes");
+		}
+		return rows;
+	}
+
+	private static boolean hasNestedGraph(TupleExpr body) {
+		class GraphFinder extends AbstractQueryModelVisitor<RuntimeException> {
+			private boolean found;
+
+			@Override
+			public void meet(Graph graph) {
+				found = true;
+			}
+
+			@Override
+			public void meet(Service service) {
+				// The remote body cannot open this source's catalog.
+			}
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (!found) {
+					super.meetNode(node);
+				}
+			}
+		}
+		var finder = new GraphFinder();
+		body.visit(finder);
+		return finder.found;
 	}
 
 	private boolean requiresRestriction() {
@@ -315,15 +525,19 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		}
 	}
 
-	private record PreparedBody(PreparedRestrictionPlan plan, RestrictedInvocation invocation, int[] slotTransfer) {
+	private record PreparedBody(PreparedRestrictionPlan plan, RestrictedInvocation invocation, int[] slotTransfer,
+			BindingSet supplierKeys) {
 	}
 
-	private final class SelectedBodies implements RestrictedInvocation {
+	private final class SelectedBodies implements RestrictedInvocation, GraphCatalog {
 		private final BindingSet input;
 		private final InvocationOwner owner;
 		private final RestrictionLayout layout;
 		private final int graphSlot;
 		private final int[] candidateSlots;
+		private final SelectedBodies childCatalog;
+		private final boolean orderedMembers;
+		private final NamedGraphQuadAccess quads;
 		private final LinkedHashMap<GraphSelection, PreparedBody> reusable = new LinkedHashMap<>(16, 0.75f, true);
 		private final Map<GraphSelection, PreparedBody> barriers = new LinkedHashMap<>();
 		private final List<Resource> catalogPrefix = new ArrayList<>();
@@ -332,14 +546,34 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		private volatile boolean catalogCancelled;
 		private boolean catalogExhausted;
 		private Boolean fixedMember;
+		private GraphBindingPlan invocationPlan;
+		private int[] supplierSlots;
+
+		private GraphBindingPlan invocationPlan() {
+			if (invocationPlan == null) {
+				invocationPlan = bindingPlan.apply(input);
+				if (!orderedMembers && owner.hasJoinedOutput()
+						&& invocationPlan.membership() != GraphBodyMembership.UNSUPPORTED) {
+					supplierSlots = IntStream.range(0, layout.size())
+							.filter(slot -> slot != graphSlot && !input.hasBinding(layout.name(slot))
+									&& invocationPlan.supplierNames().contains(layout.name(slot)))
+							.toArray();
+				}
+			}
+			return invocationPlan;
+		}
 
 		private SelectedBodies(BindingSet input, InvocationOwner owner, RestrictionLayout layout,
-				Set<String> seekNames) {
+				Set<String> seekNames, boolean bodyMayOpenCatalog, boolean orderedMembers, NamedGraphQuadAccess quads) {
+			this.orderedMembers = orderedMembers;
+			this.quads = quads;
 			this.input = input;
 			this.owner = owner;
 			this.layout = layout;
 			this.graphSlot = graph.getGraphName().isConstant() ? -1 : layout.slot(graph.getGraphName().getName());
 			this.candidateSlots = seekNames.stream().mapToInt(layout::slot).filter(slot -> slot >= 0).toArray();
+			SelectedBodies shared = sharedCatalog();
+			this.childCatalog = shared == null && bodyMayOpenCatalog ? this : shared;
 		}
 
 		@Override
@@ -347,6 +581,12 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			if (graphSlot >= 0 && (frame.unboundOnly(graphSlot)
 					|| frame.value(graphSlot) != null && !(frame.value(graphSlot) instanceof Resource))) {
 				return QueryEvaluationStep.EMPTY_ITERATION;
+			}
+			if (quads != null && graphSlot >= 0 && frame.value(graphSlot) == null) {
+				var rows = probeQuads(quads, input, frame);
+				if (rows != null) {
+					return rows;
+				}
 			}
 			return RestrictionCompiler.residual(evaluate(input, this, frame), frame);
 		}
@@ -361,7 +601,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 		private boolean fixedMember(Resource name) {
 			if (fixedMember == null) {
-				fixedMember = isMember(name);
+				fixedMember = isMember(name, childCatalog);
 			}
 			return fixedMember;
 		}
@@ -369,23 +609,55 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		private CloseableIteration<? extends Resource> catalogCandidates(RestrictionFrame frame) {
 			Resource required = graphSlot < 0 ? null : (Resource) frame.value(graphSlot);
 			if (required == null) {
-				return new LookAheadIteration<Resource>() {
-					private int index;
-
-					@Override
-					protected Resource getNextElement() {
-						if (index < catalogPrefix.size() || readCatalogEntry() != null) {
-							return catalogPrefix.get(index++);
-						}
-						return null;
-					}
-
-					@Override
-					protected void handleClose() {
-						// The selected GRAPH invocation owns the shared catalog cursor.
-					}
-				};
+				return openReader();
 			}
+			if (required instanceof IRI && (namedGraphs != null || canProbeContext(invocationPlan(), required))) {
+				// Keep ENUMERATED selector semantics. The frame supplies a context parameter, never body input.
+				boolean absent = namedGraphs != null ? !namedGraphs.contains(required)
+						: catalogProvesAbsent(required);
+				return absent ? new EmptyIteration<>() : new SingletonIteration<>(capture(required));
+			}
+			Resource selected = findCatalogName(required);
+			return selected == null ? new EmptyIteration<>() : new SingletonIteration<>(selected);
+		}
+
+		private TripleSource source() {
+			return source;
+		}
+
+		private boolean contains(IRI name) {
+			return findCatalogName(name) != null;
+		}
+
+		private CloseableIteration<Resource> openReader() {
+			return new LookAheadIteration<>() {
+				private int index;
+
+				@Override
+				protected Resource getNextElement() {
+					// Nested readers each start at the first name. Only the invocation advances and owns the source.
+					synchronized (SelectedBodies.this) {
+						if (catalogCancelled) {
+							return null;
+						}
+						return index < catalogPrefix.size() || readCatalogEntry() != null ? catalogPrefix.get(index++)
+								: null;
+					}
+				}
+
+				@Override
+				protected void handleClose() {
+					// The enclosing invocation owns the physical cursor.
+				}
+			};
+		}
+
+		private synchronized boolean catalogProvesAbsent(Resource name) {
+			// The retained catalog is complete for this read view once its source is exhausted.
+			return catalogExhausted && !catalogByName.containsKey(name);
+		}
+
+		private synchronized Resource findCatalogName(Resource required) {
 			// A frame filters the original enumeration with ordinary term equality. The catalog yields each name
 			// once, so an exact seek can stop as soon as its name has been seen. Retain the source's representative.
 			Resource selected = catalogByName.get(required);
@@ -398,7 +670,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 					}
 				}
 			}
-			return selected == null ? new EmptyIteration<>() : new SingletonIteration<>(selected);
+			return selected;
 		}
 
 		private Resource readCatalogEntry() {
@@ -407,7 +679,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			}
 			var current = catalogSource;
 			if (current == null) {
-				current = namedGraphs == null ? source.getContextIDs()
+				current = namedGraphs == null ? openCatalog()
 						: new CloseableIteratorIteration<>(namedGraphs.iterator());
 				catalogSource = current;
 			}
@@ -440,27 +712,75 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			return true;
 		}
 
+		private BindingSet supplierKeys(GraphSelection selection, RestrictionFrame frame) {
+			Resource selected = selection.graph().logicalGraph();
+			if (supplierSlots == null || !(selected instanceof IRI) || isDefaultAlias(selected)) {
+				return EmptyBindingSet.getInstance();
+			}
+			QueryBindingSet keys = null;
+			for (int slot : supplierSlots) {
+				Value value = frame.value(slot);
+				// A term representative carrying blank-node provenance must stay with the original join.
+				if (value != null && (value.isIRI() || value.isLiteral())) {
+					if (keys == null) {
+						keys = new QueryBindingSet();
+					}
+					keys.addBinding(layout.name(slot), value);
+				}
+			}
+			return keys == null ? EmptyBindingSet.getInstance() : keys;
+		}
+
+		private PreparedBody openInvocation(PreparedRestrictionPlan plan, int[] transfer, Resource graphName,
+				BindingSet keys) {
+			BindingSet original = bodyInput(invocationPlan(), input, graphName);
+			if (!keys.isEmpty()) {
+				MutableBindingSet merged = GraphFrameBindings.preserve(original, context.createBindingSet(original));
+				for (var key : keys) {
+					merged.addBinding(key.getName(), key.getValue());
+				}
+				original = merged;
+				if (graph.isRuntimeTelemetryEnabled()) {
+					graph.setStringMetricActual("graphEarlySupplierBindings",
+							String.join(", ", keys.getBindingNames()));
+				}
+			}
+			return new PreparedBody(plan, plan.open(original, owner.child()), transfer, keys);
+		}
+
 		private CloseableIteration<BindingSet> openBody(GraphSelection selection, RestrictionFrame frame) {
+			GraphBindingPlan selectedPlan = invocationPlan();
+			BindingSet keys = supplierKeys(selection, frame);
 			PreparedBody body = reusable.get(selection);
 			if (body == null) {
 				body = barriers.get(selection);
 			}
 			if (body == null) {
 				QueryEvaluationContext selectedContext = new ActiveGraphQueryEvaluationContext(context,
-						selection.graph());
-				QueryEvaluationStep child = childPreparer.apply(graph.getArg(), selectedContext);
-				PreparedRestrictionPlan plan = RestrictionPlanProvider.find(child);
-				if (plan == null) {
-					plan = RestrictionCompiler.replay("graph/body-output", graph.getArg(), selectedContext,
+						selection.graph(), childCatalog);
+				TupleExpr expression = selectedPlan.body();
+				QueryEvaluationStep child = childPreparer.apply(expression, selectedContext);
+				// An ordered selector replays the ordinary child. A body seek could visit the same bag in a different
+				// order.
+				PreparedRestrictionPlan plan = orderedMembers ? null : RestrictionPlanProvider.find(child);
+				if (orderedMembers && owner.observesWitnessExistence()) {
+					// A pure ordinary child can be reopened for another existence test. Closing the probe
+					// after the first witness must release its source cursor immediately.
+					plan = RestrictionCompiler.rows("graph/original-witness", expression, selectedContext, child);
+				} else if (plan == null) {
+					plan = RestrictionCompiler.replay("graph/body-output", expression, selectedContext,
 							child, strategy.getCollectionFactory(), capturer);
 				} else {
-					plan = specializer.specialize(graph.getArg(), selectedContext, plan);
+					plan = specializer.specialize(expression, selectedContext, plan);
 				}
 				int[] transfer = RestrictionCompiler.transfer(layout, plan.layout(),
 						name -> graphSlot >= 0 && name.equals(layout.name(graphSlot)) ? null : name);
-				body = new PreparedBody(plan, plan.open(input, owner.child()), transfer);
+				body = openInvocation(plan, transfer, selection.graph().logicalGraph(), keys);
 				graph.setStringMetricActual("graphRestrictionBodyCertificate", plan.blueprint().certificate());
-				if (body.invocation().requiresReplay()) {
+				// Opaque or effectful bodies require occurrence-owned replay. Certified pure bodies can be
+				// prepared again after eviction, including probes that ultimately find an absent graph.
+				if (body.invocation().requiresReplay()
+						&& (orderedMembers || selectedPlan.membership() == GraphBodyMembership.UNSUPPORTED)) {
 					barriers.put(selection, body);
 				} else {
 					reusable.put(selection, body);
@@ -471,8 +791,15 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 				}
 			} else {
 				graph.incrementLongMetricActual("graphRestrictionBodyCacheHits");
+				if (!keys.equals(body.supplierKeys())) {
+					// A new semantic input needs a fresh invocation. The compiled plan for this graph remains reusable.
+					body.invocation().close();
+					body = openInvocation(body.plan(), body.slotTransfer(), selection.graph().logicalGraph(), keys);
+					reusable.put(selection, body);
+				}
 			}
-			if (!body.invocation().hasSeekCapability() && requiresBodySeek(selection, frame)) {
+			if (!orderedMembers && !body.invocation().hasSeekCapability()
+					&& requiresBodySeek(selection.origin(), frame)) {
 				graph.setStringMetricActual("graphRestrictionRefusal", "body-capability-missing");
 				if (requiresRestriction()) {
 					throw new QueryEvaluationException("Required GRAPH body restriction could not be certified");
@@ -491,8 +818,8 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			return body.invocation().probe(bodyFrame);
 		}
 
-		private boolean requiresBodySeek(GraphSelection selection, RestrictionFrame frame) {
-			if (graphSlot >= 0 && frame.value(graphSlot) != null && selection.origin() == SelectorOrigin.ENUMERATED) {
+		private boolean requiresBodySeek(SelectorOrigin origin, RestrictionFrame frame) {
+			if (graphSlot >= 0 && frame.value(graphSlot) != null && origin == SelectorOrigin.ENUMERATED) {
 				return false;
 			}
 			for (int slot : candidateSlots) {
@@ -552,6 +879,19 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		if (preparedAccess != null && preparedAccess.quads() != null && preparedAccess.quads().hasLocalSeek()
+				&& !bindings.hasBinding(graph.getGraphName().getName())) {
+			var owner = InvocationOwner.forExecution(context);
+			var view = preparedAccess.selectorSource().open(owner);
+			if (view != null && view.source() == source
+					&& preparedAccess.quads().canOpen(bindings, graph.getGraphName().getName(), owner, view)) {
+				return probeQuads(preparedAccess.quads(), bindings, preparedAccess.plan().layout().unrestricted());
+			}
+		}
+		return evaluateCatalog(bindings);
+	}
+
+	private CloseableIteration<BindingSet> evaluateCatalog(BindingSet bindings) {
 		return evaluate(bindings, null, null);
 	}
 
@@ -568,6 +908,8 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			}
 
 			private boolean childOwnsBindings;
+			private boolean membershipPending;
+			private GraphBindingPlan plan;
 			private Resource selected;
 			private boolean initialized;
 			private final Var graphName = graph.getGraphName();
@@ -605,9 +947,21 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 									return null;
 								}
 							} else {
-								if (restricted != null && !restricted.selects(resource, frame)
-										|| !(restricted == null ? isMember(resource)
-												: restricted.fixedMember(resource))) {
+								// An absent name suppresses even a mandatory body capability check.
+								boolean probeFirst = namedGraphs == null && resource instanceof IRI
+										&& !isDefaultAlias(resource) && canProbeContext(selectedPlan(), resource)
+										&& !(restricted != null && requiresRestriction()
+												&& restricted.requiresBodySeek(origin, frame));
+								if (restricted != null && !restricted.selects(resource, frame)) {
+									return null;
+								}
+								if (probeFirst) {
+									if (restricted != null && restricted.catalogProvesAbsent(resource)) {
+										return null;
+									}
+									membershipPending = plan.membership() == GraphBodyMembership.GUARDED;
+								} else if (!(restricted == null ? isMember(resource)
+										: restricted.fixedMember(resource))) {
 									return null;
 								}
 								selected = capture(resource);
@@ -617,7 +971,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							return null;
 						} else {
 							candidates = restricted != null ? restricted.catalogCandidates(frame)
-									: namedGraphs == null ? source.getContextIDs()
+									: namedGraphs == null ? openCatalog()
 											: new CloseableIteratorIteration<>(namedGraphs.iterator());
 						}
 					}
@@ -633,6 +987,18 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							Value existing = row.getValue(graphName.getName());
 							if (existing != null && !sameGraphIdentity(existing, selected)) {
 								continue;
+							}
+							if (membershipPending) {
+								// An empty or incompatible candidate contributes nothing even when the name is
+								// missing. Consult the catalog only for the first row the retained join could emit.
+								if (frame != null && !frame.accepts(row)) {
+									continue;
+								}
+								if (restricted == null ? !isMember(selected)
+										: restricted.findCatalogName(selected) == null) {
+									return null;
+								}
+								membershipPending = false;
 							}
 							MutableBindingSet result = childOwnsBindings ? (MutableBindingSet) row
 									: context.createBindingSet(row);
@@ -652,6 +1018,10 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 						Resource candidate = candidates.next();
 						if (candidate != null && (restricted == null || restricted.selects(candidate, frame))) {
 							selected = restricted == null ? capture(candidate) : candidate;
+							membershipPending = restricted != null && restricted.graphSlot >= 0
+									&& frame.value(restricted.graphSlot) != null
+									&& canProbeContext(selectedPlan(), selected)
+									&& plan.membership() == GraphBodyMembership.GUARDED;
 							openChild(SelectorOrigin.ENUMERATED);
 						}
 					}
@@ -668,12 +1038,20 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 				}
 			}
 
+			private GraphBindingPlan selectedPlan() {
+				if (plan == null) {
+					plan = restricted == null ? bindingPlan.apply(bindings) : restricted.invocationPlan();
+				}
+				return plan;
+			}
+
 			private void openChild(SelectorOrigin origin) {
 				if (isCancellationRequested()) {
 					return;
 				}
 				if (restricted == null) {
-					child = ordinaryBody(selected, origin).evaluate(bindings);
+					GraphBindingPlan body = selectedPlan();
+					child = ordinaryBody(body, selected, origin).evaluate(bodyInput(body, bindings, selected));
 				} else {
 					graph.setStringMetricActual("graphRestrictionSelectorOrigin", origin.name());
 					graph.incrementLongMetricActual("graphRestrictionSelections");

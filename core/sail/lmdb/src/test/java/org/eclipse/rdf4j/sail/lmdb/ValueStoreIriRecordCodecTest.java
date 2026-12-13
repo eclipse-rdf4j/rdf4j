@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -23,8 +24,11 @@ import org.eclipse.rdf4j.model.base.AbstractIRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ValueStoreIriRecordCodecTest {
 
@@ -86,6 +90,58 @@ class ValueStoreIriRecordCodecTest {
 		byte[] encoded = ValueStoreRecordCodec.iriData(supplied, 1000L, format);
 		assertThat(encoded).isEqualTo(ValueStoreRecordCodec.iriData(split, 1000L));
 		assertThat(localName(encoded, 1000L)).isEqualTo(split.localName());
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void legacyLookupKeepsValueOffsetWhenTheDependencyReadReusesBuffer(boolean literal) throws IOException {
+		var vf = SimpleValueFactory.getInstance();
+		var target = literal
+				? vf.createLiteral("keeps the original lexical content", vf.createIRI("urn:codec:datatype"))
+				: vf.createIRI("urn:codec:", "keeps-the-original-local-name");
+		try (var store = new ReusedRecordValueStore(temporaryDirectory)) {
+			store.startTransaction(true);
+			long id = store.storeValue(target);
+			store.commit();
+			store.clearCaches();
+			store.mutateTargetDuringNestedRead(id);
+
+			var result = store.getValue(id);
+			assertThat(store.mutated).isTrue();
+			assertThat(result.stringValue()).isEqualTo(target.stringValue());
+			assertThat(result).isEqualTo(target);
+		}
+	}
+
+	private static final class ReusedRecordValueStore extends ValueStore implements AutoCloseable {
+		private long targetId = LmdbValue.UNKNOWN_ID;
+		private long dependencyId = LmdbValue.UNKNOWN_ID;
+		private byte[] targetRecord;
+		private boolean mutated;
+
+		private ReusedRecordValueStore(Path directory) throws IOException {
+			super(directory.toFile(), new StoreProperties().setVersion("2"),
+					new LmdbStoreConfig().setForceSync(false).setInlineLiterals(false));
+		}
+
+		private void mutateTargetDuringNestedRead(long id) throws IOException {
+			dependencyId = Varint.readUnsignedHeap(ByteBuffer.wrap(super.getData(id)).position(1));
+			targetId = id;
+		}
+
+		@Override
+		protected byte[] getData(long id) throws IOException {
+			if (id == dependencyId && targetRecord != null) {
+				targetRecord[1] = (byte) 255;
+				targetRecord = null;
+				mutated = true;
+			}
+			byte[] data = super.getData(id);
+			if (id == targetId) {
+				targetRecord = data;
+			}
+			return data;
+		}
 	}
 
 	private static String localName(byte[] record, long expectedNamespaceId) {

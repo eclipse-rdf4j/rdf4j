@@ -106,6 +106,26 @@ namespace workbench {
             };
         }
 
+        /** Reveal once, but still apply a valid late answer in one update. */
+        export function waitForVisibility(probe: Promise<any>, apply: (answer: any) => void,
+                                          reveal: () => void, wait = 500): () => void {
+            let disposed = false;
+            let revealed = false;
+            const finish = () => {
+                if (!disposed && !revealed) {
+                    revealed = true;
+                    clearTimeout(timer);
+                    reveal();
+                }
+            };
+            const timer = setTimeout(finish, wait);
+            probe.then(answer => {
+                if (!disposed) { apply(answer); }
+                finish();
+            }, finish);
+            return () => { disposed = true; clearTimeout(timer); };
+        }
+
         /** Owns the section requests, caches, count state and pending work of one Explore route. */
         export function createSectionController(options: any): any {
             const stream: any = (workbench as any).queryStream;
@@ -468,11 +488,19 @@ namespace workbench {
 
             return {
                 sections,
-                start: () => {
+                visibility: (signal: AbortSignal): Promise<any> => {
+                    const url = new URL(base.toString());
+                    url.searchParams.set('section', 'visibility');
+                    return Promise.resolve().then(() => sectionFetcher(url.toString(),
+                        { signal, headers: { Accept: 'application/json' } }))
+                        .then(response => response && response.ok ? response.json() : null);
+                },
+                start: (visibility?: { [key: string]: boolean }) => {
                     if (started || disposed) { return; }
                     started = true;
-                    scalarSections.concat(roleSections, valueSections).forEach(loadRows);
-                    roleSections.concat(valueSections).forEach(loadCount);
+                    const visible = (key: string) => !visibility || valueSections.indexOf(key) < 0 || visibility[key] !== false;
+                    scalarSections.concat(roleSections, valueSections).filter(visible).forEach(loadRows);
+                    roleSections.concat(valueSections).filter(visible).forEach(loadCount);
                 },
                 page: (key: string, direction: string) => {
                     const section = sections[key];
@@ -536,9 +564,25 @@ namespace workbench {
                 onChange: () => (workbench as any).views.renderExploreSections(outlet, model, context, route.runtime) });
             model.exploreController = controller;
             model.exploreSections = controller.sections;
-            (workbench as any).views.renderExploreSections(outlet, model, context, route.runtime);
-            controller.start();
-            return () => { controller.dispose(); unbindDisplay(); };
+            model.exploreVisibilityPending = true;
+            model.exploreVisibility = Object.create(null);
+            const render = () => (workbench as any).views.renderExploreSections(outlet, model, context, route.runtime);
+            render();
+            const abort = new AbortController();
+            const stopWaiting = waitForVisibility(controller.visibility(abort.signal), answer => {
+                if (!answer || typeof answer !== 'object') { return; }
+                valueSections.forEach(key => {
+                    if (answer[key] === false || answer[key] === true) {
+                        model.exploreVisibility[key] = answer[key];
+                    }
+                });
+                if (!model.exploreVisibilityPending) { render(); }
+            }, () => {
+                model.exploreVisibilityPending = false;
+                controller.start(model.exploreVisibility);
+                render();
+            });
+            return () => { stopWaiting(); abort.abort(); controller.dispose(); unbindDisplay(); };
         }
 
     }

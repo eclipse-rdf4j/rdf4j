@@ -38,6 +38,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.common.iteration.CancellationSignal;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
@@ -54,6 +55,7 @@ import org.lwjgl.util.lmdb.MDBVal;
 class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 
 	private static final VarHandle CANCELLATION_STATE;
+	private static final long[] EMPTY_STAGING_BATCH = new long[0];
 
 	static {
 		try {
@@ -122,6 +124,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	private int cancellationTick;
 	private volatile long cancellationState = ACTIVE;
 	private CursorCancellation cancellation;
+	private final CancellationSignal countCancellation;
 
 	/**
 	 * Skip-scan (leapfrog step): after this many consecutive pattern-rejected tuples, reposition past the non-matching
@@ -157,7 +160,10 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		this.txnLockManager = txnRef.lockManager();
 		this.readSnapshot = readSnapshot;
 		this.retainOnClose = retainOnClose;
-		this.cancellation = cancellation == null ? null : cancellation.forWorker();
+		// A generic count uses the cursor's existing tuple checkpoint without a second per-tuple poll.
+		CancellationSignal countSignal = cancellation == null ? null : cancellation.countOnlySignal();
+		this.countCancellation = countSignal == null ? CancellationSignal.NONE : countSignal;
+		this.cancellation = countSignal == null && cancellation != null ? cancellation.forWorker() : null;
 		long stamp = readLock();
 		try {
 			synchronized (txnRef) {
@@ -285,16 +291,20 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		}
 	}
 
-	/** Whether an earlier use of this cursor left its staging buffers behind, so staging rows allocates nothing. */
-	boolean hasStagingBuffers() {
-		return stagingBatch != null;
+	/** Null until the first batched pull. An empty batch records that staging began without allocating row space. */
+	long[] stagingBatch() {
+		return stagingBatch;
 	}
 
-	/** A buffer for at least {@code rows} staged rows; only the wrapper that currently reads this cursor may use it. */
+	/** Reserves space for a staged batch while preserving the rows already collected. */
 	long[] stagingBatch(int rows) {
 		long[] buffer = stagingBatch;
 		if (buffer == null || buffer.length < rows * 4) {
+			long[] previous = buffer;
 			stagingBatch = buffer = new long[rows * 4];
+			if (previous != null && previous.length != 0) {
+				System.arraycopy(previous, 0, buffer, 0, previous.length);
+			}
 		}
 		return buffer;
 	}
@@ -308,13 +318,27 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		return row;
 	}
 
+	/** Uses the cursor's own buffer, allocating space only for rows that the scan actually finds. */
+	int fillStagingBatch(int maxRows) {
+		long[] buffer = stagingBatch;
+		if (buffer == null) {
+			stagingBatch = buffer = EMPTY_STAGING_BATCH;
+		}
+		return fillAt(buffer, 0, maxRows, maxRows, null, buffer.length / 4);
+	}
+
 	@Override
 	public int fill(long[] buffer, int maxRows) {
-		return fillAt(buffer, 0, maxRows, maxRows, null);
+		return fillAt(buffer, 0, maxRows, maxRows, null, -1);
+	}
+
+	/** Counts up to {@code maxRows} matches while holding the same read lock as a normal batch. */
+	int countBatch(int maxRows) {
+		return fillAt(null, 0, maxRows, maxRows, null, -1);
 	}
 
 	static int fillAt(LmdbRecordIterator iterator, long[] buffer, int rowOffset, int maxRows) {
-		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null);
+		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null, -1);
 	}
 
 	/** A read boundary that must not run user callbacks while the transaction is locked. */
@@ -324,10 +348,16 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 
 	static int fillWithCheckpoints(LmdbRecordIterator iterator, long[] buffer, int maxRows, int interval,
 			ReadCheckpoint checkpoint) {
-		return iterator.fillAt(buffer, 0, maxRows, interval, checkpoint);
+		return iterator.fillAt(buffer, 0, maxRows, interval, checkpoint, -1);
 	}
 
-	private int fillAt(long[] buffer, int rowOffset, int maxRows, int interval, ReadCheckpoint checkpoint) {
+	/**
+	 * Copies up to {@code maxRows} matches into {@code buffer}, or only counts them when it is null. A non-negative
+	 * {@code stagedCapacity} marks the cursor's own staging buffer, which grows when the scan outgrows it; a
+	 * caller-supplied buffer is never replaced.
+	 */
+	private int fillAt(long[] buffer, int rowOffset, int maxRows, int interval, ReadCheckpoint checkpoint,
+			int stagedCapacity) {
 		long stamp = readLock();
 		try {
 			synchronized (txnRef) {
@@ -343,7 +373,13 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 					if (quad == null) {
 						break;
 					}
-					System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
+					if (buffer != null) {
+						if (rows == stagedCapacity) {
+							buffer = stagingBatch(maxRows);
+							stagedCapacity = maxRows;
+						}
+						System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
+					}
 					rows++;
 					if (checkpoint != null && rows == nextCheckpoint && rows < maxRows) {
 						if (!checkpoint.mayContinueDuringRead()) {
@@ -683,7 +719,9 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	}
 
 	private void checkLocalCancellation() {
-		if ((cancellationState & STATE_MASK) == CANCELLED) {
+		if ((cancellationState & STATE_MASK) == CANCELLED
+				|| countCancellation != CancellationSignal.NONE
+						&& (countCancellation.isCancelled() || Thread.currentThread().isInterrupted())) {
 			throw cancellation == null ? new QueryInterruptedException("LMDB record iteration cancelled")
 					: cancellation.cancelled();
 		}

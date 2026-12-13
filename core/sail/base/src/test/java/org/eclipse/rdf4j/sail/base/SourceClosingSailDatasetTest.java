@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.base;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.doAnswer;
@@ -33,6 +34,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -49,6 +51,30 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 
 class SourceClosingSailDatasetTest {
+
+	@Test
+	void acceptedMatchCursorKeepsItsDatasetAliveAfterOwnerClose() {
+		SailDataset backing = mock(SailDataset.class);
+		doReturn(new CloseableIteratorIteration<>(List.of(true).iterator()))
+				.when(backing)
+				.tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS);
+		SailDataset retained = new RetainedSailDataset(open(backing));
+		try (var matches = retained.tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS)) {
+			retained.close();
+			verify(backing, never()).close();
+			assertEquals(Boolean.TRUE, matches.next());
+		}
+		verify(backing).close();
+	}
+
+	@Test
+	void declinedMatchCursorReleasesItsDatasetLeaseImmediately() {
+		SailDataset backing = mock(SailDataset.class);
+		try (SailDataset retained = new RetainedSailDataset(open(backing))) {
+			assertNull(retained.tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS));
+		}
+		verify(backing).close();
+	}
 
 	@Test
 	void forwardsOptimizedCountAndArgumentsToCompleteDataset() {

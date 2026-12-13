@@ -139,8 +139,7 @@ public abstract class AbstractSail implements Sail {
 	public final void setExperimentalQueryOptimizations(boolean enabled) {
 		initializationLock.writeLock().lock();
 		try {
-			setQueryExecutionPolicy(QueryExecutionPolicy.of(enabled)
-					.withGraphJoinOptimization(queryExecutionPolicy.graphJoinOptimization()));
+			setQueryExecutionPolicy(queryExecutionPolicy.withExperimentalQueryOptimizations(enabled));
 		} finally {
 			initializationLock.writeLock().unlock();
 		}
@@ -152,7 +151,7 @@ public abstract class AbstractSail implements Sail {
 		try {
 			if (initialized || initializing) {
 				throw new IllegalStateException(
-						"experimentalQueryOptimizations must be configured before initialization");
+						"Query execution policy must be configured before initialization");
 			}
 			queryExecutionPolicy = Objects.requireNonNull(policy, "policy");
 		} finally {

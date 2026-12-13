@@ -15,9 +15,17 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.EmptySet;
+import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -117,11 +125,22 @@ final class LmdbNativeCostVectors {
 
 	/** Rows a plan emits under a bound mask for planning purposes, or NaN when unknown. */
 	static double rows(SlotPlan plan, RowState row, long boundMask) {
+		NativeAggregateCostQuotes.Input lexical = selectedLexicalInput(plan);
+		if (lexical != null && (plan.producedMask() & boundMask) == 0L) {
+			return lexical.rows();
+		}
 		if (plan instanceof PatternPlan pattern) {
 			double rows = pattern.estimateForBoundMask(boundMask, row == null ? null : row.source);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 		}
 		return LmdbNativeWork.rowsOut(plan, row, boundMask);
+	}
+
+	private static NativeAggregateCostQuotes.Input selectedLexicalInput(SlotPlan plan) {
+		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
+			return exclusive.lexical().physicalInput();
+		}
+		return plan instanceof NativeSubqueryPlan lexical ? lexical.physicalInput() : null;
 	}
 
 	/** How far {@link #rows} can lie from the rows {@code plan} really emits; see {@link LmdbNativeRowSpread}. */
@@ -198,7 +217,7 @@ final class LmdbNativeCostVectors {
 		}
 		double annotated = expr.getResultSizeEstimate();
 		if (Double.isFinite(annotated) && annotated >= 0D) {
-			return annotated;
+			return capRows(annotated, algebraRowLimit(expr));
 		}
 		if (expr instanceof StatementPattern pattern) {
 			return patternRows(pattern, source);
@@ -228,10 +247,44 @@ final class LmdbNativeCostVectors {
 		if (expr instanceof Group group && group.getGroupBindingNames().isEmpty()) {
 			return 1D;
 		}
-		if (expr instanceof Slice slice && slice.hasLimit()) {
-			return Math.min(slice.getLimit(), algebraRows(slice.getArg(), source));
+		if (expr instanceof Slice slice) {
+			double child = algebraRows(slice.getArg(), source);
+			double afterOffset = Double.isFinite(child) ? Math.max(0D, child - Math.max(0L, slice.getOffset()))
+					: Double.NaN;
+			return capRows(afterOffset, slice.getLimit());
 		}
 		return expr instanceof UnaryTupleOperator unary ? algebraRows(unary.getArg(), source) : Double.NaN;
+	}
+
+	/** A semantic output ceiling, independent of the cost of producing those rows. */
+	static long algebraRowLimit(TupleExpr expr) {
+		if (expr instanceof Slice slice) {
+			long child = algebraRowLimit(slice.getArg());
+			long remainder = child < 0L ? -1L : Math.max(0L, child - Math.max(0L, slice.getOffset()));
+			if (!slice.hasLimit()) {
+				return remainder;
+			}
+			return remainder < 0L ? slice.getLimit() : Math.min(remainder, slice.getLimit());
+		}
+		if (expr instanceof SingletonSet || expr instanceof Group group && group.getGroupBindingNames().isEmpty()) {
+			return 1L;
+		}
+		if (expr instanceof EmptySet) {
+			return 0L;
+		}
+		if (expr instanceof Projection || expr instanceof QueryRoot || expr instanceof Filter
+				|| expr instanceof Extension || expr instanceof Order || expr instanceof Distinct
+				|| expr instanceof Reduced) {
+			return algebraRowLimit(((UnaryTupleOperator) expr).getArg());
+		}
+		return -1L;
+	}
+
+	static double capRows(double estimate, long limit) {
+		if (limit < 0L) {
+			return estimate;
+		}
+		return Double.isFinite(estimate) ? Math.min(estimate, limit) : limit;
 	}
 
 	private static double patternRows(StatementPattern pattern, NativeLmdbQuerySource source) {
@@ -250,6 +303,16 @@ final class LmdbNativeCostVectors {
 
 	/** Complete-open output bounds, including the derived order of a flat join. Samples are never bounds. */
 	static LmdbNativeWork.RowBounds rowBounds(SlotPlan plan, RowState row, long mask) {
+		NativeAggregateCostQuotes.Input lexical = selectedLexicalInput(plan);
+		if (lexical != null) {
+			return new LmdbNativeWork.RowBounds((plan.producedMask() & mask) == 0L ? lexical.lowRows() : 0D,
+					lexical.highRows());
+		}
+		if (plan instanceof NativeSubqueryPlan subquery && subquery.outputRowLimit() >= 0L) {
+			long limit = subquery.outputRowLimit();
+			double upper = limit;
+			return new LmdbNativeWork.RowBounds(0D, (long) upper < limit ? Math.nextUp(upper) : upper);
+		}
 		if (plan instanceof MultiJoinPlan join) {
 			LmdbNativeWork.RowBounds bounds = LmdbNativeWork.RowBounds.ONE;
 			for (SlotPlan child : join.derivedPlan(mask).order) {

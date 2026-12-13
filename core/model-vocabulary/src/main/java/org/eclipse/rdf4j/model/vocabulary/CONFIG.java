@@ -239,6 +239,9 @@ public class CONFIG {
 		/** <var>tag:rdf4j.org,2023:config/sail.graphJoinOptimization</var> */
 		public final static IRI graphJoinOptimization = createIRI(NAMESPACE, "sail.graphJoinOptimization");
 
+		/** <var>tag:rdf4j.org,2023:config/sail.langTagCase</var> */
+		public static final IRI langTagCase = createIRI(NAMESPACE, "sail.langTagCase");
+
 		/**
 		 * <var>tag:rdf4j.org,2023:config/sail.graphRestrictionMode</var>
 		 *

@@ -20,12 +20,15 @@ import java.util.Locale;
 import javax.xml.datatype.Duration;
 import javax.xml.datatype.XMLGregorianCalendar;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+
+import com.google.common.base.Ascii;
 
 /**
  * Various utility methods related to {@link Literal}.
@@ -500,28 +503,44 @@ public class Literals {
 
 		// check if language tag is well-formed
 		new Locale.Builder().setLanguageTag(languageTag);
+		return normalizeLanguageTagCase(languageTag);
+	}
 
-		// all subtags are case-insensitive
-		final String normalizedTag = languageTag.toLowerCase();
-
-		String[] subtags = normalizedTag.split("-");
-		for (int i = 1; i < subtags.length; i++) {
-			String subtag = subtags[i];
-
-			if (subtag.length() == 2) {
-				// exception 1: two-letter subtags not at the starte and not preceded by a singleton are upper case
-				if (subtags[i - 1].length() > 1 && subtag.matches("\\w\\w")) {
-					subtags[i] = subtag.toUpperCase();
-				}
-			} else if (subtag.length() == 4) {
-				// exception 2: four-letter subtags not at the start and not preceded by a singleton are title case
-				if (subtags[i - 1].length() > 1 && subtag.matches("\\w\\w\\w\\w")) {
-					subtags[i] = subtag.substring(0, 1).toUpperCase() + subtag.substring(1);
+	/**
+	 * Applies the capitalization conventions of <a href="https://www.rfc-editor.org/rfc/rfc5646#section-2.1.1">RFC 5646
+	 * §2.1.1</a> to a language tag. Preserves the subtags, including deprecated codes. Use
+	 * {@link #normalizeLanguageTag(String)} when validation is also required.
+	 *
+	 * @param languageTag a language tag, or the empty string
+	 * @return the tag with conventional ASCII casing
+	 */
+	@InternalUseOnly
+	public static String normalizeLanguageTagCase(String languageTag) {
+		int length = languageTag.length();
+		char[] result = null;
+		boolean beforeSingleton = true;
+		for (int start = 0; start < length;) {
+			int end = languageTag.indexOf('-', start);
+			if (end < 0) {
+				end = length;
+			}
+			int subtagLength = end - start;
+			beforeSingleton &= subtagLength != 1;
+			boolean capitalize = beforeSingleton && start > 0;
+			for (int i = start; i < end; i++) {
+				char original = languageTag.charAt(i);
+				boolean upper = capitalize && (subtagLength == 2 || (subtagLength == 4 && i == start));
+				char cased = upper ? Ascii.toUpperCase(original) : Ascii.toLowerCase(original);
+				if (cased != original) {
+					if (result == null) {
+						result = languageTag.toCharArray();
+					}
+					result[i] = cased;
 				}
 			}
+			start = end + 1;
 		}
-
-		return String.join("-", subtags);
+		return result == null ? languageTag : new String(result);
 	}
 
 	/**

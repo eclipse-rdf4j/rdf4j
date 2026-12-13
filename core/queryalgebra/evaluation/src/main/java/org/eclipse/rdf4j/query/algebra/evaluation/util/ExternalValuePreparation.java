@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.util;
 
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
@@ -27,6 +28,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 
 /** Prepares values contained in callback arguments without introducing store-specific dependencies. */
+@InternalUseOnly
 public final class ExternalValuePreparation {
 
 	private ExternalValuePreparation() {

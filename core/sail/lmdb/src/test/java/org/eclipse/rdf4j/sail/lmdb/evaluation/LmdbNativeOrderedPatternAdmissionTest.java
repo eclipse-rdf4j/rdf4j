@@ -63,7 +63,6 @@ class LmdbNativeOrderedPatternAdmissionTest {
 		// This makes the dynamic compiled refusal deterministic, even if a shape was compiled in another test.
 		set(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, Long.toString(Long.MAX_VALUE));
 		set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
-		set(LmdbNativeKernelInterpreter.WARMUP_PROPERTY, "true");
 		set(LmdbNativeKernelLowering.OUTPUT_MODS_PROPERTY, "true");
 		set(LmdbNativeKernelLowering.SCAN_SOURCES_PROPERTY, "true");
 		set(LmdbNativeKernelLowering.HASH_JOIN_PROPERTY, "false");
@@ -175,10 +174,11 @@ class LmdbNativeOrderedPatternAdmissionTest {
 		assertThat(LmdbNativeKernelExecution.COMPILED_BINDS.get() - compiledBefore).isZero();
 		assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get() - interpretedBefore).isEqualTo(1L);
 		List<CapturedDecision> ordered = groups.stream().filter(group -> group.point().equals("ORDER")).toList();
-		assertThat(ordered).hasSize(2);
+		assertThat(ordered).as("compiler fallback serves within the selected open").hasSize(1);
 		assertThat(candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL).admitted()).isTrue();
 		assertThat(candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL).winner()).isTrue();
-		assertThat(candidate(ordered.getLast(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED).winner()).isTrue();
+		assertThat(candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED).admitted())
+				.isTrue();
 		assertThat(selected.stream().filter(selection -> selection.point().equals("ORDER")))
 				.singleElement()
 				.satisfies(selection -> assertThat(selection.id())

@@ -145,7 +145,16 @@ class ModelCompressionSafetyTest {
 
 	@Test
 	void nonAdjacentSharedModelIsDetectedBeforeAccumulatorMutation() {
-		try (Fixture fixture = new Fixture()) {
+		nonAdjacentSharedModelIsDetectedBeforeAccumulatorMutation(false);
+	}
+
+	@Test
+	void coordinatedNonAdjacentSharedModelIsDetectedBeforeAccumulatorMutation() {
+		nonAdjacentSharedModelIsDetectedBeforeAccumulatorMutation(true);
+	}
+
+	private void nonAdjacentSharedModelIsDetectedBeforeAccumulatorMutation(boolean coordinated) {
+		try (Fixture fixture = new Fixture(coordinated)) {
 			try (Changeset first = (Changeset) fixture.branch.sink(IsolationLevels.NONE)) {
 				first.approve(statement(1));
 				try (Changeset alias = first.shallowClone()) {
@@ -168,8 +177,17 @@ class ModelCompressionSafetyTest {
 
 	@Test
 	void laterFoldFailureKeepsSuccessfulMergeAndUntouchedTailAndCleansOnce() {
+		laterFoldFailureKeepsSuccessfulMergeAndUntouchedTailAndCleansOnce(false);
+	}
+
+	@Test
+	void coordinatedLaterFoldFailureKeepsSuccessfulMergeAndUntouchedTailAndCleansOnce() {
+		laterFoldFailureKeepsSuccessfulMergeAndUntouchedTailAndCleansOnce(true);
+	}
+
+	private void laterFoldFailureKeepsSuccessfulMergeAndUntouchedTailAndCleansOnce(boolean coordinated) {
 		Factory factory;
-		try (Fixture fixture = new Fixture()) {
+		try (Fixture fixture = new Fixture(coordinated)) {
 			factory = fixture.factory;
 			for (int i = 1; i <= 4; i++) {
 				Statement statement = statement(i);
@@ -177,7 +195,7 @@ class ModelCompressionSafetyTest {
 			}
 			fixture.releaseObserver();
 			factory.failOn = statement(3);
-			assertSame(factory.failure, assertThrows(IllegalStateException.class, fixture.branch::compressChanges));
+			assertSame(factory.failure, assertThrows(IllegalStateException.class, fixture::compress));
 			assertEquals(Set.of(statement(1), statement(2)), Set.copyOf(factory.models.get(0)));
 			assertTrue(factory.models.get(1).closed);
 			assertEquals(Set.of(statement(3)), Set.copyOf(factory.models.get(2)));
@@ -186,7 +204,7 @@ class ModelCompressionSafetyTest {
 			assertFalse(factory.models.get(3).closed);
 			assertEquals(1, factory.closedCount());
 
-			fixture.branch.compressChanges();
+			fixture.compress();
 			assertEquals(Set.of(statement(1), statement(2), statement(3), statement(4)), fixture.statements());
 			assertEquals(3, factory.closedCount());
 		}
@@ -196,8 +214,17 @@ class ModelCompressionSafetyTest {
 
 	@Test
 	void partiallyAppliedSourceRemainsOrderedAndCanBeRetried() {
+		partiallyAppliedSourceRemainsOrderedAndCanBeRetried(false);
+	}
+
+	@Test
+	void coordinatedPartiallyAppliedSourceRemainsOrderedAndCanBeRetried() {
+		partiallyAppliedSourceRemainsOrderedAndCanBeRetried(true);
+	}
+
+	private void partiallyAppliedSourceRemainsOrderedAndCanBeRetried(boolean coordinated) {
 		Factory factory;
-		try (Fixture fixture = new Fixture()) {
+		try (Fixture fixture = new Fixture(coordinated)) {
 			factory = fixture.factory;
 			fixture.write(sink -> sink.approve(statement(1)));
 			fixture.write(sink -> sink.approve(statement(2)));
@@ -208,13 +235,13 @@ class ModelCompressionSafetyTest {
 			fixture.write(sink -> sink.approve(statement(5)));
 			fixture.releaseObserver();
 			factory.failOn = statement(4);
-			assertSame(factory.failure, assertThrows(IllegalStateException.class, fixture.branch::compressChanges));
+			assertSame(factory.failure, assertThrows(IllegalStateException.class, fixture::compress));
 			assertEquals(Set.of(statement(1), statement(2), statement(3)), Set.copyOf(factory.models.get(0)));
 			assertEquals(Set.of(statement(3), statement(4)), Set.copyOf(factory.models.get(2)));
 			assertEquals(Set.of(statement(5)), Set.copyOf(factory.models.get(3)));
 			assertEquals(1, factory.closedCount());
 
-			fixture.branch.compressChanges();
+			fixture.compress();
 			assertEquals(Set.of(statement(1), statement(2), statement(3), statement(4), statement(5)),
 					fixture.statements());
 			assertEquals(3, factory.closedCount());
@@ -239,20 +266,36 @@ class ModelCompressionSafetyTest {
 
 	private static final class Fixture implements AutoCloseable {
 		final Factory factory = new Factory();
-		final SailSourceBranch branch = new SailSourceBranch(new BackingSailSource() {
-			@Override
-			public SailDataset dataset(IsolationLevel level) {
-				return new EmptyDataset();
-			}
-
-			@Override
-			public SailSink sink(IsolationLevel level) {
-				throw new AssertionError("Compression must not publish to backing storage");
-			}
-		}, factory, false);
-		private SailSink observer = branch.sink(IsolationLevels.SERIALIZABLE);
+		final RootBranch branch;
+		private final Runnable compressChanges;
+		private SailSink observer;
 
 		Fixture() {
+			this(false);
+		}
+
+		Fixture(boolean coordinated) {
+			SailSource backing = new BackingSailSource() {
+				@Override
+				public SailDataset dataset(IsolationLevel level) {
+					return new EmptyDataset();
+				}
+
+				@Override
+				public SailSink sink(IsolationLevel level) {
+					throw new AssertionError("Compression must not publish to backing storage");
+				}
+			};
+			if (coordinated) {
+				CoordinatedSailSourceBranch root = new CoordinatedSailSourceBranch(backing, factory, false);
+				branch = root;
+				compressChanges = root::compressChanges;
+			} else {
+				SailSourceBranch root = new SailSourceBranch(backing, factory, false);
+				branch = root;
+				compressChanges = root::compressChanges;
+			}
+			observer = branch.sink(IsolationLevels.SERIALIZABLE);
 			observer.observe(null, VF.createIRI("urn:compression:unrelated"), null, new Resource[0]);
 		}
 
@@ -272,7 +315,7 @@ class ModelCompressionSafetyTest {
 
 		void compress() {
 			releaseObserver();
-			branch.compressChanges();
+			compressChanges.run();
 		}
 
 		Set<Statement> statements() {

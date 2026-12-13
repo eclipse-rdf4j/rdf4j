@@ -15,16 +15,22 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.shacl.ast.StatementMatcher.Variable;
 import org.eclipse.rdf4j.sail.shacl.ast.constraintcomponents.ConstraintComponent;
@@ -32,6 +38,7 @@ import org.eclipse.rdf4j.sail.shacl.ast.planNodes.EmptyNode;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.PlanNode;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.Select;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.SequentialPrefetchPlanNode;
+import org.eclipse.rdf4j.sail.shacl.ast.planNodes.SparqlConstraintResultMapper;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.ValidationTuple;
 import org.eclipse.rdf4j.sail.shacl.results.ValidationResult;
 
@@ -66,6 +73,13 @@ public class ValidationQuery {
 	// non-null, `query`/`namespaces` on *this* object are not used to build
 	// an executable query - execution is delegated to the members.
 	private List<ValidationQuery> unionMembers;
+
+	// if non-null, the query selects the targets only and the sh:select query is evaluated once for each target
+	private String perTargetSelect;
+	private SparqlConstraintResultMapper perTargetResultMapper;
+	// the variable that holds the node that the sh:select query is evaluated for, which is independent of the
+	// variables that are used when reporting the violation for an enclosing shape
+	private String perTargetVariable;
 
 	public ValidationQuery(Collection<Namespace> namespaces, String query, List<Variable<Value>> targets,
 			Variable<Value> value,
@@ -193,6 +207,30 @@ public class ValidationQuery {
 		}
 	}
 
+	/**
+	 * Evaluates SPARQL select queries, optionally with pre-bound variables.
+	 */
+	@FunctionalInterface
+	public interface QueryExecutor {
+		CloseableIteration<? extends BindingSet> evaluate(String query, BindingSet bindings);
+	}
+
+	/**
+	 * Marks this query as selecting only the targets of a SPARQL constraint. The sh:select query is evaluated once for
+	 * each target, with the variables pre-bound as described by the mapper, and each result row is a violation. This
+	 * can only be evaluated with {@link #evaluate(QueryExecutor, Resource[], Resource[])}.
+	 *
+	 * @param targetVariable the name of the variable in this query that holds the node to bind to $this
+	 */
+	public ValidationQuery withPerTargetSelect(String select, SparqlConstraintResultMapper resultMapper,
+			String targetVariable) {
+		assert unionMembers == null;
+		this.perTargetSelect = select;
+		this.perTargetResultMapper = resultMapper;
+		this.perTargetVariable = targetVariable;
+		return this;
+	}
+
 	public String getQuery() {
 		if (unionMembers != null) {
 			// Debug/logging aid only - this is not one executable query anymore.
@@ -215,40 +253,158 @@ public class ValidationQuery {
 			return node;
 		}
 
+		if (perTargetSelect != null) {
+			throw new UnsupportedOperationException("A SPARQL constraint can not be validated with a single query");
+		}
+
 		assert query != null;
 		assert shape != null;
 		assert scope_validationReport != null;
 
 		String fullQueryString = getFullQueryString();
 
-		Select select = new Select(baseConnection, fullQueryString, bindings -> {
+		Select select = new Select(baseConnection, fullQueryString, getTupleMapper(dataGraph, shapesGraphs),
+				dataGraph, includeInferredStatements);
+
+		return select;
+
+	}
+
+	/**
+	 * Evaluates this query without any Sail by handing the generated SPARQL string(s) to a caller supplied executor,
+	 * e.g. one that runs the query on a RepositoryConnection. Composite queries are evaluated member by member.
+	 *
+	 * @param queryExecutor executes a SPARQL select query, with optional pre-bound variables, and returns its bindings
+	 * @param dataGraph     the data graph(s) that the validation tuples refer to
+	 * @param shapesGraphs  the shapes graph(s) that are recorded in the validation results
+	 * @return lazily evaluated validation tuples, one per violation
+	 */
+	public CloseableIteration<? extends ValidationTuple> evaluate(QueryExecutor queryExecutor, Resource[] dataGraph,
+			Resource[] shapesGraphs) {
+
+		if (unionMembers != null) {
+			Iterator<ValidationQuery> members = unionMembers.iterator();
+			return new LookAheadIteration<ValidationTuple>() {
+
+				private CloseableIteration<? extends ValidationTuple> current;
+
+				@Override
+				protected ValidationTuple getNextElement() {
+					while (true) {
+						if (current == null) {
+							if (!members.hasNext()) {
+								return null;
+							}
+							current = members.next().evaluate(queryExecutor, dataGraph, shapesGraphs);
+						}
+						if (current.hasNext()) {
+							return current.next();
+						}
+						current.close();
+						current = null;
+					}
+				}
+
+				@Override
+				protected void handleClose() {
+					if (current != null) {
+						current.close();
+					}
+				}
+			};
+		}
+
+		if (perTargetSelect != null) {
+			return evaluatePerTarget(queryExecutor, dataGraph);
+		}
+
+		assert query != null;
+		assert shape != null;
+		assert scope_validationReport != null;
+
+		Function<BindingSet, ValidationTuple> mapper = getTupleMapper(dataGraph, shapesGraphs);
+
+		return new ConvertingIteration<BindingSet, ValidationTuple>(
+				queryExecutor.evaluate(getFullQueryString(), EmptyBindingSet.getInstance())) {
+			@Override
+			protected ValidationTuple convert(BindingSet bindings) {
+				return mapper.apply(bindings);
+			}
+		};
+	}
+
+	private CloseableIteration<? extends ValidationTuple> evaluatePerTarget(QueryExecutor queryExecutor,
+			Resource[] dataGraph) {
+
+		CloseableIteration<? extends BindingSet> targets = queryExecutor.evaluate(getPerTargetQueryString(),
+				EmptyBindingSet.getInstance());
+
+		return new LookAheadIteration<ValidationTuple>() {
+
+			private ValidationTuple currentTarget;
+			private CloseableIteration<? extends BindingSet> currentResults;
+
+			@Override
+			protected ValidationTuple getNextElement() {
+				while (true) {
+					if (currentResults == null) {
+						if (!targets.hasNext()) {
+							return null;
+						}
+						currentTarget = perTargetResultMapper.createTarget(
+								targets.next().getValue(perTargetVariable), dataGraph);
+						currentResults = queryExecutor.evaluate(perTargetSelect,
+								perTargetResultMapper.createBindings(currentTarget));
+					}
+					if (currentResults.hasNext()) {
+						return perTargetResultMapper.map(currentResults.next(), currentTarget);
+					}
+					currentResults.close();
+					currentResults = null;
+				}
+			}
+
+			@Override
+			protected void handleClose() {
+				try {
+					targets.close();
+				} finally {
+					if (currentResults != null) {
+						currentResults.close();
+					}
+				}
+			}
+		};
+	}
+
+	private String getPerTargetQueryString() {
+		return ShaclPrefixParser.toSparqlPrefixes(namespaces) + "\nSELECT DISTINCT ?" + perTargetVariable
+				+ " WHERE {\n" + query + "\n}";
+	}
+
+	private ValidationTuple getTargetTuple(BindingSet bindings, Resource[] dataGraph) {
+		if (scope_validationReport == ConstraintComponent.Scope.propertyShape) {
+			if (propertyShapeWithValue_validationReport) {
+				return new ValidationTuple(bindings.getValue(getTargetVariable(true)),
+						bindings.getValue(getValueVariable(true)),
+						scope_validationReport, true, dataGraph);
+			}
+			return new ValidationTuple(bindings.getValue(getTargetVariable(true)),
+					scope_validationReport, false, dataGraph);
+		}
+		return new ValidationTuple(bindings.getValue(getTargetVariable(true)),
+				scope_validationReport, true, dataGraph);
+	}
+
+	private Function<BindingSet, ValidationTuple> getTupleMapper(Resource[] dataGraph, Resource[] shapesGraphs) {
+		return bindings -> {
 
 			var validationResultFunction = validationResultGenerator.getValidationTupleValidationResultFunction(this,
 					shapesGraphs, bindings);
 
-			ValidationTuple validationTuple;
+			return getTargetTuple(bindings, dataGraph).addValidationResult(validationResultFunction);
 
-			if (scope_validationReport == ConstraintComponent.Scope.propertyShape) {
-				if (propertyShapeWithValue_validationReport) {
-					validationTuple = new ValidationTuple(bindings.getValue(getTargetVariable(true)),
-							bindings.getValue(getValueVariable(true)),
-							scope_validationReport, true, dataGraph);
-				} else {
-					validationTuple = new ValidationTuple(bindings.getValue(getTargetVariable(true)),
-							scope_validationReport, false, dataGraph);
-				}
-
-			} else {
-				validationTuple = new ValidationTuple(bindings.getValue(getTargetVariable(true)),
-						scope_validationReport, true, dataGraph);
-			}
-
-			return validationTuple.addValidationResult(validationResultFunction);
-
-		}, dataGraph, includeInferredStatements);
-
-		return select;
-
+		};
 	}
 
 	public static class ValidationResultGenerator {
@@ -416,6 +572,12 @@ public class ValidationQuery {
 		public PlanNode getValidationPlan(SailConnection baseConnection, Resource[] dataGraph,
 				Resource[] shapesGraphs, boolean includeInferredStatements) {
 			return EmptyNode.getInstance();
+		}
+
+		@Override
+		public CloseableIteration<? extends ValidationTuple> evaluate(QueryExecutor queryExecutor,
+				Resource[] dataGraph, Resource[] shapesGraphs) {
+			return new EmptyIteration<>();
 		}
 
 		@Override

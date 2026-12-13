@@ -104,8 +104,12 @@ final class PrimitiveTupleTable {
 	}
 
 	int findOrInsert(long[] row, int[] slots, boolean nullAsUnknown) {
+		return findOrInsert(row, slots, nullAsUnknown, null);
+	}
+
+	int findOrInsert(long[] row, int[] slots, boolean nullAsUnknown, Runnable beforeInsert) {
 		recordProbe();
-		return findOrInsertHashed(row, slots, nullAsUnknown, hash(row, slots, nullAsUnknown));
+		return findOrInsertHashed(row, slots, nullAsUnknown, hash(row, slots, nullAsUnknown), beforeInsert);
 	}
 
 	int findOrInsert(NativeBatch batch, int row, int[] slots, boolean nullAsUnknown) {
@@ -114,7 +118,11 @@ final class PrimitiveTupleTable {
 	}
 
 	int findOrInsertHashed(long[] row, int[] slots, boolean nullAsUnknown, int hash) {
-		if (size >= threshold) {
+		return findOrInsertHashed(row, slots, nullAsUnknown, hash, null);
+	}
+
+	private int findOrInsertHashed(long[] row, int[] slots, boolean nullAsUnknown, int hash, Runnable beforeInsert) {
+		if (beforeInsert == null && size >= threshold) {
 			rehash(buckets.length << 1);
 		}
 		int bucket = hash & (buckets.length - 1);
@@ -122,6 +130,16 @@ final class PrimitiveTupleTable {
 		while (true) {
 			int stored = buckets[bucket];
 			if (stored == 0) {
+				if (beforeInsert != null) {
+					beforeInsert.run();
+					if (size >= threshold) {
+						rehash(buckets.length << 1);
+						bucket = hash & (buckets.length - 1);
+						while (buckets[bucket] != 0) {
+							bucket = bucket + 1 & (buckets.length - 1);
+						}
+					}
+				}
 				int index = size++;
 				ensureEntryCapacity(size);
 				store(index, row, slots, nullAsUnknown);

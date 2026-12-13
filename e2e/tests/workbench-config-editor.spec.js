@@ -325,6 +325,7 @@ test('repository picker switches filtered configuration layers without replacing
                 'tag:rdf4j.org,2023:config/sail.slowQueryLogFile',
                 'tag:rdf4j.org,2023:config/sail.experimentalQueryOptimizations',
                 'tag:rdf4j.org,2023:config/sail.graphJoinOptimization',
+                'tag:rdf4j.org,2023:config/sail.langTagCase',
                 'tag:rdf4j.org,2023:config/mem.persist',
                 'tag:rdf4j.org,2023:config/mem.syncDelay'
             ]

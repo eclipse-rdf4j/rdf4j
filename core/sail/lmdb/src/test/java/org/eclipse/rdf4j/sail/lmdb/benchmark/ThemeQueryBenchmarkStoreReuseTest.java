@@ -23,8 +23,13 @@ import java.nio.file.Path;
 import java.util.Properties;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.benchmark.common.ThemeQueryCatalog;
+import org.eclipse.rdf4j.benchmark.common.plan.QueryPlanCapture;
+import org.eclipse.rdf4j.benchmark.common.plan.QueryPlanCaptureContext;
+import org.eclipse.rdf4j.benchmark.rio.util.ThemeDataSetGenerator.Theme;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.util.Values;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -79,6 +84,60 @@ class ThemeQueryBenchmarkStoreReuseTest {
 				Files.size(directory.resolve("values/data.mdb")) >= Long
 						.parseLong(readMetadata(directory).getProperty("values.data.mdb.size.bytes")),
 				"reopening a complete dataset never shrinks its value file below the completed-load snapshot");
+	}
+
+	@Test
+	void executesBothOffOnANewAndReusedStore(@TempDir Path directory) throws Exception {
+		Path planDirectory = directory.resolve("plans");
+		int[] loads = { 0 };
+		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(directory.resolve("store").toFile(),
+				repository -> {
+					loads[0]++;
+					long classes = ThemeQueryCatalog.expectedCountBindingValueFor(Theme.ANALYTICS, 0).orElseThrow();
+					try (var connection = repository.getConnection()) {
+						var store = (LmdbStore) repository.getSail();
+						assertFalse(store.isNativeQueryEngineEnabled());
+						assertEquals("disabled", store.getDirectAdjacencyReadinessDescription());
+						connection.begin();
+						for (long i = 0; i < classes; i++) {
+							connection.add(Values.iri("urn:instance:" + i), RDF.TYPE, Values.iri("urn:class:" + i));
+						}
+						connection.commit();
+					}
+				});
+		benchmark.themeName = Theme.ANALYTICS.name();
+		benchmark.z_queryIndex = 0;
+		benchmark.z_z_irMode = "auto";
+		benchmark.nativeEvaluationEnabled = false;
+		benchmark.directAdjacencyEnabled = false;
+		String previousCapture = System.getProperty(QueryPlanCapture.ENABLE_CAPTURE_PROPERTY);
+		String previousOutput = System.getProperty(QueryPlanCaptureContext.OUTPUT_DIRECTORY_PROPERTY);
+		try {
+			System.setProperty(QueryPlanCapture.ENABLE_CAPTURE_PROPERTY, "true");
+			System.setProperty(QueryPlanCaptureContext.OUTPUT_DIRECTORY_PROPERTY, planDirectory.toString());
+			for (int trial = 0; trial < 2; trial++) {
+				benchmark.setup();
+				try {
+					assertEquals(1, benchmark.executeQuery());
+				} finally {
+					benchmark.tearDown();
+				}
+			}
+			assertEquals(1, loads[0]);
+			var planCapture = new QueryPlanCapture();
+			try (var plans = Files.list(planDirectory.resolve("lmdb"))) {
+				var snapshots = plans.toList();
+				assertEquals(2, snapshots.size());
+				for (Path snapshot : snapshots) {
+					var metadata = planCapture.readSnapshot(snapshot).getMetadata();
+					assertEquals("false", metadata.get("nativeEvaluationEnabled"));
+					assertEquals("false", metadata.get("directAdjacencyEnabled"));
+				}
+			}
+		} finally {
+			restoreProperty(QueryPlanCapture.ENABLE_CAPTURE_PROPERTY, previousCapture);
+			restoreProperty(QueryPlanCaptureContext.OUTPUT_DIRECTORY_PROPERTY, previousOutput);
+		}
 	}
 
 	/**

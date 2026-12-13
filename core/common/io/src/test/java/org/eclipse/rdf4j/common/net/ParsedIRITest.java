@@ -67,9 +67,9 @@ public class ParsedIRITest {
 	@Test
 	public void testUnknownSchemeHostProcessing() throws URISyntaxException {
 		ParsedIRI uri = new ParsedIRI("bundleresource://385.fwk19480900/test.ttl");
-		assertThat(uri.isAbsolute());
+		assertThat(uri.isAbsolute()).isTrue();
 		assertThat(uri.getScheme()).isEqualTo("bundleresource");
-		assertThat(uri.isOpaque());
+		assertThat(uri.isOpaque()).isFalse();
 		assertThat(uri.getHost()).isEqualTo("385.fwk19480900");
 	}
 

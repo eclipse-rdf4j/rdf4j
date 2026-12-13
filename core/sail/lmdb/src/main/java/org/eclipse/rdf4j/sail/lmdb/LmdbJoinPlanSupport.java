@@ -323,6 +323,14 @@ final class LmdbJoinPlanSupport {
 		return Optional.of(bindingNames);
 	}
 
+	static BindingSetAssignment smallLiteralFilterAnchor(ValueExpr condition, boolean preserveLanguageSpelling) {
+		BindingSetAssignment anchor = smallLiteralFilterAnchor(condition);
+		return anchor != null && preserveLanguageSpelling
+				&& QueryEvaluationUtility.containsLanguageTaggedLiteral(anchor)
+						? null
+						: anchor;
+	}
+
 	static BindingSetAssignment smallLiteralFilterAnchor(ValueExpr condition) {
 		if (condition instanceof ListMemberOperator) {
 			List<ValueExpr> arguments = ((ListMemberOperator) condition).getArguments();

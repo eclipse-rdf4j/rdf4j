@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.TypeMatrixAggre
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.TypeMatrixContext;
 import org.junit.jupiter.api.AfterEach;
@@ -78,7 +79,8 @@ class LmdbNativeCoordinatorCancellationTest {
 	private static final String[] PROPERTIES = { "rdf4j.lmdb.parallel.enabled", "rdf4j.lmdb.parallel.threads",
 			"rdf4j.lmdb.parallel.maxTasks", "rdf4j.lmdb.parallel.minWorkEstimate", "rdf4j.lmdb.parallel.startupWork",
 			LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY };
+			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, NativeCountGroupStore.MAX_BYTES_PROPERTY,
+			NativeCountGroupStore.ENABLED_PROPERTY };
 	private final Map<String, String> previous = new HashMap<>();
 
 	enum Boundary {
@@ -94,6 +96,12 @@ class LmdbNativeCoordinatorCancellationTest {
 		EMPTY_PUBLICATION
 	}
 
+	private enum PhaseCheck {
+		STANDARD,
+		CLEANUP_FIRST,
+		WORKER_OBSERVES_FIRST
+	}
+
 	enum OrderedBoundary {
 		MERGE,
 		SORT,
@@ -102,101 +110,104 @@ class LmdbNativeCoordinatorCancellationTest {
 
 	static Stream<Arguments> orderedCompletionCases() {
 		return Stream.of(OrderedBoundary.values())
-				.flatMap(boundary -> Stream.of(false, true)
-						.flatMap(spill -> Stream.of(NativeCoordinatorCompletionContractTest.Stop.values())
-								.map(stop -> Arguments.of(boundary, spill, stop))));
+				.flatMap(boundary -> Stream.of(NativeCoordinatorCompletionContractTest.Stop.values())
+						.map(stop -> Arguments.of(boundary, stop)));
 	}
 
 	@ParameterizedTest
 	@MethodSource("orderedCompletionCases")
-	void orderedCollectorAttributesActualCompletionWork(OrderedBoundary boundary, boolean spill,
+	void orderedCollectorAttributesActualCompletionWork(OrderedBoundary boundary,
 			NativeCoordinatorCompletionContractTest.Stop stop, @TempDir Path directory) throws Exception {
-		String old = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, spill ? "4096" : "1048576");
-		try {
-			try (Fixture control = new Fixture(boundary, false, false)) {
-				assertOrderedResult(control, control.run());
-			}
-			long spills = NativeSpillSort.SPILL_RUNS.get();
-			Path path = directory.resolve("ordered-completion.jfr");
-			long identity;
-			LmdbQueryMemoryManager memory;
-			try (Recording recording = new Recording()) {
-				recording.enable("org.eclipse.rdf4j.lmdb.NativeExecutionPhase").withThreshold(Duration.ZERO);
-				recording.start();
-				try (Fixture fixture = new Fixture(boundary, stop != NativeCoordinatorCompletionContractTest.Stop.NONE,
-						stop == NativeCoordinatorCompletionContractTest.Stop.PROBE)) {
-					memory = fixture.manager;
-					fixture.recordBoundary = true;
-					identity = fixture.emitter.cancellation.evaluationId();
-					AtomicReference<List<BindingSet>> result = new AtomicReference<>();
-					Throwable failure = catchThrowable(() -> result.set(fixture.run()));
-					if (stop == NativeCoordinatorCompletionContractTest.Stop.NONE) {
-						assertThat(failure).isNull();
-						assertOrderedResult(fixture, result.get());
-					} else {
-						assertThat(fixture.stopClaimed)
-								.as("the actual ordered %s boundary must request its control", boundary)
-								.isTrue();
-						if (stop == NativeCoordinatorCompletionContractTest.Stop.QUERY) {
-							assertOwnedQueryCancellation(failure, fixture.emitter.cancellation);
-						} else {
-							assertThat(failure).isSameAs(LmdbNativeProbeDeadlineExceeded.INSTANCE);
-						}
-						assertThat(result.get()).isNull();
-					}
-					assertThat(fixture.orderedEmitBinds.get()).as("the ordered collector must bind real Emit workers")
-							.isPositive();
-					assertThat(fixture.closedSources).hasValue(2);
-					assertThat(fixture.closedWithActiveKernel).isFalse();
-					if (stop == NativeCoordinatorCompletionContractTest.Stop.PROBE) {
-						assertThat(fixture.emitter.cancellation.isCancellationRequested()).isFalse();
-					}
-					NativeExecutionPhaseEvent.mark("fixture-ordered-finished", fixture.emitter.cancellation, "FENCED");
-				}
-				recording.stop();
-				recording.dump(path);
-			}
-			assertThat(memory.usedBytes()).as("published replay ownership ends with its emitter/context").isZero();
-			if (spill && stop == NativeCoordinatorCompletionContractTest.Stop.NONE) {
-				assertThat(NativeSpillSort.SPILL_RUNS.get()).as("the bounded typed finalizer must actually spill")
-						.isGreaterThan(spills);
-			}
-			long coordinator = Thread.currentThread().threadId();
-			List<RecordedEvent> events = RecordingFile.readAllEvents(path)
-					.stream()
-					.filter(event -> "org.eclipse.rdf4j.lmdb.NativeExecutionPhase"
-							.equals(event.getEventType().getName())
-							&& event.getLong("evaluationId") == identity
-							&& event.getThread().getJavaThreadId() == coordinator)
-					.toList();
-			String phase = boundary.name().toLowerCase(Locale.ROOT);
-			List<RecordedEvent> markers = phaseEvents(events, "fixture-ordered-" + phase);
-			assertThat(markers).as("actual reducer value/group/comparator callback must run").hasSize(1);
-			RecordedEvent marker = markers.getFirst();
-			List<RecordedEvent> spans = phaseEvents(events, phase).stream()
-					.filter(event -> !event.getStartTime().isAfter(marker.getStartTime())
-							&& !event.getEndTime().isBefore(marker.getEndTime()))
-					.toList();
-			assertThat(spans).as("ordered %s must be attributed where its actual work occurs", phase).isNotEmpty();
-			// Resident work has two reduction passes and three sorters (each may also expose its arena sort).
-			// Render has payload creation, physical decoding and the replay-to-BindingSet adapter, never one event per
-			// group.
-			if (!spill || boundary == OrderedBoundary.RENDER) {
-				int lifetimes = boundary == OrderedBoundary.MERGE ? 2 : boundary == OrderedBoundary.SORT ? 6 : 3;
-				assertThat(phaseEvents(events, phase).size()).as("typed lifetimes must be coalesced across groups")
-						.isLessThanOrEqualTo(lifetimes);
-			}
-			assertThat(spans).allSatisfy(event -> assertThat(event.getString("outcome"))
-					.isEqualTo(stop == NativeCoordinatorCompletionContractTest.Stop.NONE ? "COMPLETED"
-							: stop == NativeCoordinatorCompletionContractTest.Stop.QUERY ? "CANCELLED" : "FAILED"));
-		} finally {
-			if (old == null) {
-				System.clearProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-			} else {
-				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, old);
-			}
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "1048576");
+		try (Fixture control = new Fixture(boundary, false, false)) {
+			assertOrderedResult(control, control.run());
 		}
+		long spills = NativeSpillSort.SPILL_RUNS.get();
+		Path path = directory.resolve("ordered-completion.jfr");
+		long identity;
+		LmdbQueryMemoryManager memory;
+		try (Recording recording = new Recording()) {
+			recording.enable("org.eclipse.rdf4j.lmdb.NativeExecutionPhase").withThreshold(Duration.ZERO);
+			recording.start();
+			try (Fixture fixture = new Fixture(boundary, stop != NativeCoordinatorCompletionContractTest.Stop.NONE,
+					stop == NativeCoordinatorCompletionContractTest.Stop.PROBE)) {
+				memory = fixture.manager;
+				fixture.recordBoundary = true;
+				identity = fixture.emitter.cancellation.evaluationId();
+				AtomicReference<List<BindingSet>> result = new AtomicReference<>();
+				Throwable failure = catchThrowable(() -> result.set(fixture.run()));
+				if (stop == NativeCoordinatorCompletionContractTest.Stop.NONE) {
+					assertThat(failure).isNull();
+					assertOrderedResult(fixture, result.get());
+				} else {
+					assertThat(fixture.stopClaimed)
+							.as("the actual ordered %s boundary must request its control", boundary)
+							.isTrue();
+					if (stop == NativeCoordinatorCompletionContractTest.Stop.QUERY) {
+						assertOwnedQueryCancellation(failure, fixture.emitter.cancellation);
+					} else {
+						assertThat(failure).isSameAs(LmdbNativeProbeDeadlineExceeded.INSTANCE);
+					}
+					assertThat(result.get()).isNull();
+				}
+				assertThat(fixture.orderedEmitBinds.get()).as("the ordered collector must bind real Emit workers")
+						.isPositive();
+				assertThat(fixture.closedSources).hasValue(2);
+				assertThat(fixture.closedWithActiveKernel).isFalse();
+				if (stop == NativeCoordinatorCompletionContractTest.Stop.PROBE) {
+					assertThat(fixture.emitter.cancellation.isCancellationRequested()).isFalse();
+				}
+				NativeExecutionPhaseEvent.mark("fixture-ordered-finished", fixture.emitter.cancellation, "FENCED");
+			}
+			recording.stop();
+			recording.dump(path);
+		}
+		assertThat(memory.usedBytes()).as("published replay ownership ends with its emitter/context").isZero();
+		assertThat(NativeSpillSort.SPILL_RUNS.get()).as("parallel ordered reduction stays resident")
+				.isEqualTo(spills);
+		long coordinator = Thread.currentThread().threadId();
+		List<RecordedEvent> events = RecordingFile.readAllEvents(path)
+				.stream()
+				.filter(event -> "org.eclipse.rdf4j.lmdb.NativeExecutionPhase"
+						.equals(event.getEventType().getName())
+						&& event.getLong("evaluationId") == identity
+						&& event.getThread().getJavaThreadId() == coordinator)
+				.toList();
+		String phase = boundary.name().toLowerCase(Locale.ROOT);
+		List<RecordedEvent> markers = phaseEvents(events, "fixture-ordered-" + phase);
+		assertThat(markers).as("actual reducer value/group/comparator callback must run").hasSize(1);
+		RecordedEvent marker = markers.getFirst();
+		List<RecordedEvent> spans = phaseEvents(events, phase).stream()
+				.filter(event -> !event.getStartTime().isAfter(marker.getStartTime())
+						&& !event.getEndTime().isBefore(marker.getEndTime()))
+				.toList();
+		assertThat(spans).as("ordered %s must be attributed where its actual work occurs", phase).isNotEmpty();
+		// Resident work has two reduction passes and three sorters (each may also expose its arena sort).
+		// Render has payload creation, physical decoding and the replay-to-BindingSet adapter, never one event per
+		// group.
+		int lifetimes = boundary == OrderedBoundary.MERGE ? 2 : boundary == OrderedBoundary.SORT ? 6 : 3;
+		assertThat(phaseEvents(events, phase).size()).as("typed lifetimes must be coalesced across groups")
+				.isLessThanOrEqualTo(lifetimes);
+		assertThat(spans).allSatisfy(event -> assertThat(event.getString("outcome"))
+				.isEqualTo(stop == NativeCoordinatorCompletionContractTest.Stop.NONE ? "COMPLETED"
+						: stop == NativeCoordinatorCompletionContractTest.Stop.QUERY ? "CANCELLED" : "FAILED"));
+	}
+
+	@ParameterizedTest
+	@EnumSource(OrderedBoundary.class)
+	void orderedCollectorDeclinesWithoutSpilling(OrderedBoundary boundary) {
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "4096");
+		long spills = NativeSpillSort.SPILL_RUNS.get();
+		try (Fixture fixture = new Fixture(boundary, true, false)) {
+			assertThat(fixture.run()).as("the parallel attempt must decline before opening a spilled replay")
+					.isNull();
+			assertThat(fixture.orderedEmitBinds.get()).isPositive();
+			assertThat(fixture.stopClaimed).as("budget refusal occurs before coordinator completion work").isFalse();
+			assertThat(fixture.closedSources).hasValue(2);
+			assertThat(fixture.closedWithActiveKernel).isFalse();
+			assertThat(fixture.manager.usedBytes()).isZero();
+		}
+		assertThat(NativeSpillSort.SPILL_RUNS.get()).isEqualTo(spills);
 	}
 
 	private static void assertOrderedResult(Fixture fixture, List<BindingSet> rows) {
@@ -219,8 +230,7 @@ class LmdbNativeCoordinatorCancellationTest {
 	@ParameterizedTest
 	@EnumSource(value = Boundary.class, names = { "RENDER", "TYPE_MATRIX_RENDER" })
 	void parallelFullResultsRetainTheirBoundedOwnerAfterWorkersDrain(Boundary boundary) throws Exception {
-		String oldBudget = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8192");
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8388608");
 		LmdbQueryMemoryManager memory;
 		try (Fixture fixture = new Fixture(boundary, false, false)) {
 			memory = fixture.manager;
@@ -235,14 +245,59 @@ class LmdbNativeCoordinatorCancellationTest {
 					.isPositive();
 			((AutoCloseable) rows).close();
 			assertThat(memory.usedBytes()).as("closing the result releases its ledger reservation").isZero();
-		} finally {
-			if (oldBudget == null) {
-				System.clearProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
-			} else {
-				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldBudget);
-			}
 		}
 		assertThat(memory.usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = Boundary.class, names = { "RENDER", "TYPE_MATRIX_RENDER" })
+	void parallelFullResultBudgetRefusalReleasesWorkersAndMemory(Boundary boundary) {
+		// Even one worker can retain all primitive groups. The coordinator's decoded replay cannot fit.
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(768L << 10));
+		long spills = NativeSpillSort.SPILL_RUNS.get();
+		try (Fixture fixture = new Fixture(boundary, false, false)) {
+			assertThat(fixture.run()).as("a private result replay refusal declines before publishing any rows")
+					.isNull();
+			assertThat(fixture.boundKernels.get()).isPositive();
+			assertThat(fixture.coordinatorReads.get()).as("the refusal must occur in result rendering").isPositive();
+			assertThat(fixture.closedSources).as("the same final replay budget does not warrant another worker run")
+					.hasValue(2);
+			assertThat(fixture.closedWithActiveKernel).isFalse();
+			assertThat(fixture.manager.usedBytes()).isZero();
+		}
+		assertThat(NativeSpillSort.SPILL_RUNS.get()).isEqualTo(spills);
+	}
+
+	@Test
+	void typeMatrixMergesEqualRdfTypeKeysFromDifferentIdRanges() {
+		try (Fixture fixture = new Fixture(Boundary.TYPE_MATRIX_MERGE, false, false)) {
+			Value sharedType = fixture.values[TERMS + 1];
+			fixture.values[2 * TERMS] = sharedType;
+			List<BindingSet> rows = fixture.run();
+			assertThat(rows).hasSize(TERMS - 1);
+			assertThat(rows).filteredOn(binding -> binding.getValue("group").equals(sharedType))
+					.singleElement()
+					.satisfies(binding -> assertThat(binding.getValue("result").stringValue()).isEqualTo("2"));
+			assertThat(fixture.coordinatorReads.get()).isPositive();
+			assertThat(fixture.closedSources).hasValue(2);
+			assertThat(fixture.closedWithActiveKernel).isFalse();
+		}
+	}
+
+	@Test
+	void parallelCountWorkerDeclinesBeforeSpilling() {
+		System.setProperty(NativeCountGroupStore.ENABLED_PROPERTY, "true");
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8192");
+		long spills = NativeSpillSort.SPILL_RUNS.get();
+		try (Fixture fixture = new Fixture(Boundary.RENDER, false, false)) {
+			assertThat(fixture.run()).as("the worker's count store must refuse to spill").isNull();
+			assertThat(fixture.boundKernels.get()).isPositive();
+			assertThat(fixture.coordinatorReads.get()).isZero();
+			assertThat(fixture.closedSources).hasValue(2);
+			assertThat(fixture.closedWithActiveKernel).isFalse();
+			assertThat(fixture.manager.usedBytes()).isZero();
+		}
+		assertThat(NativeSpillSort.SPILL_RUNS.get()).isEqualTo(spills);
 	}
 
 	@BeforeEach
@@ -465,7 +520,12 @@ class LmdbNativeCoordinatorCancellationTest {
 
 	@Test
 	void coordinatorCleanupSpanEnclosesAcceptedSiblingRelease(@TempDir Path directory) throws Exception {
-		assertCoordinatorPhases(Boundary.FINAL_PUBLICATION, true, false, directory, true);
+		assertCoordinatorPhases(Boundary.FINAL_PUBLICATION, true, false, directory, PhaseCheck.CLEANUP_FIRST);
+	}
+
+	@Test
+	void workerCanAcknowledgeCancellationDuringCoordinatorDistinctUnion(@TempDir Path directory) throws Exception {
+		assertCoordinatorPhases(Boundary.DISTINCT_UNION, true, false, directory, PhaseCheck.WORKER_OBSERVES_FIRST);
 	}
 
 	@ParameterizedTest
@@ -489,11 +549,11 @@ class LmdbNativeCoordinatorCancellationTest {
 
 	private void assertCoordinatorPhases(Boundary boundary, boolean interrupt, boolean probe, Path directory)
 			throws Exception {
-		assertCoordinatorPhases(boundary, interrupt, probe, directory, false);
+		assertCoordinatorPhases(boundary, interrupt, probe, directory, PhaseCheck.STANDARD);
 	}
 
 	private void assertCoordinatorPhases(Boundary boundary, boolean interrupt, boolean probe, Path directory,
-			boolean cleanupFirst) throws Exception {
+			PhaseCheck check) throws Exception {
 		if (interrupt) {
 			try (Fixture control = new Fixture(boundary, false, probe)) {
 				control.assertResult(control.run());
@@ -509,6 +569,10 @@ class LmdbNativeCoordinatorCancellationTest {
 			recording.start();
 			try (Fixture fixture = new Fixture(boundary, interrupt, probe)) {
 				fixture.recordBoundary = true;
+				if (check == PhaseCheck.WORKER_OBSERVES_FIRST) {
+					fixture.coordinatorRequest = new CountDownLatch(1);
+					fixture.workerAcknowledged = new CountDownLatch(1);
+				}
 				evaluationId = fixture.emitter.cancellation.evaluationId();
 				AtomicReference<List<BindingSet>> results = new AtomicReference<>();
 				Throwable failure = catchThrowable(() -> results.set(fixture.run()));
@@ -536,17 +600,19 @@ class LmdbNativeCoordinatorCancellationTest {
 			recording.stop();
 			recording.dump(path);
 		}
-		List<RecordedEvent> events = RecordingFile.readAllEvents(path)
+		List<RecordedEvent> evaluationEvents = RecordingFile.readAllEvents(path)
 				.stream()
 				.filter(event -> eventName.equals(event.getEventType().getName())
-						&& event.getLong("evaluationId") == evaluationId
-						&& event.getThread().getJavaThreadId() == coordinatorThread)
+						&& event.getLong("evaluationId") == evaluationId)
+				.toList();
+		List<RecordedEvent> events = evaluationEvents.stream()
+				.filter(event -> event.getThread().getJavaThreadId() == coordinatorThread)
 				.toList();
 		RecordedEvent fence = phaseEvents(events, "fixture-materializer-finished").getFirst();
 		List<RecordedEvent> materializerEvents = events.stream()
 				.filter(event -> !event.getStartTime().isAfter(fence.getStartTime()))
 				.toList();
-		if (cleanupFirst) {
+		if (check == PhaseCheck.CLEANUP_FIRST) {
 			assertCoordinatorCleanup(materializerEvents, fence);
 		}
 		boolean lateCancellation = boundary == Boundary.FINAL_PUBLICATION || boundary == Boundary.EMPTY_PUBLICATION;
@@ -572,6 +638,17 @@ class LmdbNativeCoordinatorCancellationTest {
 				assertThat(spans).allSatisfy(span -> assertThat(span.getString("outcome")).isEqualTo("COMPLETED"));
 			}
 		}
+		if (!interrupt || lateCancellation) {
+			RecordedEvent merge = phaseEvents(materializerEvents, "merge").getFirst();
+			assertThat(phaseEvents(materializerEvents, "exchange-producers-finished"))
+					.as("the coordinator must receive one queue notification when all producers finish")
+					.singleElement()
+					.satisfies(completion -> {
+						assertThat(completion.getStartTime()).isAfterOrEqualTo(merge.getStartTime());
+						assertThat(completion.getEndTime()).isBeforeOrEqualTo(merge.getEndTime());
+						assertThat(completion.getString("outcome")).isEqualTo("OBSERVED");
+					});
+		}
 		List<RecordedEvent> targets = phaseEvents(materializerEvents, target);
 		if (boundary != Boundary.EMPTY_PUBLICATION) {
 			List<RecordedEvent> reads = phaseEvents(materializerEvents, "fixture-coordinator-read");
@@ -593,12 +670,19 @@ class LmdbNativeCoordinatorCancellationTest {
 		}
 		assertCoordinatorCleanup(materializerEvents, fence);
 		List<RecordedEvent> requests = phaseEvents(materializerEvents, "cancellation-request");
-		List<RecordedEvent> acknowledgements = phaseEvents(materializerEvents, "cancellation-acknowledgement");
+		// The shared token records acknowledgement on the first thread to observe cancellation.
+		List<RecordedEvent> acknowledgements = phaseEvents(evaluationEvents, "cancellation-acknowledgement").stream()
+				.filter(event -> !event.getStartTime().isAfter(fence.getStartTime()))
+				.toList();
 		if (interrupt && !probe) {
 			assertThat(requests).isNotEmpty();
-			assertThat(acknowledgements).isNotEmpty();
-			assertThat(acknowledgements.getFirst().getStartTime())
-					.isAfterOrEqualTo(requests.getFirst().getStartTime());
+			assertThat(acknowledgements).hasSize(1);
+			RecordedEvent acknowledgement = acknowledgements.getFirst();
+			assertThat(acknowledgement.getLong("ownerThreadId")).isEqualTo(coordinatorThread);
+			assertThat(acknowledgement.getStartTime()).isAfterOrEqualTo(requests.getFirst().getEndTime());
+			if (check == PhaseCheck.WORKER_OBSERVES_FIRST) {
+				assertThat(acknowledgement.getThread().getJavaThreadId()).isNotEqualTo(coordinatorThread);
+			}
 			if (lateCancellation) {
 				assertThat(targets).allSatisfy(span -> assertThat(span.getEndTime())
 						.isBeforeOrEqualTo(requests.getFirst().getStartTime()));
@@ -700,6 +784,15 @@ class LmdbNativeCoordinatorCancellationTest {
 		assertThat(signal.observedBy(token)).as("the requesting token observes its own terminal signal").isTrue();
 	}
 
+	private static void await(CountDownLatch latch, String description) {
+		try {
+			assertThat(latch.await(10L, TimeUnit.SECONDS)).as(description).isTrue();
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(interrupted);
+		}
+	}
+
 	private static final class Fixture implements AutoCloseable {
 		private final Boundary boundary;
 		private final boolean interrupt, probe;
@@ -716,6 +809,7 @@ class LmdbNativeCoordinatorCancellationTest {
 		private final ThreadLocal<Integer> workerGreatestKey = ThreadLocal.withInitial(() -> 0);
 		private final AtomicBoolean workerGrowthReached = new AtomicBoolean();
 		private CountDownLatch peerHashesBeforePublication;
+		private CountDownLatch coordinatorRequest, workerAcknowledged;
 		private boolean workerMerge;
 		private final AtomicInteger closedSources = new AtomicInteger();
 		private final LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(64L << 20, 64L << 20);
@@ -936,6 +1030,10 @@ class LmdbNativeCoordinatorCancellationTest {
 					deadline.trip();
 				} else {
 					emitter.cancellation.requestCancellation();
+					if (coordinatorRequest != null) {
+						coordinatorRequest.countDown();
+						await(workerAcknowledged, "a worker must observe the request before the coordinator resumes");
+					}
 				}
 			}
 		}
@@ -1020,10 +1118,18 @@ class LmdbNativeCoordinatorCancellationTest {
 		public void bind(KernelContext context) {
 			if (!bound) {
 				bound = true;
-				fixture.boundKernels.incrementAndGet();
+				int binding = fixture.boundKernels.incrementAndGet();
 				fixture.activeKernels.incrementAndGet();
 				if (emit) {
 					fixture.orderedEmitBinds.incrementAndGet();
+				}
+				if (binding == 1 && fixture.coordinatorRequest != null) {
+					await(fixture.coordinatorRequest, "the coordinator must reach the actual distinct union");
+					try {
+						KernelRuntime.checkCancelled(context.cancellation);
+					} finally {
+						fixture.workerAcknowledged.countDown();
+					}
 				}
 			}
 			delegate.bind(context);

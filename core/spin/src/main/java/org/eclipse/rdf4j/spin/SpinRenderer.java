@@ -655,6 +655,10 @@ public class SpinRenderer {
 
 		@Override
 		public void meet(ProjectionElemList node) throws RDFHandlerException {
+			if (node.getElements().isEmpty()) {
+				handler.handleStatement(valueFactory.createStatement(subject, SP.RESULT_VARIABLES_PROPERTY, RDF.NIL));
+				return;
+			}
 			Resource elemListBNode = valueFactory.createBNode();
 			handler.handleStatement(valueFactory.createStatement(subject, SP.RESULT_VARIABLES_PROPERTY, elemListBNode));
 			ListContext ctx = newList(elemListBNode);

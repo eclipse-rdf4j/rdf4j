@@ -222,8 +222,8 @@ class LmdbNativeFusedDistinctQuoteTest {
 		assertThat(measured.resultBag()).isEqualTo(expected);
 		assertThat(measured.emissions()).isEqualTo(limit);
 		if (tag.equals(BATCH)) {
-			assertThat(measured.firstBatchRows()).as("the real root's first filled batch precedes ID deduplication")
-					.isEqualTo(16L);
+			assertThat(measured.firstBatchRows()).as("the first batch is sized for the requested distinct prefix")
+					.isEqualTo((long) offset + limit);
 		} else {
 			assertThat(measured.firstBatchRows()).isZero();
 			assertThat(measured.producer().maxMultiplicity()).isEqualTo(1L);

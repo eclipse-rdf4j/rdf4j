@@ -58,6 +58,21 @@ class LmdbNativeSelectorTest {
 	}
 
 	@Test
+	void physicalGroupRankingUsesTheBestAvailableWorkEvidence() {
+		var partial = candidate("partial", 1, 2, 3);
+		var bounded = candidate("bounded", 10, 20, 30)
+				.withPhysicalEvidence(LmdbNativeCandidate.PhysicalEvidence.BOUNDED);
+		var complete = candidate("complete", 100, 200, 300)
+				.withPhysicalEvidence(LmdbNativeCandidate.PhysicalEvidence.COMPLETE);
+		var all = List.of(partial, bounded, complete);
+		assertThat(LmdbNativeSelector.rank(all, PRIOR, -1D).winner()).isZero();
+		assertThat(LmdbNativeSelector.rankPhysicalGroup(all, PRIOR, -1D, false, null).winner()).isEqualTo(2);
+		assertThat(LmdbNativeSelector.rankPhysicalGroup(List.of(partial, bounded), PRIOR, -1D, false, null).winner())
+				.isEqualTo(1);
+		assertThat(LmdbNativeSelector.rankPhysicalGroup(List.of(partial), PRIOR, -1D, false, null).winner()).isZero();
+	}
+
+	@Test
 	void structuralDominanceBeatsPrice() {
 		LmdbNativeCandidate<String> specialist = candidate("indexedCount", 500, 600, 700)
 				.dominating(Set.of("nestedLoop"));

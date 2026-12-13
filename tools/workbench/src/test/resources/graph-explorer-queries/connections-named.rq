@@ -1,0 +1,1 @@
+SELECT DISTINCT ?source ?predicate ?target WHERE { GRAPH <urn:ex:graph> { VALUES ?source { <urn:ex:one> <urn:ex:named> } ?source ?predicate ?target . } FILTER(isIRI(?target) || isBlank(?target)) } LIMIT 4096

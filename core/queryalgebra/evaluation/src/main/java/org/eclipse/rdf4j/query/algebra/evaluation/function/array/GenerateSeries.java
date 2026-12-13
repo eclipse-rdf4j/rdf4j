@@ -19,6 +19,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs.
  * decimals, and date/time values with an {@code xsd:duration} step yield date/time values. A negative step counts down.
  * The same IRI is available as a tuple function: {@code (1 10) arrf:generateSeries (?n)}.
  */
+@InternalUseOnly
 public class GenerateSeries extends ArrayFunction {
 
 	private static final int MAX_ELEMENTS = 10_000_000;

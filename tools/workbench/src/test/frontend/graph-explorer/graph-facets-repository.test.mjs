@@ -14,9 +14,9 @@ import test from "node:test";
 import {
   facetCounts,
   facetIndex,
-  facetModel,
   RANGE_VALUE,
 } from "../../../main/frontend/graph-explorer/graph-facets.ts";
+import { facetModel } from "./support/facet-model.mjs";
 import { sparqlNodeId } from "../../../main/frontend/graph-explorer/rdf-terms.ts";
 import { BLANK_VALUE_ID } from "../../../main/frontend/graph-explorer/facet-queries.ts";
 

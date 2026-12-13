@@ -41,10 +41,16 @@ import org.junit.jupiter.api.Test;
 
 class SailSourceBranchSnapshotAdmissionTest {
 
+	/** The branch implementation under test; the plain one is covered by {@link PlainBranchBehaviourTest}. */
+	BranchKind kind() {
+		return BranchKind.COORDINATED;
+	}
+
 	@Test
 	void snapshotAdmissionWaitEndsWhenTheWaitingQueryTimeLimitInterruptsIt() throws Exception {
 		BlockingFirstSnapshotSource backing = new BlockingFirstSnapshotSource();
-		try (SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		try (RootBranch branch = kind().create(backing, new DynamicModelFactory(),
+				false);
 				ExecutorService executor = Executors.newFixedThreadPool(2)) {
 			Future<?> firstQuery = executor.submit(() -> {
 				try (SailDataset ignored = branch.dataset(IsolationLevels.SNAPSHOT)) {

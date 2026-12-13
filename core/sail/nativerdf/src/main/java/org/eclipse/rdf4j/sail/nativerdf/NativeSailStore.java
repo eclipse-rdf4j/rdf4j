@@ -541,6 +541,12 @@ class NativeSailStore implements SailStore {
 		}
 
 		@Override
+		protected long serializableSnapshotVersion() {
+			// The root guard pins the logical overlay over this live backing source.
+			return Long.MAX_VALUE;
+		}
+
+		@Override
 		public SailSource fork() {
 			throw new UnsupportedOperationException("This store does not support multiple datasets");
 		}

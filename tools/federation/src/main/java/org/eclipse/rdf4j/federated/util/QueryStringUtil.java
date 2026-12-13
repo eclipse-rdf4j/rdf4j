@@ -61,6 +61,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.DatasetUtils;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLQueries;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -1191,9 +1192,7 @@ public class QueryStringUtil {
 	 * @return the string builder
 	 */
 	protected static StringBuilder appendLiteral(StringBuilder sb, Literal lit) {
-		sb.append("'''");
-		sb.append(lit.getLabel().replace("\"", "\\\"").replace("'", "\\'"));
-		sb.append("'''");
+		sb.append("'''").append(SPARQLQueries.escape(lit.getLabel())).append("'''");
 
 		if (lit.getLanguage().isPresent()) {
 			sb.append('@');

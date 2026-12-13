@@ -88,6 +88,12 @@ Touch devices and windows ≤ 900px get the Workbench's 44px control height. `pr
 
 ## Large-graph canvas
 
-`graph-canvas-controller.ts` reads `--graph-explorer-canvas-*` (edge, node, label plate, group, labels, selection)
-from the island at draw time and passes the edge and node colours into the WebGL layer, so the 500+ node renderer
-follows the theme too; the WebGL edge layer of 180–499 node graphs reads the same edge and node tokens.
+`graph-canvas-controller.ts` reads `--graph-explorer-canvas-*` (edge, node, label plate, group, community, labels, selection)
+from the island at draw time and passes the edge and node colours into the WebGL layer, so the dot renderer (shown
+below 5 % zoom, below 20 % for more than 900 drawn nodes, and for graphs above 2,000 drawn nodes) follows the theme too; the WebGL edge layer under the cards
+of graphs from 180 nodes reads the same edge and node tokens. A community is a region in `--graph-explorer-canvas-community`
+(fill, one tint for all: the dots keep the colours of their types) with a 1px
+`--graph-explorer-canvas-community-outline` 14px outside its outermost dots, 2px while pointed at, and its name in
+`--graph-explorer-canvas-community-label` (600 13px) above it. A link between two communities is drawn at 30 % of the
+strength of a link inside one. Behind cards the same region is `.community-region` in the SVG: the same fill and
+outline 28 graph units outside the cards, its name at 13 screen pixels whatever the zoom.

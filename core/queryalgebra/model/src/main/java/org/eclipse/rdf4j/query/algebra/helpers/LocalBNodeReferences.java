@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope.IdentityStamp;
+import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnLookup;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Fixed local identities before an optimizer can inline external bindings. */
@@ -188,8 +189,9 @@ public final class LocalBNodeReferences {
 						stamp(assignment.getBindingSets(), null);
 					}
 					if (assignment.hasRepeatableBindingSets() && assignment.getBindingSets() != null) {
+						var lookup = structure == null ? null : new ColumnLookup();
 						for (BindingSet row : assignment.getBindingSets()) {
-							if (structure == null) {
+							if (lookup == null) {
 								for (Binding binding : row) {
 									value(binding.getValue());
 								}
@@ -198,10 +200,11 @@ public final class LocalBNodeReferences {
 								// Binding iteration order is not part of a row's identity.
 								Object[] names = row.getBindingNames().toArray();
 								Arrays.sort(names);
+								lookup.select(row);
 								for (Object entry : names) {
 									String name = (String) entry;
 									stamp(row, name);
-									value(row.getValue(name));
+									value(lookup.getValue(name));
 								}
 							}
 						}

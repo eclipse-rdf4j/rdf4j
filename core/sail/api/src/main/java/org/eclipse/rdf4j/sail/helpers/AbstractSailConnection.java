@@ -240,10 +240,12 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Captured by workload contexts; the signal contains no reference back to this connection. */
+	@InternalUseOnly
 	protected final CancellationSignal cancellationSignal() {
 		return cancellation;
 	}
 
+	@InternalUseOnly
 	protected final void checkOperationCancellation() {
 		if (cancellation.isCancelled()) {
 			throw new SailException("Connection is shutting down");
@@ -540,6 +542,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	 * behalf of a result: close drains in-flight result pulls before it closes results, so a pull waiting on such a
 	 * worker would otherwise hold close up. It must not release resources; close still drains admitted calls first.
 	 */
+	@InternalUseOnly
 	protected void onShutdownRequested() {
 	}
 
@@ -644,6 +647,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Enforces the prepared transaction contract before a subclass accepts application mutations. */
+	@InternalUseOnly
 	protected final void verifyNotPrepared() {
 		if (txnPrepared) {
 			throw new IllegalStateException("A prepared transaction cannot accept further mutations");
@@ -972,6 +976,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Whether the active transaction has completed public preparation. */
+	@InternalUseOnly
 	protected final boolean transactionPrepared() {
 		return txnPrepared;
 	}
@@ -1566,6 +1571,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	 * @return the read result
 	 * @throws SailException if the read operation fails
 	 */
+	@InternalUseOnly
 	protected <T> T executeReadOperation(ReadOperation<T> operation) throws SailException {
 		CancellationSignal execution = CancellationSignal.current();
 		T result = operation.execute();
@@ -1575,6 +1581,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 		return result;
 	}
 
+	@InternalUseOnly
 	@FunctionalInterface
 	protected interface ReadOperation<T> {
 		T execute() throws SailException;

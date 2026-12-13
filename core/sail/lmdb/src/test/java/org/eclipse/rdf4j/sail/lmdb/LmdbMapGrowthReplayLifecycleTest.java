@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnection;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
@@ -75,6 +76,80 @@ class LmdbMapGrowthReplayLifecycleTest {
 	private static final int PARALLEL_SORT_INPUT_ROWS = 10_000;
 	// The barriers retain the active read until replay is accepted; no passive drain grace is needed.
 	private static final long REPLAY_READER_GRACE_MILLIS = 0;
+
+	/**
+	 * A result that has handed out a row cannot be opened again: nothing could skip the rows its caller already has,
+	 * and a new read view would show another snapshot. Map growth therefore either waits for such a result or
+	 * invalidates it; it never restarts it.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "SNAPSHOT", "SERIALIZABLE" })
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void partlyReadTransactionResultIsNeverRestartedByMapGrowth(String isolation, @TempDir Path dataDirectory)
+			throws Exception {
+		IsolationLevels level = IsolationLevels.valueOf(isolation);
+		int rows = 2_000;
+		LmdbStore store = newStore(dataDirectory);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			try (SailConnection seed = store.getConnection()) {
+				seed.begin(IsolationLevels.SNAPSHOT);
+				for (int i = 0; i < rows; i++) {
+					seed.addStatement(FIRST_SUBJECT, FIRST_PREDICATE, VF.createLiteral("before-" + i));
+				}
+				seed.commit();
+			}
+			TripleStore tripleStore = tripleStoreOf(store);
+			long initialMapSize = mapSize(tripleStore);
+			String namespace = growthNamespace(initialMapSize);
+			LmdbSailStore backingStore = store.getBackingStore();
+			MapGrowthMetrics.Snapshot before = backingStore.growthMetricsSnapshot();
+
+			List<String> seen = new ArrayList<>();
+			SailException invalidated = null;
+			try (SailConnection reader = store.getConnection()) {
+				reader.begin(level);
+				try (CloseableIteration<? extends Statement> result = reader.getStatements(FIRST_SUBJECT,
+						FIRST_PREDICATE, null, false)) {
+					assertTrue(result.hasNext());
+					seen.add(result.next().getObject().stringValue());
+
+					try (SailConnection writer = store.getConnection()) {
+						writer.begin(IsolationLevels.SNAPSHOT);
+						addGrowthStatements(writer, initialMapSize);
+						writer.addStatement(FIRST_SUBJECT, FIRST_PREDICATE, VF.createLiteral("after-growth"));
+						writer.commit();
+					}
+					awaitGrowthEpisode(backingStore, before);
+					// Give the growth worker the chance to give up on this reader and invalidate its view.
+					long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+					while (backingStore.growthMetricsSnapshot().forcedInvalidatedViews() == before
+							.forcedInvalidatedViews() && System.nanoTime() < deadlineNanos) {
+						Thread.yield();
+					}
+					try {
+						while (result.hasNext()) {
+							seen.add(result.next().getObject().stringValue());
+						}
+					} catch (SailException failure) {
+						invalidated = failure;
+					}
+				}
+				reader.rollback();
+			}
+
+			assertThat(seen).as("no row is handed out twice").doesNotHaveDuplicates();
+			assertThat(seen).as("the result stays on the snapshot it was opened on").doesNotContain("after-growth");
+			if (invalidated == null) {
+				assertEquals(rows, seen.size(), "a result that was not invalidated is complete");
+			}
+			awaitTripleStoreGrowth(repository, tripleStore, initialMapSize, namespace);
+			assertTrue(mapSize(tripleStore) > initialMapSize, "the map grows once the reader is out of the way");
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -143,9 +218,11 @@ class LmdbMapGrowthReplayLifecycleTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
-	void serializableReplayRetainsObservationForPrepareValidation(@TempDir Path dataDirectory) throws Exception {
+	void serializableReplayRetainsObservationForPrepareValidation(boolean publishBeforeConsumption,
+			@TempDir Path dataDirectory) throws Exception {
 		LmdbStore store = newStore(dataDirectory);
 		store.init();
 		IRI observedSubject = VF.createIRI("urn:lmdb:replay-lifecycle:observed-subject");
@@ -181,9 +258,25 @@ class LmdbMapGrowthReplayLifecycleTest {
 					assertTrue(mapSize(tripleStore) > initialMapSize,
 							"the unobserved SERIALIZABLE result must span actual TripleStore growth");
 
-					assertTrue(results.hasNext(), "the replayed statement pattern must find its seeded row");
-					assertEquals("seed", results.next().getObject().stringValue());
-					assertFalse(results.hasNext());
+					if (publishBeforeConsumption) {
+						// The growth worker reserved its replacement epoch before reopening admission.
+						// This publication must not be missed by a newly registered SERIALIZABLE validator.
+						try (SailConnection writer = store.getConnection()) {
+							writer.begin(IsolationLevels.SNAPSHOT);
+							writer.addStatement(observedSubject, FIRST_PREDICATE,
+									VF.createLiteral("after-reservation"));
+							writer.commit();
+						}
+					}
+					List<String> observed = new ArrayList<>();
+					while (results.hasNext()) {
+						observed.add(results.next().getObject().stringValue());
+					}
+					if (publishBeforeConsumption) {
+						assertThat(observed).containsExactlyInAnyOrder("seed", "after-reservation");
+					} else {
+						assertEquals(List.of("seed"), observed);
+					}
 				}
 
 				reader.addStatement(localWriteSubject, localWritePredicate, VF.createLiteral("reader-write"));

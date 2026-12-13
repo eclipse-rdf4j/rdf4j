@@ -141,7 +141,8 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof FilterPlan filter) {
 			return witnessOf(filter.filter) || hasCorrelatedBody(filter.arg);
 		}
-		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan || isIsland(plan)) {
+		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan
+				|| plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput || isIsland(plan)) {
 			return true;
 		}
 		if (plan instanceof JoinPlan join) {
@@ -262,10 +263,22 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return price(memo.original, mask, assuredMask);
 		}
+		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive
+				&& exclusive.lexical().physicalInput() != null) {
+			return quotedChild(exclusive.lexical().physicalInput().operations());
+		}
+		if (plan instanceof NativeSubqueryPlan lexical && lexical.physicalInput() != null) {
+			return quotedChild(lexical.physicalInput().replayed(lexical.outNames().length).operations());
+		}
 		if (isIsland(plan)) {
 			return island(plan, mask);
 		}
 		return LmdbNativeCostVectors.plan(plan, row, mask, rowFeature());
+	}
+
+	/** Keep the selected child's already-priced work in its own execution tier. */
+	private LmdbNativeCostVector quotedChild(LmdbNativeCostVector work) {
+		return cursorPremium ? scaleInterpreted(work, 1D / GENERIC_ROW_PREMIUM) : work;
 	}
 
 	/**
@@ -363,6 +376,16 @@ final class LmdbNativePlanExecutionProfile {
 	/** A child entered {@code prefixRows} times: per prefix row, unless it is an island the prefix does not reach. */
 	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, double prefixRows,
 			LmdbNativeWork.RowBounds prefixBounds) {
+		if (plan instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()
+				&& lexical.physicalInput() != null) {
+			NativeAggregateCostQuotes.Input input = lexical.physicalInput();
+			int columns = lexical.outNames().length;
+			LmdbNativeCostVector first = quotedChild(input.replayed(columns).operations());
+			var firstOpen = new LmdbNativeWork.RowBounds(Math.min(1D, prefixBounds.low()),
+					Math.min(1D, prefixBounds.high()));
+			return LmdbNativeCostVectors.repeated(first, Math.min(1D, prefixRows), firstOpen)
+					.plus(input.reread(columns, prefixRows, prefixBounds));
+		}
 		if (isIsland(plan) && !correlated(plan, mask)) {
 			double replayed = rows(plan, mask);
 			LmdbNativeCostVector replay = Double.isFinite(replayed)
@@ -374,8 +397,17 @@ final class LmdbNativePlanExecutionProfile {
 		return LmdbNativeCostVectors.repeated(price(plan, mask, assuredMask), prefixRows, prefixBounds);
 	}
 
+	static LmdbNativeCostVector batchJoin(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan order, RowState row,
+			long boundMask) {
+		return new LmdbNativePlanExecutionProfile(row, Mode.BATCH).multiJoin(plan, order, boundMask, boundMask);
+	}
+
 	private LmdbNativeCostVector multiJoin(MultiJoinPlan multiJoin, long boundMask, long assuredMask) {
-		MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
+		return multiJoin(multiJoin, multiJoin.derivedPlan(boundMask), boundMask, assuredMask);
+	}
+
+	private LmdbNativeCostVector multiJoin(MultiJoinPlan multiJoin, MultiJoinPlan.OrderedPlan ordered,
+			long boundMask, long assuredMask) {
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		double prefixRows = 1D;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
@@ -416,6 +448,12 @@ final class LmdbNativePlanExecutionProfile {
 	private LmdbNativeCostVector filter(NativeBooleanFilter filter, double rows, long mask, long assuredMask) {
 		return perRow(Feature.INTERPRETED_ROW, rows)
 				.plus(LmdbNativeCostVectors.expectationOnly(witness(filter, rows, mask, assuredMask)));
+	}
+
+	static LmdbNativeCostVector prefixRunGuard(NativeBooleanFilter guard, RowState row, long available,
+			double runs) {
+		// This filter runs on the prefix cursor's representative, with its lexical slots already bound.
+		return new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL).filter(guard, runs, available, available);
 	}
 
 	/** The access work an EXISTS witness in {@code filter} does over {@code rows} rows bound by {@code mask}. */

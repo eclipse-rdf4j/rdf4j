@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Bound;
@@ -71,6 +72,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
  * private clones and the same binding, scope and effect proofs as {@link FilterOptimizer}. UNION cut combinations are
  * lazy, with no arbitrary limit on semantic positions.
  */
+@InternalUseOnly
 public final class FilterPlacementAnalyzer {
 
 	/** An original algebra node and the exact prospective evaluator frames at its gate. */

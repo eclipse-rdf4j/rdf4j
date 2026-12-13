@@ -15,9 +15,11 @@ import java.util.Comparator;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.OrderIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator.SortKey;
@@ -56,6 +58,11 @@ public class OrderQueryEvaluationStep implements QueryEvaluationStep {
 	public OrderQueryEvaluationStep(Comparator<BindingSet> cmp, long limit, boolean reduced,
 			QueryEvaluationStep preparedArg, long iterationCacheSyncThreshold) {
 		this(null, cmp, limit, reduced, preparedArg, iterationCacheSyncThreshold);
+	}
+
+	boolean hasSameKeyOrdering(Order order, QueryEvaluationContext context, Comparator<Value> comparator) {
+		return getClass() == OrderQueryEvaluationStep.class && keyComparator != null
+				&& keyComparator.hasSameKeyOrdering(order, context, comparator);
 	}
 
 	@Override

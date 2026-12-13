@@ -60,10 +60,14 @@ A property change only affects consumers that sample it afterward; it does not r
 
 Numeric settings are plain JVM system properties. KiB, MiB, and GiB below use powers of 1,024. Values labelled per query or rows are counts, not byte guarantees. System-property changes affect only future read points unless the row says the value is frozen/captured.
 
+For each query-memory limit, a positive byte value takes precedence over the corresponding percentage. Percentages accept decimal values greater than zero and up to 100. An absent or invalid percentage uses the default. The computed limit rounds down to whole bytes with a minimum of one byte.
+
 | Property | Default, units and validation | Read time and practical bound |
 |---|---|---|
-| rdf4j.lmdb.queryMemory.maxBytes | max(1 GiB, Runtime.maxMemory()/2) bytes; a positive configured value is honored, invalid/nonpositive falls back. | Frozen in the process singleton on its first initialization. Global ledger for reservations explicitly made by query operators; it is not a cap on all heap. |
-| rdf4j.lmdb.queryMemory.perQueryMaxBytes | max(1, globalLimit/4) bytes, then clamped to the global limit; a positive configured value is honored, invalid/nonpositive falls back. | Same first-singleton initialization boundary. Per-query subledger inside the global bound. |
+| rdf4j.lmdb.queryMemory.maxBytes | Positive byte override for the process-wide limit. Absent or invalid values use `maxHeapPercent`. | Frozen at first initialization. Process-wide ledger for memory reserved by query operators. |
+| rdf4j.lmdb.queryMemory.maxHeapPercent | 70% of `Runtime.maxMemory()`. | Frozen at first initialization. |
+| rdf4j.lmdb.queryMemory.perQueryMaxBytes | Positive byte override for the per-query limit, clamped to the effective process-wide limit. Absent or invalid values use `perQueryMaxPercent`. | Frozen at first initialization. Per-query subledger within the process-wide limit. |
+| rdf4j.lmdb.queryMemory.perQueryMaxPercent | 75% of the effective process-wide limit, including when that limit is configured in bytes. | Frozen at first initialization. |
 | rdf4j.lmdb.runtimeValues.maxBytes | max(16 MiB, min(512 MiB, maxMemory/8)) bytes; explicit value must parse as positive long. | Read when an evaluation first needs to construct its runtime-value budget. A runtime interner refusal is an evaluation error; values do not spill. Nested native roots share the query owner's budget. |
 | rdf4j.lmdb.nativeBatch.rows | 16,384 rows; clamped to 1–65,536. nativeBatch.enabled defaults true. | Read when a batch is configured/created. Row arrays scale with slot width × capacity; row count is not a byte ceiling. |
 | rdf4j.lmdb.nativeGroup.maxBytes | 64 MiB; values below 4,096 or malformed values throw IllegalArgumentException. | Read when a count-group store is created. It governs that operator's arena/spill-workspace reservation, not runtime Values or all query memory. |

@@ -189,7 +189,7 @@ public final class FunctionArgs {
 		return (int) value;
 	}
 
-	public static boolean toBoolean(Function function, Value arg) {
+	private static boolean toBoolean(Function function, Value arg) {
 		try {
 			return QueryEvaluationUtil.getEffectiveBooleanValue(arg);
 		} catch (ValueExprEvaluationException e) {

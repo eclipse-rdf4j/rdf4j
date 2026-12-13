@@ -24,6 +24,7 @@ import java.util.List;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** Exact, proven lexicographic order of the varying native slots in a cursor. */
 @Experimental
@@ -268,16 +269,16 @@ final class AggregateDistinctChannels {
 		HashMap<DistinctArgument, Integer> indexes = new HashMap<>();
 		for (int i = 0; i < specs.length; i++) {
 			AggregateSpec spec = specs[i];
-			if (!spec.distinct || (spec.kind != AggKind.COUNT && spec.kind != AggKind.SUM
-					&& spec.kind != AggKind.AVG && spec.kind != AggKind.GROUP_CONCAT)) {
+			if (spec.reducer.membership != NativeReducerCapabilities.Membership.RDF_TERM || spec.custom != null) {
+				// Full-row DISTINCT and custom aggregates own their membership outside the term channels.
 				continue;
 			}
-			if (spec.rowSlots != null) {
-				// COUNT(DISTINCT *) dedups full rows through AggState's per-spec tracker, never through an id channel
-				// (a (slot=-1, NULL_CONTEXT_ID) channel would collapse every row into one)
-				continue;
-			}
-			DistinctArgument argument = new DistinctArgument(spec.slot, spec.constant);
+			// Factorized producers may submit reducers one at a time. Each extrema fold must see its own first
+			// occurrence even when COUNT or another extrema fold has already accepted the same term.
+			int consumer = spec.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.EXTREMA_REPRESENTATIVE
+					? i
+					: -1;
+			DistinctArgument argument = new DistinctArgument(spec.slot, spec.constant, consumer);
 			Integer channel = indexes.get(argument);
 			if (channel == null) {
 				channel = slots.size();
@@ -307,7 +308,7 @@ final class AggregateDistinctChannels {
 		return slots.length;
 	}
 
-	private record DistinctArgument(int slot, long constant) {
+	private record DistinctArgument(int slot, long constant, int consumer) {
 	}
 }
 
@@ -340,7 +341,49 @@ final class LmdbNativeOrderPlanner {
 	private LmdbNativeOrderPlanner() {
 	}
 
+	/** Value order needs both a leading physical key and a compatible RDF comparison domain. */
+	static SlotPlan ascendingIntegerKey(SlotPlan input, int key, RowState row) {
+		if (!SlotPlan.encounterOrderReplaySafe(input)) {
+			return null;
+		}
+		var ordered = best(input, new int[] { key }, row, false);
+		if (ordered.order.exactPrefixLength(new int[] { key }, ordered.plan.producedMask()) == 0) {
+			return null;
+		}
+		return hasOrderedIntegerKey(ordered.plan, key, row) ? ordered.plan : null;
+	}
+
+	private static boolean hasOrderedIntegerKey(SlotPlan plan, int key, RowState row) {
+		return switch (plan) {
+		case PatternPlan pattern -> {
+			int field = pattern.quadPositionOfSlot(key);
+			boolean fixedContext = pattern.contexts.isFixed();
+			if (field < 0 || !pattern.p.isConstant() || fixedContext && pattern.contexts.ids.length != 1) {
+				yield false;
+			}
+			long context = fixedContext ? pattern.contexts.ids[0] : pattern.c.lookup(row.slots);
+			yield row.source.orderedIntegerDomain(pattern.s.lookup(row.slots), pattern.p.lookup(row.slots),
+					pattern.o.lookup(row.slots), context, field) != null;
+		}
+		case FilterPlan filter -> hasOrderedIntegerKey(filter.arg, key, row);
+		case ExtensionPlan extension -> hasOrderedIntegerKey(extension.arg, key, row);
+		case JoinPlan join -> hasOrderedIntegerKey(join.left, key, row);
+		case LeftJoinPlan join -> hasOrderedIntegerKey(join.left, key, row);
+		case MultiJoinPlan join when join.children.length > 0 -> hasOrderedIntegerKey(join.children[0], key, row);
+		default -> false;
+		};
+	}
+
 	static NativeTupleDistinctPlan tuple(SlotPlan arg, int[] keySlots, RowState row) {
+		return tuple(arg, keySlots, row, false);
+	}
+
+	/** Aggregate grouping may change the driving operand when the reducer permits reordering. */
+	static NativeTupleDistinctPlan groupTuple(SlotPlan arg, int[] keySlots, RowState row) {
+		return tuple(arg, keySlots, row, true);
+	}
+
+	private static NativeTupleDistinctPlan tuple(SlotPlan arg, int[] keySlots, RowState row, boolean groupDrivers) {
 		if (!SlotPlan.encounterOrderReplaySafe(arg)) {
 			return NativeTupleDistinctPlan.global(arg, keySlots);
 		}
@@ -350,11 +393,11 @@ final class LmdbNativeOrderPlanner {
 		// Seed the search with a real legal rewrite, not the raw input. Besides finding an ordering, best() removes
 		// relational-identity joins; retaining the raw tree when no ordering prefix improves would otherwise resurrect
 		// a stale SingletonPlan barrier at this planning boundary.
-		NativeOrderedPlan best = best(arg, keySlots, row);
+		NativeOrderedPlan best = best(arg, keySlots, row, groupDrivers);
 		int[] bestPrefix = best.order.leadingKeySlots(keySlots, best.plan.producedMask());
 		List<int[]> signatures = permutations(unique(keySlots));
 		for (int[] signature : signatures) {
-			NativeOrderedPlan candidate = best(arg, signature, row);
+			NativeOrderedPlan candidate = best(arg, signature, row, groupDrivers);
 			int[] prefix = candidate.order.leadingKeySlots(keySlots, candidate.plan.producedMask());
 			if (prefix.length > bestPrefix.length
 					|| (prefix.length == bestPrefix.length && betterEstimate(candidate, best, row))) {
@@ -384,7 +427,12 @@ final class LmdbNativeOrderPlanner {
 		NativeAggregateDistinctPlan fallback = assess(new NativeOrderedPlan(arg, NativeSlotOrder.NONE), groupSlots,
 				base, row);
 		NativeAggregateDistinctPlan bestPlan = fallback;
+		boolean groupDrivers = groupSlots.length != 0;
 		for (int[] groupOrder : permutations(unique(groupSlots))) {
+			if (groupDrivers) {
+				bestPlan = betterAggregate(bestPlan,
+						assess(best(arg, groupOrder, row, true), groupSlots, base, row), groupSlots, row);
+			}
 			for (int prefixLength = 0; prefixLength <= groupOrder.length; prefixLength++) {
 				int[] groupPrefix = Arrays.copyOf(groupOrder, prefixLength);
 				for (int channel = 0; channel < base.channelCount(); channel++) {
@@ -394,11 +442,11 @@ final class LmdbNativeOrderPlanner {
 					}
 					int[] signature = appendUnique(groupPrefix, slot);
 					bestPlan = betterAggregate(bestPlan,
-							assess(best(arg, signature, row), groupSlots, base, row), groupSlots, row);
+							assess(best(arg, signature, row, groupDrivers), groupSlots, base, row), groupSlots, row);
 				}
 			}
 		}
-		return bestPlan.specialized() ? bestPlan : fallback;
+		return bestPlan.specialized() || bestPlan.groupPrefixSlots.length != 0 ? bestPlan : fallback;
 	}
 
 	/** Observes the producer's existing order without changing its tree, join order or scan request. */
@@ -407,6 +455,102 @@ final class LmdbNativeOrderPlanner {
 		NativeSlotOrder order = SlotPlan.encounterOrderReplaySafe(input) ? currentOrder(input, row)
 				: NativeSlotOrder.NONE;
 		return assess(new NativeOrderedPlan(input, order), groups, AggregateDistinctChannels.sequential(specs), row);
+	}
+
+	/**
+	 * Move group keys ahead of other fields only when the alternative preserves the encounter sequence within every
+	 * resulting group. Keeping the same join driver and probes reduces this proof to its first scan.
+	 */
+	static NativeAggregateDistinctPlan encounterGroupPrefix(SlotPlan input, int[] groups, RowState row,
+			NativeAggregateDistinctPlan current) {
+		if (!SlotPlan.encounterOrderReplaySafe(input)) {
+			return current;
+		}
+		NativeAggregateDistinctPlan selected = current;
+		for (int[] signature : permutations(unique(groups))) {
+			NativeOrderedPlan candidate = best(input, signature, row, false);
+			NativeAggregateDistinctPlan ordered = assess(candidate, groups, current.channels, row);
+			if (ordered.groupPrefixSlots.length > selected.groupPrefixSlots.length
+					&& preservesGroupMembers(input, candidate.plan, NativeSlotOrder.mask(ordered.groupPrefixSlots),
+							row)) {
+				selected = ordered;
+			}
+		}
+		return selected;
+	}
+
+	private static boolean preservesGroupMembers(SlotPlan input, SlotPlan ordered, long groupMask, RowState row) {
+		if (input == ordered) {
+			return true;
+		}
+		if (input instanceof FilterPlan left && ordered instanceof FilterPlan right && left.filter == right.filter) {
+			return preservesGroupMembers(left.arg, right.arg, groupMask, row);
+		}
+		if (input instanceof ExtensionPlan left && ordered instanceof ExtensionPlan right
+				&& Arrays.equals(left.copies, right.copies)) {
+			long inputKeys = groupMask;
+			for (int i = left.copies.length - 1; i >= 0; i--) {
+				CopyBinding copy = left.copies[i];
+				if (copy.sourceSlot >= 0 && (inputKeys & 1L << copy.targetSlot) != 0L) {
+					inputKeys |= 1L << copy.sourceSlot;
+				}
+			}
+			return preservesGroupMembers(left.arg, right.arg, inputKeys & left.arg.producedMask(), row);
+		}
+		if (input instanceof JoinPlan left && ordered instanceof JoinPlan right && left.right == right.right) {
+			return preservesGroupMembers(left.left, right.left, groupMask, row);
+		}
+		if (input instanceof LeftJoinPlan left && ordered instanceof LeftJoinPlan right && left.right == right.right) {
+			return preservesGroupMembers(left.left, right.left, groupMask, row);
+		}
+		if (input instanceof MinusPlan left && ordered instanceof MinusPlan right && left.right == right.right) {
+			return preservesGroupMembers(left.left, right.left, groupMask, row);
+		}
+		if (input instanceof MultiJoinPlan left && ordered instanceof MultiJoinPlan right
+				&& left.children.length == right.children.length && left.children.length > 0
+				&& Arrays.equals(left.filters, right.filters)) {
+			for (int i = 1; i < left.children.length; i++) {
+				if (left.children[i] != right.children[i]) {
+					return false;
+				}
+			}
+			return preservesGroupMembers(left.children[0], right.children[0], groupMask, row);
+		}
+		if (!(input instanceof PatternPlan original) || !(ordered instanceof PatternPlan replacement)) {
+			return false;
+		}
+		var profile = row.source.indexAccessProfile();
+		if (profile == null || profile.sources() != 1 || profile.adjacencyPossible() || original.range != null
+				|| original.contexts.isFixed() && original.contexts.ids.length != 1) {
+			return false;
+		}
+		long subject = original.s.lookup(row.slots);
+		long predicate = original.p.lookup(row.slots);
+		long object = original.o.lookup(row.slots);
+		long context = original.c.lookup(row.slots);
+		String encounterIndex = original.statementOrder == null
+				? row.source.indexName(subject, predicate, object, context)
+				: row.source.indexName(original.statementOrder, subject, predicate, object, context);
+		String encounter = orderComponentsOf(encounterIndex);
+		String requested = orderComponentsOf(replacement.indexName);
+		return !encounter.isEmpty() && !requested.isEmpty()
+				&& groupMemberOrder(encounter, original, groupMask, row)
+						.equals(groupMemberOrder(requested, original, groupMask, row));
+	}
+
+	private static String groupMemberOrder(String index, PatternPlan pattern, long groupMask, RowState row) {
+		StringBuilder members = new StringBuilder(4);
+		for (int i = 0; i < index.length(); i++) {
+			char component = index.charAt(i);
+			int position = field(component);
+			Term term = term(pattern, position);
+			boolean groupKey = term.hasSlot() && (groupMask & 1L << term.slot) != 0L;
+			boolean fixedContext = position == TripleIndex.CONTEXT_IDX && pattern.contexts.isFixed();
+			if (!groupKey && !fixedContext && term.lookup(row.slots) == UNKNOWN) {
+				members.append(component);
+			}
+		}
+		return members.toString();
 	}
 
 	private static NativeSlotOrder currentOrder(SlotPlan input, RowState row) {
@@ -436,16 +580,29 @@ final class LmdbNativeOrderPlanner {
 			if (join.right instanceof SingletonPlan) {
 				return currentOrder(join.left, row);
 			}
-			return currentOrder(join.left, row).withBarrier();
+			return expansionOrder(currentOrder(join.left, row), join.left, join.right.producedMask());
 		}
 		if (input instanceof LeftJoinPlan join) {
-			return currentOrder(join.left, row).withBarrier();
+			return expansionOrder(currentOrder(join.left, row), join.left, join.right.producedMask());
 		}
 		if (input instanceof MinusPlan minus) {
 			return currentOrder(minus.left, row);
 		}
-		if (input instanceof MultiJoinPlan multi && multi.children.length == 1 && multi.filters.length == 0) {
-			return currentOrder(multi.children[0], row);
+		if (input instanceof MergeOrderedJoinPlan merge) {
+			long[] positions = new long[merge.keySeqSlots.length];
+			for (int index = 0; index < positions.length; index++) {
+				positions[index] = 1L << merge.keySeqSlots[index];
+			}
+			return new NativeSlotOrder(positions, row.boundMask()).withBarrier();
+		}
+		if (input instanceof OrderedUnionPlan union) {
+			return requestedOrder(union.orderSlots, row.boundMask());
+		}
+		if (input instanceof MultiJoinPlan multi && multi.children.length > 0) {
+			// Row-cursor execution keeps the prepared child order, regardless of adaptive filter placement.
+			NativeSlotOrder first = currentOrder(multi.children[0], row);
+			return multi.children.length == 1 ? first
+					: expansionOrder(first, multi.children[0], probeSlots(multi.children));
 		}
 		return NativeSlotOrder.NONE;
 	}
@@ -515,22 +672,31 @@ final class LmdbNativeOrderPlanner {
 		return (varying & ~NativeSlotOrder.mask(plan.groupPrefixSlots)) == 0L;
 	}
 
-	private static NativeOrderedPlan best(SlotPlan plan, int[] requested, RowState row) {
+	private static NativeOrderedPlan best(SlotPlan plan, int[] requested, RowState row, boolean groupDrivers) {
+		if (row != null) {
+			row.cancellation.check();
+		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
 			// Keep the proved alias memo available, but let only its original left producer establish encounter order.
-			NativeOrderedPlan left = best(alias.original.left, requested, row);
+			NativeOrderedPlan left = best(alias.original.left, requested, row, groupDrivers);
 			SlotPlan ordered = NativeAliasJoinPlan.originalDrivingForOrder(alias, left.plan, left.order);
-			return new NativeOrderedPlan(ordered, left.order.withBarrier());
+			return new NativeOrderedPlan(ordered,
+					expansionOrder(left.order, left.plan, alias.original.right.producedMask()));
 		}
 		if (plan instanceof PatternPlan) {
 			return bestPattern((PatternPlan) plan, requested, row);
+		}
+		if (groupDrivers && plan instanceof NativeSubqueryPlan lexical) {
+			PatternPlan pattern = lexical.compatiblePatternProbe(row);
+			return pattern == null ? new NativeOrderedPlan(plan, NativeSlotOrder.NONE)
+					: bestPattern(pattern, requested, row);
 		}
 		if (plan instanceof FilterPlan) {
 			FilterPlan filter = (FilterPlan) plan;
 			if (filter.filterMask < 0L) {
 				return new NativeOrderedPlan(plan, NativeSlotOrder.NONE);
 			}
-			NativeOrderedPlan child = best(filter.arg, requested, row);
+			NativeOrderedPlan child = best(filter.arg, requested, row, groupDrivers);
 			return new NativeOrderedPlan(
 					new FilterPlan(child.plan, filter.filter, filter.filterMask, filter.termKindFilter), child.order);
 		}
@@ -542,14 +708,14 @@ final class LmdbNativeOrderPlanner {
 				}
 			}
 			int[] childRequest = mapAliases(requested, extension.copies);
-			NativeOrderedPlan child = best(extension.arg, childRequest, row);
+			NativeOrderedPlan child = best(extension.arg, childRequest, row, groupDrivers);
 			return new NativeOrderedPlan(new ExtensionPlan(child.plan, extension.copies),
 					child.order.withAliases(extension.copies));
 		}
 		if (plan instanceof UnionPlan) {
 			UnionPlan union = (UnionPlan) plan;
-			NativeOrderedPlan left = best(union.left, requested, row);
-			NativeOrderedPlan right = best(union.right, requested, row);
+			NativeOrderedPlan left = best(union.left, requested, row, groupDrivers);
+			NativeOrderedPlan right = best(union.right, requested, row, groupDrivers);
 			if (left.order.ordersAll(requested, left.plan.producedMask())
 					&& right.order.ordersAll(requested, right.plan.producedMask())) {
 				return new NativeOrderedPlan(new OrderedUnionPlan(left.plan, right.plan, requested),
@@ -558,7 +724,7 @@ final class LmdbNativeOrderPlanner {
 			return new NativeOrderedPlan(plan, NativeSlotOrder.NONE);
 		}
 		if (plan instanceof MultiJoinPlan) {
-			return bestMultiJoin((MultiJoinPlan) plan, requested, row);
+			return bestMultiJoin((MultiJoinPlan) plan, requested, row, groupDrivers);
 		}
 		if (plan instanceof JoinPlan) {
 			JoinPlan join = (JoinPlan) plan;
@@ -566,39 +732,199 @@ final class LmdbNativeOrderPlanner {
 			// recreates exactly the nested JoinPlan shape that prevents otherwise-flat aggregate pipelines
 			// from reaching Janino after unused VALUES elimination.
 			if (join.left == SingletonPlan.INSTANCE) {
-				return best(join.right, requested, row);
+				return best(join.right, requested, row, groupDrivers);
 			}
 			if (join.right == SingletonPlan.INSTANCE) {
-				return best(join.left, requested, row);
+				return best(join.left, requested, row, groupDrivers);
 			}
-			NativeOrderedPlan left = best(join.left, requested, row);
-			return new NativeOrderedPlan(new JoinPlan(left.plan, join.right), left.order.withBarrier());
+			NativeOrderedPlan left = best(join.left, requested, row, groupDrivers);
+			NativeOrderedPlan original = drivingJoin(left, join.right);
+			if (!groupDrivers || original.order.ordersAll(requested, join.producedMask())
+					|| !independentJoinOperand(join.left, row.boundMask())
+					|| !independentJoinOperand(join.right, row.boundMask())) {
+				return original;
+			}
+			NativeOrderedPlan otherDriver = best(join.right, requested, row, true);
+			if (otherDriver.order.exactPrefixLength(requested, join.producedMask()) <= prefixLength(original,
+					requested)) {
+				return original;
+			}
+			SlotPlan probe = inlineTransparentPatterns(left.plan, row, true);
+			if (probe == null) {
+				return original;
+			}
+			NativeOrderedPlan other = drivingJoin(otherDriver, probe);
+			return prefixLength(other, requested) > prefixLength(original, requested) ? other : original;
 		}
 		if (plan instanceof LeftJoinPlan) {
 			LeftJoinPlan join = (LeftJoinPlan) plan;
-			NativeOrderedPlan left = best(join.left, requested, row);
+			NativeOrderedPlan left = best(join.left, requested, row, groupDrivers);
 			return new NativeOrderedPlan(
 					new LeftJoinPlan(left.plan, join.right, join.lexicalSharedSlots, join.lexicalHashKeys,
 							join.lexicalProblemSlots),
-					left.order.withBarrier());
+					expansionOrder(left.order, left.plan, join.right.producedMask()));
 		}
 		if (plan instanceof MinusPlan) {
 			MinusPlan minus = (MinusPlan) plan;
-			NativeOrderedPlan left = best(minus.left, requested, row);
+			NativeOrderedPlan left = best(minus.left, requested, row, groupDrivers);
 			return new NativeOrderedPlan(new MinusPlan(left.plan, minus.right, minus.sharedMask), left.order);
 		}
 		return new NativeOrderedPlan(plan, NativeSlotOrder.NONE);
 	}
 
-	private static NativeOrderedPlan bestMultiJoin(MultiJoinPlan plan, int[] requested, RowState row) {
+	private static NativeOrderedPlan drivingJoin(NativeOrderedPlan driver, SlotPlan probe) {
+		return new NativeOrderedPlan(new JoinPlan(driver.plan, probe),
+				expansionOrder(driver.order, driver.plan, probe.producedMask()));
+	}
+
+	private static int prefixLength(NativeOrderedPlan plan, int[] requested) {
+		return plan.order.exactPrefixLength(requested, plan.plan.producedMask());
+	}
+
+	/** A probe must not supply a formerly unbound key of the ordered driver. */
+	private static NativeSlotOrder expansionOrder(NativeSlotOrder order, SlotPlan driver, long probeSlots) {
+		long fillable = probeSlots & driver.producedMask() & ~SlotPlan.assuredMask(driver);
+		if (fillable == 0L) {
+			return order.withBarrier();
+		}
+		long[] positions = order.positions.clone();
+		for (int i = 0; i < positions.length; i++) {
+			positions[i] &= ~fillable;
+		}
+		return new NativeSlotOrder(positions, order.fixedMask & ~fillable).withBarrier();
+	}
+
+	/**
+	 * A movable operand implements an independent relation followed by compatibility with the entry row. A filter must
+	 * see the same values before and after the move; repeatability alone does not prove its input frame.
+	 */
+	private static boolean independentJoinOperand(SlotPlan operand, long entryBound) {
+		if (operand instanceof PatternPlan || operand instanceof MultiValuePatternPlan || operand instanceof ValuesPlan
+				|| operand instanceof EmptyPlan || operand instanceof SingletonPlan) {
+			return true;
+		}
+		if (operand instanceof NativeSubqueryPlan lexical) {
+			return lexical.independentJoinOperand();
+		}
+		if (operand instanceof FilterPlan filter) {
+			return independentFilter(filter.filter, filter.filterMask, entryBound | SlotPlan.assuredMask(filter.arg))
+					&& independentJoinOperand(filter.arg, entryBound);
+		}
+		if (operand instanceof JoinPlan join) {
+			return independentJoinOperand(join.left, entryBound)
+					&& independentJoinOperand(join.right, entryBound);
+		}
+		if (operand instanceof MultiJoinPlan join) {
+			long assured = entryBound;
+			for (SlotPlan child : join.children) {
+				if (!independentJoinOperand(child, entryBound)) {
+					return false;
+				}
+				assured |= SlotPlan.assuredMask(child);
+			}
+			for (MaskedFilter filter : join.filters) {
+				// A fixed-depth filter's original placement is an independent occurrence obligation. Keep the
+				// region fixed until we can prove its reads at that actual cut.
+				if (filter.plannedDepth >= 0 || !independentFilter(filter.filter, filter.mask, assured)) {
+					return false;
+				}
+			}
+			return true;
+		}
+		if (operand instanceof UnionPlan union) {
+			return independentJoinOperand(union.left, entryBound)
+					&& independentJoinOperand(union.right, entryBound);
+		}
+		return false;
+	}
+
+	/** Optional grouping candidate that removes only fully transparent projections in the original join order. */
+	static SlotPlan inlineTransparentPatterns(SlotPlan input, RowState row) {
+		return inlineTransparentPatterns(input, row, false);
+	}
+
+	/** Never put a newly repeated, unbounded lexical replay inside an ordered driver promotion. */
+	private static SlotPlan inlineTransparentPatterns(SlotPlan plan, RowState row, boolean requireProbe) {
+		if (plan instanceof NativeSubqueryPlan lexical) {
+			PatternPlan pattern = lexical.compatiblePatternProbe(row);
+			return pattern == null && !requireProbe ? lexical : pattern;
+		}
+		if (plan instanceof FilterPlan filter) {
+			SlotPlan arg = inlineTransparentPatterns(filter.arg, row, requireProbe);
+			if (arg == null) {
+				return null;
+			}
+			return arg == filter.arg ? filter
+					: new FilterPlan(arg, filter.filter, filter.filterMask, filter.termKindFilter);
+		}
+		if (plan instanceof ExtensionPlan extension && !requireProbe) {
+			SlotPlan arg = inlineTransparentPatterns(extension.arg, row);
+			return arg == extension.arg ? extension : new ExtensionPlan(arg, extension.copies);
+		}
+		if (plan instanceof JoinPlan join) {
+			SlotPlan left = inlineTransparentPatterns(join.left, row, requireProbe);
+			SlotPlan right = inlineTransparentPatterns(join.right, row, requireProbe);
+			if (left == null || right == null) {
+				return null;
+			}
+			return left == join.left && right == join.right ? join : new JoinPlan(left, right);
+		}
+		if (plan instanceof MultiJoinPlan join) {
+			SlotPlan[] children = null;
+			for (int i = 0; i < join.children.length; i++) {
+				SlotPlan child = inlineTransparentPatterns(join.children[i], row, requireProbe);
+				if (child == null) {
+					return null;
+				}
+				if (child != join.children[i]) {
+					if (children == null) {
+						children = join.children.clone();
+					}
+					children[i] = child;
+				}
+			}
+			return children == null ? join : new MultiJoinPlan(children, join.filters);
+		}
+		if (plan instanceof UnionPlan union) {
+			SlotPlan left = inlineTransparentPatterns(union.left, row, requireProbe);
+			SlotPlan right = inlineTransparentPatterns(union.right, row, requireProbe);
+			if (left == null || right == null) {
+				return null;
+			}
+			return left == union.left && right == union.right ? union : new UnionPlan(left, right);
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			SlotPlan left = inlineTransparentPatterns(union.left, row, requireProbe);
+			SlotPlan right = inlineTransparentPatterns(union.right, row, requireProbe);
+			if (left == null || right == null) {
+				return null;
+			}
+			return left == union.left && right == union.right ? union
+					: new OrderedUnionPlan(left, right,
+							union.orderSlots);
+		}
+		return plan;
+	}
+
+	private static boolean independentFilter(NativeBooleanFilter filter, long placement, long assured) {
+		NativePredicateCapabilities capabilities = filter.capabilities();
+		long reads = capabilities.correlationReads();
+		return capabilities.effects() == EffectClass.PURE && capabilities.replaySafe()
+				&& placement >= 0L && reads >= 0L && ((reads | placement) & ~assured) == 0L;
+	}
+
+	private static NativeOrderedPlan bestMultiJoin(MultiJoinPlan plan, int[] requested, RowState row,
+			boolean groupDrivers) {
 		if (plan.children.length == 0) {
 			return new NativeOrderedPlan(plan, NativeSlotOrder.NONE);
 		}
 
-		NativeOrderedPlan first = best(plan.children[0], requested, row);
+		NativeOrderedPlan first = best(plan.children[0], requested, row, groupDrivers);
 		SlotPlan[] original = plan.children.clone();
 		original[0] = first.plan;
-		NativeSlotOrder originalOrder = plan.children.length > 1 ? first.order.withBarrier() : first.order;
+		NativeSlotOrder originalOrder = plan.children.length > 1
+				? expansionOrder(first.order, first.plan, probeSlots(original))
+				: first.order;
 		NativeOrderedPlan best = new NativeOrderedPlan(new MultiJoinPlan(original, plan.filters), originalOrder);
 		int bestPrefix = originalOrder.exactPrefixLength(requested, best.plan.producedMask());
 
@@ -608,7 +934,7 @@ final class LmdbNativeOrderPlanner {
 			patternPrefixLength++;
 		}
 		for (int outer = 1; outer < patternPrefixLength; outer++) {
-			NativeOrderedPlan child = best(plan.children[outer], requested, row);
+			NativeOrderedPlan child = best(plan.children[outer], requested, row, groupDrivers);
 			SlotPlan[] reordered = new SlotPlan[plan.children.length];
 			reordered[0] = child.plan;
 			int next = 1;
@@ -617,7 +943,7 @@ final class LmdbNativeOrderPlanner {
 					reordered[next++] = plan.children[i];
 				}
 			}
-			NativeSlotOrder order = plan.children.length > 1 ? child.order.withBarrier() : child.order;
+			NativeSlotOrder order = expansionOrder(child.order, child.plan, probeSlots(reordered));
 			MultiJoinPlan candidatePlan = new MultiJoinPlan(reordered, plan.filters);
 			if (!safeOrderedPromotion(plan, candidatePlan, outer + 1, row)) {
 				continue;
@@ -645,6 +971,14 @@ final class LmdbNativeOrderPlanner {
 			}
 		}
 		return best;
+	}
+
+	private static long probeSlots(SlotPlan[] children) {
+		long mask = 0L;
+		for (int i = 1; i < children.length; i++) {
+			mask |= children[i].producedMask();
+		}
+		return mask;
 	}
 
 	private static boolean safeOrderedPromotion(MultiJoinPlan original, MultiJoinPlan candidate,

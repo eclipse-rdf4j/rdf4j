@@ -64,6 +64,8 @@ export function graphGuide(apple: boolean): GuideSection[] {
       notes: [
         "The graph shows only what you load. This browser keeps it for each repository, so it is still here when you come back.",
         "Hiding nodes and clearing the graph only change this view; they never change the repository.",
+        "Zoomed far out, nodes are dots with labels; zoom in and they are cards again.",
+        "Layout → Show communities tints a region round each community: nodes with many links among themselves, named after the one with the most. Among the dots, links between communities are then fainter; point at a region to see its links to the others.",
       ],
     },
   ];

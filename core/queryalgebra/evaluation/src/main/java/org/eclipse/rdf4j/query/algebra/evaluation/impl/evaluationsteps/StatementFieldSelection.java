@@ -30,14 +30,20 @@ public interface StatementFieldSelection {
 	final class Demand {
 		private final int deferredFields;
 		private final int sameTermFields;
+		private final boolean defersContext;
 
 		Demand(int deferredFields) {
 			this(deferredFields, 0);
 		}
 
 		Demand(int deferredFields, int sameTermFields) {
+			this(deferredFields, sameTermFields, false);
+		}
+
+		Demand(int deferredFields, int sameTermFields, boolean defersContext) {
 			this.deferredFields = deferredFields;
 			this.sameTermFields = sameTermFields;
+			this.defersContext = defersContext;
 		}
 
 		public int deferredFields() {
@@ -50,6 +56,13 @@ public interface StatementFieldSelection {
 		 */
 		public int sameTermFields() {
 			return sameTermFields;
+		}
+
+		/**
+		 * The private consumer does not read the statement context. Its getter must still work inside the read scope.
+		 */
+		public boolean defersContext() {
+			return defersContext;
 		}
 	}
 

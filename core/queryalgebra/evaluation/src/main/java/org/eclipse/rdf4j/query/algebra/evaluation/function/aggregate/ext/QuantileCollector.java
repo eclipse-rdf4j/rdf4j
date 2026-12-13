@@ -29,13 +29,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
  * decimals (an {@code xsd:double} otherwise); discrete percentiles return the first input value whose cumulative
  * distribution reaches the fraction, with its original datatype.
  */
-public class QuantileCollector extends ExtensionCollector {
+class QuantileCollector extends ExtensionCollector {
 
 	private final boolean continuous;
 	private BigDecimal fraction;
 	private final NumericValues values = new NumericValues();
 
-	public QuantileCollector(boolean continuous, BigDecimal fraction) {
+	QuantileCollector(boolean continuous, BigDecimal fraction) {
 		this.continuous = continuous;
 		this.fraction = fraction;
 	}

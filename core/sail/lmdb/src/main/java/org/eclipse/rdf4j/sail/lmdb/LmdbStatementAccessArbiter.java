@@ -129,6 +129,20 @@ final class LmdbStatementAccessArbiter {
 				: new MeasuredRecordIterator(iterator, null, 0L, 0, 0L, Double.NaN, observer, adjacency);
 	}
 
+	/** The physical reporter of a newly opened cursor, including after the measurement wrapper closes. */
+	static RecordIterator physicalSource(RecordIterator iterator) {
+		return iterator instanceof MeasuredRecordIterator measured ? measured.delegate : iterator;
+	}
+
+	/** Consume one fully bound SPO match, keeping both the adjacency range shortcut and access measurements. */
+	static boolean nextBoundMatch(RecordIterator iterator) {
+		if (iterator instanceof MeasuredRecordIterator measured) {
+			return measured.nextBoundMatch();
+		}
+		return iterator instanceof LmdbDirectAdjacencyIterator direct ? direct.nextBoundMatch()
+				: iterator.next() != null;
+	}
+
 	/** Probe-owned measurement wrapper that preserves iterator reuse across repeated retained-probe opens. */
 	static final class ReusableMeasurement {
 		private final MeasuredRecordIterator measured = new MeasuredRecordIterator();
@@ -348,18 +362,38 @@ final class LmdbStatementAccessArbiter {
 			long started = startTiming();
 			try {
 				long[] row = delegate.next();
-				if (row == null) {
-					exhausted = true;
-				} else {
-					rows++;
-				}
-				finishTiming(started);
+				recordPull(row != null, started);
 				return row;
 			} catch (RuntimeException | Error failure) {
 				finishTiming(started);
 				KernelRuntime.closeCursor(this, failure);
 				throw failure;
 			}
+		}
+
+		private boolean nextBoundMatch() {
+			if (!(delegate instanceof LmdbDirectAdjacencyIterator direct)) {
+				return next() != null;
+			}
+			long started = startTiming();
+			try {
+				boolean matched = direct.nextBoundMatch();
+				recordPull(matched, started);
+				return matched;
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
+			}
+		}
+
+		private void recordPull(boolean matched, long started) {
+			if (matched) {
+				rows++;
+			} else {
+				exhausted = true;
+			}
+			finishTiming(started);
 		}
 
 		@Override

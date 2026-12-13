@@ -33,6 +33,7 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 	private final NativeCancellationToken cancellation;
 	private final KernelRuntime.AggregateMemory memory;
 	private final long residentLimit;
+	private final boolean allowSpill;
 	private final Value[] resident, decoded;
 	private final long[] residentCharges, decodedCharges, payloadBytes;
 	private final Path[] paths;
@@ -44,9 +45,15 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 
 	NativeBoundedReducerValues(int slots, AggContext context, NativeCancellationToken cancellation,
 			LmdbQueryMemoryManager.QueryLedger ledger) {
+		this(slots, context, cancellation, ledger, true);
+	}
+
+	NativeBoundedReducerValues(int slots, AggContext context, NativeCancellationToken cancellation,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
 		this.cancellation = cancellation;
+		this.allowSpill = allowSpill;
 		memory = KernelRuntime.AggregateMemory.forLedger(ledger);
-		long fixed = WORKSPACE + 64L * slots;
+		long fixed = (allowSpill ? WORKSPACE : 256L) + 64L * slots;
 		residentLimit = Math.max(0L, NativeCountGroupStore.configuredMaxBytes() - fixed);
 		try {
 			memory.reserve(fixed);
@@ -113,6 +120,10 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 				releaseDecoded(slot);
 				return;
 			}
+			if (!allowSpill) {
+				throw new KernelRuntime.AllocationDeniedException();
+			}
+			NativeExecutionContext.checkAggregateSpillAllowed();
 			try (NativeExecutionPhaseEvent.Span spill = NativeExecutionPhaseEvent.start("spill", cancellation)) {
 				if (paths[slot] == null) {
 					memory.reserve(FILE_BYTES);

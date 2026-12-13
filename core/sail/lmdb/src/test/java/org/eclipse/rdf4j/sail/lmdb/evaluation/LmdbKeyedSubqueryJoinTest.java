@@ -373,6 +373,8 @@ public class LmdbKeyedSubqueryJoinTest {
 	@Test
 	public void committedDeltaTakesTheDecodeFallback() {
 		LmdbStore nativeStore = (LmdbStore) nativeRepository.getSail();
+		// Keep this committed delta available so the test exercises decoding an applied overlay.
+		AdjacencyEngagementTestAccess.eagerFolding(nativeStore, false);
 		try {
 			for (SailRepository repository : List.of(nativeRepository, referenceRepository)) {
 				try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -385,7 +387,7 @@ public class LmdbKeyedSubqueryJoinTest {
 					connection.commit();
 				}
 			}
-			// resuming the applier waits until the commit is folded into the delta over the built base
+			// Resuming the applier waits until the commit is published as a delta over the built base.
 			AdjacencyEngagementTestAccess.pauseApplier(nativeStore, false);
 			String[] variables = { "item", "category", "members" };
 			List<String> expected = rows(referenceRepository, MISSING_KEYS, variables);
@@ -399,6 +401,7 @@ public class LmdbKeyedSubqueryJoinTest {
 					.isGreaterThan(0L);
 		} finally {
 			AdjacencyEngagementTestAccess.pauseApplier(nativeStore, false);
+			AdjacencyEngagementTestAccess.eagerFolding(nativeStore, true);
 		}
 	}
 

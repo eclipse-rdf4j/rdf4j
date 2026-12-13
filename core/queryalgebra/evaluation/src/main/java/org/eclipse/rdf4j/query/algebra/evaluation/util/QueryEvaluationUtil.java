@@ -615,6 +615,19 @@ public class QueryEvaluationUtil {
 			}
 		}
 
+		// A magnitude of at most 18 decimal digits fits in a long.
+		if (length - index <= 18) {
+			long magnitude = 0;
+			while (index < length) {
+				int digit = label.charAt(index++) - '0';
+				if (digit < 0 || digit > 9) {
+					return Long.MIN_VALUE;
+				}
+				magnitude = magnitude * 10 + digit;
+			}
+			return negative ? -magnitude : magnitude;
+		}
+
 		long limit = negative ? Long.MIN_VALUE : -Long.MAX_VALUE;
 		long multmin = limit / 10;
 		long result = 0;

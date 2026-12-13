@@ -55,13 +55,17 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.foreign.Arena;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
 import java.lang.ref.Reference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.ReadOnlyBufferException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -82,6 +86,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -2109,12 +2114,14 @@ public class ValueStoreTest {
 					while (!readerCompleted.get() && System.nanoTime() < deadline) {
 						ThreadInfo state = threadInfo(reader);
 						boolean unsafeNativeAdmission = state != null
-								&& state.getLockOwnerId() == writerThread.threadId()
+								&& state.getThreadState() == Thread.State.WAITING
+								&& hasFrame(state, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(state, ValueStore.class.getName(), "acquireAssociationGate")
 								&& hasFrame(state, ValueStore.class.getName() + "$ValueReadScope", "open")
 								&& hasFrame(state, TxnManager.class.getName(), "doWithScoped");
 						boolean safeOutOfLockAdmission = state != null
-								&& state.getLockOwnerId() == writerThread.threadId()
+								&& state.getThreadState() == Thread.State.WAITING
+								&& hasFrame(state, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(state, ValueStore.class.getName(), "awaitValueReaderAdmission")
 								&& hasFrame(state, ValueStore.class.getName(), "acquireAssociationGate");
 						if (unsafeNativeAdmission || safeOutOfLockAdmission) {
@@ -2136,7 +2143,8 @@ public class ValueStoreTest {
 						ThreadInfo readerState = threadInfo(reader);
 						ThreadInfo writerState = threadInfo(writerThread);
 						boolean readerWaitingForGate = readerState != null
-								&& readerState.getLockOwnerId() == writerThread.threadId()
+								&& readerState.getThreadState() == Thread.State.WAITING
+								&& hasFrame(readerState, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(readerState, ValueStore.class.getName(), "acquireAssociationGate")
 								&& hasFrame(readerState, ValueStore.class.getName() + "$ValueReadScope", "open")
 								&& hasFrame(readerState, TxnManager.class.getName(), "doWithScoped");
@@ -4109,6 +4117,79 @@ public class ValueStoreTest {
 		assertEquals("Inlined components do not require a dictionary record", 1L, persistedRefCount(inlineId));
 		reclaimUnusedAfterExplicitMaintenance();
 		assertNull(valueStore.getValue(retiredId));
+	}
+
+	@Test
+	public void dictionaryIdEncodingKeepsCallerBufferContract() {
+		long[] ids = { 0, 240, 241, 2287, 2288, 67823, 67824, (1L << 24) - 1, 1L << 24,
+				(1L << 32) - 1, 1L << 32, (1L << 40) - 1, 1L << 40, (1L << 48) - 1, 1L << 48,
+				(1L << 56) - 1, 1L << 56, Long.MAX_VALUE };
+		ByteBuffer[] destinations = { ByteBuffer.allocate(16), ByteBuffer.allocateDirect(16) };
+		for (ByteBuffer destination : destinations) {
+			for (ByteOrder order : List.of(ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN)) {
+				for (long id : ids) {
+					ByteBuffer encoded = ByteBuffer.allocate(1 + Varint.calcLengthUnsigned(id));
+					encoded.put(ValueStoreRecordCodec.ID_KEY);
+					Varint.writeUnsigned(encoded, id);
+					byte[] expected = encoded.array();
+					assertArrayEquals(expected, ValueStoreRecordCodec.idKey(id));
+					int start = 2;
+					int end = start + expected.length;
+					destination.clear().order(order).limit(end + 1).position(start).mark();
+					destination.put(start - 1, (byte) 17).put(end, (byte) 31);
+					assertSame(destination, valueStore.id2data(destination, id));
+					assertEquals(end, destination.position());
+					assertEquals(end + 1, destination.limit());
+					assertEquals(order, destination.order());
+					assertEquals((byte) 17, destination.get(start - 1));
+					assertEquals((byte) 31, destination.get(end));
+					byte[] written = new byte[expected.length];
+					destination.get(start, written);
+					assertArrayEquals(expected, written);
+					assertEquals(start, destination.reset().position());
+				}
+			}
+		}
+
+		ByteBuffer shortDestination = ByteBuffer.allocateDirect(3).order(ByteOrder.LITTLE_ENDIAN);
+		shortDestination.put(new byte[] { 11, 23, 41 }).position(1).mark();
+		assertThrows(BufferOverflowException.class, () -> valueStore.id2data(shortDestination, Long.MAX_VALUE));
+		ByteBuffer readOnly = shortDestination.asReadOnlyBuffer();
+		assertThrows(ReadOnlyBufferException.class, () -> valueStore.id2data(readOnly, Long.MAX_VALUE));
+		assertThrows(IllegalArgumentException.class, () -> valueStore.id2data(readOnly, -1));
+		assertThrows(IllegalArgumentException.class, () -> valueStore.id2data(shortDestination, Long.MIN_VALUE));
+		assertEquals(1, shortDestination.position());
+		assertEquals(1, shortDestination.reset().position());
+		assertEquals(3, shortDestination.limit());
+		assertEquals(ByteOrder.LITTLE_ENDIAN, shortDestination.order());
+		byte[] untouched = new byte[3];
+		shortDestination.get(0, untouched);
+		assertArrayEquals(new byte[] { 11, 23, 41 }, untouched);
+	}
+
+	@Test
+	public void dictionaryIdEncodingKeepsPositionOnUnavailableForeignBuffer() throws Exception {
+		ByteBuffer closed;
+		try (Arena arena = Arena.ofConfined()) {
+			closed = arena.allocate(16).asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+			closed.position(2).mark().limit(15);
+		}
+		assertThrows(IllegalStateException.class, () -> valueStore.id2data(closed, 1L << 24));
+		assertEquals(2, closed.position());
+		assertEquals(2, closed.reset().position());
+		assertEquals(15, closed.limit());
+		assertEquals(ByteOrder.LITTLE_ENDIAN, closed.order());
+
+		try (Arena arena = Arena.ofConfined()) {
+			ByteBuffer confined = arena.allocate(16).asByteBuffer();
+			confined.position(2).mark();
+			var check = new FutureTask<>(() -> assertThrows(WrongThreadException.class,
+					() -> valueStore.id2data(confined, 1L << 24)));
+			Thread.ofPlatform().start(check);
+			check.get();
+			assertEquals(2, confined.position());
+			assertEquals(2, confined.reset().position());
+		}
 	}
 
 	private long persistedRefCount(long id) throws IOException {

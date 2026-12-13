@@ -29,7 +29,7 @@ export type LayoutTiming = { nodes: number; links: number; durationMs: number };
 /** Nodes and links drawn now that the last layout did not place, or that it placed and are gone. */
 export type RelayoutSuggestion = { nodes: number; links: number; mode: LayoutMode };
 
-/** Arrows are routed by the layout below this many drawn nodes (the SVG canvas draws them; see `LARGE_GRAPH_NODES`). */
+/** Arrows are routed by the layout below this many drawn nodes (see `LARGE_GRAPH_NODES`). */
 export const ROUTED_LAYOUT_NODES = LARGE_GRAPH_NODES;
 
 /**

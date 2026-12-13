@@ -5,6 +5,22 @@
 	
 	<meta name="DC.title" content="<fmt:message key="${view.parent.i18n}" /> <fmt:message key="${view.i18n}" />" />
 
+	<meta name="color-scheme" content="light dark" />
+	<script type="text/javascript">
+		/* The theme chosen in an RDF4J Workbench at the same address, which the browser keeps. Without a choice the
+		   stylesheet follows the system setting. */
+		(function () {
+			try {
+				var theme = window.localStorage.getItem('rdf4j-workbench-theme');
+				if (theme === 'light' || theme === 'dark') {
+					document.documentElement.setAttribute('data-theme', theme);
+				}
+			} catch (e) {
+				/* No stored choice can be read: the system setting decides. */
+			}
+		}());
+	</script>
+
 <%@ include file="/WEB-INF/includes/stylesheets.html.jspf" %>
 
 	<link rel="shortcut icon" href="${path}/favicon.ico" type="image/ico" />

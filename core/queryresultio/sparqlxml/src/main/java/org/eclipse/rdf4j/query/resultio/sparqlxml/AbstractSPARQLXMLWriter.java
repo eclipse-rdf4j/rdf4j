@@ -47,6 +47,7 @@ import java.io.Writer;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,6 +66,7 @@ import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
+import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactBindingTraversal;
 import org.eclipse.rdf4j.query.resultio.AbstractQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.BasicQueryWriterSettings;
 import org.eclipse.rdf4j.rio.RioSetting;
@@ -88,6 +90,7 @@ abstract class AbstractSPARQLXMLWriter extends AbstractQueryResultWriter impleme
 	 * XMLWriter to write XML to.
 	 */
 	protected XMLWriter xmlWriter;
+	private final CompactBindingTraversal bindingTraversal = new CompactBindingTraversal();
 
 	protected boolean documentOpen = false;
 
@@ -131,6 +134,7 @@ abstract class AbstractSPARQLXMLWriter extends AbstractQueryResultWriter impleme
 		xmlWriter.endTag(ROOT_TAG);
 
 		xmlWriter.endDocument();
+		bindingTraversal.clear();
 
 		tupleVariablesFound = false;
 		headerOpen = false;
@@ -351,19 +355,33 @@ abstract class AbstractSPARQLXMLWriter extends AbstractQueryResultWriter impleme
 
 			xmlWriter.startTag(RESULT_TAG);
 
-			for (Binding binding : bindingSet) {
-				xmlWriter.setAttribute(BINDING_NAME_ATT, binding.getName());
-				xmlWriter.startTag(BINDING_TAG);
-
-				writeValue(binding.getValue());
-
-				xmlWriter.endTag(BINDING_TAG);
+			Iterator<Binding> bindingIter = bindingTraversal.visitCompactBindings(bindingSet, this,
+					AbstractSPARQLXMLWriter::writeBinding);
+			while (bindingIter != null && bindingIter.hasNext()) {
+				Binding binding = bindingIter.next();
+				startBinding(binding.getName());
+				endBinding(binding.getValue());
 			}
 
 			xmlWriter.endTag(RESULT_TAG);
 		} catch (IOException | QueryResultHandlerException e) {
 			throw new TupleQueryResultHandlerException(e);
 		}
+	}
+
+	private void writeBinding(String name, Value value) throws IOException {
+		startBinding(name);
+		endBinding(value);
+	}
+
+	private void startBinding(String name) throws IOException {
+		xmlWriter.setAttribute(BINDING_NAME_ATT, name);
+		xmlWriter.startTag(BINDING_TAG);
+	}
+
+	private void endBinding(Value value) throws IOException {
+		writeValue(value);
+		xmlWriter.endTag(BINDING_TAG);
 	}
 
 	@Override

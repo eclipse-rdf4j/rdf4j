@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.features;
 
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
  * Describes the value roots in a typed repository result. Extraction and snapshotting never initialize those values;
  * the exposing store decides how to prepare their complete reachable value trees.
  */
+@InternalUseOnly
 @FunctionalInterface
 public interface SailResultValueExtractor<T> {
 

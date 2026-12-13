@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "grammar_sha256": "a246f53aa0d40bd5d801b8be7a0531b509357ad415a6155a793d99eb718925f3",
+  "grammar_sha256": "d9089ddb8d8a6b86e28c07bbf2175b161f29888e546806c0039d93ed0b536c3c",
   "generator_outputs": [
     "ASTAbs.java",
     "ASTAdd.java",

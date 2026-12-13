@@ -802,7 +802,7 @@ public class LmdbNativeQueryExplanationTest {
 	@Test
 	public void telemetryExplanationIncludesOrdinaryNativeSortWork() {
 		String ordered = "PREFIX ex: <" + EX + ">\n"
-				+ "SELECT ?s ?price WHERE { ?s a ex:Item ; ex:price ?price } ORDER BY ?price LIMIT 2";
+				+ "SELECT ?s ?price WHERE { ?s a ex:Item ; ex:price ?price } ORDER BY DESC(?price) LIMIT 2";
 		Explanation topK = explain(Explanation.Level.Telemetry, ordered);
 
 		assertThat(topK.toString())

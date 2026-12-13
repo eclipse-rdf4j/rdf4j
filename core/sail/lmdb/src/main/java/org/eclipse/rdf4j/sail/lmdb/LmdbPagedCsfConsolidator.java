@@ -127,6 +127,9 @@ final class LmdbPagedCsfConsolidator {
 			ImmutablePagedQuadCsfIndex.RewriteResult nodePredicateRewrite = null;
 			LmdbNodePredicateIndex newNodePredicates = null;
 			LmdbAdjacencyArena contextArena = null;
+			LmdbAdjacencyContextCatalog contexts = null;
+			Charge contextMetadataCharge = null;
+			Charge persistentMetadata = null;
 			LmdbAdjacencyArenaCatalog catalog = null;
 			LmdbAdjacencySharedCharge sharedDictionaryCharge = null;
 			boolean transferred = false;
@@ -145,10 +148,15 @@ final class LmdbPagedCsfConsolidator {
 					}
 				}
 
-				LmdbAdjacencyContextCatalog contexts = oldContexts;
 				if (contextPlan != null) {
 					contextArena = new LmdbAdjacencyArena(contextPlan);
-					contexts = oldContexts.copyExtensions(contextArena);
+					contextMetadataCharge = metadataCharge.split(oldContexts.modeledJavaBytes());
+					contexts = oldContexts.copyExtensions(contextArena, contextCharge, contextMetadataCharge);
+					contextCharge = null;
+					contextMetadataCharge = null;
+				} else {
+					oldContexts.retain();
+					contexts = oldContexts;
 				}
 
 				catalog = oldBase.arenaCatalog().freshBaseWithCsf(newCsf);
@@ -159,8 +167,7 @@ final class LmdbPagedCsfConsolidator {
 				}
 
 				sharedDictionaryCharge = oldBase.retainSharedBaseCharge();
-				Charge[] ownedNative = contextCharge == null ? new Charge[0] : new Charge[] { contextCharge };
-				Charge persistentMetadata = metadataCharge.transfer();
+				persistentMetadata = metadataCharge.transfer();
 				long statements = Math.addExact(newCsf.totalQuadCount(0), newCsf.totalQuadCount(2));
 				long incidences = 0;
 				for (int plane = 0; plane < ImmutablePagedQuadCsfIndex.PLANE_COUNT; plane++) {
@@ -168,10 +175,13 @@ final class LmdbPagedCsfConsolidator {
 				}
 				LmdbInMemoryAdjacencyIndex replacement = new LmdbInMemoryAdjacencyIndex(state.appliedRevision(),
 						catalog,
-						predicates, contexts, coverage, newCsf, newNodePredicates, sharedDictionaryCharge, ownedNative,
+						predicates, contexts, coverage, newCsf, newNodePredicates, sharedDictionaryCharge,
+						new Charge[0],
 						persistentMetadata,
 						statements, incidences, state.planeStatistics().flattened());
 				catalog = null;
+				contexts = null;
+				persistentMetadata = null;
 				newNodePredicates = null;
 				sharedDictionaryCharge = null;
 				contextCharge = null;
@@ -194,6 +204,15 @@ final class LmdbPagedCsfConsolidator {
 				}
 				if (contextArena != null) {
 					contextArena.close();
+				}
+				if (contexts != null) {
+					contexts.release();
+				}
+				if (contextMetadataCharge != null) {
+					contextMetadataCharge.close();
+				}
+				if (persistentMetadata != null) {
+					persistentMetadata.close();
 				}
 				if (sharedDictionaryCharge != null) {
 					sharedDictionaryCharge.close();

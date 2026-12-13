@@ -84,6 +84,10 @@ public class GraphRestrictionJoinBenchmark {
 	@Param({ "100" })
 	public int distinctKeys;
 
+	/** Number of objects for each subject in the scoped SELECT workload. */
+	@Param({ "1" })
+	public int subselectFanout;
+
 	/** Fraction of distinct complete subject/object frames with matches, before partial masks are applied. */
 	@Param({ "1" })
 	public double selectivity;
@@ -121,7 +125,8 @@ public class GraphRestrictionJoinBenchmark {
 		PATH,
 		GROUP,
 		SEQUENCE_BARRIER,
-		NO_GRAPH
+		NO_GRAPH,
+		SCOPED_SUBSELECT
 	}
 
 	public enum KeyShape {
@@ -183,6 +188,12 @@ public class GraphRestrictionJoinBenchmark {
 		return connection.prepareTupleQuery(sparql);
 	}
 
+	/** Builds the optimized plan from the parsed query, including the public explain snapshot. */
+	@Benchmark
+	public Explanation optimizedPlan() {
+		return prepared.explain(Explanation.Level.Optimized);
+	}
+
 	@Benchmark
 	public void firstResult(Blackhole blackhole) {
 		try (var rows = prepared.evaluate()) {
@@ -237,14 +248,22 @@ public class GraphRestrictionJoinBenchmark {
 				|| selectivity < 0 || selectivity > 1 || !Double.isFinite(selectivity)) {
 			throw new IllegalArgumentException("Invalid graph size, key count, or selectivity");
 		}
-		int availableMatches = shape == QueryShape.FIXED_GRAPH ? (statementCount - 1) / graphCount + 1 : statementCount;
+		if (subselectFanout < 1) {
+			throw new IllegalArgumentException("Subselect fanout must be positive");
+		}
+		int availableMatches = switch (shape) {
+		case FIXED_GRAPH -> (statementCount - 1) / graphCount + 1;
+		case SCOPED_SUBSELECT ->
+			keyShape == KeyShape.OBJECT ? statementCount : (statementCount - 1) / subselectFanout + 1;
+		default -> statementCount;
+		};
 		if (keyShape == KeyShape.GRAPH) {
 			availableMatches = graphCount;
 		}
 		if (matchCount() > availableMatches) {
 			throw new IllegalArgumentException("More distinct matching keys requested than the fixture contains");
 		}
-		if ((shape == QueryShape.FIXED_GRAPH || shape == QueryShape.NO_GRAPH)
+		if ((shape == QueryShape.FIXED_GRAPH || shape == QueryShape.NO_GRAPH || shape == QueryShape.SCOPED_SUBSELECT)
 				&& (keyShape == KeyShape.GRAPH || keyShape == KeyShape.GRAPH_SUBJECT)) {
 			throw new IllegalArgumentException("Graph keys require a variable graph selector");
 		}
@@ -270,7 +289,7 @@ public class GraphRestrictionJoinBenchmark {
 		}
 		target.begin();
 		for (int i = 0; i < statementCount; i++) {
-			IRI subject = values.createIRI(NS + "s" + i);
+			IRI subject = values.createIRI(NS + "s" + (shape == QueryShape.SCOPED_SUBSELECT ? i / subselectFanout : i));
 			IRI graph = graphs[i % graphCount];
 			IRI object = shape == QueryShape.BODY_BINDS_SELECTOR ? graph : values.createIRI(NS + "o" + i);
 			target.add(subject, predicate, object, graph);
@@ -302,6 +321,15 @@ public class GraphRestrictionJoinBenchmark {
 
 	private String queryText() {
 		String values = valuesClause();
+		if (shape == QueryShape.SCOPED_SUBSELECT) {
+			// Put the supplier last in source order. Independent evaluation must visit the full receiver.
+			String projected = switch (keyShape) {
+			case OBJECT -> "?o";
+			case BOTH -> "?s ?o";
+			default -> "?s";
+			};
+			return "SELECT * { { SELECT DISTINCT " + projected + " { " + MAIN_PATTERN + " } } " + values + " }";
+		}
 		if (shape == QueryShape.NO_GRAPH) {
 			return "SELECT * { " + values + MAIN_PATTERN + " }";
 		}
@@ -328,7 +356,10 @@ public class GraphRestrictionJoinBenchmark {
 			int graph = index % graphCount;
 			boolean matches = key < matchCount();
 			String subject = iri(matches ? "s" + index : "missing-s" + key);
-			String object = iri(matches ? (shape == QueryShape.PATH ? "w" : "o") + index : "missing-o" + key);
+			int objectIndex = shape == QueryShape.SCOPED_SUBSELECT && keyShape == KeyShape.BOTH && matches
+					? key * subselectFanout
+					: index;
+			String object = iri(matches ? (shape == QueryShape.PATH ? "w" : "o") + objectIndex : "missing-o" + key);
 			String graphName = iri(matches ? "g" + graph : "missing-g" + key);
 			String cells = switch (keyShape) {
 			case SUBJECT -> subject + " UNDEF UNDEF";

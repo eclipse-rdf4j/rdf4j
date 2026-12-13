@@ -285,17 +285,22 @@ async function hoveredIncidentCurvePoint(explorer, edgeId, ownerId, leaderAnchor
         let anchorAlong = null;
         let anchorDistance = Infinity;
         let closest = null;
+        const ownedCurveAt = (x, y) => {
+            const hit = document.elementFromPoint(x, y);
+            return hit?.tagName === 'path' && hit.closest('[data-edge-id]')?.getAttribute('data-edge-id') === ids.edgeId
+                && hit.closest('[data-hover-node-id]')?.getAttribute('data-hover-node-id') === ids.ownerId;
+        };
         for (let distance = 0; distance <= length; distance += 0.25) {
             const point = path.getPointAtLength(distance);
             const screen = new DOMPoint(point.x, point.y).matrixTransform(matrix);
-            const hit = document.elementFromPoint(screen.x, screen.y);
             const distanceFromAnchor = Math.hypot(screen.x - ids.leaderAnchor.x, screen.y - ids.leaderAnchor.y);
             if (distanceFromAnchor < anchorDistance) {
                 anchorDistance = distanceFromAnchor;
                 anchorAlong = distance;
             }
-            if (hit?.tagName === 'path' && hit.closest('[data-edge-id]')?.getAttribute('data-edge-id') === ids.edgeId
-                && hit.closest('[data-hover-node-id]')?.getAttribute('data-hover-node-id') === ids.ownerId) {
+            // The browser hit-tests a mouse event at its whole pixel, where the leader (drawn above the curve) can
+            // cover a point that is still on the curve at its fractional position: the curve has to own both.
+            if (ownedCurveAt(screen.x, screen.y) && ownedCurveAt(Math.floor(screen.x), Math.floor(screen.y))) {
                 if (!closest || distanceFromAnchor < closest.anchorDistance) {
                     closest = { x: screen.x, y: screen.y, distance, anchorDistance: distanceFromAnchor };
                 }

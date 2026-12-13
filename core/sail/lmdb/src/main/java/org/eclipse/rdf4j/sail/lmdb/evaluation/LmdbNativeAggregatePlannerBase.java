@@ -951,10 +951,12 @@ abstract class LmdbNativeAggregatePlannerBase {
 				// of the hashed full row — treat duplicates as mattering so every visible binding survives
 				return true;
 			}
-			if (aggregate.kind == AggKind.MIN || aggregate.kind == AggKind.MAX
-					|| aggregate.kind == AggKind.SAMPLE) {
-				// extrema and SAMPLE ignore multiplicity
+			if (aggregate.kind == AggKind.SAMPLE) {
 				continue;
+			}
+			if (aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.EXTREMA_REPRESENTATIVE) {
+				// The input rewrite lacks a comparison-domain or encounter-order proof for extrema.
+				return true;
 			}
 			if (!aggregate.distinct && !(aggregate.kind == AggKind.COUNT
 					&& duplicateInsensitiveLowerBound(aggregate, havingCondition))) {
@@ -1105,7 +1107,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/** The GROUP_CONCAT separator: default single space, or a constant literal; anything else declines (null). */
-	private static String groupConcatSeparator(org.eclipse.rdf4j.query.algebra.GroupConcat op) {
+	static String groupConcatSeparator(org.eclipse.rdf4j.query.algebra.GroupConcat op) {
 		ValueExpr separator = op.getSeparator();
 		if (separator == null) {
 			return " ";
@@ -1188,8 +1190,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 
 	static AggKind aggKindOf(AggregateOperator op) {
 		if (op instanceof org.eclipse.rdf4j.query.algebra.AggregateFunctionCall) {
-			// CUSTOM only when a registry resolves the IRI; an unresolvable call stays an island, where the
-			// generic engine raises its "Unknown aggregate function" query error
+			// The generic group evaluator handles the per-group expression error for an unregistered IRI.
 			String iri = ((org.eclipse.rdf4j.query.algebra.AggregateFunctionCall) op).getIRI();
 			boolean resolvable = org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateFunctionRegistry
 					.getInstance()
