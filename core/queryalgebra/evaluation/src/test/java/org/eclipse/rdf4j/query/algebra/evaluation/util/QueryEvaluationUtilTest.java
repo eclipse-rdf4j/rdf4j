@@ -15,6 +15,7 @@ import static org.eclipse.rdf4j.model.util.Values.literal;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.EQ;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.LT;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.NE;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -39,6 +40,8 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.DateCast;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.DateTimeCast;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -120,6 +123,65 @@ public class QueryEvaluationUtilTest {
 
 		arg1unknown = f.createLiteral("foo", f.createIRI("http://example.com/datatype"));
 		arg2unknown = f.createLiteral("bar", f.createIRI("http://example.com/datatype"));
+	}
+
+	@Test
+	void calendarComparisonsValidateShapeTimezoneAndWhitespace() {
+		var padded = f.createLiteral(" \t2000-01-01T00:00:00Z\n", XSD.DATETIME);
+		var plain = f.createLiteral("2000-01-01T00:00:00Z", XSD.DATETIME);
+		var date = f.createLiteral("2000-01-01", XSD.DATE);
+		var wrongShape = f.createLiteral("2000-01-01T00:00:00", XSD.DATE);
+		var noZone = f.createLiteral("2000-01-01T00:00:00", XSD.DATETIMESTAMP);
+		var stamp = f.createLiteral("2001-01-01T00:00:00Z", XSD.DATETIMESTAMP);
+		assertAll(
+				() -> assertTrue(QueryEvaluationUtil.compare(padded, plain, EQ)),
+				() -> assertEquals(QueryEvaluationUtility.Result._true,
+						QueryEvaluationUtility.compareLiterals(plain, padded, EQ)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(date, wrongShape, EQ)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(noZone, stamp, LT)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(noZone, stamp, LT)),
+				() -> assertTrue(QueryEvaluationUtil.compare(noZone, noZone, EQ)),
+				() -> assertTrue(new ValueComparator().compare(padded, stamp) < 0));
+	}
+
+	@Test
+	void calendarLexicalIdentityCannotBypassSourceValidation() {
+		String lexical = "2000-01-01T00:00:00";
+		Literal dateTime = f.createLiteral(lexical, XSD.DATETIME);
+		Literal stamp = f.createLiteral(lexical, XSD.DATETIMESTAMP);
+		Literal copy = f.createLiteral(lexical, XSD.DATETIMESTAMP);
+		assertAll(
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(stamp, dateTime, EQ, false)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(dateTime, stamp, NE, false)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(stamp, dateTime, EQ, false)),
+				() -> assertTrue(QueryEvaluationUtil.compare(stamp, copy, EQ)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(stamp, stamp, CompareOp.LE)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(stamp, copy, CompareOp.LE)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(stamp, copy, CompareOp.LE)));
+	}
+
+	@Test
+	void calendarIdentityAndStringCastsValidateTheEntireValue() {
+		var date = new DateCast();
+		var dateTime = new DateTimeCast();
+		String huge = "12345678901234567890-02-03T04:05:06.12345678901234567890Z";
+		assertAll(
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> date.evaluate(f, f.createLiteral("2001-02-29", XSD.DATE))),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> dateTime.evaluate(f, f.createLiteral("2000-01-01", XSD.DATETIME))),
+				() -> assertEquals(f.createLiteral(huge, XSD.DATETIME), dateTime.evaluate(f, f.createLiteral(huge))),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> dateTime.evaluate(f, f.createLiteral("2000-01-01T12:00:00+14:01"))));
 	}
 
 	@Test

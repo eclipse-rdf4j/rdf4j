@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.util;
 
 import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
+import java.math.BigInteger;
 
 import javax.xml.datatype.DatatypeConstants;
 import javax.xml.datatype.XMLGregorianCalendar;
@@ -111,14 +112,11 @@ public class QueryEvaluationUtil {
 		if (l == null || r == null) {
 			return l == r; // null is equal to null, but not to anything else
 		}
-		if (l == r) {
-			if (l.isLiteral()) {
-				return doCompareLiteralsEQ((Literal) l, (Literal) r, strict);
-			}
-			return true;
-		}
 		if (l.isLiteral() && r.isLiteral()) {
-			return doCompareLiteralsEQ((Literal) l, (Literal) r, strict);
+			return compareLiteralOperands((Literal) l, (Literal) r, CompareOp.EQ, strict);
+		}
+		if (l == r) {
+			return true;
 		}
 		if (l.isTripleTerm() && r.isTripleTerm()) {
 			TripleTerm leftTerm = (TripleTerm) l;
@@ -140,14 +138,11 @@ public class QueryEvaluationUtil {
 		if (l == null || r == null) {
 			return l != r; // null is equal to null, but not to anything else
 		}
-		if (l == r) {
-			if (l.isLiteral()) {
-				return doCompareLiteralsNE((Literal) l, (Literal) r, strict);
-			}
-			return false;
-		}
 		if (l.isLiteral() && r.isLiteral()) {
-			return doCompareLiteralsNE((Literal) l, (Literal) r, strict);
+			return compareLiteralOperands((Literal) l, (Literal) r, CompareOp.NE, strict);
+		}
+		if (l == r) {
+			return false;
 		}
 		if (l.isTripleTerm() && r.isTripleTerm()) {
 			TripleTerm leftTerm = (TripleTerm) l;
@@ -166,17 +161,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareLT(Value l, Value r, boolean strict)
 			throws ValueExprEvaluationException {
-		if (l == r) {
-			if (l == null || !l.isLiteral()) {
-				throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
-			}
-			return false;
-		}
-		if (l != null && l.isLiteral() && r != null && r.isLiteral()) {
-			return doCompareLiteralsLT((Literal) l, (Literal) r, strict);
-		}
-
-		throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
+		return compareOrderedValues(l, r, CompareOp.LT, strict);
 	}
 
 	/* -------- LE -------- */
@@ -186,19 +171,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareLE(Value l, Value r, boolean strict)
 			throws ValueExprEvaluationException {
-		if (l == r) {
-			if (l == null || !l.isLiteral()) {
-				throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
-			}
-			QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(
-					(Literal) l, (Literal) r, CompareOp.LE);
-			return floating == null || floating.orElse(false);
-		}
-		if (l != null && l.isLiteral() && r != null && r.isLiteral()) {
-			return doCompareLiteralsLE((Literal) l, (Literal) r, strict);
-		}
-
-		throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
+		return compareOrderedValues(l, r, CompareOp.LE, strict);
 	}
 
 	/* -------- GT -------- */
@@ -208,17 +181,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareGT(Value l, Value r, boolean strict)
 			throws ValueExprEvaluationException {
-		if (l == r) {
-			if (l == null || !l.isLiteral()) {
-				throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
-			}
-			return false;
-		}
-		if (l != null && l.isLiteral() && r != null && r.isLiteral()) {
-			return doCompareLiteralsGT((Literal) l, (Literal) r, strict);
-		}
-
-		throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
+		return compareOrderedValues(l, r, CompareOp.GT, strict);
 	}
 
 	/* -------- GE -------- */
@@ -228,19 +191,21 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareGE(Value l, Value r, boolean strict)
 			throws ValueExprEvaluationException {
-		if (l == r) {
-			if (l == null || !l.isLiteral()) {
-				throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
-			}
-			QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(
-					(Literal) l, (Literal) r, CompareOp.GE);
-			return floating == null || floating.orElse(false);
-		}
-		if (l != null && l.isLiteral() && r != null && r.isLiteral()) {
-			return doCompareLiteralsGE((Literal) l, (Literal) r, strict);
-		}
+		return compareOrderedValues(l, r, CompareOp.GE, strict);
+	}
 
-		throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
+	private static boolean compareOrderedValues(Value l, Value r, CompareOp op, boolean strict) {
+		if (l == null || r == null || !l.isLiteral() || !r.isLiteral()) {
+			throw NOT_COMPATIBLE_AND_ORDERED_EXCEPTION;
+		}
+		Literal left = (Literal) l;
+		Literal right = (Literal) r;
+		// Calendar identity alone cannot establish an order for an ill-typed operand.
+		if (left == right && !(left.getCoreDatatype() instanceof CoreDatatype.XSD type && type.isCalendarDatatype())) {
+			QueryEvaluationUtility.Result numeric = QueryEvaluationUtility.compareNumericLiterals(left, right, op);
+			return numeric == null ? op == CompareOp.LE || op == CompareOp.GE : numericComparisonResult(numeric);
+		}
+		return compareLiteralOperands(left, right, op, strict);
 	}
 
 	/*
@@ -255,7 +220,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareLiteralsEQ(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		return doCompareLiteralsEQ(l, r, strict);
+		return compareLiteralOperands(l, r, CompareOp.EQ, strict);
 	}
 
 	/* -- NE -- */
@@ -265,7 +230,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareLiteralsNE(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		return doCompareLiteralsNE(l, r, strict);
+		return compareLiteralOperands(l, r, CompareOp.NE, strict);
 	}
 
 	/* -- LT -- */
@@ -275,7 +240,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareLiteralsLT(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		return doCompareLiteralsLT(l, r, strict);
+		return compareLiteralOperands(l, r, CompareOp.LT, strict);
 	}
 
 	/* -- LE -- */
@@ -285,7 +250,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareLiteralsLE(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		return doCompareLiteralsLE(l, r, strict);
+		return compareLiteralOperands(l, r, CompareOp.LE, strict);
 	}
 
 	/* -- GT -- */
@@ -295,7 +260,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareLiteralsGT(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		return doCompareLiteralsGT(l, r, strict);
+		return compareLiteralOperands(l, r, CompareOp.GT, strict);
 	}
 
 	/* -- GE -- */
@@ -305,7 +270,7 @@ public class QueryEvaluationUtil {
 
 	public static boolean compareLiteralsGE(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		return doCompareLiteralsGE(l, r, strict);
+		return compareLiteralOperands(l, r, CompareOp.GE, strict);
 	}
 
 	/*
@@ -353,22 +318,22 @@ public class QueryEvaluationUtil {
 	@Deprecated
 	public static boolean compareLiterals(Literal l, Literal r, CompareOp op, boolean strict)
 			throws ValueExprEvaluationException {
-		switch (op) {
-		case EQ:
-			return compareLiteralsEQ(l, r, strict);
-		case NE:
-			return compareLiteralsNE(l, r, strict);
-		case LT:
-			return compareLiteralsLT(l, r, strict);
-		case LE:
-			return compareLiteralsLE(l, r, strict);
-		case GT:
-			return compareLiteralsGT(l, r, strict);
-		case GE:
-			return compareLiteralsGE(l, r, strict);
-		default:
-			throw new IllegalArgumentException("Unknown operator: " + op);
+		return compareLiteralOperands(l, r, op, strict);
+	}
+
+	private static boolean compareLiteralOperands(Literal l, Literal r, CompareOp op, boolean strict) {
+		QueryEvaluationUtility.Result numeric = QueryEvaluationUtility.compareNumericLiterals(l, r, op);
+		if (numeric != null) {
+			return numericComparisonResult(numeric);
 		}
+		return switch (op) {
+		case EQ -> doCompareLiteralsEQ(l, r, strict);
+		case NE -> doCompareLiteralsNE(l, r, strict);
+		case LT -> doCompareLiteralsLT(l, r, strict);
+		case LE -> doCompareLiteralsLE(l, r, strict);
+		case GT -> doCompareLiteralsGT(l, r, strict);
+		case GE -> doCompareLiteralsGE(l, r, strict);
+		};
 	}
 
 	/* Still referenced by some external code */
@@ -397,13 +362,15 @@ public class QueryEvaluationUtil {
 	 * =====================================================================
 	 */
 
+	private static boolean numericComparisonResult(QueryEvaluationUtility.Result result) {
+		if (result == QueryEvaluationUtility.Result.incompatibleValueExpression) {
+			throw new ValueExprEvaluationException(new NumberFormatException("Invalid numeric comparison operand"));
+		}
+		return result.orElse(false);
+	}
+
 	private static boolean doCompareLiteralsEQ(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
-				CompareOp.EQ);
-		if (floating != null) {
-			return floating.orElse(false);
-		}
 		if (l == r) {
 			return true;
 		}
@@ -436,34 +403,15 @@ public class QueryEvaluationUtil {
 					if (common == CoreDatatype.XSD.STRING) {
 						return l.getLabel().equals(r.getLabel());
 					}
-					if (common == CoreDatatype.XSD.DOUBLE) {
-						return l.doubleValue() == r.doubleValue();
-					}
-					if (common == CoreDatatype.XSD.FLOAT) {
-						return l.floatValue() == r.floatValue();
-					}
 					if (common == CoreDatatype.XSD.BOOLEAN) {
 						return l.booleanValue() == r.booleanValue();
 					}
 
-					if (l.getLabel().equals(r.getLabel())) {
+					if (ld == rd && l.getLabel().equals(r.getLabel())) {
 						return true;
 					}
 
-					if (common == CoreDatatype.XSD.DECIMAL) {
-						return l.decimalValue().compareTo(r.decimalValue()) == 0;
-					}
-					if (common.isIntegerDatatype()) {
-						return compareIntegerLiterals(l, r) == 0;
-					}
-
 					if (common.isCalendarDatatype()) {
-						if (ld == rd) {
-							if (l.getLabel().equals(r.getLabel())) {
-								return true; // same label, same calendar value
-							}
-						}
-
 						int c = calendarValueForComparison(l).compare(calendarValueForComparison(r));
 						if (c == DatatypeConstants.INDETERMINATE &&
 								ld == CoreDatatype.XSD.DATETIME &&
@@ -473,12 +421,6 @@ public class QueryEvaluationUtil {
 						return _eq(c);
 					}
 					if (!strict && common.isDurationDatatype()) {
-						if (ld == rd) {
-							if (l.getLabel().equals(r.getLabel())) {
-								return true; // same label, same calendar value
-							}
-						}
-
 						int c = XMLDatatypeUtil.parseDuration(l.getLabel())
 								.compare(XMLDatatypeUtil.parseDuration(r.getLabel()));
 						if (c != DatatypeConstants.INDETERMINATE) {
@@ -487,7 +429,10 @@ public class QueryEvaluationUtil {
 					}
 
 				} catch (IllegalArgumentException iae) {
-					// lexical‑to‑value failed; fall through
+					if (common.isCalendarDatatype()) {
+						throw new ValueExprEvaluationException(iae);
+					}
+					// Other datatypes fall back to RDF term equality below.
 				}
 			}
 		}
@@ -529,7 +474,8 @@ public class QueryEvaluationUtil {
 				}
 			}
 
-			XMLGregorianCalendar value = literal.calendarValue();
+			XMLGregorianCalendar value = QueryEvaluationUtility.parseCalendarOperand(label,
+					datatype.asXSDDatatypeOrNull());
 			int slot = next;
 			next = (next + 1) & (CACHE_SIZE - 1);
 			literals[slot] = new WeakReference<>(literal);
@@ -547,15 +493,45 @@ public class QueryEvaluationUtil {
 		}
 	}
 
-	private static int compareIntegerLiterals(Literal left, Literal right) {
-		long leftLong = parseLongFast(left.getLabel());
-		if (leftLong != Long.MIN_VALUE) {
-			long rightLong = parseLongFast(right.getLabel());
-			if (rightLong != Long.MIN_VALUE) {
-				return Long.compare(leftLong, rightLong);
-			}
+	static int compareIntegerLiterals(Literal left, Literal right, CoreDatatype.XSD leftType,
+			CoreDatatype.XSD rightType) {
+		String leftLabel = left.getLabel();
+		String rightLabel = left == right ? leftLabel : right.getLabel();
+		String leftLexical = XMLDatatypeUtil.collapseWhiteSpace(leftLabel);
+		String rightLexical = left == right ? leftLexical : XMLDatatypeUtil.collapseWhiteSpace(rightLabel);
+		long leftLong = parseLongFast(leftLexical);
+		long rightLong = left == right ? leftLong : parseLongFast(rightLexical);
+		if (!validIntegerOperand(leftLong, leftLexical, leftType)
+				|| left != right && !validIntegerOperand(rightLong, rightLexical, rightType)) {
+			throw new NumberFormatException("Invalid integer comparison operand");
 		}
-		return left.integerValue().compareTo(right.integerValue());
+		if (leftLong != Long.MIN_VALUE && rightLong != Long.MIN_VALUE) {
+			return Long.compare(leftLong, rightLong);
+		}
+		BigInteger l = leftLexical == leftLabel ? left.integerValue() : new BigInteger(leftLexical);
+		BigInteger r = rightLexical == rightLabel ? right.integerValue() : new BigInteger(rightLexical);
+		return l.compareTo(r);
+	}
+
+	private static boolean validIntegerOperand(long value, String lexical, CoreDatatype.XSD type) {
+		if (value == Long.MIN_VALUE) {
+			// The sentinel may represent Long.MIN_VALUE, another wide integer or an invalid lexical form.
+			return QueryEvaluationUtility.isValidNumericLexical(lexical, type);
+		}
+		return switch (type) {
+		case INTEGER, LONG -> true;
+		case BYTE -> value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE;
+		case SHORT -> value >= Short.MIN_VALUE && value <= Short.MAX_VALUE;
+		case INT -> value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE;
+		case UNSIGNED_BYTE -> value >= 0 && value <= 0xffL;
+		case UNSIGNED_SHORT -> value >= 0 && value <= 0xffffL;
+		case UNSIGNED_INT -> value >= 0 && value <= 0xffff_ffffL;
+		case UNSIGNED_LONG, NON_NEGATIVE_INTEGER -> value >= 0;
+		case POSITIVE_INTEGER -> value > 0;
+		case NEGATIVE_INTEGER -> value < 0;
+		case NON_POSITIVE_INTEGER -> value <= 0;
+		default -> false;
+		};
 	}
 
 	private static long parseLongFast(String label) {
@@ -611,11 +587,6 @@ public class QueryEvaluationUtil {
 
 	private static boolean doCompareLiteralsNE(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
-				CompareOp.NE);
-		if (floating != null) {
-			return floating.orElse(false);
-		}
 		if (l.equals(r)) {
 			return false;
 		}
@@ -624,11 +595,6 @@ public class QueryEvaluationUtil {
 
 	private static boolean doCompareLiteralsLT(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
-				CompareOp.LT);
-		if (floating != null) {
-			return floating.orElse(false);
-		}
 		CoreDatatype.XSD ld = l.getCoreDatatype().asXSDDatatypeOrNull();
 		CoreDatatype.XSD rd = r.getCoreDatatype().asXSDDatatypeOrNull();
 		boolean lLang = Literals.isLanguageLiteral(l);
@@ -642,18 +608,6 @@ public class QueryEvaluationUtil {
 			CoreDatatype.XSD common = getCommonDatatype(strict, ld, rd);
 			if (common != null) {
 				try {
-					if (common == CoreDatatype.XSD.DOUBLE) {
-						return _lt(Double.compare(l.doubleValue(), r.doubleValue()));
-					}
-					if (common == CoreDatatype.XSD.FLOAT) {
-						return _lt(Float.compare(l.floatValue(), r.floatValue()));
-					}
-					if (common == CoreDatatype.XSD.DECIMAL) {
-						return _lt(l.decimalValue().compareTo(r.decimalValue()));
-					}
-					if (common.isIntegerDatatype()) {
-						return _lt(compareIntegerLiterals(l, r));
-					}
 					if (common == CoreDatatype.XSD.BOOLEAN) {
 						return _lt(Boolean.compare(l.booleanValue(), r.booleanValue()));
 					}
@@ -693,31 +647,16 @@ public class QueryEvaluationUtil {
 
 	private static boolean doCompareLiteralsLE(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
-				CompareOp.LE);
-		if (floating != null) {
-			return floating.orElse(false);
-		}
 		return doCompareLiteralsLT(l, r, strict) || doCompareLiteralsEQ(l, r, strict);
 	}
 
 	private static boolean doCompareLiteralsGT(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
-				CompareOp.GT);
-		if (floating != null) {
-			return floating.orElse(false);
-		}
 		return !doCompareLiteralsLE(l, r, strict);
 	}
 
 	private static boolean doCompareLiteralsGE(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
-				CompareOp.GE);
-		if (floating != null) {
-			return floating.orElse(false);
-		}
 		return !doCompareLiteralsLT(l, r, strict);
 	}
 
@@ -782,18 +721,6 @@ public class QueryEvaluationUtil {
 		if (ld != null && rd != null) {
 			if (ld == rd) {
 				return ld;
-			}
-			if (ld.isNumericDatatype() && rd.isNumericDatatype()) {
-				if (ld == CoreDatatype.XSD.DOUBLE || rd == CoreDatatype.XSD.DOUBLE) {
-					return CoreDatatype.XSD.DOUBLE;
-				}
-				if (ld == CoreDatatype.XSD.FLOAT || rd == CoreDatatype.XSD.FLOAT) {
-					return CoreDatatype.XSD.FLOAT;
-				}
-				if (ld == CoreDatatype.XSD.DECIMAL || rd == CoreDatatype.XSD.DECIMAL) {
-					return CoreDatatype.XSD.DECIMAL;
-				}
-				return CoreDatatype.XSD.INTEGER;
 			}
 			if (!strict && ld.isCalendarDatatype() && rd.isCalendarDatatype()) {
 				return CoreDatatype.XSD.DATETIME;

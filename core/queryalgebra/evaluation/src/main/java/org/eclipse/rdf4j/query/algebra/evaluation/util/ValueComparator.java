@@ -172,6 +172,22 @@ public class ValueComparator implements Comparator<Value> {
 			if (order != QueryEvaluationUtility.Order.notEqual && order.isValid()) {
 				return order.asInt();
 			}
+			// Mixing value order with a lexical fallback can create cycles (2 < 10 < "1a" < 2).
+			// Only inspect validity on the error path. Ill-typed terms sort after the valid group.
+			if (leftDatatype != null && rightDatatype != null && leftDatatype.isNumericDatatype()
+					&& rightDatatype.isNumericDatatype()) {
+				boolean leftValid = QueryEvaluationUtility.validatedNumericOperand(leftLit, leftDatatype) != null;
+				boolean rightValid = QueryEvaluationUtility.validatedNumericOperand(rightLit, rightDatatype) != null;
+				if (leftValid != rightValid) {
+					return leftValid ? -1 : 1;
+				}
+			} else if (leftDatatype == CoreDatatype.XSD.BOOLEAN && rightDatatype == CoreDatatype.XSD.BOOLEAN) {
+				boolean leftValid = XMLDatatypeUtil.isValidBoolean(leftLit.getLabel());
+				boolean rightValid = XMLDatatypeUtil.isValidBoolean(rightLit.getLabel());
+				if (leftValid != rightValid) {
+					return leftValid ? -1 : 1;
+				}
+			}
 		}
 
 		return comparePlainLiterals(leftLit, rightLit);
@@ -242,12 +258,8 @@ public class ValueComparator implements Comparator<Value> {
 		private static CalendarSortKey create(Literal literal, CoreDatatype.XSD datatype) {
 			String label = literal.getLabel();
 			Literal.BaseDirection baseDirection = literal.getBaseDirection();
-			if (!XMLDatatypeUtil.isValidValue(label, datatype)) {
-				return invalid(datatype, label, baseDirection);
-			}
-
 			try {
-				XMLGregorianCalendar localStart = XMLDatatypeUtil.parseCalendar(label);
+				XMLGregorianCalendar localStart = QueryEvaluationUtility.parseCalendarOperand(label, datatype);
 				int timezoneMinutes = localStart.getTimezone();
 				boolean timezoneDefined = timezoneMinutes != DatatypeConstants.FIELD_UNDEFINED;
 				Duration extent = canonicalizeLocalStart(localStart, datatype);
@@ -267,8 +279,7 @@ public class ValueComparator implements Comparator<Value> {
 				return new CalendarSortKey(datatype, true, lowerUtc, upperUtc, timezoneDefined, timezoneMinutes,
 						label, baseDirection);
 			} catch (IllegalArgumentException e) {
-				// A non-standard Literal implementation may disagree with XMLDatatypeUtil about parsing. Keep such a
-				// term in the same deterministic invalid block instead of mixing a parse failure into timeline order.
+				// Keep invalid terms in a deterministic block outside timeline order.
 				return invalid(datatype, label, baseDirection);
 			}
 		}

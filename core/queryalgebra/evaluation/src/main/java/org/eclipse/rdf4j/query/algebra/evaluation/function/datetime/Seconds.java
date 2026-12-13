@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
  * The SPARQL built-in {@link Function} SECONDS, as defined in
@@ -50,7 +51,8 @@ public class Seconds implements Function {
 
 			if (datatype != null && datatype.isCalendarDatatype()) {
 				try {
-					XMLGregorianCalendar calValue = literal.calendarValue();
+					XMLGregorianCalendar calValue = QueryEvaluationUtility.parseCalendarOperand(literal.getLabel(),
+							datatype);
 
 					int seconds = calValue.getSecond();
 					if (DatatypeConstants.FIELD_UNDEFINED != seconds) {

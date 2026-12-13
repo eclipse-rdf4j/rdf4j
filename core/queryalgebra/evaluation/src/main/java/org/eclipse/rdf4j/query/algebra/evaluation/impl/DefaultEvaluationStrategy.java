@@ -2301,7 +2301,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	private static boolean isNumeric(Value argValue) {
 		if (argValue instanceof Literal lit) {
 			CoreDatatype.XSD datatype = lit.getCoreDatatype().asXSDDatatypeOrNull();
-			return datatype != null && datatype.isNumericDatatype();
+			return datatype != null && datatype.isNumericDatatype()
+					&& QueryEvaluationUtility.validatedNumericOperand(lit, datatype) != null;
 		} else {
 			return false;
 		}

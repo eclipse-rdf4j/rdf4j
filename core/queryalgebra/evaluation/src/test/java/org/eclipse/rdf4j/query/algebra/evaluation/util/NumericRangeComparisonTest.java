@@ -25,6 +25,7 @@ import java.util.List;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.junit.jupiter.api.Test;
 
@@ -37,10 +38,10 @@ class NumericRangeComparisonTest {
 				"999999999999999999", "+999999999999999999", "-999999999999999999", "1000000000000000000",
 				"+1000000000000000000", "-1000000000000000000", "9223372036854775807", "-9223372036854775808",
 				"9223372036854775808", "-9223372036854775809", "123456789012345678901234567890",
-				"-123456789012345678901234567890", "\u0661\u0667", "+\u0967\u0968");
+				"-123456789012345678901234567890", "\t +0000000000000000001\n", " 9223372036854775808 ");
 		for (String left : labels) {
 			for (String right : labels) {
-				int expected = new BigInteger(left).compareTo(new BigInteger(right));
+				int expected = new BigInteger(left.strip()).compareTo(new BigInteger(right.strip()));
 				var l = FACTORY.createLiteral(left, CoreDatatype.XSD.INTEGER);
 				var r = FACTORY.createLiteral(right, CoreDatatype.XSD.INTEGER);
 				String pair = left + " / " + right;
@@ -69,11 +70,14 @@ class NumericRangeComparisonTest {
 	@Test
 	void malformedIntegerStillReachesTheOriginalErrorPath() {
 		var valid = FACTORY.createLiteral("1", CoreDatatype.XSD.INTEGER);
-		for (String label : List.of("+", "-", "--1", "", " 1", "1.0", "1_0", "\ud800")) {
+		for (String label : List.of("+", "-", "--1", "", "1 0", "1.0", "1_0", "\ud800", "\u0661\u0667",
+				"+\u0967\u0968")) {
 			var malformed = FACTORY.createLiteral(label, CoreDatatype.XSD.INTEGER);
 			var error = assertThrows(ValueExprEvaluationException.class,
 					() -> QueryEvaluationUtil.compareGE(malformed, valid));
 			assertInstanceOf(NumberFormatException.class, error.getCause());
+			assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+					QueryEvaluationUtility.compareLiterals(malformed, valid, CompareOp.GE));
 		}
 	}
 
@@ -83,15 +87,25 @@ class NumericRangeComparisonTest {
 		var right = new RecordingInteger("right", "18", 10, calls);
 		assertFalse(QueryEvaluationUtil.compareGE(new RecordingInteger("left", "17", 20, calls), right));
 		assertEquals(List.of("left label", "right label"), calls);
-		for (String label : List.of("-9223372036854775808", "9223372036854775808", "\u0661\u0667", "invalid")) {
+		for (String label : List.of("-9223372036854775808", "9223372036854775808")) {
 			calls.clear();
 			assertTrue(QueryEvaluationUtil.compareGE(new RecordingInteger("left", label, 20, calls), right));
-			assertEquals(List.of("left label", "left integer", "right integer"), calls);
+			assertEquals(List.of("left label", "right label", "left integer", "right integer"), calls);
 		}
 		calls.clear();
 		assertTrue(QueryEvaluationUtil.compareGE(new RecordingInteger("left", "17", 20, calls),
 				new RecordingInteger("right", "-9223372036854775808", 10, calls)));
 		assertEquals(List.of("left label", "right label", "left integer", "right integer"), calls);
+		for (String label : List.of("\u0661\u0667", "+\u0967\u0968", "invalid")) {
+			calls.clear();
+			var invalid = new RecordingInteger("left", label, 20, calls);
+			var error = assertThrows(ValueExprEvaluationException.class,
+					() -> QueryEvaluationUtil.compareGE(invalid, right));
+			assertInstanceOf(NumberFormatException.class, error.getCause());
+			assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+					QueryEvaluationUtility.compareLiterals(invalid, right, CompareOp.GE));
+			assertFalse(calls.stream().anyMatch(call -> call.endsWith("integer")));
+		}
 	}
 
 	private static final class RecordingInteger extends SimpleLiteral {

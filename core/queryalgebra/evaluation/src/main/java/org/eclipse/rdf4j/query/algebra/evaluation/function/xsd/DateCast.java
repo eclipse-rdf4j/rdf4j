@@ -12,17 +12,15 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.xsd;
 
 import static javax.xml.datatype.DatatypeConstants.FIELD_UNDEFINED;
-import static org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil.isValidDate;
 
-import javax.xml.datatype.DatatypeConstants;
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
  * A {@link org.eclipse.rdf4j.query.algebra.evaluation.function.Function} that tries to cast its argument to an
@@ -37,7 +35,7 @@ public class DateCast extends CastFunction {
 
 	@Override
 	protected boolean isValidForDatatype(String lexicalValue) {
-		return isValidDate(lexicalValue);
+		return isValidCalendar(lexicalValue, CoreDatatype.XSD.DATE);
 	}
 
 	@Override
@@ -48,13 +46,9 @@ public class DateCast extends CastFunction {
 			if (datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.XSD.DATETIME
 					|| datatype == CoreDatatype.XSD.DATETIMESTAMP) {
 				try {
-					XMLGregorianCalendar calendar = XMLDatatypeUtil
-							.parseCalendar(XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel()));
-					if (!DatatypeConstants.DATETIME.equals(calendar.getXMLSchemaType())
-							|| datatype == CoreDatatype.XSD.DATETIMESTAMP
-									&& calendar.getTimezone() == FIELD_UNDEFINED) {
-						throw typeError(literal, null);
-					}
+					XMLGregorianCalendar calendar = QueryEvaluationUtility.parseCalendarOperand(literal.getLabel(),
+							datatype == CoreDatatype.XSD.DATETIMESTAMP ? CoreDatatype.XSD.DATETIMESTAMP
+									: CoreDatatype.XSD.DATETIME);
 					calendar.setTime(FIELD_UNDEFINED, FIELD_UNDEFINED, FIELD_UNDEFINED);
 					return vf.createLiteral(formatConvertedCalendar(calendar), CoreDatatype.XSD.DATE);
 				} catch (IllegalArgumentException e) {

@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
  * The SPARQL built-in {@link Function} TZ, as defined in <a href="http://www.w3.org/TR/sparql11-query/#func-tz">SPARQL
@@ -48,15 +49,8 @@ public class Tz implements Function {
 			if (datatype != null && datatype.isCalendarDatatype()) {
 				String lexical = XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel());
 				try {
-					var calendar = XMLDatatypeUtil.parseCalendar(lexical);
-					boolean stamp = datatype == CoreDatatype.XSD.DATETIMESTAMP;
-					CoreDatatype.XSD calendarType = stamp ? CoreDatatype.XSD.DATETIME : datatype;
-					boolean hasTimezone = calendar.getTimezone() != DatatypeConstants.FIELD_UNDEFINED;
-					if (!calendarType.getIri().getLocalName().equals(calendar.getXMLSchemaType().getLocalPart())
-							|| stamp && !hasTimezone) {
-						throw new ValueExprEvaluationException("illegal calendar value: " + argValue);
-					}
-					if (!hasTimezone) {
+					var calendar = QueryEvaluationUtility.parseCalendarOperand(lexical, datatype);
+					if (calendar.getTimezone() == DatatypeConstants.FIELD_UNDEFINED) {
 						return valueFactory.createLiteral("");
 					}
 					// TZ returns the original timezone spelling, including the sign of a zero offset.

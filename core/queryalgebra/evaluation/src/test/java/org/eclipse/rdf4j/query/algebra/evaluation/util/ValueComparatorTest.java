@@ -57,6 +57,30 @@ public class ValueComparatorTest {
 	private final ValueComparator cmp = new ValueComparator();
 
 	@Test
+	void invalidNumericAndBooleanTermsDoNotCreateOrderingCycles() {
+		for (boolean strict : List.of(true, false)) {
+			cmp.setStrict(strict);
+			for (var terms : List.of(
+					List.of(vf.createLiteral("2", XSD.INTEGER), vf.createLiteral("10", XSD.INTEGER),
+							vf.createLiteral("1a", XSD.INTEGER), vf.createLiteral("128", XSD.BYTE)),
+					List.of(vf.createLiteral("false", XSD.BOOLEAN), vf.createLiteral("1", XSD.BOOLEAN),
+							vf.createLiteral("2", XSD.BOOLEAN), vf.createLiteral("f", XSD.BOOLEAN)))) {
+				for (Literal left : terms) {
+					for (Literal right : terms) {
+						int order = Integer.signum(cmp.compare(left, right));
+						assertEquals(-order, Integer.signum(cmp.compare(right, left)));
+						for (Literal third : terms) {
+							if (order <= 0 && cmp.compare(right, third) <= 0) {
+								assertTrue(cmp.compare(left, third) <= 0, () -> left + " <= " + right + " <= " + third);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@Test
 	public void testBothNull() {
 		assertTrue(cmp.compare(null, null) == 0);
 	}

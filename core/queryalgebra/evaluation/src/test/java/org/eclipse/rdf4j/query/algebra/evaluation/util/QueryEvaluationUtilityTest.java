@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.NE;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -115,6 +116,32 @@ public class QueryEvaluationUtilityTest {
 		assertNumericEbv(XSD.LONG, "-9223372036854775809", false);
 		assertNumericEbv(XSD.BYTE, "128", false);
 		assertNumericEbv(XSD.POSITIVE_INTEGER, "-1", false);
+		assertNumericEbv(XSD.DECIMAL, " \t+.10\n", true);
+		assertNumericEbv(XSD.DECIMAL, " \t-0.00\n", false);
+		assertNumericEbv(XSD.DECIMAL, "+.", false);
+		assertNumericEbv(XSD.INTEGER, "\t+001\n", true);
+		assertNumericEbv(XSD.INTEGER, "١", false);
+		assertNumericEbv(XSD.FLOAT, " \t-INF\n", true);
+		assertNumericEbv(XSD.DOUBLE, " \t-0.0E10\n", false);
+	}
+
+	@Test
+	void booleanEffectiveBooleanValueUsesItsCollapsedLexicalForm() {
+		assertNumericEbv(XSD.BOOLEAN, " \t true\n", true);
+		assertNumericEbv(XSD.BOOLEAN, "1", true);
+		assertNumericEbv(XSD.BOOLEAN, "\t0 ", false);
+		assertNumericEbv(XSD.BOOLEAN, "false", false);
+		assertInvalidEbv(XSD.BOOLEAN, "TRUE");
+		assertInvalidEbv(XSD.BOOLEAN, "2");
+	}
+
+	private void assertInvalidEbv(IRI type, String label) {
+		Literal input = f.createLiteral(label, type);
+		assertAll(input.toString(),
+				() -> assertSame(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.getEffectiveBooleanValue(input)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.getEffectiveBooleanValue(input)));
 	}
 
 	private void assertNumericEbv(IRI type, String label, boolean expected) {
@@ -201,7 +228,8 @@ public class QueryEvaluationUtilityTest {
 
 	@Test
 	void numericComparisonsValidateTheSourceBeforePromoting() {
-		for (Literal invalid : List.of(f.createLiteral("128", XSD.BYTE), f.createLiteral("256", XSD.UNSIGNED_BYTE),
+		for (Literal invalid : List.of(f.createLiteral("128", XSD.BYTE),
+				f.createLiteral(128L, CoreDatatype.XSD.BYTE), f.createLiteral("256", XSD.UNSIGNED_BYTE),
 				f.createLiteral("0", XSD.POSITIVE_INTEGER), f.createLiteral("-1", XSD.UNSIGNED_LONG),
 				f.createLiteral("١", XSD.INTEGER), f.createLiteral("1E1", XSD.DECIMAL),
 				f.createLiteral("0x1p0", XSD.FLOAT), f.createLiteral("Infinity", XSD.DOUBLE),
@@ -243,6 +271,18 @@ public class QueryEvaluationUtilityTest {
 				assertEquals(expected, QueryEvaluationUtil.compare(left, right, operator));
 				assertEquals(expected, QueryEvaluationUtil.compareLiterals(right, left, operator));
 			}
+		}
+	}
+
+	@Test
+	void numericOperandValidationRequiresAsciiDigitsInDecimalMantissas() {
+		for (String lexical : List.of(".", "+.", "-.", ".١", "0.1e1")) {
+			Literal invalid = f.createLiteral(lexical, XSD.DECIMAL);
+			assertNull(QueryEvaluationUtility.validatedNumericOperand(invalid, CoreDatatype.XSD.DECIMAL), lexical);
+		}
+		for (String lexical : List.of(".1", "0.", "-0", "+.5", "5", "5.0")) {
+			Literal valid = f.createLiteral(lexical, XSD.DECIMAL);
+			assertSame(valid, QueryEvaluationUtility.validatedNumericOperand(valid, CoreDatatype.XSD.DECIMAL), lexical);
 		}
 	}
 

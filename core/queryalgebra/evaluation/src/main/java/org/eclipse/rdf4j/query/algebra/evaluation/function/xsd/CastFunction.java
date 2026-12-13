@@ -65,6 +65,9 @@ public abstract class CastFunction implements Function {
 					}
 				}
 				if (datatype == target) {
+					if (target.isCalendarDatatype() && !isValidForDatatype(literal.getLabel())) {
+						throw typeError(literal, null);
+					}
 					return literal;
 				}
 			}
@@ -113,6 +116,15 @@ public abstract class CastFunction implements Function {
 	 * @return true if the lexical value is valid for the datatype, false otherwise.
 	 */
 	protected abstract boolean isValidForDatatype(String lexicalValue);
+
+	static boolean isValidCalendar(String lexicalValue, CoreDatatype.XSD type) {
+		try {
+			QueryEvaluationUtility.parseCalendarOperand(lexicalValue, type);
+			return true;
+		} catch (IllegalArgumentException invalidCalendar) {
+			return false;
+		}
+	}
 
 	static boolean isFloatingPointLexical(String lexicalValue) {
 		return QueryEvaluationUtility.isFloatingPointLexical(lexicalValue);
