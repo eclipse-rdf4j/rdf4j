@@ -378,11 +378,20 @@ final class LmdbNativeFunctionLibrary {
 					return null;
 				}
 				long second = (bits >>> 33) & 0x3F;
-				int precision = Dates.fractionalSecondPrecision(bits);
-				BigDecimal seconds = precision < 0 ? BigDecimal.valueOf(second)
-						: BigDecimal.valueOf(second * 1000 + Dates.fractionalSecondMillis(bits), 3)
-								.setScale(precision);
-				return LmdbNativeValueCodec.DecodedValue.decimal(seconds, CoreDatatype.XSD.DECIMAL);
+				int millis = Dates.fractionalSecondMillis(bits);
+				long coefficient = second;
+				int scale = 0;
+				if (millis >= 0) {
+					// Match SECONDS on a decimal fraction, retaining at least one place for an explicit zero.
+					coefficient = second * 1000 + millis;
+					scale = 3;
+					while (scale > 1 && coefficient % 10 == 0) {
+						coefficient /= 10;
+						scale--;
+					}
+				}
+				return LmdbNativeValueCodec.DecodedValue.decimal(BigDecimal.valueOf(coefficient, scale),
+						CoreDatatype.XSD.DECIMAL);
 			}
 			case TIMEZONE: {
 				int tzBits = (int) ((bits >>> 49) & 0x7F);

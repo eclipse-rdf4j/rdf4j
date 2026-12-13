@@ -527,18 +527,19 @@ class LmdbNativeIrAggregateParityMatrixTest {
 					vf.createLiteral("2026-01-02T03:04:59.00Z", XSD.DATETIME),
 					vf.createLiteral("2026-01-02T03:04:59.000Z", XSD.DATETIME),
 					vf.createLiteral("2026-01-02T03:04:59.120Z", XSD.DATETIMESTAMP),
+					vf.createLiteral("2026-01-02T03:04:59.001Z", XSD.DATETIME),
 					vf.createLiteral("2026-01-02T03:04:59.123456789123456789Z", XSD.DATETIME),
 					vf.createLiteral("2026-01-02", XSD.DATE)));
 			assertDatatypeCounts(connection, "seconds precision", """
 					SELECT (COUNT(SECONDS(?v)) AS ?defined)
 					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59"^^xsd:decimal))) AS ?whole)
-					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.00"^^xsd:decimal))) AS ?twoDigits)
-					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.000"^^xsd:decimal))) AS ?zeroMillis)
-					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.120"^^xsd:decimal))) AS ?millis)
+					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.0"^^xsd:decimal))) AS ?zeroMillis)
+					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.12"^^xsd:decimal))) AS ?twoDigits)
+					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.001"^^xsd:decimal))) AS ?millis)
 					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.123456789123456789"^^xsd:decimal))) AS ?precise)
 					WHERE { ?s ex:fractionalSeconds ?v }
-					""", List.of("defined", "whole", "twoDigits", "zeroMillis", "millis", "precise"),
-					160, 32, 32, 32, 32, 32);
+					""", List.of("defined", "whole", "zeroMillis", "twoDigits", "millis", "precise"),
+					192, 32, 64, 32, 32, 32);
 		}
 	}
 

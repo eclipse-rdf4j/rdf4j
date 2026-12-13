@@ -38,6 +38,14 @@ class SecondsTest {
 	}
 
 	@Test
+	void preservesEstablishedFractionLabelsWithoutLosingSignificantDigits() {
+		assertSeconds("2000-01-01T12:00:00.000Z", XSD.DATETIME, "0.0");
+		assertSeconds("2000-01-01T12:00:10.00Z", XSD.DATETIMESTAMP, "10.0");
+		assertSeconds("12:00:59.120", XSD.TIME, "59.12");
+		assertSeconds("12:00:59.00000000000000000100", XSD.TIME, "59.000000000000000001");
+	}
+
+	@Test
 	void acceptsWholeSecondsAndRejectsDatesWithoutSeconds() {
 		assertSeconds("2000-01-01T12:00:07", XSD.DATETIME, "7");
 		assertSeconds("00:00:00", XSD.TIME, "0");
