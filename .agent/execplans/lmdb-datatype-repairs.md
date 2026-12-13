@@ -27,10 +27,12 @@ Correct shared datatype errors in RDF4J and keep packed LMDB values typed throug
 - [x] (2026-12-13 21:22Z) Review changes and publish focused commits.
 
 - [x] (2026-12-13 21:41Z) Reproduce remaining lexical conversions and lookups.
-- [ ] [in_progress] Validate stored numeric lexicals without decoding.
+- [x] (2026-12-13 21:44Z) Validate stored numeric lexicals without decoding.
 - [x] (2026-12-13 21:42Z) Preserve packed calendars and unsigned operands.
 - [ ] Accumulate packed numeric subtotals without literals.
-- [ ] Avoid textual conversion during casts and rebinding.
+- [x] (2026-12-13 21:47Z) Avoid textual conversion during casts and rebinding.
+- [ ] [in_progress] Read exact arithmetic operands from dictionary bytes.
+- [ ] Compare packed calendar fields without reparsing.
 - [ ] Verify kernel parity and review measurements.
 
 ## Surprises & Discoveries
@@ -75,6 +77,10 @@ The direct cast range check and malformed-operand tests pass. A second review id
 - 2026-12-13, Codex. Per user direction bump the current version to 8. Reject 7 through the existing version check. Leave the marker and bulk protocols alone. Keep format 2 readable and writable. Use the existing distinction between inline IDs and dictionary IDs, without consuming another bit.
 
 ## Outcomes & Retrospective
+
+At 214601 the eight selected core classes passed 125 tests including the allocation controls. The previous evaluator JAR reproduced an obsolete expectation of a thrown SUM error, corrected to require unbound SUM and AVG while COUNT succeeds. At 214704 both typed rebinding and validated cast tests passed. A review of dictionary-only arithmetic identified another opportunity to avoid creating a label for exact numbers.
+
+At 214421 the raw and overlay numeric validity selector passed with one callback and zero codec decodes for each of 18 stored terms, under positive and negated filters on both representations. At 214505 both newly added LmdbNativeExactArithmeticTest cases for typed rebinding and validated source casts failed. Both packing entry points asked for a label and the cast delegated even for a valid source integer.
 
 LmdbNativeExactArithmeticTest#packedCalendarsDeferFormattingUntilLexicalAccess+numericSlotsAvoidDecodingInlineExactTerms failed twice in the 214114 report and passed both assertions at 214205. Packed dates retain their bits until lexical access and adding one to the largest unsignedLong produces 18446744073709551616 with zero full term decodes. LmdbNativeValueOverlayTest#storedNumericTestsReadLexicalBytes failed at 214033 due to a full codec decode.
 

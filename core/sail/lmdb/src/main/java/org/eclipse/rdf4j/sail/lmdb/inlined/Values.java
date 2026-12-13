@@ -54,7 +54,10 @@ import static org.eclipse.rdf4j.sail.lmdb.inlined.Integers.unpackUnsignedShort;
 import static org.eclipse.rdf4j.sail.lmdb.inlined.Strings.packString;
 import static org.eclipse.rdf4j.sail.lmdb.inlined.Strings.unpackString;
 
+import java.math.BigDecimal;
+
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
@@ -125,6 +128,60 @@ public class Values {
 			signedInteger(id, orderedNumericIds) <= 0 ? id : 0L;
 		default -> id;
 		};
+	}
+
+	/**
+	 * Encode a validated, canonical numeric result from the native evaluator. Supplying either an exact or an IEEE
+	 * value avoids constructing a literal just to extract the same number. Return zero for dictionary values. The
+	 * caller validates derived integer facets and excludes source terms with an original lexical spelling.
+	 */
+	@InternalUseOnly
+	public static long packCanonicalNumber(XSD type, BigDecimal exact, Double binary, boolean ordered) {
+		if (type == XSD.FLOAT) {
+			return packFloat(Float.intBitsToFloat(Float.floatToIntBits(binary.floatValue())));
+		}
+		if (type == XSD.DOUBLE) {
+			// The double encoder cannot preserve the sign of negative zero. Like parsing "NaN", always
+			// encode the canonical NaN payload, including for an arithmetic result carrying a different payload.
+			long bits = Double.doubleToLongBits(binary);
+			return bits == Long.MIN_VALUE ? 0L : packDouble(Double.longBitsToDouble(bits));
+		}
+		if (type == XSD.DECIMAL) {
+			return packDecimal(exact);
+		}
+		if (exact.precision() > 20) {
+			return 0L;
+		}
+		// unsignedLong deliberately encodes the high end of its range as negative two's-complement bits.
+		if (type != XSD.UNSIGNED_LONG && exact.precision() > 17) {
+			return 0L;
+		}
+		long number = exact.longValue();
+		if (number < Integers.MIN_INTEGER || number > Integers.MAX_INTEGER) {
+			return 0L;
+		}
+		int tag = switch (type) {
+		case INTEGER -> ordered ? ValueIds.T_ORD_INTEGER : ValueIds.T_INTEGER;
+		case LONG -> ordered ? ValueIds.T_ORD_LONG : ValueIds.T_LONG;
+		case INT -> ordered ? ValueIds.T_ORD_INT : ValueIds.T_INT;
+		case SHORT -> ordered ? ValueIds.T_ORD_SHORT : ValueIds.T_SHORT;
+		case BYTE -> ordered ? ValueIds.T_ORD_BYTE : ValueIds.T_BYTE;
+		case POSITIVE_INTEGER -> ordered ? ValueIds.T_ORD_POSITIVE_INTEGER : ValueIds.T_POSITIVE_INTEGER;
+		case NEGATIVE_INTEGER -> ordered ? ValueIds.T_ORD_NEGATIVE_INTEGER : ValueIds.T_NEGATIVE_INTEGER;
+		case NON_NEGATIVE_INTEGER -> ordered ? ValueIds.T_ORD_NON_NEGATIVE_INTEGER : ValueIds.T_NON_NEGATIVE_INTEGER;
+		case NON_POSITIVE_INTEGER -> ordered ? ValueIds.T_ORD_NON_POSITIVE_INTEGER : ValueIds.T_NON_POSITIVE_INTEGER;
+		case UNSIGNED_LONG -> ValueIds.T_UNSIGNEDLONG;
+		case UNSIGNED_INT -> ValueIds.T_UNSIGNEDINT;
+		case UNSIGNED_SHORT -> ValueIds.T_UNSIGNEDSHORT;
+		case UNSIGNED_BYTE -> ValueIds.T_UNSIGNEDBYTE;
+		default -> throw new IllegalArgumentException("Not an integer datatype: " + type);
+		};
+		if (tag == ValueIds.T_BYTE || tag == ValueIds.T_UNSIGNEDBYTE) {
+			return ValueIds.createId(tag, number & 0xffL);
+		}
+		return ValueIds.createId(tag, ordered && ValueIds.isOrderedInteger(ValueIds.createId(tag, 0L))
+				? Integers.encodeBiased(number)
+				: Integers.encodeZigZag(number));
 	}
 
 	private static long signedInteger(long id, boolean ordered) {

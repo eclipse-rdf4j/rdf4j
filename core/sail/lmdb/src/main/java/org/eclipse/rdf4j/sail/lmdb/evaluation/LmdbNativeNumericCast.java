@@ -15,6 +15,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.DecodedValue;
 
 /** Casts over validated binary inputs and canonical computed results. A null result requests the registered cast. */
@@ -26,19 +27,28 @@ final class LmdbNativeNumericCast {
 		if (input.error()) {
 			return DecodedValue.ERROR;
 		}
-		if (input == DecodedValue.bool(true) || input == DecodedValue.bool(false)) {
+		if (input.coreDatatype() == XSD.BOOLEAN) {
+			int bit = input == DecodedValue.bool(true) ? 1
+					: input == DecodedValue.bool(false) ? 0
+							: switch (XMLDatatypeUtil.collapseWhiteSpace(input.label())) {
+							case "true", "1" -> 1;
+							case "false", "0" -> 0;
+							default -> -1;
+							};
+			if (bit < 0) {
+				return DecodedValue.ERROR;
+			}
 			if (target == XSD.BOOLEAN) {
 				return input;
 			}
-			long bit = input == DecodedValue.bool(true) ? 1 : 0;
 			return switch (target) {
 			case FLOAT, DOUBLE -> DecodedValue.floating(bit, target);
 			case DECIMAL -> DecodedValue.decimal(BigDecimal.valueOf(bit).setScale(1), target);
 			default -> integer(BigDecimal.valueOf(bit), target);
 			};
 		}
-		// A lexical source might be ill-typed or carry leading zeros that survive an integer cast.
-		if (!input.numeric() || input.originalLabel() != null) {
+		// The decoder only supplies numeric fields for operands that passed lexical and range validation.
+		if (!input.numeric()) {
 			return null;
 		}
 		XSD source = input.coreDatatype().asXSDDatatypeOrNull();
@@ -50,6 +60,14 @@ final class LmdbNativeNumericCast {
 		}
 		Double binary = input.floatingValue();
 		BigDecimal exact = input.decimalValue();
+		if (source.isIntegerDatatype() && target.isIntegerDatatype() && input.originalLabel() != null) {
+			if (!fitsInteger(exact, target)) {
+				return DecodedValue.ERROR;
+			}
+			// IntegerCastFunction preserves a compatible spelling, including leading zeroes and an optional plus.
+			String lexical = XMLDatatypeUtil.collapseWhiteSpace(input.originalLabel());
+			return DecodedValue.decimal(XMLDatatypeUtil.isValidValue(lexical, target) ? lexical : null, exact, target);
+		}
 		return switch (target) {
 		case BOOLEAN -> DecodedValue.bool(binary != null ? binary != 0 && !binary.isNaN() : exact.signum() != 0);
 		case DOUBLE -> DecodedValue.floating(binary != null ? binary : exact.doubleValue(), target);

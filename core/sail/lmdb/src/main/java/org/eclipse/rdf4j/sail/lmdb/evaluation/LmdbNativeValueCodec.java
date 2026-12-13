@@ -301,6 +301,10 @@ final class LmdbNativeValueCodec {
 		return valueStore == null || valueStore.inlinesLiterals();
 	}
 
+	boolean supportsModernCalendars() {
+		return valueStore != null && valueStore.getFormat() != null && !valueStore.getFormat().isLegacy();
+	}
+
 	static long packInline(DecodedValue value, LmdbStoreFormat format) {
 		if (value.error() || !value.literal() || value.language().isPresent()) {
 			return NativeLmdbQuerySource.UNKNOWN_ID;
@@ -309,7 +313,45 @@ final class LmdbNativeValueCodec {
 		if (datatype == null || datatype == CoreDatatype.NONE) {
 			return NativeLmdbQuerySource.UNKNOWN_ID;
 		}
+		if (!format.inlinesLiterals()) {
+			return NativeLmdbQuerySource.UNKNOWN_ID;
+		}
+		if (!format.isLegacy()) {
+			long typed = packTyped(value, format.usesOrderedNumericIds(), format.usesZeroFractionDateTimeIds());
+			if (typed != 0L) {
+				return typed;
+			}
+		}
 		return format.tryInline(TERM_FACTORY.createLiteral(value.label(), datatype));
+	}
+
+	/** Zero requests the lexical round-trip check. UNKNOWN_ID is a proven dictionary-only result. */
+	private static long packTyped(DecodedValue value, boolean ordered, boolean zeroFractions) {
+		if (value == DecodedValue.TRUE || value == DecodedValue.FALSE) {
+			return ValueIds.createId(ValueIds.T_BOOLEAN, value == DecodedValue.TRUE ? 1L : 0L);
+		}
+		long calendar = value.packedCalendarId();
+		if (calendar != 0L) {
+			if (value.calendarHasNegativeZeroOffset()) {
+				return NativeLmdbQuerySource.UNKNOWN_ID;
+			}
+			return zeroFractions ? calendar : 0L;
+		}
+		if (!value.numeric() || value.originalLabel() != null) {
+			return 0L;
+		}
+		CoreDatatype.XSD type = value.coreDatatype().asXSDDatatypeOrNull();
+		BigDecimal exact = value.decimalValue();
+		if (exact != null) {
+			if (exact.scale() < 0 || type.isIntegerDatatype() && exact.scale() != 0) {
+				return 0L;
+			}
+			if (type.isIntegerDatatype() && !LmdbNativeNumericCast.fitsInteger(exact, type)) {
+				return NativeLmdbQuerySource.UNKNOWN_ID;
+			}
+		}
+		long packed = Values.packCanonicalNumber(type, exact, value.floatingValue(), ordered);
+		return packed == 0L ? NativeLmdbQuerySource.UNKNOWN_ID : packed;
 	}
 
 	static long packInline(DecodedValue value, boolean orderedNumericIds) {
@@ -329,6 +371,10 @@ final class LmdbNativeValueCodec {
 		if (coreDatatype == null || coreDatatype == CoreDatatype.NONE) {
 			// non-core datatypes are never inlined by the store
 			return NativeLmdbQuerySource.UNKNOWN_ID;
+		}
+		long typed = packTyped(value, orderedNumericIds, zeroFractionDateTimeIds);
+		if (typed != 0L) {
+			return typed;
 		}
 		try {
 			// delegate to the store's own inline encoder so minted ids are id-equal to store ids under every

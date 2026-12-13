@@ -13,6 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
@@ -210,6 +213,58 @@ class LmdbNativeExactArithmeticTest {
 		var row = new CountingRow(Values.packLiteral(VF.createLiteral(-128.99d)));
 		assertThat(nested.evaluator.eval(row).originalLabel()).isNull();
 		assertThat(nested.evaluator.eval(row).label()).isEqualTo("-128");
+	}
+
+	@Test
+	void computedTermsRebindWithoutFormattingOrParsing() {
+		var codec = new LmdbNativeValueCodec(null, 0);
+		for (boolean ordered : List.of(false, true)) {
+			var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true)
+					.setOrderedNumericIds(ordered));
+			for (var term : List.of(VF.createLiteral("-128", XSD.BYTE), VF.createLiteral("32767", XSD.INT),
+					VF.createLiteral("0", XSD.NON_NEGATIVE_INTEGER), VF.createLiteral("-1", XSD.NEGATIVE_INTEGER),
+					VF.createLiteral("18446744073709551615", XSD.UNSIGNED_LONG), VF.createLiteral(9234567890123456L),
+					VF.createLiteral("-12.340", XSD.DECIMAL), VF.createLiteral(Float.MIN_VALUE), VF.createLiteral(1.5d),
+					VF.createLiteral(Float.NaN), VF.createLiteral(Double.NEGATIVE_INFINITY), VF.createLiteral(-0.0f),
+					VF.createLiteral("2024-02-29T12:34:56.00Z", XSD.DATETIME))) {
+				long id = format.tryInline(term);
+				assertThat(id).as("%s", term).isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+				var input = spy(codec.decode(id));
+				assertThat(LmdbNativeValueCodec.packInline(input, format)).as("%s", term).isEqualTo(id);
+				assertThat(LmdbNativeValueCodec.packInline(input, ordered)).isEqualTo(id);
+				verify(input, never()).label();
+			}
+			for (var input : List.of(
+					LmdbNativeValueCodec.DecodedValue.floating(-0.0, CoreDatatype.XSD.DOUBLE),
+					LmdbNativeValueCodec.DecodedValue.floating(Double.MAX_VALUE, CoreDatatype.XSD.DOUBLE),
+					LmdbNativeValueCodec.DecodedValue.decimal(new BigDecimal("123456789012345678901"),
+							CoreDatatype.XSD.INTEGER),
+					LmdbNativeValueCodec.DecodedValue.decimal(BigDecimal.valueOf(256), CoreDatatype.XSD.UNSIGNED_BYTE),
+					LmdbNativeValueCodec.fromValue(VF.createLiteral("007", XSD.INTEGER)),
+					LmdbNativeValueCodec.fromValue(VF.createLiteral("1", XSD.BOOLEAN)))) {
+				assertThat(LmdbNativeValueCodec.packInline(input, format)).isEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+			}
+		}
+	}
+
+	@Test
+	void castsReuseValidatedLexicalOperands() {
+		for (var pair : List.of(
+				List.of(VF.createLiteral("  +0007 ", XSD.INTEGER), VF.createLiteral("+0007", XSD.LONG)),
+				List.of(VF.createLiteral("  +0007 ", XSD.INTEGER), VF.createLiteral("  +0007 ", XSD.INTEGER)),
+				List.of(VF.createLiteral("0007", XSD.INTEGER), VF.createLiteral("7", XSD.DECIMAL)),
+				List.of(VF.createLiteral("0.1000000000000000001", XSD.DECIMAL), VF.createLiteral(0.1d)),
+				List.of(VF.createLiteral("-0.0", XSD.DECIMAL), VF.createLiteral(0.0f)),
+				List.of(VF.createLiteral("1", XSD.BOOLEAN), VF.createLiteral(1L)),
+				List.of(VF.createLiteral("0", XSD.BOOLEAN), VF.createLiteral("0", XSD.BOOLEAN)),
+				List.of(VF.createLiteral("1.5e1", XSD.DOUBLE), VF.createLiteral((byte) 15)),
+				List.of(VF.createLiteral("NaN", XSD.FLOAT), VF.createLiteral(false)))) {
+			var input = LmdbNativeValueCodec.fromValue(pair.getFirst());
+			var expected = pair.getLast();
+			var actual = LmdbNativeNumericCast.convert(input, expected.getCoreDatatype().asXSDDatatypeOrNull());
+			assertThat(actual).as("direct cast for %s", pair).isNotNull();
+			assertThat(LmdbNativeValueCodec.toValue(actual)).isEqualTo(expected);
+		}
 	}
 
 	@Test
