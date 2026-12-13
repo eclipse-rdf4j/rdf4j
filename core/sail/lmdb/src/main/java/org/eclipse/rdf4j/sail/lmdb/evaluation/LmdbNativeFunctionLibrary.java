@@ -18,7 +18,6 @@ import java.util.Map;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
@@ -320,7 +319,7 @@ final class LmdbNativeFunctionLibrary {
 				values[i] = value;
 			}
 			try {
-				Value result = function.evaluate(SimpleValueFactory.getInstance(), values);
+				Value result = function.evaluate(LmdbNativeValueCodec.TERM_FACTORY, values);
 				return result == null ? LmdbNativeValueCodec.DecodedValue.ERROR
 						: LmdbNativeValueCodec.fromValue(result);
 			} catch (ValueExprEvaluationException e) {

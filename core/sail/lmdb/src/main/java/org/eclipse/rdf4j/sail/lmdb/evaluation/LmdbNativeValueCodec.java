@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
@@ -66,6 +67,18 @@ final class LmdbNativeValueCodec {
 	// Diagnostic deltas are observed after the workers finish. Stripe their updates so independent readers
 	// do not contend on a single cache line for every payload.
 	static final LongAccumulator ZERO_COPY_READS = new LongAccumulator(Long::sum, 0L);
+
+	// ValueStore preserves lexical Boolean labels. Keep that contract during delegation, reconstruction and
+	// the inline round-trip check, even though the default CoreDatatype overload canonicalizes "0" and "1".
+	static final ValueFactory TERM_FACTORY = new SimpleValueFactory() {
+		@Override
+		public Literal createLiteral(String label, CoreDatatype datatype) {
+			if (datatype == CoreDatatype.XSD.BOOLEAN && ("0".equals(label) || "1".equals(label))) {
+				return createLiteral(label, datatype.getIri(), datatype);
+			}
+			return super.createLiteral(label, datatype);
+		}
+	};
 
 	private final ValueStore valueStore;
 	/**
@@ -212,7 +225,7 @@ final class LmdbNativeValueCodec {
 		if (decoded.termValue != null) {
 			return decoded.termValue;
 		}
-		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		ValueFactory vf = TERM_FACTORY;
 		if (decoded.iri()) {
 			return vf.createIRI(decoded.label());
 		}
@@ -291,7 +304,7 @@ final class LmdbNativeValueCodec {
 		if (datatype == null || datatype == CoreDatatype.NONE) {
 			return NativeLmdbQuerySource.UNKNOWN_ID;
 		}
-		return format.tryInline(SimpleValueFactory.getInstance().createLiteral(value.label(), datatype));
+		return format.tryInline(TERM_FACTORY.createLiteral(value.label(), datatype));
 	}
 
 	static long packInline(DecodedValue value, boolean orderedNumericIds) {

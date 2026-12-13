@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -486,6 +487,59 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		assertNativeParity(prefix + "SELECT ?v (xsd:decimal(?v) AS ?decimal) (ABS(?v) AS ?magnitude) "
 				+ "(xsd:long(?v) AS ?bounded) (COALESCE(xsd:long(?v), ?v) AS ?recovered) "
 				+ "WHERE { ?s ex:wide ?v }", expected);
+	}
+
+	@Test
+	void booleanIdentityCastsRetainNumericSpellings() {
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (String label : List.of("0", "1", "false", "true")) {
+				Literal term = VALUE_FACTORY.createLiteral(label, XSD.BOOLEAN);
+				addNumericValue(conn, VALUE_FACTORY, "bool", "bool" + label, term);
+				MapBindingSet row = new MapBindingSet();
+				row.addBinding("v", term);
+				row.addBinding("cast", term);
+				row.addBinding("text", VALUE_FACTORY.createLiteral(label));
+				expected.add(row);
+			}
+		}
+		assertNativeParity("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
+				+ "SELECT ?v (xsd:boolean(?v) AS ?cast) (STR(xsd:boolean(?v)) AS ?text) "
+				+ "WHERE { ?s ex:bool ?v }", expected);
+	}
+
+	@Test
+	void inlinePackingRequiresTheOriginalBooleanSpelling() {
+		LmdbStoreFormat format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		for (String label : List.of("0", "1", "false", "true")) {
+			Literal term = VALUE_FACTORY.createLiteral(label, XSD.BOOLEAN);
+			long packed = LmdbNativeValueCodec.packInline(LmdbNativeValueCodec.fromValue(term), format);
+			if (label.equals("0") || label.equals("1")) {
+				assertThat(packed).isEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+			} else {
+				assertThat(packed).isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+				assertThat(format.unpackLiteral(packed, VALUE_FACTORY)).isEqualTo(term);
+			}
+		}
+	}
+
+	@Test
+	void booleanStringCastsKeepValidSpellingsAndRejectInvalidOnes() {
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (String label : List.of("0", " 1 ", "false", "true", "TRUE", "2")) {
+				Literal input = VALUE_FACTORY.createLiteral(label);
+				addNumericValue(conn, VALUE_FACTORY, "booleanText", "case" + expected.size(), input);
+				MapBindingSet row = new MapBindingSet();
+				row.addBinding("v", input);
+				if (!label.equals("TRUE") && !label.equals("2")) {
+					row.addBinding("cast", VALUE_FACTORY.createLiteral(label.trim(), XSD.BOOLEAN));
+				}
+				expected.add(row);
+			}
+		}
+		assertNativeParity("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
+				+ "SELECT ?v (xsd:boolean(?v) AS ?cast) WHERE { ?s ex:booleanText ?v }", expected);
 	}
 
 	@Test
