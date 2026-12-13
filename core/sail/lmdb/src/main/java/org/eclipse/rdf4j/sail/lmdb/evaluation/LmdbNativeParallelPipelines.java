@@ -690,13 +690,19 @@ final class LmdbNativeParallelPipelines {
 			return tasks;
 		}
 
+		/** Release an unopened stage's capacity while a preceding stage owns the worker pool. */
+		synchronized void releaseBeforeWorkerStart() {
+			if (admitted) {
+				RESERVED_TASKS.addAndGet(-tasks);
+				admitted = false;
+			}
+		}
+
 		@Override
 		public synchronized void close() {
 			if (!closed) {
 				closed = true;
-				if (admitted) {
-					RESERVED_TASKS.addAndGet(-tasks);
-				}
+				releaseBeforeWorkerStart();
 			}
 		}
 	}

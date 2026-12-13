@@ -457,6 +457,7 @@ final class AggContext {
 	private int valueCacheThreshold = INITIAL_VALUE_CACHE_CAPACITY * 3 >>> 2;
 	private long valueCacheArrayBytes;
 	private long retainedValueBytes;
+	private long calendarKeyBytes;
 	private boolean valueCacheUnavailable;
 	/** One custom processor per aggregate evaluation; processors may carry factory-local state between rows. */
 	private IdentityHashMap<NativeCustomAggregate, org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateProcessor<?, ?>> customFunctions;
@@ -476,11 +477,20 @@ final class AggContext {
 
 	AggContext(NativeLmdbQuerySource source, boolean strictCompare, boolean encounterOrderChanging,
 			boolean deferDistinctValueAggregates, KernelRuntime.MemoryAccount memory) {
+		this(source, strictCompare, encounterOrderChanging, deferDistinctValueAggregates, memory, false);
+	}
+
+	static AggContext forOrdering(NativeLmdbQuerySource source, boolean strictCompare) {
+		return new AggContext(source, strictCompare, false, false, null, true);
+	}
+
+	private AggContext(NativeLmdbQuerySource source, boolean strictCompare, boolean encounterOrderChanging,
+			boolean deferDistinctValueAggregates, KernelRuntime.MemoryAccount memory, boolean cacheCalendarKeys) {
 		this.source = source;
 		this.cancellation = NativeCancellationToken.forSource(source);
 		this.comparator = new ValueComparator(source instanceof SyntheticValueSource synthetic
 				? synthetic.queryExecutionPolicy
-				: QueryExecutionPolicy.DEFAULT);
+				: QueryExecutionPolicy.DEFAULT, cacheCalendarKeys ? this::reserveCalendarKey : null);
 		this.termAuthority = source instanceof SyntheticValueSource ? ((SyntheticValueSource) source).keyAuthority()
 				: null;
 		this.encounterOrderChanging = encounterOrderChanging;
@@ -495,6 +505,14 @@ final class AggContext {
 				? Math.min(MAX_VALUE_CACHE_BYTES, account.regularBudgetBytes() / VALUE_CACHE_BUDGET_DIVISOR)
 				: MAX_VALUE_CACHE_BYTES;
 		this.comparator.setStrict(strictCompare);
+	}
+
+	private boolean reserveCalendarKey(long bytes) {
+		if (bytes > valueCacheLimit - calendarKeyBytes || memory != null && !memory.tryReserve(bytes)) {
+			return false;
+		}
+		calendarKeyBytes += bytes;
+		return true;
 	}
 
 	private boolean reserveValueCache(long bytes) {
@@ -639,7 +657,8 @@ final class AggContext {
 	/** Releases the input memo. Deferred aggregate state can still resolve values through the source. */
 	void releaseValueCache() {
 		valueCacheUnavailable = true;
-		long cacheBytes = retainedValueBytes + valueCacheArrayBytes;
+		long cacheBytes = retainedValueBytes + valueCacheArrayBytes + calendarKeyBytes;
+		calendarKeyBytes = 0L;
 		if (memory != null && cacheBytes > 0L) {
 			memory.release(cacheBytes);
 		}

@@ -149,7 +149,7 @@ class LmdbNativeAggregateDemandTest {
 	}
 
 	@Test
-	void fixedGlobalLengthConsumerDoesNotSpillReplay() {
+	void fixedGlobalLengthConsumerDoesNotPublishReplay() {
 		String query = "SELECT (SUM(STRLEN(?cat)) AS ?total) WHERE { "
 				+ "{ SELECT (GROUP_CONCAT(?v; SEPARATOR=\"😀|\") AS ?cat) WHERE { ?s <"
 				+ EX + "value> ?v } GROUP BY ?s } }";
@@ -163,13 +163,11 @@ class LmdbNativeAggregateDemandTest {
 		String previous = System.getProperty(property);
 		System.setProperty(property, "16384");
 		try {
-			long spills = NativeLazyResultReplay.SPILLS.get();
-			long files = NativeLazyResultReplay.OPEN_FILES.get();
+			long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 			assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
-			assertThat(NativeLazyResultReplay.OPEN_FILES.get()).isEqualTo(files);
-			assertThat(NativeLazyResultReplay.SPILLS.get())
+			assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
 					.as("a fixed global consumer should not retain completed independent groups for replay")
-					.isEqualTo(spills);
+					.isEqualTo(publications);
 		} finally {
 			restoreProperty(property, previous);
 		}
@@ -177,7 +175,7 @@ class LmdbNativeAggregateDemandTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "SUM(?count)", "AVG(?count)", "AVG(?average)", "SUM(STRLEN(?cat))" })
-	void singleUseOfGroupsFromTwoPatternsDoesNotSpillReplay(String expression) {
+	void singleUseOfGroupsFromTwoPatternsDoesNotPublishReplay(String expression) {
 		int groups = 1024;
 		boolean nestedAverage = expression.contains("?average");
 		addLengthGroups(groups);
@@ -216,13 +214,11 @@ class LmdbNativeAggregateDemandTest {
 		String previous = System.getProperty(property);
 		System.setProperty(property, "16384");
 		try {
-			long spills = NativeLazyResultReplay.SPILLS.get();
-			long files = NativeLazyResultReplay.OPEN_FILES.get();
+			long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 			assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
-			assertThat(NativeLazyResultReplay.OPEN_FILES.get()).isEqualTo(files);
-			assertThat(NativeLazyResultReplay.SPILLS.get())
+			assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
 					.as("the only consumer should receive finalized groups without completed-group replay")
-					.isEqualTo(spills);
+					.isEqualTo(publications);
 		} finally {
 			restoreProperty(property, previous);
 		}
@@ -240,11 +236,11 @@ class LmdbNativeAggregateDemandTest {
 		String previous = System.getProperty(property);
 		System.setProperty(property, "16384");
 		try {
-			long spills = NativeLazyResultReplay.SPILLS.get();
+			long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 			assertThat(evaluate(query, true)).containsExactlyInAnyOrderElementsOf(expected);
-			assertThat(NativeLazyResultReplay.SPILLS.get())
+			assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
 					.as("a projection and filter consume one traversal of completed groups")
-					.isEqualTo(spills);
+					.isEqualTo(publications);
 		} finally {
 			restoreProperty(property, previous);
 		}
@@ -263,11 +259,11 @@ class LmdbNativeAggregateDemandTest {
 		String previous = System.getProperty(property);
 		System.setProperty(property, "16384");
 		try {
-			long spills = NativeLazyResultReplay.SPILLS.get();
+			long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 			assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
-			assertThat(NativeLazyResultReplay.SPILLS.get())
+			assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
 					.as("each UNION arm is read once by the owning consumer")
-					.isEqualTo(spills);
+					.isEqualTo(publications);
 		} finally {
 			restoreProperty(property, previous);
 		}
@@ -284,11 +280,11 @@ class LmdbNativeAggregateDemandTest {
 		String previous = System.getProperty(property);
 		System.setProperty(property, "16384");
 		try {
-			long spills = NativeLazyResultReplay.SPILLS.get();
+			long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 			assertThat(evaluate(query, true)).containsExactlyInAnyOrderElementsOf(expected);
-			assertThat(NativeLazyResultReplay.SPILLS.get())
+			assertThat(NativeLazyResultReplay.PUBLICATIONS.get())
 					.as("a sliced lexical row source has a single consumer")
-					.isEqualTo(spills);
+					.isEqualTo(publications);
 		} finally {
 			restoreProperty(property, previous);
 		}
@@ -304,7 +300,7 @@ class LmdbNativeAggregateDemandTest {
 		String previous = System.getProperty(property);
 		System.setProperty(property, "16384");
 		System.setProperty(NATIVE, "true");
-		long replaySpills = NativeLazyResultReplay.SPILLS.get();
+		long replayPublications = NativeLazyResultReplay.PUBLICATIONS.get();
 		long groupSpills = NativeSpillSort.SPILL_RUNS.get();
 		Path output = recordings.resolve("lexical-opens.jfr");
 		try (SailRepositoryConnection connection = repository.getConnection(); Recording recording = new Recording()) {
@@ -338,7 +334,7 @@ class LmdbNativeAggregateDemandTest {
 				.toList())
 						.as("a reused preparation gets one accepted fold in each evaluation")
 						.hasSize(2);
-		assertThat(NativeLazyResultReplay.SPILLS.get()).isEqualTo(replaySpills);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).isEqualTo(replayPublications);
 		assertThat(NativeSpillSort.SPILL_RUNS.get()).isEqualTo(groupSpills);
 	}
 
@@ -393,8 +389,7 @@ class LmdbNativeAggregateDemandTest {
 		String previous = System.getProperty(property);
 		System.setProperty(property, "16384");
 		System.setProperty(NATIVE, "true");
-		long files = NativeLazyResultReplay.OPEN_FILES.get();
-		long spills = NativeLazyResultReplay.SPILLS.get();
+		long publications = NativeLazyResultReplay.PUBLICATIONS.get();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
 			prepared.setForcedLmdbExecutionStrategy("nestedLoop");
@@ -404,8 +399,7 @@ class LmdbNativeAggregateDemandTest {
 		} finally {
 			restoreProperty(property, previous);
 		}
-		assertThat(NativeLazyResultReplay.SPILLS.get()).isGreaterThan(spills);
-		assertThat(NativeLazyResultReplay.OPEN_FILES.get()).isEqualTo(files);
+		assertThat(NativeLazyResultReplay.PUBLICATIONS.get()).isGreaterThan(publications);
 	}
 
 	@Test

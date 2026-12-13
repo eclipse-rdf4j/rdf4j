@@ -89,7 +89,9 @@ public class DistinctRootCountBenchmark {
 	@Setup(Level.Trial)
 	public void setup() throws Exception {
 		try {
-			selected = algorithm.equals("PRODUCTION") ? Algorithm.HYBRID : Algorithm.valueOf(algorithm);
+			selected = algorithm.equals("PRODUCTION") || algorithm.equals("CENSUS_ROOT")
+					? Algorithm.HYBRID
+					: Algorithm.valueOf(algorithm);
 			System.setProperty("rdf4j.lmdb.parallel.threads", Integer.toString(workers));
 			if (selected == Algorithm.VECTOR || selected == Algorithm.VECTOR_DENSE) {
 				vector = (WordCounter) Class.forName("org.eclipse.rdf4j.sail.lmdb.evaluation.DistinctRootVectorCounter"
@@ -114,7 +116,7 @@ public class DistinctRootCountBenchmark {
 					domains[p] = DistinctRootCountCandidates.csf(csf.keyDomain(p, 1));
 				}
 			} else if (input.equals("THEME")) {
-				if (workers != 1 && !algorithm.equals("PRODUCTION")) {
+				if (workers != 1 && !algorithm.equals("PRODUCTION") && !algorithm.equals("CENSUS_ROOT")) {
 					throw new IllegalArgumentException(
 							"theme views are worker-confined; use physical CSF for parallel prototypes");
 				}
@@ -208,13 +210,17 @@ public class DistinctRootCountBenchmark {
 
 	@Benchmark
 	public long count() throws Exception {
-		if (algorithm.equals("PRODUCTION")) {
+		if (algorithm.equals("PRODUCTION") || algorithm.equals("CENSUS_ROOT")) {
 			productionResult = dataset == null
 					? LmdbNativeDistinctRootCountTest.count(new LmdbNativeDistinctRootCountTest.Source(domains),
 							new NativeCancellationToken())
 					: LmdbNativeDistinctRootCount.count((NativeLmdbQuerySource) dataset, predicateIds,
 							views.toArray(NativeLmdbQuerySource.NativeAdjacency[]::new), false,
 							new NativeCancellationToken());
+			if (productionResult == null && algorithm.equals("CENSUS_ROOT")) {
+				// The census fallback enumerates the ordinary UnionIdDomain. Its fixture adapters live in BASELINE.
+				return DistinctRootCountCandidates.count(domains, Algorithm.BASELINE, batch, windowBits, null, null);
+			}
 			if (productionResult == null) {
 				throw new AssertionError("production root counter declined");
 			}

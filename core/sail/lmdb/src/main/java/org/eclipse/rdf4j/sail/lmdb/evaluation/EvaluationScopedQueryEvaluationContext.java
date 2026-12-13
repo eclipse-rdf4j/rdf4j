@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 
 /**
@@ -49,6 +50,7 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	/** Mutable query state is shared independently of each subtree's immutable structural context. */
 	private static final class QueryScope {
 		final QueryEvaluationContext values;
+		LmdbNativeQueryMemoryScope memory;
 		Consumer<Value> registrar;
 		Function<Value, Value> capturer;
 		Literal now;
@@ -142,6 +144,16 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	@Override
 	public BNode getOrCreateBNode(String nodeLabel, BindingSet bindings, ValueFactory valueFactory) {
 		return queryScope.values.getOrCreateBNode(nodeLabel, bindings, valueFactory);
+	}
+
+	@Override
+	public RestrictionReplayMemory openRestrictionReplayMemory() {
+		return queryScope.memory == null ? structural.openRestrictionReplayMemory()
+				: queryScope.memory.openRestrictionReplayMemory();
+	}
+
+	void installMemoryScope(LmdbNativeQueryMemoryScope memory) {
+		queryScope.memory = memory;
 	}
 
 	@Override

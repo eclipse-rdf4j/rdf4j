@@ -74,7 +74,7 @@ public final class RestrictionPathPlan {
 				(input, owner) -> {
 					var view = catalog.open(owner);
 					if (view == null || view.source() != source) {
-						return RestrictionCompiler.replayInvocation(standard, input, collections,
+						return RestrictionCompiler.replayInvocation(context, standard, input,
 								source.getValueCapturer(),
 								region);
 					}
