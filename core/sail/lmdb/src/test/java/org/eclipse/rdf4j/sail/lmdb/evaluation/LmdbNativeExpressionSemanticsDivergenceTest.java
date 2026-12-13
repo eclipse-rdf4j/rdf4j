@@ -187,6 +187,12 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	}
 
 	private List<BindingSet> rowsWithNativePlan(String query, boolean nativeEnabled) {
+		return rowsWithNativePlan(query, nativeEnabled, query.contains("FILTER(")
+				? "nativePhysicalPlan=NativeRows(arg=Filter"
+				: "nativePhysicalPlan=NativeRows(arg=Extension");
+	}
+
+	private List<BindingSet> rowsWithNativePlan(String query, boolean nativeEnabled, String planFragment) {
 		String previous = System.getProperty(NATIVE_FLAG);
 		System.setProperty(NATIVE_FLAG, Boolean.toString(nativeEnabled));
 		try (SailRepositoryConnection conn = repository.getConnection()) {
@@ -202,11 +208,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 						.contains("plannedExecutionEngine=lmdb-native", "nativePhysicalPlan=NativeRows")
 						.contains("nativeExecutionPath=batch")
 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
-				if (query.contains("FILTER(")) {
-					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows(arg=Filter");
-				} else {
-					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows(arg=Extension");
-				}
+				assertThat(telemetry).contains(planFragment);
 			} else {
 				assertThat(telemetry).doesNotContain("nativeInvocationsActual=");
 			}
@@ -644,6 +646,53 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		}
 		assertNativeParity("PREFIX ex: <" + EX + "> SELECT ?v (?v + 0 AS ?result) "
 				+ "(COALESCE(?v + 0, 'error') AS ?recovered) WHERE { ?s ex:malformed ?v }", expected);
+	}
+
+	@Test
+	void signedZerosLeaveOrderingToTheSecondaryKey() {
+		for (IRI type : List.of(XSD.FLOAT, XSD.DOUBLE)) {
+			String predicate = "zero" + type.getLocalName();
+			Literal positive = VALUE_FACTORY.createLiteral("0.0", type);
+			Literal negative = VALUE_FACTORY.createLiteral("-0.0", type);
+			try (SailRepositoryConnection conn = repository.getConnection()) {
+				addNumericValue(conn, VALUE_FACTORY, predicate, "a", positive);
+				addNumericValue(conn, VALUE_FACTORY, predicate, "b", negative);
+			}
+			BindingSet first = subjectValueRow("a", "v", positive);
+			BindingSet second = subjectValueRow("b", "v", negative);
+			String select = "PREFIX ex: <" + EX + "> SELECT ?s ?v WHERE { ?s ex:" + predicate + " ?v } ORDER BY ";
+			for (boolean nativeEnabled : List.of(false, true)) {
+				assertThat(rowsWithNativePlan(select + "?v ?s LIMIT 2", nativeEnabled, "orderSlots=[?v#"))
+						.containsExactly(first, second);
+				assertThat(rowsWithNativePlan(select + "DESC(?v) DESC(?s) LIMIT 2", nativeEnabled, "orderSlots=[?v#"))
+						.containsExactly(second, first);
+			}
+		}
+	}
+
+	@Test
+	void exactZeroPromotionPreservesTheLexicalSign() {
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (Literal input : List.of(VALUE_FACTORY.createLiteral("-0", XSD.INTEGER),
+					VALUE_FACTORY.createLiteral("-0.00", XSD.DECIMAL), VALUE_FACTORY.createLiteral("+0", XSD.INTEGER),
+					VALUE_FACTORY.createLiteral("0.00", XSD.DECIMAL))) {
+				addNumericValue(conn, VALUE_FACTORY, "exactZero", "zero" + expected.size(), input);
+				MapBindingSet row = new MapBindingSet();
+				String label = input.getLabel().startsWith("-") ? "-0.0" : "0.0";
+				row.addBinding("v", input);
+				row.addBinding("wide", VALUE_FACTORY.createLiteral(label, XSD.DOUBLE));
+				row.addBinding("single", VALUE_FACTORY.createLiteral(label, XSD.FLOAT));
+				row.addBinding("rounded", VALUE_FACTORY.createLiteral(
+						input.getDatatype().equals(XSD.INTEGER) ? label : "0.0", XSD.DOUBLE));
+				row.addBinding("magnitude", VALUE_FACTORY.createLiteral("0.0", XSD.DOUBLE));
+				expected.add(row);
+			}
+		}
+		assertNativeParity("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
+				+ "SELECT ?v (?v * 1e0 AS ?wide) ('1'^^xsd:float * ?v AS ?single) "
+				+ "(ROUND(?v) * 1e0 AS ?rounded) (ABS(?v) * 1e0 AS ?magnitude) "
+				+ "WHERE { ?s ex:exactZero ?v }", expected);
 	}
 
 	@Test

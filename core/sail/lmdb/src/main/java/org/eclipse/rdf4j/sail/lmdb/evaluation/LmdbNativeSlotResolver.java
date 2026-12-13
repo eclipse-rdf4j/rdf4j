@@ -502,11 +502,11 @@ final class LmdbNativeNumericValue {
 	final boolean floating;
 	final CoreDatatype coreDatatype;
 
-	private final String floatLabel;
+	private final String inputLabel;
 
 	private LmdbNativeNumericValue(boolean error, BigDecimal decimal, double doubleValue, boolean floating,
-			CoreDatatype coreDatatype, String floatLabel) {
-		this.floatLabel = floatLabel;
+			CoreDatatype coreDatatype, String inputLabel) {
+		this.inputLabel = inputLabel;
 		this.error = error;
 		this.decimal = decimal;
 		this.doubleValue = doubleValue;
@@ -518,11 +518,9 @@ final class LmdbNativeNumericValue {
 		if (value.error() || !value.numeric()) {
 			return ERROR;
 		}
-		if (value.floatingValue() != null) {
-			return new LmdbNativeNumericValue(false, null, value.floatingValue(), true, value.coreDatatype(),
-					value.coreDatatype() == CoreDatatype.XSD.FLOAT ? value.label() : null);
-		}
-		return decimal(value.decimalValue(), value.coreDatatype());
+		Double floating = value.floatingValue();
+		return new LmdbNativeNumericValue(false, value.decimalValue(), floating == null ? 0D : floating,
+				floating != null, value.coreDatatype(), value.label());
 	}
 
 	static LmdbNativeNumericValue decimal(BigDecimal value) {
@@ -541,8 +539,24 @@ final class LmdbNativeNumericValue {
 		return new LmdbNativeNumericValue(false, null, value, true, coreDatatype, null);
 	}
 
+	// BigDecimal discards the sign of zero. Only an original exact operand can carry that sign
+	// through floating-point promotion. Computed decimals have their own lexical representation.
+	private boolean negativeZero() {
+		return decimal.signum() == 0 && inputLabel != null && inputLabel.startsWith("-");
+	}
+
+	double asDouble() {
+		if (floating) {
+			return doubleValue;
+		}
+		return negativeZero() ? -0.0d : decimal.doubleValue();
+	}
+
 	float asFloat() {
-		return floating ? asFloat(doubleValue, floatLabel) : decimal.floatValue();
+		if (floating) {
+			return asFloat(doubleValue, inputLabel);
+		}
+		return negativeZero() ? -0.0f : decimal.floatValue();
 	}
 
 	// Parsing the original label directly avoids double rounding at a float midpoint. Primitive float
@@ -741,8 +755,8 @@ final class LmdbNativeExpressionOps {
 		boolean anyDouble = leftType == CoreDatatype.XSD.DOUBLE || rightType == CoreDatatype.XSD.DOUBLE;
 		boolean anyFloat = leftType == CoreDatatype.XSD.FLOAT || rightType == CoreDatatype.XSD.FLOAT;
 		if (anyDouble || (left.floating || right.floating) && !anyFloat) {
-			double l = left.floating ? left.doubleValue : left.decimal.doubleValue();
-			double r = right.floating ? right.doubleValue : right.decimal.doubleValue();
+			double l = left.asDouble();
+			double r = right.asDouble();
 			return switch (op) {
 			case PLUS -> LmdbNativeNumericValue.floating(l + r);
 			case MINUS -> LmdbNativeNumericValue.floating(l - r);
@@ -826,10 +840,11 @@ final class LmdbNativeExpressionOps {
 	private static int compareNumeric(LmdbNativeValueCodec.DecodedValue left,
 			LmdbNativeValueCodec.DecodedValue right) {
 		if (left.floatingValue() != null || right.floatingValue() != null) {
-			if (promotesToDouble(left, right)) {
-				return Double.compare(promoteToDouble(left), promoteToDouble(right));
-			}
-			return Float.compare(promoteToFloat(left), promoteToFloat(right));
+			boolean wide = promotesToDouble(left, right);
+			double l = wide ? promoteToDouble(left) : promoteToFloat(left);
+			double r = wide ? promoteToDouble(right) : promoteToFloat(right);
+			// Signed zeros tie in RDF4J ordering. Keep the total order for NaN.
+			return l == r ? 0 : Double.compare(l, r);
 		}
 		return left.decimalValue().compareTo(right.decimalValue());
 	}

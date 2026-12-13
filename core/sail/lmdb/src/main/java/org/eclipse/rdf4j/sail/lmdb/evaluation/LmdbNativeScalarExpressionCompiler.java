@@ -748,6 +748,9 @@ final class LmdbNativeScalarExpressionCompiler {
 					? LmdbNativeNumericValue.floating(Math.abs(value.doubleValue), value.coreDatatype)
 					: LmdbNativeNumericValue.decimal(value.decimal.abs(), value.coreDatatype);
 		}
+		if (value.coreDatatype instanceof CoreDatatype.XSD type && type.isIntegerDatatype()) {
+			return value;
+		}
 		if (FN.NUMERIC_CEIL.stringValue().equals(uri)) {
 			return value.floating
 					? LmdbNativeNumericValue.floating(Math.ceil(value.doubleValue), value.coreDatatype)
