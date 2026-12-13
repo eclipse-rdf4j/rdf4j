@@ -16,6 +16,8 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.NO_INLINE_INTEGER;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -56,7 +58,11 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.PredicateStatus;
 final class LmdbNativeKernelHooks implements KernelHooks {
 
 	private static final byte NUMERIC_ERROR = 1;
-	private static final byte COMPACT_INTEGER_SUM = 2;
+	private static final byte COMPACT_SUM = 2;
+	// The remaining six bits encode zero for integer or scale + 1 for decimal, including decimal scale zero.
+	private static final int SCALE_SHIFT = 2;
+	private static final int MAX_COMPACT_SCALE = (0xff >>> SCALE_SHIFT) - 1;
+	private static final int INTEGER_SCALE = -1;
 
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
@@ -71,7 +77,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final HookMemory memory;
 	private final AggKind[] numericKinds;
 	private final Literal[][] numericSums;
-	/** An unboxed integer subtotal when tagged {@code COMPACT_INTEGER_SUM}, otherwise the retained literal charge. */
+	/** An unboxed coefficient when tagged {@code COMPACT_SUM}, otherwise the retained literal charge. */
 	private final long[][] numericSumOrBytes;
 	private final long[][] numericCounts;
 	private final byte[][] numericStates;
@@ -937,7 +943,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		ensureNumericCapacity(aggregateId, groupId);
 		if ((numericStates[aggregateId][groupId] & NUMERIC_ERROR) != 0
 				|| accumulateBooleanInteger(aggregateId, groupId, valueId, weight)
-				|| accumulateInlineInteger(aggregateId, groupId, valueId, weight)) {
+				|| accumulateInlineNumber(aggregateId, groupId, valueId, weight)) {
 			return;
 		}
 		// Same null/type/promotion and floating encounter-order gate as ordinary native/IR arithmetic.
@@ -955,7 +961,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		setNumericCount(aggregateId, groupId, count);
 	}
 
-	private boolean accumulateInlineInteger(int aggregateId, int groupId, long valueId, long weight) {
+	private boolean accumulateInlineNumber(int aggregateId, int groupId, long valueId, long weight) {
 		if (inlineNumericStore == null || numericSums[aggregateId][groupId] != null || valueId == UNKNOWN
 				|| valueId == NULL_CONTEXT_ID || !ValueIds.isInlined(valueId)) {
 			return false;
@@ -967,23 +973,50 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (!owned) {
 			return false;
 		}
+		if (ValueIds.getIdType(valueId) == ValueIds.T_DECIMAL) {
+			int scale = LmdbNativeValueCodec.inlineDecimalScale(valueId);
+			return scale >= 0 && scale <= MAX_COMPACT_SCALE
+					&& accumulateCompact(aggregateId, groupId, LmdbNativeValueCodec.inlineDecimalCoefficient(valueId),
+							scale, weight);
+		}
 		long value = LmdbNativeValueCodec.inlineInteger(valueId);
-		return value != NO_INLINE_INTEGER && accumulateCompactInteger(aggregateId, groupId, value, weight);
+		return value != NO_INLINE_INTEGER && accumulateCompact(aggregateId, groupId, value, INTEGER_SCALE, weight);
 	}
 
-	private boolean accumulateCompactInteger(int aggregateId, int groupId, long value, long weight) {
+	private static int compactScale(byte state) {
+		return (Byte.toUnsignedInt(state) >>> SCALE_SHIFT) - 1;
+	}
+
+	private static long raiseScale(long coefficient, int from, int to) {
+		for (int scale = Math.max(0, from); scale < to; scale++) {
+			coefficient = Math.multiplyExact(coefficient, 10L);
+		}
+		return coefficient;
+	}
+
+	private boolean accumulateCompact(int aggregateId, int groupId, long coefficient, int scale, long weight) {
 		if (numericSums[aggregateId][groupId] != null) {
 			return false;
 		}
+		int oldScale = compactScale(numericStates[aggregateId][groupId]);
+		int resultScale = Math.max(oldScale, scale);
 		long sum;
 		try {
-			sum = Math.addExact(numericSumOrBytes[aggregateId][groupId], Math.multiplyExact(value, weight));
+			long subtotal = numericSumOrBytes[aggregateId][groupId];
+			long term = Math.multiplyExact(coefficient, weight);
+			if (oldScale < scale) {
+				subtotal = raiseScale(subtotal, oldScale, scale);
+			} else if (scale < oldScale) {
+				term = raiseScale(term, scale, oldScale);
+			}
+			sum = Math.addExact(subtotal, term);
 		} catch (ArithmeticException overflow) {
+			// No mutation yet. The exact path will add this contribution to the original subtotal once.
 			return false;
 		}
 		setNumericCount(aggregateId, groupId, numericCountAfter(aggregateId, groupId, weight));
 		numericSumOrBytes[aggregateId][groupId] = sum;
-		numericStates[aggregateId][groupId] |= COMPACT_INTEGER_SUM;
+		numericStates[aggregateId][groupId] = (byte) (COMPACT_SUM | ((resultScale + 1) << SCALE_SHIFT));
 		return true;
 	}
 
@@ -1012,7 +1045,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (value < 0L) {
 			return false;
 		}
-		if (!accumulateCompactInteger(aggregateId, groupId, value, weight)) {
+		if (!accumulateCompact(aggregateId, groupId, value, INTEGER_SCALE, weight)) {
 			Literal contribution = AggContext.integerLiteral(value * weight);
 			Literal sum = AggState.addNumeric(numericSumAt(aggregateId, groupId), contribution);
 			long count = numericCountAfter(aggregateId, groupId, weight);
@@ -1367,9 +1400,14 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (groupId >= numericSums[aggregateId].length) {
 			return null;
 		}
-		return (numericStates[aggregateId][groupId] & COMPACT_INTEGER_SUM) != 0
-				? AggContext.integerLiteral(numericSumOrBytes[aggregateId][groupId])
-				: numericSums[aggregateId][groupId];
+		byte state = numericStates[aggregateId][groupId];
+		if ((state & COMPACT_SUM) == 0) {
+			return numericSums[aggregateId][groupId];
+		}
+		long coefficient = numericSumOrBytes[aggregateId][groupId];
+		int scale = compactScale(state);
+		return scale == INTEGER_SCALE ? AggContext.integerLiteral(coefficient)
+				: SimpleValueFactory.getInstance().createLiteral(BigDecimal.valueOf(coefficient, scale));
 	}
 
 	long numericCountAt(int aggregateId, int groupId) {
@@ -1399,10 +1437,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					// no values yet: leave the accumulator in its initial state (null sum = integer zero on emit)
 					sum = null;
 				} else if (scale == 0) {
-					sum = SimpleValueFactory.getInstance().createLiteral(java.math.BigInteger.valueOf(unscaledSum));
+					sum = SimpleValueFactory.getInstance().createLiteral(BigInteger.valueOf(unscaledSum));
 				} else {
 					sum = SimpleValueFactory.getInstance()
-							.createLiteral(java.math.BigDecimal.valueOf(unscaledSum, scale));
+							.createLiteral(BigDecimal.valueOf(unscaledSum, scale));
 				}
 				installNumericPartial(aggregateSite, group, sum, count, false);
 			}
@@ -1468,7 +1506,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	private void replaceNumericSum(int aggregateId, int groupId, Literal sum) {
 		Literal previous = numericSums[aggregateId][groupId];
-		if (previous == sum && (numericStates[aggregateId][groupId] & COMPACT_INTEGER_SUM) == 0) {
+		if (previous == sum && (numericStates[aggregateId][groupId] & COMPACT_SUM) == 0) {
 			return;
 		}
 		long previousBytes = previous == null ? 0L : numericSumOrBytes[aggregateId][groupId];
@@ -1483,7 +1521,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		try {
 			numericSums[aggregateId][groupId] = sum;
 			numericSumOrBytes[aggregateId][groupId] = replacementBytes;
-			numericStates[aggregateId][groupId] &= ~COMPACT_INTEGER_SUM;
+			numericStates[aggregateId][groupId] &= NUMERIC_ERROR;
 		} catch (RuntimeException | Error problem) {
 			if (additionalBytes > 0L) {
 				memory.release(additionalBytes);

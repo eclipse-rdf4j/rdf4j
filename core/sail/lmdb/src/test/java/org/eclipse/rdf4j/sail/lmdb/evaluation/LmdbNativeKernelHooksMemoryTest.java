@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -179,6 +180,12 @@ class LmdbNativeKernelHooksMemoryTest {
 				hooks.accumulateNumeric(0, 0, decimal);
 				hooks.accumulateNumeric(0, 0, minusOne);
 				assertEquals(store.createLiteral("3.25", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
+				verify(delegate, never()).lazyValue(decimal, ValuePosition.NONE);
+				// A subtotal that cannot be aligned to the decimal scale must still take the exact path.
+				hooks.accumulateNumericWeighted(0, 5, minusOne, Long.MAX_VALUE);
+				hooks.accumulateNumeric(0, 5, decimal);
+				assertEquals(store.createLiteral("-9223372036854775805.75", CoreDatatype.XSD.DECIMAL),
+						hooks.numericResult(0, 5));
 				verify(delegate).lazyValue(decimal, ValuePosition.NONE);
 				assertTrue(manager.usedBytes() > initialBytes, "promoted results and grown groups must be charged");
 				assertThrows(EncounterOrderFallback.class, () -> hooks.accumulateNumeric(1, 0, floating));
@@ -195,6 +202,55 @@ class LmdbNativeKernelHooksMemoryTest {
 		} finally {
 			sail.shutDown();
 		}
+	}
+
+	@Test
+	void compactDecimalSumsAlignScalesAndPromoteOnlyOnOverflow() {
+		var vf = SimpleValueFactory.getInstance();
+		long two = Values.packLiteral(AggContext.integerLiteral(2));
+		long whole = Values.packLiteral(vf.createLiteral("2", CoreDatatype.XSD.DECIMAL));
+		long quarter = Values.packLiteral(vf.createLiteral("1.25", CoreDatatype.XSD.DECIMAL));
+		long negative = Values.packLiteral(vf.createLiteral("-0.5", CoreDatatype.XSD.DECIMAL));
+		long fine = Values.packLiteral(vf.createLiteral("0.0001", CoreDatatype.XSD.DECIMAL));
+		for (long id : List.of(whole, quarter, negative, fine)) {
+			assertEquals(ValueIds.T_DECIMAL, ValueIds.getIdType(id));
+		}
+		var store = mock(ValueStore.class);
+		when(store.inlinesLiterals()).thenReturn(true);
+		var delegate = mock(NativeLmdbQuerySource.class);
+		when(delegate.idSpace()).thenReturn(store);
+		when(delegate.nativeValueCodec()).thenReturn(new LmdbNativeValueCodec(store));
+		when(delegate.lazyValue(anyLong(), anyInt())).thenAnswer(call -> Values.unpackLiteral(call.getArgument(0), vf));
+		var manager = installManager();
+		var source = new SyntheticValueSource(delegate, PlanValueCatalog.EMPTY).forEvaluation();
+		RowState row = row(source);
+		var hooks = hooks(row, AggregateSpec.slot("sum", 0, false, AggKind.SUM),
+				AggregateSpec.slot("avg", 0, false, AggKind.AVG));
+		try {
+			long initial = manager.usedBytes();
+			hooks.accumulateNumeric(0, 0, whole);
+			assertEquals(vf.createLiteral("2", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
+			hooks.accumulateNumeric(0, 0, negative);
+			hooks.accumulateNumeric(0, 0, fine);
+			hooks.accumulateNumeric(0, 0, two);
+			hooks.accumulateNumericWeighted(1, 0, quarter, 2);
+			hooks.accumulateNumeric(1, 0, negative);
+			hooks.accumulateNumeric(1, 0, two);
+			assertEquals(vf.createLiteral("3.5001", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
+			assertEquals(vf.createLiteral("1.00", CoreDatatype.XSD.DECIMAL), hooks.numericResult(1, 0));
+			assertEquals(4, hooks.numericCountAt(1, 0));
+			verify(delegate, never()).lazyValue(anyLong(), anyInt());
+			assertEquals(initial, manager.usedBytes());
+			hooks.accumulateNumericWeighted(0, 0, quarter, Long.MAX_VALUE);
+			verify(delegate).lazyValue(quarter, ValuePosition.NONE);
+			assertEquals(vf.createLiteral("11529215046068469762.2501", CoreDatatype.XSD.DECIMAL),
+					hooks.numericResult(0, 0));
+			assertTrue(manager.usedBytes() > initial);
+			assertEquals(vf.createLiteral("1.00", CoreDatatype.XSD.DECIMAL), hooks.numericResult(1, 0));
+		} finally {
+			close(hooks, row, source);
+		}
+		assertEquals(0, manager.usedBytes());
 	}
 
 	@Test

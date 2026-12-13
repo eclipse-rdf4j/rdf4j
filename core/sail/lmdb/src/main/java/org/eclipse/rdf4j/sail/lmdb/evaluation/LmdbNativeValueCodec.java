@@ -440,9 +440,16 @@ final class LmdbNativeValueCodec {
 		};
 	}
 
-	static BigDecimal inlineDecimal(long id) {
-		long encoded = ValueIds.getValue(id);
-		return BigDecimal.valueOf(decodeZigZag(encoded >>> 8), (byte) encoded);
+	private static BigDecimal inlineDecimal(long id) {
+		return BigDecimal.valueOf(inlineDecimalCoefficient(id), inlineDecimalScale(id));
+	}
+
+	static long inlineDecimalCoefficient(long id) {
+		return decodeZigZag(ValueIds.getValue(id) >>> Byte.SIZE);
+	}
+
+	static int inlineDecimalScale(long id) {
+		return (byte) ValueIds.getValue(id);
 	}
 
 	private DecodedValue dateLiteral(long id, CoreDatatype datatype) {
