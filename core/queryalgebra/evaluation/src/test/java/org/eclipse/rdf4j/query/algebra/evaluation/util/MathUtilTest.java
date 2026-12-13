@@ -49,6 +49,7 @@ public class MathUtilTest {
 	@Test
 	void rejectsInvalidNumericOperandsBeforePromotion() {
 		for (Literal invalid : List.of(vf.createLiteral("128", XSD.BYTE),
+				vf.createLiteral(128L, CoreDatatype.XSD.BYTE),
 				vf.createLiteral("256", XSD.UNSIGNED_BYTE), vf.createLiteral("0", XSD.POSITIVE_INTEGER),
 				vf.createLiteral("١", XSD.INTEGER), vf.createLiteral("1E1", XSD.DECIMAL),
 				vf.createLiteral("0x1p0", XSD.FLOAT), vf.createLiteral("Infinity", XSD.DOUBLE),
@@ -74,6 +75,20 @@ public class MathUtilTest {
 				vf.createLiteral(1.0d), MathOp.MULTIPLY);
 		assertComputeEquals(vf.createLiteral(Double.NEGATIVE_INFINITY), vf.createLiteral(1.0d),
 				vf.createLiteral("\t-0.0 ", XSD.DOUBLE), MathOp.DIVIDE);
+	}
+
+	@Test
+	void promotesExactZeroWithoutDiscardingFloatingPointZeroSigns() {
+		for (Literal exactZero : List.of(vf.createLiteral("-0", XSD.INTEGER), vf.createLiteral("-0.00", XSD.DECIMAL))) {
+			assertComputeEquals(vf.createLiteral(Float.POSITIVE_INFINITY), vf.createLiteral(1.0f), exactZero,
+					MathOp.DIVIDE);
+			assertComputeEquals(vf.createLiteral(Double.POSITIVE_INFINITY), vf.createLiteral(1.0d), exactZero,
+					MathOp.DIVIDE);
+		}
+		assertComputeEquals(vf.createLiteral(Double.NEGATIVE_INFINITY), vf.createLiteral(1.0d),
+				vf.createLiteral(-0.0f), MathOp.DIVIDE);
+		assertComputeEquals(vf.createLiteral(-0.0d), vf.createLiteral("-0." + "0".repeat(400) + "1", XSD.DECIMAL),
+				vf.createLiteral(1.0d), MathOp.MULTIPLY);
 	}
 
 	@Test
