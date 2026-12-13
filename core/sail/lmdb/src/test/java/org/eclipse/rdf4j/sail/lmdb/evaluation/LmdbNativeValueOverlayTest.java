@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.IsNumeric;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -88,6 +89,51 @@ class LmdbNativeValueOverlayTest {
 			} else {
 				System.setProperty(BUDGET_PROPERTY, previousBudget);
 			}
+		}
+	}
+
+	@Test
+	void storedNumericTestsReadLexicalBytes() throws Exception {
+		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "numeric"), false);
+				var probe = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
+			var valid = List.of(VF.createLiteral("18446744073709551615", XSD.UNSIGNED_LONG),
+					VF.createLiteral("-128", XSD.BYTE), VF.createLiteral("+255", XSD.UNSIGNED_BYTE),
+					VF.createLiteral(" \t+0.123" + "4".repeat(5120) + "\r\n", XSD.DECIMAL),
+					VF.createLiteral("1" + "0".repeat(5120), XSD.INTEGER), VF.createLiteral(" \t-INF \r", XSD.FLOAT),
+					VF.createLiteral("NaN", XSD.DOUBLE), VF.createLiteral("-0.0e+12", XSD.DOUBLE),
+					VF.createLiteral("-9223372036854775808", XSD.LONG));
+			var invalid = List.of(VF.createLiteral("18446744073709551616", XSD.UNSIGNED_LONG),
+					VF.createLiteral("-129", XSD.BYTE), VF.createLiteral("256", XSD.UNSIGNED_BYTE),
+					VF.createLiteral("0." + "1".repeat(5120) + "x", XSD.DECIMAL),
+					VF.createLiteral("١", XSD.INTEGER), VF.createLiteral("+INF", XSD.FLOAT),
+					VF.createLiteral("1e", XSD.DOUBLE), VF.createLiteral("1 2", XSD.DOUBLE),
+					VF.createLiteral("9223372036854775808", XSD.LONG));
+			var terms = new ArrayList<>(valid);
+			terms.addAll(invalid);
+			long[] ids = dictionary.insert(terms);
+			var numeric = probe.compile(new IsNumeric(Var.of("v")));
+			var negated = probe.compile(new Not(new IsNumeric(Var.of("v"))));
+			for (boolean overlay : List.of(false, true)) {
+				if (overlay) {
+					dictionary.warmOverlay();
+				}
+				for (int i = 0; i < ids.length; i++) {
+					probe.expectByteMatch(numeric, ids[i], i < valid.size(), overlay);
+					probe.expectByteMatch(negated, ids[i], i >= valid.size(), overlay);
+				}
+				probe.expectTemporaryMatch(numeric, VF.createLiteral("98765", XSD.INTEGER));
+				dictionary.onNextRead(() -> assertTrue(probe.accept(negated, ids[valid.size()])));
+				assertTrue(probe.accept(numeric, ids[3]));
+				var cancellation = new NativeCancellationToken();
+				try (var scope = cancellation.enter()) {
+					dictionary.onNextRead(cancellation::requestCancellation);
+					assertThrows(KernelQueryCancelledException.class, () -> probe.accept(numeric, ids[3]));
+				}
+				probe.expectByteMatch(numeric, ids[3], true, overlay);
+			}
+			dictionary.injectRecord(ids[0], new byte[] { 1, (byte) 250 }, false);
+			assertFalse(probe.accept(numeric, ids[0]));
+			assertFalse(probe.accept(negated, ids[0]));
 		}
 	}
 

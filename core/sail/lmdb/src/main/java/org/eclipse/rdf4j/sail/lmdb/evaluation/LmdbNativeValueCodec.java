@@ -16,6 +16,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.BufferUnderflowException;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -850,6 +851,125 @@ final class LmdbNativeValueCodec {
 		return direction == 0 && languageLength == 0
 				&& (referenceId == 0L || referenceId > 0L && ValueIds.getIdType(referenceId) == ValueIds.T_URI
 						&& CoreDatatype.XSD.STRING.getIri().stringValue().equals(datatypeIri(referenceId)));
+	}
+
+	/** The caller has checked the slot's owner, reference format and numeric datatype tag. */
+	Decision storedNumericValidity(LmdbNativeSlotReader row, int slot, CoreDatatype.XSD type) {
+		long id = row.id(slot);
+		if (row.summaryCell(slot) != null || row.hasDecodedValue(slot, this)
+				|| cachedDecodeExists(id, row.positionMask(slot))) {
+			return Decision.DECLINE;
+		}
+		var reader = NUMERIC_READER.get();
+		if (reader.type != null) {
+			// A cancellation checkpoint or a store callback can enter the same codec recursively.
+			reader = new NumericReader();
+		}
+		reader.type = type;
+		try {
+			return literalDecision(id, reader, reader);
+		} finally {
+			reader.type = null;
+		}
+	}
+
+	private static final ThreadLocal<NumericReader> NUMERIC_READER = ThreadLocal.withInitial(NumericReader::new);
+
+	/**
+	 * XML Schema numeric tokens and whitespace are entirely ASCII. A byte above 127 cannot participate in a valid
+	 * token, including when the ordinary UTF-8 decoder would emit a replacement character. Expose only the lexical
+	 * bytes to the shared grammar and never retain a borrowed record beyond the callback.
+	 */
+	private static final class NumericReader implements ValueStore.ValueDataReader<Decision>,
+			Function<ValueStoreRecordVisitor.Record, Decision>, CharSequence {
+		private static final int CHUNK = LmdbNativeStringMatcher.CHUNK_BYTES;
+		private CoreDatatype.XSD type;
+		private ValueStoreRecordVisitor.Record record;
+		private long address;
+		private int length;
+		private int base;
+		private byte[] bytes;
+
+		@Override
+		public Decision read(long address, int length) {
+			if (length == 0) {
+				return Decision.ERROR;
+			}
+			if (rawType(address) != LITERAL_VALUE) {
+				return Decision.DECLINE;
+			}
+			var header = readLiteralHeader(address, length);
+			if (!typedLiteral(header.referenceId, header.direction, header.languageLength)) {
+				return Decision.DECLINE;
+			}
+			this.address = address + header.languageOffset;
+			return validate(length - header.languageOffset);
+		}
+
+		@Override
+		public Decision apply(ValueStoreRecordVisitor.Record record) {
+			if (record.kind() != ValueStoreRecordView.Kind.LITERAL
+					|| !typedLiteral(record.referenceId(), record.direction(), record.languageByteLength())) {
+				return Decision.DECLINE;
+			}
+			int size = record.lexicalByteLength();
+			if (bytes == null) {
+				bytes = new byte[CHUNK];
+			}
+			this.record = record;
+			return validate(size);
+		}
+
+		private static boolean typedLiteral(long reference, int direction, int languageLength) {
+			return reference > 0 && ValueIds.getIdType(reference) == ValueIds.T_URI && direction == 0
+					&& languageLength == 0;
+		}
+
+		private Decision validate(int size) {
+			length = size;
+			base = -1;
+			try {
+				return QueryEvaluationUtility.isValidNumericLexical(this, type) ? Decision.TRUE : Decision.FALSE;
+			} finally {
+				record = null;
+				address = 0;
+				length = 0;
+			}
+		}
+
+		@Override
+		public int length() {
+			return length;
+		}
+
+		@Override
+		public char charAt(int index) {
+			Objects.checkIndex(index, length);
+			int chunk = index & -CHUNK;
+			if (chunk != base) {
+				NativeCancellationToken.checkpoint();
+				base = chunk;
+				if (record != null) {
+					record.copyLexical(base, bytes, 0, Math.min(length - base, CHUNK));
+				}
+			}
+			return (char) ((record == null ? MemoryUtil.memGetByte(address + index) : bytes[index - base]) & 0xff);
+		}
+
+		@Override
+		public String subSequence(int start, int end) {
+			Objects.checkFromToIndex(start, end, length);
+			var text = new StringBuilder(end - start);
+			for (int i = start; i < end; i++) {
+				text.append(charAt(i));
+			}
+			return text.toString();
+		}
+
+		@Override
+		public String toString() {
+			return subSequence(0, length);
+		}
 	}
 
 	/** The caller has certified a stored language datatype. Only the record header proves tag presence. */

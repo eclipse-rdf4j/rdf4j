@@ -1197,9 +1197,21 @@ public final class LmdbNativeExpressionCompiler {
 					if (validatedInline) {
 						return TRUE;
 					}
-				} else if (tag != 0 && (!(ValueIds.coreDatatypeOfCoreLiteral(id) instanceof CoreDatatype.XSD xsd)
-						|| !xsd.isNumericDatatype())) {
-					return FALSE;
+				} else if (tag != 0) {
+					if (!(ValueIds.coreDatatypeOfCoreLiteral(id) instanceof CoreDatatype.XSD xsd)
+							|| !xsd.isNumericDatatype()) {
+						return FALSE;
+					}
+					switch (codec.storedNumericValidity(row, slot, xsd)) {
+					case TRUE:
+						return TRUE;
+					case FALSE:
+						return FALSE;
+					case ERROR:
+						return ERROR;
+					case DECLINE:
+						break;
+					}
 				}
 				var decoded = decodedForNumeric.evaluator.eval(row);
 				if (decoded.error()) {
