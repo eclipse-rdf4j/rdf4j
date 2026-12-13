@@ -1147,7 +1147,7 @@ class AdaptiveReplayIntegrationTest {
 			stores.warm();
 			try (var pinnedTriples = tripleReservation.startPinned(stores.triples::getDataRevision);
 					var pinnedValues = valueReservation.start()) {
-				int batchSize = 100_000;
+				int batchSize = 200_000;
 				long[] subjects = new long[batchSize];
 				long[] predicates = new long[batchSize];
 				long[] objects = new long[batchSize];
@@ -1156,7 +1156,8 @@ class AdaptiveReplayIntegrationTest {
 				Arrays.fill(objects, 11);
 				Arrays.fill(contexts, 90);
 				// Chunked indexes delta-encode sorted rows, so sequential subjects would occupy only a few pages.
-				// Distinct random subjects keep every batch large enough to raise the page high-water mark.
+				// Distinct random subjects keep every batch large enough to raise the page high-water mark. Batches are
+				// written in index order, so they need enough rows to grow the map although their chunks stay full.
 				SplittableRandom random = new SplittableRandom(0x9a6e_c4a2L);
 				Set<Long> used = new HashSet<>();
 				for (int cycle = 0; cycle < 2; cycle++) {

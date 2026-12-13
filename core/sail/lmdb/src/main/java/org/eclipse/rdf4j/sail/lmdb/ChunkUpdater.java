@@ -84,6 +84,8 @@ public final class ChunkUpdater {
 	private int rangeRemaining;
 	/** Number of tuples after which the current output chunk is written. */
 	private int chunkTarget;
+	/** Number of chunks read from LMDB into an anchor range so far, for tests. */
+	private long anchorLoads;
 
 	ChunkUpdater() {
 		this(DEFAULT_MAX_ANCHORS, DEFAULT_MAX_PENDING_TUPLES);
@@ -117,6 +119,11 @@ public final class ChunkUpdater {
 
 	int maxPendingTuples() {
 		return maxPendingTuples;
+	}
+
+	/** Number of anchor ranges read from LMDB since this updater was created. */
+	long anchorLoads() {
+		return anchorLoads;
 	}
 
 	/**
@@ -296,6 +303,7 @@ public final class ChunkUpdater {
 	}
 
 	private AnchorState loadAnchor(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuple) throws IOException {
+		anchorLoads++;
 		keyScratch.clear();
 		for (int i = 0; i < tupleLength; i++) {
 			Varint.writeUnsigned(keyScratch, tuple[i]);

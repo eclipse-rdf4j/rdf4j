@@ -618,6 +618,8 @@ class TripleStore implements Closeable {
 	private long[] leadingFieldValues = new long[0];
 	private long[] leadingFieldScratchValues = new long[0];
 	private int[] alignedWriteSortedIndices = new int[0];
+	/** Statement indices of an unprepared batch in main-index order. */
+	private int[] alignedWriteMainInputOrder = new int[0];
 	private int[] alignedWriteMainOrderIndices = new int[0];
 	private boolean[] alignedWriteAddedStatements = new boolean[0];
 	private boolean[] alignedWritePromotedFromImplicit = new boolean[0];
@@ -5579,6 +5581,12 @@ class TripleStore implements Closeable {
 	}
 
 	private final ChunkUpdater updater = new ChunkUpdater();
+
+	/** Number of chunk ranges the batched index writer has read from LMDB, for tests. */
+	long chunkAnchorLoads() {
+		return updater.anchorLoads();
+	}
+
 	private final ChunkInput chunkInput = new ChunkInput();
 
 	private void storeChunkBatch(long[] subj, long[] pred, long[] obj, long[] context, int count, boolean explicit,
@@ -7220,8 +7228,18 @@ class TripleStore implements Closeable {
 					&& preparedMainIndex.specification.equals(mainIndex.toString()) ? preparedMainIndex : null;
 			SortedIndexEntries.Reader mainReader = sortedMainIndex == null ? null
 					: sortedMainIndex.reader();
+			// Feed the main index in its own order, as the secondary indexes are fed below: the updater then visits
+			// every touched chunk once, however many chunks the batch spans. The sort is stable, so of duplicate
+			// statements in the batch the first one is still the one reported as added.
+			int[] mainInputOrder = mainReader == null ? ensureAlignedWriteMainInputOrder(count) : null;
+			if (mainInputOrder != null) {
+				for (int i = 0; i < count; i++) {
+					mainInputOrder[i] = i;
+				}
+				sortStatementIndicesByLeadingFields(mainInputOrder, count, mainIndex, subj, pred, obj, context);
+			}
 			updater.reset(4, mainIndex.getIndexSplitPosition());
-			updater.setSortedInsertion(mainReader != null);
+			updater.setSortedInsertion(true);
 
 			for (int i = 0; i < count; i++) {
 				if (!preparedWrite && shouldFallBackFromAlignedWrite()) {
@@ -7230,9 +7248,10 @@ class TripleStore implements Closeable {
 				int statementIndex;
 				long[] tuple;
 				if (mainReader == null) {
-					statementIndex = i;
+					statementIndex = mainInputOrder[i];
 					tuple = tupleScratch;
-					mainIndex.toEntry(tuple, subj[i], pred[i], obj[i], context[i]);
+					mainIndex.toEntry(tuple, subj[statementIndex], pred[statementIndex], obj[statementIndex],
+							context[statementIndex]);
 				} else {
 					tuple = mainReader.next();
 					if (tuple == null) {
@@ -7395,6 +7414,13 @@ class TripleStore implements Closeable {
 			alignedWriteSortedIndices = new int[length];
 		}
 		return alignedWriteSortedIndices;
+	}
+
+	private int[] ensureAlignedWriteMainInputOrder(int length) {
+		if (alignedWriteMainInputOrder.length < length) {
+			alignedWriteMainInputOrder = new int[length];
+		}
+		return alignedWriteMainInputOrder;
 	}
 
 	private int[] ensureAlignedWriteMainOrderIndices(int length) {
