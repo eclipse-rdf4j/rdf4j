@@ -12,8 +12,11 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+
+import java.util.List;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -41,6 +44,45 @@ public class MathUtilTest {
 			assertComputeEquals(expected, zero, operand, MathOp.PLUS);
 			assertComputeEquals(expected, operand, vf.createLiteral(1.0d), MathOp.MULTIPLY);
 		}
+	}
+
+	@Test
+	void rejectsInvalidNumericOperandsBeforePromotion() {
+		for (Literal invalid : List.of(vf.createLiteral("128", XSD.BYTE),
+				vf.createLiteral("256", XSD.UNSIGNED_BYTE), vf.createLiteral("0", XSD.POSITIVE_INTEGER),
+				vf.createLiteral("١", XSD.INTEGER), vf.createLiteral("1E1", XSD.DECIMAL),
+				vf.createLiteral("0x1p0", XSD.FLOAT), vf.createLiteral("Infinity", XSD.DOUBLE),
+				vf.createLiteral("1d", XSD.DOUBLE), vf.createLiteral("1 0", XSD.INTEGER), vf.createLiteral("2"))) {
+			for (Literal one : List.of(vf.createLiteral(1), vf.createLiteral(1.0f), vf.createLiteral(1.0d))) {
+				for (MathOp operator : MathOp.values()) {
+					assertThrows(ValueExprEvaluationException.class, () -> MathUtil.compute(invalid, one, operator),
+							invalid + " " + operator + " " + one);
+					assertThrows(ValueExprEvaluationException.class, () -> MathUtil.compute(one, invalid, operator),
+							one + " " + operator + " " + invalid);
+				}
+			}
+		}
+	}
+
+	@Test
+	void arithmeticUsesCollapsedNumericValues() {
+		assertComputeEquals(vf.createLiteral("8", XSD.INTEGER), vf.createLiteral(" \t+007\n", XSD.INTEGER),
+				vf.createLiteral(1), MathOp.PLUS);
+		assertComputeEquals(vf.createLiteral("2.250", XSD.DECIMAL), vf.createLiteral("\t1.250  ", XSD.DECIMAL),
+				vf.createLiteral(1), MathOp.PLUS);
+		assertComputeEquals(vf.createLiteral(Double.POSITIVE_INFINITY), vf.createLiteral(" \tINF\n", XSD.FLOAT),
+				vf.createLiteral(1.0d), MathOp.MULTIPLY);
+		assertComputeEquals(vf.createLiteral(Double.NEGATIVE_INFINITY), vf.createLiteral(1.0d),
+				vf.createLiteral("\t-0.0 ", XSD.DOUBLE), MathOp.DIVIDE);
+	}
+
+	@Test
+	void roundsNonTerminatingDivisionAfterDividingTheExactOperands() {
+		String tiny = "0." + "0".repeat(MathUtil.DEFAULT_DECIMAL_EXPANSION_SCALE);
+		Literal dividend = vf.createLiteral(tiny + "1", XSD.DECIMAL);
+		Literal divisor = vf.createLiteral(tiny + "3", XSD.DECIMAL);
+		assertComputeEquals(vf.createLiteral("0." + "3".repeat(MathUtil.DEFAULT_DECIMAL_EXPANSION_SCALE), XSD.DECIMAL),
+				dividend, divisor, MathOp.DIVIDE);
 	}
 
 	@Test

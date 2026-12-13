@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
@@ -195,6 +196,53 @@ public class QueryEvaluationUtilityTest {
 			boolean expected = operator == EQ || operator == CompareOp.LE || operator == CompareOp.GE;
 			assertEquals(expected, QueryEvaluationUtil.compare(invalid, invalid, operator));
 			assertEquals(expected, QueryEvaluationUtility.compareLiterals(invalid, invalid, operator).orElse(false));
+		}
+	}
+
+	@Test
+	void numericComparisonsValidateTheSourceBeforePromoting() {
+		for (Literal invalid : List.of(f.createLiteral("128", XSD.BYTE), f.createLiteral("256", XSD.UNSIGNED_BYTE),
+				f.createLiteral("0", XSD.POSITIVE_INTEGER), f.createLiteral("-1", XSD.UNSIGNED_LONG),
+				f.createLiteral("١", XSD.INTEGER), f.createLiteral("1E1", XSD.DECIMAL),
+				f.createLiteral("0x1p0", XSD.FLOAT), f.createLiteral("Infinity", XSD.DOUBLE),
+				f.createLiteral("1d", XSD.DOUBLE), f.createLiteral("1 0", XSD.INTEGER))) {
+			for (Literal valid : List.of(f.createLiteral(128), f.createLiteral(1.0f), f.createLiteral(1.0d))) {
+				assertEquals(QueryEvaluationUtility.Order.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(invalid, valid, true), invalid.toString());
+				for (CompareOp operator : CompareOp.values()) {
+					assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+							QueryEvaluationUtility.compareLiterals(invalid, valid, operator), invalid.toString());
+					assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+							QueryEvaluationUtility.compareLiterals(valid, invalid, operator), invalid.toString());
+					assertThrows(ValueExprEvaluationException.class,
+							() -> QueryEvaluationUtil.compareLiterals(invalid, valid, operator), invalid.toString());
+					assertThrows(ValueExprEvaluationException.class,
+							() -> QueryEvaluationUtil.compare(valid, invalid, operator), invalid.toString());
+				}
+			}
+			Literal identical = f.createLiteral(invalid.getLabel(), invalid.getDatatype());
+			assertTrue(QueryEvaluationUtil.compare(invalid, identical, EQ));
+			assertFalse(QueryEvaluationUtil.compare(invalid, identical, NE));
+		}
+	}
+
+	@Test
+	void numericComparisonsUseCollapsedValuesAcrossDatatypes() {
+		for (List<Literal> operands : List.of(
+				List.of(f.createLiteral("\t+007\n", XSD.INT), f.createLiteral("7", XSD.UNSIGNED_BYTE)),
+				List.of(f.createLiteral(" 7.000 \t", XSD.DECIMAL), f.createLiteral("7", XSD.INTEGER)),
+				List.of(f.createLiteral(" \tINF\n", XSD.FLOAT), f.createLiteral(Double.POSITIVE_INFINITY)),
+				List.of(f.createLiteral(" -0 ", XSD.DECIMAL), f.createLiteral(0.0d)),
+				List.of(f.createLiteral(" 16777217 ", XSD.FLOAT), f.createLiteral(16777216.0d)))) {
+			Literal left = operands.get(0);
+			Literal right = operands.get(1);
+			assertEquals(QueryEvaluationUtility.Order.equal, QueryEvaluationUtility.compareLiterals(left, right, true));
+			for (CompareOp operator : CompareOp.values()) {
+				boolean expected = operator == EQ || operator == CompareOp.LE || operator == CompareOp.GE;
+				assertEquals(expected, QueryEvaluationUtility.compareLiterals(left, right, operator).orElse(false));
+				assertEquals(expected, QueryEvaluationUtil.compare(left, right, operator));
+				assertEquals(expected, QueryEvaluationUtil.compareLiterals(right, left, operator));
+			}
 		}
 	}
 
