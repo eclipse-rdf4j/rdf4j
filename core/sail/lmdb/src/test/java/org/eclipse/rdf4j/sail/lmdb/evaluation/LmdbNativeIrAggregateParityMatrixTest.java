@@ -397,6 +397,40 @@ class LmdbNativeIrAggregateParityMatrixTest {
 		}
 	}
 
+	@Test
+	void mixedLiteralLexicalAggregatesMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI predicate = vf.createIRI(EX, "mixedLiteral");
+			List<Literal> values = List.of(vf.createLiteral("INF", XSD.FLOAT), vf.createLiteral("-INF", XSD.FLOAT),
+					vf.createLiteral("INF", XSD.DOUBLE), vf.createLiteral("-INF", XSD.DOUBLE),
+					vf.createLiteral("0", XSD.BOOLEAN), vf.createLiteral("1", XSD.BOOLEAN),
+					vf.createLiteral("P1DT2H", XSD.DAYTIMEDURATION), vf.createLiteral("0aFF", XSD.HEXBINARY));
+			connection.begin();
+			for (int i = 0; i < 192; i++) {
+				connection.add(vf.createIRI(EX, "mixedLiteral" + i), predicate, values.get(i % values.size()));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+
+			String query = """
+					SELECT (SUM(xsd:integer(STR(?v) = "INF")) AS ?positiveInfinity)
+					       (SUM(xsd:integer(STR(?v) = "-INF")) AS ?negativeInfinity)
+					       (SUM(xsd:integer(DATATYPE(?v) = xsd:boolean && STR(xsd:boolean(?v)) = STR(?v)))
+					        AS ?booleanSpelling)
+					       (SUM(xsd:integer(STR(?v) = "P1DT2H")) AS ?duration)
+					       (SUM(xsd:integer(STR(?v) = "0aFF")) AS ?binary)
+					WHERE { ?s ex:mixedLiteral ?v }
+					""";
+			Literal fortyEight = vf.createLiteral("48", XSD.INTEGER);
+			Literal twentyFour = vf.createLiteral("24", XSD.INTEGER);
+			assertAggregateRoutes(connection, query, "mixed literal spellings",
+					new ListBindingSet(
+							List.of("positiveInfinity", "negativeInfinity", "booleanSpelling", "duration", "binary"),
+							fortyEight, fortyEight, fortyEight, twentyFour, twentyFour));
+		}
+	}
+
 	private void assertExactAggregateRoutes(SailRepositoryConnection connection, String predicate, String threshold,
 			BindingSet expected) {
 		String query = """
@@ -404,8 +438,13 @@ class LmdbNativeIrAggregateParityMatrixTest {
 				       (SUM(xsd:integer(?v > %s)) AS ?upper)
 				WHERE { ?s ex:%s ?v }
 				""".formatted(threshold, predicate);
+		assertAggregateRoutes(connection, query, predicate, expected);
+	}
+
+	private void assertAggregateRoutes(SailRepositoryConnection connection, String query, String description,
+			BindingSet expected) {
 		List<String> generic = rows(query, Mode.GENERIC, null);
-		assertThat(generic).as("generic %s", predicate).isEqualTo(canonical(List.of(expected)));
+		assertThat(generic).as("generic %s", description).isEqualTo(canonical(List.of(expected)));
 		for (Mode mode : List.of(Mode.GENERATED_SERIAL, Mode.INTERPRETED_SERIAL, Mode.GENERATED_PARALLEL,
 				Mode.INTERPRETED_PARALLEL)) {
 			String route = mode.aggregateRoute();
@@ -416,10 +455,10 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
 			prepared.setForcedLmdbExecutionStrategy(route);
 			try (TupleQueryResult result = prepared.evaluate()) {
-				assertThat(canonical(QueryResults.asList(result))).as("%s %s", predicate, route).isEqualTo(generic);
+				assertThat(canonical(QueryResults.asList(result))).as("%s %s", description, route).isEqualTo(generic);
 			}
 			var telemetry = assertThat(prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString())
-					.as("%s %s", predicate, route)
+					.as("%s %s", description, route)
 					.contains("nativeExecutionPath=" + route + ",");
 			if (mode.parallel) {
 				telemetry.contains("nativeIrParallelWorkersStartedActual=2");
