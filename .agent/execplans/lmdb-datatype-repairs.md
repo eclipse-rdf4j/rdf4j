@@ -17,7 +17,26 @@ Correct shared datatype errors in RDF4J and keep packed LMDB values typed throug
 - [x] (2026-12-13 20:38Z) Verify kernel parity and resource costs.
 - [x] (2026-12-13 20:40Z) Review changes and publish verified commits.
 
+- [x] (2026-12-13 20:44Z) Publish numeric and calendar regression checkpoint.
+- [x] (2026-12-13 20:49Z) Reproduce remaining native and aggregate defects.
+- [x] (2026-12-13 21:01Z) Validate arithmetic, comparisons and date conversions.
+- [x] (2026-12-13 21:12Z) Preserve leap seconds and lexical identity.
+- [x] (2026-12-13 21:12Z) Bind calendar comparisons in parallel kernels.
+- [x] (2026-12-13 21:17Z) Preserve offset rollover for time comparisons.
+- [x] (2026-12-13 21:21Z) Verify stored and temporary term parity.
+- [x] (2026-12-13 21:22Z) Review changes and publish focused commits.
+
 ## Surprises & Discoveries
+
+Review identified that normalizing xsd:time loses the date carry, even for ordinary times. The XML Schema time ordering uses an arbitrary common date. Confirm the XPath example 08:00:00+09:00 versus 17:00:00-06:00, plus leap seconds and unknown offsets.
+
+The JDK can roll second 60 into the next minute when it normalizes different offsets for comparison. Check field extraction, both comparison entry points and ORDER BY together.
+
+The wider 210409 LMDB selection caught an existing test deriving expectations from XMLGregorianCalendar for "00001-03-01". XML Schema prohibits the leading zero in a five-digit year. The same fixture also contains a real leap second, for which the blanket second=60 rejection is too strict under XML Schema 1.0. Preserve the literal and Java API values, and assert SPARQL results separately.
+
+The 205851 calendar matrix exposed an independent error after fixing timezone validation. COUNT(YEAR(?v)) discarded years too large for an inline ID, while a comparison on the same YEAR result succeeded. A valid packed date still supplies its year directly, but a dictionary calendar can yield a wider integer. XMLGregorianCalendar can normalize invalid fields such as +01:60 instead of rejecting them. A numeric comparison that read each label twice also broke a callback-count test.
+
+The follow-up at 95cd428df7 showed that validating conversions and inline admission left general arithmetic, comparisons and isNumeric with separate acceptance rules. Rounding a numerator before division can change a nonterminating quotient. Date casts dropped the eon of a large year.
 
 The stored float contains IEEE bits. The native decoder nevertheless formats and reparses its label to supply a double even when the expression only needs a float. The generic arithmetic and comparison code have distinct promotion paths. SPARQL numeric promotion requires using the float value in both arithmetic and comparison. Parity alone also concealed errors shared by both engines.
 
@@ -27,12 +46,48 @@ The direct cast range check and malformed-operand tests pass. A second review id
 
 ## Decision Log
 
+- 2026-12-13 21:17Z. Use signed minute differences for xsd:time to retain day carry without creating full calendar values. Compare seconds and arbitrary precision fractions at a timezone boundary. When only one timezone is known and the possible intervals overlap, propagate an expression error.
+
+- 2026-12-13 21:13Z. Two new QueryEvaluationUtility methods have public visibility with @InternalUseOnly because their callers span packages. The LMDB codec and evaluator share isValidNumericLexical to check a collapsed numeric operand. Date-part functions, casts and comparators share parseCalendarOperand to validate the declared calendar shape before using fields. Neither method is intended as an external API.
+
+- 2026-12-13 21:12Z. The 211039 leap-second matrix verified generic and serial evaluation but both parallel routes refused the expression. Allow a calendar constant to anchor a worker-bound comparison. Continue to use the generic comparison for calendar pairs. Preserve XML Schema 1.0 possible UTC leap positions for dateTime and time, excluding dateTimeStamp per XML Schema 1.1. Do not depend on a historical table.
+
+- 2026-12-13 21:01Z. Use a shared validated calendar parser for the evaluator packages. Keep the existing XML Schema grammar and EBV contracts. Exact integer comparisons check facets using the parsed long where possible and validate wide labels before invoking the arbitrary-precision callbacks. Keep signed zero for IEEE operands and negative underflow, and promote an exact zero from its numeric value.
+
+- 2026-12-13 20:55Z. Scope repairs to core and format 8 per user direction. Do not add version 2 guards or special tests. Existing readers continue to share ordinary validation. Merge calendar operand checks across functions, casts and comparisons after the new focused failures.
+
+- 2026-12-13 20:44Z. Publish the failing core examples separately as requested. Apply shared operand validation before promotion and keep literal identity separate from its numeric interpretation. Exercise core and native execution with explicit results.
+
 - 2026-12-13, Codex. Establish independent expected values for Boolean casts, nonfinite conversions, negative ties, derived integers and fractional seconds. Apply shared logic in query evaluation, keeping native dispatch subject to pinned function and ownership checks.
 - 2026-12-13, Codex. Preserve projection and RDF term identity. A dictionary term can contain significant original spelling that a canonical binary result cannot reproduce.
 
 - 2026-12-13, Codex. Per user direction bump the current version to 8. Reject 7 through the existing version check. Leave the marker and bulk protocols alone. Keep format 2 readable and writable. Use the existing distinction between inline IDs and dictionary IDs, without consuming another bit.
 
 ## Outcomes & Retrospective
+
+Final follow-up from 95cd428df7 through db04f5a6aa on 2026-12-13. The 44 Java sources passed the header check, offline formatter and git diff --check. All 611 selected tests passed with zero failures, errors or skips. The 211755 selector found no report, so it is excluded. The actual QueryEvaluationUtilityTest#unknownTimezonesRequireStrictSeparationAtTheFourteenHourBoundary run at 211957 executed and passed one test before the integrated checks. The final report directories under logs/lmdb-datatype-audit-20261213/runs each contain command.txt, verify.log and surefire-reports with the individual XML and text reports.
+
+- 20261213T212014.987536Z-core-queryalgebra-evaluation. 328 tests, including all six comparison operators at the timezone boundaries, comparator transitivity, wide values, casts, functions and aggregate error isolation.
+- 20261213T212031.767009Z-core-sail-lmdb. 275 tests, including the 21 IR parity tests and four aggregate error tests. Telemetry verified the four requested kernel routes. These tests include a valid census control, invalid census refusal and stored and temporary operands.
+- 20261213T212104.486560Z-XMLDatatypeUtilTest. Eight model validator tests.
+
+The archive logs/lmdb-datatype-audit-20261213/verified-212123 holds the final three JARs, checked SHA-256 digests, individual commands and output tables. The artifact-comparison.log summary includes 432 floating, 48 nested floating, 22 temporal, 11 Boolean, 15 rounding, six absolute-value and ten ordered signed-zero pairs. All 544 matched. The string probes passed 471 generic and 482 native assertions. No performance or full-suite claim follows from these focused runs.
+
+The shared calendar fix was pushed as 514b2663a0, the scalar changes as f3b76b27ab and aggregate error isolation as db04f5a6aa. Existing format 2 handling can pick up shared operand validation. No format 2-specific fixes or storage changes were added in this follow-up. Existing XSD floating grammar remains in place, including the model's rejection of +INF.
+
+QueryEvaluationUtilityTest#timeComparisonRetainsDayRolloverAcrossOffsets had eight failing assertions at 211521. LmdbNativeIrAggregateParityMatrixTest#timeOffsetsMatchEveryKernelRoute reported 192 defined comparisons and 64 equal times on all five routes. Both focused checks passed at 211649 and 211708 with 160 defined, 96 earlier and 32 equal. The preceding 211430 and 211447 selections passed 326 and 274 tests before this additional correction.
+
+The unchanged LmdbNativeIrAggregateParityMatrixTest#leapSecondsMatchEveryKernelRoute passed at 2112. Across 192 inputs each route counted 96 leap seconds, 128 times before midnight and 64 at midnight. This includes an offset leap second with a fraction.
+
+The three calendar regressions at 210552, 210608 and 210825 each failed one test. Repeating CalendarFunctionOperandTest#calendarFieldsKeepRealLeapSecondsAcrossTimezoneOffsets, LmdbZeroFractionDateTimeTest#ordinaryCalendarProjectionAndRetrievedValuesKeepTheirLexicalsAndMutableCopies and QueryEvaluationUtilityTest#leapSecondIsDistinctFromMidnightAcrossOffsets passed one each at 210958, 211018 and 210938. The latter also passes with indeterminate and ordered unzoned comparisons.
+
+The 205910 core selection passed 274 tests and 205948 LMDB selection passed 208. XMLDatatypeUtilTest passed 8 tests. The separate 210053 IR calendar rerun confirmed all four kernel paths and generic execution agreed on 128 valid years, seconds, zone strings and dateTime casts, 96 offsets and 32 large years out of 224 rows. The mixed calendar and identity guard in QueryEvaluationUtilTest failed before the final correction and passed afterwards. Recheck the integrated code after formatting.
+
+The matching six native operand tests passed at 205202 including 96/224 on every engine route. ValueComparatorTest and LmdbNativeExactArithmeticTest ordering and facet checks passed at 205143 and 205301. Core aggregate errors are isolated in all five cases at 205245. The two model validator tests and NumericCastTest digitless case passed before f2dadbeaff. Two new QueryEvaluationUtilTest cases failed at 205428, including a rejected valid twenty-digit year and accepted ill-typed calendar operands. Interrupted compiles during editing do not count as test runs.
+
+The focused native tests archived at 204637 confirmed all five modes accepted 224 inputs for isNumeric and 192 for arithmetic and comparison, with just 96 valid inputs. GroupIteratorNumericDatatypeErrorTest threw five errors and LmdbNativeAggregateDatatypeErrorTest failed two cases. The generic comparator can form a cycle for 2, 10 and invalid "1a" as integers. Calendar/string changes in 59556f5972 passed all 27 focused checks.
+
+Follow-up evidence in logs/lmdb-datatype-audit-20261213/runs includes the complete mvnf command in command.txt and the matching Surefire report for each selection. Initial LmdbNativeExpressionSemanticsDivergenceTest passed 33/33. At 42f4568371 the selected MathUtilTest cases produced two failures and one error, both selected QueryEvaluationUtilityTest cases failed, and CalendarAndStringCastBoundaryTest failed all four tests. No cases skipped.
 
 The initial offline root quick install succeeded on JDK 27. LmdbNativeExpressionSemanticsDivergenceTest ran 31 tests with zero failures, errors or skips. NumericFunctionBoundaryTest went from four failures to five passes, SecondsTest from one failure to two passes and RoundTest passed three cases. Commit ebd5e78788 contains those repairs. NumericCastTest found 28 failures and 9 errors in 58 cases. MathUtilTest and LmdbNativeFloatingNarrowingTest independently reproduced the incorrect promotion of 0.1f.
 
@@ -97,3 +152,7 @@ Revision 2026-12-13, Codex. Began the follow-up after the datatype boundary and 
 Revision 2026-12-13, Codex. Added validation at insertion and the requested version-only compatibility boundary.
 
 Revision 2026-12-13, Codex. Completed the review and recorded format 8 compatibility, precision, kernel parity and allocation evidence.
+
+Revision 2026-12-13 20:45Z. Reopened to cover operators and aggregates after the format 8 change.
+
+Revision 2026-12-13 21:22Z, Codex. Completed the shared datatype and format 8 review. Added offset, leap-second and aggregate regressions, checked the 49 final Surefire XML reports and recorded the packaged results.
