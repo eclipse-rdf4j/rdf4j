@@ -131,10 +131,18 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	 * run instead of decoding it tuple by tuple. Short mismatch runs keep plain stepping.
 	 */
 	private static final int SKIP_MIN_RUN = 4;
+	/** Eager trailing-context seeks granted after two dense statement runs before the density is sampled again. */
+	private static final int CONTEXT_SEEK_RECHECK_INTERVAL = 64;
 	private final boolean skipScanEnabled = !"false".equals(System.getProperty("rdf4j.lmdb.skipScan.enabled"));
 	private final long[] skipTarget = new long[4];
 	private int rangePrefixLength;
 	private int consecutiveFiltered;
+	/** True when every bound field except a trailing context lies in the scanned prefix. */
+	private boolean onlyTrailingContextCanFilter;
+	private int contextRejects;
+	private int denseContextRuns;
+	private int eagerContextSeeksRemaining;
+	private final long[] filteredStatement = new long[3];
 
 	LmdbRecordIterator(TripleIndex index, int indexScore, long subj, long pred, long obj,
 			long context, boolean explicit, Txn txnRef) throws IOException {
@@ -249,7 +257,8 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		while (rangePrefixLength < 4 && state.patternTuple[rangePrefixLength] != -1) {
 			rangePrefixLength++;
 		}
-		consecutiveFiltered = 0;
+		onlyTrailingContextCanFilter = onlyTrailingContextCanFilter();
+		resetSkipScan();
 		positioned = false;
 		fetchNext = false;
 		remove = false;
@@ -448,7 +457,8 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			if (!index.matchesEntry(state.patternTuple, current)) {
 				sourceRowsFilteredActual++;
 				preserveFiltered(current);
-				if (++consecutiveFiltered >= SKIP_MIN_RUN && canSkip()) {
+				if (canSkip() && (onlyTrailingContextCanFilter ? shouldSeekPastContext(current)
+						: ++consecutiveFiltered >= SKIP_MIN_RUN)) {
 					int action = TripleIndex.skipTargetEntry(current, rangePrefixLength, state.patternTuple,
 							skipTarget);
 					if (action == TripleIndex.SKIP_EXHAUSTED) {
@@ -491,6 +501,63 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		}
 		finish();
 		return null;
+	}
+
+	/**
+	 * Whether a pattern rejection can only come from the context, the last field of the index entry: then a rejected
+	 * run lies within one statement, and seeking past it pays off only when statements repeat across many contexts.
+	 */
+	private boolean onlyTrailingContextCanFilter() {
+		if (index.getClass() != TripleIndex.class || state.patternTuple[3] == -1
+				|| index.getIndexMap()[3] != TripleIndex.CONTEXT_IDX) {
+			return false;
+		}
+		int boundStatementFields = 0;
+		for (int i = 0; i < 3; i++) {
+			if (state.patternTuple[i] != -1) {
+				boundStatementFields++;
+			}
+		}
+		return rangePrefixLength == boundStatementFields;
+	}
+
+	/**
+	 * Samples the rejected contexts of one statement at a time, since a seek can only skip those. Two dense runs let
+	 * later statements seek at once; the density is sampled again after a bounded number of such seeks, so isolated
+	 * dense runs and transitions back to sparse data do not cause sustained unnecessary seeks.
+	 */
+	private boolean shouldSeekPastContext(long[] entry) {
+		if (eagerContextSeeksRemaining > 0) {
+			eagerContextSeeksRemaining--;
+			return true;
+		}
+		if (contextRejects == 0 || filteredStatement[0] != entry[0] || filteredStatement[1] != entry[1]
+				|| filteredStatement[2] != entry[2]) {
+			if (contextRejects < SKIP_MIN_RUN) {
+				denseContextRuns = 0;
+			}
+			System.arraycopy(entry, 0, filteredStatement, 0, 3);
+			contextRejects = 0;
+		}
+		if (contextRejects == SKIP_MIN_RUN) {
+			return true;
+		}
+		if (++contextRejects < SKIP_MIN_RUN) {
+			return false;
+		}
+		if (++denseContextRuns == 2) {
+			eagerContextSeeksRemaining = CONTEXT_SEEK_RECHECK_INTERVAL;
+			contextRejects = 0;
+			denseContextRuns = 0;
+		}
+		return true;
+	}
+
+	private void resetSkipScan() {
+		consecutiveFiltered = 0;
+		contextRejects = 0;
+		denseContextRuns = 0;
+		eagerContextSeeksRemaining = 0;
 	}
 
 	/**
@@ -625,7 +692,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				positioned = false;
 				fetchNext = false;
 				resumeExclusive = null;
-				consecutiveFiltered = 0;
+				resetSkipScan();
 				return true;
 			}
 		} catch (IOException | RuntimeException | Error failure) {
