@@ -36,7 +36,13 @@ get faster. Measurements on this branch showed that time is spent mostly before 
 - [x] (2026-12-13 23:45Z) Milestone 3: `mapFullInTheMiddleOfABatchReplaysItAndReportsEveryQuadOnce` injects
   `MDB_MAP_FULL` on the batch's first chunk write; it fails when `resizeAndReplay` is dropped from
   `removeSelectedBatch` and passes with it. Recovery suites 134/134.
-- [ ] Milestone 4: measurement, full module run, retrospective.
+- [x] (2026-12-14 00:10Z) Milestone 4 (measurement): `clear()` 2.0–2.4× faster; `remove(null, p, null)` through a
+  repository connection unchanged, because it does not reach the batched path (see Surprises).
+- [x] (2026-12-14 01:00Z) Milestone 4 (full module run): 15,155 tests, the two known failures, plus
+  `LmdbDirectAdjacencyRecoveryTest.aCommitRightAfterTheBuildSnapshotIsReplayedOrRecoveredFrom` (adjacency still
+  CONSOLIDATING after 0.09 s). That test adds one statement and removes none; it passed in four earlier full runs
+  and 3/3 when run alone afterwards, so it is a timing race unrelated to this change.
+- [ ] Follow-up, not started: batch `LmdbSailStore` sink `deprecateAll` (see Decision Log).
 
 ## Surprises & Discoveries
 
@@ -62,6 +68,17 @@ get faster. Measurements on this branch showed that time is spent mostly before 
   Mockito's `mockStatic(LMDB.class)`, as other tests in this module intercept LMDB. Recovery after it is real:
   the native transaction is aborted, the map grows (10 MiB before) and the journal is replayed.
   Evidence: with `resizeAndReplay` removed, the test fails at "map grew during replay ... 10485760L".
+
+- Observation: at the default isolation level, `RepositoryConnection.remove(null, p, null)` and single removals do not
+  reach the batched path. `SailSourceConnection` collects them in a `Changeset` (in `core/sail/base`), whose flush
+  calls `sink.deprecateAll(Set<Statement>)`. The LMDB sink in `LmdbSailStore` does not override it, so `SailSink`'s
+  default calls `deprecate(statement)` once per statement, and each becomes a one-quad round of
+  `removeTriplesByContext`, which keeps the per-quad path. Only `clear()` and `clear(graph)` (sink `clear` →
+  `removeStatements(null, null, null, ...)`), and `deprecateByQuery` (sinks without a `Changeset` and without
+  connection listeners) reach it.
+  Evidence: a JFR profile of the scratch harness's removal phase on the batched branch: 106 of 230 samples are in
+  `TripleStore.removeTriplesByContext`, all of them called from `LmdbSailStore$...deprecate` and through
+  `removeQuadDirect`; none in `removeSelectedBatch`.
 
 ## Decision Log
 
@@ -90,6 +107,12 @@ get faster. Measurements on this branch showed that time is spent mostly before 
   with recovery owned by `LmdbSailStore`; changing it means redesigning that protocol. Replay is rare. Both can be
   follow-ups once the batched primitive exists.
   Date/Author: 2026-12-13, Claude Code.
+- Decision: stop after Milestone 4 and propose batching `deprecateAll` as a separate step instead of folding it into
+  this plan.
+  Rationale: it changes `LmdbSailStore`'s sink (value-ID resolution, multithreaded stateful operations, legacy
+  language semantics, NONE isolation), which this plan did not research. Its callback contract also differs:
+  removal counts and backup/estimator callbacks must follow actual removals.
+  Date/Author: 2026-12-14, Claude Code.
 - Decision: a batch of size 1 keeps using `removeQuadDirect`.
   Rationale: a fully bound `remove(s, p, o, c)` produces a selection of one statement; sorting and building the
   remover state would add cost with nothing to share.
@@ -105,7 +128,25 @@ get faster. Measurements on this branch showed that time is spent mostly before 
 
 ## Outcomes & Retrospective
 
-Nothing implemented yet.
+(2026-12-14) Milestones 1–3 are done: `ChunkRemover`, batched `removeTriplesByContext` and map-full recovery, each with
+tests that fail without the change. Measured with the scratch harness (200k random statements over 50 predicates,
+transactions of 1000, two alternated runs each; "before" is commit `b82c732341`):
+
+    clear() of the remaining 107,427 statements   before 7.36 / 8.80 us/stmt   after 3.74 / 3.67 us/stmt
+    remove(null, p0, null), 12,482 statements      before 29.07 / 31.39         after 35.33 / 33.45
+    remove(s, p, o) x 100,000 in txns of 1000      before 52.36 / 52.00         after 55.18 / 58.70
+
+`clear()` gets about 2× faster. The two `remove` rows do not use the batched path at all (see Surprises), so their
+differences are run-to-run noise in this harness, not an effect of this change. The purpose stated at the top is
+therefore met for clears, and for pattern removals that reach `deprecateByQuery`, but not yet for pattern removals
+through a repository connection at the default isolation level.
+
+Lesson: the plan assumed the user-facing pattern removal reached `removeTriplesByContext` as a pattern; it should
+have been checked with a profile before writing the plan. The follow-up is to override `deprecateAll` in the LMDB
+sink so that a committed `Changeset`'s removals go through `removeQuadsBatched` in rounds. That needs the per-quad
+callbacks to run only for quads that were actually removed (a `Changeset` may deprecate statements that are not
+stored), the legacy-format language path (`LegacySemanticScope`) to stay per statement, and NONE-isolation
+(`nativeCheckpoints`) to keep its own path.
 
 ## Context and Orientation
 
