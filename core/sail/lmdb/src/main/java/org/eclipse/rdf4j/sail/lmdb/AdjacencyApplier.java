@@ -1146,14 +1146,18 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				}
 				boolean unavailable = ops.buildUnavailable(failure);
 				waitingForBuildableSource = unavailable;
+				boolean readerCapacity = TxnManager.isReaderCapacityFailure(failure);
 				boolean refused = ops.transientRefusal(failure);
-				boolean cancelled = observation.cancellationObserved() || cancelledBuild(failure);
-				terminal = unavailable ? "UNAVAILABLE"
-						: refused ? "MEMORY_REFUSED"
-								: cancelled ? "CANCELLED" : "FAILED";
-				detail = unavailable ? "SOURCE_UNAVAILABLE"
-						: refused ? "MEMORY_LIMIT"
-								: cancelled ? "WORK_CANCELLED" : "BUILD_FAILED";
+				if (unavailable || readerCapacity) {
+					terminal = "UNAVAILABLE";
+					detail = readerCapacity ? "READER_CAPACITY" : "SOURCE_UNAVAILABLE";
+				} else if (refused) {
+					terminal = "MEMORY_REFUSED";
+					detail = "MEMORY_LIMIT";
+				} else if (observation.cancellationObserved() || cancelledBuild(failure)) {
+					terminal = "CANCELLED";
+					detail = "WORK_CANCELLED";
+				}
 				Phase phase = current.status() == Status.SERVING ? current.phase()
 						: unavailable ? Phase.EMPTY : refused ? Phase.MEMORY_REFUSED : Phase.FAILED;
 				publish(new AdjacencyState<>(nextEpoch(), current.base(), current.overlays(),

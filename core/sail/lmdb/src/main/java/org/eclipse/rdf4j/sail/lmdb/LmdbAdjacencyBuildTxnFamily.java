@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.sail.lmdb.TxnManager.ReaderCapacityException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 
 /**
@@ -52,8 +53,8 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 		int availableReaders = txnManager.availableReadTxnSlots(TripleStore.MAX_READERS, 1);
 		int scannerCount = Math.min(requestedWorkerScanners, availableReaders);
 		if (scannerCount == 0) {
-			throw new IOException("insufficient LMDB reader slots for adjacency build while preserving one foreground "
-					+ "reader");
+			throw new ReaderCapacityException(
+					"insufficient LMDB reader slots for adjacency build while preserving one foreground reader");
 		}
 		transactions = txnManager.createReadTxnPinnedFamily(scannerCount, tripleStore::getDataRevision);
 		scanners = new LmdbAdjacencyTripleStoreScanner[scannerCount];

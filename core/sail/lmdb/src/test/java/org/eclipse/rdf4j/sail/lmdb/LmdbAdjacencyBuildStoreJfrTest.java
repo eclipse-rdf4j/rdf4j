@@ -17,8 +17,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -138,6 +140,67 @@ class LmdbAdjacencyBuildStoreJfrTest {
 			Files.createDirectories(destination.getParent());
 			Files.copy(recordingPath, destination, StandardCopyOption.REPLACE_EXISTING);
 		}
+	}
+
+	@Test
+	void readerCapacityIsUnavailableAndRetriedAfterReadersClose() throws Exception {
+		Path data = Files.createDirectory(temporary.resolve("reader-capacity"));
+		Path recordingPath = temporary.resolve("reader-capacity.jfr");
+		LmdbStoreConfig config = config(true).setPageCardinalityEstimator(false);
+		LmdbDirectAdjacencyOptions options = LmdbDirectAdjacencyOptions.resolve(config, 8L << 30,
+				key -> LmdbDirectAdjacencyOptions.BUILD_RETRY_MILLIS_PROPERTY.equals(key) ? "100" : null, 4);
+		String repositoryLabel;
+		try (Recording recording = new Recording()) {
+			recording.enable(LmdbAdjacencyBuildSampleEvent.NAME);
+			recording.enable(LmdbAdjacencyBuildSlowWorkEvent.NAME).withThreshold(Duration.ZERO);
+			recording.start();
+			try (TripleStore store = new TripleStore(data.toFile(), config, null);
+					var adjacency = new LmdbDirectAdjacencyStore(store, null, new AtomicBoolean(), options)) {
+				repositoryLabel = LmdbAdjacencyBuildTelemetry.safeRepositoryLabel(store.repositoryId());
+				store.setDirectAdjacencyCommitHooks(adjacency.commitListener(), adjacency.newCommitDelta());
+				TxnManager transactions = store.getTxnManager();
+				List<TxnManager.Txn> occupied = new ArrayList<>();
+				try {
+					while (transactions.availableReadTxnSlots(TripleStore.MAX_READERS, 1) > 0) {
+						occupied.add(transactions.createReadTxn());
+					}
+					adjacency.triggerBuild();
+					assertThat(adjacency.awaitApplierIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+					assertThat(adjacency.lastBuildFailureDescription()).contains("insufficient LMDB reader slots");
+				} finally {
+					for (TxnManager.Txn reader : occupied.reversed()) {
+						reader.close();
+					}
+				}
+				assertThat(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS))
+						.as("the scheduled retry can use the released reader slots")
+						.isTrue();
+			}
+			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitEventDelivery(10, TimeUnit.SECONDS))
+					.isTrue();
+			recording.stop();
+			recording.dump(recordingPath);
+		}
+		List<RecordedEvent> events = RecordingFile.readAllEvents(recordingPath);
+		List<RecordedEvent> terminals = events.stream()
+				.filter(event -> event.getEventType().getName().equals(LmdbAdjacencyBuildSampleEvent.NAME))
+				.filter(event -> event.getString("sampleKind").equals("BUILD_TERMINAL"))
+				.filter(event -> event.getString("repository").equals(repositoryLabel))
+				.toList();
+		assertThat(terminals).filteredOn(event -> event.getString("outcome").equals("PUBLISHED")).hasSize(1);
+		assertThat(terminals).filteredOn(event -> !event.getString("outcome").equals("PUBLISHED"))
+				.isNotEmpty()
+				.allSatisfy(event -> {
+					assertThat(event.getString("outcome")).isEqualTo("UNAVAILABLE");
+					assertThat(event.getString("phaseDetail")).isEqualTo("READER_CAPACITY");
+					assertThat(event.getBoolean("snapshotRevisionKnown")).isFalse();
+					assertThat(events.stream()
+							.filter(span -> span.getEventType().getName().equals(LmdbAdjacencyBuildSlowWorkEvent.NAME))
+							.filter(span -> span.getLong("buildId") == event.getLong("buildId"))
+							.filter(span -> span.getString("operation").equals("OPEN_SOURCE")))
+									.extracting(span -> span.getString("outcome"))
+									.containsExactly("REFUSED");
+				});
 	}
 
 	private static LmdbStoreConfig config(boolean enabled) {

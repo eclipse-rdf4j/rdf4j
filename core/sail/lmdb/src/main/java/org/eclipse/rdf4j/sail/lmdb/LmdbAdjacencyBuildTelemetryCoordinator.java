@@ -82,6 +82,8 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 	private volatile PressureWindow pressureWindow = EMPTY_PRESSURE_WINDOW;
 
 	private static final class Holder {
+		// INFO delivery also runs on trimmed runtimes where linking even Event::commit would fail.
+		private static final boolean JFR_AVAILABLE = ModuleLayer.boot().findModule("jdk.jfr").isPresent();
 		private static final LmdbAdjacencyBuildTelemetryCoordinator INSTANCE = new LmdbAdjacencyBuildTelemetryCoordinator(
 				new Clock() {
 					@Override
@@ -96,17 +98,17 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 				}, new Gates() {
 					@Override
 					public boolean samples() {
-						return LmdbAdjacencyBuildSampleEvent.enabled();
+						return JFR_AVAILABLE && LmdbAdjacencyBuildSampleEvent.enabled();
 					}
 
 					@Override
 					public boolean slowWork() {
-						return LmdbAdjacencyBuildSlowWorkEvent.enabled();
+						return JFR_AVAILABLE && LmdbAdjacencyBuildSlowWorkEvent.enabled();
 					}
 
 					@Override
 					public boolean pressure() {
-						return LmdbAdjacencyBuildPressureSampleEvent.enabled();
+						return JFR_AVAILABLE && LmdbAdjacencyBuildPressureSampleEvent.enabled();
 					}
 
 					@Override
@@ -128,7 +130,9 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 					public void info(String format, Object... arguments) {
 						LOG.info(format, arguments);
 					}
-				}, new LmdbAdjacencyBuildPressureSampler()::tick, true);
+				}, JFR_AVAILABLE ? new LmdbAdjacencyBuildPressureSampler()::tick
+						: enabled -> LmdbAdjacencyBuildPressureSampler.References.NONE,
+				true);
 	}
 
 	static LmdbAdjacencyBuildTelemetryCoordinator shared() {

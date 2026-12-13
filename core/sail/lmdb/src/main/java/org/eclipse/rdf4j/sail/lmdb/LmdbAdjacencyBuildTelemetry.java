@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildPressureSampler.References;
 import org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.MapResizeConflictException;
 
 /**
@@ -111,7 +112,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		this.infoEnabled = coordinator.infoEnabled();
 		this.memoryInfoEnabled = coordinator.memoryInfoEnabled();
 		this.previousInfo = infoEnabled
-				? new Observation(-1, 0, createdNanos, coordinator.clock.epochMillis(), phase, null)
+				? new Observation(-1, 0, createdNanos, coordinator.clock.epochMillis(), phase, null, References.NONE)
 				: null;
 		this.previousInfoFresh = infoEnabled;
 	}
@@ -375,7 +376,9 @@ final class LmdbAdjacencyBuildTelemetry {
 					return;
 				}
 				events = new ArrayList<>(9);
-				collectPlaneBoundaries(observed, events);
+				for (int plane = 0; plane < PLANES; plane++) {
+					collectPlaneBoundaries(plane, observed, events);
+				}
 				events.add(event(observe(-1, observed), kind, null, false));
 			}
 			emit(events);
@@ -402,15 +405,14 @@ final class LmdbAdjacencyBuildTelemetry {
 					if (terminal.get() || epoch.get() != observed) {
 						return;
 					}
-					collectPlaneBoundaries(observed, events);
 					boolean activePlane = false;
 					for (int plane = 0; plane < PLANES; plane++) {
 						Plane state = planes[plane];
-						if (state.claimed.get() > 0 && !state.finished && !state.allRangesEnded()) {
-							activePlane = true;
-							if (!state.initialReady) {
-								continue;
-							}
+						boolean active = state.claimed.get() > 0 && !state.finished && !state.allRangesEnded();
+						activePlane |= active;
+						// A plane can start while we sample another one. Consume its published baseline
+						// before allowing an interval from that same plane to advance previousPlanes.
+						if (collectPlaneBoundaries(plane, observed, events) && active) {
 							Observation next = observe(plane, observed);
 							if (terminal.get() || epoch.get() != observed || state.allRangesEnded()) {
 								// A final observation may already have an earlier timestamp while its publisher
@@ -448,30 +450,29 @@ final class LmdbAdjacencyBuildTelemetry {
 		}
 	}
 
-	private void collectPlaneBoundaries(Epoch observed, List<LmdbAdjacencyBuildSampleEvent> events) {
-		for (int plane = 0; plane < PLANES; plane++) {
-			Plane state = planes[plane];
-			if (!state.initialReady) {
-				continue;
-			}
-			Observation before = previousPlanes[plane];
-			if (state.initial != null && state.initial.epoch == observed.number
-					&& (before == null || before.epoch != observed.number)) {
-				before = state.initial;
-				events.add(event(before, "PLANE_BASELINE", null, false));
-				previousPlanes[plane] = before;
-			}
-			Observation end = state.end;
-			if (end != null && end.epoch == observed.number && emittedEnds[plane] != observed.number) {
-				if (before == null || before.epoch != observed.number) {
-					events.add(event(end, "PLANE_BASELINE", null, false));
-					before = null;
-				}
-				events.add(event(end, "PLANE_END", before, true));
-				previousPlanes[plane] = end;
-				emittedEnds[plane] = observed.number;
-			}
+	private boolean collectPlaneBoundaries(int plane, Epoch observed, List<LmdbAdjacencyBuildSampleEvent> events) {
+		Plane state = planes[plane];
+		if (!state.initialReady) {
+			return false;
 		}
+		Observation before = previousPlanes[plane];
+		if (state.initial != null && state.initial.epoch == observed.number
+				&& (before == null || before.epoch != observed.number)) {
+			before = state.initial;
+			events.add(event(before, "PLANE_BASELINE", null, false));
+			previousPlanes[plane] = before;
+		}
+		Observation end = state.end;
+		if (end != null && end.epoch == observed.number && emittedEnds[plane] != observed.number) {
+			if (before == null || before.epoch != observed.number) {
+				events.add(event(end, "PLANE_BASELINE", null, false));
+				before = null;
+			}
+			events.add(event(end, "PLANE_END", before, true));
+			previousPlanes[plane] = end;
+			emittedEnds[plane] = observed.number;
+		}
+		return true;
 	}
 
 	private void emit(List<LmdbAdjacencyBuildSampleEvent> events) {
@@ -576,9 +577,9 @@ final class LmdbAdjacencyBuildTelemetry {
 		}
 	}
 
-	private Observation capture(int plane, long epoch, long nanos, long millis) {
+	private Observation capture(int plane, long epoch, References pressure, long nanos) {
 		synchronized (lifecycleMetadata) {
-			Observation result = new Observation(plane, epoch, nanos, millis, phase, phaseDetail);
+			Observation result = new Observation(plane, epoch, nanos, -1, phase, phaseDetail, pressure);
 			result.snapshotRevisionKnown = snapshotRevisionKnown;
 			result.snapshotRevision = snapshotRevision;
 			result.candidateBuilt = candidateBuilt;
@@ -594,8 +595,8 @@ final class LmdbAdjacencyBuildTelemetry {
 		// Once the plane is sealed, its counts and timings describe the closing boundary even if copying
 		// a different plane's worker state takes longer. Terminal fallback also has no reliable live interval.
 		boolean closingPlane = plane >= 0 && (planes[plane].allRangesEnded() || terminal.get());
-		Observation result = capture(plane, observed.number,
-				closingPlane ? coordinator.clock.nanoTime() : UNOBSERVED, -1);
+		Observation result = capture(plane, observed.number, coordinator.pressureReferences(),
+				closingPlane ? coordinator.clock.nanoTime() : UNOBSERVED);
 		Worker[] current = workers;
 		WorkerSnapshot[] snapshots = new WorkerSnapshot[current.length + (plane < 0 ? 1 : 0)];
 		result.timeVersions = new long[current.length + 1];
@@ -806,7 +807,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			}
 		}
 		event.adjacencyAccountBytes = current.accountBytes;
-		LmdbAdjacencyBuildPressureSampler.References pressure = coordinator.pressureReferences();
+		References pressure = current.pressure;
 		event.processPressureScopeId = pressure.process().scopeId();
 		event.processPressureGeneration = pressure.process().generation();
 		event.processPressureSequence = pressure.process().sequence();
@@ -869,6 +870,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		private long millis;
 		private final String phase;
 		private final String detail;
+		private final References pressure;
 		private String order;
 		private boolean snapshotRevisionKnown;
 		private long snapshotRevision;
@@ -901,13 +903,15 @@ final class LmdbAdjacencyBuildTelemetry {
 		private final long[] times = new long[BUCKETS];
 		private long[] timeVersions;
 
-		private Observation(int plane, long epoch, long nanos, long millis, String phase, String detail) {
+		private Observation(int plane, long epoch, long nanos, long millis, String phase, String detail,
+				References pressure) {
 			this.plane = plane;
 			this.epoch = epoch;
 			this.nanos = nanos;
 			this.millis = millis;
 			this.phase = phase;
 			this.detail = detail;
+			this.pressure = pressure;
 		}
 
 		private long countAge() {
@@ -949,13 +953,14 @@ final class LmdbAdjacencyBuildTelemetry {
 			try {
 				Epoch epoch = owner.observeSampleGate();
 				boolean timed = epoch.enabled || owner.coordinator.slowEnabled();
+				References pressure = epoch.enabled ? owner.coordinator.pressureReferences() : References.NONE;
 				long now = timed ? clockTime() : UNOBSERVED;
 				Plane state = owner.planes[plane];
 				state.index(order);
 				if (state.claimed.getAndIncrement() == 0) {
 					try {
 						if (epoch.enabled && now != UNOBSERVED) {
-							Observation initial = owner.capture(plane, epoch.number, now, -1);
+							Observation initial = owner.capture(plane, epoch.number, pressure, now);
 							try {
 								owner.alignWallTime(initial);
 							} catch (Throwable diagnosticFailure) {
@@ -1321,7 +1326,8 @@ final class LmdbAdjacencyBuildTelemetry {
 			} else if (failure instanceof LmdbAdjacencyBuildInvalidatedException
 					|| failure instanceof AdjacencyGapException || failure instanceof MapResizeConflictException) {
 				outcome("INVALIDATED");
-			} else if (failure instanceof LmdbAdjacencyMemoryRefusedException) {
+			} else if (failure instanceof LmdbAdjacencyMemoryRefusedException
+					|| TxnManager.isReaderCapacityFailure(failure)) {
 				outcome("REFUSED");
 			} else {
 				outcome("FAILED");

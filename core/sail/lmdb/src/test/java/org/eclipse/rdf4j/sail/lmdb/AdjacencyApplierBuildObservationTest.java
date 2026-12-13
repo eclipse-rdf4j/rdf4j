@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.lwjgl.util.lmdb.LMDB.MDB_READERS_FULL;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -339,6 +341,25 @@ class AdjacencyApplierBuildObservationTest {
 			assertThat(events).allSatisfy(event -> assertThat(event.getBoolean("snapshotRevisionKnown")).isFalse());
 			assertThat(fixture.applier.retryPending()).isEqualTo(!outcome.equals("UNAVAILABLE"));
 			assertThat(fixture.applier.lowestRetentionHold()).isEqualTo(Long.MAX_VALUE);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void readerCapacityUsesDelayedRetry(boolean nativeReaderTable) throws Exception {
+		try (Capture capture = new Capture(); Fixture fixture = new Fixture()) {
+			Throwable failure = nativeReaderTable ? catchThrowable(() -> LmdbUtil.E(MDB_READERS_FULL))
+					: new TxnManager.ReaderCapacityException("reader admission timed out");
+			doThrow(failure).when(fixture.ops).build(any(), any(LmdbAdjacencyBuildTelemetry.class));
+			fixture.build();
+			assertThat(fixture.applier.state().phase()).isEqualTo(AdjacencyState.Phase.FAILED);
+			assertThat(fixture.applier.state().reason()).contains(failure.getMessage());
+			assertThat(fixture.applier.retryPending()).isTrue();
+			assertThat(fixture.workers.hasWork()).isFalse();
+			List<RecordedEvent> events = capture.finish(fixture.id(0));
+			assertTerminal(events, "UNAVAILABLE", false);
+			assertThat(events).filteredOn(event -> event.getString("sampleKind").equals("BUILD_TERMINAL"))
+					.allSatisfy(event -> assertThat(event.getString("phaseDetail")).isEqualTo("READER_CAPACITY"));
 		}
 	}
 

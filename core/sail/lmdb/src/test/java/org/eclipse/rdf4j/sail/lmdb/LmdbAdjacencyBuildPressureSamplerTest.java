@@ -72,8 +72,8 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 		assertThat(f.cgroup().cgroupLocalMemoryMaxBytes).isEqualTo(-1);
 		assertThat(f.events).hasSize(4);
 		assertDisjoint(f.cgroup());
-		assertThat(f.source.reads).noneMatch(path -> path.toString().endsWith("io.stat")
-				|| path.toString().endsWith("memory.events.local"));
+		assertThat(f.source.reads).noneMatch(path -> path.endsWith("io.stat")
+				|| path.endsWith("memory.events.local"));
 	}
 
 	@Test
@@ -154,6 +154,9 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 		for (String[] mapping : List.of(
 				new String[] { "/tenant/jobs/build", "/tenant", "/alternate/cgroup", "/alternate/cgroup/jobs/build" },
 				new String[] { "/", "/tenant/jobs/build", "/sys/fs/cgroup", "/sys/fs/cgroup" },
+				new String[] { "/tenant", "/tenant", "/alternate", "/alternate" },
+				new String[] { "/tenant2/jobs", "/tenant", "/alternate", "/alternate/tenant2/jobs" },
+				new String[] { "/jobs/build", "/", "/", "/jobs/build" },
 				new String[] { "/jobs/build", "/", "/space\\040mount", "/space mount/jobs/build" })) {
 			Fixture f = new Fixture();
 			f.source.moveGroup(mapping[3]);
@@ -167,6 +170,22 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 	}
 
 	@Test
+	void linuxPathsPreserveLiteralNamesAndRejectAmbiguousRootsOnEveryHost() {
+		Fixture f = new Fixture();
+		f.source.put("/proc/self/cgroup", "0:://jobs/build\n");
+		f.tick();
+		assertThat(f.cgroup().cgroupResolutionStatus).isEqualTo("PARSE_ERROR");
+		assertThat(f.source.reads).noneMatch(path -> path.endsWith("memory.stat"));
+
+		// Backslashes and colons are literal filename characters in a Linux cgroup hierarchy.
+		f.source.moveGroup("/sys/fs/cgroup/jobs/tenant:one\\build");
+		f.source.put("/proc/self/cgroup", "0::/jobs/tenant:one\\build\n");
+		f.tick();
+		assertThat(f.cgroup().cgroupResolutionStatus).isEqualTo("OK");
+		assertThat(f.cgroup().cgroupFileBytes).isEqualTo(4096);
+	}
+
+	@Test
 	void neverUsesParentOrHostCountersWhenResolvedMembershipCannotBeVerified() {
 		Fixture f = new Fixture();
 		f.source.group("cgroup.procs", "23\n24\n");
@@ -174,7 +193,7 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 		f.tick();
 		assertThat(f.cgroup().cgroupResolutionStatus).isEqualTo("UNSUPPORTED");
 		assertThat(f.cgroup().validMask).isZero();
-		assertThat(f.source.reads).doesNotContain(Path.of("/sys/fs/cgroup/memory.stat"));
+		assertThat(f.source.reads).doesNotContain("/sys/fs/cgroup/memory.stat");
 		assertThat(f.process().processIoStatus).isEqualTo("OK");
 	}
 
@@ -182,7 +201,7 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 	void unavailableResolutionClearsOldScopeAndRecoveryRebaselines() {
 		Fixture f = new Fixture();
 		var before = f.tick().cgroup();
-		f.source.failures.put(Path.of("/proc/self/cgroup"), new NoSuchFileException("hidden"));
+		f.source.failures.put("/proc/self/cgroup", new NoSuchFileException("hidden"));
 		var missing = f.tick().cgroup();
 		assertThat(missing).isNotEqualTo(before);
 		assertThat(f.cgroup().cgroupResolutionStatus).isEqualTo("ABSENT");
@@ -219,7 +238,7 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 	void directoryReplacementAtTheSamePathStartsANewSourceGeneration() {
 		Fixture f = new Fixture();
 		var before = f.tick().cgroup();
-		f.source.keys.put(Path.of(f.source.group), "replacement-inode");
+		f.source.keys.put(f.source.group, "replacement-inode");
 		var after = f.tick().cgroup();
 		assertThat(after).isNotEqualTo(before);
 		assertThat(after.generation()).isGreaterThan(before.generation());
@@ -271,7 +290,7 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 		f.source.put("/proc/self/mountinfo", mount("/", "/sys/fs/cgroup", "rw")
 				+ mount("/", "/alternate/cgroup", "rw"));
 		f.source.put("/alternate/cgroup/jobs/build/cgroup.procs", "42\n");
-		f.source.keys.put(Path.of("/alternate/cgroup/jobs/build"), "other-inode");
+		f.source.keys.put("/alternate/cgroup/jobs/build", "other-inode");
 		f.tick();
 		assertThat(f.cgroup().cgroupResolutionStatus).isEqualTo("UNSUPPORTED");
 		assertThat(f.cgroup().validMask).isZero();
@@ -446,11 +465,11 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 	}
 
 	private static final class FakeSource implements LmdbAdjacencyBuildPressureSampler.Source {
-		final Map<Path, String> files = new HashMap<>();
-		final Map<Path, Object> keys = new HashMap<>();
-		final Map<Path, IOException> failures = new HashMap<>();
-		final List<Path> reads = new ArrayList<>();
-		Consumer<Path> afterRead = ignored -> {
+		final Map<String, String> files = new HashMap<>();
+		final Map<String, Object> keys = new HashMap<>();
+		final Map<String, IOException> failures = new HashMap<>();
+		final List<String> reads = new ArrayList<>();
+		Consumer<String> afterRead = ignored -> {
 		};
 		String group = "/sys/fs/cgroup/jobs/build";
 
@@ -458,8 +477,8 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 			put("/proc/self/io", "rchar: 900000\nread_bytes: 100\n");
 			put("/proc/self/cgroup", "0::/jobs/build\n");
 			put("/proc/self/mountinfo", mount("/", "/sys/fs/cgroup", "rw"));
-			keys.put(Path.of("/proc/self/io"), "process-io");
-			keys.put(Path.of(group), "group-1");
+			keys.put("/proc/self/io", "process-io");
+			keys.put(group, "group-1");
 			group("cgroup.procs", "23\n42\n60\n");
 			group("memory.stat", stat(100, 2, 300, 250));
 			group("memory.events", "low 0\nhigh 2\nmax 3\noom 0\noom_kill 0\n");
@@ -471,7 +490,7 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 		}
 
 		void put(String path, String value) {
-			files.put(Path.of(path), value);
+			files.put(path, value);
 		}
 
 		void group(String name, String value) {
@@ -479,41 +498,41 @@ class LmdbAdjacencyBuildPressureSamplerTest {
 		}
 
 		void fail(String name, IOException failure) {
-			failures.put(Path.of(group, name), failure);
+			failures.put(group + "/" + name, failure);
 		}
 
 		void moveGroup(String newGroup) {
 			for (var entry : new ArrayList<>(files.entrySet())) {
-				if (entry.getKey().startsWith(group)) {
-					files.put(Path.of(newGroup).resolve(Path.of(group).relativize(entry.getKey())), entry.getValue());
+				if (entry.getKey().startsWith(group + "/")) {
+					files.put(newGroup + entry.getKey().substring(group.length()), entry.getValue());
 				}
 			}
-			keys.put(Path.of(newGroup), "group-" + newGroup);
+			keys.put(newGroup, "group-" + newGroup);
 			group = newGroup;
 		}
 
 		@Override
-		public String read(Path path) throws IOException {
+		public String read(String path) throws IOException {
 			reads.add(path);
 			if (failures.containsKey(path)) {
 				throw failures.get(path);
 			}
 			String content = files.get(path);
 			if (content == null) {
-				throw new NoSuchFileException(path.toString());
+				throw new NoSuchFileException(path);
 			}
 			afterRead.accept(path);
 			return content;
 		}
 
 		@Override
-		public Object identity(Path path) throws IOException {
+		public Object identity(String path) throws IOException {
 			if (failures.containsKey(path)) {
 				throw failures.get(path);
 			}
 			Object key = keys.get(path);
 			if (key == null) {
-				throw new NoSuchFileException(path.toString());
+				throw new NoSuchFileException(path);
 			}
 			return key;
 		}

@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbAdjacencyBuildTelemetryTest {
 	@Test
@@ -861,6 +862,38 @@ class LmdbAdjacencyBuildTelemetryTest {
 			f.advance(1);
 			f.runtime.tick();
 			assertThat(f.last("BUILD_INTERVAL", -1).measurementEpoch).isEqualTo(restarted);
+			build.terminal("PUBLISHED", null);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void delayedPlaneBoundariesRetainPressureAtObservationEvenAcrossAnAcquisitionGap(boolean stillEnabled) {
+		try (Fixture f = new Fixture()) {
+			f.gates.sample = true;
+			f.gates.pressure = true;
+			var build = f.start(1, 1, 0, 0, 0);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				f.advance(1);
+				worker.visits(42);
+				f.runtime.tick();
+				f.advance(1);
+			}
+			worker.finished(true);
+			f.gates.pressure = stillEnabled;
+			f.advance(1);
+			f.runtime.tick();
+			var baseline = f.last("PLANE_BASELINE", 0);
+			var end = f.last("PLANE_END", 0);
+			assertThat(baseline.processPressureSequence).isEqualTo(-1);
+			assertThat(baseline.cgroupPressureScopeId).isEqualTo(-1);
+			assertThat(end.processPressureSequence).isEqualTo(1);
+			assertThat(end.cgroupPressureScopeId).isEqualTo(22);
+			assertThat(end.cgroupPressureGeneration).isEqualTo(1);
+			assertThat(end.cgroupPressureSequence).isEqualTo(1);
+			assertThat(f.last("BUILD_INTERVAL", -1).processPressureSequence).isEqualTo(stillEnabled ? 2 : -1);
 			build.terminal("PUBLISHED", null);
 		}
 	}

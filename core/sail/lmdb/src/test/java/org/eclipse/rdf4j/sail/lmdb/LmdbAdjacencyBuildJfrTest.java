@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 
 import java.io.InterruptedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -40,6 +41,59 @@ import jdk.jfr.consumer.RecordingFile;
 class LmdbAdjacencyBuildJfrTest {
 	@TempDir
 	Path temporary;
+
+	@Test
+	void infoDeliveryWorksInRuntimeWithoutFlightRecorder() throws Exception {
+		Path log = temporary.resolve("without-jfr.log");
+		Path logging = Files.writeString(temporary.resolve("logback.xml"), """
+				<configuration>
+				  <appender name="console" class="ch.qos.logback.core.ConsoleAppender">
+				    <encoder><pattern>%msg%n</pattern></encoder>
+				  </appender>
+				  <root level="INFO"><appender-ref ref="console"/></root>
+				</configuration>
+				""");
+		var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+				"--limit-modules", "java.se,jdk.unsupported,jdk.management", "-Dlogback.configurationFile=" + logging,
+				"-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+				WithoutFlightRecorder.class.getName())
+						.redirectErrorStream(true)
+						.redirectOutput(log.toFile())
+						.start();
+		try {
+			assertThat(process.waitFor(30, TimeUnit.SECONDS)).isTrue();
+			String output = Files.readString(log);
+			assertThat(process.exitValue()).as(output).isZero();
+			assertThat(output).contains("Accepted in-memory adjacency build attempt", "phase=SCANNING",
+					"scannedStatements=42", "outcome=CANCELLED");
+		} finally {
+			if (process.isAlive()) {
+				process.destroyForcibly();
+			}
+		}
+	}
+
+	private static class WithoutFlightRecorder {
+		static void main() throws InterruptedException {
+			if (ModuleLayer.boot().findModule("jdk.jfr").isPresent()) {
+				throw new AssertionError("Flight Recorder should be absent");
+			}
+			var build = LmdbAdjacencyBuildTelemetry.start("without-jfr", 1);
+			build.admitted(1);
+			build.plannedRanges(new int[] { 1, 0, 0, 0 });
+			build.phase("SCANNING", null);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				worker.visits(42);
+			}
+			worker.finished(true);
+			build.terminal("CANCELLED", "TEST");
+			if (!LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitLogDelivery(10, TimeUnit.SECONDS)) {
+				throw new AssertionError("Incomplete INFO delivery");
+			}
+		}
+	}
 
 	@Test
 	void metadataUsesPrimitiveFieldsCorrectUnitsAndIndependentDisabledDefaults() {

@@ -212,8 +212,8 @@ A periodic observation must not overtake an already captured final plane observa
 | `scanBuildWorkerNanos`, `finalizeWorkerNanos`, `waitWorkerNanos`, `otherWorkerNanos` | long, ns | Exclusive interval residence; -1 when invalid/baseline. |
 | `queueDepth`, `queuedBytes`, `encodersActive` | int, long/bytes, int | Optional existing separate-encoder measurements; -1 if inapplicable/unavailable. |
 | `adjacencyAccountBytes`, `adjacencyAccountObservationAgeNanos` | long, bytes/ns | Cheap already-available account gauge and age, or -1. This is account-wide modelled/charged usage, not measured heap or attempt-only allocation. |
-| `processPressureScopeId`, `processPressureGeneration`, `processPressureSequence` | long | Latest emitted PROCESS pressure tuple, all -1 if absent. |
-| `cgroupPressureScopeId`, `cgroupPressureGeneration`, `cgroupPressureSequence` | long | Latest emitted CGROUP_V2 pressure tuple, all -1 if absent. |
+| `processPressureScopeId`, `processPressureGeneration`, `processPressureSequence` | long | Latest PROCESS pressure tuple available at observation time, all -1 if absent. |
+| `cgroupPressureScopeId`, `cgroupPressureGeneration`, `cgroupPressureSequence` | long | Latest CGROUP_V2 pressure tuple available at observation time, all -1 if absent. |
 
 For non-range heartbeats, `oldestRangeOrdinal=-1`; the state/role/state-age fields describe the lifecycle operation. Completed final plane records retain final cumulative counts. The decoder derives statement/row deltas from compatible cumulative observations keyed by `(buildId, plane, measurementEpoch)` and actual observation times. Aggregate boundary counts and plane counts are alternative views and must never be added together. Baseline/gap handling applies independently to count and timing validity.
 

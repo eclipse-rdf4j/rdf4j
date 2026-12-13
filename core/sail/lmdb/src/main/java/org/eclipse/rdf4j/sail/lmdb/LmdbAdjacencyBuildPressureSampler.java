@@ -35,9 +35,9 @@ import java.util.function.LongSupplier;
  */
 final class LmdbAdjacencyBuildPressureSampler {
 
-	private static final Path PROCESS_IO = Path.of("/proc/self/io");
-	private static final Path CGROUP_MEMBERSHIP = Path.of("/proc/self/cgroup");
-	private static final Path MOUNT_INFO = Path.of("/proc/self/mountinfo");
+	private static final String PROCESS_IO = "/proc/self/io";
+	private static final String CGROUP_MEMBERSHIP = "/proc/self/cgroup";
+	private static final String MOUNT_INFO = "/proc/self/mountinfo";
 	private static final int MAX_SOURCE_BYTES = 256 * 1024;
 	private static final int MAX_CGROUP_MOUNTS = 16;
 	private static final int METRIC_COUNT = 19;
@@ -98,9 +98,9 @@ final class LmdbAdjacencyBuildPressureSampler {
 
 	/** File access is injected so unavailable sources, migration and recovery need no privileged test setup. */
 	interface Source {
-		String read(Path path) throws IOException;
+		String read(String path) throws IOException;
 
-		Object identity(Path path) throws IOException;
+		Object identity(String path) throws IOException;
 
 		long processId();
 	}
@@ -145,13 +145,13 @@ final class LmdbAdjacencyBuildPressureSampler {
 			event.cgroupResolutionStatus = before.status;
 			if (before.path != null) {
 				event.memoryEventsScope = before.eventsScope;
-				event.memoryStatStatus = keyValues(read(before.path.resolve("memory.stat")), STAT_KEYS, values);
-				event.memoryEventsStatus = keyValues(read(before.path.resolve("memory.events")), EVENT_KEYS, values);
-				event.memoryPsiStatus = psi(read(before.path.resolve("memory.pressure")), 15, values);
-				event.ioPsiStatus = psi(read(before.path.resolve("io.pressure")), 17, values);
-				event.memoryCurrentStatus = scalar(read(before.path.resolve("memory.current")), 8, false, values);
-				event.memoryHighStatus = scalar(read(before.path.resolve("memory.high")), 9, true, values);
-				event.memoryMaxStatus = scalar(read(before.path.resolve("memory.max")), 10, true, values);
+				event.memoryStatStatus = keyValues(read(resolve(before.path, "memory.stat")), STAT_KEYS, values);
+				event.memoryEventsStatus = keyValues(read(resolve(before.path, "memory.events")), EVENT_KEYS, values);
+				event.memoryPsiStatus = psi(read(resolve(before.path, "memory.pressure")), 15, values);
+				event.ioPsiStatus = psi(read(resolve(before.path, "io.pressure")), 17, values);
+				event.memoryCurrentStatus = scalar(read(resolve(before.path, "memory.current")), 8, false, values);
+				event.memoryHighStatus = scalar(read(resolve(before.path, "memory.high")), 9, true, values);
+				event.memoryMaxStatus = scalar(read(resolve(before.path, "memory.max")), 10, true, values);
 				Resolution after = resolve();
 				if (!Objects.equals(before.identity, after.identity)) {
 					// A mixed acquisition cannot be divided between source generations after the fact.
@@ -198,7 +198,7 @@ final class LmdbAdjacencyBuildPressureSampler {
 			return Resolution.unavailable(mounts.status);
 		}
 		try {
-			Path member = null;
+			String member = null;
 			for (String line : membership.text.split("\n")) {
 				if (line.startsWith("0::")) {
 					if (member != null) {
@@ -227,14 +227,15 @@ final class LmdbAdjacencyBuildPressureSampler {
 				if (candidates.size() == MAX_CGROUP_MOUNTS) {
 					return Resolution.unavailable("UNSUPPORTED");
 				}
-				Path root = absolutePath(unescape(fields[3]));
-				Path point = absolutePath(unescape(fields[4]));
-				Path relative = member.startsWith(root) ? root.relativize(member)
-						: Path.of("/").relativize(member);
+				String root = absolutePath(unescape(fields[3]));
+				String point = absolutePath(unescape(fields[4]));
+				// A namespace-relative membership may omit the mounted subtree prefix.
+				String relative = member.equals(root) ? ""
+						: member.startsWith(root + "/") ? member.substring(root.length() + 1) : member.substring(1);
 				String eventsScope = hasOption(type[2], "memory_localevents")
 						? "LOCAL_BY_MOUNT_OPTION"
 						: "HIERARCHICAL";
-				candidates.add(new Mount(point.resolve(relative), fields[2], eventsScope));
+				candidates.add(new Mount(resolve(point, relative), fields[2], eventsScope));
 			}
 			if (candidates.isEmpty()) {
 				return Resolution.unavailable("UNSUPPORTED");
@@ -245,7 +246,7 @@ final class LmdbAdjacencyBuildPressureSampler {
 			for (Mount mount : candidates) {
 				// Namespace-relative membership can be "/" even when a mount exposes a non-root subtree.
 				// Verify direct membership before reading any memory/pressure metric, never use parent metrics.
-				Read procs = read(mount.path.resolve("cgroup.procs"));
+				Read procs = read(resolve(mount.path, "cgroup.procs"));
 				if (!procs.ok()) {
 					failure = procs.status;
 					continue;
@@ -258,7 +259,7 @@ final class LmdbAdjacencyBuildPressureSampler {
 					failure = inode.status;
 					continue;
 				}
-				CgroupIdentity key = new CgroupIdentity(mount.device, inode.value, member.toString(),
+				CgroupIdentity key = new CgroupIdentity(mount.device, inode.value, member,
 						mount.eventsScope);
 				if (result != null && !result.identity.equals(key)) {
 					return Resolution.unavailable("UNSUPPORTED");
@@ -273,7 +274,7 @@ final class LmdbAdjacencyBuildPressureSampler {
 		}
 	}
 
-	private Read read(Path path) {
+	private Read read(String path) {
 		try {
 			String text = source.read(path);
 			return text == null || text.length() > MAX_SOURCE_BYTES ? new Read("PARSE_ERROR", null)
@@ -287,7 +288,7 @@ final class LmdbAdjacencyBuildPressureSampler {
 		}
 	}
 
-	private Identity identity(Path path) {
+	private Identity identity(String path) {
 		try {
 			Object identity = source.identity(path);
 			return new Identity(identity == null ? "UNSUPPORTED" : "OK", identity);
@@ -431,12 +432,27 @@ final class LmdbAdjacencyBuildPressureSampler {
 		return false;
 	}
 
-	private static Path absolutePath(String text) {
-		Path path = Path.of(text);
-		if (!path.isAbsolute() || !path.equals(path.normalize())) {
+	// procfs always describes Linux paths. Only the live source uses the host filesystem provider.
+	private static String absolutePath(String text) {
+		if (text.equals("/")) {
+			return text;
+		}
+		if (!text.startsWith("/") || text.indexOf('\0') >= 0) {
 			throw new IllegalArgumentException("Unusable cgroup path");
 		}
-		return path;
+		for (String part : text.substring(1).split("/", -1)) {
+			if (part.isEmpty() || part.equals(".") || part.equals("..")) {
+				throw new IllegalArgumentException("Unusable cgroup path component");
+			}
+		}
+		return text;
+	}
+
+	private static String resolve(String directory, String relative) {
+		if (relative.isEmpty()) {
+			return directory;
+		}
+		return directory.equals("/") ? "/" + relative : directory + "/" + relative;
 	}
 
 	private static String unescape(String text) {
@@ -477,13 +493,13 @@ final class LmdbAdjacencyBuildPressureSampler {
 	private record Identity(String status, Object value) {
 	}
 
-	private record Mount(Path path, String device, String eventsScope) {
+	private record Mount(String path, String device, String eventsScope) {
 	}
 
 	private record CgroupIdentity(String device, Object inode, String membership, String eventsScope) {
 	}
 
-	private record Resolution(String status, Path path, Object identity, String eventsScope) {
+	private record Resolution(String status, String path, Object identity, String eventsScope) {
 		static Resolution unavailable(String status) {
 			return new Resolution(status, null, null, "UNKNOWN");
 		}
@@ -576,8 +592,8 @@ final class LmdbAdjacencyBuildPressureSampler {
 
 	private static final class SystemSource implements Source {
 		@Override
-		public String read(Path path) throws IOException {
-			try (InputStream input = Files.newInputStream(path)) {
+		public String read(String path) throws IOException {
+			try (InputStream input = Files.newInputStream(Path.of(path))) {
 				byte[] bytes = input.readNBytes(MAX_SOURCE_BYTES + 1);
 				if (bytes.length > MAX_SOURCE_BYTES) {
 					throw new IOException("Diagnostic source exceeds bounded read size");
@@ -587,8 +603,8 @@ final class LmdbAdjacencyBuildPressureSampler {
 		}
 
 		@Override
-		public Object identity(Path path) throws IOException {
-			return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+		public Object identity(String path) throws IOException {
+			return Files.readAttributes(Path.of(path), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
 		}
 
 		@Override

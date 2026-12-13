@@ -163,6 +163,50 @@ class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 	}
 
 	@Test
+	void planeStartingDuringAnotherPlanesSampleRetainsItsZeroBaseline() throws Exception {
+		long second = TimeUnit.SECONDS.toNanos(1);
+		try (Fixture f = new Fixture(2); var executor = Executors.newSingleThreadExecutor()) {
+			f.build.plannedRanges(new int[] { 1, 1, 0, 0 });
+			var first = f.build.worker(0);
+			var next = f.build.worker(1);
+			first.claim(0, 0, "spoc");
+			try (var firstScan = first.operation("SCAN_BUILD")) {
+				f.clock.now += second;
+				ReadPause pause = f.clock.pause(ReadPoint.MONOTONIC);
+				var sampling = executor.submit(() -> {
+					pause.target = Thread.currentThread();
+					f.runtime.tick();
+				});
+				try {
+					assertThat(pause.entered.await(10, TimeUnit.SECONDS)).isTrue();
+					// The coordinator already checked pending boundaries and is sampling plane 0.
+					next.claim(1, 1, "posc");
+					try (var nextScan = next.operation("SCAN_BUILD")) {
+						f.clock.now += second;
+						next.visits(4_096);
+						pause.released.countDown();
+						sampling.get(10, TimeUnit.SECONDS);
+						f.clock.now += second;
+						next.visits(10);
+					}
+					next.finished(true);
+				} finally {
+					pause.released.countDown();
+				}
+			}
+			first.finished(true);
+			f.runtime.tick();
+			var incoming = f.samples.stream().filter(event -> event.plane == 1).toList();
+			assertThat(incoming).extracting(event -> event.scannedStatements).containsExactly(0L, 4_096L, 4_106L);
+			assertThat(incoming).extracting(event -> event.sampleKind)
+					.containsExactly("PLANE_BASELINE", "PLANE_INTERVAL", "PLANE_END");
+			assertThat(incoming).extracting(event -> event.buildElapsedNanos)
+					.containsExactly(second, 2 * second, 3 * second);
+			assertThat(incoming.get(1).scanBuildWorkerNanos).isEqualTo(second);
+		}
+	}
+
+	@Test
 	void finalObservationCapturedBeforeAPeriodicTickKeepsItsClosingInterval() throws Exception {
 		try (Fixture f = new Fixture(); var executor = Executors.newSingleThreadExecutor()) {
 			var worker = f.build.worker(0);
