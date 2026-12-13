@@ -329,7 +329,7 @@ final class LmdbNativeValueCodec {
 				CoreDatatype.XSD.DOUBLE);
 		case ValueIds.T_DECIMAL -> decodeInlinedDecimal(id);
 		case ValueIds.T_FLOAT -> {
-			float value = Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
+			float value = decodeFloat(id);
 			yield DecodedValue.floating(Float.toString(value), value, CoreDatatype.XSD.FLOAT);
 		}
 		case ValueIds.T_DATETIME -> dateLiteral(id, CoreDatatype.XSD.DATETIME);
@@ -373,6 +373,24 @@ final class LmdbNativeValueCodec {
 				CoreDatatype.XSD.NON_POSITIVE_INTEGER);
 		default -> DecodedValue.ERROR;
 		};
+	}
+
+	/** The caller supplies an id owned by the value store. Inline integer encodings carry valid numeric lexicals. */
+	static boolean supportsUncheckedIntegerCast(long id) {
+		return switch (ValueIds.getIdType(id)) {
+		case ValueIds.T_DOUBLE -> Double.isFinite(decodeDouble(id));
+		case ValueIds.T_FLOAT -> Float.isFinite(decodeFloat(id));
+		case ValueIds.T_INTEGER, ValueIds.T_LONG, ValueIds.T_INT, ValueIds.T_SHORT, ValueIds.T_BYTE,
+				ValueIds.T_UNSIGNEDLONG, ValueIds.T_UNSIGNEDINT, ValueIds.T_UNSIGNEDSHORT, ValueIds.T_UNSIGNEDBYTE,
+				ValueIds.T_POSITIVE_INTEGER, ValueIds.T_NEGATIVE_INTEGER, ValueIds.T_NON_NEGATIVE_INTEGER,
+				ValueIds.T_NON_POSITIVE_INTEGER ->
+			true;
+		default -> ValueIds.isOrderedInteger(id);
+		};
+	}
+
+	private static float decodeFloat(long id) {
+		return Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
 	}
 
 	private DecodedValue decodeInlinedDecimal(long id) {

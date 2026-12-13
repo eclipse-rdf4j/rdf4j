@@ -73,6 +73,7 @@ import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -83,6 +84,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Concat;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Contains;
@@ -2151,7 +2153,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if ((condition != null && !canDiscardOptionalOperand(condition)) || !canDiscardOptionalOperand(right)) {
 			return false;
 		}
-		if (requiredAggregateNames.isEmpty()) {
+		return optionalPreservesBindings(leftJoin, right, requiredAggregateNames);
+	}
+
+	private boolean optionalPreservesBindings(LeftJoin leftJoin, TupleExpr right, Set<String> observed) {
+		if (observed.isEmpty()) {
 			return true;
 		}
 		QueryAlgebraBindingAnalysis analysis = lexicalBindingAnalysis != null ? lexicalBindingAnalysis
@@ -2160,7 +2166,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (!rightOutputs.possibleOutputsKnown()) {
 			return false;
 		}
-		if (Collections.disjoint(rightOutputs.possibleOutputs(), requiredAggregateNames)) {
+		if (Collections.disjoint(rightOutputs.possibleOutputs(), observed)) {
 			return true;
 		}
 		QueryAlgebraBindingAnalysis.OutputFacts leftOutputs = analysis.outputFacts(leftJoin.getLeftArg());
@@ -2169,7 +2175,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		Set<String> leftGuaranteed = leftOutputs.guaranteedOutputs();
 		for (String name : rightOutputs.possibleOutputs()) {
-			if (requiredAggregateNames.contains(name)
+			if (observed.contains(name)
 					&& (!leftGuaranteed.contains(name) || !preservesIncomingBinding(right, name))) {
 				return false;
 			}
@@ -2177,37 +2183,155 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return true;
 	}
 
-	private boolean canDiscardOptionalOperand(QueryModelNode operand) {
-		if (!QueryEvaluationUtility.canDiscardWithoutEvaluation(operand)
-				|| !QueryEvaluationUtility.isRepeatable(operand)) {
-			return false;
+	private record OptionalConditionInput(TupleExpr right, List<ValueExpr> conditions, Set<String> integerCastInputs) {
+	}
+
+	private final class OptionalConditionFunctions implements Predicate<FunctionCall> {
+		private final Set<String> integerCastInputs = new LinkedHashSet<>();
+		private boolean guardable = QueryEvaluationUtility
+				.supportsPureValueFactoryTermConstruction(strategy.valueFactory());
+
+		@Override
+		public boolean test(FunctionCall call) {
+			if (!QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)) {
+				return false;
+			}
+			if (guardable) {
+				Function implementation = QueryEvaluationUtility.resolveFunction(call).orElseThrow();
+				if (!canDiscardOptionalFunction(call, implementation)) {
+					if (implementation instanceof IntegerCastFunction && call.getArgs().size() == 1
+							&& call.getArgs().getFirst() instanceof Var var && !var.hasValue()) {
+						integerCastInputs.add(var.getName());
+					} else {
+						guardable = false;
+					}
+				}
+			}
+			return true;
 		}
+	}
+
+	private OptionalConditionInput optionalConditionInput(LeftJoin leftJoin, boolean beforeMatch) {
+		TupleExpr originalRight = leftJoin.getRightArg();
+		TupleExpr right = leftJoin.hasCondition() ? originalRight : optionalConditionSpine(originalRight);
+		if ((!leftJoin.hasCondition() && !(right instanceof Filter))
+				|| !optionalPreservesBindings(leftJoin, originalRight, requiredAggregateNames)) {
+			return null;
+		}
+		List<ValueExpr> conditions = new ArrayList<>();
+		var functions = new OptionalConditionFunctions();
+		if (leftJoin.hasCondition()) {
+			if (!invariantOptionalCondition(leftJoin, right, leftJoin.getCondition(), functions)) {
+				return null;
+			}
+			conditions.add(leftJoin.getCondition());
+		}
+		// The shared optimizer may put the OPTIONAL condition on its right operand. Peel only an invariant suffix,
+		// preserving filter order and the reachability established by the remaining right relation.
+		while (right instanceof Filter filter && FilterBindingScope.allowsAllConditionBindings(filter)
+				&& invariantOptionalCondition(leftJoin, filter.getArg(), filter.getCondition(), functions)) {
+			conditions.add(filter.getCondition());
+			right = filter.getArg();
+		}
+		return conditions.isEmpty() || (beforeMatch && right != originalRight)
+				|| !canStopOptionalProbe(right, beforeMatch) ? null
+						: new OptionalConditionInput(right, conditions.reversed(),
+								functions.guardable ? functions.integerCastInputs : Set.of());
+	}
+
+	private TupleExpr optionalConditionSpine(TupleExpr right) {
+		// An effect on the mandatory arm is reached before OPTIONAL or MINUS tests its other arm. With no condition
+		// outside these operators, their resulting rows are unused, even when MINUS eliminates every row.
+		while (!TupleExprs.isVariableScopeChange(right)) {
+			if (right instanceof LeftJoin optional && !optional.hasCondition()
+					&& !forcedIslandLeftJoins.contains(optional)
+					&& canStopOptionalProbe(optional.getRightArg(), false)) {
+				right = optional.getLeftArg();
+			} else if (right instanceof Difference minus && canStopOptionalProbe(minus.getRightArg(), false)) {
+				right = minus.getLeftArg();
+			} else {
+				break;
+			}
+		}
+		return right;
+	}
+
+	private static boolean canStopOptionalProbe(TupleExpr right, boolean beforeMatch) {
+		// After the invariant conditions are removed, only structural operators may be cut off after their first row.
+		// Skipping the tail of a relation with a scalar, subquery or callback could hide work reached only by later
+		// rows.
+		if (right instanceof StatementPattern pattern) {
+			return !beforeMatch || pattern.getContextVar() == null;
+		}
+		if (right instanceof BindingSetAssignment || right instanceof SingletonSet || right instanceof EmptySet
+				|| !beforeMatch && right instanceof ZeroLengthPath) {
+			return true;
+		}
+		if (right instanceof Join || right instanceof Union
+				|| !beforeMatch && (right instanceof Difference || right instanceof Graph
+						|| right instanceof LeftJoin optional && !optional.hasCondition()
+						|| right instanceof ArbitraryLengthPath)) {
+			for (TupleExpr child : TupleExprs.getChildren(right)) {
+				if (!canStopOptionalProbe(child, beforeMatch)) {
+					return false;
+				}
+			}
+			return true;
+		}
+		return false;
+	}
+
+	private boolean invariantOptionalCondition(LeftJoin leftJoin, TupleExpr right, ValueExpr condition,
+			OptionalConditionFunctions functions) {
+		return QueryEvaluationUtility.isRepeatable(condition)
+				&& optionalExpressionsMatch(condition, functions, false)
+				&& optionalPreservesBindings(leftJoin, right, VarNameCollector.process(condition));
+	}
+
+	private boolean canDiscardOptionalOperand(QueryModelNode operand) {
+		return QueryEvaluationUtility.canDiscardWithoutEvaluation(operand)
+				&& QueryEvaluationUtility.isRepeatable(operand)
+				&& optionalExpressionsMatch(operand, this::canDiscardOptionalFunction, true);
+	}
+
+	private static boolean optionalExpressionsMatch(QueryModelNode operand, Predicate<FunctionCall> predicate,
+			boolean allowSubqueries) {
 		var check = new AbstractSimpleQueryModelVisitor<RuntimeException>(false) {
-			private boolean discardable = true;
+			private boolean matches = true;
 
 			@Override
 			public void meet(FunctionCall call) {
-				if (canDiscardOptionalFunction(call)) {
+				if (predicate.test(call)) {
 					super.meet(call);
 				} else {
-					discardable = false;
+					matches = false;
+				}
+			}
+
+			@Override
+			protected void meetSubQueryValueOperator(SubQueryValueOperator expression) {
+				if (allowSubqueries) {
+					super.meetSubQueryValueOperator(expression);
+				} else {
+					matches = false;
 				}
 			}
 
 			@Override
 			public void meetOther(QueryModelNode node) {
-				discardable = false;
+				matches = false;
 			}
 		};
 		operand.visit(check);
-		return check.discardable;
+		return check.matches;
 	}
 
 	private boolean canDiscardOptionalFunction(FunctionCall call) {
-		if (!QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)) {
-			return false;
-		}
-		var implementation = QueryEvaluationUtility.resolveFunction(call).orElseThrow();
+		return QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)
+				&& canDiscardOptionalFunction(call, QueryEvaluationUtility.resolveFunction(call).orElseThrow());
+	}
+
+	private boolean canDiscardOptionalFunction(FunctionCall call, Function implementation) {
 		if (OPTIONAL_DISCARDABLE_FUNCTIONS.contains(implementation.getClass())) {
 			return true;
 		}
@@ -2282,6 +2406,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (expr instanceof Union union) {
 			return preservesIncomingBinding(union.getLeftArg(), name)
 					&& preservesIncomingBinding(union.getRightArg(), name);
+		}
+		if (expr instanceof Difference minus) {
+			return preservesIncomingBinding(minus.getLeftArg(), name);
 		}
 		if (expr instanceof Distinct || expr instanceof Reduced || expr instanceof Order || expr instanceof Slice
 				|| expr instanceof QueryRoot) {
@@ -2441,14 +2568,31 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (expr instanceof LeftJoin) {
 			LeftJoin leftJoin = (LeftJoin) expr;
 			boolean lexicalFrame = forcedIslandLeftJoins.contains(leftJoin);
+			OptionalConditionInput conditionInput = null;
 			if (!lexicalFrame && duplicateInsensitive && canPruneDuplicateInsensitiveOptional(leftJoin)) {
 				return compileTuple(leftJoin.getLeftArg(), true);
 			}
 			// Arm bindings observed across the operator (join keys, the other arm's expressions, the OPTIONAL
 			// condition) must survive each arm's own duplicate-insensitive pruning, exactly as for an inner join.
 			Set<String> observed = observedAcrossNames(leftJoin.getLeftArg(), leftJoin.getRightArg());
+			boolean checkBeforeRight = false;
 			if (leftJoin.hasCondition()) {
-				observed = withRequired(observed, VarNameCollector.process(leftJoin.getCondition()));
+				Set<String> conditionNames = VarNameCollector.process(leftJoin.getCondition());
+				observed = withRequired(observed, conditionNames);
+				// LeftJoinQueryEvaluationStep can test an assured left-only condition before opening the
+				// right operand. A FILTER inside that operand instead requires a matching row. Keep this
+				// shortcut to simple inputs without independent, graph-scoped or replay semantics.
+				TupleExpr operand = leftJoin.getRightArg();
+				checkBeforeRight = leftJoin.getAssuredBindingNames().containsAll(conditionNames)
+						&& !TupleExprs.requiresIndependentEvaluation(operand)
+						&& QueryEvaluationUtility.canDiscardWithoutEvaluation(operand);
+			}
+			if (!lexicalFrame && duplicateInsensitive && !forceInteriorIslands) {
+				conditionInput = optionalConditionInput(leftJoin, checkBeforeRight);
+			}
+			if (checkBeforeRight && conditionInput == null && (!canDiscardOptionalOperand(leftJoin.getCondition())
+					|| !canDiscardOptionalOperand(leftJoin.getRightArg()))) {
+				return island(leftJoin);
 			}
 			Set<String> previousRequired = requiredAggregateNames;
 			SlotPlan left;
@@ -2457,13 +2601,50 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				requiredAggregateNames = withRequired(previousRequired, observed);
 				left = compileTupleOrIsland(leftJoin.getLeftArg(), duplicateInsensitive);
 				requiredAggregateNames = withRequired(previousRequired, observed);
-				right = forceInteriorIslands ? islandPreferred(leftJoin.getRightArg(), duplicateInsensitive)
-						: compileTupleOrIsland(leftJoin.getRightArg(), duplicateInsensitive);
+				if (checkBeforeRight && conditionInput != null) {
+					// The condition is reached once per left row, including rows with no right match.
+					right = SingletonPlan.INSTANCE;
+				} else if (conditionInput != null) {
+					boolean previousValueGuardsSupported = valueGuardsSupported;
+					valueGuardsSupported = false;
+					try {
+						right = compileTupleOrIsland(conditionInput.right(), duplicateInsensitive);
+					} finally {
+						valueGuardsSupported = previousValueGuardsSupported;
+					}
+				} else {
+					right = forceInteriorIslands ? islandPreferred(leftJoin.getRightArg(), duplicateInsensitive)
+							: compileTupleOrIsland(leftJoin.getRightArg(), duplicateInsensitive);
+				}
 			} finally {
 				requiredAggregateNames = previousRequired;
 			}
 			if (left == null || right == null) {
 				return null;
+			}
+			if (conditionInput != null) {
+				if (left == EmptyPlan.INSTANCE || right == EmptyPlan.INSTANCE) {
+					return left;
+				}
+				List<ValueExpr> conditions = conditionInput.conditions();
+				NativeBooleanFilter[] filters = new NativeBooleanFilter[conditions.size()];
+				long assuredMask = SlotPlan.assuredMask(left) | SlotPlan.assuredMask(right);
+				for (int i = 0; i < filters.length; i++) {
+					filters[i] = compileBoolean(conditions.get(i), assuredMask);
+					if (filters[i] == null) {
+						return island(leftJoin);
+					}
+				}
+				long integerCastInputs = 0L;
+				for (String name : conditionInput.integerCastInputs()) {
+					int slot = existingSlot(name);
+					if (slot < 0) {
+						integerCastInputs = 0L;
+						break;
+					}
+					integerCastInputs |= 1L << slot;
+				}
+				return new OptionalConditionCheckPlan(left, right, filters, slotsOf(integerCastInputs));
 			}
 			ValueExpr condition = leftJoin.getCondition();
 			if (condition != null) {
@@ -2746,6 +2927,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
 			return subqueryFrameInputMask(leftJoin.left) | subqueryFrameInputMask(leftJoin.right);
+		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return subqueryFrameInputMask(check.left) | subqueryFrameInputMask(check.right);
 		}
 		if (plan instanceof UnionPlan union) {
 			return subqueryFrameInputMask(union.left) | subqueryFrameInputMask(union.right);

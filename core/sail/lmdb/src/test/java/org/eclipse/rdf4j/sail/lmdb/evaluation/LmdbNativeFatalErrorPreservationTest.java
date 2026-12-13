@@ -89,12 +89,14 @@ class LmdbNativeFatalErrorPreservationTest {
 	static Stream<Arguments> optionalCallbackCases() {
 		return Stream.of("SELECT DISTINCT ?x", "SELECT (COUNT(DISTINCT ?x) AS ?n)")
 				.flatMap(select -> Stream.of(
-						Arguments.of(select, "condition",
+						Arguments.of(select, "condition", OPTIONAL_FUNCTION,
 								"VALUES ?x { UNDEF } FILTER(<" + OPTIONAL_FUNCTION + ">(?s))"),
-						Arguments.of(select, "nested right arm", """
+						Arguments.of(select, "nested right arm", OPTIONAL_FUNCTION, """
 								{ VALUES (?x ?y) { (UNDEF 1) } FILTER(<%s>(?y)) }
 								UNION { VALUES ?x { UNDEF } }
-								""".formatted(OPTIONAL_FUNCTION))));
+								""".formatted(OPTIONAL_FUNCTION)),
+						Arguments.of(select, "registered integer cast", XSD.INTEGER.stringValue(),
+								"VALUES ?x { UNDEF } FILTER(<" + XSD.INTEGER + ">(?o) > 0)")));
 	}
 
 	static Stream<Arguments> optionalCastCases() {
@@ -104,6 +106,15 @@ class LmdbNativeFatalErrorPreservationTest {
 								Arguments.of(select, "INF", "integer", inUnion),
 								Arguments.of(select, "NaN", "integer", inUnion),
 								Arguments.of(select, "-INF", "positiveInteger", inUnion))));
+	}
+
+	static Stream<Arguments> nestedOptionalCastCases() {
+		return Stream.of(
+				Arguments.of("{ ?s :optional-q ?match } UNION { ?s :optional-never ?match }", true),
+				Arguments.of("?s :optional-q ?match OPTIONAL { ?match :optional-inner ?more }", true),
+				Arguments.of("?s :optional-q ?match MINUS { ?s :optional-excluded ?match }", true),
+				Arguments.of("?s :optional-q ?match FILTER EXISTS { ?s :optional-q ?other }", false),
+				Arguments.of("?s :optional-q ?match FILTER NOT EXISTS { ?s :optional-never ?other }", false));
 	}
 
 	@TempDir
@@ -119,12 +130,13 @@ class LmdbNativeFatalErrorPreservationTest {
 
 	@ParameterizedTest(name = "{0} with a callback in the {1}")
 	@MethodSource("optionalCallbackCases")
-	void duplicateInsensitiveOptionalPreservesFailure(String select, String location, String optionalBody) {
+	void duplicateInsensitiveOptionalPreservesFailure(String select, String location, String functionUri,
+			String optionalBody) {
 		String message = "Required OPTIONAL callback failed";
 		Function callback = new Function() {
 			@Override
 			public String getURI() {
-				return OPTIONAL_FUNCTION;
+				return functionUri;
 			}
 
 			@Override
@@ -176,6 +188,125 @@ class LmdbNativeFatalErrorPreservationTest {
 			String sparql = "PREFIX xsd: <" + XSD.NAMESPACE + ">\n" + select + " WHERE { " + body + " }";
 			assertThatThrownBy(() -> QueryResults.asList(connection.prepareTupleQuery(sparql).evaluate()))
 					.isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@Test
+	void duplicateInsensitiveOptionalChecksReachableLeftConditionOnce() {
+		try (RepositoryConnection connection = open(false)) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI left = factory.createIRI("urn:rdf4j:test:optional-p");
+			IRI right = factory.createIRI("urn:rdf4j:test:optional-q");
+			IRI finite = factory.createIRI("urn:rdf4j:test:optional-finite");
+			IRI infinite = factory.createIRI("urn:rdf4j:test:optional-infinite");
+			IRI typeError = factory.createIRI("urn:rdf4j:test:optional-type-error");
+			connection.add(finite, left, factory.createLiteral(1.0));
+			connection.add(finite, left, factory.createLiteral(2.0f));
+			connection.add(finite, left, factory.createLiteral(3));
+			connection.add(infinite, left, factory.createLiteral("INF", XSD.DOUBLE));
+			connection.add(typeError, left, factory.createIRI("urn:rdf4j:test:not-a-number"));
+			connection.add(finite, right, factory.createLiteral(1));
+			connection.add(finite, right, factory.createLiteral(2));
+			connection.add(typeError, right, factory.createLiteral(1));
+			String sparql = """
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					SELECT DISTINCT ?s WHERE {
+					  ?s <urn:rdf4j:test:optional-p> ?o
+					  OPTIONAL { ?s <urn:rdf4j:test:optional-q> ?match FILTER(xsd:integer(?o) > 0) }
+					}
+					""";
+			var query = connection.prepareTupleQuery(sparql);
+			assertThat(QueryResults.asList(query.evaluate())).extracting(row -> row.getValue("s"))
+					.containsExactlyInAnyOrder(finite, infinite, typeError);
+			assertThat(query.explain(Explanation.Level.Optimized).toString())
+					.contains("NativeRows(arg=OptionalConditionCheck(")
+					.contains("integerCastInputs=[?o#1]");
+			connection.add(infinite, right, factory.createLiteral(1));
+			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("nestedOptionalCastCases")
+	void distinctAggregateKeepsNestedOptionalCastReachability(String rightOperand, boolean checksOnce) {
+		try (RepositoryConnection connection = open(false)) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI left = factory.createIRI("urn:rdf4j:test:optional-p");
+			IRI right = factory.createIRI("urn:rdf4j:test:optional-q");
+			IRI subject = factory.createIRI("urn:rdf4j:test:optional-s");
+			connection.add(subject, left, factory.createLiteral(1.5));
+			connection.add(subject, right, factory.createLiteral(1));
+			connection.add(subject, right, factory.createLiteral(2));
+			IRI excluded = factory.createIRI("urn:rdf4j:test:optional-excluded");
+			connection.add(subject, excluded, factory.createLiteral(1));
+			connection.add(subject, excluded, factory.createLiteral(2));
+			var query = connection.prepareTupleQuery("""
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					PREFIX : <urn:rdf4j:test:>
+					SELECT (COUNT(DISTINCT ?s) AS ?count) WHERE {
+					  ?s :optional-p ?o
+					  OPTIONAL { %s FILTER(xsd:integer(?o) > 0) }
+					}
+					""".formatted(rightOperand));
+			assertThat(QueryResults.asList(query.evaluate())).extracting(row -> row.getValue("count"))
+					.containsExactly(factory.createLiteral("1", XSD.INTEGER));
+			String plan = query.explain(Explanation.Level.Optimized).toString();
+			if (checksOnce) {
+				assertThat(plan).contains("OptionalConditionCheck(");
+			} else {
+				assertThat(plan).doesNotContain("OptionalConditionCheck(");
+			}
+			connection.add(subject, left, factory.createLiteral("NaN", XSD.DOUBLE));
+			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@Test
+	void duplicateInsensitiveOptionalStillEvaluatesLaterRightCastWithNullableInput() {
+		try (RepositoryConnection connection = open(false)) {
+			addOptionalDriver(connection);
+			var query = connection.prepareTupleQuery("""
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					PREFIX : <urn:rdf4j:test:>
+					SELECT DISTINCT ?s WHERE {
+					  ?s :optional-p ?driver
+					  VALUES (?s ?o) { (:optional-s UNDEF) (:optional-other -1) }
+					  OPTIONAL {
+					    VALUES ?o { 1.0 "NaN"^^xsd:double }
+					    FILTER(xsd:integer(?o) > 0)
+					  }
+					}
+					""");
+			assertThat(query.explain(Explanation.Level.Optimized).toString()).doesNotContain("OptionalConditionCheck(");
+			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@Test
+	void retainedOptionalCastPreservesBagsAndObservedAssignments() {
+		try (RepositoryConnection connection = open(false)) {
+			addOptionalDriver(connection);
+			ValueFactory factory = connection.getValueFactory();
+			IRI subject = factory.createIRI("urn:rdf4j:test:optional-s");
+			IRI right = factory.createIRI("urn:rdf4j:test:optional-q");
+			connection.add(subject, right, factory.createLiteral(1));
+			connection.add(subject, right, factory.createLiteral(2));
+			String optional = """
+					WHERE {
+					  ?s <urn:rdf4j:test:optional-p> ?o
+					  OPTIONAL {
+					    ?s <urn:rdf4j:test:optional-q> ?match
+					    BIND(?match AS ?assigned)
+					    FILTER(<http://www.w3.org/2001/XMLSchema#integer>(?o) > 0)
+					  }
+					}
+					""";
+			var bag = connection.prepareTupleQuery("SELECT ?s " + optional);
+			assertThat(QueryResults.asList(bag.evaluate())).extracting(row -> row.getValue("s"))
+					.containsExactly(subject, subject);
+			var assigned = connection.prepareTupleQuery("SELECT DISTINCT ?assigned " + optional);
+			assertThat(QueryResults.asList(assigned.evaluate())).extracting(row -> row.getValue("assigned"))
+					.containsExactlyInAnyOrder(factory.createLiteral(1), factory.createLiteral(2));
 		}
 	}
 

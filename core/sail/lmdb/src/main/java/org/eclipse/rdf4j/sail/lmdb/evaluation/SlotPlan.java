@@ -67,6 +67,9 @@ interface SlotPlan {
 		if (plan instanceof LeftJoinPlan join) {
 			return requiresPhysicalCells(join.left) || requiresPhysicalCells(join.right);
 		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return requiresPhysicalCells(check.left) || requiresPhysicalCells(check.right);
+		}
 		if (plan instanceof UnionPlan union) {
 			return requiresPhysicalCells(union.left) || requiresPhysicalCells(union.right);
 		}
@@ -259,6 +262,9 @@ interface SlotPlan {
 		}
 		if (plan instanceof LeftJoinPlan) {
 			return assuredMask(((LeftJoinPlan) plan).left);
+		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return assuredMask(check.left);
 		}
 		if (plan instanceof UnionPlan) {
 			UnionPlan union = (UnionPlan) plan;
