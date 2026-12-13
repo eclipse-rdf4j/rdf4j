@@ -398,6 +398,39 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	}
 
 	@Test
+	void compactAndWidenedAggregatesMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI decimal = vf.createIRI(EX, "scaledDecimal");
+			IRI integer = vf.createIRI(EX, "compactInteger");
+			List<Literal> mixed = List.of(vf.createLiteral("1.20", XSD.DECIMAL), vf.createLiteral("2", XSD.INTEGER),
+					vf.createLiteral("2.125", XSD.DECIMAL), vf.createLiteral("-1.125", XSD.DECIMAL),
+					vf.createLiteral("1.0000", XSD.DECIMAL), vf.createLiteral("0.80", XSD.DECIMAL));
+			// Each input fits an inline integer. The overall subtotal exceeds Long.MAX_VALUE.
+			long base = 30_000_000_000_000_000L;
+			int[] offsets = { 0, 1, 2, 4, 5, 6 };
+			connection.begin();
+			for (int i = 0; i < 384; i++) {
+				IRI subject = vf.createIRI(EX, "compactNumber" + i);
+				connection.add(subject, decimal, mixed.get(i % mixed.size()));
+				connection.add(subject, integer, vf.createLiteral(base + offsets[i % offsets.length]));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+
+			List<String> names = List.of("sum", "avg", "min", "max", "upper");
+			Literal half = vf.createLiteral("192", XSD.INTEGER);
+			assertExactAggregateRoutes(connection, "scaledDecimal", "1",
+					new ListBindingSet(names, vf.createLiteral("384.0000", XSD.DECIMAL),
+							vf.createLiteral("1.0000", XSD.DECIMAL), mixed.get(3), mixed.get(2), half));
+			assertExactAggregateRoutes(connection, "compactInteger", "30000000000000003",
+					new ListBindingSet(names, vf.createLiteral("11520000000000001152", XSD.INTEGER),
+							vf.createLiteral("30000000000000003", XSD.DECIMAL), vf.createLiteral(base),
+							vf.createLiteral(base + 6), half));
+		}
+	}
+
+	@Test
 	void mixedLiteralLexicalAggregatesMatchEveryKernelRoute() {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();

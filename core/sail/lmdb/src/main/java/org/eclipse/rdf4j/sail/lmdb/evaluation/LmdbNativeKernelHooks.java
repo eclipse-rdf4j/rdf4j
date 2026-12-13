@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.NO_INLINE_INTEGER;
 
 import java.util.Arrays;
 
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentBinding;
@@ -53,6 +55,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.PredicateStatus;
 @Experimental
 final class LmdbNativeKernelHooks implements KernelHooks {
 
+	private static final byte NUMERIC_ERROR = 1;
+	private static final byte COMPACT_INTEGER_SUM = 2;
+
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
 	private final KernelHooks keyHooks;
@@ -66,12 +71,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final HookMemory memory;
 	private final AggKind[] numericKinds;
 	private final Literal[][] numericSums;
-	/** Query-memory charge currently held for each retained numeric sum value. */
-	private final long[][] numericSumBytes;
-	/** AVG counts or unpromoted Boolean-to-integer SUM totals, sized alongside the exact state. */
-	private final long[][] numericLongs;
-	private final boolean[][] numericErrors;
+	/** An unboxed integer subtotal when tagged {@code COMPACT_INTEGER_SUM}, otherwise the retained literal charge. */
+	private final long[][] numericSumOrBytes;
+	private final long[][] numericCounts;
+	private final byte[][] numericStates;
 	private final AggContext numericContext;
+	private final ValueStore inlineNumericStore;
 	private final LmdbNativeKernelBindings.KernelGroupLayout groupLayout;
 	private NativeExecutionContext completedAggregateValues;
 	private Value[] completedRankValues;
@@ -196,9 +201,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			}
 			this.numericKinds = new AggKind[aggregateCount];
 			this.numericSums = new Literal[aggregateCount][];
-			this.numericSumBytes = new long[aggregateCount][];
-			this.numericLongs = new long[aggregateCount][];
-			this.numericErrors = new boolean[aggregateCount][];
+			this.numericSumOrBytes = new long[aggregateCount][];
+			this.numericCounts = new long[aggregateCount][];
+			this.numericStates = new byte[aggregateCount][];
 			this.distinctSets = new KernelRuntime.LongHashSet[aggregateCount][];
 			this.distinctExpected = distinctExpected;
 			boolean hasNumericAggregate = false;
@@ -209,10 +214,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					hasNumericAggregate = true;
 					numericKinds[i] = kind;
 					numericSums[i] = new Literal[16];
-					numericSumBytes[i] = new long[16];
-					numericErrors[i] = new boolean[16];
-					if (kind == AggKind.AVG || bindings.groupLayout.outs[i].booleanIntegerBind >= 0) {
-						numericLongs[i] = new long[16];
+					numericSumOrBytes[i] = new long[16];
+					numericStates[i] = new byte[16];
+					if (kind == AggKind.AVG) {
+						numericCounts[i] = new long[16];
 					}
 				}
 				// A DISTINCT spec is the only thing a hook-distinct variant can be lowered from, so the channel slot is
@@ -225,6 +230,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			// floating-point
 			// values use the established control-flow fallback because their sequential rounding is order-sensitive.
 			this.numericContext = hasNumericAggregate ? new AggContext(source, false, true, false, memory) : null;
+			this.inlineNumericStore = hasNumericAggregate && codec != null && codec.inlinesLiterals()
+					? codec.storeForSource(source)
+					: null;
 			if (fragmentsEnabled() && filterHooks.length > 0) {
 				this.fragmentFastPaths = new LongPredicateFragment[filterHooks.length];
 				this.fragmentFastBindings = new FragmentBinding[filterHooks.length];
@@ -908,21 +916,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public void accumulateNumeric(int aggregateId, int groupId, long valueId) {
-		requireNumericAccumulator(aggregateId, groupId);
-		ensureNumericCapacity(aggregateId, groupId);
-		if (numericErrors[aggregateId][groupId] || accumulateBooleanInteger(aggregateId, groupId, valueId, 1L)) {
-			return;
-		}
-		Literal literal = AggState.numericLiteral(numericContext, valueId, aggregatePositionMask(aggregateId));
-		if (literal == null) {
-			numericErrors[aggregateId][groupId] = true;
-			return;
-		}
-		Literal sum = AggState.addNumeric(numericSums[aggregateId][groupId], literal);
-		replaceNumericSum(aggregateId, groupId, sum);
-		if (numericKinds[aggregateId] == AggKind.AVG) {
-			numericLongs[aggregateId][groupId]++;
-		}
+		accumulateNumericInput(aggregateId, groupId, valueId, 1L);
 	}
 
 	@Override
@@ -932,25 +926,77 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public void accumulateNumericWeighted(int aggregateId, int groupId, long valueId, long weight) {
-		if (weight <= 0L)
+		if (weight <= 0L) {
 			throw new IllegalArgumentException("nonpositive aggregate weight");
+		}
+		accumulateNumericInput(aggregateId, groupId, valueId, weight);
+	}
+
+	private void accumulateNumericInput(int aggregateId, int groupId, long valueId, long weight) {
 		requireNumericAccumulator(aggregateId, groupId);
 		ensureNumericCapacity(aggregateId, groupId);
-		if (numericErrors[aggregateId][groupId] || accumulateBooleanInteger(aggregateId, groupId, valueId, weight))
+		if ((numericStates[aggregateId][groupId] & NUMERIC_ERROR) != 0
+				|| accumulateBooleanInteger(aggregateId, groupId, valueId, weight)
+				|| accumulateInlineInteger(aggregateId, groupId, valueId, weight)) {
 			return;
+		}
 		// Same null/type/promotion and floating encounter-order gate as ordinary native/IR arithmetic.
 		Literal literal = AggState.numericLiteral(numericContext, valueId, aggregatePositionMask(aggregateId));
 		if (literal == null) {
-			numericErrors[aggregateId][groupId] = true;
+			numericStates[aggregateId][groupId] |= NUMERIC_ERROR;
 			return;
 		}
 		Literal term = weight == 1L ? literal
 				: MathUtil.compute(literal, AggContext.integerLiteral(weight),
 						MathExpr.MathOp.MULTIPLY);
-		Literal sum = AggState.addNumeric(numericSums[aggregateId][groupId], term);
+		Literal sum = AggState.addNumeric(numericSumAt(aggregateId, groupId), term);
+		long count = numericCountAfter(aggregateId, groupId, weight);
 		replaceNumericSum(aggregateId, groupId, sum);
-		if (numericKinds[aggregateId] == AggKind.AVG)
-			numericLongs[aggregateId][groupId] = Math.addExact(numericLongs[aggregateId][groupId], weight);
+		setNumericCount(aggregateId, groupId, count);
+	}
+
+	private boolean accumulateInlineInteger(int aggregateId, int groupId, long valueId, long weight) {
+		if (inlineNumericStore == null || numericSums[aggregateId][groupId] != null || valueId == UNKNOWN
+				|| valueId == NULL_CONTEXT_ID || !ValueIds.isInlined(valueId)) {
+			return false;
+		}
+		NativeTermAuthority authority = scratch.termAuthority();
+		boolean owned = authority instanceof LmdbNativeTermAuthority lmdb
+				? lmdb.ownsStoreIds(inlineNumericStore) && lmdb.kind(valueId) == NativeIdKind.STORE
+				: authority == null && source.idSpace() == inlineNumericStore;
+		if (!owned) {
+			return false;
+		}
+		long value = LmdbNativeValueCodec.inlineInteger(valueId);
+		return value != NO_INLINE_INTEGER && accumulateCompactInteger(aggregateId, groupId, value, weight);
+	}
+
+	private boolean accumulateCompactInteger(int aggregateId, int groupId, long value, long weight) {
+		if (numericSums[aggregateId][groupId] != null) {
+			return false;
+		}
+		long sum;
+		try {
+			sum = Math.addExact(numericSumOrBytes[aggregateId][groupId], Math.multiplyExact(value, weight));
+		} catch (ArithmeticException overflow) {
+			return false;
+		}
+		setNumericCount(aggregateId, groupId, numericCountAfter(aggregateId, groupId, weight));
+		numericSumOrBytes[aggregateId][groupId] = sum;
+		numericStates[aggregateId][groupId] |= COMPACT_INTEGER_SUM;
+		return true;
+	}
+
+	private long numericCountAfter(int aggregateId, int groupId, long weight) {
+		long[] counts = numericCounts[aggregateId];
+		return counts == null ? 0L : Math.addExact(counts[groupId], weight);
+	}
+
+	private void setNumericCount(int aggregateId, int groupId, long count) {
+		long[] counts = numericCounts[aggregateId];
+		if (counts != null) {
+			counts[groupId] = count;
+		}
 	}
 
 	private boolean accumulateBooleanInteger(int aggregateId, int groupId, long valueId, long weight) {
@@ -962,26 +1008,17 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (ids == null) {
 			return false;
 		}
-		long contribution = valueId == ids.one() ? weight : valueId == ids.zero() ? 0L : -1L;
-		Literal exact = numericSums[aggregateId][groupId];
-		long[] sums = numericLongs[aggregateId];
-		if (contribution < 0L) {
-			// If a producer supplies another value, keep the already accumulated exact integer prefix.
-			if (exact == null && sums[groupId] != 0L) {
-				replaceNumericSum(aggregateId, groupId, AggContext.integerLiteral(sums[groupId]));
-			}
+		long value = valueId == ids.one() ? 1L : valueId == ids.zero() ? 0L : -1L;
+		if (value < 0L) {
 			return false;
 		}
-		if (exact == null) {
-			long sum = sums[groupId] + contribution;
-			// Both operands are nonnegative, so a negative sum indicates signed overflow.
-			if (sum >= 0L) {
-				sums[groupId] = sum;
-				return true;
-			}
-			exact = AggContext.integerLiteral(sums[groupId]);
+		if (!accumulateCompactInteger(aggregateId, groupId, value, weight)) {
+			Literal contribution = AggContext.integerLiteral(value * weight);
+			Literal sum = AggState.addNumeric(numericSumAt(aggregateId, groupId), contribution);
+			long count = numericCountAfter(aggregateId, groupId, weight);
+			replaceNumericSum(aggregateId, groupId, sum);
+			setNumericCount(aggregateId, groupId, count);
 		}
-		replaceNumericSum(aggregateId, groupId, AggState.addNumeric(exact, AggContext.integerLiteral(contribution)));
 		return true;
 	}
 
@@ -1053,8 +1090,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	 * Materializes one exact numeric aggregate. A null result represents SPARQL's type-error binding omission.
 	 */
 	Literal numericResult(int aggregateId, int groupId) {
-		requireNumericAccumulator(aggregateId, groupId);
-		if (groupId < numericErrors[aggregateId].length && numericErrors[aggregateId][groupId]) {
+		if (numericErrorAt(aggregateId, groupId)) {
 			return null;
 		}
 		Literal sum = numericSumAt(aggregateId, groupId);
@@ -1142,9 +1178,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // rowStates
 		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // numericKinds
 		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // numericSums
-		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // numericSumBytes
-		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // numericLongs
-		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // numericErrors
+		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // numericSumOrBytes
+		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // numericCounts
+		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // numericStates
 		bytes = addBytes(bytes, arrayBytes(aggregates, Long.BYTES)); // distinctSets
 		if (bindings.groupLayout != null) {
 			for (LmdbNativeKernelBindings.AggOut out : bindings.groupLayout.outs) {
@@ -1153,9 +1189,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				}
 				if (out.spec.kind == AggKind.SUM || out.spec.kind == AggKind.AVG) {
 					bytes = addBytes(bytes, arrayBytes(16, Long.BYTES)); // numeric sums
-					bytes = addBytes(bytes, arrayBytes(16, Long.BYTES)); // retained sum sizes
-					bytes = addBytes(bytes, arrayBytes(16, Byte.BYTES)); // numeric errors
-					if (out.spec.kind == AggKind.AVG || out.booleanIntegerBind >= 0) {
+					bytes = addBytes(bytes, arrayBytes(16, Long.BYTES)); // unboxed sums or retained sum sizes
+					bytes = addBytes(bytes, arrayBytes(16, Byte.BYTES)); // numeric states
+					if (out.spec.kind == AggKind.AVG) {
 						bytes = addBytes(bytes, arrayBytes(16, Long.BYTES));
 					}
 				}
@@ -1305,9 +1341,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		for (int aggregate = 0; aggregate < numericSums.length; aggregate++) {
 			if (numericSums[aggregate] != null) {
 				Arrays.fill(numericSums[aggregate], null);
-			}
-			if (numericSumBytes[aggregate] != null) {
-				Arrays.fill(numericSumBytes[aggregate], 0L);
+				Arrays.fill(numericSumOrBytes[aggregate], 0L);
+				Arrays.fill(numericStates[aggregate], (byte) 0);
+				if (numericCounts[aggregate] != null) {
+					Arrays.fill(numericCounts[aggregate], 0L);
+				}
 			}
 		}
 		try {
@@ -1329,22 +1367,21 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (groupId >= numericSums[aggregateId].length) {
 			return null;
 		}
-		Literal exact = numericSums[aggregateId][groupId];
-		long[] longs = numericLongs[aggregateId];
-		return exact == null && numericKinds[aggregateId] == AggKind.SUM && longs != null && longs[groupId] != 0L
-				? AggContext.integerLiteral(longs[groupId])
-				: exact;
+		return (numericStates[aggregateId][groupId] & COMPACT_INTEGER_SUM) != 0
+				? AggContext.integerLiteral(numericSumOrBytes[aggregateId][groupId])
+				: numericSums[aggregateId][groupId];
 	}
 
 	long numericCountAt(int aggregateId, int groupId) {
 		requireNumericAccumulator(aggregateId, groupId);
-		long[] longs = numericLongs[aggregateId];
-		return numericKinds[aggregateId] == AggKind.AVG && groupId < longs.length ? longs[groupId] : 0L;
+		long[] counts = numericCounts[aggregateId];
+		return counts != null && groupId < counts.length ? counts[groupId] : 0L;
 	}
 
 	boolean numericErrorAt(int aggregateId, int groupId) {
 		requireNumericAccumulator(aggregateId, groupId);
-		return groupId < numericErrors[aggregateId].length && numericErrors[aggregateId][groupId];
+		return groupId < numericStates[aggregateId].length
+				&& (numericStates[aggregateId][groupId] & NUMERIC_ERROR) != 0;
 	}
 
 	/**
@@ -1382,10 +1419,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		requireNumericAccumulator(aggregateId, groupId);
 		ensureNumericCapacity(aggregateId, groupId);
 		replaceNumericSum(aggregateId, groupId, sum);
-		numericErrors[aggregateId][groupId] = error;
-		if (numericLongs[aggregateId] != null) {
-			numericLongs[aggregateId][groupId] = numericKinds[aggregateId] == AggKind.AVG ? count : 0L;
-		}
+		numericStates[aggregateId][groupId] = error ? NUMERIC_ERROR : 0;
+		setNumericCount(aggregateId, groupId, count);
 	}
 
 	private void requireNumericAccumulator(int aggregateId, int groupId) {
@@ -1405,39 +1440,38 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		while (capacity <= groupId) {
 			capacity = Math.multiplyExact(capacity, 2);
 		}
-		long oldBytes = numericArrayBytes(numericSums[aggregateId].length, numericLongs[aggregateId] != null);
-		long replacementBytes = numericArrayBytes(capacity, numericLongs[aggregateId] != null);
+		long[] previousCounts = numericCounts[aggregateId];
+		long oldBytes = numericArrayBytes(numericSums[aggregateId].length, previousCounts != null);
+		long replacementBytes = numericArrayBytes(capacity, previousCounts != null);
 		memory.reserveOrThrow(replacementBytes, "kernel-numeric-groups-memory");
 		Literal[] sums;
-		long[] sumBytes;
-		boolean[] errors;
-		long[] longs = null;
+		long[] sumOrBytes;
+		byte[] states;
+		long[] counts = null;
 		try {
 			sums = Arrays.copyOf(numericSums[aggregateId], capacity);
-			sumBytes = Arrays.copyOf(numericSumBytes[aggregateId], capacity);
-			errors = Arrays.copyOf(numericErrors[aggregateId], capacity);
-			if (numericLongs[aggregateId] != null) {
-				longs = Arrays.copyOf(numericLongs[aggregateId], capacity);
+			sumOrBytes = Arrays.copyOf(numericSumOrBytes[aggregateId], capacity);
+			states = Arrays.copyOf(numericStates[aggregateId], capacity);
+			if (previousCounts != null) {
+				counts = Arrays.copyOf(previousCounts, capacity);
 			}
 		} catch (RuntimeException | Error problem) {
 			memory.release(replacementBytes);
 			throw problem;
 		}
 		numericSums[aggregateId] = sums;
-		numericSumBytes[aggregateId] = sumBytes;
-		numericErrors[aggregateId] = errors;
-		if (longs != null) {
-			numericLongs[aggregateId] = longs;
-		}
+		numericSumOrBytes[aggregateId] = sumOrBytes;
+		numericStates[aggregateId] = states;
+		numericCounts[aggregateId] = counts;
 		memory.release(oldBytes);
 	}
 
 	private void replaceNumericSum(int aggregateId, int groupId, Literal sum) {
 		Literal previous = numericSums[aggregateId][groupId];
-		if (previous == sum) {
+		if (previous == sum && (numericStates[aggregateId][groupId] & COMPACT_INTEGER_SUM) == 0) {
 			return;
 		}
-		long previousBytes = numericSumBytes[aggregateId][groupId];
+		long previousBytes = previous == null ? 0L : numericSumOrBytes[aggregateId][groupId];
 		long replacementBytes = AggContext.ownedValueBytes(sum);
 		if (replacementBytes < 0L) {
 			throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("kernel-numeric-value-memory");
@@ -1448,7 +1482,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		try {
 			numericSums[aggregateId][groupId] = sum;
-			numericSumBytes[aggregateId][groupId] = replacementBytes;
+			numericSumOrBytes[aggregateId][groupId] = replacementBytes;
+			numericStates[aggregateId][groupId] &= ~COMPACT_INTEGER_SUM;
 		} catch (RuntimeException | Error problem) {
 			if (additionalBytes > 0L) {
 				memory.release(additionalBytes);
@@ -1461,10 +1496,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 	}
 
-	private static long numericArrayBytes(int capacity, boolean hasLongs) {
+	private static long numericArrayBytes(int capacity, boolean hasCounts) {
 		long bytes = arrayBytes(capacity, Long.BYTES); // Literal[] references
-		bytes = Math.addExact(bytes, arrayBytes(capacity, Byte.BYTES)); // boolean[] errors
-		bytes = Math.addExact(bytes, arrayBytes(capacity, Long.BYTES)); // retained sum sizes
-		return hasLongs ? Math.addExact(bytes, arrayBytes(capacity, Long.BYTES)) : bytes;
+		bytes = Math.addExact(bytes, arrayBytes(capacity, Byte.BYTES)); // numeric states
+		bytes = Math.addExact(bytes, arrayBytes(capacity, Long.BYTES)); // unboxed sums or retained sum sizes
+		return hasCounts ? Math.addExact(bytes, arrayBytes(capacity, Long.BYTES)) : bytes;
 	}
 }
