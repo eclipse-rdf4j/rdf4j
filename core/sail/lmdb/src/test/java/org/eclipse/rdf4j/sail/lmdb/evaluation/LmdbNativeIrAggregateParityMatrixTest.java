@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.Binding;
@@ -27,6 +28,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -354,6 +356,78 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	}
 
 	@Test
+	void exactLiteralAggregatesMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI decimal = vf.createIRI(EX, "exactDecimal");
+			IRI integer = vf.createIRI(EX, "exactInteger");
+			Literal lowerDecimal = vf.createLiteral("9223372036854775808.49999999999999999997", XSD.DECIMAL);
+			Literal upperDecimal = vf.createLiteral("+09223372036854775808.50000000000000000003", XSD.DECIMAL);
+			Literal lowerInteger = vf.createLiteral("-09223372036854775816", XSD.INTEGER);
+			Literal upperInteger = vf.createLiteral("+09223372036854775814", XSD.INTEGER);
+			// Repeated values exercise multiplicity, while six distinct object keys allow two workers to partition.
+			List<Literal> decimals = List.of(lowerDecimal,
+					vf.createLiteral("9223372036854775808.49999999999999999998", XSD.DECIMAL),
+					vf.createLiteral("9223372036854775808.49999999999999999999", XSD.DECIMAL),
+					vf.createLiteral("9223372036854775808.50000000000000000001", XSD.DECIMAL),
+					vf.createLiteral("9223372036854775808.50000000000000000002", XSD.DECIMAL), upperDecimal);
+			List<Literal> integers = List.of(lowerInteger, vf.createLiteral("-9223372036854775812", XSD.INTEGER),
+					vf.createLiteral("9223372036854775808", XSD.INTEGER),
+					vf.createLiteral("9223372036854775810", XSD.INTEGER),
+					vf.createLiteral("9223372036854775811", XSD.INTEGER), upperInteger);
+			connection.begin();
+			for (int i = 0; i < 192; i++) {
+				IRI subject = vf.createIRI(EX, "exactNumber" + i);
+				connection.add(subject, decimal, decimals.get(i % decimals.size()));
+				connection.add(subject, integer, integers.get(i % integers.size()));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+
+			List<String> names = List.of("sum", "avg", "min", "max", "upper");
+			assertExactAggregateRoutes(connection, "exactDecimal", "9223372036854775808.5",
+					new ListBindingSet(names,
+							vf.createLiteral("1770887431076116955232.00000000000000000000", XSD.DECIMAL),
+							vf.createLiteral("9223372036854775808.50000000000000000000", XSD.DECIMAL),
+							lowerDecimal, upperDecimal, vf.createLiteral("96", XSD.INTEGER)));
+			assertExactAggregateRoutes(connection, "exactInteger", "9223372036854775809",
+					new ListBindingSet(names, vf.createLiteral("590295810358705651680", XSD.INTEGER),
+							vf.createLiteral("3074457345618258602.5", XSD.DECIMAL), lowerInteger, upperInteger,
+							vf.createLiteral("96", XSD.INTEGER)));
+		}
+	}
+
+	private void assertExactAggregateRoutes(SailRepositoryConnection connection, String predicate, String threshold,
+			BindingSet expected) {
+		String query = """
+				SELECT (SUM(?v) AS ?sum) (AVG(?v) AS ?avg) (MIN(?v) AS ?min) (MAX(?v) AS ?max)
+				       (SUM(xsd:integer(?v > %s)) AS ?upper)
+				WHERE { ?s ex:%s ?v }
+				""".formatted(threshold, predicate);
+		List<String> generic = rows(query, Mode.GENERIC, null);
+		assertThat(generic).as("generic %s", predicate).isEqualTo(canonical(List.of(expected)));
+		for (Mode mode : List.of(Mode.GENERATED_SERIAL, Mode.INTERPRETED_SERIAL, Mode.GENERATED_PARALLEL,
+				Mode.INTERPRETED_PARALLEL)) {
+			String route = mode.aggregateRoute();
+			configure(mode);
+			if (mode.parallel) {
+				set("rdf4j.lmdb.parallel.threads", "2");
+			}
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+			prepared.setForcedLmdbExecutionStrategy(route);
+			try (TupleQueryResult result = prepared.evaluate()) {
+				assertThat(canonical(QueryResults.asList(result))).as("%s %s", predicate, route).isEqualTo(generic);
+			}
+			var telemetry = assertThat(prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString())
+					.as("%s %s", predicate, route)
+					.contains("nativeExecutionPath=" + route + ",");
+			if (mode.parallel) {
+				telemetry.contains("nativeIrParallelWorkersStartedActual=2");
+			}
+		}
+	}
+
+	@Test
 	void clearPureAggregateReportsCompiledAndInterpretedNativeWork() {
 		Case testCase = cases().stream()
 				.filter(candidate -> candidate.name().equals("grouped-numeric"))
@@ -527,13 +601,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 		assertThat(expected).containsExactly("sum=\"144\"^^<" + XSD.INTEGER + ">");
 		for (Mode mode : List.of(Mode.GENERATED_SERIAL, Mode.INTERPRETED_SERIAL, Mode.GENERATED_PARALLEL,
 				Mode.INTERPRETED_PARALLEL)) {
-			String route = switch (mode) {
-			case GENERATED_SERIAL -> "irAggregate";
-			case INTERPRETED_SERIAL -> "irAggregateInterpreted";
-			case GENERATED_PARALLEL -> "irAggregateParallel";
-			case INTERPRETED_PARALLEL -> "irAggregateParallelInterpreted";
-			default -> throw new IllegalArgumentException(mode.name());
-			};
+			String route = mode.aggregateRoute();
 			long priorParallelRuns = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 			LmdbNativeKernelExecution.resetMetrics();
 			assertThat(rows(query, mode, route)).as(route).isEqualTo(expected);
@@ -588,6 +656,16 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			this.nativeEngine = nativeEngine;
 			this.janino = janino;
 			this.parallel = parallel;
+		}
+
+		String aggregateRoute() {
+			return switch (this) {
+			case GENERATED_SERIAL -> "irAggregate";
+			case INTERPRETED_SERIAL -> "irAggregateInterpreted";
+			case GENERATED_PARALLEL -> "irAggregateParallel";
+			case INTERPRETED_PARALLEL -> "irAggregateParallelInterpreted";
+			case GENERIC -> throw new IllegalStateException("Generic evaluation has no native aggregate route");
+			};
 		}
 	}
 }
