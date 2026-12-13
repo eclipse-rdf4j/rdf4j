@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -28,6 +29,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipDomainProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipDomainWildcard;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
@@ -87,6 +89,17 @@ final class LmdbNativeKernelPartitions {
 				skippedRoot[0] = true;
 				return;
 			}
+			// SIP enumerates its driving keys. Its other adjacency is only a point lookup.
+			if (kind == RequirementKind.ADJACENCY) {
+				if (node instanceof SipKeyProbe probe) {
+					found[0] |= probe.domainAdjacency == resource;
+					return;
+				}
+				if (node instanceof SipKeyWildcard wildcard) {
+					found[0] |= wildcard.domainAdjacency == resource;
+					return;
+				}
+			}
 			if (!isPartitionedResourceReader(node, kind)) {
 				return;
 			}
@@ -121,6 +134,29 @@ final class LmdbNativeKernelPartitions {
 			});
 		});
 		return found[0];
+	}
+
+	/** Columns that still carry the producer's exact key when the terminal consumes a row. */
+	static BitSet preservedKeyColumns(List<Node> pipeline, Node root, int keyColumn) {
+		BitSet rootAliases = new BitSet();
+		rootAliases.set(keyColumn);
+		BitSet produced = new BitSet();
+		for (int index = pipeline.indexOf(root) + 1; index < pipeline.size(); index++) {
+			Node node = pipeline.get(index);
+			boolean copiesRoot = node instanceof LmdbNativeKernelIr.BindAlias alias
+					&& alias.source.kind == LmdbNativeKernelIr.Operand.COL && rootAliases.get(alias.source.index);
+			produced.clear();
+			node.produced(produced);
+			rootAliases.andNot(produced);
+			if (copiesRoot) {
+				rootAliases.set(((LmdbNativeKernelIr.BindAlias) node).dstCol);
+			}
+		}
+		return rootAliases;
+	}
+
+	static boolean enumeratesAdjacencyElsewhere(List<Node> pipeline, Node root, int adjacency) {
+		return readsResourceElsewhere(pipeline, root, adjacency, RequirementKind.ADJACENCY);
 	}
 
 	/**
@@ -160,7 +196,7 @@ final class LmdbNativeKernelPartitions {
 			return -1;
 		}
 		EnumerateAdjKeys root = (EnumerateAdjKeys) pipeline.get(start);
-		return readsResourceElsewhere(pipeline, root, root.adjacency, RequirementKind.ADJACENCY) ? -1 : root.adjacency;
+		return enumeratesAdjacencyElsewhere(pipeline, root, root.adjacency) ? -1 : root.adjacency;
 	}
 
 	/**

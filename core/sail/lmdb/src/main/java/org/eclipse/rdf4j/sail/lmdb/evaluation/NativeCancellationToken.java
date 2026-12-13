@@ -40,6 +40,7 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 	/** Immutable after cancellationRequested is published; null means an unattributed thread interruption. */
 	private Object cancellationOrigin;
 	private final NativeCancellationToken parent;
+	private final LmdbNativeQueryMemoryScope memoryScope;
 	private final long evaluationId;
 	private final long ownerThreadId;
 	private boolean cancellationAcknowledged;
@@ -50,12 +51,21 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 
 	/** A pipeline can stop its workers without cancelling its enclosing query or a later fallback. */
 	NativeCancellationToken(NativeCancellationToken parent) {
+		this(parent, parent == null ? null : parent.memoryScope);
+	}
+
+	NativeCancellationToken(NativeCancellationToken parent, LmdbNativeQueryMemoryScope memoryScope) {
+		this.memoryScope = memoryScope;
 		this.parent = parent;
 		this.evaluationThread = parent == null ? Thread.currentThread() : parent.evaluationThread;
 		this.evaluationOwner = parent == null ? this : parent.evaluationOwner;
 		this.cursorWork = parent == null ? new CursorWork.PerThread() : null;
 		this.evaluationId = parent == null ? NEXT_EVALUATION_ID.incrementAndGet() : parent.evaluationId;
 		this.ownerThreadId = parent == null ? evaluationThread.threadId() : parent.ownerThreadId;
+	}
+
+	LmdbNativeQueryMemoryScope memoryScope() {
+		return memoryScope;
 	}
 
 	/** Each operator can stop locally while retaining the evaluation owner's cancellation. */

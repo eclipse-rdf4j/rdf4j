@@ -336,7 +336,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				.add(SCANNED_ROW, roots, quads, quads);
 		List<Node> nodes = lowered.kernel.pipeline;
 		AccessRows output = adjacencyWork(nodes.subList(1, nodes.size()), new AccessRows(roots, quads, quads),
-				compiledFoldedTail(), row, scope, operations);
+				foldedTail(), row, scope, operations);
 		if (output == null) {
 			return null;
 		}
@@ -345,21 +345,14 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				output.high, operations.build()), 1, output.low, output.expected, output.high);
 	}
 
-	private Node compiledFoldedTail() {
+	private Node foldedTail() {
 		var kernel = lowered.kernel;
 		int tail = kernel.vectorTailIndex;
-		if (interpreted || tail < 0 || tail != kernel.pipeline.size() - 1) {
+		if (tail != kernel.pipeline.size() - 1 || LmdbNativeProducerSchedule.vectorCountColumn(kernel) < 0) {
 			return null;
 		}
 		Node producer = kernel.pipeline.get(tail);
-		int valueColumn = switch (producer) {
-		case Probe probe -> probe.ctxActive() ? -1 : probe.valueCol;
-		case LeftProbe optional -> optional.valueCol;
-		default -> -1;
-		};
-		return valueColumn >= 0 && LmdbNativeProducerSchedule.vectorCountSemantics(kernel, tail, valueColumn)
-				? producer
-				: null;
+		return producer instanceof Probe || producer instanceof LeftProbe ? producer : null;
 	}
 
 	private AccessRows adjacencyWork(List<Node> nodes, AccessRows rows, Node foldedTail, RowState row,
@@ -395,7 +388,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 					LmdbNativeCostVector.upperMultiply(rows.high, planeQuads));
 			AccessRows expanded = node instanceof LeftProbe ? rows.optional(matched) : matched;
 			if (node == foldedTail) {
-				// The compiled terminal takes the run's size directly. An empty OPTIONAL arm still contributes
+				// Both execution tiers take the run's size directly. An empty OPTIONAL arm still contributes
 				// one null-extension. Keep the expanded ceiling for the scalar fallback.
 				operations.add(SCANNED_ROW, 0D, 0D, matched.high);
 				double updates = node instanceof LeftProbe ? rows.expected : Math.min(rows.expected, expanded.expected);

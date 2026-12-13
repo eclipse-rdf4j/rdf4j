@@ -822,20 +822,38 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 	 * Conservative charge for standard RDF Values. This is not a heap-graph/RSS measurement of arbitrary subclasses.
 	 */
 	static long retainedValueBytes(Value value, int depth) {
+		return retainedValueBytes(value, depth, null);
+	}
+
+	/** A replay owns all its rows together. Independently evictable table entries must pay for each copy. */
+	static long retainedValueBytes(Value value, int depth, IdentityHashMap<Object, Boolean> retained) {
 		if (depth > 256) {
 			throw new QueryEvaluationException("Runtime triple-term nesting exceeds 256 levels");
 		}
+		if (retained != null && retained.put(value, Boolean.TRUE) != null) {
+			return 0L;
+		}
 		if (value instanceof Literal literal) {
-			long bytes = 96L + stringBytes(literal.getLabel()) + 32L + stringBytes(literal.getDatatype().stringValue());
-			String language = literal.getLanguage().orElse(null);
-			return language == null ? bytes : bytes + 24L + stringBytes(language);
+			return 96L + retainedLabelBytes(literal.getLabel(), retained)
+					+ retainedMetadataBytes(literal.getDatatype(), literal.getLanguage().orElse(null), retained);
 		}
 		if (value instanceof TripleTerm triple) {
-			return 64L + retainedValueBytes(triple.getSubject(), depth + 1)
-					+ retainedValueBytes(triple.getPredicate(), depth + 1)
-					+ retainedValueBytes(triple.getObject(), depth + 1);
+			return 64L + retainedValueBytes(triple.getSubject(), depth + 1, retained)
+					+ retainedValueBytes(triple.getPredicate(), depth + 1, retained)
+					+ retainedValueBytes(triple.getObject(), depth + 1, retained);
 		}
 		return 64L + stringBytes(value.stringValue());
+	}
+
+	static long retainedLabelBytes(String label, IdentityHashMap<Object, Boolean> retained) {
+		return retained == null || retained.put(label, Boolean.TRUE) == null ? stringBytes(label) : 0L;
+	}
+
+	static long retainedMetadataBytes(IRI datatype, String language, IdentityHashMap<Object, Boolean> retained) {
+		long bytes = retained == null || retained.put(datatype, Boolean.TRUE) == null
+				? 32L + stringBytes(datatype.stringValue())
+				: 0L;
+		return language == null ? bytes : bytes + 24L + retainedLabelBytes(language, retained);
 	}
 
 	private static long stringBytes(String value) {
@@ -871,7 +889,8 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 
 		static Budget configured(LmdbQueryMemoryManager.QueryLedger ledger) {
 			String property = System.getProperty(MAX_BYTES_PROPERTY);
-			long defaultLimit = Math.max(16L << 20, Math.min(512L << 20, Runtime.getRuntime().maxMemory() / 8L));
+			long defaultLimit = ledger == null ? LmdbQueryMemoryManager.process().perQueryMaxBytes()
+					: ledger.maxBytes();
 			return new Budget(property == null ? defaultLimit : Long.parseLong(property), ledger);
 		}
 

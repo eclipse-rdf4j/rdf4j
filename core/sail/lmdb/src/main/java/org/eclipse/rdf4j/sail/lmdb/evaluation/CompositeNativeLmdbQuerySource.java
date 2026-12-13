@@ -1226,6 +1226,19 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public ContextCatalog contextCatalog() {
+		ContextCatalog shared = null;
+		for (NativeLmdbQuerySource source : activeSources) {
+			ContextCatalog catalog = source.contextCatalog();
+			if (catalog == null || shared != null && !shared.snapshot().equals(catalog.snapshot())) {
+				return null;
+			}
+			shared = catalog;
+		}
+		return shared;
+	}
+
+	@Override
 	public ParallelSource[] openParallelSources(int count) throws IOException {
 		NativeLmdbQuerySource active = onlyActiveSource();
 		if (active != null) {
@@ -1356,6 +1369,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public long snapshotId() {
 			return snapshotId;
+		}
+
+		@Override
+		public ContextCatalog contextCatalog() {
+			return delegate.contextCatalog();
 		}
 
 		@Override

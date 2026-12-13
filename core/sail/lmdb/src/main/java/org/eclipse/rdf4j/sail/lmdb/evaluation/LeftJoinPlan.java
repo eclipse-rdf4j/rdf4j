@@ -71,7 +71,7 @@ final class LeftJoinPlan implements SlotPlan {
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
 		if (lexicalSharedSlots != null || lexicalProblemSlots != null) {
 			// A lexical arm may eagerly materialize the right side, or hide and restore entry bindings before
-			// an additional independent probe. Its replay and spill work is not bounded by a single nested loop.
+			// an additional independent probe. Its replay work is not bounded by a single nested loop.
 			return LmdbNativeWork.UNKNOWN;
 		}
 		// The ordinary cursor can retain and replay right-side results rather than opening the complete right
@@ -340,6 +340,7 @@ final class LexicalLeftJoinCursor implements RowCursor {
 	private final int[] sharedSlots;
 	private final int[] rightSlots;
 	private final NativeResultReplay rightRows;
+	private final NativeLazyResultReplay borrowedRows;
 	private NativeResultCursor right;
 	private int activeMark = -1;
 	private boolean haveLeft;
@@ -352,8 +353,21 @@ final class LexicalLeftJoinCursor implements RowCursor {
 			throws IOException {
 		this.row = row;
 		this.sharedSlots = sharedSlots;
-		this.rightSlots = slotsOf(rightPlan.producedMask());
-		this.rightRows = materializeRight(rightPlan);
+		NativeSubqueryPlan subquery = rightPlan instanceof NativeGraphPlan graph ? graph.replayPlan(row)
+				: rightPlan instanceof NativeSubqueryPlan plan ? plan : null;
+		if (subquery != null && subquery.independentOfOuterRow()
+				&& (row.boundMask() & rightPlan.producedMask()) == 0L
+				&& subquery.outSlots().length == Long.bitCount(rightPlan.producedMask())) {
+			// Without pre-bound output slots every solution survives the subquery's compatibility checks.
+			// Read its own physical column order, which may differ from the enclosing slot order.
+			rightSlots = subquery.outSlots();
+			borrowedRows = subquery.materializedSolutions(row);
+			rightRows = null;
+		} else {
+			rightSlots = slotsOf(rightPlan.producedMask());
+			rightRows = materializeRight(rightPlan);
+			borrowedRows = null;
+		}
 		try {
 			this.left = leftPlan.open(row);
 		} catch (IOException | RuntimeException | Error failure) {
@@ -374,8 +388,7 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		// This replay belongs to the enclosing cursor. It must not retain a context whose source cleanup
 		// can itself be waiting for that cursor; external lexical readers retain their owners separately.
 		NativeResultReplay materialized = new NativeResultReplay(schema, context, row.cancellation,
-				row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()),
-				Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), false)
+				row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), false, NativeResultReplay.Mode.REQUIRED)
 						.resolvingStoreTermsWith(row.source);
 		int entryMark = row.mark();
 		try {
@@ -445,7 +458,7 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					close();
 					return false;
 				}
-				right = rightRows.cursor();
+				right = borrowedRows == null ? rightRows.cursor() : borrowedRows.cursor(row.cancellation);
 				haveLeft = true;
 				matchedLeft = false;
 			}

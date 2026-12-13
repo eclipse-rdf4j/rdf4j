@@ -368,6 +368,7 @@ for (const motion of ['no-preference', 'reduce']) {
             'Organize network animates a list graph with Values on', async ({ page }) => {
         const { data, entryLinks, owner, publishes } = publicationUnion();
         await page.emulateMedia({ reducedMotion: motion });
+        await page.clock.install();
         const { pageErrors } = await openGraph(page, [binding(owner, RDF + 'type', publishes), ...data]);
         const explorer = page.locator('.graph-explorer');
         const values = explorer.getByRole('button', { name: 'Show values and types as nodes' });
@@ -389,6 +390,8 @@ for (const motion of ['no-preference', 'reduce']) {
         const displaced = await ownerCard.getAttribute('transform');
         await explorer.getByLabel('Choose graph layout').click();
 
+        // Advance one animation frame at a time so a busy browser cannot skip the intermediate routes.
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
         await explorer.evaluate((element, { ownerId, edgeId, head }) => {
             const frames = new Map();
             const capture = () => {
@@ -424,6 +427,12 @@ for (const motion of ['no-preference', 'reduce']) {
         }, { ownerId, edgeId: JSON.stringify(entryLinks[0]), head });
         await explorer.getByRole('button', { name: 'Organize network', exact: true }).click();
         await expect(explorer.getByText('Organized the network.')).toBeVisible();
+        const canvas = explorer.locator('.canvas-wrap');
+        if (motion === 'no-preference') await expect(canvas).toHaveAttribute('data-layout-motion', '');
+        await expect.poll(async () => {
+            await page.clock.runFor(16);
+            return canvas.getAttribute('data-layout-motion');
+        }, { intervals: [0] }).toBeNull();
         await expect(explorer.locator('.edge.show-label')).toHaveCount(11);
         await expect(union.locator('path')).toBeVisible();
         await expect(ownerCard).not.toHaveAttribute('transform', displaced);

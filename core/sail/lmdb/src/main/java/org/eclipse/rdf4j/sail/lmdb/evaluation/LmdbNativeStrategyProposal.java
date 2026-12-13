@@ -582,17 +582,19 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 						quote.outputProvenEmpty());
 			}
 		}
-		return withQuotedWorkerStartup(proposal, quote);
+		return withQuotedParallelStartup(proposal, quote);
 	}
 
 	/** Exact worker ownership is startup even when a physical producer reported it in its total work only. */
-	private static LmdbNativeCostQuote withQuotedWorkerStartup(LmdbNativeStrategyProposal<?> proposal,
+	private static LmdbNativeCostQuote withQuotedParallelStartup(LmdbNativeStrategyProposal<?> proposal,
 			LmdbNativeCostQuote quote) {
 		int workers = proposal.parallelWorkers();
 		if (workers == 0) {
 			return quote;
 		}
-		return new LmdbNativeCostQuote(withWorkerStarts(quote.startup(), workers),
+		var startup = withWorkerStarts(quote.startup(), workers)
+				.plus(LmdbNativeStaticPrior.parallelAdmission(proposal.parallelShape));
+		return new LmdbNativeCostQuote(startup,
 				withWorkerStarts(quote.streaming(), 0D), quote.outputRows(), quote.ordered(), quote.distinct(),
 				quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
 	}
