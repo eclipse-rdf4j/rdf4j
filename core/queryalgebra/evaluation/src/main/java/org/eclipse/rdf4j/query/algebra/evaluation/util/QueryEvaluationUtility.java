@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
+import org.eclipse.rdf4j.model.impl.NumericLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
@@ -1947,6 +1948,26 @@ public class QueryEvaluationUtility {
 			return result;
 		}
 
+	}
+
+	/**
+	 * Checks the source of a numeric function or cast before its value is consumed. Returns null for an invalid lexical
+	 * form. Callers returning an operand unchanged must retain the original RDF term.
+	 */
+	@InternalUseOnly
+	public static Literal validatedNumericOperand(Literal input, CoreDatatype.XSD type) {
+		// SimpleValueFactory stores primitive IEEE values directly. Asking for a label formats them.
+		if (type.isFloatingPointDatatype() && input.getClass() == NumericLiteral.class) {
+			return input;
+		}
+		String label = input.getLabel();
+		String lexical = XMLDatatypeUtil.collapseWhiteSpace(label);
+		boolean valid = type.isFloatingPointDatatype() ? isFloatingPointLexical(lexical)
+				: XMLDatatypeUtil.isValidValue(lexical, type);
+		if (!valid) {
+			return null;
+		}
+		return lexical.equals(label) ? input : SimpleValueFactory.getInstance().createLiteral(lexical, type);
 	}
 
 	/** Checks the floating-point lexical grammar after XML whitespace has been collapsed. */

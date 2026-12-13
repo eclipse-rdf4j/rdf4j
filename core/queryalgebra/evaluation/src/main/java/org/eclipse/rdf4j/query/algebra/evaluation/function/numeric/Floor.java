@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
  * The SPARQL built-in {@link Function} FLOOR, as defined in
@@ -47,15 +48,19 @@ public class Floor implements Function {
 
 			// function accepts only numeric literals
 			if (datatype != null && datatype.isNumericDatatype()) {
+				Literal operand = QueryEvaluationUtility.validatedNumericOperand(literal, datatype);
+				if (operand == null) {
+					throw new ValueExprEvaluationException("Invalid numeric operand: " + literal);
+				}
 				if (datatype.isIntegerDatatype()) {
 					return literal;
 				} else if (datatype.isDecimalDatatype()) {
-					BigDecimal floor = literal.decimalValue().setScale(0, RoundingMode.FLOOR);
+					BigDecimal floor = operand.decimalValue().setScale(0, RoundingMode.FLOOR);
 					return valueFactory.createLiteral(floor.toPlainString(), datatype);
 				} else if (datatype == CoreDatatype.XSD.FLOAT) {
-					return valueFactory.createLiteral((float) Math.floor(literal.floatValue()));
+					return valueFactory.createLiteral((float) Math.floor(operand.floatValue()));
 				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
-					return valueFactory.createLiteral(Math.floor(literal.doubleValue()));
+					return valueFactory.createLiteral(Math.floor(operand.doubleValue()));
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}

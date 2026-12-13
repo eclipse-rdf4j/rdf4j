@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
  * The SPARQL built-in {@link Function} ROUND, as defined in
@@ -48,14 +49,18 @@ public class Round implements Function {
 
 			// function accepts only numeric literals
 			if (datatype != null && datatype.isNumericDatatype()) {
+				Literal operand = QueryEvaluationUtility.validatedNumericOperand(literal, datatype);
+				if (operand == null) {
+					throw new ValueExprEvaluationException("Invalid numeric operand: " + literal);
+				}
 				if (datatype.isIntegerDatatype()) {
 					return literal;
 				} else if (datatype.isDecimalDatatype()) {
-					return valueFactory.createLiteral(round(literal.decimalValue()));
+					return valueFactory.createLiteral(round(operand.decimalValue()));
 				} else if (datatype == CoreDatatype.XSD.FLOAT) {
-					return valueFactory.createLiteral((float) round(literal.floatValue()));
+					return valueFactory.createLiteral((float) round(operand.floatValue()));
 				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
-					return valueFactory.createLiteral(round(literal.doubleValue()));
+					return valueFactory.createLiteral(round(operand.doubleValue()));
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}

@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
  * The SPARQL built-in {@link Function} CEIL, as defined in
@@ -47,15 +48,19 @@ public class Ceil implements Function {
 
 			// CEIL function accepts only numeric literals
 			if (datatype != null && datatype.isNumericDatatype()) {
+				Literal operand = QueryEvaluationUtility.validatedNumericOperand(literal, datatype);
+				if (operand == null) {
+					throw new ValueExprEvaluationException("Invalid numeric operand: " + literal);
+				}
 				if (datatype.isIntegerDatatype()) {
 					return literal;
 				} else if (datatype.isDecimalDatatype()) {
-					BigDecimal ceilingValue = literal.decimalValue().setScale(0, RoundingMode.CEILING);
+					BigDecimal ceilingValue = operand.decimalValue().setScale(0, RoundingMode.CEILING);
 					return valueFactory.createLiteral(ceilingValue.toPlainString(), datatype);
 				} else if (datatype == CoreDatatype.XSD.FLOAT) {
-					return valueFactory.createLiteral((float) Math.ceil(literal.floatValue()));
+					return valueFactory.createLiteral((float) Math.ceil(operand.floatValue()));
 				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
-					return valueFactory.createLiteral(Math.ceil(literal.doubleValue()));
+					return valueFactory.createLiteral(Math.ceil(operand.doubleValue()));
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}

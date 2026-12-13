@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.numeric;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -23,6 +24,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.junit.jupiter.api.Test;
 
@@ -104,6 +106,19 @@ class NumericFunctionBoundaryTest {
 		assertValue(abs, "-13", XSD.LONG, "13", XSD.LONG);
 		assertValue(abs, "0", XSD.NON_POSITIVE_INTEGER, "0", XSD.NON_POSITIVE_INTEGER);
 		assertValue(abs, "-2.1250", XSD.DECIMAL, "2.1250", XSD.DECIMAL);
+	}
+
+	@Test
+	void invalidNumericOperandsProduceAnExpressionError() {
+		for (Function function : List.of(new Abs(), new Round(), new Ceil(), new Floor())) {
+			for (Literal input : List.of(VF.createLiteral("128", XSD.BYTE), VF.createLiteral("256", XSD.UNSIGNED_BYTE),
+					VF.createLiteral("2", XSD.NEGATIVE_INTEGER), VF.createLiteral("invalid", XSD.INTEGER),
+					VF.createLiteral("2.0f", XSD.FLOAT), VF.createLiteral("1E3", XSD.DECIMAL),
+					VF.createLiteral("Infinity", XSD.DOUBLE))) {
+				assertThrows(ValueExprEvaluationException.class, () -> function.evaluate(VF, input),
+						() -> function.getURI() + " on " + input);
+			}
+		}
 	}
 
 	@Test

@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
  * The SPARQL built-in {@link Function} ABS, as defined in
@@ -47,15 +48,19 @@ public class Abs implements Function {
 
 			// ABS function accepts only numeric literals
 			if (datatype != null && datatype.isNumericDatatype()) {
+				Literal operand = QueryEvaluationUtility.validatedNumericOperand(literal, datatype);
+				if (operand == null) {
+					throw new ValueExprEvaluationException("Invalid numeric operand: " + literal);
+				}
 				if (datatype.isIntegerDatatype()) {
-					BigInteger magnitude = literal.integerValue().abs();
+					BigInteger magnitude = operand.integerValue().abs();
 					return valueFactory.createLiteral(magnitude.toString(), resultDatatype(datatype, magnitude));
 				} else if (datatype.isDecimalDatatype()) {
-					return valueFactory.createLiteral(literal.decimalValue().abs());
+					return valueFactory.createLiteral(operand.decimalValue().abs());
 				} else if (datatype == CoreDatatype.XSD.FLOAT) {
-					return valueFactory.createLiteral(Math.abs(literal.floatValue()));
+					return valueFactory.createLiteral(Math.abs(operand.floatValue()));
 				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
-					return valueFactory.createLiteral(Math.abs(literal.doubleValue()));
+					return valueFactory.createLiteral(Math.abs(operand.doubleValue()));
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}
