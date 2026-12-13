@@ -268,7 +268,17 @@ public class LmdbPrefixRunIteratorTest {
 
 	@Test
 	public void exactCountedSeekUsesLastDeliveredPrefixAfterAFailedPull() throws Exception {
-		storeDefaultRows();
+		// Fill the first chunk with predicate 10 and the first row of predicate 20, so predicate 20 spans a chunk
+		// boundary: the pull after predicate 10 has already counted part of that run when it steps to the next chunk.
+		tripleStore.startTransaction();
+		for (long subject = 100; subject < 100 + Chunks.MAX_CHUNK_SIZE - 1; subject++) {
+			tripleStore.storeTriple(subject, 10, 1000, 1, true);
+		}
+		tripleStore.storeTriple(200, 20, 2000, 1, true);
+		tripleStore.storeTriple(201, 20, 2000, 1, true);
+		tripleStore.storeTriple(300, 30, 3000, 1, true);
+		tripleStore.commit();
+		assertThat(tripleStore.explicitIndexChunkCounts()).containsEntry("posc", 2L);
 		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
 			var plan = tripleStore.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, -1, -1, -1, -1);
 			try (var cursor = tripleStore.getPrefixRuns(txn, plan, -1, -1, -1, -1, true, true)) {
@@ -277,10 +287,9 @@ public class LmdbPrefixRunIteratorTest {
 				assertThat(cursor.quad()[TripleIndex.PRED_IDX]).isEqualTo(10L);
 				var walker = StackWalker.getInstance();
 				try (var checked = QueryExecutionContext.activateReplaySafepoint(() -> {
-					if (walker.walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("prefixLength")
+					if (walker.walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("step")
 							&& frame.getClassName()
-									.equals(
-											"org.eclipse.rdf4j.sail.lmdb.estimate.LmdbBtreeRangeCounter$ExactWalker")))) {
+									.equals("org.eclipse.rdf4j.sail.lmdb.ChunkedExactIndexCounter$Walker")))) {
 						throw new IllegalStateException("Interrupted after copying the next key");
 					}
 				})) {
