@@ -2646,8 +2646,28 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				}
 				return new OptionalConditionCheckPlan(left, right, filters, slotsOf(integerCastInputs));
 			}
+			// An ordinary OPTIONAL injects the left mapping into the right operand. A subquery or an operand that
+			// requires replay is instead evaluated with the entry mapping and joined by solution compatibility.
+			TupleExpr rightArg = leftJoin.getRightArg();
+			Set<String> leftNames = leftJoin.getLeftArg().getBindingNames();
+			boolean subqueryHashJoin = !lexicalFrame && (TupleExprs.containsSubquery(rightArg)
+					|| TupleExprs.subqueryObservesInjectedBindings(rightArg, leftNames));
+			boolean materializedReplay = !lexicalFrame && !subqueryHashJoin
+					&& !QueryEvaluationUtility.usesMappingParameterizedEvaluation(rightArg)
+					&& !QueryEvaluationUtility.isRepeatable(rightArg);
+			boolean lexicalReplay = (subqueryHashJoin || materializedReplay)
+					&& (subqueryFrameInputMask(right) & left.producedMask()) == 0L;
 			ValueExpr condition = leftJoin.getCondition();
 			if (condition != null) {
+				if (lexicalReplay) {
+					var reads = FilterBindingScope.conditionBindingReads(condition);
+					if (!reads.complete() || !Collections.disjoint(reads.bindingNames(), leftNames)
+							|| !canDiscardOptionalOperand(condition)) {
+						// Independent replay has no left bindings and may encounter rows that never match. The scoped
+						// evaluator applies this condition only after merging compatible mappings.
+						return island(leftJoin);
+					}
+				}
 				NativeBooleanFilter filter = compileBoolean(condition,
 						SlotPlan.assuredMask(left) | SlotPlan.assuredMask(right));
 				if (filter == null) {
@@ -2665,19 +2685,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				// memoize it by an incomplete local mask, or expose it to join reordering.
 				return SlotPlan.lexicalFrameLeftJoin(left, right, optionalProblemSlots(leftJoin));
 			}
-			// Mirrors LeftJoinQueryEvaluationStep: the right operand is re-evaluated per left row with the left
-			// bindings pushed in unless that re-evaluation is not replay-stable. Operands that must not see the
-			// left row's bindings are scope-marked by the shared optimizers (and a non-scoped Filter inside the
-			// right operand is the OPTIONAL condition relocated by ConjunctiveConstraintSplitterOptimizer, which
-			// must observe the left row), so the binding-injection contract is not consulted here.
-			TupleExpr rightArg = leftJoin.getRightArg();
-			boolean subqueryHashJoin = TupleExprs.containsSubquery(rightArg)
-					|| TupleExprs.subqueryObservesInjectedBindings(rightArg, leftJoin.getLeftArg().getBindingNames());
-			boolean materializedReplay = !subqueryHashJoin
-					&& !QueryEvaluationUtility.usesMappingParameterizedEvaluation(rightArg)
-					&& !QueryEvaluationUtility.isRepeatable(rightArg);
-			if ((subqueryHashJoin || materializedReplay)
-					&& (subqueryFrameInputMask(right) & left.producedMask()) == 0L) {
+			if (lexicalReplay) {
 				long sharedMask = 0L;
 				for (String name : sharedBindingNames(leftJoin.getLeftArg(), leftJoin.getRightArg())) {
 					sharedMask |= 1L << slot(name);

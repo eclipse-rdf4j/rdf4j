@@ -29,12 +29,17 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -279,6 +284,77 @@ class LmdbNativeFatalErrorPreservationTest {
 					""");
 			assertThat(query.explain(Explanation.Level.Optimized).toString()).doesNotContain("OptionalConditionCheck(");
 			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"?s :optional-q ?match",
+			"?s :optional-q ?match OPTIONAL { ?s :optional-inner ?more } FILTER(?match > 0)"
+	})
+	void lexicalOptionalConditionReadsCompatibleMergedBindings(String subqueryBody) {
+		try (RepositoryConnection connection = open(false)) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI left = factory.createIRI("urn:rdf4j:test:optional-p");
+			IRI right = factory.createIRI("urn:rdf4j:test:optional-q");
+			IRI finite = factory.createIRI("urn:rdf4j:test:optional-finite");
+			IRI infinite = factory.createIRI("urn:rdf4j:test:optional-infinite");
+			connection.add(finite, left, factory.createLiteral(1.5));
+			connection.add(infinite, left, factory.createLiteral("INF", XSD.DOUBLE));
+			connection.add(finite, right, factory.createLiteral(1));
+			connection.add(finite, right, factory.createLiteral(2));
+			var query = connection.prepareTupleQuery("""
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					PREFIX : <urn:rdf4j:test:>
+					SELECT ?s ?match WHERE {
+					  ?s :optional-p ?o
+					  OPTIONAL {
+					    { SELECT ?s ?match WHERE { %s } }
+					    FILTER(xsd:integer(?o) > 0)
+					  }
+					}
+					""".formatted(subqueryBody));
+			var rows = QueryResults.asList(query.evaluate());
+			assertThat(rows.stream().filter(row -> finite.equals(row.getValue("s"))))
+					.extracting(row -> row.getValue("match"))
+					.containsExactlyInAnyOrder(factory.createLiteral(1), factory.createLiteral(2));
+			assertThat(rows.stream().filter(row -> infinite.equals(row.getValue("s")))).singleElement()
+					.satisfies(row -> assertThat(row.hasBinding("match")).isFalse());
+			connection.add(infinite, right, factory.createLiteral(1));
+			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@Test
+	void lexicalOptionalDoesNotEvaluateFatalRightConditionForIncompatibleRows() {
+		try (RepositoryConnection connection = open(false)) {
+			addOptionalDriver(connection);
+			ValueFactory factory = connection.getValueFactory();
+			IRI right = factory.createIRI("urn:rdf4j:test:optional-q");
+			connection.add(factory.createIRI("urn:rdf4j:test:optional-s"), right, factory.createLiteral(1.0));
+			connection.add(factory.createIRI("urn:rdf4j:test:optional-incompatible"), right,
+					factory.createLiteral("INF", XSD.DOUBLE));
+			// Compile directly so the subquery and its separate OPTIONAL condition both reach lexical replay planning.
+			var parsed = new SPARQLParser().parseQuery("""
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					PREFIX : <urn:rdf4j:test:>
+					SELECT ?match WHERE {
+					  ?s :optional-p ?o
+					  OPTIONAL {
+					    { SELECT ?s ?match WHERE { ?s :optional-q ?match } }
+					    FILTER(xsd:integer(?match) > 0)
+					  }
+					}
+					""", null);
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+				var source = new SailDatasetTripleTermSource(factory, dataset);
+				var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L,
+						new EvaluationStatistics(), false);
+				var step = strategy.precompile(parsed.getTupleExpr());
+				assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
+						.extracting(row -> row.getValue("match"))
+						.containsExactly(factory.createLiteral(1.0));
+			}
 		}
 	}
 
