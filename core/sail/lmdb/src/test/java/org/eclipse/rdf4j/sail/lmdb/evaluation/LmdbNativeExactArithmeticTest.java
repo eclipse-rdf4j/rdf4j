@@ -87,6 +87,31 @@ class LmdbNativeExactArithmeticTest {
 	}
 
 	@Test
+	void repeatedOperandsShareTheBoundedCodecEntryAndRespectFullDecodes() {
+		ValueStore store = mock(ValueStore.class);
+		when(store.inlinesLiterals()).thenReturn(true);
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		when(source.idSpace()).thenReturn(store);
+		// One entry per position bank forces collisions between values in the same slot.
+		var codec = new LmdbNativeValueCodec(store, 5);
+		var number = new LmdbNativeScalarExpressionCompiler(source, codec, name -> 0).compileNumeric(Var.of("v"));
+		var integer = new CountingRow(Values.packLiteral(VF.createLiteral(123456789L), true));
+		var decimal = new CountingRow(Values.packLiteral(VF.createLiteral("-123.40", XSD.DECIMAL)));
+		for (var row : List.of(integer, decimal, integer)) {
+			var first = number.evaluator.eval(row);
+			assertThat(number.evaluator.eval(row).decimal).isSameAs(first.decimal);
+			assertThat(row.decodes).isZero();
+			var full = codec.decode(row.id);
+			assertThat(full.label()).isEqualTo(row == integer ? "123456789" : "-123.40");
+			assertThat(number.evaluator.eval(row).decimal).isSameAs(full.decimalValue());
+		}
+		var uncached = new LmdbNativeValueCodec(store, 0);
+		var direct = new LmdbNativeScalarExpressionCompiler(source, uncached, name -> 0).compileNumeric(Var.of("v"));
+		assertThat(direct.evaluator.eval(decimal).decimal).isEqualTo(new BigDecimal("-123.40"));
+		assertThat(decimal.decodes).isZero();
+	}
+
+	@Test
 	void temporaryIdsAndAlreadyDecodedValuesKeepTheirAuthority() {
 		ValueStore store = mock(ValueStore.class);
 		when(store.inlinesLiterals()).thenReturn(true);

@@ -90,16 +90,15 @@ final class LmdbNativeValueCodec {
 	 * nondeterministic COUNT(DISTINCT) answers (LIBRARY query 3, 2026-08-16 theme run). An immutable pair makes every
 	 * read and write atomic; a lost race merely re-decodes.
 	 */
-	private final AtomicReferenceArray<CachedDecode>[] cache;
+	private final AtomicReferenceArray<CacheEntry>[] cache;
 
-	private static final class CachedDecode {
-		final long id;
-		final DecodedValue value;
+	private sealed interface CacheEntry permits CachedDecode, CachedNumber {
+	}
 
-		CachedDecode(long id, DecodedValue value) {
-			this.id = id;
-			this.value = value;
-		}
+	private record CachedDecode(long id, DecodedValue value) implements CacheEntry {
+	}
+
+	private record CachedNumber(long id, LmdbNativeNumericValue number) implements CacheEntry {
 	}
 
 	private static final class CachedText {
@@ -130,7 +129,7 @@ final class LmdbNativeValueCodec {
 			throw new IllegalArgumentException("negative decode cache budget");
 		}
 		this.valueStore = valueStore;
-		cache = (AtomicReferenceArray<CachedDecode>[]) new AtomicReferenceArray<?>[5];
+		cache = (AtomicReferenceArray<CacheEntry>[]) new AtomicReferenceArray<?>[5];
 		for (int bank = 0; bank < cache.length; bank++) {
 			cache[bank] = new AtomicReferenceArray<>(totalBudget / cache.length
 					+ (bank < totalBudget % cache.length ? 1 : 0));
@@ -177,16 +176,18 @@ final class LmdbNativeValueCodec {
 	}
 
 	private DecodedValue decodeKnown(long id, int positionMask) {
-		AtomicReferenceArray<CachedDecode> bank = cache[ValuePosition.cacheBank(positionMask)];
+		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
 		if (bank.length() == 0) {
 			return decodeUncached(id, positionMask);
 		}
 		int cacheIndex = cacheIndex(id, bank.length());
-		CachedDecode cached = bank.get(cacheIndex);
-		if (cached != null && cached.id == id) {
+		CacheEntry entry = bank.get(cacheIndex);
+		if (entry instanceof CachedDecode cached && cached.id == id) {
 			return cached.value;
 		}
-		DecodedValue decoded = decodeUncached(id, positionMask);
+		DecodedValue decoded = entry instanceof CachedNumber cached && cached.id == id
+				? cached.number.asValue()
+				: decodeUncached(id, positionMask);
 		bank.set(cacheIndex, new CachedDecode(id, decoded));
 		return decoded;
 	}
@@ -381,6 +382,38 @@ final class LmdbNativeValueCodec {
 			yield DecodedValue.ERROR;
 		}
 		};
+	}
+
+	/**
+	 * For a proven store ID, use the ordinary bounded decode bank for an exact number without its label. A subsequent
+	 * lexical consumer upgrades the same slot using the canonical inline spelling.
+	 */
+	LmdbNativeNumericValue inlineExactNumber(long id, int positionMask) {
+		if (!ValueIds.isInlined(id)) {
+			return null;
+		}
+		boolean decimal = ValueIds.getIdType(id) == ValueIds.T_DECIMAL;
+		long integer = decimal ? 0L : inlineInteger(id);
+		if (integer == NO_INLINE_INTEGER) {
+			return null;
+		}
+		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
+		int index = bank.length() == 0 ? -1 : cacheIndex(id, bank.length());
+		if (index >= 0) {
+			CacheEntry entry = bank.get(index);
+			if (entry instanceof CachedNumber cached && cached.id == id) {
+				return cached.number;
+			}
+			if (entry instanceof CachedDecode cached && cached.id == id) {
+				return LmdbNativeNumericValue.from(cached.value);
+			}
+		}
+		LmdbNativeNumericValue number = decimal ? LmdbNativeNumericValue.decimal(inlineDecimal(id))
+				: LmdbNativeNumericValue.decimal(BigDecimal.valueOf(integer), Values.coreDatatypeOfInlined(id));
+		if (index >= 0) {
+			bank.set(index, new CachedNumber(id, number));
+		}
+		return number;
 	}
 
 	// The signed inline payload is narrower than a long, so Long.MIN_VALUE cannot be a valid result.
@@ -615,10 +648,9 @@ final class LmdbNativeValueCodec {
 	 */
 	ExtremaCandidate compareStoredStringCandidate(long id, int position, String incumbent, boolean min,
 			Runnable cancellationPoll) {
-		AtomicReferenceArray<CachedDecode> bank = cache[ValuePosition.cacheBank(position)];
+		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(position)];
 		int slot = cacheIndex(id, bank.length());
-		CachedDecode cached = bank.get(slot);
-		if (cached != null && cached.id == id) {
+		if (bank.get(slot) instanceof CachedDecode cached && cached.id == id) {
 			return cached.value;
 		}
 		ExtremaReader reader = EXTREMA_READER.get();
@@ -817,12 +849,11 @@ final class LmdbNativeValueCodec {
 	}
 
 	private boolean cachedDecodeExists(long id, int positionMask) {
-		AtomicReferenceArray<CachedDecode> bank = cache[ValuePosition.cacheBank(positionMask)];
+		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
 		if (bank.length() == 0) {
 			return false;
 		}
-		CachedDecode entry = bank.get(cacheIndex(id, bank.length()));
-		return entry != null && entry.id == id;
+		return bank.get(cacheIndex(id, bank.length())) instanceof CachedDecode entry && entry.id == id;
 	}
 
 	private static Decision matchRawLiteral(long address, int length, CoreDatatype datatype, boolean strAccess,

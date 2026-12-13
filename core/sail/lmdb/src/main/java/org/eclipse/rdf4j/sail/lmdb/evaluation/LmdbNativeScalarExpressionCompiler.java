@@ -44,10 +44,8 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
-import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
-import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 
 @Experimental
 final class LmdbNativeScalarExpressionCompiler {
@@ -667,12 +665,7 @@ final class LmdbNativeScalarExpressionCompiler {
 				|| authority.kind(id) != NativeIdKind.STORE)) {
 			return null;
 		}
-		if (ValueIds.getIdType(id) == ValueIds.T_DECIMAL) {
-			return LmdbNativeNumericValue.decimal(LmdbNativeValueCodec.inlineDecimal(id));
-		}
-		long integer = LmdbNativeValueCodec.inlineInteger(id);
-		return integer == LmdbNativeValueCodec.NO_INLINE_INTEGER ? null
-				: LmdbNativeNumericValue.decimal(BigDecimal.valueOf(integer), Values.coreDatatypeOfInlined(id));
+		return codec.inlineExactNumber(id, row.positionMask(slot));
 	}
 
 	static final long LENGTH_ERROR = -1L;
