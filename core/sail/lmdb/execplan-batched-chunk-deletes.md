@@ -33,7 +33,9 @@ get faster. Measurements on this branch showed that time is spent mostly before 
 - [x] (2026-12-13 23:20Z) Milestone 2: `removeSelectedBatch` + `removeQuadsBatched` wired into
   `removeTriplesByContext` for rounds of more than one quad. `TripleStoreBatchedRemoveTest`: the load test failed with
   the batched path disabled (0 loads) and passes with it (450 loads, see Surprises); 6/6. Regression set 310/310.
-- [ ] Milestone 3: map-full recovery and journal ordering tests for batched removal.
+- [x] (2026-12-13 23:45Z) Milestone 3: `mapFullInTheMiddleOfABatchReplaysItAndReportsEveryQuadOnce` injects
+  `MDB_MAP_FULL` on the batch's first chunk write; it fails when `resizeAndReplay` is dropped from
+  `removeSelectedBatch` and passes with it. Recovery suites 134/134.
 - [ ] Milestone 4: measurement, full module run, retrospective.
 
 ## Surprises & Discoveries
@@ -54,6 +56,12 @@ get faster. Measurements on this branch showed that time is spent mostly before 
   of the 1600 statements in each index, plus one existence check per statement.
   Evidence: `TripleStoreBatchedRemoveTest.patternRemovalLoadsEachTouchedChunkOncePerIndex` first asserted at most
   260 loads and saw 450; the bound now includes the rounds.
+
+- Observation: a real map-full in the middle of a removal batch is hard to provoke, because `prepareForMutation` grows
+  the map before each selection round when it nears its limit. The test therefore injects `MDB_MAP_FULL` with
+  Mockito's `mockStatic(LMDB.class)`, as other tests in this module intercept LMDB. Recovery after it is real:
+  the native transaction is aborted, the map grows (10 MiB before) and the journal is replayed.
+  Evidence: with `resizeAndReplay` removed, the test fails at "map grew during replay ... 10485760L".
 
 ## Decision Log
 

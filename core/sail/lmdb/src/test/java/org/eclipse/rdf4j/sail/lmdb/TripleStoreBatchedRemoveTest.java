@@ -16,11 +16,14 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.E;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.openDatabaseWithTxn;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
+import static org.lwjgl.util.lmdb.LMDB.MDB_MAP_FULL;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_get;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_open;
+import static org.lwjgl.util.lmdb.LMDB.mdb_env_info;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -40,7 +43,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.util.lmdb.LMDB;
+import org.lwjgl.util.lmdb.MDBEnvInfo;
 import org.lwjgl.util.lmdb.MDBVal;
+import org.mockito.MockedStatic;
 
 /** Pattern removals edit every index once per touched chunk and keep all derived state consistent. */
 class TripleStoreBatchedRemoveTest {
@@ -143,6 +149,54 @@ class TripleStoreBatchedRemoveTest {
 
 			remove(store, -1, KEPT, 100, -1, true);
 			assertThat(pairs(store, "sp")).isEqualTo(SUBJECTS);
+		}
+	}
+
+	@Test
+	void mapFullInTheMiddleOfABatchReplaysItAndReportsEveryQuadOnce() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			seed(store, true);
+			long mapBefore = mapSize(store);
+			List<long[]> reported = new ArrayList<>();
+			int[] injected = { 0 };
+			boolean[] armed = { false };
+
+			store.startTransaction();
+			try (MockedStatic<LMDB> lmdb = mockStatic(LMDB.class, invocation -> {
+				if (armed[0] && invocation.getMethod().getName().equals("mdb_cursor_put")) {
+					// the first chunk write of the batch finds the map full
+					armed[0] = false;
+					injected[0]++;
+					return MDB_MAP_FULL;
+				}
+				return invocation.callRealMethod();
+			})) {
+				armed[0] = true;
+				store.removeTriplesByContext(-1, REMOVED, -1, -1, true, quad -> reported.add(quad.clone()));
+			}
+			store.commit();
+
+			assertThat(injected[0]).as("map-full injected").isEqualTo(1);
+			assertThat(mapSize(store)).as("map grew during replay").isGreaterThan(mapBefore);
+			assertThat(reported).extracting(Arrays::toString).doesNotHaveDuplicates().hasSize(SUBJECTS * 8);
+			assertThat(rows(store, -1, REMOVED, -1, -1, true)).isEmpty();
+			assertThat(rowsByObject(store, true)).isEmpty();
+			assertThat(contexts(store)).containsExactly(0L);
+			try (Txn txn = store.getTxnManager().createReadTxn()) {
+				assertThat(store.countTriples(txn, -1, -1, -1, -1, true)).isEqualTo(SUBJECTS * 24L);
+			}
+		}
+		try (TripleStore reopened = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			assertThat(rows(reopened, -1, REMOVED, -1, -1, true)).isEmpty();
+			assertThat(rows(reopened, -1, KEPT, -1, -1, true)).hasSize(SUBJECTS * 24);
+		}
+	}
+
+	private static long mapSize(TripleStore store) {
+		try (MemoryStack stack = stackPush()) {
+			MDBEnvInfo info = MDBEnvInfo.malloc(stack);
+			assertThat(mdb_env_info(store.env, info)).isEqualTo(MDB_SUCCESS);
+			return info.me_mapsize();
 		}
 	}
 
