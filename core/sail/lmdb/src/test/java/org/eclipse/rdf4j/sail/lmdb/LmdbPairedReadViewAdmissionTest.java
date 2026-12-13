@@ -14,13 +14,18 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +66,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
+import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -447,6 +454,109 @@ class LmdbPairedReadViewAdmissionTest {
 			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void borrowedDictionaryOverlayKeepsCallbacksIndependent(@TempDir File dataDir) throws Exception {
+		String budget = "rdf4j.lmdb.valueOverlay.maxBytes";
+		String previousBudget = System.getProperty(budget);
+		System.setProperty(budget, "0");
+		var store = new LmdbStore(dataDir, dictionaryConfig().setValueOverlayEnabled(true).setInlineLiterals(false));
+		var repository = new SailRepository(store);
+		try (var writer = repository.getConnection()) {
+			var outer = VF.createLiteral("outer covered label");
+			var nested = VF.createLiteral("nested covered label");
+			// This valid value uses the extended language header that the overlay's typed visitor does not decode.
+			var unsupported = VF.createLiteral("extended language header", "x" + "-abcdefgh".repeat(8));
+			writer.begin();
+			writer.add(SUBJECT, PREDICATE, outer);
+			writer.add(SUBJECT, PREDICATE, nested);
+			writer.add(SUBJECT, PREDICATE, unsupported);
+			writer.commit();
+			assertTrue(store.awaitIndexRebuild(15, TimeUnit.SECONDS));
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			long outerId = values.getId(outer, false);
+			long nestedId = values.getId(nested, false);
+			long unsupportedId = values.getId(unsupported, false);
+			byte[] outerText = outer.getLabel().getBytes(StandardCharsets.UTF_8);
+			byte[] nestedText = nested.getLabel().getBytes(StandardCharsets.UTF_8);
+			ValueStore.ValueDataReader<byte[]> copy = (address, length) -> {
+				byte[] bytes = new byte[length];
+				MemoryUtil.memByteBuffer(address, length).get(bytes);
+				return bytes;
+			};
+			byte[] nativeUnsupported = values.withData(unsupportedId, copy);
+			assertNotNull(nativeUnsupported);
+			assertFalse(ValueStoreRecordVisitor.visitOwnedBytes(nativeUnsupported,
+					record -> fail("Unexpected typed support for an extended language header")));
+			var stats = values.warmCompressedValueOverlay(
+					new CompressedValueOverlay.Options(4L << 20, 0, 16, 64 << 10, 1 << 20, true, true));
+			assertNotNull(stats);
+			assertEquals(0L, stats.skippedLargeRecords());
+			var dictionary = values.getTxnManager();
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ);
+					var reader = ((NativeLmdbQuerySource) dataset).openWorkerDictionaryReader()) {
+				assertNotNull(reader);
+				var admitted = new AtomicReference<TxnManager.Txn>();
+				var outerRecord = new AtomicReference<ValueStoreRecordVisitor.Record>();
+				var nestedRecord = new AtomicReference<ValueStoreRecordVisitor.Record>();
+				Thread owner = Thread.currentThread();
+				dictionary.setAdmissionObserverForTest(txn -> {
+					if (Thread.currentThread() == owner) {
+						admitted.compareAndSet(null, txn);
+					}
+				});
+				try {
+					assertNull(values.withData(outerId, (address, length) -> fail("Covered null must not fall back"),
+							record -> {
+								outerRecord.set(record);
+								assertTrue(record.lexicalEquals(outerText));
+								try {
+									Integer nestedLength = values.withData(nestedId,
+											(address, length) -> fail("Nested covered record fell back"),
+											nestedValue -> {
+												nestedRecord.set(nestedValue);
+												assertTrue(nestedValue.lexicalEquals(nestedText));
+												return nestedValue.lexicalByteLength();
+											});
+									assertEquals(nestedText.length, nestedLength);
+								} catch (IOException e) {
+									throw new AssertionError(e);
+								}
+								assertThrows(IllegalStateException.class, nestedRecord.get()::kind);
+								assertTrue(record.lexicalEquals(outerText));
+								return null;
+							}));
+				} finally {
+					dictionary.setAdmissionObserverForTest(null);
+				}
+				assertNotNull(admitted.get());
+				assertTrue(admitted.get().isNativeActive(), "the worker must have retained the native reader");
+				assertThrows(IllegalStateException.class, outerRecord.get()::kind);
+				var callbackFailure = new IllegalArgumentException("stop the covered callback");
+				assertSame(callbackFailure, assertThrows(IllegalArgumentException.class,
+						() -> values.withData(nestedId, (address, length) -> fail("Covered record fell back"),
+								record -> {
+									nestedRecord.set(record);
+									throw callbackFailure;
+								})));
+				assertThrows(IllegalStateException.class, nestedRecord.get()::kind);
+				assertArrayEquals(nativeUnsupported, values.withData(unsupportedId, copy,
+						record -> fail("Unexpected typed support for an extended language header")));
+				assertEquals(Boolean.TRUE, values.withData(outerId,
+						(address, length) -> fail("Covered record fell back"),
+						record -> record.lexicalEquals(outerText)));
+			}
+		} finally {
+			try {
+				repository.shutDown();
+			} finally {
+				restoreProperty(budget, previousBudget);
+			}
 		}
 	}
 

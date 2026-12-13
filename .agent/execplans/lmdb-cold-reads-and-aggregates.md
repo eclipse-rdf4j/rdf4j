@@ -24,11 +24,13 @@ Use the existing LMDB read and query paths. Preserve indexes, file formats, impo
 - [x] (2026-12-13 17:15Z) M1b Verify allocation-free native filter reads.
 - [x] (2026-12-13 17:18Z) M2 Avoid per-row integer term resolution.
 - [x] (2026-12-13 17:27Z) M3 Compare string extrema without full decoding.
-- [ ] [in_progress] M1c Reuse the covered overlay callback adapter.
-- [ ] M4 Separate projection from JSON encoding costs.
+- [x] (2026-12-13 17:37Z) M1c Reuse the covered overlay callback adapter.
+- [ ] [in_progress] M4 Separate projection from JSON encoding costs.
 - [ ] M5 Verify composition and repeat comparisons.
 
 ## Surprises & Discoveries
+
+The first unsupported-record fixture (172949) used an RDF triple term, which has a different lookup path. A valid long private-use language tag exercised the intended typed-overlay refusal. Review also showed that counting total cache hits did not prove reuse between captures.
 
 The projection control observes the same detached object term across pulls despite some evictions by colliding subjects. The dataset can be cleared and all returned rows still resolve in order.
 
@@ -62,6 +64,8 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 
 ## Decision Log
 
+2026-12-13 17:37Z, Codex. Use one lazy private visitor per worker only while a borrowed transaction is active. The nested lookup cannot enter this worker, and both the pending callback and result are cleared on all exits. Preserve the separate expiring record, token reader and snapshot lease. In the projection test force the same serial batch route and require an uninterrupted identity chain longer than the full read-ahead capacity.
+
 2026-12-13 17:30Z, Codex. Keep the writer and projection production paths untouched while isolating their costs. Use the HTTP controls to decide whether an additional experiment is justified.
 
 2026-12-13 17:27Z, Codex. Compare candidate ASCII directly against the incumbent's UTF-16 code units only after proving store and record eligibility. Decode other text in the same callback. Retain only the existing winner ID and codec cache. Loan the existing bounded array for compressed comparisons, isolating reentrant reads until the loan ends. Resolve incomplete datatype metadata through the normal source. As an M1b follow-up, isolate the measured overlay adapter and keep expiration and lease ownership unchanged.
@@ -91,6 +95,8 @@ Decision 2026-12-13, Codex. Keep M1 as the integration step while separate worke
 2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
 
 ## Outcomes & Retrospective
+
+The exact worker test passed before (173041) and after (173229). The strengthened projection selector passed at 173120 and the class passed all 31 tests at 173155. With the same probe over 1,022 covered reads, warmed allocation decreased from 147,168 to 130,816 bytes. The independent 16,384-read check fell from 2,360,320 to 2,098,176 bytes. Both eliminated 16 bytes per lookup. The raw filter retained zero allocations in the 1,022-read window. See allocation-overlay/profile-after/{exact,tlab}. Formatting and copyright checks passed. M4 and M5 will use only the newly built server.
 
 At 17:29Z, 293 tests across 17 focused class selections passed, with no failures, errors or skips. Exact commands and report paths are in pre-overlay-tests.json. These include all nine IR matrix tests, nine filter composition tests, 31 projection tests and 41 JSON tests. The worker-overlay follow-up will repeat its affected selectors on the final source.
 
@@ -348,3 +354,5 @@ Revision 2026-12-13 17:18Z, Codex. Recorded Boolean work and exact arithmetic, w
 Revision 2026-12-13 17:27Z, Codex. Verified both extrema kernels and added a measured overlay callback follow-up before M4.
 
 Revision 2026-12-13 17:30Z, Codex. Recorded the integrated pre-overlay checks for projections, JSON and kernel parity.
+
+Revision 2026-12-13 17:37Z, Codex. Measured and removed the retained reader adapter allocation and tightened the projection work proof.

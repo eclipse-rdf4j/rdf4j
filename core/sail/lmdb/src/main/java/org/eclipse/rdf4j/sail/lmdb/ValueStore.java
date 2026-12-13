@@ -6959,16 +6959,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (overlayReader != null) {
 			try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
 				if (overlay != null) {
-					var visitor = new ValueStoreRecordVisitor.Visitor() {
-						T result;
-
-						@Override
-						public void accept(ValueStoreRecordVisitor.Record record) {
-							result = overlayReader.apply(record);
+					OverlayRecordVisitor<T> visitor = worker == null ? new OverlayRecordVisitor<>()
+							: worker.overlayVisitor();
+					visitor.reader = overlayReader;
+					try {
+						if (overlay.visitRecord(id, visitor)) {
+							return visitor.result;
 						}
-					};
-					if (overlay.visitRecord(id, visitor)) {
-						return visitor.result;
+					} finally {
+						visitor.reader = null;
+						visitor.result = null;
 					}
 				}
 			}
@@ -6983,6 +6983,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return reader.read(LmdbUtil.mdbValDataAddress(valueData), LmdbUtil.mdbValSize(valueData));
 		}
 		return null;
+	}
+
+	private static final class OverlayRecordVisitor<T> implements ValueStoreRecordVisitor.Visitor {
+		private Function<ValueStoreRecordVisitor.Record, T> reader;
+		private T result;
+
+		@Override
+		public void accept(ValueStoreRecordVisitor.Record record) {
+			result = reader.apply(record);
+		}
 	}
 
 	private byte[] getData(long txn, long id) throws IOException {
@@ -12068,6 +12078,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private Txn reader;
 		private int reads;
 		private MemoryStack workerStack;
+		private OverlayRecordVisitor<?> overlayVisitor;
 
 		private ReadCursorPool.Cursor cursor;
 		private long cursorVersion;
@@ -12082,6 +12093,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			this.revision = revision;
 			this.epoch = epoch;
 			context.workerDictionaryReader = this;
+		}
+
+		@SuppressWarnings("unchecked")
+		private <T> OverlayRecordVisitor<T> overlayVisitor() {
+			if (overlayVisitor == null) {
+				overlayVisitor = new OverlayRecordVisitor<>();
+			}
+			// The worker owns this visitor within readData's borrowed transaction. Nested withData calls bypass the
+			// worker. Both type-dependent fields are cleared before another invocation can choose its result type.
+			assert overlayVisitor.reader == null && overlayVisitor.result == null;
+			return (OverlayRecordVisitor<T>) overlayVisitor;
 		}
 
 		private <T> T read(long id, ValueDataReader<T> consumer,
