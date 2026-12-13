@@ -208,7 +208,8 @@ final class LmdbNativeFunctionLibrary {
 		// layout (year 13 bits, month 4, day 5, hour 5, minute 6, second 6, milli 10 w/ 0x3FF sentinel, tz 7 w/
 		// 0x7F sentinel). T_DATE carries no real time fields, so the time-part functions fall through to the
 		// normative evaluator there (which raises the same type error the generic oracle raises for xsd:date).
-		registerDelegating(new Year(), 1, 1, EffectClass.PURE, true, true, DATE_PARTS_PROPERTY,
+		// Packed years fit, but a dictionary calendar can produce an arbitrarily large xsd:integer.
+		registerDelegating(new Year(), 1, 1, EffectClass.PURE, false, true, DATE_PARTS_PROPERTY,
 				datePart(DateField.YEAR));
 		registerDelegating(new Month(), 1, 1, EffectClass.PURE, true, true, DATE_PARTS_PROPERTY,
 				datePart(DateField.MONTH));
@@ -362,6 +363,11 @@ final class LmdbNativeFunctionLibrary {
 				return null;
 			}
 			long bits = ValueIds.getValue(id);
+			// The encoding can round-trip a timestamp without a timezone. It is an RDF term, but
+			// cannot supply any calendar field as a valid xsd:dateTimeStamp operand.
+			if (type == ValueIds.T_DATETIMESTAMP && ((bits >>> 49) & 0x7F) == NO_TIMEZONE_BITS) {
+				return LmdbNativeValueCodec.DecodedValue.ERROR;
+			}
 			switch (field) {
 			case YEAR:
 				return integerResult(bits & 0x1FFF);

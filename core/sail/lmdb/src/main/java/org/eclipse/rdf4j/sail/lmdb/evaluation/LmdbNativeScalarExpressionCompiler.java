@@ -213,7 +213,7 @@ final class LmdbNativeScalarExpressionCompiler {
 					var input = arg.evaluator.eval(row);
 					// Like the registered functions, return integer operands unchanged. Rebuilding the number
 					// would discard signs and leading zeros visible to STR, sameTerm and DISTINCT.
-					var number = LmdbNativeNumericValue.functionOperand(input);
+					var number = LmdbNativeNumericValue.from(input);
 					if (input.coreDatatype() instanceof CoreDatatype.XSD type && type.isIntegerDatatype()) {
 						return number.validFunctionOperand() ? input : LmdbNativeValueCodec.DecodedValue.ERROR;
 					}
@@ -614,10 +614,6 @@ final class LmdbNativeScalarExpressionCompiler {
 	}
 
 	LmdbNativeCompiledNumeric compileNumeric(ValueExpr expr) {
-		return compileNumeric(expr, false);
-	}
-
-	private LmdbNativeCompiledNumeric compileNumeric(ValueExpr expr, boolean functionOperand) {
 		if (expr instanceof FunctionCall call && LmdbNativeFunctionLibrary.entry(call) == null) {
 			return null;
 		}
@@ -652,16 +648,13 @@ final class LmdbNativeScalarExpressionCompiler {
 			if (args.size() != 1) {
 				return null;
 			}
-			LmdbNativeCompiledNumeric arg = compileNumeric(args.get(0), true);
+			LmdbNativeCompiledNumeric arg = compileNumeric(args.get(0));
 			return arg == null ? null
 					: numeric(arg.requiredMask, row -> applyNumericBuiltin(call.getURI(), arg.evaluator.eval(row)));
 		}
-		Function<LmdbNativeValueCodec.DecodedValue, LmdbNativeNumericValue> convert = functionOperand
-				? LmdbNativeNumericValue::functionOperand
-				: LmdbNativeNumericValue::from;
 		Value constant = constantOperand(expr);
 		if (constant != null) {
-			LmdbNativeNumericValue number = convert.apply(LmdbNativeValueCodec.fromValue(constant));
+			LmdbNativeNumericValue number = LmdbNativeNumericValue.from(LmdbNativeValueCodec.fromValue(constant));
 			return numeric(0L, row -> number);
 		}
 		LmdbNativeCompiledValue value = compileChildValue(expr);
@@ -674,11 +667,11 @@ final class LmdbNativeScalarExpressionCompiler {
 			if (store != null && codec.inlinesLiterals()) {
 				return numeric(value.requiredMask, row -> {
 					LmdbNativeNumericValue inline = inlineNumber(row, slot, store);
-					return inline != null ? inline : convert.apply(value.evaluator.eval(row));
+					return inline != null ? inline : LmdbNativeNumericValue.from(value.evaluator.eval(row));
 				});
 			}
 		}
-		return numeric(value.requiredMask, row -> convert.apply(value.evaluator.eval(row)));
+		return numeric(value.requiredMask, row -> LmdbNativeNumericValue.from(value.evaluator.eval(row)));
 	}
 
 	private LmdbNativeNumericValue inlineNumber(LmdbNativeSlotReader row, int slot, ValueStore store) {

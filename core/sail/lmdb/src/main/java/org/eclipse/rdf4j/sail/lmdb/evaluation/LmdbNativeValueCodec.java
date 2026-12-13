@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
@@ -361,10 +362,9 @@ final class LmdbNativeValueCodec {
 			if (integer != NO_INLINE_INTEGER) {
 				CoreDatatype.XSD type = Values.coreDatatypeOfInlined(id);
 				BigDecimal value = BigDecimal.valueOf(integer);
-				// Format 2 allowed out-of-range derived integers. Preserve their spelling for projection
-				// and send them through the same validation as an untrusted lexical operand.
+				// Format 2 allowed out-of-range integers. Preserve the term, without a numeric value.
 				yield validInlineInteger(value, type) ? DecodedValue.decimal(value, type)
-						: DecodedValue.decimal(Long.toString(integer), value, type);
+						: DecodedValue.decimal(Long.toString(integer), null, type);
 			}
 			if (ValueIds.getIdType(id) == ValueIds.T_UNSIGNEDLONG) {
 				long bits = decodeZigZag(ValueIds.getValue(id));
@@ -1217,8 +1217,20 @@ final class LmdbNativeValueCodec {
 
 		static DecodedValue literal(String label, String language, String datatypeIri, CoreDatatype datatype,
 				Literal.BaseDirection baseDirection) {
-			BigDecimal decimal = decimalValue(label, datatype);
-			Double floating = floatingValue(label, datatype);
+			// Keep the RDF spelling even when the number has surrounding XML whitespace or is ill-typed.
+			// Interpret only valid operands, before Java parsing can accept extensions such as hex floats.
+			BigDecimal decimal = null;
+			Double floating = null;
+			if (datatype instanceof CoreDatatype.XSD type && type.isNumericDatatype()) {
+				String lexical = XMLDatatypeUtil.collapseWhiteSpace(label);
+				if (QueryEvaluationUtility.isValidNumericLexical(lexical, type)) {
+					if (type.isFloatingPointDatatype()) {
+						floating = parseFloatingLabel(lexical, type);
+					} else {
+						decimal = new BigDecimal(lexical);
+					}
+				}
+			}
 			return new DecodedValue(Kind.LITERAL, label, language, datatypeIri, datatype, decimal, floating,
 					baseDirection);
 		}
@@ -1366,40 +1378,12 @@ final class LmdbNativeValueCodec {
 			return label();
 		}
 
-		private static BigDecimal decimalValue(String label, CoreDatatype datatype) {
-			CoreDatatype.XSD xsd = datatype == null ? null : datatype.asXSDDatatypeOrNull();
-			if (xsd == null || !xsd.isDecimalDatatype()) {
-				return null;
-			}
-			try {
-				if (xsd.isIntegerDatatype()) {
-					return new BigDecimal(new BigInteger(label));
-				}
-				return new BigDecimal(label);
-			} catch (NumberFormatException e) {
-				return null;
-			}
-		}
-
-		// Match AbstractLiteral.doubleValue(). Removing a leading plus before parsing would accept two signs.
 		private static double parseFloatingLabel(String label, CoreDatatype.XSD type) {
 			return switch (label) {
 			case XMLDatatypeUtil.POSITIVE_INFINITY -> Double.POSITIVE_INFINITY;
 			case XMLDatatypeUtil.NEGATIVE_INFINITY -> Double.NEGATIVE_INFINITY;
 			default -> type == CoreDatatype.XSD.FLOAT ? Float.parseFloat(label) : Double.parseDouble(label);
 			};
-		}
-
-		private static Double floatingValue(String label, CoreDatatype datatype) {
-			CoreDatatype.XSD xsd = datatype == null ? null : datatype.asXSDDatatypeOrNull();
-			if (xsd == null || !xsd.isFloatingPointDatatype()) {
-				return null;
-			}
-			try {
-				return parseFloatingLabel(label, xsd);
-			} catch (NumberFormatException e) {
-				return null;
-			}
 		}
 	}
 

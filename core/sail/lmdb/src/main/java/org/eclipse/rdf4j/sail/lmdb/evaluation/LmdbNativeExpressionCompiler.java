@@ -938,7 +938,10 @@ public final class LmdbNativeExpressionCompiler {
 
 	private boolean comparableConstant(Value value) {
 		LmdbNativeValueCodec.DecodedValue decoded = LmdbNativeValueCodec.fromValue(value);
-		return decoded.numeric() || decoded.stringLiteral();
+		// Calendar operands are worker-bindable too. Their value comparison still delegates to the
+		// shared XML Schema rules, including timezone indeterminacy and invalid lexical forms.
+		return decoded.numeric() || decoded.stringLiteral()
+				|| decoded.coreDatatype() instanceof CoreDatatype.XSD xsd && xsd.isCalendarDatatype();
 	}
 
 	static Boolean compareAsBoolean(LmdbNativeValueCodec.DecodedValue left,
@@ -1130,6 +1133,12 @@ public final class LmdbNativeExpressionCompiler {
 		}
 		boolean checkBound = !assured(slot);
 		LmdbNativeCompiledValue decodedForNumeric = expr instanceof IsNumeric ? compileValue(arg) : null;
+		if (expr instanceof IsNumeric && decodedForNumeric == null) {
+			return null;
+		}
+		StoredMetadata metadata = expr instanceof IsNumeric ? storedMetadata(arg) : null;
+		boolean validatedInline = metadata != null && metadata.inlineLiterals()
+				&& metadata.store().getFormat().getVersion() == LmdbStoreFormat.CURRENT_VERSION;
 		return truth(1L << slot, row -> {
 			long id = row.id(slot);
 			// a type test over an unbound argument is a SPARQL type error, so NOT must not flip it to TRUE
@@ -1156,10 +1165,9 @@ public final class LmdbNativeExpressionCompiler {
 				} else if (expr instanceof IsTriple) {
 					result = value.isTripleTerm();
 				} else {
-					CoreDatatype.XSD xsd = value instanceof Literal literal
-							? literal.getCoreDatatype().asXSDDatatypeOrNull()
-							: null;
-					result = xsd != null && xsd.isNumericDatatype();
+					result = value instanceof Literal literal
+							&& literal.getCoreDatatype() instanceof CoreDatatype.XSD xsd && xsd.isNumericDatatype()
+							&& QueryEvaluationUtility.validatedNumericOperand(literal, xsd) != null;
 				}
 				return result ? TRUE : FALSE;
 			}
@@ -1175,22 +1183,29 @@ public final class LmdbNativeExpressionCompiler {
 				result = type == ValueIds.T_BNODE;
 			} else if (expr instanceof IsTriple) {
 				result = type == ValueIds.T_TRIPLE;
-			} else if (numericType(type)) {
-				result = true;
-			} else if (ValueIds.isLiteralReference(id) && decodedForNumeric != null) {
-				// numeric literals with non-canonical lexical forms ("007"^^xsd:integer) live as dictionary
-				// records, not inline ids; the generic isNumeric decides by DATATYPE alone, so decode and
-				// mirror that (an invalid lexical form with a numeric datatype is still numeric there)
-				CoreDatatype coreDatatype = ValueIds.coreDatatypeOfCoreLiteral(id);
-				LmdbNativeValueCodec.DecodedValue decoded = coreDatatype == CoreDatatype.NONE
-						? decodedForNumeric.evaluator.eval(row)
-						: null;
-				CoreDatatype.XSD xsd = coreDatatype != CoreDatatype.NONE
-						? coreDatatype.asXSDDatatypeOrNull()
-						: decoded.error() ? null : decoded.coreDatatype().asXSDDatatypeOrNull();
-				result = xsd != null && xsd.isNumericDatatype();
 			} else {
-				result = false;
+				// A reference tag identifies the datatype only. Its lexical form and derived range still
+				// need validation. Only store-owned modern inline IDs certify both at insertion.
+				int tag = metadata == null ? 0 : metadata.tag(row);
+				if (tag == NOT_LITERAL) {
+					return FALSE;
+				}
+				if (tag != 0 && ValueIds.isInlined(id)) {
+					if (!numericType(type)) {
+						return FALSE;
+					}
+					if (validatedInline) {
+						return TRUE;
+					}
+				} else if (tag != 0 && (!(ValueIds.coreDatatypeOfCoreLiteral(id) instanceof CoreDatatype.XSD xsd)
+						|| !xsd.isNumericDatatype())) {
+					return FALSE;
+				}
+				var decoded = decodedForNumeric.evaluator.eval(row);
+				if (decoded.error()) {
+					return ERROR;
+				}
+				result = decoded.numeric();
 			}
 			return result ? TRUE : FALSE;
 		});

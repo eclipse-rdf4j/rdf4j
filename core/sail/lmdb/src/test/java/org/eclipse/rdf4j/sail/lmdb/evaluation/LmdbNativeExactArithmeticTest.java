@@ -39,6 +39,17 @@ class LmdbNativeExactArithmeticTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@Test
+	void orderingDoesNotConfuseLanguageTagCaseWithStringCompatibility() {
+		var left = LmdbNativeValueCodec.fromValue(VF.createLiteral("z", "EN"));
+		var right = LmdbNativeValueCodec.fromValue(VF.createLiteral("a", "en"));
+		// A null comparison delegates ordering to the generic comparator, which sorts by the actual tag first.
+		assertThat(LmdbNativeExpressionOps.compareDecoded(left, right)).isNull();
+		assertThat(LmdbNativeExpressionOps.compareDecoded(right, left)).isNull();
+		var sameTag = LmdbNativeValueCodec.fromValue(VF.createLiteral("a", "EN"));
+		assertThat(LmdbNativeExpressionOps.compareDecoded(left, sameTag)).isPositive();
+	}
+
+	@Test
 	void integerArithmeticAvoidsConvertingOperandsToBigInteger() {
 		CountingDecimal left = new CountingDecimal("9007199254740993");
 		CountingDecimal right = new CountingDecimal("3");

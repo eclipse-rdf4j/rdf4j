@@ -484,6 +484,86 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	}
 
 	@Test
+	void timeOffsetsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "timeOffset", List.of(
+					vf.createLiteral("08:00:00+09:00", XSD.TIME),
+					vf.createLiteral("17:00:00-06:00", XSD.TIME),
+					vf.createLiteral("00:59:60+01:00", XSD.TIME),
+					vf.createLiteral("23:59:60Z", XSD.TIME),
+					vf.createLiteral("18:59:60-05:00", XSD.TIME),
+					vf.createLiteral("23:59:59", XSD.TIME)));
+			assertDatatypeCounts(connection, "time offsets", """
+					SELECT (COUNT(?v < "23:59:60Z"^^xsd:time) AS ?defined)
+					       (SUM(xsd:integer(COALESCE(?v < "23:59:60Z"^^xsd:time, false))) AS ?before)
+					       (SUM(xsd:integer(COALESCE(?v = "23:00:00Z"^^xsd:time, false))) AS ?equal)
+					WHERE { ?s ex:timeOffset ?v }
+					""", List.of("defined", "before", "equal"), 160, 96, 32);
+		}
+	}
+
+	@Test
+	void leapSecondsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "leap", List.of(
+					vf.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME),
+					vf.createLiteral("2017-01-01T00:59:60+01:00", XSD.DATETIME),
+					vf.createLiteral("2016-12-31T18:59:60.25-05:00", XSD.DATETIME),
+					vf.createLiteral("2017-01-01T00:00:00Z", XSD.DATETIME),
+					vf.createLiteral("2017-01-01T01:00:00+01:00", XSD.DATETIME),
+					vf.createLiteral("2016-12-31T23:59:59Z", XSD.DATETIME)));
+			assertDatatypeCounts(connection, "leap seconds", """
+					SELECT (SUM(xsd:integer(SECONDS(?v) >= 60)) AS ?leaps)
+					       (SUM(xsd:integer(?v < "2017-01-01T00:00:00Z"^^xsd:dateTime)) AS ?before)
+					       (SUM(xsd:integer(?v = "2017-01-01T01:00:00+01:00"^^xsd:dateTime)) AS ?midnight)
+					WHERE { ?s ex:leap ?v }
+					""", List.of("leaps", "before", "midnight"), 96, 128, 64);
+		}
+	}
+
+	@Test
+	void calendarValidityMatchesEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "calendarValidity", List.of(
+					vf.createLiteral("2000-02-03T04:05:60Z", XSD.DATETIME),
+					vf.createLiteral("2001-02-03T04:05:06", XSD.DATETIMESTAMP),
+					vf.createLiteral("2001-02-03T04:05:06Z", XSD.DATETIMESTAMP),
+					vf.createLiteral("2001-02-03T04:05:06", XSD.DATETIME),
+					vf.createLiteral("2001-02-03", XSD.DATETIME),
+					vf.createLiteral(" \t2000-01-01T03:04:05Z ", XSD.DATETIME),
+					vf.createLiteral("12345678901234567890-02-03T04:05:06Z", XSD.DATETIME)));
+			assertDatatypeCounts(connection, "calendar operand validity", """
+					SELECT (COUNT(YEAR(?v)) AS ?years) (COUNT(SECONDS(?v)) AS ?seconds)
+					       (COUNT(TZ(?v)) AS ?zones) (COUNT(TIMEZONE(?v)) AS ?offsets)
+					       (COUNT(xsd:dateTime(?v)) AS ?timestamps)
+					       (SUM(xsd:integer(COALESCE(YEAR(?v) = 12345678901234567890, false))) AS ?large)
+					WHERE { ?s ex:calendarValidity ?v }
+					""", List.of("years", "seconds", "zones", "offsets", "timestamps", "large"),
+					128, 128, 128, 96, 128, 32);
+		}
+	}
+
+	@Test
+	void numericValidityMatchesEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "numericValidity", List.of(vf.createLiteral("256", XSD.UNSIGNED_BYTE),
+					vf.createLiteral("128", XSD.BYTE), vf.createLiteral("0x1p0", XSD.FLOAT),
+					vf.createLiteral("1E3", XSD.DECIMAL), vf.createLiteral(" \t+007 ", XSD.INT),
+					vf.createLiteral("18446744073709551616", XSD.INTEGER), vf.createLiteral(12)));
+			assertDatatypeCounts(connection, "validated operands", """
+					SELECT (SUM(xsd:integer(isNumeric(?v))) AS ?numeric)
+					       (COUNT(?v + 1) AS ?computed)
+					       (SUM(xsd:integer(COALESCE(?v > 0, false))) AS ?positive)
+					WHERE { ?s ex:numericValidity ?v }
+					""", List.of("numeric", "computed", "positive"), 96, 96, 96);
+		}
+	}
+
+	@Test
 	void numericBooleanCastsMatchEveryKernelRoute() {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();

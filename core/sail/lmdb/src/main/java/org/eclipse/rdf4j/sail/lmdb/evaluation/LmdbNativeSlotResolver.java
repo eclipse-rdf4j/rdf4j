@@ -21,7 +21,6 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
@@ -29,7 +28,6 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 @Experimental
@@ -496,7 +494,7 @@ final class LmdbNativeCompiledId {
 
 @Experimental
 final class LmdbNativeNumericValue {
-	static final LmdbNativeNumericValue ERROR = new LmdbNativeNumericValue(true, null, 0D, false, null, null);
+	static final LmdbNativeNumericValue ERROR = new LmdbNativeNumericValue(true, null, 0D, false, null);
 
 	final boolean error;
 	final BigDecimal decimal;
@@ -504,28 +502,13 @@ final class LmdbNativeNumericValue {
 	final boolean floating;
 	final CoreDatatype coreDatatype;
 
-	private final String inputLabel;
-
 	private LmdbNativeNumericValue(boolean error, BigDecimal decimal, double doubleValue, boolean floating,
-			CoreDatatype coreDatatype, String inputLabel) {
-		this.inputLabel = inputLabel;
+			CoreDatatype coreDatatype) {
 		this.error = error;
 		this.decimal = decimal;
 		this.doubleValue = doubleValue;
 		this.floating = floating;
 		this.coreDatatype = coreDatatype;
-	}
-
-	/** Numeric functions accept XML whitespace, but ROUND, CEIL and FLOOR can return the original integer term. */
-	static LmdbNativeNumericValue functionOperand(LmdbNativeValueCodec.DecodedValue value) {
-		if (!value.numeric() && value.originalLabel() != null && value.coreDatatype() instanceof CoreDatatype.XSD type
-				&& type.isNumericDatatype()) {
-			String lexical = XMLDatatypeUtil.collapseWhiteSpace(value.originalLabel());
-			if (!lexical.equals(value.originalLabel())) {
-				return from(LmdbNativeValueCodec.DecodedValue.literal(lexical, null, value.datatypeIri(), type));
-			}
-		}
-		return from(value);
 	}
 
 	static LmdbNativeNumericValue from(LmdbNativeValueCodec.DecodedValue value) {
@@ -534,7 +517,7 @@ final class LmdbNativeNumericValue {
 		}
 		Double floating = value.floatingValue();
 		return new LmdbNativeNumericValue(false, value.decimalValue(), floating == null ? 0D : floating,
-				floating != null, value.coreDatatype(), value.originalLabel());
+				floating != null, value.coreDatatype());
 	}
 
 	static LmdbNativeNumericValue decimal(BigDecimal value) {
@@ -542,7 +525,7 @@ final class LmdbNativeNumericValue {
 	}
 
 	static LmdbNativeNumericValue decimal(BigDecimal value, CoreDatatype coreDatatype) {
-		return new LmdbNativeNumericValue(false, value, 0D, false, coreDatatype, null);
+		return new LmdbNativeNumericValue(false, value, 0D, false, coreDatatype);
 	}
 
 	static LmdbNativeNumericValue floating(double value) {
@@ -550,40 +533,19 @@ final class LmdbNativeNumericValue {
 	}
 
 	static LmdbNativeNumericValue floating(double value, CoreDatatype coreDatatype) {
-		return new LmdbNativeNumericValue(false, null, value, true, coreDatatype, null);
+		return new LmdbNativeNumericValue(false, null, value, true, coreDatatype);
 	}
 
 	boolean validFunctionOperand() {
-		if (error || !(coreDatatype instanceof CoreDatatype.XSD type)) {
-			return false;
-		}
-		if (inputLabel != null) {
-			String lexical = XMLDatatypeUtil.collapseWhiteSpace(inputLabel);
-			return floating ? QueryEvaluationUtility.isFloatingPointLexical(lexical)
-					: XMLDatatypeUtil.isValidValue(lexical, type);
-		}
-		// Only validated inline numbers and typed results may omit their lexical source.
-		return true;
-	}
-
-	// BigDecimal discards the sign of zero. Only an original exact operand can carry that sign
-	// through floating-point promotion. Computed decimals have their own lexical representation.
-	private boolean negativeZero() {
-		return decimal.signum() == 0 && inputLabel != null && inputLabel.startsWith("-");
+		return !error && coreDatatype instanceof CoreDatatype.XSD type && type.isNumericDatatype();
 	}
 
 	double asDouble() {
-		if (floating) {
-			return doubleValue;
-		}
-		return negativeZero() ? -0.0d : decimal.doubleValue();
+		return floating ? doubleValue : decimal.doubleValue();
 	}
 
 	float asFloat() {
-		if (floating) {
-			return (float) doubleValue;
-		}
-		return negativeZero() ? -0.0f : decimal.floatValue();
+		return floating ? (float) doubleValue : decimal.floatValue();
 	}
 
 	LmdbNativeValueCodec.DecodedValue asValue() {
@@ -614,6 +576,11 @@ final class LmdbNativeExpressionOps {
 	static Integer compareDecoded(LmdbNativeValueCodec.DecodedValue left,
 			LmdbNativeValueCodec.DecodedValue right) {
 		if (left.error() || right.error()) {
+			return null;
+		}
+		// ORDER BY and extrema sort by the actual language tag before comparing labels. Equality
+		// and string compatibility have different, case-insensitive language rules.
+		if (left.stringLiteral() && right.stringLiteral() && !left.language().equals(right.language())) {
 			return null;
 		}
 		return nativeCompare(left, right);
@@ -801,8 +768,8 @@ final class LmdbNativeExpressionOps {
 					// the generic MathUtil returns the exact quotient when it terminates
 					result = left.decimal.divide(right.decimal, MathContext.UNLIMITED);
 				} catch (ArithmeticException e) {
-					result = left.decimal.setScale(MathUtil.getDecimalExpansionScale(), RoundingMode.HALF_UP)
-							.divide(right.decimal, RoundingMode.HALF_UP);
+					result = left.decimal.divide(right.decimal, MathUtil.getDecimalExpansionScale(),
+							RoundingMode.HALF_UP);
 				}
 				yield LmdbNativeNumericValue.decimal(result);
 			}

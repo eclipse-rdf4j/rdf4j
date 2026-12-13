@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -683,6 +684,70 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	}
 
 	@Test
+	void numericTypeChecksRequireValidValues() {
+		var vf = VALUE_FACTORY;
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, vf, "numeric", "small", vf.createLiteral(7));
+			addNumericValue(conn, vf, "numeric", "large", vf.createLiteral("18446744073709551616", XSD.INTEGER));
+			addNumericValue(conn, vf, "numeric", "padded", vf.createLiteral(" \t+007\n", XSD.INT));
+			addNumericValue(conn, vf, "numeric", "notANumber", vf.createLiteral("NaN", XSD.FLOAT));
+			addNumericValue(conn, vf, "numeric", "infinity", vf.createLiteral(" INF ", XSD.DOUBLE));
+			addNumericValue(conn, vf, "numeric", "overflow", vf.createLiteral("256", XSD.UNSIGNED_BYTE));
+			addNumericValue(conn, vf, "numeric", "badDecimal", vf.createLiteral(".", XSD.DECIMAL));
+			addNumericValue(conn, vf, "numeric", "badFloat", vf.createLiteral("0x1p0", XSD.FLOAT));
+			addNumericValue(conn, vf, "numeric", "string", vf.createLiteral("7"));
+		}
+		String query = numericValueQuery("numeric", "isNumeric(?value)");
+		var expected = subjectRows("small", "large", "padded", "notANumber", "infinity");
+		assertAll(
+				() -> assertThat(rowsWithNativePlan(query, false)).containsExactlyInAnyOrderElementsOf(expected),
+				() -> assertThat(rowsWithNativePlan(query, true)).containsExactlyInAnyOrderElementsOf(expected),
+				() -> assertNativeParity(numericValueQuery("numeric", "!isNumeric(?value)"),
+						subjectRows("overflow", "badDecimal", "badFloat", "string")));
+		assertResultParity(numericValueQuery("numeric", "!isNumeric(?missing)"), List.of());
+	}
+
+	@Test
+	void invalidNumbersRemainTermsButFailAsOperands() {
+		var vf = VALUE_FACTORY;
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (Literal invalid : List.of(vf.createLiteral("256", XSD.UNSIGNED_BYTE),
+					vf.createLiteral("0", XSD.POSITIVE_INTEGER), vf.createLiteral("١", XSD.INTEGER),
+					vf.createLiteral("1E3", XSD.DECIMAL), vf.createLiteral("1.0d", XSD.DOUBLE),
+					vf.createLiteral("0x1p0", XSD.FLOAT), vf.createLiteral("oops", XSD.INTEGER))) {
+				addNumericValue(conn, vf, "badOperand", "bad" + expected.size(), invalid);
+				MapBindingSet row = new MapBindingSet();
+				row.addBinding("v", invalid);
+				row.addBinding("label", vf.createLiteral(invalid.getLabel()));
+				row.addBinding("recovered", vf.createLiteral("error"));
+				row.addBinding("same", vf.createLiteral(true));
+				expected.add(row);
+			}
+		}
+		String query = "PREFIX ex: <" + EX + "> SELECT ?v (STR(?v) AS ?label) (?v + 1 AS ?result) "
+				+ "(?v < 300 AS ?less) (300 > ?v AS ?greater) (?v = ?v AS ?same) "
+				+ "(COALESCE(1e0 * ?v, 'error') AS ?recovered) WHERE { ?s ex:badOperand ?v }";
+		assertAll(
+				() -> assertThat(rowsWithNativePlan(query, false)).containsExactlyInAnyOrderElementsOf(expected),
+				() -> assertThat(rowsWithNativePlan(query, true)).containsExactlyInAnyOrderElementsOf(expected));
+	}
+
+	@Test
+	void divisionRoundsTheQuotientOnly() {
+		String tiny = "0." + "0".repeat(MathUtil.getDecimalExpansionScale());
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "dividend", "third",
+					VALUE_FACTORY.createLiteral(tiny + "1", XSD.DECIMAL));
+		}
+		String query = numericValueQuery("dividend",
+				"?value / " + tiny + "3 = 0." + "3".repeat(MathUtil.getDecimalExpansionScale()));
+		assertAll(
+				() -> assertThat(rowsWithNativePlan(query, false)).isEqualTo(subjectRows("third")),
+				() -> assertThat(rowsWithNativePlan(query, true)).isEqualTo(subjectRows("third")));
+	}
+
+	@Test
 	void malformedFloatingSignsStayErrorsInArithmetic() {
 		List<BindingSet> expected = new ArrayList<>();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
@@ -724,7 +789,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	}
 
 	@Test
-	void exactZeroPromotionPreservesTheLexicalSign() {
+	void exactZeroPromotionUsesTheNumericValue() {
 		List<BindingSet> expected = new ArrayList<>();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			for (Literal input : List.of(VALUE_FACTORY.createLiteral("-0", XSD.INTEGER),
@@ -732,12 +797,11 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 					VALUE_FACTORY.createLiteral("0.00", XSD.DECIMAL))) {
 				addNumericValue(conn, VALUE_FACTORY, "exactZero", "zero" + expected.size(), input);
 				MapBindingSet row = new MapBindingSet();
-				String label = input.getLabel().startsWith("-") ? "-0.0" : "0.0";
+				String label = "0.0";
 				row.addBinding("v", input);
 				row.addBinding("wide", VALUE_FACTORY.createLiteral(label, XSD.DOUBLE));
 				row.addBinding("single", VALUE_FACTORY.createLiteral(label, XSD.FLOAT));
-				row.addBinding("rounded", VALUE_FACTORY.createLiteral(
-						input.getDatatype().equals(XSD.INTEGER) ? label : "0.0", XSD.DOUBLE));
+				row.addBinding("rounded", VALUE_FACTORY.createLiteral(label, XSD.DOUBLE));
 				row.addBinding("magnitude", VALUE_FACTORY.createLiteral("0.0", XSD.DOUBLE));
 				expected.add(row);
 			}
