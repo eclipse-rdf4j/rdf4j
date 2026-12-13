@@ -10,8 +10,8 @@ Repeated EXISTS checks should reuse published state without making unrelated wor
 
 - [x] (2026-12-13 12:51Z) Review recorded DBLP calls and profiles.
 - [x] (2026-12-13 13:00Z) Prove and remove admission on hits.
-- [ ] [in_progress] Price aggregate alternatives using actual work.
-- [ ] Bound repeated neighbor intersection scratch storage.
+- [x] (2026-12-13 13:06Z) Price aggregate alternatives using actual work.
+- [ ] [in_progress] Bound repeated neighbor intersection scratch storage.
 - [ ] Verify results across execution modes.
 - [ ] Measure changed builds and review results.
 
@@ -25,11 +25,15 @@ The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic se
 
 ## Decision Log
 
+2026-12-13, Codex. Pass the actual filter placement and branch memo keys to LmdbNativeCostVectors.factorizedTail from NativeGroupStep.java. Reuse the sequential predicate pricing in LmdbNativePlanExecutionProfile.java. Distinguish prefix rows, prefix-only gates and branch scan candidates. Preserve a full-scan ceiling for witnesses that reject all records. Leave the selector margin unchanged.
+
 2026-12-13, Codex. Read already published values from the concurrent map, then check the volatile close flag. Misses still recheck under the admission monitor before creating a state. Each EXISTS recipe holds a constructor reference. Mutable state remains scoped to its original execution context and key.
 
 2026-12-13, Codex. Keep the general worker margin and memory limits. Target the work that is priced and executed. Avoid special cases for the benchmark and keep the original probes and generic comparison semantics. Use the previous matched trials as baselines so only changed builds need new timings.
 
 ## Outcomes & Retrospective
+
+The focused planner test observed zero dispatches instead of 128 on the original quote and passed after the change. Its filtered count is 192, versus 384 without the filter. See cost-red and cost-green for commands and reports.
 
 The initial root quick install passed. LmdbNativePackedMorselsTest passed 65 tests. NativeContextClosingIterationCancellationTest ran 15 tests with one failure in nativeStateHitAvoidsTheAdmissionMonitor. The key observed the nativeState monitor during a map hit. The test also exercises discard, replacement and terminal close. After the change all 15 tests passed. Four more filter, EXISTS, cleanup and snapshot selections passed 52 tests on the completed sources. The first attempt to run these selections compiled a partially edited intersection class and ran no tests. See state-red, state-green and state-parity-retry in the local evidence directory.
 
@@ -74,3 +78,5 @@ Use existing LMDB internal classes and Java facilities. The execution context ow
 Revision 2026-12-13. Began a focused implementation after the matched DBLP investigation.
 
 Revision 2026-12-13 13:00Z. Recorded the state lookup change and captured the two independent regressions before changing their implementations.
+
+Revision 2026-12-13 13:07Z. Documented aggregate filter costs after the focused reproduction passed.

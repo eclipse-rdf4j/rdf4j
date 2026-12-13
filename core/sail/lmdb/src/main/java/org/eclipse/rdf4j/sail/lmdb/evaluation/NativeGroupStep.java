@@ -1806,7 +1806,6 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			MultiJoinPlan.OrderedPlan factorizedDerived = factorizedSelection.derived;
 			double factorizedCost = LmdbNativeWork.factorizedCost(factorizedDerived,
 					factorizedDerived.order.length - factorized.branchCount(), row);
-			int factorizedPrefix = factorizedDerived.order.length - factorized.branchCount();
 			arbiter.offer(() -> new LmdbNativeStrategyProposal<>(
 					() -> evaluateFactorized(row, factorizedPlan, factorizedDerived, factorized),
 					estimatedWork(factorizedCost), LmdbNativeAttemptMetrics.PATH_FACTORIZED_TAIL,
@@ -1816,10 +1815,11 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 							// 2026-11-03 on 15000 people, the tail quoted 6 ms and ran 120 ms when only the batch rows
 							// were counted; a group update per joined row then over-quoted the 3000-hub star 3x)
 							.withCostQuote(LmdbNativeCostQuote.streaming(
-									LmdbNativeCostVectors.factorizedTail(factorizedDerived.order, factorizedPrefix,
-											factorized.costBranches(), factorized.rowSpecs(),
+									LmdbNativeCostVectors.factorizedTail(factorizedDerived, factorizedPlan.filters,
+											factorized.prefixOnlyTailFilters, factorized.costBranches(),
+											factorized.rowSpecs(),
 											groupSlots.length > 0 || factorized.groupsByTail(),
-											LmdbNativeWork.rowsOut(arg, row, row.boundMask()), row, row.boundMask()),
+											LmdbNativeWork.rowsOut(arg, row, row.boundMask()), row),
 									groupSlots.length == 0 && havingCondition == null ? 1D : Double.NaN)));
 		}
 		if (parallelPlan != null) {

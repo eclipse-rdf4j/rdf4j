@@ -61,6 +61,12 @@ workers do not share one globally ordered root stream. The
 factorized producer. See [query configuration](query-configuration.md) for all
 defaults and read scopes.
 
+## Pricing a factorized aggregate tail
+
+For an aggregate, `FactorizedTail` splits a join into a prefix that supplies bindings and trailing branches that can reuse results by key. Filter placement determines the work the planner charges. A filter inside the prefix runs on the rows reaching its join depth. A filter delayed until the tail that needs only prefix bindings runs once per prefix row. A branch filter runs on candidate records when the branch needs to scan a key. Any extra prefix slots it reads belong to that key, so a probe-key statistic alone can overstate reuse.
+
+An existence check can stop on the first accepted record. With a branch filter the executor starts with a batch and can reject every candidate. The quote includes the initial batch in the estimate and allows for the full scan in its upper bound. These costs enter the same comparison with serial and parallel alternatives as the other aggregate work.
+
 ## Packed factorized trees
 
 `LmdbNativePackedFtree` is a physical representation for supported fixed-predicate BGP regions, with composable bag algebra supplied by `LmdbNativeFactorAlgebra`. It is not a general replacement for the row engine. Its planner admits connected subject/object structures with constant endpoint restrictions, graph restrictions, duplicate statement multiplicity, and cyclic constraints. Tree edges expand child vectors; additional relations to an already-bound ancestor are enforced by ordered multi-way intersections. Variable-predicate shapes and other unsupported forms stay on general paths.

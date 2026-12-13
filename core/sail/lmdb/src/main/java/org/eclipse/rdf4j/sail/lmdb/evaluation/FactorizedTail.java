@@ -175,7 +175,8 @@ final class FactorizedTail {
 				}
 			}
 			consumers[b] = new LmdbNativeCostVectors.TailBranch(role,
-					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, valueSpecs, distinctSpecs);
+					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, valueSpecs, distinctSpecs,
+					branch.filters, branch.memoKeySlots);
 		}
 		return consumers;
 	}
