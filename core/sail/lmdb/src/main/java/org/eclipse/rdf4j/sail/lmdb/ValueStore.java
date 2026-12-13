@@ -5634,6 +5634,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private <T> T withBorrowedReadContext(ReadContext context, long txn, ValueStoreRevision.Lazy valueRevision,
 			boolean ownsReadBarrier, Transaction<T> transaction) throws IOException {
+		return withBorrowedReadContext(context, txn, valueRevision, ownsReadBarrier, transaction, null, 0L, null,
+				null);
+	}
+
+	/**
+	 * Pass a worker's payload operation on the stack. Capturing the key and both consumers in a transaction lambda can
+	 * otherwise allocate on every seek. Nested reads use the same save/restore rules and cannot overwrite the outer
+	 * operation's arguments.
+	 */
+	private <T> T withBorrowedReadContext(ReadContext context, long txn, ValueStoreRevision.Lazy valueRevision,
+			boolean ownsReadBarrier, Transaction<T> transaction, WorkerDictionaryReader worker, long id,
+			ValueDataReader<T> consumer, Function<ValueStoreRecordVisitor.Record, T> overlayReader) throws IOException {
 		long previousTxn = context.borrowedTxn;
 		ValueStoreRevision.Lazy previousRevision = context.borrowedRevision;
 		boolean previousLock = context.hasReadLock;
@@ -5646,7 +5658,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			context.hasReadLock = true;
 		}
 		try (MemoryStack frame = stack.push()) {
-			return transaction.exec(stack, txn);
+			return worker == null ? transaction.exec(stack, txn)
+					: readData(stack, txn, id, consumer, overlayReader, worker);
 		} finally {
 			context.borrowedTxn = previousTxn;
 			context.borrowedRevision = previousRevision;
@@ -12095,8 +12108,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							workerStack = MemoryStack.stackGet();
 						}
 						context.stack = workerStack;
-						return withBorrowedReadContext(context, reader.get(), revision, true,
-								(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, this));
+						return withBorrowedReadContext(context, reader.get(), revision, true, null, this, id,
+								consumer, overlayReader);
 					} catch (MissingRetainedValueException missing) {
 						// Code running in a worker can ask for an ID appended after its retained dictionary snapshot.
 						// Use the ordinary fresh lookup only after returning ownership and the read barrier.

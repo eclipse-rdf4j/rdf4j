@@ -13,13 +13,16 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -30,6 +33,11 @@ import java.util.function.Function;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -51,6 +59,7 @@ import com.sun.management.ThreadMXBean;
 class LmdbNativeValueAllocationTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+	private static final int LABEL_COUNT = 2048;
 	private static final String BUDGET_PROPERTY = "rdf4j.lmdb.valueOverlay.maxBytes";
 	private static volatile LmdbNativeValueCodec.DecodedValue consumed;
 
@@ -70,6 +79,152 @@ class LmdbNativeValueAllocationTest {
 			System.clearProperty(BUDGET_PROPERTY);
 		} else {
 			System.setProperty(BUDGET_PROPERTY, previousBudget);
+		}
+	}
+
+	@Test
+	void storedFilterAllocationsAreIndependentOfPayloadCountWithinLease() throws Exception {
+		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+		assumeTrue(bean.isThreadAllocatedMemorySupported());
+		boolean enabled = bean.isThreadAllocatedMemoryEnabled();
+		// Isolate the dictionary operation. Optional OS read-ahead hints may create a foreign memory segment
+		// per hint while the downcall warms up, independently of the callback and the number of payloads.
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNoReadahead(true)
+				.setNativeEvaluationEnabled(true)
+				.setValueOverlayEnabled(false)
+				.setInlineLiterals(false));
+		var repository = new SailRepository(store);
+		try {
+			bean.setThreadAllocatedMemoryEnabled(true);
+			assumeTrue(bean.getCurrentThreadAllocatedBytes() >= 0);
+			String[] labels = new String[LABEL_COUNT];
+			try (var connection = repository.getConnection()) {
+				connection.begin();
+				for (int i = 0; i < labels.length; i++) {
+					labels[i] = "x".repeat(i % 4 < 2 ? 8 : 2048) + (i % 2 == 0 ? "needle" : "missed") + i;
+					connection.add(VF.createIRI("urn:row:" + i), VF.createIRI("urn:label"),
+							VF.createLiteral(labels[i]));
+				}
+				connection.commit();
+				assertTrue(store.awaitIndexRebuild(20, TimeUnit.SECONDS));
+			}
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				var execution = new SyntheticValueSource(source, PlanValueCatalog.EMPTY).forEvaluation();
+				try {
+					var row = new StoredSlot(execution);
+					var values = source.nativeValueCodec().storeForSource(source);
+					long[] ids = new long[labels.length];
+					ByteBuffer[] bytes = new ByteBuffer[labels.length];
+					for (int i = 0; i < ids.length; i++) {
+						ids[i] = values.getId(VF.createLiteral(labels[i]), false);
+						bytes[i] = ByteBuffer.wrap(labels[i].getBytes(StandardCharsets.UTF_8));
+					}
+					var recipe = LmdbNativeStringMatcher.compile("needle", LmdbNativeStringMatcher.Kind.CONTAINS,
+							LmdbNativeStringMatcher.CaseMode.NONE);
+					var matcher = execution.executionContext().stringMatcher(recipe);
+					assertTrue(matcher.admitted());
+					var filter = LmdbNativeExpressionCompiler.compileBoolean(
+							LmdbNativeStringMatcherTest.predicate(FN.CONTAINS, Var.of("v"), "needle"), source,
+							name -> 0, true);
+					assertNotNull(filter);
+					ValueStore.ValueDataReader<Boolean> callback = (address, length) -> length > 0;
+					checkWindow(bean, source, Stage.BASELINE, index -> (index & 1) == 0);
+					checkWindow(bean, source, Stage.MATCHER,
+							index -> matcher.match(bytes[index], 0,
+									bytes[index].remaining()) == LmdbNativeStringMatcher.Decision.TRUE);
+					checkWindow(bean, source, Stage.DICTIONARY, index -> values.withData(ids[index], callback,
+							record -> {
+								throw new AssertionError("unexpected overlay");
+							}));
+					checkWindow(bean, source, Stage.FILTER, index -> {
+						row.id = ids[index];
+						return filter.accept(row);
+					});
+				} finally {
+					execution.executionContext().close();
+				}
+			}
+		} finally {
+			bean.setThreadAllocatedMemoryEnabled(enabled);
+			repository.shutDown();
+		}
+	}
+
+	private enum Stage {
+		BASELINE,
+		MATCHER,
+		DICTIONARY,
+		FILTER
+	}
+
+	private static void checkWindow(ThreadMXBean bean, NativeLmdbQuerySource source, Stage stage, StoredCheck check)
+			throws Exception {
+		try (var reader = source.openWorkerDictionaryReader()) {
+			assertNotNull(reader);
+			assertEquals(stage == Stage.DICTIONARY ? 131_072 : 65_536, scan(131_072, check));
+		}
+		for (int length : new int[] { 0, 2, 32, 256, 1022, 16384 }) {
+			long[] samples = new long[7];
+			for (int trial = 0; trial < samples.length; trial++) {
+				try (var reader = source.openWorkerDictionaryReader()) {
+					assertNotNull(reader);
+					assertTrue(check.test(0));
+					long reads = LmdbNativeValueCodec.ZERO_COPY_READS.get();
+					long before = bean.getCurrentThreadAllocatedBytes();
+					int checksum = scan(length, check);
+					samples[trial] = bean.getCurrentThreadAllocatedBytes() - before;
+					assertEquals(stage == Stage.DICTIONARY ? length : length / 2, checksum);
+					assertEquals(stage == Stage.FILTER ? length : 0L,
+							LmdbNativeValueCodec.ZERO_COPY_READS.get() - reads);
+				}
+			}
+			Arrays.sort(samples);
+			long median = samples[samples.length / 2];
+			System.out.printf("STORED_FILTER path=%s reads=%d bytes=%d samples=%s%n", stage, length, median,
+					Arrays.toString(samples));
+			if (length <= 1022) {
+				assertEquals(0L, median, stage + " within primed reader lease for " + length + " reads");
+			}
+		}
+	}
+
+	private static int scan(int length, StoredCheck check) throws Exception {
+		int hits = 0;
+		for (int i = 0; i < length; i++) {
+			hits += check.test(i % LABEL_COUNT) ? 1 : 0;
+		}
+		return hits;
+	}
+
+	@FunctionalInterface
+	private interface StoredCheck {
+		boolean test(int index) throws Exception;
+	}
+
+	private static final class StoredSlot implements LmdbNativeSlotReader {
+		private final SyntheticValueSource execution;
+		private long id;
+
+		StoredSlot(SyntheticValueSource execution) {
+			this.execution = execution;
+		}
+
+		@Override
+		public long id(int slot) {
+			return id;
+		}
+
+		@Override
+		public NativeTermAuthority termAuthority() {
+			return execution.authority();
+		}
+
+		@Override
+		public SyntheticValueSource evaluationScope() {
+			return execution;
 		}
 	}
 

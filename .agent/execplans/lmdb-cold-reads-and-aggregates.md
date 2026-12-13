@@ -1,6 +1,6 @@
 # Reduce cold dictionary latency and repeated work in LMDB queries
 
-Maintain this ExecPlan under `.agent/PLANS.md` and the identical `PLANS.md`. Start at RDF4J revision `d8ad8d2e1fe34d181121ce3167ca128205abae7e`. Its executable sources are those of `a3f4aa5492`. This revision of the plan covers investigation and design. Implementation is a subsequent task. Keep Progress, Surprises & Discoveries, Decision Log and Outcomes & Retrospective current at every stopping point.
+Maintain this ExecPlan under `.agent/PLANS.md` and the identical `PLANS.md`. Start at RDF4J revision `d8ad8d2e1fe34d181121ce3167ca128205abae7e`. Its executable sources are those of `a3f4aa5492`. Implementation began on aa01adaf07e842abebdb9b0f66d308970ab79aef with the same executable baseline. Keep Progress, Surprises & Discoveries, Decision Log and Outcomes & Retrospective current at every stopping point.
 
 ## Purpose / Big Picture
 
@@ -19,14 +19,23 @@ Use the existing LMDB read and query paths. Preserve indexes, file formats, impo
 - [x] (2026-12-13 16:46Z) Identify interleaving with ordinary dictionary keys.
 - [x] (2026-12-13 16:48Z) Measure full stored-filter allocation and review.
 - [x] (2026-12-13 16:48Z) Review scope and select implementation gates.
-- [ ] [in_progress] M1 Prove bounded dictionary access improvements.
-- [ ] M1b Verify allocation-free native filter reads.
-- [ ] M2 Avoid per-row integer term resolution.
+- [x] (2026-12-13 16:59Z) Preserve baseline and verify dictionary lease.
+- [x] (2026-12-13 17:15Z) M1 Prove bounded dictionary access improvements.
+- [x] (2026-12-13 17:15Z) M1b Verify allocation-free native filter reads.
+- [ ] [in_progress] M2 Avoid per-row integer term resolution.
 - [ ] M3 Compare string extrema without full decoding.
 - [ ] M4 Separate projection from JSON encoding costs.
 - [ ] M5 Verify composition and repeat comparisons.
 
 ## Surprises & Discoveries
+
+The first inline-cast change left the weighted hook resolving IDs 32 and 288 into RDF numbers. The four-test run at 170936 exposed that remaining work. The MIN control at 170802 showed a cache hit after a losing candidate. Its label had already been decoded.
+
+With the new test fixture, the original retained transaction lambda survived compilation. `allocation-original/records.txt` attributes 32 bytes per seek to `WorkerDictionaryReader.read`. The first two dictionary reads also issued a read-ahead hint. The foreign address wrapper contributed a separate 32 bytes. The earlier probe had seen neither cost in its warmed windows. This depends on the compiled call chain.
+
+For fixed predicates, the bound adjacency request is authoritative about direction. The default IR constructor itself sets bySubject to true. The scheduler checks the request and the actual filter operand and engine slot. Page count and independent root count differ. The red matrix case saw 49 pages, 49,155 object roots, two workers and eight actual ranges.
+
+The first Surefire method passed before Spotless flagged concurrent test-file edits. The wrapper records the Maven exit independently of the test report. A successful integrated verification is still required.
 
 Q68 already consumes object roots in key ranges. The key merge in `LmdbDirectNativeAdjacency.advanceKeyEnumeration` uses unsigned ID order. `ValueStore.id2data` prepends a common marker and uses the order-preserving unsigned encoding in `Varint.writeUnsigned`. The dictionary's search order therefore agrees with the object ID order inside an ascending range. A worker can receive a new range, and other queries can visit the same objects in subject order. File offsets may jump or reverse even when IDs increase. The ID includes type bits, and core literal references include six datatype bits. Subtracting two IDs cannot identify a file page or prove how many dictionary records intervene.
 
@@ -46,6 +55,14 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 
 ## Decision Log
 
+2026-12-13 17:15Z, Codex. Keep the extra splits specific to lexical counts. The lazy ordinal allocator needs one pair of endpoints per worker even on the finer schedule. Keep the reader dispatch edit separate from the scheduling decision. Use the existing exact numeric state for overflow and merges.
+
+Decision 2026-12-13, Codex. Use a saturating lazy ordinal claim with exactly the same ordinary splits as the queue. The split adds no retained descriptors, so there is no optional reservation to refuse. Worker memory refusal and retry stay with the existing admission path. Retain the current 4,096-key scan floor, independently of statement multiplicity. A cost quote expressed in rows and worker starts needs no extra range multiplier.
+
+Decision 2026-12-13, Codex. Pass callback arguments on the stack through one borrowed-context implementation. Isolate the allocation test from operating system hints with the existing noReadahead setting and check normal hints independently in the JFR diagnostic. Keep the raw filter assertion at zero within a primed lease. Preserve the 1,024-lookup limit. Audited the synchronous serial and parallel fills and found existing reader scopes in the locations specified in M1b. No wider transaction lifetime is justified.
+
+Decision 2026-12-13, Codex. Keep M1 as the integration step while separate workers prepare independent M2 and M3 failing tests. Use the repository runner under a single filesystem lock. Give the work-count tests their own classes to isolate fixtures. Validate M1 through the real matrix first, since the baseline has no separate dictionary range allocator.
+
 2026-12-13, Codex. Preserve the already allocation-free steady-state callback on the measured path. First trace which multirow consumers still use ordinary access and why. Improve safe reader coverage or proven renewal overhead before considering tighter integration. Keep record ownership and cleanup in ValueStore. Keep function eligibility, fallbacks and language semantics in the shared expression compiler and codec.
 
 2026-12-13, Codex. Preserve exact MDB_SET seeks. Even the most promising ordinal difference can hide 128 unrelated entries on the sparse path. Walking these keys would do more work in the very region that finishes late. An adaptive successor experiment might reduce warm CPU in dense regions only. It is outside M1 and must prove a gain after paying for its misses.
@@ -61,6 +78,12 @@ A read-only LMDB cursor checked 1,536 sampled consecutive lookup pairs against b
 2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
 
 ## Outcomes & Retrospective
+
+The same range selector passed at 171101 with 12 windows on the weighted lexical query and eight on its metadata control. The page and ordinal test passed at 171314 and read-ahead controls passed at 171255. The exact raw allocation selector passed at 171227 with zero median bytes within the primed lease. These are work checks. DBLP timing and the remaining integration checks are pending.
+
+The first matrix run (`165927`) failed on eight instead of twelve windows after returning the right count. The Boolean cast test in `LmdbNativeBooleanIntegerSumTest` (`170241`) found no inline evaluator. The allocation test (`170411`) found 96 bytes over two raw reads. The first extrema attempt overlapped a test compilation and is excluded from the work evidence. A standalone JFR control with the revised raw callback measured seven zero-byte full-filter samples of 1,022 reads both with and without hints. Including lease renewals, 16,384 reads used 3,584 and 2,944 bytes respectively. See `allocation-hints/result.txt` and `allocation-isolated/result.txt`. Those figures exclude query opening, projection and overlay leases.
+
+Implementation evidence is under `logs/lmdb-cold-implementation-20261213/`. Each `runs/<UTC>-<selector>/` retains the exact command, root install, verify log, report text and process exit. JDK 27.0.1 completed the initial offline clean install. The first `LmdbPairedReadViewAdmissionTest#dictionaryScanKeepsExactKeysAcrossSeeksAndLeaseRotation` Surefire report has one test, zero failures, errors or skips. See `initial-evidence.txt` for the report and the note above for the subsequent format check.
 
 The preceding suite verification ran the current executable once in 68.857 s. It verified all 105 responses and kept the four plans, prices and adjacency routes. In suite order Q68 took 4.057 s with 6.229 GB of process reads, Q77 2.685 s, Q58 3.303 s and Q83 6.930 s. Four interleaved warm requests per query gave medians of 0.454, 2.743, 4.200 and 6.904 s respectively. The older single run has no matching per-request counters. Treat these as historical observations. None of these measurements establishes a new implementation gain.
 
@@ -290,3 +313,9 @@ Prefer private or package-private helpers in the existing owners. A range decisi
 Revision 2026-12-13, Codex. Created a staged implementation plan for the read-only investigation. Measurements and future implementation gates are separate.
 
 Revision 2026-12-13 16:48Z, Codex. Recorded the range and key-neighbor experiments, measured allocations across the entire native filter call and incorporated independent review of all four proposals. M1 is next when implementation begins. No production edits have started.
+
+Revision 2026-12-13 17:00Z, Codex. Started execution, preserved the first report and separated integration from independent work-count reproductions.
+
+Revision 2026-12-13 17:09Z, Codex. Recorded the work-count failures, scope audit, worker scheduling design and direct allocation diagnosis.
+
+Revision 2026-12-13 17:15Z, Codex. Verified the two scheduling and raw allocation reproductions and moved the active step to Boolean aggregates.

@@ -26,6 +26,12 @@ Native plan objects describe execution shape. Per-open bind state, scanners, adj
 
 Close must cascade through the result wrapper to its input cursor, close native scanner/probe/adjacency leases, cancel or drain worker tasks where that execution family requires it, and release memory reservations. Snapshot/generation leases are separate: storage code owns their retention and release, and a query cannot hold an adjacency cursor past the source's snapshot contract. Inspect operator-specific close paths before adding another buffer or asynchronous continuation.
 
+### Aggregate scan windows
+
+The interpreted and generated parallel aggregate kernels claim disjoint ranges from a shared ordinal counter. A worker reuses a pair of endpoints. The full range count and the quotient and remainder of the division suffice to reconstruct every half-open interval. Increasing the range count retains no extra descriptors. A page that continues an earlier run still belongs to exactly one interval.
+
+Large, ungrouped incoming counts with pure, repeatable string filters on the object key can subdivide each ordinary window by up to the admitted worker count. A worker can then help with an expensive part of the dictionary after finishing its first interval. The scheduler caps the count by physical units and the existing minimum number of independent keys per scan range. Repeated statements increase a run's weight without increasing this key count. Grouped, distinct, ordered, composed and nonlexical scans keep their ordinary boundaries. This decision does not change worker admission or the serial prefix-run strategy.
+
 ### Native operator state and join buffers
 
 A native execution context publishes operator state in a concurrent map. A hit reads the map and checks for terminal close. A miss rechecks under the admission lock before starting a factory or waiting for another initializer. The execution scope or attempt still governs the lifetime of the returned value. For `EXISTS`, each worker's filter has its own state key. Reusing a prepared plan in another evaluation cannot reuse that state.
@@ -40,7 +46,7 @@ A composed predicate with repeated pure inputs has a fixed number of temporary s
 
 A source with a certified paired statement and dictionary snapshot can lend the executing thread a dictionary reader. Other sources can decline. The reader opens its native transaction on demand. It rotates after 1,024 payload lookups, yields under reader pressure and can retry a miss through ordinary fresh access. A composite source needs a single active owner. The scope restores the previous reader when closed.
 
-A retained dictionary reader reuses an exact-seek cursor and its key and value descriptors for the current lease. Nested reads keep using the borrowed transaction independently. Cursor state and any read-ahead window are discarded on rotation, pressure, snapshot change or close. Overlay hits do not advance the raw cursor.
+A retained dictionary reader reuses an exact-seek cursor and its key and value descriptors for the current lease. A payload read passes the key and callbacks directly through the borrowed transaction scope. No pending callback state is stored on the worker or the prepared plan. Nested reads keep using the borrowed transaction independently. Cursor state and any read-ahead window are discarded on rotation, pressure, snapshot change or close. Overlay hits do not advance the raw cursor.
 
 When successive payloads reach adjacent physical pages, the reader can ask the operating system for four pages ahead. The window grows with the observed run up to 256 KiB and resets on a jump. A second key address from the same read-only transaction bounds the request. If its page lies behind the scan, no forward hint is possible. This uses the existing memory mapping and creates no application-side payload cache. Hints are optional on 64-bit macOS and Linux with native access enabled. The existing `noReadahead` setting suppresses them. An unavailable hint leaves exact lookups in place.
 

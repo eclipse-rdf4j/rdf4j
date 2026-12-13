@@ -431,6 +431,14 @@ class LmdbPairedReadViewAdmissionTest {
 				for (int i : new int[] { 0, 0, 31, 32, 33, 3973, 4, 1050, 2048, 1 }) {
 					assertArrayEquals(payloads[i], values.withData(ids[i], copy));
 				}
+				assertArrayEquals(payloads[5], values.withData(ids[5], (address, length) -> {
+					assertArrayEquals(payloads[7], values.withData(ids[7], copy));
+					return copy.read(address, length);
+				}));
+				assertThrows(IOException.class, () -> values.withData(ids[5], (address, length) -> {
+					throw new IOException("stop borrowed callback");
+				}));
+				assertArrayEquals(payloads[9], values.withData(ids[9], copy));
 				try (var nested = ((NativeLmdbQuerySource) dataset).openWorkerDictionaryReader()) {
 					assertNotNull(nested);
 					assertArrayEquals(payloads[2], values.withData(ids[2], copy));

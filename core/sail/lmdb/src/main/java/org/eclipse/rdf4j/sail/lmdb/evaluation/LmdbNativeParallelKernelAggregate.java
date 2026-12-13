@@ -58,8 +58,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.KernelGroupLayout;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Having;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelPartitions.OrdinalWindows;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
@@ -68,6 +72,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledExcept
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.TypeMatrixContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
  * Morsel parallelism for IR-lowered aggregate kernels (three-tier parity ExecPlan, Milestone 10B): partitions the
@@ -396,8 +401,9 @@ final class LmdbNativeParallelKernelAggregate {
 		double totalWork = rootNodeDomainIntersection >= 0
 				? queryNodeDomainIntersections[rootNodeDomainIntersection].estimatedWork()
 				: arg.estimate(row);
+		long adjacencyKeys = rootAdjacency < 0 ? -1L : queryViews[rootAdjacency].keyCount();
 		if (rootAdjacency >= 0) {
-			totalWork = adjacencyRootWork(totalWork, queryViews[rootAdjacency].keyCount());
+			totalWork = adjacencyRootWork(totalWork, adjacencyKeys);
 		}
 		if (!meetsWorkThreshold(totalWork)) {
 			return debugDecline(explainTarget, "below-threshold");
@@ -472,7 +478,7 @@ final class LmdbNativeParallelKernelAggregate {
 				}
 			}
 			rootKeys = partitionPlan != null ? partitionPlan.unitCount()
-					: rootAdjacency >= 0 ? queryViews[rootAdjacency].keyCount()
+					: rootAdjacency >= 0 ? adjacencyKeys
 							: rootDomain >= 0 ? domains.length(rootDomain)
 									: rootWildcard >= 0 ? queryVariableViews.wildcards()[rootWildcard].predicateCount()
 											: queryNodeDomainIntersections[rootNodeDomainIntersection].partitionCount();
@@ -594,7 +600,8 @@ final class LmdbNativeParallelKernelAggregate {
 		Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
 		int wildcardIndex = rootWildcard;
 		LmdbNativeKernelPartitions.PartitionPlan plannedPartitions = partitionPlan;
-		long partitionUnits = rootKeys;
+		// The flattened domain can consist of pages. Keep the independent key count for the work floor.
+		long partitionKeys = rootAdjacency >= 0 ? adjacencyKeys : rootKeys;
 		LmdbRootScanPartition[] plannedScans = scanPartitions;
 		List<Morsel> plannedMorsels = composedWork;
 		try {
@@ -603,7 +610,7 @@ final class LmdbNativeParallelKernelAggregate {
 							rootAdjacency,
 							rootDomain,
 							wildcardIndex, rootNodeDomainIntersection, rootScan, plannedPartitions, domains,
-							partitionUnits,
+							partitionKeys,
 							plannedScans, plannedMorsels, row, emitter, explainTarget, workerFactory, kernelFactory,
 							workerExecutor, reservation));
 		} finally {
@@ -2116,6 +2123,56 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 	}
 
+	/**
+	 * Only a simple incoming reduction whose reusable lexical predicates read the partition key. Inspect the bound
+	 * adjacency direction (fixed-predicate IR nodes do not encode it), the actual hook operands and the scalar's full
+	 * read set. Other producers may replicate setup or observe a different order between windows.
+	 */
+	private static boolean dictionaryReduction(LmdbNativeKernelLowering.Lowered lowered, Aggregate aggregate) {
+		var pipeline = lowered.kernel.pipeline;
+		var bindings = lowered.bindings;
+		if (aggregate.groupCols.length != 0 || !plainCounts(aggregate) || aggregate.mods.orderKeys != null
+				|| aggregate.mods.limit >= 0 || aggregate.mods.offset != 0
+				|| pipeline.size() < 2 || !(pipeline.getFirst() instanceof EnumerateAdjKeys root)
+				|| root.wildcard || root.sipDriven || bindings.adjacencies[root.adjacency].bySubject) {
+			return false;
+		}
+		boolean readsKey = false;
+		for (int index = 1; index < pipeline.size(); index++) {
+			if (!(pipeline.get(index) instanceof FilterValue filter) || !filter.reusable || filter.args.length != 1
+					|| filter.args[0].kind != Operand.COL || filter.args[0].index != root.keyCol) {
+				return false;
+			}
+			var hook = bindings.filterHooks[filter.filterId];
+			if (hook.argSlots.length != 1 || hook.argSlots[0] < 0 || hook.argSlots[0] >= Long.SIZE - 1
+					|| root.keyCol < 0 || root.keyCol >= bindings.kernelColumnEngineSlots.length
+					|| bindings.kernelColumnEngineSlots[root.keyCol] != hook.argSlots[0]) {
+				return false;
+			}
+			long mask = 1L << hook.argSlots[0];
+			NativePredicateCapabilities proof = hook.source.filter.capabilities();
+			if (hook.source.mask != mask || proof.correlationReads() != mask || !proof.replaySafe()
+					|| proof.effects() != EffectClass.PURE || !proof.workerBindable()) {
+				return false;
+			}
+			var work = hook.source.filter.scalarWork();
+			readsKey |= work != null && work.textSlots() == mask;
+		}
+		return readsKey;
+	}
+
+	/** Let every admitted worker help with one cold baseline window. Cap by independent keys, not run weights. */
+	static OrdinalWindows aggregateWindows(long units, int workers, long dictionaryKeys) {
+		long count = LmdbNativeKernelPartitions.rangeCount(units, workers, RANGES_PER_WORKER);
+		long byWork = dictionaryKeys / LmdbNativeParallelPipelines.MIN_PARTITION_ROWS;
+		if (byWork > count) {
+			// Clamp before multiplying. The ordinal and the telemetry count both use an int.
+			long split = Math.min(count, Integer.MAX_VALUE) * workers;
+			count = Math.min(units, Math.min(byWork, split));
+		}
+		return new OrdinalWindows(units, (int) Math.min(Integer.MAX_VALUE, count));
+	}
+
 	private static List<BindingSet> execute(LmdbNativeKernelLowering.Lowered lowered,
 			LmdbNativeKernelIr.Kernel workerKernel, OrderedInput orderedInput, boolean completeRanges,
 			int rootAdjacency, int rootDomain, int rootWildcard, int rootNodeDomainIntersection, int rootScan,
@@ -2129,10 +2186,11 @@ final class LmdbNativeParallelKernelAggregate {
 		// its
 		// local segment at execution time.
 		boolean rootTasks = rootScan >= 0 || composedWork != null;
-		ConcurrentLinkedQueue<long[]> ranges = rootTasks ? null
-				: LmdbNativeKernelPartitions.ranges(partitionPlan == null ? rootKeys : partitionPlan.unitCount(),
-						threads,
-						RANGES_PER_WORKER);
+		long units = partitionPlan == null ? rootKeys : partitionPlan.unitCount();
+		boolean splitDictionary = !rootTasks && rootAdjacency >= 0 && !completeRanges && orderedInput == null
+				&& rootKeys / LmdbNativeParallelPipelines.MIN_PARTITION_ROWS > (long) threads * RANGES_PER_WORKER
+				&& dictionaryReduction(lowered, (Aggregate) lowered.kernel.terminal);
+		OrdinalWindows ranges = rootTasks ? null : aggregateWindows(units, threads, splitDictionary ? rootKeys : 0L);
 		ConcurrentLinkedQueue<RootTask> taskQueue = rootTasks ? new ConcurrentLinkedQueue<>() : null;
 		if (composedWork != null) {
 			for (int index = 0; index < composedWork.size(); index++) {
@@ -2143,16 +2201,16 @@ final class LmdbNativeParallelKernelAggregate {
 				taskQueue.add(new RootTask(scanPartitions[index], null, index));
 			}
 		}
-		int partitionCount = rootTasks ? taskQueue.size() : ranges.size();
-		long totalPartitionUnits = rootTasks ? partitionCount
-				: partitionPlan == null ? rootKeys : partitionPlan.unitCount();
+		int partitionCount = rootTasks ? taskQueue.size() : ranges.count();
+		long totalPartitionUnits = rootTasks ? partitionCount : units;
 		long[][] initialRanges = new long[threads][];
 		RootTask[] initialTasks = new RootTask[threads];
 		for (int worker = 0; worker < threads; worker++) {
 			if (rootTasks) {
 				initialTasks[worker] = taskQueue.poll();
 			} else {
-				initialRanges[worker] = ranges.poll();
+				long[] range = new long[2];
+				initialRanges[worker] = ranges.claim(range) ? range : null;
 			}
 		}
 		ParallelTelemetry telemetry = new ParallelTelemetry(threads, partitionCount,
@@ -2821,7 +2879,7 @@ final class LmdbNativeParallelKernelAggregate {
 			long totalPartitionUnits, LmdbNativeKernelBindings.BoundDomains domains,
 			NativeLmdbQuerySource source, NativeGroupIteration emitter,
 			long[] initialRange, RootTask initialTask,
-			Queue<long[]> ranges, Queue<RootTask> taskQueue, Supplier<JaninoKernel> kernelFactory,
+			OrdinalWindows ranges, Queue<RootTask> taskQueue, Supplier<JaninoKernel> kernelFactory,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			AtomicReference<Throwable> failure, AtomicBoolean peerStop, int worker, ParallelTelemetry telemetry,
 			LmdbNativeQueryMemoryScope memoryScope, PartialMemory memory, int stride, OrderedCollector collector,
@@ -2911,8 +2969,8 @@ final class LmdbNativeParallelKernelAggregate {
 						break;
 					}
 				} else {
-					range = initial ? initialRange : ranges.poll();
-					if (range == null) {
+					range = initialRange;
+					if (range == null || (!initial && !ranges.claim(range))) {
 						break;
 					}
 				}

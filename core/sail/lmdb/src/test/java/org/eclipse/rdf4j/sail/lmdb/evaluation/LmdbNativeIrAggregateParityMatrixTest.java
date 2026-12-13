@@ -21,10 +21,12 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -156,6 +158,76 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			}
 		}
 		previousProperties.clear();
+	}
+
+	@Test
+	void dictionaryRangesPreserveWeightedCounts() {
+		String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s ex:category ?o FILTER(CONTAINS(LCASE(?o), 'energy')) }";
+		String[] labels = { "Renewable ENERGY companies", "Renewable ENERGY companies", "Renewable ENERGY companies",
+				"Energy services", "Transport services", "Transport services" };
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI category = vf.createIRI(EX, "category");
+			connection.begin();
+			for (int i = 0; i < labels.length; i++) {
+				connection.add(vf.createIRI(EX, "item" + i), category,
+						i < 4 ? vf.createLiteral(labels[i]) : vf.createLiteral(labels[i], "en"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			List<String> tiny = rows(query, Mode.GENERIC, null);
+			assertThat(tiny).containsExactly("n=" + vf.createLiteral("4", XSD.INTEGER));
+			for (Mode mode : Mode.values()) {
+				assertThat(rows(query, mode, null)).as("tiny %s", mode).isEqualTo(tiny);
+			}
+
+			// More than eight full scan windows on two workers, plus repetitions of the original labels.
+			int roots = Math.toIntExact(12 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS);
+			connection.begin();
+			for (int i = 0; i < roots; i++) {
+				connection.add(vf.createIRI(EX, "extra" + i), category,
+						vf.createLiteral((i % 2 == 0 ? "renewable energy " : "transport services ") + i));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			List<String> expected = rows(query, Mode.GENERIC, null);
+			assertThat(expected).containsExactly("n=" + vf.createLiteral(Integer.toString(roots / 2 + 4), XSD.INTEGER));
+			assertThat(rows(query, Mode.GENERATED_SERIAL, "irAggregate")).isEqualTo(expected);
+			assertThat(rows(query, Mode.INTERPRETED_SERIAL, "irAggregateInterpreted")).isEqualTo(expected);
+			assertThat(rows(query, Mode.GENERATED_PARALLEL, null)).isEqualTo(expected);
+			for (Mode mode : List.of(Mode.INTERPRETED_PARALLEL, Mode.GENERATED_PARALLEL)) {
+				configure(mode);
+				set("rdf4j.lmdb.parallel.threads", "2");
+				String route = mode.janino ? "irAggregateParallel" : "irAggregateParallelInterpreted";
+				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+				prepared.setForcedLmdbExecutionStrategy(route);
+				try (TupleQueryResult result = prepared.evaluate()) {
+					assertThat(canonical(QueryResults.asList(result))).as(route).isEqualTo(expected);
+				}
+				String telemetry = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString();
+				assertThat(telemetry).contains("nativeIrSelectedOperatorActual=EnumerateAdjKeys")
+						.contains("nativeIrParallelWorkersStartedActual=2")
+						.contains("nativeExecutionPath=" + route + ",")
+						.contains("nativeIrParallelPartitionCountActual=12");
+				SailTupleQuery metadata = (SailTupleQuery) connection.prepareTupleQuery(PREFIX
+						+ "SELECT (COUNT(*) AS ?n) WHERE { ?s ex:category ?o FILTER(isLiteral(?o)) }");
+				metadata.setForcedLmdbExecutionStrategy(route);
+				assertThat(metadata.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString())
+						.contains("nativeIrParallelWorkersStartedActual=2")
+						.contains("nativeIrParallelPartitionCountActual=8,");
+			}
+			connection.begin();
+			connection.remove(vf.createIRI(EX, "extra0"), category, vf.createLiteral("renewable energy 0"));
+			connection.add(vf.createIRI(EX, "named"), category, vf.createLiteral("energy in graph"),
+					vf.createIRI(EX, "changes"));
+			connection.commit();
+			for (String variant : List.of(query, query.replace("energy", "absent"), query.replace("?s ex:category ?o",
+					"GRAPH ex:changes { ?s ex:category ?o }"))) {
+				var reference = rows(variant, Mode.GENERIC, null);
+				assertThat(rows(variant, Mode.GENERATED_PARALLEL, null)).isEqualTo(reference);
+				assertThat(rows(variant, Mode.INTERPRETED_PARALLEL, null)).isEqualTo(reference);
+			}
+		}
 	}
 
 	@Test
