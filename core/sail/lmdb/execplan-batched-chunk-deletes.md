@@ -30,8 +30,9 @@ get faster. Measurements on this branch showed that time is spent mostly before 
 - [x] (2026-12-13 21:30Z) Research and design (this document).
 - [x] (2026-12-13 23:05Z) Milestone 1: `ChunkRemover` streaming remover; `ChunkRemoverTest` 8/8, including 60 random
   batches per split point against a `TreeSet` model.
-- [ ] Milestone 2: `TripleStore.removeQuadsBatched` and its use in `removeTriplesByContext`, with
-  `TripleStoreBatchedRemoveTest`.
+- [x] (2026-12-13 23:20Z) Milestone 2: `removeSelectedBatch` + `removeQuadsBatched` wired into
+  `removeTriplesByContext` for rounds of more than one quad. `TripleStoreBatchedRemoveTest`: the load test failed with
+  the batched path disabled (0 loads) and passes with it (450 loads, see Surprises); 6/6. Regression set 310/310.
 - [ ] Milestone 3: map-full recovery and journal ordering tests for batched removal.
 - [ ] Milestone 4: measurement, full module run, retrospective.
 
@@ -45,6 +46,14 @@ get faster. Measurements on this branch showed that time is spent mostly before 
 - Observation: a missing tuple in a secondary index is silently tolerated today. `checkMutationResult` only throws for
   `MDB_MAP_FULL` and real errors, and `LmdbUtil.E` returns `MDB_NOTFOUND` without throwing. The batched path must
   keep that tolerance (see Decision Log).
+
+- Observation: a chunk can be loaded once per selection round, not once per removal. `removeTriplesByContext`
+  selects at most 1024 quads per round, in the order of the index that answers the pattern. Removing one predicate
+  (1600 statements over 200 subjects, scanned through `posc`, so by object) touches every subject's `spoc` chunk
+  in both rounds: 2 × 200 + 50 `posc` chunks = 450 loads. The per-statement path decoded a chunk for each
+  of the 1600 statements in each index, plus one existence check per statement.
+  Evidence: `TripleStoreBatchedRemoveTest.patternRemovalLoadsEachTouchedChunkOncePerIndex` first asserted at most
+  260 loads and saw 450; the bound now includes the rounds.
 
 ## Decision Log
 

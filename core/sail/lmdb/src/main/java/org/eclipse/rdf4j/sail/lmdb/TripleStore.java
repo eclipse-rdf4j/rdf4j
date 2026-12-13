@@ -2894,6 +2894,11 @@ class TripleStore implements Closeable {
 			} catch (Throwable closeFailure) {
 				failure = appendCloseFailure(failure, closeFailure);
 			}
+			try {
+				chunkRemover.close();
+			} catch (Throwable closeFailure) {
+				failure = appendCloseFailure(failure, closeFailure);
+			}
 			for (TripleIndex index : new HashSet<>(indexHandles.isEmpty() ? indexes : indexHandles.values())) {
 				try {
 					index.close();
@@ -5587,6 +5592,13 @@ class TripleStore implements Closeable {
 		return updater.anchorLoads();
 	}
 
+	private final ChunkRemover chunkRemover = new ChunkRemover();
+
+	/** Number of chunks the batched index remover has read from LMDB, for tests. */
+	long chunkRemoverLoads() {
+		return chunkRemover.chunkLoads();
+	}
+
 	private final ChunkInput chunkInput = new ChunkInput();
 
 	private void storeChunkBatch(long[] subj, long[] pred, long[] obj, long[] context, int count, boolean explicit,
@@ -7604,6 +7616,10 @@ class TripleStore implements Closeable {
 			if (selected.isEmpty()) {
 				return;
 			}
+			if (selected.size() > 1) {
+				removeSelectedBatch(selected, explicit, handler);
+				continue;
+			}
 			for (long[] quad : selected) {
 				if (usesReplayJournal()) {
 					mapFullRecord = mutationJournal.mark();
@@ -7652,6 +7668,165 @@ class TripleStore implements Closeable {
 				}
 				continue;
 			}
+		}
+	}
+
+	/**
+	 * Removes one round of selected quads with each index edited once, in its own order, then reports every selected
+	 * quad to the derived collectors and {@code handler} in selection order, as the per-quad path does. All journal
+	 * records are written first: if the map fills, replay re-applies the whole round and only the callbacks remain.
+	 */
+	private void removeSelectedBatch(List<long[]> selected, boolean explicit, Consumer<long[]> handler)
+			throws IOException {
+		long batchStart = -1;
+		if (usesReplayJournal()) {
+			batchStart = mutationJournal.mark();
+			try {
+				for (long[] quad : selected) {
+					mutationJournal.appendRemove(quad[TripleIndex.SUBJ_IDX], quad[TripleIndex.PRED_IDX],
+							quad[TripleIndex.OBJ_IDX], quad[TripleIndex.CONTEXT_IDX], explicit);
+				}
+			} catch (IOException | RuntimeException | Error failure) {
+				markMutationFailure(failure);
+				throw failure;
+			}
+		}
+		try {
+			removeQuadsBatched(selected, explicit);
+		} catch (MapFullException mapFull) {
+			if (isFrozenReplay()) {
+				throw frozenCapacity(mapFull);
+			}
+			resizeAndReplay(batchStart, null);
+		} catch (IOException | RuntimeException | Error failure) {
+			markMutationFailure(failure);
+			throw failure;
+		}
+		nativeMutation = true;
+		tripleMutation = true;
+		try {
+			for (long[] quad : selected) {
+				recordFanOutRemoved(quad[0], quad[1], quad[2], quad[3], explicit);
+				handler.accept(quad);
+			}
+		} catch (RuntimeException | Error callbackFailure) {
+			markMutationFailure(callbackFailure);
+			throw callbackFailure;
+		}
+	}
+
+	/**
+	 * Applies the native part of removing {@code quads}: every index is edited through one {@link ChunkRemover} pass in
+	 * that index's order, so each touched chunk is loaded and written once. The main index decides which quads existed;
+	 * only those are removed from the other indexes, partial and staging indexes, and context counts.
+	 */
+	private void removeQuadsBatched(List<long[]> quads, boolean explicit) throws IOException {
+		int count = quads.size();
+		long[] subj = new long[count];
+		long[] pred = new long[count];
+		long[] obj = new long[count];
+		long[] context = new long[count];
+		for (int i = 0; i < count; i++) {
+			long[] quad = quads.get(i);
+			subj[i] = quad[TripleIndex.SUBJ_IDX];
+			pred[i] = quad[TripleIndex.PRED_IDX];
+			obj[i] = quad[TripleIndex.OBJ_IDX];
+			context[i] = quad[TripleIndex.CONTEXT_IDX];
+		}
+		TripleIndex mainIndex = indexes.getFirst();
+		int[] mainOrder = new int[count];
+		for (int i = 0; i < count; i++) {
+			mainOrder[i] = i;
+		}
+		sortStatementIndicesByLeadingFields(mainOrder, count, mainIndex, subj, pred, obj, context);
+
+		boolean[] removed = new boolean[count];
+		int[] removedInMainOrder = new int[count];
+		int removedCount = 0;
+		long[] tuple = new long[4];
+		long[] previous = new long[4];
+		try (MemoryStack stack = stackPush()) {
+			MDBVal keyVal = MDBVal.malloc(stack);
+			MDBVal dataVal = MDBVal.malloc(stack);
+			PointerBuffer handle = stack.mallocPointer(1);
+
+			E(mdb_cursor_open(writeTxn, mainIndex.getDB(explicit), handle));
+			long cursor = handle.get(0);
+			try {
+				chunkRemover.reset(4, mainIndex.getIndexSplitPosition());
+				boolean hasPrevious = false;
+				for (int position : mainOrder) {
+					mainIndex.toEntry(tuple, subj[position], pred[position], obj[position], context[position]);
+					// equal quads arrive adjacent; only the first can remove the stored one
+					if (hasPrevious && Chunks.compareTuples(tuple, previous, 4) == 0) {
+						continue;
+					}
+					System.arraycopy(tuple, 0, previous, 0, 4);
+					hasPrevious = true;
+					if (chunkRemover.remove(cursor, keyVal, dataVal, tuple) == MDB_SUCCESS) {
+						removed[position] = true;
+						removedInMainOrder[removedCount++] = position;
+					}
+				}
+				chunkRemover.finish(cursor, keyVal, dataVal);
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+			if (removedCount == 0) {
+				return;
+			}
+			addStatementCount(explicit, -removedCount);
+
+			int[] sorted = Arrays.copyOf(removedInMainOrder, removedCount);
+			char[] currentFieldSeq = mainIndex.getFieldSeq();
+			for (int i = 1; i < indexes.size(); i++) {
+				TripleIndex index = indexes.get(i);
+				if (TripleIndex.shouldResetToMainIndexOrder(mainIndex.getFieldSeq(), currentFieldSeq,
+						index.getFieldSeq())) {
+					System.arraycopy(removedInMainOrder, 0, sorted, 0, removedCount);
+				}
+				sortStatementIndicesByLeadingFields(sorted, removedCount, index, subj, pred, obj, context);
+				currentFieldSeq = index.getFieldSeq();
+				E(mdb_cursor_open(writeTxn, index.getDB(explicit), handle));
+				cursor = handle.get(0);
+				try {
+					chunkRemover.reset(4, index.getIndexSplitPosition());
+					for (int k = 0; k < removedCount; k++) {
+						int position = sorted[k];
+						index.toEntry(tuple, subj[position], pred[position], obj[position], context[position]);
+						// a tuple missing from a secondary index is tolerated, as on the per-quad path
+						chunkRemover.remove(cursor, keyVal, dataVal, tuple);
+					}
+					chunkRemover.finish(cursor, keyVal, dataVal);
+				} finally {
+					mdb_cursor_close(cursor);
+				}
+			}
+
+			boolean partials = hasPartialIndexMaintenance();
+			boolean staging = !stagingIndexes.isEmpty();
+			LongIntHashMap contextDecrements = new LongIntHashMap();
+			for (int position = 0; position < count; position++) {
+				if (!removed[position]) {
+					continue;
+				}
+				if (partials) {
+					updatePartialIndexes(subj[position], pred[position], obj[position], context[position], tuple,
+							explicit, false);
+				}
+				if (staging) {
+					synchronizeStagingQuad(subj[position], pred[position], obj[position], context[position],
+							explicit);
+				}
+				contextDecrements.addToValue(context[position], 1);
+			}
+			LongIterator contexts = contextDecrements.keysView().longIterator();
+			while (contexts.hasNext()) {
+				long contextId = contexts.next();
+				decrementContext(stack, contextId, contextDecrements.get(contextId));
+			}
+		} catch (LmdbUtil.MapFullException capacity) {
+			throw new MapFullException();
 		}
 	}
 
