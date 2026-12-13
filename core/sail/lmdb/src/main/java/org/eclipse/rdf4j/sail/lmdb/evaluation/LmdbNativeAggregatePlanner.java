@@ -2592,7 +2592,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			if (checkBeforeRight && conditionInput == null && (!canDiscardOptionalOperand(leftJoin.getCondition())
 					|| !canDiscardOptionalOperand(leftJoin.getRightArg()))) {
-				return island(leftJoin);
+				// A per-match filter cannot preserve a precondition's effects. Decline native compilation so
+				// the caller can choose a scoped island or fall back for the entire expression.
+				return null;
 			}
 			Set<String> previousRequired = requiredAggregateNames;
 			SlotPlan left;

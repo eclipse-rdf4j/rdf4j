@@ -15,10 +15,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -28,6 +33,7 @@ import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -86,6 +92,66 @@ class LmdbNativeOptionalConditionScopeTest {
 				}
 			}
 		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void volatilePreconditionRunsOncePerLeftRowRegardlessOfFanout(@TempDir Path directory) {
+		List<Value> calls = new ArrayList<>();
+		Function callback = new Function() {
+			@Override
+			public String getURI() {
+				return "urn:optional:volatile-precondition";
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.VOLATILE;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				calls.add(arguments[0]);
+				return factory.createLiteral(true);
+			}
+		};
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true));
+		var repository = new SailRepository(store);
+		var registry = FunctionRegistry.getInstance();
+		var previous = registry.add(callback);
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var subject = factory.createIRI("urn:a");
+			var other = factory.createIRI("urn:b");
+			connection.add(subject, factory.createIRI("urn:p"), factory.createLiteral(1));
+			connection.add(other, factory.createIRI("urn:p"), factory.createLiteral(2));
+			connection.add(subject, factory.createIRI("urn:q"), factory.createLiteral(3));
+			connection.add(subject, factory.createIRI("urn:q"), factory.createLiteral(4));
+			var parsed = new SPARQLParser().parseQuery("""
+					SELECT ?s ?m WHERE {
+					  ?s <urn:p> ?o
+					  OPTIONAL { ?s <urn:q> ?m FILTER(<urn:optional:volatile-precondition>(?o)) }
+					}
+					""", null);
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = new SailDatasetTripleTermSource(factory, dataset);
+				for (var strategy : List.of(new DefaultEvaluationStrategy(source, null),
+						new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false))) {
+					var step = strategy.precompile(parsed.getTupleExpr().clone());
+					for (int invocation = 1; invocation <= 2; invocation++) {
+						var rows = QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()));
+						assertThat(rows).extracting(row -> row.getValue("s"))
+								.containsExactlyInAnyOrder(subject, subject, other);
+						assertThat(calls).containsExactlyInAnyOrder(factory.createLiteral(1), factory.createLiteral(2));
+						calls.clear();
+					}
+				}
+			}
+		} finally {
+			registry.remove(callback);
+			previous.ifPresent(registry::add);
 			repository.shutDown();
 		}
 	}
