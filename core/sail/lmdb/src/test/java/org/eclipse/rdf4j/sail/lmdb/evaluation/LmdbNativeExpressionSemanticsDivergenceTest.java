@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -26,6 +27,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -37,6 +39,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 /**
  * Differential regression coverage for filter-expression semantics: every query must return the same rows with the
@@ -375,6 +378,114 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				+ "SELECT ?s WHERE { ?s ex:ref ?ref . FILTER(COALESCE(?ref) < ex:mmm) }";
 		assertThat(rows(query, false)).isEmpty();
 		assertSameRowCount(query);
+	}
+
+	@Test
+	void integerRoundingRetainsTheOriginalTermBeyondLongRange() {
+		Literal original = VALUE_FACTORY.createLiteral("+009223372036854775808", XSD.INTEGER);
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "bigInteger", "large", original);
+		}
+		MapBindingSet expected = new MapBindingSet();
+		expected.addBinding("up", original);
+		expected.addBinding("down", original);
+		expected.addBinding("nearest", original);
+		assertNativeParity("PREFIX ex: <" + EX + "> SELECT (CEIL(?v) AS ?up) (FLOOR(?v) AS ?down) "
+				+ "(ROUND(?v) AS ?nearest) WHERE { ?s ex:bigInteger ?v }", List.of(expected));
+	}
+
+	@Test
+	void nestedRoundingKeepsDistinctIntegerTermsAndDerivedDatatypes() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "wideInteger", "padded",
+					VALUE_FACTORY.createLiteral("+009223372036854775808", XSD.INTEGER));
+			addNumericValue(conn, VALUE_FACTORY, "wideInteger", "canonical",
+					VALUE_FACTORY.createLiteral("9223372036854775808", XSD.INTEGER));
+			addNumericValue(conn, VALUE_FACTORY, "wideInteger", "derived",
+					VALUE_FACTORY.createLiteral("018446744073709551615", XSD.UNSIGNED_LONG));
+		}
+		assertNativeParity(numericValueQuery("wideInteger", "sameTerm(ROUND(CEIL(?value)), ?value)"),
+				subjectRows("padded", "canonical", "derived"));
+		assertNativeParity(numericValueQuery("wideInteger", "STR(FLOOR(?value)) = STR(?value)"),
+				subjectRows("padded", "canonical", "derived"));
+		MapBindingSet count = new MapBindingSet();
+		count.addBinding("n", VALUE_FACTORY.createLiteral("3", XSD.INTEGER));
+		assertResultParity("PREFIX ex: <" + EX + "> SELECT (COUNT(DISTINCT ROUND(?v)) AS ?n) "
+				+ "WHERE { ?s ex:wideInteger ?v }", List.of(count));
+	}
+
+	@Test
+	@ResourceLock("MathUtil.decimalExpansionScale")
+	void repeatingDivisionUsesConfiguredPrecisionBeyondLongRange() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "dividend", "large",
+					VALUE_FACTORY.createLiteral("9223372036854775808", XSD.INTEGER));
+		}
+		int previous = MathUtil.getDecimalExpansionScale();
+		try {
+			MathUtil.setDecimalExpansionScale(50);
+			MapBindingSet expected = new MapBindingSet();
+			expected.addBinding("third",
+					VALUE_FACTORY.createLiteral("3074457345618258602." + "6".repeat(49) + "7", XSD.DECIMAL));
+			expected.addBinding("half", VALUE_FACTORY.createLiteral("4611686018427387904", XSD.DECIMAL));
+			assertNativeParity("PREFIX ex: <" + EX + "> SELECT (?v / 3 AS ?third) (?v / 2 AS ?half) "
+					+ "WHERE { ?s ex:dividend ?v }", List.of(expected));
+		} finally {
+			MathUtil.setDecimalExpansionScale(previous);
+		}
+	}
+
+	@Test
+	void decimalFunctionsPreserveDigitsThatBinary64CannotRepresent() {
+		String whole = "9223372036854775808";
+		String next = "9223372036854775809";
+		String value = whole + ".500000000000000000000000000001";
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "fineDecimal", "fraction",
+					VALUE_FACTORY.createLiteral("-" + value, XSD.DECIMAL));
+		}
+		MapBindingSet expected = new MapBindingSet();
+		expected.addBinding("absolute", VALUE_FACTORY.createLiteral(value, XSD.DECIMAL));
+		expected.addBinding("up", VALUE_FACTORY.createLiteral("-" + whole, XSD.DECIMAL));
+		expected.addBinding("down", VALUE_FACTORY.createLiteral("-" + next, XSD.DECIMAL));
+		expected.addBinding("nearest", VALUE_FACTORY.createLiteral("-" + next, XSD.DECIMAL));
+		expected.addBinding("integer", VALUE_FACTORY.createLiteral("-" + whole, XSD.INTEGER));
+		expected.addBinding("excess", VALUE_FACTORY.createLiteral("0." + "0".repeat(29) + "1", XSD.DECIMAL));
+		String query = "PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
+				+ "SELECT (ABS(?v) AS ?absolute) (CEIL(?v) AS ?up) (FLOOR(?v) AS ?down) (ROUND(?v) AS ?nearest) "
+				+ "(xsd:integer(?v) AS ?integer) (ABS(?v) - " + whole + ".5 AS ?excess) "
+				+ "WHERE { ?s ex:fineDecimal ?v }";
+		assertNativeParity(query, List.of(expected));
+		assertNativeParity(numericValueQuery("fineDecimal", "ABS(?value) > " + whole + ".5"),
+				subjectRows("fraction"));
+		assertNativeParity(numericValueQuery("fineDecimal", whole + ".5 = ABS(?value)"), List.of());
+	}
+
+	@Test
+	void boundedIntegerCastsRejectOverflowWithoutWrappingOrLosingTheRow() {
+		String prefix = "PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> ";
+		String[] values = { "-9223372036854775809", "-9223372036854775808", "9223372036854775807",
+				"9223372036854775808", "18446744073709551615", "1" + "0".repeat(100) };
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (String label : values) {
+				var input = VALUE_FACTORY.createLiteral(label, XSD.INTEGER);
+				addNumericValue(conn, VALUE_FACTORY, "wide", "n" + label, input);
+				MapBindingSet row = new MapBindingSet();
+				row.addBinding("v", input);
+				row.addBinding("decimal", VALUE_FACTORY.createLiteral(label, XSD.DECIMAL));
+				row.addBinding("magnitude", VALUE_FACTORY.createLiteral(input.integerValue().abs()));
+				boolean fits = input.integerValue().bitLength() <= Long.SIZE - 1;
+				if (fits) {
+					row.addBinding("bounded", VALUE_FACTORY.createLiteral(label, XSD.LONG));
+				}
+				row.addBinding("recovered", fits ? VALUE_FACTORY.createLiteral(label, XSD.LONG) : input);
+				expected.add(row);
+			}
+		}
+		assertNativeParity(prefix + "SELECT ?v (xsd:decimal(?v) AS ?decimal) (ABS(?v) AS ?magnitude) "
+				+ "(xsd:long(?v) AS ?bounded) (COALESCE(xsd:long(?v), ?v) AS ?recovered) "
+				+ "WHERE { ?s ex:wide ?v }", expected);
 	}
 
 	@Test

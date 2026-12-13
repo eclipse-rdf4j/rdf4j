@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
+import java.math.RoundingMode;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
@@ -706,10 +708,8 @@ final class LmdbNativeExpressionOps {
 	}
 
 	/**
-	 * Mirrors the generic {@code MathUtil} exactly, including the SPARQL/XPath datatype promotion lattice (double &gt;
-	 * float &gt; decimal, integer division promotes to decimal, everything else integer-family stays
-	 * {@code xsd:integer}) and the exact-quotient-then-scale-24 division rule — the promotion became result-observable
-	 * once aggregates over expressions (M-F3) started materializing computed values.
+	 * Matches {@link MathUtil} promotion to double, float, decimal or integer. Integer division promotes to decimal.
+	 * Division keeps exact quotients and uses the configured decimal scale for nonterminating expansions.
 	 */
 	static LmdbNativeNumericValue compute(LmdbNativeNumericValue left, LmdbNativeNumericValue right,
 			MathExpr.MathOp op) {
@@ -764,8 +764,8 @@ final class LmdbNativeExpressionOps {
 					// the generic MathUtil returns the exact quotient when it terminates
 					result = left.decimal.divide(right.decimal, MathContext.UNLIMITED);
 				} catch (ArithmeticException e) {
-					result = left.decimal.setScale(24, java.math.RoundingMode.HALF_UP)
-							.divide(right.decimal, java.math.RoundingMode.HALF_UP);
+					result = left.decimal.setScale(MathUtil.getDecimalExpansionScale(), RoundingMode.HALF_UP)
+							.divide(right.decimal, RoundingMode.HALF_UP);
 				}
 				yield LmdbNativeNumericValue.decimal(result);
 			}

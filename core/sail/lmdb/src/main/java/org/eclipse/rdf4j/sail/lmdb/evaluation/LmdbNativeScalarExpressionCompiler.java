@@ -203,6 +203,18 @@ final class LmdbNativeScalarExpressionCompiler {
 				return null;
 			}
 			String uri = call.getURI();
+			if (roundingBuiltin(uri) && call.getArgs().size() == 1) {
+				LmdbNativeCompiledValue arg = compileChildValue(call.getArgs().getFirst());
+				return arg == null ? null : value(arg.requiredMask, row -> {
+					var input = arg.evaluator.eval(row);
+					// Like the registered functions, return integer operands unchanged. Rebuilding the number
+					// would discard signs and leading zeros visible to STR, sameTerm and DISTINCT.
+					if (input.coreDatatype() instanceof CoreDatatype.XSD type && type.isIntegerDatatype()) {
+						return input;
+					}
+					return applyNumericBuiltin(uri, LmdbNativeNumericValue.from(input)).asValue();
+				});
+			}
 			if (FN.STRING_LENGTH.stringValue().equals(uri) || numericBuiltin(uri)) {
 				LmdbNativeCompiledNumeric numeric = compileNumeric(expr);
 				return numeric == null ? null
@@ -755,8 +767,12 @@ final class LmdbNativeScalarExpressionCompiler {
 	}
 
 	private static boolean numericBuiltin(String uri) {
-		return FN.NUMERIC_ABS.stringValue().equals(uri) || FN.NUMERIC_CEIL.stringValue().equals(uri)
-				|| FN.NUMERIC_FLOOR.stringValue().equals(uri) || FN.NUMERIC_ROUND.stringValue().equals(uri);
+		return FN.NUMERIC_ABS.stringValue().equals(uri) || roundingBuiltin(uri);
+	}
+
+	private static boolean roundingBuiltin(String uri) {
+		return FN.NUMERIC_CEIL.stringValue().equals(uri) || FN.NUMERIC_FLOOR.stringValue().equals(uri)
+				|| FN.NUMERIC_ROUND.stringValue().equals(uri);
 	}
 
 	private boolean assured(int slot) {
