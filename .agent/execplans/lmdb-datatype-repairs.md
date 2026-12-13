@@ -29,13 +29,18 @@ Correct shared datatype errors in RDF4J and keep packed LMDB values typed throug
 - [x] (2026-12-13 21:41Z) Reproduce remaining lexical conversions and lookups.
 - [x] (2026-12-13 21:44Z) Validate stored numeric lexicals without decoding.
 - [x] (2026-12-13 21:42Z) Preserve packed calendars and unsigned operands.
-- [ ] Accumulate packed numeric subtotals without literals.
+- [x] (2026-12-13 21:50Z) Accumulate packed numeric subtotals without literals.
 - [x] (2026-12-13 21:47Z) Avoid textual conversion during casts and rebinding.
-- [ ] [in_progress] Read exact arithmetic operands from dictionary bytes.
-- [ ] Compare packed calendar fields without reparsing.
-- [ ] Verify kernel parity and review measurements.
+- [x] (2026-12-13 21:54Z) Read exact arithmetic operands from dictionary bytes.
+- [x] (2026-12-13 21:54Z) Compare packed calendar fields without reparsing.
+- [x] (2026-12-13 21:58Z) Preserve malformed metadata errors during verification.
+- [ ] [in_progress] Verify kernel parity and review measurements.
 
 ## Surprises & Discoveries
+
+A follow-up fixture deliberately paired a numeric ID with a date reference. At 215004 the outer tag alone gave a false positive. At 215137 both the raw and overlay tests passed after checking the record reference through the datatype IRI memo. The first occurrence may read metadata before subsequent calls require just the one lexical callback. The retained label is never replaced by the scratch representation.
+
+The old MIN test expected a malformed integer to precede 2. The current generic comparator places valid numeric inputs first. The regression now checks both extrema against that comparator, including the encounter order guard.
 
 The 21:39 UTC follow-up on 3808657b6b found that numeric lexical validation allocated 1,190,400 bytes for 128 checks and weighted packed subtotals requested lazy values. The initial arithmetic selection passed all ten tests, followed by a Spotless failure on a newly added aggregate test.
 
@@ -57,6 +62,9 @@ The direct cast range check and malformed-operand tests pass. A second review id
 
 ## Decision Log
 
+- 2026-12-13, Codex. Use the existing numeric facets for the byte view and the generic evaluator. The new internal CharSequence overload crosses from LMDB into query evaluation. The internal canonical number encoder crosses from the native evaluator to the inline codecs and preserves the numeric ID mode. No persisted layout or API for applications changes.
+- 2026-12-13, Codex. Accumulate exact coefficients using the existing group state. Check weight, rescaling and addition before committing, so promotion receives the prior subtotal plus the pending input exactly once.
+
 - 2026-12-13, Codex. Measure each remaining conversion at the boundary where it occurs. Keep arbitrary precision and RDF lexical identity even when a compact representation is unavailable.
 
 - 2026-12-13 21:17Z. Use signed minute differences for xsd:time to retain day carry without creating full calendar values. Compare seconds and arbitrary precision fractions at a timezone boundary. When only one timezone is known and the possible intervals overlap, propagate an expression error.
@@ -77,6 +85,12 @@ The direct cast range check and malformed-operand tests pass. A second review id
 - 2026-12-13, Codex. Per user direction bump the current version to 8. Reject 7 through the existing version check. Leave the marker and bulk protocols alone. Keep format 2 readable and writable. Use the existing distinction between inline IDs and dictionary IDs, without consuming another bit.
 
 ## Outcomes & Retrospective
+
+LmdbNativeValueOverlayTest#exactArithmeticAndComparisonsUseStoredDigits went from one failure at 214824 to green at 215414. A review then found that a malformed URI record could bypass the literal callback's error handling. LmdbNativeValueOverlayTest#malformedNumericDatatypeMetadataRemainsAnExpressionError reproduced BufferUnderflowException at 215704 and passed at 215738 after covering both records. Cancellation, deadlines and storage I/O remain independent signals. The 215625 rerun of storedNumericTestsReadLexicalBytes passed. The 215457 calendar query checked exact counts 64, 64, 32 and 96 with generic RDF4J and four IR paths, including the actual two workers on each parallel route.
+
+The final matching focused selections so far passed 339 core cases at 215535 and 334 LMDB cases at 215757 with zero failures, errors or skips. The initial LMDB run at 215552 had just the malformed metadata error. Exact mvnf commands, JUnit fragments and logs are in the respective command.txt, evidence.txt and verify.log files in logs/lmdb-typed-fusion-20261213/runs. The copyright check, repository process-resources formatting and git diff --check passed.
+
+NativeSerialReducerCorrectnessTest#weightedPackedIntegersAndDecimalsAvoidLiteralLookup failed at 213742 and passed at 214900. The full class passed 14 cases at 214919, with 3 bounded, 3 malformed-input, 2 parallel DISTINCT and 4 generated kernel cases also green. The eight LmdbNativeZeroFractionDateTimeTest cases passed at 215052. The two-selector calendar comparison and cast follow-up checks include malformed custom dates and zero-offset conversion spelling.
 
 At 214601 the eight selected core classes passed 125 tests including the allocation controls. The previous evaluator JAR reproduced an obsolete expectation of a thrown SUM error, corrected to require unbound SUM and AVG while COUNT succeeds. At 214704 both typed rebinding and validated cast tests passed. A review of dictionary-only arithmetic identified another opportunity to avoid creating a label for exact numbers.
 

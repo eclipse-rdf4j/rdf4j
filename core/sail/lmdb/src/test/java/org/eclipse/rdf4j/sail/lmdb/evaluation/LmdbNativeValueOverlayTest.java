@@ -22,8 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.File;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -36,9 +38,12 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.IsNumeric;
+import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -118,6 +123,8 @@ class LmdbNativeValueOverlayTest {
 					dictionary.warmOverlay();
 				}
 				for (int i = 0; i < ids.length; i++) {
+					// Cold datatype metadata is resolved once. Only the literal callback remains on a repeat.
+					assertEquals(i < valid.size(), probe.accept(numeric, ids[i]));
 					probe.expectByteMatch(numeric, ids[i], i < valid.size(), overlay);
 					probe.expectByteMatch(negated, ids[i], i >= valid.size(), overlay);
 				}
@@ -134,6 +141,71 @@ class LmdbNativeValueOverlayTest {
 			dictionary.injectRecord(ids[0], new byte[] { 1, (byte) 250 }, false);
 			assertFalse(probe.accept(numeric, ids[0]));
 			assertFalse(probe.accept(negated, ids[0]));
+		}
+	}
+
+	@Test
+	void malformedNumericDatatypeMetadataRemainsAnExpressionError() throws Exception {
+		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "metadata"), false);
+				var probe = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
+			long id = dictionary.insert(List.of(VF.createLiteral("7", XSD.INT)))[0];
+			dictionary.injectRecord(dictionary.getId(XSD.INT), new byte[] { 0, (byte) 250 }, false);
+			var numeric = probe.compile(new IsNumeric(Var.of("v")));
+			var negated = probe.compile(new Not(new IsNumeric(Var.of("v"))));
+			assertFalse(probe.accept(numeric, id));
+			assertFalse(probe.accept(negated, id));
+		}
+	}
+
+	@Test
+	void numericHeaderMustAgreeWithTheStoredDatatype() throws Exception {
+		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "datatype"), false);
+				var probe = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
+			long[] ids = dictionary.insert(List.of(VF.createLiteral("7", XSD.INT), VF.createLiteral("7", XSD.DATE)));
+			var numeric = probe.compile(new IsNumeric(Var.of("v")));
+			var record = ByteBuffer.allocate(16);
+			record.put((byte) 1);
+			Varint.writeUnsigned(record, dictionary.getId(XSD.DATE));
+			record.put((byte) 0).put((byte) '7');
+			for (boolean overlay : List.of(false, true)) {
+				dictionary.injectRecord(ids[0], Arrays.copyOf(record.array(), record.position()), overlay);
+				probe.expectFallback(numeric, ids[0], false);
+			}
+		}
+	}
+
+	@Test
+	void exactArithmeticAndComparisonsUseStoredDigits() throws Exception {
+		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "digits"), false);
+				var probe = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
+			long[] ids = dictionary.insert(List.of(VF.createLiteral("  +001.00000000000000000001 ", XSD.DECIMAL),
+					VF.createLiteral("18446744073709551615", XSD.UNSIGNED_LONG),
+					VF.createLiteral("-9223372036854775808", XSD.LONG), VF.createLiteral("0042", XSD.INT),
+					VF.createLiteral("128", XSD.BYTE), VF.createLiteral("-0.", XSD.DECIMAL),
+					VF.createLiteral("1.5e0", XSD.DOUBLE)));
+			var one = new ValueConstant(VF.createLiteral(1));
+			var greater = probe.compile(new Compare(Var.of("v"), one, Compare.CompareOp.GT));
+			var reversed = probe.compile(new Compare(one.clone(), Var.of("v"), Compare.CompareOp.LT));
+			String[] expected = { "2.00000000000000000001", "18446744073709551616", "-9223372036854775807",
+					"43", null, "1" };
+			for (boolean overlay : List.of(false, true)) {
+				if (overlay) {
+					dictionary.warmOverlay();
+				}
+				for (int i = 0; i < expected.length; i++) {
+					var sum = new MathExpr(Var.of("v"), one.clone(), MathExpr.MathOp.PLUS);
+					var equality = new Compare(sum, new ValueConstant(VF.createLiteral(
+							expected[i] == null ? "129" : expected[i], XSD.DECIMAL)), Compare.CompareOp.EQ);
+					var matches = probe.compile(equality);
+					assertEquals(expected[i] != null, probe.accept(matches, ids[i]));
+					probe.expectByteMatch(matches, ids[i], expected[i] != null, overlay);
+					if (expected[i] != null) {
+						probe.expectByteMatch(greater, ids[i], i == 0 || i == 1 || i == 3, overlay);
+						probe.expectByteMatch(reversed, ids[i], i == 0 || i == 1 || i == 3, overlay);
+					}
+				}
+				probe.expectFallback(greater, ids[6], true);
+			}
 		}
 	}
 

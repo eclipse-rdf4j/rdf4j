@@ -906,14 +906,63 @@ final class LmdbNativeValueCodec {
 				|| cachedDecodeExists(id, row.positionMask(slot))) {
 			return Decision.DECLINE;
 		}
-		var reader = NUMERIC_READER.get();
-		if (reader.type != null) {
-			// A cancellation checkpoint or a store callback can enter the same codec recursively.
-			reader = new NumericReader();
+		return readNumeric(id, type, numericReader(), false);
+	}
+
+	/**
+	 * A numeric-only consumer may discard the source spelling. Never put the result into the full decode bank, since a
+	 * later STR, sameTerm, DISTINCT or projection must still see the original spelling.
+	 */
+	LmdbNativeNumericValue storedExactNumber(LmdbNativeSlotReader row, int slot, long id) {
+		if (!ValueIds.isCoreLiteralReference(id)
+				|| !(ValueIds.coreDatatypeOfCoreLiteral(id) instanceof CoreDatatype.XSD type)
+				|| !(type.isIntegerDatatype() || type == CoreDatatype.XSD.DECIMAL)
+				|| valueStore == null || !valueStore.getFormat().usesCoreDatatypeLiteralReferences()
+				|| !(row.termAuthority() instanceof LmdbNativeTermAuthority authority)
+				|| !authority.ownsStoreIds(valueStore) || authority.kind(id) != NativeIdKind.STORE
+				|| row.summaryCell(slot) != null || row.hasDecodedValue(slot, this)
+				|| cachedDecodeExists(id, row.positionMask(slot))) {
+			return null;
 		}
-		reader.type = type;
+		var reader = numericReader();
 		try {
-			return literalDecision(id, reader, reader);
+			return switch (readNumeric(id, type, reader, true)) {
+			case TRUE -> LmdbNativeNumericValue.decimal(reader.exact, type);
+			case ERROR, FALSE -> LmdbNativeNumericValue.ERROR;
+			case DECLINE -> null;
+			};
+		} finally {
+			reader.exact = null;
+		}
+	}
+
+	private static NumericReader numericReader() {
+		var reader = NUMERIC_READER.get();
+		// A cancellation checkpoint or a store callback can enter the same codec recursively.
+		return reader.type == null ? reader : new NumericReader();
+	}
+
+	private Decision readNumeric(long id, CoreDatatype.XSD type, NumericReader reader, boolean parse) {
+		reader.type = type;
+		reader.parse = parse;
+		try {
+			Decision result = valueStore.withData(id, reader, reader);
+			if (result == null) {
+				return Decision.ERROR;
+			}
+			// Validate the reference after releasing the record. The first occurrence of each datatype may
+			// populate the same bounded IRI and namespace memos as the full decoder.
+			if ((result == Decision.TRUE || result == Decision.FALSE)
+					&& !type.getIri().stringValue().equals(datatypeIri(reader.reference))) {
+				return Decision.DECLINE;
+			}
+			return result;
+		} catch (IOException e) {
+			throw new SailException(e);
+		} catch (IllegalStateException | IllegalArgumentException | ArithmeticException | IndexOutOfBoundsException
+				| BufferUnderflowException malformed) {
+			// Both the literal header and its datatype records follow the decoder's malformed-record rules.
+			return Decision.ERROR;
 		} finally {
 			reader.type = null;
 		}
@@ -930,6 +979,10 @@ final class LmdbNativeValueCodec {
 			Function<ValueStoreRecordVisitor.Record, Decision>, CharSequence {
 		private static final int CHUNK = LmdbNativeStringMatcher.CHUNK_BYTES;
 		private CoreDatatype.XSD type;
+		private boolean parse;
+		private long reference;
+		private BigDecimal exact;
+		private char[] digits;
 		private ValueStoreRecordVisitor.Record record;
 		private long address;
 		private int length;
@@ -966,7 +1019,8 @@ final class LmdbNativeValueCodec {
 			return validate(size);
 		}
 
-		private static boolean typedLiteral(long reference, int direction, int languageLength) {
+		private boolean typedLiteral(long reference, int direction, int languageLength) {
+			this.reference = reference;
 			return reference > 0 && ValueIds.getIdType(reference) == ValueIds.T_URI && direction == 0
 					&& languageLength == 0;
 		}
@@ -975,7 +1029,31 @@ final class LmdbNativeValueCodec {
 			length = size;
 			base = -1;
 			try {
-				return QueryEvaluationUtility.isValidNumericLexical(this, type) ? Decision.TRUE : Decision.FALSE;
+				if (parse && size > CHUNK) {
+					return Decision.DECLINE;
+				}
+				if (!QueryEvaluationUtility.isValidNumericLexical(this, type)) {
+					return Decision.FALSE;
+				}
+				if (parse) {
+					if (digits == null) {
+						digits = new char[CHUNK];
+					}
+					// Validation guarantees that only the outer XML whitespace needs stripping.
+					int start = 0;
+					int end = size;
+					while (charAt(start) <= ' ') {
+						start++;
+					}
+					while (charAt(end - 1) <= ' ') {
+						end--;
+					}
+					for (int i = start; i < end; i++) {
+						digits[i] = charAt(i);
+					}
+					exact = new BigDecimal(digits, start, end - start);
+				}
+				return Decision.TRUE;
 			} finally {
 				record = null;
 				address = 0;

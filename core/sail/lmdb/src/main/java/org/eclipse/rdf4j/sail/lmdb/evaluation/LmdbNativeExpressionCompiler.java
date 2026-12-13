@@ -636,17 +636,27 @@ public final class LmdbNativeExpressionCompiler {
 				constantOnLeft ? compare.getLeftArg() : compare.getRightArg());
 		if (constant instanceof Literal literal && codec != null && source != null) {
 			StoredMetadata metadataSlot = storedMetadata(constantOnLeft ? compare.getRightArg() : compare.getLeftArg());
-			if (metadataSlot != null && metadataSlot.inlineLiterals()) {
-				var packed = LmdbNativeInlineComparison.prepare(LmdbNativeValueCodec.fromValue(literal), op,
-						constantOnLeft, !metadataSlot.store().getFormat().isLegacy());
-				if (packed != null) {
+			if (metadataSlot != null) {
+				var operand = LmdbNativeValueCodec.fromValue(literal);
+				var packed = metadataSlot.inlineLiterals() ? LmdbNativeInlineComparison.prepare(operand, op,
+						constantOnLeft, !metadataSlot.store().getFormat().isLegacy()) : null;
+				var exact = operand.decimalValue();
+				if (packed != null || exact != null) {
+					var operator = constantOnLeft ? LmdbNativeInlineComparison.reverse(op) : op;
 					return truth(mask, row -> {
-						long id = row.id(metadataSlot.slot());
-						if (LmdbNativeValueCodec.ownsInlineId(row, id, metadataSlot.store())
-								&& !row.hasDecodedValue(metadataSlot.slot(), codec)) {
+						int slot = metadataSlot.slot();
+						long id = row.id(slot);
+						if (packed != null && LmdbNativeValueCodec.ownsInlineId(row, id, metadataSlot.store())
+								&& !row.hasDecodedValue(slot, codec)) {
 							Boolean match = packed.test(id);
 							if (match != null) {
 								return match ? TRUE : FALSE;
+							}
+						} else if (exact != null && ValueIds.isCoreLiteralReference(id)) {
+							var candidate = codec.storedExactNumber(row, slot, id);
+							if (candidate != null && !candidate.error) {
+								int order = candidate.decimal.compareTo(exact);
+								return LmdbNativeExpressionOps.compareOrdering(order, operator) ? TRUE : FALSE;
 							}
 						}
 						return fallback.eval(row);

@@ -599,6 +599,25 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	}
 
 	@Test
+	void packedCalendarCastsAndFineThresholdsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "calendarCasts", List.of(
+					vf.createLiteral("2024-02-29T23:59:59.999Z", XSD.DATETIME),
+					vf.createLiteral("2024-03-01T00:00:00.00Z", XSD.DATETIME),
+					vf.createLiteral("2024-03-01T00:00:00.001Z", XSD.DATETIME),
+					vf.createLiteral("2024-03-01T01:00:00.0000002+01:00", XSD.DATETIME)));
+			assertDatatypeCounts(connection, "packed calendar comparisons and casts", """
+					SELECT (SUM(xsd:integer(?v < "2024-03-01T00:00:00.0000001Z"^^xsd:dateTime)) AS ?before)
+					       (SUM(xsd:integer("2024-03-01T00:00:00.0000001Z"^^xsd:dateTime < ?v)) AS ?after)
+					       (SUM(xsd:integer(DAY(xsd:date(?v)) = 29)) AS ?leap)
+					       (SUM(xsd:integer(TZ(xsd:date(?v)) = "-00:00")) AS ?converted)
+					WHERE { ?s ex:calendarCasts ?v }
+					""", List.of("before", "after", "leap", "converted"), 64, 64, 32, 96);
+		}
+	}
+
+	@Test
 	void secondsKeepExactFractionalPrecisionAcrossEveryKernelRoute() {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();

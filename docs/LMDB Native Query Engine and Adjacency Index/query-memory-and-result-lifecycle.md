@@ -46,9 +46,13 @@ A composed predicate with repeated pure inputs has a fixed number of temporary s
 
 The existing bounded decode cache can hold either an exact inline number or a complete decoded term in a position slot. Parallel readers publish the ID and value together as one immutable entry. A later lexical consumer can reconstruct the canonical inline spelling and replace that slot. A collision only requires another decode. A zero-capacity bank still permits direct evaluation without retaining the result.
 
+A numeric dictionary callback borrows the raw address or the compressed record only for its synchronous call. The per-thread reader can retain a 4 KiB overlay buffer and a 4,096-character buffer for exact decimal parsing. Both are allocated on demand. Validity tests scan longer labels in chunks. Arithmetic on longer labels uses ordinary decoding. Nested reads use an independent reader. The callback clears the borrowed address and record on every exit. Numeric-only results never replace the original lexical term in the cache.
+
 ### Aggregate values
 
 The shared IR hooks store a fitting integer or scaled decimal subtotal in the same group slot that tracks the retained size of a promoted literal. A state byte identifies the representation, decimal scale and any type error. Only averages need a separate count array. The hooks reserve replacement capacity before growth and charge promoted values through the existing numeric memory account. Worker binding supplies the store and any Boolean-to-integer IDs so a reusable kernel retains neither.
+
+The in-memory group reducer reuses the counter slot of each eligible SUM or AVG for its coefficient and the subtotal slot for its scale. Memory accounting inspects retained values without formatting a subtotal. Promoted or spilled values keep their existing accounting.
 
 String extrema use the existing decoded-value cache for incumbents and replacements. There is no additional table of winning labels. The raw comparison borrows the current record. A compressed label of up to 64 KiB can borrow the decoder's thread-local byte array. The array is detached during the comparison so nested reads cannot overwrite it. The reader restores the array and clears references to the query on exit. Larger compressed labels follow ordinary decoding.
 

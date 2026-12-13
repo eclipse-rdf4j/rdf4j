@@ -47,6 +47,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Abs;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Round;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -664,10 +665,14 @@ final class LmdbNativeScalarExpressionCompiler {
 		if (expr instanceof Var var && codec != null && source != null) {
 			int slot = slots.slot(var.getName());
 			ValueStore store = slot == NO_SLOT ? null : codec.storeForSource(source);
-			if (store != null && codec.inlinesLiterals()) {
+			if (store != null) {
+				boolean inline = codec.inlinesLiterals();
 				return numeric(value.requiredMask, row -> {
-					LmdbNativeNumericValue inline = inlineNumber(row, slot, store);
-					return inline != null ? inline : LmdbNativeNumericValue.from(value.evaluator.eval(row));
+					long id = row.id(slot);
+					LmdbNativeNumericValue number = inline && ValueIds.isInlined(id)
+							? inlineNumber(row, slot, store)
+							: codec.storedExactNumber(row, slot, id);
+					return number != null ? number : LmdbNativeNumericValue.from(value.evaluator.eval(row));
 				});
 			}
 		}

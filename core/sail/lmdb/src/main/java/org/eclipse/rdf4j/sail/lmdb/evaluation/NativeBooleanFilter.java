@@ -1687,6 +1687,17 @@ final class CachedCompareFilter implements NativeBooleanFilter {
 			}
 		}
 		if (codec != null && constantDecoded != null && !constantDecoded.error()) {
+			if (constantDecoded.decimalValue() != null && idKind == NativeIdKind.STORE
+					&& ValueIds.isCoreLiteralReference(id)) {
+				// In a column batch the candidate ID lives in the column, not the scratch row.
+				var candidate = codec.storedExactNumber(row, slot, id);
+				if (candidate != null && !candidate.error) {
+					int order = candidate.decimal.compareTo(constantDecoded.decimalValue());
+					boolean result = LmdbNativeExpressionOps.compareOrdering(constantOnLeft ? -order : order, op);
+					memo.memoPut(id, result);
+					return result;
+				}
+			}
 			LmdbNativeValueCodec.DecodedValue value = idKind == NativeIdKind.STORE
 					? codec.decode(id, row.positionMask(slot))
 					: decodeAuthoritative(authority, id);
