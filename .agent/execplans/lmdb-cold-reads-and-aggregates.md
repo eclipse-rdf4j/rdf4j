@@ -1,0 +1,242 @@
+# Reduce first-scan dictionary I/O and repeated work in LMDB queries
+
+Maintain this ExecPlan under `.agent/PLANS.md` and the identical `PLANS.md`. Start at RDF4J revision `d8ad8d2e1fe34d181121ce3167ca128205abae7e`. Its executable sources are those of `a3f4aa5492`. This revision of the plan covers investigation and design. Implementation is a subsequent task. Keep Progress, Surprises & Discoveries, Decision Log and Outcomes & Retrospective current at every stopping point.
+
+## Purpose / Big Picture
+
+A first search through millions of stored labels should spend less time waiting for the dictionary. Counting matches, computing the smallest name, and downloading ten million rows should then require less conversion and copying. Users must receive the same RDF terms, duplicates, errors, graph visibility and response order. Verify the work eliminated as well as elapsed time.
+
+Use the existing LMDB read and query paths. Preserve indexes, file formats, import, commit, recovery, snapshot rules, public SPARQL behavior and default settings. Do not add a persistent projection, search index, cross-query cache, table sized to distinct values, startup warm-up or dependency. Use bounded scratch charged to the existing query budget. The large files used to understand access order are offline diagnostics only.
+
+## Progress
+
+- [x] (2026-12-13 16:17Z) Trace dictionary ordering and reader ownership.
+- [x] (2026-12-13 16:18Z) Compare existing page residency evidence.
+- [x] (2026-12-13 16:21Z) Record lookup order and required pages.
+- [x] (2026-12-13 16:23Z) Replay bounded sorting and read-ahead alternatives.
+- [ ] [in_progress] Isolate range imbalance and key interleaving.
+- [ ] Review scope and select implementation gates.
+- [ ] M1 Prove bounded dictionary access improvements.
+- [ ] M2 Avoid per-row integer term resolution.
+- [ ] M3 Compare string extrema without full decoding.
+- [ ] M4 Separate projection from JSON encoding costs.
+- [ ] M5 Verify composition and repeat comparisons.
+
+## Surprises & Discoveries
+
+Q68 already consumes object roots in key ranges. The key merge in `LmdbDirectNativeAdjacency.advanceKeyEnumeration` uses unsigned ID order. `ValueStore.id2data` prepends a common marker and uses the order-preserving unsigned encoding in `Varint.writeUnsigned`. The dictionary's search order therefore agrees with the object ID order inside an ascending range. A worker can receive a new range, and other queries can visit the same objects in subject order. File offsets may jump or reverse even when IDs increase. The ID includes type bits, and core literal references include six datatype bits. Subtracting two IDs cannot identify a file page or prove how many dictionary records intervene.
+
+On the archived replay through Q83, Q68 made 375,224 additional 16 KiB dictionary pages resident. Of these, 85.31% were in contiguous ranges of at least 16 pages, against 55.03% for Q58. The corresponding Q77 delta was only 15 pages. These are differences in operating system residency before and after a request. They include speculative reads and exclude previously resident hits, so they cannot show lookup order or the minimum I/O required.
+
+The dictionary already has a retained exact-seek cursor, rotating transactions and adaptive physical read-ahead. Projection has a separate snapshot reader and an existing per-result cache. The numeric reducer already has an exact partial-state bridge. The JSON server deliberately keeps identifier-only responses serial in automatic mode. Reuse these boundaries.
+
+The captured 15-worker query returned 521,800. It read 12,935,230 distinct tagged literal IDs from native storage. Every worker requested strictly increasing IDs. Sorting batches of 64, 256, 1,024 or 4,096 by unsigned key made zero changes. Sorting the interleaved timeline of all workers gives a misleading impression of random access. Inside workers, 405,901 of 442,729 changes of page went forward one page. Only 554 went backwards. No worker revisited a page after leaving it. Addresses within the same page often decrease as entries are packed. This does not imply a disk seek.
+
+The payloads totalled 1,126,793,913 bytes spread over 442,688 pages containing 7,253,000,192 bytes. All the requested records fit within their individual pages. None of those pages were resident before this direct scan. The scan also made 87,403 additional pages resident. Read-ahead, tree navigation and other reads can contribute. At 16 KiB per page even an ideal demand-only read would need to bring in about 18.1 GB/s to finish this fully cold workload in 400 ms. This arithmetic describes the demand of this mapping, excluding other work. Hardware bandwidth remains unmeasured.
+
+The first worker served 215,584 lookups on 158,292 pages. That is 1.67% of all lookups and 35.76% of all distinct payload pages. It averaged 1.36 lookups per page versus 44.72 for the other workers. In the instrumented run its final lookup came 5.50 s after the first, while the other fourteen finished their lookups within 2.10 s. Tracing adds overhead. In the separate archived suite-order replay, 79,164 of this worker's pages intersected the Q68 newly resident page set, compared with 247,540 of the other distinct pages. This weaker imbalance is why the suite-order trial is important. No result should assume a particular range, worker number or DBLP layout.
+
+## Decision Log
+
+2026-12-13, Codex. Rule out sorting the already ordered Q68 input and adding a global page map. Compare smaller, still contiguous units of work against the original queue. An idle worker can claim the next unit but cannot split an already running unit. This can leave one sparse interval on the critical path despite equal input counts.
+
+2026-12-13, Codex. Keep adaptive advice during range comparisons. In 15 independent cold file replays with equal checksums, the median of three was 6.167 s for the original page streams without explicit hints, 6.339 s for sorting 256 pages per worker without hints, 5.852 s with four-page hints and 5.206 s with adaptive hints. The latter raised median reads from 7.951 to 8.612 GB. An idealized globally ordered and evenly distributed traversal took 3.467 s. It knew the page set in advance and changed both order and distribution. This diagnostic reference requires knowledge the engine lacks. The replay approximates hints without native cursor lease resets and excludes the Java query.
+
+2026-12-13, Codex. Investigate physical access before changing the matcher or sorting inputs. The same interpreted Q68 kernel took 4.282 s with ordinary access versus 0.992 s after 3.389 s of page preparation. Count preparation and CPU costs in any comparison. A 400 ms warm response gives context. The cold target remains unproven.
+
+2026-12-13, Codex. Keep the computed-term cache and its scope checks. A diagnostic cache-off run shifted contention from scope validation to direct lookup and raised sampled median allocation from 4.11 to 5.60 GB per compiled Q77. Optimize the conversion that requests the lookup.
+
+2026-12-13, Codex. Keep the milestones independent. A negative result for sorting or read-ahead should close that experiment while leaving the aggregate and export work independently verifiable. Do not change strategy prices to compensate for time spent fetching cold data.
+
+## Outcomes & Retrospective
+
+The preceding suite verification ran the current executable once in 68.857 s. It verified all 105 responses and kept the four plans, prices and adjacency routes. In suite order Q68 took 4.057 s with 6.229 GB of process reads, Q77 2.685 s, Q58 3.303 s and Q83 6.930 s. Four interleaved warm requests per query gave medians of 0.454, 2.743, 4.200 and 6.904 s respectively. The older single run has no matching per-request counters. Treat these as historical observations. None of these measurements establishes a new implementation gain.
+
+## Context and Orientation
+
+All paths and shell commands start in the repository root. Expand these prefixes when a filename below has no directory. Production files beginning with LmdbNative, Native, or Kernel are under `ev` unless explicitly qualified. Other storage files are under `lm`. Tests use `tests` or `et` in the corresponding package.
+
+    lm=core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb
+    ev="$lm/evaluation"
+    tests=core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb
+    et="$tests/evaluation"
+    server=tools/server-spring/src/main/java/org/eclipse/rdf4j/http/server/repository
+    st=tools/server-spring/src/test/java/org/eclipse/rdf4j/http/server/repository
+    json=core/queryresultio/sparqljson/src/main/java/org/eclipse/rdf4j/query/resultio/sparqljson
+
+LMDB maps a file into the process. A cold lookup may need to bring one or more file pages into RAM. The operating system can also fetch neighboring pages. A record offset in this plan is relative to the start of the mapped file, never a disk sector. A logical dictionary key, an address in one mapping and a page in the filesystem are three different things. A direct adjacency scan groups statements sharing an endpoint into runs. Their lengths are multiplicities. A predicate can be evaluated once per eligible object run and its contribution weighted by the visible statement count.
+
+The native evaluator translates queries to an intermediate representation (IR), a set of operations that can be interpreted or compiled to Java using Janino. `LmdbNativeKernelLowering.java` builds it, `LmdbNativeKernelBindings.java` binds its inputs, `LmdbNativeKernelInterpreter.java` and `LmdbNativeKernelEmitter.java` execute or emit those operations, and `LmdbNativeKernelHooks.java` supplies shared evaluation logic. `LmdbNativeKernelPartitions.java` splits work into ranges. `LmdbNativeParallelKernelAggregate.java` combines partial aggregates. A compiled serial execution does not prove a compiled worker ran. Test each route explicitly.
+
+`ValueStore.withData` checks the compressed in-memory overlay before using the native reader. The overlay is optional and was disabled for the DBLP measurements. `WorkerDictionaryReader.read` validates ownership and holds a read barrier while a single callback borrows the data. Its native transaction rotates after 1,024 payload lookups and can yield earlier. `readNative` uses MDB_SET for an exact key, and can consult MDB_LAST for a conservative same-mapping bound. `DictionaryReadAhead.java` issues optional operating system hints after consecutive physical pages, initially four pages, growing to 256 KiB and replenishing partway through. A gap, reverse seek or new lease resets the prediction. No page hint supplies an RDF answer.
+
+## Plan of Work
+
+### M0. Determine which access order is actually available
+
+For a fresh copy of the 613,629,327-statement DBLP snapshot, first establish the route and count for the query below. Keep any instrumentation in a separate scratch directory and never use its elapsed time as a production measurement.
+
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    SELECT (COUNT(*) AS ?count) WHERE {
+      ?s rdfs:label ?o FILTER CONTAINS(?o, "com")
+    }
+
+The integer result must be 521800. In the established incoming plan there are 12,944,960 object roots and 12,935,230 raw record reads. Reconcile inline values, cache hits and unrelated reads separately. Collect the sequence of full IDs, sizes and file-relative offsets on each worker for successful payload callbacks. Never write term contents, native pointers or a shared per-record log. Keep observations separate from query state. Include the smaller string-extremum workload when possible.
+
+Compare unchanged order, sorting by unsigned key in bounded batches and sorting by already known page number. The last case has information the live engine lacks. It measures headroom only. Count page crossings, revisits, distinct pages covering the records, jumps and the lengths of forward runs. Include records spanning pages. Compare demanded pages against new residency and measured process reads. Distinguish tree navigation, metadata, overflow and speculative reads where observable. Do not assign every unexplained byte to the hint.
+
+For a separate file experiment, replay the same ordered page touches on independent file clones. Verify the page set and a checksum, record initial residency, include any scheduling and sorting overhead and repeat with rotated order. Report page size, threads, process reads and wall time. The replay excludes tree searches, native binding work and text evaluation. Use it to choose which experiments deserve a real query trial.
+
+### M1. Reduce the longest dictionary-bound work unit
+
+Use `LmdbNativeParallelKernelAggregate` where the ordinary aggregate builds its queue with `LmdbNativeKernelPartitions.ranges`. Start with the actual incoming object scan and a pure dictionary-consuming reduction. Keep ascending, contiguous, half-open windows of the existing root ordinals or adjacency pages. The range allocator already gives each worker one window and lets it poll for more. Make the most expensive indivisible window smaller where that improves the end-to-end query. No worker should have to materialize or sort an array of all object IDs. Respect the current page continuation contract. Aggregate every visible statement exactly once even if the physical encoding continues a run on a second page.
+
+Make eligibility explicit. `LmdbNativeKernelBindings.mayReadDictionary()` is a useful negative filter. Its positive answer includes arbitrary hooks, so require independent proof from the bound expression and the root dependency mask that there is repeatable lexical work. Start with the mergeable count family and include any predicate with the same proof. Avoid tests against a predicate name, ID distribution, file offset, query string or benchmark size.
+
+Compare the existing four windows per worker with splitting each baseline window into at most one subwindow per admitted worker. This gives all workers a chance to participate in a single expensive window without assuming where it is. Cap the split by whole partition units and by work sufficient to amortize measured binding and merge costs. Preserve the old schedule on small workloads. Compare a lazily claimed ordinal counter with a bounded preallocated queue. The former can compute start and length by quotient and remainder, with an immutable total and a bounded claim operation. It avoids retaining a descriptor for every subwindow. Reuse worker admission, initial ownership and cancellation. Preserve original ordinal boundaries in telemetry and completion bookkeeping. Promote the simplest design that passes both work and sensitivity checks. The experimental 16 and 64 settings test sensitivity. Neither is established as a general default.
+
+Do not set a larger global `RANGES_PER_WORKER`. It also influences type-matrix scheduling. Inspect `PartitionPlan.planAdjacency`, `PartitionPlan.segments`, `rangeCount`, the initial assignments and subsequent polls, and the worker code that reopens hooks and merges state per segment. Share one decision for both IR kernels. Pass the resulting count to telemetry, memory estimates and any cost estimate that actually depends on work-unit count. Preserve normal worker admission. The queue is built before worker memory is established. Reserve any extra descriptors before allocating them, bound them by workers and the existing query allowance and use checked arithmetic. Keep the shared decision in the aggregate caller instead of changing the default behavior of every ranges caller. Filter and bind evaluators are forked once per worker, but views, hooks, kernel setup, fill, cleanup and partial merging can recur every segment. Measure this cost on dense and warm controls. Keep the previous plan on insufficient evidence or optional budget refusal before any output. Require a dictionary dependency on the partitioned input and a safe reduction. Keep the existing schedule for replicated hash builds, ordered consumers, early termination, unproven effect or merge order, composed tasks, other partition resources and reductions requiring global distinct or group-order state until each has independent evidence. Preserve existing parallel eligibility, including the serial prefix-run guard. Do not change a row-producing join or prefix-run plan as a side effect.
+
+The first new selector is `LmdbNativeKernelPartitionsPageTest#dictionaryWindowsCoverSkewedRangesExactlyOnce`. Feed a synthetic root domain with a sparse high-cost interval first, in the middle and last, along with uniformly dense and tiny controls. Use a test-owned page-cost function. Prove exact, gap-free coverage, existing boundaries for unsupported plans, lower maximum indivisible work for the skewed case, and bounded descriptors with overflow-sized estimates. Exercise root-ordinal and page windows, graphs, overlays with tombstones, repeated labels, a supernode, empty selection and cancellation midway through a stolen window. Test an explicitly denied reservation. Check the actual worker and partition counters with `LmdbNativeIrAggregateParityMatrixTest#dictionaryRangesPreserveWeightedCounts`, using the six-statement fixture below. Force the route only in diagnostic cases. Verify the normal planner and both serial controls separately.
+
+Keep `ValueStore.WorkerDictionaryReader` and `DictionaryReadAhead` unchanged in the scheduling experiment. Do not confuse a batch of input IDs with holding a transaction across pulls. Never expand the 1,024-read lease, carry a borrowed pointer or transaction across a callback, skip pressure checks, coalesce across owners or change the order of externally observable callbacks. If later evidence supports a cursor experiment, measure it independently. A forward cursor advance is usable only when the returned key is verified byte for byte. On a mismatch or exhausted cursor, perform the original exact lookup. Preserve the missing-retained-record retry outside the barrier, errors, cancellation, nested reads, spill and map-growth handling. MDB_LAST moves the cursor, so any successor proof must be reset after that probe and after rotation. Do not infer successor status from IDs.
+
+### M2. Avoid per-row integer term resolution for Boolean inputs
+
+Use Q77 and the suffix variant Q78 as motivating examples. Three interleaved controls on DBLP produced the same integer 72 in 2.369 s for Q77 and 0.497 s for a filtered count at their medians. This isolates the extra conversion and aggregation work collectively. A general rewrite to filtered COUNT would be wrong when a group has only false or error inputs or sibling aggregates also consume those rows.
+
+    SELECT (SUM(xsd:integer(STRSTARTS(?o, "a"))) AS ?count)
+    WHERE { ?s rdfs:label ?o }
+
+First add `LmdbNativeIrAggregateParityMatrixTest#booleanIntegerSumAvoidsComputedTermResolution`. Trace `LmdbNativeAggregateFilterCompiler.applyAggregateExpressionCopies` for private aggregate inputs and `compileExtensionCopies` for BIND, `CopyBinding` in `RowState.java`, `LmdbNativeKernelLowering.buildAggregate` and `LmdbNativeKernelHooks.computeBind`. Extend `LmdbNativeExpressionCompiler.compileInlineId` and `bindInlineId` through one shared helper for the query-pinned built-in xsd:integer applied to a proven Boolean-valued expression. Check arity, `LmdbNativeFunctionLibrary.entry(FunctionCall)` and all family settings at each recognized level. Require a Boolean result. Other values can have an effective Boolean value too. Use the original `NativeScalarPlan` and `compileTruth` semantics, required masks, strict mode, errors, scope and repeatability. Rebind to each worker. Pack the canonical integer literals 0 and 1 once per binding through the owning codec and format. If either lacks an exact inline ID or the expression is unproven, use the existing compiled path. Never change the general guaranteed-inline classification of integer casts. Leave failed extension markers and their conversion to an absent aggregate input intact. Bindings visible anywhere else must remain real RDF terms. Inspect the effect on `sawComputedValueCopy` in `LmdbNativeAggregatePlanner.java`. Removing the need to intern a binding can admit additional prefix-run, adjacency, intersection or type-matrix candidates. Check their independent eligibility and ordinary planner choice. Do not simply clear that flag for other computed values.
+
+A packed ID alone still goes through `AggState.numericLiteral` and `AggState.addNumeric` in `EncounterOrderFallback.java`. Measure these separately from interning. Next add `LmdbNativeIrAggregateParityMatrixTest#weightedBooleanSumsRetainExactIntegerSemantics`. Identify non-distinct SUM inputs with this producer and an unambiguous reaching definition. Use the shared numeric hooks for ordinary and weighted execution. Accumulate exact zero or the positive run weight per valid Boolean input with checked addition. Overflow must promote the existing partial and add the current input once through exact integer arithmetic. Use `numericSumAt`, `numericResult` and `installNumericPartial` for extraction, finalization and parallel merging. Inspect `fragment/PrimitiveSumAccumulator.java` and `numericEscapeBridge` for promotion semantics. That accumulator accepts single ordered IDs and does not itself account for all weighted, memory or reset obligations here. Reuse existing numeric-state capacity, reservation, release and reset logic. Never smuggle a Boolean marker into an RDF ID column. Preserve the original hook path for mixed numerics, AVG, DISTINCT, unknown producers, temporary sources, untrusted callbacks and non-representable casts. Validate the ordinary and weighted call sites in both interpreter and emitter. Any new representation affecting generated code must participate in kernel identity and rebinding.
+
+Count per-row term lookups through a test-owned source wrapper and verify typed results, including lexically noncanonical casts on the fallback path. Cover no input, all false, all errors, error alongside true and false, integer overflow in a synthetic weighted partial, duplicate runs, multiple groups and aggregates, HAVING, exposed BIND, aliases, OPTIONAL, UNION, MINUS, correlated EXISTS and subqueries. Include stores with literal inlining disabled, a variable holding string "0" and a replacement function with the built-in URI. Check skipped branches and prepared recipes across registry changes. Ensure no additional lookup for a successful private cast and no duplicated evaluation of any operand.
+
+### M3. Compare simple string extrema with bounded scratch
+
+Q58 asks for MIN of the objects of `<https://dblp.org/rdf/schema#signatureDblpName>`. Q59 asks for MAX. Previous warm profiles found 842 of 1,022 worker stacks under `decodeKnown` and about 6.88 GB in sampled allocations per request. The observed Q58 timing increase did not consistently reproduce. The codec already caches decoded terms. Count actual misses separately for candidates and incumbents before adding state.
+
+Start with `LmdbNativeIrAggregateParityMatrixTest#stringExtremaAvoidDecodingLosingCandidates`. Instrument a test-owned codec or reader to distinguish requests, winner changes, payload visits and full decodes. Examine `LmdbNativeKernelHooks.replacesWinner`, `compareExtrema`, `LmdbNativeParallelKernelAggregate.mergeWinner` and `LmdbNativeExpressionOps.nativeCompare` in `LmdbNativeSlotResolver.java`. Keep the winning ID authoritative. Reuse an available decoded winner. If measurements justify retaining its text, bound it by bytes per worker and aggregate site with an owner, position and ID check. A miss, group change or oversized term simply uses the ordinary comparison. Avoid a second retained text for every group.
+
+For proven store-owned simple xsd:string inputs only, compare candidate lexical bytes in `LmdbNativeValueCodec.java` to the winner without building a losing RDF term or String. Use the same raw and overlay record boundaries and owner, format and legacy guards as `matchStoredLiteral`. Follow `decodeStoredLiteral` for both operands. An untagged record with no language and datatype reference zero denotes xsd:string. An explicit datatype reference needs an authoritative type proof. A langString or directional string is ineligible even if the bytes are ASCII. A safe first version can compare ASCII against ASCII and decline as soon as the proof fails. Use unsigned bytes. Preserve Java String UTF-16 code-unit order, first difference, equal-prefix length, cancellation, malformed input replacement and the existing tie check on distinct RDF terms. In particular, UTF-8 byte order disagrees with UTF-16 for U+10000 versus U+E000. Keep decoded evaluation for unsupported Unicode, invalid or unknown encodings, numeric and mixed values, language and direction, custom types, inline conflicts or ambiguous owners. Avoid a second dictionary lookup on declined candidates if the current callback can produce the authoritative decoded input. Do not change general ORDER BY or filter comparison. Count both reads and allocations to guard against a second scan hidden by a lower decode count.
+
+Exercise the actual unfiltered simple-string query in addition to the mixed-data control. Test increasing, decreasing, tied, all-equal and alternating winners for MIN and MAX. Include empty strings, embedded NUL, long common prefixes crossing chunks, supplementary characters, combining sequences, malformed data, custom tags, both directions, projection of the original term, identity-sensitive ties and missing bindings. Cover parallel merges with incompatible terms and verify the existing encounter-order fallback. A descending input making every candidate the MIN winner is an important control.
+
+### M4. Separate projection work from JSON encoding
+
+Q83 is `SELECT ?s ?o WHERE { ?s a ?o } LIMIT 10000000`. Q82 uses one million. On the recorded Q83 run the body was 1,466,179,364 bytes. Two warm downloads with zero page-ins differed by 1.51 s despite similar server CPU. Wall time includes output backpressure and scheduling. Keep measuring through the last byte.
+
+Before edits, compare automatic mode with separate JVMs using the existing `-Dorg.eclipse.rdf4j.server.json.workers=0`, `=2` and `=4` controls. Use identical clients and response sinks, mixed literal, identifier-only and small controls, and a deliberately slow consumer. Check actual worker submissions, CPU headroom, per-request CPU and time to first byte. The automatic gate in `$server/ParallelJsonTupleResult.java` requires sampled literal rows. The suite's identifier-only response is intentionally serial. Keep `ParallelJsonTupleResponseTest#keepsLargeIdentifierOnlyResponsesSerialByDefault` intact. If parallel encoding alone helps on a verified deployment, document its existing explicit control separately. A default change would need independent evidence across concurrent requests.
+
+Use `LmdbNativeLazyProjectedResultTest#orderedProjectionReusesBoundedDictionaryWork` to isolate projection. `ValueStore.Utf8Projection.capture` already shares a reader across captured rows, a result-local 1,024-slot cache and a 1 MiB budget. `NativeProjectedBindingSet.captureUtf8` detaches complete rows. Q83 selected batch execution. `NativeRowsIteration.bufferedRowsSource` in `FilteringIteration.java` can expose rows already in that batch. The HTTP handler advances one solution at a time. Check `LmdbStoreConnection.bufferObservedScan` and count the actual rows captured per snapshot callback, repeated object IDs, cache misses, adjacent misses for the same column, namespace changes, and cursor setup and teardown costs. Separate cache-hit array clones and namespace plus local-name copying from time in native lookups. A retained cursor still performs one exact lookup per miss. If multirow captures and neighboring misses justify setup, test one scoped exact-seek cursor for the monotone column inside the existing snapshot callback. Keep namespace resolution independent so it cannot displace that cursor. Skip sorting on ordered input. Preserve source identity, lexical spelling, owner changes, partial capture, byte exhaustion and fallback at the first declined row. For unordered requests only evaluate a bounded permutation of already captured IDs if a trace shows revisits and there is a safe way to restore row order without extra I/O for declined rows. Otherwise leave ordinary evaluation alone.
+
+Use `$st/ParallelJsonTupleResponseTest.java` to verify first-batch publication, order, blocked output, cancellation, exception cleanup and resumed serial writing. If profiling instead isolates serialization as the issue, address copying inside `$json/AbstractSPARQLJSONWriter.java` or `$json/CompactJsonBatch.java` independently, using identical bytes, escaping, typed results and detached lifetime tests. Do not change projection and the writer in the same experiment. Retain the old path if neither improvement is demonstrated.
+
+### M5. Verify composition and repeat measurements
+
+Keep these queries in the parity matrix in `$et/LmdbNativeIrAggregateParityMatrixTest.java`. Exercise its GENERIC, GENERATED_SERIAL, INTERPRETED_SERIAL, GENERATED_PARALLEL and INTERPRETED_PARALLEL modes. Use the strategy names `irAggregate`, `irAggregateInterpreted`, `irAggregateParallel` and `irAggregateParallelInterpreted` only where the existing shape supports them. Assert actual dispatch and worker counters. Code generation requested while compilation is pending can execute the interpreter. Exercise synchronous compilation and automatic fallback separately. Test the native non-IR path, ordinary unforced choice and generic reference too. Do not broaden planner eligibility to make a forced check pass.
+
+Use fresh repositories with spoc,posc,ospc, direct adjacency off and on in PREFER mode, and covered and uncovered compressed overlays. Follow the matrix setup and `LmdbPairedReadViewAdmissionTest.seedDictionary`, including readiness and overlay proofs. Verify saved prepared queries with a changed binding, graph partitions, projections reusing the computed binding, error under negation and optional evaluation, shared expressions, cancellation, memory refusal and a concurrent commit. Keep callback count, term identity, multiplicity and ordering assertions independent of timing.
+
+Recheck Q68, Q69, Q70, Q77, Q78, Q58, Q59, Q82 and Q83. Include pure counts, selective probes, skewed grouping, Q39, Q45, Q47 and Q104 as controls for unrelated strategy changes. Replay the full ordered 105-query suite on the verified new binary only for final integration, separately from diagnostic calls. Compare complete outputs against archived responses and report meaningful regressions, any changed routes, and all limitations. Update `docs/LMDB Native Query Engine and Adjacency Index/query-expression-semantics.md` and `docs/LMDB Native Query Engine and Adjacency Index/query-memory-and-result-lifecycle.md` where behavior, memory or ownership constraints changed. Review the resulting source and scoped diff before publishing.
+
+## Concrete Steps
+
+These steps describe future implementation. Use JDK 25 or newer, Python 3, Maven and the repository-local dependency cache. Preserve untracked work, previous build logs, reports and initial evidence in separate dated paths before the first clean. The reference diagnostics used Java 27.0.1, a 32 GiB heap, 15 workers and a 16 KiB operating-system page. Use the same settings for comparisons. Begin with the normal quick install, with at least 60 seconds allowed.
+
+    git status --short --untracked-files=no
+    git diff --stat
+    git rev-parse HEAD
+    java -version
+    set -o pipefail
+    mvn -B -ntp -Dmaven.compiler.showWarnings=false -T 1C -o -Dmaven.repo.local=.m2_repo -Pquick clean install 2>&1 \
+      | tee maven-build.log \
+      | awk '/\[WARNING\]/ {next} /\[ERROR\]/ {print; next} /Reactor Summary/ {summary=1} summary {print}'
+
+Expect BUILD SUCCESS. If missing dependencies are the cause, retry once online without `-o`, then return offline. Otherwise retry without `-T 1C` and diagnose the first failure. Before a behavior change, add and run the smallest method named for that step and capture its intended failing assertion. A compiler error, route refusal or skipped proof is insufficient. For strictly behavior-preserving work, establish the original executed path first and add a work assertion that distinguishes the two implementations. Each selector below is one invocation, with one running at a time. Method names introduced in the milestones are proposed methods. Run only the relevant selections at each stage. Repeat the exact failing selector immediately after its edit.
+
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbPairedReadViewAdmissionTest#dictionaryScanKeepsExactKeysAcrossSeeksAndLeaseRotation' --retain-logs
+    python3 scripts/agent-evidence.py --command "python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbPairedReadViewAdmissionTest#dictionaryScanKeepsExactKeysAcrossSeeksAndLeaseRotation' --retain-logs" core/sail/lmdb/target/surefire-reports > initial-evidence.txt
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbNativeKernelPartitionsPageTest#dictionaryWindowsCoverSkewedRangesExactlyOnce' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbNativeIrAggregateParityMatrixTest#dictionaryRangesPreserveWeightedCounts' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbNativeIrAggregateParityMatrixTest#booleanIntegerSumAvoidsComputedTermResolution' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbNativeIrAggregateParityMatrixTest#weightedBooleanSumsRetainExactIntegerSemantics' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbNativeIrAggregateParityMatrixTest#stringExtremaAvoidDecodingLosingCandidates' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbNativeLazyProjectedResultTest#orderedProjectionReusesBoundedDictionaryWork' --retain-logs
+
+Save the report text and selector immediately after each run in a dated evidence directory. Use the relevant module's `target/surefire-reports` and the full log printed by the runner in `logs/mvnf`. Run these focused regressions as the corresponding changes land. Never pass `-am` or `-q` for tests.
+
+    python3 .codex/skills/mvnf/scripts/mvnf.py DictionaryReadAheadTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbPairedReadViewAdmissionTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeKernelPartitionSafetyTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeKernelPartitionsPageTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeParallelKernelAggregateMemoryTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeParallelKernelAggregateSubmissionDrainTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeIrAggregateParityMatrixTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeIrAggregateParallelTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeParallelAggregateTermIdentityTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeScalarPlanTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeFilterFusionTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeValueOverlayTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeLazyProjectedResultTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py ParallelJsonTupleResponseTest --retain-logs
+
+Use the project's copyright and import rules for any edited Java. Format before the final affected selectors. Check that the diff is limited to intended files.
+
+    (cd scripts && ./checkCopyrightPresent.sh)
+    mvn -o -Dmaven.repo.local=.m2_repo -q -T 2C process-resources
+    git diff --check
+    git diff --stat
+    git status --short
+
+## Validation and Acceptance
+
+Load the following six rows in one transaction in a new temporary repository. The object repetitions must survive projection and contribute their full weight. Add named graph and adversarial data in separate cases. Keep this tiny fixture for exact answers. Force worker execution on a larger, otherwise identical fixture with fresh subjects and a known repeat factor when the planner legitimately declines a tiny input. Include both a large mostly unique population and a few very heavy repeated values.
+
+    <urn:s1> <urn:category> "Renewable ENERGY companies" .
+    <urn:s2> <urn:category> "Renewable ENERGY companies" .
+    <urn:s3> <urn:category> "Renewable ENERGY companies" .
+    <urn:s4> <urn:category> "Energy services" .
+    <urn:s5> <urn:category> "Transport services"@en .
+    <urn:s6> <urn:category> "Transport services"@en .
+
+Run the following queries with the usual xsd prefix bound to `http://www.w3.org/2001/XMLSchema#`. Expect COUNT 4 and integer SUM 3. The plain-string MIN and MAX are "Energy services" and "Renewable ENERGY companies". Project the six original rows separately. An all-false group still produces a SUM of integer zero. Check all-error groups against the generic engine including absent bindings.
+
+    SELECT (COUNT(*) AS ?n) WHERE {
+      ?s <urn:category> ?o FILTER(CONTAINS(LCASE(?o), "energy"))
+    }
+    SELECT (SUM(xsd:integer(STRSTARTS(?o, "R"))) AS ?n) WHERE {
+      ?s <urn:category> ?o
+    }
+    SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) WHERE {
+      ?s <urn:category> ?o FILTER(DATATYPE(?o) = xsd:string)
+    }
+
+For performance, split three experiments. First use a separate, never-scanned filesystem clone per direct cold trial with the same ready adjacency. Exclude clone, build, repository setup and query preparation. Include evaluation through complete consumption and close. Record the actual route, count, payloads, page-ins, process reads, CPU, elapsed time and per-worker completion distribution. Repeat immediately in the same process to test warm execution. Then use a fresh clone and the original HTTP suite order through Q68 to capture the effect of previous queries. Finally use a separate complete suite with the original file-backed download client. Report the median and range over at least three interleaved repeats for decisive comparisons, warming and compilation state separately. Never subtract the time of prefetch or move I/O into setup. Avoid concurrent large I/O, global cache flushing or running an old binary.
+
+On the measurement machine obtain the original workload and client path from `logs/sparqloscope-dblp-adaptive-20261213/benchmark-command.txt`. If using another machine, supply an equivalent saved QLever benchmark client, DBLP TSV and identical repository snapshot before comparing times. Rebuild the new server or replace only the LMDB dependency in a scratch server for LMDB-only changes. Check the loaded module digest. Server or JSON changes require rebuilding and checking those modules too. Wait for 613,629,327 statements and publication of 6,025,479,664 adjacency bytes on this fixture. Run in a fresh output directory with absolute paths and the isolated server port in the environment.
+
+    PYTHONHASHSEED=0 "$CLIENT" benchmark-queries --queries-tsv "$QUERIES" --result-file dblp.rdf4j \
+      --sparql-endpoint "http://127.0.0.1:$PORT/rdf4j-server/repositories/dblp?timeout=180" \
+      --timeout 180s --accept application/sparql-results+json --download-or-count download \
+      --system native --show-prefixes --log-level DEBUG
+
+Compare original term labels, datatype, language, direction and unbound slots. Compare multisets when order is unspecified and ordered sequences where specified. Separately check byte hashes for the same deterministic export order. Verify any different SAMPLE result belongs to the same group. Do not treat equal row counts as equivalent bindings. Do not put timing thresholds in CI. Require fewer measured work units in the target case, correct fallback in the adjacent control and repeatable end-to-end benefit after all extra work. Investigate any consistent regression in the controls before keeping an optimization.
+
+## Idempotence and Recovery
+
+Use isolated temporary stores, snapshot clones and unique measurement directories. Confirm initial page residency before calling a run cold. Stop only the processes started for the trial. Leave unrelated evidence intact. On cancellation, interruption, map growth, pressure, a changed snapshot or a denied memory reservation, preserve the engine's existing semantics and release all workers, cursors, permits and reservations. A storage error must propagate. A speculative optimization may decline only before observable output or at the existing exact continuation point. Never replay emitted rows or partial aggregates. Restore global test properties in finally blocks. Existing stores require no migration or destructive reset.
+
+## Artifacts and Notes
+
+The traced run used a scratch copy of ValueStore with private buffered per-worker callbacks and a verified unmodified candidate JAR for the remaining engine. The experiment varied the existing aggregate range constant in separately compiled scratch copies. No production source, default or persisted data changed.
+
+The previous review lives in `.agent/execplans/lmdb-packed-query-work.md`. Local data for it is under `logs/lmdb-regressions-20261213`. The new offline diagnostics are under `logs/lmdb-cold-order-20261213`. Store new source identities, trial order, raw counters, route confirmations, checksums, report extracts and query text in a new dated directory. Keep traces and production data out of Git. This document includes the observations needed to continue without the large local traces.
+
+## Interfaces and Dependencies
+
+Prefer private or package-private helpers in the existing owners. A range decision should take the proven root kind, query demand, unit count, admitted workers and available memory and return a bounded count for the existing allocator. A declined decision retains the previous count. A Boolean cast helper should return a bound `LmdbNativeCompiledInlineId` or decline at compile time. An extrema helper should distinguish less, equal, greater and decline. Never encode an error as equality. A projection helper must use the existing completed-prefix count. Keep generated hook contracts and query-specific bound state separate. Use existing JDK, LMDB, RDF4J and test dependencies only.
+
+Revision 2026-12-13, Codex. Created a staged implementation plan following the read-only investigation. Measurements and future implementation gates are separate.
