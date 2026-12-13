@@ -64,6 +64,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -310,11 +311,27 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		synchronized (repositoryValueIterations) {
 			if (!repositoryExposureClosed) {
 				repositoryValueIterations.add(exposure);
-				return super.registerIteration(exposure);
+				var registered = super.registerIteration(exposure);
+				return exposure.canProject() ? new ProjectedIteration<>(registered, exposure) : registered;
 			}
 		}
 		exposure.close();
 		throw new SailException("Cannot expose values from a closed LMDB connection");
+	}
+
+	/** The registered iteration remains responsible for connection shutdown and abandoned-result cleanup. */
+	private static final class ProjectedIteration<T> extends IterationWrapper<T> implements Utf8BindingSet.Source {
+		private final RepositoryValueIteration<T> exposure;
+
+		ProjectedIteration(CloseableIteration<T> registered, RepositoryValueIteration<T> exposure) {
+			super(registered);
+			this.exposure = exposure;
+		}
+
+		@Override
+		public void enableUtf8Results() {
+			exposure.enableUtf8Results();
+		}
 	}
 
 	@Override
@@ -1176,6 +1193,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		 * thread writes and reads it; see {@link ReplayableIteration#pullRepositoryRow()}.
 		 */
 		private RepositoryValueIteration<?> directPull;
+		private ValueStore.Utf8Projection utf8;
+
 		/**
 		 * While set, {@link #next()} hands out a native row as its producer made it, and the repository pull that set
 		 * it captures the rows it took together through {@link #captureAhead}. Only the pulling thread writes and reads
@@ -1197,9 +1216,16 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				if (deferCapture) {
 					return row;
 				}
-				RepositoryValueIteration<?> direct = directPull;
-				if (direct != null && !direct.isClosed()
-						|| RepositoryValueIteration.capturesRepositoryProjection(this)) {
+				var owner = directPull != null ? directPull : RepositoryValueIteration.projectionOwner(this);
+				if (owner != null && !owner.isClosed()) {
+					if (owner.utf8Results()) {
+						if (utf8 == null) {
+							utf8 = new ValueStore.Utf8Projection();
+						}
+						if (utf8.capture(nativeRow, valueScope)) {
+							return row;
+						}
+					}
 					nativeRow.captureRepositoryAndDetach(valueScope, scratch);
 				} else {
 					nativeProjection = true;
@@ -1233,6 +1259,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				while (end < to && rows[end] instanceof NativeProjectedBindingSet) {
 					end++;
 				}
+				if (utf8 != null) {
+					int captured = utf8.capture(nativeRow, rows, index, end, valueScope);
+					if (captured > 0) {
+						index += captured;
+						continue;
+					}
+				}
 				index += NativeProjectedBindingSet.captureRepositoryBatch(rows, index, end, valueScope, scratch);
 				if (index < end) {
 					if (index == from) {
@@ -1247,6 +1280,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 		@Override
 		protected void handleClose() {
+			utf8 = null;
 			scratch.close();
 			super.handleClose();
 		}

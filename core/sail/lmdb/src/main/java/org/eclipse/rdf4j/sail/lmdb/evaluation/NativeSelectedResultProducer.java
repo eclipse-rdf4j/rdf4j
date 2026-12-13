@@ -257,8 +257,8 @@ final class NativeSelectedResultProducer implements NativeAggregatePhysicalPlan.
 						child.inputReductionProof()
 								+ "; the same quoted child passes through explicit aliases/STRLEN to genuine primitive output lanes",
 						child.retainedStateBoundProof()
-								+ "; the shared ledger additionally owns the lexical bounded/spillable replay, one fixed global "
-								+ "numeric/count state, scalar transfer and one output mapping; no all-input event table is retained");
+								+ ". The shared ledger also owns the in-memory replay, one fixed global "
+								+ "numeric/count state, scalar transfer and one output mapping.");
 	}
 
 	@Override

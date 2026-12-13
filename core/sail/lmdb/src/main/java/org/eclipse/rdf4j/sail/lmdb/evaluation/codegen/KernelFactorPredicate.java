@@ -36,11 +36,11 @@ public interface KernelFactorPredicate {
 	void filter(int guard, long[][] columns, long[] prefix, long[] selected, int size);
 
 	/**
-	 * Reduce one exact relation window after intersecting the selected pure guards. A compiled predicate may fuse this
+	 * Reduce one exact relation window after intersecting the selected pure guards. Either execution tier may fuse this
 	 * into a shape-specific loop without constructing a selection mask. The default deliberately retains the shared
-	 * vector primitives for interpreted predicates, large guard graphs, and unsupported runtime layouts. Weights obey
-	 * sumBounded's source bound; this contract does not permit unchecked multiplication or global aggregate
-	 * accumulation. The selected array is reusable scratch only; its contents after this call are unspecified.
+	 * vector primitives for large guard graphs and unsupported runtime layouts. Weights obey sumBounded's source bound;
+	 * this contract does not permit unchecked multiplication or global aggregate accumulation. The selected array is
+	 * reusable scratch only; its contents after this call are unspecified.
 	 */
 	default long sum(long guards, long[][] columns, long[] prefix, long[] weights, long[] selected, int size) {
 		return sumGeneric(this, guards, columns, prefix, weights, selected, size);

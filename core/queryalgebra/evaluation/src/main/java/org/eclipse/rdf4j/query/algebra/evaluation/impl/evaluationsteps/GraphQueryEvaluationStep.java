@@ -27,6 +27,8 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -119,6 +121,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	private final Graph graph;
 	private final BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer;
 	private final TripleSource source;
+	private final Supplier<CloseableIteration<? extends Resource>> openContextIDs;
 	private final QueryEvaluationContext context;
 	private final Set<Resource> namedGraphs;
 	private final Function<Value, Value> capturer;
@@ -143,7 +146,16 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	public static QueryEvaluationStep supply(Graph graph, TripleSource source, QueryEvaluationContext context,
 			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer) {
-		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, null, null, null, false);
+		return supply(graph, source, context, childPreparer, source::getContextIDs);
+	}
+
+	/** Allows a native evaluator to reuse the source's exact snapshot catalog across lexical GRAPH operands. */
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(Graph graph, TripleSource source, QueryEvaluationContext context,
+			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer,
+			Supplier<CloseableIteration<? extends Resource>> openContextIDs) {
+		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, null, null, null, false,
+				openContextIDs);
 	}
 
 	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
@@ -163,16 +175,18 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			boolean standardGraphBodyEvaluation) {
 		return new GraphQueryEvaluationStep(graph, source, context,
 				(operand, operandContext) -> precompileWithAdmittedInputs(strategy, operand, operandContext), strategy,
-				specializer, fixedBodyValidator, standardGraphBodyEvaluation);
+				specializer, fixedBodyValidator, standardGraphBodyEvaluation, source::getContextIDs);
 	}
 
 	private GraphQueryEvaluationStep(Graph graph, TripleSource source, QueryEvaluationContext context,
 			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer,
 			EvaluationStrategy strategy,
-			BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator, boolean standardGraphBodyEvaluation) {
+			BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator, boolean standardGraphBodyEvaluation,
+			Supplier<CloseableIteration<? extends Resource>> openContextIDs) {
 		this.graph = graph;
 		this.childPreparer = childPreparer;
 		this.source = source;
+		this.openContextIDs = openContextIDs;
 		this.context = context;
 		Dataset dataset = context.getDataset();
 		// Unspecified read sets retain store defaults; an explicitly empty read dataset excludes every named graph.
@@ -312,7 +326,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		if (shared != null && graphName instanceof IRI iri) {
 			return shared.contains(iri);
 		}
-		try (CloseableIteration<? extends Resource> names = shared == null ? source.getContextIDs()
+		try (CloseableIteration<? extends Resource> names = shared == null ? openContextIDs.get()
 				: shared.openReader()) {
 			while (names.hasNext()) {
 				if (sameGraphIdentity(graphName, names.next())) {
@@ -329,7 +343,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	private CloseableIteration<? extends Resource> openCatalog() {
 		SelectedBodies shared = sharedCatalog();
-		return shared == null ? source.getContextIDs() : shared.openReader();
+		return shared == null ? openContextIDs.get() : shared.openReader();
 	}
 
 	private static boolean sameGraphIdentity(Value first, Value second) {
@@ -435,8 +449,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		return new PreparedRestrictionPlan(blueprint,
 				layout, context, seekNames, (input, owner) -> {
 					if (orderedMembers && !orderGuard.getAsBoolean()) {
-						return RestrictionCompiler.replayInvocation(this::evaluateCatalog, input,
-								strategy.getCollectionFactory(),
+						return RestrictionCompiler.replayInvocation(context, this::evaluateCatalog, input,
 								capturer, graph);
 					}
 					var view = sourcePlan.open(owner);
@@ -452,8 +465,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 					if (requiresRestriction()) {
 						throw new QueryEvaluationException("Required GRAPH source view could not be certified");
 					}
-					return RestrictionCompiler.replayInvocation(this::evaluateCatalog, input,
-							strategy.getCollectionFactory(), capturer,
+					return RestrictionCompiler.replayInvocation(context, this::evaluateCatalog, input, capturer,
 							graph);
 				});
 	}
@@ -895,8 +907,62 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		return evaluate(bindings, null, null);
 	}
 
+	/** Opens the catalog used by ordinary GRAPH enumeration. */
+	@InternalUseOnly
+	public CloseableIteration<? extends Resource> openEnumerationCatalog() {
+		return namedGraphs == null ? openCatalog() : new CloseableIteratorIteration<>(namedGraphs.iterator());
+	}
+
+	/** Splits catalog selection while retaining the original selector origin and body input. */
+	@InternalUseOnly
+	public QueryEvaluationStep catalogPartition(Predicate<Resource> includes) {
+		return bindings -> evaluate(bindings, null, null, includes);
+	}
+
+	/**
+	 * Projects each compatible solution directly into a native consumer's representation. The projector receives the
+	 * captured public name and the body solution before the graph binding is copied into it. It must export the name
+	 * for a variable selector and consume the body before advancing. Selection and compatibility still belong here.
+	 */
+	@InternalUseOnly
+	public <T> CloseableIteration<T> evaluateCatalogPartition(BindingSet bindings, Predicate<Resource> includes,
+			BiFunction<Resource, BindingSet, T> project) {
+		return evaluate(bindings, null, null, includes,
+				(selected, row, existing, owned) -> Objects.requireNonNull(project.apply(selected, row)));
+	}
+
+	@FunctionalInterface
+	private interface GraphOutput<T> {
+		T project(Resource selected, BindingSet row, Value existing, boolean owned);
+	}
+
 	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, SelectedBodies restricted,
 			RestrictionFrame frame) {
+		return evaluate(bindings, restricted, frame, null);
+	}
+
+	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, SelectedBodies restricted,
+			RestrictionFrame frame, Predicate<Resource> catalogPartition) {
+		Var graphName = graph.getGraphName();
+		BiConsumer<Value, MutableBindingSet> addGraph = context.addBinding(graphName.getName());
+		BiConsumer<Value, MutableBindingSet> setGraph = context.setBinding(graphName.getName());
+		return evaluate(bindings, restricted, frame, catalogPartition, (selected, row, existing, owned) -> {
+			if (graphName.isConstant()) {
+				return row;
+			}
+			MutableBindingSet result = owned ? (MutableBindingSet) row : context.createBindingSet(row);
+			// Pass the public graph name through the query's value ownership path before advancing the child.
+			if (existing == null) {
+				addGraph.accept(selected, result);
+			} else if (existing != selected) {
+				setGraph.accept(selected, result);
+			}
+			return result;
+		});
+	}
+
+	private <T> CloseableIteration<T> evaluate(BindingSet bindings, SelectedBodies restricted,
+			RestrictionFrame frame, Predicate<Resource> catalogPartition, GraphOutput<T> output) {
 		return new LookAheadIteration<>() {
 			private CloseableIteration<? extends Resource> candidates;
 			private CloseableIteration<BindingSet> child;
@@ -913,11 +979,9 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			private Resource selected;
 			private boolean initialized;
 			private final Var graphName = graph.getGraphName();
-			private final BiConsumer<Value, MutableBindingSet> addGraph = context.addBinding(graphName.getName());
-			private final BiConsumer<Value, MutableBindingSet> setGraph = context.setBinding(graphName.getName());
 
 			@Override
-			protected BindingSet getNextElement() {
+			protected T getNextElement() {
 				try {
 					if (isCancellationRequested()) {
 						return null;
@@ -936,6 +1000,9 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 								: graphName.hasValue() ? graphName.getValue() : supplied;
 						if (fixed != null) {
 							if (!(fixed instanceof Resource resource)) {
+								return null;
+							}
+							if (catalogPartition != null && !catalogPartition.test(resource)) {
 								return null;
 							}
 							SelectorOrigin origin = graphName.isConstant() ? SelectorOrigin.CONSTANT
@@ -971,8 +1038,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							return null;
 						} else {
 							candidates = restricted != null ? restricted.catalogCandidates(frame)
-									: namedGraphs == null ? openCatalog()
-											: new CloseableIteratorIteration<>(namedGraphs.iterator());
+									: openEnumerationCatalog();
 						}
 					}
 					while (!isCancellationRequested()) {
@@ -982,7 +1048,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							}
 							BindingSet row = child.next();
 							if (graphName.isConstant()) {
-								return row;
+								return output.project(selected, row, null, childOwnsBindings);
 							}
 							Value existing = row.getValue(graphName.getName());
 							if (existing != null && !sameGraphIdentity(existing, selected)) {
@@ -1000,23 +1066,15 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 								}
 								membershipPending = false;
 							}
-							MutableBindingSet result = childOwnsBindings ? (MutableBindingSet) row
-									: context.createBindingSet(row);
-							// Always pass the public graph name through the query's value ownership path before the
-							// context scan or child iterator can be closed or advanced.
-							if (existing == null) {
-								addGraph.accept(selected, result);
-							} else if (existing != selected) {
-								setGraph.accept(selected, result);
-							}
-							return result;
+							return output.project(selected, row, existing, childOwnsBindings);
 						}
 						closeChild();
 						if (isCancellationRequested() || candidates == null || !candidates.hasNext()) {
 							return null;
 						}
 						Resource candidate = candidates.next();
-						if (candidate != null && (restricted == null || restricted.selects(candidate, frame))) {
+						if (candidate != null && (catalogPartition == null || catalogPartition.test(candidate))
+								&& (restricted == null || restricted.selects(candidate, frame))) {
 							selected = restricted == null ? capture(candidate) : candidate;
 							membershipPending = restricted != null && restricted.graphSlot >= 0
 									&& frame.value(restricted.graphSlot) != null

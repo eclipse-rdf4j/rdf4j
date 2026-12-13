@@ -410,13 +410,29 @@ final class LmdbNativeProducerSchedule {
 		return false;
 	}
 
+	/** Only a context-free run can be counted without inspecting graph IDs or binding a varying graph. */
+	static int vectorCountColumn(Kernel kernel) {
+		int tail = kernel.vectorTailIndex;
+		if (tail < 0 || !(kernel.terminal instanceof Aggregate)) {
+			return -1;
+		}
+		Node producer = kernel.pipeline.get(tail);
+		if (producer instanceof Probe probe && probe.ctxActive()
+				|| producer instanceof ProbeVariable variable && variable.ctxActive()
+				|| producer instanceof EnumerateAdjKeys keys && keys.ctxActive()) {
+			return -1;
+		}
+		int column = tailValueColumn(producer);
+		return vectorCountSemantics(kernel, tail, column) ? column : -1;
+	}
+
 	/**
 	 * Shared structural proof for the generic vector count fold. The generated emitter and the schedule selector must
 	 * agree on the trailing filters, group columns, and aggregate channels; otherwise one tier can claim a bulk fold
 	 * that the other tier cannot execute. Hook-distinct channels remain accepted here for the pre-existing emitter
 	 * path; callers selecting between a projection and that path may apply a stricter policy.
 	 */
-	static boolean vectorCountSemantics(Kernel kernel, int tailIndex, int valueColumn) {
+	private static boolean vectorCountSemantics(Kernel kernel, int tailIndex, int valueColumn) {
 		if (!(kernel.terminal instanceof Aggregate aggregate)) {
 			return false;
 		}
@@ -453,7 +469,7 @@ final class LmdbNativeProducerSchedule {
 		return false;
 	}
 
-	private static int tailValueColumn(Node producer) {
+	static int tailValueColumn(Node producer) {
 		if (producer instanceof Probe probe) {
 			return probe.valueCol;
 		}
@@ -468,6 +484,27 @@ final class LmdbNativeProducerSchedule {
 		}
 		throw new IllegalArgumentException("scheduled producer has no vector-tail value column: "
 				+ producer.getClass().getSimpleName());
+	}
+
+	/** Only pure leading filters may run ahead of callbacks. A projected graph varies within the vector. */
+	static int vectorFilterPrefix(Node producer, List<Node> filters) {
+		int value = tailValueColumn(producer);
+		int graph = switch (producer) {
+		case Probe probe -> probe.ctxCol;
+		case ProbeVariable variable -> variable.ctxCol;
+		case EnumerateAdjKeys keys -> keys.ctxCol;
+		default -> -1;
+		};
+		int length = 0;
+		for (Node filter : filters) {
+			if (!isDenseVectorFilter(filter, value)
+					|| graph >= 0 && filter instanceof FilterCompareId compare
+							&& (isColumn(compare.left, graph) || isColumn(compare.right, graph))) {
+				break;
+			}
+			length++;
+		}
+		return length;
 	}
 
 	/** Shared capability predicate used by lowering and the generated vector-filter emitter. */

@@ -146,6 +146,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep.ReplayValueCapturer;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet.Term;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
@@ -158,6 +159,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbBNode;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
@@ -6648,6 +6650,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			int targetOffset) throws IOException {
 		Objects.checkFromIndexSize(offset, length, ids.length);
 		Objects.checkFromIndexSize(targetOffset, length, target.length);
+		return withSnapshotDictionary(snapshot,
+				(stack, txn) -> literalDatatypeIds(ids, offset, length, target, targetOffset));
+	}
+
+	private <T> T withSnapshotDictionary(ReadSnapshot snapshot, Transaction<T> read) throws IOException {
 		if (snapshot.valueStore() != this) {
 			throw new IllegalArgumentException("Read snapshot belongs to a different ValueStore");
 		}
@@ -6658,8 +6665,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (!snapshot.dictionaryDetached()) {
 					return withBorrowedReadContext(snapshot.txnRef().get(), snapshot.hasStableIds()
 							? (ValueStoreRevision.Lazy) snapshot.revision()
-							: null, true,
-							(stack, txn) -> literalDatatypeIds(ids, offset, length, target, targetOffset));
+							: null, true, read);
 				}
 			}
 		} finally {
@@ -6668,8 +6674,177 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Fresh reader admission must run after leaving both the detached transaction and native-operation guards.
 		return readTransaction(env, (stack, txn) -> {
 			snapshot.ensureValid();
-			return literalDatatypeIds(ids, offset, length, target, targetOffset);
+			return read.exec(stack, txn);
 		});
+	}
+
+	/** Result-local, direct-mapped cache. Never retain a transaction, a native buffer or a borrowed record. */
+	static final class Utf8Projection {
+		private static final int SLOTS = 1024;
+		private static final int BYTE_BUDGET = 1 << 20;
+		private static final int MAX_CACHED_BYTES = BYTE_BUDGET / SLOTS;
+		private final long[] ids = new long[SLOTS];
+		private final Term[] terms = new Term[SLOTS];
+		private ReadSnapshot owner;
+		private Utf8Entry[] shared;
+		private long namespaceId;
+		private byte[] namespace;
+		private int remaining;
+
+		/** One pull and all rows it takes ahead share the budget, independently of the bounded ID cache. */
+		boolean capture(NativeProjectedBindingSet row, ValueResolutionScope scope) {
+			remaining = BYTE_BUDGET;
+			return capture(row, null, 0, 1, scope) == 1;
+		}
+
+		int capture(NativeProjectedBindingSet first, Object[] rows, int from, int to, ValueResolutionScope scope) {
+			if (first.utf8Terms() != null) {
+				return 1;
+			}
+			if (!(first.utf8Snapshot(scope) instanceof ReadSnapshot snapshot)) {
+				return 0;
+			}
+			if (owner != snapshot) {
+				Arrays.fill(terms, null);
+				namespace = null;
+				owner = snapshot;
+				ValueStore store = snapshot.valueStore();
+				ValueCacheEpoch cache = store.valueCaches;
+				shared = snapshot.provesCommittedStatementIds() && store.reusableAssociation(snapshot.revision())
+						&& cache.revision == snapshot.completedRevision() && cache.capacity != 0
+								? cache.utf8Entries()
+								: null;
+			}
+			ValueStore store = snapshot.valueStore();
+			try {
+				return store.withSnapshotDictionary(snapshot, (stack, txn) -> {
+					var reader = new Reader(store, stack, txn);
+					return first.captureUtf8(rows, from, to, reader::resolve);
+				});
+			} catch (IOException e) {
+				throw new SailException(e);
+			}
+		}
+
+		private final class Reader {
+			private final ValueStore store;
+			private final long txn;
+			private final ByteBuffer buffer;
+			private final MDBVal key;
+			private final MDBVal value;
+
+			Reader(ValueStore store, MemoryStack stack, long txn) {
+				this.store = store;
+				this.txn = txn;
+				buffer = store.idBuffer(stack);
+				key = MDBVal.malloc(stack);
+				value = MDBVal.malloc(stack);
+			}
+
+			Term resolve(long id) {
+				if (!ValueIds.isReference(id)) {
+					return null;
+				}
+				int slot = (int) ((id * 0x9e3779b97f4a7c15L) >>> (64 - Integer.numberOfTrailingZeros(SLOTS)));
+				if (ids[slot] == id && terms[slot] != null) {
+					return terms[slot];
+				}
+				Term term = lookup(id);
+				if (term == null) {
+					return null;
+				}
+				remaining -= term.lexical().length;
+				if (term.lexical().length <= MAX_CACHED_BYTES) {
+					ids[slot] = id;
+					terms[slot] = term;
+				}
+				return term;
+			}
+
+			private Term lookup(long id) {
+				int slot = -1;
+				if (shared != null) {
+					int hash = spreadValueId(id);
+					int base = (hash << VALUE_CACHE_WAY_SHIFT) & (shared.length - 1);
+					slot = base + ((hash >>> 8) & VALUE_CACHE_WAY_MASK);
+					for (int way = 0; way < VALUE_CACHE_WAYS; way++) {
+						Utf8Entry entry = shared[base + way];
+						if (entry == null) {
+							slot = base + way;
+							break;
+						}
+						if (entry.id == id) {
+							return entry.bytes.length <= remaining ? new Term(entry.type, entry.bytes.clone()) : null;
+						}
+					}
+				}
+				ByteBuffer data = record(id);
+				if (data == null || data.remaining() > remaining) {
+					return null;
+				}
+				Term term = switch (data.get()) {
+				case URI_VALUE -> iri(data);
+				case BNODE_VALUE -> new Term(Value.Type.BNode, copy(data));
+				case LITERAL_VALUE -> string(id, data);
+				default -> null;
+				};
+				if (slot >= 0 && term != null && term.lexical().length <= Utf8Entry.MAX_BYTES) {
+					shared[slot] = new Utf8Entry(id, term.type(), term.lexical().clone());
+				}
+				return term;
+			}
+
+			private ByteBuffer record(long id) {
+				key.mv_data(store.id2data(buffer.clear(), id).flip());
+				int rc = mdb_get(txn, store.dbi, key, value);
+				if (rc == MDB_NOTFOUND) {
+					return null;
+				}
+				if (rc != MDB_SUCCESS) {
+					try {
+						E(rc);
+					} catch (IOException e) {
+						throw new SailException(e);
+					}
+				}
+				return value.mv_data();
+			}
+
+			private Term iri(ByteBuffer local) {
+				long ns = Varint.readUnsignedHeap(local);
+				if (namespace == null || namespaceId != ns) {
+					ByteBuffer prefix = record(ns);
+					if (prefix == null || prefix.get() != NAMESPACE_VALUE || prefix.remaining() > MAX_CACHED_BYTES) {
+						return null;
+					}
+					namespace = copy(prefix);
+					namespaceId = ns;
+				}
+				if (local.remaining() > remaining - namespace.length) {
+					return null;
+				}
+				byte[] bytes = Arrays.copyOf(namespace, namespace.length + local.remaining());
+				local.get(bytes, namespace.length, local.remaining());
+				return new Term(Value.Type.IRI, bytes);
+			}
+
+			private Term string(long id, ByteBuffer data) {
+				long datatype = Varint.readUnsignedHeap(data);
+				CoreDatatype core = ValueIds.coreDatatypeOfCoreLiteral(id);
+				// Language and direction share the next byte. Let normal resolution handle all qualified literals.
+				if (data.get() != 0
+						|| !(core == CoreDatatype.XSD.STRING || core == CoreDatatype.NONE && datatype <= 0)) {
+					return null;
+				}
+				return new Term(Value.Type.Literal, copy(data));
+			}
+
+			private byte[] copy(ByteBuffer data) {
+				byte[] bytes = new byte[data.remaining()];
+				data.get(bytes);
+				return bytes;
+			}
+		}
 	}
 
 	long literalDatatypeId(long id) throws IOException {
@@ -7000,10 +7175,21 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	/**
+	 * Only committed immutable lexical data belongs here. No query sees the cache's own byte arrays. As with the
+	 * statement ID memo, a racing replacement can only cause a miss, since the entry publishes its key and data
+	 * together.
+	 */
+	private record Utf8Entry(long id, Value.Type type, byte[] bytes) {
+		// At the default maximum of 256K slots this retains at most 32 MiB of lexical data.
+		private static final int MAX_BYTES = 128;
+	}
+
 	private static final class ValueCacheEpoch {
 		private final ValueStoreRevision.Default revision;
 		private final int capacity;
 		private volatile ValueCacheArrays arrays;
+		private volatile Utf8Entry[] utf8;
 		private volatile boolean predecessorDependent;
 
 		private ValueCacheEpoch(ValueStoreRevision.Default revision, int capacity, boolean lazyArrays) {
@@ -7012,6 +7198,19 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (!lazyArrays) {
 				arrays = new ValueCacheArrays(capacity);
 			}
+		}
+
+		private Utf8Entry[] utf8Entries() {
+			var entries = utf8;
+			if (entries == null) {
+				synchronized (this) {
+					entries = utf8;
+					if (entries == null) {
+						utf8 = entries = new Utf8Entry[Math.min(capacity, LmdbStoreConfig.VALUE_CACHE_SIZE)];
+					}
+				}
+			}
+			return entries;
 		}
 
 		private ValueCacheArrays arraysForPublication() {

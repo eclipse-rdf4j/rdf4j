@@ -13,14 +13,17 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 
 class AdjacencyApplierBuildUnavailableTest {
@@ -96,13 +99,60 @@ class AdjacencyApplierBuildUnavailableTest {
 		assertThat(baseReferences.get()).as("shutdown releases the last serving owner").isZero();
 	}
 
+	@Test
+	void releasingPendingKeysWakesRebuildWhileAnotherReaderKeepsTheState() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var baseMemory = account.tryCharge(MemoryKind.BASE, account.maxBytes() / 2);
+				Fixture fixture = new Fixture()) {
+			Object base = new Object();
+			Object replacement = new Object();
+			when(fixture.ops.build(any())).thenReturn(new AdjacencyIndexOps.Candidate<>(base, null, 0, 0))
+					.thenReturn(new AdjacencyIndexOps.Candidate<>(replacement, null, 1, 1));
+			when(fixture.ops.prepareInline(anyLong())).thenReturn(true);
+			when(fixture.ops.secondBaseFits(base)).thenAnswer(call -> account.availableBytes() >= baseMemory.bytes());
+			fixture.build();
+			try (var old = fixture.applier.acquire(0)) {
+				var delta = new LmdbDirectAdjacencyCommitDelta(account, account.maxBytes());
+				delta.begin(0);
+				delta.recordAdd(1, 2, 3, 0, true);
+				delta.recordRemove(1, 2, 3, 0, true);
+				fixture.log.stage(1, CompletableFuture.completedFuture(delta.seal(1)));
+				fixture.log.confirm();
+				int wakeups;
+				try (var pending = fixture.applier.acquire(1)) {
+					assertThat(pending.state()).isSameAs(old.state());
+					assertThat(pending.pending()).hasSize(1);
+					fixture.scheduler.drain();
+					assertThat(account.chargedBytes(MemoryKind.RETAINED_PENDING_KEYS)).isPositive();
+					fixture.applier.requestRebuild();
+					fixture.scheduler.drain();
+					assertThat(fixture.applier.state().status()).isEqualTo(AdjacencyState.Status.UNAVAILABLE);
+					assertThat(fixture.applier.hasWork()).isFalse();
+					assertThat(fixture.scheduler.hasTimers()).isFalse();
+					wakeups = fixture.scheduler.wakeups();
+				}
+				assertThat(old.state().referenceCount()).isOne();
+				assertThat(account.chargedBytes(MemoryKind.RETAINED_PENDING_KEYS)).isZero();
+				assertThat(fixture.applier.hasWork()).isTrue();
+				assertThat(fixture.scheduler.wakeups()).as("the parked applier must recheck the budget")
+						.isGreaterThan(wakeups);
+				fixture.scheduler.drain();
+				assertThat(fixture.workers.runNext()).isTrue();
+				fixture.scheduler.drain();
+				assertThat(fixture.applier.state().base()).isSameAs(replacement);
+				assertThat(old.state().base()).isSameAs(base);
+			}
+		}
+	}
+
 	private static final class Fixture implements AutoCloseable {
 		final DirectWorkerPool workers = new DirectWorkerPool();
 		final SteppingApplierScheduler scheduler = new SteppingApplierScheduler();
 		@SuppressWarnings("unchecked")
 		final AdjacencyIndexOps<Object, Object, Object> ops = mock(AdjacencyIndexOps.class);
 		final RuntimeException unavailable = new IllegalStateException("configuration unavailable");
-		final AdjacencyApplier<Object, Object, Object> applier = new AdjacencyApplier<>(new AdjacencyCommitLog(0),
+		final AdjacencyCommitLog log = new AdjacencyCommitLog(0);
+		final AdjacencyApplier<Object, Object, Object> applier = new AdjacencyApplier<>(log,
 				ops, (base, overlays, index) -> null, workers, scheduler, Long.MAX_VALUE, 1000);
 
 		Fixture() {

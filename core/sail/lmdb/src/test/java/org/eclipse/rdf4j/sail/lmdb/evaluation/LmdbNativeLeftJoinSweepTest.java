@@ -24,12 +24,15 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 /**
  * Plan-09 work item 5.3 (join-strategy ExecPlan, Milestone 3): a fully native-fused correlated OPTIONAL whose right
@@ -39,6 +42,7 @@ import org.junit.jupiter.api.io.TempDir;
  * {@code CorrelatedBenchmark.outerAccumulate} at unit scale, including bare LEFT outers (no fragment rows) and a
  * duplicate outer edge (bag multiplicity).
  */
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeLeftJoinSweepTest {
 
 	private static final String EX = "http://example.com/correlated/";
@@ -139,6 +143,52 @@ class LmdbNativeLeftJoinSweepTest {
 			System.clearProperty(key);
 		} else {
 			System.setProperty(key, value);
+		}
+	}
+
+	@Test
+	void interpretedMemoAndSweepYieldToAnOccupiedQueryBudget() {
+		List<String> expected = rows(QUERY);
+		var manager = LmdbQueryMemoryManager.createForTesting(4096L, 4096L);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (var ledger = manager.openQuery(); var sibling = ledger.reserve(4095L, null)) {
+			for (String sweep : List.of("true", "false")) {
+				System.setProperty(SWEEP_FLAG, sweep);
+				long builds = LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get();
+				long recordings = LmdbNativeAggregateCompiler.LEFTJOIN_MEMO_MATERIALIZATIONS.get();
+				assertThat(rows(QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+				assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get()).isEqualTo(builds);
+				assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_MEMO_MATERIALIZATIONS.get()).isEqualTo(recordings);
+				assertThat(manager.usedBytes()).isEqualTo(4095L);
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@Test
+	void partialSweepAndEarlyCloseReturnTheirReservations() {
+		List<String> expected = rows(QUERY);
+		var manager = LmdbQueryMemoryManager.createForTesting(4096L, 4096L);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			System.setProperty(SWEEP_FLAG, "true");
+			long builds = LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get();
+			long recordings = LmdbNativeAggregateCompiler.LEFTJOIN_MEMO_MATERIALIZATIONS.get();
+			assertThat(rows(QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get()).isEqualTo(builds);
+			assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_MEMO_MATERIALIZATIONS.get()).isGreaterThan(recordings);
+			assertThat(manager.usedBytes()).isZero();
+			System.setProperty(SWEEP_FLAG, "false");
+			try (var conn = repository.getConnection(); var result = conn.prepareTupleQuery(QUERY).evaluate()) {
+				assertThat(result.hasNext()).isTrue();
+				result.next();
+			}
+			assertThat(manager.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
 		}
 	}
 

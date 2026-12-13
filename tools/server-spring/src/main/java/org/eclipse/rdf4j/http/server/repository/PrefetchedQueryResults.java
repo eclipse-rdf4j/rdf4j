@@ -18,7 +18,9 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.GraphQueryResult;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 
 /**
  * Performs the first lazy query-result operations while a response heartbeat is active and replays the values to the
@@ -51,7 +53,7 @@ final class PrefetchedQueryResults {
 		return new PrefetchedGraphQueryResult(delegate);
 	}
 
-	private static final class PrefetchedTupleQueryResult implements TupleQueryResult {
+	private static final class PrefetchedTupleQueryResult implements TupleQueryResult, Utf8BindingSet.Source {
 
 		private final TupleQueryResult delegate;
 		private final List<String> bindingNames;
@@ -62,13 +64,21 @@ final class PrefetchedQueryResults {
 
 		private PrefetchedTupleQueryResult(TupleQueryResult delegate) {
 			this.delegate = delegate;
+			var rows = QueryResults.reportingIterator(delegate);
 			try {
 				bindingNames = delegate.getBindingNames();
-				hasFirst = delegate.hasNext();
-				first = hasFirst ? delegate.next() : null;
+				hasFirst = rows.hasNext();
+				first = hasFirst ? rows.next() : null;
 			} catch (RuntimeException e) {
-				closeAfterFailure(delegate, e);
+				closeAfterFailure(rows, e);
 				throw e;
+			}
+		}
+
+		@Override
+		public void enableUtf8Results() {
+			if (delegate instanceof Utf8BindingSet.Source source) {
+				source.enableUtf8Results();
 			}
 		}
 
