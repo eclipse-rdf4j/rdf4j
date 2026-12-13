@@ -789,24 +789,15 @@ final class LmdbNativeExpressionOps {
 			case DIVIDE -> LmdbNativeNumericValue.floating(l / r, CoreDatatype.XSD.FLOAT);
 			};
 		}
-		boolean decimalArithmetic = leftType == CoreDatatype.XSD.DECIMAL || rightType == CoreDatatype.XSD.DECIMAL
-				|| op == MathExpr.MathOp.DIVIDE;
+		// Integer operands already have scale zero. BigDecimal keeps compact coefficients in a long
+		// and widens on overflow, including when a chain crosses the signed long boundary and back.
+		CoreDatatype.XSD resultType = leftType == CoreDatatype.XSD.DECIMAL || rightType == CoreDatatype.XSD.DECIMAL
+				|| op == MathExpr.MathOp.DIVIDE ? CoreDatatype.XSD.DECIMAL : CoreDatatype.XSD.INTEGER;
 		try {
-			if (!decimalArithmetic) {
-				java.math.BigInteger l = left.decimal.toBigInteger();
-				java.math.BigInteger r = right.decimal.toBigInteger();
-				java.math.BigInteger result = switch (op) {
-				case PLUS -> l.add(r);
-				case MINUS -> l.subtract(r);
-				case MULTIPLY -> l.multiply(r);
-				case DIVIDE -> throw new IllegalStateException("integer division promotes to decimal");
-				};
-				return LmdbNativeNumericValue.decimal(new BigDecimal(result), CoreDatatype.XSD.INTEGER);
-			}
 			return switch (op) {
-			case PLUS -> LmdbNativeNumericValue.decimal(left.decimal.add(right.decimal));
-			case MINUS -> LmdbNativeNumericValue.decimal(left.decimal.subtract(right.decimal));
-			case MULTIPLY -> LmdbNativeNumericValue.decimal(left.decimal.multiply(right.decimal));
+			case PLUS -> LmdbNativeNumericValue.decimal(left.decimal.add(right.decimal), resultType);
+			case MINUS -> LmdbNativeNumericValue.decimal(left.decimal.subtract(right.decimal), resultType);
+			case MULTIPLY -> LmdbNativeNumericValue.decimal(left.decimal.multiply(right.decimal), resultType);
 			case DIVIDE -> {
 				if (right.decimal.signum() == 0) {
 					yield LmdbNativeNumericValue.ERROR;

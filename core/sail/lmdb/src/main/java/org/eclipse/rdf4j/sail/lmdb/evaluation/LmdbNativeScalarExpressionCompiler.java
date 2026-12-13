@@ -44,7 +44,10 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 
 @Experimental
 final class LmdbNativeScalarExpressionCompiler {
@@ -632,11 +635,44 @@ final class LmdbNativeScalarExpressionCompiler {
 			return arg == null ? null
 					: numeric(arg.requiredMask, row -> applyNumericBuiltin(call.getURI(), arg.evaluator.eval(row)));
 		}
+		Value constant = constantOperand(expr);
+		if (constant != null) {
+			LmdbNativeNumericValue number = LmdbNativeNumericValue.from(LmdbNativeValueCodec.fromValue(constant));
+			return numeric(0L, row -> number);
+		}
 		LmdbNativeCompiledValue value = compileChildValue(expr);
 		if (value == null) {
 			return null;
 		}
+		if (expr instanceof Var var && codec != null && source != null) {
+			int slot = slots.slot(var.getName());
+			ValueStore store = slot == NO_SLOT ? null : codec.storeForSource(source);
+			if (store != null && codec.inlinesLiterals()) {
+				return numeric(value.requiredMask, row -> {
+					LmdbNativeNumericValue inline = inlineExactNumber(row, slot, store);
+					return inline != null ? inline : LmdbNativeNumericValue.from(value.evaluator.eval(row));
+				});
+			}
+		}
 		return numeric(value.requiredMask, row -> LmdbNativeNumericValue.from(value.evaluator.eval(row)));
+	}
+
+	private LmdbNativeNumericValue inlineExactNumber(LmdbNativeSlotReader row, int slot, ValueStore store) {
+		long id = row.id(slot);
+		if (id == NativeLmdbQuerySource.UNKNOWN_ID || id == 0L || row.hasDecodedValue(slot, codec)) {
+			return null;
+		}
+		NativeTermAuthority authority = row.termAuthority();
+		if (authority != null && (!(authority instanceof LmdbNativeTermAuthority lmdb) || !lmdb.ownsStoreIds(store)
+				|| authority.kind(id) != NativeIdKind.STORE)) {
+			return null;
+		}
+		if (ValueIds.getIdType(id) == ValueIds.T_DECIMAL) {
+			return LmdbNativeNumericValue.decimal(LmdbNativeValueCodec.inlineDecimal(id));
+		}
+		long integer = LmdbNativeValueCodec.inlineInteger(id);
+		return integer == LmdbNativeValueCodec.NO_INLINE_INTEGER ? null
+				: LmdbNativeNumericValue.decimal(BigDecimal.valueOf(integer), Values.coreDatatypeOfInlined(id));
 	}
 
 	static final long LENGTH_ERROR = -1L;

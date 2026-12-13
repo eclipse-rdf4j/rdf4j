@@ -347,7 +347,10 @@ final class LmdbNativeValueCodec {
 	private DecodedValue decodeInlined(long id) {
 		return switch (ValueIds.getIdType(id)) {
 		case ValueIds.T_DOUBLE -> DecodedValue.floating(decodeDouble(id), CoreDatatype.XSD.DOUBLE);
-		case ValueIds.T_DECIMAL -> decodeInlinedDecimal(id);
+		case ValueIds.T_DECIMAL -> {
+			BigDecimal value = inlineDecimal(id);
+			yield DecodedValue.decimal(value.toPlainString(), value, CoreDatatype.XSD.DECIMAL);
+		}
 		case ValueIds.T_FLOAT -> {
 			float value = Float.intBitsToFloat((int) decodeZigZag(ValueIds.getValue(id)));
 			String label = DecodedValue.floatingLabel(value, CoreDatatype.XSD.FLOAT);
@@ -361,61 +364,52 @@ final class LmdbNativeValueCodec {
 		case ValueIds.T_DATETIME -> dateLiteral(id, CoreDatatype.XSD.DATETIME);
 		case ValueIds.T_DATETIMESTAMP -> dateLiteral(id, CoreDatatype.XSD.DATETIMESTAMP);
 		case ValueIds.T_DATE -> dateLiteral(id, CoreDatatype.XSD.DATE);
-		case ValueIds.T_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)), CoreDatatype.XSD.INTEGER);
-		case ValueIds.T_LONG -> integerLiteral(decodeZigZag(ValueIds.getValue(id)), CoreDatatype.XSD.LONG);
-		case ValueIds.T_INT -> integerLiteral(decodeZigZag(ValueIds.getValue(id)), CoreDatatype.XSD.INT);
-		case ValueIds.T_SHORT -> integerLiteral(decodeZigZag(ValueIds.getValue(id)), CoreDatatype.XSD.SHORT);
-		case ValueIds.T_BYTE -> integerLiteral((byte) ValueIds.getValue(id), CoreDatatype.XSD.BYTE);
-		case ValueIds.T_UNSIGNEDLONG -> unsignedLongLiteral(id);
-		case ValueIds.T_UNSIGNEDINT -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.UNSIGNED_INT);
-		case ValueIds.T_UNSIGNEDSHORT -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.UNSIGNED_SHORT);
-		case ValueIds.T_UNSIGNEDBYTE -> integerLiteral(ValueIds.getValue(id), CoreDatatype.XSD.UNSIGNED_BYTE);
-		case ValueIds.T_POSITIVE_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.POSITIVE_INTEGER);
-		case ValueIds.T_NEGATIVE_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.NEGATIVE_INTEGER);
-		case ValueIds.T_NON_NEGATIVE_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.NON_NEGATIVE_INTEGER);
-		case ValueIds.T_NON_POSITIVE_INTEGER -> integerLiteral(decodeZigZag(ValueIds.getValue(id)),
-				CoreDatatype.XSD.NON_POSITIVE_INTEGER);
 		case ValueIds.T_BOOLEAN -> DecodedValue.literal(Boolean.toString(ValueIds.getValue(id) != 0), null,
 				CoreDatatype.XSD.BOOLEAN.getIri().stringValue(), CoreDatatype.XSD.BOOLEAN);
 		case ValueIds.T_SHORTSTRING -> DecodedValue.literal(decodeShortString(id), null,
 				CoreDatatype.XSD.STRING.getIri().stringValue(), CoreDatatype.XSD.STRING);
-		case ValueIds.T_ORD_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.INTEGER);
-		case ValueIds.T_ORD_LONG -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.LONG);
-		case ValueIds.T_ORD_INT -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.INT);
-		case ValueIds.T_ORD_SHORT -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.SHORT);
-		case ValueIds.T_ORD_BYTE -> integerLiteral(ValueIds.orderedIntegerValue(id), CoreDatatype.XSD.BYTE);
-		case ValueIds.T_ORD_POSITIVE_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id),
-				CoreDatatype.XSD.POSITIVE_INTEGER);
-		case ValueIds.T_ORD_NEGATIVE_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id),
-				CoreDatatype.XSD.NEGATIVE_INTEGER);
-		case ValueIds.T_ORD_NON_NEGATIVE_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id),
-				CoreDatatype.XSD.NON_NEGATIVE_INTEGER);
-		case ValueIds.T_ORD_NON_POSITIVE_INTEGER -> integerLiteral(ValueIds.orderedIntegerValue(id),
-				CoreDatatype.XSD.NON_POSITIVE_INTEGER);
-		default -> DecodedValue.ERROR;
+		default -> {
+			long integer = inlineInteger(id);
+			if (integer != NO_INLINE_INTEGER) {
+				yield DecodedValue.decimal(Long.toString(integer), BigDecimal.valueOf(integer),
+						Values.coreDatatypeOfInlined(id));
+			}
+			if (ValueIds.getIdType(id) == ValueIds.T_UNSIGNEDLONG) {
+				String label = Long.toUnsignedString(decodeZigZag(ValueIds.getValue(id)));
+				yield DecodedValue.decimal(label, new BigDecimal(label), CoreDatatype.XSD.UNSIGNED_LONG);
+			}
+			yield DecodedValue.ERROR;
+		}
 		};
 	}
 
-	private DecodedValue decodeInlinedDecimal(long id) {
+	// The signed inline payload is narrower than a long, so Long.MIN_VALUE cannot be a valid result.
+	static final long NO_INLINE_INTEGER = Long.MIN_VALUE;
+
+	/** Only for IDs whose owning store has been established by the caller. */
+	static long inlineInteger(long id) {
+		if (ValueIds.isOrderedInteger(id)) {
+			return ValueIds.orderedIntegerValue(id);
+		}
+		return switch (ValueIds.getIdType(id)) {
+		case ValueIds.T_INTEGER, ValueIds.T_LONG, ValueIds.T_INT, ValueIds.T_SHORT,
+				ValueIds.T_UNSIGNEDINT, ValueIds.T_UNSIGNEDSHORT, ValueIds.T_POSITIVE_INTEGER,
+				ValueIds.T_NEGATIVE_INTEGER, ValueIds.T_NON_NEGATIVE_INTEGER,
+				ValueIds.T_NON_POSITIVE_INTEGER ->
+			decodeZigZag(ValueIds.getValue(id));
+		case ValueIds.T_BYTE -> (byte) ValueIds.getValue(id);
+		case ValueIds.T_UNSIGNEDBYTE -> ValueIds.getValue(id);
+		case ValueIds.T_UNSIGNEDLONG -> {
+			long value = decodeZigZag(ValueIds.getValue(id));
+			yield value < 0 ? NO_INLINE_INTEGER : value;
+		}
+		default -> NO_INLINE_INTEGER;
+		};
+	}
+
+	static BigDecimal inlineDecimal(long id) {
 		long encoded = ValueIds.getValue(id);
-		int scale = (byte) (encoded & 0xFF);
-		long unscaled = decodeZigZag(encoded >>> 8);
-		BigDecimal value = new BigDecimal(BigInteger.valueOf(unscaled), scale);
-		return DecodedValue.decimal(value.toPlainString(), value, CoreDatatype.XSD.DECIMAL);
-	}
-
-	private static DecodedValue integerLiteral(long value, CoreDatatype datatype) {
-		return DecodedValue.decimal(Long.toString(value), BigDecimal.valueOf(value), datatype);
-	}
-
-	private static DecodedValue unsignedLongLiteral(long id) {
-		String label = Long.toUnsignedString(decodeZigZag(ValueIds.getValue(id)));
-		return DecodedValue.decimal(label, new BigDecimal(new BigInteger(label)), CoreDatatype.XSD.UNSIGNED_LONG);
+		return BigDecimal.valueOf(decodeZigZag(encoded >>> 8), (byte) encoded);
 	}
 
 	private DecodedValue dateLiteral(long id, CoreDatatype datatype) {
