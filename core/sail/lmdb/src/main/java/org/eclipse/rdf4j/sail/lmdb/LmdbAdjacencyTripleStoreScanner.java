@@ -114,23 +114,30 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		long predicate = coverage.isFull() || coverage.selectedPredicateCount() == 0
 				? -1
 				: coverage.selectedPredicateAt(0);
-		String order = tripleStore.getIndexName(outgoing ? StatementOrder.S : StatementOrder.P,
-				-1, predicate, -1, -1);
-		if (outgoing && predicate != -1 && !order.startsWith("ps")) {
-			return tripleStore.getIndexName(StatementOrder.S, -1, -1, -1, -1);
+		String index = scanIndexName(outgoing ? StatementOrder.S : StatementOrder.P, predicate);
+		if (outgoing && predicate != -1 && !index.startsWith("ps")) {
+			return scanIndexName(StatementOrder.S, -1);
 		}
-		return order;
+		return index;
+	}
+
+	private String scanIndexName(StatementOrder order, long predicate) {
+		return tripleStore.getIndexName(txn, order, -1, predicate, -1, -1);
+	}
+
+	private LmdbPrefixRunPlan scanPrefixRunPlan(int[] prefixFields) {
+		return tripleStore.prefixRunPlan(txn, prefixFields, -1, -1, -1, -1);
 	}
 
 	@Override
 	public boolean supportsOrderedScan(boolean outgoing) {
-		String indexName = tripleStore.getIndexName(outgoing ? StatementOrder.S : StatementOrder.P, -1, -1, -1, -1);
+		String indexName = scanIndexName(outgoing ? StatementOrder.S : StatementOrder.P, -1);
 		return indexName.startsWith(outgoing ? "sp" : "po");
 	}
 
 	@Override
 	public boolean supportsPredicatePartitionedScan(boolean outgoing) {
-		String indexName = tripleStore.getIndexName(outgoing ? StatementOrder.S : StatementOrder.P, -1, 0, -1, -1);
+		String indexName = scanIndexName(outgoing ? StatementOrder.S : StatementOrder.P, 0);
 		return indexName.startsWith(outgoing ? "ps" : "po");
 	}
 
@@ -189,7 +196,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 
 		int[] preferred = outgoing ? OUTGOING_PREDICATE_ROW_FIELDS : INCOMING_PREDICATE_ROW_FIELDS;
 		int[] fallback = outgoing ? OUTGOING_ROW_PREDICATE_FIELDS : INCOMING_ROW_PREDICATE_FIELDS;
-		LmdbPrefixRunPlan prefixPlan = tripleStore.prefixRunPlan(preferred, -1, -1, -1, -1);
+		LmdbPrefixRunPlan prefixPlan = scanPrefixRunPlan(preferred);
 		if (!coverage.isFull()) {
 			return planSelectedPredicateRanges(prefixPlan, coverage, explicit, outgoing, targetRanges);
 		}
@@ -204,7 +211,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			}
 		}
 		if (prefixPlan == null) {
-			prefixPlan = tripleStore.prefixRunPlan(fallback, -1, -1, -1, -1);
+			prefixPlan = scanPrefixRunPlan(fallback);
 		}
 		if (prefixPlan == null) {
 			return NO_SCAN_RANGES;
@@ -554,7 +561,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	private long[] distinctPredicates(boolean explicit) throws IOException {
 		long[] buffer = new long[16];
 		int size = 0;
-		LmdbPrefixRunPlan prefixPlan = tripleStore.prefixRunPlan(PREDICATE_PREFIX_FIELDS, -1, -1, -1, -1);
+		LmdbPrefixRunPlan prefixPlan = scanPrefixRunPlan(PREDICATE_PREFIX_FIELDS);
 		if (prefixPlan != null) {
 			// Pass 0 only needs one row per predicate. A predicate-leading index lets LMDB skip the remaining rows in
 			// each predicate run instead of decoding every statement in the incoming stream.
@@ -633,7 +640,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			return;
 		}
 		long firstPredicate = coverage.selectedPredicateAt(0);
-		String selectedIndex = tripleStore.getIndexName(StatementOrder.S, -1, firstPredicate, -1, -1);
+		String selectedIndex = scanIndexName(StatementOrder.S, firstPredicate);
 		if (selectedIndex.startsWith("ps")) {
 			for (int i = 0; i < coverage.selectedPredicateCount(); i++) {
 				long predicate = coverage.selectedPredicateAt(i);

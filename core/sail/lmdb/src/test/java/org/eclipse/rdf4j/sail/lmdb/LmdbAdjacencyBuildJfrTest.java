@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 import java.io.InterruptedIOException;
 import java.nio.file.Path;
@@ -170,6 +171,43 @@ class LmdbAdjacencyBuildJfrTest {
 		assertThat(spans.getFirst().getString("operation")).isEqualTo("REPLAY");
 		assertThat(spans.getFirst().getLong("measurementEpoch")).isEqualTo(-1);
 		assertThat(spans.getFirst().getString("outcome")).isEqualTo("INVALIDATED");
+	}
+
+	@Test
+	void slowWorkKeepsTheSampleEpochOnlyWhenOneWasActiveAtStart() throws Exception {
+		Path destination = temporary.resolve("slow-work-sample-epochs.jfr");
+		long identity;
+		try (Recording recording = new Recording()) {
+			recording.enable(LmdbAdjacencyBuildSampleEvent.NAME);
+			recording.enable(LmdbAdjacencyBuildSlowWorkEvent.NAME).withThreshold(Duration.ZERO);
+			recording.start();
+			var build = LmdbAdjacencyBuildTelemetry.start("slow-work-sample-epochs", 1);
+			identity = build.id();
+			try {
+				try (var opening = build.lifecycle().operation("OPEN_SOURCE")) {
+					recording.disable(LmdbAdjacencyBuildSampleEvent.NAME);
+				}
+				try (var preparation = build.lifecycle().operation("PREPARE")) {
+					// A slow span can start and finish independently of build sampling.
+				}
+				recording.enable(LmdbAdjacencyBuildSampleEvent.NAME);
+				try (var replay = build.lifecycle().operation("REPLAY")) {
+					// Re-enabling build sampling starts a new epoch.
+				}
+			} finally {
+				build.terminal("PUBLISHED", null);
+			}
+			awaitEvents();
+			recording.stop();
+			recording.dump(destination);
+		}
+		var spans = RecordingFile.readAllEvents(destination)
+				.stream()
+				.filter(event -> event.getEventType().getName().equals(LmdbAdjacencyBuildSlowWorkEvent.NAME))
+				.filter(event -> event.getLong("buildId") == identity)
+				.toList();
+		assertThat(spans).extracting(event -> event.getString("operation"), event -> event.getLong("measurementEpoch"))
+				.containsExactlyInAnyOrder(tuple("OPEN_SOURCE", 1L), tuple("PREPARE", -1L), tuple("REPLAY", 2L));
 	}
 
 	@ParameterizedTest

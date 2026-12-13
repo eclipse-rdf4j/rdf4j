@@ -183,6 +183,20 @@ public class AdjacencyBuildJfrFixture {
                 sample(build, 1, 3, 3_000_000_000L, 300, "PLANE_INTERVAL").commit();
                 sample(build, 1, 4, 4_000_000_000L, 400, "PLANE_END").commit();
             }
+            // Enabling samples just before the last range closes leaves only one observed endpoint.
+            for (String kind : new String[] {"PLANE_BASELINE", "PLANE_END"}) {
+                Sample endpoint = sample(23, 2, kind.equals("PLANE_BASELINE") ? 5 : 6, 500, 128, kind);
+                endpoint.intervalNanos = -1;
+                endpoint.commit();
+            }
+            for (long build : new long[] {24, 25, 26}) {
+                Sample start = sample(build, 1, 1, 500, 128, "PLANE_BASELINE");
+                start.intervalNanos = -1;
+                start.commit();
+                Sample end = sample(build, 1, build == 24 ? 1 : 2, 500, build == 25 ? 129 : 128, "PLANE_END");
+                end.intervalNanos = build == 26 ? 50 : -1;
+                end.commit();
+            }
             Slow slow = new Slow();
             slow.begin();
             slow.end();
@@ -314,6 +328,13 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
             self.assertEqual(rows[1]["repository"], 'fixture,"quoted"\nrepository')
         self.assertEqual(self.rows("build-samples", 10)[0]["countState"], "NON_INTERVAL")
 
+    def test_first_observation_at_plane_end_has_no_rate_or_ordering_error(self):
+        rows = self.rows("plane-samples", 23)
+        self.assertEqual([row["countState"] for row in rows], ["BASELINE", "NON_INTERVAL"])
+        self.assertEqual(rows[1]["scannedStatements"], "128")
+        self.assertEqual(rows[1]["countWindowNanos"], "")
+        self.assertEqual(rows[1]["scanStatementsPerSecond"], "")
+
     def test_pressure_remains_shared_and_uses_its_own_window(self):
         ends = [self.rows("timeline", build)[1] for build in (10, 11)]
         self.assertEqual(ends[0]["processPressureRow"], ends[1]["processPressureRow"])
@@ -376,7 +397,9 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
             self.assertEqual([row["countState"] for row in rows], ["BASELINE", "VALID", "VALID"])
             self.assertEqual([row["scannedStatementsDelta"] for row in rows], ["", "10", "20"])
             self.assertEqual([row["countWindowNanos"] for row in rows], ["", "1000000000", "1000000000"])
-        self.assertEqual(self.coverage["outOfOrderCountObservations"], 1)
+        for build in (24, 25, 26):
+            self.assertEqual(self.rows("plane-samples", build)[1]["countState"], "OUT_OF_ORDER")
+        self.assertEqual(self.coverage["outOfOrderCountObservations"], 4)
 
     def assert_fresh_count_recovery(self, build):
         rows = sorted(self.rows("plane-samples", build), key=lambda row: int(row["sampleSequence"]))

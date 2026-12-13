@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -234,6 +235,37 @@ class AdjacencyApplierBuildObservationTest {
 			assertThat(fixture.applier.retryPending()).isTrue();
 			assertTerminal(capture.finish(fixture.id(0)), "CANCELLED", false);
 			assertThat(fixture.applier.lowestRetentionHold()).isEqualTo(Long.MAX_VALUE);
+		}
+	}
+
+	@Test
+	void parallelBuildFailureRemainsFailedWhenSiblingIsInterrupted() throws Exception {
+		assertParallelBuildOutcome(false, "FAILED");
+	}
+
+	@Test
+	void parallelBuildPreservesCancellationFromTheFailingReader() throws Exception {
+		assertParallelBuildOutcome(true, "CANCELLED");
+	}
+
+	private void assertParallelBuildOutcome(boolean interruptFailingReader, String expectedOutcome) throws Exception {
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (Capture capture = new Capture();
+				Fixture fixture = new Fixture();
+				AdjacencySourceFamily family = new LmdbPagedCsfParallelBaseBuilderTest.FailingRangeFamily(
+						interruptFailingReader)) {
+			doAnswer(call -> {
+				try (LmdbInMemoryAdjacencyIndex unexpected = LmdbPagedCsfBaseBuilder.build(family,
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 4, null,
+						LmdbNodePredicateOptions.DISABLED, LiteralDatatypeLookup.NONE, call.getArgument(1))) {
+					throw new AssertionError("The parallel build unexpectedly returned a candidate");
+				}
+			}).when(fixture.ops).build(any(), any(LmdbAdjacencyBuildTelemetry.class));
+			fixture.build();
+			assertThat(fixture.applier.state().phase()).isEqualTo(AdjacencyState.Phase.FAILED);
+			assertThat(fixture.applier.state().reason()).contains("injected paged range failure");
+			assertThat(account.totalChargedBytes()).isZero();
+			assertTerminal(capture.finish(fixture.id(0)), expectedOutcome, false);
 		}
 	}
 

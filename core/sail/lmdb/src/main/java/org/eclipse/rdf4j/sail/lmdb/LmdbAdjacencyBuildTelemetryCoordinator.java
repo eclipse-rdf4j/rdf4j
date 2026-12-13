@@ -245,18 +245,19 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 			if (!started) {
 				// Argument/varargs allocation can fail before entering the guarded output methods. Do not retain
 				// a context whose caller will receive NONE and therefore can never terminate it.
-				attempts.remove(registrationId, attempt);
+				unregister(attempt);
 			}
 		}
 	}
 
 	void unregister(LmdbAdjacencyBuildTelemetry attempt) {
-		attempts.remove(attempt.registrationKey(), attempt);
-		if (attempts.isEmpty()) {
-			pressureWindow = EMPTY_PRESSURE_WINDOW;
-			activePeriod.incrementAndGet();
-			// Only the coordinator touches the pressure provider. One final idle tick clears its baselines and
-			// stops the schedule; it performs no platform reads and retains no repository state.
+		synchronized (registrationLock) {
+			if (attempts.remove(attempt.registrationKey(), attempt) && attempts.isEmpty()) {
+				pressureWindow = EMPTY_PRESSURE_WINDOW;
+				activePeriod.incrementAndGet();
+				// Only the coordinator touches the pressure provider. One final idle tick clears its baselines and
+				// stops the schedule; it performs no platform reads and retains no repository state.
+			}
 		}
 	}
 
@@ -286,8 +287,11 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 				sampledPeriod = period;
 			}
 			try {
-				LmdbAdjacencyBuildPressureSampler.References acquired = pressure.tick(pressureEnabled());
-				if (acquired != null && activePeriod.get() == period && !attempts.isEmpty()) {
+				boolean enabled = pressureEnabled();
+				LmdbAdjacencyBuildPressureSampler.References acquired = isActivePeriod(period)
+						? pressure.tick(enabled)
+						: null;
+				if (acquired != null && isActivePeriod(period)) {
 					pressureWindow = new PressureWindow(period, acquired);
 				} else {
 					resetPressure();
@@ -325,10 +329,13 @@ final class LmdbAdjacencyBuildTelemetryCoordinator implements AutoCloseable {
 		}
 	}
 
+	private boolean isActivePeriod(long period) {
+		return !attempts.isEmpty() && activePeriod.get() == period;
+	}
+
 	LmdbAdjacencyBuildPressureSampler.References pressureReferences() {
 		PressureWindow window = pressureWindow;
-		return window.activePeriod == activePeriod.get() && !attempts.isEmpty()
-				? window.references
+		return isActivePeriod(window.activePeriod) ? window.references
 				: LmdbAdjacencyBuildPressureSampler.References.NONE;
 	}
 

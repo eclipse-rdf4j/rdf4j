@@ -133,7 +133,8 @@ public final class AdjacencyBuildJfr {
 							number(event, "buildElapsedNanos"), number(event, "scannedStatements"),
 							number(event, "outputRows"), number(event, "sampleSequence"), number(event, "intervalNanos"),
 							number(event, "countsObservationAgeNanos"), flag(event, "countsValid"),
-							kind.equals("PLANE_BASELINE"), kind.equals("BUILD_BOUNDARY") || kind.equals("BUILD_TERMINAL")));
+							kind.equals("PLANE_BASELINE"), kind.equals("PLANE_END"),
+							kind.equals("BUILD_BOUNDARY") || kind.equals("BUILD_TERMINAL")));
 				}
 				if (name.equals(PRESSURE)) {
 					pressureRow++;
@@ -259,6 +260,10 @@ public final class AdjacencyBuildJfr {
 				window = CountWindow.empty("UNAVAILABLE");
 				previous = null;
 				previousFresh = false;
+			} else if (previous != null && current.closesBaseline(previous)) {
+				// Sampling began at the closing observation. There is no second endpoint for a rate.
+				window = CountWindow.empty("NON_INTERVAL");
+				previous = current;
 			} else if (previous != null
 					&& (current.observed <= previous.observed || current.sequence <= previous.sequence)) {
 				window = CountWindow.empty("OUT_OF_ORDER");
@@ -446,7 +451,12 @@ public final class AdjacencyBuildJfr {
 	}
 
 	private record CountObservation(int row, CountKey key, long observed, long statements, long rows, long sequence,
-			long interval, long age, boolean valid, boolean baseline, boolean nonInterval) {
+			long interval, long age, boolean valid, boolean baseline, boolean planeEnd, boolean nonInterval) {
+		boolean closesBaseline(CountObservation before) {
+			return planeEnd && before.baseline && sequence > before.sequence && observed == before.observed
+					&& interval == -1 && before.interval == -1 && statements == before.statements && rows == before.rows
+					&& age == before.age;
+		}
 	}
 
 	private record CountWindow(String state, long interval, long statements, long rows, boolean spansMissing,

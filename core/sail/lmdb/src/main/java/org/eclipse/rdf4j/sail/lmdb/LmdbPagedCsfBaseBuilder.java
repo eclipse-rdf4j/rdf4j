@@ -848,6 +848,8 @@ final class LmdbPagedCsfBaseBuilder {
 		});
 		ExecutorCompletionService<Void> completion = new ExecutorCompletionService<>(executor);
 		List<Future<Void>> futures = new ArrayList<>(workerCount);
+		boolean[] interruptedWorkers = new boolean[workerCount];
+		Future<Void> completedTask = null;
 		AtomicInteger nextRange = new AtomicInteger();
 		boolean cancelSourceFamily = false;
 		boolean restoreInterrupt = false;
@@ -855,20 +857,26 @@ final class LmdbPagedCsfBaseBuilder {
 			for (int worker = 0; worker < workerCount; worker++) {
 				int workerOrdinal = worker;
 				futures.add(completion.submit(() -> {
-					AdjacencySourceScanner scanner = sourceFamily.workerScanner(workerOrdinal);
-					Worker workerObservation = observation.worker(workerOrdinal);
-					observeScanner(scanner, workerObservation);
-					int ordinal;
-					while ((ordinal = nextRange.getAndIncrement()) < ranges.length) {
-						checkCancelled(cancelled);
-						runRangeTask(task, ranges[ordinal], scanner, cancelled, activeWorkers,
-								maximumConcurrency, completedRanges, workerObservation);
+					try {
+						AdjacencySourceScanner scanner = sourceFamily.workerScanner(workerOrdinal);
+						Worker workerObservation = observation.worker(workerOrdinal);
+						observeScanner(scanner, workerObservation);
+						int ordinal;
+						while ((ordinal = nextRange.getAndIncrement()) < ranges.length) {
+							checkCancelled(cancelled);
+							runRangeTask(task, ranges[ordinal], scanner, cancelled, activeWorkers,
+									maximumConcurrency, completedRanges, workerObservation);
+						}
+						return null;
+					} catch (IOException | RuntimeException | Error failure) {
+						interruptedWorkers[workerOrdinal] = Thread.currentThread().isInterrupted();
+						throw failure;
 					}
-					return null;
 				}));
 			}
 			for (int completed = 0; completed < futures.size(); completed++) {
-				completion.take().get();
+				completedTask = completion.take();
+				completedTask.get();
 			}
 		} catch (InterruptedException e) {
 			cancelTasks(cancelled, futures);
@@ -878,7 +886,14 @@ final class LmdbPagedCsfBaseBuilder {
 		} catch (ExecutionException | CancellationException e) {
 			cancelTasks(cancelled, futures);
 			cancelSourceFamily = true;
-			Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+			Throwable cause = e;
+			if (e instanceof ExecutionException failed) {
+				// Future.get publishes the selected reader's interrupt flag along with its failure.
+				if (interruptedWorkers[futures.indexOf(completedTask)]) {
+					observation.noteCancellation();
+				}
+				cause = failed.getCause();
+			}
 			rethrowWorkerFailure(cause);
 		} finally {
 			executor.shutdownNow();

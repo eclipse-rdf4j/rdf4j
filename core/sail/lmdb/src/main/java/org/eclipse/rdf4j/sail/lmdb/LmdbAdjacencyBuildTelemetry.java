@@ -314,7 +314,7 @@ final class LmdbAdjacencyBuildTelemetry {
 				}
 			}
 			boundary("BUILD_TERMINAL");
-			flushPlaneNotices();
+			flushPlaneNotices(true);
 			if (!"PUBLISHED".equals(result) && coordinator.infoEnabled()) {
 				coordinator.info("In-memory adjacency build ended: repository={} buildId={} outcome={} reason={}",
 						repository, buildId, result, detail);
@@ -433,7 +433,7 @@ final class LmdbAdjacencyBuildTelemetry {
 				emit(events);
 			}
 			if (infoEnabled) {
-				flushPlaneNotices();
+				flushPlaneNotices(false);
 				emitInfo(observed);
 				flushMemoryMilestone();
 			}
@@ -522,7 +522,7 @@ final class LmdbAdjacencyBuildTelemetry {
 	}
 
 	/** Fixed latest lifecycle cells keep all output off range and scanner callbacks. */
-	private void flushPlaneNotices() {
+	private void flushPlaneNotices(boolean endingAttempt) {
 		if (!coordinator.infoEnabled()) {
 			return;
 		}
@@ -536,8 +536,14 @@ final class LmdbAdjacencyBuildTelemetry {
 						"In-memory adjacency build plane started: repository={} buildId={} plane={} indexOrder={}",
 						repository, buildId, plane, state.order());
 			}
-			if ((state.finished || terminal.get()) && state.infoEnded.compareAndSet(false, true)) {
-				long visits = state.finished ? state.closedVisits.get() : observe(plane, epoch.get()).count;
+			if ((state.finished || endingAttempt) && state.infoEnded.compareAndSet(false, true)) {
+				long visits;
+				if (state.finished) {
+					visits = state.closedVisits.get();
+				} else {
+					Observation observation = observe(plane, epoch.get());
+					visits = observation.countsValid ? observation.count : -1;
+				}
 				coordinator.info("In-memory adjacency build plane ended: repository={} buildId={} plane={} "
 						+ "indexOrder={} scannedStatements={} claimedRanges={} completedRanges={}", repository, buildId,
 						plane, state.order(), visits, state.claimed.get(), state.completed.get());
@@ -658,10 +664,13 @@ final class LmdbAdjacencyBuildTelemetry {
 				result.lowestStateAge = stateAge;
 				result.lowestState = snapshot.operation;
 			}
-			result.unknownRangeStart |= snapshot.rangeStarted == UNOBSERVED;
-			if (result.oldest < 0 || rangeAge > result.rangeAge
-					|| rangeAge == result.rangeAge && snapshot.range < result.oldest) {
+			long rangeStarted = snapshot.rangeStarted;
+			if (rangeStarted == UNOBSERVED) {
+				result.unknownRangeStart = true;
+			} else if (result.oldest < 0 || rangeStarted - result.oldestRangeStarted < 0
+					|| rangeStarted == result.oldestRangeStarted && snapshot.range < result.oldest) {
 				result.oldest = snapshot.range;
+				result.oldestRangeStarted = rangeStarted;
 				result.rangeAge = rangeAge;
 				result.stateAge = stateAge;
 				result.state = snapshot.operation;
@@ -823,6 +832,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		private long lowest = -1;
 		private long furthest = -1;
 		private long oldest = -1;
+		private long oldestRangeStarted = UNOBSERVED;
 		private long rangeAge = -1;
 		private long stateAge = -1;
 		private long lowestRangeAge = -1;
@@ -967,7 +977,7 @@ final class LmdbAdjacencyBuildTelemetry {
 					event.repository = owner.repository;
 					event.snapshotRevisionKnown = owner.snapshotRevisionKnown;
 					event.snapshotRevision = owner.snapshotRevision;
-					event.measurementEpoch = epoch.number == 0 ? -1 : epoch.number;
+					event.measurementEpoch = epoch.enabled ? epoch.number : -1;
 					event.phase = owner.phase;
 					event.plane = plane;
 					event.indexOrder = order;
@@ -1231,7 +1241,8 @@ final class LmdbAdjacencyBuildTelemetry {
 					|| failure instanceof InterruptedIOException
 					|| Thread.currentThread().isInterrupted()) {
 				outcome("CANCELLED");
-				if (worker != null) {
+				// Reader cancellation stays local until the coordinator selects that reader's failure.
+				if (worker != null && worker.coordinatorRole) {
 					worker.owner.noteCancellation();
 				}
 			} else if (failure instanceof LmdbAdjacencyBuildInvalidatedException

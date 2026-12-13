@@ -137,8 +137,10 @@ human needs to identify the store; the existing log field remains available for 
 
 Build sample time comes from `buildElapsedNanos` and `observationEpochMillis`, which preserve the actual observation even
 when emission is later. Count differences are keyed by build, plane and sampling epoch. `PLANE_END` closes a preceding
-valid count window, so a plane that finishes before the first periodic tick still has useful evidence. Build boundaries
-are an alternative aggregate view and must not be added to plane counts.
+valid count window, so a plane that finishes before the first periodic tick still has useful evidence. If sampling
+starts at the closing observation, the baseline and end share one timestamp and count. The decoder marks that end
+`NON_INTERVAL` and leaves the rate blank. Build boundaries are an alternative aggregate view and must not be added
+to plane counts.
 
 CSV rows preserve `RecordingFile` order, which can differ from observation order because of per-thread recording
 buffers. The decoder orders compact count endpoints by producer `sampleSequence` within each build/plane/epoch before

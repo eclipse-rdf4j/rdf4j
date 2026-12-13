@@ -823,15 +823,21 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 	}
 
-	private static final class FailingRangeFamily extends PredicateRangeFamily {
+	static final class FailingRangeFamily extends PredicateRangeFamily {
 
 		private final AtomicBoolean cancelled = new AtomicBoolean();
 		private final AtomicBoolean cancelObservedActiveScanner = new AtomicBoolean();
 		private final AtomicInteger activeScanners = new AtomicInteger();
 		private final CountDownLatch siblingStarted = new CountDownLatch(1);
+		private final boolean interruptFailingReader;
 
 		private FailingRangeFamily() {
+			this(false);
+		}
+
+		FailingRangeFamily(boolean interruptFailingReader) {
 			super(4);
+			this.interruptFailingReader = interruptFailingReader;
 		}
 
 		@Override
@@ -854,6 +860,9 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 					int ordinal = ManyRangeFamily.selectedOrdinal(coverage);
 					if (ordinal == 0) {
 						await(siblingStarted, "the paged sibling range did not start");
+						if (interruptFailingReader) {
+							Thread.currentThread().interrupt();
+						}
 						throw new IllegalStateException("injected paged range failure");
 					}
 					if (ordinal == 1) {

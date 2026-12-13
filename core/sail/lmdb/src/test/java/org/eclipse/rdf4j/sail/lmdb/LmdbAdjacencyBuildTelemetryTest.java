@@ -26,6 +26,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbAdjacencyBuildTelemetryTest {
 	@Test
@@ -127,6 +129,38 @@ class LmdbAdjacencyBuildTelemetryTest {
 					.filter(e -> e.plane == 0 && e.waitWorkerNanos >= 0)
 					.mapToLong(e -> e.waitWorkerNanos)
 					.sum()).isEqualTo(seconds(3));
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0, 4, 9", "1, 9, 4" })
+	void oldestLiveRangeUsesStartTimeAcrossWorkerObservations(long startGap, long firstOrdinal, long secondOrdinal) {
+		try (Fixture f = new Fixture()) {
+			f.gates.sample = true;
+			var build = f.start(2, 2, 0, 0, 0);
+			var first = build.worker(0);
+			var second = build.worker(1);
+			first.claim(0, firstOrdinal, "spoc");
+			try (var firstScan = first.operation("SCAN_BUILD")) {
+				f.advance(startGap);
+				second.claim(0, secondOrdinal, "spoc");
+				try (var secondScan = second.operation("SCAN_BUILD")) {
+					f.advance(1);
+					// Make the observation skew exceed the start gap, including the equal-start case.
+					f.clock.duringRead = () -> f.advance(2);
+					try {
+						f.runtime.tick();
+					} finally {
+						f.clock.duringRead = null;
+					}
+					var sample = f.last("PLANE_INTERVAL", 0);
+					assertThat(sample.oldestSelectionComplete).isTrue();
+					assertThat(sample.oldestRangeOrdinal).isEqualTo(firstOrdinal);
+				}
+			}
+			first.finished(true);
+			second.finished(true);
+			build.terminal("PUBLISHED", null);
 		}
 	}
 
@@ -575,6 +609,29 @@ class LmdbAdjacencyBuildTelemetryTest {
 	}
 
 	@Test
+	void pressureDoesNotStartAcquisitionAfterLastAttemptUnregisters() {
+		try (Fixture f = new Fixture()) {
+			f.gates.pressure = true;
+			var first = f.start(1, 0, 0, 0, 0);
+			f.runtime.tick();
+			assertThat(f.pressureReads).isOne();
+
+			f.gates.duringPressureGate = () -> first.terminal("CANCELLED", "TEST_END_BEFORE_ACQUISITION");
+			f.advance(1);
+			f.runtime.tick();
+			assertThat(f.runtime.activeAttempts()).isZero();
+			assertThat(f.runtime.pressureReferences()).isEqualTo(LmdbAdjacencyBuildPressureSampler.References.NONE);
+			assertThat(f.pressureReads).isOne();
+
+			var replacement = f.start(1, 0, 0, 0, 0);
+			f.advance(1);
+			f.runtime.tick();
+			assertThat(f.runtime.pressureReferences().process().sequence()).isEqualTo(2);
+			replacement.terminal("PUBLISHED", null);
+		}
+	}
+
+	@Test
 	void monotonicClockMayHaveANegativeOrigin() {
 		try (Fixture f = new Fixture()) {
 			f.clock.now = -seconds(100);
@@ -860,6 +917,7 @@ class LmdbAdjacencyBuildTelemetryTest {
 	void abandonedWorkerDoesNotClaimExactTerminalCounts() {
 		try (Fixture f = new Fixture()) {
 			f.gates.sample = true;
+			f.gates.info = true;
 			var build = f.start(1, 1, 0, 0, 0);
 			var worker = build.worker(0);
 			worker.claim(0, 0, "spoc");
@@ -875,6 +933,9 @@ class LmdbAdjacencyBuildTelemetryTest {
 			assertThat(end.countsValid).isFalse();
 			assertThat(end.timingCoverage).isEqualTo("UNAVAILABLE");
 			assertThat(f.last("PLANE_END", 0).countsValid).isFalse();
+			assertThat(f.logs.stream().filter(log -> log.format.startsWith("In-memory adjacency build plane ended")))
+					.singleElement()
+					.satisfies(log -> assertThat(log.args[4]).isEqualTo(-1L));
 			assertThat(f.runtime.activeAttempts()).isZero();
 		}
 	}
@@ -923,6 +984,7 @@ class LmdbAdjacencyBuildTelemetryTest {
 		private boolean slow;
 		private boolean pressure;
 		private boolean info;
+		private Runnable duringPressureGate;
 
 		@Override
 		public boolean samples() {
@@ -941,6 +1003,11 @@ class LmdbAdjacencyBuildTelemetryTest {
 
 		@Override
 		public boolean pressure() {
+			if (duringPressureGate != null) {
+				Runnable action = duringPressureGate;
+				duringPressureGate = null;
+				action.run();
+			}
 			return pressure;
 		}
 
