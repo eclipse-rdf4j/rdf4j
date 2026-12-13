@@ -571,6 +571,7 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 
 @Experimental
 final class StatementPatternExistsFilter implements NativeBooleanFilter {
+	private final Supplier<State> stateFactory = State::new;
 	final Term s;
 	final Term p;
 	final Term o;
@@ -636,7 +637,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 	@Override
 	public boolean accept(RowState row) {
 		NativeExecutionContext execution = executionContext(row);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		try {
 			return accept(row, state);
 		} finally {
@@ -732,7 +733,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 	@Override
 	public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
 		NativeExecutionContext execution = executionContext(scratch);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		try {
 			int wildcard = state.selectWildcard(batch, sel, n, scratch, false);
 			if (wildcard >= 0) {
@@ -762,7 +763,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 
 	int selectBatchNegated(NativeBatch batch, int[] sel, int n, RowState scratch) {
 		NativeExecutionContext execution = executionContext(scratch);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		try {
 			int wildcard = state.selectWildcard(batch, sel, n, scratch, true);
 			if (wildcard >= 0) {
@@ -998,6 +999,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 
 @Experimental
 final class ExistsFilter implements NativeBooleanFilter {
+	private final Supplier<State> stateFactory = State::new;
 	final SlotPlan subPlan;
 	final NativeExistsPatternCursor.Plan existsPlan;
 	private final NativeWorkerPlanBinder workerBinding;
@@ -1068,7 +1070,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 	@Override
 	public boolean accept(RowState row) {
 		NativeExecutionContext execution = executionContext(row);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		try {
 			return accept(state.conditionInput(row), state);
 		} finally {
@@ -1148,7 +1150,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return NativeBooleanFilter.super.selectBatch(batch, sel, n, scratch);
 		}
 		NativeExecutionContext execution = executionContext(scratch);
-		State state = execution == null ? new State() : execution.nativeState(this, State::new);
+		State state = execution == null ? new State() : execution.nativeState(this, stateFactory);
 		KeyedMatches memo = state.memo();
 		memo.prepareBatch(batch, sel, n, memoSlots);
 		try {

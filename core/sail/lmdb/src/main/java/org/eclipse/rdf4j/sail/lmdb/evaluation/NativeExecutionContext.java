@@ -702,8 +702,9 @@ final class NativeExecutionContext implements AutoCloseable {
 		// A matcher's immutable pattern is shared across workers and released with the query's native states.
 		// Only the first evaluation needs the synchronized state initialization path.
 		NativeExecutionContext owner = queryScopeOwner;
-		LmdbNativeStringMatcher prepared = (LmdbNativeStringMatcher) owner.nativeStates.get(recipe);
-		return prepared == null ? owner.nativeState(recipe, () -> recipe.prepare(owner.memoryLedger())) : prepared;
+		LmdbNativeStringMatcher prepared = owner.publishedNativeState(recipe);
+		return prepared == null ? owner.initializeNativeState(recipe, () -> recipe.prepare(owner.memoryLedger()))
+				: prepared;
 	}
 
 	NativeExecutionContext(NativeExecutionContext parent, BindingSet projectedQueryBase) {
@@ -915,8 +916,24 @@ final class NativeExecutionContext implements AutoCloseable {
 		return (T) genericSteps.computeIfAbsent(descriptor, d -> d.prepare(factory));
 	}
 
-	@SuppressWarnings("unchecked")
 	<T> T nativeState(Object plan, Supplier<T> factory) {
+		T existing = publishedNativeState(plan);
+		return existing == null ? initializeNativeState(plan, factory) : existing;
+	}
+
+	@SuppressWarnings("unchecked")
+	private <T> T publishedNativeState(Object plan) {
+		// The concurrent map publishes initialized state. Check for terminal close after the read.
+		// As on the initialization path, the caller's execution scope owns the lifetime of the result.
+		Object existing = nativeStates.get(plan);
+		if (closed) {
+			throw new IllegalStateException("execution context is closed");
+		}
+		return (T) existing;
+	}
+
+	@SuppressWarnings("unchecked")
+	private <T> T initializeNativeState(Object plan, Supplier<T> factory) {
 		NativeStateInitialization initialization;
 		boolean create;
 		Set<Object> initializing = initializingNativeStates.get();

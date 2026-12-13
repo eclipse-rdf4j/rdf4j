@@ -1,0 +1,76 @@
+# Reduce repeated LMDB state lookups and packed join work
+
+This living ExecPlan follows `.agent/PLANS.md` and builds on the DBLP findings in `.agent/execplans/lmdb-native-filter-fusion.md`. Start from cd3f126e38. Run commands from the RDF4J repository root.
+
+## Purpose / Big Picture
+
+Repeated EXISTS checks should reuse published state without making unrelated workers wait. Large joins should avoid allocating full buffers for every short list. A four-worker aggregate should be able to choose an efficient parallel plan. Preserve every count, duplicate, graph restriction, error, cancellation and resource lifetime. Leave persisted data and public interfaces alone.
+
+## Progress
+
+- [x] (2026-12-13 12:51Z) Review recorded DBLP calls and profiles.
+- [x] (2026-12-13 13:00Z) Prove and remove admission on hits.
+- [ ] [in_progress] Price aggregate alternatives using actual work.
+- [ ] Bound repeated neighbor intersection scratch storage.
+- [ ] Verify results across execution modes.
+- [ ] Measure changed builds and review results.
+
+## Surprises & Discoveries
+
+The existing native state table already publishes values through a concurrent map. The slow path still entered a monitor on every hit and the two EXISTS implementations constructed bound state factories on each call. The regression checks the monitor at the actual key lookup.
+
+The serial factorized plan charged for zero predicate dispatches on a 128-row prefix. The intersection test observed eight different neighbor buffers across four parent lanes with two simultaneous ordered runs.
+
+The earlier four-worker control recorded a 33.807 s warm Q39 on the automatic serial plan versus 1.428 s with packed parallel execution. At the default 15-worker limit, Q39 spent 66% of sampled query CPU in nativeState. Q47 allocated 19.3 GB per invocation with bulk reads, 1.76 GB without them. These costs also exist on clean main.
+
+## Decision Log
+
+2026-12-13, Codex. Read already published values from the concurrent map, then check the volatile close flag. Misses still recheck under the admission monitor before creating a state. Each EXISTS recipe holds a constructor reference. Mutable state remains scoped to its original execution context and key.
+
+2026-12-13, Codex. Keep the general worker margin and memory limits. Target the work that is priced and executed. Avoid special cases for the benchmark and keep the original probes and generic comparison semantics. Use the previous matched trials as baselines so only changed builds need new timings.
+
+## Outcomes & Retrospective
+
+The initial root quick install passed. LmdbNativePackedMorselsTest passed 65 tests. NativeContextClosingIterationCancellationTest ran 15 tests with one failure in nativeStateHitAvoidsTheAdmissionMonitor. The key observed the nativeState monitor during a map hit. The test also exercises discard, replacement and terminal close. After the change all 15 tests passed. Four more filter, EXISTS, cleanup and snapshot selections passed 52 tests on the completed sources. The first attempt to run these selections compiled a partially edited intersection class and ran no tests. See state-red, state-green and state-parity-retry in the local evidence directory.
+
+## Context and Orientation
+
+The main directory is `core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/`. Tests are in `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/`. In NativeExecutionContext.java, nativeState uses a concurrent map for already constructed objects and a monitor for publication, removal and close. NativeBooleanFilter.java has a separate EXISTS filter per worker. A packed join in LmdbNativePackedFtree.java traverses rows as numeric IDs. A run contains all neighbors for one key, and a window holds a small batch of those IDs. LmdbNativeSelector.java compares costs for legal execution strategies.
+
+## Plan of Work
+
+First exercise nativeState with a published key and a colliding or unrelated key. Keep first creation synchronized, reject closed contexts and share each successful initialization. Remove per-call construction of a bound factory for EXISTS. Next reproduce the four-worker decision through the planner and correct the underlying work estimate with nearby controls. Then check that per-run temporary storage in intersectRuns is bounded and safe for independent runs, changing contexts, short final windows and early exits. Review each patch separately.
+
+## Concrete Steps
+
+Use Java 25 or newer, Maven and the repository cache. Begin with the offline quick install. Capture the baseline and run one focused selector at a time with retained logs. Record the report before the next run. Run each new regression before and after its change.
+
+    mvn -B -ntp -Dmaven.compiler.showWarnings=false -T 1C -o -Dmaven.repo.local=.m2_repo -Pquick clean install
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativePackedMorselsTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py NativeContextClosingIterationCancellationTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativeFilterEvaluationScopeTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbNativeFactorizedTailFilterQuoteTest#prefixWitnessQuotesOneDispatchPerPrefixRow' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py LmdbNativePackedFtreeIntersectionTest --retain-logs
+    (cd scripts && ./checkCopyrightPresent.sh)
+    mvn -o -Dmaven.repo.local=.m2_repo -q -T 2C process-resources
+    git diff --check
+
+## Validation and Acceptance
+
+Use deterministic assertions for synchronization, allocation or executed work, and independent checks on exact RDF results. Verify generated and interpreted behavior where those choices apply. For optional measurements, use a new clone of the same 613,629,327-statement DBLP snapshot per JVM. Wait for direct adjacency readiness and capture the actual route. Measure call one and the median of calls three through seven separately. Q39 counts 61,961,860 and Q47 counts 30,807,854. Retain Q45 and Q104 as controls with counts zero and 171,292,732. Timings are observations only.
+
+## Idempotence and Recovery
+
+Keep old artifacts, copy test reports and use unique output paths. Retry an offline dependency failure once online, then resume offline. On error preserve the first divergence, close resources and rerun only the affected selections. Do not reuse mutable state between queries or workers.
+
+## Artifacts and Notes
+
+Local evidence belongs under `logs/lmdb-packed-iteration-20261213/`. Earlier calls, profiles and strategy decisions live in `logs/q39-q104-q47-q45-20261213/`. No large data files belong in Git.
+
+## Interfaces and Dependencies
+
+Use existing LMDB internal classes and Java facilities. The execution context owns state through final close. A worker may reuse mutable scratch only for nonoverlapping operations under the same owner. No new dependency or tuning switch is required.
+
+Revision 2026-12-13. Began a focused implementation after the matched DBLP investigation.
+
+Revision 2026-12-13 13:00Z. Recorded the state lookup change and captured the two independent regressions before changing their implementations.
