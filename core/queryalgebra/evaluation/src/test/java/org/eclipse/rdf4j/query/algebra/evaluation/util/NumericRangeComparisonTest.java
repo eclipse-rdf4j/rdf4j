@@ -26,7 +26,6 @@ import java.util.List;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.junit.jupiter.api.Test;
 
@@ -77,8 +76,6 @@ class NumericRangeComparisonTest {
 			var error = assertThrows(ValueExprEvaluationException.class,
 					() -> QueryEvaluationUtil.compareGE(malformed, valid));
 			assertInstanceOf(NumberFormatException.class, error.getCause());
-			assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
-					QueryEvaluationUtility.compareLiterals(malformed, valid, CompareOp.GE));
 		}
 	}
 
@@ -119,8 +116,6 @@ class NumericRangeComparisonTest {
 			var error = assertThrows(ValueExprEvaluationException.class,
 					() -> QueryEvaluationUtil.compareGE(invalid, right));
 			assertInstanceOf(NumberFormatException.class, error.getCause());
-			assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
-					QueryEvaluationUtility.compareLiterals(invalid, right, CompareOp.GE));
 			assertFalse(calls.stream().anyMatch(call -> call.endsWith("integer")));
 		}
 	}

@@ -59,17 +59,15 @@ public class MathUtil {
 	 */
 	public static Literal compute(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf)
 			throws ValueExprEvaluationException {
-		CoreDatatype.XSD leftType = validateNumericArgument(leftLit, leftLit.getCoreDatatype());
-		CoreDatatype.XSD rightType = validateNumericArgument(rightLit, rightLit.getCoreDatatype());
-		return compute(validatedOperand(leftLit, leftType), validatedOperand(rightLit, rightType), op, vf,
-				determineCommonDatatype(op, leftType, rightType));
+
+		return compute(leftLit, rightLit, op, vf, commonDatatype(leftLit, rightLit, op));
 	}
 
-	private static Literal validatedOperand(Literal input, CoreDatatype.XSD type) {
-		if (QueryOperands.validatedNumericOperand(input, type) == null) {
-			throw new ValueExprEvaluationException("Invalid numeric operand: " + input);
-		}
-		return input;
+	private static CoreDatatype.XSD commonDatatype(Literal left, Literal right, MathOp op) {
+		CoreDatatype leftType = left.getCoreDatatype();
+		CoreDatatype rightType = right.getCoreDatatype();
+		return determineCommonDatatype(op, validateNumericArgument(left, leftType),
+				validateNumericArgument(right, rightType));
 	}
 
 	private static Literal compute(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf,
@@ -103,6 +101,9 @@ public class MathUtil {
 		CoreDatatype.XSD leftDatatypeXSD = (CoreDatatype.XSD) datatype;
 		if (!leftDatatypeXSD.isNumericDatatype()) {
 			throw new ValueExprEvaluationException("Not a number: " + lit);
+		}
+		if (QueryOperands.validatedNumericOperand(lit, leftDatatypeXSD) == null) {
+			throw new ValueExprEvaluationException("Invalid numeric operand: " + lit);
 		}
 		return leftDatatypeXSD;
 	}
@@ -253,32 +254,27 @@ public class MathUtil {
 				value = compute(value, addend, MathOp.PLUS);
 				return;
 			}
-			CoreDatatype.XSD addendType = validateNumericArgument(addend, addend.getCoreDatatype());
-			Literal operand = validatedOperand(addend, addendType);
-			CoreDatatype.XSD subtotalType = subtotal == null ? value.getCoreDatatype().asXSDDatatypeOrNull()
-					: subtotal instanceof BigDecimal ? CoreDatatype.XSD.DECIMAL : CoreDatatype.XSD.INTEGER;
-			CoreDatatype.XSD datatype = determineCommonDatatype(MathOp.PLUS, subtotalType, addendType);
+			CoreDatatype.XSD datatype = subtotal == null ? commonDatatype(value, addend, MathOp.PLUS)
+					: determineCommonDatatype(MathOp.PLUS, subtotal instanceof BigDecimal ? CoreDatatype.XSD.DECIMAL
+							: CoreDatatype.XSD.INTEGER, validateNumericArgument(addend, addend.getCoreDatatype()));
 			try {
-				switch (datatype) {
-				case INTEGER -> addInteger(operand);
-				case DECIMAL -> addDecimal(operand);
-				case FLOAT, DOUBLE -> addFloatingPoint(operand, datatype);
-				default -> throw new AssertionError(datatype);
+				if (datatype == CoreDatatype.XSD.FLOAT || datatype == CoreDatatype.XSD.DOUBLE) {
+					if (subtotal == null) {
+						value = compute(value, addend, MathOp.PLUS, VALUES, datatype);
+					} else if (datatype == CoreDatatype.XSD.FLOAT) {
+						value = VALUES.createLiteral(subtotal.floatValue() + QueryOperands.floatValue(addend));
+					} else {
+						value = VALUES.createLiteral(subtotal.doubleValue() + QueryOperands.doubleValue(addend));
+					}
+					subtotal = null;
+				} else if (datatype == CoreDatatype.XSD.INTEGER) {
+					addInteger(addend);
+				} else {
+					addDecimal(addend);
 				}
 			} catch (NumberFormatException | ArithmeticException e) {
 				throw new ValueExprEvaluationException(e);
 			}
-		}
-
-		private void addFloatingPoint(Literal addend, CoreDatatype.XSD datatype) {
-			if (subtotal == null) {
-				value = compute(value, addend, MathOp.PLUS, VALUES, datatype);
-			} else if (datatype == CoreDatatype.XSD.FLOAT) {
-				value = computeForXsdFloat(subtotal.floatValue(), promoteToFloat(addend), MathOp.PLUS, VALUES);
-			} else {
-				value = computeForXsdDouble(subtotal.doubleValue(), promoteToDouble(addend), MathOp.PLUS, VALUES);
-			}
-			subtotal = null;
 		}
 
 		private void addInteger(Literal addend) {

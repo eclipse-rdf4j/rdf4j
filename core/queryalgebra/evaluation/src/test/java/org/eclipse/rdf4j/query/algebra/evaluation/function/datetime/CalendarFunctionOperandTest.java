@@ -132,6 +132,19 @@ class CalendarFunctionOperandTest {
 	}
 
 	@Test
+	void yearAndMonthRejectLeadingZeroExtendedAndYearZeroDates() {
+		var year = new Year();
+		var month = new Month();
+		for (String lexical : List.of("00001-03-01", "0000-01-01")) {
+			Literal literal = VF.createLiteral(lexical, XSD.DATE);
+			assertAll(lexical,
+					() -> assertThrows(ValueExprEvaluationException.class, () -> year.evaluate(VF, literal)),
+					() -> assertThrows(ValueExprEvaluationException.class, () -> month.evaluate(VF, literal)),
+					() -> assertEquals(lexical, literal.getLabel()));
+		}
+	}
+
+	@Test
 	void rejectsInvalidDateSuppliedByCalendarBackedLiteral() {
 		XMLGregorianCalendar invalid = XMLDatatypeUtil.parseCalendar("2001-02-28Z");
 		invalid.setDay(29);
@@ -158,6 +171,8 @@ class CalendarFunctionOperandTest {
 				() -> assertEquals(seconds, new Seconds().evaluate(VF, utc)),
 				() -> assertEquals(seconds, new Seconds().evaluate(VF, east)),
 				() -> assertEquals(seconds, new Seconds().evaluate(VF, west)),
+				() -> assertEquals(VF.createLiteral("60.123456789123456789", XSD.DECIMAL), new Seconds().evaluate(VF,
+						VF.createLiteral("2016-12-31T23:59:60.123456789123456789Z", XSD.DATETIME))),
 				() -> assertEquals(seconds, new Seconds().evaluate(VF,
 						VF.createLiteral("2016-12-31T23:59:60", XSD.DATETIME))),
 				() -> assertThrows(ValueExprEvaluationException.class,

@@ -173,6 +173,15 @@ class CalendarAndStringCastBoundaryTest {
 	}
 
 	@Test
+	void yearPreservesTheFullYearAfterDateTimeCast() {
+		String lexicalYear = "12345678901234567890";
+		Literal date = VF.createLiteral(lexicalYear + "-02-03", XSD.DATE);
+		Literal dateTime = new DateTimeCast().evaluate(VF, date);
+		assertEquals(VF.createLiteral(lexicalYear + "-02-03T00:00:00", XSD.DATETIME), dateTime);
+		assertEquals(VF.createLiteral(lexicalYear, XSD.INTEGER), new Year().evaluate(VF, dateTime));
+	}
+
+	@Test
 	void tzRejectsIllTypedCalendarsAndKeepsTheTimezoneSpelling() {
 		Tz tz = new Tz();
 		assertAll(

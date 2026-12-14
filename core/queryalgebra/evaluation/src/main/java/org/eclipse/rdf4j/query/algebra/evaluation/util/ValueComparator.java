@@ -355,7 +355,7 @@ public class ValueComparator implements Comparator<Value> {
 		}
 
 		private static CalendarBoundary normalizeWithTimezone(XMLGregorianCalendar value, int timezoneMinutes) {
-			return CalendarBoundary.from(QueryOperands.normalizeCalendar(value, timezoneMinutes));
+			return CalendarBoundary.from(CalendarComparison.normalizeCalendar(value, timezoneMinutes));
 		}
 
 		private int compareStrict(CalendarSortKey right, boolean exactTies) {

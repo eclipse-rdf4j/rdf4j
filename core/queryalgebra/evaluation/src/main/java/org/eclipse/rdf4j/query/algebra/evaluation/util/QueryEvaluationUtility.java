@@ -2155,7 +2155,7 @@ public class QueryEvaluationUtility {
 		}
 		try {
 			if (leftType.isIntegerDatatype() && rightType.isIntegerDatatype()) {
-				return Order.from(QueryEvaluationUtil.compareIntegerLiterals(leftLit, rightLit, leftType, rightType));
+				return Order.from(QueryEvaluationUtil.compareIntegerLiterals(leftLit, rightLit));
 			}
 			if (QueryOperands.validatedNumericOperand(leftLit, leftType) == null
 					|| (leftLit != rightLit && QueryOperands.validatedNumericOperand(rightLit, rightType) == null)) {
@@ -2202,7 +2202,7 @@ public class QueryEvaluationUtility {
 			XMLGregorianCalendar right = leftLit == rightLit ? left
 					: QueryOperands.calendarOperand(rightLit, rightCoreDatatype);
 
-			int compare = QueryOperands.compareCalendars(left, right);
+			int compare = CalendarComparison.compareCalendars(left, right);
 
 			// Note: XMLGregorianCalendar.compare() returns compatible values (-1, 0, 1) but INDETERMINATE
 			// needs special treatment

@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.model.impl.IntegerLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -68,6 +69,13 @@ public class QueryEvaluationUtil {
 	 * =====================================================================
 	 */
 	public static boolean getEffectiveBooleanValue(Value value) throws ValueExprEvaluationException {
+		if (value == BooleanLiteral.TRUE) {
+			return true;
+		}
+		if (value == BooleanLiteral.FALSE) {
+			return false;
+		}
+
 		return switch (QueryEvaluationUtility.getEffectiveBooleanValue(value)) {
 		case _true -> true;
 		case _false -> false;
@@ -418,7 +426,7 @@ public class QueryEvaluationUtil {
 					}
 
 					if (common.isCalendarDatatype()) {
-						int c = QueryOperands.compareCalendars(calendarValueForComparison(l),
+						int c = CalendarComparison.compareCalendars(calendarValueForComparison(l),
 								calendarValueForComparison(r));
 						if (c == DatatypeConstants.INDETERMINATE && ld == rd
 								&& (ld == CoreDatatype.XSD.DATETIME || ld == CoreDatatype.XSD.TIME)) {
@@ -499,8 +507,9 @@ public class QueryEvaluationUtil {
 		}
 	}
 
-	static int compareIntegerLiterals(Literal left, Literal right, CoreDatatype.XSD leftType,
-			CoreDatatype.XSD rightType) {
+	static int compareIntegerLiterals(Literal left, Literal right) {
+		CoreDatatype.XSD leftType = left.getCoreDatatype().asXSDDatatypeOrNull();
+		CoreDatatype.XSD rightType = right.getCoreDatatype().asXSDDatatypeOrNull();
 		if (leftType == CoreDatatype.XSD.INTEGER && rightType == CoreDatatype.XSD.INTEGER
 				&& left.getClass() == IntegerLiteral.class && right.getClass() == IntegerLiteral.class) {
 			BigInteger l = left.integerValue();
@@ -630,7 +639,7 @@ public class QueryEvaluationUtil {
 						return _lt(Boolean.compare(QueryOperands.booleanValue(l), QueryOperands.booleanValue(r)));
 					}
 					if (common.isCalendarDatatype()) {
-						int c = QueryOperands.compareCalendars(calendarValueForComparison(l),
+						int c = CalendarComparison.compareCalendars(calendarValueForComparison(l),
 								calendarValueForComparison(r));
 						if (c == DatatypeConstants.INDETERMINATE && ld == rd
 								&& (ld == CoreDatatype.XSD.DATETIME || ld == CoreDatatype.XSD.TIME)) {

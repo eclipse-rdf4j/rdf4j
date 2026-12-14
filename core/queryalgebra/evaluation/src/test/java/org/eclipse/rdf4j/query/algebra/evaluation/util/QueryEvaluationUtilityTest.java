@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -81,6 +82,23 @@ import com.sun.management.ThreadMXBean;
  * @author Håvard M. Ottestad
  */
 public class QueryEvaluationUtilityTest {
+
+	@Test
+	void rejectsMalformedIntegerComparisonsBeforeReadingTheNumber() {
+		var factory = SimpleValueFactory.getInstance();
+		var valid = factory.createLiteral("1", CoreDatatype.XSD.INTEGER);
+		for (String label : List.of("+", "-", "--1", "", "1 0", "1.0", "1_0", "\ud800", "\u0661\u0667",
+				"+\u0967\u0968", "invalid")) {
+			var invalid = new SimpleLiteral(label, CoreDatatype.XSD.INTEGER) {
+				@Override
+				public BigInteger integerValue() {
+					throw new AssertionError("Invalid operands must be rejected before conversion");
+				}
+			};
+			assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+					QueryEvaluationUtility.compareLiterals(invalid, valid, CompareOp.GE));
+		}
+	}
 
 	@Test
 	void floatingEffectiveBooleanValueUsesTheDeclaredPrecision() {
