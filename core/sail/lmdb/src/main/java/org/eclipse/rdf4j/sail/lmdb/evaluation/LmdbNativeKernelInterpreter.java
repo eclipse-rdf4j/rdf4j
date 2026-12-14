@@ -1256,12 +1256,16 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private PullStage pullProjection(LmdbNativeProducerSchedule schedule, List<Node> ordinary) {
 		ProjectionProgram program = new ProjectionProgram(schedule);
 		PullPipeline fallback = pullPipeline(ordinary, program);
+		int viewIndex = kernel.sharedWildcardView(schedule.producer);
+		var wildcard = viewIndex < 0 ? null : context.wildcardAdjacencies[viewIndex];
 		return new PullStage(schedule, fallback) {
 			boolean ordinaryActive;
+			int predicate;
 
 			@Override
 			void reset() {
 				ordinaryActive = program.open() == null;
+				predicate = wildcard == null ? -1 : wildcard.boundPredicateOrdinal();
 				if (ordinaryActive) {
 					fallback.reset();
 				}
@@ -1269,7 +1273,16 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			@Override
 			boolean advance() {
-				return ordinaryActive ? fallback.next() : program.cursor.advance();
+				if (ordinaryActive) {
+					return fallback.next();
+				}
+				if (wildcard == null) {
+					return program.cursor.advance();
+				}
+				restoreWildcardPredicate(wildcard, predicate);
+				boolean more = program.cursor.advance();
+				predicate = wildcard.boundPredicateOrdinal();
+				return more;
 			}
 
 			@Override
@@ -1791,9 +1804,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		if (node instanceof EnumerateAdjKeys keys) {
 			int site = telemetry && keys.sipDriven ? registerImplicitSipDriven(keys) : -1;
+			boolean shared = kernel.sharedWildcardView(keys) >= 0;
 			return new PullStage(node, PullReset.PRESERVES_ROW) {
 				NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor cursor;
 				long key, position, end;
+				int predicateOrdinal;
 
 				@Override
 				void reset() {
@@ -1809,6 +1824,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 							return;
 						}
 						view.bind(ordinal);
+						predicateOrdinal = ordinal;
 						cursor = view.openKeyRunCursor();
 						if (cursor == null)
 							throw new IllegalStateException("wildcard plane refused key enumeration after bind");
@@ -1819,6 +1835,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				boolean advance() {
 					if (cursor == null)
 						return false;
+					if (shared) {
+						restoreWildcardPredicate(context.wildcardAdjacencies[keys.adjacency], predicateOrdinal);
+					}
 					while (true) {
 						while (position < end) {
 							poll();
@@ -2332,6 +2351,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	private PullStage pullEnumerateWildcardPredicates(EnumeratePredicates enumerate, ProjectionProgram fallback) {
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.view];
+		boolean shared = kernel.sharedWildcardView(enumerate) >= 0;
 		long[] keys = new long[1];
 		long[] runs = new long[1];
 		return new PullStage(enumerate, PullReset.PRESERVES_ROW) {
@@ -2356,6 +2376,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			@Override
 			boolean advance() {
+				if (shared && position < end) {
+					restoreWildcardPredicate(wildcard, predicateOrdinal - 1);
+				}
 				while (true) {
 					while (position < end) {
 						poll();
@@ -2414,6 +2437,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	private PullStage pullEnumerateWildcard(EnumerateWildcard enumerate, ProjectionProgram fallback) {
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.view];
+		boolean shared = kernel.sharedWildcardView(enumerate) >= 0;
 		return new PullStage(enumerate, PullReset.PRESERVES_ROW) {
 			int predicateOrdinal;
 			NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor cursor;
@@ -2431,6 +2455,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			@Override
 			boolean advance() {
+				if (shared && cursor != null) {
+					restoreWildcardPredicate(wildcard, predicateOrdinal - 1);
+				}
 				while (true) {
 					while (cursor != null && position < end) {
 						poll();
@@ -2746,6 +2773,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	private PullStage pullSipDomainWildcard(SipDomainWildcard probe) {
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[probe.wildcardView];
+		boolean shared = kernel.sharedWildcardView(probe) >= 0;
 		long[] domain = context.keyDomains[probe.domain];
 		int domainOffset = context.keyDomainOffsets[probe.domain];
 		int domainLength = context.keyDomainLengths[probe.domain];
@@ -2772,6 +2800,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			@Override
 			boolean advance() {
+				if (shared && predicateBound) {
+					restoreWildcardPredicate(wildcard, predicateOrdinal - 1);
+				}
 				while (true) {
 					while (run > 0L && position < end) {
 						poll();
@@ -2835,6 +2866,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private PullStage pullSipKeyWildcard(SipKeyWildcard probe) {
 		NativeLmdbQuerySource.NativeAdjacency domain = context.adjacencies[probe.domainAdjacency];
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[probe.wildcardView];
+		boolean shared = kernel.sharedWildcardView(probe) >= 0;
 		NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor[] slot = keyCursorSlot();
 		long[] keys = new long[KEY_CHUNK];
 		long[] handles = new long[KEY_CHUNK];
@@ -2858,6 +2890,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			@Override
 			boolean advance() {
+				if (shared && cursor != null) {
+					restoreWildcardPredicate(wildcard, predicateOrdinal - 1);
+				}
 				while (true) {
 					while (run > 0L && position < end) {
 						poll();
@@ -3033,7 +3068,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				ordinary = buildNode(nodes.get(i), ordinary, booleanMode, null, program);
 			}
 			Op fallback = ordinary;
-			return () -> {
+			return withWildcardBinding(schedule.producer, () -> {
 				if (schedule.weightedNumeric && !hooks.supportsWeightedNumericAggregates()) {
 					return fallback.run();
 				}
@@ -3055,7 +3090,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				} finally {
 					program.closeCursor();
 				}
-			};
+			});
 		}
 		if (!booleanMode && (weightedPipeline == null || !weightedPipeline.overlaps(nodes, idx, nodes.size()))
 				&& nodes == kernel.pipeline && idx == kernel.vectorTailIndex
@@ -3087,6 +3122,32 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	}
 
 	private Op buildNode(Node node, Op next, boolean booleanMode, VectorTail tail, ProjectionProgram fallback) {
+		return withWildcardBinding(node, buildNodeBody(node, next, booleanMode, tail, fallback));
+	}
+
+	private Op withWildcardBinding(Node node, Op op) {
+		int viewIndex = kernel.sharedWildcardView(node);
+		if (viewIndex < 0) {
+			return op;
+		}
+		var wildcard = context.wildcardAdjacencies[viewIndex];
+		return () -> {
+			int callerPredicate = wildcard.boundPredicateOrdinal();
+			try {
+				return op.run();
+			} finally {
+				restoreWildcardPredicate(wildcard, callerPredicate);
+			}
+		};
+	}
+
+	private static void restoreWildcardPredicate(NativeLmdbQuerySource.WildcardAdjacency wildcard, int predicate) {
+		if (predicate >= 0 && wildcard.boundPredicateOrdinal() != predicate) {
+			wildcard.bind(predicate);
+		}
+	}
+
+	private Op buildNodeBody(Node node, Op next, boolean booleanMode, VectorTail tail, ProjectionProgram fallback) {
 		boolean weighted = !booleanMode && weightedPipeline != null && weightedPipeline.run(node);
 		if (node instanceof EnumerateAdjKeys) {
 			return buildEnumerateAdjKeys((EnumerateAdjKeys) node, next, tail, fallback, weighted);

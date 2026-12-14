@@ -367,6 +367,9 @@ final class LmdbNativeKernelEmitter {
 		private int nextPredicateEnumId;
 		private int nextKeyRunCursorId;
 		private final BitSet keyRunCursorBuffers = new BitSet();
+		private int nextWildcardBatchId;
+		private final BitSet wildcardPointBuffers = new BitSet();
+		private int nextWildcardBindingId;
 		private final List<Node> boundRunCursorNodes = new ArrayList<>();
 		/**
 		 * Exact-domain guards that keep a direct primitive comparison but publish one aggregated SIP observation.
@@ -1182,17 +1185,21 @@ final class LmdbNativeKernelEmitter {
 			for (int i = 0; i < kernel.requirements.wildcardViews; i++) {
 				source.append("    private NativeLmdbQuerySource.WildcardAdjacency wa")
 						.append(i)
-						.append(";\n")
-						.append("    private final long[] waK")
+						.append(";\n");
+			}
+			for (int i = 0; i < nextWildcardBatchId; i++) {
+				boolean point = wildcardPointBuffers.get(i);
+				if (point) {
+					source.append("    private final long[] waK").append(i).append(" = new long[1];\n");
+				}
+				source.append("    private final long[] waR")
 						.append(i)
 						.append(" = new long[")
-						.append(KEY_CHUNK)
-						.append("];\n")
-						.append("    private final long[] waR")
-						.append(i)
-						.append(" = new long[")
-						.append(KEY_CHUNK)
+						.append(point ? 1 : KEY_CHUNK)
 						.append("];\n");
+			}
+			for (int i = 0; i < nextWildcardBindingId; i++) {
+				source.append("    private int waP").append(i).append(" = -1;\n");
 			}
 			for (int i = 0; i < kernel.requirements.nodeDomainIntersections; i++) {
 				source.append("    private NativeLmdbQuerySource.NodeDomainIntersection ndi")
@@ -1832,6 +1839,9 @@ final class LmdbNativeKernelEmitter {
 						.append(" = context.wildcardAdjacencies[")
 						.append(i)
 						.append("];\n");
+			}
+			for (int i = 0; i < nextWildcardBindingId; i++) {
+				source.append("        waP").append(i).append(" = -1;\n");
 			}
 			for (int i = 0; i < kernel.requirements.nodeDomainIntersections; i++) {
 				source.append("        ndi")
@@ -3763,7 +3773,8 @@ final class LmdbNativeKernelEmitter {
 					StringBuilder body = new StringBuilder();
 					emitScheduledProjection(body, site, fallback, scheduledNext, continuationMethod, booleanMode,
 							retainOnPause);
-					methods.add(wrapMethod(prefix + i, body.toString(), booleanMode, booleanMode));
+					methods.add(wrapProducerMethod(prefix + i, body, booleanMode, booleanMode, schedule.producer,
+							kernel.resumable && !booleanMode));
 					i = schedule.nextIndex;
 					continue;
 				}
@@ -3781,7 +3792,8 @@ final class LmdbNativeKernelEmitter {
 				}
 				boolean completes = booleanMode && i + 1 == emitted && "return true;".equals(terminalStatement)
 						&& stateIndex < 0 && completesBooleanNode(nodes.get(i));
-				methods.add(wrapMethod(prefix + i, body.toString(), booleanMode, completes));
+				methods.add(
+						wrapProducerMethod(prefix + i, body, booleanMode, completes, nodes.get(i), stateIndex >= 0));
 				i++;
 			}
 			return prefix + 0;
@@ -6119,7 +6131,7 @@ final class LmdbNativeKernelEmitter {
 				String predicateState, String batchState, String laneState, String runState, boolean tailmost) {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
-			String runs = "waR" + probe.wildcardView;
+			String runs = "waR" + nextWildcardBatchId++;
 			body.append(indent)
 					.append("long[] sipDomain = dom")
 					.append(probe.domain)
@@ -6318,7 +6330,7 @@ final class LmdbNativeKernelEmitter {
 				String predicateState, String laneState, String countState, String runState, boolean tailmost) {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
-			String runs = "waR" + probe.wildcardView;
+			String runs = "waR" + nextWildcardBatchId++;
 			int cursorId = nextKeyRunCursorId++;
 			String cursor = "ak" + cursorId;
 			String keys = keyRunBuffer(cursorId);
@@ -7425,8 +7437,9 @@ final class LmdbNativeKernelEmitter {
 						.append(enumerate.target == null ? "" : " && target != -1L")
 						.append(") {\n");
 				if (enumerate.wildcard) {
-					String keys = "waK" + enumerate.view;
-					String runs = "waR" + enumerate.view;
+					int batchId = registerWildcardPointBatch();
+					String keys = "waK" + batchId;
+					String runs = "waR" + batchId;
 					body.append(indent).append("    if (").append(a).append(" < 0) {\n");
 					body.append(indent).append("        ").append(a).append(" = 0L;\n");
 					body.append(indent).append("    }\n");
@@ -7952,6 +7965,55 @@ final class LmdbNativeKernelEmitter {
 			return method.toString();
 		}
 
+		private String wrapProducerMethod(String name, StringBuilder body, boolean booleanMode, boolean completes,
+				Node producer, boolean resumable) {
+			int viewIndex = kernel.sharedWildcardView(producer);
+			if (viewIndex < 0) {
+				return wrapMethod(name, body.toString(), booleanMode, completes);
+			}
+			String view = "wa" + viewIndex;
+			// Preserve the caller's plane on return, and separately remember this producer's plane across fills.
+			String savedPredicate = resumable ? "waP" + nextWildcardBindingId++ : null;
+			StringBuilder scoped = new StringBuilder(body.length() + 256);
+			scoped.append("        int callerPredicate = ")
+					.append(view)
+					.append(".boundPredicateOrdinal();\n")
+					.append("        try {\n");
+			if (resumable) {
+				scoped.append("            if (")
+						.append(savedPredicate)
+						.append(" >= 0 && ")
+						.append(savedPredicate)
+						.append(" != callerPredicate) ")
+						.append(view)
+						.append(".bind(")
+						.append(savedPredicate)
+						.append(");\n");
+			}
+			scoped.append(body);
+			if (booleanMode && !completes) {
+				scoped.append("            return false;\n");
+			}
+			scoped.append("        } finally {\n")
+					.append("            int currentPredicate = ")
+					.append(view)
+					.append(".boundPredicateOrdinal();\n");
+			if (resumable) {
+				scoped.append("            ").append(savedPredicate).append(" = full ? currentPredicate : -1;\n");
+			}
+			scoped.append("            if (callerPredicate >= 0 && callerPredicate != currentPredicate) ")
+					.append(view)
+					.append(".bind(callerPredicate);\n")
+					.append("        }\n");
+			return wrapMethod(name, scoped.toString(), booleanMode, true);
+		}
+
+		private int registerWildcardPointBatch() {
+			int id = nextWildcardBatchId++;
+			wildcardPointBuffers.set(id);
+			return id;
+		}
+
 		private static boolean completesBooleanNode(Node node) {
 			return node instanceof BindAlias || node instanceof BindHook || node instanceof EnumerateEntry;
 		}
@@ -8237,7 +8299,7 @@ final class LmdbNativeKernelEmitter {
 		private void emitSipDomainWildcard(StringBuilder body, SipDomainWildcard probe, String nextTemplate) {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
-			String runs = "waR" + probe.wildcardView;
+			String runs = "waR" + nextWildcardBatchId++;
 			boolean stopPerPredicate = probe.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY
 					|| probe.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY;
 			body.append(indent)
@@ -8315,7 +8377,7 @@ final class LmdbNativeKernelEmitter {
 		private void emitSipKeyWildcard(StringBuilder body, SipKeyWildcard probe, String nextTemplate) {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
-			String runs = "waR" + probe.wildcardView;
+			String runs = "waR" + nextWildcardBatchId++;
 			int cursorId = nextKeyRunCursorId++;
 			String cursor = "ak" + cursorId;
 			String keys = keyRunBuffer(cursorId);
@@ -8522,8 +8584,9 @@ final class LmdbNativeKernelEmitter {
 		private void emitBoundWildcardDemand(StringBuilder body, EnumeratePredicates enumerate, String nextTemplate) {
 			String indent = "        ";
 			String view = "wa" + enumerate.view;
-			String keys = "waK" + enumerate.view;
-			String runs = "waR" + enumerate.view;
+			int batchId = registerWildcardPointBatch();
+			String keys = "waK" + batchId;
+			String runs = "waR" + batchId;
 			boolean nodeAny = enumerate.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY;
 			body.append(indent).append("long key = ").append(enumerate.key.token()).append(";\n");
 			if (enumerate.target != null) {
@@ -9724,8 +9787,9 @@ final class LmdbNativeKernelEmitter {
 						return;
 					}
 					String v = "wa" + enumerate.view;
-					String keys = "waK" + enumerate.view;
-					String runs = "waR" + enumerate.view;
+					int batchId = registerWildcardPointBatch();
+					String keys = "waK" + batchId;
+					String runs = "waR" + batchId;
 					body.append(indent)
 							.append("long key = ")
 							.append(enumerate.key.token())

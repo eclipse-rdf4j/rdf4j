@@ -666,6 +666,48 @@ class LmdbNativeWildcardPredicateKernelTest {
 	}
 
 	@Test
+	void nestedDomainProbesRetainTheirBatchOnTheSamePlane() throws Exception {
+		assertNestedDomains(false, false);
+		assertNestedDomains(true, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void nestedDomainProbesRestoreThePreviousPlane(boolean compiled) throws Exception {
+		assertNestedDomains(compiled, true);
+	}
+
+	private static void assertNestedDomains(boolean compiled, boolean multiplePlanes) throws Exception {
+		var first = new Plane(10, new long[] { 1, 4 }, new long[][] { { 2 }, { 5 } }, new long[][] { { 0 }, { 0 } });
+		var second = new Plane(20, new long[] { 1 }, new long[][] { { 6 } }, new long[][] { { 0 } });
+		var demand = LmdbWildcardPhysicalDemand.Demand.PAYLOAD;
+		List<Node> pipeline = List.of(new SipDomainWildcard(0, 0, true, demand, 0, 1, 2, -1, null, false),
+				new SipDomainWildcard(1, 0, true, demand, 3, 4, 5, -1, null, false));
+		int[] columns = { 0, 1, 2, 3, 4, 5 };
+		long[][] domains = { { 1, 4 }, { 1, 99 } };
+		long[][] expected = multiplePlanes ? new long[][] {
+				{ 1, 10, 2, 1, 10, 2 }, { 1, 10, 2, 1, 20, 6 },
+				{ 4, 10, 5, 1, 10, 2 }, { 4, 10, 5, 1, 20, 6 },
+				{ 1, 20, 6, 1, 10, 2 }, { 1, 20, 6, 1, 20, 6 } }
+				: new long[][] { { 1, 10, 2, 1, 10, 2 }, { 4, 10, 5, 1, 10, 2 } };
+		var streaming = new Kernel(6, pipeline, emit(columns));
+		assertTrue(streaming.resumable);
+		for (int batch : new int[] { 1, expected.length + 1 }) {
+			var wildcard = multiplePlanes ? new FixtureWildcard(first, second) : new FixtureWildcard(first);
+			assertRows(compiled ? runCompiledWithDomains(streaming, domains, wildcard, batch)
+					: runInterpretedWithDomains(streaming, domains, wildcard, batch), expected);
+		}
+
+		var ordered = new OutputMods(columns, null, false, -1, 0);
+		var blocking = new Kernel(6, pipeline, new Emit(columns, false, ordered));
+		assertFalse(blocking.resumable);
+		Arrays.sort(expected, Arrays::compare);
+		var wildcard = multiplePlanes ? new FixtureWildcard(first, second) : new FixtureWildcard(first);
+		assertRows(compiled ? runCompiledWithDomains(blocking, domains, wildcard, 1)
+				: runInterpretedWithDomains(blocking, domains, wildcard, 1), expected);
+	}
+
+	@Test
 	void keyWildcardSipReopensThePhysicalKeyDomainForEachPredicate() throws Exception {
 		Kernel ir = new Kernel(3,
 				List.of(new SipKeyWildcard(0, 0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,

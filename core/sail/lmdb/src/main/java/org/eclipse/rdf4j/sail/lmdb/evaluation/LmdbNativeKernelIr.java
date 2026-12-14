@@ -410,6 +410,8 @@ final class LmdbNativeKernelIr {
 		int nodePredicateViews;
 		int dynamicViews;
 		int wildcardViews;
+		private BitSet usedWildcardViews;
+		private BitSet sharedWildcardViews;
 		int nodeDomainIntersections;
 		int typeMatrices;
 		boolean hooks;
@@ -426,6 +428,16 @@ final class LmdbNativeKernelIr {
 
 		void wildcardView(int index) {
 			wildcardViews = Math.max(wildcardViews, index + 1);
+			if (usedWildcardViews == null) {
+				usedWildcardViews = new BitSet();
+			}
+			if (usedWildcardViews.get(index)) {
+				if (sharedWildcardViews == null) {
+					sharedWildcardViews = new BitSet();
+				}
+				sharedWildcardViews.set(index);
+			}
+			usedWildcardViews.set(index);
 		}
 
 		void nodeDomainIntersection(int index) {
@@ -3511,6 +3523,25 @@ final class LmdbNativeKernelIr {
 		return Boolean.parseBoolean(System.getProperty(WILDCARD_PREDICATES_PROPERTY, "true"));
 	}
 
+	private static int wildcardView(Node node) {
+		if (node instanceof EnumerateAdjKeys keys && keys.wildcard) {
+			return keys.adjacency;
+		}
+		if (node instanceof EnumeratePredicates predicates && predicates.wildcard) {
+			return predicates.view;
+		}
+		if (node instanceof EnumerateWildcard wildcard) {
+			return wildcard.view;
+		}
+		if (node instanceof SipDomainWildcard wildcard) {
+			return wildcard.wildcardView;
+		}
+		if (node instanceof SipKeyWildcard wildcard) {
+			return wildcard.wildcardView;
+		}
+		return -1;
+	}
+
 	/**
 	 * A pipeline can stream when its terminal writes plain rows with no post-pass over the whole result — ordering
 	 * needs every row in hand before the first can be served; LIMIT/OFFSET are streaming counters — and when every node
@@ -3778,6 +3809,15 @@ final class LmdbNativeKernelIr {
 					addProjectionWrites(schedule, writes);
 				}
 			}
+		}
+
+		/** Only a shared wildcard slot needs to restore its predicate when a nested scan returns. */
+		int sharedWildcardView(Node node) {
+			if (requirements.sharedWildcardViews == null) {
+				return -1;
+			}
+			int view = wildcardView(node);
+			return view >= 0 && requirements.sharedWildcardViews.get(view) ? view : -1;
 		}
 
 		/** Register effects of audited native operations, including fused programs that share the pull register row. */
