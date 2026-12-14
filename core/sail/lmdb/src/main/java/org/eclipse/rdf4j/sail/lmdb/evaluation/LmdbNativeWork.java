@@ -338,6 +338,10 @@ record LmdbNativeWork(double low, double high) {
 		if (pattern.hasDirectEstimateForBoundMask(boundMask, source)
 				&& expectedRowsRepresentScannedRows(pattern, boundMask)) {
 			work = addExpected(SEEK, rows);
+		} else if (pattern.accessProfile != null) {
+			// Physical bounds retain the whole pinned source. Planning still uses the selected access's
+			// sampled prefix/fanout expectation rather than the midpoint of that complete-open ceiling.
+			work = LmdbNativeAccessFacts.forPattern(pattern, source).quote(pattern.physicalMask(boundMask)).expected();
 		} else if (quote.known()) {
 			work = midpoint(quote);
 		} else {

@@ -538,7 +538,7 @@ final class PatternPlan implements SlotPlan {
 		double high = 0D;
 		int subset = varying;
 		while (true) {
-			LmdbNativeWork alternative = facts.quote((mask & ~varying) | subset).combined();
+			LmdbNativeWork alternative = facts.physicalWork((mask & ~varying) | subset);
 			if (hypotheticalSynthetic) {
 				// a hypothetical synthetic binding can make the probe empty before the source is opened
 				alternative = LmdbNativeWork.between(0D, alternative.high());

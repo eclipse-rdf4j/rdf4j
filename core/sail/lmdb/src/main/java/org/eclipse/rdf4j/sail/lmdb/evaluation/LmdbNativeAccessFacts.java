@@ -158,6 +158,26 @@ final class LmdbNativeAccessFacts {
 		return pattern.accessProfile == null ? null : new LmdbNativeAccessFacts(pattern, source, pattern.accessProfile);
 	}
 
+	/**
+	 * Complete-open work bounds from the pinned source, independently of the sampled planning interval. A concrete
+	 * hot key can contain the entire source even when the average prefix or adjacency run is small. An adjacency
+	 * view may also decline to bind, so a finite upper must cover the LMDB fallback as well as the preferred access.
+	 */
+	LmdbNativeWork physicalWork(int physicalMask) {
+		Quote quote = quote(physicalMask);
+		int mask = physicalMask | constantMask();
+		int scans = pattern.contexts.isFixed() && (mask & CONTEXT) == 0 ? pattern.contexts.ids.length : 1;
+		double seek = LmdbNativeWork.SEEK * profile.sources() * scans;
+		double visit = quote.residualFields() > 0 || pattern.range != null ? 1D + LmdbNativeWork.SEEK : 1D;
+		double high = Math.max(quote.lmdb().high(), seek + quote.sourceRowsHigh() * visit);
+		double low = Math.min(seek, quote.lmdb().low());
+		if (quote.adjacency() != null) {
+			low = 0D;
+			high = Math.max(high, quote.sourceRowsHigh() + quote.adjacencyDirectoryHigh());
+		}
+		return LmdbNativeWork.between(low, high);
+	}
+
 	/** Prices the pattern with the given physical fields bound; constant terms are always bound. */
 	Quote quote(int physicalMask) {
 		int mask = physicalMask | constantMask();
