@@ -296,6 +296,11 @@ final class NativeScalarCosts {
 	private static LmdbNativeCostVector additionalForPlan(SlotPlan plan, RowState row, long mask,
 			Execution execution) {
 		execution = execution.at(plan);
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			// The native cursor retains ownership of every callback in both children and in its conditions.
+			return additionalForPlan(check.left, row, mask, Execution.ALL)
+					.plus(forInput(optionalConditionProbe(check, row, mask), check.left, row, mask));
+		}
 		if (plan instanceof MultiValuePatternPlan multi) {
 			return LmdbNativeMultiValueCosts.scalar(multi, row, mask, execution);
 		}
@@ -408,6 +413,66 @@ final class NativeScalarCosts {
 			return additionalForPlan(alias.original, row, mask, execution);
 		}
 		return LmdbNativeCostVector.zero();
+	}
+
+	private static LmdbNativeCostVector optionalConditionProbe(OptionalConditionCheckPlan check, RowState row,
+			long mask) {
+		long rightMask = mask | check.left.producedMask();
+		LmdbNativeCostVector conditions = LmdbNativeCostVector.zero();
+		for (NativeBooleanFilter condition : check.conditions) {
+			conditions = conditions.plus(additionalFilter(condition));
+		}
+		return additionalForFirst(check.right, row, rightMask)
+				.plus(LmdbNativeOptionalConditionCosts.whenWitness(conditions, check, row, rightMask));
+	}
+
+	/** Native FIRST demand keeps eager scalar effects and all work that may precede an accepted witness. */
+	private static LmdbNativeCostVector additionalForFirst(SlotPlan plan, RowState row, long mask) {
+		LmdbNativeCostVector full = additionalForPlan(plan, row, mask, Execution.ALL);
+		if (full.isZero()) {
+			return full;
+		}
+		LmdbNativeCostVector first;
+		if (plan instanceof DrainGuardPlan guard) {
+			var drain = guard.drainCost(row, mask);
+			first = additionalForFirst(guard.delegate, row, mask)
+					.plus(drain.apply(additionalForPlan(guard.drained, row, drain.mask(), Execution.ALL)));
+		} else if (plan instanceof FilterPlan filter) {
+			first = additionalForFirst(filter.arg, row, mask)
+					.plus(LmdbNativeCostVectors.firstOpen(additionalFilter(filter.filter),
+							LmdbNativeCostVectors.rows(filter.arg, row, mask),
+							LmdbNativeCostVectors.rowBounds(filter.arg, row, mask)));
+		} else if (plan instanceof ExtensionPlan extension) {
+			first = additionalForFirst(extension.arg, row, mask)
+					.plus(LmdbNativeCostVectors.firstOpen(additionalCopies(extension.copies),
+							LmdbNativeCostVectors.rows(extension.arg, row, mask),
+							LmdbNativeCostVectors.rowBounds(extension.arg, row, mask)));
+		} else if (plan instanceof RowDistinctPlan distinct) {
+			first = additionalForFirst(distinct.arg, row, mask);
+		} else if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			first = additionalForFirst(entry.arg, row, mask & ~entry.restoredMask);
+		} else if (plan instanceof OrderedUnionPlan union) {
+			// Choosing the first ordered row requires a head from both branches.
+			first = additionalForFirst(union.left, row, mask).plus(additionalForFirst(union.right, row, mask));
+		} else if (plan instanceof OptionalConditionCheckPlan check) {
+			first = additionalForFirst(check.left, row, mask)
+					.plus(LmdbNativeCostVectors.firstOpen(optionalConditionProbe(check, row, mask),
+							LmdbNativeCostVectors.rows(check.left, row, mask),
+							LmdbNativeCostVectors.rowBounds(check.left, row, mask)));
+		} else if (plan instanceof NativeAliasJoinPlan alias) {
+			first = additionalForFirst(alias.select(row, mask), row, mask);
+		} else if (plan instanceof NativeAliasJoinMemoPlan memo) {
+			first = additionalForFirst(memo.original, row, mask);
+		} else {
+			// For an opaque or correlated body, no scalar prefix is certified shorter than a complete search.
+			return full;
+		}
+		LmdbNativeCostVector.Builder bounded = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			bounded.add(feature, Math.min(first.low(feature), full.low(feature)), first.expected(feature),
+					Math.max(first.high(feature), full.high(feature)));
+		}
+		return bounded.build();
 	}
 
 	private static LmdbNativeCostVector join(SlotPlan left, SlotPlan right, RowState row, long mask,

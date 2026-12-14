@@ -582,6 +582,7 @@ final class NativeAggregateCostQuotes {
 		// Retain its partial vector without claiming a complete physical-work proof.
 		if (plan instanceof JoinPlan || plan instanceof MultiJoinPlan || plan instanceof UnionPlan
 				|| plan instanceof FilterPlan || plan instanceof LeftJoinPlan || plan instanceof MinusPlan
+				|| plan instanceof OptionalConditionCheckPlan
 				|| plan instanceof LateralPlan || plan instanceof RowDistinctPlan
 				|| plan instanceof MergeOrderedJoinPlan
 				|| plan instanceof NativeAliasJoinPlan

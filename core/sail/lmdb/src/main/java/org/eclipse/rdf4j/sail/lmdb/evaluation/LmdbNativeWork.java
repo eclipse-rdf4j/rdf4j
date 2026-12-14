@@ -132,6 +132,9 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	static RowBounds rowBounds(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return rowBounds(check.left, row, boundMask);
+		}
 		if (plan instanceof MultiValuePatternPlan multi) {
 			return LmdbNativeMultiValueCosts.bounds(multi, row, boundMask);
 		}
@@ -263,6 +266,10 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return new ExpectedEstimate(rowsOut(check.left, row, boundMask),
+					LmdbNativeOptionalConditionCosts.expectedWork(check, row, boundMask));
+		}
 		if (plan instanceof MultiValuePatternPlan multi) {
 			return new ExpectedEstimate(rowsOut(multi, row, boundMask),
 					LmdbNativeMultiValueCosts.expectedWork(multi, row, boundMask));
@@ -631,6 +638,9 @@ record LmdbNativeWork(double low, double high) {
 	 * of work, and it never narrows a conservative quote.
 	 */
 	static LmdbNativeWork planning(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return exact(LmdbNativeOptionalConditionCosts.expectedWork(check, row, boundMask));
+		}
 		if (plan instanceof MultiValuePatternPlan multi) {
 			return LmdbNativeMultiValueCosts.planning(multi, row, boundMask);
 		}

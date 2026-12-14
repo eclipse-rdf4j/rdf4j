@@ -126,6 +126,18 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector beforeFirstOutput(SlotPlan plan, long mask, long assuredMask, boolean openOnly) {
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+			LmdbNativeCostVector first = nativeProfile.beforeFirstOutput(check.left, mask, assuredMask, openOnly);
+			if (!openOnly) {
+				long rightMask = mask | check.left.producedMask();
+				LmdbNativeCostVector right = nativeProfile.beforeFirstOutput(check.right, rightMask,
+						assuredMask | SlotPlan.assuredMask(check.left), false);
+				first = first.plus(LmdbNativeCostVectors.firstOpen(right, rows(check.left, mask),
+						LmdbNativeCostVectors.rowBounds(check.left, row, mask)));
+			}
+			return quotedChild(scaleInterpreted(first, GENERIC_ROW_PREMIUM));
+		}
 		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
 			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
 			JoinPlan ordered = keyed.orderedFallback(row);
@@ -365,7 +377,7 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof FilterPlan filter) {
 			return witnessOf(filter.filter) || hasCorrelatedBody(filter.arg);
 		}
-		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan
+		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan || plan instanceof OptionalConditionCheckPlan
 				|| plan instanceof GeneralPathPlan || plan instanceof ZeroLengthPathPlan
 				|| plan instanceof NativeKeyedSubqueryJoinPlan
 				|| plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput || isIsland(plan)) {
@@ -436,6 +448,15 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector price(SlotPlan plan, long mask, long assuredMask) {
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			// This operator opens ordinary cursors in every enclosing execution tier. The kernel's retained
+			// hooks do not own its effectful predicates or the scalar callbacks inside either child.
+			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+			LmdbNativeCostVector work = quotedChild(scaleInterpreted(
+					nativeProfile.optionalConditions(check, mask, assuredMask), GENERIC_ROW_PREMIUM));
+			return mode == Mode.SEQUENTIAL ? work
+					: work.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, check.left, row, mask));
+		}
 		if (plan instanceof MultiValuePatternPlan multi) {
 			if (mode == Mode.KERNEL && !scalarExecution.nativePlans().contains(plan)) {
 				// lowerMultiValuePattern enumerates its exact constant domain even when other slots are bound.
@@ -562,6 +583,54 @@ final class LmdbNativePlanExecutionProfile {
 			return island(plan, mask);
 		}
 		return LmdbNativeCostVectors.plan(plan, row, mask, rowFeature());
+	}
+
+	private LmdbNativeCostVector optionalConditions(OptionalConditionCheckPlan check, long mask, long assuredMask) {
+		LmdbNativeCostVector left = price(check.left, mask, assuredMask);
+		LmdbNativeWork.RowBounds bounds = LmdbNativeCostVectors.rowBounds(check.left, row, mask);
+		if (bounds.high() == 0D) {
+			return left;
+		}
+		long rightMask = mask | check.left.producedMask();
+		long rightAssured = assuredMask | SlotPlan.assuredMask(check.left);
+		LmdbNativeCostVector probe = optionalFirstWitness(check.right, rightMask, rightAssured);
+		LmdbNativeCostVector conditions = LmdbNativeCostVector.zero();
+		for (NativeBooleanFilter condition : check.conditions) {
+			conditions = conditions.plus(filter(condition, 1D, rightMask | check.right.producedMask(),
+					rightAssured | SlotPlan.assuredMask(check.right)));
+		}
+		probe = probe.plus(LmdbNativeOptionalConditionCosts.whenWitness(conditions, check, row, rightMask));
+		double leftRows = rows(check.left, mask);
+		if (!Double.isFinite(leftRows)) {
+			leftRows = LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, check.left, row, mask)
+					.expected(Feature.INTERPRETED_ROW);
+		}
+		return left.plus(LmdbNativeCostVectors.repeated(probe, leftRows, bounds))
+				.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, check.left, row, mask));
+	}
+
+	private LmdbNativeCostVector optionalFirstWitness(SlotPlan plan, long mask, long assuredMask) {
+		if (plan instanceof DrainGuardPlan guard) {
+			var drain = guard.drainCost(row, mask);
+			return optionalFirstWitness(guard.delegate, mask, assuredMask)
+					.plus(drain.apply(price(guard.drained, drain.mask(), guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
+							? assuredMask | SlotPlan.assuredMask(guard.delegate) : assuredMask)));
+		}
+		if (plan instanceof FilterPlan filter) {
+			LmdbNativeCostVector predicate = filter(filter.filter, 1D, mask | filter.arg.producedMask(),
+					assuredMask | SlotPlan.assuredMask(filter.arg));
+			LmdbNativeCostVector first = optionalFirstWitness(filter.arg, mask, assuredMask)
+					.plus(LmdbNativeCostVectors.firstOpen(predicate, rows(filter.arg, mask),
+							LmdbNativeCostVectors.rowBounds(filter.arg, row, mask)));
+			return withNativeBodyBounds(first, plan, mask, assuredMask);
+		}
+		if (plan instanceof PatternPlan || plan instanceof JoinPlan || plan instanceof MultiJoinPlan) {
+			return withNativeBodyBounds(firstMatchPlan(plan, mask, assuredMask), plan, mask, assuredMask);
+		}
+		// A first pull still performs all eager work (sorts, drains or cached builds). Only its streaming
+		// portion can be truncated to a head, and its hard ceiling still covers an unsuccessful search.
+		return quotedChild(firstNativeHead(plan, mask, assuredMask))
+				.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
 	}
 
 	private LmdbNativeCostVector filterWork(FilterPlan filter, long mask, long assuredMask) {
