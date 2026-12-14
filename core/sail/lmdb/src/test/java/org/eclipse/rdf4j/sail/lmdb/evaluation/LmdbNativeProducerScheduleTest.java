@@ -228,6 +228,30 @@ class LmdbNativeProducerScheduleTest {
 		assertEquals(0L, work.contextValuesCopied());
 	}
 
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void pageRejectionCannotHideAnEarlierUnresolvedCallback(boolean compiled) throws Exception {
+		AtomicInteger pages = new AtomicInteger();
+		Wildcard source = splitRootFixture(new CyclicBarrier(1), pages);
+		int rowKind = ValueIds.termKind(10L);
+		int otherKind = rowKind == ValueIds.TERM_KIND_IRI ? ValueIds.TERM_KIND_LITERAL : ValueIds.TERM_KIND_IRI;
+		var unresolved = KernelTermKindProof.and(KernelTermKindProof.unknown(),
+				KernelTermKindProof.forKind(0, 1 << rowKind));
+		var rejected = KernelTermKindProof.forKind(0, 1 << otherKind);
+		PredicateHooks hooks = new PredicateHooks(ignored -> true, ignored -> false);
+		Kernel ir = new Kernel(3, List.of(
+				new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 1, 0, 2, -1,
+						Operand.constant(0), false),
+				new FilterValue(0, new Operand[] { Operand.col(1) }, true, unresolved),
+				new FilterValue(1, new Operand[] { Operand.col(1) }, true, rejected)),
+				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+						OutputMods.none()));
+		executeWithWork(ir, source, hooks, compiled, List.of("[0]"));
+		assertTrue(pages.get() > 0);
+		assertTrue(hooks.calls[0] > 0, "the earlier filter still needs exact evaluation");
+		assertEquals(0, hooks.calls[1], "the later filter is settled by the physical ID");
+	}
+
 	private static Kernel contextWitnessKernel(boolean reusable) {
 		return new Kernel(3, List.of(new EnumerateAdjKeys(0, 0, 1, 2, Operand.constant(0), false),
 				new FilterValue(0, new Operand[] { Operand.col(0) }, reusable)), emit(0, 1, 2));

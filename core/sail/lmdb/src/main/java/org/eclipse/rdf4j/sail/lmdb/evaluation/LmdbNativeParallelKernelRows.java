@@ -537,6 +537,7 @@ final class LmdbNativeParallelKernelRows {
 		NativeExecutionContext.WorkerTasks tasks = new NativeExecutionContext.WorkerTasks(threads, reservation::close);
 		LmdbFusedSipFactorizedRuntime.Session fusedParent = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		LmdbNativeProbeDeadline probeParent = LmdbNativeProbeDeadline.currentOrNull();
+		boolean dictionaryInput = rank != null || lowered.bindings.mayReadDictionary();
 		ArrayList<Future<?>> futures = new ArrayList<>(threads);
 		for (int w = 0; w < threads; w++) {
 			NativeLmdbQuerySource.ParallelSource source = sources[w];
@@ -572,13 +573,13 @@ final class LmdbNativeParallelKernelRows {
 					})) {
 						try {
 							activateWorkerContext(worker, replayContext, activationFailure);
-							try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
-									.inherit(fusedParent);
+							try (var dictionaryReader = dictionaryInput ? source.openWorkerDictionaryReader() : null;
+									LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
+											.inherit(fusedParent);
 									LmdbNativeProbeDeadline.Scope probeScope = LmdbNativeProbeDeadline
 											.inherit(probeParent);
 									NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
 											.inputScope(row.cancellation);
-									var reader = rank == null ? null : source.openWorkerDictionaryReader();
 									var ranking = rank == null ? null
 											: rank.worker(workerIndex, source, workerCancellation)) {
 								NativeExecutionPhaseEvent.kernelInput(lowered.kernel, lowered.bindings,
@@ -1045,7 +1046,7 @@ final class LmdbNativeParallelKernelRows {
 							ranking.add(buffer, kept, stride, bindings.columnEngineSlots, workerRow);
 						} else if (kept > 0
 								&& !offer(output, new Page(Arrays.copyOf(buffer, kept * stride), kept), failure,
-										cancelled)) {
+										cancelled, workerRow.cancellation)) {
 							return;
 						}
 					}
@@ -1060,7 +1061,7 @@ final class LmdbNativeParallelKernelRows {
 				if (ranking != null) {
 					ranking.finish();
 				}
-				offer(output, Page.END, failure, cancelled);
+				offer(output, Page.END, failure, cancelled, workerRow.cancellation);
 			}
 		} catch (KernelQueryCancelledException cancelledByQuery) {
 			boolean scopeOwned = replayContext.ownsCancellation(cancelledByQuery.origin());
@@ -1219,11 +1220,13 @@ final class LmdbNativeParallelKernelRows {
 
 	/** Bounded hand-off with abort checks; false means the group is shutting down and the worker should stop. */
 	private static boolean offer(ArrayBlockingQueue<Page> output, Page page, AtomicReference<Throwable> failure,
-			AtomicBoolean cancelled) throws InterruptedException {
+			AtomicBoolean cancelled, NativeCancellationToken cancellation) throws InterruptedException {
 		while (!output.offer(page, 50, TimeUnit.MILLISECONDS)) {
 			if (cancelled.get() || failure.get() != null) {
 				return false;
 			}
+			// The repository may wait for this worker's read operation before closing the delegate.
+			cancellation.check();
 		}
 		return true;
 	}

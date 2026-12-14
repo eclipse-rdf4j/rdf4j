@@ -193,6 +193,81 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void filteredObjectCountsCompareSerialRunsWithBothParallelKernels() throws Exception {
+		// Keep the reservation quote independent of the host's processor count.
+		property("rdf4j.lmdb.parallel.threads", "8");
+		property("rdf4j.lmdb.parallel.maxTasks", "8");
+		property("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
+		var values = SimpleValueFactory.getInstance();
+		var label = values.createIRI(EX + "label");
+		var category = values.createIRI(EX + "category");
+		// Enough distinct roots to amortize worker startup. Both predicates have the same number of rows.
+		int roots = 65_536;
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < roots; i++) {
+				var value = values.createLiteral((i % 2 == 0 ? "Company " : "Service ") + i);
+				var company = values.createIRI(EX + "company" + i);
+				connection.add(company, label, value);
+				var repeated = values.createLiteral("Company " + i % OBJECT_COUNT);
+				connection.add(company, category, repeated);
+				if (i % 16 == 0) {
+					var affiliate = values.createIRI(EX + "affiliate" + i);
+					connection.add(affiliate, label, value);
+					connection.add(affiliate, category, repeated);
+				}
+			}
+			connection.commit();
+		}
+		repository.shutDown();
+		repository.init();
+		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(30, TimeUnit.SECONDS));
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
+		String count = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + label + "> ?o FILTER ";
+		for (String expression : List.of("CONTAINS(?o, \"omp\")", "REGEX(?o, \"^Com\")")) {
+			String query = count + expression + " }";
+			String repeated = query.replace(label.stringValue(), category.stringValue());
+			List<String> repeatedReference = genericRows(repeated);
+			List<String> reference = genericRows(query);
+			assertEquals(List.of("count=\"" + (roots / 2 + roots / 16)
+					+ "\"^^<http://www.w3.org/2001/XMLSchema#integer>"), reference);
+			for (boolean interpreted : List.of(false, true)) {
+				System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+				System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+				String route = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED
+						: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL;
+				GenericPlanNode plan = explain(query, null);
+				JsonNode inventory = quotes(plan);
+				JsonNode parallel = candidate(inventory, route);
+				JsonNode prefix = candidate(inventory, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS);
+				assertNotNull(parallel, route);
+				assertNotNull(prefix, "the serial prefix must compete with parallel IR");
+				assertEquals(route, metric(plan, LmdbNativeExplain.EXECUTION_PATH),
+						() -> expression + " on " + roots + " roots: " + plan);
+				assertTrue(price(plan, route) < price(plan, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS));
+				assertEquals(reference, rows(query, null));
+				String serial = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED
+						: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
+				assertEquals(reference, rows(query, serial));
+				assertEquals(roots, expected(prefix, SCANNED_ROW));
+				assertEquals(roots, expected(prefix, DECODED_ROW));
+				assertEquals(roots, expected(parallel, DECODED_ROW));
+				assertTrue(prefix.path("total").path(INTERPRETED_ROW.name()).path("high").isNull());
+				assertEquals(roots, expected(prefix, GROUP_UPDATE));
+				assertEquals(0D, prefix.path("total").path(GROUP_UPDATE.name()).path("low").asDouble(Double.NaN));
+
+				GenericPlanNode small = explain(repeated, null);
+				assertEquals(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
+						metric(small, LmdbNativeExplain.EXECUTION_PATH));
+				assertEquals(OBJECT_COUNT, expected(candidate(quotes(small),
+						LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS), SCANNED_ROW));
+				assertTrue(price(small, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS) < price(small, route));
+				assertEquals(repeatedReference, rows(repeated, null));
+			}
+		}
+	}
+
+	@Test
 	void parallelRootFilterPricesLexicalWorkAtThePhysicalGrain() {
 		property("rdf4j.lmdb.parallel.threads", "2");
 		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
@@ -798,6 +873,17 @@ class NativeAggregateMetadataCostTest {
 			}
 			return result.stream().sorted().toList();
 		}
+	}
+
+	private static long price(GenericPlanNode node, String route) {
+		String costs = metric(node, LmdbNativeExplain.STRATEGY_PROPOSAL_COSTS);
+		assertNotNull(costs);
+		for (String proposal : costs.split(",")) {
+			if (proposal.startsWith(route + "=")) {
+				return Long.parseLong(proposal.substring(route.length() + 1));
+			}
+		}
+		throw new AssertionError("Missing price for " + route + " in " + costs);
 	}
 
 	private static JsonNode quotes(GenericPlanNode node) {

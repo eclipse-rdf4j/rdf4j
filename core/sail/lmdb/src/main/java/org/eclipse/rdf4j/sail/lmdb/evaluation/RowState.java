@@ -223,16 +223,29 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	@Override
+	public boolean hasDecodedValue(int slot, LmdbNativeValueCodec codec) {
+		return hasDecodedValue(slot, slots[slot], codec);
+	}
+
+	boolean hasDecodedValue(int slot, long id, LmdbNativeValueCodec codec) {
+		return decodedValues != null && decodedValues[slot] != null && decodedIds[slot] == id
+				&& decodedCodec == codec && decodedAuthority == termAuthority();
+	}
+
+	@Override
 	public LmdbNativeValueCodec.DecodedValue decodedValue(int slot, LmdbNativeValueCodec codec, boolean assured) {
-		requireRdfTerm(slot);
-		long id = slots[slot];
+		return decodedValue(slot, id(slot), codec, assured);
+	}
+
+	LmdbNativeValueCodec.DecodedValue decodedValue(int slot, long id, LmdbNativeValueCodec codec, boolean assured) {
 		NativeTermAuthority authority = termAuthority();
 		SyntheticValueSource scope = evaluationScope();
 		NativeExecutionContext execution = scope == null ? null : scope.executionContext();
 		if (execution != null && execution.isClosed()) {
 			// Closing the runtime table removes its namespace membership. A memo must not extend that lifetime.
 			clearDecodedValues();
-			return LmdbNativeSlotReader.super.decodedValue(slot, codec, assured);
+			return LmdbNativeSlotReader.resolveValue(id, codec, assured, authority,
+					authority == null ? NativeIdKind.STORE : authority.kind(id), positionMask(slot));
 		}
 		NativeIdKind kind = authority == null ? NativeIdKind.STORE : authority.kind(id);
 		boolean sameAuthority = decodedCodec == codec && decodedAuthority == authority;
@@ -268,7 +281,12 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	/** Reuses only the exact decoded object still owned by an unchanged canonical store input in this row. */
-	long unchangedStoredInputId(LmdbNativeValueCodec.DecodedValue value) {
+	@Override
+	public long unchangedStoredInputId(LmdbNativeValueCodec.DecodedValue value) {
+		return unchangedStoredInputId(value, null);
+	}
+
+	long unchangedStoredInputId(LmdbNativeValueCodec.DecodedValue value, KernelScalarInput input) {
 		NativeTermAuthority authority = termAuthority();
 		SyntheticValueSource scope = evaluationScope();
 		if (decodedValues == null || decodedAuthority != authority || authority == null
@@ -279,12 +297,15 @@ final class RowState implements LmdbNativeSlotReader {
 		}
 		long result = UNKNOWN;
 		for (int slot = 0; slot < decodedValues.length; slot++) {
-			if (decodedValues[slot] == value && decodedIds[slot] == slots[slot]
-					&& authority.kind(slots[slot]) == NativeIdKind.STORE) {
-				if (result != UNKNOWN && result != slots[slot]) {
+			if (decodedValues[slot] != value) {
+				continue;
+			}
+			long id = input == null ? slots[slot] : input.argumentOrUnknown(slot);
+			if (decodedIds[slot] == id && authority.kind(id) == NativeIdKind.STORE) {
+				if (result != UNKNOWN && result != id) {
 					return UNKNOWN;
 				}
-				result = slots[slot];
+				result = id;
 			}
 		}
 		return result;
@@ -1477,6 +1498,10 @@ final class CopyBinding {
 					: UNKNOWN;
 		}
 		return computed != null ? computed.id(row) : sourceSlot >= 0 ? row.id(sourceSlot) : constant;
+	}
+
+	boolean mayReadDictionary() {
+		return computed != null || computedValue != null || semanticValue != null || termChecked;
 	}
 
 	/** Slots read to produce this binding, or {@code -1} when the semantic evaluator has no native read mask. */

@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.explanation.PhysicalPlan.Operator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVectors.TailMemo;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
@@ -176,8 +177,11 @@ final class FactorizedTail {
 					valueSpecs++;
 				}
 			}
+			TailMemo memo = groupedMemoEnabled ? TailMemo.GROUPED_PAIRS
+					: branch.memoEnabled ? TailMemo.BRANCH_RESULT : TailMemo.NONE;
 			consumers[b] = new LmdbNativeCostVectors.TailBranch(role,
-					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, valueSpecs, distinctSpecs);
+					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, valueSpecs, distinctSpecs,
+					branch.filters, branch.memoKeySlots, memo);
 		}
 		return consumers;
 	}
@@ -310,6 +314,12 @@ final class FactorizedTail {
 		Selection(MultiJoinPlan.OrderedPlan derived, FactorizedTail tail) {
 			this.derived = derived;
 			this.tail = tail;
+		}
+
+		LmdbNativeCostVector tailWork(MaskedFilter[] filters, RowState row, boolean grouped, double rowsOut,
+				int workers) {
+			return LmdbNativeCostVectors.factorizedTail(derived, filters, tail.prefixOnlyTailFilters,
+					tail.costBranches(), tail.rowSpecs(), grouped || tail.groupsByTail(), rowsOut, row, workers);
 		}
 	}
 

@@ -129,6 +129,20 @@ class LmdbNativePackedFtreePhysicalRowsQuoteTest {
 		}
 	}
 
+	@Test
+	void borrowedCountsVisitOnlyParentLanesInBothPasses() throws Exception {
+		try (Fixture fixture = new Fixture(true, false);
+				LmdbNativePackedFtree.Runtime runtime = LmdbNativePackedFtree.Runtime.open(fixture.plan, fixture.row)) {
+			assertThat(runtime).isNotNull();
+			Chunk chunk = runtime.nextChunk();
+			assertThat(physicalLanes(chunk)).isEqualTo(2);
+			assertThat(fixture.exports.get()).isEqualTo(2L);
+			assertThat(fixture.copied.get()).isZero();
+			assertThat(chunk.computeSubtreeCountsInterpreted(false)).isEqualTo(6L);
+			assertThat(fixture.quote(Site.AGGREGATE).expected(Feature.BATCH_ROW)).isEqualTo(4D);
+		}
+	}
+
 	private static final class Fixture implements AutoCloseable {
 		final AtomicLong copied = new AtomicLong();
 		final AtomicLong binds = new AtomicLong();
@@ -161,6 +175,7 @@ class LmdbNativePackedFtreePhysicalRowsQuoteTest {
 			NativeAdjacency child = mock(NativeAdjacency.class);
 			when(child.runsNeighborOrdered()).thenReturn(true);
 			if (borrowAvailable) {
+				doReturn(true).when(source).supportsBorrowedFactorCounts();
 				when(child.openFactorSource()).thenAnswer(ignored -> new HeapFactorSource(child));
 			}
 			NativeAdjacency.BoundRunCursor run = mock(NativeAdjacency.BoundRunCursor.class);

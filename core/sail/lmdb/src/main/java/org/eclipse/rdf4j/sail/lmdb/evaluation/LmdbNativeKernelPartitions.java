@@ -16,6 +16,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -898,6 +899,44 @@ final class LmdbNativeKernelPartitions {
 			throw new IllegalArgumentException("range workers and ranges-per-worker must be positive");
 		}
 		return Math.min(total, (long) threads * rangesPerWorker);
+	}
+
+	/**
+	 * Same quotient/remainder split as {@link #ranges}, with one reusable pair of endpoints per admitted worker. Owning
+	 * the next ordinal is enough to reconstruct a window, even for a domain ending at Long.MAX_VALUE.
+	 */
+	static final class OrdinalWindows {
+		private final int count;
+		private final long width;
+		private final long remainder;
+		private final AtomicInteger next = new AtomicInteger();
+
+		OrdinalWindows(long units, int count) {
+			if (count < 0 || count > units || (count == 0 && units != 0L)) {
+				throw new IllegalArgumentException("invalid number of windows for traversal domain");
+			}
+			this.count = count;
+			width = count == 0 ? 0L : units / count;
+			remainder = count == 0 ? 0L : units % count;
+		}
+
+		int count() {
+			return count;
+		}
+
+		boolean claim(long[] target) {
+			int ordinal;
+			do {
+				ordinal = next.get();
+				if (ordinal == count) {
+					return false;
+				}
+			} while (!next.compareAndSet(ordinal, ordinal + 1));
+			long from = width * ordinal + Math.min(remainder, ordinal);
+			target[0] = from;
+			target[1] = from + width + (ordinal < remainder ? 1L : 0L);
+			return true;
+		}
 	}
 
 	/** Contiguous ordinal windows {@code [from, to)} covering {@code [0, total)}, over-partitioned for stealing. */

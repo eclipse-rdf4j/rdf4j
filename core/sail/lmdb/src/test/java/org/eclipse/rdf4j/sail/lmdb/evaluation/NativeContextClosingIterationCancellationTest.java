@@ -20,6 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.MonitorInfo;
+import java.lang.management.ThreadMXBean;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -35,6 +38,7 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 class NativeContextClosingIterationCancellationTest {
@@ -264,6 +268,58 @@ class NativeContextClosingIterationCancellationTest {
 		assertTrue(context.isClosed());
 		assertEquals(1, stateCloses.get(), "a state created after close must be released exactly once");
 		assertInstanceOf(IllegalStateException.class, creatorFailure.get());
+	}
+
+	@Test
+	void nativeStateHitAvoidsTheAdmissionMonitor() {
+		ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+		Assumptions.assumeTrue(threads.isObjectMonitorUsageSupported() && !Thread.currentThread().isVirtual());
+		// Observe the actual lookup, without relying on scheduling or elapsed time.
+		class ObservedKey {
+			boolean observe;
+			int lookups;
+
+			@Override
+			public int hashCode() {
+				if (observe) {
+					lookups++;
+					long[] ids = { Thread.currentThread().threadId() };
+					for (MonitorInfo lock : threads.getThreadInfo(ids, true, false)[0].getLockedMonitors()) {
+						StackTraceElement frame = lock.getLockedStackFrame();
+						assertFalse(
+								frame != null && frame.getClassName().equals(NativeExecutionContext.class.getName()),
+								"published state lookup took the admission monitor");
+					}
+				}
+				return 1;
+			}
+		}
+		ObservedKey key = new ObservedKey();
+		try (NativeExecutionContext context = new NativeExecutionContext()) {
+			Object state = context.nativeState(key, Object::new);
+			key.observe = true;
+			assertSame(state, context.nativeState(key, Object::new));
+			assertEquals(1, key.lookups);
+		}
+	}
+
+	@Test
+	void nativeStateHitRespectsDiscardReplacementAndClose() {
+		AtomicInteger closes = new AtomicInteger();
+		NativeExecutionContext context = new NativeExecutionContext();
+		StateKey key = new StateKey(1);
+		try (context) {
+			AutoCloseable first = context.nativeState(key, () -> (AutoCloseable) closes::incrementAndGet);
+			assertSame(first, context.nativeState(new StateKey(1), Object::new));
+			context.discardNativeState(key, first);
+			assertEquals(1, closes.get());
+			AutoCloseable replacement = context.nativeState(key, () -> (AutoCloseable) closes::incrementAndGet);
+			context.discardNativeState(key, first);
+			assertSame(replacement, context.nativeState(key, Object::new));
+			assertEquals(1, closes.get());
+		}
+		assertEquals(2, closes.get());
+		assertThrows(IllegalStateException.class, () -> context.nativeState(key, Object::new));
 	}
 
 	@Test

@@ -713,7 +713,7 @@ final class LmdbNativePackedMorsels {
 				return null;
 			}
 			MultiJoinPlan owned = bindMulti(job.specialized);
-			Plan packed = LmdbNativePackedFtree.Planner.rebindForWorker(job.packed, owned);
+			Plan packed = LmdbNativePackedFtree.Planner.rebindForWorker(job.packed, owned, row);
 			if (packed == null || packed.root.slot != job.packed.root.slot) {
 				throw new QueryEvaluationException("packed worker root differs from the planned morsel domain");
 			}
@@ -961,7 +961,7 @@ final class LmdbNativePackedMorsels {
 			long current = 0L;
 			if (table.single != null && table.single.sums != null) {
 				for (int index = 0; index < table.aggregates.length; index++) {
-					current = Math.addExact(current, AggContext.ownedValueBytes(table.single.sumValue(index)));
+					current = Math.addExact(current, table.single.retainedSumBytes(index));
 				}
 			}
 			if (current > previous) {
@@ -988,6 +988,7 @@ final class LmdbNativePackedMorsels {
 		final LmdbNativeProbeDeadline probeDeadline;
 		final NativeFilterLease owners;
 		final List<Job> jobs;
+		final boolean dictionaryInput;
 		final NativeLmdbQuerySource.ParallelSource[] sources;
 		final LmdbNativeParallelPipelines.TaskReservation reservation;
 		final LmdbNativeMorselExecutor<Page> execution;
@@ -1026,6 +1027,8 @@ final class LmdbNativePackedMorsels {
 			probeDeadline = LmdbNativeProbeDeadline.currentOrNull();
 			this.owners = owners;
 			this.jobs = jobs;
+			this.dictionaryInput = aggregate != null
+					|| jobs.stream().anyMatch(job -> SlotPlan.mayReadDictionary(job.template));
 			this.sources = sources;
 			this.reservation = reservation;
 			outputMemory = memory;
@@ -1219,7 +1222,7 @@ final class LmdbNativePackedMorsels {
 			started = true;
 			execution.start(LmdbNativeParallelPipelines.pool(), (index, executor) -> {
 				try (var noSpill = aggregate == null ? null : NativeExecutionContext.refuseAggregateSpill();
-						var dictionaryReader = aggregate == null ? null : sources[index].openWorkerDictionaryReader();
+						var dictionaryReader = dictionaryInput ? sources[index].openWorkerDictionaryReader() : null;
 						LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline.inherit(probeDeadline);
 						NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
 								.inputScope(execution.cancellation);

@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -101,6 +102,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public Object valueLookupScope() {
 		return sources.get(0).valueLookupScope();
+	}
+
+	@Override
+	public SailClosable openWorkerDictionaryReader() {
+		// Only a single contributing statement source can certify the committed ID association.
+		NativeLmdbQuerySource active = onlyActiveSource();
+		return active == null ? null : active.openWorkerDictionaryReader();
 	}
 
 	@Override
@@ -729,6 +737,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			total += cardinality.getAsLong();
 		}
 		return OptionalLong.of(total);
+	}
+
+	@Override
+	public boolean supportsBorrowedFactorCounts() {
+		NativeLmdbQuerySource active = onlyActiveSource();
+		return active != null && active.supportsBorrowedFactorCounts();
 	}
 
 	@Override
@@ -1458,6 +1472,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			return delegate.openWorkerDictionaryReader();
+		}
+
+		@Override
 		@InternalUseOnly
 		public QueryExecutionPolicy queryExecutionPolicy() {
 			return delegate.queryExecutionPolicy();
@@ -1708,6 +1727,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public OptionalDouble matchProbability(long predicate, boolean bySubject, double candidateKeys) {
 			return delegate.matchProbability(predicate, bySubject, candidateKeys);
+		}
+
+		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return delegate.supportsBorrowedFactorCounts();
 		}
 
 		@Override

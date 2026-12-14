@@ -85,15 +85,19 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	@Experimental
 	@InternalUseOnly
 	public static final class Owner implements AutoCloseable {
-		private final KernelAdjacencyCursor.ReusableRunOwner physical = new KernelAdjacencyCursor.ReusableRunOwner();
+		private final KernelAdjacencyCursor.ReusableRunOwner physical;
 		private final LmdbQueryMemoryManager.Reservation reservation;
 		private KernelProjectionCursor active;
-		private KernelProjectionCursor reusable;
-		private Source reusableSource;
+		// Admission covers one worker-local cursor. The first source binding fixes the adapter kind for this site.
+		private KernelProjectionCursor reusable = new KernelProjectionCursor(null, this);
+		private BoundSource boundSource = new BoundSource(this);
+		private PlaneSource planeSource = new PlaneSource(this);
+		private boolean activated;
 		private boolean closed;
 
 		private Owner(LmdbQueryMemoryManager.Reservation reservation) {
 			this.reservation = reservation;
+			this.physical = new KernelAdjacencyCursor.ReusableRunOwner(reservation);
 		}
 
 		/** Admits one reusable projection owner before any source lookup or scalar program execution. */
@@ -101,7 +105,8 @@ public final class KernelProjectionCursor implements AutoCloseable {
 			LmdbQueryMemoryManager.Reservation reservation = null;
 			try {
 				if (ledger != null) {
-					reservation = ledger.reserve(Math.addExact(BUFFER_BYTES,
+					reservation = ledger.reserve(Math.addExact(PROJECTION_STATE_BYTES
+							+ KernelAdjacencyCursor.MIN_REUSABLE_BATCH_BYTES,
 							Math.multiplyExact((long) retainedColumns, Long.BYTES)), null, "projection-buffer");
 					if (reservation == null) {
 						return null;
@@ -135,24 +140,13 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				long wantedContext, boolean excludeDefault, KernelCancellation cancellation) {
 			Objects.requireNonNull(source, "source");
 			Objects.requireNonNull(program, "program");
-			if (closed) {
-				throw new IllegalStateException("projection owner is closed");
-			}
-			if (active != null) {
-				throw new IllegalStateException("projection owner already has an active cursor");
-			}
+			ensureAvailable();
 			KernelProjectionCursor result = reusable;
-			boolean reusedOwner = result != null;
-			if (result == null) {
-				result = new KernelProjectionCursor(source, program, outputs, programs,
-						contextObserved, contextMatch, wantedContext, excludeDefault, cancellation, null, this);
-				reusable = result;
-			} else {
-				result.resetActivation(source, program, outputs, programs, contextObserved, contextMatch, wantedContext,
-						excludeDefault, cancellation);
-			}
+			result.resetActivation(source, program, outputs, programs, contextObserved, contextMatch, wantedContext,
+					excludeDefault, cancellation);
 			result.deliveryGrain = deliveryGrain;
-			result.reusedOwner = reusedOwner;
+			result.reusedOwner = activated;
+			activated = true;
 			result.rootMultiplicityRows = rootMultiplicityRows;
 			active = result;
 			try {
@@ -178,20 +172,6 @@ public final class KernelProjectionCursor implements AutoCloseable {
 			}
 		}
 
-		private KernelAdjacencyCursor activateBound(NativeAdjacency.BoundRunCursor bound, long root, long runSize,
-				KernelCancellation cancellation) {
-			return physical.activateBound(bound, root, runSize, cancellation);
-		}
-
-		private KernelAdjacencyCursor activateResolved(RunView view, long root, long handle, long runSize,
-				KernelCancellation cancellation) {
-			return physical.activateResolved(view, root, handle, runSize, cancellation);
-		}
-
-		private void release(KernelAdjacencyCursor cursor) {
-			physical.release(cursor);
-		}
-
 		private void ensureAvailable() {
 			if (closed) {
 				throw new IllegalStateException("projection owner is closed");
@@ -203,30 +183,24 @@ public final class KernelProjectionCursor implements AutoCloseable {
 
 		private Source prepareBoundSource(NativeAdjacency.BoundRunCursor bound, long root) {
 			ensureAvailable();
-			if (reusableSource == null) {
-				reusableSource = new BoundSource(this, bound, root);
-			} else if (reusableSource instanceof BoundSource source) {
-				source.configure(bound, root);
-			} else {
+			if (boundSource == null) {
 				throw new IllegalStateException("projection owner source kind changed");
 			}
-			return reusableSource;
+			boundSource.configure(bound, root);
+			planeSource = null;
+			return boundSource;
 		}
 
 		private Source preparePlaneSource(NativeAdjacency fixed, NativeLmdbQuerySource.DynamicAdjacency dynamic,
 				NativeLmdbQuerySource.WildcardAdjacency wildcard, NativeLmdbQuerySource.NodePredicates predicates,
 				long root, long requestedPredicate, boolean boundRoot) {
 			ensureAvailable();
-			if (reusableSource == null) {
-				reusableSource = new PlaneSource(fixed, dynamic, wildcard, predicates, root, requestedPredicate,
-						boundRoot,
-						this);
-			} else if (reusableSource instanceof PlaneSource source) {
-				source.configure(fixed, dynamic, wildcard, predicates, root, requestedPredicate, boundRoot);
-			} else {
+			if (planeSource == null) {
 				throw new IllegalStateException("projection owner source kind changed");
 			}
-			return reusableSource;
+			planeSource.configure(fixed, dynamic, wildcard, predicates, root, requestedPredicate, boundRoot);
+			boundSource = null;
+			return planeSource;
 		}
 
 		private void activationClosed(KernelProjectionCursor cursor) {
@@ -253,18 +227,17 @@ public final class KernelProjectionCursor implements AutoCloseable {
 			failure = KernelRuntime.closeResource(physical, failure);
 			failure = KernelRuntime.closeResource(reservation, failure);
 			active = null;
-			if (reusable != null) {
-				reusable.clearOwnerReferences();
-				reusable = null;
-			}
-			reusableSource = null;
+			reusable.clearOwnerReferences();
+			reusable = null;
+			boundSource = null;
+			planeSource = null;
 			KernelRuntime.rethrowCloseFailure(failure);
 		}
 	}
 
-	// One physical batch, a possible bounded node-predicate row, and retained scalar columns. The reservation stays
-	// live across planes so growing aggregate state cannot revoke buffers after rows have already been emitted.
-	private static final long BUFFER_BYTES = 6L * 256L * Long.BYTES + 512L;
+	private static final long PROJECTION_STATE_BYTES = 512L;
+	// Standalone page projections allocate a full physical batch. Reusable runs admit their batch lanes on demand.
+	private static final long BUFFER_BYTES = 6L * 256L * Long.BYTES + PROJECTION_STATE_BYTES;
 	private Source source;
 	private Program program;
 	private int outputs;
@@ -304,20 +277,14 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	private long completedNeighborValues;
 	private long completedContextValues;
 
-	private KernelProjectionCursor(Source source, Program program, int outputs, int programs,
-			boolean contextObserved, boolean contextMatch, long wantedContext, boolean excludeDefault,
-			KernelCancellation cancellation, LmdbQueryMemoryManager.Reservation reservation, Owner owner) {
-		this.source = source;
-		this.program = program;
-		this.outputs = outputs;
-		this.programs = programs;
-		this.contextObserved = contextObserved;
-		this.contextMatch = contextMatch;
-		this.wantedContext = wantedContext;
-		this.excludeDefault = excludeDefault;
-		this.cancellation = cancellation;
+	// A source selects one predicate for the entire plane, including every page and every resumed entry.
+	private long planePredicate;
+	private final Predicate<AdjacencyPageCursor> pageProof = this::acceptsPage;
+
+	private KernelProjectionCursor(LmdbQueryMemoryManager.Reservation reservation, Owner owner) {
 		this.reservation = reservation;
 		this.owner = owner;
+		this.closed = true;
 	}
 
 	private void resetActivation(Source source, Program program, int outputs, int programs, boolean contextObserved,
@@ -398,8 +365,9 @@ public final class KernelProjectionCursor implements AutoCloseable {
 					return null;
 				}
 			}
-			result = new KernelProjectionCursor(source, program, outputs, programs, contextObserved,
-					contextMatch, wantedContext, excludeDefault, cancellation, reservation, null);
+			result = new KernelProjectionCursor(reservation, null);
+			result.resetActivation(source, program, outputs, programs, contextObserved, contextMatch, wantedContext,
+					excludeDefault, cancellation);
 			result.deliveryGrain = deliveryGrain;
 			result.rootMultiplicityRows = rootMultiplicityRows;
 			if (source.advance()) {
@@ -434,19 +402,23 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		}
 	}
 
+	private boolean acceptsPage(AdjacencyPageCursor page) {
+		pagesVisited++;
+		boolean accepted = program.acceptsPage(planePredicate, page)
+				&& (!page.hasCommonContext() || acceptsContext(page.commonContext()));
+		if (!accepted) {
+			pagesSkipped++;
+		}
+		return accepted;
+	}
+
 	private KernelAdjacencyCursor openPlane() {
+		planePredicate = source.predicate();
 		if (deliveryGrain < QUAD) {
 			return source.openRoots(contextObserved || contextMatch || excludeDefault, cancellation);
 		}
-		KernelAdjacencyCursor opened = source.open(page -> {
-			pagesVisited++;
-			boolean accepted = program.acceptsPage(source.predicate(), page)
-					&& (!page.hasCommonContext() || acceptsContext(page.commonContext()));
-			if (!accepted) {
-				pagesSkipped++;
-			}
-			return accepted;
-		}, contextObserved || contextMatch || excludeDefault, cancellation);
+		KernelAdjacencyCursor opened = source.open(pageProof, contextObserved || contextMatch || excludeDefault,
+				cancellation);
 		if (opened != null) {
 			opened.configureContextFilter(contextMatch, wantedContext, excludeDefault);
 		}
@@ -497,14 +469,14 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				}
 				if (!initialized) {
 					initialized = true;
-					if (!program.enter(INPUT, source.predicate(), null)) {
+					if (!program.enter(INPUT, planePredicate, null)) {
 						sourceDone = true;
 						continue;
 					}
 				}
 				if (!planeReady) {
 					program.restore(INPUT);
-					planeReady = program.enter(PLANE, source.predicate(), null);
+					planeReady = program.enter(PLANE, planePredicate, null);
 					if (!planeReady) {
 						nextPlane();
 						continue;
@@ -519,7 +491,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 					return event(PLANE, 1L);
 				}
 				program.restore(PLANE);
-				if (!program.enter(ROOT, source.predicate(), cursor)) {
+				if (!program.enter(ROOT, planePredicate, cursor)) {
 					continue;
 				}
 				if (deliveryGrain == ROOT) {
@@ -548,7 +520,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				fibersVisited++;
 				fiberWeight = 0;
 				program.restore(ROOT);
-				if (!program.enter(FIBER, source.predicate(), cursor)) {
+				if (!program.enter(FIBER, planePredicate, cursor)) {
 					continue;
 				}
 				boolean acceptedWithoutContexts = !contextMatch && !excludeDefault
@@ -581,7 +553,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 						continue;
 					}
 					program.restore(FIBER);
-					if (!program.enter(QUAD, source.predicate(), cursor)) {
+					if (!program.enter(QUAD, planePredicate, cursor)) {
 						continue;
 					}
 					fiberWeight = Math.addExact(fiberWeight, 1L);
@@ -821,21 +793,12 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		PlaneSource(NativeAdjacency fixed, NativeLmdbQuerySource.DynamicAdjacency dynamic,
 				NativeLmdbQuerySource.WildcardAdjacency wildcard, NativeLmdbQuerySource.NodePredicates predicates,
 				long root, long requestedPredicate, boolean boundRoot) {
-			this(fixed, dynamic, wildcard, predicates, root, requestedPredicate, boundRoot, null);
+			this(null);
+			configure(fixed, dynamic, wildcard, predicates, root, requestedPredicate, boundRoot);
 		}
 
-		PlaneSource(NativeAdjacency fixed, NativeLmdbQuerySource.DynamicAdjacency dynamic,
-				NativeLmdbQuerySource.WildcardAdjacency wildcard, NativeLmdbQuerySource.NodePredicates predicates,
-				long root, long requestedPredicate, boolean boundRoot, Owner owner) {
-			this.fixed = fixed;
-			this.dynamic = dynamic;
-			this.wildcard = wildcard;
-			this.predicates = predicates;
-			this.root = root;
-			this.requestedPredicate = requestedPredicate;
-			this.boundRoot = boundRoot;
+		PlaneSource(Owner owner) {
 			this.owner = owner;
-			resetTraversal();
 		}
 
 		private void configure(NativeAdjacency fixed, NativeLmdbQuerySource.DynamicAdjacency dynamic,
@@ -905,7 +868,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 						return true;
 					}
 					wildcard.findBatch(key, 0, 1, handle, 0);
-					run = handle[0];
+					run = KernelRuntime.requireCovered(handle[0]);
 					if (run > 0L) {
 						return true;
 					}
@@ -938,7 +901,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				RunView view = fixed != null ? fixed
 						: dynamic != null ? dynamic : wildcard != null ? wildcard : predicates;
 				if (owner != null) {
-					return owner.activateResolved(view, root, run, view.size(run), cancellation);
+					return owner.physical.activateResolved(view, root, run, cancellation);
 				}
 				return KernelAdjacencyCursor.openRun(view, root, run, cancellation, null);
 			}
@@ -955,7 +918,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		@Override
 		public void release(KernelAdjacencyCursor cursor) {
 			if (owner != null) {
-				owner.release(cursor);
+				owner.physical.release(cursor);
 			} else {
 				Source.super.release(cursor);
 			}
@@ -977,9 +940,8 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		private long run;
 		private boolean started;
 
-		BoundSource(Owner owner, NativeAdjacency.BoundRunCursor bound, long root) {
-			this.owner = Objects.requireNonNull(owner, "owner");
-			configure(bound, root);
+		BoundSource(Owner owner) {
+			this.owner = owner;
 		}
 
 		private void configure(NativeAdjacency.BoundRunCursor bound, long root) {
@@ -1010,12 +972,12 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		@Override
 		public KernelAdjacencyCursor open(Predicate<AdjacencyPageCursor> proof, boolean contexts,
 				KernelCancellation cancellation) {
-			return owner.activateBound(bound, root, run, cancellation);
+			return owner.physical.activateBound(bound, root, run, cancellation);
 		}
 
 		@Override
 		public void release(KernelAdjacencyCursor cursor) {
-			owner.release(cursor);
+			owner.physical.release(cursor);
 		}
 	}
 }

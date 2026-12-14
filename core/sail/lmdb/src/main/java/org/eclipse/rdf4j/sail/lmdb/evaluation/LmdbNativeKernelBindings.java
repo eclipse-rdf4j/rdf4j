@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelScanner;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.TypeMatrixContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
  * Binding descriptor produced by {@code LmdbNativeKernelLowering} alongside a kernel IR tree (plan:
@@ -71,10 +72,12 @@ final class LmdbNativeKernelBindings {
 	/** One value-tier filter registration, index-aligned with the IR's {@code FilterValue.filterId}. */
 	static final class FilterHook {
 		final MaskedFilter source;
+		final KernelScalar.Binding scalar;
 		final int[] argSlots; // engine slots receiving testFilter's a0..aN, ascending mask order
 
 		FilterHook(MaskedFilter source, int[] argSlots) {
 			this.source = source;
+			this.scalar = source.filter.scalarBinding();
 			this.argSlots = argSlots;
 		}
 
@@ -104,6 +107,7 @@ final class LmdbNativeKernelBindings {
 		final int[] argSlots; // engine slots receiving arguments, ascending mask order
 		final CopyBinding copy;
 		final boolean startsSolution;
+		final boolean registerInput;
 
 		BindHook(CopyBinding copy, int[] argSlots) {
 			this(null, null, copy, argSlots, false);
@@ -130,6 +134,9 @@ final class LmdbNativeKernelBindings {
 			this.argSlots = argSlots;
 			this.startsSolution = startsSolution;
 			this.builtin = builtin;
+			var plan = scalarPlan();
+			registerInput = !startsSolution && (builtin == Builtin.NULL_PLACEHOLDER_TO_UNBOUND
+					|| plan != null && plan.effect() == EffectClass.PURE && workerBindable());
 		}
 
 		/** An internal slot representation conversion, independent of RDF expressions, sources and query scope. */
@@ -143,6 +150,15 @@ final class LmdbNativeKernelBindings {
 
 		BindHook withSolutionScope() {
 			return new BindHook(computed, computedValue, copy, argSlots, true);
+		}
+
+		boolean normalizesNullableInput() {
+			return builtin == Builtin.NULL_PLACEHOLDER_TO_UNBOUND;
+		}
+
+		LmdbNativeCompiledInlineId.BooleanIntegerIds booleanIntegerIds() {
+			LmdbNativeCompiledInlineId inline = copy == null ? computed : copy.computed;
+			return inline == null ? null : inline.booleanIntegerIds();
 		}
 
 		NativeScalarPlan scalarPlan() {
@@ -179,8 +195,8 @@ final class LmdbNativeKernelBindings {
 			if (copy != null && !copy.encounterOrderReplaySafe) {
 				return false;
 			}
-			return plan.effect() == org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass.PURE
-					|| plan.effect() == org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass.QUERY_STABLE;
+			return plan.effect() == EffectClass.PURE
+					|| plan.effect() == EffectClass.QUERY_STABLE;
 		}
 
 		BindHook bindForWorker(NativeScalarPlan.WorkerContext context) {
@@ -239,10 +255,17 @@ final class LmdbNativeKernelBindings {
 	static final class AggOut {
 		final AggregateSpec spec;
 		final int encoding;
+		/** The exact Boolean-integer producer in the per-attempt bind array, or -1 for the ordinary numeric path. */
+		final int booleanIntegerBind;
 
 		AggOut(AggregateSpec spec, int encoding) {
+			this(spec, encoding, -1);
+		}
+
+		AggOut(AggregateSpec spec, int encoding, int booleanIntegerBind) {
 			this.spec = spec;
 			this.encoding = encoding;
+			this.booleanIntegerBind = booleanIntegerBind;
 		}
 	}
 
@@ -454,6 +477,25 @@ final class LmdbNativeKernelBindings {
 	final int distinctExpected;
 	/** Engine-side residual predicates run in-kernel through {@code hooks.testResidual} (M10 aggregate tier). */
 	final MaskedFilter[] kernelResiduals;
+
+	boolean mayReadDictionary() {
+		if (hooksRequired || filterHooks.length != 0 || kernelResiduals.length != 0 || !residualFilters.isEmpty()) {
+			return true;
+		}
+		for (BindHook hook : bindHooks) {
+			if (hook.builtin == BindHook.Builtin.NONE
+					&& (hook.computed != null || hook.computedValue != null
+							|| hook.copy != null && hook.copy.mayReadDictionary())) {
+				return true;
+			}
+		}
+		for (PlanRequest request : planRequests) {
+			if (SlotPlan.mayReadDictionary(request.plan)) {
+				return true;
+			}
+		}
+		return false;
+	}
 
 	LmdbNativeKernelBindings(AdjacencyRequest[] adjacencies, long[] constants, int[] entrySlotIds,
 			DomainRequest[] keyDomains, FilterHook[] filterHooks, int[] columnEngineSlots,
@@ -745,35 +787,39 @@ final class LmdbNativeKernelBindings {
 					.predicateCount()];
 			long[] predicateIds = new long[edges.length];
 			int accepted = 0;
-			for (int ordinal = 0; ordinal < candidates.predicateCount(); ordinal++) {
-				long predicate = candidates.predicateAt(ordinal);
-				int mark = row.mark();
-				boolean pass = false;
-				try {
-					if (row.bind(request.edgePredicateSlot(), predicate)) {
-						pass = true;
-						for (MaskedFilter filter : request.predicateFilters()) {
-							if (!filter.filter.accept(row)) {
-								pass = false;
-								break;
+			MaskedFilter[] predicateFilters = request.predicateFilters();
+			// Both serial and parallel kernels consume the predicate selection made by the coordinator.
+			try (var dictionaryReader = predicateFilters.length == 0 ? null : row.source.openWorkerDictionaryReader()) {
+				for (int ordinal = 0; ordinal < candidates.predicateCount(); ordinal++) {
+					long predicate = candidates.predicateAt(ordinal);
+					int mark = row.mark();
+					boolean pass = false;
+					try {
+						if (row.bind(request.edgePredicateSlot(), predicate)) {
+							pass = true;
+							for (MaskedFilter filter : predicateFilters) {
+								if (!filter.filter.accept(row)) {
+									pass = false;
+									break;
+								}
 							}
 						}
+					} finally {
+						row.rollback(mark);
 					}
-				} finally {
-					row.rollback(mark);
-				}
-				if (pass) {
-					NativeLmdbQuerySource.NativeAdjacency edge = probe.adjacency(predicate, true);
-					if (edge == null || !edge.runsNeighborOrdered() || !edge.supportsKeyEnumeration()) {
-						return null;
+					if (pass) {
+						NativeLmdbQuerySource.NativeAdjacency edge = probe.adjacency(predicate, true);
+						if (edge == null || !edge.runsNeighborOrdered() || !edge.supportsKeyEnumeration()) {
+							return null;
+						}
+						if (targetTypes != null && !mayContainResourceNeighbors(edge)) {
+							edge.close();
+							continue;
+						}
+						edges[accepted] = edge;
+						predicateIds[accepted] = predicate;
+						accepted++;
 					}
-					if (targetTypes != null && !mayContainResourceNeighbors(edge)) {
-						edge.close();
-						continue;
-					}
-					edges[accepted] = edge;
-					predicateIds[accepted] = predicate;
-					accepted++;
 				}
 			}
 			candidates.close();

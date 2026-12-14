@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 
 /**
@@ -58,8 +59,7 @@ public interface NativeLmdbQuerySource {
 
 	/** Poll the current native evaluation and speculative probe from an LMDB source operation. */
 	static void checkpointCancellation() {
-		NativeCancellationToken.checkCurrent();
-		LmdbNativeProbeDeadline.poll(0);
+		NativeCancellationToken.checkpoint();
 	}
 
 	/** Capture the active owner once when entering a native scan session. */
@@ -298,6 +298,17 @@ public interface NativeLmdbQuerySource {
 	/** Resolves a diagnostic term from this source's own ID space while its snapshot is open. */
 	default Value diagnosticValue(long id) throws IOException {
 		return null;
+	}
+
+	/**
+	 * Installs a thread-confined dictionary reader scope for synchronous input evaluation. A null result leaves
+	 * ordinary access in place, as does the default no-op scope. Close the scope on the calling thread before handing
+	 * control to the consumer.
+	 */
+	@InternalUseOnly
+	default SailClosable openWorkerDictionaryReader() {
+		return () -> {
+		};
 	}
 
 	/** Materializes a value using the complete static position mask of its lexical binding. */
@@ -2628,7 +2639,8 @@ public interface NativeLmdbQuerySource {
 		 * Opens a key-and-run cursor. The fallback is intentionally only one object per enumeration, not per key;
 		 * native implementations override it to preserve their physical row coordinates and avoid every
 		 * {@code keyAt -> find} round trip. It still emits every logical key when a fallback lookup returns no run,
-		 * exposing a zero-sized run so key-only consumers retain complete domain semantics.
+		 * exposing a zero-sized run for a known miss. An uncovered run allows key-only traversal but cannot supply a
+		 * multiplicity.
 		 */
 		default KeyRunCursor openKeyRunCursor() {
 			if (!supportsKeyEnumeration()) {
@@ -2665,6 +2677,7 @@ public interface NativeLmdbQuerySource {
 
 				@Override
 				public long runSize() {
+					KernelRuntime.requireCovered(handle);
 					return size;
 				}
 
@@ -2785,6 +2798,15 @@ public interface NativeLmdbQuerySource {
 		return OptionalDouble.of(Math.min(1D, distinct / candidateKeys));
 	}
 
+	/**
+	 * Whether a covered, fixed-predicate adjacency view supports borrowing terminal counts for planning. This does not
+	 * establish coverage or guarantee that a particular run will export a descriptor.
+	 */
+	@InternalUseOnly
+	default boolean supportsBorrowedFactorCounts() {
+		return false;
+	}
+
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */
 	default OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return OptionalLong.empty();
@@ -2898,13 +2920,6 @@ public interface NativeLmdbQuerySource {
 	interface ParallelSource extends NativeLmdbQuerySource, java.io.Closeable {
 
 		long UNKNOWN_SNAPSHOT_ID = Long.MIN_VALUE;
-
-		/** Borrows a dictionary reader on the calling worker thread while it evaluates this source. */
-		@InternalUseOnly
-		default SailClosable openWorkerDictionaryReader() {
-			return () -> {
-			};
-		}
 
 		/**
 		 * Internal snapshot token used to reject mixed-epoch composite sibling families when available. Tokens are
