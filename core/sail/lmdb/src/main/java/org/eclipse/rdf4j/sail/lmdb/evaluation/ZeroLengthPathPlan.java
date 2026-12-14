@@ -263,8 +263,8 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	}
 
 	private boolean boundEndpoint(long boundMask) {
-		boolean subjBound = subjSlot < 0 || (boundMask & (1L << subjSlot)) != 0L;
-		boolean objBound = objSlot < 0 || (boundMask & (1L << objSlot)) != 0L;
+		boolean subjBound = subjConst != UNKNOWN || (subjSlot >= 0 && (boundMask & (1L << subjSlot)) != 0L);
+		boolean objBound = objConst != UNKNOWN || (objSlot >= 0 && (boundMask & (1L << objSlot)) != 0L);
 		return subjBound || objBound;
 	}
 

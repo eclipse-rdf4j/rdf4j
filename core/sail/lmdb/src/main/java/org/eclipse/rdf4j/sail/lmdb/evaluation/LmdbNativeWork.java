@@ -192,6 +192,11 @@ record LmdbNativeWork(double low, double high) {
 	 * join chain.
 	 */
 	static double rowsOut(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof PathPlan path) {
+			// An unknown hypothetical frame must not fall back to a physically occupied but hidden endpoint.
+			double rows = path.estimateRows(row, boundMask);
+			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
+		}
 		if (plan instanceof PatternPlan) {
 			double rows = ((PatternPlan) plan).workRowsForBoundMask(boundMask, row == null ? null : row.source);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;

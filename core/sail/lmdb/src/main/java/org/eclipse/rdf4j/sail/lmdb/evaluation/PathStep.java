@@ -170,22 +170,30 @@ final class PathPlan implements SlotPlan {
 
 	@Override
 	public double estimate(RowState row) {
+		return estimateRows(row, row == null ? 0L : row.boundMask());
+	}
+
+	@Override
+	public double estimateRows(RowState row, long boundMask) {
 		// Fan-out statistics are maintained on heap; this remains an I/O-free physical-planning estimate.
-		boolean subjKnown = subjConst != UNKNOWN || (subjSlot >= 0 && row.slots[subjSlot] != UNKNOWN);
-		boolean objKnown = objConst != UNKNOWN || (objSlot >= 0 && row.slots[objSlot] != UNKNOWN);
+		boolean subjKnown = subjConst != UNKNOWN || (subjSlot >= 0 && (boundMask & (1L << subjSlot)) != 0L);
+		boolean objKnown = objConst != UNKNOWN || (objSlot >= 0 && (boundMask & (1L << objSlot)) != 0L);
 		if (subjKnown && objKnown) {
 			return 1D;
 		}
 		boolean backward = objKnown;
-		if (subjKnown || objKnown) {
+		if (row != null && (subjKnown || objKnown)) {
 			long sourceId = backward ? endpointId(objSlot, objConst, row) : endpointId(subjSlot, subjConst, row);
-			int observed = row.observedPathEstimate(this,
-					backward ? PathCursor.MODE_BACKWARD : PathCursor.MODE_FORWARD, sourceId);
-			if (observed >= 0) {
-				return observed;
+			// A hypothetical prefix binding chooses the traversal direction, but supplies no concrete memo key.
+			if (sourceId != UNKNOWN) {
+				int observed = row.observedPathEstimate(this,
+						backward ? PathCursor.MODE_BACKWARD : PathCursor.MODE_FORWARD, sourceId);
+				if (observed >= 0) {
+					return observed;
+				}
 			}
 		}
-		OptionalDouble meanFanOut = meanFanOut(row.source, backward);
+		OptionalDouble meanFanOut = meanFanOut(row == null ? null : row.source, backward);
 		if (meanFanOut.isEmpty()) {
 			return subjKnown || objKnown ? 64D
 					: Double.isFinite(staticEstimate) ? staticEstimate * 4D : Double.POSITIVE_INFINITY;
