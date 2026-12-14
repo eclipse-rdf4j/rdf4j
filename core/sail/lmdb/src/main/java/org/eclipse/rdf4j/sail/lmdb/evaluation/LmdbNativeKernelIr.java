@@ -2255,7 +2255,7 @@ final class LmdbNativeKernelIr {
 			this.filterId = filterId;
 			this.args = args;
 			this.reusable = reusable;
-			this.pageProof = pageProof;
+			this.pageProof = pageProof == KernelTermKindProof.unknown() ? null : pageProof;
 		}
 
 		@Override

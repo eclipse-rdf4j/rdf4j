@@ -50,9 +50,11 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.junit.jupiter.api.Test;
 
@@ -406,6 +408,46 @@ class LmdbNativeKernelLoweringTest {
 				System.setProperty(LmdbNativeKernelLowering.SCAN_SOURCES_PROPERTY, previous);
 			}
 		}
+	}
+
+	@Test
+	void loweringOmitsAlwaysUnknownKindProofsAndRetainsUsefulUnknownConjuncts() {
+		KernelTermKindProof unknown = KernelTermKindProof.unknown();
+		KernelTermKindProof allUnknown = KernelTermKindProof.not(
+				KernelTermKindProof.and(unknown, KernelTermKindProof.or(unknown, unknown)));
+		int iriKind = 1 << ValueIds.TERM_KIND_IRI;
+		KernelTermKindProof partial = KernelTermKindProof.and(allUnknown, KernelTermKindProof.forKind(0, iriKind));
+		var absent = lowerWithKindProof(null);
+		var useless = lowerWithKindProof(allUnknown);
+		var useful = lowerWithKindProof(partial);
+
+		assertEquals(1, useless.bindings.filterHooks.length, "the value filter still executes normally");
+		assertEquals(absent.kernel.shapeKey(), useless.kernel.shapeKey());
+		assertEquals(LmdbNativeKernelEmitter.emit(absent.kernel), LmdbNativeKernelEmitter.emit(useless.kernel));
+		var filter = useful.kernel.pipeline.stream()
+				.filter(LmdbNativeKernelIr.FilterValue.class::isInstance)
+				.map(LmdbNativeKernelIr.FilterValue.class::cast).findFirst().orElseThrow();
+		assertNotNull(filter.pageProof);
+		assertEquals(KernelTermKindProof.ALL_OUTCOMES, filter.pageProof.evaluate(ignored -> iriKind));
+		assertEquals(KernelTermKindProof.FALSE_BIT,
+				filter.pageProof.evaluate(ignored -> 1 << ValueIds.TERM_KIND_LITERAL));
+	}
+
+	private static LmdbNativeKernelLowering.Lowered lowerWithKindProof(KernelTermKindProof proof) {
+		NativeBooleanFilter filter = new NativeBooleanFilter() {
+			@Override
+			public boolean accept(RowState row) {
+				return true;
+			}
+
+			@Override
+			public KernelTermKindProof pageProof(int[] argSlots) {
+				return proof;
+			}
+		};
+		var lowered = lowerWithScans(new FilterPlan(pattern(Term.slot(0), Term.slot(1)), filter, 1L));
+		assertNotNull(lowered);
+		return lowered;
 	}
 
 	@Test

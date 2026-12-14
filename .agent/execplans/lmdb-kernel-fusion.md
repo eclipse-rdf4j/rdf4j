@@ -16,7 +16,7 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [ ] M8 Stop comparing losing string candidates
 - [ ] M9 Share physical rejection before decoding
 - [ ] M10 Share termination and wildcard eligibility
-- [ ] M11 Remove structurally useless kind proofs
+- [x] M11 Remove structurally useless kind proofs
 - [ ] M12 Verify composition and review changes
 
 ## Plan of work and acceptance
@@ -50,3 +50,5 @@ No speedup claimed. Append selection, report, work counts and limitations with e
 Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.txt. Clean install 20261214T013256 passed. Run 013548 had eight failing assertions in nine tests. The initial LIMIT fixture was resumable. After selecting the non-resumable mode, run 013853 had ten failures among seventeen tests and no errors or skips. Generated LIMIT consumed six instead of four, path probes performed 20,000 lookups instead of 200 and two losing candidates visited ten chunks instead of two. Wildcard controls passed at baseline. Work counts only.
 
 2026-12-14 01:44Z M1. Run 014217 green.txt, 130 tests passed including LmdbNativeKernelLoweringTest#pureKernelScalarsReadOperandsWithoutInstallingScratchSlots, LmdbNativeScalarPlanTest and LmdbNativeProducerScheduleTest. CONTAINS reads live register inputs. An unplanned evaluator retains its row hook. New default KernelHooks.testScalar bridges the internal Janino SPI without changing custom bindings.
+
+2026-12-14 01:45Z M11. Run 014217 passed LmdbNativeKernelLoweringTest#loweringOmitsAlwaysUnknownKindProofsAndRetainsUsefulUnknownConjuncts. Unknown-only proof and absent proof produce identical shape and generated code. Partial proofs retain their outcomes.
