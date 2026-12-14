@@ -511,7 +511,9 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 				double speedup = proposal.parallelShape != null
 						? LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, workers)
 						: LmdbNativeStaticPrior.measuredParallelSpeedup(proposal.tag, workers);
-				streaming = streaming.scale(workers / speedup);
+				// Legacy construction divided every count by the worker width. Restore its total before
+				// estimating the worker critical path; throughput is not a proof against partition skew.
+				streaming = LmdbNativeCostVectors.partitionedWorkerWork(streaming.scale(workers), workers, speedup);
 				if (proposal.parallelShape != null) {
 					startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, workers));
 				}
