@@ -273,9 +273,11 @@ final class LmdbNativeParallelPipelines {
 		double outputRows = LmdbNativeWork.rowsOut(plan, consumerRow, boundMask);
 		// The opener admits this exact quoted group, or declines if capacity changed. Pricing the configured
 		// maximum instead would claim a speed-up from workers this candidate never owns under contention.
-		LmdbNativeCostVector streaming = LmdbNativePlanExecutionProfile
-				.profile(plan, consumerRow, boundMask, LmdbNativePlanExecutionProfile.Mode.BATCH)
-				.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(
+		LmdbNativeCostVector streaming = LmdbNativeCostVectors.partitionedWorkerWork(
+				LmdbNativePlanExecutionProfile.profile(plan, consumerRow, boundMask,
+						LmdbNativePlanExecutionProfile.Mode.BATCH),
+				workers,
+				LmdbNativeStaticPrior.parallelSpeedup(
 						LmdbNativeStaticPrior.ParallelShape.rows(plan, consumerRow, boundMask), workers))
 				// Consumer allocations are serial, and sampled output is neither their floor nor their ceiling.
 				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,

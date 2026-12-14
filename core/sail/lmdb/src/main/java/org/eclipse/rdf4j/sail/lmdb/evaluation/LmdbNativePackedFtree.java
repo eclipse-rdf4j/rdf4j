@@ -330,13 +330,14 @@ final class LmdbNativePackedFtree {
 		// Packed morsels partition the additive left spine, including UNION, rather than the ordinary kernel root.
 		shape = new LmdbNativeStaticPrior.ParallelShape(true, capacity.roots(), groups != null, shape.groups(),
 				shape.rowsOut());
-		double factor = 1D / LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
+		double speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
 		LmdbNativeCostVector startup = serial.startup()
 				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		if (!sharedAggregateStore) {
 			startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(shape, workers));
 		}
-		LmdbNativeCostVector streaming = serial.streaming().scale(factor);
+		LmdbNativeCostVector streaming = LmdbNativeCostVectors.partitionedWorkerWork(serial.streaming(), workers,
+				speedup);
 		if (sharedAggregateStore) {
 			// The shared reducer owns each group update while workers produce weighted deltas or ordered inputs.
 			LmdbNativeCostVector.Builder phases = LmdbNativeCostVector.builder();
@@ -354,7 +355,7 @@ final class LmdbNativePackedFtree {
 			// slicing, rather than dividing a single serial chunk by the entire worker group's speed-up.
 			int wave = (int) Math.min(Integer.MAX_VALUE,
 					Math.min(chunked.batchSize(), LmdbNativePackedMorsels.morselRows()) * (long) workers);
-			chunked = chunked.scaled(factor, wave);
+			chunked = chunked.partitioned(workers, speedup, wave);
 		}
 		return new LmdbNativeCostQuote(startup, streaming, serial.outputRows(),
 				serial.ordered(), serial.distinct(), chunked);

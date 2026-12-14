@@ -2344,7 +2344,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			if (!scalar.isZero()) {
 				quote = LmdbNativeStrategyProposal.quote(proposal);
 				if (workers > 0) {
-					scalar = scalar.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, workers));
+					scalar = LmdbNativeCostVectors.partitionedWorkerWork(scalar, workers,
+							LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, workers));
 				}
 				quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(scalar), quote.outputRows(),
 						quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(),
@@ -2384,7 +2385,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (tag.contains("Parallel")) {
 			int workers = quotedWorkers > 0 ? quotedWorkers
 					: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());
-			streaming = streaming.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, workers));
+			streaming = LmdbNativeCostVectors.partitionedWorkerWork(streaming, workers,
+					LmdbNativeStaticPrior.parallelSpeedup(shape, workers));
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers))
 					.plus(LmdbNativeStaticPrior.parallelMerge(shape, workers));
 		}

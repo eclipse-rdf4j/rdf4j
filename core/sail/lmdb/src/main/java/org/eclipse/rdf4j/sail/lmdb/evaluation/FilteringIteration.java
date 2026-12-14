@@ -2633,7 +2633,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 						LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.SCANNED_ROW, rows, bounds)
 								.scale(columns));
 			}
-			streaming = streaming.scale(1D / speedup);
+			streaming = LmdbNativeCostVectors.partitionedWorkerWork(streaming, workers, speedup);
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		}
 		// Consumer output is not worker-private and does not inherit producer-page rounding. A sampled output

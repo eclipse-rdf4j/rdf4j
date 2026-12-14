@@ -146,12 +146,15 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 
 		/**
 		 * A parallel wave changes this phase's width, not the physical chunks or surviving root population. Independent
-		 * phases earn the same throughput factor but retain their own widths; setup work keeps its existing scale.
+		 * phases earn the same expected throughput but retain their own widths and skew ceilings; setup work keeps its
+		 * existing scale.
 		 */
-		ChunkedWork scaled(double factor, int waveBatchSize) {
-			return new ChunkedWork(rawRootWork.scale(factor), descendantWork.scale(factor), rootCount,
+		ChunkedWork partitioned(int workers, double speedup, int waveBatchSize) {
+			return new ChunkedWork(LmdbNativeCostVectors.partitionedWorkerWork(rawRootWork, workers, speedup),
+					LmdbNativeCostVectors.partitionedWorkerWork(descendantWork, workers, speedup), rootCount,
 					acceptedRootCount, waveBatchSize, perChunkSetup, setupBatchSize,
-					independent == null ? null : independent.scaled(factor, independent.batchSize), bufferedConsumer);
+					independent == null ? null : independent.partitioned(workers, speedup, independent.batchSize),
+					bufferedConsumer);
 		}
 
 		LmdbNativeCostVector forSlice(double sliceRows, double outputRows) {
