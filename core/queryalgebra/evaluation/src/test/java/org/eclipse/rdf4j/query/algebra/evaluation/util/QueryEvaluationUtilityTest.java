@@ -222,13 +222,12 @@ public class QueryEvaluationUtilityTest {
 	}
 
 	@Test
-	void invalidFloatingLiteralIdentityKeepsItsExistingValueComparisonContract() {
+	void equalMalformedFloatingTermsRemainTiedForSorting() {
 		Literal invalid = f.createLiteral("not-a-floating-value", CoreDatatype.XSD.DOUBLE);
-		for (CompareOp operator : CompareOp.values()) {
-			boolean expected = operator == EQ || operator == CompareOp.LE || operator == CompareOp.GE;
-			assertEquals(expected, QueryEvaluationUtil.compare(invalid, invalid, operator));
-			assertEquals(expected, QueryEvaluationUtility.compareLiterals(invalid, invalid, operator).orElse(false));
-		}
+		Literal equal = f.createLiteral(invalid.getLabel(), invalid.getDatatype());
+		ValueComparator comparator = new ValueComparator();
+		assertEquals(0, comparator.compare(invalid, invalid));
+		assertEquals(0, comparator.compare(invalid, equal));
 	}
 
 	@Test
@@ -336,14 +335,16 @@ public class QueryEvaluationUtilityTest {
 	void equalMalformedNumericTermsHaveNoNumericOrder() {
 		for (Literal left : List.of(f.createLiteral("foo", XSD.INTEGER), f.createLiteral("256", XSD.UNSIGNED_BYTE),
 				f.createLiteral("1E1", XSD.DECIMAL), f.createLiteral("0x1p0", XSD.FLOAT),
-				f.createLiteral("Infinity", XSD.DOUBLE))) {
-			Literal right = f.createLiteral(left.getLabel(), left.getDatatype());
-			assertTrue(QueryEvaluationUtil.compare(left, right, EQ));
-			assertFalse(QueryEvaluationUtil.compare(left, right, NE));
-			for (CompareOp op : List.of(CompareOp.GE, CompareOp.LE, CompareOp.GT, LT)) {
-				assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
-						QueryEvaluationUtility.compareLiterals(left, right, op), left + " " + op);
-				assertThrows(ValueExprEvaluationException.class, () -> QueryEvaluationUtil.compare(left, right, op));
+				f.createLiteral("Infinity", XSD.DOUBLE), f.createLiteral("not-a-floating-value", XSD.DOUBLE))) {
+			for (Literal right : List.of(f.createLiteral(left.getLabel(), left.getDatatype()), left)) {
+				assertTrue(QueryEvaluationUtil.compare(left, right, EQ));
+				assertFalse(QueryEvaluationUtil.compare(left, right, NE));
+				for (CompareOp op : List.of(CompareOp.GE, CompareOp.LE, CompareOp.GT, LT)) {
+					assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+							QueryEvaluationUtility.compareLiterals(left, right, op), left + " " + op);
+					assertThrows(ValueExprEvaluationException.class,
+							() -> QueryEvaluationUtil.compare(left, right, op));
+				}
 			}
 		}
 	}

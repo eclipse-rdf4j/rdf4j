@@ -18,6 +18,15 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] M10 Share termination and wildcard eligibility
 - [x] M11 Remove structurally useless kind proofs
 - [x] M12 Verify composition and review changes
+- [x] (2026-12-14 03:07Z) R2 Reproduce and correct malformed numeric ordering
+- [ ] [in_progress] R1 Protect counts against loop-carried dependencies
+- [ ] R3 End rejected predicate scans immediately
+- [ ] R4 Remove exception-based overlay end detection
+- [ ] R5 Review fixes and rerun focused controls
+
+## Review follow-up
+
+Start from b096abb531 on 2026-12-14. Use the commands below with workspace ir-review, one reactor thread and two visible processors. The sandbox declined nice. Keep initial-evidence.ir-review.txt beside the earlier evidence. Test each finding before editing that path. In core/queryalgebra/evaluation compare the same malformed literal and a separate copy with every operator. In the LMDB module use LmdbNativeWeightedPipelineTest for register reuse, LmdbNativeWildcardPredicateKernelTest for predicate cursor advancement and valueoverlay/ValueOverlayPageAccessTest for record bounds. Run both IR tiers where applicable. Commit each verified correction separately.
 
 ## Plan of work and acceptance
 
@@ -37,6 +46,8 @@ Use JDK 25+, JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 and one low-priority r
 
 ## Surprises & Discoveries
 
+2026-12-14. The old floating-point identity test required a malformed double to pass GE and LE when compared with itself. The corresponding comparison with an equal copy raised an error. The same-variable regression also exercises projected expression errors as absent bindings.
+
 The existing fragment representation already supports arithmetic. RowState.replaceSlot already returns early for an unchanged ID. The additional opportunity is to avoid the installation protocol entirely.
 
 The first wildcard test used an existing projection specialization. Selecting a streaming group exposed the extra bound checks. A synthetic fixture needed the same term-key semantics as real bindings. The feedback probe emits five rows but evaluates three distinct input pairs. Both counts are asserted separately.
@@ -47,6 +58,8 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 
 ## Decision Log
 
+2026-12-14. Use unorderedEqual for both forms of equal malformed numeric terms. Keep the malformed double in the six-operator predicate test and check sorting separately.
+
 2026-12-14. Keep query-specific state out of code generation and reuse existing compilers and reader ownership. CPU limits apply only to development. Use deterministic observations in place of latency claims.
 
 2026-12-14. Reuse the shared arithmetic and packed value semantics. Only pure, restartable arithmetic can try a primitive operation. Restrict direct Java to closed Boolean fragments and existing ID specializations. Track selectivity at the same physical evaluation site as before. Preserve independent fallback when a proof is inconclusive.
@@ -54,6 +67,8 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 2026-12-14. Sum an independent OPTIONAL arm before evaluating its continuation. Retain per-match execution when the suffix reads its payload. Defer weight overflow until acceptance. A path memo belongs to one physical site and activation, with distinct context tuples and reservation refusal. Decline an incomplete blocking count before output.
 
 ## Outcomes & Retrospective
+
+Review runs below use UTC prefixes under .mvnf/workspaces/ir-review/logs. R2. QueryEvaluationUtilityTest#equalMalformedNumericTermsHaveNoNumericOrder failed GE in 025526 (initial-evidence.ir-review.txt). The old identity test errored in 025809. All 50 QueryEvaluationUtilityTest methods passed in 030116. In 030411 LmdbNativeExpressionSemanticsDivergenceTest#malformedNumericTermEqualityDoesNotImplyOrdering passed the generic and native comparison, including the same-variable projection. The same run captured the remaining pre-fix failures and exact selectors in evidence.txt.
 
 The tests measure work and correctness. They establish no elapsed-time improvement. All run numbers below identify UTC prefixes in .mvnf/workspaces/lmdb-ir/logs/20261214T*. Each run directory includes invocation.json and the Maven logs. The compact evidence files retain the exact selectors and Surefire report directory. The runner used core/sail/lmdb followed by -- -DskipITs -DforkCount=1 -Dtest=SELECTORS for grouped verification. Checks ran in one reactor at a time on the evolving worktree. Separate commits isolate related hunks. The final pass covers their combination.
 

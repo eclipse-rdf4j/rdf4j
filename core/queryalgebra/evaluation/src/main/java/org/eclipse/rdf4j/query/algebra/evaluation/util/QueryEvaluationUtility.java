@@ -2392,11 +2392,8 @@ public class QueryEvaluationUtility {
 	}
 
 	private static Order invalidNumericOrder(Literal left, Literal right) {
-		// Preserve the existing identity shortcut. Equal RDF terms alone establish only EQ and NE.
-		if (left == right) {
-			return Order.equal;
-		}
-		return left.equals(right) ? Order.unorderedEqual : Order.incompatibleValueExpression;
+		// RDF term equality can decide EQ and NE for malformed literals.
+		return left == right || left.equals(right) ? Order.unorderedEqual : Order.incompatibleValueExpression;
 	}
 
 	private static Order floatingPointOrder(double left, double right, boolean predicate) {

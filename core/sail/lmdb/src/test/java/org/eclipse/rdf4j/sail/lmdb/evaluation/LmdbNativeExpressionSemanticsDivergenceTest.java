@@ -693,6 +693,14 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		assertResultParity(numericValueQuery("malformed", term + " <= ?value"), List.of());
 		assertResultParity(numericValueQuery("malformed", "!(?value < " + term + ")"), List.of());
 		assertResultParity(numericValueQuery("malformed", "?value = " + term), subjectRows("bad"));
+
+		MapBindingSet expected = new MapBindingSet();
+		expected.addBinding("eq", VALUE_FACTORY.createLiteral(true));
+		expected.addBinding("ne", VALUE_FACTORY.createLiteral(false));
+		String sameVariable = "PREFIX ex: <" + EX + "> SELECT (?value = ?value AS ?eq) (?value != ?value AS ?ne) "
+				+ "(?value >= ?value AS ?ge) (?value <= ?value AS ?le) (?value > ?value AS ?gt) (?value < ?value AS ?lt) "
+				+ "WHERE { ?s ex:malformed ?value }";
+		assertNativeParity(sameVariable, List.of(expected));
 	}
 
 	@Test
