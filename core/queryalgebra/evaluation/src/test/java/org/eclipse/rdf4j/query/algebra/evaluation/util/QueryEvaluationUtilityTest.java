@@ -14,11 +14,16 @@ package org.eclipse.rdf4j.query.algebra.evaluation.util;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.EQ;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.LT;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.NE;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
@@ -33,6 +38,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -68,11 +74,88 @@ import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import com.sun.management.ThreadMXBean;
+
 /**
  * @author Jeen Broekstra
  * @author Håvard M. Ottestad
  */
 public class QueryEvaluationUtilityTest {
+
+	@Test
+	void floatingEffectiveBooleanValueUsesTheDeclaredPrecision() {
+		assertNumericEbv(XSD.FLOAT, "1E-50", false);
+		assertNumericEbv(XSD.FLOAT, "-1E-50", false);
+		assertNumericEbv(XSD.DOUBLE, "1E-50", true);
+		assertNumericEbv(XSD.FLOAT, "7E-46", false);
+		assertNumericEbv(XSD.FLOAT, "7.1E-46", true);
+		assertNumericEbv(XSD.DOUBLE, "2.4E-324", false);
+		assertNumericEbv(XSD.DOUBLE, "2.5E-324", true);
+		assertNumericEbv(XSD.FLOAT, "3.5E38", true);
+		assertNumericEbv(XSD.DOUBLE, "-1.8E308", true);
+		for (IRI type : List.of(XSD.FLOAT, XSD.DOUBLE)) {
+			assertNumericEbv(type, "-0.0E12", false);
+			assertNumericEbv(type, "+0", false);
+			assertNumericEbv(type, "NaN", false);
+			assertNumericEbv(type, "INF", true);
+			assertNumericEbv(type, "-INF", true);
+			assertNumericEbv(type, "\t+1.E+2\n", true);
+			assertNumericEbv(type, "10E999999999999999999999", true);
+			assertNumericEbv(type, "-10E-999999999999999999999", false);
+			for (String invalid : List.of("Infinity", "0x1p0", "1.0f", "++1.0", "1 E2", "1E", "1.2.3")) {
+				assertNumericEbv(type, invalid, false);
+			}
+		}
+	}
+
+	@Test
+	void exactNumericEffectiveBooleanValuePreservesPrecisionAndDatatypeBounds() {
+		assertNumericEbv(XSD.DECIMAL, "0." + "0".repeat(400) + "1", true);
+		assertNumericEbv(XSD.DECIMAL, "-0." + "0".repeat(400), false);
+		assertNumericEbv(XSD.DECIMAL, "1E-2", false);
+		assertNumericEbv(XSD.INTEGER, "123456789012345678901234567890", true);
+		assertNumericEbv(XSD.INTEGER, "-000", false);
+		assertNumericEbv(XSD.UNSIGNED_LONG, "18446744073709551615", true);
+		assertNumericEbv(XSD.UNSIGNED_LONG, "18446744073709551616", false);
+		assertNumericEbv(XSD.LONG, "-9223372036854775808", true);
+		assertNumericEbv(XSD.LONG, "-9223372036854775809", false);
+		assertNumericEbv(XSD.BYTE, "128", false);
+		assertNumericEbv(XSD.POSITIVE_INTEGER, "-1", false);
+		assertNumericEbv(XSD.DECIMAL, " \t+.10\n", true);
+		assertNumericEbv(XSD.DECIMAL, " \t-0.00\n", false);
+		assertNumericEbv(XSD.DECIMAL, "+.", false);
+		assertNumericEbv(XSD.INTEGER, "\t+001\n", true);
+		assertNumericEbv(XSD.INTEGER, "١", false);
+		assertNumericEbv(XSD.FLOAT, " \t-INF\n", true);
+		assertNumericEbv(XSD.DOUBLE, " \t-0.0E10\n", false);
+	}
+
+	@Test
+	void booleanEffectiveBooleanValueUsesItsCollapsedLexicalForm() {
+		assertNumericEbv(XSD.BOOLEAN, " \t true\n", true);
+		assertNumericEbv(XSD.BOOLEAN, "1", true);
+		assertNumericEbv(XSD.BOOLEAN, "\t0 ", false);
+		assertNumericEbv(XSD.BOOLEAN, "false", false);
+		assertInvalidEbv(XSD.BOOLEAN, "TRUE");
+		assertInvalidEbv(XSD.BOOLEAN, "2");
+	}
+
+	private void assertInvalidEbv(IRI type, String label) {
+		Literal input = f.createLiteral(label, type);
+		assertAll(input.toString(),
+				() -> assertSame(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.getEffectiveBooleanValue(input)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.getEffectiveBooleanValue(input)));
+	}
+
+	private void assertNumericEbv(IRI type, String label, boolean expected) {
+		Literal input = f.createLiteral(label, type);
+		assertAll(input.toString(),
+				() -> assertSame(QueryEvaluationUtility.Result.fromBoolean(expected),
+						QueryEvaluationUtility.getEffectiveBooleanValue(input)),
+				() -> assertEquals(expected, QueryEvaluationUtil.getEffectiveBooleanValue(input)));
+	}
 
 	@Test
 	void pinnedFunctionCallsKeepTheirExplicitReads() {
@@ -139,13 +222,239 @@ public class QueryEvaluationUtilityTest {
 	}
 
 	@Test
-	void invalidFloatingLiteralIdentityKeepsItsExistingValueComparisonContract() {
+	void equalMalformedFloatingTermsRemainTiedForSorting() {
 		Literal invalid = f.createLiteral("not-a-floating-value", CoreDatatype.XSD.DOUBLE);
-		for (CompareOp operator : CompareOp.values()) {
-			boolean expected = operator == EQ || operator == CompareOp.LE || operator == CompareOp.GE;
-			assertEquals(expected, QueryEvaluationUtil.compare(invalid, invalid, operator));
-			assertEquals(expected, QueryEvaluationUtility.compareLiterals(invalid, invalid, operator).orElse(false));
+		Literal equal = f.createLiteral(invalid.getLabel(), invalid.getDatatype());
+		ValueComparator comparator = new ValueComparator();
+		assertEquals(0, comparator.compare(invalid, invalid));
+		assertEquals(0, comparator.compare(invalid, equal));
+	}
+
+	@Test
+	void unknownTimezonesRequireStrictSeparationAtTheFourteenHourBoundary() {
+		Literal local = f.createLiteral("12:00:00", XSD.TIME);
+		Literal earliest = f.createLiteral("00:00:00+02:00", XSD.TIME);
+		Literal latest = f.createLiteral("23:00:00-03:00", XSD.TIME);
+		Literal earlier = f.createLiteral("00:59:59.99999999999999999999+03:00", XSD.TIME);
+		Literal later = f.createLiteral("23:00:00.00000000000000000001-03:00", XSD.TIME);
+		for (Literal boundary : List.of(earliest, latest)) {
+			for (CompareOp op : CompareOp.values()) {
+				assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(local, boundary, op));
+				assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(boundary, local, op));
+			}
 		}
+		assertTrue(QueryEvaluationUtil.compare(earlier, local, LT));
+		assertTrue(QueryEvaluationUtil.compare(local, later, LT));
+		assertTrue(QueryEvaluationUtil.compare(later, local, CompareOp.GT));
+	}
+
+	@Test
+	void timeComparisonRetainsDayRolloverAcrossOffsets() {
+		// XPath op:time-equal uses a common date for both operands before normalizing the timezone.
+		Literal early = f.createLiteral("08:00:00+09:00", XSD.TIME);
+		Literal late = f.createLiteral("17:00:00-06:00", XSD.TIME);
+		Literal shifted = f.createLiteral("00:59:60+01:00", XSD.TIME);
+		Literal leap = f.createLiteral("23:59:60Z", XSD.TIME);
+		Literal same = f.createLiteral("18:59:60-05:00", XSD.TIME);
+		Literal local = f.createLiteral("23:59:59", XSD.TIME);
+		Literal fraction = f.createLiteral("18:59:60.00000000000000000001-05:00", XSD.TIME);
+		assertAll(
+				() -> assertFalse(QueryEvaluationUtil.compare(early, late, EQ)),
+				() -> assertTrue(QueryEvaluationUtility.compareLiterals(early, late, LT).orElse(false)),
+				() -> assertTrue(QueryEvaluationUtil.compare(shifted, leap, LT)),
+				() -> assertFalse(QueryEvaluationUtility.compareLiterals(shifted, leap, EQ).orElse(true)),
+				() -> assertTrue(QueryEvaluationUtil.compare(leap, same, EQ)),
+				() -> assertTrue(QueryEvaluationUtil.compare(leap, fraction, LT)),
+				() -> assertTrue(QueryEvaluationUtil.compare(shifted, local, LT)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(leap, local, CompareOp.GT)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(local, leap, EQ)),
+				() -> assertEquals(QueryEvaluationUtility.Order.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(local, leap, true)),
+				() -> assertTrue(new ValueComparator().compare(shifted, leap) < 0));
+	}
+
+	@Test
+	void leapSecondIsDistinctFromMidnightAcrossOffsets() {
+		Literal leap = f.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME);
+		Literal shifted = f.createLiteral("2017-01-01T00:59:60+01:00", XSD.DATETIME);
+		Literal midnight = f.createLiteral("2017-01-01T01:00:00+01:00", XSD.DATETIME);
+		Literal fractional = f.createLiteral("2016-12-31T18:59:60.25-05:00", XSD.DATETIME);
+		Literal local = f.createLiteral("2016-12-31T23:59:60", XSD.DATETIME);
+		Literal later = f.createLiteral("2017-01-02T00:00:00Z", XSD.DATETIME);
+		ValueComparator comparator = new ValueComparator();
+		assertAll(
+				() -> assertTrue(QueryEvaluationUtil.compare(local, later, LT)),
+				() -> assertFalse(QueryEvaluationUtil.compare(later, local, LT)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(leap, local, LT)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(local, leap, LT)),
+				() -> assertTrue(QueryEvaluationUtil.compare(leap, shifted, EQ)),
+				() -> assertFalse(QueryEvaluationUtil.compare(leap, midnight, EQ)),
+				() -> assertTrue(QueryEvaluationUtil.compare(leap, midnight, LT)),
+				() -> assertTrue(QueryEvaluationUtil.compare(shifted, fractional, LT)),
+				() -> assertTrue(QueryEvaluationUtility.compareLiterals(leap, shifted, EQ).orElse(false)),
+				() -> assertTrue(QueryEvaluationUtility.compareLiterals(fractional, midnight, LT).orElse(false)),
+				() -> assertTrue(comparator.compare(fractional, midnight) < 0),
+				() -> assertTrue(comparator.compare(midnight, leap) > 0));
+	}
+
+	@Test
+	void numericComparisonsValidateTheSourceBeforePromoting() {
+		for (Literal invalid : List.of(f.createLiteral("128", XSD.BYTE),
+				f.createLiteral(128L, CoreDatatype.XSD.BYTE), f.createLiteral("256", XSD.UNSIGNED_BYTE),
+				f.createLiteral("0", XSD.POSITIVE_INTEGER), f.createLiteral("-1", XSD.UNSIGNED_LONG),
+				f.createLiteral("١", XSD.INTEGER), f.createLiteral("1E1", XSD.DECIMAL),
+				f.createLiteral("0x1p0", XSD.FLOAT), f.createLiteral("Infinity", XSD.DOUBLE),
+				f.createLiteral("1d", XSD.DOUBLE), f.createLiteral("1 0", XSD.INTEGER))) {
+			for (Literal valid : List.of(f.createLiteral(128), f.createLiteral(1.0f), f.createLiteral(1.0d))) {
+				assertEquals(QueryEvaluationUtility.Order.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(invalid, valid, true), invalid.toString());
+				for (CompareOp operator : CompareOp.values()) {
+					assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+							QueryEvaluationUtility.compareLiterals(invalid, valid, operator), invalid.toString());
+					assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+							QueryEvaluationUtility.compareLiterals(valid, invalid, operator), invalid.toString());
+					assertThrows(ValueExprEvaluationException.class,
+							() -> QueryEvaluationUtil.compareLiterals(invalid, valid, operator), invalid.toString());
+					assertThrows(ValueExprEvaluationException.class,
+							() -> QueryEvaluationUtil.compare(valid, invalid, operator), invalid.toString());
+				}
+			}
+			Literal identical = f.createLiteral(invalid.getLabel(), invalid.getDatatype());
+			assertTrue(QueryEvaluationUtil.compare(invalid, identical, EQ));
+			assertFalse(QueryEvaluationUtil.compare(invalid, identical, NE));
+		}
+	}
+
+	@Test
+	void equalMalformedNumericTermsHaveNoNumericOrder() {
+		for (Literal left : List.of(f.createLiteral("foo", XSD.INTEGER), f.createLiteral("256", XSD.UNSIGNED_BYTE),
+				f.createLiteral("1E1", XSD.DECIMAL), f.createLiteral("0x1p0", XSD.FLOAT),
+				f.createLiteral("Infinity", XSD.DOUBLE), f.createLiteral("not-a-floating-value", XSD.DOUBLE))) {
+			for (Literal right : List.of(f.createLiteral(left.getLabel(), left.getDatatype()), left)) {
+				assertTrue(QueryEvaluationUtil.compare(left, right, EQ));
+				assertFalse(QueryEvaluationUtil.compare(left, right, NE));
+				for (CompareOp op : List.of(CompareOp.GE, CompareOp.LE, CompareOp.GT, LT)) {
+					assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+							QueryEvaluationUtility.compareLiterals(left, right, op), left + " " + op);
+					assertThrows(ValueExprEvaluationException.class,
+							() -> QueryEvaluationUtil.compare(left, right, op));
+				}
+			}
+		}
+	}
+
+	@Test
+	void numericComparisonsUseCollapsedValuesAcrossDatatypes() {
+		for (List<Literal> operands : List.of(
+				List.of(f.createLiteral("\t+007\n", XSD.INT), f.createLiteral("7", XSD.UNSIGNED_BYTE)),
+				List.of(f.createLiteral(" 7.000 \t", XSD.DECIMAL), f.createLiteral("7", XSD.INTEGER)),
+				List.of(f.createLiteral(" \tINF\n", XSD.FLOAT), f.createLiteral(Double.POSITIVE_INFINITY)),
+				List.of(f.createLiteral(" -0 ", XSD.DECIMAL), f.createLiteral(0.0d)),
+				List.of(f.createLiteral(" 16777217 ", XSD.FLOAT), f.createLiteral(16777216.0d)))) {
+			Literal left = operands.get(0);
+			Literal right = operands.get(1);
+			assertEquals(QueryEvaluationUtility.Order.equal, QueryEvaluationUtility.compareLiterals(left, right, true));
+			for (CompareOp operator : CompareOp.values()) {
+				boolean expected = operator == EQ || operator == CompareOp.LE || operator == CompareOp.GE;
+				assertEquals(expected, QueryEvaluationUtility.compareLiterals(left, right, operator).orElse(false));
+				assertEquals(expected, QueryEvaluationUtil.compare(left, right, operator));
+				assertEquals(expected, QueryEvaluationUtil.compareLiterals(right, left, operator));
+			}
+		}
+	}
+
+	@Test
+	void numericOperandValidationRequiresAsciiDigitsInDecimalMantissas() {
+		for (String lexical : List.of(".", "+.", "-.", ".١", "0.1e1")) {
+			Literal invalid = f.createLiteral(lexical, XSD.DECIMAL);
+			assertNull(QueryOperands.validatedNumericOperand(invalid, CoreDatatype.XSD.DECIMAL), lexical);
+		}
+		for (String lexical : List.of(".1", "0.", "-0", "+.5", "5", "5.0")) {
+			Literal valid = f.createLiteral(lexical, XSD.DECIMAL);
+			assertSame(valid, QueryOperands.validatedNumericOperand(valid, CoreDatatype.XSD.DECIMAL), lexical);
+		}
+	}
+
+	@Test
+	void validatesExactNumericLexicalsWithoutAllocatingNormalizedStrings() {
+		var managementBean = ManagementFactory.getThreadMXBean();
+		assumeTrue(managementBean instanceof ThreadMXBean);
+		var allocationBean = (ThreadMXBean) managementBean;
+		assumeTrue(
+				allocationBean.isThreadAllocatedMemorySupported() && allocationBean.isThreadAllocatedMemoryEnabled());
+		String decimal = "+.0" + "123456789".repeat(512) + "00";
+		String integer = "-000" + "123456789".repeat(512);
+		for (int i = 0; i < 10; i++) {
+			assertTrue(QueryOperands.isValidNumericLexical(decimal, CoreDatatype.XSD.DECIMAL));
+			assertTrue(QueryOperands.isValidNumericLexical(integer, CoreDatatype.XSD.NEGATIVE_INTEGER));
+		}
+		long before = allocationBean.getCurrentThreadAllocatedBytes();
+		int valid = 0;
+		for (int i = 0; i < 64; i++) {
+			valid += QueryOperands.isValidNumericLexical(decimal, CoreDatatype.XSD.DECIMAL) ? 1 : 0;
+			valid += QueryOperands.isValidNumericLexical(integer, CoreDatatype.XSD.NEGATIVE_INTEGER) ? 1 : 0;
+		}
+		long allocated = allocationBean.getCurrentThreadAllocatedBytes() - before;
+		assertEquals(128, valid);
+		assertTrue(allocated < 64 * 1024, () -> "Validation allocated " + allocated + " bytes");
+	}
+
+	@Test
+	void validatesBoundedNumericSequencesWithoutMaterializingThem() {
+		for (CoreDatatype.XSD type : CoreDatatype.XSD.values()) {
+			if (!type.isIntegerDatatype() && type != CoreDatatype.XSD.DECIMAL) {
+				continue;
+			}
+			for (String label : List.of("", "\t \r", "0", "-0", " +0001\r", "-0001", "72 8", "1\u00a0", "١", ".",
+					"+.", "+.5", "5.", "-.000", "1E3", "128", "-128", "-129", "255", "256", "32767", "32768",
+					"-32768", "-32769", "65535", "65536", "2147483647", "2147483648", "-2147483648",
+					"-2147483649", "4294967295", "4294967296", "9223372036854775807", "9223372036854775808",
+					"-9223372036854775808", "-9223372036854775809", "18446744073709551615", "18446744073709551616",
+					"-18446744073709551615", "+00018446744073709551615", "-" + "0".repeat(30))) {
+				assertEquals(XMLDatatypeUtil.isValidValue(label, type),
+						QueryOperands.isValidNumericLexical(characterOnly(label), type), type + " " + label);
+			}
+		}
+		for (CoreDatatype.XSD type : List.of(CoreDatatype.XSD.FLOAT, CoreDatatype.XSD.DOUBLE)) {
+			for (String label : List.of("INF", "-INF", "NaN", "1e+60", "-.42E-20", "1.E9", "+0000", "\tINF\r\n",
+					" \t+1.25e-7\n")) {
+				assertTrue(QueryOperands.isValidNumericLexical(characterOnly(label), type), label);
+			}
+			for (String label : List.of("", ".", "+.", "+INF", "-NaN", "Infinity", "1e+", "1f", "１", "1 E2",
+					"\u000bINF", "1e\t-7", "\u00a0-1.2")) {
+				assertFalse(QueryOperands.isValidNumericLexical(characterOnly(label), type), label);
+			}
+		}
+	}
+
+	private static CharSequence characterOnly(String label) {
+		return new CharSequence() {
+			@Override
+			public int length() {
+				return label.length();
+			}
+
+			@Override
+			public char charAt(int index) {
+				return label.charAt(index);
+			}
+
+			@Override
+			public CharSequence subSequence(int start, int end) {
+				throw new AssertionError("Requested a subsequence");
+			}
+
+			@Override
+			public String toString() {
+				throw new AssertionError("Materialized the character sequence");
+			}
+		};
 	}
 
 	@Test
