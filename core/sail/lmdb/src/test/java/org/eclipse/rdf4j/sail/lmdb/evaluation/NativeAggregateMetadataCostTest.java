@@ -391,7 +391,11 @@ class NativeAggregateMetadataCostTest {
 				assertNotNull(quote);
 				assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
 				assertTrue(expected(quote, MEMBERSHIP_TEST) >= SUBJECTS);
-				assertEquals(1D, expected(quote, INDEX_SEEK));
+				double seeks = route.contains("Parallel")
+						? LmdbNativeParallelKernelAggregate.aggregateWindows(SUBJECTS, 2, 0L).count()
+						: 1D;
+				assertEquals(seeks, expected(quote, INDEX_SEEK),
+						"serial planes position once; every parallel segment positions its own cursor");
 			}
 		}
 	}

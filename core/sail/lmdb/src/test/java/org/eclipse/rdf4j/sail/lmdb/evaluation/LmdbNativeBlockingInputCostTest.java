@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
@@ -97,8 +98,14 @@ class LmdbNativeBlockingInputCostTest {
 			NativeSubqueryPlan right = mock(NativeSubqueryPlan.class);
 			when(right.independentOfOuterRow()).thenReturn(true);
 			when(right.outputRowLimit()).thenReturn(-1L);
-			when(right.estimateRows(same(row), anyLong())).thenReturn(1D);
-			when(right.estimateWork(same(row), anyLong())).thenReturn(LmdbNativeWork.exact(10_000D));
+			when(right.estimateRows(any(RowState.class), anyLong())).thenAnswer(invocation -> {
+				assertPricingFrame(invocation.getArgument(0), row, wrapper.equals("lateral"));
+				return 1D;
+			});
+			when(right.estimateWork(any(RowState.class), anyLong())).thenAnswer(invocation -> {
+				assertPricingFrame(invocation.getArgument(0), row, wrapper.equals("lateral"));
+				return LmdbNativeWork.exact(10_000D);
+			});
 			SlotPlan blocking = new MinusPlan(values(1_000), right, 0L);
 			SlotPlan plan = switch (wrapper) {
 			case "filter" -> new FilterPlan(blocking, ignored -> true, 0L);
@@ -118,6 +125,21 @@ class LmdbNativeBlockingInputCostTest {
 		} finally {
 			row.memoryScope.close();
 		}
+	}
+
+	private static void assertPricingFrame(RowState actual, RowState original, boolean lexical) {
+		if (lexical) {
+			assertThat(actual).isNotSameAs(original);
+		} else {
+			assertThat(actual).isSameAs(original);
+		}
+		assertThat(actual.source).isSameAs(original.source);
+		assertThat(actual.slots).isSameAs(original.slots);
+		assertThat(actual.memoryScope).isSameAs(original.memoryScope);
+		assertThat(actual.lexicalInputMask).isZero();
+		assertThat(actual.lexicalScopeDepth).isEqualTo(lexical ? 1 : 0);
+		assertThat(original.lexicalInputMask).isZero();
+		assertThat(original.lexicalScopeDepth).isZero();
 	}
 
 	private static LmdbNativeCostQuote quote(SlotPlan plan, RowState row) throws Exception {

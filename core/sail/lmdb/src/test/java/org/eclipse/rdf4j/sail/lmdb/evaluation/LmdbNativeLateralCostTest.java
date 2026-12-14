@@ -12,9 +12,10 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.same;
-import static org.mockito.Mockito.doReturn;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -75,8 +76,14 @@ class LmdbNativeLateralCostTest {
 		NativeSubqueryPlan right = mock(NativeSubqueryPlan.class);
 		when(right.independentOfOuterRow()).thenReturn(true);
 		when(right.outputRowLimit()).thenReturn(-1L);
-		doReturn(LmdbNativeWork.exact(100D)).when(right).estimateWork(same(row), anyLong());
-		doReturn(1D).when(right).estimateRows(same(row), anyLong());
+		doAnswer(invocation -> {
+			assertPricingFrame(invocation.getArgument(0), row, 0L);
+			return LmdbNativeWork.exact(100D);
+		}).when(right).estimateWork(any(RowState.class), anyLong());
+		doAnswer(invocation -> {
+			assertPricingFrame(invocation.getArgument(0), row, 0L);
+			return 1D;
+		}).when(right).estimateRows(any(RowState.class), anyLong());
 		ValuesPlan prefix = new ValuesPlan(new ValuesRow[] {
 				new ValuesRow(new int[0], new long[0]), new ValuesRow(new int[0], new long[0]) });
 		LateralPlan plan = new LateralPlan(prefix, right, 0L);
@@ -88,14 +95,31 @@ class LmdbNativeLateralCostTest {
 	void outputBoundsAndSpreadUseTheVisibleLateralFrame() {
 		RowState row = row();
 		PatternPlan right = mock(PatternPlan.class);
-		when(right.rowBounds(row, 0L)).thenReturn(new LmdbNativeWork.RowBounds(0D, 100D));
-		when(right.rowBounds(row, 1L)).thenReturn(new LmdbNativeWork.RowBounds(0D, 1D));
+		doAnswer(invocation -> {
+			assertPricingFrame(invocation.getArgument(0), row, 0L);
+			return new LmdbNativeWork.RowBounds(0D, 100D);
+		}).when(right).rowBounds(any(RowState.class), eq(0L));
+		doAnswer(invocation -> {
+			assertPricingFrame(invocation.getArgument(0), row, 1L);
+			return new LmdbNativeWork.RowBounds(0D, 1D);
+		}).when(right).rowBounds(any(RowState.class), eq(1L));
 		LmdbNativeRowSpread unbound = new LmdbNativeRowSpread(2D, 4D);
 		when(right.rowSpread(0L, row.source)).thenReturn(unbound);
 		when(right.rowSpread(1L, row.source)).thenReturn(LmdbNativeRowSpread.EXACT);
 		LateralPlan plan = new LateralPlan(prefix(), right, 0L);
 		assertThat(LmdbNativeCostVectors.rowBounds(plan, row, 0L).high()).isEqualTo(200D);
 		assertThat(LmdbNativeCostVectors.rowSpread(plan, row, 0L)).isEqualTo(unbound);
+	}
+
+	private static void assertPricingFrame(RowState actual, RowState original, long mask) {
+		assertThat(actual).isNotSameAs(original);
+		assertThat(actual.source).isSameAs(original.source);
+		assertThat(actual.slots).isSameAs(original.slots);
+		assertThat(actual.memoryScope).isSameAs(original.memoryScope);
+		assertThat(actual.lexicalInputMask).isEqualTo(mask);
+		assertThat(actual.lexicalScopeDepth).isEqualTo(original.lexicalScopeDepth + 1);
+		assertThat(original.lexicalInputMask).isZero();
+		assertThat(original.lexicalScopeDepth).isZero();
 	}
 
 	private static SlotPlan observedInput(AtomicInteger work) {
