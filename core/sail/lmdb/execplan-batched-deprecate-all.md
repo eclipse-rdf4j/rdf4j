@@ -32,11 +32,20 @@ connection getting faster per statement; the baselines are about 52–59 µs and
 - [x] (2026-12-14 06:05Z) Milestone 2: `LmdbSailSink.deprecateAll` override. `LmdbBatchedDeprecateAllTest`: the two
   batching tests failed at "chunk remover used" before the override and pass after; the inferred-only guard passed
   before and after. Regression set 136/136.
-- [ ] Milestone 3: round size, measurement and full module run.
+- [x] (2026-12-14 08:20Z) Milestone 3: round size 16384; `remove(s, p, o)` 49.7 → 29–31 µs per statement,
+  `remove(null, p0, null)` 24–27 → 6–10 µs. Full module: 15,160 tests, the two known failures, plus
+  `LmdbOverlayDatatypeSummaryMemoryTest.oneChangedRootUsesBoundedMemoryAcrossUntouchedDatatypeDomains`
+  (allocation counter 76,912 vs 2,608 bytes); it does not remove statements and passed 3/3 alone.
 
 ## Surprises & Discoveries
 
-(none yet)
+- Observation: the round size hardly matters for transactions of 1000 statements, since every commit's set fits in
+  one round of any size tried. It matters for one large transaction: `remove(null, p0, null)` removes 12,482
+  statements at once and was fastest with one round (16384: 5.9/6.6 µs) against 4096 (8.6/10.4) and 1024 (8.3/7.7).
+  Evidence: `deprecate-all-measurements.txt` at the repository root.
+- Observation: a memory-allocation test unrelated to removals failed once in the full module run and passed 3/3 alone;
+  it measures allocated bytes on the test thread and is sensitive to concurrent work in the same JVM.
+  Evidence: `deprecate-all-module-evidence.txt`.
 
 ## Decision Log
 
@@ -62,10 +71,24 @@ connection getting faster per statement; the baselines are about 52–59 µs and
   ID arrays. The set's order is a hash order, so a round shares chunks only by chance; larger rounds share more.
   The round size is chosen by measurement in Milestone 3 (start with 4096).
   Date/Author: 2026-12-14, Claude Code.
+- Decision: round size 16384 (four `long[16384]` arrays, 512 KiB per round).
+  Rationale: best for the one large transaction measured, equal for small ones, and still bounded memory.
+  Date/Author: 2026-12-14, Claude Code.
 
 ## Outcomes & Retrospective
 
-(to be written at completion)
+(2026-12-14) Done. Removals through a repository connection at the default isolation level now go through the batched
+remover. Scratch harness, 200k random statements over 50 predicates on `spoc,posc`, alternated runs in one build
+(round size 0 meant the old per-statement path for the measurement only):
+
+    remove(s, p, o) x 100,000 in txns of 1000   before 49.71 / 49.78 us/stmt   after 28.25–31.29
+    remove(null, p0, null), 12,482 statements   before 24.33 / 27.49           after 5.85 / 6.56 (16384)
+    clear()                                     unchanged (2.3–2.9; already batched)
+
+Single removals get about 40% faster, a predicate removal about 4×. The remaining cost of single removals is mostly
+the `Changeset` and value lookups before the store; the existence pass costs one search per quad. A possible
+follow-up is folding the existence check into `ChunkRemover`'s main-index pass, which needs a journal protocol that
+records only removed quads; not needed now.
 
 ## Context and Orientation
 

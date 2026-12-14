@@ -4132,16 +4132,19 @@ class LmdbSailStore implements SailStore {
 	}
 
 	/**
-	 * An operation publishes its terminal failure before publishing completion to its waiting caller.
+	 * Statements resolved per round when a sink removes a committed changeset's statements. One round of this size
+	 * keeps a few hundred KiB of IDs; larger transactions are removed in several rounds.
 	 */
-	/** Statements resolved per round when a sink removes a committed changeset's statements. */
-	private static final int DEPRECATE_ROUND_SIZE = 4096;
+	private static final int DEPRECATE_ROUND_SIZE = 16384;
 
 	@FunctionalInterface
 	private interface IORemoval {
 		long run() throws IOException;
 	}
 
+	/**
+	 * An operation publishes its terminal failure before publishing completion to its waiting caller.
+	 */
 	abstract static class StatefulOperation implements Operation {
 		volatile boolean finished;
 		Throwable failure;
