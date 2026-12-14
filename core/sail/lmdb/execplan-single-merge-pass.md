@@ -29,7 +29,9 @@ before and after.
 ## Progress
 
 - [x] (2026-12-14 11:30Z) Research and design (this document).
-- [ ] Milestone 0: update phase in the scratch harness; baseline numbers; confirm which add path updates take.
+- [x] (2026-12-14 12:40Z) Milestone 0: update phase in the scratch harness; baseline numbers; add path confirmed
+  (`BulkAddQuadsOperation`). The baseline shows the expected gain is small for this workload; work is paused before
+  Milestone 1 until the direction is decided (see Surprises and Decision Log).
 - [ ] Milestone 1: `ChunkMerger`, a streaming writer that applies sorted removals and additions in one pass.
 - [ ] Milestone 2: `TripleStore` merged entry point with journaling and map-full recovery.
 - [ ] Milestone 3: the LMDB sink keeps the last removal round pending and hands it to the first add batch.
@@ -37,7 +39,21 @@ before and after.
 
 ## Surprises & Discoveries
 
-(none yet)
+- Observation: an update (remove `(s, p, o)` and add `(s, p, o')` in the same transaction of 1000) costs 278–354 µs,
+  about three times an insert plus a removal measured in the same runs (insert 54–69 µs, remove 56–69 µs; the machine
+  was noisy, earlier quiet runs gave 32 and 29 µs).
+  Evidence: `merge-pass-m0-baseline.txt` at the repository root (two plain runs and one with JFR on the update
+  phase).
+- Observation: most of the update time is outside the store. Of 1711 main-thread samples, the connection-side
+  `SailSourceConnection.remove` takes 712 (42%): 207 in `acquireMutationDataset`/`withDatasetAcquisition`, 293 in
+  iterating the matching statements through the branch overlay (`DatasetLifetime$RetainedCursor.hasNext`), 143 in
+  `RetainedSailDataset.getStatements`. The whole commit takes 395 (23%), of which `deprecateAll` 193 and `approveAll`
+  153; `ChunkRemover` and `ChunkUpdater` together 241 (14%). Additions arrive as `BulkAddQuadsOperation`, not as a
+  prepared batch, because 1000 statements are below `PREPARED_BATCH_MIN_STATEMENTS` (1024).
+- Observation: the merge saves little here. Only chunks touched by both a removal and an addition benefit. In `spoc`
+  the old and new statement share subject and predicate and usually the chunk; in `posc` the old and new object sort
+  to different places, so those chunks are touched once anyway. The saving is therefore at most about one quarter of
+  the 14% chunk share, roughly 3–4% of update time, far below the 25–35% of store-side work estimated in the design.
 
 ## Decision Log
 
@@ -72,6 +88,10 @@ before and after.
   same result. A `Changeset` keeps its deprecated and approved sets disjoint, so this case is not expected; the rule
   only makes the outcome well defined.
   Date/Author: 2026-12-14, Claude Code.
+- Decision: pause before Milestone 1 and ask whether to continue.
+  Rationale: Milestone 0 measured that the merge targets about 14% of update time and can remove at most a quarter of
+  that, while the connection layer takes about 42%.
+  Date/Author: 2026-12-14, Claude Code.
 - Decision: stores with partial-index maintenance (`TripleStore.hasPartialIndexMaintenance()`) do not merge.
   Rationale: their add path already falls back to one statement at a time, so there is no batch to merge with. The
   pending removals are drained before the batch instead.
@@ -79,7 +99,12 @@ before and after.
 
 ## Outcomes & Retrospective
 
-(to be written at completion)
+(2026-12-14, after Milestone 0) Paused. For the measured update workload, the single merge pass would save about
+3–4% of update time. The dominant cost is the connection layer's per-`remove` dataset acquisition and overlay scan
+once a transaction already holds additions (about 42%). Either redirect the effort there (in `core/sail/base`), or
+continue this plan only for workloads where removals and additions share chunks in every index (for example
+removing and re-adding statements with the same object in another graph, which shares chunks in `spoc` and
+`posc`).
 
 ## Context and Orientation
 
@@ -367,3 +392,6 @@ The profile that motivated this plan (insert and removal shares, codec cost) is 
 No new dependencies. New package-private class `org.eclipse.rdf4j.sail.lmdb.ChunkMerger` with the methods listed in
 Milestone 1. New package-private `TripleStore.storeTriplesAlignedWithRemovals(...)` and `TripleStore.chunkMergerLoads()`.
 `LmdbSailSink` gains private pending-round fields and private drain logic; no public or protected API changes.
+
+Revision note (2026-12-14): Milestone 0 results added to Progress, Surprises, Decision Log and Outcomes; the plan is
+paused before Milestone 1 because the measured gain is much smaller than the design estimate.
