@@ -248,10 +248,15 @@ final class LmdbNativePlanExecutionProfile {
 				return left;
 			}
 			long rightMask = lateral.rightBoundMask(mask);
-			var rightProfile = new LmdbNativePlanExecutionProfile(lateral.rightCostingRow(row, mask), mode,
-					scalarExecution, cursorPremium);
+			var rightProfile = new LmdbNativePlanExecutionProfile(lateral.rightCostingRow(row, mask),
+					mode == Mode.BATCH ? Mode.SEQUENTIAL : mode,
+					mode == Mode.BATCH ? Execution.ALL : scalarExecution, mode == Mode.BATCH || cursorPremium);
 			LmdbNativeCostVector right = rightProfile.beforeFirstOutput(lateral.right, rightMask,
 					assuredAfter(lateral.left, mask, assuredMask) & rightMask, false);
+			if (mode == Mode.BATCH) {
+				// The hybrid batch opener still executes the complete RHS with LateralCursor.
+				right = scaleInterpreted(right, GENERIC_ROW_PREMIUM);
+			}
 			return left.plus(LmdbNativeCostVectors.firstOpen(right, rows(lateral.left, mask),
 					LmdbNativeCostVectors.rowBounds(lateral.left, row, mask)));
 		}
@@ -544,10 +549,29 @@ final class LmdbNativePlanExecutionProfile {
 			long rightAssured = assuredAfter(lateral.left, mask, assuredMask) & rightMask;
 			// LateralCursor opens a fresh occurrence for each left row. Even an independent lexical child
 			// owns its replay inside that occurrence; a sibling occurrence cannot reuse its first evaluation.
-			var rightProfile = new LmdbNativePlanExecutionProfile(lateral.rightCostingRow(row, mask), mode,
-					scalarExecution, cursorPremium);
+			RowState rightRow = lateral.rightCostingRow(row, mask);
+			var rightProfile = new LmdbNativePlanExecutionProfile(rightRow, mode, scalarExecution, cursorPremium);
+			LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(lateral.left, row, mask);
+			if (mode == Mode.BATCH) {
+				// LateralPlan.openBatch keeps its batch driver, exposes those rows to LateralCursor, and adapts
+				// the native RHS results back into batches. Only a wildcard RHS can replace that native body.
+				left = left.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, GENERIC_ROW_PREMIUM,
+						lateral.left, row, mask));
+				LmdbNativeCostVector nativeWork = left.plus(LmdbNativeCostVectors.repeated(
+						profile(lateral.right, rightRow, rightMask, rightAssured, Mode.SEQUENTIAL), leftRows,
+						leftBounds))
+						.plus(LmdbNativeCostVectors.perInputRow(Feature.BATCH_ROW, 1D, lateral, row, mask));
+				if (!LmdbWildcardPredicateBatch.lateralBatchCandidate(lateral, mask)) {
+					return nativeWork;
+				}
+				// Source or scratch admission may decline without consuming input. Keep the preferred wildcard
+				// batch expectation, but its typed bounds must include the ordinary scalar continuation too.
+				LmdbNativeCostVector wildcard = left.plus(LmdbNativeCostVectors.repeated(
+						rightProfile.price(lateral.right, rightMask, rightAssured), leftRows, leftBounds));
+				return withFallbackBounds(wildcard, nativeWork);
+			}
 			return left.plus(LmdbNativeCostVectors.repeated(rightProfile.price(lateral.right, rightMask, rightAssured),
-					leftRows, LmdbNativeCostVectors.rowBounds(lateral.left, row, mask)));
+					leftRows, leftBounds));
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			return multiJoin(multiJoin, mask, assuredMask);

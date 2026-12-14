@@ -513,6 +513,17 @@ final class LmdbWildcardPredicateBatch {
 				capacity);
 	}
 
+	/** Structural candidate only: the source and scratch budget can still decline before consuming input. */
+	static boolean lateralBatchCandidate(LateralPlan lateral, long entryMask) {
+		if (!enabled() || !NativeBatch.enabled() || !(lateral.right instanceof PatternPlan right)
+				|| !Shape.batchEligible(right)) {
+			return false;
+		}
+		long visibleInputMask = lateral.rightInputMask | entryMask;
+		long available = (entryMask | SlotPlan.assuredMask(lateral.left)) & visibleInputMask;
+		return Shape.available(right.s, available) || Shape.available(right.o, available);
+	}
+
 	/** Ordinary LATERAL right arm with only declared and operator-entry bindings visible as right-side constraints. */
 	static BatchCursor tryOpenLateral(SlotPlan left, PatternPlan right, long rightInputMask, RowState row, int capacity)
 			throws IOException {
