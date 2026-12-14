@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Featur
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.GROUP_UPDATE;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.HASH_BUILD_ROW;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.HASH_PROBE;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.INDEX_SEEK;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.INTERPRETED_ROW;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.MEMBERSHIP_TEST;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SCANNED_ROW;
@@ -229,7 +230,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			NativeAggregatePhysicalPlan.Work work = ordinary == null ? null
 					: work(row, ordinary, 1, ordinary.rows(), ordinary.highRows());
 			return work == null || !quotesPartitionedResidentWork() ? work
-					: partialReductions(row, work, scanWindows(row));
+					: partitionedWork(row, work, scanWindows(row), 1D);
 		}
 		if (!(producer instanceof EnumerateWildcard wildcard) || wildcard.ctxActive()) {
 			return null;
@@ -296,7 +297,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				}
 				WindowWork windows = windowed ? windows(preferredUnits, maximumUnits, nonempty, 0L, false)
 						: windows(view.predicateCount(), view.predicateCount(), 1, 0L, false);
-				work = partialReductions(row, work, windows);
+				work = partitionedWork(row, work, windows, nonempty);
 			}
 			if (lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate
 					&& aggregate.groupCols.length == 0) {
@@ -407,7 +408,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			NativeAggregatePhysicalPlan.Work work = fixedWork(row, keys, schedule, rootProgram, adjacencyCount,
 					probe, view, roots);
 			return work == null || !quotesPartitionedResidentWork() ? work
-					: partialReductions(row, work, adjacencyWindows(row, keys, view, roots, work.input().rows()));
+					: partitionedWork(row, work, adjacencyWindows(row, keys, view, roots, work.input().rows()), 1D);
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
 		}
@@ -517,6 +518,17 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		LmdbNativeCostVector extra = windows.completedGroups() ? completedRangeHashWork(work) : work.extra();
 		return new NativeAggregatePhysicalPlan.Work(work.input(), extra.plus(local), work.retainedRows(),
 				work.outputProof(), coordinator);
+	}
+
+	private NativeAggregatePhysicalPlan.Work partitionedWork(RowState row, NativeAggregatePhysicalPlan.Work work,
+			WindowWork windows, double pricedPlanes) {
+		// Each segment binds a fresh kernel and independently positions its root cursor. The serial input
+		// already prices one positioning per plane; only additional windows belong to this parallel setup.
+		// Descendant directory probes and the wildcard predicate catalog remain in their original features.
+		LmdbNativeCostVector extra = work.extra().plus(LmdbNativeCostVector.bounds(INDEX_SEEK, 0D,
+				Math.max(0D, windows.expected() - pricedPlanes), Math.max(0D, windows.high() - pricedPlanes)));
+		return partialReductions(row, new NativeAggregatePhysicalPlan.Work(work.input(), extra, work.retainedRows(),
+				work.outputProof(), work.coordinator()), windows);
 	}
 
 	private LmdbNativeCostVector completedRangeHashWork(NativeAggregatePhysicalPlan.Work work) {
