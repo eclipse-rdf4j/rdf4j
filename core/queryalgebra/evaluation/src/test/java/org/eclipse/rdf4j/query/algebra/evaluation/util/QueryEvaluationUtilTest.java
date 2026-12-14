@@ -15,18 +15,22 @@ import static org.eclipse.rdf4j.model.util.Values.literal;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.EQ;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.LT;
 import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.NE;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.mock;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.xml.datatype.XMLGregorianCalendar;
 
@@ -34,11 +38,15 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.DateCast;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.DateTimeCast;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -120,6 +128,109 @@ public class QueryEvaluationUtilTest {
 
 		arg1unknown = f.createLiteral("foo", f.createIRI("http://example.com/datatype"));
 		arg2unknown = f.createLiteral("bar", f.createIRI("http://example.com/datatype"));
+	}
+
+	@Test
+	void calendarComparisonsValidateShapeTimezoneAndWhitespace() {
+		var padded = f.createLiteral(" \t2000-01-01T00:00:00Z\n", XSD.DATETIME);
+		var plain = f.createLiteral("2000-01-01T00:00:00Z", XSD.DATETIME);
+		var date = f.createLiteral("2000-01-01", XSD.DATE);
+		var wrongShape = f.createLiteral("2000-01-01T00:00:00", XSD.DATE);
+		var noZone = f.createLiteral("2000-01-01T00:00:00", XSD.DATETIMESTAMP);
+		var stamp = f.createLiteral("2001-01-01T00:00:00Z", XSD.DATETIMESTAMP);
+		assertAll(
+				() -> assertTrue(QueryEvaluationUtil.compare(padded, plain, EQ)),
+				() -> assertEquals(QueryEvaluationUtility.Result._true,
+						QueryEvaluationUtility.compareLiterals(plain, padded, EQ)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(date, wrongShape, EQ)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(noZone, stamp, LT)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(noZone, stamp, LT)),
+				() -> assertTrue(QueryEvaluationUtil.compare(noZone, noZone, EQ)),
+				() -> assertTrue(new ValueComparator().compare(padded, stamp) < 0));
+	}
+
+	@Test
+	void calendarPredicatesReadTheLiteralCalendarAndKeepItUnchanged() {
+		String lexical = "2017-01-01T00:59:60+01:00";
+		XMLGregorianCalendar cached = XMLDatatypeUtil.parseCalendar(lexical);
+		AtomicInteger reads = new AtomicInteger();
+		Literal literal = new SimpleLiteral(" \t" + lexical + "\n", XSD.DATETIME) {
+			@Override
+			public XMLGregorianCalendar calendarValue() {
+				reads.incrementAndGet();
+				return cached;
+			}
+		};
+		Literal utc = f.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME);
+		Literal later = f.createLiteral("2017-01-01T00:00:00Z", XSD.DATETIME);
+
+		assertTrue(QueryEvaluationUtil.compare(literal, utc, EQ));
+		assertEquals(1, reads.get());
+		assertEquals(QueryEvaluationUtility.Result._true, QueryEvaluationUtility.compareLiterals(literal, later, LT));
+		assertEquals(2, reads.get());
+		assertEquals(lexical, cached.toXMLFormat());
+	}
+
+	@Test
+	void calendarPredicatesAcceptCalendarsFromDifferentImplementations() {
+		Literal jdk = f.createLiteral("2017-01-01T00:59:60+01:00", XSD.DATETIME);
+		Literal midnight = f.createLiteral("2017-01-01T00:00:00Z", XSD.DATETIME);
+		String lexical = "2017-01-01T00:59:60.0+01:00";
+		XMLGregorianCalendar custom = mock(XMLGregorianCalendar.class,
+				delegatesTo(XMLDatatypeUtil.parseCalendar(lexical)));
+		Literal literal = new SimpleLiteral(lexical, XSD.DATETIME) {
+			@Override
+			public XMLGregorianCalendar calendarValue() {
+				return custom;
+			}
+		};
+
+		assertAll(
+				() -> assertTrue(QueryEvaluationUtil.compare(jdk, literal, EQ)),
+				() -> assertEquals(QueryEvaluationUtility.Result._true,
+						QueryEvaluationUtility.compareLiterals(jdk, literal, EQ)),
+				() -> assertEquals(QueryEvaluationUtility.Result._true,
+						QueryEvaluationUtility.compareLiterals(literal, midnight, LT)));
+	}
+
+	@Test
+	void calendarLexicalIdentityCannotBypassSourceValidation() {
+		String lexical = "2000-01-01T00:00:00";
+		Literal dateTime = f.createLiteral(lexical, XSD.DATETIME);
+		Literal stamp = f.createLiteral(lexical, XSD.DATETIMESTAMP);
+		Literal copy = f.createLiteral(lexical, XSD.DATETIMESTAMP);
+		assertAll(
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(stamp, dateTime, EQ, false)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(dateTime, stamp, NE, false)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(stamp, dateTime, EQ, false)),
+				() -> assertTrue(QueryEvaluationUtil.compare(stamp, copy, EQ)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(stamp, stamp, CompareOp.LE)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(stamp, copy, CompareOp.LE)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(stamp, copy, CompareOp.LE)));
+	}
+
+	@Test
+	void calendarIdentityAndStringCastsValidateTheEntireValue() {
+		var date = new DateCast();
+		var dateTime = new DateTimeCast();
+		String huge = "12345678901234567890-02-03T04:05:06.12345678901234567890Z";
+		assertAll(
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> date.evaluate(f, f.createLiteral("2001-02-29", XSD.DATE))),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> dateTime.evaluate(f, f.createLiteral("2000-01-01", XSD.DATETIME))),
+				() -> assertEquals(f.createLiteral(huge, XSD.DATETIME), dateTime.evaluate(f, f.createLiteral(huge))),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> dateTime.evaluate(f, f.createLiteral("2000-01-01T12:00:00+14:01"))));
 	}
 
 	@Test
