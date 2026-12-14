@@ -22,7 +22,7 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
 - [x] (2026-12-14 20:05Z) Milestone 2, candidate 4 (new, branch-free absolute delta in the analysis pass): kept. Golden and codec tests 7/7; `update` -8 to -15% against candidate 2c in the same session; dense within the 3% rule over two interleaved rounds.
 - [x] (2026-12-14 21:50Z) Milestone 2, candidate 5 (new, packing loop with one conditional byte store for bit widths below 8): kept. It removes a 5 to 9% dense slowdown that candidate 2c caused for narrow columns. Golden and codec tests 7/7.
 - [x] (2026-12-14 21:50Z) Milestone 2 finished. Final against the Milestone 0 encoder in one session (ns per chunk, medians): `update` 22 744 -> 546 (-27%), 685 -> 476 (-31%); `update` 32 1036 -> 768 (-26%), 950 -> 674 (-29%); sparse -35 to -42%; dense -20 to +2%. The 40% target for `update` is not reached (see `Outcomes & Retrospective`).
-- [ ] Milestone 3: end-to-end measurement and LMDB module run.
+- [x] (2026-12-14 22:40Z) Milestone 3: the update harness, run three times on each encoder interleaved, is 5 to 11% faster per update in every pair (35.08 -> 32.32, 41.00 -> 39.14, 35.93 -> 32.09 µs), and `ChunkOutput.write` falls from 16.7 to 20.1% of main-thread samples to 14.2 to 15.5%. The LMDB module run (15,257 tests) shows only the two known failures (`LmdbReflexivePathTest`, untracked `ScratchFlatVocabLayoutTest`). Evidence in `chunk-encoder-benchmark.txt`.
 
 
 ## Surprises & Discoveries
@@ -105,7 +105,17 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
 
 ## Outcomes & Retrospective
 
-Not started.
+Finished on 2026-12-14. The encoder writes byte-identical chunks (golden test on every commit, plus the full module run) and is faster on every distribution: in one session against the Milestone 0 encoder, `update` chunks take 26 to 31% less time, sparse 35 to 42% less, and dense about the same (from 2% slower to 20% faster). In the store, an update takes 5 to 11% less time over three interleaved pairs, at the upper end of the expected 5 to 7% though within this machine's noise, and the encoder's share of main-thread samples falls by about a quarter (from 17 to 20% to 14 to 16%).
+
+Two acceptance criteria are missed. The benchmark target was 40% fewer nanoseconds for `update`; the result is 26 to 31%. The target for the harness was that the encoder's sample share would about halve; it fell by about a quarter, which matches the benchmark gain. The update time, the criterion that matters to users, did not get worse and improved in every pair.
+
+Lessons:
+- On real data the encoder was limited by data-dependent branches, not by arithmetic or allocation. All four kept changes (varint length, bit packing, absolute delta, the narrow-width byte loop) remove or tame a branch whose outcome depends on the values; the rejected ones either added work per value (2b, 3) or helped a case real data rarely hits (2a).
+- JFR line attribution has skid of several lines in this loop-heavy code: it first blamed the length loop, then the sign-byte loop, for time spent in the loop just before them. Every candidate had to be judged by an A/B benchmark, never by the profile alone.
+- Making a loop branch-free can cost more when the branch was predictable: candidate 2c slowed narrow columns until candidate 5 restored the byte loop below 8 bits.
+- This machine's benchmark noise reaches 30 to 80% for single runs of one case. Same-session A/B runs, interleaved repeats for any case that looks slower, and medians over three forks were needed to separate real changes from noise.
+
+Remaining opportunity: what is left in `write` is mostly array traffic and the per-column loops themselves. Going further would mean restructuring the encoder (for example a column-at-a-time design that keeps deltas in registers, or deciding the mode while adding tuples without the array cost seen in candidate 3) for at most a few percent of the update time.
 
 
 ## Context and Orientation
