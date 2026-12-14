@@ -1825,7 +1825,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		List<LmdbNativeStrategy<Void, List<BindingSet>>> strategies = new ArrayList<>(5);
 		// A pending compiled kernel declines its own candidate. The independently offered interpreter can then
 		// serve under its actual tier, and neither serial candidate may silently open a parallel worker group.
-		boolean streamingKernel = LmdbNativeKernelExecution.orderedRowsMayStream(arg, row.boundMask(), orderSlots);
+		boolean streamingKernel = !LmdbNativeKernelExecution.hasFusionOpportunity(arg)
+				|| LmdbNativeKernelExecution.orderedRowsMayStream(arg, row.boundMask(), orderSlots);
 		if (streamingKernel) {
 			if (LmdbNativeKernelExecution.wildcardIrCandidate(arg) && row.source.mayHaveWildcardViews()) {
 				addOrderedKernelStrategies(strategies, row, values, quote, true);

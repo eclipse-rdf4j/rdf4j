@@ -1359,19 +1359,11 @@ final class LmdbNativeKernelExecution {
 	}
 
 	/**
-	 * Pattern-only joins emit every fresh produced slot. Sorting by any such column makes OutputMods non-resumable, so
-	 * neither row-kernel tier can open it. Bound or missing keys can disappear during lowering; composed shapes keep
-	 * their ordinary lowering opportunity rather than guessing which columns they emit.
+	 * Row lowering emits fresh produced slots for composed inputs as well as pattern joins. Sorting by any such
+	 * column makes OutputMods non-resumable, so neither row-kernel tier can open it. Bound or missing keys can
+	 * disappear during lowering and retain their ordinary lowering opportunity.
 	 */
 	static boolean orderedRowsMayStream(SlotPlan arg, long boundMask, int[] orderSlots) {
-		if (!(arg instanceof MultiJoinPlan join)) {
-			return true;
-		}
-		for (SlotPlan child : join.children) {
-			if (!(child instanceof PatternPlan)) {
-				return true;
-			}
-		}
 		long emitted = arg.producedMask() & ~boundMask;
 		for (int slot : orderSlots) {
 			if (slot >= 0 && slot < Long.SIZE && (emitted & (1L << slot)) != 0L) {

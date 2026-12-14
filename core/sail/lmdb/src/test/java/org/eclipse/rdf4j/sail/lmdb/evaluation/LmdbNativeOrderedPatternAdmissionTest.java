@@ -187,6 +187,24 @@ class LmdbNativeOrderedPatternAdmissionTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void aNonconstantOptionalOrderNeverRanksItsNonresumableKernel(boolean limited) throws Exception {
+		set("rdf4j.lmdb.orderedFactorizedRows.enabled", "false");
+		String query = "SELECT ?s ?age ?tag WHERE { ?s <" + AGE + "> ?age . OPTIONAL { ?s <" + TAG
+				+ "> ?tag } } ORDER BY DESC(?age)" + (limited ? " LIMIT 5" : "");
+		List<String> expected = canonical(evaluate(memory, query), false);
+		List<CapturedDecision> decisions = new ArrayList<>();
+		long interpretedBefore = LmdbNativeKernelExecution.INTERPRETED_BINDS.get();
+		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(decisions)) {
+			assertThat(canonical(evaluate(repository, query), false)).containsExactlyElementsOf(expected);
+		}
+		assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get() - interpretedBefore).isZero();
+		assertThat(decisions.stream().filter(group -> group.point().equals("ORDER")))
+				.as("a real ordered Emit always fails the row bridge's resumability gate before binding")
+				.isEmpty();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void disabledOrderedFactorizationIsAnExplicitAdmissionRefusal(boolean limited) throws Exception {
 		set("rdf4j.lmdb.orderedFactorizedRows.enabled", "false");
 		String query = "SELECT ?s ?age ?tag WHERE { ?s <" + AGE + "> ?age . ?s <" + TAG
