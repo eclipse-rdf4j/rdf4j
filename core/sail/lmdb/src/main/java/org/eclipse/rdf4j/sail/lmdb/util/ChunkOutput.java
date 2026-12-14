@@ -12,7 +12,10 @@
 
 package org.eclipse.rdf4j.sail.lmdb.util;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 
@@ -27,6 +30,11 @@ import org.eclipse.rdf4j.sail.lmdb.Varint;
 public final class ChunkOutput {
 
 	private static final boolean CHECK_SORTED = false;
+
+	private static final VarHandle LONG_LITTLE_ENDIAN = MethodHandles.byteArrayViewVarHandle(long[].class,
+			ByteOrder.LITTLE_ENDIAN);
+	/** Bit packing stores 8 bytes at once and may write up to this many bytes past the packed data. */
+	private static final int EMIT_SLACK = 8;
 
 	private static final int MAX_ELEMENTS = 4;
 	private static final int MAX_VARINT_LENGTH = 9;
@@ -79,7 +87,7 @@ public final class ChunkOutput {
 		// column, the tuple count varint and the footer length byte. This also covers the key tuple.
 		int perColumn = capacity * MAX_VARINT_LENGTH + ((capacity + 7) >>> 3);
 		int footer = MAX_ELEMENTS * (MAX_VARINT_LENGTH + 1) + MAX_VARINT_LENGTH + 1;
-		this.scratch = new byte[MAX_ELEMENTS * perColumn + footer];
+		this.scratch = new byte[MAX_ELEMENTS * perColumn + footer + EMIT_SLACK];
 	}
 
 	/**
@@ -252,17 +260,19 @@ public final class ChunkOutput {
 			} else {
 				int bitWidth = bitWidths[element];
 				if (bitWidth <= MAX_ACCUMULATOR_BIT_WIDTH) {
-					// LSB-first packing through a 64-bit accumulator; fewer than 8 bits stay pending after each value
+					// LSB-first packing through a 64-bit accumulator; fewer than 8 bits stay pending after each value.
+					// The accumulator is stored as one little-endian long and only its complete bytes are kept, so the
+					// number of bytes per value does not decide a branch; the bytes past them are overwritten later.
 					long acc = 0;
 					int accBits = 0;
 					for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
 						acc |= deltaScratch[base + tupleIndex] << accBits;
 						accBits += bitWidth;
-						while (accBits >= 8) {
-							buf[pos++] = (byte) acc;
-							acc >>>= 8;
-							accBits -= 8;
-						}
+						LONG_LITTLE_ENDIAN.set(buf, pos, acc);
+						int completeBytes = accBits >>> 3;
+						pos += completeBytes;
+						acc >>>= completeBytes << 3;
+						accBits &= 7;
 					}
 					if (accBits > 0) {
 						buf[pos++] = (byte) acc;

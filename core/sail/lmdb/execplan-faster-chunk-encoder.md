@@ -16,7 +16,8 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
 - [x] (2026-12-14 16:20Z) Milestone 0: `ReferenceChunkOutput` (frozen copy), `ChunkOutputGoldenTest` (3 tests, green, and shown to catch a one-character format change that `ChunkInputRoundTripTest` misses), `ChunkOutputBenchmark`, and baseline medians in `chunk-encoder-benchmark.txt` (untracked, repository root): `update` 22 tuples 856 ns (split 0) and 767 ns (split 1) per chunk.
 - [x] (2026-12-14 17:21Z) Milestone 1 (analysis, no production change): an update rewrites 3.7 chunks and each encode takes 1.92 µs in the store; real chunks are shaped differently from the first synthetic `update` data, so the benchmark's `update` distribution now mimics them (new baseline 908 / 847 ns for 22 tuples, split 0 / 1); the exact varint-length loop and the varint emit are the main costs; a branch-free length prototype is 18 to 22% faster with identical bytes. Candidate order recorded in the `Decision Log`. Evidence in `chunk-encoder-analysis.txt` (untracked, repository root).
 - [x] (2026-12-14 17:45Z) Milestone 2, candidate 1 (branch-free varint length): kept. Golden and codec tests 7/7; `update` 22 tuples 888 to 669 ns (split 0, -25%) and 738 to 594 ns (split 1, -20%) against the old encoder in the same session; no case slower.
-- [ ] Milestone 2, candidate 2 (cheaper varint emit).
+- [x] (2026-12-14 19:06Z) Milestone 2, candidate 2 (cheaper varint emit): both variants rejected (2a, a byte-copy fast path for columns whose deltas are all at most 240: no gain; 2b, a varint write without length branches: 3 to 5% slower).
+- [x] (2026-12-14 19:06Z) Milestone 2, candidate 2c (new, branch-free bit packing): kept. Golden and codec tests 7/7; `update` -7 to -14% against candidate 1 in the same session, sparse faster, dense equal or faster in two interleaved rounds.
 - [ ] Milestone 2, candidate 3 (analysis in `addTuple`).
 - [ ] Milestone 3: end-to-end measurement and LMDB module run.
 
@@ -36,6 +37,13 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
       32 tuples: dense 716 / 636, sparse 2099 / 1691, update 1195 / 1082
 
 - Observation: encoding an update-like chunk of 22 tuples costs about 0.8 µs in the benchmark, less than half of the roughly 1.9 µs per chunk estimated from the profile (139 samples of 919 at 51 µs per update, assuming four chunk rewrites per update). Either an update rewrites more than four chunks (splits and merges of neighbouring chunks also encode), or the encoder runs slower inside the store (cold CPU caches, different data shapes, different compilation). Milestone 1 must settle this before choosing candidates, because the expected end-to-end gain depends on it.
+
+- Observation (Milestone 2, candidates 2a and 2b): making the varint emit cheaper does not help. 2a wrote the deltas as plain bytes when the column's largest delta is at most 240; it gained nothing, because real subject and predicate IDs are 128 apart, so a varint column's largest delta is often 256 and the fast path rarely applies. 2b computed each varint's length without branches, picked header and payload with conditional expressions and stored the payload as one big-endian long; it was 3 to 5% slower on `update` (678 against 659, 971 against 932, 884 against 841 ns).
+
+- Observation (Milestone 2): after candidate 1, the JFR line profile puts 40% on line 300, the sign-byte loop, which writes only about three bytes per column. Line attribution has skid: the time belongs to the bit-packing loop just before it, whose inner `while (accBits >= 8)` runs three or four times per 27-bit delta depending on the data. Before candidate 1 the same skid had inflated the length loop (36% attributed, about 20% real).
+
+- Observation (Milestone 2, candidate 2c): storing the packing accumulator as one little-endian long per value and keeping only its complete bytes (`pos += accBits >>> 3`, then shift and mask) removes that data-dependent loop.
+  Evidence (medians, ns per chunk, candidate 1 against 2c in one session): `update` 22 679 -> 625 (split 0), 607 -> 567 (split 1); `update` 32 948 -> 874, 870 -> 749; sparse 22 about 900 -> 786 and 701; dense in two interleaved rounds, old against new: 22/0 369, 373 -> 358, 367; 22/1 348, 314 -> 302, 313; 32/0 555, 518 -> 475, 470; 32/1 458, 446 -> 423, 424.
 
 - Observation (Milestone 2, candidate 1): the branch-free length gains more in the benchmark than in the prototype timing, and helps every distribution.
   Evidence (medians of 15 iterations, ns per chunk; old encoder `update` rows measured in the same session just before, other old rows from the Milestone 0 baseline):
@@ -58,6 +66,10 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
 
 - Decision: the encoder's output must stay byte-identical for every input, enforced by a test that compares it with a frozen copy of today's encoder.
   Rationale: the bytes are the on-disk format of every existing LMDB store and are read by `ChunkInput`, `ChunkRemover`, `ChunkUpdater`, `LmdbRecordIterator` and the replay journal. Keeping them identical makes the change a pure performance refactor: correctness reduces to one equality check that can be run on millions of random and edge-case chunks, and no format version or migration is needed. A smaller or different encoding would be a separate, much larger change.
+  Date/Author: 2026-12-14 / Claude.
+
+- Decision (Milestone 2): reject candidates 2a and 2b, and add and keep candidate 2c (branch-free bit packing) although it was not in the Milestone 1 list.
+  Rationale: 2a and 2b showed no gain or a loss (see `Surprises & Discoveries`). 2c came from re-profiling after candidate 1 and correcting the profile's line skid; it improved every distribution, and a suspected dense slowdown disappeared in two interleaved rounds. The scratch array gains 8 bytes of slack (`EMIT_SLACK`) because the long store may write past the packed data; those bytes are overwritten by later writes or never copied out, and the golden test proves the output unchanged.
   Date/Author: 2026-12-14 / Claude.
 
 - Decision: benchmark acceptance uses medians of 3 forks with 5 measurement iterations each (`--forks 3`), and the benchmark covers 22 and 32 tuples for every distribution (a superset of the plan's first description, which had 32 only for `dense`).
