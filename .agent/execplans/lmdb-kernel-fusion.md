@@ -12,7 +12,7 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [ ] M4 Fuse numeric arithmetic and reductions
 - [ ] M5 Propagate multiplicity through correlated joins
 - [ ] M6 Reuse repeated path start traversals
-- [ ] M7 Generalize bounded dictionary work partitioning
+- [x] M7 Generalize bounded dictionary work partitioning
 - [ ] M8 Stop comparing losing string candidates
 - [ ] M9 Share physical rejection before decoding
 - [ ] M10 Share termination and wildcard eligibility
@@ -52,3 +52,5 @@ Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.
 2026-12-14 01:44Z M1. Run 014217 green.txt, 130 tests passed including LmdbNativeKernelLoweringTest#pureKernelScalarsReadOperandsWithoutInstallingScratchSlots, LmdbNativeScalarPlanTest and LmdbNativeProducerScheduleTest. CONTAINS reads live register inputs. An unplanned evaluator retains its row hook. New default KernelHooks.testScalar bridges the internal Janino SPI without changing custom bindings.
 
 2026-12-14 01:45Z M11. Run 014217 passed LmdbNativeKernelLoweringTest#loweringOmitsAlwaysUnknownKindProofsAndRetainsUsefulUnknownConjuncts. Unknown-only proof and absent proof produce identical shape and generated code. Partial proofs retain their outcomes.
+
+2026-12-14 01:45Z M7. Run 014217 passed LmdbNativeIrAggregateParityMatrixTest#dictionaryRangesPreserveIndependentNumericAndExtremaReductions. Both worker tiers took nine windows for SUM, AVG and object extrema instead of eight on 36,864 keys. Changed orientation only for a covered global object extrema when the incoming key set is no larger.

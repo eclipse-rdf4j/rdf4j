@@ -6428,6 +6428,7 @@ final class LmdbNativeKernelLowering {
 								? groupCols[0]
 								: -1;
 				pipeline = orientReusableProducers(pipeline, columnCount, unionKey);
+				pipeline = orientObjectExtrema(pipeline, terminal);
 			}
 			Kernel semanticKernel = new Kernel(columnCount, pipeline, terminal);
 			List<Node> sipPipeline = new ArrayList<>(semanticKernel.pipeline);
@@ -6506,6 +6507,41 @@ final class LmdbNativeKernelLowering {
 			int[] wildcardReferences = new int[wildcardRequests.size()];
 			countOrientationViews(pipeline, fixedReferences, wildcardReferences);
 			return orientRegion(pipeline, columns, fixedReferences, wildcardReferences, unionKey);
+		}
+
+		/** A simple global extrema can compare each object key once when the incoming plane is covered. */
+		private List<Node> orientObjectExtrema(List<Node> pipeline, LmdbNativeKernelIr.Aggregate aggregate) {
+			if (aggregate.groupCols.length != 0 || pipeline.size() != 1 || row.source == null
+					|| !(pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys)
+					|| keys.wildcard || keys.sipDriven || keys.valueCol < 0 || keys.ctxActive()
+					|| !LmdbNativeParallelKernelAggregate.enabled() || !LmdbNativeParallelPipelines.enabled()) {
+				return pipeline;
+			}
+			var request = adjacencies.get(keys.adjacency);
+			if (!request.bySubject) {
+				return pipeline;
+			}
+			boolean objectExtrema = false;
+			for (var output : aggregate.outputs) {
+				if ((output.kind == LmdbNativeKernelIr.AGG_MIN_ID || output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
+						&& output.col == keys.valueCol) {
+					objectExtrema = true;
+				} else if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR) {
+					return pipeline;
+				}
+			}
+			if (!objectExtrema) {
+				return pipeline;
+			}
+			long incoming = row.source.adjacencyKeyDomainCardinality(request.predicate, false).orElse(-1L);
+			if (!LmdbNativeParallelKernelAggregate.dictionaryRangeSplitWorthwhile(incoming,
+					LmdbNativeParallelPipelines.configuredThreads())
+					|| incoming > row.source.adjacencyKeyDomainCardinality(request.predicate, true).orElse(-1L)) {
+				return pipeline;
+			}
+			adjacencies.set(keys.adjacency, new LmdbNativeKernelBindings.AdjacencyRequest(request.predicate, false,
+					request.needsKeyEnum, request.needsNonEmptyKeys));
+			return List.of(keys.reversed());
 		}
 
 		private static boolean orientationReplaySafe(List<Node> nodes) {

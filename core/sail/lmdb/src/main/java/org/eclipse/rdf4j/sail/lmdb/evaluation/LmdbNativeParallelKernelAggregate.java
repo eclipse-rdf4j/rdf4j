@@ -58,6 +58,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.KernelGroupLayout;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Having;
@@ -2124,41 +2126,95 @@ final class LmdbNativeParallelKernelAggregate {
 	}
 
 	/**
-	 * Only a simple incoming reduction whose reusable lexical predicates read the partition key. Inspect the bound
-	 * adjacency direction (fixed-predicate IR nodes do not encode it), the actual hook operands and the scalar's full
-	 * read set. Other producers may replicate setup or observe a different order between windows.
+	 * Finer windows amortize independent dictionary work on incoming keys. Track root-derived columns through pure
+	 * scalar instructions and aliases. Other producers can repeat work in each window or observe encounter order.
 	 */
 	private static boolean dictionaryReduction(LmdbNativeKernelLowering.Lowered lowered, Aggregate aggregate) {
 		var pipeline = lowered.kernel.pipeline;
 		var bindings = lowered.bindings;
-		if (aggregate.groupCols.length != 0 || !plainCounts(aggregate) || aggregate.mods.orderKeys != null
+		if (aggregate.groupCols.length != 0 || aggregate.mods.orderKeys != null
 				|| aggregate.mods.limit >= 0 || aggregate.mods.offset != 0
-				|| pipeline.size() < 2 || !(pipeline.getFirst() instanceof EnumerateAdjKeys root)
+				|| pipeline.isEmpty() || !(pipeline.getFirst() instanceof EnumerateAdjKeys root)
 				|| root.wildcard || root.sipDriven || bindings.adjacencies[root.adjacency].bySubject) {
 			return false;
 		}
-		boolean readsKey = false;
+		BitSet independent = new BitSet(lowered.kernel.columnCount);
+		BitSet rootAliases = new BitSet(lowered.kernel.columnCount);
+		independent.set(root.keyCol);
+		rootAliases.set(root.keyCol);
+		boolean lexicalWork = false;
 		for (int index = 1; index < pipeline.size(); index++) {
-			if (!(pipeline.get(index) instanceof FilterValue filter) || !filter.reusable || filter.args.length != 1
-					|| filter.args[0].kind != Operand.COL || filter.args[0].index != root.keyCol) {
+			var node = pipeline.get(index);
+			if (node instanceof FilterValue filter && filter.reusable) {
+				var hook = bindings.filterHooks[filter.filterId];
+				long mask = independentArguments(filter.args, hook.argSlots, bindings, independent);
+				NativePredicateCapabilities proof = hook.source.filter.capabilities();
+				if (mask < 0L || hook.source.mask != mask || proof.correlationReads() != mask || !proof.replaySafe()
+						|| proof.effects() != EffectClass.PURE || !proof.workerBindable()) {
+					return false;
+				}
+				var work = hook.source.filter.scalarWork();
+				lexicalWork |= work != null && (work.textSlots() & mask) != 0L;
+			} else if (node instanceof BindHook bind && !bind.effectful) {
+				var hook = bindings.bindHooks[bind.bindId];
+				var plan = hook.scalarPlan();
+				long mask = independentArguments(bind.args, hook.argSlots, bindings, independent);
+				if (mask < 0L || plan == null || plan.dependencyMask() != mask || plan.effect() != EffectClass.PURE
+						|| !hook.workerBindable()) {
+					return false;
+				}
+				lexicalWork |= (NativeScalarCosts.filterWork(plan).textSlots() & mask) != 0L;
+				independent.set(bind.dstCol);
+				rootAliases.clear(bind.dstCol);
+			} else if (node instanceof BindAlias alias && (alias.source.kind == Operand.CONST
+					|| alias.source.kind == Operand.COL && independent.get(alias.source.index))) {
+				independent.set(alias.dstCol);
+				rootAliases.set(alias.dstCol, alias.source.kind == Operand.COL && rootAliases.get(alias.source.index));
+			} else {
 				return false;
 			}
-			var hook = bindings.filterHooks[filter.filterId];
-			if (hook.argSlots.length != 1 || hook.argSlots[0] < 0 || hook.argSlots[0] >= Long.SIZE - 1
-					|| root.keyCol < 0 || root.keyCol >= bindings.kernelColumnEngineSlots.length
-					|| bindings.kernelColumnEngineSlots[root.keyCol] != hook.argSlots[0]) {
-				return false;
-			}
-			long mask = 1L << hook.argSlots[0];
-			NativePredicateCapabilities proof = hook.source.filter.capabilities();
-			if (hook.source.mask != mask || proof.correlationReads() != mask || !proof.replaySafe()
-					|| proof.effects() != EffectClass.PURE || !proof.workerBindable()) {
-				return false;
-			}
-			var work = hook.source.filter.scalarWork();
-			readsKey |= work != null && work.textSlots() == mask;
 		}
-		return readsKey;
+		for (AggregateOutput output : aggregate.outputs) {
+			switch (output.kind) {
+			case LmdbNativeKernelIr.AGG_COUNT_STAR, LmdbNativeKernelIr.AGG_COUNT -> {
+			}
+			case LmdbNativeKernelIr.AGG_MIN_ID, LmdbNativeKernelIr.AGG_MAX_ID, LmdbNativeKernelIr.AGG_SUM,
+					LmdbNativeKernelIr.AGG_AVG -> {
+				if (!independent.get(output.col)) {
+					return false;
+				}
+				lexicalWork |= (output.kind == LmdbNativeKernelIr.AGG_MIN_ID || output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
+						&& rootAliases.get(output.col);
+			}
+			default -> {
+				return false;
+			}
+			}
+		}
+		return lexicalWork;
+	}
+
+	private static long independentArguments(Operand[] args, int[] slots, LmdbNativeKernelBindings bindings,
+			BitSet independent) {
+		if (args.length != slots.length) {
+			return -1L;
+		}
+		long mask = 0L;
+		for (int i = 0; i < args.length; i++) {
+			Operand arg = args[i];
+			int slot = slots[i];
+			if (arg.kind != Operand.COL || !independent.get(arg.index) || slot < 0 || slot >= Long.SIZE - 1
+					|| arg.index >= bindings.kernelColumnEngineSlots.length
+					|| bindings.kernelColumnEngineSlots[arg.index] != slot) {
+				return -1L;
+			}
+			mask |= 1L << slot;
+		}
+		return mask;
+	}
+
+	static boolean dictionaryRangeSplitWorthwhile(long keys, int workers) {
+		return workers > 1 && keys / LmdbNativeParallelPipelines.MIN_PARTITION_ROWS > (long) workers * RANGES_PER_WORKER;
 	}
 
 	/** Let every admitted worker help with one cold baseline window. Cap by independent keys, not run weights. */
@@ -2188,7 +2244,7 @@ final class LmdbNativeParallelKernelAggregate {
 		boolean rootTasks = rootScan >= 0 || composedWork != null;
 		long units = partitionPlan == null ? rootKeys : partitionPlan.unitCount();
 		boolean splitDictionary = !rootTasks && rootAdjacency >= 0 && !completeRanges && orderedInput == null
-				&& rootKeys / LmdbNativeParallelPipelines.MIN_PARTITION_ROWS > (long) threads * RANGES_PER_WORKER
+				&& dictionaryRangeSplitWorthwhile(rootKeys, threads)
 				&& dictionaryReduction(lowered, (Aggregate) lowered.kernel.terminal);
 		OrdinalWindows ranges = rootTasks ? null : aggregateWindows(units, threads, splitDictionary ? rootKeys : 0L);
 		ConcurrentLinkedQueue<RootTask> taskQueue = rootTasks ? new ConcurrentLinkedQueue<>() : null;

@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -233,6 +234,70 @@ class LmdbNativeIrAggregateParityMatrixTest {
 				assertThat(rows(variant, Mode.INTERPRETED_PARALLEL, null)).isEqualTo(reference);
 			}
 		}
+	}
+
+	@Test
+	void dictionaryRangesPreserveIndependentNumericAndExtremaReductions() {
+		int roots = Math.toIntExact(9 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI category = vf.createIRI(EX, "dictionaryCategory");
+			connection.begin();
+			for (int i = 0; i < roots; i++) {
+				Literal label = vf.createLiteral((i % 2 == 0 ? "renewable energy " : "transport services ") + i);
+				connection.add(vf.createIRI(EX, "first" + i), category, label);
+				connection.add(vf.createIRI(EX, "second" + i), category, label);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+		}
+		String body = " WHERE { ?s ex:dictionaryCategory ?o }";
+		String prefix = "xsd:integer(STRSTARTS(STR(?o), 'renewable'))";
+		String suffix = "xsd:integer(STRENDS(STR(?o), '1'))";
+		List<String> queries = List.of("SELECT (SUM(" + prefix + ") AS ?saw)" + body,
+				"SELECT (AVG(" + suffix + ") AS ?rate)" + body,
+				"SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) (COUNT(*) AS ?total)" + body);
+		List<Executable> comparisons = new ArrayList<>();
+		for (String query : queries) {
+			List<String> expected = rows(query, Mode.GENERIC, null);
+			assertThat(expected).hasSize(1);
+			for (Mode mode : List.of(Mode.GENERATED_PARALLEL, Mode.INTERPRETED_PARALLEL)) {
+				comparisons.add(() -> {
+					String route = mode.janino ? "irAggregateParallel" : "irAggregateParallelInterpreted";
+					configure(mode);
+					set("rdf4j.lmdb.parallel.threads", "2");
+					try (SailRepositoryConnection connection = repository.getConnection()) {
+						SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+						prepared.setForcedLmdbExecutionStrategy(route);
+						try (TupleQueryResult result = prepared.evaluate()) {
+							assertThat(canonical(QueryResults.asList(result))).as(query).isEqualTo(expected);
+						}
+						GenericPlanNode plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+						assertThat(plan.toString()).as("%s via %s", query, route)
+								.contains("nativeIrSelectedOperatorActual=EnumerateAdjKeys")
+								.contains("nativeIrParallelWorkersStartedActual=2")
+								.contains("nativeExecutionPath=" + route + ",")
+								.contains("nativeIrParallelPartitionCountActual=9,");
+						assertThat(longMetric(plan, "nativeIrParallelRootsVisitedActual")).isEqualTo((long) roots);
+						assertThat(longMetric(plan, "nativeIrParallelNeighborValuesCopiedActual")).isZero();
+					}
+				});
+			}
+		}
+		assertAll(comparisons);
+	}
+
+	private static Long longMetric(GenericPlanNode plan, String name) {
+		Long value = plan.getLongMetricActual(name);
+		if (value == null && plan.getPlans() != null) {
+			for (GenericPlanNode child : plan.getPlans()) {
+				value = longMetric(child, name);
+				if (value != null) {
+					break;
+				}
+			}
+		}
+		return value;
 	}
 
 	@Test
