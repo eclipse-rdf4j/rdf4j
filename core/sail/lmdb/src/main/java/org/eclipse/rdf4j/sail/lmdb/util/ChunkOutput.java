@@ -261,10 +261,26 @@ public final class ChunkOutput {
 				}
 			} else {
 				int bitWidth = bitWidths[element];
-				if (bitWidth <= MAX_ACCUMULATOR_BIT_WIDTH) {
+				if (bitWidth < 8) {
+					// LSB-first packing of narrow deltas: at most one byte completes per value, in a regular pattern
+					long acc = 0;
+					int accBits = 0;
+					for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
+						acc |= deltaScratch[base + tupleIndex] << accBits;
+						accBits += bitWidth;
+						if (accBits >= 8) {
+							buf[pos++] = (byte) acc;
+							acc >>>= 8;
+							accBits -= 8;
+						}
+					}
+					if (accBits > 0) {
+						buf[pos++] = (byte) acc;
+					}
+				} else if (bitWidth <= MAX_ACCUMULATOR_BIT_WIDTH) {
 					// LSB-first packing through a 64-bit accumulator; fewer than 8 bits stay pending after each value.
-					// The accumulator is stored as one little-endian long and only its complete bytes are kept, so the
-					// number of bytes per value does not decide a branch; the bytes past them are overwritten later.
+					// The number of bytes completed per value varies, so the accumulator is stored as one little-endian
+					// long and only its complete bytes are kept; the bytes past them are overwritten later.
 					long acc = 0;
 					int accBits = 0;
 					for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {

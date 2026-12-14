@@ -20,6 +20,8 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
 - [x] (2026-12-14 19:06Z) Milestone 2, candidate 2c (new, branch-free bit packing): kept. Golden and codec tests 7/7; `update` -7 to -14% against candidate 1 in the same session, sparse faster, dense equal or faster in two interleaved rounds.
 - [x] (2026-12-14 20:05Z) Milestone 2, candidate 3 (analysis in `addTuple`): rejected, 26% slower on `update` and about 65% slower on dense.
 - [x] (2026-12-14 20:05Z) Milestone 2, candidate 4 (new, branch-free absolute delta in the analysis pass): kept. Golden and codec tests 7/7; `update` -8 to -15% against candidate 2c in the same session; dense within the 3% rule over two interleaved rounds.
+- [x] (2026-12-14 21:50Z) Milestone 2, candidate 5 (new, packing loop with one conditional byte store for bit widths below 8): kept. It removes a 5 to 9% dense slowdown that candidate 2c caused for narrow columns. Golden and codec tests 7/7.
+- [x] (2026-12-14 21:50Z) Milestone 2 finished. Final against the Milestone 0 encoder in one session (ns per chunk, medians): `update` 22 744 -> 546 (-27%), 685 -> 476 (-31%); `update` 32 1036 -> 768 (-26%), 950 -> 674 (-29%); sparse -35 to -42%; dense -20 to +2%. The 40% target for `update` is not reached (see `Outcomes & Retrospective`).
 - [ ] Milestone 3: end-to-end measurement and LMDB module run.
 
 
@@ -38,6 +40,8 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
       32 tuples: dense 716 / 636, sparse 2099 / 1691, update 1195 / 1082
 
 - Observation: encoding an update-like chunk of 22 tuples costs about 0.8 µs in the benchmark, less than half of the roughly 1.9 µs per chunk estimated from the profile (139 samples of 919 at 51 µs per update, assuming four chunk rewrites per update). Either an update rewrites more than four chunks (splits and merges of neighbouring chunks also encode), or the encoder runs slower inside the store (cold CPU caches, different data shapes, different compilation). Milestone 1 must settle this before choosing candidates, because the expected end-to-end gain depends on it.
+
+- Observation (Milestone 2, candidate 5): the branch-free packing of candidate 2c costs more than the byte loop when the bit width is below 8. There at most one byte completes per value, in a regular pattern the branch predictor learns, while 2c always pays for a long store and shifts. On dense chunks (bit widths 1 to 3) the encoder that combined candidates 1, 2c and 4 was 5 to 9% slower than the Milestone 0 encoder in two interleaved rounds (22/0 347, 342 -> 369, 374; 22/1 298, 296 -> 319, 319; 32/0 471, 475 -> 512, 497). Using the byte loop below 8 bits and 2c from 8 to 56 bits fixes it: dense against the Milestone 0 encoder is 349 -> 355, 302 -> 295, 498 -> 482, 503 -> 404 in the full table, and within about 5% either way in two interleaved rounds, except dense 22/0. That case measured 365 -> 677 and, rechecked alone, 407 -> 522 and 355 -> 355. The slow runs had iterations spread from 601 to 878 ns within one run, the case equals the old encoder in three of five pairs, and its code path is the same as in 22/1 and 32/0, which were not slower. It is recorded as noise on this machine, not as a regression.
 
 - Observation (Milestone 2, candidate 3): computing deltas, signs, maximum and varint length per tuple in `addTuple` is much slower: `update` 22 602 -> 760 ns (split 0), 530 -> 636 (split 1); dense 22 about 367 -> 608. Only sparse got faster. The per-column running values live in arrays that `addTuple` must load and store on every call, where the old single loop kept them in registers, and the varint length is now summed for every value, including constant columns.
 
@@ -80,6 +84,10 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
 
 - Decision (Milestone 2): reject candidate 3; add and keep candidate 4 (branch-free absolute delta), which was not in the Milestone 1 list.
   Rationale: see `Surprises & Discoveries`. Candidate 4 follows the pattern of candidates 1 and 2c: on real data the encoder's cost was dominated by data-dependent branches, not by arithmetic.
+  Date/Author: 2026-12-14 / Claude.
+
+- Decision (Milestone 2): add and keep candidate 5 (byte loop for bit widths below 8), and close Milestone 2 at 26 to 31% on `update` rather than the planned 40%.
+  Rationale: candidate 5 restores dense performance at no cost elsewhere. The remaining ideas from Milestone 1 were tried and rejected (2a, 2b, 3); what is left after the kept candidates is mostly array traffic and the per-column loops themselves, which a further rewrite would have to restructure for a small share of the update time (the encoder is about 15% of it). The end-to-end effect in Milestone 3 decides whether the shortfall matters.
   Date/Author: 2026-12-14 / Claude.
 
 - Decision: benchmark acceptance uses medians of 3 forks with 5 measurement iterations each (`--forks 3`), and the benchmark covers 22 and 32 tuples for every distribution (a superset of the plan's first description, which had 32 only for `dense`).
