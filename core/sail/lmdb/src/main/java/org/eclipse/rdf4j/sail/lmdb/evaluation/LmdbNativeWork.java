@@ -221,8 +221,11 @@ record LmdbNativeWork(double low, double high) {
 			double rows = path.estimateRows(row, boundMask);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 		}
-		if (plan instanceof PatternPlan) {
-			double rows = ((PatternPlan) plan).workRowsForBoundMask(boundMask, row == null ? null : row.source);
+		if (plan instanceof PatternPlan pattern) {
+			if (pattern.knownEmpty(row, boundMask)) {
+				return 0D;
+			}
+			double rows = pattern.workRowsForBoundMask(boundMask, row == null ? null : row.source);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 		}
 		// The two terminal plans have exactly known cardinalities that SlotPlan.estimate does not report, because
@@ -401,6 +404,9 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static double patternRowsOut(PatternPlan pattern, RowState row, long boundMask) {
+		if (pattern.knownEmpty(row, boundMask)) {
+			return 0D;
+		}
 		double rows = pattern.workRowsForBoundMask(boundMask, row == null ? null : row.source);
 		return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 	}
@@ -721,6 +727,9 @@ record LmdbNativeWork(double low, double high) {
 	 */
 	private static double planningRows(SlotPlan plan, RowState row, long boundMask) {
 		if (plan instanceof PatternPlan pattern) {
+			if (pattern.knownEmpty(row, boundMask)) {
+				return 0D;
+			}
 			double rows = pattern.estimateForBoundMask(boundMask, row == null ? null : row.source);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 		}

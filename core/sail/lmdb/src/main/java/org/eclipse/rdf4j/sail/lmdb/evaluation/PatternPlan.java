@@ -510,7 +510,7 @@ final class PatternPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+		if (knownEmpty(row, boundMask)) {
 			return LmdbNativeWork.ZERO;
 		}
 		// Source work and output cardinality are different: bindings after an index prefix are residual filters and
@@ -577,6 +577,18 @@ final class PatternPlan implements SlotPlan {
 				|| isKnownSynthetic(o, source, row, boundMask) || isKnownSynthetic(c, source, row, boundMask);
 	}
 
+	/** The source-free empty cases in openRaw, using only bindings concrete in this costing frame. */
+	boolean knownEmpty(RowState row, long boundMask) {
+		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+			return true;
+		}
+		long context = c.isConstant() ? c.constant
+				: row != null && c.hasSlot() && (boundMask & row.boundMask() & (1L << c.slot)) != 0L
+						? row.slots[c.slot] : UNKNOWN;
+		return context != UNKNOWN && (namedContextScope && context == NULL_CONTEXT_ID
+				|| contexts.isFixed() && !contexts.contains(context));
+	}
+
 	private boolean isKnownSynthetic(Term term, SyntheticValueSource source, RowState row, long boundMask) {
 		return (term.isConstant() || term.slot >= 0 && (boundMask & row.boundMask() & (1L << term.slot)) != 0L)
 				&& source.synthetic(term.lookup(row.slots));
@@ -584,7 +596,7 @@ final class PatternPlan implements SlotPlan {
 
 	/** Conservative output bounds for a complete open, independent of sampled result-size estimates. */
 	LmdbNativeWork.RowBounds rowBounds(RowState row, long boundMask) {
-		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+		if (knownEmpty(row, boundMask)) {
 			return LmdbNativeWork.RowBounds.ZERO;
 		}
 		if (accessProfile == null) {

@@ -143,6 +143,9 @@ final class LmdbNativeCostVectors {
 			return lexical.rows();
 		}
 		if (plan instanceof PatternPlan pattern) {
+			if (pattern.knownEmpty(row, boundMask)) {
+				return 0D;
+			}
 			double rows = pattern.estimateForBoundMask(boundMask, row == null ? null : row.source);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 		}
@@ -461,6 +464,9 @@ final class LmdbNativeCostVectors {
 
 	/** Sampled expectations keep the preferred shape; feature bounds cover every nullable binding subset. */
 	static LmdbNativeCostVector pattern(PatternPlan pattern, RowState row, long boundMask, long assuredMask) {
+		if (pattern.knownEmpty(row, boundMask)) {
+			return LmdbNativeCostVector.zero();
+		}
 		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(pattern, row);
 		if (facts == null) {
 			LmdbNativeWork work = pattern.estimateWork(row, boundMask);
@@ -470,18 +476,20 @@ final class LmdbNativeCostVectors {
 		int physicalMask = pattern.physicalMask(boundMask);
 		LmdbNativeCostVector preferred = patternAccess(pattern, facts, physicalMask);
 		int varying = pattern.hypotheticalPhysicalMask(boundMask & ~assuredMask);
-		if (varying == 0) {
+		boolean possibleSynthetic = row != null && row.source instanceof SyntheticValueSource
+				&& (pattern.producedMask() & boundMask & ~row.boundMask()) != 0L;
+		if (varying == 0 && !possibleSynthetic) {
 			return preferred;
 		}
 		Feature[] features = Feature.values();
 		double[] low = new double[features.length];
 		double[] high = new double[features.length];
 		for (Feature feature : features) {
-			low[feature.ordinal()] = preferred.low(feature);
+			low[feature.ordinal()] = possibleSynthetic ? 0D : preferred.low(feature);
 			high[feature.ordinal()] = preferred.high(feature);
 		}
 		int subset = varying;
-		do {
+		while (subset != 0) {
 			subset = (subset - 1) & varying;
 			LmdbNativeCostVector alternative = patternAccess(pattern, facts, (physicalMask & ~varying) | subset);
 			for (Feature feature : features) {
@@ -489,7 +497,7 @@ final class LmdbNativeCostVectors {
 				low[index] = Math.min(low[index], alternative.low(feature));
 				high[index] = Math.max(high[index], alternative.high(feature));
 			}
-		} while (subset != 0);
+		}
 		LmdbNativeCostVector.Builder bounds = LmdbNativeCostVector.builder();
 		for (Feature feature : features) {
 			bounds.add(feature, low[feature.ordinal()], preferred.expected(feature), high[feature.ordinal()]);
