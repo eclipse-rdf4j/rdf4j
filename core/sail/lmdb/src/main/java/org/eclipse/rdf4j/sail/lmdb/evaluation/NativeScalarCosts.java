@@ -332,7 +332,15 @@ final class NativeScalarCosts {
 				return additionalForPlan(join.left, row, mask, execution)
 						.plus(additionalForPlan(join.right, row, mask, execution));
 			}
-			return join(join.left, join.right, row, mask, execution);
+			long leftMask = join.leftBoundMask(row, mask);
+			LmdbNativeCostVector probes = additionalForPlan(join.right, row, join.rightBoundMask(mask), execution);
+			if (join.hasIndependentRetry(row, mask)) {
+				probes = probes.plus(LmdbNativeCostVectors.repeated(
+						additionalForPlan(join.right, row, join.retryBoundMask(row, mask), execution),
+						join.retryFraction(row, mask), new LmdbNativeWork.RowBounds(0D, 1D)));
+			}
+			return additionalForPlan(join.left, row, leftMask, execution)
+					.plus(forInput(probes, join.left, row, leftMask));
 		}
 		if (plan instanceof LateralPlan lateral) {
 			return additionalForPlan(lateral.left, row, mask, execution)

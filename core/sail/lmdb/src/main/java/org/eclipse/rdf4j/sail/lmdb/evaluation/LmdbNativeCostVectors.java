@@ -214,7 +214,11 @@ final class LmdbNativeCostVectors {
 			return rowSpread(minus.left, row, mask).mayRejectAll();
 		}
 		if (plan instanceof LeftJoinPlan join) {
-			LmdbNativeRowSpread left = rowSpread(join.left, row, mask);
+			LmdbNativeRowSpread left = rowSpread(join.left, row, join.leftBoundMask(row, mask));
+			if (join.hasIndependentRetry(row, mask)) {
+				// Incompatible independent right solutions can suppress even the null-extended fallback.
+				left = left.mayRejectAll();
+			}
 			// every left row survives, so only the left side can move the floor
 			return new LmdbNativeRowSpread(left.down(),
 					left.times(rowSpread(join.right, row, mask | join.left.producedMask())).up());
@@ -388,7 +392,7 @@ final class LmdbNativeCostVectors {
 			return new LmdbNativeWork.RowBounds(0D, rowBounds(minus.left, row, mask).high());
 		}
 		if (plan instanceof LeftJoinPlan join) {
-			LmdbNativeWork.RowBounds left = rowBounds(join.left, row, mask);
+			LmdbNativeWork.RowBounds left = rowBounds(join.left, row, join.leftBoundMask(row, mask));
 			LmdbNativeWork.RowBounds right = rowBounds(join.right, row, mask | join.left.producedMask());
 			return new LmdbNativeWork.RowBounds(0D,
 					productBounds(left, new LmdbNativeWork.RowBounds(0D, Math.max(1D, right.high()))).high());
@@ -553,7 +557,20 @@ final class LmdbNativeCostVectors {
 						rowBounds(leftJoin.left, row, boundMask));
 				return left.plus(expectationOnly(right.plus(replay)));
 			}
-			return unprovenProbe(leftJoin.left, leftJoin.right, row, boundMask, rowFeature);
+			long leftMask = leftJoin.leftBoundMask(row, boundMask);
+			LmdbNativeCostVector left = plan(leftJoin.left, row, leftMask, rowFeature);
+			double leftRows = rows(leftJoin.left, row, leftMask);
+			if (Double.isNaN(leftRows)) {
+				return left.plus(sweep(row, rowFeature));
+			}
+			LmdbNativeCostVector probes = plan(leftJoin.right, row, leftJoin.rightBoundMask(boundMask), rowFeature);
+			if (leftJoin.hasIndependentRetry(row, boundMask)) {
+				LmdbNativeCostVector retry = LmdbNativePlanExecutionProfile.nativeFirstMatch(leftJoin.right, row,
+						leftJoin.retryBoundMask(row, boundMask));
+				probes = probes.plus(repeated(retry, leftJoin.retryFraction(row, boundMask),
+						new LmdbNativeWork.RowBounds(0D, 1D)));
+			}
+			return left.plus(expectationOnly(repeated(probes, leftRows, rowBounds(leftJoin.left, row, leftMask))));
 		}
 		if (plan instanceof LateralPlan lateral) {
 			return probe(lateral.left, lateral.right, row, boundMask, lateral.rightCostingRow(row, boundMask),

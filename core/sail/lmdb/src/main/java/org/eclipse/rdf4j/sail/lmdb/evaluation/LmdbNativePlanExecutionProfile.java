@@ -184,7 +184,8 @@ final class LmdbNativePlanExecutionProfile {
 					LmdbNativeCostVectors.rowBounds(minus.left, row, mask))));
 		}
 		if (plan instanceof LeftJoinPlan optional) {
-			LmdbNativeCostVector left = beforeFirstOutput(optional.left, mask, assuredMask, openOnly);
+			long leftMask = optional.leftBoundMask(row, mask);
+			LmdbNativeCostVector left = beforeFirstOutput(optional.left, leftMask, assuredMask & leftMask, openOnly);
 			if (optional.lexicalSharedSlots != null && optional.lexicalProblemSlots == null) {
 				// The independent relation is drained before even opening the left cursor, including an empty left.
 				LmdbNativeCostVector right = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL,
@@ -192,8 +193,8 @@ final class LmdbNativePlanExecutionProfile {
 				return left.plus(LmdbNativeCostVectors.expectationOnly(right));
 			}
 			return openOnly ? left
-					: left.plus(firstChildStartup(optional.left, optional.right, mask,
-							mask | optional.left.producedMask(), assuredMask));
+					: left.plus(firstChildStartup(optional.left, optional.right, leftMask,
+							optional.rightBoundMask(mask), assuredMask));
 		}
 		if (plan instanceof JoinPlan join) {
 			LmdbNativeCostVector left = beforeFirstOutput(join.left, mask, assuredMask, openOnly);
@@ -1099,6 +1100,11 @@ final class LmdbNativePlanExecutionProfile {
 		return 1;
 	}
 
+	/** The ordinary cursor work of an independent existence probe, before any enclosing row-tier premium. */
+	static LmdbNativeCostVector nativeFirstMatch(SlotPlan plan, RowState row, long mask) {
+		return new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL).firstMatchPlan(plan, mask, mask);
+	}
+
 	/** A pattern's first returned record may follow many scanned index keys or directory entries. */
 	private static LmdbNativeCostVector firstMatch(LmdbNativeCostVector access) {
 		LmdbNativeCostVector.Builder builder = LmdbNativeCostVector.builder();
@@ -1273,8 +1279,9 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector leftJoin(LeftJoinPlan leftJoin, long mask, long assuredMask) {
-		LmdbNativeCostVector left = price(leftJoin.left, mask, assuredMask);
-		double leftRows = rows(leftJoin.left, mask);
+		long leftMask = leftJoin.leftBoundMask(row, mask);
+		LmdbNativeCostVector left = price(leftJoin.left, leftMask, assuredMask & leftMask);
+		double leftRows = rows(leftJoin.left, leftMask);
 		if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
 			// LexicalLeftJoinCursor drains the independent right relation before it opens the left operand.
 			// Its own materialization and a borrowed lexical replay both obey this eager contract.
@@ -1292,7 +1299,7 @@ final class LmdbNativePlanExecutionProfile {
 		if (Double.isNaN(leftRows)) {
 			return left.plus(sweep());
 		}
-		LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(leftJoin.left, row, mask);
+		LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(leftJoin.left, row, leftMask);
 		if (leftRows == 0D && leftBounds.high() == 0D) {
 			return left;
 		}
@@ -1306,15 +1313,25 @@ final class LmdbNativePlanExecutionProfile {
 
 	private LmdbNativeCostVector leftJoinProbes(LeftJoinPlan leftJoin, double leftRows, long mask, long assuredMask) {
 		SlotPlan right = leftJoin.right;
-		long rightMask = mask | leftJoin.left.producedMask();
-		long rightAssuredMask = assuredAfter(leftJoin.left, mask, assuredMask);
+		long leftMask = leftJoin.leftBoundMask(row, mask);
+		long rightMask = leftJoin.rightBoundMask(mask);
+		long rightAssuredMask = assuredAfter(leftJoin.left, leftMask, assuredMask & leftMask) | assuredMask;
 		// the batch cursor is vectorised for a pattern right side; any other right side wraps the row cursor
 		LmdbNativeCostVector conversion = mode == Mode.BATCH && !(right instanceof PatternPlan)
 				? perRow(Feature.INTERPRETED_ROW, leftRows).plus(perRow(Feature.BATCH_ROW, leftRows))
 				: LmdbNativeCostVector.zero();
 		if (leftJoin.lexicalSharedSlots != null || leftJoin.lexicalProblemSlots != null) {
-			return child(right, rightMask, rightAssuredMask, leftJoin.left.producedMask(), leftRows,
-					LmdbNativeCostVectors.rowBounds(leftJoin.left, row, mask)).plus(conversion);
+			LmdbNativeCostVector probes = child(right, rightMask, rightAssuredMask, leftJoin.left.producedMask(),
+					leftRows, LmdbNativeCostVectors.rowBounds(leftJoin.left, row, leftMask));
+			if (leftJoin.hasIndependentRetry(row, mask)) {
+				long retryMask = leftJoin.retryBoundMask(row, mask);
+				LmdbNativeCostVector retry = LmdbNativeCostVectors.repeated(
+						firstMatchPlan(right, retryMask, rightAssuredMask & retryMask),
+						leftJoin.retryFraction(row, mask), new LmdbNativeWork.RowBounds(0D, 1D));
+				probes = probes.plus(LmdbNativeCostVectors.repeated(retry, leftRows,
+						LmdbNativeCostVectors.rowBounds(leftJoin.left, row, leftMask)));
+			}
+			return probes.plus(conversion);
 		}
 		boolean patternRight = right instanceof PatternPlan
 				|| right instanceof FilterPlan filter && filter.arg instanceof PatternPlan;

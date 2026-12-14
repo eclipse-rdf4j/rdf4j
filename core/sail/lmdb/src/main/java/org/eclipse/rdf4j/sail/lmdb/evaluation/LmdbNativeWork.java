@@ -323,7 +323,18 @@ record LmdbNativeWork(double low, double high) {
 				ExpectedEstimate right = expectedEstimate(leftJoin.right, row, boundMask);
 				return new ExpectedEstimate(rowsOut(leftJoin, row, boundMask), addExpected(left.work(), right.work()));
 			}
-			return expectedJoinEstimate(leftJoin.left, leftJoin.right, row, boundMask, true);
+			ExpectedEstimate left = expectedEstimate(leftJoin.left, row, leftJoin.leftBoundMask(row, boundMask));
+			if (left.rows() == 0D) {
+				return left;
+			}
+			ExpectedEstimate right = expectedEstimate(leftJoin.right, row, leftJoin.rightBoundMask(boundMask));
+			double work = right.work();
+			if (leftJoin.hasIndependentRetry(row, boundMask)) {
+				ExpectedEstimate retry = expectedEstimate(leftJoin.right, row, leftJoin.retryBoundMask(row, boundMask));
+				work = addExpected(work, multiplyExpected(leftJoin.retryFraction(row, boundMask), retry.work()));
+			}
+			return new ExpectedEstimate(rowsOut(leftJoin, row, boundMask),
+					addExpected(left.work(), multiplyExpected(left.rows(), work)));
 		}
 		if (plan instanceof LateralPlan lateral) {
 			return expectedJoinEstimate(lateral.left, lateral.right, row, boundMask,
@@ -624,7 +635,18 @@ record LmdbNativeWork(double low, double high) {
 			if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
 				return planning(leftJoin.left, row, boundMask).plus(planning(leftJoin.right, row, boundMask));
 			}
-			return planningProbeChain(leftJoin.left, leftJoin.right, row, boundMask);
+			long leftMask = leftJoin.leftBoundMask(row, boundMask);
+			LmdbNativeWork left = planning(leftJoin.left, row, leftMask);
+			double leftRows = planningRows(leftJoin.left, row, leftMask);
+			if (Double.isNaN(leftRows)) {
+				return left.known() ? atLeast(left.low()) : UNKNOWN;
+			}
+			LmdbNativeWork probes = planning(leftJoin.right, row, leftJoin.rightBoundMask(boundMask));
+			if (leftJoin.hasIndependentRetry(row, boundMask)) {
+				probes = probes.plus(planning(leftJoin.right, row, leftJoin.retryBoundMask(row, boundMask))
+						.times(leftJoin.retryFraction(row, boundMask)));
+			}
+			return left.plus(probes.times(leftRows));
 		}
 		if (plan instanceof LateralPlan lateral) {
 			return planningProbeChain(lateral.left, lateral.right, row, boundMask,
