@@ -14,7 +14,21 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.algebra.And;
+import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
+import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.Or;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.LongPredicateFragment;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.PredicateStatus;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** A scalar instruction has no store or query identity. Its evaluator is kept in the worker binding only. */
@@ -26,7 +40,100 @@ final class KernelScalar {
 		CONTAINS, STARTS_WITH, ENDS_WITH, TRUTH
 	}
 
-	record Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate) {
+	record Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate, Direct direct) {
+		// Wrappers with observable call accounting always retain the register evaluator.
+		Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate) {
+			this(operation, evaluate, null);
+		}
+	}
+
+	/** A closed Boolean fragment with no dictionary, store constant or escape site. */
+	record Direct(FragmentIR ir, LongPredicateFragment predicate) {
+		boolean test(long a, long b, long c) {
+			return predicate.test(a, b, c, null) == PredicateStatus.TRUE;
+		}
+
+		String javaExpression() {
+			return javaExpression(ir.root());
+		}
+
+		private static String javaExpression(FragmentNode node) {
+			if (node instanceof FragmentNode.IsBound test) {
+				return IdCapability.class.getCanonicalName() + ".BOUND.test(a"
+						+ ((FragmentNode.Argument) test.input()).index() + ")";
+			}
+			if (node instanceof FragmentNode.SameTerm test) {
+				return "(a" + ((FragmentNode.Argument) test.left()).index() + " == a"
+						+ ((FragmentNode.Argument) test.right()).index() + ")";
+			}
+			if (node instanceof FragmentNode.BooleanAnd and) {
+				return "(" + javaExpression(and.left()) + " && " + javaExpression(and.right()) + ")";
+			}
+			if (node instanceof FragmentNode.BooleanOr or) {
+				return "(" + javaExpression(or.left()) + " || " + javaExpression(or.right()) + ")";
+			}
+			return "!(" + javaExpression(((FragmentNode.BooleanNot) node).input()) + ")";
+		}
+	}
+
+	static Direct direct(ValueExpr expression, NativeScalarPlan plan) {
+		if (!LmdbNativeKernelHooks.fragmentsEnabled()) {
+			return null;
+		}
+		FragmentNode root = fragment(expression, plan, false);
+		if (root == null) {
+			return null;
+		}
+		FragmentIR ir = FragmentIR.predicate(root);
+		// Leave room for counters and branches inside a small inlineable generated method.
+		return ir.estimatedBytecodeSize() <= 256 ? new Direct(ir, FragmentCompiler.compilePredicate(ir)) : null;
+	}
+
+	private static FragmentNode.Argument argument(ValueExpr expression, NativeScalarPlan plan) {
+		if (!(expression instanceof Var var) || var.hasValue()) {
+			return null;
+		}
+		int slot = plan.frozenSlotResolver().slot(var.getName());
+		if (slot < 0 || (plan.assuredMask() & (1L << slot)) != 0) {
+			return null;
+		}
+		return new FragmentNode.Argument(Long.bitCount(plan.dependencyMask() & ((1L << slot) - 1)));
+	}
+
+	// At FILTER, ERROR can collapse to false under AND/OR. Under negation push NOT down to the
+	// leaves first. An unbound sameTerm must reject both the positive and the negative form.
+	private static FragmentNode fragment(ValueExpr expr, NativeScalarPlan plan, boolean negate) {
+		if (expr instanceof Not not) {
+			return fragment(not.getArg(), plan, !negate);
+		}
+		if (expr instanceof And || expr instanceof Or) {
+			var op = (BinaryValueOperator) expr;
+			var left = fragment(op.getLeftArg(), plan, negate);
+			var right = fragment(op.getRightArg(), plan, negate);
+			if (left == null || right == null) {
+				return null;
+			}
+			return (expr instanceof And) != negate ? new FragmentNode.BooleanAnd(left, right)
+					: new FragmentNode.BooleanOr(left, right);
+		}
+		if (expr instanceof Bound bound) {
+			var arg = argument(bound.getArg(), plan);
+			if (arg != null) {
+				var test = new FragmentNode.IsBound(arg);
+				return negate ? new FragmentNode.BooleanNot(test) : test;
+			}
+		}
+		if (expr instanceof SameTerm same) {
+			var left = argument(same.getLeftArg(), plan);
+			var right = argument(same.getRightArg(), plan);
+			if (left != null && right != null) {
+				var test = new FragmentNode.SameTerm(left, right);
+				return new FragmentNode.BooleanAnd(new FragmentNode.IsBound(left),
+						new FragmentNode.BooleanAnd(new FragmentNode.IsBound(right),
+								negate ? new FragmentNode.BooleanNot(test) : test));
+			}
+		}
+		return null;
 	}
 
 	static Binding bind(LmdbNativeCompiledBoolean filter) {
@@ -34,7 +141,7 @@ final class KernelScalar {
 		if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != filter.requiredMask()) {
 			return null;
 		}
-		return new Binding(plan.scalarOperation(), filter::accept);
+		return new Binding(plan.scalarOperation(), filter::accept, plan.directPredicate());
 	}
 
 	static Operation operation(FunctionCall call) {

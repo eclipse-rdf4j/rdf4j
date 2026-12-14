@@ -5018,6 +5018,9 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private static String scalarCondition(FilterValue filter) {
+			if (filter.direct != null) {
+				return filter.direct.javaExpression();
+			}
 			String method = filter.scalar == null ? "testFilter" : "testScalar";
 			return "hooks." + method + "(" + filter.filterId + ", a0, a1, a2)";
 		}

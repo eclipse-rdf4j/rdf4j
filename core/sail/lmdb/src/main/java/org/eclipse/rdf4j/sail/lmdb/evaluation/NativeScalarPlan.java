@@ -222,6 +222,10 @@ final class NativeScalarPlan {
 		return names;
 	}
 
+	KernelScalar.Direct directPredicate() {
+		return KernelScalar.direct(expression, this);
+	}
+
 	KernelScalar.Operation scalarOperation() {
 		return expression instanceof FunctionCall call ? KernelScalar.operation(call) : KernelScalar.Operation.TRUTH;
 	}

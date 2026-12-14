@@ -2498,6 +2498,34 @@ class LmdbNativeKernelLoweringTest {
 		assertFalse(opaque.kernel.shapeKey().contains("CONTAINS"));
 	}
 
+	@Test
+	void generatedBoundGuardNeedsNoValueCallback() throws Exception {
+		var lowered = scalarFilter(new Bound(new Var("b")), input -> {
+			throw new AssertionError("BOUND should be evaluated in the kernel");
+		});
+		String source = LmdbNativeKernelEmitter.emit(lowered.kernel);
+		assertFalse(source.contains("hooks.testFilter("), lowered.kernel.shapeKey());
+		assertTrue(source.contains("IdCapability.BOUND.test("), lowered.kernel.shapeKey());
+		for (JaninoKernel execution : List.of(KernelCompilationTestSupport.compile(lowered.kernel),
+				LmdbNativeKernelInterpreter.forRows(lowered.kernel))) {
+			var hooks = new LmdbNativeKernelHooks(freshRow(), lowered.bindings);
+			try {
+				var adjacency = new CseAdjacency(lowered.bindings.adjacencies[0].bySubject);
+				execution.bind(new KernelContext(new NativeAdjacency[] { adjacency }, lowered.bindings.constants,
+						new long[0], new long[0][], hooks));
+				int rows = 0;
+				long[] output = new long[lowered.kernel.stride()];
+				while (execution.fill(output, 1) > 0) {
+					rows++;
+				}
+				assertEquals(5, rows);
+			} finally {
+				execution.close();
+				hooks.closeFilters();
+			}
+		}
+	}
+
 	private static LmdbNativeCompiledInlineId countedPureComputedInlineId(int sourceSlot, AtomicInteger evaluations) {
 		LmdbNativeCompiledInlineId template = pureComputedInlineId(sourceSlot);
 		return new LmdbNativeCompiledInlineId(template.requiredMask(), template.encounterOrderReplaySafe(), row -> {
