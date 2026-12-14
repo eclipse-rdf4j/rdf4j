@@ -158,6 +158,9 @@ final class LmdbNativeCostVectors {
 
 	/** How far {@link #rows} can lie from the rows {@code plan} really emits; see {@link LmdbNativeRowSpread}. */
 	static LmdbNativeRowSpread rowSpread(SlotPlan plan, RowState row, long mask) {
+		if (plan instanceof MergeOrderedJoinPlan merge) {
+			return rowSpread(merge.join, row, mask);
+		}
 		if (plan instanceof EmptyPlan || plan instanceof SingletonPlan || plan instanceof ValuesPlan) {
 			return LmdbNativeRowSpread.EXACT;
 		}
@@ -316,6 +319,9 @@ final class LmdbNativeCostVectors {
 
 	/** Complete-open output bounds, including the derived order of a flat join. Samples are never bounds. */
 	static LmdbNativeWork.RowBounds rowBounds(SlotPlan plan, RowState row, long mask) {
+		if (plan instanceof MergeOrderedJoinPlan merge) {
+			return rowBounds(merge.join, row, mask);
+		}
 		NativeAggregateCostQuotes.Input lexical = selectedLexicalInput(plan);
 		if (lexical != null) {
 			return new LmdbNativeWork.RowBounds((plan.producedMask() & mask) == 0L ? lexical.lowRows() : 0D,
@@ -436,6 +442,11 @@ final class LmdbNativeCostVectors {
 	 * {@code rowFeature}. Probes of a right side are repeated once per left row.
 	 */
 	static LmdbNativeCostVector plan(SlotPlan plan, RowState row, long boundMask, Feature rowFeature) {
+		if (plan instanceof MergeOrderedJoinPlan merge) {
+			LmdbNativeCostQuote quote = LmdbNativeMergeJoin.orderedQuote(merge, row, boundMask);
+			return quote == null ? plan(merge.orderedFallback, row, boundMask, rowFeature)
+					: quote.total().plus(perInputRow(rowFeature, 1D, merge, row, boundMask));
+		}
 		if (plan instanceof EmptyPlan || plan instanceof SingletonPlan) {
 			return LmdbNativeCostVector.zero();
 		}

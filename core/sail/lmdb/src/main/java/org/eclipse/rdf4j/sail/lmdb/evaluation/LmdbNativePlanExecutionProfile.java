@@ -248,6 +248,11 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			return multiJoin(multiJoin, mask, assuredMask);
 		}
+		if (plan instanceof MergeOrderedJoinPlan merge) {
+			LmdbNativeCostQuote quote = LmdbNativeMergeJoin.orderedQuote(merge, row, mask);
+			return quote == null ? price(merge.orderedFallback, mask, assuredMask)
+					: quotedChild(quote.total()).plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, merge, row, mask));
+		}
 		if (plan instanceof UnionPlan union) {
 			return price(union.left, mask, assuredMask).plus(price(union.right, mask, assuredMask));
 		}
