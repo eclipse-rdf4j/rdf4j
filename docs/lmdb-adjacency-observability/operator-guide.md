@@ -9,6 +9,11 @@ Use JDK 25 or later. The decoder uses the supported `jdk.jfr.consumer.RecordingF
 third-party libraries. Run the commands below from the repository root, with the JDK's `java`, `jcmd` and `jfr` on `PATH`.
 Use a new capture directory and keep the recording, decoded tables, application INFO log and completed manifest together.
 
+If an attempt reports `NOT_BUILDABLE_WITH_INDEX_CONFIG`, check the statement indexes visible to the build's snapshot.
+An adjacency build needs `spoc` for outgoing rows and `posc` for incoming rows. Within each row, the neighbor must
+precede the context. Indexes such as `spco` and `pocs` cannot supply that order across contexts. After a background
+reindex, a new snapshot can use the new indexes once that generation becomes readable.
+
 ## Delivery and shutdown semantics
 
 INFO and build/slow-work JFR events are delivered asynchronously in separate bounded queues. A blocked sink does not delay repository shutdown or worker ownership cleanup. Keep the recording active through the terminal observation and allow pending delivery to drain before stopping it. Delivery is best effort: a saturated queue or stopped recording can omit events. Do not treat a missing terminal record as proof of a running attempt. The pressure sampler has its own cadence.

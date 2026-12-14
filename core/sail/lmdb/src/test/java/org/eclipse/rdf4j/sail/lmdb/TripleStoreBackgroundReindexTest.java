@@ -44,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -285,7 +286,7 @@ class TripleStoreBackgroundReindexTest {
 	@Test
 	void fallbackAdjacencyIndexLabelsFollowThePinnedGeneration(@TempDir Path directory) throws Exception {
 		seed(directory, 20, "posc,spoc,psoc");
-		try (ControlledStore store = new ControlledStore(directory, "spco,pocs")) {
+		try (ControlledStore store = new ControlledStore(directory, "spco,pocs,spoc,posc")) {
 			try (LmdbAdjacencyBuildTxnFamily family = new LmdbAdjacencyBuildTxnFamily(store, 1)) {
 				AdjacencySourceScanner scanner = family.primary();
 				store.startBackgroundIndexRebuild();
@@ -304,7 +305,7 @@ class TripleStoreBackgroundReindexTest {
 								"selected incoming"));
 				assertSelectedOutgoingScan(scanner, selected, 2);
 				try (LmdbAdjacencyBuildTxnFamily current = new LmdbAdjacencyBuildTxnFamily(store, 1)) {
-					assertEquals("spco", current.primary().buildIndexOrder(outgoing, selected, null));
+					assertEquals("spoc", current.primary().buildIndexOrder(outgoing, selected, null));
 					assertSelectedOutgoingScan(current.primary(), selected, 1);
 				}
 			}
@@ -419,6 +420,104 @@ class TripleStoreBackgroundReindexTest {
 			assertEquals(2, rebuilt.buildsStarted);
 			assertEquals(1, rebuilt.buildsAborted);
 			assertEquals(1, rebuilt.buildsCompleted);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "spco,pocs", "spoc,pocs", "spco,posc" })
+	void adjacencyBuildStaysIdleAfterCutoverToContextFirstOrder(String targetIndexes, @TempDir Path directory)
+			throws Exception {
+		seedAdjacencyRowsAcrossContexts(directory, "spoc");
+		try (var store = new TripleStore(directory.toFile(), config(targetIndexes), null);
+				var adjacency = new LmdbDirectAdjacencyStore(store, null, new AtomicBoolean(),
+						adjacencyOptions(targetIndexes))) {
+			store.setDirectAdjacencyCommitHooks(adjacency.commitListener(), adjacency.newCommitDelta());
+			adjacency.triggerBuild();
+			assertTrue(adjacency.awaitApplierIdleForTest(10, TimeUnit.SECONDS), adjacency::publicationDiagnostics);
+			assertTrue(adjacency.lastBuildFailureDescription().contains("NOT_BUILDABLE_WITH_INDEX_CONFIG"),
+					adjacency::publicationDiagnostics);
+			assertEquals(1L, adjacency.snapshotMetrics().buildsStarted);
+
+			adjacency.pauseApplierForTest(true);
+			try {
+				store.startBackgroundIndexRebuild();
+				assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS), store::indexRebuildStatus);
+				while (!adjacency.buildInFlightForTest() && adjacency.stepApplierForTest()) {
+					// Drain the cutover notification before a worker can hand back a result.
+				}
+				assertFalse(adjacency.buildInFlightForTest(),
+						"cutover must not schedule a build from context-first indexes");
+				assertEquals(1L, adjacency.snapshotMetrics().buildsStarted);
+			} finally {
+				adjacency.pauseApplierForTest(false);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "spco,pocs", "spoc,pocs", "spco,posc" })
+	void explicitAdjacencyBuildTreatsContextFirstIndexesAsUnavailable(String indexes, @TempDir Path directory)
+			throws Exception {
+		seedAdjacencyRowsAcrossContexts(directory, indexes);
+		try (var store = new TripleStore(directory.toFile(), config(indexes), null);
+				var adjacency = new LmdbDirectAdjacencyStore(store, null, new AtomicBoolean(),
+						adjacencyOptions(indexes))) {
+			store.setDirectAdjacencyCommitHooks(adjacency.commitListener(), adjacency.newCommitDelta());
+			adjacency.triggerBuild();
+			assertTrue(adjacency.awaitApplierIdleForTest(10, TimeUnit.SECONDS), adjacency::publicationDiagnostics);
+			assertTrue(adjacency.lastBuildFailureDescription().contains("NOT_BUILDABLE_WITH_INDEX_CONFIG"),
+					adjacency::publicationDiagnostics);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "spco,spoc,posc", "pocs,spoc,posc", "sopc,spoc,posc", "psoc,spoc,posc" })
+	void adjacencyBuildUsesPairOrderedAlternatives(String indexes, @TempDir Path directory) throws Exception {
+		seedAdjacencyRowsAcrossContexts(directory, indexes);
+		try (var store = new TripleStore(directory.toFile(), config(indexes), null);
+				var adjacency = new LmdbDirectAdjacencyStore(store, null, new AtomicBoolean(),
+						adjacencyOptions(indexes))) {
+			try (Txn txn = store.getTxnManager().createReadTxn()) {
+				StatementOrder order = indexes.startsWith("p") ? StatementOrder.P : StatementOrder.S;
+				assertEquals(indexes.substring(0, indexes.indexOf(',')),
+						store.getIndexName(txn, order, -1, -1, -1, -1));
+			}
+			store.setDirectAdjacencyCommitHooks(adjacency.commitListener(), adjacency.newCommitDelta());
+			adjacency.triggerBuild();
+			assertTrue(adjacency.awaitApplierIdleForTest(10, TimeUnit.SECONDS), adjacency::publicationDiagnostics);
+			try (var view = adjacency.acquire(store.getDataRevision())) {
+				assertTrue(view.isExact(), adjacency::publicationDiagnostics);
+				assertEquals(1L, adjacency.tryCount(view, 5, 2, -1, 31, true));
+				assertEquals(1L, adjacency.tryCount(view, 5, 2, -1, 32, true));
+				assertEquals(1L, adjacency.tryCount(view, -1, 2, 5, 31, true));
+				assertEquals(1L, adjacency.tryCount(view, -1, 2, 5, 32, true));
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "psco,spoc,posc", "psco,spoc,posc,psoc" })
+	void selectedAdjacencyPlanningSkipsContextFirstRanges(String indexes, @TempDir Path directory)
+			throws Exception {
+		seedAdjacencyRowsAcrossContexts(directory, indexes);
+		try (var store = new TripleStore(directory.toFile(), config(indexes), null);
+				var family = new LmdbAdjacencyBuildTxnFamily(store, 1)) {
+			AdjacencySourceScanner scanner = family.primary();
+			long[] predicates = { 2 };
+			var coverage = LmdbAdjacencyCoverage.selected(predicates, Set.of());
+			int outgoing = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+			boolean hasPredicateFirstOrder = indexes.contains("psoc");
+			assertAll(
+					() -> assertEquals(hasPredicateFirstOrder, scanner.supportsPredicatePartitionedScan(true)),
+					() -> assertEquals(hasPredicateFirstOrder ? "psoc" : "spoc",
+							scanner.buildIndexOrder(outgoing, coverage, null)),
+					() -> {
+						var ranges = scanner.planRanges(outgoing, coverage, predicates, 4);
+						assertEquals(hasPredicateFirstOrder, ranges.length > 0);
+						for (var range : ranges) {
+							assertEquals("psoc", range.keyRange().indexFieldSeq());
+						}
+					});
 		}
 	}
 
@@ -1055,6 +1154,17 @@ class TripleStoreBackgroundReindexTest {
 			}
 			initial.storeTriple(700, 2, 1_700, 0, false);
 			initial.commit();
+		}
+	}
+
+	private static void seedAdjacencyRowsAcrossContexts(Path directory, String indexes) throws IOException {
+		try (var store = new TripleStore(directory.toFile(), config(indexes), null)) {
+			store.startTransaction();
+			store.storeTriple(5, 2, 20, 31, true);
+			store.storeTriple(5, 2, 10, 32, true);
+			store.storeTriple(20, 2, 5, 31, true);
+			store.storeTriple(10, 2, 5, 32, true);
+			store.commit();
 		}
 	}
 

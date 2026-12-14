@@ -3669,6 +3669,19 @@ class TripleStore implements Closeable {
 		});
 	}
 
+	RecordIterator getAdjacencyBuildTriples(Txn txn, AdjacencyBuildOrder order, long pred, boolean explicit)
+			throws IOException {
+		return withGeneration(txn, generation -> {
+			TripleIndex index = findIndex(generation, order.indexName);
+			if (index == null) {
+				throw new LmdbAdjacencyBuildUnavailableException(
+						"NOT_BUILDABLE_WITH_INDEX_CONFIG: adjacency scan requires " + order.indexName);
+			}
+			boolean rangeSearch = index.getPatternScore(-1, pred, -1, -1) > 0;
+			return getTriplesUsingIndex(txn, -1, pred, -1, -1, explicit, index, rangeSearch);
+		});
+	}
+
 	Set<StatementOrder> getSupportedOrders(long subj, long pred, long obj, long context) {
 		return supportedOrders(queryGeneration, subj, pred, obj, context);
 	}
@@ -3753,8 +3766,32 @@ class TripleStore implements Closeable {
 		return selectGeneration(txn, generation -> orderedIndexName(generation, order, subj, pred, obj, context));
 	}
 
+	/** The CSF builder needs each row's pairs ordered by neighbor and then context. */
+	enum AdjacencyBuildOrder {
+		OUTGOING("spoc", TripleIndex.SUBJ_IDX, TripleIndex.PRED_IDX),
+		OUTGOING_BY_PREDICATE("psoc", TripleIndex.PRED_IDX, TripleIndex.SUBJ_IDX),
+		INCOMING("posc", TripleIndex.PRED_IDX, TripleIndex.OBJ_IDX),
+		INCOMING_BY_OBJECT("opsc", TripleIndex.OBJ_IDX, TripleIndex.PRED_IDX);
+
+		private final String indexName;
+		private final int[] prefixFields;
+
+		AdjacencyBuildOrder(String indexName, int firstField, int secondField) {
+			this.indexName = indexName;
+			this.prefixFields = new int[] { firstField, secondField };
+		}
+	}
+
 	boolean supportsOrderedAdjacencyScan(Txn txn, boolean outgoing) {
-		return selectGeneration(txn, generation -> supportsOrderedAdjacencyScan(generation, outgoing));
+		return adjacencyBuildIndexName(txn,
+				outgoing ? AdjacencyBuildOrder.OUTGOING : AdjacencyBuildOrder.INCOMING) != null;
+	}
+
+	String adjacencyBuildIndexName(Txn txn, AdjacencyBuildOrder order) {
+		return selectGeneration(txn, generation -> {
+			TripleIndex index = findIndex(generation, order.indexName);
+			return index == null ? null : index.toString();
+		});
 	}
 
 	/** Whether a new snapshot can stream both directions of an adjacency build. */
@@ -3763,12 +3800,8 @@ class TripleStore implements Closeable {
 	}
 
 	private static boolean supportsAdjacencyBuild(IndexGeneration generation) {
-		return supportsOrderedAdjacencyScan(generation, true) && supportsOrderedAdjacencyScan(generation, false);
-	}
-
-	private static boolean supportsOrderedAdjacencyScan(IndexGeneration generation, boolean outgoing) {
-		StatementOrder order = outgoing ? StatementOrder.S : StatementOrder.P;
-		return orderedIndexName(generation, order, -1, -1, -1, -1).startsWith(outgoing ? "sp" : "po");
+		return findIndex(generation, AdjacencyBuildOrder.OUTGOING.indexName) != null
+				&& findIndex(generation, AdjacencyBuildOrder.INCOMING.indexName) != null;
 	}
 
 	/** Snapshot-local index shapes and entry count, captured once during native plan compilation. */
@@ -3837,6 +3870,16 @@ class TripleStore implements Closeable {
 	LmdbPrefixRunPlan prefixRunPlan(Txn txn, int[] prefixFields, long subj, long pred, long obj, long context) {
 		return selectGeneration(txn,
 				generation -> prefixRunPlan(generation.indexes, prefixFields, subj, pred, obj, context));
+	}
+
+	LmdbPrefixRunPlan planAdjacencyBuildRanges(Txn txn, AdjacencyBuildOrder order) {
+		if (!LmdbPrefixRunPlan.isEnabled()) {
+			return null;
+		}
+		return selectGeneration(txn, generation -> {
+			TripleIndex index = findIndex(generation, order.indexName);
+			return index == null ? null : new LmdbPrefixRunPlan(index, order.prefixFields, order.prefixFields.length);
+		});
 	}
 
 	private <T> T selectGeneration(Txn txn, IndexRead<T> read) {
@@ -4810,13 +4853,7 @@ class TripleStore implements Closeable {
 	RecordIterator getTriplesRangeUsingIndex(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
 			LmdbKeyRange range, CursorCancellation cancellation) throws IOException {
 		return withGeneration(txn, selectedGeneration -> {
-			TripleIndex selected = null;
-			for (TripleIndex index : selectedGeneration.indexes) {
-				if (index.toString().equals(range.indexFieldSeq())) {
-					selected = index;
-					break;
-				}
-			}
+			TripleIndex selected = findIndex(selectedGeneration, range.indexFieldSeq());
 			if (selected == null) {
 				throw new IllegalStateException("Key range names an unconfigured index: " + range.indexFieldSeq());
 			}
@@ -4825,6 +4862,15 @@ class TripleStore implements Closeable {
 					txn.recordCursors, false, range, null, cancellation);
 
 		});
+	}
+
+	private static TripleIndex findIndex(IndexGeneration generation, String indexName) {
+		for (TripleIndex index : generation.indexes) {
+			if (index.toString().equals(indexName)) {
+				return index;
+			}
+		}
+		return null;
 	}
 
 	/**
