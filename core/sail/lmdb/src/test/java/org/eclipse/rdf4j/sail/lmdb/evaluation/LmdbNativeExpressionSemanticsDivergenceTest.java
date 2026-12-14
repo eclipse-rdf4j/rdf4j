@@ -16,6 +16,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -37,6 +39,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -186,15 +189,24 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	}
 
 	private List<BindingSet> rowsWithNativePlan(String query, boolean nativeEnabled) {
-		return rowsWithNativePlan(query, nativeEnabled, query.contains("FILTER(")
+		return rowsWithNativePlan(repository, query, nativeEnabled);
+	}
+
+	private List<BindingSet> rowsWithNativePlan(SailRepository store, String query, boolean nativeEnabled) {
+		return rowsWithNativePlan(store, query, nativeEnabled, query.contains("FILTER(")
 				? "nativePhysicalPlan=NativeRows(arg=Filter"
 				: "nativePhysicalPlan=NativeRows(arg=Extension");
 	}
 
 	private List<BindingSet> rowsWithNativePlan(String query, boolean nativeEnabled, String planFragment) {
+		return rowsWithNativePlan(repository, query, nativeEnabled, planFragment);
+	}
+
+	private List<BindingSet> rowsWithNativePlan(SailRepository store, String query, boolean nativeEnabled,
+			String planFragment) {
 		String previous = System.getProperty(NATIVE_FLAG);
 		System.setProperty(NATIVE_FLAG, Boolean.toString(nativeEnabled));
-		try (SailRepositoryConnection conn = repository.getConnection()) {
+		try (SailRepositoryConnection conn = store.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
 			if (nativeEnabled) {
 				// This fixture exercises native batch semantics; adaptive winner can depend on learned strategy costs.
@@ -222,9 +234,15 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	}
 
 	private void assertNativeParity(String query, List<BindingSet> expected) {
-		assertThat(rowsWithNativePlan(query, false)).as("generic result bag for:\n%s", query)
-				.containsExactlyInAnyOrderElementsOf(expected);
-		assertNativeResult(query, expected);
+		assertNativeParity(repository, query, expected);
+	}
+
+	private void assertNativeParity(SailRepository store, String query, List<BindingSet> expected) {
+		assertAll(
+				() -> assertThat(rowsWithNativePlan(store, query, false)).as("generic result bag for:\n%s", query)
+						.containsExactlyInAnyOrderElementsOf(expected),
+				() -> assertThat(rowsWithNativePlan(store, query, true)).as("native result bag for:\n%s", query)
+						.containsExactlyInAnyOrderElementsOf(expected));
 	}
 
 	private void assertNativeResult(String query, List<BindingSet> expected) {
@@ -280,7 +298,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				.toList();
 	}
 
-	private static BindingSet subjectValueRow(String subjectName, String bindingName, Value value) {
+	private static MapBindingSet subjectValueRow(String subjectName, String bindingName, Value value) {
 		MapBindingSet row = new MapBindingSet();
 		row.addBinding("s", VALUE_FACTORY.createIRI(EX, subjectName));
 		row.addBinding(bindingName, value);
@@ -605,6 +623,172 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		// Comparison and arithmetic both promote the typed float.
 		assertNativeParity(numericValueQuery("fraction", "?value = -0.49e0"), List.of());
 		assertNativeParity(numericValueQuery("fraction", "?value = -0.49000000953674316e0"), subjectRows("float"));
+	}
+
+	@Test
+	void fractionalSecondsStayExactInArithmetic() {
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (String seconds : List.of("00.0001", "00.00001", "12.000000000000000000000000000123")) {
+				String subject = "fractionalSeconds" + expected.size();
+				addNumericValue(conn, VALUE_FACTORY, "fractionalTime", subject,
+						VALUE_FACTORY.createLiteral("2024-01-01T12:00:" + seconds + "Z", XSD.DATETIME));
+				BigDecimal second = new BigDecimal(seconds);
+				MapBindingSet row = subjectValueRow(subject, "second", VALUE_FACTORY.createLiteral(second));
+				row.addBinding("next", VALUE_FACTORY.createLiteral(second.add(BigDecimal.ONE)));
+				expected.add(row);
+			}
+		}
+		assertNativeParity("PREFIX ex: <" + EX + "> "
+				+ "SELECT ?s (SECONDS(?v) AS ?second) (SECONDS(?v) + 1 AS ?next) "
+				+ "WHERE { ?s ex:fractionalTime ?v }", expected);
+	}
+
+	@Test
+	void dateTimeStampCastsAgreeForStoredAndReconstructedTerms() {
+		var dictionaryConfig = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setInlineLiterals(false);
+		var dictionaryStore = new SailRepository(new LmdbStore(new File(dataDir, "dictionary"), dictionaryConfig));
+		try {
+			assertAll(() -> assertDateTimeStampCasts(repository, new LmdbStoreConfig(), true),
+					() -> assertDateTimeStampCasts(dictionaryStore, dictionaryConfig, false));
+		} finally {
+			dictionaryStore.shutDown();
+		}
+	}
+
+	private void assertDateTimeStampCasts(SailRepository store, LmdbStoreConfig config, boolean inline) {
+		String inlineLabel = "2024-01-01T12:00:00Z";
+		String dictionaryLabel = "2024-01-01T12:00:00.0001+05:30";
+		var format = LmdbStoreFormat.forNewStore(config);
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = store.getConnection()) {
+			for (String label : List.of(inlineLabel, dictionaryLabel)) {
+				String subject = "dateTimeStamp" + expected.size();
+				Literal input = VALUE_FACTORY.createLiteral(label, XSD.DATETIMESTAMP);
+				boolean shouldInline = inline && label.equals(inlineLabel);
+				assertThat(format.tryInline(input) != LmdbValue.UNKNOWN_ID).as("inlining for %s", input)
+						.isEqualTo(shouldInline);
+				addNumericValue(conn, VALUE_FACTORY, "dateTimeStamp", subject, input);
+				Literal date = VALUE_FACTORY.createLiteral(label.equals(inlineLabel)
+						? "2024-01-01-00:00"
+						: "2024-01-01+05:30", XSD.DATE);
+				Literal dateTime = VALUE_FACTORY.createLiteral(label, XSD.DATETIME);
+				MapBindingSet row = subjectValueRow(subject, "date", date);
+				row.addBinding("dateTime", dateTime);
+				row.addBinding("reconstructedDate", date);
+				row.addBinding("reconstructedDateTime", dateTime);
+				expected.add(row);
+			}
+		}
+		String query = "PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> " + """
+				SELECT ?s (xsd:date(?v) AS ?date) (xsd:dateTime(?v) AS ?dateTime)
+				  (xsd:date(STRDT(STR(?v), DATATYPE(?v))) AS ?reconstructedDate)
+				  (xsd:dateTime(STRDT(STR(?v), DATATYPE(?v))) AS ?reconstructedDateTime)
+				WHERE { ?s ex:dateTimeStamp ?v }
+				""";
+		assertNativeParity(store, query, expected);
+	}
+
+	@Test
+	void unsignedCastsAgreeAcrossDirectAndNestedExpressions() {
+		assertAll(
+				() -> assertUnsignedCasts(XSD.UNSIGNED_BYTE, Byte.SIZE),
+				() -> assertUnsignedCasts(XSD.UNSIGNED_SHORT, Short.SIZE),
+				() -> assertUnsignedCasts(XSD.UNSIGNED_INT, Integer.SIZE),
+				() -> assertUnsignedCasts(XSD.UNSIGNED_LONG, Long.SIZE));
+	}
+
+	private void assertUnsignedCasts(IRI datatype, int bits) {
+		String name = datatype.getLocalName();
+		BigInteger firstAboveSignedMax = BigInteger.ONE.shiftLeft(bits - 1);
+		BigInteger unsignedMax = BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE);
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (BigInteger number : List.of(BigInteger.ONE.negate(), BigInteger.ZERO, firstAboveSignedMax,
+					unsignedMax, unsignedMax.add(BigInteger.ONE))) {
+				String subject = name + "Arg" + expected.size();
+				addNumericValue(conn, VALUE_FACTORY, name, subject,
+						VALUE_FACTORY.createLiteral(new BigDecimal(number).setScale(1)));
+				MapBindingSet row = new MapBindingSet();
+				row.addBinding("s", VALUE_FACTORY.createIRI(EX, subject));
+				if (number.signum() >= 0 && number.compareTo(unsignedMax) <= 0) {
+					Literal result = VALUE_FACTORY.createLiteral(number.toString(), datatype);
+					row.addBinding("direct", result);
+					row.addBinding("nested", result);
+					row.addBinding("fromString", result);
+				}
+				expected.add(row);
+			}
+		}
+		String query = "PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> " + """
+				SELECT ?s (xsd:%1$s(?v) AS ?direct) (xsd:%1$s(IF(?v = 0, 0.0, ?v)) AS ?nested)
+				  (xsd:%1$s(STR(xsd:integer(?v))) AS ?fromString)
+				WHERE { ?s ex:%1$s ?v }
+				""".formatted(name);
+		assertNativeParity(query, expected);
+	}
+
+	@Test
+	void illTypedIntegerEqualityChecksValueAndTermIdentity() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "integerEquality", "outOfRange",
+					VALUE_FACTORY.createLiteral("256", XSD.UNSIGNED_BYTE));
+			addNumericValue(conn, VALUE_FACTORY, "integerEquality", "paddedOutOfRange",
+					VALUE_FACTORY.createLiteral("0256", XSD.UNSIGNED_BYTE));
+			addNumericValue(conn, VALUE_FACTORY, "integerEquality", "equalInteger",
+					VALUE_FACTORY.createLiteral("256", XSD.INTEGER));
+			addNumericValue(conn, VALUE_FACTORY, "integerEquality", "differentInteger",
+					VALUE_FACTORY.createLiteral("255", XSD.UNSIGNED_BYTE));
+		}
+		List<BindingSet> expected = new ArrayList<>();
+		for (String subject : List.of("outOfRange", "paddedOutOfRange", "equalInteger", "differentInteger")) {
+			MapBindingSet row = subjectValueRow(subject, "same", VALUE_FACTORY.createLiteral(true));
+			if (subject.endsWith("Integer")) {
+				boolean equal = subject.equals("equalInteger");
+				row.addBinding("integerEqual", VALUE_FACTORY.createLiteral(equal));
+				row.addBinding("decimalEqual", VALUE_FACTORY.createLiteral(equal));
+				row.addBinding("different", VALUE_FACTORY.createLiteral(!equal));
+			} else {
+				row.addBinding("different", VALUE_FACTORY.createLiteral("error"));
+			}
+			expected.add(row);
+		}
+		String projection = "PREFIX ex: <" + EX + "> " + """
+				SELECT ?s (?value = 256 AS ?integerEqual) (256.0 = ?value AS ?decimalEqual)
+				  (COALESCE(?value != 256, "error") AS ?different) (?value = ?value AS ?same)
+				WHERE { ?s ex:integerEquality ?value }
+				""";
+		var expectedMatches = subjectRows("equalInteger");
+		assertAll(() -> assertNativeParity(projection, expected),
+				() -> assertNativeParity(numericValueQuery("integerEquality", "?value = 256"), expectedMatches),
+				() -> assertNativeParity(numericValueQuery("integerEquality", "?value = 256.0"), expectedMatches),
+				() -> assertNativeParity(numericValueQuery("integerEquality", "?value = 256e0"), expectedMatches));
+	}
+
+	@Test
+	void isNumericAgreesForDirectAndCoalescedTerms() {
+		var numbers = List.of(VALUE_FACTORY.createLiteral("255", XSD.UNSIGNED_BYTE),
+				VALUE_FACTORY.createLiteral(" +007 ", XSD.INTEGER), VALUE_FACTORY.createLiteral("NaN", XSD.DOUBLE));
+		var otherTerms = List.of(VALUE_FACTORY.createLiteral("256", XSD.UNSIGNED_BYTE),
+				VALUE_FACTORY.createLiteral(".", XSD.DECIMAL), VALUE_FACTORY.createLiteral("0x1p0", XSD.DOUBLE),
+				VALUE_FACTORY.createLiteral("7"));
+		List<BindingSet> expected = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			for (boolean numeric : List.of(true, false)) {
+				for (Literal value : numeric ? numbers : otherTerms) {
+					String subject = "numericTest" + expected.size();
+					addNumericValue(conn, VALUE_FACTORY, "numericExpression", subject, value);
+					Literal result = VALUE_FACTORY.createLiteral(numeric);
+					MapBindingSet row = subjectValueRow(subject, "direct", result);
+					row.addBinding("nested", result);
+					expected.add(row);
+				}
+			}
+		}
+		assertNativeParity("PREFIX ex: <" + EX + "> "
+				+ "SELECT ?s (isNumeric(?v) AS ?direct) (isNumeric(COALESCE(?v, 0)) AS ?nested) "
+				+ "WHERE { ?s ex:numericExpression ?v }", expected);
 	}
 
 	@Test

@@ -446,17 +446,30 @@ public class QueryEvaluationUtil {
 
 	private static boolean doCompareLiteralsEQ(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
-				CompareOp.EQ);
-		if (floating != null) {
-			return floating.orElse(false);
+		CoreDatatype ld = l.getCoreDatatype();
+		CoreDatatype rd = r.getCoreDatatype();
+
+		// The integer comparator validates both source ranges itself. Validate other numbers before
+		// promotion can discard a derived datatype's constraints.
+		if (ld instanceof CoreDatatype.XSD left && rd instanceof CoreDatatype.XSD right
+				&& left.isNumericDatatype() && right.isNumericDatatype()
+				&& !(left.isIntegerDatatype() && right.isIntegerDatatype())) {
+			if (QueryOperands.validatedNumericOperand(l, left) == null
+					|| QueryOperands.validatedNumericOperand(r, right) == null) {
+				if (l.equals(r)) {
+					return true;
+				}
+				throw new ValueExprEvaluationException("Invalid numeric comparison operand");
+			}
+			QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
+					CompareOp.EQ);
+			if (floating != null) {
+				return floating.orElse(false);
+			}
 		}
 		if (l == r) {
 			return true;
 		}
-
-		CoreDatatype ld = l.getCoreDatatype();
-		CoreDatatype rd = r.getCoreDatatype();
 
 		if (ld == rd) {
 			if (ld == CoreDatatype.XSD.STRING) {
@@ -493,12 +506,12 @@ public class QueryEvaluationUtil {
 						return l.booleanValue() == r.booleanValue();
 					}
 
-					if (l.getLabel().equals(r.getLabel())) {
+					if (ld == rd && l.getLabel().equals(r.getLabel())) {
 						return true;
 					}
 
 					if (common == CoreDatatype.XSD.DECIMAL) {
-						return l.decimalValue().compareTo(r.decimalValue()) == 0;
+						return QueryOperands.decimalValue(l).compareTo(QueryOperands.decimalValue(r)) == 0;
 					}
 					if (common.isIntegerDatatype()) {
 						return compareIntegerLiterals(l, r) == 0;
@@ -701,14 +714,6 @@ public class QueryEvaluationUtil {
 
 	private static boolean doCompareLiteralsNE(Literal l, Literal r, boolean strict)
 			throws ValueExprEvaluationException {
-		QueryEvaluationUtility.Result floating = QueryEvaluationUtility.compareFloatingPointLiterals(l, r,
-				CompareOp.NE);
-		if (floating != null) {
-			return floating.orElse(false);
-		}
-		if (l.equals(r)) {
-			return false;
-		}
 		return !doCompareLiteralsEQ(l, r, strict);
 	}
 
