@@ -25,6 +25,7 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -32,7 +33,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeOpaqueAggregateCostTest {
 
 	@ParameterizedTest
-	@ValueSource(strings = { "generalPath", "zeroLengthPath", "keyedSubquery" })
+	@ValueSource(strings = { "generalPath", "lateralGeneralPath", "lateralValuesCompiled", "zeroLengthPath",
+			"keyedSubquery" })
 	void anAdmittedNativeProducerKeepsItsPhysicalBodyQuote(String kind) throws Exception {
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
 		when(source.estimate(anyLong(), anyLong(), anyLong(), anyLong())).thenReturn(100D);
@@ -44,11 +46,23 @@ class LmdbNativeOpaqueAggregateCostTest {
 		SlotPlan input = input(kind, row);
 		AggregateSpec[] aggregates = { AggregateSpec.star("count") };
 		try {
+			boolean interpreted = !kind.equals("lateralValuesCompiled");
 			var admission = LmdbNativeKernelExecution.aggregateAdmission(input, row, new int[0], aggregates,
-					null, true, false, false, null);
+					null, interpreted, false, false, null);
 			assertThat(admission).as("the actual aggregate compiler must admit this fixture").isNotNull();
 			assertThat(admission.lowered().kernel.pipeline)
 					.anyMatch(node -> node instanceof LmdbNativeKernelIr.PlanRows);
+			if (kind.equals("lateralValuesCompiled")) {
+				assertThat(admission.lowered().bindings.planRequests).hasSize(1);
+				assertThat(admission.lowered().bindings.planRequests[0].plan).isSameAs(input);
+				LmdbNativeCostVector nativeBody = LmdbNativePlanExecutionProfile.profile(input, row, 0L,
+						LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+				LmdbNativeCostVector kernel = LmdbNativePlanExecutionProfile.kernelVector(input, row, 0L,
+						Feature.GENERATED_ROW, admission.lowered().bindings);
+				assertThat(kernel.expected(Feature.INTERPRETED_ROW))
+						.as("PlanRows opens LateralCursor and ValuesCursor; only their result adapter is generated")
+						.isGreaterThanOrEqualTo(nativeBody.expected(Feature.INTERPRETED_ROW));
+			}
 			NativeGroupIteration group = new NativeGroupIteration(source, input, layout, new int[0], aggregates,
 					false, EmptyBindingSet.getInstance(), null, null, false, null);
 			Method method = NativeGroupIteration.class.getDeclaredMethod("kernelQuote", SlotPlan.class,
@@ -58,16 +72,48 @@ class LmdbNativeOpaqueAggregateCostTest {
 			LmdbNativeCostQuote quote = (LmdbNativeCostQuote) method.invoke(group, input, row, admission.route(), 0,
 					admission, LmdbNativeStaticPrior.ParallelShape.aggregate(input, row, 0L, new int[0]));
 			assertThat(quote).as("the admitted PlanRows producer needs its physical body cost").isNotNull();
-			assertThat(quote.total().expected(Feature.SCANNED_ROW)).isGreaterThan(0D);
+			if (kind.equals("lateralValuesCompiled")) {
+				assertThat(quote.total().expected(Feature.INTERPRETED_ROW)).isGreaterThan(0D);
+				assertThat(quote.total().expected(Feature.GENERATED_ROW)).isGreaterThan(0D);
+			} else {
+				assertThat(quote.total().expected(Feature.SCANNED_ROW)).isGreaterThan(0D);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void aDelegatedLateralRetainsItsNativeBlockingStartup() {
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("left", 0, "right", 1), null);
+		layout.freeze(List.of("left", "right"));
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, UNKNOWN);
+		row.recomputeBoundMask();
+		try {
+			SlotPlan blocking = new MinusPlan(values(0, 1_000), values(1, 10_000), 0L);
+			SlotPlan lateral = new LateralPlan(SingletonPlan.INSTANCE, blocking, 0L);
+			var phases = LmdbNativePlanExecutionProfile.phases(lateral, row, 0L,
+					LmdbNativePlanExecutionProfile.Mode.KERNEL, Feature.GENERATED_ROW);
+			LmdbNativeCostQuote quote = new LmdbNativeCostQuote(phases.startup(), phases.streaming(), 1_000D,
+					false, false);
+			assertThat(quote.forSlice(1D).expected(Feature.INTERPRETED_ROW))
+					.as("PlanRows completes the native MINUS RHS before its first emitted row")
+					.isGreaterThanOrEqualTo(10_000D * LmdbNativePlanExecutionProfile.GENERIC_ROW_PREMIUM);
 		} finally {
 			row.memoryScope.close();
 		}
 	}
 
 	private static SlotPlan input(String kind, RowState row) {
-		if (kind.equals("generalPath")) {
+		if (kind.equals("lateralValuesCompiled")) {
+			return new LateralPlan(values(0, 3), values(1, 10), 0L);
+		}
+		if (kind.equals("generalPath") || kind.equals("lateralGeneralPath")) {
 			SlotPlan step = LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 100D);
-			return new GeneralPathPlan(step, 0, 1, 2, UNKNOWN, 3, UNKNOWN, 1L, null);
+			SlotPlan path = new GeneralPathPlan(step, 0, 1, 2, UNKNOWN, 3, UNKNOWN, 1L, null);
+			return kind.equals("lateralGeneralPath") ? new LateralPlan(SingletonPlan.INSTANCE, path, 0L) : path;
 		}
 		if (kind.equals("zeroLengthPath")) {
 			return new ZeroLengthPathPlan(2, UNKNOWN, 3, UNKNOWN, null);
@@ -82,5 +128,13 @@ class LmdbNativeOpaqueAggregateCostTest {
 		when(sub.estimateWork(same(row), anyLong())).thenReturn(LmdbNativeWork.exact(10_000D));
 		SlotPlan probe = new ValuesPlan(new ValuesRow[] { new ValuesRow(new int[] { 2 }, new long[] { 11L }) });
 		return new NativeKeyedSubqueryJoinPlan(probe, sub, new NativeKeyedSubqueryIndex(sub), 2, 12L, null, false);
+	}
+
+	private static ValuesPlan values(int slot, int size) {
+		ValuesRow[] rows = new ValuesRow[size];
+		for (int index = 0; index < size; index++) {
+			rows[index] = new ValuesRow(new int[] { slot }, new long[] { index + 1L });
+		}
+		return new ValuesPlan(rows);
 	}
 }

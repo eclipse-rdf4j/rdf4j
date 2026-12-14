@@ -235,6 +235,14 @@ final class LmdbNativePlanExecutionProfile {
 							mask | join.left.producedMask(), assuredMask));
 		}
 		if (plan instanceof LateralPlan lateral) {
+			if (mode == Mode.KERNEL) {
+				// PlanRows opens the complete LATERAL cursor. Its blocking children run in the native row tier,
+				// before the generated adapter can publish a row.
+				var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+				return quotedChild(scaleInterpreted(
+						nativeProfile.beforeFirstOutput(lateral, mask, assuredMask, openOnly),
+						GENERIC_ROW_PREMIUM));
+			}
 			LmdbNativeCostVector left = beforeFirstOutput(lateral.left, mask, assuredMask, openOnly);
 			if (openOnly) {
 				return left;
@@ -357,7 +365,8 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** Whether the plan has a body (EXISTS, MINUS, OPTIONAL, island) the generic chain prices as a probe chain. */
 	static boolean hasCorrelatedBody(SlotPlan plan) {
-		if (plan instanceof MultiValuePatternPlan) {
+		if (plan instanceof MultiValuePatternPlan || plan instanceof LateralPlan) {
+			// LATERAL is an opaque PlanRows producer even when both of its operands are simple native rows.
 			return true;
 		}
 		if (plan instanceof OrderedUnionPlan) {
@@ -520,6 +529,12 @@ final class LmdbNativePlanExecutionProfile {
 			return repeated(price(join.left, mask, assuredMask), join.left, join.right, mask, assuredMask);
 		}
 		if (plan instanceof LateralPlan lateral) {
+			if (mode == Mode.KERNEL) {
+				// Aggregate and row lowering delegate this whole operator through PlanRows; they do not fuse its
+				// ValuesCursor, probes or scalar callbacks into generated code. Only the result adapter is kernel work.
+				return quotedChild(profile(lateral, row, mask, assuredMask, Mode.SEQUENTIAL))
+						.plus(LmdbNativeCostVectors.perInputRow(Feature.GENERATED_ROW, 1D, lateral, row, mask));
+			}
 			LmdbNativeCostVector left = price(lateral.left, mask, assuredMask);
 			double leftRows = rows(lateral.left, mask);
 			if (Double.isNaN(leftRows)) {
