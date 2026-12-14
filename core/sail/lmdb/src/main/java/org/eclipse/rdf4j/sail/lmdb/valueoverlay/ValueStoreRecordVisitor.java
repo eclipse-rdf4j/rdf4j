@@ -211,11 +211,7 @@ public final class ValueStoreRecordVisitor {
 			if (index < 0) {
 				throw new IndexOutOfBoundsException(index);
 			}
-			try {
-				return source.byteAt(Math.addExact(lexical, index));
-			} catch (IndexOutOfBoundsException end) {
-				return -1;
-			}
+			return source.byteAtOrEnd(Math.addExact(lexical, index));
 		}
 
 		/** Stops at the first unequal byte. Does not ask a token source to decode/count the rest of its label. */
@@ -223,10 +219,7 @@ public final class ValueStoreRecordVisitor {
 			Objects.requireNonNull(prefix);
 			RecordByteAccess source = checked();
 			for (int i = 0; i < prefix.length; i++) {
-				try {
-					if (source.byteAt(Math.addExact(lexical, i)) != (prefix[i] & 255))
-						return false;
-				} catch (IndexOutOfBoundsException end) {
+				if (source.byteAtOrEnd(Math.addExact(lexical, i)) != (prefix[i] & 255)) {
 					return false;
 				}
 			}

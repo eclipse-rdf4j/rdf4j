@@ -21,8 +21,8 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] (2026-12-14 03:07Z) R2 Reproduce and correct malformed numeric ordering
 - [x] (2026-12-14 03:36Z) R1 Protect counts against loop-carried dependencies
 - [x] (2026-12-14 03:38Z) R3 End rejected predicate scans immediately
-- [ ] [in_progress] R4 Remove exception-based overlay end detection
-- [ ] R5 Review fixes and rerun focused controls
+- [x] (2026-12-14 03:43Z) R4 Remove exception-based overlay end detection
+- [ ] [in_progress] R5 Review fixes and rerun focused controls
 
 ## Review follow-up
 
@@ -46,6 +46,8 @@ Use JDK 25+, JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 and one low-priority r
 
 ## Surprises & Discoveries
 
+2026-12-14. The visitor used the same exception for an ordinary end of label and a failed read within its bounds. Run 033009 recorded 573440 bytes allocated for 256 end-of-label reads on a token record. Each sample began with a freshly opened record.
+
 2026-12-14. The generated predicate-only loop advanced once more even after accepting a predicate. A rejected proof exhausted the entire key cursor. The interpreter stopped at the first decisive run in both cases.
 
 2026-12-14. Replaying an OPTIONAL can return the previous invocation's match count when a continuation writes an arm input. A separate lexical-frame issue emerged during review. Interpreted synchronous traversal cleared the right binding and generated traversal left the caller's value installed. Both projected neighbors 20 and 21, but an overwrite by the caller made COUNT return only one. The original synthetic check assumed clearing was authoritative. The revised test uses the two projected rows as the reference for COUNT.
@@ -64,6 +66,8 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 
 ## Decision Log
 
+2026-12-14. Use a byte-or-end operation on the internal record source. Fixed-size records have cheap lengths. Token records inspect commands only until reaching the requested byte or the end. Keep strict byteAt for header validation and propagate in-range access errors.
+
 2026-12-14. Break only the current predicate's key loop when a predicate-only proof rejects. Check the acceptance flags before asking the cursor to advance. Pair-level proofs can still reject one key and continue to the next.
 
 2026-12-14. An ordered count declines OPTIONAL replay. A compatible lexical match temporarily installs the caller's bindings and restores the right arm's own values in a finally block. The interpreter reserves a register-sized array per operator and the emitter uses local longs.
@@ -79,6 +83,8 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 2026-12-14. Sum an independent OPTIONAL arm before evaluating its continuation. Retain per-match execution when the suffix reads its payload. Defer weight overflow until acceptance. A path memo belongs to one physical site and activation, with distinct context tuples and reservation refusal. Decline an incomplete blocking count before output.
 
 ## Outcomes & Retrospective
+
+R4. Run 034008 passed 23 ValueOverlayPageAccessTest, 16 LmdbNativeStringExtremaTest and 22 LmdbNativeValueOverlayTest cases. All five page modes distinguish the lexical end from strict invalid indexing. The minimum of three 256-read samples was zero bytes, including first discovery of the token record's end, excluding record and callback setup. The in-range failure reached the caller.
 
 R3. The generated fallback advanced 6 times on rejection and 4 on acceptance in 030411. Run 033627 passed 33 LmdbNativeWildcardPredicateKernelTest and 15 LmdbNativeKernelTermKindProofTest cases without skips. Both tiers advanced twice across two predicates and read zero neighbor payloads.
 

@@ -534,16 +534,32 @@ public final class PageCodec {
 			return true;
 		}
 
+		@Override
 		public int byteAt(int index) {
-			if (index < 0 || knownLength >= 0 && index >= knownLength)
+			int value = byteAtOrEnd(index);
+			if (value < 0) {
 				throw new IndexOutOfBoundsException(index);
+			}
+			return value;
+		}
+
+		@Override
+		public int byteAtOrEnd(int index) {
+			if (index < 0) {
+				throw new IndexOutOfBoundsException(index);
+			}
+			if (knownLength >= 0 && index >= knownLength) {
+				return -1;
+			}
 			if (index < runStart) {
 				commandPosition = runStart = runEnd = 0;
 				runOffset = 0;
 			}
-			while (index >= runEnd)
-				if (!advance())
-					throw new IndexOutOfBoundsException(index);
+			while (index >= runEnd) {
+				if (!advance()) {
+					return -1;
+				}
+			}
 			return segment.get(ValueLayout.JAVA_BYTE, runOffset + index - runStart) & 255;
 		}
 
