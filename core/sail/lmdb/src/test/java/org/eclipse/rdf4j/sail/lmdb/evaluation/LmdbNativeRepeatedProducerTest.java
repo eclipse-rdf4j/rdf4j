@@ -39,6 +39,23 @@ import org.junit.jupiter.api.Test;
 
 class LmdbNativeRepeatedProducerTest {
 	@Test
+	void groupedProbeCountsEveryMatchingRootOccurrence() throws Exception {
+		var types = new EnumerateAdjKeys(0, 0, 1);
+		var signatures = new Probe(1, Operand.col(0), 2);
+		var groups = new Aggregate(new int[] { 1 }, new AggregateOutput[] { AggregateOutput.count(0) }, null,
+				OutputMods.none());
+		var kernel = new Kernel(3, List.of(types, signatures), groups);
+		assertEquals(2, LmdbNativeProducerSchedule.vectorCountColumn(kernel));
+		for (boolean compiled : new boolean[] { false, true }) {
+			var roots = adjacency(new long[] { 10, 30, 31 }, new long[] { 11, 30 }, new long[] { 12, 32 });
+			var matches = adjacency(new long[] { 10, 40, 41 }, new long[] { 11, 42, 43, 44 });
+			var context = new KernelContext(new NativeAdjacency[] { roots, matches }, new long[0], new long[0], null);
+			assertEquals(List.of("[30, 5]", "[31, 2]"), KernelExpansionContractTest.execute(kernel,
+					KernelExpansionContractTest.withIdentity(context), compiled, 1));
+		}
+	}
+
+	@Test
 	void vectorCountWithTheSameKeysProducerTwice() throws Exception {
 		for (boolean shared : new boolean[] { false, true }) {
 			var first = new EnumerateAdjKeys(0, 0, 1);

@@ -67,6 +67,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelAdjacencyCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
@@ -3623,57 +3624,36 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				return false;
 			};
 		}
-		boolean ctxActive = enumerate.ctxActive();
+		boolean plain = !enumerate.ctxActive() && (fallback == null || fallback.schedule.earlyPhysicalProofs.isEmpty());
 		NeighborCopy copy = tail == null ? null
 				: (handle, offset, length, target, start) -> slot[0].copyNeighbors(offset, length, target, start);
 		return () -> {
-			NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor ak = adjacency.openKeyRunCursor();
+			KeyRunCursor ak = adjacency.openKeyRunCursor();
 			if (ak == null) {
 				return false;
 			}
 			slot[0] = ak;
 			Throwable cursorFailure = null;
 			try {
-				while (ak.advance()) {
-					poll();
-					v[enumerate.keyCol] = ak.key();
-					if (implicitSipSite >= 0) {
-						implicitSipDriven[implicitSipSite]++;
-					}
-					long end = ak.runSize();
-					if (weighted) {
-						if (runWeighted(end, next)) {
-							return true;
-						}
-						continue;
-					}
-					if (tail != null) {
-						tail.add(end, 0L, copy);
-						continue;
-					}
-					if (fallback != null && fallback.rejectsPhysicalPrefix()) {
-						continue;
-					}
-					for (long i = 0; i < end; i++) {
-						poll();
-						if (ctxActive) {
-							long ctx = KernelRuntime.contextInSpan(ak, i, contextSpan);
-							if (!ctxAccepted(ctx, enumerate.ctxMatch, enumerate.ctxExcludeDefault)) {
-								if (contextSpan.hasCommonContext()) {
-									i = Math.max(i, contextSpan.end() - 1L);
-								}
-								continue;
-							}
-							if (enumerate.ctxCol >= 0) {
-								v[enumerate.ctxCol] = ctx;
-							}
-						}
-						v[enumerate.valueCol] = (ctxActive ? ak.neighborInContextSpan(i) : ak.neighborAt(i));
-						if (next.run()) {
+				// Select once per cursor. Keep counted runs and physical proofs out of the ordinary neighbor loop.
+				if (weighted) {
+					while (ak.advance()) {
+						bindAdjacencyKey(ak, enumerate.keyCol, implicitSipSite);
+						if (runWeighted(ak.runSize(), next)) {
 							return true;
 						}
 					}
+					return false;
 				}
+				if (tail != null) {
+					while (ak.advance()) {
+						bindAdjacencyKey(ak, enumerate.keyCol, implicitSipSite);
+						tail.add(ak.runSize(), 0L, copy);
+					}
+					return false;
+				}
+				return plain ? scanKeyValues(ak, enumerate, implicitSipSite, next)
+						: scanRestrictedKeyValues(ak, enumerate, implicitSipSite, next, fallback);
 			} catch (RuntimeException | Error failure) {
 				cursorFailure = failure;
 				throw failure;
@@ -3681,8 +3661,62 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				slot[0] = null;
 				KernelRuntime.closeCursor(ak, cursorFailure);
 			}
-			return false;
 		};
+	}
+
+	private void bindAdjacencyKey(KeyRunCursor ak, int column, int implicitSipSite) {
+		poll();
+		v[column] = ak.key();
+		if (implicitSipSite >= 0) {
+			implicitSipDriven[implicitSipSite]++;
+		}
+	}
+
+	private boolean scanKeyValues(KeyRunCursor ak, EnumerateAdjKeys enumerate, int implicitSipSite, Op next) {
+		while (ak.advance()) {
+			bindAdjacencyKey(ak, enumerate.keyCol, implicitSipSite);
+			long end = ak.runSize();
+			for (long i = 0; i < end; i++) {
+				poll();
+				v[enumerate.valueCol] = ak.neighborAt(i);
+				if (next.run()) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private boolean scanRestrictedKeyValues(KeyRunCursor ak, EnumerateAdjKeys enumerate, int implicitSipSite, Op next,
+			ProjectionProgram fallback) {
+		boolean ctxActive = enumerate.ctxActive();
+		while (ak.advance()) {
+			bindAdjacencyKey(ak, enumerate.keyCol, implicitSipSite);
+			long end = ak.runSize();
+			if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+				continue;
+			}
+			for (long i = 0; i < end; i++) {
+				poll();
+				if (ctxActive) {
+					long ctx = KernelRuntime.contextInSpan(ak, i, contextSpan);
+					if (!ctxAccepted(ctx, enumerate.ctxMatch, enumerate.ctxExcludeDefault)) {
+						if (contextSpan.hasCommonContext()) {
+							i = Math.max(i, contextSpan.end() - 1L);
+						}
+						continue;
+					}
+					if (enumerate.ctxCol >= 0) {
+						v[enumerate.ctxCol] = ctx;
+					}
+				}
+				v[enumerate.valueCol] = ctxActive ? ak.neighborInContextSpan(i) : ak.neighborAt(i);
+				if (next.run()) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	private Op buildEnumerateWildcardKeys(EnumerateAdjKeys enumerate, Op next, ProjectionProgram fallback) {
@@ -4154,23 +4188,28 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor cursor = context.adjacencies[probe.adjacency]
 				.openBoundRunCursor();
 		registerBoundProbe(probe, cursor, fallback);
+		if (tail != null) {
+			NeighborCopy copy = (handle, offset, length, target, start) -> cursor.copyNeighbors(offset, length, target,
+					start);
+			return () -> {
+				long key = read(probe.key);
+				if (key != -1L) {
+					long end = KernelRuntime.requireCovered(cursor.bind(key));
+					if (end > 0L) {
+						poll();
+						tail.add(end, 0L, copy);
+					}
+				}
+				return false;
+			};
+		}
 		boolean ctxActive = probe.ctxActive();
-		NeighborCopy copy = tail == null ? null
-				: (handle, offset, length, target, start) -> cursor.copyNeighbors(offset, length, target, start);
 		return () -> {
 			long key = read(probe.key);
 			if (key == -1L) {
 				return false;
 			}
 			long end = KernelRuntime.requireCovered(cursor.bind(key));
-			if (end <= 0L) {
-				return false;
-			}
-			if (tail != null) {
-				poll();
-				tail.add(end, 0L, copy);
-				return false;
-			}
 			for (long i = 0; i < end; i++) {
 				poll();
 				if (ctxActive) {
