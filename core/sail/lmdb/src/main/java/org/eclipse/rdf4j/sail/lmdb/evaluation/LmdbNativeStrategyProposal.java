@@ -489,7 +489,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			NativeAggregatePhysicalPlan aggregatePlan = proposal.aggregatePhysicalPlan();
 			if (physical != null && grantedWorkers > 1 && proposal.parallelShape != null && aggregatePlan != null
 					&& aggregatePlan.producer() instanceof NativeAggregateKernelInput input
-					&& input.quotesPartitionedScalarWork() && proposal.parallelShape.partitionable()) {
+					&& input.quotesPartitionedResidentWork() && proposal.parallelShape.partitionable()) {
 				// Keep the physical count across all partitions. Estimate elapsed time from the workers'
 				// critical path and charge the serial setup, result and merge separately.
 				double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, grantedWorkers);
@@ -498,7 +498,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 						streaming.expected(LmdbNativeCostVector.Feature.WORKER_START),
 						streaming.high(LmdbNativeCostVector.Feature.WORKER_START)))
 						.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, grantedWorkers));
-				streaming = partitionedScalarWallWork(streaming, grantedWorkers, speedup);
+				streaming = partitionedResidentWallWork(streaming, grantedWorkers, speedup);
 			} else if (workerStarts > 0D && workerStarts < 2D) {
 				// the typed estimate books one worker start and divides the streaming work by the worker count; a
 				// parallel strategy starts one worker per task and speeds up by what was measured, not by the count
@@ -534,7 +534,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		return finishQuote(proposal, quote, null, estimate);
 	}
 
-	private static LmdbNativeCostVector partitionedScalarWallWork(LmdbNativeCostVector total, int workers,
+	private static LmdbNativeCostVector partitionedResidentWallWork(LmdbNativeCostVector total, int workers,
 			double speedup) {
 		LmdbNativeCostVector.Builder elapsed = LmdbNativeCostVector.builder();
 		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
@@ -542,7 +542,10 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			case WORKER_START -> {
 				// Starts were moved to startup.
 			}
-			case OPEN, OUTPUT_MATERIALIZATION ->
+			case OPEN, OUTPUT_MATERIALIZATION, HASH_BUILD_ROW, HASH_PROBE, DISTINCT_UPDATE, SORT_N_LOG2_N,
+					GENERATED_SOURCE_BYTE_CACHE_MISS, REPLAY_PUBLICATION_ROW ->
+				// Hashing and membership include the coordinator union; compilation, output sorting and
+				// result publication are serial. Retain totals that do not isolate the worker share.
 				elapsed.add(feature, total.low(feature), total.expected(feature), total.high(feature));
 			default ->
 				// Perfect balance is a lower bound. Skew can leave one worker with all the work.

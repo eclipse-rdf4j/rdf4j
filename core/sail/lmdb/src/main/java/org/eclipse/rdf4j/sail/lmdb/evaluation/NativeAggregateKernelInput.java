@@ -172,12 +172,12 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		return true;
 	}
 
-	boolean quotesPartitionedScalarWork() {
-		// Each worker reduces an independent partition to a fixed, ungrouped state. Hash membership and
-		// deferred event replay also have coordinator work that cannot be priced as worker traversal.
-		return parallel && storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE && !requiresHashing
-				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate
-				&& aggregate.groupCols.length == 0;
+	boolean quotesPartitionedResidentWork() {
+		// Resident reducers scan and update each partition on its worker. Membership union and output
+		// sorting also have coordinator work, so the selector keeps those feature totals serial. Deferred
+		// event reducers replay their updates on the coordinator and need a separate phase description.
+		return parallel && storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE
+				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate;
 	}
 
 	@Override
