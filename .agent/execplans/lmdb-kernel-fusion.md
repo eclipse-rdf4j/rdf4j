@@ -23,8 +23,17 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] (2026-12-14 03:38Z) R3 End rejected predicate scans immediately
 - [x] (2026-12-14 03:43Z) R4 Remove exception-based overlay end detection
 - [x] (2026-12-14 03:43Z) R5 Review fixes and rerun focused controls
+- [x] (2026-12-14 04:44Z) Reproduce alias and cancellation failures
+- [x] (2026-12-14 04:48Z) Check coverage and cursor ownership failures
+- [x] (2026-12-14 05:13Z) Repair both tiers and verify controls
+- [x] (2026-12-14 05:18Z) Review related paths and publish fixes
 
 ## Review follow-up
+
+The review starting at d9779bb029 covered both kernel tiers, duplicate counts, accepted and rejected inputs, and separate missing-run controls for incomplete coverage. To repeat the final selection, use one visible processor and the ir-review workspace.
+
+    export JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=1 -XX:TieredStopAtLevel=1"
+    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace ir-review --retain-logs core/sail/lmdb -- -DskipITs -DforkCount=1 '-Dtest=LmdbOverlayFastPathQueryTest,LmdbAdjacencyPredicateFastPathTest,LmdbNativeKernelTermKindProofTest,LmdbNativeProbeCoverageTest,LmdbNativeRepeatedProducerTest,LmdbNativeProducerScheduleTest,KernelInstructionCoverageTest,LmdbNativeProducerRecurrenceTest,KernelExpansionContractTest,KernelProjectionCursorLifecycleTest,LmdbNativeWeightedPipelineTest,LmdbNativeWildcardPredicateKernelTest,LmdbNativeIrAggregateParityMatrixTest,KernelTierParityContractTest,LmdbNativeKernelInterpreterParityTest,LmdbNativeKernelInterpreterRowParityTest,NativeKernelExpansionCancellationTest,LmdbNativeKernelIrEmitterTest,LmdbNativeKernelAggregatePollPointTest,LmdbNativeKernelPollPointTest'
 
 Start from b096abb531 on 2026-12-14. Use the commands below with workspace ir-review, one reactor thread and two visible processors. The sandbox declined nice. Keep initial-evidence.ir-review.txt beside the earlier evidence. Test each finding before editing that path. In core/queryalgebra/evaluation compare the same malformed literal and a separate copy with every operator. In the LMDB module use LmdbNativeWeightedPipelineTest for register reuse, LmdbNativeWildcardPredicateKernelTest for predicate cursor advancement and valueoverlay/ValueOverlayPageAccessTest for record bounds. Run both IR tiers where applicable. Commit each verified correction separately.
 
@@ -46,6 +55,16 @@ Use JDK 25+, JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 and one low-priority r
 
 ## Surprises & Discoveries
 
+2026-12-14. Restoring the predicate binding alone did not restore a suspended overlay cursor. A direct read reproduced a null domainChangeKeys array in RootScanCursor.nextCandidate after binding another predicate and returning to the original one.
+
+2026-12-14. A repeated producer can alias its own active cursor even when it occurs in a different arm. A shared immutable arm can also occur under both an EXISTS witness and a terminal UNION. The two callers need different continuations. Wildcard operators share a mutable predicate binding as well as handle batches. A suspended outer batch must retain both.
+
+2026-12-14. The fixed-probe coverage gaps extended to intersections, batched probes, type-matrix targets and fallback key cursor sizes. An enumerated key remains usable on its own even when the view cannot attest to its payload. Generated type-matrix cleanup also hid the primary exception on a simultaneous close failure.
+
+2026-12-14. A second bound probe can overwrite its suspended parent's current run. Page rejection could also discard an earlier unresolved filter in both tiers. A zero count from a batch lookup describes the number of hits, which leaves the coverage of nonpositive lanes undecided.
+
+2026-12-14. A register written before a rejecting filter can supply the next row. Both the scheduled aggregate and its fallback lost that assignment. The fallback looked for safe proofs in the order of the scheduled programs, which differs from instruction order.
+
 2026-12-14. The visitor used the same exception for an ordinary end of label and a failed read within its bounds. Run 033009 recorded 573440 bytes allocated for 256 end-of-label reads on a token record. Each sample began with a freshly opened record.
 
 2026-12-14. The generated predicate-only loop advanced once more even after accepting a predicate. A rejected proof exhausted the entire key cursor. The interpreter stopped at the first decisive run in both cases.
@@ -66,6 +85,12 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 
 ## Decision Log
 
+2026-12-14. Record shared wildcard slots while collecting kernel requirements. Only those slots need predicate restoration. Give each active operation a separate batch and keep the original immutable merge arrays on a suspended overlay cursor. No arrays are cloned and no new per-key cancellation checks run on accepted inputs.
+
+2026-12-14. Use the original instruction order to derive the proof prefix. An inconclusive proof leaves subsequent callbacks to normal execution. Give active producer occurrences independent cursors and decline projection for an ambiguous arm. Include the pipeline position in the compiler key. Flat EXISTS requires one definition per local before use. Preserve exact misses and reject uncovered fixed lookups at the point the run is consumed.
+
+2026-12-14. Keep cancellation polling amortized by using the existing counter only where rejection skips the payload loop. Use deterministic advance counts and check that rejected runs fetch no neighbors.
+
 2026-12-14. Use a byte-or-end operation on the internal record source. Fixed-size records have cheap lengths. Token records inspect commands only until reaching the requested byte or the end. Keep strict byteAt for header validation and propagate in-range access errors.
 
 2026-12-14. Break only the current predicate's key loop when a predicate-only proof rejects. Check the acceptance flags before asking the cursor to advance. Pair-level proofs can still reject one key and continue to the next.
@@ -83,6 +108,18 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 2026-12-14. Sum an independent OPTIONAL arm before evaluating its continuation. Retain per-match execution when the suffix reads its payload. Defer weight overflow until acceptance. A path memo belongs to one physical site and activation, with distinct context tuples and reservation refusal. Decline an incomplete blocking count before output.
 
 ## Outcomes & Retrospective
+
+2026-12-14. Pushed the remaining wildcard and overlay fixes as c0b5b57c74 following formatter commit b6ca5a188f. The final post-format selection ran 495 tests across 20 classes with zero failures, errors or skips. The overlay reproduction passed. All 24 aggregate parity cases passed, including forced generated and interpreted serial and parallel routes. The two-row alias case returned one, and both rejected-scan controls observed cancellation within 1,024 advances without reading payload neighbors. The checks measure work and correctness only. No benchmark or full suite ran.
+
+Run 20261214T051423.132069Z-96247-49f6b9d9 retains the invocation, install.log and verify.log under .mvnf/workspaces/ir-review/logs/. Individual reports are under .mvnf/workspaces/ir-review/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports/. The copyright and SPDX check, scoped process-resources and git diff --check passed.
+
+2026-12-14. The 051006 run passed 201 kernel cases. The only error was the new direct cursor regression in LmdbOverlayFastPathQueryTest#wildcardOverlayCursorResumesAfterAnotherPredicateBinds. See initial-evidence.ir-review-overlay-cursor.txt. Pushed the fixed-probe, proof-order and repeated-producer changes as 47ed77e7d0, 9a2c9f7bf8 and 98f461c8d2.
+
+2026-12-14. Runs 045102 and 045347 added red controls for batch ownership, witness registers, intersection, type-matrix linkage and key enumeration. Run 045657 passed the 17 coverage cases and six repeated-producer cases but caught five generated wildcard failures from an undeclared key buffer. Run 050152 confirmed that buffer fix and reproduced the remaining nested wildcard, witness and cleanup failures (10 cases, six failures, one error). The retained logs are in .mvnf/workspaces/ir-review/logs/20261214T*/verify.log and the matching initial-evidence.ir-review-*.txt files at the repository root.
+
+2026-12-14. Run 044543 recorded 12 failures in LmdbNativeProbeCoverageTest, three errors and a duplicate 41 in place of 50 in LmdbNativeRepeatedProducerTest, and two missed callbacks in LmdbNativeProducerScheduleTest#pageRejectionCannotHideAnEarlierUnresolvedCallback. See initial-evidence.ir-review-probe-producers.txt.
+
+2026-12-14. Run 044256 reproduced four incorrect zero counts and two interrupted scans that completed normally in LmdbNativeKernelTermKindProofTest#rejectedKeyStillUpdatesTheNextRowsInput+rejectedResumableRunsStillPollCancellation. The initial report is in initial-evidence.ir-review-term-kind.txt.
 
 R5. Reviewed d228db9bb6, 45b014250b, a362d45c63 and 79e3c72cae. The copyright and SPDX check, scoped single-thread formatting and git diff --check passed. The post-format LMDB run 20261214T034008.813507Z-96895-47f6422d/evidence.txt records 366 passing tests with no failures, errors or skips. Together with the 50 core utility cases this covers 416 tests. No benchmark or full suite was run. Use the same workspace and set JAVA_TOOL_OPTIONS to -XX:ActiveProcessorCount=2 -XX:TieredStopAtLevel=1 to repeat the final selections.
 
