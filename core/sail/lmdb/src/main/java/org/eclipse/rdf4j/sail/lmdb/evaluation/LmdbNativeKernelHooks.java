@@ -199,7 +199,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.bindPrevious = new long[binds.length][];
 			var store = binds.length > 0 && source instanceof SyntheticValueSource && codec != null
 					&& codec.inlinesLiterals() ? codec.storeForSource(source) : null;
-			boolean compact = store != null && !store.getFormat().isLegacy();
+			boolean compact = store != null && store.getFormat() != null && !store.getFormat().isLegacy();
 			this.orderedArithmetic = compact && store.getFormat().usesOrderedNumericIds();
 			KernelArithmetic.Operand[] programs = null;
 			for (int i = 0; i < binds.length; i++) {
@@ -533,9 +533,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				result = inline.id(scalarInput);
 			} else {
 				if (arithmetic != null && arithmetic[bindId] != null && source instanceof SyntheticValueSource scope
-						&& scope.acceptsInlineArithmetic() && arithmetic[bindId].read(scalarInput, scalarInput.arithmetic)) {
+						&& scope.acceptsInlineArithmetic()
+						&& arithmetic[bindId].read(scalarInput, scalarInput.arithmetic)) {
 					long packed = scalarInput.arithmetic.packed(orderedArithmetic);
-					if (packed != 0L) {
+					if (packed != 0L && scope.authority().kind(packed) == NativeIdKind.STORE) {
 						return packed;
 					}
 				}

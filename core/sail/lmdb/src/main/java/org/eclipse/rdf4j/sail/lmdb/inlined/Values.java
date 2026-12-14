@@ -194,8 +194,8 @@ public class Values {
 	}
 
 	/**
-	 * Inline a computed integer (scale -1) or nonnegative-scale decimal using the same bounds as the canonical
-	 * value encoders. Zero requests ordinary interning. The expression evaluator has already checked overflow.
+	 * Inline a computed integer (scale -1) or nonnegative-scale decimal using the same bounds as the canonical value
+	 * encoders. Zero requests ordinary interning. The expression evaluator has already checked overflow.
 	 */
 	@InternalUseOnly
 	public static long packCompactExact(long coefficient, int scale, boolean ordered) {

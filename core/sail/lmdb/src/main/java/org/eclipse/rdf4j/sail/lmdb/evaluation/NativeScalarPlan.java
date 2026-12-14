@@ -30,7 +30,6 @@ import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Datatype;
-import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.HasLang;
 import org.eclipse.rdf4j.query.algebra.HasLangDir;
@@ -65,6 +64,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -225,7 +225,8 @@ final class NativeScalarPlan {
 
 	KernelArithmetic.Operand arithmetic(LmdbNativeValueCodec codec, ValueStore store) {
 		return expression instanceof MathExpr && effect == EffectClass.PURE
-				? KernelArithmetic.compile(expression, frozenSlotResolver(), codec, store) : null;
+				? KernelArithmetic.compile(expression, frozenSlotResolver(), codec, store)
+				: null;
 	}
 
 	KernelScalar.Direct directPredicate() {

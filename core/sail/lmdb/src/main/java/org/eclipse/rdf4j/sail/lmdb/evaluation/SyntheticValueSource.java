@@ -226,7 +226,8 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	boolean acceptsInlineArithmetic() {
-		return context != null && !context.isClosed() && generatedKeyAuthority == null && !context.hasQueryScopedValues();
+		return context != null && !context.isClosed() && generatedKeyAuthority == null
+				&& !context.hasQueryScopedValues();
 	}
 
 	long internComputedValue(CopyBinding assignment, Value value, int positionMask) {

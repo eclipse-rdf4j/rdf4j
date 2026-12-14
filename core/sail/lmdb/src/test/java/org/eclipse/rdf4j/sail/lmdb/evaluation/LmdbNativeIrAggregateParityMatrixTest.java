@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -938,6 +939,27 @@ class LmdbNativeIrAggregateParityMatrixTest {
 		}
 		result.sort(String::compareTo);
 		return result;
+	}
+
+	@Test
+	void arithmeticAndWeightedCountsReachEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			// Each of 16 stream keys has six incoming links and six distinct numeric objects.
+			assertDatatypeCounts(connection, "weighted joins",
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s ex:link ?stream . ?stream ex:value ?type }",
+					List.of("n"), 576);
+			assertDatatypeCounts(connection, "weighted optional",
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s ex:link ?stream OPTIONAL { ?stream ex:value ?type } }",
+					List.of("n"), 576);
+			assertDatatypeCounts(connection, "arithmetic filter and sum",
+					"SELECT (SUM(?square) AS ?n) WHERE { ?s ex:link ?stream . ?stream ex:value ?v "
+							+ "FILTER(?v * 2 + 1 > 5) BIND(?v * ?v AS ?square) }",
+					List.of("n"), 6 * IntStream.range(0, 96)
+							.map(i -> 1 + i % 7)
+							.filter(v -> v > 2)
+							.map(v -> v * v)
+							.sum());
+		}
 	}
 
 	@Test

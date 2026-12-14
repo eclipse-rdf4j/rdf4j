@@ -250,17 +250,21 @@ class LmdbNativeBooleanIntegerSumTest {
 			var raw = source(store);
 			var codec = spy(raw.nativeValueCodec());
 			when(raw.nativeValueCodec()).thenReturn(codec);
-			when(raw.lazyValue(anyLong(), anyInt())).thenAnswer(call -> store.getFormat().unpackLiteral(call.getArgument(0), VF));
+			when(raw.lazyValue(anyLong(), anyInt()))
+					.thenAnswer(call -> store.getFormat().unpackLiteral(call.getArgument(0), VF));
 			when(raw.hasCanonicalIds()).thenReturn(true);
 			var source = new SyntheticValueSource(raw, PlanValueCatalog.EMPTY).forEvaluation();
 			try (var context = source.executionContext()) {
 				var price = new MathExpr(Var.of("x"), Var.of("y"), MathExpr.MathOp.MULTIPLY);
-				var value = LmdbNativeExpressionCompiler.compileComputedValue(price, source, name -> name.equals("x") ? 0 : 1, true);
+				var value = LmdbNativeExpressionCompiler.compileComputedValue(price, source,
+						name -> name.equals("x") ? 0 : 1, true);
 				assertNotNull(value);
 				long unit = store.getFormat().tryInline(VF.createLiteral("2.25", CoreDatatype.XSD.DECIMAL));
 				long count = integerId(store, "3");
-				var rows = SlotPlan.values(new ValuesRow[] { new ValuesRow(new int[] { 0, 1 }, new long[] { unit, count }) });
-				var extension = SlotPlan.extension(rows, new CopyBinding[] { CopyBinding.computedValue(2, value, true) });
+				var rows = SlotPlan
+						.values(new ValuesRow[] { new ValuesRow(new int[] { 0, 1 }, new long[] { unit, count }) });
+				var extension = SlotPlan.extension(rows,
+						new CopyBinding[] { CopyBinding.computedValue(2, value, true) });
 				var layout = new NativeSlotLayout(Map.of("x", 0, "y", 1, "price", 2), null);
 				layout.freeze(List.of("x", "y", "price"));
 				var row = new RowState(source, layout, EmptyBindingSet.getInstance());
@@ -273,7 +277,8 @@ class LmdbNativeBooleanIntegerSumTest {
 				try {
 					long product = hooks.computeBind(0, unit, count);
 					verify(codec, never()).inlineNumber(anyLong(), anyInt());
-					assertEquals(store.getFormat().tryInline(VF.createLiteral("6.75", CoreDatatype.XSD.DECIMAL)), product);
+					assertEquals(store.getFormat().tryInline(VF.createLiteral("6.75", CoreDatatype.XSD.DECIMAL)),
+							product);
 					hooks.accumulateNumericWeighted(0, 0, product, 3);
 					assertEquals(VF.createLiteral("20.25", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
 					verify(raw, never()).lazyValue(anyLong(), anyInt());

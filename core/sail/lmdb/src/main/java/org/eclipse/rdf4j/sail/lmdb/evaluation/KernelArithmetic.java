@@ -24,8 +24,8 @@ import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 
 /**
  * A closed arithmetic tree. Leaves are constants or owned inline numbers, never calls or callbacks. Each operation
- * saves the left input in primitive locals and overwrites the same output register. Refusal can therefore restart
- * in the original evaluator without replaying an effect or committing a partial result.
+ * saves the left input in primitive locals and overwrites the same output register. Refusal can therefore restart in
+ * the original evaluator without replaying an effect or committing a partial result.
  */
 final class KernelArithmetic {
 	private static final int INTEGER = AggState.INTEGER_SCALE;
@@ -71,7 +71,7 @@ final class KernelArithmetic {
 			return fallback;
 		}
 		ValueStore store = codec.storeForSource(source);
-		if (store == null || store.getFormat().isLegacy()) {
+		if (store == null || store.getFormat() == null || store.getFormat().isLegacy()) {
 			return fallback;
 		}
 		Operand left = compile(comparison.getLeftArg(), slots, codec, store);
@@ -125,7 +125,8 @@ final class KernelArithmetic {
 			}
 			BigDecimal exact = number.decimal;
 			int scale = number.coreDatatype == XSD.DECIMAL ? exact.scale() : INTEGER;
-			if (exact.scale() < 0 || exact.scale() > 18 || exact.unscaledValue().bitLength() >= Long.SIZE) {
+			if (exact.scale() < 0 || exact.scale() > 18 || scale == INTEGER && exact.scale() != 0
+					|| exact.unscaledValue().bitLength() >= Long.SIZE) {
 				return null;
 			}
 			long value = exact.unscaledValue().longValueExact();
