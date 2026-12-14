@@ -203,9 +203,16 @@ final class LmdbNativePlanExecutionProfile {
 		}
 		if (plan instanceof LateralPlan lateral) {
 			LmdbNativeCostVector left = beforeFirstOutput(lateral.left, mask, assuredMask, openOnly);
-			return openOnly ? left
-					: left.plus(firstChildStartup(lateral.left, lateral.right, mask,
-							lateral.rightBoundMask(mask), assuredMask));
+			if (openOnly) {
+				return left;
+			}
+			long rightMask = lateral.rightBoundMask(mask);
+			var rightProfile = new LmdbNativePlanExecutionProfile(lateral.rightCostingRow(row, mask), mode,
+					scalarExecution, cursorPremium);
+			LmdbNativeCostVector right = rightProfile.beforeFirstOutput(lateral.right, rightMask,
+					assuredAfter(lateral.left, mask, assuredMask) & rightMask, false);
+			return left.plus(LmdbNativeCostVectors.firstOpen(right, rows(lateral.left, mask),
+					LmdbNativeCostVectors.rowBounds(lateral.left, row, mask)));
 		}
 		if (plan instanceof MultiJoinPlan join) {
 			MultiJoinPlan.OrderedPlan ordered = join.derivedPlan(mask);
@@ -461,7 +468,9 @@ final class LmdbNativePlanExecutionProfile {
 			long rightAssured = assuredAfter(lateral.left, mask, assuredMask) & rightMask;
 			// LateralCursor opens a fresh occurrence for each left row. Even an independent lexical child
 			// owns its replay inside that occurrence; a sibling occurrence cannot reuse its first evaluation.
-			return left.plus(LmdbNativeCostVectors.repeated(price(lateral.right, rightMask, rightAssured),
+			var rightProfile = new LmdbNativePlanExecutionProfile(lateral.rightCostingRow(row, mask), mode,
+					scalarExecution, cursorPremium);
+			return left.plus(LmdbNativeCostVectors.repeated(rightProfile.price(lateral.right, rightMask, rightAssured),
 					leftRows, LmdbNativeCostVectors.rowBounds(lateral.left, row, mask)));
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {

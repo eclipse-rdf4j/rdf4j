@@ -336,7 +336,8 @@ final class NativeScalarCosts {
 		}
 		if (plan instanceof LateralPlan lateral) {
 			return additionalForPlan(lateral.left, row, mask, execution)
-					.plus(forInput(additionalForPlan(lateral.right, row, lateral.rightBoundMask(mask), execution),
+					.plus(forInput(additionalForPlan(lateral.right, lateral.rightCostingRow(row, mask),
+							lateral.rightBoundMask(mask), execution),
 							lateral.left, row, mask));
 		}
 		if (plan instanceof MinusPlan minus) {

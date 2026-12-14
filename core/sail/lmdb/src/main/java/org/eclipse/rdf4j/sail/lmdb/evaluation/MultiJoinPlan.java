@@ -854,7 +854,7 @@ final class LateralPlan implements SlotPlan {
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
 		double leftRows = LmdbNativeWork.rowsOut(left, row, boundMask);
-		double rightRows = LmdbNativeWork.rowsOut(right, row, rightBoundMask(boundMask));
+		double rightRows = LmdbNativeWork.rowsOut(right, rightCostingRow(row, boundMask), rightBoundMask(boundMask));
 		if (Double.isNaN(leftRows) || Double.isNaN(rightRows)) {
 			return Double.NaN;
 		}
@@ -865,6 +865,11 @@ final class LateralPlan implements SlotPlan {
 	/** The entry bindings plus only the left-produced slots admitted by the lexical LATERAL frame. */
 	long rightBoundMask(long boundMask) {
 		return boundMask | (rightInputMask & left.producedMask());
+	}
+
+	/** LateralCursor protects the complete visible right input for the lifetime of that lexical occurrence. */
+	RowState rightCostingRow(RowState row, long boundMask) {
+		return row == null ? null : row.forCostingLexicalScope(rightBoundMask(boundMask));
 	}
 
 	@Override
