@@ -76,6 +76,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelFactorCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelFactorPredicate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelIdMasks;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQuadCursor;
@@ -3106,7 +3107,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		if (node instanceof Probe) {
 			Probe probe = (Probe) node;
-			return weighted ? buildCountedProbe(probe.adjacency, probe.key, false, next) : buildProbe(probe, next, tail);
+			return weighted ? buildCountedProbe(probe.adjacency, probe.key, false, next)
+					: buildProbe(probe, next, tail);
 		}
 		if (node instanceof ProbeVariable) {
 			return buildProbeVariable((ProbeVariable) node, next, tail);
@@ -3139,10 +3141,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		if (node instanceof LeftProbe) {
 			LeftProbe probe = (LeftProbe) node;
-			return weighted ? buildCountedProbe(probe.adjacency, probe.key, true, next) : buildLeftProbe(probe, next, tail);
+			return weighted ? buildCountedProbe(probe.adjacency, probe.key, true, next)
+					: buildLeftProbe(probe, next, tail);
 		}
 		if (node instanceof PathExpand) {
-			return buildPathExpand((PathExpand) node, next);
+			return buildPathExpand((PathExpand) node, next, weighted);
 		}
 		if (node instanceof LeftGroup) {
 			LeftGroup group = (LeftGroup) node;
@@ -4087,7 +4090,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			if (key == -1L) {
 				return false;
 			}
-			long end = cursor.bind(key);
+			long end = KernelRuntime.requireCovered(cursor.bind(key));
 			if (end <= 0L) {
 				return false;
 			}
@@ -4211,7 +4214,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					throw new IllegalStateException("dynamic adjacency refused a runtime predicate after kernel bind");
 				}
 			} else {
-				rh = context.adjacencies[close.adjacency].find(key);
+				rh = KernelRuntime.requireCovered(context.adjacencies[close.adjacency].find(key));
 			}
 			if (rh <= 0L) {
 				return false;
@@ -5218,7 +5221,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			boolean matched = false;
 			long key = read(probe.key);
 			if (key != -1L) {
-				long rh = adjacency.find(key);
+				long rh = KernelRuntime.requireCovered(adjacency.find(key));
 				if (rh > 0L) {
 					long end = adjacency.size(rh);
 					if (tail != null && end > 0L) {
@@ -5245,13 +5248,21 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
-	private Op buildPathExpand(PathExpand path, Op next) {
+	private Op buildPathExpand(PathExpand path, Op next, boolean weighted) {
+		KernelPathCountMemo countMemo = weighted ? new KernelPathCountMemo(aggregateMemory, path.contexts.length)
+				: null;
+		long[] contextScratch = weighted ? new long[path.contexts.length] : null;
 		return () -> {
-			long[] contexts = new long[path.contexts.length];
+			long[] contexts = contextScratch != null ? contextScratch : new long[path.contexts.length];
 			for (int i = 0; i < contexts.length; i++)
 				contexts[i] = read(path.contexts[i]);
+			long start = read(path.source);
+			var view = context.adjacencies[path.adjacency];
+			if (countMemo != null) {
+				return runWeighted(countMemo.completeCount(view, start, path.minHops, contexts, cancel), next);
+			}
 			try (var cursor = new KernelExpansionCursors.Path(
-					context.adjacencies[path.adjacency], read(path.source), path.minHops, contexts, cancel)) {
+					view, start, path.minHops, contexts, cancel)) {
 				while (cursor.next()) {
 					v[path.dstCol] = cursor.value();
 					if (next.run())

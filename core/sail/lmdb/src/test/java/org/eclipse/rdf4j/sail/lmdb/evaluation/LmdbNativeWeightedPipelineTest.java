@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -25,10 +26,13 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.PathExpand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeClose;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
@@ -38,6 +42,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeWeightedPipelineTest {
 
 	private static final int PUBLICATIONS_PER_STREAM = 100;
+	private static final int STREAMS = 100;
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -137,12 +142,70 @@ class LmdbNativeWeightedPipelineTest {
 				new CountingAdjacency(10, new long[][] { {} }));
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void pathCountsReplayCompletedStartsAcrossInterleavedPublications(boolean compiled) throws Exception {
+		int publications = STREAMS * PUBLICATIONS_PER_STREAM;
+		long[][] publicationStreams = new long[publications][];
+		for (int i = 0; i < publications; i++) {
+			publicationStreams[i] = new long[] { 1 + 2 * (i % STREAMS) };
+		}
+		long[][] broaderTerms = new long[2 * STREAMS][];
+		for (int i = 0; i < STREAMS; i++) {
+			long start = 1 + 2L * i;
+			broaderTerms[2 * i] = new long[] { start + 1 };
+			broaderTerms[2 * i + 1] = new long[] { start };
+		}
+		CountingAdjacency signatures = new CountingAdjacency(1_000, publicationStreams);
+		CountingAdjacency path = new CountingAdjacency(1, broaderTerms);
+		assertCount(compiled, 2L * publications,
+				List.of(new EnumerateAdjKeys(0, 0, 1), new PathExpand(1, Operand.col(1), 2, 1)), signatures, path);
+		assertThat(path.finds).as("one two-node traversal for each of the 100 distinct starts").isEqualTo(2L * STREAMS);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void pathCountsRespectContextAndZeroLength(boolean compiled) throws Exception {
+		CountingAdjacency signatures = new CountingAdjacency(100,
+				new long[][] { { 1 }, { 1 }, { 1 }, { 1 } }, new long[][] { { 5 }, { 6 }, { 5 }, { 6 } });
+		CountingAdjacency path = new CountingAdjacency(1, new long[][] { { 2 }, { 1 }, {} },
+				new long[][] { { 5 }, { 5 }, {} });
+		List<Node> prefix = List.of(new EnumerateAdjKeys(0, 0, 1, 3, null, false));
+		for (int minHops = 0; minHops <= 1; minHops++) {
+			List<Node> pipeline = new ArrayList<>(prefix);
+			pipeline.add(new PathExpand(1, Operand.col(1), 2, minHops, new Operand[] { Operand.col(3) }));
+			assertCount(compiled, minHops == 0 ? 6 : 4, pipeline, signatures, path);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void incompleteRunsDeclineBeforePublishingACount(boolean compiled) {
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var links = new CountingAdjacency(10, new long[][] { { 100, 101 } });
+		var partial = new CountingAdjacency(10, new long[][] { {} }) {
+			@Override
+			public long find(long key) {
+				return NOT_COVERED;
+			}
+		};
+		var key = Operand.col(0);
+		assertAll(List.<Node>of(new Probe(1, key, 2), new LeftProbe(1, key, 2),
+				new ProbeClose(1, key, Operand.constant(0), true), new PathExpand(1, key, 2, 1),
+				new Exists(true, List.of(new Probe(1, key, 2))))
+				.stream()
+				.map(node -> () -> assertThrows(IllegalStateException.class,
+						() -> assertCount(compiled, 0L, List.of(root, node), links, partial),
+						node.getClass().getSimpleName())));
+	}
+
 	private static void assertCount(boolean compiled, long expected, List<Node> pipeline, NativeAdjacency... views)
 			throws Exception {
 		Kernel kernel = new Kernel(5, pipeline, new Aggregate(new int[0],
 				new AggregateOutput[] { AggregateOutput.countStar() }, null, OutputMods.none()));
 		KernelContext context = new KernelContext(views, new long[] { 100 }, new long[0], null);
-		assertThat(KernelExpansionContractTest.execute(kernel, context, compiled, 1)).containsExactly("[" + expected + "]");
+		assertThat(KernelExpansionContractTest.execute(kernel, context, compiled, 1))
+				.containsExactly("[" + expected + "]");
 	}
 
 	private static long[] sequence(int size, long first) {
@@ -154,12 +217,18 @@ class LmdbNativeWeightedPipelineTest {
 	private static class CountingAdjacency implements NativeAdjacency {
 		private final long firstKey;
 		private final long[][] neighbors;
+		private final long[][] contexts;
 		private long finds;
 		private long neighborReads;
 
 		CountingAdjacency(long firstKey, long[][] neighbors) {
+			this(firstKey, neighbors, null);
+		}
+
+		CountingAdjacency(long firstKey, long[][] neighbors, long[][] contexts) {
 			this.firstKey = firstKey;
 			this.neighbors = neighbors;
+			this.contexts = contexts;
 		}
 
 		@Override
@@ -167,7 +236,8 @@ class LmdbNativeWeightedPipelineTest {
 			finds++;
 			long index = key - firstKey;
 			return index >= 0L && index < neighbors.length && neighbors[(int) index].length != 0
-					? index + 1 : NOT_FOUND;
+					? index + 1
+					: NOT_FOUND;
 		}
 
 		@Override
@@ -183,7 +253,7 @@ class LmdbNativeWeightedPipelineTest {
 
 		@Override
 		public long contextAt(long handle, long offset) {
-			return 0L;
+			return contexts == null ? 0L : contexts[Math.toIntExact(handle - 1)][Math.toIntExact(offset)];
 		}
 
 		@Override

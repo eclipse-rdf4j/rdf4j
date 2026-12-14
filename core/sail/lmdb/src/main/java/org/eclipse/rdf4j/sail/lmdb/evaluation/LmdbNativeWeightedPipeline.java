@@ -57,8 +57,9 @@ final class LmdbNativeWeightedPipeline {
 		// IR objects can be reused by sibling regions. A shared node must be safe at all its occurrences.
 		pipeline.runs.removeAll(pipeline.observedRuns);
 		// A single tail is already served by the terminal run-count specialization.
-		return pipeline.runs.stream().anyMatch(node -> node != kernel.pipeline.getLast())
-				? pipeline : null;
+		return pipeline.runs.stream().anyMatch(node -> node instanceof PathExpand || node != kernel.pipeline.getLast())
+				? pipeline
+				: null;
 	}
 
 	static boolean plainCounts(Aggregate aggregate) {
@@ -116,6 +117,7 @@ final class LmdbNativeWeightedPipeline {
 			case LeftProbe probe -> !live.get(probe.valueCol);
 			case LeftGroup group -> canFoldGroup(group, live);
 			case ProbeClose probe -> probe.multiplicity;
+			case PathExpand path -> !live.get(path.dstCol);
 			default -> false;
 			};
 			if (folded) {
@@ -184,9 +186,8 @@ final class LmdbNativeWeightedPipeline {
 	private static boolean replaySafe(List<Node> nodes) {
 		for (Node node : nodes) {
 			boolean safe = switch (node) {
-			case EnumerateAdjKeys _, EnumerateDomain _, EnumerateEntry _, EnumerateTerms _, ScanQuad _, Probe _,
-					LeftProbe _, ProbeClose _, PathExpand _, BindAlias _, FilterCompareId _, FilterEntryCompatible _,
-					FilterInConstants _, FilterRangeUnsigned _ -> true;
+			case EnumerateAdjKeys _,EnumerateDomain _,EnumerateEntry _,EnumerateTerms _,ScanQuad _,Probe _,LeftProbe _,ProbeClose _,PathExpand _,BindAlias _,FilterCompareId _,FilterEntryCompatible _,FilterInConstants _,FilterRangeUnsigned _ ->
+				true;
 			case Exists exists -> replaySafe(exists.pipeline);
 			case LeftGroup group -> replaySafe(group.arm);
 			case LexicalFrameLeftJoin join -> replaySafe(join.left) && replaySafe(join.right);

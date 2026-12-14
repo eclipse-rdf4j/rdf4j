@@ -11,13 +11,13 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] M3 Bypass redundant scratch row operations
 - [x] M4 Fuse numeric arithmetic and reductions
 - [x] M5 Propagate multiplicity through correlated joins
-- [in_progress] M6 Reuse repeated path start traversals
+- [x] M6 Reuse repeated path start traversals
 - [x] M7 Generalize bounded dictionary work partitioning
 - [x] M8 Stop comparing losing string candidates
 - [x] M9 Share physical rejection before decoding
 - [x] M10 Share termination and wildcard eligibility
 - [x] M11 Remove structurally useless kind proofs
-- [ ] M12 Verify composition and review changes
+- [in_progress] M12 Verify composition and review changes
 
 ## Plan of work and acceptance
 
@@ -39,13 +39,23 @@ Use JDK 25+, JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 and one low-priority r
 
 The existing fragment representation already supports arithmetic. RowState.replaceSlot already returns early for an unchanged ID. The additional opportunity is to avoid the installation protocol entirely.
 
+The first wildcard test used an existing projection specialization. Selecting a streaming group exposed the extra bound checks. A synthetic fixture needed the same term-key semantics as real bindings. The feedback probe emits five rows but evaluates three distinct input pairs. Both counts are asserted separately.
+
+The initial path cursor kept separate sets for nodes queued and endpoints emitted. They differ only at the starting node of a positive-length traversal. Run 015900 recorded 262,288 bytes for each cyclic traversal and 131,008 for a single discovered set. The same run exposed a lost direct fragment when a lease owned a feedback recorder.
+
+Run 020146 reproduced incomplete view handling in both tiers. A missing key and a key outside the snapshot view are different outcomes. A partial view cannot answer an exact count, even inside a negated witness.
+
 ## Decision Log
 
 2026-12-14. Keep query-specific state out of code generation and reuse existing compilers and reader ownership. CPU limits apply only to development. Use deterministic observations in place of latency claims.
 
+2026-12-14. Reuse the shared arithmetic and packed value semantics. Only pure, restartable arithmetic can try a primitive operation. Restrict direct Java to closed Boolean fragments and existing ID specializations. Track selectivity at the same physical evaluation site as before. Preserve independent fallback when a proof is inconclusive.
+
+2026-12-14. Sum an independent OPTIONAL arm before evaluating its continuation. Retain per-match execution when the suffix reads its payload. Defer weight overflow until acceptance. A path memo belongs to one physical site and activation, with distinct context tuples and reservation refusal. Decline an incomplete blocking count before output.
+
 ## Outcomes & Retrospective
 
-No speedup claimed. Append selection, report, work counts and limitations with each verified change.
+The tests measure work and correctness. They establish no elapsed-time improvement. All run numbers below identify UTC prefixes in .mvnf/workspaces/lmdb-ir/logs/20261214T*. Each run directory includes invocation.json and the Maven logs. The compact evidence files retain the exact selectors and Surefire report directory. The runner used core/sail/lmdb followed by -- -DskipITs -DforkCount=1 -Dtest=SELECTORS for grouped verification. Checks ran in one reactor at a time on the evolving worktree. Separate commits isolate related hunks. The final pass covers their combination.
 
 Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.txt. Clean install 20261214T013256 passed. Run 013548 had eight failing assertions in nine tests. The initial LIMIT fixture was resumable. After selecting the non-resumable mode, run 013853 had ten failures among seventeen tests and no errors or skips. Generated LIMIT consumed six instead of four, path probes performed 20,000 lookups instead of 200 and two losing candidates visited ten chunks instead of two. Wildcard controls passed at baseline. Work counts only.
 
@@ -68,3 +78,5 @@ Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.
 2026-12-14 01:58Z M4. Run 015226 red.txt showed eight inlineNumber calls on four comparisons and two more on the computed decimal SUM. Run 015533 passed all six BooleanIntegerSumTest checks, 13 ExactArithmetic tests and four aggregate datatype tests. No such calls for compact inputs. The product 6.75 with weight three yielded 20.25. Overflow widened exactly. Values.packCompactExact is internal cross-package access for canonical result IDs. Decimal division and mixed scaled/IEEE promotion use the original evaluator.
 
 2026-12-14 01:59Z M5. Run 014959 reproduced three membership probes for two streams. An OPTIONAL with multiple matches still called an independent continuation per arm row. Run 015533 passed both tiers with at most two probes, zero publication and superclass payload reads, plus refusal when either UNION branch observes the value. KernelRuntime.CountWeights and completeRunCount are internal calls from generated Java. Checked products apply only at acceptance.
+
+2026-12-14 02:09Z M6. Run 020715 green.txt. The path fixture issued 200 lookups instead of 20,000 on each tier. All 16 weighted checks and four path allocation and ownership checks passed, with zero skips. Both cyclic traversals fit below 1.5 times a single discovered set. No exact final byte count is inferred. The internal KernelPathCountMemo and KernelRuntime.requireCovered bridge the package boundary for generated Java. Incomplete probes and paths signal refusal before publishing a blocking result.

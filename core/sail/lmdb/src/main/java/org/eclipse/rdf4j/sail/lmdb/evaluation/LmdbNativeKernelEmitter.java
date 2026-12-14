@@ -566,6 +566,7 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private final LmdbNativeWeightedPipeline weightedPipeline;
+		private final List<PathExpand> countedPathSites = new ArrayList<>();
 		private int countedLeftGroupSites;
 
 		private boolean telemetryEnabled() {
@@ -656,12 +657,29 @@ final class LmdbNativeKernelEmitter {
 
 			emitFields(source);
 			if (weightedPipeline != null) {
-				source.append("    private final KernelRuntime.CountWeights countWeights = new KernelRuntime.CountWeights(")
-						.append(weightedPipeline.sites()).append(");\n");
+				source.append(
+						"    private final KernelRuntime.CountWeights countWeights = new KernelRuntime.CountWeights(")
+						.append(weightedPipeline.sites())
+						.append(");\n");
 			}
 			for (int i = 0; i < countedLeftGroupSites; i++) {
-				source.append("    private int armWeightMark").append(i).append(";\n")
-						.append("    private long armCount").append(i).append(";\n");
+				source.append("    private int armWeightMark")
+						.append(i)
+						.append(";\n")
+						.append("    private long armCount")
+						.append(i)
+						.append(";\n");
+			}
+			for (int i = 0; i < countedPathSites.size(); i++) {
+				source.append(
+						"    private org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo pathCount")
+						.append(i)
+						.append(";\n")
+						.append("    private final long[] pathContexts")
+						.append(i)
+						.append(" = new long[")
+						.append(countedPathSites.get(i).contexts.length)
+						.append("];\n");
 			}
 			emitBind(source);
 			emitValueFilterMethods();
@@ -1625,6 +1643,13 @@ final class LmdbNativeKernelEmitter {
 					"        aggregateMemory = KernelRuntime.AggregateMemory.forLedger(context.groupMemoryLedger());\n")
 					.append("        aggregateArrayBytes = 0L;\n")
 					.append("        ran = false;\n");
+			for (int i = 0; i < countedPathSites.size(); i++) {
+				source.append("        pathCount")
+						.append(i)
+						.append(" = new org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo(aggregateMemory, ")
+						.append(countedPathSites.get(i).contexts.length)
+						.append(");\n");
+			}
 			if (leftGroupReplayPlans.stream().anyMatch(plan -> plan != null)) {
 				source.append(
 						"        KernelOptionalReplay.Budget replayBudget = KernelOptionalReplay.budgetFor(context, aggregateMemory);\n");
@@ -2018,6 +2043,9 @@ final class LmdbNativeKernelEmitter {
 		private void emitClose(StringBuilder source) {
 			source.append("    public void close() {\n")
 					.append("        if (closed) return;\n        closed = true;\n");
+			for (int i = 0; i < countedPathSites.size(); i++) {
+				source.append("        pathCount").append(i).append(" = null;\n");
+			}
 			source.append("        Throwable closeFailure = null;\n        try {\n");
 			for (int i = 0; i < sipFilterSites.size(); i++) {
 				FilterInConstants filter = sipFilterSites.get(i);
@@ -9619,9 +9647,9 @@ final class LmdbNativeKernelEmitter {
 						.append(indent)
 						.append("if (key != -1L) {\n")
 						.append(indent)
-						.append("    long end = ")
+						.append("    long end = KernelRuntime.requireCovered(")
 						.append(cursor)
-						.append(".bind(key);\n")
+						.append(".bind(key));\n")
 						.append(indent)
 						.append("    if (end > 0L) {\n")
 						.append(indent)
@@ -9874,9 +9902,9 @@ final class LmdbNativeKernelEmitter {
 						.append(close.dynamic ? " && pred != -1L" : "")
 						.append(") {\n")
 						.append(indent)
-						.append("    long rh = ")
+						.append(close.dynamic ? "    long rh = " : "    long rh = KernelRuntime.requireCovered(")
 						.append(a)
-						.append(close.dynamic ? ".runFor(key, pred);\n" : ".find(key);\n");
+						.append(close.dynamic ? ".runFor(key, pred);\n" : ".find(key));\n");
 				if (close.dynamic) {
 					body.append(indent).append("    if (rh == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
 					body.append(indent)
@@ -10027,9 +10055,9 @@ final class LmdbNativeKernelEmitter {
 						.append(indent)
 						.append("if (key != -1L) {\n")
 						.append(indent)
-						.append("    long rh = ")
+						.append("    long rh = KernelRuntime.requireCovered(")
 						.append(a)
-						.append(".find(key);\n")
+						.append(".find(key));\n")
 						.append(indent)
 						.append("    if (rh > 0L) {\n")
 						.append(indent)
@@ -10125,8 +10153,10 @@ final class LmdbNativeKernelEmitter {
 				// which set the flag from inside their own frames. One field per left group, reset on entry, so nesting
 				// and repetition inside a loop each get their own answer.
 				int[] restoreColumns = group.restoreColumns();
-				LmdbNativeOptionalReplay.Plan replayPlan = weightedPipeline != null && weightedPipeline.weightedArm(group)
-						? null : LmdbNativeOptionalReplay.plan(group, kernel);
+				LmdbNativeOptionalReplay.Plan replayPlan = weightedPipeline != null
+						&& weightedPipeline.weightedArm(group)
+								? null
+								: LmdbNativeOptionalReplay.plan(group, kernel);
 				int groupId = registerLeftGroup(restoreColumns, replayPlan);
 				String flag = "lg" + groupId;
 				String armFirst = emitPipeline(group.arm, armTerminal(groupId, nextTemplate, false), booleanMode);
@@ -10487,7 +10517,7 @@ final class LmdbNativeKernelEmitter {
 						.append(");\n")
 						.append(next(nextTemplate, indent));
 			} else if (node instanceof PathExpand) {
-				emitPathExpand(body, (PathExpand) node, nextTemplate, indent);
+				emitPathExpand(body, (PathExpand) node, nextTemplate, indent, foldRun);
 			} else {
 				throw new IllegalStateException("unknown IR node " + node.getClass().getSimpleName());
 			}
@@ -10562,8 +10592,12 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitCountedProbe(StringBuilder body, String indent, int adjacency, Operand key, boolean optional,
 				String nextTemplate) {
-			body.append(indent).append("long matches = KernelRuntime.completeRunCount(a")
-					.append(adjacency).append(", ").append(key.token()).append(");\n");
+			body.append(indent)
+					.append("long matches = KernelRuntime.completeRunCount(a")
+					.append(adjacency)
+					.append(", ")
+					.append(key.token())
+					.append(");\n");
 			emitWeightedContinuation(body, indent, optional ? "Math.max(1L, matches)" : "matches", nextTemplate);
 		}
 
@@ -10574,22 +10608,35 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private void emitWeightedCount(StringBuilder body, String indent, String count, String nextTemplate) {
-			body.append(indent).append("if ((++pollTick & 1023) == 0) KernelRuntime.checkCancelled(cancel);\n")
-					.append(indent).append("countWeights.enter(").append(count).append(");\n")
-					.append(indent).append("try {\n")
+			body.append(indent)
+					.append("if ((++pollTick & 1023) == 0) KernelRuntime.checkCancelled(cancel);\n")
+					.append(indent)
+					.append("countWeights.enter(")
+					.append(count)
+					.append(");\n")
+					.append(indent)
+					.append("try {\n")
 					.append(next(nextTemplate, indent + "    "))
-					.append(indent).append("} finally {\n")
-					.append(indent).append("    countWeights.leave();\n")
-					.append(indent).append("}\n");
+					.append(indent)
+					.append("} finally {\n")
+					.append(indent)
+					.append("    countWeights.leave();\n")
+					.append(indent)
+					.append("}\n");
 		}
 
 		private void emitCountedLeftGroup(StringBuilder body, String indent, LeftGroup group, String nextTemplate) {
 			int site = countedLeftGroupSites++;
 			String mark = "armWeightMark" + site;
 			String count = "armCount" + site;
-			String arm = emitPipeline(group.arm, count + " = countWeights.addSince(" + mark + ", " + count + ");", false);
-			body.append(indent).append(mark).append(" = countWeights.mark();\n")
-					.append(indent).append(count).append(" = 0L;\n");
+			String arm = emitPipeline(group.arm, count + " = countWeights.addSince(" + mark + ", " + count + ");",
+					false);
+			body.append(indent)
+					.append(mark)
+					.append(" = countWeights.mark();\n")
+					.append(indent)
+					.append(count)
+					.append(" = 0L;\n");
 			if (telemetryEnabled()) {
 				body.append(indent).append("workCounters.recordOptionalArmOpen();\n");
 			}
@@ -10597,12 +10644,43 @@ final class LmdbNativeKernelEmitter {
 			emitWeightedCount(body, indent, count + " == 0L ? 1L : " + count, nextTemplate);
 		}
 
-		private void emitPathExpand(StringBuilder body, PathExpand path, String nextTemplate, String indent) {
-			StringBuilder contexts = new StringBuilder("new long[]{");
-			for (int i = 0; i < path.contexts.length; i++) {
-				contexts.append(i == 0 ? "" : ", ").append(path.contexts[i].token());
+		private void emitPathExpand(StringBuilder body, PathExpand path, String nextTemplate, String indent,
+				boolean weighted) {
+			String pathContexts;
+			if (weighted) {
+				int site = countedPathSites.size();
+				countedPathSites.add(path);
+				pathContexts = "pathContexts" + site;
+				for (int i = 0; i < path.contexts.length; i++) {
+					body.append(indent)
+							.append(pathContexts)
+							.append('[')
+							.append(i)
+							.append("] = ")
+							.append(path.contexts[i].token())
+							.append(";\n");
+				}
+				body.append(indent)
+						.append("long endpoints = pathCount")
+						.append(site)
+						.append(".completeCount(a")
+						.append(path.adjacency)
+						.append(", ")
+						.append(path.source.token())
+						.append(", ")
+						.append(path.minHops)
+						.append(", ")
+						.append(pathContexts)
+						.append(", cancel);\n");
+				emitWeightedContinuation(body, indent, "endpoints", nextTemplate);
+				return;
+			} else {
+				StringBuilder contexts = new StringBuilder("new long[]{");
+				for (int i = 0; i < path.contexts.length; i++) {
+					contexts.append(i == 0 ? "" : ", ").append(path.contexts[i].token());
+				}
+				pathContexts = contexts.append('}').toString();
 			}
-			contexts.append('}');
 			body.append(indent)
 					.append("{\n")
 					.append(indent)
@@ -10613,7 +10691,7 @@ final class LmdbNativeKernelEmitter {
 					.append(", ")
 					.append(path.minHops)
 					.append(", ")
-					.append(contexts)
+					.append(pathContexts)
 					.append(", cancel);\n");
 			beginCursorScope(body, indent + "    ");
 			body.append(indent)

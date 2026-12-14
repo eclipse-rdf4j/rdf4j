@@ -155,13 +155,22 @@ public final class KernelRuntime {
 		}
 	}
 
+	/** A missing run is exact. An uncovered run must decline the blocking kernel before output. */
+	@InternalUseOnly
+	public static long requireCovered(long handle) {
+		if (handle == NativeAdjacency.NOT_COVERED) {
+			throw new IllegalStateException("Incomplete adjacency coverage in native kernel");
+		}
+		return handle;
+	}
+
 	/** Exact size of the visible bound run in a snapshot-owned kernel adjacency view. */
 	@InternalUseOnly
 	public static long completeRunCount(NativeAdjacency adjacency, long key) {
 		if (key == -1L) {
 			return 0L;
 		}
-		long handle = adjacency.find(key);
+		long handle = requireCovered(adjacency.find(key));
 		return handle > 0L ? adjacency.size(handle) : 0L;
 	}
 
@@ -720,7 +729,7 @@ public final class KernelRuntime {
 		throw KernelCancelledException.INSTANCE;
 	}
 
-	private static long mix(long key) {
+	static long mix(long key) {
 		key ^= key >>> 33;
 		key *= 0xFF51AFD7ED558CCDL;
 		key ^= key >>> 33;
