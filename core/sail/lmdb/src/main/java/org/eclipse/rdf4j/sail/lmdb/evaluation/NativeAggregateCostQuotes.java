@@ -532,9 +532,8 @@ final class NativeAggregateCostQuotes {
 			Input child = describe(filter.arg, row, boundMask);
 			if (child != null) {
 				NativeScalarCosts.ScalarWork scalar = filter.filter.scalarWork();
-				LmdbNativeCostVector perInput = scalar == null
-						? LmdbNativeCostVector.bounds(INTERPRETED_ROW, 1D, 1D, LmdbNativeCostQuote.UNBOUNDED_COUNT)
-						: scalar.features();
+				LmdbNativeCostVector perInput = LmdbNativeCostVector.point(INTERPRETED_ROW, 1D)
+						.plus(NativeScalarCosts.additionalFilter(filter.filter));
 				LmdbNativeCostVector filterWork = LmdbNativeCostVectors.repeated(perInput, child.rows,
 						new LmdbNativeWork.RowBounds(child.lowRows, child.highRows));
 				NativePhysicalWorkEvidence inherited = withoutOwnedTotals(child.workEvidence,
