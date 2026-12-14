@@ -296,6 +296,11 @@ final class NativeScalarCosts {
 	private static LmdbNativeCostVector additionalForPlan(SlotPlan plan, RowState row, long mask,
 			Execution execution) {
 		execution = execution.at(plan);
+		if (plan instanceof DrainGuardPlan guard) {
+			var drain = guard.drainCost(row, mask);
+			return additionalForPlan(guard.delegate, row, mask, Execution.ALL)
+					.plus(drain.apply(additionalForPlan(guard.drained, row, drain.mask(), Execution.ALL)));
+		}
 		if (plan instanceof ExtensionPlan extension) {
 			LmdbNativeCostVector copies = additionalCopies(extension.copies, execution.copies());
 			return additionalForPlan(extension.arg, row, mask, execution)

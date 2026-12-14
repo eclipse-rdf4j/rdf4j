@@ -132,6 +132,9 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	static RowBounds rowBounds(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof DrainGuardPlan guard) {
+			return rowBounds(guard.delegate, row, boundMask);
+		}
 		if (plan instanceof EmptyPlan) {
 			return RowBounds.ZERO;
 		}
@@ -254,6 +257,12 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof DrainGuardPlan guard) {
+			ExpectedEstimate delegate = expectedEstimate(guard.delegate, row, boundMask);
+			var drain = guard.drainCost(row, boundMask);
+			return new ExpectedEstimate(delegate.rows(), addExpected(delegate.work(),
+					multiplyExpected(expectedWork(guard.drained, row, drain.mask()), drain.opens())));
+		}
 		if (plan instanceof PathPlan path && !path.estimateWork(row, boundMask).known()) {
 			return new ExpectedEstimate(rowsOut(path, row, boundMask),
 					LmdbNativePathCosts.expectedOptimizedWork(path, row, boundMask));
@@ -543,6 +552,11 @@ record LmdbNativeWork(double low, double high) {
 	 * of work, and it never narrows a conservative quote.
 	 */
 	static LmdbNativeWork planning(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof DrainGuardPlan guard) {
+			var drain = guard.drainCost(row, boundMask);
+			return planning(guard.delegate, row, boundMask)
+					.plus(planning(guard.drained, row, drain.mask()).times(drain.opens()));
+		}
 		if (plan instanceof PathPlan path && !path.estimateWork(row, boundMask).known()) {
 			return exact(LmdbNativePathCosts.expectedOptimizedWork(path, row, boundMask));
 		}

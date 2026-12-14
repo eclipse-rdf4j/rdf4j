@@ -121,6 +121,17 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector beforeFirstOutput(SlotPlan plan, long mask, long assuredMask, boolean openOnly) {
+		if (plan instanceof DrainGuardPlan guard) {
+			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+			LmdbNativeCostVector first = nativeProfile.beforeFirstOutput(guard.delegate, mask, assuredMask, openOnly);
+			if (!openOnly) {
+				var drain = guard.drainCost(row, mask);
+				first = first.plus(drain.apply(nativeProfile.price(guard.drained, drain.mask(),
+						guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
+								? nativeProfile.assuredAfter(guard.delegate, mask, assuredMask) : assuredMask)));
+			}
+			return quotedChild(scaleInterpreted(first, GENERIC_ROW_PREMIUM));
+		}
 		if (plan instanceof GeneralPathPlan path) {
 			// Traversal materializes the pairs in open(); their result adapter remains streaming.
 			return quotedChild(LmdbNativePathCosts.generalBody(path, row, mask, assuredMask));
@@ -275,6 +286,9 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** Whether the plan has a body (EXISTS, MINUS, OPTIONAL, island) the generic chain prices as a probe chain. */
 	static boolean hasCorrelatedBody(SlotPlan plan) {
+		if (plan instanceof DrainGuardPlan) {
+			return true;
+		}
 		if (plan instanceof NativeAliasJoinPlan) {
 			// Aggregate IR preserves this node's original order while row strategies may invert it. The
 			// admitted program's bindings must select its profile instead of inheriting a generic row quote.
@@ -356,6 +370,17 @@ final class LmdbNativePlanExecutionProfile {
 		if (local != scalarExecution) {
 			// Preserve this producer's access profile while restoring the scalar callbacks it executes itself.
 			return new LmdbNativePlanExecutionProfile(row, mode, local, cursorPremium).price(plan, mask, assuredMask);
+		}
+		if (plan instanceof DrainGuardPlan guard) {
+			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+			var drain = guard.drainCost(row, mask);
+			LmdbNativeCostVector work = nativeProfile.price(guard.delegate, mask, assuredMask)
+					.plus(drain.apply(nativeProfile.price(guard.drained, drain.mask(),
+							guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
+									? nativeProfile.assuredAfter(guard.delegate, mask, assuredMask) : assuredMask)));
+			work = quotedChild(scaleInterpreted(work, GENERIC_ROW_PREMIUM));
+			return mode == Mode.SEQUENTIAL ? work
+					: work.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, guard, row, mask));
 		}
 		if (plan instanceof FilterPlan filter) {
 			return price(filter.arg, mask, assuredMask)

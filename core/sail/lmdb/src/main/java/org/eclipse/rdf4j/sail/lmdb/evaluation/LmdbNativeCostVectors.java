@@ -158,6 +158,9 @@ final class LmdbNativeCostVectors {
 
 	/** How far {@link #rows} can lie from the rows {@code plan} really emits; see {@link LmdbNativeRowSpread}. */
 	static LmdbNativeRowSpread rowSpread(SlotPlan plan, RowState row, long mask) {
+		if (plan instanceof DrainGuardPlan guard) {
+			return rowSpread(guard.delegate, row, mask);
+		}
 		if (plan instanceof MergeOrderedJoinPlan merge) {
 			return rowSpread(merge.join, row, mask);
 		}
@@ -319,6 +322,9 @@ final class LmdbNativeCostVectors {
 
 	/** Complete-open output bounds, including the derived order of a flat join. Samples are never bounds. */
 	static LmdbNativeWork.RowBounds rowBounds(SlotPlan plan, RowState row, long mask) {
+		if (plan instanceof DrainGuardPlan guard) {
+			return rowBounds(guard.delegate, row, mask);
+		}
 		if (plan instanceof MergeOrderedJoinPlan merge) {
 			return rowBounds(merge.join, row, mask);
 		}
@@ -452,6 +458,12 @@ final class LmdbNativeCostVectors {
 	 * {@code rowFeature}. Probes of a right side are repeated once per left row.
 	 */
 	static LmdbNativeCostVector plan(SlotPlan plan, RowState row, long boundMask, Feature rowFeature) {
+		if (plan instanceof DrainGuardPlan) {
+			LmdbNativeCostVector nativeWork = LmdbNativePlanExecutionProfile.profile(plan, row, boundMask,
+					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+			return rowFeature == null || rowFeature == Feature.INTERPRETED_ROW ? nativeWork
+					: nativeWork.plus(perInputRow(rowFeature, 1D, plan, row, boundMask));
+		}
 		if (plan instanceof GeneralPathPlan path) {
 			return LmdbNativePathCosts.generalBody(path, row, boundMask)
 					.plus(perInputRow(rowFeature, 1D, path, row, boundMask));
