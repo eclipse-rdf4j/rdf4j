@@ -20,7 +20,7 @@ After this change, an LMDB transaction that alternates removals and additions co
 - [x] (2026-12-14 13:30Z) Milestone 2: `LmdbDirectionSwitchFlushTest` failed before the change (199 flushes for 100 alternating updates) and passes after it; hook `flushesOnDirectionSwitch()` added to `AbstractSailConnection`, explicit-only second removal pass added to `SailSourceConnection.remove`, `LmdbStoreConnection` opts in above `NONE`; `LmdbMixedTransactionSemanticsTest` still 90/90.
 - [x] (2026-12-14 14:56Z) Milestone 3, measurement: alternating updates 90 to 95 µs against grouped 78 to 81 µs (12 to 18% apart, within the 20% target); a same-session A/B with the old behaviour gives 176 to 236 µs flushing against 96 to 103 µs not flushing. Numbers in `direction-switch-flush-measurements.txt` (untracked, repository root).
 - [x] (2026-12-14 15:10Z) Milestone 3, module runs: `core/sail/api` 152 tests, `core/sail/base` 1020 tests and `core/sail/memory` 1833 tests (3 skipped) all pass. `core/sail/lmdb` ran 15,253 tests with exactly the three known failures: `LmdbReflexivePathTest`, `ScratchFlatVocabLayoutTest` (untracked scratch test) and `LmdbOverlayDatatypeSummaryMemoryTest`, which passes when run alone (`Tests run: 1, Failures: 0`). Evidence in `direction-switch-flush-{lmdb,api,base,memory}-module-evidence.txt` (untracked, repository root).
-- [ ] Milestone 4 (decision only): whether the memory and native stores should opt in too.
+- [x] (2026-12-14 15:41Z) Milestone 4 (decision only): memory, native and extensible stores stay on the default for now, as a measured follow-up candidate; LMDB keeps the flush at `NONE`; the paused single-merge-pass plan is to be re-baselined. See `Decision Log`. Plan complete.
 
 
 ## Surprises & Discoveries
@@ -80,6 +80,18 @@ After this change, an LMDB transaction that alternates removals and additions co
   Rationale: the private `remove(...)` also serves `removeInferredStatement`, whose sink and read view are opened together and never flushed in between. Today an inferred removal therefore does not reach inferred statements added earlier in the same scope; letting the new pass run there would change inferencer behaviour for every `SailSourceConnection` store, opted in or not. Restricted to explicit removals, the pass is inert for stores that keep the flush, because their explicit sink holds no additions when a removal starts (the flush emptied it).
   Date/Author: 2026-12-14 / Claude.
 
+- Decision (Milestone 4): do not opt the memory, native and extensible stores in as part of this plan; record them as a follow-up candidate.
+  Rationale: their connections extend the same `SailSourceConnection`, and above `NONE` their explicit sink is the same `Changeset` from `SailSourceBranch.sink`, so the mechanism is already correct for them (the memory module passed in full with the new removal pass present). But this plan measured only LMDB, and enabling the opt-in changes the flush pattern, memory profile and listener timing of stores used far more widely, including by the forward-chaining inferencers. A follow-up should override `flushesOnDirectionSwitch()` the same way as `LmdbStoreConnection`, run `LmdbMixedTransactionSemanticsTest`'s sequences against that store (the test is easily parameterized by store factory), run the store's module and the inferencer module, and measure alternating against grouped updates.
+  Date/Author: 2026-12-14 / Claude.
+
+- Decision (Milestone 4): LMDB keeps flushing on direction switch at isolation `NONE`.
+  Rationale: nothing measured a cost there, the `NONE` write path (`LmdbSailSink` with `deprecateByQuery` and its own bulk-add buffer) is a different mechanism that the new removal pass does not cover, and `LmdbDirectionSwitchFlushTest.alternatingUpdatesStillFlushOnEverySwitchAtIsolationNone` pins the current behaviour. Revisit only with a measurement showing `NONE` workloads alternate directions.
+  Date/Author: 2026-12-14 / Claude.
+
+- Decision (Milestone 4): re-baseline the paused plan `core/sail/lmdb/execplan-single-merge-pass.md` before resuming it.
+  Rationale: its Milestone 0 estimated a 3 to 4% gain against an update cost dominated by this flush. With the flush gone an alternating update costs about 90 to 100 µs instead of 150 to 230 µs, so the chunk work at commit is a larger share and the estimate must be repeated against the new baseline.
+  Date/Author: 2026-12-14 / Claude.
+
 - Decision: keep the flush at isolation level `NONE` on LMDB.
   Rationale: at `NONE` LMDB writes go to a different sink (`LmdbSailStore.LmdbSailSink`, which supports `deprecateByQuery` and buffers bulk additions itself) and the read path is different. The measured cost is at the default isolation level. Milestone 1 tests cover `NONE`, and the opt-in can be extended to `NONE` later if those tests and a measurement justify it.
   Date/Author: 2026-12-14 / Claude.
@@ -87,7 +99,13 @@ After this change, an LMDB transaction that alternates removals and additions co
 
 ## Outcomes & Retrospective
 
-Not started.
+Achieved (2026-12-14). An LMDB transaction above isolation `NONE` that alternates `removeStatements` and `addStatement` no longer flushes on every switch. Measured in one session on the same machine, an alternating update went from 176 to 236 µs (old behaviour) to 96 to 103 µs (new behaviour), and with the unmodified store alternating updates (90 to 95 µs) are now within 12 to 18% of grouped updates (78 to 81 µs), against 2.2 to 2.7 times before. The visible state inside the transaction, the stored state after commit and the listener events are unchanged for nine mixed sequences at all five isolation levels (`LmdbMixedTransactionSemanticsTest`, 90 cases), and `LmdbDirectionSwitchFlushTest` shows the flush count of a 100-update transaction going from 199 to at most 1. The api, base and memory modules pass in full, and the LMDB module shows only its three known failures.
+
+The change is small: one internal hook in `AbstractSailConnection` (default unchanged), one explicit-only extra removal pass in `SailSourceConnection.remove`, and an eleven-line opt-in in `LmdbStoreConnection`. Every other store behaves exactly as before.
+
+Lessons. First, the investigation that preceded this plan mattered more than the code: the chunk-level merge pass that was planned first would have saved 3 to 4% of update time, while the connection-level flush cost about half of it. Second, `remove(...)` in `SailSourceConnection` is shared by explicit and inferred removals; a change aimed at one silently affects the other, so the inferred path was explicitly excluded. Third, performance numbers on this workstation drift by up to 1.7 times between sessions; only interleaved runs in one session, ideally an A/B switch on the same build, give a trustworthy comparison.
+
+Remaining. The memory, native and extensible stores could opt in with a one-line override each, subject to their own measurement and test runs (see `Decision Log`). The single-merge-pass plan should be re-baselined now that connection overhead no longer dominates updates.
 
 
 ## Context and Orientation
