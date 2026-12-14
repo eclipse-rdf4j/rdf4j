@@ -343,6 +343,18 @@ class Rdf4jServerWorkbenchApplicationTest {
 		assertThat(JSON_MAPPER.readTree(response.getBody()).isObject()).isTrue();
 	}
 
+	/** Like the WAR, the runner serves the label profiles of the Workbench Graph page: none by default. */
+	@Test
+	void theWorkbenchLabelProfilesAreServedLikeTheWar() throws IOException {
+		ResponseEntity<String> response = restTemplate.getForEntity(
+				"http://localhost:" + port + "/rdf4j-workbench/label-profiles", String.class);
+
+		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(response.getHeaders().getContentType()).isNotNull()
+				.satisfies(type -> assertThat(type.isCompatibleWith(MediaType.APPLICATION_JSON)).isTrue());
+		assertThat(JSON_MAPPER.readTree(response.getBody()).isArray()).isTrue();
+	}
+
 	@Test
 	void scriptsStylesheetsAndLegalNoticesAreRevalidatedAfterTheLongCacheHeaderLikeTheWar() {
 		assertThat(revalidatedAssetFilter.getUrlPatterns()).containsExactlyInAnyOrder(

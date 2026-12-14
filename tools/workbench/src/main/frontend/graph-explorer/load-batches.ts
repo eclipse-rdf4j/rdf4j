@@ -58,6 +58,8 @@ export function createBatch(
   query: string,
   tripleCount: number,
   cut: ResultCut | null = null,
+  /** The statements are not in the repository: pasted RDF that is shown on the graph all the same. */
+  local = false,
 ) {
   const limit = cut?.limit ?? queryLimit(query);
   return {
@@ -69,6 +71,7 @@ export function createBatch(
     loadedAt: new Date().toISOString(),
     limit,
     complete: !cut && (limit === null || tripleCount < limit),
+    ...(local ? { local: true as const } : {}),
   } satisfies LoadBatch;
 }
 

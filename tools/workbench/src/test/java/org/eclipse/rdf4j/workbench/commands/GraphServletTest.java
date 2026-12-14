@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.workbench.commands;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -526,12 +528,76 @@ class GraphServletTest {
 				.containsExactly("head", "view", "vars", "links", "rows", "end");
 		assertThat(records.get(1).path("id").asText()).isEqualTo("graph");
 		assertThat(records.get(2).toString()).contains("\"id\"", "\"readable\"", "\"writeable\"",
-				"\"max-query-length\"", "\"max-result-rows\"");
+				"\"max-query-length\"", "\"max-result-rows\"", "\"can-add\"");
 		assertThat(records.get(3).path("values")).extracting(JsonNode::asText).containsExactly("info");
 		JsonNode rows = records.get(4).path("values");
 		assertThat(rows).hasSize(1);
 		String row = rows.get(0).toString();
 		assertThat(row).contains("repo-1").contains("true").contains("false").contains("120").contains("5000");
+	}
+
+	/** The page model's can-add: whether the explorer may offer to upload pasted RDF. */
+	private boolean canAdd(boolean writable) throws Exception {
+		servlet.destroy();
+		servlet = newServlet(repository);
+		RepositoryInfo info = new RepositoryInfo();
+		info.setId("repo-1");
+		info.setReadable(true);
+		info.setWritable(writable);
+		servlet.setRepositoryInfo(info);
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/graph");
+		request.addHeader("Accept", WorkbenchPageProtocol.ACCEPT);
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		servlet.service(request, response);
+		assertThat(response.getStatus()).isEqualTo(200);
+		List<JsonNode> records = response.getContentAsString().lines().map(JSON_MAPPER::readTree).toList();
+		List<String> vars = new ArrayList<>();
+		records.get(2).path("values").forEach(name -> vars.add(name.asText()));
+		JsonNode cell = records.get(4).path("values").get(0).get(vars.indexOf("can-add"));
+		return Boolean.parseBoolean(cell.path("value").asText());
+	}
+
+	@Test
+	void pageDataSaysWhetherRdfMayBeAdded() throws Exception {
+		// The explorer uploads pasted RDF through the Add RDF page's servlet: only to a writable repository, and
+		// only where the deployment has not hidden that page.
+		assertThat(canAdd(false)).as("a read-only repository").isFalse();
+		assertThat(canAdd(true)).as("a writable repository").isTrue();
+
+		Properties hidden = new Properties();
+		try (InputStream input = GraphServletTest.class
+				.getResourceAsStream("/org/eclipse/rdf4j/common/app/config/defaults/workbench.properties")) {
+			assertThat(input).as("packaged Workbench defaults").isNotNull();
+			hidden.load(input);
+		}
+		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
+				WorkbenchPolicy.fromProperties(hidden, Set.of()));
+		assertThat(canAdd(true)).as("the packaged policy shows Add RDF").isTrue();
+		hidden.setProperty("menu.item.add.visible", "false");
+		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
+				WorkbenchPolicy.fromProperties(hidden, Set.of()));
+		assertThat(canAdd(true)).as("Add RDF is hidden").isFalse();
+	}
+
+	@Test
+	void pageDataNeverCountsTheRepository() throws Exception {
+		// The explorer's label search is an index lookup, so nothing asks the page how large the repository is: the
+		// page model is answered without a connection, also for the retired search-size request.
+		Repository unopened = mock(Repository.class);
+		servlet.destroy();
+		servlet = newServlet(unopened);
+		for (String parameter : new String[] { "unrelated", "search-size" }) {
+			MockHttpServletRequest request = new MockHttpServletRequest("GET", "/graph");
+			request.addHeader("Accept", WorkbenchPageProtocol.ACCEPT);
+			request.setParameter(parameter, "true");
+			MockHttpServletResponse response = new MockHttpServletResponse();
+
+			servlet.service(request, response);
+
+			assertThat(response.getStatus()).as(parameter).isEqualTo(200);
+			assertThat(response.getContentType()).as(parameter).isEqualTo(WorkbenchPageProtocol.CONTENT_TYPE);
+		}
+		verify(unopened, never()).getConnection();
 	}
 
 	@Test

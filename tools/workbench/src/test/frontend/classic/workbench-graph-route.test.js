@@ -156,14 +156,17 @@ test('the graph mount tells the explorer the servlet\'s query length and row lim
     const { workbench } = loadWorkbench();
     const mount = {};
     const model = emptyModel('graph');
-    model.vars = ['id', 'readable', 'writeable', 'max-query-length', 'max-result-rows'];
+    model.vars = ['id', 'readable', 'writeable', 'max-query-length', 'max-result-rows', 'can-add'];
     model.rows = [[{ kind: 'literal', value: 'r' }, { kind: 'literal', value: 'true' }, { kind: 'literal', value: 'false' },
-        { kind: 'literal', value: '150000' }, { kind: 'literal', value: '250' }]];
+        { kind: 'literal', value: '150000' }, { kind: 'literal', value: '250' }, { kind: 'literal', value: 'false' }]];
     model.rowCount = 1;
     workbench.views.render(mount, model, { basePath: '/wb', repositoryId: 'r', workbench: {} }, fakeRuntime());
     const text = templateText(mount.template);
     assert.match(text, /data-max-result-rows="250"/);
     assert.match(text, /data-max-query-length="150000"/);
+    // Whether pasted RDF can be uploaded, and whether that is because the repository cannot be written to at all.
+    assert.match(text, /data-can-add="false"/);
+    assert.match(text, /data-writeable="false"/);
 });
 
 test('the repositories table offers a Graph link only when the policy shows the page', () => {

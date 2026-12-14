@@ -1,0 +1,3 @@
+SELECT ?p ?o WHERE {
+ GRAPH <urn:ex:graph> { VALUES ?s { <urn:ex:named> } ?s ?p ?o . }
+} LIMIT 51

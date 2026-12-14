@@ -6137,7 +6137,8 @@ namespace workbench {
                     statements: () => this.state.view === 'graph'
                 }, {
                     addToGraph: this.options.graphContext
-                        ? (term: RdfTerm) => addResourceToGraph(this.options.graphContext, term) : undefined,
+                        ? (term: RdfTerm, title?: string) => addResourceToGraph(this.options.graphContext, term, title)
+                        : undefined,
                     layout: initialLayout,
                     wrap: initialWrap,
                     showDatatypes: initialShowDatatypes,
@@ -7229,7 +7230,8 @@ namespace workbench {
             private addResultsToGraph(): void {
                 var additions = (workbench as any).graphAdditions;
                 var query = this.graphQueryText();
-                if (!additions || !query || !additions.add(this.options.graphContext, { kind: 'query', query: query })) {
+                if (!additions || !query || !additions.addAndTell(this.options.graphContext, { kind: 'query', query: query },
+                        'the results of this query')) {
                     return;
                 }
                 this.addToGraphButton.classList.add('is-added');
@@ -7892,7 +7894,7 @@ namespace workbench {
              * Adds an IRI to the repository's Graph page ("Add to graph" after each IRI); true when it was queued.
              * Absent where the Graph page is unavailable.
              */
-            addToGraph?: (term: RdfTerm) => boolean;
+            addToGraph?: (term: RdfTerm, title?: string) => boolean;
         }
 
         var resultTableSequence = 0;
@@ -7916,12 +7918,18 @@ namespace workbench {
                 && has(['target', 'o', 'object', 'to']);
         }
 
-        /** Queues a resource for the Graph page of `context` (workbench.graphAdditions); true when it was queued. */
-        export function addResourceToGraph(context: any, term: RdfTerm): boolean {
+        /**
+         * Queues a resource for the Graph page of `context` and says so in a notice that leads there
+         * (workbench.graphAdditions.addAndTell); true when it was queued. `title` names the resource in the notice.
+         */
+        export function addResourceToGraph(context: any, term: RdfTerm, title?: string): boolean {
             var additions = (workbench as any).graphAdditions;
             term = unpackTerm(term);
-            return Boolean(additions && term && (term.kind === 'iri' || (term.kind === 'bnode' && term.reference === true))
-                && additions.add(context, { kind: 'resource', term: exploreResource(term) }) > 0);
+            if (!additions || !term || !(term.kind === 'iri' || (term.kind === 'bnode' && term.reference === true))) {
+                return false;
+            }
+            var resource = exploreResource(term);
+            return additions.addAndTell(context, { kind: 'resource', term: resource }, title || resource) > 0;
         }
 
         /**
@@ -8705,7 +8713,7 @@ namespace workbench {
                         event.preventDefault();
                         event.stopPropagation();
                     }
-                    if (this.options.addToGraph && this.options.addToGraph(term)) {
+                    if (this.options.addToGraph && this.options.addToGraph(term, title)) {
                         button.classList.add('is-added');
                         button.setAttribute('aria-label', title + ' is added to the graph');
                         button.setAttribute('title', 'Added to graph');

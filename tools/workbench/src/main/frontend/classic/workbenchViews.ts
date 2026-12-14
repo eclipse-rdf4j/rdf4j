@@ -929,8 +929,9 @@ namespace workbench {
         }
 
         /**
-         * An "Add to graph" button that queues `entry` for the repository's Graph page and then turns into a link to
-         * that page; nothing when the Graph page is unavailable.
+         * An "Add to graph" button that queues `entry` for the repository's Graph page, says so in a notice with the
+         * way to that page (graphAdditions.addAndTell) and then turns into a link to it; nothing when the Graph page is
+         * unavailable. `label` says what it adds: "Add … to the graph".
          */
         function addToGraphControl(runtime: LitRuntime, context: ViewContext, entry: any, label: string,
                                    compact: boolean): any {
@@ -942,7 +943,8 @@ namespace workbench {
             const additions: any = (workbench as any).graphAdditions;
             const add = (event: any) => {
                 const button = event && event.currentTarget;
-                if (!additions.add(graph, entry) || !button || !button.ownerDocument) {
+                const what = label.replace(/^Add /, '').replace(/ to the graph$/, '');
+                if (!additions.addAndTell(graph, entry, what) || !button || !button.ownerDocument) {
                     return;
                 }
                 const link = button.ownerDocument.createElement('a');
@@ -1635,7 +1637,7 @@ namespace workbench {
                 const graph = graphContext(context);
                 const table = new stream.ResultTable(host, source, {
                     addToGraph: graph && typeof stream.addResourceToGraph === 'function'
-                        ? (term: any) => stream.addResourceToGraph(graph, term) : undefined,
+                        ? (term: any, title?: string) => stream.addResourceToGraph(graph, term, title) : undefined,
                     layout: presentation.layout,
                     wrap: presentation.wrap,
                     label: spec.label,
@@ -2944,10 +2946,14 @@ namespace workbench {
          */
         function graphPage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {
             // The servlet's limits: results stop at max-result-rows without a marker, so the explorer batches below it.
+            // can-add: whether pasted RDF may be uploaded (a writable repository, and the Add RDF page is allowed).
+            // writeable: whether the repository can be written to at all, so that the explorer can say why it cannot.
             return runtime.html`<div id="graph-explorer-mount" class="graph-explorer-mount" data-graph-explorer-mount
                 data-repository-id="${context.repositoryId || ''}"
                 data-max-query-length="${text(pageValue(model, 'max-query-length'))}"
-                data-max-result-rows="${text(pageValue(model, 'max-result-rows'))}"></div>`;
+                data-max-result-rows="${text(pageValue(model, 'max-result-rows'))}"
+                data-can-add="${text(pageValue(model, 'can-add'))}"
+                data-writeable="${text(pageValue(model, 'writeable'))}"></div>`;
         }
 
         function explorePage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {

@@ -1,0 +1,3 @@
+SELECT DISTINCT ?source ?predicate ?target WHERE {
+ GRAPH <urn:ex:graph> { VALUES (?source ?predicate ?target) { (<urn:ex:named> <urn:ex:relation> <urn:ex:one>) (<urn:ex:named> <urn:ex:relation> <urn:ex:nobody>) } ?source ?predicate ?target . }
+}

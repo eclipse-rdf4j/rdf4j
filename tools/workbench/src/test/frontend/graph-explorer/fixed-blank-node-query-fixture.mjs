@@ -54,7 +54,7 @@ async function runFixture(raw, scope = "default", graph) {
     facets:generatedFacetQuery(new Map([["urn:p",new Set([other])],["http://www.w3.org/2000/01/rdf-schema#label",new Set([sparqlNodeId({type:"literal",value:"Blank resource","xml:lang":"en"})])]]),{scope}),
     facetStatements:statementsQuery([id],scope),
     facetExact:exactMatchQuery([id],"urn:p",{values:[other]},scope),
-    search:entitySearchQuery("Blank resource",[],scope),
+    search:entitySearchQuery("Blank resource",[],["en"],scope),
   };
 }
 

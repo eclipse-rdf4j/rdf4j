@@ -13,9 +13,10 @@
 import { blankNodeLabels } from "./blank-labels.ts";
 import { LIST_COMPLETION_ROW_LIMIT, listCompletionQuery, loadListClosure } from "./collection-completion.ts";
 import { mergeTriples, withLoadedTypes } from "./graph-operations.ts";
-import type { Graph, LabelInput } from "./graph-types.ts";
+import type { Graph, GraphNode, LabelInput } from "./graph-types.ts";
 import { bindingsToTriples, compactTerm } from "./graph-terms.ts";
 import type { LabelEvidence } from "./label-policy.ts";
+import { renderLabelFormat, rulesFor, type CompiledLabelRule } from "./label-rules.ts";
 
 /** Link counts above this show as "more than"; counting a hub costs at most this many index steps. */
 export const LINK_COUNT_CAP = 999;
@@ -36,6 +37,9 @@ import {
   RDFS_LABEL,
   looksLikeLabelProperty,
   labelQuery,
+  labelPartsQuery,
+  labelRuleQuery,
+  languageRank,
   vocabularyQuery,
   discoveryQuery,
   typesQuery,
@@ -135,6 +139,12 @@ export class RdfExplorer {
   readonly scope: GraphScope;
   private query: RdfQuery;
   private fence: boolean;
+  /** The label rules, in the order they are tried, and what they made of the nodes they were tried for. */
+  private rules: readonly CompiledLabelRule[];
+  private ruleLabels = new Map<string, string>();
+  /** The classes a node had when the rules were tried for it (as one string), and the array they were read from. */
+  private ruleTried = new Map<string, { types: GraphNode["types"]; signature: string }>();
+  private ruleFailures = new Map<string, string>();
   constructor(
     endpoint: string,
     languages: string[],
@@ -143,7 +153,9 @@ export class RdfExplorer {
     fence = false,
     cacheScope = "public",
     additionalProperties: readonly string[] = [],
+    rules: readonly CompiledLabelRule[] = [],
   ) {
+    this.rules = rules;
     this.endpoint = endpoint;
     this.languages = languages;
     const scheduler = new QueryScheduler(3);
@@ -449,6 +461,7 @@ export class RdfExplorer {
   }
   private chooseLabelFor(id: string, supplied?: string) {
     const label =
+      this.ruleLabels.get(id) ||
       this.cached(id)?.candidates[0]?.value ||
       (supplied && isHumanLabel(supplied, id) ? supplied : humanizeIri(id));
     this.rendered.set(id, label);
@@ -481,7 +494,7 @@ export class RdfExplorer {
       if (n.kind === "iri") iriLabels.set(n.id, this.label(n.id, nodeInputs.get(n.id) ?? undefined));
       else if (n.kind === "blank") {
         hasBlank = true;
-        if (this.cached(n.id)?.candidates.length) iriLabels.set(n.id, this.label(n.id));
+        if (this.ruleLabels.has(n.id) || this.cached(n.id)?.candidates.length) iriLabels.set(n.id, this.label(n.id));
       }
     }
     // Blank nodes are named from their neighbourhood, which needs the IRIs' labels first.
@@ -529,6 +542,122 @@ export class RdfExplorer {
     // the rejection contract when no batch succeeded; partial success applies.
     if (results.length && results.every(r => r.status === 'rejected')) throw (results[0] as PromiseRejectedResult).reason;
     if (version !== this.schemaVersion) await this.resolve(ids, signal);
+  }
+  /** Why a query rule could not be asked, by the rule's key (label-rules.ts): its SPARQL is the rule author's. */
+  ruleProblems(): ReadonlyMap<string, string> {
+    return this.ruleFailures;
+  }
+  /**
+   * Names the nodes that label rules apply to (label-rules.ts): reads the parts of the formats and asks the query
+   * rules, for the nodes no rule was tried for with the classes they have now, and keeps for each node the label of the
+   * first rule that yields one. A node none names keeps its usual label. Resolves to true when a label changed, for
+   * the caller to apply the labels again.
+   *
+   * A query rule that fails names nothing and says why in ruleProblems; it is not asked again for those nodes. A
+   * failure to read the parts leaves the nodes to be tried again.
+   */
+  async resolveRules(nodes: readonly Pick<GraphNode, "id" | "kind" | "types">[], signal?: AbortSignal): Promise<boolean> {
+    if (!this.rules.length || this.stopped) return false;
+    const pending: Array<{ id: string; rules: CompiledLabelRule[] }> = [];
+    for (const node of nodes) {
+      if (node.kind === "literal" || !isQueryableResource(node.id)) continue;
+      const tried = this.ruleTried.get(node.id);
+      if (tried && tried.types === node.types) continue;
+      const classes = (node.types ?? []).map((type) => type.id).sort();
+      const signature = classes.join("\n");
+      if (tried?.signature === signature) {
+        tried.types = node.types;
+        continue;
+      }
+      this.ruleTried.set(node.id, { types: node.types, signature });
+      pending.push({ id: node.id, rules: rulesFor(classes, this.rules) });
+    }
+    if (!pending.length) return false;
+    const again = () => pending.forEach((entry) => this.ruleTried.delete(entry.id));
+
+    const formatted = new Set<string>(), predicates = new Set<string>();
+    const asked = new Map<CompiledLabelRule, string[]>();
+    for (const entry of pending) {
+      for (const rule of entry.rules) {
+        if (rule.format) {
+          formatted.add(entry.id);
+          rule.predicates.forEach((predicate) => predicates.add(predicate));
+        } else if (rule.query) asked.set(rule, [...(asked.get(rule) ?? []), entry.id]);
+      }
+    }
+    const chunks = (ids: string[]) => Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) => ids.slice(index * 100, index * 100 + 100));
+    const parts = new Map<string, Map<string, SparqlTerm[]>>();
+    const answers = new Map<CompiledLabelRule, Map<string, SparqlTerm[]>>();
+    const collect = (into: Map<string, SparqlTerm[]>, key: string, term: SparqlTerm) => {
+      const terms = into.get(key);
+      if (terms) terms.push(term);
+      else into.set(key, [term]);
+    };
+    try {
+      await Promise.all([
+        ...chunks([...formatted]).map(async (chunk) => {
+          const reply = await this.query(labelPartsQuery(chunk, [...predicates], this.scope), signal);
+          for (const row of reply.results?.bindings ?? []) {
+            if (!isSparqlTerm(row.resource) || !isSparqlTerm(row.p) || !isSparqlTerm(row.o)) continue;
+            const id = sparqlNodeId(row.resource);
+            if (!parts.has(id)) parts.set(id, new Map());
+            collect(parts.get(id)!, row.p.value, row.o);
+          }
+        }),
+        ...[...asked].flatMap(([rule, ids]) => chunks(ids).map(async (chunk) => {
+          try {
+            const reply = await this.query(labelRuleQuery(chunk, rule.query!, rule.prefixes, this.scope), signal);
+            if (!answers.has(rule)) answers.set(rule, new Map());
+            for (const row of reply.results?.bindings ?? []) {
+              if (isSparqlTerm(row.resource) && isSparqlTerm(row.label)) collect(answers.get(rule)!, sparqlNodeId(row.resource), row.label);
+            }
+            this.ruleFailures.delete(rule.key);
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            this.ruleFailures.set(rule.key, error instanceof Error ? error.message : "The query failed.");
+          }
+        })),
+      ]);
+    } catch (error) {
+      again();
+      throw error;
+    }
+    if (this.stopped || signal?.aborted) {
+      again();
+      return false;
+    }
+
+    // One value among several: the user's language first, then the same one every time.
+    const best = (terms: SparqlTerm[] | undefined) => {
+      let chosen: { rank: number; text: string } | undefined;
+      for (const term of terms ?? []) {
+        const text = (term.type === "uri" ? this.label(term.value) : term.type === "literal" ? term.value : "").replace(/\s+/g, " ").trim();
+        if (!text) continue;
+        const rank = term.type === "literal" ? languageRank(term["xml:lang"] ?? "", this.languages) : Number.MAX_SAFE_INTEGER;
+        if (!chosen || rank < chosen.rank || (rank === chosen.rank && text < chosen.text)) chosen = { rank, text };
+      }
+      return chosen?.text;
+    };
+    let changed = false;
+    for (const entry of pending) {
+      let label: string | undefined;
+      for (const rule of entry.rules) {
+        label = rule.format
+          ? renderLabelFormat(rule.format, (predicate) => best(parts.get(entry.id)?.get(predicate)))
+          : best(answers.get(rule)?.get(entry.id));
+        if (label) break;
+      }
+      label = label?.slice(0, 512);
+      if (label === this.ruleLabels.get(entry.id)) continue;
+      if (label) this.ruleLabels.set(entry.id, label);
+      else this.ruleLabels.delete(entry.id);
+      changed = true;
+    }
+    if (changed) {
+      this.labelVersion += 1;
+      this.labelMemo.clear();
+    }
+    return changed;
   }
   async discoverVocabulary(properties: string[], signal?: AbortSignal) {
     let changed = false;
@@ -770,5 +899,7 @@ export class RdfExplorer {
     this.results.clear();
     this.liveLabels.clear();
     this.rendered.clear();
+    this.ruleLabels.clear();
+    this.ruleTried.clear();
   }
 }

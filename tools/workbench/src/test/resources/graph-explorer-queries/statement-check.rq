@@ -1,0 +1,3 @@
+SELECT DISTINCT ?source ?predicate ?target WHERE {
+ VALUES (?source ?predicate ?target) { (<urn:ex:dup> <urn:ex:dupOf> <urn:ex:dupTarget>) (<urn:ex:named> <http://www.w3.org/2000/01/rdf-schema#label> "Named resource"@en) (<urn:ex:named> <urn:ex:relation> <urn:ex:nobody>) } ?source ?predicate ?target .
+}

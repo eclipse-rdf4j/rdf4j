@@ -25,7 +25,7 @@ import { collectionCanvasId, collectionSelectionInView } from "./collection-sele
 import type { RangeDraft, PredicateOption, ContextMenu, ViewMode, LoadBatch, NamedGroup, GraphHistorySnapshot, LayoutIntent } from "./explorer-types.ts";
 import { INCREMENTAL_LAYOUT_DURATION, PROGRAMMATIC_NODE_MOTION_DURATION, DOUBLE_TAP_DELAY, DOUBLE_TAP_DISTANCE, TAP_MOVE_TOLERANCE, DOUBLE_TAP_ZOOM_SENSITIVITY, HISTORY_LIMIT, INTERACTIVE_TRANSFORM_COMMIT_DELAY, DEFAULT_QUERY, SHOW_VALUES_STORAGE_KEY, SHOW_LABELS_STORAGE_KEY, SHOW_COMMUNITIES_STORAGE_KEY, readDisplayPreferences, LABEL_WAIT_MS, MORE_BADGE_NODE_LIMIT, EDGE_HIT_PIXELS, QUEUED_QUERY_ROW_LIMIT, SHADOW_NODE_LIMIT, LARGE_GRAPH_NODES } from "./explorer-config.ts";
 import { ARROW_MARKER, TYPE_PALETTE } from "./graph-visuals.ts";
-import { compactTerm, setNamespaces, isSafeSparqlIri, predicateLabel, findBindingValue, bindingsToTriples, tripleEdgeId } from "./graph-terms.ts";
+import { compactTerm, knownPrefixes, namespaceOfPrefix, setNamespaces, isSafeSparqlIri, predicateLabel, findBindingValue, bindingsToTriples, tripleEdgeId } from "./graph-terms.ts";
 import { leafClusterForNode, directNeighborIds, seedIncrementalNodes, mergeTriples, mergeResourceNodes, cloneGraph, preserveSharedNodePositions, removeGraphNodes, groupsInGraph, shortestPathInGraph, commonNeighborIds, newEdgesOf } from "./graph-operations.ts";
 import { addToSelection, contextMenuScope, selectionKeys, selectionModifier, selectionToEdit, toggleInSelection } from "./graph-selection.ts";
 import { escapeStep } from "./graph-dismissal.ts";
@@ -39,17 +39,23 @@ import { restoredListStyle } from "./workspace.ts";
 import { UnreadableWorkspaceNotice } from "./workspace-notice.tsx";
 import { useUndoHistory } from "./use-undo-history.ts";
 import { restoredIds } from "./history-stack.ts";
-import { additionsKey, parseNTriplesTerm, returnAdditions, statementBinding, statementsQuery, takeAdditions, type GraphAddition } from "./graph-additions.ts";
+import { additionsKey, bindingsQuery, parseNTriplesTerm, returnAdditions, statementBinding, statementsQuery, takeAdditions, type GraphAddition } from "./graph-additions.ts";
+import { AddDialog, droppedText, type AddOutcome } from "./add-dialog.tsx";
+import { checkStatements, summarizeRest, toNQuads, type StatementCheck } from "./add-document.ts";
+import { describeAnswer, describeQuestion, type AddDecision, type AddQuestion } from "./add-document-choices.tsx";
+import type { AddInput } from "./add-input.ts";
+import { labelsPreview, resourcePreview, PREVIEW_RESOURCES, PREVIEW_STATEMENTS, type AddPreview } from "./add-preview.ts";
+import { readAdditions, rememberAddition, writeAdditions } from "./add-suggestions.ts";
 import { LargeGraphCanvas } from "./large-graph-canvas.tsx";
 import { FilterPanel } from "./filter-panel.tsx";
 import { NodeDetailsCard } from "./node-details-card.tsx";
 import { NodeMenu } from "./node-menu.tsx";
 import { LoadHistoryPanel, NavigatorPanel } from "./side-panels.tsx";
-import { StatusBar } from "./status-bar.tsx";
+import { StatusBar, type StatusAction } from "./status-bar.tsx";
+import { isLocal, localStatements, settledBatches, withoutBatches, withoutLocalStatements } from "./local-statements.ts";
 import { ExplorerToolbar } from "./explorer-toolbar.tsx";
 import { QueryDrawer } from "./query-drawer.tsx";
 import { exactSearchResource } from "./repository-search.ts";
-import { useRepositorySearchSize } from "./use-repository-search-size.ts";
 import { FindField } from "./find-field.tsx";
 import { EdgeView, NodeView, stableCurves, type NodeHandlers } from "./graph-canvas-view.tsx";
 import { useFacetFilters } from "./use-facet-filters.ts";
@@ -79,12 +85,16 @@ import { useStatementDetails } from "./use-statement-details.ts";
 import type { StatementCard } from "./statement-details.ts";
 import type { Binding, SparqlValue } from "./explorer-types.ts";
 import { LabelPreferences } from "./label-preferences.tsx";
+import { compileLabelRules } from "./label-rules.ts";
+import { LabelRules, type LabelRuleProblems } from "./label-rules-panel.tsx";
+import { profileIsOn } from "./label-profiles.ts";
+import { useLabelRules } from "./use-label-rules.ts";
 import { LabelGuidanceNotice } from "./label-guidance.tsx";
 import { labelGuidance, type LabelEvidence } from "./label-policy.ts";
 import { useLabelPolicy, useDismissedLabelGuidance } from "./use-label-policy.ts";
 import { Icon } from "./icons.tsx";
-import { entitySearchQuery, expandQuery, expansionSkipsAllLoaded, neighborsQuery, seedQuery, INITIAL_GRAPH_SCOPE, type GraphScope } from "./rdf-vocabulary.ts";
-import { explorePageUrl, fetchNamespaces, graphEndpoint, queryPageUrl, queryRepository as executeRepositoryQuery } from "./transport.ts";
+import { entitySearchQuery, expandQuery, expansionSkipsAllLoaded, labelMatchQuery, neighborsQuery, resourcePreviewQuery, seedQuery, INITIAL_GRAPH_SCOPE, type GraphScope } from "./rdf-vocabulary.ts";
+import { addEndpoint, explorePageUrl, fetchFallbackNamespaces, fetchNamespaces, graphEndpoint, queryPageUrl, queryRepository as executeRepositoryQuery, readRdfDocument, uploadRdf, type RdfDocument } from "./transport.ts";
 import {
   useCallback,
   useEffect,
@@ -94,6 +104,7 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
+  type DragEvent as ReactDragEvent,
 } from "react";
 import {
   createStarStressGraph,
@@ -143,9 +154,19 @@ export type GraphExplorerProps = {
   serverUser?: string;
   /** The Graph servlet's limits (page data): results stop at maxResultRows without saying so. */
   limits?: { maxResultRows?: number; maxQueryLength?: number };
+  /**
+   * Whether RDF may be added to the repository (page data, can-add): it is writable and the Workbench shows its Add RDF
+   * page. Only then does "Add to graph" offer to upload pasted RDF that the repository does not have.
+   */
+  canUpload?: boolean;
+  /** Whether the repository can be written to (page data, writeable); unknown where the page does not say. */
+  repositoryWritable?: boolean;
 };
 
 const EMPTY_LABEL_EVIDENCE: LabelEvidence = { properties: [], languages: [], complete: false };
+
+/** What adding says when the graph has all of it already. */
+const ALREADY_IN_GRAPH = "Already in the graph.";
 const EMPTY_GRAPH: Graph = { nodes: [], edges: [], revision: 0 };
 const LIST_STYLE_STORAGE_KEY = "graph-field-list-style-v1";
 /** How lists are drawn, as last chosen in this browser. */
@@ -193,7 +214,7 @@ function browserStorage() {
   }
 }
 
-export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serverUser = "", limits }: GraphExplorerProps) {
+export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serverUser = "", limits, canUpload = false, repositoryWritable }: GraphExplorerProps) {
   const workspaceScope = repositoryScope(basePath, repositoryId, serverIdentity, serverUser);
   // This browser session's graph from before graphs were kept per user, brought along once.
   const sessionWorkspaceScope = sessionRepositoryScope(basePath, repositoryId, serverIdentity);
@@ -201,19 +222,62 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const [foreground] = useState(foregroundTracker);
   // The repository's namespaces shorten IRIs everywhere; until they arrive (or if they cannot be fetched) the built-in
   // prefixes apply. The counter re-renders what already shows a compact term.
-  const [, setNamespacesLoaded] = useState(0);
+  const [namespacesLoaded, setNamespacesLoaded] = useState(0);
+  // Settled once the repository's namespaces have arrived or failed to: a name typed before that is not read yet.
+  const repositoryPrefixes = useMemo(() => {
+    let settle!: () => void;
+    return { ready: new Promise<void>((resolve) => (settle = resolve)), settle };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [basePath, repositoryId]);
   useEffect(() => {
     const controller = new AbortController();
     void fetchNamespaces(basePath, repositoryId, controller.signal).then((namespaces) => {
       if (controller.signal.aborted || !namespaces.length) return;
       setNamespaces(namespaces);
       setNamespacesLoaded((count) => count + 1);
+    }).catch(() => undefined).finally(() => {
+      if (!controller.signal.aborted) repositoryPrefixes.settle();
     });
     return () => {
       controller.abort();
       setNamespaces([]);
     };
-  }, [basePath, repositoryId]);
+  }, [basePath, repositoryId, repositoryPrefixes]);
+  // What a prefix stands for when the user types it (Add to graph): the repository's namespace, the built-in one the
+  // graph shortens with, or the deployment's fallback list, which the query editor falls back on too.
+  const fallbackNamespacesRef = useRef<Record<string, string>>({});
+  const fallbackPrefixes = useMemo(() => {
+    let settle!: () => void;
+    return { ready: new Promise<void>((resolve) => (settle = resolve)), settle };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [basePath]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchFallbackNamespaces(basePath, controller.signal).then((namespaces) => {
+      if (controller.signal.aborted) return;
+      fallbackNamespacesRef.current = namespaces;
+      setNamespacesLoaded((count) => count + 1);
+    }).catch(() => undefined).finally(() => {
+      if (!controller.signal.aborted) fallbackPrefixes.settle();
+    });
+    return () => controller.abort();
+  }, [basePath, fallbackPrefixes]);
+  /**
+   * Settled once every prefix the page will know is known. "Add to graph" waits for it before it reads what was typed:
+   * "ex:ada" added before the repository has said what ex: stands for would be looked up as a label.
+   */
+  const prefixesReady = useMemo(
+    () => Promise.all([repositoryPrefixes.ready, fallbackPrefixes.ready]).then(() => undefined),
+    [repositoryPrefixes, fallbackPrefixes],
+  );
+  const resolvePrefix = useCallback(
+    (prefix: string) =>
+      namespaceOfPrefix(prefix) ??
+      (Object.hasOwn(fallbackNamespacesRef.current, prefix) ? fallbackNamespacesRef.current[prefix] : undefined),
+    // A new function once namespaces arrive, so what is typed already is read again with them.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [namespacesLoaded],
+  );
   const queryRepository = useCallback((endpoint: string, query: string, signal?: AbortSignal) =>
     foreground.track(executeRepositoryQuery(endpoint, query, signal, serverIdentity)), [foreground, serverIdentity]);
   const backgroundQuery = useCallback((endpoint: string, query: string, signal?: AbortSignal) =>
@@ -254,7 +318,15 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const [labelPreferencesRequest, setLabelPreferencesRequest] = useState(0);
   const [graphScope, setGraphScope] = useState<GraphScope>(INITIAL_GRAPH_SCOPE);
   const [metadataEpoch, setMetadataEpoch] = useState(0);
-  const [status, setStatus] = useState("");
+  const [status, setStatusState] = useState("");
+  // The latest status, also for code that reports what an action it awaited said (Add to graph's dialog).
+  const statusRef = useRef("");
+  const setStatus = useCallback((next: string | ((current: string) => string)) => {
+    statusRef.current = typeof next === "function" ? next(statusRef.current) : next;
+    setStatusState(statusRef.current);
+  }, []);
+  // Something to do about what the status says, offered beside it until the status says something else.
+  const [statusAction, setStatusAction] = useState<(StatusAction & { status: string }) | null>(null);
   const [isQuerying, setIsQuerying] = useState(false);
   const [blockedContinuations, setBlockedContinuations] = useState<ReadonlyMap<string, { edges: GraphEdge[]; scope: string }>>(() => new Map());
   useEffect(() => {
@@ -541,6 +613,16 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   showValuesRef.current = showValues;
   namedGroupsRef.current = namedGroups;
   provenanceBatchesRef.current = provenanceBatches;
+  // The statements that are on the graph without being in the repository, and the nodes only they hold: drawn dashed.
+  // They change with the statements, not with where the nodes stand.
+  const local = useMemo(
+    () => localStatements({ edges: graph.edges, statementLinks: graph.statementLinks }, provenanceBatches),
+    [graph.edges, graph.statementLinks, provenanceBatches],
+  );
+  const localRef = useRef(local);
+  localRef.current = local;
+  /** Takes such statements out again (removeLocalStatements, below), for code that was made before it. */
+  const removeLocalStatementsRef = useRef<(statementIds: ReadonlySet<string>) => void>(() => {});
   manualSelectedNodeIdsRef.current = manualSelectedNodeIds;
   facetValuesRef.current = selectedFacetValues;
   facetModesRef.current = facetModes;
@@ -853,6 +935,65 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     dismissContextMenu();
   }, [closePopoverMenus, dismissContextMenu]);
 
+  // The dialog is mounted while it is open. A paste or a dropped file opens it with that text; what was typed outlives
+  // closing it, until it has been added.
+  const [addRequest, setAddRequest] = useState<{ id: number; text: string } | null>(null);
+  const addDraftRef = useRef("");
+  const addRequestsRef = useRef(0);
+  const openAdd = useCallback((text?: string) => {
+    finishTransientAction();
+    if (text !== undefined) addDraftRef.current = text;
+    setAddRequest((current) =>
+      current && text === undefined ? current : { id: ++addRequestsRef.current, text: addDraftRef.current });
+  }, [finishTransientAction]);
+  const closeAdd = useCallback(() => setAddRequest(null), []);
+  const draftAdd = useCallback((text: string) => {
+    addDraftRef.current = text;
+  }, []);
+  const compactForAdd = useCallback((iri: string) => compactTerm(iri, 60), []);
+  // What the dialog completes a name from: the prefixes that are defined, and what was added to this graph before.
+  const addPrefixes = useMemo(
+    () => [...new Set([...knownPrefixes(), ...Object.keys(fallbackNamespacesRef.current)])],
+    // The same moments resolvePrefix changes at.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [namespacesLoaded],
+  );
+  const [addHistory, setAddHistory] = useState(() => readAdditions(browserStorage(), workspaceScope));
+  useEffect(() => setAddHistory(readAdditions(browserStorage(), workspaceScope)), [workspaceScope]);
+  const rememberAdd = useCallback((text: string) => {
+    setAddHistory((list) => {
+      const next = rememberAddition(list, text);
+      if (next !== list) writeAdditions(browserStorage(), workspaceScope, next);
+      return next;
+    });
+  }, [workspaceScope]);
+  // Whether the dialog stays open after adding: chosen in the dialog, kept while the page is open.
+  const [keepAddOpen, setKeepAddOpen] = useState(false);
+  // Pasting anywhere but into a text field adds what was pasted: the dialog opens with it and says what it is.
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest("dialog[open], input, textarea, select, [contenteditable]")) return;
+      const text = event.clipboardData?.getData("text/plain") ?? "";
+      if (!text.trim()) return;
+      event.preventDefault();
+      openAdd(text);
+    };
+    document.addEventListener("paste", onPaste);
+    return () => document.removeEventListener("paste", onPaste);
+  }, [openAdd]);
+  // A file or text dropped on the explorer is added the same way.
+  const dropOnExplorer = useCallback((event: ReactDragEvent<HTMLElement>) => {
+    if (event.target instanceof Element && event.target.closest("dialog[open]")) return;
+    event.preventDefault();
+    void droppedText(event.dataTransfer).then(
+      (dropped) => {
+        if (dropped) openAdd(dropped);
+      },
+      (error) => setStatus(error instanceof Error ? error.message : "The file could not be read."),
+    );
+  }, [openAdd, setStatus]);
+
   const invalidateAsyncRequests = useCallback(() => {
     requestedLayoutRef.current = null;
     graphRequestAbortRef.current?.controller.abort();
@@ -1159,11 +1300,19 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   restoreNamedSnapshotRef.current = workspaceLibrary.restoreActive;
 
   const endpoint = useMemo(() => graphEndpoint(basePath, repositoryId), [basePath, repositoryId]);
-  const repositorySearchSize = useRepositorySearchSize(basePath, repositoryId, serverIdentity, endpoint);
+  // Label rules (label-rules.ts): the user's, then the deployment's profiles that are on for this repository. They are
+  // read with the page's prefixes; the explorer takes them only when what they say changes, not whenever namespaces arrive.
+  const labelRules = useLabelRules(basePath, repositoryId, workspaceScope);
+  const compiledLabelRules = useMemo(
+    () => compileLabelRules(labelRules.active.map((entry) => entry.rule), resolvePrefix, addPrefixes),
+    [labelRules.active, resolvePrefix, addPrefixes]);
+  const labelRuleSignature = JSON.stringify(compiledLabelRules.rules);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const explorerLabelRules = useMemo(() => compiledLabelRules.rules, [labelRuleSignature]);
   const explorer = useMemo(() => {
     void metadataEpoch;
-    return new RdfExplorer(endpoint,languages,(queryToRun,signal)=>queryRepository(endpoint,queryToRun,signal),graphScope,true,workspaceScope,labelProperties);
-  }, [endpoint,languages,graphScope,workspaceScope,labelProperties,metadataEpoch]);
+    return new RdfExplorer(endpoint,languages,(queryToRun,signal)=>queryRepository(endpoint,queryToRun,signal),graphScope,true,workspaceScope,labelProperties,explorerLabelRules);
+  }, [endpoint,languages,graphScope,workspaceScope,labelProperties,metadataEpoch,explorerLabelRules]);
   // The explorer's label predicates, a new list when it learns one: the canvas asks again for the labels checked without
   // it (the label effect), and the Filters panel asks for its values' labels with them and leaves them out as filters.
   const subscribeLabelProperties = useCallback((listener: () => void) => explorer.subscribeLabelProperties(listener), [explorer]);
@@ -1193,6 +1342,54 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const [selectNodeMetadata] = useState(() => createNodeMetadataSelector());
   const metadataNodes = useMemo(() => selectNodeMetadata(graph.nodes), [graph.nodes, selectNodeMetadata]);
   const metadataNodeById = useMemo(() => new Map(metadataNodes.map(node => [node.id, node])), [metadataNodes]);
+  // Label rules name the nodes they apply to as their classes become known. A lookup is not dropped when the graph
+  // changes meanwhile (the explorer asks about each node once): its labels are applied when it returns.
+  const ruleExplorerRef = useRef(explorer);
+  ruleExplorerRef.current = explorer;
+  const [labelRuleFailures, setLabelRuleFailures] = useState<ReadonlyMap<string, string>>(() => new Map());
+  // A lookup the repository did not answer is made again shortly, a few times, without waiting for the graph to change.
+  const [labelRuleRetry, setLabelRuleRetry] = useState(0);
+  const labelRuleRetryRef = useRef({ attempts: 0, timer: 0 });
+  useEffect(() => () => {
+    window.clearTimeout(labelRuleRetryRef.current.timer);
+    labelRuleRetryRef.current = { attempts: 0, timer: 0 };
+  }, [explorer]);
+  useEffect(() => {
+    void labelRuleRetry;
+    if (!explorerLabelRules.length) return;
+    const settle = (changed: boolean) => {
+      if (ruleExplorerRef.current !== explorer) return;
+      if (changed) setGraph((value) => explorer.apply(value));
+      const failures = explorer.ruleProblems();
+      setLabelRuleFailures((current) => current.size === failures.size && [...failures].every(([key, message]) => current.get(key) === message)
+        ? current : new Map(failures));
+    };
+    void explorer.resolveRules(metadataNodes).then((changed) => {
+      labelRuleRetryRef.current.attempts = 0;
+      settle(changed);
+    }, () => {
+      settle(false);
+      const retry = labelRuleRetryRef.current;
+      if (ruleExplorerRef.current !== explorer || retry.attempts >= 4) return;
+      retry.attempts += 1;
+      window.clearTimeout(retry.timer);
+      retry.timer = window.setTimeout(() => setLabelRuleRetry((tick) => tick + 1), 2000 * retry.attempts);
+    });
+  }, [explorer, explorerLabelRules, metadataNodes, labelRuleRetry]);
+  // Why rules are not used, by where they come from: a format that cannot be read, a query the repository refuses.
+  const labelRuleProblems = useMemo<LabelRuleProblems>(() => {
+    const user = new Map<number, string>(), profiles = new Map<string, string>();
+    const note = (index: number, message: string) => {
+      const source = labelRules.active[index]?.source;
+      if (source?.kind === "user") user.set(source.index, message);
+      else if (source && !profiles.has(source.id)) profiles.set(source.id, message);
+    };
+    compiledLabelRules.problems.forEach((problem) => note(problem.index, problem.message));
+    for (const [key, message] of labelRuleFailures) {
+      try { note((JSON.parse(key) as [number])[0], message); } catch {}
+    }
+    return { user, profiles };
+  }, [compiledLabelRules, labelRuleFailures, labelRules.active]);
   const discoverableIriCount = useMemo(
     () =>
       metadataNodes.filter(
@@ -2315,6 +2512,11 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         else window.requestAnimationFrame(() => findInputRef.current?.focus());
         return;
       }
+      if ((event.key === "a" || event.key === "A") && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        openAdd();
+        return;
+      }
       if ((event.key === "Delete" || event.key === "Backspace") && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
         if (hideFromKeyboardRef.current()) event.preventDefault();
         return;
@@ -2337,7 +2539,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [redo, selectAllDrawnNodes, undo, viewMode]);
+  }, [openAdd, redo, selectAllDrawnNodes, undo, viewMode]);
 
   useEffect(() => {
     setPathHighlight(null);
@@ -2495,7 +2697,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     const colorContext = document.createElement("canvas").getContext("2d");
 
     const render = () => {
-      const vertices = cachedVertices(withCollapsedClassLinks(drawnGraphRef.current).graph, edgeCurvesRef.current);
+      const vertices = cachedVertices(withCollapsedClassLinks(drawnGraphRef.current).graph, edgeCurvesRef.current, localRef.current);
       const bounds = canvas.getBoundingClientRect();
       const renderWidth = bounds.width > 0 ? bounds.width : GRAPH_WIDTH;
       const renderHeight = bounds.height > 0 ? bounds.height : GRAPH_HEIGHT;
@@ -2675,7 +2877,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         );
         const currentGraph = graphRef.current;
         const merged = explorer.apply(
-          mergeStatementLinks(mergeTriples(currentGraph, triples, replace, batch.id), links, batch.id),
+          mergeStatementLinks(mergeTriples(currentGraph, triples, replace, batch.id, localRef.current.batches), links, batch.id),
         );
         if (replace || !currentGraph.nodes.length) {
           layoutIntentRef.current = {
@@ -2707,16 +2909,19 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     [dismissContextMenu, endpoint, explorer, invalidateAsyncRequests, limits, makeHistorySnapshot, placeOnlyNewNodes, pushHistory, query, withLabels],
   );
 
-  const searchForSeed = useCallback(async (term: string) => {
-    if (!term) return;
+  const searchForSeed = useCallback(
+    /** Resolves as `execute` does; `onResult` hears what the search changed. */
+    async (term: string, onResult?: (before: Graph, after: Graph) => void) => {
+    if (!term) return true;
     const searchRequestId = entitySearchRef.current + 1;
     entitySearchRef.current = searchRequestId;
-    // An absolute IRI (with "//" or a urn:) loads that resource; anything else, "foaf:Person" included, searches labels.
+    // An absolute IRI (with "//" or a urn:) loads that resource; anything else, "foaf:Person" included, is looked up
+    // as a label: the resources that have exactly this label (entitySearchQuery).
     const resource = exactSearchResource(term);
     const looksLikeResource = resource !== undefined;
-    const nextQuery = looksLikeResource ? seedQuery([resource!],graphScope) : entitySearchQuery(term,[...explorer.properties],graphScope);
+    const nextQuery = looksLikeResource ? seedQuery([resource!],graphScope) : entitySearchQuery(term,[...explorer.properties],explorer.languages,graphScope);
     setQuery(nextQuery);
-    await execute(nextQuery, !graphRef.current.nodes.length);
+    return await execute(nextQuery, !graphRef.current.nodes.length, undefined, undefined, onResult);
   }, [execute, explorer, graphScope]);
 
   const openContextMenu = useCallback(
@@ -2995,7 +3200,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
             currentGraph.nodes.map((node) => node.id),
           );
           // The relation's own links are counted and decide about Values; the lists loaded whole with them do neither.
-          const outcome = mergeRelationExpansion(currentGraph, bindings, lists.bindings, batch.id, showValuesRef.current);
+          const outcome = mergeRelationExpansion(currentGraph, bindings, lists.bindings, batch.id, showValuesRef.current,
+            localRef.current.batches);
           const merged = seedIncrementalNodes(outcome.merged, previousNodeIds, currentMenu.nodeIds);
           added = outcome.added;
           if (outcome.changed) {
@@ -3115,7 +3321,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           expandQuery(expandable, perNodeLimit, graphScope, true, loaded, offset),
           triples.length,
         );
-        const merged = mergeStatementLinks(mergeTriples(currentGraph, triples, false, batch.id), statementLinksOf(bindings), batch.id);
+        const merged = mergeStatementLinks(mergeTriples(currentGraph, triples, false, batch.id, localRef.current.batches),
+          statementLinksOf(bindings), batch.id);
         const addedEdges =
           merged.edges.length - currentGraph.edges.length +
           (merged.statementLinks?.length ?? 0) - (currentGraph.statementLinks?.length ?? 0);
@@ -3152,11 +3359,21 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
 
   /** Adds resources with their neighbourhood (as Expand would) and statements as they are. */
   const addToGraph = useCallback(
-    /** Resolves to false when something the user started meanwhile superseded the addition. */
-    async (resourceIds: string[], statements: Binding[], statementsQueryText: string): Promise<boolean> => {
+    /**
+     * Resolves to false when something the user started meanwhile superseded the addition; otherwise to what it did:
+     * `ok` when what was asked for is in the graph now, and the status it reported.
+     * `notInRepository` are statements of pasted RDF that the repository was found not to have: they are marked so.
+     */
+    async (resourceIds: string[], statements: Binding[], statementsQueryText: string,
+      batchLabel = "Added from the Workbench", notInRepository = false,
+    ): Promise<false | { ok: boolean; message: string }> => {
+      const report = (ok: boolean, message: string) => {
+        setStatus(message);
+        return { ok, message };
+      };
       const drawnIds = new Set(graphRef.current.nodes.map((node) => node.id));
       if (resourceIds.length && !statements.length && resourceIds.every((id) => drawnIds.has(id))) {
-        return await expandNodes(resourceIds, resourceIds[0]);
+        return (await expandNodes(resourceIds, resourceIds[0])) ? { ok: true, message: statusRef.current } : false;
       } else if (resourceIds.length || statements.length) {
         invalidateAsyncRequests();
         const runId = queryRunRef.current;
@@ -3168,38 +3385,53 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           const perNodeLimit = resourceIds.length === 1 ? 80 : 12;
           const bindings = resourceIds.length ? await explorer.expand(resourceIds, perNodeLimit) : [];
           if (queryRunRef.current !== runId) return false;
-          const lists = await explorer.wholeLists(graphRef.current, [...statements, ...bindings], resourceIds);
+          // The rest of a list is asked of the repository, which has nothing to say about statements it does not have.
+          const lists = notInRepository ? { bindings: [], truncated: false }
+            : await explorer.wholeLists(graphRef.current, [...statements, ...bindings], resourceIds);
           if (queryRunRef.current !== runId) return false;
           const triples = bindingsToTriples([...statements, ...bindings, ...lists.bindings]);
           const links = statementLinksOf([...bindings, ...lists.bindings]);
           if (!triples.length && !links.length) {
-            setStatus(resourceIds.length === 1 ? `${subject} has no statements in this repository.` : "Nothing to add: the repository has no statements about these resources.");
-            return true;
+            return report(false, statements.length ? "Nothing to add: the graph cannot draw these statements."
+              : resourceIds.length === 1 ? `${subject} has no statements in this repository.`
+                : "Nothing to add: the repository has no statements about these resources.");
           }
           await withLabels(triples.flatMap((triple) => [triple.source, triple.predicate, triple.target]));
           if (queryRunRef.current !== runId) return false;
           const currentGraph = graphRef.current;
           const batch = createBatch(
-            "Added from the Workbench",
+            batchLabel,
             endpoint,
             resourceIds.length
               ? expandQuery(resourceIds, perNodeLimit, graphScope, true)
               : statementsQueryText,
             triples.length,
+            null,
+            notInRepository,
           );
+          // What the repository has takes over the statements that were shown without being in it.
           const merged = explorer.apply(
-            mergeStatementLinks(mergeTriples(currentGraph, triples, false, batch.id), links, batch.id),
+            mergeStatementLinks(
+              mergeTriples(currentGraph, triples, false, batch.id, notInRepository ? undefined : localRef.current.batches),
+              links, batch.id),
           );
           const addedEdges =
             merged.edges.length - currentGraph.edges.length +
             (merged.statementLinks?.length ?? 0) - (currentGraph.statementLinks?.length ?? 0);
           if (!addedEdges) {
-            setStatus("Already in the graph.");
             if (resourceIds.length === 1) setFocusedNodeId(resourceIds[0]);
-            return true;
+            // Nothing new to draw, but statements that were marked as not in the repository are in it now.
+            const adopted = currentGraph.edges.filter((edge, index) => merged.edges[index].batchId !== edge.batchId).length;
+            if (adopted) {
+              pushHistory();
+              setProvenanceBatches((current) => settledBatches([...current, { ...batch, tripleCount: adopted }], merged));
+              skipLayoutRevisionRef.current = merged.revision;
+              setGraph(merged);
+            }
+            return report(true, ALREADY_IN_GRAPH);
           }
           pushHistory();
-          setProvenanceBatches((current) => [...current, batch]);
+          setProvenanceBatches((current) => settledBatches([...current, batch], merged));
           const previousNodeIds = new Set(currentGraph.nodes.map((node) => node.id));
           const newEdges = newEdgesOf(currentGraph, merged);
           const anchorId = newEdges
@@ -3224,17 +3456,242 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           }
           setGraph(next);
           if (resourceIds.length === 1) setFocusedNodeId(resourceIds[0]);
-          setStatus(`Added ${addedEdges.toLocaleString()} ${addedEdges === 1 ? "statement" : "statements"}.` + listCompletionNote(lists));
+          // Of several resources, the ones the repository says nothing about are named.
+          const loadedIds = new Set(merged.nodes.map((node) => node.id));
+          const unknown = resourceIds.filter((id) => !loadedIds.has(id));
+          const unknownNote = unknown.length
+            ? ` ${unknown.length.toLocaleString()} of the ${resourceIds.length.toLocaleString()} resources ${unknown.length === 1 ? "has" : "have"} no statements in this repository: ${unknown.slice(0, 3).map((id) => compactTerm(id, 60)).join(", ")}${unknown.length > 3 ? "…" : ""}.`
+            : "";
+          return report(true, `Added ${addedEdges.toLocaleString()} ${addedEdges === 1 ? "statement" : "statements"}.` + listCompletionNote(lists) + unknownNote);
         } catch (error) {
           if (queryRunRef.current !== runId) return false;
-          setStatus(error instanceof Error ? `Adding failed: ${error.message}` : "Adding failed.");
+          return report(false, error instanceof Error ? `Adding failed: ${error.message}` : "Adding failed.");
         } finally {
           if (queryRunRef.current === runId) setIsQuerying(false);
         }
       }
-      return true;
+      return { ok: true, message: "" };
     },
-    [dismissContextMenu, endpoint, expandNodes, explorer, graphScope, invalidateAsyncRequests, placeOnlyNewNodes, pushHistory, withLabels],
+    [dismissContextMenu, endpoint, expandNodes, explorer, graphScope, invalidateAsyncRequests, placeOnlyNewNodes, pushHistory, setStatus, withLabels],
+  );
+
+  /**
+   * The RDF "Add to graph" last read, which of its statements the repository has, and what became of those: kept
+   * between the question the dialog asks about it and the user's answer, so that the answer does not read and ask again.
+   */
+  const readDocumentRef = useRef<{
+    text: string; document: RdfDocument; check: StatementCheck | null; added?: AddQuestion["added"];
+    /** How many of the statements the repository has were new to the graph when they were added. */
+    drawn?: number;
+  } | null>(null);
+
+  /**
+   * "Add to graph" on this page (add-dialog.tsx): adds what the user typed or pasted, whatever it is. Resources come
+   * with their links, a query with the statements it returns, a document with the statements it states (read by the
+   * Workbench in whichever RDF syntax it is), and words with the resources that have exactly them as a label.
+   *
+   * Of a document, the statements the repository has are added (add-document.ts says which). Where it does not have
+   * them all the outcome is a question about the rest, and the user's `decision` comes back with the same input: leave
+   * them out, show them on the graph, or upload them to the repository and show them.
+   */
+  const addFromInput = useCallback(
+    async (input: AddInput, decision?: AddDecision): Promise<AddOutcome> => {
+      const outcomeOf = (result: false | { ok: boolean; message: string }): AddOutcome =>
+        result === false
+          ? { ok: false, message: "Something else started before this was added. Add it again." }
+          : result.ok ? { ok: true, message: result.message } : { ok: false, message: result.message };
+      if (input.kind === "resources") {
+        const ids = input.terms.map(sparqlNodeId).filter(isQueryableResource);
+        if (!ids.length) return { ok: false, message: "Nothing here names a resource." };
+        return outcomeOf(await addToGraph(ids, [], "", "Added to the graph"));
+      }
+      if (input.kind === "document") {
+        // Statements by what they say (tripleEdgeId), and how many of some the graph does not hold yet.
+        const statementIdsOf = (list: Binding[]) =>
+          new Set(bindingsToTriples(list).map((triple) => tripleEdgeId(triple.source, triple.predicate, triple.target)));
+        const newToGraph = (ids: ReadonlySet<string>) => {
+          const held = new Set(graphRef.current.edges.map((edge) => tripleEdgeId(edge.source, edge.predicate, edge.target)));
+          return [...ids].filter((id) => !held.has(id)).length;
+        };
+        let read = decision && readDocumentRef.current?.text === input.text ? readDocumentRef.current : null;
+        if (!read) {
+          setStatus("Reading the text as RDF…");
+          try {
+            read = { text: input.text, document: await readRdfDocument(endpoint, input.text, undefined, serverIdentity), check: null };
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "The text could not be read as RDF.";
+            setStatus("The text could not be read as RDF.");
+            return { ok: false, message };
+          }
+        }
+        const { document } = read;
+        const rows = document.bindings as Binding[];
+        const cut = document.truncated ? ` Only its first ${rows.length.toLocaleString()} statements were read.` : "";
+        if (!decision) {
+          // Which of the statements does the repository have? Each is looked up whole; nothing is filtered.
+          setStatus("Asking the repository which of the statements it has…");
+          let reason: string | undefined;
+          try {
+            read.check = await checkStatements(rows, async (query, signal) =>
+              (await backgroundQuery(endpoint, query, signal)).results.bindings as Binding[], graphScope);
+          } catch (error) {
+            read.check = null;
+            reason = error instanceof Error ? error.message : "the lookup failed.";
+          }
+          readDocumentRef.current = read;
+          if (!read.check || read.check.missing.length) {
+            // What the repository has is added at once; the question is about the rest.
+            const known = read.check?.known ?? [];
+            read.added = undefined;
+            read.drawn = 0;
+            if (known.length) {
+              const drawn = newToGraph(statementIdsOf(known));
+              const result = await addToGraph([], known,
+                (known.length <= 200 ? bindingsQuery(known) : "") ||
+                  `# ${known.length.toLocaleString()} statements read from ${document.format} that was pasted into Add to graph.`,
+                `Added ${document.format}`);
+              if (result === false) return outcomeOf(false);
+              read.added = !result.ok ? { failed: result.message } : result.message === ALREADY_IN_GRAPH ? "already" : "added";
+              if (result.ok) read.drawn = drawn;
+            }
+            const rest = read.check ? read.check.missing : rows;
+            // How many nodes the rest would add to the graph as it is with what was just added (the graph itself may
+            // not have been rendered with it yet).
+            const withKnown = mergeTriples(graphRef.current, bindingsToTriples(known));
+            const question: AddQuestion = {
+              total: read.check?.total ?? rows.length,
+              known: read.check ? read.check.known.length : null,
+              blank: read.check?.blank ?? 0,
+              reason,
+              added: read.added,
+              rest: summarizeRest(rest, compactForAdd),
+              nodes: mergeTriples(withKnown, bindingsToTriples(rest)).nodes.length - withKnown.nodes.length,
+              ...(document.truncated ? { cut: rows.length } : {}),
+              // A text that was cut would upload a part while it looks like all of it: the Add RDF page takes it whole.
+              upload: canUpload
+                ? document.truncated
+                  ? { repository: repositoryId, unavailable: "too long to upload here", addPage: addEndpoint(basePath, repositoryId) }
+                  : { repository: repositoryId }
+                : repositoryWritable === false ? { repository: repositoryId, unavailable: `${repositoryId} is read-only` } : null,
+            };
+            const message = describeQuestion(question);
+            setStatus(message);
+            return { ok: false, message, question };
+          }
+        }
+        // Load history shows the statements as a query that answers them again, unless that would be a long one.
+        const add = (list: Binding[], notInRepository = false) => addToGraph([], list,
+          (list.length <= 200 ? bindingsQuery(list) : "") ||
+            `# ${list.length.toLocaleString()} statements read from ${document.format} that was pasted into Add to graph.`,
+          `Added ${document.format}`, notInRepository);
+        // What an answer is about: the statements the repository lacks, or all where it could not be asked. The ones it
+        // has are in the graph already.
+        const known = decision ? read.check?.known ?? [] : [];
+        const rest = !decision ? rows : read.check ? read.check.missing : rows;
+        // What the line under the graph says of an answer: counted in statements of the text, as the question was.
+        const answered = (fresh: number) => describeAnswer({
+          decision: decision ?? "show", known: known.length, rest: rest.length, fresh, checked: read.check !== null,
+          repository: repositoryId,
+        });
+        if (decision === "leave") {
+          readDocumentRef.current = null;
+          const message = answered(read.drawn ?? 0);
+          setStatus(message);
+          return { ok: true, message };
+        }
+        if (decision === "upload") {
+          if (!canUpload || document.truncated) return { ok: false, message: "This text cannot be uploaded from here." };
+          setStatus(`Uploading to ${repositoryId}…`);
+          try {
+            // The text as it was read: what the repository has already is not written twice.
+            await uploadRdf(addEndpoint(basePath, repositoryId), toNQuads(rows), undefined, serverIdentity);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "The upload failed.";
+            setStatus(message);
+            return { ok: false, message };
+          }
+        }
+        // What was uploaded stays uploaded, whatever becomes of drawing it.
+        const uploaded = decision === "upload"
+          ? `Uploaded ${rest.length.toLocaleString()} ${rest.length === 1 ? "statement" : "statements"} to ${repositoryId}. ` : "";
+        const failure = (result: false | { message: string }) =>
+          result ? { ok: false, message: uploaded + result.message } : outcomeOf(result);
+        // The statements the repository has could not be drawn when they were added: an answer that shows tries again.
+        if (typeof read.added === "object" && known.length) {
+          const drawn = newToGraph(statementIdsOf(known));
+          const again = await add(known);
+          if (!again || !again.ok) return failure(again);
+          read.added = again.message === ALREADY_IN_GRAPH ? "already" : "added";
+          read.drawn = drawn;
+        }
+        // Shown without being uploaded, the statements the repository was found not to have are marked as such.
+        const marked = decision === "show" && read.check !== null;
+        const restIds = statementIdsOf(rest);
+        const fresh = (read.drawn ?? 0) + newToGraph(restIds);
+        const result = await add(rest, marked);
+        if (result && result.ok) {
+          readDocumentRef.current = null;
+          const message = `${decision ? answered(fresh) : result.message} Read as ${document.format}.${cut}`;
+          setStatus(message);
+          // They can be taken out again from the line that says so, where a mark shows how they are drawn: all of
+          // them, also the ones an earlier answer had shown already.
+          if (marked) {
+            setStatusAction({ status: message, label: rest.length === 1 ? "Remove it" : "Remove them", mark: "local",
+              run: () => removeLocalStatementsRef.current(restIds) });
+          }
+          return { ok: true, message };
+        }
+        return failure(result);
+      }
+      if (input.kind === "query" || input.kind === "search") {
+        // Unheard: the query failed. Heard with the graph it started from: it answered nothing.
+        let changed: boolean | null = null;
+        const onResult = (before: Graph, after: Graph) => {
+          changed = after !== before;
+        };
+        const finished = input.kind === "query"
+          ? await execute(input.query, false, endpoint, QUEUED_QUERY_ROW_LIMIT, onResult)
+          : await searchForSeed(input.term, onResult);
+        if (!finished) return outcomeOf(false);
+        if (changed) return { ok: true, message: statusRef.current };
+        if (changed === false && input.kind === "search") setStatus(`No resource in this repository has the label “${input.term}”. Labels are matched exactly, capitals included.`);
+        return { ok: false, message: statusRef.current };
+      }
+      return { ok: false, message: input.kind === "unsupported" ? input.reason : "There is nothing to add." };
+    },
+    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, graphScope, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus],
+  );
+
+
+  /**
+   * What the repository has for the one resource or label in "Add to graph", asked while it is typed: the first
+   * statements about the resource, or the resources with exactly the label. Each is an index lookup of a few rows
+   * (resourcePreviewQuery, labelMatchQuery), run beside the explorer's own queries.
+   */
+  const previewAdd = useCallback(
+    async (input: AddInput, signal: AbortSignal): Promise<AddPreview | null> => {
+      try {
+        if (input.kind === "resources" && input.terms.length === 1) {
+          const id = sparqlNodeId(input.terms[0]);
+          if (!isQueryableResource(id)) return null;
+          const response = await backgroundQuery(endpoint, resourcePreviewQuery(id, graphScope, PREVIEW_STATEMENTS + 1), signal);
+          return resourcePreview(response.results.bindings as Binding[], PREVIEW_STATEMENTS, {
+            properties: [...new Set([...explorer.preferredProperties, ...explorer.properties])],
+            languages: explorer.languages,
+            compact: compactForAdd,
+          });
+        }
+        if (input.kind === "search") {
+          const response = await backgroundQuery(endpoint,
+            labelMatchQuery(input.term, [...explorer.properties], explorer.languages, graphScope, PREVIEW_RESOURCES + 1), signal);
+          return labelsPreview(response.results.bindings as Binding[], PREVIEW_RESOURCES, compactForAdd);
+        }
+      } catch {
+        // A lookup that fails says nothing; adding still says why it could not.
+      }
+      return null;
+    },
+    [backgroundQuery, compactForAdd, endpoint, explorer, graphScope],
   );
 
   /** Draws resources as cards of their own, without any of their statements (the Types page adds a class so). */
@@ -3472,7 +3929,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       setProvenanceBatches((current) => [...current, batch]);
       localLayoutNodeIdsRef.current = localNodeIds;
       setGraph((current) =>
-        mergeTriples(current, missingTriples, false, batch.id),
+        mergeTriples(current, missingTriples, false, batch.id, localRef.current.batches),
       );
       setStatus(
         `Added ${missingTriples.length} ${
@@ -4321,6 +4778,44 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     return { plan, remaining: placeListsWithoutOwner(remaining, current, collectionProjectionRef.current, plan.removed) };
   };
 
+  /**
+   * Takes statements that the repository does not have out of the graph again, with the nodes that only they held:
+   * `remaining` is the graph without them. A load none of whose statements is left leaves the Load history.
+   */
+  const takeOutLocal = (remaining: Graph) => {
+    const current = graphRef.current;
+    setProvenanceBatches((batches) => settledBatches(batches, remaining));
+    if (remaining === current) {
+      // Hidden since, or found in the repository by a later load, which took them over.
+      setStatus("Nothing to remove: these statements are no longer on the graph, or the repository has them now.");
+      return;
+    }
+    invalidateAsyncRequests();
+    localLayoutNodeIdsRef.current = null;
+    pushHistory();
+    const present = new Set(remaining.nodes.map((node) => node.id));
+    skipLayoutRevisionRef.current = remaining.revision;
+    setGraph(remaining);
+    applyRouting(remaining);
+    setNamedGroups((groups) => groupsInGraph(groups, present));
+    setManualSelectedNodeIds((ids) => new Set([...ids].filter((nodeId) => present.has(nodeId))));
+    if (focusedNodeRef.current !== null && !present.has(focusedNodeRef.current)) {
+      setFocusedNodeId(null);
+      setInspectorOpen(false);
+    }
+    setFocusedEdgeId((edgeId) => (edgeId !== null && remaining.edges.some((edge) => edge.id === edgeId) ? edgeId : null));
+    setPathHighlight(null);
+    dismissContextMenu();
+    const removed = current.edges.length - remaining.edges.length;
+    setStatus(`Removed ${removed.toLocaleString()} ${removed === 1 ? "statement that is" : "statements that are"} not in the repository.`);
+  };
+  /** A whole load of them: from Load history. */
+  const removeLocalBatch = (batchId: string) => takeOutLocal(withoutBatches(graphRef.current, new Set([batchId])));
+  /** The ones a text had, whichever load showed them: from the line under the graph. */
+  const removeLocalStatements = (statementIds: ReadonlySet<string>) =>
+    takeOutLocal(withoutLocalStatements(graphRef.current, statementIds, localRef.current));
+  removeLocalStatementsRef.current = removeLocalStatements;
+
   const hideNodes = (nodeIds: Set<string>) => {
     if (!nodeIds.size) return;
     invalidateAsyncRequests();
@@ -4595,6 +5090,12 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       onClick={() => {
         if (menu) dismissContextMenu();
       }}
+      onDragOver={(event) => {
+        // Only what Add to graph takes is droppable: files and text, not a node being dragged.
+        if (event.dataTransfer.types.some((type) => type === "Files" || type === "text/plain" || type === "text/uri-list"))
+          event.preventDefault();
+      }}
+      onDrop={dropOnExplorer}
     >
       <section
         className={`workspace${queryPanelOpen ? " query-is-open" : ""}`}
@@ -4619,7 +5120,11 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
           <LabelPreferences languages={languages} onLanguages={updateLanguages} properties={labelProperties}
             onProperties={updateProperties} onResetLanguages={resetLanguages} onResetProperties={resetProperties}
             focusRequest={labelPreferencesRequest} scope={graphScope} onScope={setGraphScope}
-            onRefresh={()=>{clearMetadataCache();repositoryFacets.refresh();setMetadataEpoch(value=>value+1);}} />
+            onRefresh={()=>{clearMetadataCache();repositoryFacets.refresh();setMetadataEpoch(value=>value+1);}}
+            rules={<LabelRules rules={labelRules.rules} onRules={labelRules.updateRules}
+              profiles={labelRules.profiles.map(profile=>({profile,on:profileIsOn(profile,repositoryId,labelRules.choices)}))}
+              onProfile={labelRules.setProfile} problems={labelRuleProblems} resolvePrefix={resolvePrefix}
+              prefixes={addPrefixes} compact={compactTerm} />} />
           <ListPreferences style={listStyle} onStyle={changeListStyle} />
         </QueryDrawer>
 
@@ -4629,6 +5134,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
             onConfigure={()=>{finishTransientAction();setQueryPanelOpen(true);setLabelPreferencesRequest(value=>value+1);}}
             onDismiss={()=>dismissLabelGuidance(labelGuidanceReasons.map(reason=>reason.id))} />
           <ExplorerToolbar
+            onAdd={() => openAdd()}
             queryPanelOpen={queryPanelOpen}
             onToggleQueryPanel={() => {
               finishTransientAction();
@@ -4821,8 +5327,6 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
           <div ref={canvasWrapRef} className="canvas-wrap" data-dragging={draggingNodeId ? "" : undefined}
             data-layout-motion={isLayoutAnimating || dotLayoutRevision === graph.revision ? "" : undefined}>
             <FindField
-              repositorySize={repositorySearchSize.size}
-              onFocusSearch={repositorySearchSize.refresh}
               nodes={filterNodes}
               busy={isQuerying}
               inputRef={findInputRef}
@@ -4892,13 +5396,18 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               <div className="empty-state">
                 <h3>The graph is empty</h3>
                 <p>
-                  Search the repository with Find above, load a first sample of statements, or use Add to graph on the
-                  Query, Explore, Types and Named Graphs pages.
+                  Add anything to it: an IRI, a prefixed name, a list of them, Turtle or other RDF, or a query; pasting
+                  here is enough. Or search the repository with Find above, load a first sample of statements, or use
+                  Add to graph on the Query, Explore, Types and Named Graphs pages.
                 </p>
                 <div className="empty-actions">
                   <button className="workbench-action workbench-action--primary" type="button" onClick={loadFirstStatements}>
                     <Icon name="execute" />
                     Load 100 statements
+                  </button>
+                  <button className="workbench-action workbench-action--secondary" type="button" aria-haspopup="dialog" onClick={() => openAdd()}>
+                    <Icon name="add" />
+                    Add to graph
                   </button>
                   <button className="workbench-action workbench-action--secondary" type="button" onClick={() => setQueryPanelOpen(true)}>
                     <Icon name="query" />
@@ -5032,6 +5541,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               graph={dotGraph} transform={transform} selected={selectedNodeIds} focused={focusedNodeId}
               showLabels={showAllEdgeLabels} groups={namedGroups} arranging={isLayoutComputing} zoomOnScroll={zoomOnScroll}
               showCommunities={showCommunities}
+              local={local}
               onTransform={next => { transformRef.current = next; setTransform(next); }}
               onInterrupt={() => { viewportTouchedAtRef.current = performance.now(); setDotLayoutRevision(null); }}
               onDragStart={() => {stopLayoutForDrag(); setIsLargeGraphDragging(true); pushHistory();}}
@@ -5378,6 +5888,11 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                   refX={ARROW_MARKER.refX} refY={ARROW_MARKER.refY} orient="auto" markerUnits="strokeWidth">
                   <path d={ARROW_MARKER.path} style={{ fill: "var(--accent)" }} />
                 </marker>
+                {/* And the edges of statements the repository does not have, to this one. */}
+                <marker id="arrow-local" markerWidth={ARROW_MARKER.width} markerHeight={ARROW_MARKER.height}
+                  refX={ARROW_MARKER.refX} refY={ARROW_MARKER.refY} orient="auto" markerUnits="strokeWidth">
+                  <path d={ARROW_MARKER.path} style={{ fill: "var(--sand)" }} />
+                </marker>
                 <filter id="node-shadow" x="-30%" y="-50%" width="160%" height="200%">
                   <feDropShadow dx="0" dy="2" stdDeviation="3" floodColor="#000" floodOpacity="0.24" />
                 </filter>
@@ -5435,8 +5950,10 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                   const labelPlacement =
                     edgeLabelPlacements.get(edge.id) ??
                     (edgeSelected ? { point: curveMidpoint(curve), anchor: curveMidpoint(curve), progress: 0.5 } : undefined);
-                  // SVG owns row arrows, including their direction, and optional dashed off-card connections.
-                  if (useWebglRenderer && !edge.collection && !edge.sourceRow && !edge.targetRow && !touchesActive && !touchesSelection && !onPath && !labelPlacement && edge.source !== edge.target) return null;
+                  // SVG owns row arrows, including their direction, and optional dashed off-card connections. So it does
+                  // the dashes of statements the repository does not have.
+                  const edgeLocal = !edge.collection && isLocal(edge, local);
+                  if (useWebglRenderer && !edge.collection && !edge.sourceRow && !edge.targetRow && !edgeLocal && !touchesActive && !touchesSelection && !onPath && !labelPlacement && edge.source !== edge.target) return null;
                   return (
                     <EdgeView
                       key={edge.id}
@@ -5450,6 +5967,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                       onPath={onPath}
                       selected={edgeSelected}
                       hoverNodeId={touchesActive ? activeNodeId ?? undefined : undefined}
+                      local={edgeLocal}
                     />
                   );
                 })}
@@ -5489,6 +6007,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                     expanding={expandingNodeIds.has(node.id)}
                     more={visibleMoreText(node.id)}
                     tabbable={node.id === tabbableNodeId}
+                    local={local.nodes.has(node.id)}
                     handlers={nodeHandlers}
                   />
                 ))}
@@ -5537,7 +6056,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               }}
             />
           )}
-          {provenanceOpen && <LoadHistoryPanel batches={provenanceBatches} onClose={() => setProvenanceOpen(false)} />}
+          {provenanceOpen && <LoadHistoryPanel batches={provenanceBatches} onRemove={removeLocalBatch} onClose={() => setProvenanceOpen(false)} />}
           </div>
           ) : (
             <DataViews
@@ -5567,6 +6086,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
 
           <StatusBar
             status={status}
+            action={statusAction?.status === status ? statusAction : null}
             hasGraph={graph.nodes.length > 0}
             graphView={viewMode === "graph"}
             drawnNodes={drawnGraph.nodes}
@@ -5615,6 +6135,12 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
         </section>
       </section>
       {workspaceLibrary.dialogs}
+      {addRequest ? (
+        <AddDialog key={addRequest.id} initialText={addRequest.text} resolvePrefix={resolvePrefix}
+          compact={compactForAdd} onAdd={addFromInput} onDraft={draftAdd} onClose={closeAdd}
+          onPreview={previewAdd} prefixes={addPrefixes} prefixesReady={prefixesReady} recent={addHistory} onAdded={rememberAdd}
+          keepOpen={keepAddOpen} onKeepOpen={setKeepAddOpen} />
+      ) : null}
     </main>
   );
 }

@@ -15,15 +15,22 @@ package org.eclipse.rdf4j.workbench.commands;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.exception.RDF4JException;
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleNamespace;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.GraphQuery;
 import org.eclipse.rdf4j.query.GraphQueryResult;
 import org.eclipse.rdf4j.query.MalformedQueryException;
@@ -42,11 +49,13 @@ import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.http.HTTPRepository;
 import org.eclipse.rdf4j.workbench.base.TransformationServlet;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
 import org.eclipse.rdf4j.workbench.util.TupleResultBuilder;
+import org.eclipse.rdf4j.workbench.util.WorkbenchDefaultNamespaces;
 import org.eclipse.rdf4j.workbench.util.WorkbenchRequest;
 
 import jakarta.servlet.ServletConfig;
@@ -58,7 +67,8 @@ import jakarta.servlet.http.HttpServletResponse;
  * POST runs one SPARQL SELECT, CONSTRUCT or DESCRIBE query for the browser-side graph explorer and streams the result
  * as SPARQL Results JSON (statements of a graph query as {@code ?source ?predicate ?target} solutions). The query text
  * arrives either as an {@code application/sparql-query} body or as the form parameter {@code query}. The document's
- * {@code rdf4j:truncated} says whether the row limit cut the result.
+ * {@code rdf4j:truncated} says whether the row limit cut the result. A POST with {@code parse=document} reads its body
+ * as RDF instead (text pasted into "Add to graph") and answers the statements it states in the same form.
  */
 public class GraphServlet extends TransformationServlet {
 
@@ -69,6 +79,11 @@ public class GraphServlet extends TransformationServlet {
 	public static final String MAX_RESULT_ROWS_PARAM = "graph-max-result-rows";
 	public static final String MAX_QUERY_TIMEOUT_PARAM = "graph-max-query-timeout";
 	public static final int DEFAULT_MAX_RESULT_ROWS = 5_000;
+
+	/** Init parameter naming the longest text (characters) "Add to graph" may send to be read as RDF. */
+	static final String MAX_DOCUMENT_LENGTH_PARAM = "graph-max-document-length";
+
+	static final int DEFAULT_MAX_DOCUMENT_LENGTH = 1_000_000;
 	public static final int DEFAULT_MAX_QUERY_TIMEOUT = 60;
 
 	private static final String SPARQL_QUERY_CONTENT_TYPE = "application/sparql-query";
@@ -77,11 +92,13 @@ public class GraphServlet extends TransformationServlet {
 
 	private static final String QUERY_EXECUTION_FEATURE = "query-execution";
 
-	private final BrowseList searchCounts = new BrowseList(() -> repository);
+	/** In the query string of a POST: the body is text to read as RDF, not a query. */
+	private static final String PARSE_DOCUMENT = "parse=document";
 
 	private int maxQueryLength = DEFAULT_MAX_QUERY_LENGTH;
 	private int maxResultRows = DEFAULT_MAX_RESULT_ROWS;
 	private int maxQueryTimeout = DEFAULT_MAX_QUERY_TIMEOUT;
+	private int maxDocumentLength = DEFAULT_MAX_DOCUMENT_LENGTH;
 
 	@Override
 	public void init(ServletConfig config) throws ServletException {
@@ -102,6 +119,10 @@ public class GraphServlet extends TransformationServlet {
 		}
 		maxResultRows = positiveLimit(config, MAX_RESULT_ROWS_PARAM, DEFAULT_MAX_RESULT_ROWS);
 		maxQueryTimeout = positiveLimit(config, MAX_QUERY_TIMEOUT_PARAM, DEFAULT_MAX_QUERY_TIMEOUT);
+		maxDocumentLength = positiveLimit(config, MAX_DOCUMENT_LENGTH_PARAM, DEFAULT_MAX_DOCUMENT_LENGTH);
+		if (maxDocumentLength > 16_000_000) {
+			throw new ServletException(MAX_DOCUMENT_LENGTH_PARAM + " must not exceed 16000000");
+		}
 	}
 
 	private static int positiveLimit(ServletConfig config, String name, int fallback) throws ServletException {
@@ -128,52 +149,34 @@ public class GraphServlet extends TransformationServlet {
 	/** The page model: who the repository is and what the explorer may send. */
 	@Override
 	protected void service(WorkbenchRequest req, HttpServletResponse resp) throws Exception {
-		if ("true".equals(req.getParameter("search-size"))) {
-			searchSize(resp);
-			return;
-		}
 		TupleResultBuilder builder = getTupleResultBuilder(req, resp, resp.getOutputStream());
 		// Results stop at max-result-rows (saying so with rdf4j:truncated); the explorer sizes its batches below it.
-		builder.start("id", "readable", "writeable", "max-query-length", "max-result-rows");
+		// can-add: whether the explorer may offer to upload pasted RDF, which it sends to the Add RDF page's servlet.
+		builder.start("id", "readable", "writeable", "max-query-length", "max-result-rows", "can-add");
 		builder.link(List.of(INFO));
-		builder.result(info.getId(), info.isReadable(), info.isWritable(), maxQueryLength, maxResultRows);
+		builder.result(info.getId(), info.isReadable(), info.isWritable(), maxQueryLength, maxResultRows,
+				mayAddRdf());
 		builder.end();
 	}
 
 	/**
-	 * A quick statement count for choosing automatic versus manual repository-wide search. A slow or unavailable count
-	 * is unknown, never zero. The shared count budget also bounds workers when a repository ignores cancellation.
+	 * Whether RDF can be added to this repository through the Workbench: the repository is writable and the deployment
+	 * has not hidden the Add RDF page, whose servlet does the writing (this one writes nothing).
 	 */
-	private void searchSize(HttpServletResponse resp) throws IOException {
-		if (!info.isReadable() || !isQueryFeatureEnabled(QUERY_EXECUTION_FEATURE)) {
-			resp.sendError(HttpServletResponse.SC_FORBIDDEN);
-			return;
+	private boolean mayAddRdf() {
+		if (!info.isWritable()) {
+			return false;
 		}
-		Long size = null;
-		try {
-			size = searchCounts.sharedWithinBudget("graph-search-size", () -> {
-				try (RepositoryConnection connection = repository.getConnection()) {
-					return connection.size();
-				}
-			}, BrowseList.COUNT_BUDGET_MILLIS).orElse(null);
-		} catch (Exception e) {
-			// Failure to estimate size must not prevent local search or enable automatic repository-wide search.
-			log.debug("Could not determine repository size for graph search", e);
-		}
-		resp.setContentType("application/json");
-		resp.setCharacterEncoding(StandardCharsets.UTF_8.name());
-		resp.setHeader("Cache-Control", "no-store");
-		resp.getOutputStream().write(("{\"size\":" + size + "}").getBytes(StandardCharsets.UTF_8));
-	}
-
-	@Override
-	public void destroy() {
-		searchCounts.shutdown();
-		super.destroy();
+		WorkbenchPolicy policy = getWorkbenchPolicy();
+		return policy == null || policy.isRouteAllowed("add", AddServlet.class);
 	}
 
 	@Override
 	protected void doPost(WorkbenchRequest req, HttpServletResponse resp) throws Exception {
+		if (asksToParseDocument(req)) {
+			readDocument(req, resp);
+			return;
+		}
 		String queryText;
 		try {
 			queryText = readQuery(req);
@@ -236,6 +239,89 @@ public class GraphServlet extends TransformationServlet {
 	}
 
 	/**
+	 * Whether the URL itself says {@code parse=document}: neither a cookie nor a form field of that name turns a query
+	 * into a document.
+	 */
+	private static boolean asksToParseDocument(WorkbenchRequest req) {
+		String queryString = req.getQueryString();
+		return queryString != null && List.of(queryString.split("&")).contains(PARSE_DOCUMENT);
+	}
+
+	/**
+	 * "Add to graph" on the Graph page: reads the posted text as RDF in whichever syntax it is written and answers the
+	 * statements it states as {@code ?source ?predicate ?target} solutions, as a CONSTRUCT query's are answered. The
+	 * document's {@code rdf4j:format} names the syntax it was read as. Nothing is read from or written to the
+	 * repository but its namespaces: a snippet may use their prefixes without declaring them.
+	 */
+	private void readDocument(WorkbenchRequest req, HttpServletResponse resp) throws IOException {
+		String tooLong = "The text exceeds the maximum of " + maxDocumentLength + " characters.";
+		// At most four UTF-8 bytes encode one character.
+		long maxBytes = 4L * maxDocumentLength;
+		byte[] bytes = req.getInputStream().readNBytes((int) Math.min(Integer.MAX_VALUE, maxBytes + 1));
+		if (bytes.length > maxBytes) {
+			reject(resp, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, tooLong);
+			return;
+		}
+		String text = new String(bytes, StandardCharsets.UTF_8);
+		if (text.startsWith("\uFEFF")) {
+			text = text.substring(1);
+		}
+		if (text.length() > maxDocumentLength) {
+			reject(resp, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, tooLong);
+			return;
+		}
+		GraphDocumentReader.Document document;
+		try {
+			document = GraphDocumentReader.read(text, documentNamespaces(), rowLimit(req));
+		} catch (GraphDocumentReader.UnreadableDocumentException e) {
+			reject(resp, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+			return;
+		}
+		// A statement that the text puts in a named graph says which one, for an upload of what was read.
+		List<String> names = List.of("source", "predicate", "target", "graph");
+		// These blank nodes are the text's own: none of them names a node of the repository.
+		OriginJSONWriter writer = startResponse(resp, SimpleValueFactory.getInstance());
+		writer.format(document.format().getName());
+		writer.startQueryResult(names);
+		for (Statement statement : document.statements()) {
+			writer.handleSolution(new ListBindingSet(names, statement.getSubject(), statement.getPredicate(),
+					statement.getObject(), statement.getContext()));
+		}
+		writer.truncated(document.truncated());
+		writer.endQueryResult();
+	}
+
+	/**
+	 * The prefixes a pasted snippet may use without declaring them: the deployment's fallback list (well-known
+	 * vocabularies unless workbench.properties says otherwise), then rdf, rdfs, xsd and owl, the configured namespaces
+	 * and the repository's own, each overriding the ones before. A repository that cannot be asked contributes none.
+	 */
+	private Set<Namespace> documentNamespaces() {
+		Map<String, String> byPrefix = new LinkedHashMap<>();
+		WorkbenchPolicy policy = getWorkbenchPolicy();
+		if (policy == null) {
+			WorkbenchDefaultNamespaces.fallback().forEach(ns -> byPrefix.put(ns.getPrefix(), ns.getName()));
+		} else {
+			byPrefix.putAll(policy.getFallbackNamespaces());
+		}
+		WorkbenchDefaultNamespaces.get().forEach(ns -> byPrefix.put(ns.getPrefix(), ns.getName()));
+		if (policy != null) {
+			byPrefix.putAll(policy.getConfiguredNamespaces());
+		}
+		try (RepositoryConnection connection = repository.getConnection();
+				RepositoryResult<Namespace> namespaces = connection.getNamespaces()) {
+			for (Namespace namespace : namespaces) {
+				byPrefix.put(namespace.getPrefix(), namespace.getName());
+			}
+		} catch (RDF4JException e) {
+			log.debug("Could not read the repository's namespaces for a pasted document", e);
+		}
+		Set<Namespace> result = new LinkedHashSet<>();
+		byPrefix.forEach((prefix, name) -> result.add(new SimpleNamespace(prefix, name)));
+		return result;
+	}
+
+	/**
 	 * The response is started once the result has its first row (or has none), so a failure up to then is answered with
 	 * its own status and message instead of a truncated document. A later failure cannot be answered any more.
 	 */
@@ -261,6 +347,7 @@ public class GraphServlet extends TransformationServlet {
 	private static final class OriginJSONWriter extends SPARQLResultsJSONWriter {
 		private final BNodeOrigins origins;
 		private boolean truncated;
+		private String format;
 
 		private OriginJSONWriter(OutputStream output, ValueFactory factory) {
 			super(output);
@@ -287,9 +374,17 @@ public class GraphServlet extends TransformationServlet {
 			truncated = cut;
 		}
 
+		/** Names the RDF syntax a pasted document was read as; the document ends with it ({@code rdf4j:format}). */
+		private void format(String name) {
+			format = name;
+		}
+
 		@Override
 		protected void endDocument() {
 			jg.writeBooleanProperty("rdf4j:truncated", truncated);
+			if (format != null) {
+				jg.writeStringProperty("rdf4j:format", format);
+			}
 			super.endDocument();
 		}
 	}

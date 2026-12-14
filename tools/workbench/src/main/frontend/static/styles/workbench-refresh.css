@@ -6002,7 +6002,7 @@ body.workbench-body .workbench-dialog__choice-detail {
 	font-size: 13px;
 }
 
-/* A notice that something happened, with Undo (toast.show). */
+/* A notice that something happened, with Undo or a link to where the result is (toast.show). */
 body.workbench-body .workbench-toast-region {
 	position: fixed;
 	right: 24px;
@@ -6043,6 +6043,8 @@ body.workbench-body .workbench-toast__action {
 	color: var(--workbench-teal);
 	font: inherit;
 	font-weight: 600;
+	text-decoration: none;
+	white-space: nowrap;
 	cursor: pointer;
 }
 

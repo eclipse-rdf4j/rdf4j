@@ -144,7 +144,9 @@ export function mount(outlet: HTMLElement, ctx?: GraphRouteContext): GraphExplor
   };
   const limits = { maxResultRows: limit("maxResultRows"), maxQueryLength: limit("maxQueryLength") };
   const renderExplorer = (identity: string) => root.render(
-    <GraphExplorerApp key={identity} basePath={basePath} repositoryId={repositoryId!} serverIdentity={identity} serverUser={serverUser} limits={limits} />,
+    <GraphExplorerApp key={identity} basePath={basePath} repositoryId={repositoryId!} serverIdentity={identity} serverUser={serverUser} limits={limits}
+      canUpload={host.dataset.canAdd === "true"}
+      repositoryWritable={host.dataset.writeable === "true" ? true : host.dataset.writeable === "false" ? false : undefined} />,
   );
   const renderRoute = () => {
     if (repositoryId && serverIdentity) {

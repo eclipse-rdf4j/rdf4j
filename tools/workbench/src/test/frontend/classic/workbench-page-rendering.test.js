@@ -2638,8 +2638,9 @@ test('Types and Named Graphs offer Add to graph only for IRIs a SPARQL query can
     ]) {
         const workbench = loadWorkbench();
         const queued = [];
+        // Every control adds through addAndTell, which also says what was added and offers the way to the graph.
         workbench.graphAdditions = {
-            add: (graph, entry) => queued.push({ graph, entry }),
+            addAndTell: (graph, entry, what) => queued.push({ graph, entry, what }),
             graphUrl: () => '/workbench/repositories/repo-1/graph'
         };
         const context = { basePath: '/workbench', repositoryId: 'repo-1', serverIdentity: 'sha256:server', workbench: {} };
@@ -2653,8 +2654,11 @@ test('Types and Named Graphs offer Add to graph only for IRIs a SPARQL query can
         assert.equal(handlers.length, safe.length, `${viewId}: one control per safe IRI`);
         safe.forEach((value, index) => {
             const want = expected(value);
-            const { entry } = queued[index];
+            const { entry, what } = queued[index];
             assert.equal(entry.kind, want.kind, `${viewId}: ${JSON.stringify(entry)}`);
+            assert.match(what, want.kind === 'node' ? /\S/ : /^up to 200 statements from \S/,
+                `${viewId}: the notice names what was added, not "Add … to the graph": ${what}`);
+            assert.doesNotMatch(what, /^Add | to the graph$/, `${viewId}: ${what}`);
             if (want.kind === 'node') {
                 assert.deepEqual({ ...entry }, want, `${viewId}: the class alone, without its instances`);
             } else {

@@ -73,6 +73,8 @@ export type WorkspaceLoadBatch = {
   complete: boolean;
   /** How many loads this entry holds when it is the merge of the oldest ones (see trimLoadHistory). */
   mergedLoads?: number;
+  /** Its statements are not in the repository (local-statements.ts): the graph draws them dashed. */
+  local?: true;
 };
 
 export type WorkspaceNamedGroup = {
@@ -348,7 +350,8 @@ function parseBatch(value: unknown): WorkspaceLoadBatch | null {
   const mergedLoads = item?.mergedLoads === undefined ? undefined : finiteNumber(item.mergedLoads);
   if (
     mergedLoads === null ||
-    (mergedLoads !== undefined && (!Number.isInteger(mergedLoads) || mergedLoads < 1))
+    (mergedLoads !== undefined && (!Number.isInteger(mergedLoads) || mergedLoads < 1)) ||
+    (item?.local !== undefined && item.local !== true)
   ) {
     return null;
   }
@@ -378,6 +381,7 @@ function parseBatch(value: unknown): WorkspaceLoadBatch | null {
     limit,
     complete: item.complete,
     ...(mergedLoads === undefined ? {} : { mergedLoads }),
+    ...(item.local === true ? { local: true as const } : {}),
   };
 }
 
@@ -650,11 +654,15 @@ function listText(items: readonly string[]) {
 
 /**
  * The Load history as a saved graph keeps it. Every query, Expand and relation expansion adds an entry, so a long
- * session passes MAX_BATCHES: the oldest entries are then merged into one, and the newest are kept as they are.
+ * session passes MAX_BATCHES: the oldest entries are then merged into one, and the newest are kept as they are. So are
+ * the loads whose statements are not in the repository, as long as there is room: the graph draws them by that mark.
  */
 export function trimLoadHistory(batches: WorkspaceLoadBatch[]): WorkspaceLoadBatch[] {
   if (batches.length <= MAX_BATCHES) return batches;
-  const merged = batches.slice(0, batches.length - MAX_BATCHES + 1);
+  const surplus = batches.length - MAX_BATCHES + 1;
+  const mergeable = batches.filter((batch) => !batch.local);
+  const taken = new Set(mergeable.length >= surplus ? mergeable.slice(0, surplus) : batches.slice(0, surplus));
+  const merged = batches.filter((batch) => taken.has(batch));
   const loads = merged.reduce((sum, batch) => sum + (batch.mergedLoads ?? 1), 0);
   const endpoints = new Set(merged.map((batch) => batch.endpoint));
   return [
@@ -669,7 +677,7 @@ export function trimLoadHistory(batches: WorkspaceLoadBatch[]): WorkspaceLoadBat
       complete: merged.every((batch) => batch.complete),
       mergedLoads: loads,
     },
-    ...batches.slice(merged.length),
+    ...batches.filter((batch) => !taken.has(batch)),
   ];
 }
 

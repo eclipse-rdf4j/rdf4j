@@ -194,6 +194,26 @@ class GraphExplorerQueryTest {
 		}
 	}
 
+	@ParameterizedTest(name = "{0} asks for its labels as terms")
+	@ValueSource(strings = { "search", "search-fenced", "search-named", "search-named-fenced", "label-match",
+			"label-match-named", "resource-preview", "resource-preview-named", "label-parts", "label-parts-named",
+			"label-rule", "label-rule-named", "statement-check", "statement-check-named" })
+	void labelSearchReadsOnlyTheStatementsThatHaveItsLabel(String name) throws IOException {
+		// A search that compares labels reads every label of the repository. This one names the labels it looks for
+		// (the text as typed, plain and in each label language), so every pattern starts from a term it was given and
+		// nothing is filtered afterwards. In a named graph that holds for the statements of what was found as well.
+		// The lookups "Add to graph" runs while a label or a name is typed are held to the same, and so are the
+		// queries of label rules, which start from the resources they name, and the lookup of the statements of
+		// pasted RDF, which gives every term of every statement it asks about.
+		try (RepositoryConnection connection = repository.getConnection()) {
+			TupleQuery query = connection.prepareTupleQuery(QueryLanguage.SPARQL, fixture(name + ".rq"));
+			Explanation explanation = query.explain(Explanation.Level.Executed);
+			String plan = explanation.toString();
+			assertThat(unrestrictedScans(explanation.toGenericPlanNode(), new ArrayList<>())).as(plan).isEmpty();
+			assertThat(plan).as(plan).doesNotContain("HashJoinIteration").doesNotContain("Filter");
+		}
+	}
+
 	/**
 	 * The statement patterns and property paths whose subject and object are both free where they run: each reads every
 	 * statement of its scope (with its predicate) instead of starting from a node.

@@ -178,9 +178,11 @@ export function valuesRevealedBy(before: Graph, after: Graph): Set<string> | nul
 export function mergeRelationExpansion(
   current: Graph, bindings: Parameters<typeof bindingsToTriples>[0], listBindings: Parameters<typeof bindingsToTriples>[0],
   batchId: string, valuesShown: boolean,
+  /** The batches whose statements are not in the repository: one this expansion finds again is (see mergeTriples). */
+  adopt?: ReadonlySet<string>,
 ) {
   const merge = (graph: Graph, rows: Parameters<typeof bindingsToTriples>[0]) =>
-    mergeStatementLinks(mergeTriples(graph, bindingsToTriples(rows), false, batchId), statementLinksOf(rows), batchId);
+    mergeStatementLinks(mergeTriples(graph, bindingsToTriples(rows), false, batchId, adopt), statementLinksOf(rows), batchId);
   const size = (graph: Graph) => graph.edges.length + (graph.statementLinks?.length ?? 0);
   const own = merge(current, bindings);
   const merged = listBindings.length ? merge(own, listBindings) : own;

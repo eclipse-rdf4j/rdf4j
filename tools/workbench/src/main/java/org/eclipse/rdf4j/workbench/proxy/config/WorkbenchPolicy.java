@@ -120,12 +120,13 @@ public final class WorkbenchPolicy {
 	private final Optional<List<String>> createTemplateAllowlist;
 	private final Map<String, String> configuredNamespaces;
 	private final Map<String, String> fallbackNamespaces;
+	private final List<WorkbenchLabelProfiles.Profile> labelProfiles;
 
 	private WorkbenchPolicy(List<MenuItem> visibleMenuItems, List<MenuGroup> visibleMenuGroups,
 			Map<String, List<String>> customRoutesByPath, Properties properties, Set<String> queryFeatureIds,
 			int queryDownloadDefaultLimit, String deploymentThemeDefault, OptionalInt queryDefaultTimeout,
 			Optional<List<String>> createTemplateAllowlist, Map<String, String> configuredNamespaces,
-			Map<String, String> fallbackNamespaces) {
+			Map<String, String> fallbackNamespaces, List<WorkbenchLabelProfiles.Profile> labelProfiles) {
 		this.visibleMenuItems = List.copyOf(visibleMenuItems);
 		this.visibleMenuGroups = List.copyOf(visibleMenuGroups);
 		Map<String, MenuItem> byId = new LinkedHashMap<>();
@@ -144,6 +145,7 @@ public final class WorkbenchPolicy {
 		this.createTemplateAllowlist = createTemplateAllowlist.map(List::copyOf);
 		this.configuredNamespaces = configuredNamespaces;
 		this.fallbackNamespaces = fallbackNamespaces;
+		this.labelProfiles = labelProfiles;
 	}
 
 	/**
@@ -261,11 +263,16 @@ public final class WorkbenchPolicy {
 			throw new IllegalArgumentException(DEPLOYMENT_THEME_DEFAULT_KEY + " must be system, light, or dark");
 		}
 		String fallback = values.getProperty(FALLBACK_NAMESPACES_KEY);
+		Map<String, String> configuredNamespaces = WorkbenchNamespaces.parse(values.getProperty(NAMESPACES_KEY, ""),
+				NAMESPACES_KEY);
+		Map<String, String> fallbackNamespaces = fallback == null ? WorkbenchNamespaces.bundledFallback()
+				: WorkbenchNamespaces.parse(fallback, FALLBACK_NAMESPACES_KEY);
+		// A label profile's class may use the deployment's prefixes: its own, the configured ones, then the fallback.
+		Map<String, String> profileNamespaces = new LinkedHashMap<>(fallbackNamespaces);
+		profileNamespaces.putAll(configuredNamespaces);
 		return new WorkbenchPolicy(visibleItems, visibleGroups, customRoutes, values, featureIds,
 				downloadDefaultLimit, themeDefault, defaultTimeout, parseCreateTemplateAllowlist(values),
-				WorkbenchNamespaces.parse(values.getProperty(NAMESPACES_KEY, ""), NAMESPACES_KEY),
-				fallback == null ? WorkbenchNamespaces.bundledFallback()
-						: WorkbenchNamespaces.parse(fallback, FALLBACK_NAMESPACES_KEY));
+				configuredNamespaces, fallbackNamespaces, WorkbenchLabelProfiles.parse(values, profileNamespaces));
 	}
 
 	/**
@@ -408,6 +415,14 @@ public final class WorkbenchPolicy {
 		return fallbackNamespaces;
 	}
 
+	/**
+	 * Returns the label profiles of {@code graph.label-profiles}, in their order: the rules by which the Graph page
+	 * names resources, for {@link WorkbenchLabelProfilesServlet} to serve.
+	 */
+	List<WorkbenchLabelProfiles.Profile> getLabelProfiles() {
+		return labelProfiles;
+	}
+
 	/** Returns the validated deployment theme used before a user preference is available. */
 	public String getDeploymentThemeDefault() {
 		return deploymentThemeDefault;
@@ -442,6 +457,10 @@ public final class WorkbenchPolicy {
 			}
 			if (NAMESPACES_KEY.equals(key) || FALLBACK_NAMESPACES_KEY.equals(key)) {
 				WorkbenchNamespaces.parse(value, key);
+				continue;
+			}
+			if (WorkbenchLabelProfiles.isKey(key)) {
+				// Checked together, once the namespaces they may use are read (fromProperties).
 				continue;
 			}
 			if (DEPLOYMENT_THEME_DEFAULT_KEY.equals(key)) {
