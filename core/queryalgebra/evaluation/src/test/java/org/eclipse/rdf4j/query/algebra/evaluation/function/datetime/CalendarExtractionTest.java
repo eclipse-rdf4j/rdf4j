@@ -15,14 +15,22 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.math.BigInteger;
+import java.util.List;
+
+import javax.xml.datatype.XMLGregorianCalendar;
+
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.DateCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.DateTimeCast;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class CalendarExtractionTest {
 	private static final SimpleValueFactory VALUES = SimpleValueFactory.getInstance();
@@ -67,6 +75,60 @@ class CalendarExtractionTest {
 		Literal input = VALUES.createLiteral("2024-02-29T12:00:00", CoreDatatype.XSD.DATETIME);
 		assertEquals(VALUES.createLiteral(""), new Tz().evaluate(VALUES, input));
 		assertThrows(ValueExprEvaluationException.class, () -> new Timezone().evaluate(VALUES, input));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "2024-02-29T12:34:56", "2024-02-29T12:34:56.123456" })
+	void datePartsRejectTimezoneLessStamps(String lexical) {
+		Literal input = VALUES.createLiteral(lexical, CoreDatatype.XSD.DATETIMESTAMP);
+		for (var function : List.of(new Year(), new Month(), new Day(), new Hours(), new Minutes(), new Seconds(),
+				new Timezone(), new Tz())) {
+			assertThrows(ValueExprEvaluationException.class, () -> function.evaluate(VALUES, input), function.getURI());
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "Z", "+00:00", "-00:00", "+14:00" })
+	void tzPreservesExplicitOffsetSpellingOnYearZero(String offset) {
+		Literal input = VALUES.createLiteral("0000-02-29T12:34:56" + offset + " \t", CoreDatatype.XSD.DATETIMESTAMP);
+		assertEquals(VALUES.createLiteral(offset), new Tz().evaluate(VALUES, input));
+	}
+
+	@Test
+	void calendarOperationsUseTheSuppliedAccessorAndFactory() {
+		XMLGregorianCalendar calendar = VALUES.createLiteral("1234567890-02-03T04:05:06+05:30",
+				CoreDatatype.XSD.DATETIMESTAMP).calendarValue();
+		Literal input = new SimpleLiteral("2000-02-03T04:05:06+05:30", CoreDatatype.XSD.DATETIMESTAMP) {
+			@Override
+			public XMLGregorianCalendar calendarValue() {
+				return calendar;
+			}
+		};
+		Literal date = VALUES.createLiteral("1234567890-02-03+05:30", CoreDatatype.XSD.DATE);
+		var factory = new SimpleValueFactory() {
+			@Override
+			public Literal createLiteral(String label, CoreDatatype datatype) {
+				assertEquals(date.getLabel(), label);
+				assertSame(date.getCoreDatatype(), datatype);
+				return date;
+			}
+		};
+		assertEquals(VALUES.createLiteral(new BigInteger("1234567890")), new Year().evaluate(VALUES, input));
+		assertSame(date, new DateCast().evaluate(factory, input));
+		assertEquals("1234567890-02-03T04:05:06+05:30", calendar.toXMLFormat());
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0001, Z, -00:00", "-0001, +05:30, +05:30", "1234567890, -05:30, -05:30", "-1234567890, '', ''" })
+	void calendarCastsKeepCompleteYears(String year, String inputOffset, String outputOffset) {
+		String dateLabel = year + "-02-03";
+		Literal dateTime = VALUES.createLiteral(dateLabel + "T04:05:06" + inputOffset, CoreDatatype.XSD.DATETIME);
+		Literal date = VALUES.createLiteral(dateLabel + inputOffset, CoreDatatype.XSD.DATE);
+		assertEquals(VALUES.createLiteral(dateLabel + outputOffset, CoreDatatype.XSD.DATE),
+				new DateCast().evaluate(VALUES, dateTime));
+		Literal midnight = new DateTimeCast().evaluate(VALUES, date);
+		assertEquals(VALUES.createLiteral(dateLabel + "T00:00:00" + outputOffset, CoreDatatype.XSD.DATETIME), midnight);
+		assertEquals(VALUES.createLiteral(new BigInteger(year)), new Year().evaluate(VALUES, midnight));
 	}
 
 	@ParameterizedTest

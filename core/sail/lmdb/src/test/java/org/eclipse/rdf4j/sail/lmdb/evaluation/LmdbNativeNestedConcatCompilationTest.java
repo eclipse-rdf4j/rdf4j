@@ -20,6 +20,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
@@ -32,6 +33,8 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeNestedConcatCompilationTest {
 
@@ -65,6 +68,40 @@ class LmdbNativeNestedConcatCompilationTest {
 		});
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { FN.NAMESPACE + "contains", FN.NAMESPACE + "starts-with", FN.NAMESPACE + "ends-with" })
+	void nestedStringPredicatesDoNotRecompileDynamicRegex(String predicate) {
+		var source = source();
+		int shallowReads = regexFlagReads(source, regex -> nestedStringPredicates(regex, SHALLOW_DEPTH, predicate));
+		int deepReads = regexFlagReads(source, regex -> nestedStringPredicates(regex, DEEP_DEPTH, predicate));
+		assertTrue(shallowReads > 0);
+		assertEquals(shallowReads, deepReads,
+				() -> "Flag label reads grew from depth " + SHALLOW_DEPTH + " to " + DEEP_DEPTH);
+	}
+
+	@Test
+	void nestedStrDoesNotRecompileDeclinedPlainString() {
+		int reads = regexFlagReads(source(), regex -> {
+			ValueExpr text = regex;
+			for (int i = 0; i < DEEP_DEPTH; i++) {
+				text = new Str(text);
+			}
+			return new Regex(text, new ValueConstant(VF.createLiteral("true")), null);
+		});
+		assertEquals(1, reads);
+	}
+
+	@Test
+	void predicateKeepsValueFallbackWhenStringCompilationDeclines() {
+		var lowerCase = new FunctionCall(FN.LOWER_CASE.stringValue(), new ValueConstant(VF.createLiteral(42)));
+		var predicate = new FunctionCall(FN.CONTAINS.stringValue(), lowerCase,
+				new ValueConstant(VF.createLiteral("t")));
+		var compiled = LmdbNativeExpressionCompiler.compileComputedValue(predicate, source(),
+				LmdbNativeNestedConcatCompilationTest::slot, true);
+		assertNotNull(compiled);
+		assertTrue(compiled.evaluator.eval(slot -> NativeLmdbQuerySource.UNKNOWN_ID).error());
+	}
+
 	@Test
 	void nestedConcatCompilesAndPreservesTheResult() {
 		var compiled = compileNestedConcat(VF.createLiteral("leaf"));
@@ -96,16 +133,36 @@ class LmdbNativeNestedConcatCompilationTest {
 
 	private static int labelReadsWhileDeclining(int depth, Function<ValueExpr, ?> compile) {
 		var labelReads = new AtomicInteger();
-		var prefix = new SimpleLiteral(PREFIX) {
+		Literal prefix = countedLiteral(PREFIX, labelReads);
+		ValueExpr leaf = new Str(new Regex(Var.of("text"), Var.of("pattern"), null));
+		assertNull(compile.apply(nestedConcat(depth, leaf, prefix)));
+		return labelReads.get();
+	}
+
+	private static int regexFlagReads(NativeLmdbQuerySource source, UnaryOperator<ValueExpr> wrap) {
+		var labelReads = new AtomicInteger();
+		var regex = new Regex(Var.of("text"), Var.of("pattern"),
+				new ValueConstant(countedLiteral("i", labelReads)));
+		assertNull(LmdbNativeExpressionCompiler.compileBoolean(wrap.apply(regex), source,
+				LmdbNativeNestedConcatCompilationTest::slot, true));
+		return labelReads.get();
+	}
+
+	private static ValueExpr nestedStringPredicates(ValueExpr expression, int depth, String predicate) {
+		for (int i = 0; i < depth; i++) {
+			expression = new FunctionCall(predicate, new Str(expression), new ValueConstant(VF.createLiteral("t")));
+		}
+		return expression;
+	}
+
+	private static Literal countedLiteral(String label, AtomicInteger labelReads) {
+		return new SimpleLiteral(label) {
 			@Override
 			public String getLabel() {
 				labelReads.incrementAndGet();
 				return super.getLabel();
 			}
 		};
-		ValueExpr leaf = new Str(new Regex(Var.of("text"), Var.of("pattern"), null));
-		assertNull(compile.apply(nestedConcat(depth, leaf, prefix)));
-		return labelReads.get();
 	}
 
 	private static ValueExpr nestedConcat(int depth, ValueExpr leaf, Literal prefix) {

@@ -424,14 +424,26 @@ public class LmdbNativeFunctionLibraryDifferentialTest {
 	// ---------------------------------------------------------------- M4: casts
 
 	@Test
+	void negativeIntegerCastRejectsBothBooleanResults() {
+		String query = PREFIX + """
+				SELECT ?s (xsd:negativeInteger(?n = ?n) AS ?yes) (xsd:negativeInteger(?n != ?n) AS ?no)
+				WHERE { ?s ex:num ?n }
+				""";
+		List<String> subjects = rows(PREFIX + "SELECT ?s WHERE { ?s ex:num ?n }", false);
+		assertThat(subjects).hasSize(6);
+		assertThat(rows(query, false)).containsExactlyInAnyOrderElementsOf(subjects);
+		assertThat(rows(query, true)).containsExactlyInAnyOrderElementsOf(subjects);
+	}
+
+	@Test
 	public void castMatrixOverMixedValues() {
 		for (String cast : new String[] { "xsd:byte", "xsd:short", "xsd:int", "xsd:integer",
 				"xsd:long", "xsd:decimal", "xsd:double", "xsd:float", "xsd:string", "xsd:unsignedByte",
 				"xsd:unsignedShort", "xsd:unsignedInt", "xsd:unsignedLong", "xsd:positiveInteger",
-				"xsd:nonNegativeInteger", "xsd:nonPositiveInteger" }) {
+				"xsd:negativeInteger", "xsd:nonNegativeInteger", "xsd:nonPositiveInteger" }) {
 			assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?x WHERE { ?s ex:num ?n . BIND(" + cast + "(?n) AS ?x) }");
 		}
-		// Use explicit RDF terms for the two casts where the generic evaluator can give the wrong answer.
+		// Check both cast results against explicit RDF terms.
 		// Nonzero doubles cast to true, and neither Boolean maps to a strictly negative integer.
 		assertThat(rows(PREFIX + "SELECT ?s ?x WHERE { ?s ex:num ?n . BIND(xsd:boolean(?n) AS ?x) }", true))
 				.containsExactlyInAnyOrderElementsOf(rows(PREFIX + """

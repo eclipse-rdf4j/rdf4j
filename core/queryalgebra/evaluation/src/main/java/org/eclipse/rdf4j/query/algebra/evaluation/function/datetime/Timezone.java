@@ -48,7 +48,7 @@ public class Timezone implements Function {
 
 			if (datatype != null && datatype.isCalendarDatatype()) {
 				try {
-					XMLGregorianCalendar calValue = literal.calendarValue();
+					XMLGregorianCalendar calValue = CalendarFunctions.calendarValue(literal, datatype);
 
 					int timezoneOffset = calValue.getTimezone();
 

@@ -31,8 +31,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
  */
 public class DateCast extends CastFunction {
 
-	private static final String ZERO = "0";
-
 	@Override
 	protected CoreDatatype.XSD getCoreXsdDatatype() {
 		return CoreDatatype.XSD.DATE;
@@ -54,45 +52,7 @@ public class DateCast extends CastFunction {
 					XMLGregorianCalendar calValue = stamp
 							? QueryOperands.calendarOperand(literal, CoreDatatype.XSD.DATETIMESTAMP)
 							: literal.calendarValue();
-					int year = calValue.getYear();
-					int month = calValue.getMonth();
-					int day = calValue.getDay();
-					int timezoneOffset = calValue.getTimezone();
-
-					if (FIELD_UNDEFINED != year && FIELD_UNDEFINED != month && FIELD_UNDEFINED != day) {
-						StringBuilder builder = new StringBuilder();
-						if (stamp) {
-							BigInteger fullYear = calValue.getEonAndYear();
-							if (fullYear.signum() < 0) {
-								builder.append('-');
-							}
-							String digits = fullYear.abs().toString();
-							builder.append(ZERO.repeat(Math.max(0, 4 - digits.length()))).append(digits);
-						} else {
-							builder.append(year);
-						}
-						builder.append('-');
-						addZeroIfNeeded(month, builder);
-						builder.append(month).append("-");
-						addZeroIfNeeded(day, builder);
-						builder.append(day);
-
-						if (FIELD_UNDEFINED != timezoneOffset) {
-							int minutes = Math.abs(timezoneOffset);
-							int hours = minutes / 60;
-							minutes = minutes - hours * 60;
-							builder.append(timezoneOffset > 0 ? "+" : "-");
-							addZeroIfNeeded(hours, builder);
-							builder.append(hours);
-							builder.append(":");
-							addZeroIfNeeded(minutes, builder);
-							builder.append(minutes);
-						}
-
-						return vf.createLiteral(builder.toString(), CoreDatatype.XSD.DATE);
-					} else {
-						throw typeError(literal, null);
-					}
+					return vf.createLiteral(formatCalendarDate(calValue, ""), CoreDatatype.XSD.DATE);
 				} catch (IllegalArgumentException e) {
 					throw typeError(literal, e);
 				}
@@ -101,9 +61,40 @@ public class DateCast extends CastFunction {
 		throw typeError(value, null);
 	}
 
-	private static void addZeroIfNeeded(int value, StringBuilder builder) {
-		if (value < 10) {
-			builder.append(ZERO);
+	static String formatCalendarDate(XMLGregorianCalendar calendar, String time) {
+		BigInteger year = calendar.getEonAndYear();
+		int month = calendar.getMonth();
+		int day = calendar.getDay();
+		if (year == null || month == FIELD_UNDEFINED || day == FIELD_UNDEFINED) {
+			throw new IllegalArgumentException("Calendar has no complete date");
 		}
+		StringBuilder label = new StringBuilder(25);
+		if (year.signum() < 0) {
+			label.append('-');
+		}
+		String digits = year.abs().toString();
+		label.append("0".repeat(Math.max(0, 4 - digits.length()))).append(digits).append('-');
+		appendTwoDigits(label, month);
+		label.append('-');
+		appendTwoDigits(label, day);
+		label.append(time);
+
+		int offset = calendar.getTimezone();
+		if (offset != FIELD_UNDEFINED) {
+			// Cross-type RDF4J calendar casts spell a zero offset as -00:00.
+			label.append(offset > 0 ? '+' : '-');
+			int minutes = Math.abs(offset);
+			appendTwoDigits(label, minutes / 60);
+			label.append(':');
+			appendTwoDigits(label, minutes % 60);
+		}
+		return label.toString();
+	}
+
+	private static void appendTwoDigits(StringBuilder label, int value) {
+		if (value < 10) {
+			label.append('0');
+		}
+		label.append(value);
 	}
 }

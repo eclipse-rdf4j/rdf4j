@@ -50,7 +50,7 @@ public class Seconds implements Function {
 
 			if (datatype != null && datatype.isCalendarDatatype()) {
 				try {
-					XMLGregorianCalendar calValue = literal.calendarValue();
+					XMLGregorianCalendar calValue = CalendarFunctions.calendarValue(literal, datatype);
 
 					int seconds = calValue.getSecond();
 					if (DatatypeConstants.FIELD_UNDEFINED != seconds) {

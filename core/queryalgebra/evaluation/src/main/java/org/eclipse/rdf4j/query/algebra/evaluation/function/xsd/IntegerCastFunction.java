@@ -109,6 +109,9 @@ public abstract class IntegerCastFunction extends CastFunction {
 	 *         successfully converted to the specific datatype.
 	 */
 	protected Optional<Literal> createTypedLiteral(ValueFactory vf, boolean booleanValue) {
-		return Optional.of(vf.createLiteral(booleanValue ? "1" : "0", getCoreXsdDatatype()));
+		String lexicalValue = booleanValue ? "1" : "0";
+		return isValidForDatatype(lexicalValue)
+				? Optional.of(vf.createLiteral(lexicalValue, getCoreXsdDatatype()))
+				: Optional.empty();
 	}
 }

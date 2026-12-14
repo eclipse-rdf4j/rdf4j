@@ -897,7 +897,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		String sameVariable = "PREFIX ex: <" + EX + "> SELECT (?value = ?value AS ?eq) (?value != ?value AS ?ne) "
 				+ "(?value >= ?value AS ?ge) (?value <= ?value AS ?le) (?value > ?value AS ?gt) (?value < ?value AS ?lt) "
 				+ "WHERE { ?s ex:malformed ?value }";
-		assertNativeResult(sameVariable, List.of(expected));
+		assertNativeParity(sameVariable, List.of(expected));
 
 		// A shared input slot does not imply equality for NaN. Negative zero, however, compares equal.
 		MapBindingSet unordered = new MapBindingSet();
@@ -910,6 +910,37 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 			zero.addBinding(name, VALUE_FACTORY.createLiteral(List.of("eq", "ge", "le").contains(name)));
 		}
 		assertNativeResult(sameVariable.replace("ex:malformed", "ex:negativeZeroValue"), List.of(zero));
+	}
+
+	@Test
+	void orderingInFilterAndProjectionValidatesNumericOperands() {
+		var vf = VALUE_FACTORY;
+		Literal paddedInteger = vf.createLiteral(" \t256\r\n", XSD.INTEGER);
+		Literal fractionalFloat = vf.createLiteral(256.5f);
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, vf, "comparedNumber", "outOfRange", vf.createLiteral("256", XSD.UNSIGNED_BYTE));
+			addNumericValue(conn, vf, "comparedNumber", "invalidDecimal", vf.createLiteral("1E2", XSD.DECIMAL));
+			addNumericValue(conn, vf, "comparedNumber", "padded", paddedInteger);
+			addNumericValue(conn, vf, "comparedNumber", "fractional", fractionalFloat);
+		}
+		List<BindingSet> expected = new ArrayList<>();
+		for (Literal value : List.of(paddedInteger, fractionalFloat)) {
+			var row = new MapBindingSet();
+			row.addBinding("v", value);
+			row.addBinding("check", vf.createLiteral(true));
+			expected.add(row);
+		}
+		for (String condition : List.of("?v < 257.0", "257e0 > ?v")) {
+			String query = "PREFIX ex: <" + EX + "> SELECT ?v (" + condition + " AS ?check) "
+					+ "WHERE { ?s ex:comparedNumber ?v FILTER(" + condition + ") }";
+			assertAll(
+					() -> assertThat(rowsWithNativePlan(query, false, "nativePhysicalPlan=NativeRows"))
+							.as("generic result for %s", condition)
+							.containsExactlyInAnyOrderElementsOf(expected),
+					() -> assertThat(rowsWithNativePlan(query, true, "nativePhysicalPlan=NativeRows"))
+							.as("native batch result for %s", condition)
+							.containsExactlyInAnyOrderElementsOf(expected));
+		}
 	}
 
 	@Test

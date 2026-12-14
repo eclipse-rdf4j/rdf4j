@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -109,6 +111,7 @@ public final class LmdbNativeExpressionCompiler {
 	/** Scratch used only during recursive compilation, discarded before the evaluator is published. */
 	private LmdbNativeScalarInvocation.Compiler invocationCompiler;
 	private NativeScalarPlan.SharingKeys invocationKeys;
+	private Set<ValueExpr> declinedValues;
 
 	private LmdbNativeExpressionCompiler(NativeLmdbQuerySource source, LmdbNativeValueCodec codec,
 			LmdbNativeSlotResolver slots, boolean strictCompare, long assuredMask) {
@@ -169,9 +172,8 @@ public final class LmdbNativeExpressionCompiler {
 		if (codec == null) {
 			return null;
 		}
-		LmdbNativeCompiledTruth compiled = new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare,
-				assuredMask)
-						.compileTruth(ownedExpression, expr, declined);
+		var compiler = new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare, assuredMask);
+		var compiled = compiler.finishCompilation(compiler.compileTruth(ownedExpression, expr, declined));
 		return compiled == null ? null
 				: new LmdbNativeCompiledTruth(compiled.requiredMask, compiled.evaluator, scalarPlan,
 						compiled.invocationShared());
@@ -189,8 +191,8 @@ public final class LmdbNativeExpressionCompiler {
 		if (codec == null) {
 			return null;
 		}
-		return new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare, 0L)
-				.compileInlineId(ownedExpression, scalarPlan);
+		var compiler = new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare, 0L);
+		return compiler.finishCompilation(compiler.compileInlineId(ownedExpression, scalarPlan));
 	}
 
 	/**
@@ -224,7 +226,7 @@ public final class LmdbNativeExpressionCompiler {
 		}
 		LmdbNativeExpressionCompiler compiler = new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare,
 				0L, true, true, compileContext);
-		LmdbNativeCompiledValue compiled = compiler.compileValue(ownedExpression);
+		var compiled = compiler.finishCompilation(compiler.compileValue(ownedExpression));
 		return compiled == null ? null
 				: new LmdbNativeCompiledValue(compiled.requiredMask, compiled.evaluator, scalarPlan);
 	}
@@ -237,7 +239,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return null;
 		}
-		LmdbNativeCompiledTruth compiled = compiler.compileTruth(plan.expression());
+		var compiled = compiler.finishCompilation(compiler.compileTruth(plan.expression()));
 		return compiled == null ? null : new LmdbNativeCompiledBoolean(compiled.requiredMask, compiled.evaluator, plan);
 	}
 
@@ -246,7 +248,7 @@ public final class LmdbNativeExpressionCompiler {
 			return null;
 		}
 		LmdbNativeExpressionCompiler compiler = workerCompiler(plan, context);
-		return compiler == null ? null : compiler.compileInlineId(plan.expression(), plan);
+		return compiler == null ? null : compiler.finishCompilation(compiler.compileInlineId(plan.expression(), plan));
 	}
 
 	private LmdbNativeCompiledInlineId compileInlineId(ValueExpr expression, NativeScalarPlan plan) {
@@ -302,7 +304,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return null;
 		}
-		LmdbNativeCompiledTruth compiled = compiler.compileTruth(plan.expression());
+		var compiled = compiler.finishCompilation(compiler.compileTruth(plan.expression()));
 		return compiled == null ? null
 				: new LmdbNativeCompiledTruth(compiled.requiredMask, compiled.evaluator, plan,
 						compiled.invocationShared());
@@ -316,7 +318,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return null;
 		}
-		LmdbNativeCompiledValue compiled = compiler.compileValue(plan.expression());
+		var compiled = compiler.finishCompilation(compiler.compileValue(plan.expression()));
 		return compiled == null ? null : new LmdbNativeCompiledValue(compiled.requiredMask, compiled.evaluator, plan);
 	}
 
@@ -328,7 +330,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return null;
 		}
-		LmdbNativeCompiledString compiled = compiler.compileString(plan.expression());
+		var compiled = compiler.finishCompilation(compiler.compileString(plan.expression()));
 		return compiled == null ? null : new LmdbNativeCompiledString(compiled.requiredMask, compiled.evaluator, plan);
 	}
 
@@ -340,7 +342,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return null;
 		}
-		LmdbNativeCompiledNumeric compiled = compiler.scalar.compileNumeric(plan.expression());
+		var compiled = compiler.finishCompilation(compiler.scalar.compileNumeric(plan.expression()));
 		return compiled == null ? null : new LmdbNativeCompiledNumeric(compiled.requiredMask, compiled.evaluator, plan);
 	}
 
@@ -352,7 +354,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return null;
 		}
-		LmdbNativeCompiledId compiled = compiler.compileId(plan.expression());
+		var compiled = compiler.finishCompilation(compiler.compileId(plan.expression()));
 		return compiled == null ? null : new LmdbNativeCompiledId(compiled.requiredMask, compiled.evaluator, plan);
 	}
 
@@ -1295,6 +1297,27 @@ public final class LmdbNativeExpressionCompiler {
 	}
 
 	private LmdbNativeCompiledValue compileValue(ValueExpr expr) {
+		if (declinedValues != null && declinedValues.contains(expr)) {
+			return null;
+		}
+		var compiled = compileValueExpression(expr);
+		if (compiled == null) {
+			// A string specialization and its value fallback can visit the same subtree. Only declines are
+			// reusable across those attempts, since successes may register invocation-local consumers.
+			if (declinedValues == null) {
+				declinedValues = Collections.newSetFromMap(new IdentityHashMap<>());
+			}
+			declinedValues.add(expr);
+		}
+		return compiled;
+	}
+
+	private <T> T finishCompilation(T compiled) {
+		declinedValues = null;
+		return compiled;
+	}
+
+	private LmdbNativeCompiledValue compileValueExpression(ValueExpr expr) {
 		if (expr instanceof If branch) {
 			if (!LmdbNativeAggregateFilterCompiler.cannotProduceError(branch.getCondition())) {
 				return null;

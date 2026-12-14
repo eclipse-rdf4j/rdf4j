@@ -29,6 +29,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
  */
 public class Tz implements Function {
 	private static final Pattern TIMEZONE = Pattern.compile("Z|[+-]\\d\\d:\\d\\d");
+	private static final Pattern REQUIRED_TIMEZONE = Pattern
+			.compile("(?:Z|[+-](?:(?:0\\d|1[0-3]):[0-5]\\d|14:00))(?=[ \\t\\r\\n]*\\z)");
 
 	@Override
 	public String getURI() {
@@ -47,8 +49,16 @@ public class Tz implements Function {
 			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 
 			if (datatype != null && datatype.isCalendarDatatype()) {
-				Matcher matcher = TIMEZONE.matcher(literal.getLabel());
-				return valueFactory.createLiteral(matcher.find() ? matcher.group() : "");
+				boolean requiresTimezone = datatype == CoreDatatype.XSD.DATETIMESTAMP;
+				// TZ returns lexical spelling, including -00:00 and forms the JDK calendar cannot parse.
+				Matcher matcher = (requiresTimezone ? REQUIRED_TIMEZONE : TIMEZONE).matcher(literal.getLabel());
+				if (matcher.find()) {
+					return valueFactory.createLiteral(matcher.group());
+				}
+				if (requiresTimezone) {
+					throw new ValueExprEvaluationException("illegal calendar value: " + argValue);
+				}
+				return valueFactory.createLiteral("");
 			} else {
 				throw new ValueExprEvaluationException("unexpected input value for function: " + argValue);
 			}

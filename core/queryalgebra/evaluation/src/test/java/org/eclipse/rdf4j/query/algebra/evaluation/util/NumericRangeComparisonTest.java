@@ -26,6 +26,7 @@ import java.util.List;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.junit.jupiter.api.Test;
 
@@ -65,6 +66,58 @@ class NumericRangeComparisonTest {
 		assertFalse(QueryEvaluationUtil.compareGE(FACTORY.createLiteral(Double.NaN), FACTORY.createLiteral(0)));
 		assertFalse(QueryEvaluationUtil.compareGE(FACTORY.createLiteral(0), FACTORY.createLiteral(Float.NaN)));
 		assertTrue(QueryEvaluationUtil.compareGE(FACTORY.createLiteral(-0.0d), FACTORY.createLiteral(0.0d)));
+	}
+
+	@Test
+	void numericOrderingValidatesOperandsBeforePromotion() {
+		var outOfRange = FACTORY.createLiteral("256", CoreDatatype.XSD.UNSIGNED_BYTE);
+		var malformedDecimal = FACTORY.createLiteral("1E2", CoreDatatype.XSD.DECIMAL);
+		var malformedFloat = FACTORY.createLiteral("0x1p0", CoreDatatype.XSD.FLOAT);
+		var paddedInteger = FACTORY.createLiteral(" \t256\r\n", CoreDatatype.XSD.INTEGER);
+		var decimalLimit = FACTORY.createLiteral("257.0", CoreDatatype.XSD.DECIMAL);
+		var floatLimit = FACTORY.createLiteral(257.0f);
+		var doubleLimit = FACTORY.createLiteral(257.0d);
+		assertAll(
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareLT(outOfRange, decimalLimit)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareLE(outOfRange, floatLimit)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareGT(doubleLimit, outOfRange)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareGE(decimalLimit, malformedDecimal)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareLT(malformedFloat, doubleLimit)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(outOfRange, decimalLimit, CompareOp.LT)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(outOfRange, doubleLimit, CompareOp.LT)),
+				() -> assertTrue(QueryEvaluationUtil.compareLT(paddedInteger, decimalLimit)),
+				() -> assertTrue(QueryEvaluationUtil.compareGT(doubleLimit, paddedInteger)),
+				() -> assertTrue(QueryEvaluationUtility.compareLiterals(paddedInteger, decimalLimit, CompareOp.LT)
+						.orElse(false)));
+	}
+
+	@Test
+	void identicalMalformedNumericTermsHaveEqualityButNoOrder() {
+		var malformed = FACTORY.createLiteral("foo", CoreDatatype.XSD.INTEGER);
+		var sameTerm = FACTORY.createLiteral("foo", CoreDatatype.XSD.INTEGER);
+		assertAll(
+				() -> assertTrue(QueryEvaluationUtil.compareEQ(malformed, malformed)),
+				() -> assertTrue(QueryEvaluationUtil.compareEQ(malformed, sameTerm)),
+				() -> assertFalse(QueryEvaluationUtil.compareNE(malformed, sameTerm)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareGE(malformed, malformed)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareLE(malformed, malformed)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareLT(malformed, malformed)),
+				() -> assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compareGT(malformed, sameTerm)),
+				() -> assertTrue(QueryEvaluationUtility.compareLiterals(malformed, sameTerm, CompareOp.EQ)
+						.orElse(false)),
+				() -> assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(malformed, sameTerm, CompareOp.GE)));
 	}
 
 	@Test
