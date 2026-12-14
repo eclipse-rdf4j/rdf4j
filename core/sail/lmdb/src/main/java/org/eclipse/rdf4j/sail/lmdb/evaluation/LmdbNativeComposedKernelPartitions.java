@@ -96,9 +96,16 @@ final class LmdbNativeComposedKernelPartitions {
 	}
 
 	record Morsel(Kernel kernel, Kind kind, int index, long from, long to, LmdbRootScanPartition partition,
-			NativeGraphPlan.CatalogPartition graphPartition, SubqueryRows subqueryRows, UnionWindow groupWindow) {
+			NativeGraphPlan.CatalogPartition graphPartition, SubqueryRows subqueryRows, UnionWindow groupWindow,
+			RunWindow runWindow) {
 		private Morsel(Kernel kernel, Kind kind, int index, long from, long to, LmdbRootScanPartition partition) {
-			this(kernel, kind, index, from, to, partition, null, null, null);
+			this(kernel, kind, index, from, to, partition, null, null, null, null);
+		}
+
+		private Morsel(Kernel kernel, Kind kind, int index, long from, long to, LmdbRootScanPartition partition,
+				NativeGraphPlan.CatalogPartition graphPartition, SubqueryRows subqueryRows,
+				UnionWindow groupWindow) {
+			this(kernel, kind, index, from, to, partition, graphPartition, subqueryRows, groupWindow, null);
 		}
 
 		String operator() {
@@ -114,7 +121,11 @@ final class LmdbNativeComposedKernelPartitions {
 		 * queue index no longer orders them; their first subquery row does.
 		 */
 		long ordinal(int queueIndex) {
-			return subqueryRows != null ? subqueryRows.from() : queueIndex;
+			if (subqueryRows == null) {
+				return queueIndex;
+			}
+			// The windows of one heavy row share its row index, so the window index orders them within the row.
+			return (long) subqueryRows.from() * WINDOW_ORDINAL_STRIDE + (runWindow == null ? 0 : runWindow.index());
 		}
 
 		/** A single subquery row heavier than a worker's fair share: the only morsels worth splitting further. */
@@ -127,6 +138,15 @@ final class LmdbNativeComposedKernelPartitions {
 		}
 
 		NativeLmdbQuerySource.NativeAdjacency[] views(NativeLmdbQuerySource.NativeAdjacency[] views) {
+			if (runWindow != null) {
+				if (views[runWindow.adjacency()] == null) {
+					throw new LmdbNativeKernelPartitions.ParallelKernelDecline("run-window-view-unavailable");
+				}
+				var window = views.clone();
+				window[runWindow.adjacency()] = new LmdbNativeKernelPartitions.RunWindowView(
+						views[runWindow.adjacency()], runWindow.key(), runWindow.lo(), runWindow.hi());
+				return window;
+			}
 			if (groupWindow != null) {
 				return groupWindow.restrict(views);
 			}
@@ -200,6 +220,70 @@ final class LmdbNativeComposedKernelPartitions {
 
 	private static final int SUBQUERY_MORSELS_PER_WORKER = 16;
 
+	/** Most windows one heavy subquery row is cut into, per worker. Bounds the per-window kernel setup cost. */
+	private static final int HEAVY_ROW_WINDOWS_PER_WORKER = 4;
+
+	/** Ordinal slots per subquery row; larger than any window count, so row order dominates window order. */
+	private static final long WINDOW_ORDINAL_STRIDE = 1L << 20;
+
+	/**
+	 * One window {@code [lo, hi)} of the run that adjacency {@code adjacency} holds for {@code key}, the
+	 * {@code index}th window of its row.
+	 */
+	record RunWindow(int adjacency, long key, long lo, long hi, int index) {
+	}
+
+	/** Per-row run sizes, with the adjacency index and the subquery value column the probe is keyed on. */
+	private record SubqueryWeights(long[] weights, int adjacency, int valueIndex) {
+	}
+
+	/**
+	 * Cuts a run of {@code runSize} entries into at most {@code maxWindows} contiguous windows of about {@code target}
+	 * entries. The returned {@code [lo, hi)} pairs cover {@code [0, runSize)} exactly, in order, without gaps or
+	 * overlap. A run no longer than {@code target}, or a budget below two windows, stays one window.
+	 */
+	static List<long[]> runWindows(long runSize, long target, int maxWindows) {
+		if (runSize < 0L || target < 1L) {
+			throw new IllegalArgumentException("invalid run window request: size=" + runSize + ", target=" + target);
+		}
+		long wanted = Math.min(maxWindows, (runSize + target - 1L) / target);
+		int count = (int) Math.max(1L, wanted);
+		var windows = new ArrayList<long[]>(count);
+		long lo = 0L;
+		for (int i = 1; i <= count; i++) {
+			long hi = i == count ? runSize
+					: (runSize / count) * i + (runSize % count) * i / count;
+			windows.add(new long[] { lo, hi });
+			lo = hi;
+		}
+		return windows;
+	}
+
+	/**
+	 * Moves each inner cut of {@code windows} forward past entries whose neighbor equals the previous entry's, so no
+	 * group of equal neighbors straddles two windows, and drops windows that become empty. Equal neighbors are adjacent
+	 * in neighbor-ordered runs; kernels that fold such a group (aligned or distinct emission) then still see it whole.
+	 * The result covers the same {@code [0, runSize)} exactly.
+	 */
+	static List<long[]> alignRunWindows(List<long[]> windows, long runSize,
+			java.util.function.LongUnaryOperator neighborAt) {
+		var aligned = new ArrayList<long[]>(windows.size());
+		long lo = 0L;
+		for (int i = 0; i < windows.size(); i++) {
+			long hi = i + 1 == windows.size() ? runSize : Math.max(lo, windows.get(i)[1]);
+			if (i + 1 < windows.size()) {
+				while (hi < runSize && hi > 0L && neighborAt.applyAsLong(hi) == neighborAt.applyAsLong(hi - 1L)) {
+					hi++;
+				}
+			}
+			if (hi > lo) {
+				aligned.add(new long[] { lo, hi });
+				lo = hi;
+			}
+		}
+		return aligned;
+	}
+
 	/**
 	 * One contiguous window {@code [from, to)} of subquery rows and the summed weight of those rows. {@code heavy}
 	 * marks a window that holds a single row heavier than a whole worker's fair share ({@code total / workers}).
@@ -253,7 +337,7 @@ final class LmdbNativeComposedKernelPartitions {
 	 * predicate probe keyed on a subquery column can be identified or any lookup is not covered. Weights only steer
 	 * morsel sizing, never results.
 	 */
-	private static long[] subqueryWeights(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
+	private static SubqueryWeights subqueryWeights(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
 			int subquerySite, int[] slots, long[] values, int width, int count) throws IOException {
 		PlanRows producer = null;
 		for (Node node : template.pipeline) {
@@ -310,12 +394,68 @@ final class LmdbNativeComposedKernelPartitions {
 				weights[r] = run < 0 ? 1L : Math.max(1L, view.size(run));
 			}
 		}
-		return weights;
+		return new SubqueryWeights(weights, match.adjacency, matchValue);
+	}
+
+	/** How many nodes of the kernel (terminal included) read adjacency {@code index}. */
+	private static int adjacencyUsers(Kernel template, int index) {
+		int[] users = { 0 };
+		var counter = new LmdbNativeKernelIr.Requirements() {
+			@Override
+			void adjacency(int used) {
+				if (used == index) {
+					users[0]++;
+				}
+			}
+		};
+		LmdbNativeKernelIr.visitNodes(template.pipeline, node -> node.requirements(counter));
+		template.terminal.requirements(counter);
+		return users[0];
+	}
+
+	/**
+	 * Cuts the one heavy subquery row {@code rowIndex} into windows over the adjacency run its probe walks, or returns
+	 * null to keep the row as one morsel. Only a run that exactly one kernel node reads can be windowed: a second
+	 * reader of the same adjacency would see the window too. Any surprise (view missing, run not matching the planned
+	 * weight, fewer than two windows) keeps the unsplit morsel.
+	 */
+	private static List<Morsel> heavyRowWindows(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
+			int subquerySite, SubqueryRows rows, SubqueryWeights weighted, int rowIndex, long key, long total,
+			int workers) throws IOException {
+		long runSize = weighted.weights()[rowIndex];
+		long target = Math.max(1L, total / ((long) workers * SUBQUERY_MORSELS_PER_WORKER));
+		int budget = (int) Math.min(workers * (long) HEAVY_ROW_WINDOWS_PER_WORKER, WINDOW_ORDINAL_STRIDE - 1L);
+		List<long[]> windows = runWindows(runSize, target, budget);
+		if (windows.size() < 2 || adjacencyUsers(template, weighted.adjacency()) != 1) {
+			return null;
+		}
+		var request = bindings.adjacencies[weighted.adjacency()];
+		try (var probe = row.source.newProbe(row.cursorCancellation());
+				NativeAdjacency view = probe.adjacency(request.predicate, request.bySubject)) {
+			if (view == null) {
+				return null;
+			}
+			long handle = view.find(key);
+			if (handle <= 0L || view.size(handle) != runSize) {
+				return null;
+			}
+			windows = alignRunWindows(windows, runSize, offset -> view.neighborAt(handle, offset));
+		}
+		if (windows.size() < 2) {
+			return null;
+		}
+		var morsels = new ArrayList<Morsel>(windows.size());
+		for (int i = 0; i < windows.size(); i++) {
+			var window = new RunWindow(weighted.adjacency(), key, windows.get(i)[0], windows.get(i)[1], i);
+			morsels.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null, window));
+		}
+		return morsels;
 	}
 
 	static PreparedSubquery prepareSubquery(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
 			int subquerySite, int workers, Function<Kernel, JaninoKernel> kernelFactory,
-			LmdbNativeParallelPipelines.TaskReservation outerReservation) throws IOException {
+			LmdbNativeParallelPipelines.TaskReservation outerReservation, boolean splitHeavyRows)
+			throws IOException {
 		var subquery = (NativeSubqueryPlan) bindings.planRequests[subquerySite].plan;
 		int[] slots = subquery.outSlots();
 		int width = Math.max(1, slots.length);
@@ -364,12 +504,23 @@ final class LmdbNativeComposedKernelPartitions {
 			// kernel instance and plan rebinding each.
 			// Weigh each row by the adjacency run its downstream probe will walk, so big rows get their own morsel
 			// and are queued first. Without a clear weight (or with equal ones) the equal windows are used.
-			long[] weights = count <= workers ? null
+			SubqueryWeights weighted = count <= workers ? null
 					: subqueryWeights(template, bindings, row, subquerySite, slots, values, width, count);
+			long[] weights = weighted == null ? null : weighted.weights();
 			if (weights != null && Arrays.stream(weights).distinct().count() > 1) {
+				long total = Arrays.stream(weights).sum();
 				for (var group : planSubqueryMorsels(weights, workers, SUBQUERY_MORSELS_PER_WORKER)) {
 					var rows = new SubqueryRows(slots, values, width, group.from(), group.to(),
 							subquery.producedMask(), group.heavy());
+					if (splitHeavyRows && group.heavy()) {
+						// One row holds more than a worker's share and cannot be divided by row: cut its run instead.
+						List<Morsel> windows = heavyRowWindows(template, bindings, row, subquerySite, rows, weighted,
+								group.from(), values[group.from() * width + weighted.valueIndex()], total, workers);
+						if (windows != null) {
+							work.addAll(windows);
+							continue;
+						}
+					}
 					work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));
 				}
 			} else {

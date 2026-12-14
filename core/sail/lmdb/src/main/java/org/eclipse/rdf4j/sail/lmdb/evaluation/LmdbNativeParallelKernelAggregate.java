@@ -556,7 +556,7 @@ final class LmdbNativeParallelKernelAggregate {
 		if (subquerySite >= 0) {
 			try {
 				subquery = LmdbNativeComposedKernelPartitions.prepareSubquery(workerKernel, bindings, row, subquerySite,
-						desiredWorkers, kernelFactory, quotedReservation);
+						desiredWorkers, kernelFactory, quotedReservation, true);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
