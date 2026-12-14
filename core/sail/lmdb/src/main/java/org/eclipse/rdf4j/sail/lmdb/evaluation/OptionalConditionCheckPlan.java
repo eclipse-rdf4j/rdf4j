@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 
-import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** Retains the effects of invariant OPTIONAL conditions when only the left bindings are observable. */
@@ -22,14 +21,11 @@ final class OptionalConditionCheckPlan implements SlotPlan {
 	final SlotPlan left;
 	final SlotPlan right;
 	final NativeBooleanFilter[] conditions;
-	final int[] integerCastInputs;
 
-	OptionalConditionCheckPlan(SlotPlan left, SlotPlan right, NativeBooleanFilter[] conditions,
-			int[] integerCastInputs) {
+	OptionalConditionCheckPlan(SlotPlan left, SlotPlan right, NativeBooleanFilter[] conditions) {
 		this.left = left;
 		this.right = right;
 		this.conditions = conditions;
-		this.integerCastInputs = integerCastInputs;
 	}
 
 	@Override
@@ -42,25 +38,8 @@ final class OptionalConditionCheckPlan implements SlotPlan {
 		return left.estimateRows(row, boundMask);
 	}
 
-	private boolean conditionIsSafeToSkip(RowState row, NativeTermAuthority authority) {
-		if (authority == null) {
-			return false;
-		}
-		for (int slot : integerCastInputs) {
-			long id = row.slots[slot];
-			if (row.summaryCell(slot) != null || authority.kind(id) != NativeIdKind.STORE
-					|| !LmdbNativeValueCodec.supportsUncheckedIntegerCast(id)) {
-				return false;
-			}
-		}
-		return true;
-	}
-
 	@Override
 	public RowCursor open(RowState row) throws IOException {
-		NativeTermAuthority authority = integerCastInputs.length > 0
-				&& row.source instanceof SyntheticValueSource source
-				&& source.delegate.idSpace() instanceof ValueStore ? source.authority() : null;
 		RowCursor driver = left.open(row);
 		return new FactorizedRowCursor() {
 			private NativeLmdbQuerySource.NativeProbe probe;
@@ -71,9 +50,6 @@ final class OptionalConditionCheckPlan implements SlotPlan {
 			public boolean next() throws IOException {
 				if (!row.advance(driver)) {
 					return false;
-				}
-				if (conditionIsSafeToSkip(row, authority)) {
-					return true;
 				}
 				int mark = row.mark();
 				NativeRowDemand previousDemand = row.demand;

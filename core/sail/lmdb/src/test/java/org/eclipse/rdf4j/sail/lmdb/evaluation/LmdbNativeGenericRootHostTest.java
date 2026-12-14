@@ -81,6 +81,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -468,12 +469,9 @@ public class LmdbNativeGenericRootHostTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void retainedHostedNowUsesCallerFactoryOncePerExecution(boolean decorated) {
+	@CsvSource({ "false, false", "true, false", "false, true", "true, true" })
+	void retainedHostedNowUsesCallerFactoryOncePerExecution(boolean decorated, boolean customSource) {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
-			var values = repository.getValueFactory();
-			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
-					null, null, 0L, new EvaluationStatistics(), false);
 			var calls = new AtomicInteger();
 			var clock = new SimpleValueFactory() {
 				@Override
@@ -481,6 +479,12 @@ public class LmdbNativeGenericRootHostTest {
 					return createLiteral("2008-01-03T00:00:0" + calls.incrementAndGet() + "Z", XSD.DATETIME);
 				}
 			};
+			var values = customSource ? clock : repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			if (customSource) {
+				assertThat(strategy.nativeSource()).isNull();
+			}
 			var context = new QueryEvaluationContext.Minimal(null, clock);
 			assertThat(context.getNow().getLabel()).isEqualTo("2008-01-03T00:00:01Z");
 			var step = prepareHostedNow(strategy, context, decorated);

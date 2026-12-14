@@ -275,6 +275,12 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 		}
 	}
 
+	/** Checks both the executing query and any speculative probe on this thread. */
+	static void checkpoint() {
+		checkCurrent();
+		LmdbNativeProbeDeadline.poll(0);
+	}
+
 	@Override
 	public boolean getAsBoolean() {
 		return isCancellationRequested();

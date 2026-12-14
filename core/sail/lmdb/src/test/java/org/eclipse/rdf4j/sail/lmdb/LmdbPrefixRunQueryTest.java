@@ -17,8 +17,10 @@ import java.io.File;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -26,6 +28,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -37,6 +40,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 /**
  * Query-level tests for prefix-run planning over single statement patterns.
@@ -44,6 +49,7 @@ import org.junit.jupiter.api.io.TempDir;
 public class LmdbPrefixRunQueryTest {
 
 	private static final String EX = "http://example.com/";
+	private static final String NATIVE_ENGINE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 
 	@TempDir
 	File dataDir;
@@ -132,6 +138,173 @@ public class LmdbPrefixRunQueryTest {
 		}
 		assertThat(counts).isEqualTo(Map.of(EX + "alice", 2L, EX + "bob", 1L));
 		assertThat(LmdbPrefixRunPlan.OPENED.get()).isGreaterThan(before);
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void filteredCountUsesIncomingRunsAndPreservesMultiplicity() throws Exception {
+		previousProperties.put(NATIVE_ENGINE, System.setProperty(NATIVE_ENGINE, "true"));
+		disable(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY);
+		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
+		System.setProperty(LmdbPrefixRunPlan.ENABLED_PROPERTY, "true");
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setValueOverlayEnabled(false));
+		repository = new SailRepository(store);
+		ValueFactory vf = repository.getValueFactory();
+		IRI category = vf.createIRI("urn:category");
+		IRI graph = vf.createIRI("urn:named");
+		IRI member = vf.createIRI("urn:member");
+		IRI group = vf.createIRI("urn:group");
+		Literal renewable = vf.createLiteral("Renewable ENERGY companies");
+		Literal services = vf.createLiteral("Energy services");
+		Literal transport = vf.createLiteral("Transport services", "en");
+		String pattern = "?s <urn:category> ?label . ";
+		String condition = "FILTER(CONTAINS(LCASE(?label), \"energy\"))";
+		String count = "SELECT (COUNT(*) AS ?n) WHERE { " + pattern + condition + " }";
+		String labels = "SELECT ?label WHERE { " + pattern + condition + " }";
+		String languages = "SELECT ?s ?label WHERE { " + pattern + "FILTER(LANGMATCHES(LANG(?label), \"en\")) }";
+		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
+			writer.begin();
+			writer.add(vf.createIRI("urn:s1"), category, renewable);
+			writer.add(vf.createIRI("urn:s2"), category, renewable);
+			writer.add(vf.createIRI("urn:s3"), category, renewable);
+			writer.add(vf.createIRI("urn:s4"), category, services);
+			writer.add(vf.createIRI("urn:s5"), category, transport);
+			writer.add(vf.createIRI("urn:s6"), category, transport);
+			for (int i = 1; i <= 6; i++) {
+				writer.add(vf.createIRI("urn:s" + i), member, group);
+			}
+			for (int i = 0; i < 128; i++) {
+				writer.add(vf.createIRI("urn:other" + i), member, group);
+			}
+			writer.commit();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+
+			System.setProperty(NATIVE_ENGINE, "false");
+			assertThat(filteredCount(reader.prepareTupleQuery(count))).isEqualTo(4L);
+			List<BindingSet> genericLabels = QueryResults.asList(reader.prepareTupleQuery(labels).evaluate());
+			List<BindingSet> genericLanguages = QueryResults.asList(reader.prepareTupleQuery(languages).evaluate());
+			System.setProperty(NATIVE_ENGINE, "true");
+			assertThat(QueryResults.asList(reader.prepareTupleQuery(labels).evaluate()))
+					.containsExactlyInAnyOrderElementsOf(genericLabels);
+			assertThat(QueryResults.asList(reader.prepareTupleQuery(languages).evaluate()))
+					.containsExactlyInAnyOrderElementsOf(genericLanguages);
+			assertThat(genericLabels.stream().map(bs -> bs.getValue("label")))
+					.containsExactlyInAnyOrder(renewable, renewable, renewable, services);
+			assertThat(genericLanguages.stream().map(bs -> bs.getValue("label")))
+					.containsExactly(transport, transport);
+			assertThat(filteredCount(reader.prepareTupleQuery(count))).isEqualTo(4L);
+
+			assertThat(KernelExecutionTestAccess.eligibleStrategies(
+					reader.prepareTupleQuery(count).explain(Explanation.Level.Optimized).toGenericPlanNode()))
+							.as("the object-only count must offer the incoming prefix run")
+							.contains("prefixRunGroups");
+			forcedStrategy = "prefixRunGroups";
+			LmdbPrefixRunPlan.resetMetrics();
+			assertThat(filteredCount(prefixRunQuery(reader, count))).isEqualTo(4L);
+			assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isEqualTo(1L);
+			assertThat(LmdbPrefixRunPlan.ADJACENCY_PREFIXES_EMITTED.get())
+					.as("one filter representative per visible object run")
+					.isEqualTo(3L);
+			assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get()).isEqualTo(6L);
+			assertFilteredProjectionUsesIncomingObjectGrain(reader,
+					labels.replace(pattern, pattern + "?s <urn:member> <urn:group> . "), genericLabels);
+
+			assertThat(filteredCount(reader.prepareTupleQuery(count.replace("\"energy\"", "\"unmatched\""))))
+					.isZero();
+			LmdbPrefixRunPlan.resetMetrics();
+			assertThat(filteredCount(reader.prepareTupleQuery(count.replace("?s", "<urn:s1>")))).isEqualTo(1L);
+			assertThat(filteredCount(reader.prepareTupleQuery(count.replace(condition,
+					"FILTER(CONTAINS(STR(?s), \"s1\") && CONTAINS(LCASE(?label), \"energy\"))"))))
+							.isEqualTo(1L);
+			TupleQuery bound = reader.prepareTupleQuery(count);
+			bound.setBinding("s", vf.createIRI("urn:s4"));
+			assertThat(filteredCount(bound)).isEqualTo(1L);
+			assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isZero();
+
+			direct.pauseApplierForTest(true);
+			try (var oldReader = repository.getConnection()) {
+				var base = direct.publishedStateForTest().base();
+				oldReader.begin(IsolationLevels.SNAPSHOT);
+				assertThat(filteredCount(oldReader.prepareTupleQuery(count))).isEqualTo(4L);
+				writer.begin();
+				writer.remove(vf.createIRI("urn:s1"), category, renewable);
+				writer.remove(vf.createIRI("urn:s2"), category, renewable);
+				writer.add(vf.createIRI("urn:s7"), category, services);
+				writer.commit();
+				long revision = store.getBackingStore().getTripleStore().getDataRevision();
+				assertThat(direct.publishedStateForTest().appliedRevision())
+						.as("the committed change has yet to be applied to adjacency")
+						.isLessThan(revision);
+				assertThat(filteredCount(oldReader.prepareTupleQuery(count))).isEqualTo(4L);
+				oldReader.rollback();
+				LmdbPrefixRunPlan.resetMetrics();
+				assertThat(filteredCount(reader.prepareTupleQuery(count))).isEqualTo(3L);
+				assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isZero();
+
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().appliedRevision() >= revision,
+						"the committed changes are visible in an applied adjacency overlay");
+				assertThat(direct.publishedStateForTest().base()).isSameAs(base);
+				assertThat(direct.publishedStateForTest().overlays()).isNotNull();
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isPositive();
+				assertThat(filteredCount(prefixRunQuery(reader, count))).isEqualTo(3L);
+				assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isEqualTo(1L);
+				assertThat(LmdbPrefixRunPlan.ADJACENCY_PREFIXES_EMITTED.get()).isEqualTo(3L);
+				assertThat(LmdbPrefixRunPlan.RUN_ROWS_COUNTED.get()).isEqualTo(5L);
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+
+			writer.add(vf.createIRI("urn:s8"), category, services, graph);
+			LmdbPrefixRunPlan.resetMetrics();
+			assertThat(filteredCount(reader.prepareTupleQuery(count.replace(pattern,
+					"GRAPH <urn:named> { " + pattern + " } ")))).isEqualTo(1L);
+			assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isZero();
+			System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "false");
+			System.setProperty(NATIVE_ENGINE, "false");
+			long expectedWithoutAdjacency = filteredCount(reader.prepareTupleQuery(count));
+			System.setProperty(NATIVE_ENGINE, "true");
+			assertThat(filteredCount(reader.prepareTupleQuery(count))).isEqualTo(expectedWithoutAdjacency);
+			assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isZero();
+		}
+	}
+
+	private static long filteredCount(TupleQuery query) {
+		var result = QueryResults.asList(query.evaluate());
+		assertThat(result).hasSize(1);
+		return ((Literal) result.getFirst().getValue("n")).longValue();
+	}
+
+	private void assertFilteredProjectionUsesIncomingObjectGrain(RepositoryConnection reader, String labels,
+			List<BindingSet> expected) {
+		String interpreter = "rdf4j.lmdb.kernelInterpreter.enabled";
+		String compiler = "rdf4j.lmdb.janinoCodegen.enabled";
+		String synchronous = "rdf4j.lmdb.janinoCodegen.synchronous";
+		String threshold = "rdf4j.lmdb.janinoCodegen.thresholdRows";
+		System.setProperty(interpreter, "true");
+		System.setProperty(compiler, "true");
+		previousProperties.put(synchronous, System.setProperty(synchronous, "true"));
+		previousProperties.put(threshold, System.setProperty(threshold, "0"));
+		try {
+			for (String strategy : List.of("irKernelInterpreted", "irKernel")) {
+				var query = (SailTupleQuery) reader.prepareTupleQuery(labels);
+				query.setIncludeInferred(false);
+				query.setForcedLmdbExecutionStrategy(strategy);
+				query.setLmdbResultCacheRequested(false);
+				assertThat(QueryResults.asList(query.evaluate())).containsExactlyInAnyOrderElementsOf(expected);
+				String telemetry = query.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString();
+				assertThat(telemetry.lines().map(String::strip)).contains("strategy: " + strategy);
+				assertThat(telemetry).contains("direction=object-to-subject", "nativeIrValueFilterEvaluationsActual=3");
+			}
+		} finally {
+			System.setProperty(interpreter, "false");
+			System.setProperty(compiler, "false");
+		}
 	}
 
 	@Test

@@ -22,6 +22,46 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 interface SlotPlan {
 	RowCursor open(RowState row) throws IOException;
 
+	/** Whether the input could execute a payload-reading callback, excluding lazy result projection. */
+	static boolean mayReadDictionary(SlotPlan plan) {
+		return switch (plan) {
+		case null -> false;
+		case EmptyPlan _,SingletonPlan _,PatternPlan _,MultiValuePatternPlan _,ValuesPlan _,PathPlan _ -> false;
+		case ExtensionPlan extension -> {
+			for (CopyBinding copy : extension.copies) {
+				if (copy.mayReadDictionary()) {
+					yield true;
+				}
+			}
+			yield mayReadDictionary(extension.arg);
+		}
+		case MultiJoinPlan multi -> {
+			if (multi.filters.length != 0) {
+				yield true;
+			}
+			for (SlotPlan child : multi.children) {
+				if (mayReadDictionary(child)) {
+					yield true;
+				}
+			}
+			yield false;
+		}
+		case JoinPlan join -> mayReadDictionary(join.left) || mayReadDictionary(join.right);
+		case LeftJoinPlan join -> mayReadDictionary(join.left) || mayReadDictionary(join.right);
+		case UnionPlan union -> mayReadDictionary(union.left) || mayReadDictionary(union.right);
+		case OrderedUnionPlan union -> mayReadDictionary(union.left) || mayReadDictionary(union.right);
+		case MinusPlan minus -> mayReadDictionary(minus.left) || mayReadDictionary(minus.right);
+		case LateralPlan lateral -> mayReadDictionary(lateral.left) || mayReadDictionary(lateral.right);
+		case NativeAliasJoinPlan alias -> mayReadDictionary(alias.original);
+		case NativeAliasJoinMemoPlan alias -> mayReadDictionary(alias.original);
+		case EntryBindingCompatibilityPlan entry -> mayReadDictionary(entry.arg);
+		case RowDistinctPlan distinct -> mayReadDictionary(distinct.arg);
+		case LmdbNativePackedMorsels.Leaf leaf -> mayReadDictionary(leaf.template);
+		// Filters and unknown or nested evaluators may resolve stored values. Reader admission is lazy.
+		default -> true;
+		};
+	}
+
 	/** Whether a native physical cell must remain in its typed lane until a scalar consumer has run. */
 	static boolean requiresPhysicalCells(SlotPlan plan) {
 		if (plan instanceof NativeAliasJoinPlan alias) {

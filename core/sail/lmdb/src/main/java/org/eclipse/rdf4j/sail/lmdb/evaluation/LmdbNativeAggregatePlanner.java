@@ -1067,6 +1067,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		boolean countRunRows = false;
 		boolean distinctRuns = false;
 		boolean wholePlaneCount = false;
+		boolean countIncomingRuns = false;
 		if (groupSlots.length > 0) {
 			if (aggregates.length == 0) {
 				prefixSlots = groupSlots;
@@ -1084,9 +1085,15 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		} else {
 			if (aggregates.length == 1 && isCountDistinctSlot(aggregates[0])) {
 				prefixSlots = new int[] { aggregates[0].slot };
-			} else if (aggregates.length >= 1 && allCountEveryPatternRow(aggregates, pattern)
-					&& pattern.s.hasSlot()) {
-				prefixSlots = new int[] { pattern.s.slot };
+			} else if (aggregates.length >= 1 && allCountEveryPatternRow(aggregates, pattern)) {
+				countIncomingRuns = objectOnlyRunFilter(pattern, runFilter, filterMask);
+				if (countIncomingRuns) {
+					prefixSlots = new int[] { pattern.o.slot };
+				} else if (pattern.s.hasSlot()) {
+					prefixSlots = new int[] { pattern.s.slot };
+				} else {
+					return null;
+				}
 				countRunRows = true;
 				// A run filter is evaluated once on the run representative, which is only sound when every
 				// row of the run agrees on the filter's inputs. The whole-plane collapse merges ALL subject
@@ -1101,6 +1108,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		LmdbPrefixRunPlan plan = tryPrefixRunPlan(stepSource, pattern, prefixSlots);
 		if (plan == null) {
+			return null;
+		}
+		if (countIncomingRuns && (!plan.usesAdjacency() || plan.fieldSequence()[0] != 'o' || plan.wholePlaneCount())) {
 			return null;
 		}
 		if (wholePlaneCount) {
@@ -1118,6 +1128,14 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new PrefixRunGroupCandidate(pattern, plan, countRunRows, distinctRuns, runFilter, rootKindFilter,
 				minRunCount);
+	}
+
+	private static boolean objectOnlyRunFilter(PatternPlan pattern, NativeBooleanFilter filter, long mask) {
+		if (filter == null || !pattern.o.hasSlot() || mask != 1L << pattern.o.slot) {
+			return false;
+		}
+		NativePredicateCapabilities capability = filter.capabilities();
+		return !capability.fixedPlacement() && capability.replaySafe() && capability.groupedReadMask(mask) == mask;
 	}
 
 	/**
@@ -2183,32 +2201,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return true;
 	}
 
-	private record OptionalConditionInput(TupleExpr right, List<ValueExpr> conditions, Set<String> integerCastInputs) {
-	}
-
-	private final class OptionalConditionFunctions implements Predicate<FunctionCall> {
-		private final Set<String> integerCastInputs = new LinkedHashSet<>();
-		private boolean guardable = QueryEvaluationUtility
-				.supportsPureValueFactoryTermConstruction(strategy.valueFactory());
-
-		@Override
-		public boolean test(FunctionCall call) {
-			if (!QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)) {
-				return false;
-			}
-			if (guardable) {
-				Function implementation = QueryEvaluationUtility.resolveFunction(call).orElseThrow();
-				if (!canDiscardOptionalFunction(call, implementation)) {
-					if (implementation instanceof IntegerCastFunction && call.getArgs().size() == 1
-							&& call.getArgs().getFirst() instanceof Var var && !var.hasValue()) {
-						integerCastInputs.add(var.getName());
-					} else {
-						guardable = false;
-					}
-				}
-			}
-			return true;
-		}
+	private record OptionalConditionInput(TupleExpr right, List<ValueExpr> conditions) {
 	}
 
 	private OptionalConditionInput optionalConditionInput(LeftJoin leftJoin, boolean beforeMatch) {
@@ -2219,9 +2212,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return null;
 		}
 		List<ValueExpr> conditions = new ArrayList<>();
-		var functions = new OptionalConditionFunctions();
 		if (leftJoin.hasCondition()) {
-			if (!invariantOptionalCondition(leftJoin, right, leftJoin.getCondition(), functions)) {
+			if (!invariantOptionalCondition(leftJoin, right, leftJoin.getCondition())) {
 				return null;
 			}
 			conditions.add(leftJoin.getCondition());
@@ -2229,14 +2221,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		// The shared optimizer may put the OPTIONAL condition on its right operand. Peel only an invariant suffix,
 		// preserving filter order and the reachability established by the remaining right relation.
 		while (right instanceof Filter filter && FilterBindingScope.allowsAllConditionBindings(filter)
-				&& invariantOptionalCondition(leftJoin, filter.getArg(), filter.getCondition(), functions)) {
+				&& invariantOptionalCondition(leftJoin, filter.getArg(), filter.getCondition())) {
 			conditions.add(filter.getCondition());
 			right = filter.getArg();
 		}
 		return conditions.isEmpty() || (beforeMatch && right != originalRight)
 				|| !canStopOptionalProbe(right, beforeMatch) ? null
-						: new OptionalConditionInput(right, conditions.reversed(),
-								functions.guardable ? functions.integerCastInputs : Set.of());
+						: new OptionalConditionInput(right, conditions.reversed());
 	}
 
 	private TupleExpr optionalConditionSpine(TupleExpr right) {
@@ -2281,10 +2272,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return false;
 	}
 
-	private boolean invariantOptionalCondition(LeftJoin leftJoin, TupleExpr right, ValueExpr condition,
-			OptionalConditionFunctions functions) {
+	private boolean invariantOptionalCondition(LeftJoin leftJoin, TupleExpr right, ValueExpr condition) {
 		return QueryEvaluationUtility.isRepeatable(condition)
-				&& optionalExpressionsMatch(condition, functions, false)
+				&& optionalExpressionsMatch(condition, QueryEvaluationUtility::isPinnedDeterministicBuiltin, false)
 				&& optionalPreservesBindings(leftJoin, right, VarNameCollector.process(condition));
 	}
 
@@ -2327,25 +2317,19 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	private boolean canDiscardOptionalFunction(FunctionCall call) {
-		return QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)
-				&& canDiscardOptionalFunction(call, QueryEvaluationUtility.resolveFunction(call).orElseThrow());
-	}
-
-	private boolean canDiscardOptionalFunction(FunctionCall call, Function implementation) {
-		if (OPTIONAL_DISCARDABLE_FUNCTIONS.contains(implementation.getClass())) {
+		if (!QueryEvaluationUtility.isPinnedDeterministicBuiltin(call)) {
+			return false;
+		}
+		Function implementation = QueryEvaluationUtility.resolveFunction(call).orElseThrow();
+		// Built-in integer casts report invalid operands, including NaN and infinities, as expression errors.
+		if (implementation instanceof IntegerCastFunction
+				|| OPTIONAL_DISCARDABLE_FUNCTIONS.contains(implementation.getClass())) {
 			return true;
 		}
 		List<ValueExpr> arguments = call.getArgs();
 		if (implementation.getClass() == Substring.class && (arguments.size() == 2 || arguments.size() == 3)) {
 			// SUBSTR wraps length conversion and substring bounds errors. Start conversion can throw unchecked.
 			return hasSafeSubstringStart(knownOptionalValue(arguments.get(1)));
-		}
-		if (implementation instanceof IntegerCastFunction && arguments.size() == 1) {
-			// String inputs only perform lexical validation. Numeric inputs can fail in the unchecked
-			// literal conversions (for example, xsd:integer applied to a double INF).
-			ValueExpr input = arguments.getFirst();
-			return input.getClass() == Str.class || knownOptionalValue(input) instanceof Literal literal
-					&& QueryEvaluationUtility.isStringLiteral(literal);
 		}
 		return false;
 	}
@@ -2636,16 +2620,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						return island(leftJoin);
 					}
 				}
-				long integerCastInputs = 0L;
-				for (String name : conditionInput.integerCastInputs()) {
-					int slot = existingSlot(name);
-					if (slot < 0) {
-						integerCastInputs = 0L;
-						break;
-					}
-					integerCastInputs |= 1L << slot;
-				}
-				return new OptionalConditionCheckPlan(left, right, filters, slotsOf(integerCastInputs));
+				return new OptionalConditionCheckPlan(left, right, filters);
 			}
 			// An ordinary OPTIONAL injects the left mapping into the right operand. A subquery or an operand that
 			// requires replay is instead evaluated with the entry mapping and joined by solution compatibility.

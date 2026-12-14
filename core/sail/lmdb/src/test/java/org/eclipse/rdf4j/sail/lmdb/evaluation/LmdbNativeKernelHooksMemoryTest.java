@@ -19,8 +19,18 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -35,12 +45,22 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeKernelHooksMemoryTest {
@@ -88,6 +108,233 @@ class LmdbNativeKernelHooksMemoryTest {
 			close(hooks, row, source);
 		}
 		assertEquals(0L, manager.usedBytes(), "numeric hook state must not outlive close");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void inlineIntegerSumsAndAveragesAvoidLiteralLookupAndRetention(boolean ordered, @TempDir File directory)
+			throws Exception {
+		var sail = new LmdbStore(directory,
+				new LmdbStoreConfig().setInlineLiterals(true).setOrderedNumericIds(ordered));
+		sail.init();
+		try {
+			var store = (ValueStore) sail.getValueFactory();
+			store.startTransaction(true);
+			long two = store.storeValue(AggContext.integerLiteral(2));
+			long minusOne = store.storeValue(AggContext.integerLiteral(-1));
+			long zero = store.storeValue(AggContext.INTEGER_ZERO);
+			long signedByte = store.storeValue(store.createLiteral("-128", CoreDatatype.XSD.BYTE));
+			long unsignedByte = store.storeValue(store.createLiteral("255", CoreDatatype.XSD.UNSIGNED_BYTE));
+			long unsignedLong = store
+					.storeValue(store.createLiteral("18446744073709551615", CoreDatatype.XSD.UNSIGNED_LONG));
+			long decimal = store.storeValue(store.createLiteral("1.25", CoreDatatype.XSD.DECIMAL));
+			long floating = store.storeValue(store.createLiteral("1.0", CoreDatatype.XSD.FLOAT));
+			long text = store.storeValue(store.createLiteral("text"));
+			store.commit();
+			assertEquals(ordered ? ValueIds.T_ORD_INTEGER : ValueIds.T_INTEGER, ValueIds.getIdType(two));
+			assertEquals(ordered ? ValueIds.T_ORD_BYTE : ValueIds.T_BYTE, ValueIds.getIdType(signedByte));
+			assertEquals(ValueIds.T_UNSIGNEDBYTE, ValueIds.getIdType(unsignedByte));
+			assertEquals(ValueIds.T_UNSIGNEDLONG, ValueIds.getIdType(unsignedLong));
+
+			LmdbQueryMemoryManager manager = installManager();
+			var delegate = mock(NativeLmdbQuerySource.class);
+			when(delegate.idSpace()).thenReturn(store);
+			when(delegate.nativeValueCodec()).thenReturn(new LmdbNativeValueCodec(store));
+			when(delegate.lazyValue(anyLong(), anyInt()))
+					.thenAnswer(call -> store.getLazyValue(call.getArgument(0), call.getArgument(1)));
+			var source = new SyntheticValueSource(delegate, PlanValueCatalog.EMPTY).forEvaluation();
+			RowState row = row(source);
+			var hooks = hooks(row, AggregateSpec.slot("sum", 0, false, AggKind.SUM),
+					AggregateSpec.slot("avg", 0, false, AggKind.AVG));
+			try {
+				long initialBytes = manager.usedBytes();
+				hooks.accumulateNumericWeighted(0, 0, two, 2);
+				hooks.accumulateNumeric(0, 0, minusOne);
+				hooks.accumulateNumericWeighted(1, 0, two, 2);
+				hooks.accumulateNumeric(1, 0, minusOne);
+				hooks.accumulateNumericWeighted(1, 1, zero, 3);
+				hooks.accumulateNumericWeighted(0, 4, signedByte, 2);
+				hooks.accumulateNumeric(0, 4, unsignedByte);
+				assertEquals(AggContext.integerLiteral(3), hooks.numericResult(0, 0));
+				assertEquals(store.createLiteral("1", CoreDatatype.XSD.DECIMAL), hooks.numericResult(1, 0));
+				assertEquals(AggContext.INTEGER_ZERO, hooks.numericSumAt(1, 1));
+				assertEquals(AggContext.integerLiteral(-1), hooks.numericResult(0, 4));
+				assertEquals(3, hooks.numericCountAt(1, 1));
+				assertNull(hooks.numericSumAt(0, 1), "an empty group has no partial sum");
+				verify(delegate, never()).lazyValue(anyLong(), anyInt());
+				assertEquals(initialBytes, manager.usedBytes(), "small integer groups need no retained literal charge");
+				hooks.accumulateNumeric(0, 4, unsignedLong);
+				assertEquals(store.createLiteral(new BigInteger("18446744073709551614")), hooks.numericResult(0, 4));
+				verify(delegate).lazyValue(unsignedLong, ValuePosition.NONE);
+
+				hooks.accumulateNumericWeighted(0, 2, minusOne, Long.MAX_VALUE);
+				hooks.accumulateNumeric(0, 2, minusOne);
+				hooks.accumulateNumeric(0, 2, minusOne);
+				assertEquals(store.createLiteral(BigInteger.valueOf(Long.MIN_VALUE).subtract(BigInteger.ONE)),
+						hooks.numericSumAt(0, 2));
+				hooks.accumulateNumericWeighted(0, 16, two, Long.MAX_VALUE);
+				assertEquals(store.createLiteral(BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.TWO)),
+						hooks.numericSumAt(0, 16));
+				hooks.accumulateNumericWeighted(1, 2, zero, Long.MAX_VALUE);
+				assertThrows(ArithmeticException.class, () -> hooks.accumulateNumeric(1, 2, two));
+				assertEquals(Long.MAX_VALUE, hooks.numericCountAt(1, 2));
+				assertEquals(AggContext.INTEGER_ZERO, hooks.numericSumAt(1, 2));
+
+				hooks.accumulateNumeric(0, 0, decimal);
+				hooks.accumulateNumeric(0, 0, minusOne);
+				assertEquals(store.createLiteral("3.25", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
+				verify(delegate, never()).lazyValue(decimal, ValuePosition.NONE);
+				// A subtotal that cannot be aligned to the decimal scale must still take the exact path.
+				hooks.accumulateNumericWeighted(0, 5, minusOne, Long.MAX_VALUE);
+				hooks.accumulateNumeric(0, 5, decimal);
+				assertEquals(store.createLiteral("-9223372036854775805.75", CoreDatatype.XSD.DECIMAL),
+						hooks.numericResult(0, 5));
+				verify(delegate).lazyValue(decimal, ValuePosition.NONE);
+				assertTrue(manager.usedBytes() > initialBytes, "promoted results and grown groups must be charged");
+				assertThrows(EncounterOrderFallback.class, () -> hooks.accumulateNumeric(1, 0, floating));
+				assertEquals(AggContext.integerLiteral(3), hooks.numericSumAt(1, 0));
+				assertEquals(3, hooks.numericCountAt(1, 0));
+				hooks.accumulateNumeric(1, 0, text);
+				assertNull(hooks.numericResult(1, 0));
+				hooks.installNumericPartial(1, 1, AggContext.integerLiteral(10), 2, false);
+				assertEquals(store.createLiteral("5", CoreDatatype.XSD.DECIMAL), hooks.numericResult(1, 1));
+			} finally {
+				close(hooks, row, source);
+			}
+			assertEquals(0L, manager.usedBytes(), "closing hooks releases compact and promoted state");
+		} finally {
+			sail.shutDown();
+		}
+	}
+
+	@Test
+	void compactDecimalSumsAlignScalesAndPromoteOnlyOnOverflow() {
+		var vf = SimpleValueFactory.getInstance();
+		long two = Values.packLiteral(AggContext.integerLiteral(2));
+		long whole = Values.packLiteral(vf.createLiteral("2", CoreDatatype.XSD.DECIMAL));
+		long quarter = Values.packLiteral(vf.createLiteral("1.25", CoreDatatype.XSD.DECIMAL));
+		long negative = Values.packLiteral(vf.createLiteral("-0.5", CoreDatatype.XSD.DECIMAL));
+		long fine = Values.packLiteral(vf.createLiteral("0.0001", CoreDatatype.XSD.DECIMAL));
+		for (long id : List.of(whole, quarter, negative, fine)) {
+			assertEquals(ValueIds.T_DECIMAL, ValueIds.getIdType(id));
+		}
+		var store = mock(ValueStore.class);
+		when(store.inlinesLiterals()).thenReturn(true);
+		var delegate = mock(NativeLmdbQuerySource.class);
+		when(delegate.idSpace()).thenReturn(store);
+		when(delegate.nativeValueCodec()).thenReturn(new LmdbNativeValueCodec(store));
+		when(delegate.lazyValue(anyLong(), anyInt())).thenAnswer(call -> Values.unpackLiteral(call.getArgument(0), vf));
+		var manager = installManager();
+		var source = new SyntheticValueSource(delegate, PlanValueCatalog.EMPTY).forEvaluation();
+		RowState row = row(source);
+		var hooks = hooks(row, AggregateSpec.slot("sum", 0, false, AggKind.SUM),
+				AggregateSpec.slot("avg", 0, false, AggKind.AVG));
+		try {
+			long initial = manager.usedBytes();
+			hooks.accumulateNumeric(0, 0, whole);
+			assertEquals(vf.createLiteral("2", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
+			hooks.accumulateNumeric(0, 0, negative);
+			hooks.accumulateNumeric(0, 0, fine);
+			hooks.accumulateNumeric(0, 0, two);
+			hooks.accumulateNumericWeighted(1, 0, quarter, 2);
+			hooks.accumulateNumeric(1, 0, negative);
+			hooks.accumulateNumeric(1, 0, two);
+			assertEquals(vf.createLiteral("3.5001", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
+			assertEquals(vf.createLiteral("1.00", CoreDatatype.XSD.DECIMAL), hooks.numericResult(1, 0));
+			assertEquals(4, hooks.numericCountAt(1, 0));
+			verify(delegate, never()).lazyValue(anyLong(), anyInt());
+			assertEquals(initial, manager.usedBytes());
+			hooks.accumulateNumericWeighted(0, 0, quarter, Long.MAX_VALUE);
+			verify(delegate).lazyValue(quarter, ValuePosition.NONE);
+			assertEquals(vf.createLiteral("11529215046068469762.2501", CoreDatatype.XSD.DECIMAL),
+					hooks.numericResult(0, 0));
+			assertTrue(manager.usedBytes() > initial);
+			assertEquals(vf.createLiteral("1.00", CoreDatatype.XSD.DECIMAL), hooks.numericResult(1, 0));
+		} finally {
+			close(hooks, row, source);
+		}
+		assertEquals(0, manager.usedBytes());
+	}
+
+	@Test
+	void compactScaleAlignmentChecksTheLongBoundary() {
+		assertEquals(0L, AggState.raiseScale(0L, 0, 19));
+		assertEquals(Long.MIN_VALUE, AggState.raiseScale(Long.MIN_VALUE, 4, 2));
+		assertEquals(9_000_000_000_000_000_000L, AggState.raiseScale(9L, AggState.INTEGER_SCALE, 18));
+		assertEquals(-9_000_000_000_000_000_000L, AggState.raiseScale(-9L, 1, 19));
+		assertThrows(ArithmeticException.class, () -> AggState.raiseScale(10L, 0, 18));
+		assertThrows(ArithmeticException.class, () -> AggState.raiseScale(-1L, 0, 19));
+	}
+
+	@Test
+	void packedCalendarExtremaPreserveTimelineAndTermOrdering() {
+		var vf = SimpleValueFactory.getInstance();
+		var earlier = vf.createLiteral("2024-02-29T10:30:00Z", CoreDatatype.XSD.DATETIME);
+		var later = vf.createLiteral("2024-02-29T12:30:00Z", CoreDatatype.XSD.DATETIME);
+		var sameInstant = vf.createLiteral("2024-02-29T12:30:00.0Z", CoreDatatype.XSD.DATETIME);
+		long earlierId = Values.packLiteral(earlier, true, true);
+		long laterId = Values.packLiteral(later, true, true);
+		long sameInstantId = Values.packLiteral(sameInstant, true, true);
+		for (long id : new long[] { earlierId, laterId, sameInstantId }) {
+			assertEquals(ValueIds.T_DATETIME, ValueIds.getIdType(id));
+		}
+		var store = mock(ValueStore.class);
+		when(store.inlinesLiterals()).thenReturn(true);
+		when(store.getFormat()).thenReturn(LmdbStoreFormat.forNewStore(new LmdbStoreConfig()));
+		var codec = spy(new LmdbNativeValueCodec(store));
+		var packedEarlier = spy(codec.decode(earlierId));
+		var packedLater = spy(codec.decode(laterId));
+		doReturn(packedEarlier).when(codec).decode(earlierId, ValuePosition.NONE);
+		doReturn(packedLater).when(codec).decode(laterId, ValuePosition.NONE);
+		var delegate = mock(NativeLmdbQuerySource.class);
+		when(delegate.idSpace()).thenReturn(store);
+		when(delegate.nativeValueCodec()).thenReturn(codec);
+		when(delegate.lazyValue(laterId, ValuePosition.NONE)).thenReturn(later);
+		when(delegate.lazyValue(sameInstantId, ValuePosition.NONE)).thenReturn(sameInstant);
+		var manager = installManager();
+		var source = new SyntheticValueSource(delegate, PlanValueCatalog.EMPTY).forEvaluation();
+		var row = row(source);
+		var hooks = hooks(row, AggregateSpec.slot("min", 0, false, AggKind.MIN));
+		try {
+			assertTrue(hooks.replacesWinner(earlierId, laterId, true));
+			assertTrue(hooks.replacesWinner(laterId, earlierId, false));
+			verify(delegate, never()).lazyValue(anyLong(), anyInt());
+
+			assertThrows(EncounterOrderFallback.class, () -> hooks.replacesWinner(laterId, sameInstantId, true));
+			verify(packedEarlier, never()).label();
+			verify(packedLater, never()).label();
+		} finally {
+			close(hooks, row, source);
+		}
+		assertEquals(0, manager.usedBytes());
+	}
+
+	@Test
+	void orderedIntegerBitsFromAnotherIdSpaceUseTheAuthoritativeValue(@TempDir File directory) {
+		var sail = new LmdbStore(directory, new LmdbStoreConfig().setInlineLiterals(true).setOrderedNumericIds(true));
+		sail.init();
+		try {
+			var store = (ValueStore) sail.getValueFactory();
+			long id = store.getFormat().tryInline(AggContext.integerLiteral(2));
+			assertTrue(ValueIds.isOrderedInteger(id));
+			var delegate = mock(NativeLmdbQuerySource.class);
+			when(delegate.idSpace()).thenReturn(new Object());
+			when(delegate.nativeValueCodec()).thenReturn(new LmdbNativeValueCodec(store));
+			when(delegate.lazyValue(id, ValuePosition.NONE))
+					.thenReturn(store.createLiteral("1.25", CoreDatatype.XSD.DECIMAL));
+			var source = new SyntheticValueSource(delegate, PlanValueCatalog.EMPTY).forEvaluation();
+			RowState row = row(source);
+			var hooks = hooks(row, AggregateSpec.slot("sum", 0, false, AggKind.SUM));
+			try {
+				hooks.accumulateNumericWeighted(0, 0, id, 2);
+				assertEquals(store.createLiteral("2.50", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
+				verify(delegate).lazyValue(id, ValuePosition.NONE);
+			} finally {
+				close(hooks, row, source);
+			}
+		} finally {
+			sail.shutDown();
+		}
 	}
 
 	@Test

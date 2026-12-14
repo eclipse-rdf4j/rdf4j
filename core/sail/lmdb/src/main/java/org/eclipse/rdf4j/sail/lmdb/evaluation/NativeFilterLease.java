@@ -115,8 +115,7 @@ final class NativeFilterLease {
 			for (int i = 0; i < conditions.length; i++) {
 				conditions[i] = borrow(check.conditions[i]);
 			}
-			return new OptionalConditionCheckPlan(borrow(check.left), borrow(check.right), conditions,
-					check.integerCastInputs);
+			return new OptionalConditionCheckPlan(borrow(check.left), borrow(check.right), conditions);
 		}
 		if (plan instanceof UnionPlan union) {
 			return new UnionPlan(borrow(union.left), borrow(union.right));
@@ -259,6 +258,15 @@ final class NativeFilterLease {
 		public boolean accept(RowState row) {
 			entry.used = true;
 			return entry.attempt.accept(row);
+		}
+
+		@Override
+		public KernelScalar.Binding scalarBinding() {
+			var binding = entry.attempt.scalarBinding();
+			return binding == null ? null : binding.observe(input -> {
+				entry.used = true;
+				return binding.evaluate().test(input);
+			}, result -> entry.used = true);
 		}
 
 		@Override

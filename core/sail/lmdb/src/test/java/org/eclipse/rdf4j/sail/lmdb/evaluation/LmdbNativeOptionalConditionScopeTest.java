@@ -49,15 +49,14 @@ class LmdbNativeOptionalConditionScopeTest {
 		try (var connection = repository.getConnection()) {
 			var factory = connection.getValueFactory();
 			connection.add(factory.createIRI("urn:a"), factory.createIRI("urn:p"),
-					factory.createLiteral("INF", XSD.DOUBLE));
+					factory.createLiteral("not-an-integer", XSD.INTEGER));
 			connection.add(factory.createIRI("urn:b"), factory.createIRI("urn:q"), factory.createLiteral(1));
 			// Direct precompilation leaves the condition on the join. A FILTER relocated to the right by
 			// optimization can only be evaluated after a match, which is covered by the repository tests.
 			var parsed = new SPARQLParser().parseQuery("""
-					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 					SELECT %s WHERE {
 					  ?s <urn:p> ?o
-					  OPTIONAL { ?s <urn:q> ?m FILTER(xsd:integer(?o) > 0) }
+					  OPTIONAL { ?s <urn:q> ?m FILTER(SUBSTR('x', ?o) = 'x') }
 					}
 					""".formatted(projection), null);
 			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
@@ -71,12 +70,11 @@ class LmdbNativeOptionalConditionScopeTest {
 
 					// An independent union must first find a compatible right row.
 					var independent = new SPARQLParser().parseQuery("""
-							PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 							SELECT %s WHERE {
 							  ?s <urn:p> ?o
 							  OPTIONAL {
 							    { ?s <urn:q> ?m } UNION { ?s <urn:absent> ?m }
-							    FILTER(xsd:integer(?o) > 0)
+							    FILTER(SUBSTR('x', ?o) = 'x')
 							  }
 							}
 							""".formatted(projection), null);
@@ -105,13 +103,12 @@ class LmdbNativeOptionalConditionScopeTest {
 		try (var connection = repository.getConnection()) {
 			var factory = connection.getValueFactory();
 			connection.add(factory.createIRI("urn:a"), factory.createIRI("urn:p"),
-					factory.createLiteral("INF", XSD.DOUBLE));
+					factory.createLiteral("not-an-integer", XSD.INTEGER));
 			// Direct precompilation keeps the filter on the OPTIONAL condition, where it can fail before probing.
 			var parsed = new SPARQLParser().parseQuery("""
-					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 					SELECT %s WHERE {
 					  ?s <urn:p> ?o
-					  OPTIONAL { ?s <urn:absent> ?m FILTER(xsd:integer(?o) > 0) }
+					  OPTIONAL { ?s <urn:absent> ?m FILTER(SUBSTR('x', ?o) = 'x') }
 					  FILTER(BOUND(?m))
 					}
 					""".formatted(projection), null);
@@ -141,16 +138,15 @@ class LmdbNativeOptionalConditionScopeTest {
 			var object = factory.createIRI("urn:b");
 			connection.add(subject, factory.createIRI("urn:p"), factory.createLiteral(1));
 			connection.add(subject, factory.createIRI("urn:q"), object);
-			connection.add(factory.createIRI("urn:c"), factory.createIRI("urn:witness"), factory.createLiteral(2));
+			connection.add(factory.createIRI("urn:c"), factory.createIRI("urn:witness"), factory.createLiteral(1));
 			var parsed = new SPARQLParser().parseQuery("""
-					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 					SELECT DISTINCT ?s WHERE {
 					  ?s <urn:p> ?o
 					  OPTIONAL {
 					    ?s <urn:q> ?m
 					    FILTER EXISTS {
 					      ?m <urn:witness> ?v
-					      OPTIONAL { ?m <urn:inner> ?extra FILTER(xsd:integer(?v) > 0) }
+					      OPTIONAL { ?m <urn:inner> ?extra FILTER(SUBSTR('x', ?v) = 'x') }
 					    }
 					  }
 					  FILTER(BOUND(?m))

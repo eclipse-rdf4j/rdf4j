@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.query.algebra.Compare.CompareOp.NE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
@@ -150,12 +151,24 @@ public class QueryEvaluationUtilityTest {
 	}
 
 	@Test
-	void invalidFloatingLiteralIdentityKeepsItsExistingValueComparisonContract() {
+	void invalidFloatingLiteralsKeepTermEqualityAndSortOrder() {
 		Literal invalid = f.createLiteral("not-a-floating-value", CoreDatatype.XSD.DOUBLE);
-		for (CompareOp operator : CompareOp.values()) {
-			boolean expected = operator == EQ || operator == CompareOp.LE || operator == CompareOp.GE;
-			assertEquals(expected, QueryEvaluationUtil.compare(invalid, invalid, operator));
-			assertEquals(expected, QueryEvaluationUtility.compareLiterals(invalid, invalid, operator).orElse(false));
+		Literal sameTerm = f.createLiteral("not-a-floating-value", CoreDatatype.XSD.DOUBLE);
+		ValueComparator sort = new ValueComparator();
+		for (Literal operand : List.of(invalid, sameTerm)) {
+			assertTrue(QueryEvaluationUtil.compareEQ(invalid, operand));
+			assertFalse(QueryEvaluationUtil.compareNE(invalid, operand));
+			assertEquals(QueryEvaluationUtility.Result._true,
+					QueryEvaluationUtility.compareLiterals(invalid, operand, EQ));
+			assertEquals(QueryEvaluationUtility.Result._false,
+					QueryEvaluationUtility.compareLiterals(invalid, operand, NE));
+			assertEquals(0, sort.compare(invalid, operand));
+			for (CompareOp operator : List.of(LT, CompareOp.LE, CompareOp.GT, CompareOp.GE)) {
+				assertThrows(ValueExprEvaluationException.class,
+						() -> QueryEvaluationUtil.compare(invalid, operand, operator));
+				assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(invalid, operand, operator));
+			}
 		}
 	}
 

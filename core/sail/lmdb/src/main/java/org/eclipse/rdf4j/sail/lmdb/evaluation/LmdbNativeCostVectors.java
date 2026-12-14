@@ -826,36 +826,105 @@ final class LmdbNativeCostVectors {
 		return access;
 	}
 
-	/**
-	 * How the factorized tail consumes one branch: its role, the single row-varying key slot when the branch may switch
-	 * to scan-once mode (else -1), and how many aggregate specs replay its memoised values once per prefix row (plain
-	 * ones, and DISTINCT ones that only touch the membership set).
-	 */
-	record TailBranch(BranchRole role, int scanOnceSlot, int valueSpecs, int distinctSpecs) {
+	enum TailMemo {
+		BRANCH_RESULT,
+		GROUPED_PAIRS,
+		NONE
 	}
 
 	/**
-	 * A factorized tail aggregation as its executor runs it ({@code LmdbNativeFactorizedTail}): the prefix chain and
-	 * per-key branch access of {@link #factorizedRows}, but nothing is emitted; instead each prefix row costs one memo
-	 * lookup per branch, {@code rowSpecs} weighted updates (counts fold the branch multiplicities arithmetically) and,
-	 * per value-reading spec, one update per memoised branch value; a grouped site also looks its group up once per
-	 * prefix row. A count-only branch with one row-varying key may switch to scan-once mode after
+	 * How the factorized tail consumes one branch: its role, the single row-varying key slot when the branch may switch
+	 * to scan-once mode (else -1), and how many aggregate specs replay its memoised values once per prefix row (plain
+	 * ones, and DISTINCT ones that only touch the membership set). The branch's memo key includes any prefix slots read
+	 * by its filters as well as the pattern's probe key.
+	 */
+	record TailBranch(BranchRole role, int scanOnceSlot, int valueSpecs, int distinctSpecs,
+			NativeBooleanFilter[] filters, int[] memoKeySlots, TailMemo memo) {
+
+		double probes(LmdbNativeFanOutFacts.Depth depth, RowState row, int workers) {
+			if (memo == TailMemo.NONE) {
+				return depth.prefixRows();
+			}
+			long probeKeyMask = depth.child().producedMask() | row.boundMask();
+			for (int slot : memoKeySlots) {
+				if ((probeKeyMask & (1L << slot)) == 0L) {
+					// The filter reads a prefix slot outside the pattern's probe key. No joint statistic
+					// certifies how much reuse the widened key retains.
+					return depth.prefixRows();
+				}
+			}
+			// Workers have independent memos. A key may reach each worker, but no more than once per row.
+			double probes = Math.min(depth.prefixRows(), multiply(depth.distinctKeys(), workers));
+			if (memo == TailMemo.BRANCH_RESULT && probes < depth.prefixRows()
+					&& depth.child() instanceof PatternPlan pattern) {
+				// Branch.result bypasses its memo on cached adjacency runs. Only the raw neighbors are
+				// cached, so even a repeated key pays for another scan and its predicates. Grouped pairs
+				// have a separate memo which remains eligible on either access path.
+				LmdbNativeAccessFacts access = LmdbNativeAccessFacts.forPattern(pattern, row.source);
+				if (access != null && access.quote(pattern.physicalMask(depth.maskBefore()))
+						.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY) {
+					return depth.prefixRows();
+				}
+			}
+			return probes;
+		}
+	}
+
+	/**
+	 * A factorized tail aggregation as its executor runs it ({@link FactorizedTail}): the prefix chain and per-key
+	 * branch access of {@link #factorizedRows}, but nothing is emitted; instead each prefix row costs one memo lookup
+	 * per branch, {@code rowSpecs} weighted updates (counts fold the branch multiplicities arithmetically) and, per
+	 * value-reading spec, one update per memoised branch value; a grouped site also looks its group up once per prefix
+	 * row. A count-only branch with one row-varying key may switch to scan-once mode after
 	 * {@link Branch#SCAN_ONCE_MIN_MISSES} paid probes when its executor's admission would let it (the plane's sweep
 	 * within twice the paid probes' work): one sweep of the branch's plane replaces the remaining probes, with the memo
 	 * form kept as the ceiling; a sweep the admission abandons is charged up to its work limit on top of the probes.
+	 * Prefix predicates and tail gates run on their input rows; branch predicates run on candidates for uncached keys.
 	 */
-	static LmdbNativeCostVector factorizedTail(SlotPlan[] order, int prefixLength, TailBranch[] branches,
-			int rowSpecs, boolean grouped, double rowsOut, RowState row, long boundMask) {
-		if (prefixLength < 0 || prefixLength > order.length || branches.length != order.length - prefixLength) {
+	static LmdbNativeCostVector factorizedTail(MultiJoinPlan.OrderedPlan ordered, MaskedFilter[] filters,
+			NativeBooleanFilter[] gates, TailBranch[] branches, int rowSpecs, boolean grouped,
+			double rowsOut, RowState row, int workers) {
+		SlotPlan[] order = ordered.order;
+		int prefixLength = order.length - branches.length;
+		if (prefixLength < 1 || branches.length == 0) {
 			return unbounded();
 		}
+		long boundMask = row.boundMask();
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
 				boundMask, Double.NaN);
+		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
+		LmdbNativeCostVector filterWork = LmdbNativeCostVector.zero();
+		for (int i = 0; i < prefixLength; i++) {
+			LmdbNativeFanOutFacts.Depth depth = facts.depth(i);
+			prefixBounds = productBounds(prefixBounds, rowBounds(order[i], row, depth.maskBefore()));
+			long available = depth.maskBefore() | order[i].producedMask();
+			double candidates = multiply(depth.prefixRows(), depth.rowsPerKey());
+			for (int f = 0; f < filters.length; f++) {
+				if (ordered.filterDepth[f] == i) {
+					filterWork = filterWork.plus(LmdbNativePlanExecutionProfile.nativeFilter(
+							filters[f].filter, row, available, candidates, prefixBounds));
+					prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+				}
+			}
+		}
+		for (NativeBooleanFilter gate : gates) {
+			filterWork = filterWork.plus(LmdbNativePlanExecutionProfile.nativeFilter(gate, row,
+					facts.depth(prefixLength).maskBefore(), facts.prefixRowsAfterPrefix(), prefixBounds));
+			prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+		}
 		if (!facts.priceable()) {
+			for (int b = 0; b < branches.length; b++) {
+				LmdbNativeFanOutFacts.Depth depth = facts.depth(prefixLength + b);
+				TailBranch branch = branches[b];
+				double hitting = multiply(branch.probes(depth, row, workers), depth.hitProbability());
+				filterWork = filterWork.plus(tailBranchFilters(depth, branch, hitting, row, prefixBounds));
+			}
 			return factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW)
+					.plus(upperBound(Feature.BRANCH_OPEN, LmdbNativeCostQuote.UNBOUNDED_COUNT))
+					.plus(filterWork)
 					.plus(perRow(Feature.GROUP_UPDATE, rowsOut, row));
 		}
-		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
+		LmdbNativeCostVector total = filterWork;
 		for (int i = 0; i < prefixLength; i++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(i);
 			total = total
@@ -865,30 +934,49 @@ final class LmdbNativeCostVectors {
 		for (int b = prefixLength; b < order.length; b++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(b);
 			TailBranch consumer = branches[b - prefixLength];
-			double keys = depth.distinctKeys();
+			double keys = consumer.probes(depth, row, workers);
+			double hitting = multiply(keys, depth.hitProbability());
 			LmdbNativeCostVector probe = branchProbe(order[b], row, depth.maskBefore());
-			LmdbNativeCostVector memoForm = branchAccess(probe, consumer.role(), keys, depth.hittingKeys(),
-					prefixRows);
+			total = total.plus(tailBranchFilters(depth, consumer, hitting, row, prefixBounds));
+			LmdbNativeCostVector memoForm = consumer.role() == BranchRole.EXISTS && consumer.filters().length > 0
+					? filteredTailExistenceAccess(probe, depth, keys, hitting, prefixBounds.high(), row)
+					: branchAccess(probe, consumer.role(), keys, hitting, prefixRows);
+			// Branch.scan opens one raw cursor on every memo miss, even if the key has no matches.
+			double openHigh = Math.max(keys, prefixBounds.high());
+			if (consumer.memo() == TailMemo.GROUPED_PAIRS) {
+				// Refusal after bucketing may reopen the current key for direct aggregation.
+				openHigh = LmdbNativeCostVector.upperMultiply(openHigh, 2D);
+			}
+			memoForm = memoForm.plus(LmdbNativeCostVector.bounds(Feature.BRANCH_OPEN, 0D, keys, openHigh));
 			LmdbNativeCostVector access = memoForm;
-			if (consumer.scanOnceSlot() >= 0 && consumer.role() == BranchRole.COUNT
-					&& keys > Branch.SCAN_ONCE_MIN_MISSES && order[b] instanceof PatternPlan pattern) {
-				double paidKeys = Branch.SCAN_ONCE_MIN_MISSES;
+			// Each worker must independently reach the distinct-key floor before it may sweep.
+			double paidKeys = (double) workers * Branch.SCAN_ONCE_MIN_MISSES;
+			boolean canSweep = consumer.scanOnceSlot() >= 0 && consumer.role() == BranchRole.COUNT;
+			if (canSweep && depth.distinctKeys() > Branch.SCAN_ONCE_MIN_MISSES && keys > paidKeys
+					&& order[b] instanceof PatternPlan pattern) {
 				double rowsPerPaidProbe = probe.expected(Feature.SCANNED_ROW) * depth.hitProbability();
 				double probeWork = paidKeys
 						* (probe.expected(Feature.INDEX_SEEK) * RuntimeBuildAdmission.SEEK_WORK_UNITS
 								+ rowsPerPaidProbe);
 				LmdbNativeCostVector plane = pattern(pattern, row,
-						depth.maskBefore() & ~(1L << consumer.scanOnceSlot()));
+						depth.maskBefore() & ~(1L << consumer.scanOnceSlot())).scale(workers);
 				double planeWork = plane.expected(Feature.SCANNED_ROW)
 						+ plane.expected(Feature.INDEX_SEEK) * RuntimeBuildAdmission.SEEK_WORK_UNITS;
+				// A sweep starts with its own cursor per worker, including an abandoned build.
+				LmdbNativeCostVector sweeps = LmdbNativeCostVector.bounds(Feature.BRANCH_OPEN, 0D, workers, workers);
 				if (planeWork <= 2D * probeWork) {
 					LmdbNativeCostVector paid = scaled(probe, Feature.INDEX_SEEK, paidKeys, paidKeys)
 							.plus(scaled(probe, Feature.SCANNED_ROW, paidKeys * depth.hitProbability(), paidKeys));
-					access = withCeilingOf(paid.plus(plane), memoForm);
+					paid = paid.plus(LmdbNativeCostVector.bounds(Feature.BRANCH_OPEN, 0D, paidKeys, paidKeys));
+					access = withCeilingOf(paid.plus(plane), memoForm).plus(sweeps);
 				} else {
-					access = memoForm.plus(perRow(Feature.SCANNED_ROW,
-							Math.min(plane.expected(Feature.SCANNED_ROW), 2D * probeWork)));
+					access = memoForm.plus(sweeps)
+							.plus(perRow(Feature.SCANNED_ROW,
+									Math.min(plane.expected(Feature.SCANNED_ROW), 2D * probeWork)));
 				}
+			} else if (canSweep && prefixBounds.high() >= Branch.SCAN_ONCE_MIN_MISSES) {
+				// Actual per-worker distinct counts can cross the floor even when the estimate does not.
+				access = access.plus(upperBound(Feature.BRANCH_OPEN, workers));
 			}
 			total = total.plus(access).plus(perRow(Feature.HASH_PROBE, prefixRows));
 			double replayed = prefixRows * depth.rowsPerKey();
@@ -897,6 +985,39 @@ final class LmdbNativeCostVectors {
 		}
 		total = total.plus(perRow(Feature.GROUP_UPDATE, prefixRows * rowSpecs));
 		return grouped ? total.plus(perRow(Feature.HASH_PROBE, prefixRows)) : total;
+	}
+
+	private static LmdbNativeCostVector filteredTailExistenceAccess(LmdbNativeCostVector probe,
+			LmdbNativeFanOutFacts.Depth depth, double keys, double hitting, double prefixHigh, RowState row) {
+		// A filtered EXISTS starts with a whole fill, then stops only after a fill contains an accepted match.
+		double records = depth.rowsPerKey();
+		double firstFill = records <= FactorizedTail.FILL_ROWS ? 1D : FactorizedTail.FILL_ROWS / records;
+		double firstScanned = multiply(multiply(probe.expected(Feature.SCANNED_ROW), hitting), firstFill);
+		double scannedHigh = LmdbNativeCostVector.upperMultiply(prefixHigh,
+				Math.max(probe.high(Feature.SCANNED_ROW), rowHigh(depth.child(), row, depth.maskBefore())));
+		return scaled(probe, Feature.INDEX_SEEK, keys, prefixHigh)
+				.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, firstScanned,
+						Math.max(firstScanned, scannedHigh)));
+	}
+
+	private static LmdbNativeCostVector tailBranchFilters(LmdbNativeFanOutFacts.Depth depth, TailBranch branch,
+			double hitting, RowState row, LmdbNativeWork.RowBounds prefixBounds) {
+		if (branch.filters().length == 0) {
+			return LmdbNativeCostVector.zero();
+		}
+		double records = branch.role() == BranchRole.EXISTS
+				? Math.min(depth.rowsPerKey(), FactorizedTail.FILL_ROWS)
+				: depth.rowsPerKey();
+		double candidates = multiply(hitting, records);
+		double candidatesHigh = LmdbNativeCostVector.upperMultiply(prefixBounds.high(),
+				rowHigh(depth.child(), row, depth.maskBefore()));
+		LmdbNativeWork.RowBounds bounds = new LmdbNativeWork.RowBounds(0D, candidatesHigh);
+		long available = depth.maskBefore() | depth.child().producedMask();
+		LmdbNativeCostVector work = LmdbNativeCostVector.zero();
+		for (NativeBooleanFilter filter : branch.filters()) {
+			work = work.plus(LmdbNativePlanExecutionProfile.nativeFilter(filter, row, available, candidates, bounds));
+		}
+		return work;
 	}
 
 	/** {@code vector} with every feature's high raised to at least {@code ceiling}'s. */

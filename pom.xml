@@ -345,6 +345,29 @@
 				<japicmp.skip>true</japicmp.skip>
 				<enforcer.skip>true</enforcer.skip>
 			</properties>
+			<build>
+				<pluginManagement>
+					<plugins>
+						<!-- Avoid recompressing nested archives during quick builds. -->
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-assembly-plugin</artifactId>
+							<configuration>
+								<recompressZippedFiles>false</recompressZippedFiles>
+							</configuration>
+						</plugin>
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-war-plugin</artifactId>
+							<configuration>
+								<archive>
+									<recompressAddedZips>false</recompressAddedZips>
+								</archive>
+							</configuration>
+						</plugin>
+					</plugins>
+				</pluginManagement>
+			</build>
 		</profile>
 		<profile>
 			<id>skipSlowTests</id>

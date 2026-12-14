@@ -39,14 +39,14 @@ final class GenericRootPlan implements NativeDemandStep, LmdbNativePhysicalPlan 
 	private final SyntheticValueSource source;
 
 	GenericRootPlan(TupleExpr originalExpr, QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
-			String reason) {
+			NativeLmdbQuerySource invocationSource, String reason) {
 		this.originalExpr = originalExpr;
 		this.reason = reason;
 		this.strategy = strategy;
-		this.structural = NativeTupleFacts.containsQueryScopedState(originalExpr) ? context : null;
+		this.structural = invocationSource == null ? null : context;
 		this.source = structural == null ? null
-				: new SyntheticValueSource(strategy.nativeSource(),
-						PlanValueCatalog.EMPTY, strategy.getQueryExecutionPolicy(), context);
+				: new SyntheticValueSource(invocationSource, PlanValueCatalog.EMPTY, strategy.getQueryExecutionPolicy(),
+						context);
 		// Keep the prepared operators, registry lookups and instrumentation. Only NOW's value is invocation-local.
 		this.generic = structural == null ? strategy.genericPrecompile(originalExpr, context)
 				: ScopedValue.where(PREPARING_NOW, context.getExecutionIdentity())

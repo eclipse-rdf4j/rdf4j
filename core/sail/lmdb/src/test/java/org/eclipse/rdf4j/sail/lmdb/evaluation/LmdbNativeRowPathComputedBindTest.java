@@ -153,6 +153,31 @@ public class LmdbNativeRowPathComputedBindTest {
 	}
 
 	@Test
+	void iriAcceptsOnlyPlainStringConcatResults() {
+		ValueFactory vf = repository.getValueFactory();
+		IRI subject = vf.createIRI(EX, "iri-concat");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			conn.add(subject, vf.createIRI(EX, "suffix"), vf.createLiteral("part", "en"));
+		}
+
+		String query = """
+				SELECT ?s ?tagged ?plain WHERE {
+				  ?s <http://example.com/suffix> ?suffix .
+				  BIND(IRI(CONCAT("http://example.com/"@en, ?suffix)) AS ?tagged)
+				  BIND(IRI(CONCAT("http://example.com/", ?suffix)) AS ?plain)
+				}
+				""";
+		assertThat(rows(query, false)).singleElement().satisfies(row -> {
+			assertThat(row.getValue("s")).isEqualTo(subject);
+			assertThat(row.hasBinding("tagged")).isFalse();
+			assertThat(row.getValue("plain")).isEqualTo(vf.createIRI(EX, "part"));
+		});
+		long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
+		assertDifferential(query);
+		assertThat(LmdbNativeAggregateCompiler.COMPILED.get()).isGreaterThan(compiledBefore);
+	}
+
+	@Test
 	public void integerIdentityFunctionsPreserveOriginalLiteral() {
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			ValueFactory vf = conn.getValueFactory();
@@ -176,6 +201,10 @@ public class LmdbNativeRowPathComputedBindTest {
 				.containsExactlyInAnyOrder("007", "0012", "invalid-number");
 		assertThat(generic).allSatisfy(row -> {
 			Value original = row.getValue("value");
+			if ("invalid-number".equals(original.stringValue())) {
+				assertThat(row.getBindingNames()).containsExactlyInAnyOrder("s", "value");
+				return;
+			}
 			assertThat(row.getValue("ceiling")).isEqualTo(original);
 			assertThat(row.getValue("floor")).isEqualTo(original);
 			assertThat(row.getValue("rounded")).isEqualTo(original);

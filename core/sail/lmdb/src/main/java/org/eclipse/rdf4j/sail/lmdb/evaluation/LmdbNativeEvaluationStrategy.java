@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
@@ -82,6 +83,7 @@ import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDistinctOrderMarker;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPartitionedDistinctSteps;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 
 /**
  * Evaluation strategy that opportunistically replaces safe LMDB-local basic graph patterns with a native ID/slot
@@ -93,6 +95,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPartitionedDistinctSteps;
 public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 		implements org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider.Host {
 
+	private final NativeLmdbQuerySource hostingSource;
 	private final NativeLmdbQuerySource nativeSource;
 	private final boolean nativeEnabled;
 	private final boolean forceRootGeneric;
@@ -320,7 +323,10 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 		NativeLmdbQuerySource extracted = extractNativeSource(tripleSource);
 		// legacy stores without canonical language tags can hold two ids for one RDF term, so every id-keyed
 		// native path could diverge from the generic engine there — decline them entirely
-		this.nativeSource = extracted != null && extracted.hasCanonicalIds() ? extracted : null;
+		this.hostingSource = extracted != null && extracted.hasCanonicalIds() ? extracted : null;
+		this.nativeSource = hostingSource != null && usesNativeValueFactory(tripleSource, hostingSource)
+				? hostingSource
+				: null;
 		this.nativeEnabled = nativeEnabled;
 		this.forceRootGeneric = Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceRootGeneric");
 		this.forcedExecutionStrategy = resolveForcedExecutionStrategy();
@@ -674,6 +680,9 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 					return aggregateStep;
 				}
 			}
+		} else if (nativeEnabled && hostingSource != null && expr instanceof QueryRoot) {
+			// A custom factory requires generic operators, but a retained root still needs a fresh NOW per execution.
+			return hostGenericRoot(expr, context, this, "custom-value-factory");
 		}
 		return super.precompileTupleExpr(expr, context);
 	}
@@ -825,7 +834,16 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 				|| "bind-target-occupied".equals(outcome.reason())
 				|| "bind-target-physical-result".equals(outcome.reason())
 				|| admission.hasLabeledEffects() ? genericOnlyView() : this;
-		GenericRootPlan hosted = new GenericRootPlan(expr, context, hostCompiler, outcome.hostReason());
+		return hostGenericRoot(expr, context, hostCompiler, outcome.hostReason());
+	}
+
+	private QueryEvaluationStep hostGenericRoot(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy hostCompiler, String reason) {
+		NativeLmdbQuerySource invocationSource = NativeTupleFacts.containsQueryScopedState(expr) ? hostingSource : null;
+		if (nativeSource == null && invocationSource == null) {
+			return super.precompileTupleExpr(expr, context);
+		}
+		GenericRootPlan hosted = new GenericRootPlan(expr, context, hostCompiler, invocationSource, reason);
 		LmdbNativeAggregateCompiler.HOSTED_GENERIC.incrementAndGet();
 		if (LmdbNativeExplain.recordsExecutionPaths(expr)) {
 			LmdbNativeExplain.mark(expr, LmdbNativeExplain.KIND_GENERIC_HOSTED, hosted.nativePhysicalPlan());
@@ -1077,6 +1095,14 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 
 	EvaluationStatistics evaluationStatistics() {
 		return evaluationStatistics;
+	}
+
+	private static boolean usesNativeValueFactory(TripleSource tripleSource, NativeLmdbQuerySource source) {
+		// Keep the engine's direct scalar evaluators for its standard factories. The generic path invokes a
+		// factory supplied by a Sail extension through the same TripleSource that the extension provided.
+		ValueFactory factory = tripleSource.getValueFactory();
+		return factory == SimpleValueFactory.getInstance()
+				|| factory != null && factory.getClass() == ValueStore.class && factory == source.idSpace();
 	}
 
 	private static NativeLmdbQuerySource extractNativeSource(TripleSource tripleSource) {
