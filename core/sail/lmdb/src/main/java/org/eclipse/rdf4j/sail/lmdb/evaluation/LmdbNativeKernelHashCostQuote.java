@@ -34,40 +34,57 @@ final class LmdbNativeKernelHashCostQuote {
 				.scale(buildReplays)
 				.plus(probeVector(plan, row, Feature.GENERATED_ROW, probeRows, outputRows));
 		FilterWork filters = filterWork(join, plan, row, probeRows, outputRows);
-		return work.plus(filters.probe()).plus(filters.output());
+		return work.plus(filters.entry().scale(buildReplays)).plus(filters.probe()).plus(filters.output());
 	}
 
-	record FilterWork(LmdbNativeCostVector probe, LmdbNativeCostVector output) {
+	record FilterWork(LmdbNativeCostVector entry, LmdbNativeCostVector probe, LmdbNativeCostVector output) {
 	}
 
-	/** Pure probe-only guards can run before HashProbe; build payload and fixed-placement guards run after it. */
+	/** Entry guards precede HashBuild; movable probe guards precede HashProbe; payload and observable guards follow. */
 	static FilterWork filterWork(MultiJoinPlan join, LmdbNativeHashJoin.KernelHashPlan plan, RowState row,
 			double probeRows, double outputRows) {
 		long mask = row.boundMask();
 		long probeMask = mask | plan.probe.producedMask();
 		long outputMask = probeMask | plan.build.producedMask();
+		LmdbNativeCostVector entry = LmdbNativeCostVector.zero();
 		LmdbNativeCostVector probe = LmdbNativeCostVector.zero();
 		LmdbNativeCostVector output = LmdbNativeCostVector.zero();
+		double matches = finite(outputRows) ? outputRows
+				: LmdbNativeCostVectors.perRow(Feature.INTERPRETED_ROW, Double.NaN, row)
+						.expected(Feature.INTERPRETED_ROW);
+		boolean deferredBarrier = false;
 		for (MaskedFilter filter : join.filters) {
 			long reads = NativePredicateCapabilities.groupedReadMask(filter.filter, filter.mask);
-			boolean atProbe = reads >= 0L && !filter.filter.capabilities().fixedPlacement()
+			boolean barrier = filter.mask < 0L || filter.filter.capabilities().fixedPlacement()
+					|| !LmdbNativeKernelLowering.filterReusable(filter.filter, row);
+			// The builder puts a reusable guard with no producer inputs in entryDepthFilters, independently
+			// of filters in the later producer depth. Earlier entry guards can still short-circuit this one.
+			boolean atEntry = !barrier && reads >= 0L && (reads & ~mask) == 0L;
+			boolean atProbe = !atEntry && !deferredBarrier && !barrier && reads >= 0L
 					&& (reads & ~probeMask) == 0L;
+			if (!atEntry && !atProbe && barrier) {
+				// appendDepthPipeline never moves a pure guard across an outstanding observable guard.
+				deferredBarrier = true;
+			}
 			LmdbNativeCostVector predicate = LmdbNativePlanExecutionProfile.kernelFilter(filter.filter, row,
-					atProbe ? probeMask : outputMask, atProbe ? probeRows : outputRows,
-					atProbe ? plan.probe.rowBounds(row, mask) : outputBounds(plan, row));
-			if (atProbe) {
+					atEntry ? mask : atProbe ? probeMask : outputMask,
+					atEntry ? 1D : atProbe ? probeRows : matches,
+					atEntry ? new LmdbNativeWork.RowBounds(0D, 1D)
+							: atProbe ? plan.probe.rowBounds(row, mask) : outputBounds(plan, row));
+			if (atEntry) {
+				entry = entry.plus(predicate);
+			} else if (atProbe) {
 				probe = probe.plus(predicate);
 			} else {
 				output = output.plus(predicate);
 			}
 		}
-		return new FilterWork(probe, output);
+		return new FilterWork(entry, probe, output);
 	}
 
 	static LmdbNativeCostQuote quote(SlotPlan input, RowState row, Feature rowFeature, double outputRows,
 			int fillRows) {
-		if (row.boundMask() != 0L || !(input instanceof MultiJoinPlan join) || join.filters.length != 0
-				|| fillRows < 1) {
+		if (row.boundMask() != 0L || !(input instanceof MultiJoinPlan join) || fillRows < 1) {
 			return null;
 		}
 		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeKernelLowering.preferredRowHashPlan(join, row, 1D);
@@ -79,9 +96,11 @@ final class LmdbNativeKernelHashCostQuote {
 		if (!finite(buildRows) || !finite(probeRows)) {
 			return null;
 		}
-		LmdbNativeCostVector build = buildVector(plan, row, rowFeature);
+		FilterWork filters = filterWork(join, plan, row, probeRows, outputRows);
+		LmdbNativeCostVector build = buildVector(plan, row, rowFeature).plus(filters.entry());
 		boolean usableOutput = outputRows > 0D && Double.isFinite(outputRows);
-		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows);
+		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows)
+				.plus(filters.probe()).plus(filters.output());
 
 		// Missing views can retain the hash while scanning either input. A refused reservation or build may still
 		// fall back to the ordinary chain. Retain all ceilings without charging those alternatives as preferred
@@ -106,7 +125,7 @@ final class LmdbNativeKernelHashCostQuote {
 	static LmdbNativeCostQuote parallelQuote(SlotPlan input, RowState row, Feature rowFeature, double outputRows,
 			int workers) {
 		if (workers < 2 || row.source == null || row.boundMask() != 0L
-				|| !(input instanceof MultiJoinPlan join) || join.filters.length != 0) {
+				|| !(input instanceof MultiJoinPlan join)) {
 			return null;
 		}
 		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeKernelLowering.preferredRowHashPlan(join, row,
@@ -143,8 +162,11 @@ final class LmdbNativeKernelHashCostQuote {
 		int target = LmdbNativeParallelPipelines.rangePartitionTarget(workers, input.estimate(row));
 		OptionalLong buildCeiling = replayCeiling(plan.probe, null, row, workers, target);
 		OptionalLong fallbackCeiling = replayCeiling(plan.probe, plan.build, row, workers, target);
-		LmdbNativeCostVector build = buildVector(plan, row, rowFeature);
-		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows);
+		FilterWork filters = filterWork(join, plan, row, probeRows, outputRows);
+		// Every work unit runs its entry guards before its private build, even for a small output slice.
+		LmdbNativeCostVector build = buildVector(plan, row, rowFeature).plus(filters.entry());
+		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows)
+				.plus(filters.probe()).plus(filters.output());
 		LmdbNativeAccessFacts probeFacts = LmdbNativeAccessFacts.forPattern(plan.probe, row.source);
 		if (adjacencyRoot && probeFacts != null
 				&& probeFacts.quote(plan.probe.physicalMask(0L))

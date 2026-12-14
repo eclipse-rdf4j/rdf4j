@@ -312,6 +312,20 @@ final class LmdbNativeKernelLowering {
 				&& !rangeScanCompatible(plan.build, slot -> true) ? null : plan;
 	}
 
+	/** The same complete reuse proof controls movable callback placement and its planning population. */
+	static boolean filterReusable(NativeBooleanFilter filter, RowState row) {
+		filter = Builder.inspectFilter(filter);
+		NativePredicateCapabilities proof = filter.capabilities();
+		if (filter.batchReadMask() < 0L || proof.correlationReads() < 0L || !proof.replaySafe()
+				|| (proof.correlationReads() & ~filter.batchReadMask()) != 0L
+				|| !filter.parallelWorkerForkable()) {
+			return false;
+		}
+		SyntheticValueSource scope = row.evaluationScope();
+		return !proof.requiresQueryScope() || scope != null && scope.executionContext() != null
+				&& scope.executionContext().genericContextOrNull() != null;
+	}
+
 	/** Check that a scan can retain the range planned for the first varying index field. */
 	private static boolean rangeScanCompatible(PatternPlan pattern, IntPredicate freshSlot) {
 		if (!scanSourcesEnabled() || pattern.statementOrder != null || pattern.indexName == null
@@ -4400,15 +4414,7 @@ final class LmdbNativeKernelLowering {
 
 		/** Worker rebinding and replay across different mappings are independent proofs. */
 		private boolean filterReusable(NativeBooleanFilter filter) {
-			NativePredicateCapabilities proof = filter.capabilities();
-			if (filter.batchReadMask() < 0L || proof.correlationReads() < 0L || !proof.replaySafe()
-					|| (proof.correlationReads() & ~filter.batchReadMask()) != 0L
-					|| !filter.parallelWorkerForkable()) {
-				return false;
-			}
-			SyntheticValueSource scope = row.evaluationScope();
-			return !proof.requiresQueryScope() || scope != null && scope.executionContext() != null
-					&& scope.executionContext().genericContextOrNull() != null;
+			return LmdbNativeKernelLowering.filterReusable(filter, row);
 		}
 
 		private void placeFilter(Node filterNode, int filterDepth) {
