@@ -1,0 +1,156 @@
+# Make the LMDB chunk encoder faster without changing a single output byte
+
+This ExecPlan is a living document. The sections `Progress`, `Surprises & Discoveries`, `Decision Log`, and `Outcomes & Retrospective` must be kept up to date as work proceeds. It is maintained in accordance with `.agent/PLANS.md` at the repository root.
+
+
+## Purpose / Big Picture
+
+The LMDB store keeps each index as a sequence of "chunks": groups of up to 32 sorted statements stored together in one LMDB entry in a compact, delta-encoded format. Every time a transaction adds or removes a statement, the chunk that holds it is decoded, changed, and encoded again in full. A profile of a workload that updates statements (remove `(s, p, o)` and add `(s, p, o')` in transactions of 1000, 51 µs per update) shows that the encoder alone, `ChunkOutput.write`, takes 15% of the update time, about 1.9 µs per chunk, more than decoding the same chunk (about 1.5 µs). The LMDB write itself is negligible.
+
+After this change, encoding a chunk takes at most half as long, and the bytes it produces are exactly the same as before, so existing databases, the decoder and every other reader are unaffected. A user sees faster commits for transactions that add or remove statements; the expected gain for the update workload above is about 7% of update time. To see it, run the new JMH benchmark `ChunkOutputBenchmark` before and after (nanoseconds per encoded chunk must fall by at least 40%), and run the scratch update harness with JFR (the share of samples in `ChunkOutput.write` must fall by about half).
+
+
+## Progress
+
+- [x] (2026-12-14 15:57Z) Profile recorded in `commit-sink-cost-spike.txt` (untracked, repository root); plan written.
+- [ ] Milestone 0: golden test against a frozen copy of today's encoder, JMH benchmark, baseline numbers.
+- [ ] Milestone 1 (analysis, no production change): find where the encoder spends its time and choose the candidate changes.
+- [ ] Milestone 2: apply the chosen changes one at a time, each kept only if the golden test passes and the benchmark improves.
+- [ ] Milestone 3: end-to-end measurement and LMDB module run.
+
+
+## Surprises & Discoveries
+
+- Observation: in the commit of an update workload, encoding costs more than decoding, and LMDB's own write is negligible.
+  Evidence (`commit-sink-cost-spike.txt`, 919 main-thread samples, 51 µs per update): `ChunkOutput.write` 139 samples (15%), of which 105 in the method itself and 32 in its private `writeVarint`; in `ChunkRemover.put` the encoder takes 63 of 71 samples against 5 for `mdb_cursor_put`; in `ChunkUpdater.writeChunk` 76 of 83 against 4. Decoding (`ChunkInput.decodeColumn` and its callers) takes about 110 samples in the commit.
+
+
+## Decision Log
+
+- Decision: the encoder's output must stay byte-identical for every input, enforced by a test that compares it with a frozen copy of today's encoder.
+  Rationale: the bytes are the on-disk format of every existing LMDB store and are read by `ChunkInput`, `ChunkRemover`, `ChunkUpdater`, `LmdbRecordIterator` and the replay journal. Keeping them identical makes the change a pure performance refactor: correctness reduces to one equality check that can be run on millions of random and edge-case chunks, and no format version or migration is needed. A smaller or different encoding would be a separate, much larger change.
+  Date/Author: 2026-12-14 / Claude.
+
+- Decision: decide the concrete optimizations only after Milestone 1's analysis, and keep each one only if it improves the benchmark by at least 5% on its own.
+  Rationale: the encoder already avoids allocation and makes only two passes over the data, so there is no obvious waste; the 105 samples inside the method itself do not say which loop is slow. Guessing invites changes that add complexity without benefit.
+  Date/Author: 2026-12-14 / Claude.
+
+
+## Outcomes & Retrospective
+
+Not started.
+
+
+## Context and Orientation
+
+The encoder is `core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/util/ChunkOutput.java` (public final class, about 385 lines). The matching decoder is `util/ChunkInput.java` in the same package.
+
+A chunk holds up to `Chunks.MAX_CHUNK_SIZE` (32) tuples. A tuple is an array of `tupleLength` longs (4 for statement indexes: the IDs of subject, predicate, object and context in the index's order, for example `spoc` or `posc`). The tuples of a chunk are sorted. The first tuple added is the "anchor" and becomes the LMDB key: each of its elements is written as an unsigned varint. A tuple is split at `splitPoint`: elements before it are shared by all tuples of the chunk (they equal the anchor's), elements from it on are the "value elements" (`valueElements = tupleLength - splitPoint`), stored for every further tuple in the LMDB value. The LMDB value is column-major: for each value element ("column"), the differences ("deltas") between consecutive tuples, starting from the anchor's value, in one of three modes, followed by a footer.
+
+The three modes are chosen per column. `MODE_CONSTANT`: all deltas are zero; nothing is written. `MODE_PACKED`: the absolute deltas are bit-packed, least significant bit first, using the bit width of the largest absolute delta. `MODE_VARINT`: each absolute delta is written as an unsigned varint in the format of `org.eclipse.rdf4j.sail.lmdb.Varint` (one byte for 0 to 240, two bytes up to 2287, three bytes up to 67823, otherwise a header byte 250 to 255 followed by 3 to 8 big-endian bytes). The cheaper of packed and varint (counting sign bytes) wins, with varint winning ties. If any delta of a column is negative, one sign bit per tuple follows the column data, packed into `(count + 7) / 8` bytes. The footer has, per column, the varint length of the column data plus one flag byte (`0x80 | signFlag | bitWidth` for packed, `signFlag` for varint, `0x00` for constant, where `signFlag` is `0x40` when sign bytes are present), then the varint tuple count (excluding the anchor), then one byte with the footer length. A chunk with fewer than two tuples writes only the key.
+
+How the encoder is used. A caller gets an instance (constructed with `new ChunkOutput(capacity, tupleLength, splitPoint)` or recycled with `reset(tupleLength, splitPoint)`; `Chunks.getChunk` pools them), calls `addTuple(long[])` for each tuple in sorted order (it returns `false` when the chunk is full), and finally `write(ByteBuffer keyBuffer, ByteBuffer valueBuffer)`. `addTuple` only copies values into the column-major array `valueTuples[element * capacity + index]`. `write` does everything else in two passes: an analysis pass per column computes absolute deltas into `deltaScratch`, sign bits into `signWords`, the maximum absolute delta and the mode; an emit pass writes the column bytes into the reusable `scratch` array, then the footer, then copies `scratch` into the buffers with one bulk `put` each. Callers: `ChunkUpdater` (insert path, `writeChunk`), `ChunkRemover` (removal path, `put`), `Chunks.deleteFromChunk`, `LmdbRecordIterator` (removal through an iterator), and `TripleStore` (sorted-run building at about line 7033). No class outside `ChunkOutput` reads its package-private fields, so the internal state may change freely; the public methods `addTuple`, `size`, `write` and `reset` and the constructor must keep their signatures and meaning.
+
+Existing tests of the codec, all in `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/util/`: `ChunkInputRoundTripTest` (random chunks, all modes, all split points, encode then decode), `ChunkCodecTest`, `PairChunkCodecTest`. They prove that decoding returns the input, but not that the bytes are unchanged; Milestone 0 adds that. An existing JMH benchmark for the decoder, `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/benchmark/ChunkInputBenchmark.java`, shows how benchmark data is generated (`dense` and `sparse` distributions) and is the model for the new encoder benchmark. JMH ("Java Microbenchmark Harness") runs a method many times in a warmed-up JVM and reports the average time per call. The repository's helper `scripts/run-single-benchmark.sh --module core/sail/lmdb --class <fully qualified class> --method <method>` builds the module with the `benchmarks` profile and runs one benchmark method.
+
+The update harness used for end-to-end numbers is the untracked scratch test `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScratchChunkFillTest.java`; it must never be committed. With `-Dscratch.update.jfr=<file>` it records a JFR ("Java Flight Recorder", the JDK's sampling profiler) file of its update phase. If the file is missing, write a JUnit test that loads 200,000 random statements over 20,000 subjects and 8 predicates with integer literal objects into an `LmdbStore` with indexes `spoc,posc` in transactions of 1000, then runs 300,000 updates in transactions of 1000, each `remove(s, p, o)` followed by `add(s, p, o')` with a fresh random integer literal `o'`, and prints microseconds per update. Count JFR samples with `jfr print --events jdk.ExecutionSample <file>` and a small script that counts stacks containing `ChunkOutput.write` among those on the `main` thread.
+
+The untracked file `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScratchRefCountFormatTest.java` does not compile and breaks every test run of the module. Move it to a scratch directory for the duration of a run and put it back afterwards; never delete or commit it.
+
+
+## Plan of Work
+
+Milestone 0 builds the safety net and the measuring stick, with no production change. First copy today's `ChunkOutput.java` verbatim into `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/util/ReferenceChunkOutput.java`, renaming the class (and its constructor) to `ReferenceChunkOutput`, making it package-private, and adding a class comment that it is a frozen copy of the encoder as of commit 529e039197 that must never be changed. Then create `ChunkOutputGoldenTest.java` in the same test package. For every generated chunk it encodes the same tuples with `ChunkOutput` and `ReferenceChunkOutput` into separate buffers and asserts that the key bytes and the value bytes are equal (compare the flipped buffers with `assertEquals`, and on failure report the tuples and split point). Generate: 200,000 random chunks with sizes 1 to 32, tuple lengths 2, 3 and 4, every split point from 0 to tupleLength - 1, and per column a randomly chosen value profile (constant; small positive steps; steps that cross each varint boundary, i.e. deltas of exactly 240, 241, 2287, 2288, 67823, 67824 and values near `2^56`, `2^57` and `Long.MAX_VALUE / 2`; random signed deltas, which arise in later columns when an earlier column changes; random large values). Include fixed edge cases: a chunk of size 1 (key only), size 2, a full chunk of 32, a column whose maximum delta has bit width exactly 56 and exactly 57 (the two packing loops in `write`), all-negative deltas, and one instance reused through `reset` with a different tuple length and split point after a full chunk, to prove that no state leaks between chunks. The test passes trivially at this point; it exists to fail if Milestone 2 changes a byte.
+
+Next create the JMH benchmark `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/benchmark/ChunkOutputBenchmark.java`, modelled on `ChunkInputBenchmark` (same annotations: average time, nanoseconds, one fork, 5 warmup and 5 measurement iterations of 1 second, `-Xms1G -Xmx1G`). In `@Setup` it generates 1024 chunks of tuples for the parameters `distribution` (`dense`, `sparse`, and `update`, where `update` mimics the profiled workload: an `spoc`-like chunk with split point 1 has a constant predicate column for runs of tuples, small subject-relative steps, and object IDs that jump widely; a `posc`-like chunk has a constant predicate, wide object steps and small subject steps) and `splitPoint` (0 and 1), all with 22 tuples (the average fill measured for the update workload) and also 32 for `dense`. The benchmark method `encode` cycles through the chunks; for each it calls `reset`, `addTuple` for every tuple, and `write` into reused heap buffers, and returns the sum of the buffer positions so the JIT cannot discard the work. Measuring `addTuple` and `write` together is deliberate: Milestone 2 may move work from one to the other. Use `@OperationsPerInvocation(1024)` so the score is nanoseconds per chunk. Add a `main` method like `ChunkInputBenchmark`'s.
+
+Run the golden test, run the benchmark, and record the baseline in `Surprises & Discoveries` and in `Artifacts and Notes`. Commit the test, the reference copy and the benchmark.
+
+Milestone 1 is analysis only; no production code changes. Run the benchmark with JFR (`--enable-jfr` on the helper script) for the `update` distribution and attribute samples to source lines with `jfr print --events jdk.ExecutionSample` (frames carry line numbers). If line attribution is too coarse, use the repository skill `hotspot-jit-forensics` (or the JVM flags `-XX:+UnlockDiagnosticVMOptions -XX:+PrintCompilation -XX:+PrintInlining`) to check that `write`, `writeVarint` and `bitWidth` are compiled by C2 and inlined, and that `write` is not too large to compile well. Record for each loop (key varints, analysis pass, varint-length estimation, varint emit, packed emit, sign bytes, footer, final bulk copy) its share. Then choose the candidates to try in Milestone 2, in order of expected gain, and record the choice in the `Decision Log`. The candidates known now are:
+
+The first candidate is to move the analysis into `addTuple`: when a tuple is added, compute each value element's delta to the previous tuple (or to the anchor for the first value tuple), store the absolute delta in `deltaScratch`, set the sign bit, and update per-column running values (maximum absolute delta, OR of sign bits, and the sum of varint lengths). `write` then only decides modes and emits. This removes one pass over all values and the separate varint-length loop, and the values are hot in the CPU cache when added. `reset` must clear the running values, and sign words must be cleared per column before the first tuple sets them.
+
+The second candidate is a fast path for varint columns whose largest absolute delta is at most 240: every delta is then one byte, so the emit loop becomes a plain byte copy without the branches of `writeVarint`. In the update workload the subject and predicate columns are typically of this kind.
+
+The third candidate is to split `write` into small private methods per mode (analysis per column, packed emit, varint emit, sign emit), so that each hot loop is compiled and optimized on its own. Only do this if Milestone 1 shows a compilation problem (for example that `write` is not inlined into callers or has a poor loop shape).
+
+The fourth candidate is to compute the varint length of a delta without branches (`(63 - Long.numberOfLeadingZeros(v | 1))`-based lookup, matching `Varint.calcLengthUnsigned` exactly, including the 240, 2287 and 67823 boundaries), if the analysis shows the length estimation loop matters.
+
+Milestone 2 applies the chosen candidates one at a time to `ChunkOutput.java`. After each: run `ChunkOutputGoldenTest`, `ChunkInputRoundTripTest`, `ChunkCodecTest` and `PairChunkCodecTest`; run the benchmark for all parameter combinations; keep the change only if the golden test passes and the `update` and `dense` scores improve by at least 5% without any other combination getting more than 3% slower; otherwise revert that candidate and record why. Format, check headers and commit each kept candidate separately with its benchmark numbers in the plan. Stop when the target (at least 40% fewer nanoseconds per chunk for `update`) is reached or the candidates are exhausted, and record which.
+
+Milestone 3 measures the effect where it matters and guards against regressions. Run the update harness with JFR three times on the commit before Milestone 2 and three times on the final commit, interleaved in one session (use `git worktree add` on the previous commit to build the old jars into a separate `.m2_repo` copy, or simply alternate checkouts of the two commits with a module install between runs; never discard untracked files). Record microseconds per update and the share of main-thread samples in `ChunkOutput.write`. Then run the LMDB module tests and compare failures with the known list (`LmdbReflexivePathTest`, the untracked `ScratchFlatVocabLayoutTest`, and the flaky `LmdbOverlayDatatypeSummaryMemoryTest`, which passes when run alone). Record everything and write `Outcomes & Retrospective`.
+
+
+## Concrete Steps
+
+All commands run from the repository root `/home/ken/Projects/rdf4j-ws/rdf4j` with JDK 25:
+
+    export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 PATH=/usr/lib/jvm/java-25-openjdk-amd64/bin:$PATH
+
+Golden and codec tests (Milestone 0 and after every Milestone 2 change):
+
+    python3 .codex/skills/mvnf/scripts/mvnf.py ChunkOutputGoldenTest --module core/sail/lmdb
+    mvn -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -DskipITs \
+        -Dtest=ChunkOutputGoldenTest,ChunkInputRoundTripTest,ChunkCodecTest,PairChunkCodecTest verify
+
+Expected: `Tests run: <n>, Failures: 0, Errors: 0`. A failure of the golden test prints the tuples, the split point and the first differing byte; that change must be fixed or reverted, never the test weakened.
+
+Benchmark:
+
+    scripts/run-single-benchmark.sh --module core/sail/lmdb \
+        --class org.eclipse.rdf4j.sail.lmdb.benchmark.ChunkOutputBenchmark --method encode
+    scripts/run-single-benchmark.sh --module core/sail/lmdb \
+        --class org.eclipse.rdf4j.sail.lmdb.benchmark.ChunkOutputBenchmark --method encode \
+        --param distribution=update --enable-jfr
+
+The JMH result table lists one score in ns/op (nanoseconds per chunk) per parameter combination. Keep the full tables of baseline and final runs in an untracked file `chunk-encoder-benchmark.txt` at the repository root.
+
+End-to-end measurement (Milestone 3):
+
+    mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -DskipITs \
+        -Dtest=ScratchChunkFillTest#batchedTransactions -Dscratch.statements=200000 -Dscratch.updates=300000 \
+        -Dscratch.txn=1000 -Dscratch.update.jfr=<scratch dir>/update.jfr verify | grep SCRATCH
+
+Module run (Milestone 3):
+
+    python3 .codex/skills/mvnf/scripts/mvnf.py core/sail/lmdb --retain-logs
+
+Format and headers before each commit:
+
+    mvn -o -Dmaven.repo.local=.m2_repo -T 2C process-test-resources -pl core/sail/lmdb
+    (cd scripts && ./checkCopyrightPresent.sh)
+
+New Java files start with the repository's EDL header for 2026 (copy it from `ChunkOutput.java`) followed by `// Some portions generated by Claude Code`. Commit messages start with `GH-6364`. Never pass `-am` or `-q` to a test run.
+
+
+## Validation and Acceptance
+
+The work is accepted when: `ChunkOutputGoldenTest` passes on every commit from Milestone 0 on (proving byte-identical output across at least 200,000 random chunks and all edge cases); `ChunkOutputBenchmark` reports at least 40% fewer nanoseconds per chunk for the `update` distribution than the Milestone 0 baseline, with no parameter combination slower; in the update harness, the share of main-thread samples in `ChunkOutput.write` falls by about half and the update time does not get worse (an improvement of around 5 to 7% is expected but lies within run-to-run noise, so it is reported, not required); and the LMDB module run shows no failures beyond the known list.
+
+
+## Idempotence and Recovery
+
+All steps can be repeated. The golden test and benchmark only read and write memory. If a Milestone 2 candidate breaks the golden test and cannot be fixed quickly, revert that file to the previous commit with `git show HEAD:core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/util/ChunkOutput.java > core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/util/ChunkOutput.java` and record the reason. Never modify `ReferenceChunkOutput`; if it ever needs to change, the on-disk format has changed and this plan no longer applies.
+
+
+## Artifacts and Notes
+
+Profile excerpt that motivates the plan (`commit-sink-cost-spike.txt`):
+
+    ChunkOutput.write 139
+      105 (self)
+       32 lmdb/util/ChunkOutput.writeVarint
+        2 java/nio/ByteBuffer.put
+    ChunkRemover.put 71
+       63 lmdb/util/ChunkOutput.write
+        5 org/lwjgl/util/lmdb/LMDB.mdb_cursor_put
+    ChunkUpdater.writeChunk 83
+       76 lmdb/util/ChunkOutput.write
+        4 org/lwjgl/util/lmdb/LMDB.mdb_cursor_put
+
+Baseline and final benchmark tables go here as milestones complete.
+
+
+## Interfaces and Dependencies
+
+No new dependencies; JMH is already a test dependency of `core/sail/lmdb`. The public surface of `org.eclipse.rdf4j.sail.lmdb.util.ChunkOutput` does not change: the constructor `ChunkOutput(int capacity, int tupleLength, int splitPoint)`, `boolean addTuple(long[] tuple)`, `int size()`, `void write(ByteBuffer keyBuffer, ByteBuffer valueBuffer)` and `void reset(int tupleLength, int splitPoint)` keep their signatures and meaning. New private fields and private methods are allowed. New test-only types: `org.eclipse.rdf4j.sail.lmdb.util.ReferenceChunkOutput` (package-private, frozen copy), `org.eclipse.rdf4j.sail.lmdb.util.ChunkOutputGoldenTest`, and `org.eclipse.rdf4j.sail.lmdb.benchmark.ChunkOutputBenchmark` (public, as JMH requires).
