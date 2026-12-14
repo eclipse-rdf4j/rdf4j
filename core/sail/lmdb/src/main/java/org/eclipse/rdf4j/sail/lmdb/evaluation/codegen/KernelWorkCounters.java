@@ -40,6 +40,7 @@ public final class KernelWorkCounters {
 	private long optionalCacheBypasses;
 	private long scanOpens;
 	private long planRowsOpens;
+	private long aggregateInputRows;
 
 	public void recordBind() {
 		bindEvaluations = increment(bindEvaluations);
@@ -72,6 +73,11 @@ public final class KernelWorkCounters {
 		planRowsOpens = increment(planRowsOpens);
 	}
 
+	/** Joined rows (weighted by factorised multiplicity) that an interpreted aggregate kernel folded into groups. */
+	public void recordAggregateInput(long rows) {
+		aggregateInputRows = add(aggregateInputRows, rows);
+	}
+
 	/** Adds counters observed by a producer projection cursor after that cursor has been closed. */
 	public void addProjection(KernelProjectionCursor projection) {
 		Objects.requireNonNull(projection, "projection");
@@ -98,6 +104,7 @@ public final class KernelWorkCounters {
 			optionalCacheBypasses = add(optionalCacheBypasses, optionalCacheBypasses);
 			scanOpens = add(scanOpens, scanOpens);
 			planRowsOpens = add(planRowsOpens, planRowsOpens);
+			aggregateInputRows = add(aggregateInputRows, aggregateInputRows);
 			return;
 		}
 		pagesVisited = add(pagesVisited, other.pagesVisited);
@@ -112,6 +119,7 @@ public final class KernelWorkCounters {
 		optionalCacheBypasses = add(optionalCacheBypasses, other.optionalCacheBypasses);
 		scanOpens = add(scanOpens, other.scanOpens);
 		planRowsOpens = add(planRowsOpens, other.planRowsOpens);
+		aggregateInputRows = add(aggregateInputRows, other.aggregateInputRows);
 	}
 
 	public long pagesVisited() {
@@ -160,6 +168,10 @@ public final class KernelWorkCounters {
 
 	public long planRowsOpens() {
 		return planRowsOpens;
+	}
+
+	public long aggregateInputRows() {
+		return aggregateInputRows;
 	}
 
 	private static long increment(long value) {

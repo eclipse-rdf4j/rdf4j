@@ -109,6 +109,7 @@ final class LmdbNativeParallelKernelAggregate {
 	private static final String NON_ZERO_WORKERS_METRIC = "nativeIrParallelWorkersWithNonZeroWorkActual";
 	private static final String MORSELS_PER_WORKER_METRIC = "nativeIrParallelMorselsPerWorkerActual";
 	private static final String ROWS_PER_WORKER_METRIC = "nativeIrParallelRowsPerWorkerActual";
+	private static final String PHYSICAL_WORK_PER_WORKER_METRIC = "nativeIrParallelPhysicalWorkPerWorkerActual";
 	private static final String STEALS_METRIC = "nativeIrParallelStealsActual";
 	private static final String WORKER_OVERLAP_NANOS_METRIC = "nativeIrParallelWorkerOverlapNanosActual";
 	private static final String MERGE_NANOS_METRIC = "nativeIrParallelMergeNanosActual";
@@ -4136,6 +4137,7 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeExplain.setRuntimeMetric(target, NON_ZERO_WORKERS_METRIC, nonZeroWorkers);
 			LmdbNativeExplain.setRuntimeMetric(target, MORSELS_PER_WORKER_METRIC, render(morsels));
 			LmdbNativeExplain.setRuntimeMetric(target, ROWS_PER_WORKER_METRIC, render(rows));
+			LmdbNativeExplain.setRuntimeMetric(target, PHYSICAL_WORK_PER_WORKER_METRIC, renderAggregateInput());
 			LmdbNativeExplain.setRuntimeMetric(target, STEALS_METRIC, steals.get());
 			KernelWorkCounters total = new KernelWorkCounters();
 			for (KernelWorkCounters counters : workerCounters) {
@@ -4189,6 +4191,16 @@ final class LmdbNativeParallelKernelAggregate {
 				return Long.MAX_VALUE;
 			}
 			return left + right;
+		}
+
+		/** Per-worker joined rows folded into the aggregate; deterministic, and zero for generated kernels. */
+		private String renderAggregateInput() {
+			long[] input = new long[workerCounters.length];
+			for (int worker = 0; worker < input.length; worker++) {
+				KernelWorkCounters counters = workerCounters[worker];
+				input[worker] = counters == null ? 0L : counters.aggregateInputRows();
+			}
+			return render(input);
 		}
 
 		private static String render(long[] values) {

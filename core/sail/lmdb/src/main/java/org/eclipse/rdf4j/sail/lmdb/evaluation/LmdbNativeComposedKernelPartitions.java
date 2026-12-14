@@ -185,6 +185,8 @@ final class LmdbNativeComposedKernelPartitions {
 		}
 	}
 
+	private static final int SUBQUERY_MORSELS_PER_WORKER = 16;
+
 	static PreparedSubquery prepareSubquery(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
 			int subquerySite, int workers, Function<Kernel, JaninoKernel> kernelFactory,
 			LmdbNativeParallelPipelines.TaskReservation outerReservation) throws IOException {
@@ -230,7 +232,11 @@ final class LmdbNativeComposedKernelPartitions {
 				return null;
 			}
 			var work = new ArrayList<Morsel>();
-			for (long[] range : LmdbNativeKernelPartitions.ranges(count, workers, 1)) {
+			// Each subquery row can carry an arbitrarily large join (a few big types may sit next to each other), so
+			// the rows are the unit of work: one row per morsel up to SUBQUERY_MORSELS_PER_WORKER * workers rows, equal
+			// windows beyond that. Workers pull morsels from the shared queue, so the extra morsels only cost one
+			// kernel instance and plan rebinding each.
+			for (long[] range : LmdbNativeKernelPartitions.ranges(count, workers, SUBQUERY_MORSELS_PER_WORKER)) {
 				var rows = new SubqueryRows(slots, values, width, (int) range[0], (int) range[1],
 						subquery.producedMask());
 				work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));

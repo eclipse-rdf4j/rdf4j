@@ -5739,6 +5739,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (multiplicity <= 0L) {
 			return;
 		}
+		workCounters.recordAggregateInput(multiplicity);
 		if (groupSink != null) {
 			updateBoundedCounts(multiplicity);
 		} else if (globalCountStar) {
