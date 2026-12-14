@@ -121,6 +121,9 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector beforeFirstOutput(SlotPlan plan, long mask, long assuredMask, boolean openOnly) {
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			return beforeFirstOutput(entry.arg, mask & ~entry.restoredMask, assuredMask & ~entry.restoredMask, openOnly);
+		}
 		if (plan instanceof DrainGuardPlan guard) {
 			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
 			LmdbNativeCostVector first = nativeProfile.beforeFirstOutput(guard.delegate, mask, assuredMask, openOnly);
@@ -286,6 +289,9 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** Whether the plan has a body (EXISTS, MINUS, OPTIONAL, island) the generic chain prices as a probe chain. */
 	static boolean hasCorrelatedBody(SlotPlan plan) {
+		if (plan instanceof EntryBindingCompatibilityPlan) {
+			return true;
+		}
 		if (plan instanceof DrainGuardPlan) {
 			return true;
 		}
@@ -370,6 +376,12 @@ final class LmdbNativePlanExecutionProfile {
 		if (local != scalarExecution) {
 			// Preserve this producer's access profile while restoring the scalar callbacks it executes itself.
 			return new LmdbNativePlanExecutionProfile(row, mode, local, cursorPremium).price(plan, mask, assuredMask);
+		}
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			long inputMask = mask & ~entry.restoredMask;
+			return price(entry.arg, inputMask, assuredMask & ~entry.restoredMask)
+					.plus(LmdbNativeCostVectors.perInputRow(mode == Mode.KERNEL ? Feature.GENERATED_ROW
+							: Feature.INTERPRETED_ROW, 2D * entry.slots.length, entry.arg, row, inputMask));
 		}
 		if (plan instanceof DrainGuardPlan guard) {
 			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);

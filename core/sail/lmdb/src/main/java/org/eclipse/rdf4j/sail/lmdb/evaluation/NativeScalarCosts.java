@@ -296,6 +296,9 @@ final class NativeScalarCosts {
 	private static LmdbNativeCostVector additionalForPlan(SlotPlan plan, RowState row, long mask,
 			Execution execution) {
 		execution = execution.at(plan);
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			return additionalForPlan(entry.arg, row, mask & ~entry.restoredMask, execution);
+		}
 		if (plan instanceof DrainGuardPlan guard) {
 			var drain = guard.drainCost(row, mask);
 			return additionalForPlan(guard.delegate, row, mask, Execution.ALL)
