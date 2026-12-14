@@ -92,8 +92,10 @@ public final class LmdbQueryMemoryManager {
 		return peakUsedBytes;
 	}
 
-	private boolean makeRoom(QueryLedger query, long additionalBytes, Reservation excluded) {
+	private boolean makeRoom(QueryLedger query, long additionalBytes, Reservation excluded,
+			LmdbQueryTelemetry.MemoryOwner telemetryOwner) {
 		if (additionalBytes > perQueryMaxBytes || additionalBytes > maxBytes) {
+			query.refused(additionalBytes, false, telemetryOwner);
 			return false;
 		}
 		while (!fits(query, additionalBytes)) {
@@ -104,9 +106,10 @@ public final class LmdbQueryMemoryManager {
 			}
 			Reservation candidate = oldestReclaimable(requiredOwner, excluded);
 			if (candidate == null) {
+				query.refused(additionalBytes, false, telemetryOwner);
 				return false;
 			}
-			if (candidate.reclaim()) {
+			if (candidate.reclaim(query, telemetryOwner, queryLimitExceeded, additionalBytes > maxBytes - usedBytes)) {
 				candidate.releaseAll();
 			} else {
 				candidate.disableReclamation();
@@ -132,7 +135,9 @@ public final class LmdbQueryMemoryManager {
 			}
 			// Preserve the handle, including when this is the reservation requesting growth.
 			claim.bytes -= released;
-			account(claim.owner, -released, 0L);
+			usedBytes -= released;
+			claim.owner.usedBytes -= released;
+			claim.recordRelease(released);
 			return true;
 		}
 		return false;
@@ -154,7 +159,8 @@ public final class LmdbQueryMemoryManager {
 		return null;
 	}
 
-	private void account(QueryLedger query, long bytes, long overflowBytes) {
+	private void account(QueryLedger query, long bytes, long overflowBytes,
+			LmdbQueryTelemetry.MemoryOwner telemetryOwner) {
 		long newUsedBytes = Math.addExact(usedBytes, bytes);
 		long newQueryUsedBytes = Math.addExact(query.usedBytes, bytes);
 		long newOverflowUsedBytes = Math.addExact(query.overflowUsedBytes, overflowBytes);
@@ -163,6 +169,10 @@ public final class LmdbQueryMemoryManager {
 		query.usedBytes = newQueryUsedBytes;
 		query.overflowUsedBytes = newOverflowUsedBytes;
 		peakUsedBytes = Math.max(peakUsedBytes, usedBytes);
+		if (query.telemetry != null) {
+			query.telemetry.memoryReserved(bytes);
+			telemetryOwner.reserved(bytes);
+		}
 	}
 
 	/** Returns the overflow charge, or -1 when either limit refuses the request. */
@@ -231,31 +241,81 @@ public final class LmdbQueryMemoryManager {
 	public final class QueryLedger implements AutoCloseable {
 
 		private final Set<Reservation> reservations = new LinkedHashSet<>();
+		private final LmdbQueryTelemetry telemetry;
 		private long usedBytes;
 		private long overflowUsedBytes;
 		private boolean closed;
 
+		public QueryLedger() {
+			telemetry = LmdbQueryTelemetry.current();
+			if (telemetry != null) {
+				telemetry.memoryOpened(perQueryMaxBytes, maxBytes);
+			}
+		}
+
+		private void refused(long bytes, boolean closed, LmdbQueryTelemetry.MemoryOwner telemetryOwner) {
+			refused(bytes, closed, false, telemetryOwner);
+		}
+
+		private void refused(long bytes, boolean closed, boolean completedResult,
+				LmdbQueryTelemetry.MemoryOwner telemetryOwner) {
+			if (telemetry != null) {
+				long overflowNeeded = Math.max(0L, bytes - (perQueryMaxBytes - regularUsedBytes()));
+				long overflowAvailable = completedResult ? COMPLETED_RESULT_OVERFLOW_BYTES - overflowUsedBytes : 0L;
+				boolean queryLimit = !closed && overflowNeeded > overflowAvailable;
+				boolean globalLimit = !closed && bytes > maxBytes - LmdbQueryMemoryManager.this.usedBytes;
+				telemetry.memoryRefused(queryLimit, globalLimit, closed);
+				telemetryOwner.refused(queryLimit, globalLimit, closed);
+			}
+		}
+
 		public Reservation reserve(long bytes, Reclaimable reclaimable) {
-			return reserve(bytes, reclaimable, false);
+			return reserve(bytes, reclaimable, null);
+		}
+
+		/**
+		 * Reserves capacity with a stable operator-role label for Telemetry. Repeated instances of the same role share
+		 * one bounded query-local counter; a missing label remains explicitly unattributed. The label does not change
+		 * admission or reclamation policy, and is not retained when Telemetry is disabled.
+		 */
+		public Reservation reserve(long bytes, Reclaimable reclaimable, String ownerLabel) {
+			return reserve(bytes, reclaimable, false, ownerLabel);
 		}
 
 		/** Claims regular query memory for optional work, without reclaiming another operator's state. */
 		@InternalUseOnly
 		public Reservation reserveIfAvailable(long bytes) {
-			return reserve(bytes, null, true);
+			return reserveIfAvailable(bytes, null);
 		}
 
-		private Reservation reserve(long bytes, Reclaimable reclaimable, boolean onlyAvailable) {
+		/** Claims optional capacity and attributes it to the given telemetry role. */
+		@InternalUseOnly
+		public Reservation reserveIfAvailable(long bytes, String ownerLabel) {
+			return reserve(bytes, null, true, ownerLabel);
+		}
+
+		private Reservation reserve(long bytes, Reclaimable reclaimable, boolean onlyAvailable, String ownerLabel) {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("Reservation size must not be negative");
 			}
+			LmdbQueryTelemetry.MemoryOwner telemetryOwner = telemetry == null ? null
+					: telemetry.memoryOwner(ownerLabel);
 			synchronized (LmdbQueryMemoryManager.this) {
-				if (closed || !(onlyAvailable ? fits(this, bytes) : makeRoom(this, bytes, null))) {
+				if (closed) {
+					refused(bytes, true, telemetryOwner);
 					return null;
 				}
-				Reservation reservation = new Reservation(this, bytes, reclaimable);
+				if (onlyAvailable) {
+					if (!fits(this, bytes)) {
+						refused(bytes, false, telemetryOwner);
+						return null;
+					}
+				} else if (!makeRoom(this, bytes, null, telemetryOwner)) {
+					return null;
+				}
+				Reservation reservation = new Reservation(this, bytes, 0L, false, reclaimable, telemetryOwner);
 				reservations.add(reservation);
-				account(this, bytes, 0L);
+				account(this, bytes, 0L, telemetryOwner);
 				touch(reservation);
 				return reservation;
 			}
@@ -267,20 +327,30 @@ public final class LmdbQueryMemoryManager {
 		 */
 		@InternalUseOnly
 		public Reservation reserveCompletedResult(long bytes) {
+			return reserveCompletedResult(bytes, null);
+		}
+
+		/** Claims capacity for a completed result and attributes it to the given telemetry role. */
+		@InternalUseOnly
+		public Reservation reserveCompletedResult(long bytes, String ownerLabel) {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("Reservation size must not be negative");
 			}
+			LmdbQueryTelemetry.MemoryOwner telemetryOwner = telemetry == null ? null
+					: telemetry.memoryOwner(ownerLabel);
 			synchronized (LmdbQueryMemoryManager.this) {
 				if (closed) {
+					refused(bytes, true, telemetryOwner);
 					return null;
 				}
 				long resultOverflow = completedResultOverflow(this, bytes);
 				if (resultOverflow < 0L) {
+					refused(bytes, false, true, telemetryOwner);
 					return null;
 				}
-				Reservation reservation = new Reservation(this, bytes, resultOverflow, true, null);
+				Reservation reservation = new Reservation(this, bytes, resultOverflow, true, null, telemetryOwner);
 				reservations.add(reservation);
-				account(this, bytes, resultOverflow);
+				account(this, bytes, resultOverflow, telemetryOwner);
 				return reservation;
 			}
 		}
@@ -336,6 +406,7 @@ public final class LmdbQueryMemoryManager {
 	public final class Reservation implements AutoCloseable {
 
 		private final QueryLedger owner;
+		private final LmdbQueryTelemetry.MemoryOwner telemetryOwner;
 		private final boolean completedResult;
 		private Reclaimable reclaimable;
 		private Set<LongSupplier> cacheEvictors;
@@ -343,13 +414,10 @@ public final class LmdbQueryMemoryManager {
 		private long overflowBytes;
 		private boolean closed;
 
-		private Reservation(QueryLedger owner, long bytes, Reclaimable reclaimable) {
-			this(owner, bytes, 0L, false, reclaimable);
-		}
-
 		private Reservation(QueryLedger owner, long bytes, long overflowBytes, boolean completedResult,
-				Reclaimable reclaimable) {
+				Reclaimable reclaimable, LmdbQueryTelemetry.MemoryOwner telemetryOwner) {
 			this.owner = owner;
+			this.telemetryOwner = telemetryOwner;
 			this.bytes = bytes;
 			this.overflowBytes = overflowBytes;
 			this.completedResult = completedResult;
@@ -389,26 +457,31 @@ public final class LmdbQueryMemoryManager {
 				throw new IllegalArgumentException("Growth size must not be negative");
 			}
 			synchronized (LmdbQueryMemoryManager.this) {
-				if (closed || owner.closed
-						|| (onlyAvailable && (overflowBytes != 0L || !fits(owner, additionalBytes)))) {
+				if (closed || owner.closed) {
+					owner.refused(additionalBytes, true, telemetryOwner);
+					return false;
+				}
+				if (onlyAvailable && (overflowBytes != 0L || !fits(owner, additionalBytes))) {
+					owner.refused(additionalBytes, false, telemetryOwner);
 					return false;
 				}
 				if (completedResult) {
 					long resultOverflow = completedResultOverflow(owner, additionalBytes);
 					if (resultOverflow < 0L) {
+						owner.refused(additionalBytes, false, true, telemetryOwner);
 						return false;
 					}
 					long newBytes = Math.addExact(bytes, additionalBytes);
 					long newOverflowBytes = Math.addExact(overflowBytes, resultOverflow);
-					account(owner, additionalBytes, resultOverflow);
+					account(owner, additionalBytes, resultOverflow, telemetryOwner);
 					overflowBytes = newOverflowBytes;
 					bytes = newBytes;
 				} else {
-					if (!makeRoom(owner, additionalBytes, this)) {
+					if (!onlyAvailable && !makeRoom(owner, additionalBytes, this, telemetryOwner)) {
 						return false;
 					}
 					long newBytes = Math.addExact(bytes, additionalBytes);
-					account(owner, additionalBytes, 0L);
+					account(owner, additionalBytes, 0L, telemetryOwner);
 					bytes = newBytes;
 				}
 				touch(this);
@@ -441,8 +514,39 @@ public final class LmdbQueryMemoryManager {
 			}
 		}
 
-		private boolean reclaim() {
-			return reclaimable != null && (reclaimable.spill() || reclaimable.shed());
+		private boolean reclaim(QueryLedger requester, LmdbQueryTelemetry.MemoryOwner requesterOwner,
+				boolean queryPressure, boolean globalPressure) {
+			if (requester.telemetry == null && owner.telemetry == null) {
+				return reclaimable != null && (reclaimable.spill() || reclaimable.shed());
+			}
+			long started = System.nanoTime();
+			long before = bytes;
+			boolean spilled = false;
+			boolean shed = false;
+			try {
+				if (reclaimable != null) {
+					spilled = reclaimable.spill();
+					if (!spilled)
+						shed = reclaimable.shed();
+				}
+				return spilled || shed;
+			} finally {
+				long reclaimedBytes = spilled || shed ? before : Math.max(0, before - bytes);
+				long nanos = System.nanoTime() - started;
+				if (requester.telemetry != null) {
+					requester.telemetry.reclaimed(nanos, reclaimedBytes,
+							owner.telemetry != requester.telemetry, spilled, shed);
+					requesterOwner.reclaimed(nanos, reclaimedBytes, owner.telemetry != requester.telemetry,
+							spilled, shed, queryPressure, globalPressure);
+				}
+				if (telemetryOwner != null) {
+					telemetryOwner.victim(reclaimedBytes, owner.telemetry != requester.telemetry, spilled, shed);
+				}
+				if (owner.telemetry != null && owner.telemetry != requester.telemetry
+						&& (spilled || shed || before > bytes)) {
+					owner.telemetry.reclaimedByOtherQuery();
+				}
+			}
 		}
 
 		private void disableReclamation() {
@@ -471,10 +575,18 @@ public final class LmdbQueryMemoryManager {
 			bytes -= releasedBytes;
 			owner.usedBytes -= releasedBytes;
 			usedBytes -= releasedBytes;
+			recordRelease(releasedBytes);
 			if (bytes == 0L) {
 				closeEmpty();
 			} else {
 				touch(this);
+			}
+		}
+
+		private void recordRelease(long releasedBytes) {
+			if (owner.telemetry != null) {
+				owner.telemetry.memoryReleased(releasedBytes);
+				telemetryOwner.released(releasedBytes);
 			}
 		}
 

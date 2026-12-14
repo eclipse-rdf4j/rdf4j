@@ -68,7 +68,7 @@ final class NativeBoundedConcat implements AutoCloseable {
 		this.allowSpill = allowSpill;
 		long ownerBytes = allowSpill ? 4096L : 256L;
 		this.residentLimit = NativeCountGroupStore.configuredMaxBytes() - ownerBytes;
-		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
+		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger, "bounded-concat");
 		try {
 			pageBytes = Page.bytes(PAIRS);
 			memory.reserve(ownerBytes + pageBytes);

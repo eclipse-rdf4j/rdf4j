@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -34,6 +35,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.explanation.PhysicalPlan.Operator;
 import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
 
 /**
@@ -121,6 +123,11 @@ final class NativeGraphPlan implements SlotPlan {
 			mask |= 1L << slot;
 		}
 		return mask;
+	}
+
+	Operator physicalOperator() {
+		return new Operator("NativeGraph",
+				Map.of("selector", graph.getGraphName().getName(), "frameInputs", List.of(frameInputNames)));
 	}
 
 	String describe() {

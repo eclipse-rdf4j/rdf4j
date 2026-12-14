@@ -196,8 +196,9 @@ public final class KernelRuntime {
 			}
 			boolean admitted;
 			if (reservation == null) {
-				reservation = onlyAvailable ? ledger.reserveIfAvailable(bytes)
-						: completedResult ? ledger.reserveCompletedResult(bytes) : ledger.reserve(bytes, null);
+				reservation = onlyAvailable ? ledger.reserveIfAvailable(bytes, owner)
+						: completedResult ? ledger.reserveCompletedResult(bytes, owner)
+								: ledger.reserve(bytes, null, owner);
 				admitted = reservation != null;
 			} else {
 				admitted = onlyAvailable ? reservation.tryGrowIfAvailable(bytes) : reservation.tryGrow(bytes);

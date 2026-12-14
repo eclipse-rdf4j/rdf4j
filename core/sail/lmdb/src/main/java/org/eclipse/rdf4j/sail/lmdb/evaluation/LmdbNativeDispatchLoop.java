@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -162,12 +163,15 @@ final class LmdbNativeDispatchLoop<C, T> {
 
 	/** Starts this run's observation, reporting at once when opening was the whole run. */
 	private LmdbNativeCostObservation observation(LmdbNativeCandidate<T> chosen, double quotedExpected,
-			long openStarted) {
-		LmdbNativeAdvisoryLearner.Scope scope = fullRunAdvice();
-		if (scope == null) {
+			long openStarted, LmdbNativeDiagnosticLedger.Attempt diagnostic, boolean compilerFallback) {
+		LmdbNativeAdvisoryLearner.Scope scope = compilerFallback ? null : fullRunAdvice();
+		if (scope == null && diagnostic == null) {
 			return null;
 		}
-		LmdbNativeCostObservation observation = scope.observation(chosen.id(), chosen.quote(), quotedExpected);
+		LmdbNativeCostObservation observation = scope == null
+				? new LmdbNativeCostObservation(null, null, quotedExpected)
+				: scope.observation(chosen.id(), chosen.quote(), quotedExpected);
+		observation.diagnostic(diagnostic);
 		observation.opened(System.nanoTime() - openStarted);
 		if (eager) {
 			observation.completed();
@@ -471,6 +475,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 			admitted.admit(context);
 			recordProposalCosts(admitted);
 			if (!admitted.applyForcing()) {
+				recordNoCandidate(admitted, "forced");
 				if (point.forcedMandatory()) {
 					throw forcedUnavailable(forcedDecline(admitted), false);
 				}
@@ -510,12 +515,10 @@ final class LmdbNativeDispatchLoop<C, T> {
 				LmdbNativeDecisionRecord record = admitted.record(choices, ranking, retry ? "retry " + mode : mode);
 				rankingRound++;
 				observe(record, label);
-				if (LmdbNativeExplain.recordsExecutionPaths(explainTarget)) {
-					decisionSlot = LmdbNativeExplain.recordDecision(explainTarget, point, decisionSlot,
-							record.metric());
-					LmdbNativeExplain.recordDecisionOutcome(explainTarget, "winner=" + chosen.id() + ";reason="
-							+ ranking.reason() + ";kind=" + (retry ? "RETRY" : "NORMAL") + ";expectedNanos="
-							+ String.format(java.util.Locale.ROOT, "%.0f", ranking.expectedNanos()[ranking.winner()]));
+				if (LmdbNativeExplain.runtimeTelemetryEnabled(explainTarget)) {
+					decisionSlot = LmdbNativeExplain.recordDecision(explainTarget, point, decisionSlot, record);
+					LmdbNativeExplain.recordDecisionOutcome(explainTarget, chosen.id(), ranking.reason(),
+							retry ? "RETRY" : "NORMAL", ranking.expectedNanos()[ranking.winner()]);
 				}
 				if (NativeStrategyDecisionEvent.enabled()) {
 					NativeStrategyDecisionEvent.commit(decisionId, rankingRound, label, record, fullRunAdvice());
@@ -525,7 +528,11 @@ final class LmdbNativeDispatchLoop<C, T> {
 				retry = true;
 				startAttemptOnSharedRow();
 				priceGroupPrefixTrial(chosen, choices);
-				long openStarted = fullRunAdvice() == null ? 0L : System.nanoTime();
+				LmdbNativeDiagnosticLedger diagnosticLedger = LmdbNativeExplain.diagnostics(explainTarget);
+				LmdbNativeDiagnosticLedger.Attempt diagnostic = diagnosticLedger == null ? null
+						: diagnosticLedger.begin(point, record, sharedRow == null ? 0L : sharedRow.boundMask(),
+								chosen.quote().outputRows());
+				long openStarted = fullRunAdvice() == null && diagnostic == null ? 0L : System.nanoTime();
 				List<String> counterparts = retryGroupMemory ? serialGroupCounterparts(chosen.id()) : List.of();
 				boolean parallelGroup = !counterparts.isEmpty();
 				boolean memoryDecline = false;
@@ -544,6 +551,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 							: openCapturingDeclines(chosen, admitted);
 					reportedMemoryDecline = capture != null && capture.declined;
 				} catch (KernelRuntime.AllocationDeniedException refused) {
+					finishDiagnostic(diagnostic, "BUDGET_REFUSED", BUDGET_DECLINE, openStarted);
 					if (!handlesBudgetRefusals && !parallelGroup && !matchingSerialRetry) {
 						throw refused;
 					}
@@ -555,6 +563,9 @@ final class LmdbNativeDispatchLoop<C, T> {
 					memoryDecline = true;
 					value = null;
 					recordBudgetDecline(chosen.id(), admitted);
+				} catch (IOException | RuntimeException | Error failure) {
+					finishDiagnostic(diagnostic, "FAILED", failure.getClass().getSimpleName(), openStarted);
+					throw failure;
 				} finally {
 					if (serving != previousServing) {
 						ACTIVE_SERVING.set(previousServing);
@@ -573,8 +584,13 @@ final class LmdbNativeDispatchLoop<C, T> {
 						logSelected(explainTarget, decisionId, label, route, "compiler fallback", serving.reason);
 						NativeStrategyDecisionEvent.recordKernelFallback(decisionId, chosen.id(), route,
 								serving.reason);
-						LmdbNativeExplain.recordDecisionOutcome(explainTarget, "winner=" + chosen.id()
-								+ ";serving=" + route + ";reason=" + serving.reason + ";kind=COMPILE_FALLBACK");
+						if (LmdbNativeExplain.runtimeTelemetryEnabled(explainTarget)) {
+							LmdbNativeExplain.setRuntimeMetric(explainTarget, LmdbNativeExplain.DECISION_OUTCOME,
+									"winner=" + chosen.id() + ";serving=" + route + ";reason=" + serving.reason
+											+ ";kind=COMPILE_FALLBACK",
+									Map.of("winner", chosen.id(), "serving", route, "reason", serving.reason,
+											"kind", "COMPILE_FALLBACK"));
+						}
 					}
 					admitted.candidates.remove(chosenIndex);
 					try {
@@ -585,9 +601,10 @@ final class LmdbNativeDispatchLoop<C, T> {
 							listener.selected(explainTarget, label, route, record);
 						}
 						return new Selection<>(value, route, expected, record,
-								compilerFallback ? null
-										: observation(chosen, ranking.quotedExpectedNanos()[winner], openStarted));
+								observation(chosen, ranking.quotedExpectedNanos()[winner], openStarted, diagnostic,
+										compilerFallback));
 					} catch (RuntimeException | Error failure) {
+						finishDiagnostic(diagnostic, "FAILED", failure.getClass().getSimpleName(), openStarted);
 						// The result has not been handed to the caller if cleanup or observation fails.
 						if (value instanceof AutoCloseable resource) {
 							KernelRuntime.rethrowCloseFailureIfNotPrimary(
@@ -600,7 +617,12 @@ final class LmdbNativeDispatchLoop<C, T> {
 					forcedReturnedNull = true;
 				}
 				admitted.candidates.remove(chosenIndex);
-				chosen.release().run();
+				try {
+					chosen.release().run();
+				} catch (RuntimeException | Error failure) {
+					finishDiagnostic(diagnostic, "FAILED", failure.getClass().getSimpleName(), openStarted);
+					throw failure;
+				}
 				if (groupPrefixTrial != null && groupPrefixTrial.takeDecline()) {
 					String reason = NativeGroupResultCursor.PrefixTrial.DECLINE;
 					admitted.declines.put(chosen.id(), reason);
@@ -610,6 +632,8 @@ final class LmdbNativeDispatchLoop<C, T> {
 					admitted.declines.put(chosen.id(), LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
 					memoryDecline = true;
 				}
+				finishDiagnostic(diagnostic, memoryDecline ? "BUDGET_REFUSED" : "DECLINED",
+						admitted.declines.getOrDefault(chosen.id(), "opener returned no executable"), openStarted);
 				if (memoryDecline && (parallelGroup || matchingSerialRetry) && !admitted.asked.contains(chosen.id())) {
 					admitted.asked.add(chosen.id());
 				}
@@ -625,6 +649,9 @@ final class LmdbNativeDispatchLoop<C, T> {
 				}
 			}
 			restoreSharedRow();
+			if (rankingRound == 0) {
+				recordNoCandidate(admitted, mode);
+			}
 			if (forcedTag != null && admitted.forcingApplies && point.forcedMandatory()) {
 				throw forcedUnavailable(forcedDecline(admitted), forcedReturnedNull);
 			}
@@ -636,6 +663,22 @@ final class LmdbNativeDispatchLoop<C, T> {
 		} catch (IOException | RuntimeException | Error failure) {
 			admitted.releaseAll(failure);
 			throw failure;
+		}
+	}
+
+	private static void finishDiagnostic(LmdbNativeDiagnosticLedger.Attempt diagnostic, String status, String reason,
+			long openStarted) {
+		if (diagnostic != null) {
+			long elapsed = Math.max(0L, System.nanoTime() - openStarted);
+			diagnostic.opened(elapsed);
+			diagnostic.finish(status, reason, elapsed, 0L, -1L, false);
+		}
+	}
+
+	private void recordNoCandidate(Admitted admitted, String mode) {
+		LmdbNativeDiagnosticLedger ledger = LmdbNativeExplain.diagnostics(explainTarget);
+		if (ledger != null) {
+			ledger.rejected(admitted.record(rank(admitted.candidates), mode));
 		}
 	}
 
@@ -804,26 +847,33 @@ final class LmdbNativeDispatchLoop<C, T> {
 
 	/** The explain metric listing every admitted candidate with its expected price, as telemetry consumers read it. */
 	private void recordProposalCosts(Admitted admitted) {
-		if (admitted.candidates.size() < 2 || !LmdbNativeExplain.recordsExecutionPaths(explainTarget)) {
+		if (admitted.candidates.size() < 2 || !LmdbNativeExplain.runtimeTelemetryEnabled(explainTarget)) {
 			return;
 		}
 		StringBuilder rendered = new StringBuilder();
 		StringBuilder features = new StringBuilder();
+		Map<String, Object> prices = new LinkedHashMap<>();
+		Map<String, Object> vectors = new LinkedHashMap<>();
 		for (LmdbNativeCandidate<T> candidate : admitted.candidates) {
 			if (rendered.length() > 0) {
 				rendered.append(',');
 				features.append(',');
 			}
 			LmdbNativeCostVector vector = consumedQuote(candidate);
+			double price = prior.expected(vector) + LmdbNativeStaticPrior.fixedNanos(candidate.id());
+			prices.put(candidate.id(), price);
+			Map<String, Object> counts = new LinkedHashMap<>();
+			vectors.put(candidate.id(), Collections.unmodifiableMap(counts));
 			rendered.append(candidate.id())
 					.append('=')
 					.append(String.format(java.util.Locale.ROOT, "%.0f",
-							prior.expected(vector) + LmdbNativeStaticPrior.fixedNanos(candidate.id())));
+							price));
 			features.append(candidate.id()).append('=');
 			boolean first = true;
 			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
 				double expected = vector.expected(feature);
 				if (expected > 0D) {
+					counts.put(feature.name(), expected);
 					features.append(first ? "" : "|")
 							.append(feature)
 							.append(':')
@@ -832,8 +882,10 @@ final class LmdbNativeDispatchLoop<C, T> {
 				}
 			}
 		}
-		LmdbNativeExplain.recordStrategyProposalCosts(explainTarget, rendered.toString());
-		LmdbNativeExplain.recordStrategyProposalFeatures(explainTarget, features.toString());
+		LmdbNativeExplain.recordStrategyProposalCosts(explainTarget, rendered.toString(),
+				Collections.unmodifiableMap(prices));
+		LmdbNativeExplain.recordStrategyProposalFeatures(explainTarget, features.toString(),
+				Collections.unmodifiableMap(vectors));
 	}
 
 	private QueryEvaluationException forcedUnavailable(String declineReason, boolean returnedNull) {

@@ -52,7 +52,7 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
 		this.cancellation = cancellation;
 		this.allowSpill = allowSpill;
-		memory = KernelRuntime.AggregateMemory.forLedger(ledger);
+		memory = KernelRuntime.AggregateMemory.forLedger(ledger, "reducer-values");
 		long fixed = (allowSpill ? WORKSPACE : 256L) + 64L * slots;
 		residentLimit = Math.max(0L, NativeCountGroupStore.configuredMaxBytes() - fixed);
 		try {

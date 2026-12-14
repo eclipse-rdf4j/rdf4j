@@ -846,6 +846,8 @@ final class LmdbNativeParallelKernelAggregate {
 			TypeMatrixContext queryMatrix, List<TypeMatrixTask> tasks,
 			LmdbNativeParallelPipelines.TaskReservation reservation) {
 		int workers = reservation.grantedWorkers();
+		ParallelTelemetry telemetry = new ParallelTelemetry(workers, tasks.size(), "TypeMatrixAggregate",
+				explainTarget);
 		NativeLmdbQuerySource.ParallelSource[] sources = null;
 		PartialMemory[] workerMemory = null;
 		MatrixCounts merged = null;
@@ -880,7 +882,6 @@ final class LmdbNativeParallelKernelAggregate {
 			workerMemory = openWorkerMemories(row.memoryScope, workers, terminal.stride(),
 					emitter.layout.slotNames().length);
 			PartialMemory[] workerMemories = workerMemory;
-			ParallelTelemetry telemetry = new ParallelTelemetry(workers, tasks.size(), "TypeMatrixAggregate");
 			AtomicReference<Throwable> failure = new AtomicReference<>();
 			AtomicBoolean peerStop = new AtomicBoolean();
 			Runnable cancellationPoll = () -> checkCoordinator(row, emitter);
@@ -924,6 +925,7 @@ final class LmdbNativeParallelKernelAggregate {
 								return null;
 							});
 							if (failure.get() == null && !peerStop.get()) {
+								telemetry.workerCompleted(workerIndex);
 								inputPhases.complete();
 							}
 							return null;
@@ -970,6 +972,7 @@ final class LmdbNativeParallelKernelAggregate {
 			Throwable cleanupFailure = null;
 			try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("coordinator-cleanup",
 					emitter.cancellation)) {
+				cleanupFailure = telemetry.record();
 				cleanupFailure = KernelRuntime.closeResource(merged, cleanupFailure);
 				try {
 					closeWorkerMemories(workerMemory);
@@ -1275,7 +1278,7 @@ final class LmdbNativeParallelKernelAggregate {
 				return;
 			}
 			valueGroups = null;
-			memory = PartialMemory.open(row.memoryScope, 0L);
+			memory = PartialMemory.open(row.memoryScope, 0L, "parallel-aggregate-merge");
 			try {
 				memory.reserveExchange(workers);
 				// Count-store work rows, adapter arrays and their fixed owners.
@@ -1500,7 +1503,7 @@ final class LmdbNativeParallelKernelAggregate {
 			this.cancellationPoll = () -> checkCoordinator(row, emitter);
 			int partitionCount = aggregate.groupCols.length == 0 ? 1 : Integer.highestOneBit(workers - 1) << 1;
 			partitionBytes = localBytes == Long.MAX_VALUE ? Long.MAX_VALUE : localBytes / partitionCount;
-			PartialMemory memory = PartialMemory.open(row.memoryScope, 0L);
+			PartialMemory memory = PartialMemory.open(row.memoryScope, 0L, "parallel-aggregate-merge");
 			try {
 				memory.reserveExchange(workers);
 				memory.reserveArray(partitionCount, Long.BYTES);
@@ -1520,7 +1523,8 @@ final class LmdbNativeParallelKernelAggregate {
 				// Coordinator retention shares one local allowance. Spooling before a partition consumes more
 				// than its share gives live workers room to allocate their next window.
 				long available = spillBytes == 0L ? Long.MAX_VALUE : partitionBytes;
-				partition = new GroupPartition(PartialMemory.open(row.memoryScope, 0L, available));
+				partition = new GroupPartition(
+						PartialMemory.open(row.memoryScope, 0L, available, "parallel-aggregate-merge"));
 				partitions[index] = partition;
 			}
 			return partition;
@@ -1791,7 +1795,7 @@ final class LmdbNativeParallelKernelAggregate {
 			this.cancellationPoll = cancellationPoll;
 			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 			valueOwner = row.source instanceof SyntheticValueSource synthetic ? synthetic.executionContext() : null;
-			memory = PartialMemory.open(row.memoryScope, 0L);
+			memory = PartialMemory.open(row.memoryScope, 0L, "parallel-aggregate-merge");
 			NativeResultTopK acquiredRdf = null;
 			PackedGroupRank acquiredPacked = null;
 			try {
@@ -2157,7 +2161,8 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 		ParallelTelemetry telemetry = new ParallelTelemetry(threads, partitionCount,
 				composedWork != null ? composedWork.getFirst().operator()
-						: rootOperator(rootAdjacency, rootDomain, rootWildcard, rootNodeDomainIntersection, rootScan));
+						: rootOperator(rootAdjacency, rootDomain, rootWildcard, rootNodeDomainIntersection, rootScan),
+				emitter.explainTarget);
 		AtomicReference<Throwable> failure = new AtomicReference<>();
 		AtomicBoolean peerStop = new AtomicBoolean();
 		LmdbFusedSipFactorizedRuntime.Session fusedParent = LmdbFusedSipFactorizedRuntime.currentOrNull();
@@ -2238,6 +2243,7 @@ final class LmdbNativeParallelKernelAggregate {
 								return null;
 							});
 							if (failure.get() == null && !peerStop.get()) {
+								telemetry.workerCompleted(worker);
 								inputPhases.complete();
 							}
 							return null;
@@ -2342,7 +2348,7 @@ final class LmdbNativeParallelKernelAggregate {
 			primaryFailure = problem;
 			throw problem;
 		} finally {
-			Throwable cleanupFailure = null;
+			Throwable cleanupFailure = telemetry.record();
 			cleanupFailure = KernelRuntime.closeResource(orderedCollector, cleanupFailure);
 			if (mergeHooks != null) {
 				try {
@@ -4003,7 +4009,7 @@ final class LmdbNativeParallelKernelAggregate {
 		T run() throws IOException, InterruptedException;
 	}
 
-	/** Query-local worker-overlap and ownership evidence, published only after an exact successful merge. */
+	/** Worker-local counters reduce after futures join; partial attempts survive through the structured profile. */
 	private static final class ParallelTelemetry {
 		private final int workers;
 		private final int partitions;
@@ -4021,12 +4027,20 @@ final class LmdbNativeParallelKernelAggregate {
 		private final KernelWorkCounters[] workerCounters;
 		private final long[] workerStartNanos;
 		private final long[] workerEndNanos;
+		private final long[] workerBarrierNanos;
+		private final boolean[] workerComplete;
+		private final LmdbNativeParallelTelemetry diagnostics;
+		private final TupleExpr target;
+		private boolean successful;
+		private boolean recorded;
 		private volatile long mergeStartNanos;
 
-		private ParallelTelemetry(int workers, int partitions, String operator) {
+		private ParallelTelemetry(int workers, int partitions, String operator, TupleExpr target) {
 			this.workers = workers;
 			this.partitions = partitions;
 			this.operator = operator;
+			this.target = target;
+			this.diagnostics = LmdbNativeParallelTelemetry.capture();
 			ready = new CountDownLatch(workers);
 			startupReported = new boolean[workers];
 			morsels = new long[workers];
@@ -4035,6 +4049,8 @@ final class LmdbNativeParallelKernelAggregate {
 			workerCounters = new KernelWorkCounters[workers];
 			workerStartNanos = new long[workers];
 			workerEndNanos = new long[workers];
+			workerBarrierNanos = diagnostics == null ? null : new long[workers];
+			workerComplete = diagnostics == null ? null : new boolean[workers];
 		}
 
 		private void workerReady(int worker) throws InterruptedException {
@@ -4043,7 +4059,16 @@ final class LmdbNativeParallelKernelAggregate {
 			}
 			workersStarted.incrementAndGet();
 			finishStartup(worker);
-			start.await();
+			if (diagnostics == null) {
+				start.await();
+			} else {
+				long before = System.nanoTime();
+				try {
+					start.await();
+				} finally {
+					workerBarrierNanos[worker] = Math.max(0, System.nanoTime() - before);
+				}
+			}
 		}
 
 		/** Each slot is worker-confined; an activation failure must arrive without reporting runnable work. */
@@ -4064,6 +4089,12 @@ final class LmdbNativeParallelKernelAggregate {
 			} finally {
 				workerEndNanos[worker] = System.nanoTime();
 				active.decrementAndGet();
+			}
+		}
+
+		private void workerCompleted(int worker) {
+			if (workerComplete != null) {
+				workerComplete[worker] = true;
 			}
 		}
 
@@ -4121,6 +4152,7 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 
 		private void publish(TupleExpr target, String reduction) {
+			successful = true;
 			LmdbNativeExplain.setRuntimeMetric(target, SELECTED_OPERATOR_METRIC, operator);
 			LmdbNativeExplain.setRuntimeMetric(target, REDUCTION_METRIC, reduction);
 			LmdbNativeExplain.setRuntimeMetric(target, PARTITION_COUNT_METRIC, partitions);
@@ -4155,6 +4187,56 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_OVERLAP_NANOS_METRIC, workerOverlapNanos());
 			long mergeNanos = mergeStartNanos == 0L ? 0L : Math.max(0L, System.nanoTime() - mergeStartNanos);
 			LmdbNativeExplain.setRuntimeMetric(target, MERGE_NANOS_METRIC, mergeNanos);
+			if (diagnostics != null) {
+				LmdbNativeParallelTelemetry.Timing timing = LmdbNativeParallelTelemetry.timing(workerStartNanos,
+						workerEndNanos);
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelWallNanosActual", timing.wallNanos());
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelWorkerActiveNanosActual",
+						timing.activeNanos());
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelEffectiveConcurrencyActual",
+						timing.effectiveConcurrency());
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelTailNanosActual", timing.tailNanos());
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelWorkerMinNanosActual", timing.minNanos());
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelWorkerMedianNanosActual",
+						timing.medianNanos());
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelWorkerMaxNanosActual", timing.maxNanos());
+				long[] durations = new long[workers];
+				for (int worker = 0; worker < workers; worker++) {
+					durations[worker] = workerStartNanos[worker] == 0 ? 0
+							: Math.max(0, workerEndNanos[worker] - workerStartNanos[worker]);
+				}
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelWorkerDurationsActual", render(durations));
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelWorkerBarrierWaitNanosActual",
+						render(workerBarrierNanos));
+				LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelActiveTimeMeaning",
+						"elapsed worker occupancy, not CPU time");
+			}
+			LmdbNativeKernelExecution.publishKernelStages(target, total);
+		}
+
+		private Throwable record() {
+			if (recorded || diagnostics == null) {
+				return null;
+			}
+			recorded = true;
+			try {
+				long coordinatorNanos = mergeStartNanos == 0 ? 0 : Math.max(0, System.nanoTime() - mergeStartNanos);
+				diagnostics.record(target, operator, partitions, workerStartNanos, workerEndNanos, workerBarrierNanos,
+						rows, morsels, workerComplete, coordinatorNanos, successful);
+				if (!successful) {
+					KernelWorkCounters total = new KernelWorkCounters();
+					for (KernelWorkCounters counters : workerCounters) {
+						if (counters != null) {
+							total.add(counters);
+						}
+					}
+					LmdbNativeKernelExecution.publishKernelStages(target, total);
+				}
+				return null;
+			} catch (RuntimeException | Error failure) {
+				// The coordinator still owns the workers' resources when profile publication fails.
+				return failure;
+			}
 		}
 
 		/** Returns the sum of pairwise overlaps between worker work intervals, after all workers have joined. */
@@ -4236,7 +4318,7 @@ final class LmdbNativeParallelKernelAggregate {
 		long scratchBytes = PartialMemory.workerScratchBytes(stride, slotCount);
 		try {
 			for (int worker = 0; worker < workers; worker++) {
-				memories[worker] = PartialMemory.open(memoryScope, scratchBytes);
+				memories[worker] = PartialMemory.open(memoryScope, scratchBytes, "parallel-aggregate-worker");
 			}
 			return memories;
 		} catch (RuntimeException | Error problem) {
@@ -4301,17 +4383,21 @@ final class LmdbNativeParallelKernelAggregate {
 			this.localBytes = localBytes;
 		}
 
-		static PartialMemory open(LmdbNativeQueryMemoryScope memoryScope, long workerScratchBytes) {
-			return open(memoryScope, workerScratchBytes, Long.MAX_VALUE);
+		static PartialMemory open(LmdbNativeQueryMemoryScope memoryScope, long workerScratchBytes,
+				String ownerLabel) {
+			return open(memoryScope, workerScratchBytes, Long.MAX_VALUE, ownerLabel);
 		}
 
-		static PartialMemory open(LmdbNativeQueryMemoryScope memoryScope, long workerScratchBytes, long localBytes) {
+		static PartialMemory open(LmdbNativeQueryMemoryScope memoryScope, long workerScratchBytes, long localBytes,
+				String ownerLabel) {
 			if (memoryScope == null) {
 				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-scope-unavailable");
 			}
 			LmdbQueryMemoryManager.QueryLedger ledger = memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 			long fixed = add(MAP_OBJECT_BYTES + OWNER_OBJECT_BYTES, workerScratchBytes);
-			LmdbQueryMemoryManager.Reservation reservation = fixed <= localBytes ? ledger.reserve(fixed, null) : null;
+			LmdbQueryMemoryManager.Reservation reservation = fixed <= localBytes
+					? ledger.reserve(fixed, null, ownerLabel)
+					: null;
 			if (reservation == null) {
 				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-budget");
 			}

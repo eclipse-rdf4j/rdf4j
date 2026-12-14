@@ -84,7 +84,9 @@ public class IterationWrapper<E> extends AbstractCloseableIteration<E> implement
 		if (isClosed()) {
 			throw new NoSuchElementException("The iteration has been closed.");
 		} else if (Thread.currentThread().isInterrupted()) {
-			var interrupted = new NoSuchElementException("The iteration has been interrupted.");
+			// Retain the Iterator contract while identifying interruption for query timeout owners.
+			var interrupted = new NoSuchElementException("The iteration has been interrupted.",
+					new InterruptedException());
 			closeAfterFailure(interrupted);
 			throw interrupted;
 		}
