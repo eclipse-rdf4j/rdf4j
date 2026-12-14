@@ -767,7 +767,6 @@ final class LmdbNativeValueCodec {
 			reader.incumbent = null;
 			reader.cancellationPoll = null;
 			reader.replacement = null;
-			reader.comparison = 0;
 		}
 	}
 
@@ -782,7 +781,6 @@ final class LmdbNativeValueCodec {
 		private Runnable cancellationPoll;
 		private DecodedValue replacement;
 		private boolean min;
-		private int comparison;
 
 		@Override
 		public ExtremaCandidate read(long address, int length) throws IOException {
@@ -809,29 +807,32 @@ final class LmdbNativeValueCodec {
 				if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
 					cancellationPoll.run();
 				}
-				if (!compareAsciiByte(MemoryUtil.memGetByte(lexical + i), i)) {
+				byte next = MemoryUtil.memGetByte(lexical + i);
+				if (next < 0) {
 					return plainString(decodeUtf8(lexical, lexicalLength));
 				}
+				ExtremaOrder order = compareAsciiByte(next, i);
+				if (order != ExtremaOrder.EQUAL) {
+					return finishRaw(order, lexical, lexicalLength);
+				}
 			}
-			ExtremaOrder order = order(lexicalLength);
+			return finishRaw(order(lexicalLength - incumbent.length()), lexical, lexicalLength);
+		}
+
+		private ExtremaOrder finishRaw(ExtremaOrder order, long lexical, int length) {
 			if (replaces(order)) {
-				replacement = plainString(decodeUtf8(lexical, lexicalLength));
+				replacement = plainString(decodeUtf8(lexical, length));
 			}
 			return order;
 		}
 
 		@Override
 		public ExtremaCandidate apply(ValueStoreRecordVisitor.Record record) {
-			int length;
 			try {
 				if (record.kind() != ValueStoreRecordView.Kind.LITERAL
 						|| !codec.isStoredSimpleString(record.referenceId(), record.direction(),
 								record.languageByteLength())) {
 					return codec.decodeStoredPayload(readOverlayPayload(record));
-				}
-				length = record.lexicalByteLength();
-				if (length > MAX_UTF8_SCRATCH_BYTES) {
-					return codec.decodeStoredLiteral(readOverlayPayload(record));
 				}
 			} catch (IOException e) {
 				throw new SailException(e);
@@ -839,48 +840,43 @@ final class LmdbNativeValueCodec {
 					| ArithmeticException malformed) {
 				return DecodedValue.ERROR;
 			}
-			byte[] bytes = utf8Scratch(length);
-			// A poll can enter another decoder. Its scratch must remain independent until this comparison ends.
-			UTF8_SCRATCH.set(null);
-			try {
+			for (int i = 0; ; i++) {
+				if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
+					cancellationPoll.run();
+				}
 				try {
-					// One bounded copy avoids restarting a compressed token stream for its final chunk.
-					record.copyLexical(0, bytes, 0, length);
+					int next = record.lexicalByteAt(i);
+					if (next >= 128) {
+						return decodeOverlayString(record);
+					}
+					ExtremaOrder order = next < 0 ? order(i - incumbent.length()) : compareAsciiByte(next, i);
+					if (next < 0 || order != ExtremaOrder.EQUAL) {
+						if (replaces(order)) {
+							replacement = decodeOverlayString(record);
+						}
+						return order;
+					}
 				} catch (IllegalStateException | IndexOutOfBoundsException | IllegalArgumentException
 						| ArithmeticException malformed) {
 					return DecodedValue.ERROR;
 				}
-				for (int i = 0; i < length; i++) {
-					if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
-						cancellationPoll.run();
-					}
-					if (!compareAsciiByte(bytes[i], i)) {
-						return plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
-					}
-				}
-				ExtremaOrder order = order(length);
-				if (replaces(order)) {
-					replacement = plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
-				}
-				return order;
-			} finally {
-				UTF8_SCRATCH.set(bytes);
 			}
 		}
 
-		private boolean compareAsciiByte(byte next, int offset) {
-			if (next < 0) {
-				return false;
-			}
-			if (comparison == 0 && offset < incumbent.length()) {
-				// ASCII UTF-8 bytes are the same numbers as the corresponding UTF-16 code units.
-				comparison = next - incumbent.charAt(offset);
-			}
-			return true;
+		private static DecodedValue decodeOverlayString(ValueStoreRecordVisitor.Record record) {
+			int length = record.lexicalByteLength();
+			byte[] bytes = utf8Scratch(length);
+			record.copyLexical(0, bytes, 0, length);
+			return plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
 		}
 
-		private ExtremaOrder order(int length) {
-			int result = comparison == 0 ? Integer.compare(length, incumbent.length()) : comparison;
+		private ExtremaOrder compareAsciiByte(int next, int offset) {
+			// Equal preceding ASCII bytes each occupy one UTF-16 code unit. A difference here fixes the order
+			// even when the remaining bytes would decode to Unicode characters or replacements.
+			return offset == incumbent.length() ? ExtremaOrder.AFTER : order(next - incumbent.charAt(offset));
+		}
+
+		private static ExtremaOrder order(int result) {
 			return result < 0 ? ExtremaOrder.BEFORE : result > 0 ? ExtremaOrder.AFTER : ExtremaOrder.EQUAL;
 		}
 

@@ -9,11 +9,11 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] M1 Lower specialized scalar instructions once
 - [x] M2 Emit Java for specialized instructions
 - [x] M3 Bypass redundant scratch row operations
-- [ ] M4 Fuse numeric arithmetic and reductions
+- [in_progress] M4 Fuse numeric arithmetic and reductions
 - [ ] M5 Propagate multiplicity through correlated joins
 - [ ] M6 Reuse repeated path start traversals
 - [x] M7 Generalize bounded dictionary work partitioning
-- [in_progress] M8 Stop comparing losing string candidates
+- [x] M8 Stop comparing losing string candidates
 - [x] M9 Share physical rejection before decoding
 - [ ] M10 Share termination and wildcard eligibility
 - [x] M11 Remove structurally useless kind proofs
@@ -60,3 +60,5 @@ Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.
 2026-12-14 01:52Z M2. Run 014959 check.txt. Four lowering checks passed, including generatedBoundGuardNeedsNoValueCallback with a throwing fallback. All five rows reached both generated and interpreted consumers. Separate weighted and wildcard checks failed and remain active work.
 
 2026-12-14 01:52Z M3. Run 014959 check.txt. LmdbNativeKernelLoweringTest#pureBindBypassesScratchRowAndRetainsDuplicates kept five rows including two repeated pairs. All 27 LmdbNativeKernelHooksIdentityTest and LmdbNativeKernelHooksMemoryTest cases passed. The internal reader contract now supplies the unchanged-input check for row and register views.
+
+2026-12-14 01:53Z M8. Run 014959 check.txt. All 16 LmdbNativeStringExtremaTest cases passed. Two long ASCII losers visited two chunks instead of ten on both stores. Overlay consumed two lexical bytes, no length walk or copy. One short incumbent survived a codec collision. The internal cross-package Record.lexicalByteAt accessor keeps the token stream cursor scoped to the visitor.

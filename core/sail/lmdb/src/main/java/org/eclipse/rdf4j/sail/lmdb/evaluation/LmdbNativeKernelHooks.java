@@ -76,6 +76,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final MaskedFilter[] residuals;
 	private final ValueComparator comparator;
 	private final HookMemory memory;
+	private long stringExtremaIncumbentId;
+	private int stringExtremaIncumbentPosition;
+	private long stringExtremaIncumbentBytes;
+	private LmdbNativeValueCodec.DecodedValue stringExtremaIncumbent;
 	private final AggKind[] numericKinds;
 	private final Literal[][] numericSums;
 	/** An unboxed coefficient when tagged {@code COMPACT_SUM}, otherwise the retained literal charge. */
@@ -736,9 +740,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			boolean storedStringComparison = requireExtremaDomain
 					&& codec.supportsStoredStringExtrema(authority, left, right, leftPositionMask);
 			if (storedStringComparison) {
-				rightDecoded = codec.decode(right, rightPositionMask);
+				rightDecoded = decodeStringExtremaIncumbent(right, rightPositionMask);
 				storedStringComparison = rightDecoded.plainStringLiteral();
 				if (storedStringComparison) {
+					if (left == right) {
+						return 0;
+					}
 					var outcome = codec.compareStoredStringCandidate(left, leftPositionMask, rightDecoded.label(),
 							min, cancellationPoll);
 					if (outcome instanceof LmdbNativeValueCodec.ExtremaOrder order) {
@@ -775,6 +782,25 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			throw EncounterOrderFallback.extremaOrderUnproved();
 		}
 		return comparator.compare(leftValue, rightValue);
+	}
+
+	/** Hold one short store-owned incumbent across shared codec cache collisions. */
+	private LmdbNativeValueCodec.DecodedValue decodeStringExtremaIncumbent(long id, int position) {
+		if (stringExtremaIncumbent != null && stringExtremaIncumbentId == id && stringExtremaIncumbentPosition == position) {
+			return stringExtremaIncumbent;
+		}
+		var decoded = codec.decode(id, position);
+		if (decoded.plainStringLiteral() && decoded.label().length() <= LmdbNativeStringMatcher.CHUNK_BYTES / Character.BYTES) {
+			long bytes = arrayBytes(decoded.label().length(), Character.BYTES) + 64L;
+			long increase = Math.max(0L, bytes - stringExtremaIncumbentBytes);
+			if (memory.tryReserve(increase)) {
+				stringExtremaIncumbentBytes += increase;
+				stringExtremaIncumbentId = id;
+				stringExtremaIncumbentPosition = position;
+				stringExtremaIncumbent = decoded;
+			}
+		}
+		return decoded;
 	}
 
 	private static boolean canReuseComparedLiteral(long id, LmdbNativeValueCodec.DecodedValue value) {
@@ -1357,6 +1383,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	/** Releases state owned by this hook set without closing the query-plan filter instances. */
 	void closeState() {
+		stringExtremaIncumbent = null;
 		Throwable failure = null;
 		try {
 			scratch.closeDecodedInputs();

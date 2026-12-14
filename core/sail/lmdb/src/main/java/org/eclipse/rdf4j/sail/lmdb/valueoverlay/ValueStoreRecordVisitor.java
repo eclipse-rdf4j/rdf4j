@@ -15,6 +15,7 @@ import java.lang.foreign.MemorySegment;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * Scoped, lexical-preserving typed access. A visitor never receives a native pointer or mutable decoder buffer. Only
@@ -201,6 +202,20 @@ public final class ValueStoreRecordVisitor {
 			RecordByteAccess source = checked();
 			Objects.checkFromIndexSize(from, count, source.length() - lexical);
 			source.copy(lexical + from, target, offset, count);
+		}
+
+		/** Reads one unsigned lexical byte, or -1 at the end, without determining the length of a token record. */
+		@InternalUseOnly
+		public int lexicalByteAt(int index) {
+			RecordByteAccess source = checked();
+			if (index < 0) {
+				throw new IndexOutOfBoundsException(index);
+			}
+			try {
+				return source.byteAt(Math.addExact(lexical, index));
+			} catch (IndexOutOfBoundsException end) {
+				return -1;
+			}
 		}
 
 		/** Stops at the first unequal byte. Does not ask a token source to decode/count the rest of its label. */
