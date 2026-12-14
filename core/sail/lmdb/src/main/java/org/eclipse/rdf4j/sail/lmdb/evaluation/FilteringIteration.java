@@ -2559,16 +2559,17 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		LmdbNativeStrategyProposal<NativeUnorderedInput> proposal = inputProposal(opener, tag,
 				plan.estimateWork(row, boundMask), rows)
 						.withPlanningWork(LmdbNativeWork.planning(plan, row, boundMask));
-		LmdbNativeCostVector producer = LmdbNativePlanExecutionProfile.profile(plan, row, boundMask, mode);
+		var phases = LmdbNativePlanExecutionProfile.phases(plan, row, boundMask, mode, rowFeature);
+		LmdbNativeCostVector producer = phases.streaming();
 		LmdbNativeCostVector materialization = LmdbNativeCostVectors.boundedRows(
 				LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows,
 				LmdbNativeCostVectors.rowBounds(plan, row, boundMask));
 		// The plain direct pattern fills a complete selected batch before exposing its first output.
 		// Consumer BindingSets still follow requested demand, independently of that producer buffer.
 		LmdbNativeCostQuote quote = producerBatchSize > 1 && rows > 0D && Double.isFinite(rows)
-				? new LmdbNativeCostQuote(LmdbNativeCostVector.zero(), materialization, rows, false, false,
+				? new LmdbNativeCostQuote(phases.startup(), materialization, rows, false, false,
 						new LmdbNativeCostQuote.ChunkedWork(producer, rows, producerBatchSize))
-				: LmdbNativeCostQuote.streaming(producer.plus(materialization), rows);
+				: new LmdbNativeCostQuote(phases.startup(), producer.plus(materialization), rows, false, false);
 		return proposal.withCostQuote(quote);
 	}
 
@@ -2601,16 +2602,17 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 		// a kernel lowers EXISTS and MINUS bodies to witnesses and OPTIONAL to correlated probes; a pipeline runs
 		// the batch cursors; the interpreted tier walks the same IR as the compiled one
-		LmdbNativeCostVector streaming = pipelines
-				? LmdbNativePlanExecutionProfile.profile(arg, row, boundMask,
-						LmdbNativePlanExecutionProfile.Mode.BATCH)
-				: LmdbNativePlanExecutionProfile.kernelVector(arg, row, boundMask, rowFeature);
+		var phases = LmdbNativePlanExecutionProfile.phases(arg, row, boundMask,
+				pipelines ? LmdbNativePlanExecutionProfile.Mode.BATCH : LmdbNativePlanExecutionProfile.Mode.KERNEL,
+				rowFeature);
+		LmdbNativeCostVector streaming = phases.streaming();
 		if (tag.contains("Distinct")) {
 			streaming = streaming
 					.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.DISTINCT_UPDATE, rows,
 							LmdbNativeCostVectors.rowBounds(arg, row, boundMask)));
 		}
-		LmdbNativeCostVector startup = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D);
+		LmdbNativeCostVector startup = phases.startup()
+				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D));
 		var bounds = LmdbNativeCostVectors.rowBounds(arg, row, boundMask);
 		int columns = Long.bitCount(arg.producedMask());
 		int workers = 1;

@@ -82,6 +82,139 @@ final class LmdbNativePlanExecutionProfile {
 		return mode == Mode.SEQUENTIAL ? scaleInterpreted(priced, GENERIC_ROW_PREMIUM) : priced;
 	}
 
+	record Phases(LmdbNativeCostVector startup, LmdbNativeCostVector streaming) {
+	}
+
+	/** Separate work that must finish before the first result from work that can earn LIMIT credit. */
+	static Phases phases(SlotPlan plan, RowState row, long mask, Mode mode, Feature kernelRowFeature) {
+		var profile = new LmdbNativePlanExecutionProfile(row, mode, Execution.ALL, mode == Mode.SEQUENTIAL);
+		LmdbNativeCostVector total = profile.price(plan, mask, mask);
+		LmdbNativeCostVector required = profile.beforeFirstOutput(plan, mask, mask, false);
+		if (mode == Mode.SEQUENTIAL) {
+			total = scaleInterpreted(total, GENERIC_ROW_PREMIUM);
+			required = scaleInterpreted(required, GENERIC_ROW_PREMIUM);
+		} else if (mode == Mode.KERNEL) {
+			total = kernelRowFeature(total, kernelRowFeature);
+			required = kernelRowFeature(required, kernelRowFeature);
+		}
+		if (required.isZero()) {
+			return new Phases(required, total);
+		}
+		var startup = LmdbNativeCostVector.builder();
+		var streaming = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			double expected = Math.min(total.expected(feature), required.expected(feature));
+			double low = Math.min(expected, Math.min(total.low(feature), required.low(feature)));
+			double high = Math.max(expected, Math.min(total.high(feature), required.high(feature)));
+			startup.add(feature, low, expected, high);
+			double remaining = Math.max(0D, total.expected(feature) - expected);
+			// These intervals share uncertain counts. Subtract opposite bounds, not matching axes, so moving
+			// an expected first build into startup never manufactures a tighter residual-work guarantee.
+			streaming.add(feature, Math.min(remaining, Math.max(0D, total.low(feature) - high)), remaining,
+					Math.max(remaining, total.high(feature) - low));
+		}
+		return new Phases(startup.build(), streaming.build());
+	}
+
+	private LmdbNativeCostVector beforeFirstOutput(SlotPlan plan, long mask, long assuredMask, boolean openOnly) {
+		if (plan instanceof GeneralPathPlan) {
+			// GeneralPathEvaluation materializes its complete reachable-pair relation inside open().
+			return price(plan, mask, assuredMask);
+		}
+		if (plan instanceof FilterPlan filter) {
+			return beforeFirstOutput(filter.arg, mask, assuredMask, openOnly);
+		}
+		if (plan instanceof ExtensionPlan extension) {
+			return beforeFirstOutput(extension.arg, mask, assuredMask, openOnly);
+		}
+		if (plan instanceof RowDistinctPlan distinct) {
+			return beforeFirstOutput(distinct.arg, mask, assuredMask, openOnly);
+		}
+		if (plan instanceof NativeAliasJoinPlan alias) {
+			return beforeFirstOutput(alias.select(row, mask), mask, assuredMask, openOnly);
+		}
+		if (plan instanceof NativeAliasJoinMemoPlan memo) {
+			// The memo captures its first probe lazily. An optional later cache sweep is not mandatory startup.
+			return beforeFirstOutput(memo.original, mask, assuredMask, openOnly);
+		}
+		if (plan instanceof MinusPlan minus) {
+			LmdbNativeCostVector left = beforeFirstOutput(minus.left, mask, assuredMask, openOnly);
+			if (openOnly || minus.sharedMask != 0L) {
+				return left;
+			}
+			return left.plus(LmdbNativeCostVectors.expectationOnly(LmdbNativeCostVectors.firstOpen(
+					price(minus.right, mask, assuredMask), rows(minus.left, mask),
+					LmdbNativeCostVectors.rowBounds(minus.left, row, mask))));
+		}
+		if (plan instanceof LeftJoinPlan optional) {
+			LmdbNativeCostVector left = beforeFirstOutput(optional.left, mask, assuredMask, openOnly);
+			if (optional.lexicalSharedSlots != null && optional.lexicalProblemSlots == null) {
+				// The independent relation is drained before even opening the left cursor, including an empty left.
+				LmdbNativeCostVector right = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL,
+						Execution.ALL, cursorPremium).price(optional.right, mask, assuredMask);
+				return left.plus(LmdbNativeCostVectors.expectationOnly(right));
+			}
+			return openOnly ? left
+					: left.plus(firstChildStartup(optional.left, optional.right, mask,
+							mask | optional.left.producedMask(), assuredMask));
+		}
+		if (plan instanceof JoinPlan join) {
+			LmdbNativeCostVector left = beforeFirstOutput(join.left, mask, assuredMask, openOnly);
+			return openOnly ? left
+					: left.plus(firstChildStartup(join.left, join.right, mask,
+							mask | join.left.producedMask(), assuredMask));
+		}
+		if (plan instanceof LateralPlan lateral) {
+			LmdbNativeCostVector left = beforeFirstOutput(lateral.left, mask, assuredMask, openOnly);
+			return openOnly ? left
+					: left.plus(firstChildStartup(lateral.left, lateral.right, mask,
+							lateral.rightBoundMask(mask), assuredMask));
+		}
+		if (plan instanceof MultiJoinPlan join) {
+			MultiJoinPlan.OrderedPlan ordered = join.derivedPlan(mask);
+			LmdbNativeCostVector startup = LmdbNativeCostVector.zero();
+			double prefix = 1D;
+			LmdbNativeWork.RowBounds bounds = LmdbNativeWork.RowBounds.ONE;
+			for (int i = 0; i < ordered.order.length; i++) {
+				SlotPlan child = ordered.order[i];
+				startup = startup.plus(LmdbNativeCostVectors.firstOpen(
+						beforeFirstOutput(child, mask, assuredMask, openOnly), prefix, bounds));
+				if (openOnly) {
+					break;
+				}
+				bounds = LmdbNativeCostVectors.productBounds(bounds, LmdbNativeCostVectors.rowBounds(child, row, mask));
+				prefix = multiply(prefix, rows(child, mask));
+				assuredMask = assuredAfter(child, mask, assuredMask);
+				mask |= child.producedMask();
+				for (int depth : ordered.filterDepth) {
+					if (depth == i) {
+						bounds = new LmdbNativeWork.RowBounds(0D, bounds.high());
+						break;
+					}
+				}
+			}
+			return startup;
+		}
+		if (plan instanceof UnionPlan union) {
+			if (!openOnly && rows(union.left, mask) == 0D) {
+				// To reach the second arm the cursor must exhaust the first, even when its filters reject every row.
+				return price(union.left, mask, assuredMask)
+						.plus(beforeFirstOutput(union.right, mask, assuredMask, false));
+			}
+			LmdbNativeCostVector left = beforeFirstOutput(union.left, mask, assuredMask, openOnly);
+			// UnionBatchCursor opens both operands together; the row cursor opens the right only after exhaustion.
+			return mode == Mode.BATCH ? left.plus(beforeFirstOutput(union.right, mask, assuredMask, true)) : left;
+		}
+		return LmdbNativeCostVector.zero();
+	}
+
+	private LmdbNativeCostVector firstChildStartup(SlotPlan left, SlotPlan right, long mask, long rightMask,
+			long assuredMask) {
+		return LmdbNativeCostVectors.firstOpen(beforeFirstOutput(right, rightMask,
+				assuredAfter(left, mask, assuredMask) & rightMask, false), rows(left, mask),
+				LmdbNativeCostVectors.rowBounds(left, row, mask));
+	}
+
 	/** Scales cursor dispatch independently from scalar callbacks shared by the cursor and kernel tiers. */
 	private static LmdbNativeCostVector scaleInterpreted(LmdbNativeCostVector vector, double interpretedScale) {
 		if (vector.high(Feature.INTERPRETED_ROW) <= 0D) {
