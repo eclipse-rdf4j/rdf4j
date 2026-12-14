@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 
 /**
@@ -2625,7 +2626,8 @@ public interface NativeLmdbQuerySource {
 		 * Opens a key-and-run cursor. The fallback is intentionally only one object per enumeration, not per key;
 		 * native implementations override it to preserve their physical row coordinates and avoid every
 		 * {@code keyAt -> find} round trip. It still emits every logical key when a fallback lookup returns no run,
-		 * exposing a zero-sized run so key-only consumers retain complete domain semantics.
+		 * exposing a zero-sized run for a known miss. An uncovered run allows key-only traversal but cannot supply
+		 * a multiplicity.
 		 */
 		default KeyRunCursor openKeyRunCursor() {
 			if (!supportsKeyEnumeration()) {
@@ -2662,6 +2664,7 @@ public interface NativeLmdbQuerySource {
 
 				@Override
 				public long runSize() {
+					KernelRuntime.requireCovered(handle);
 					return size;
 				}
 

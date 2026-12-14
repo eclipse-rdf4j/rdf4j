@@ -365,7 +365,7 @@ public final class KernelExpansionCursors {
 				positions[i] = 0;
 				if (keys[i] == -1L)
 					return;
-				handles[i] = views[i].find(keys[i]);
+				handles[i] = KernelRuntime.requireCovered(views[i].find(keys[i]));
 				if (handles[i] <= 0L)
 					return;
 				sizes[i] = views[i].size(handles[i]);

@@ -1704,7 +1704,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				void reset() {
 					position = 0;
 					long key = read(probe.key);
-					end = key == -1L ? 0 : cursor.bind(key);
+					end = key == -1L ? 0 : KernelRuntime.requireCovered(cursor.bind(key));
 				}
 
 				@Override
@@ -1760,7 +1760,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				void reset() {
 					position = 0;
 					long key = read(probe.key);
-					end = key == -1L ? 0 : cursor.bind(key);
+					end = key == -1L ? 0 : KernelRuntime.requireCovered(cursor.bind(key));
 				}
 
 				@Override
@@ -2221,7 +2221,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 								"dynamic adjacency refused a runtime predicate after kernel bind");
 					}
 				} else {
-					run = context.adjacencies[close.adjacency].find(key);
+					run = KernelRuntime.requireCovered(context.adjacencies[close.adjacency].find(key));
 				}
 				if (run <= 0L) {
 					return;
@@ -2628,7 +2628,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						return true;
 					}
 					if (lane < batchCount) {
-						run = handles[lane++];
+						run = KernelRuntime.requireCovered(handles[lane++]);
 						if (run <= 0L) {
 							continue;
 						}
@@ -2706,7 +2706,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						return true;
 					}
 					if (lane < batchCount) {
-						run = handles[lane++];
+						run = KernelRuntime.requireCovered(handles[lane++]);
 						if (run <= 0L) {
 							continue;
 						}
@@ -3278,7 +3278,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					throw new IllegalStateException("dynamic adjacency refused a runtime predicate after kernel bind");
 				}
 			} else {
-				handle = ((NativeLmdbQuerySource.NativeAdjacency) view).find(key);
+				handle = KernelRuntime.requireCovered(((NativeLmdbQuerySource.NativeAdjacency) view).find(key));
 			}
 			if (handle > 0L) {
 				end = view.size(handle);
@@ -4283,7 +4283,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					sipBatchRejects[site] += count - found;
 				}
 				for (int index = 0; index < count; index++) {
-					long rh = handles[index];
+					long rh = KernelRuntime.requireCovered(handles[index]);
 					if (rh <= 0L) {
 						continue;
 					}
@@ -4343,7 +4343,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						sipBatchRejects[site] += count - found;
 					}
 					for (int index = 0; index < count; index++) {
-						long rh = handles[index];
+						long rh = KernelRuntime.requireCovered(handles[index]);
 						if (rh <= 0L) {
 							continue;
 						}

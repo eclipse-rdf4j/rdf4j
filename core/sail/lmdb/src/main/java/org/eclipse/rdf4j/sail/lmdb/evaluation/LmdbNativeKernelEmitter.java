@@ -133,7 +133,18 @@ final class LmdbNativeKernelEmitter {
 				        for (long from = matrix.sourceFromOrdinal; from < to; from += TYPE_ROOT_MORSEL) {
 				            long windowTo = Math.min(to, from + TYPE_ROOT_MORSEL);
 				            NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor typeRoots = matrix.sourceTypes.openKeyRunCursor(from, windowTo);
-				            try { readTypeWindow(typeRoots); } finally { if (typeRoots != null) typeRoots.close(); }
+				            Throwable typeFailure = null;
+				            try {
+				                readTypeWindow(typeRoots);
+				            } catch (RuntimeException failure) {
+				                typeFailure = failure;
+				                throw failure;
+				            } catch (Error failure) {
+				                typeFailure = failure;
+				                throw failure;
+				            } finally {
+				                KernelRuntime.closeCursor(typeRoots, typeFailure);
+				            }
 				            if (subjectCount == 0) continue;
 				            long firstSubject = subjects[0];
 				            boolean hasUpperBound = windowTo < sourceCount;
@@ -144,9 +155,18 @@ final class LmdbNativeKernelEmitter {
 				                long edgeFrom = edge.lowerBoundKeyOrdinal(firstSubject);
 				                long edgeTo = hasUpperBound ? edge.lowerBoundKeyOrdinal(upperSubject) : edge.keyCount();
 				                NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor roots = edge.openKeyRunCursor(edgeFrom, edgeTo);
+				                Throwable edgeFailure = null;
 				                try {
 				                    if (LINKAGE) scanLinkage(roots); else scanUsage(roots, matrix.predicateIds[predicateIndex]);
-				                } finally { if (roots != null) roots.close(); }
+				                } catch (RuntimeException failure) {
+				                    edgeFailure = failure;
+				                    throw failure;
+				                } catch (Error failure) {
+				                    edgeFailure = failure;
+				                    throw failure;
+				                } finally {
+				                    KernelRuntime.closeCursor(roots, edgeFailure);
+				                }
 				            }
 				        }
 				        if (LINKAGE && matrix.targetTypeLabels == null) flushTargetBatch();
@@ -995,11 +1015,11 @@ final class LmdbNativeKernelEmitter {
 					body.append(indent)
 							.append("long end")
 							.append(suffix)
-							.append(" = ")
+							.append(" = KernelRuntime.requireCovered(")
 							.append(cursor)
 							.append(".bind(")
 							.append(key)
-							.append(");\n")
+							.append("));\n")
 							.append(indent)
 							.append("if (end")
 							.append(suffix)
@@ -4544,9 +4564,9 @@ final class LmdbNativeKernelEmitter {
 						.append(dynamic ? " && pred != -1L" : "")
 						.append(") {\n");
 				body.append(indent)
-						.append("    long rh = ")
+						.append(dynamic ? "    long rh = " : "    long rh = KernelRuntime.requireCovered(")
 						.append(a)
-						.append(dynamic ? ".runFor(key, pred);\n" : ".find(key);\n");
+						.append(dynamic ? ".runFor(key, pred);\n" : ".find(key));\n");
 				if (dynamic) {
 					body.append(indent).append("    if (rh == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
 					body.append(indent)
@@ -4765,9 +4785,9 @@ final class LmdbNativeKernelEmitter {
 						.append(dynamic ? " && pred != -1L" : "")
 						.append(") {\n");
 				body.append(indent)
-						.append("    long rh = ")
+						.append(dynamic ? "    long rh = " : "    long rh = KernelRuntime.requireCovered(")
 						.append(a)
-						.append(dynamic ? ".runFor(key, pred);\n" : ".find(key);\n");
+						.append(dynamic ? ".runFor(key, pred);\n" : ".find(key));\n");
 				if (dynamic) {
 					body.append(indent).append("    if (rh == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
 					body.append(indent)
@@ -5752,11 +5772,11 @@ final class LmdbNativeKernelEmitter {
 					.append(laneState)
 					.append("++) {\n")
 					.append(indent)
-					.append("            long rh = sipH")
+					.append("            long rh = KernelRuntime.requireCovered(sipH")
 					.append(site)
 					.append("[(int) ")
 					.append(laneState)
-					.append("];\n")
+					.append("]);\n")
 					.append(indent)
 					.append("            if (rh > 0L) {\n")
 					.append(indent)
@@ -6021,11 +6041,11 @@ final class LmdbNativeKernelEmitter {
 					.append(indent)
 					.append("        } else {\n")
 					.append(indent)
-					.append("            long rh = sipH")
+					.append("            long rh = KernelRuntime.requireCovered(sipH")
 					.append(site)
 					.append("[(int) ")
 					.append(laneState)
-					.append("];\n")
+					.append("]);\n")
 					.append(indent)
 					.append("            if (rh > 0L) {\n")
 					.append(indent)
@@ -6818,9 +6838,9 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent)
 						.append("    ")
 						.append(b)
-						.append(" = key != -1L ? ")
+						.append(" = key != -1L ? KernelRuntime.requireCovered(")
 						.append(cursor)
-						.append(".bind(key) : 0L;\n");
+						.append(".bind(key)) : 0L;\n");
 				body.append(indent).append("    ").append(c).append(" = 0;\n");
 				body.append(indent).append("    ").append(matched).append(" = false;\n");
 				body.append(indent).append("}\n");
@@ -7165,7 +7185,12 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent).append("if (key != -1L) {\n");
 				body.append(indent).append("    if (").append(a).append(" < 0) {\n");
 				body.append(indent).append("        ").append(a).append(" = 0;\n");
-				body.append(indent).append("        ").append(b).append(" = ").append(cursor).append(".bind(key);\n");
+				body.append(indent)
+						.append("        ")
+						.append(b)
+						.append(" = KernelRuntime.requireCovered(")
+						.append(cursor)
+						.append(".bind(key));\n");
 				body.append(indent).append("    }\n");
 				body.append(indent)
 						.append("    for (; ")
@@ -7214,9 +7239,9 @@ final class LmdbNativeKernelEmitter {
 						.append(close.dynamic ? " && pred != -1L" : "")
 						.append(") {\n");
 				body.append(indent)
-						.append("    long rh = ")
+						.append(close.dynamic ? "    long rh = " : "    long rh = KernelRuntime.requireCovered(")
 						.append(view)
-						.append(close.dynamic ? ".runFor(key, pred);\n" : ".find(key);\n");
+						.append(close.dynamic ? ".runFor(key, pred);\n" : ".find(key));\n");
 				if (close.dynamic) {
 					body.append(indent).append("    if (rh == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
 					body.append(indent)
@@ -8039,9 +8064,9 @@ final class LmdbNativeKernelEmitter {
 			body.append(indent)
 					.append("        for (int sipIndex = 0; sipIndex < sipCount; sipIndex++) {\n")
 					.append(indent)
-					.append("            long rh = sipH")
+					.append("            long rh = KernelRuntime.requireCovered(sipH")
 					.append(site)
-					.append("[sipIndex];\n")
+					.append("[sipIndex]);\n")
 					.append(indent)
 					.append("            if (rh > 0L) {\n")
 					.append(indent)
@@ -8174,9 +8199,9 @@ final class LmdbNativeKernelEmitter {
 			body.append(indent)
 					.append("            for (int sipIndex = 0; sipIndex < sipCount; sipIndex++) {\n")
 					.append(indent)
-					.append("                long rh = sipH")
+					.append("                long rh = KernelRuntime.requireCovered(sipH")
 					.append(site)
-					.append("[sipIndex];\n")
+					.append("[sipIndex]);\n")
 					.append(indent)
 					.append("                if (rh > 0L) {\n")
 					.append(indent)
