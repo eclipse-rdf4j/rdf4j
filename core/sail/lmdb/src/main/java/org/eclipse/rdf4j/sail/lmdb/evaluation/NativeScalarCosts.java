@@ -351,7 +351,8 @@ final class NativeScalarCosts {
 		if (plan instanceof MinusPlan minus) {
 			if (minus.sharedMask == 0L) {
 				return additionalForPlan(minus.left, row, mask, execution)
-						.plus(LmdbNativeCostVectors.firstOpen(additionalForPlan(minus.right, row, mask, execution),
+						.plus(LmdbNativeCostVectors.firstOpen(additionalForPlan(minus.right, row,
+								MinusPlan.independentBoundMask(row, mask), execution),
 								LmdbNativeCostVectors.rows(minus.left, row, mask),
 								LmdbNativeCostVectors.rowBounds(minus.left, row, mask)));
 			}

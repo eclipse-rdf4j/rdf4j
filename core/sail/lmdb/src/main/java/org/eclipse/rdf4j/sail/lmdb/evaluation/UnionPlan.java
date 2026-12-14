@@ -660,6 +660,11 @@ final class MinusPlan implements SlotPlan {
 		this.sharedMask = sharedMask;
 	}
 
+	/** An independent MINUS operand retains semantic scope inputs, never bindings from a physical join prefix. */
+	static long independentBoundMask(RowState row, long boundMask) {
+		return row == null ? 0L : boundMask & row.lexicalInputMask;
+	}
+
 	@Override
 	public RowCursor open(RowState row) throws IOException {
 		if (right instanceof PatternPlan pattern) {
@@ -897,7 +902,7 @@ final class MinusCursor implements FactorizedRowCursor {
 		// accumulated by this operand's surrounding joins or by its left child are only physical probe state and must
 		// not correlate the right operand. Save and clear all of them, then restore the active left row after the
 		// probe.
-		long clearMask = row.boundMask() & ~row.lexicalInputMask;
+		long clearMask = row.boundMask() & ~MinusPlan.independentBoundMask(row, row.boundMask());
 		for (int i = 0; i < sharedSlots.length; i++) {
 			int slot = sharedSlots[i];
 			leftSharedValues[i] = row.slots[slot];

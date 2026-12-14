@@ -350,7 +350,7 @@ record LmdbNativeWork(double low, double high) {
 			}
 			if (minus.sharedMask == 0L) {
 				// A disjoint RHS is drained once after the first left row, then its verdict is reused.
-				ExpectedEstimate right = expectedEstimate(minus.right, row, boundMask);
+				ExpectedEstimate right = expectedEstimate(minus.right, row, MinusPlan.independentBoundMask(row, boundMask));
 				return new ExpectedEstimate(left.rows(), addExpected(left.work(), right.work()));
 			}
 			ExpectedEstimate right = expectedEstimate(minus.right, row, boundMask | minus.left.producedMask());
@@ -659,7 +659,8 @@ record LmdbNativeWork(double low, double high) {
 				if (Double.isNaN(leftRows)) {
 					return left.known() ? atLeast(left.low()) : UNKNOWN;
 				}
-				return left.plus(planning(minus.right, row, boundMask).times(Math.min(1D, leftRows)));
+				return left.plus(planning(minus.right, row, MinusPlan.independentBoundMask(row, boundMask))
+						.times(Math.min(1D, leftRows)));
 			}
 			return planningProbeChain(minus.left, minus.right, row, boundMask);
 		}

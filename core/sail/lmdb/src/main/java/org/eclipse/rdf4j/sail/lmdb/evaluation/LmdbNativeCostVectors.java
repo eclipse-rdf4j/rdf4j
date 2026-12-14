@@ -579,7 +579,8 @@ final class LmdbNativeCostVectors {
 		if (plan instanceof MinusPlan minus) {
 			if (minus.sharedMask == 0L) {
 				LmdbNativeCostVector left = plan(minus.left, row, boundMask, rowFeature);
-				LmdbNativeCostVector right = plan(minus.right, row, boundMask, rowFeature);
+				LmdbNativeCostVector right = plan(minus.right, row, MinusPlan.independentBoundMask(row, boundMask),
+						rowFeature);
 				return left.plus(expectationOnly(firstOpen(right, rows(minus.left, row, boundMask),
 						rowBounds(minus.left, row, boundMask))));
 			}

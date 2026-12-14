@@ -179,8 +179,9 @@ final class LmdbNativePlanExecutionProfile {
 			if (openOnly || minus.sharedMask != 0L) {
 				return left;
 			}
+			long rightMask = MinusPlan.independentBoundMask(row, mask);
 			return left.plus(LmdbNativeCostVectors.expectationOnly(LmdbNativeCostVectors.firstOpen(
-					price(minus.right, mask, assuredMask), rows(minus.left, mask),
+					price(minus.right, rightMask, assuredMask & rightMask), rows(minus.left, mask),
 					LmdbNativeCostVectors.rowBounds(minus.left, row, mask))));
 		}
 		if (plan instanceof LeftJoinPlan optional) {
@@ -1221,7 +1222,8 @@ final class LmdbNativePlanExecutionProfile {
 				: LmdbNativeCostVector.zero();
 		if (minus.sharedMask == 0L) {
 			// Nothing to correlate on: the first left row drains the right side once.
-			return LmdbNativeCostVectors.firstOpen(price(right, mask, assuredMask), leftRows,
+			long rightMask = MinusPlan.independentBoundMask(row, mask);
+			return LmdbNativeCostVectors.firstOpen(price(right, rightMask, assuredMask & rightMask), leftRows,
 					LmdbNativeCostVectors.rowBounds(minus.left, row, mask)).plus(conversion);
 		}
 		if (mode == Mode.KERNEL) {
