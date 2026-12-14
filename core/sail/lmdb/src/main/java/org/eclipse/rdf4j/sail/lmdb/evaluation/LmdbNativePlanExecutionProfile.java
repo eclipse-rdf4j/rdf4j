@@ -77,8 +77,12 @@ final class LmdbNativePlanExecutionProfile {
 	static final double GENERIC_ROW_PREMIUM = 1.65D;
 
 	static LmdbNativeCostVector profile(SlotPlan plan, RowState row, long boundMask, Mode mode) {
+		return profile(plan, row, boundMask, boundMask, mode);
+	}
+
+	static LmdbNativeCostVector profile(SlotPlan plan, RowState row, long boundMask, long assuredMask, Mode mode) {
 		LmdbNativeCostVector priced = new LmdbNativePlanExecutionProfile(row, mode, Execution.ALL,
-				mode == Mode.SEQUENTIAL).price(plan, boundMask, boundMask);
+				mode == Mode.SEQUENTIAL).price(plan, boundMask, assuredMask);
 		return mode == Mode.SEQUENTIAL ? scaleInterpreted(priced, GENERIC_ROW_PREMIUM) : priced;
 	}
 
@@ -117,9 +121,9 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector beforeFirstOutput(SlotPlan plan, long mask, long assuredMask, boolean openOnly) {
-		if (plan instanceof GeneralPathPlan) {
-			// GeneralPathEvaluation materializes its complete reachable-pair relation inside open().
-			return price(plan, mask, assuredMask);
+		if (plan instanceof GeneralPathPlan path) {
+			// Traversal materializes the pairs in open(); their result adapter remains streaming.
+			return quotedChild(LmdbNativePathCosts.generalBody(path, row, mask, assuredMask));
 		}
 		if (plan instanceof FilterPlan filter) {
 			return beforeFirstOutput(filter.arg, mask, assuredMask, openOnly);
@@ -419,6 +423,14 @@ final class LmdbNativePlanExecutionProfile {
 		}
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.physicalInput() != null) {
 			return quotedChild(lexical.physicalInput().replayed().operations());
+		}
+		if (plan instanceof GeneralPathPlan path) {
+			return quotedChild(LmdbNativePathCosts.generalBody(path, row, mask, assuredMask))
+					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, path, row, mask));
+		}
+		if (plan instanceof ZeroLengthPathPlan path) {
+			return quotedChild(LmdbNativePathCosts.zeroLengthBody(path, row, mask))
+					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, path, row, mask));
 		}
 		if (isIsland(plan)) {
 			return island(plan, mask);

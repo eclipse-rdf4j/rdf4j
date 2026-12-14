@@ -29,14 +29,20 @@ class LmdbNativeBlockingInputCostTest {
 
 	@Test
 	void generalPathMaterializationCompletesBeforeItsFirstOutput() throws Exception {
-		RowState row = LmdbNativeCostVectorsTest.row(100_000L);
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		when(source.estimate(anyLong(), anyLong(), anyLong(), anyLong())).thenReturn(1_000D);
+		RowState row = LmdbNativeFactorizedQuoteTest.row(source);
 		try {
-			GeneralPathPlan plan = mock(GeneralPathPlan.class);
-			when(plan.estimateRows(same(row), anyLong())).thenReturn(1_000D);
-			when(plan.estimateWork(same(row), anyLong())).thenReturn(LmdbNativeWork.exact(10_000D));
+			SlotPlan step = mock(SlotPlan.class);
+			when(step.estimateRows(same(row), anyLong())).thenReturn(1D);
+			when(step.estimateWork(same(row), anyLong())).thenReturn(LmdbNativeWork.exact(10D));
+			GeneralPathPlan plan = new GeneralPathPlan(step, 0, 1, -1, 11L,
+					2, LmdbNativeAggregateCompiler.UNKNOWN, 1L, null);
 			LmdbNativeCostQuote quote = quote(plan, row);
-			assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(10_000D);
-			assertThat(quote.forSlice(1D).expected(Feature.SCANNED_ROW)).isEqualTo(10_000D);
+			assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(10_010D);
+			assertThat(quote.forSlice(1D).expected(Feature.SCANNED_ROW)).isEqualTo(10_010D);
+			assertThat(quote.forSlice(1D).expected(Feature.INTERPRETED_ROW))
+					.isCloseTo(LmdbNativePlanExecutionProfile.GENERIC_ROW_PREMIUM, within(1e-12));
 		} finally {
 			row.memoryScope.close();
 		}

@@ -192,7 +192,8 @@ final class GeneralPathPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		return LmdbNativeWork.exact(estimateRows(row, boundMask));
+		// Emitting one endpoint pair can require a complete traversal of an arbitrary step plan.
+		return LmdbNativeWork.UNKNOWN;
 	}
 
 	@Override

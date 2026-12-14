@@ -452,6 +452,14 @@ final class LmdbNativeCostVectors {
 	 * {@code rowFeature}. Probes of a right side are repeated once per left row.
 	 */
 	static LmdbNativeCostVector plan(SlotPlan plan, RowState row, long boundMask, Feature rowFeature) {
+		if (plan instanceof GeneralPathPlan path) {
+			return LmdbNativePathCosts.generalBody(path, row, boundMask)
+					.plus(perInputRow(rowFeature, 1D, path, row, boundMask));
+		}
+		if (plan instanceof ZeroLengthPathPlan path) {
+			return LmdbNativePathCosts.zeroLengthBody(path, row, boundMask)
+					.plus(perInputRow(rowFeature, 1D, path, row, boundMask));
+		}
 		if (plan instanceof MergeOrderedJoinPlan merge) {
 			LmdbNativeCostQuote quote = LmdbNativeMergeJoin.orderedQuote(merge, row, boundMask);
 			return quote == null ? plan(merge.orderedFallback, row, boundMask, rowFeature)
