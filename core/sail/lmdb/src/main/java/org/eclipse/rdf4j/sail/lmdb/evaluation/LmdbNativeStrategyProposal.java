@@ -337,6 +337,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		return switch (family) {
 		case LmdbNativeAttemptMetrics.PATH_IR_KERNEL, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_PARALLEL, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX_PARALLEL,
@@ -352,6 +353,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD_INTERPRETED,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_INTERPRETED,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_PARALLEL_INTERPRETED ->
 			LmdbNativeCostVector.Feature.INTERPRETED_ROW;
 		case LmdbNativeAttemptMetrics.PATH_BATCH, LmdbNativeAttemptMetrics.PATH_WILDCARD_PREDICATE_BATCH,
