@@ -14,9 +14,11 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -25,6 +27,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -34,6 +37,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
@@ -44,6 +49,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
@@ -114,6 +121,53 @@ class LmdbNativeKernelTermKindProofTest {
 		verify(source, never()).contextAt(anyLong(), anyLong());
 		verify(source, never()).neighborAt(anyLong(), anyLong());
 		verify(hooks, never()).testFilter(0, IRI_BITS, -1L, -1L);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void rejectedFallbackKeysStillPollCancellationInBlockingAggregate(boolean generated) throws Exception {
+		var producer = new EnumerateAdjKeys(0, 0, 1);
+		Kernel ir = countAll(List.of(producer, isLiteral(Operand.col(0))));
+		assertNotNull(ir.producerSchedules.forNode(producer));
+
+		AtomicInteger reads = new AtomicInteger();
+		NativeAdjacency source = adjacency(IRI_BITS);
+		doReturn(25_000L).when(source).keyCount();
+		doReturn(1L).when(source).find(anyLong());
+		doAnswer(invocation -> {
+			reads.incrementAndGet();
+			return ValueIds.createId(ValueIds.T_URI, invocation.<Long>getArgument(0) + 1L);
+		}).when(source).keyAt(anyLong());
+		KernelHooks hooks = mock(KernelHooks.class, CALLS_REAL_METHODS);
+		KernelCancellation cancellation = KernelCancellation.forOrdinaryExecution(() -> reads.get() > 8, null, null);
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		JaninoKernel kernel = generated ? KernelCompilationTestSupport.compile(ir)
+				: LmdbNativeKernelInterpreter.forAggregate(ir);
+		try (var ledger = manager.openQuery(); AutoCloseable close = kernel::close) {
+			kernel.bind(new KernelContext(new NativeAdjacency[] { source }, new long[0], new long[0],
+					new long[0][], hooks).withMemoryLedger(ledger).withCancellation(cancellation));
+			try (var blocker = ledger.reserve(ledger.regularRemainingBytes() - 1L, null)) {
+				assertNotNull(blocker, "the projection must use ordinary traversal after admission is declined");
+				assertThrows(KernelCancelledException.class, () -> kernel.fill(new long[ir.stride()], 1));
+			}
+		}
+		assertTrue(reads.get() <= 1_024, () -> "advanced " + reads.get() + " rejected keys before cancellation");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void sameFilterNodeCanOccurTwiceInScheduledProducer(boolean generated) throws Exception {
+		var producer = new EnumerateAdjKeys(0, 0, 1);
+		FilterValue filter = isLiteral(Operand.col(0));
+		Kernel ir = countAll(List.of(producer, filter, filter));
+		assertNotNull(ir.producerSchedules.forNode(producer));
+
+		KernelHooks hooks = mock(KernelHooks.class, CALLS_REAL_METHODS);
+		NativeAdjacency source = adjacency(LITERAL_BITS);
+		KernelContext context = new KernelContext(new NativeAdjacency[] { source }, new long[0], new long[0],
+				new long[0][], hooks);
+		assertEquals(List.of("[1]"), KernelExpansionContractTest.execute(ir, context, generated, 1));
+		verify(hooks, never()).testFilter(0, LITERAL_BITS, -1L, -1L);
 	}
 
 	@ParameterizedTest
@@ -220,6 +274,12 @@ class LmdbNativeKernelTermKindProofTest {
 	private static FilterValue isLiteral(Operand value) {
 		return new FilterValue(0, new Operand[] { value }, true,
 				KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_LITERAL));
+	}
+
+	private static Kernel countAll(List<Node> nodes) {
+		return new Kernel(6, nodes,
+				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+						OutputMods.none()));
 	}
 
 	private static NativeAdjacency adjacency(long root) {
