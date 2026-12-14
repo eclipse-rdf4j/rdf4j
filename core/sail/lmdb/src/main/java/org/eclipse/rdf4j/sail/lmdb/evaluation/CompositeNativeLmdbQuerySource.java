@@ -773,7 +773,8 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	public OptionalLong exactDegree(long predicate, long key, boolean bySubject) {
 		NativeLmdbQuerySource active = onlyActiveSource();
 		if (active != null) {
-			return active.exactDegree(predicate, key, bySubject);
+			OptionalLong degree = active.exactDegree(predicate, key, bySubject);
+			return degree.isPresent() && degree.getAsLong() < 0L ? OptionalLong.empty() : degree;
 		}
 		if (activeSources.isEmpty()) {
 			return OptionalLong.empty();
@@ -785,7 +786,10 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 				return OptionalLong.empty();
 			}
 			long value = sourceDegree.getAsLong();
-			degree = Long.MAX_VALUE - degree < value ? Long.MAX_VALUE : degree + value;
+			if (value < 0L || Long.MAX_VALUE - degree < value) {
+				return OptionalLong.empty();
+			}
+			degree += value;
 		}
 		return OptionalLong.of(degree);
 	}
