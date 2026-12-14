@@ -16,7 +16,7 @@ After this change, an LMDB transaction that alternates removals and additions co
 
 - [x] (2026-12-14 11:53Z) Investigation recorded in `connection-mixed-txn-spike.txt` at the repository root (measurements and profile); see `Surprises & Discoveries`.
 - [x] (2026-12-14 11:53Z) Plan written.
-- [ ] Milestone 1: behaviour-preserving characterization tests for mixed transactions, green on the current code.
+- [x] (2026-12-14 13:20Z) Milestone 1: `LmdbMixedTransactionSemanticsTest` added (9 sequences x 5 isolation levels x 2 methods = 90 cases), green on the unchanged code; every predicted listener event list matched.
 - [ ] Milestone 2: failing test that counts flushes, then the hook in `AbstractSailConnection` and the sink-aware removal in `SailSourceConnection`, with LMDB opting in.
 - [ ] Milestone 3: measurements, LMDB module run, and the shared Sail test suites.
 - [ ] Milestone 4 (decision only): whether the memory and native stores should opt in too.
@@ -36,6 +36,12 @@ After this change, an LMDB transaction that alternates removals and additions co
       MODE=alternate TXN=1000  update: 162.20 us/update
       MODE=alternate TXN=100   update: 237.12 us/update
       MODE=alternate TXN=5000  update: 173.40 us/update
+
+- Observation: on the unchanged code all five isolation levels, including `NONE`, give the same visible state and the same listener events for every Milestone 1 sequence. Listener events are compared as multisets (order within one wildcard removal depends on the index used), and each removal of a statement added earlier in the transaction is reported exactly once.
+  Evidence: `python3 .codex/skills/mvnf/scripts/mvnf.py LmdbMixedTransactionSemanticsTest --module core/sail/lmdb` reported `tests=90, failures=0, errors=0, skipped=0`.
+
+- Observation: the untracked scratch file `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScratchRefCountFormatTest.java` does not compile against the current code and breaks every test run of the module. Move it out of the source tree for the duration of a run and put it back afterwards; never delete or commit it.
+  Evidence: `cannot find symbol ... NAMESPACE_EDGES_DATABASE` during `testCompile`.
 
 
 ## Decision Log
