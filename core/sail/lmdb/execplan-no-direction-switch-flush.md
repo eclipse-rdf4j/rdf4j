@@ -18,7 +18,8 @@ After this change, an LMDB transaction that alternates removals and additions co
 - [x] (2026-12-14 11:53Z) Plan written.
 - [x] (2026-12-14 13:14Z) Milestone 1: `LmdbMixedTransactionSemanticsTest` added (9 sequences x 5 isolation levels x 2 methods = 90 cases), green on the unchanged code; every predicted listener event list matched.
 - [x] (2026-12-14 13:30Z) Milestone 2: `LmdbDirectionSwitchFlushTest` failed before the change (199 flushes for 100 alternating updates) and passes after it; hook `flushesOnDirectionSwitch()` added to `AbstractSailConnection`, explicit-only second removal pass added to `SailSourceConnection.remove`, `LmdbStoreConnection` opts in above `NONE`; `LmdbMixedTransactionSemanticsTest` still 90/90.
-- [ ] Milestone 3: measurements, LMDB module run, and the shared Sail test suites.
+- [x] (2026-12-14 14:56Z) Milestone 3, measurement: alternating updates 90 to 95 µs against grouped 78 to 81 µs (12 to 18% apart, within the 20% target); a same-session A/B with the old behaviour gives 176 to 236 µs flushing against 96 to 103 µs not flushing. Numbers in `direction-switch-flush-measurements.txt` (untracked, repository root).
+- [x] (2026-12-14 15:10Z) Milestone 3, module runs: `core/sail/api` 152 tests, `core/sail/base` 1020 tests and `core/sail/memory` 1833 tests (3 skipped) all pass. `core/sail/lmdb` ran 15,253 tests with exactly the three known failures: `LmdbReflexivePathTest`, `ScratchFlatVocabLayoutTest` (untracked scratch test) and `LmdbOverlayDatatypeSummaryMemoryTest`, which passes when run alone (`Tests run: 1, Failures: 0`). Evidence in `direction-switch-flush-{lmdb,api,base,memory}-module-evidence.txt` (untracked, repository root).
 - [ ] Milestone 4 (decision only): whether the memory and native stores should opt in too.
 
 
@@ -42,6 +43,15 @@ After this change, an LMDB transaction that alternates removals and additions co
 
 - Observation: the untracked scratch file `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScratchRefCountFormatTest.java` does not compile against the current code and breaks every test run of the module. Move it out of the source tree for the duration of a run and put it back afterwards; never delete or commit it.
   Evidence: `cannot find symbol ... NAMESPACE_EDGES_DATABASE` during `testCompile`.
+
+- Observation: a measurement on a loaded machine is not comparable with one taken hours earlier. The first Milestone 3 run showed alternating updates at 152 to 168 µs and grouped at 121 to 127 µs, but inserts, which this change does not touch, were also 1.7 times slower than in the baseline (41 to 48 µs against 23 to 28 µs) and the load average climbed to 7. Compare arms only within one session, interleaved. To get a clean A/B, the harness can subclass `LmdbStore` and `LmdbStoreConnection` and override `flushesOnDirectionSwitch()`; `-Dscratch.flushOnSwitch=true` restores the old behaviour (the new removal pass is then inert) and `false` keeps the new one.
+  Evidence (same session, interleaved, alternating updates, µs per update):
+
+      flushOnSwitch=true (old behaviour):  176.01  235.57  229.53
+      flushOnSwitch=false (new behaviour):  97.39   95.79  103.16
+      unmodified store, alternating:        95.07   90.35
+      unmodified store, grouped:            80.60   78.38
+      subclass, flushOnSwitch=false:        89.15  111.89
 
 - Observation: the flush-count test needed no tuning; before the change a transaction of 100 alternating updates at `SNAPSHOT_READ` ended its write scope 199 times before commit.
   Evidence (`direction-switch-flush-pre-evidence.txt`, untracked, repository root):
@@ -170,7 +180,7 @@ Milestone 3, measurement (the harness is untracked; see `Context and Orientation
         | grep "SCRATCH"
     done
 
-Expected after the change: the `update:` lines of both modes within 20% of each other, around 60 to 70 µs per update on a quiet machine. Before the change, alternating was 151 to 162 µs.
+Expected after the change: the `update:` lines of both modes within 20% of each other, around 60 to 70 µs per update on a quiet machine. Before the change, alternating was 151 to 162 µs. Interleave the modes in one session; if the machine is busy, add `-Dscratch.flushOnSwitch=true` and `-Dscratch.flushOnSwitch=false` arms (supported by the untracked harness) for a direct A/B of old against new behaviour.
 
 Module runs:
 
