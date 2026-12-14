@@ -159,9 +159,9 @@ final class LmdbNativeAccessFacts {
 	}
 
 	/**
-	 * Complete-open work bounds from the pinned source, independently of the sampled planning interval. A concrete
-	 * hot key can contain the entire source even when the average prefix or adjacency run is small. An adjacency
-	 * view may also decline to bind, so a finite upper must cover the LMDB fallback as well as the preferred access.
+	 * Complete-open work bounds from the pinned source, independently of the sampled planning interval. A concrete hot
+	 * key can contain the entire source even when the average prefix or adjacency run is small. An adjacency view may
+	 * also decline to bind, so a finite upper must cover the LMDB fallback as well as the preferred access.
 	 */
 	LmdbNativeWork physicalWork(int physicalMask) {
 		Quote quote = quote(physicalMask);
@@ -237,8 +237,8 @@ final class LmdbNativeAccessFacts {
 		LmdbNativeWork lmdb = LmdbNativeWork.between(lmdbLow, Math.max(lmdbLow, lmdbHigh));
 		// Point estimates still choose and price the preferred access. Complete-open feature ceilings use the
 		// pinned source population instead: neither a sampled match count nor a mean fanout is an upper bound.
-		LmdbNativeWork adjacency = adjacency(mask, rows, scans);
-		LmdbNativeWork adjacencyCeiling = adjacency == null ? null : adjacency(mask, entries, scans);
+		LmdbNativeWork adjacency = adjacency(mask, rows, scans, true);
+		LmdbNativeWork adjacencyCeiling = adjacency == null ? null : adjacency(mask, entries, scans, false);
 		double directoryHigh = adjacencyCeiling == null ? 0D : Math.max(0D, adjacencyCeiling.high() - entries);
 		return new Quote(mask, prefix, residualFields, rows, scanned, lmdb, adjacency, entries, directoryHigh);
 	}
@@ -264,7 +264,7 @@ final class LmdbNativeAccessFacts {
 	 * predicate is unbound, plus the merge or sort an order requires, plus context filtering), widened to the same 0.75
 	 * to 1.25 band the statement-access arbiter uses. Null when the adjacency index cannot serve the shape.
 	 */
-	private LmdbNativeWork adjacency(int mask, double rows, int scans) {
+	private LmdbNativeWork adjacency(int mask, double rows, int scans, boolean planning) {
 		if (!profile.adjacencyPossible()) {
 			return null;
 		}
@@ -277,9 +277,9 @@ final class LmdbNativeAccessFacts {
 		if (!predicateBound) {
 			boolean nodeOrder = order == null || order == StatementOrder.P;
 			if (nodeOrder && subjectBound && profile.outgoingAdjacencyWork() >= 0L) {
-				work += profile.outgoingAdjacencyWork() * (double) scans;
+				work += nodeDirectoryWork(true, profile.outgoingAdjacencyWork(), planning) * scans;
 			} else if (nodeOrder && objectBound && profile.incomingAdjacencyWork() >= 0L) {
-				work += profile.incomingAdjacencyWork() * (double) scans;
+				work += nodeDirectoryWork(false, profile.incomingAdjacencyWork(), planning) * scans;
 			} else if (domain >= 0D) {
 				work += domain * scans;
 			} else {
@@ -301,6 +301,18 @@ final class LmdbNativeAccessFacts {
 			work += rows * 0.125D;
 		}
 		return LmdbNativeWork.between(work * 0.75D, work * 1.25D);
+	}
+
+	private double nodeDirectoryWork(boolean bySubject, long upper, boolean planning) {
+		if (planning && source != null) {
+			OptionalDouble mean = source.meanNodePredicates(bySubject);
+			if (mean.isPresent() && Double.isFinite(mean.getAsDouble()) && mean.getAsDouble() >= 0D) {
+				// A node-keyed access reads only that node's predicate directory. The profile upper spans the
+				// entire pinned directory and remains a physical ceiling, not the expected cost of every probe.
+				return Math.min(upper, mean.getAsDouble());
+			}
+		}
+		return upper;
 	}
 
 	private int constantMask() {
