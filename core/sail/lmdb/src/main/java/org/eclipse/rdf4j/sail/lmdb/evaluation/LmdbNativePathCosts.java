@@ -112,7 +112,7 @@ final class LmdbNativePathCosts {
 			if (canonical) {
 				// A miss can probe both statement endpoint positions in every requested graph.
 				double probes = multiply(2D, scopes);
-				LmdbNativeCostVector membership = scan(Math.min(scans, probes), probes)
+				LmdbNativeCostVector membership = canonicalMembership(path, row, scans, scopes)
 						.plus(uncertain(Feature.MEMBERSHIP_TEST, probes));
 				if (row != null && row.source instanceof SyntheticValueSource) {
 					membership = membership.plus(uncertain(Feature.DECODED_ROW, 1D));
@@ -137,6 +137,38 @@ final class LmdbNativePathCosts {
 
 	static double expectedZeroLengthWork(ZeroLengthPathPlan path, RowState row, long mask) {
 		return expectedWork(zeroLengthBody(path, row, mask));
+	}
+
+	private static LmdbNativeCostVector canonicalMembership(ZeroLengthPathPlan path, RowState row,
+			double statements, int scopes) {
+		NativeLmdbQuerySource.IndexAccessProfile profile = row == null || row.source == null ? null
+				: row.source.indexAccessProfile();
+		if (profile == null) {
+			return scan(Math.min(statements, multiply(2D, scopes)), multiply(2D, scopes));
+		}
+		// These slots describe physical binding shapes only; this pattern is never opened on the user's row.
+		PatternPlan shape = new PatternPlan(Term.slot(0), Term.unbound(), Term.slot(1), Term.unbound(),
+				new ContextConstraint(path.ctxIds), false, null, "", null, statements, profile);
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(shape, row.source);
+		return membershipAccess(facts.quote(LmdbNativeAccessFacts.SUBJECT), profile.sources(), scopes)
+				.plus(membershipAccess(facts.quote(LmdbNativeAccessFacts.OBJECT), profile.sources(), scopes));
+	}
+
+	private static LmdbNativeCostVector membershipAccess(LmdbNativeAccessFacts.Quote quote, int sources, int scopes) {
+		LmdbNativeCostVector access = quote.vector(sources, scopes);
+		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
+		double probes = multiply(sources, scopes);
+		for (Feature feature : Feature.values()) {
+			double expected = access.expected(feature);
+			if (feature == Feature.DECODED_ROW || feature == Feature.SCANNED_ROW
+					&& quote.prefixMask() > 0 && quote.residualFields() == 0) {
+				// A covered existence probe can stop on its first matching record. An uncovered miss must
+				// still walk its range, including all residual index keys or adjacency-directory entries.
+				expected = Math.min(expected, probes);
+			}
+			result.add(feature, 0D, expected, access.high(feature));
+		}
+		return result.build();
 	}
 
 	private static long endpointValue(int slot, long constant, RowState row, long mask) {
