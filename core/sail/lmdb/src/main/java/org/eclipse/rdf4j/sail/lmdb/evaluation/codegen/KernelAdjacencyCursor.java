@@ -288,7 +288,8 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	 */
 	static final class ReusableRunOwner implements AutoCloseable {
 		private final ReusableRunCursor runs = new ReusableRunCursor();
-		private KernelAdjacencyCursor cursor;
+		// The enclosing projection has already reserved the batch. First use and reuse now only bind the run.
+		private KernelAdjacencyCursor cursor = create(null, runs, null, null, BATCH_SIZE, null);
 		private boolean active;
 		private boolean closed;
 
@@ -325,15 +326,8 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 		}
 
 		private KernelAdjacencyCursor activate(KernelCancellation cancellation) {
-			ensureAvailable();
-			if (cursor == null) {
-				cursor = create(null, runs, null, cancellation, BATCH_SIZE, null);
-			} else {
-				// release() reset every traversal field before making this cursor available again; only the new token
-				// changes.
-				cursor.ensureOpen();
-				cursor.cancellation = cancellation;
-			}
+			cursor.ensureOpen();
+			cursor.cancellation = cancellation;
 			active = true;
 			return cursor;
 		}

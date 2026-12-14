@@ -10,22 +10,30 @@ A grouped count or distinct count over two predicates should keep the same bindi
 
 - [x] (2026-12-14 08:02Z) Establish focused baseline and allocation evidence
 - [x] (2026-12-14 08:07Z) Separate ordinary and specialized adjacency scans
-- [ ] [in_progress] Prepare reusable cursors after memory admission
-- [ ] Verify tier parity and JVM compilation
+- [x] (2026-12-14 08:33Z) Prepare reusable cursors after memory admission
+- [ ] [in_progress] Verify tier parity and JVM compilation
 
 ## Surprises & Discoveries
 
 On b57d3f6f7e the original workload first reached a grouped count on Q50 after weighted counts. In a separate HotSpot log the adjacency loop lost its optimized code 20 ms into Q50. Q63 had source type and cursor initialization traps in both revisions. A page predicate was allocated even for bound runs.
 
+The first projection change passes the two-plane test with two predicate reads. Review found that constructing the physical cursor during admission would allocate six 256-long arrays even for a site with no matches. The allocation test measured 13,240 bytes for an empty activation. Deferring those buffers also requires rejecting a retained source after owner close, when its ledger reservation has gone away.
+
+The initial eight-class run had 216 passes and one aggregate memory refusal in LmdbNativeIrKernelParallelTest#serialSubqueryKeepsRowsAcrossFilteredOptionalPages. The same method failed in isolation on an independent clean build of b57d3f6f7e. See post-05.txt and baseline-optional-evidence.txt.
+
 ## Decision Log
 
 On 2026-12-14 Codex chose to preserve admission, routing, generated operations and public interfaces. Isolate loop modes under the existing cursor lifetime and share the projection implementation across tiers. Keep performance evidence independent of unit tests.
+
+On 2026-12-14 Codex kept the same ledger admission but split allocation into a ready logical cursor at admission and one physical batch on the first found run. Reuse the page proof while reading the current plane predicate once. Check for closed owners only on the allocation path, in addition to the existing checks on source binding.
 
 ## Outcomes & Retrospective
 
 The pre-change comparison in logs/sparqloscope-slowdowns-b57d3f6f7e-20261214 measured 195 ms and 274 ms on the branch for Q50 and Q63 respectively. Its compiler diagnostics are separate from the clean measurements. The repeated producer baseline passed one test and the lifecycle baseline passed seven. KernelAdjacencyCursorTest#projectionReusesPageProofAndReadsEachPlanePredicateOnce failed on nine reads for two planes. See pre-proof.txt in the local evidence directory.
 
 The first milestone split the plain neighbor scan from the weighted, vector and restricted cases, and selected vector probes when binding the operator. The baseline method passed again. LmdbNativeRepeatedProducerTest, LmdbNativeWeightedPipelineTest, LmdbNativeProducerRecurrenceTest, LmdbNativeKernelAggregatePollPointTest and LmdbNativeKernelInterpreterParityTest passed all 70 cases including the new grouped probe multiplicity check. See post-01.txt and post-02.txt.
+
+The second milestone reduced predicate reads from nine to two for two planes and reused one page decision across two activations. The empty batch and retained-source regressions failed then passed individually without skips. See pre-proof.txt, post-03.txt, red-empty.txt, red-closed.txt and post-06.txt through post-08.txt. All ten lifecycle tests passed. The combined run passed 226 out of 227 tests, with no skips. HotSpot exception logging traced the existing error at the 16,384-byte invocation to NativeSpillSort.admitMergeWorkspace when compacting a full spill level during Top-K. Neither the projection ledger charge nor the sorter was changed.
 
 ## Context and Orientation
 
@@ -41,6 +49,8 @@ Run the following commands from the repository root using Java 25 or newer and t
 
     python3 .codex/skills/mvnf/scripts/mvnf.py 'LmdbNativeRepeatedProducerTest#vectorCountWithTheSameKeysProducerTwice' --retain-logs
     python3 .codex/skills/mvnf/scripts/mvnf.py KernelProjectionCursorLifecycleTest --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'KernelProjectionCursorLifecycleTest#missingRunsLeaveThePhysicalBatchUnallocated' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'KernelProjectionCursorLifecycleTest#retainedSourceCannotAllocateAfterOwnerClose' --retain-logs
 
 Add a focused test for page proof reuse, run it against the original implementation and verify it passes after the change. Run targeted interpreter and generated parity, weighted count, projection and parallel execution checks. Run scripts/checkCopyrightPresent.sh from scripts, then mvn -o -Dmaven.repo.local=.m2_repo -q -T 2C process-resources and git diff --check.
 
@@ -63,3 +73,7 @@ Use private helpers and existing kernel contracts only. Only one worker uses eac
 Revision 2026-12-14. Created the two-stage implementation plan from the paired Q50 and Q63 profiles.
 
 Revision 2026-12-14. Recorded scan selection and verification before changing projection ownership.
+
+Revision 2026-12-14. Add an allocation check for all-missing lookups. Prepare the logical projection at admission and defer the physical batch until a usable run exists.
+
+Revision 2026-12-14. Record owner disposal and allocation tests, and the isolated baseline for the spill workspace failure. Verify compilation against the saved ordered workload.
