@@ -210,7 +210,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		}
 		try (NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation());
 				NativeLmdbQuerySource.WildcardAdjacency view = probe.wildcardAdjacency(wildcard.bySubject)) {
-			if (view == null) {
+			if (view == null || view.predicateCount() < 0) {
 				return null;
 			}
 			boolean rootsOnly = schedule != null
@@ -222,7 +222,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				row.cancellation.check();
 				OptionalLong rootCount = row.source.adjacencyKeyDomainCardinality(view.predicateAt(ordinal),
 						wildcard.bySubject);
-				if (rootCount.isEmpty()) {
+				if (rootCount.isEmpty() || rootCount.getAsLong() < 0L) {
 					return null;
 				}
 				long roots = rootCount.getAsLong();
