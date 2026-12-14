@@ -2374,7 +2374,7 @@ public class QueryEvaluationUtility {
 			Literal left = validatedNumericOperand(leftLit, leftType);
 			Literal right = leftLit == rightLit ? left : validatedNumericOperand(rightLit, rightType);
 			if (left == null || right == null) {
-				return leftLit.equals(rightLit) ? Order.equal : Order.incompatibleValueExpression;
+				return invalidNumericOrder(leftLit, rightLit);
 			}
 			if (leftType == CoreDatatype.XSD.DOUBLE || rightType == CoreDatatype.XSD.DOUBLE) {
 				double l = leftType == CoreDatatype.XSD.FLOAT ? left.floatValue() : left.doubleValue();
@@ -2387,8 +2387,16 @@ public class QueryEvaluationUtility {
 			}
 			return Order.from(left.decimalValue().compareTo(right.decimalValue()));
 		} catch (IllegalArgumentException invalidLexicalForm) {
-			return leftLit.equals(rightLit) ? Order.equal : Order.incompatibleValueExpression;
+			return invalidNumericOrder(leftLit, rightLit);
 		}
+	}
+
+	private static Order invalidNumericOrder(Literal left, Literal right) {
+		// Preserve the existing identity shortcut. Equal RDF terms alone establish only EQ and NE.
+		if (left == right) {
+			return Order.equal;
+		}
+		return left.equals(right) ? Order.unorderedEqual : Order.incompatibleValueExpression;
 	}
 
 	private static Order floatingPointOrder(double left, double right, boolean predicate) {

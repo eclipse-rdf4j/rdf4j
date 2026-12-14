@@ -333,6 +333,22 @@ public class QueryEvaluationUtilityTest {
 	}
 
 	@Test
+	void equalMalformedNumericTermsHaveNoNumericOrder() {
+		for (Literal left : List.of(f.createLiteral("foo", XSD.INTEGER), f.createLiteral("256", XSD.UNSIGNED_BYTE),
+				f.createLiteral("1E1", XSD.DECIMAL), f.createLiteral("0x1p0", XSD.FLOAT),
+				f.createLiteral("Infinity", XSD.DOUBLE))) {
+			Literal right = f.createLiteral(left.getLabel(), left.getDatatype());
+			assertTrue(QueryEvaluationUtil.compare(left, right, EQ));
+			assertFalse(QueryEvaluationUtil.compare(left, right, NE));
+			for (CompareOp op : List.of(CompareOp.GE, CompareOp.LE, CompareOp.GT, LT)) {
+				assertEquals(QueryEvaluationUtility.Result.incompatibleValueExpression,
+						QueryEvaluationUtility.compareLiterals(left, right, op), left + " " + op);
+				assertThrows(ValueExprEvaluationException.class, () -> QueryEvaluationUtil.compare(left, right, op));
+			}
+		}
+	}
+
+	@Test
 	void numericComparisonsUseCollapsedValuesAcrossDatatypes() {
 		for (List<Literal> operands : List.of(
 				List.of(f.createLiteral("\t+007\n", XSD.INT), f.createLiteral("7", XSD.UNSIGNED_BYTE)),

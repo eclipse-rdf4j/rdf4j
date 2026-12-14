@@ -684,6 +684,18 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	}
 
 	@Test
+	void malformedNumericTermEqualityDoesNotImplyOrdering() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "malformed", "bad", VALUE_FACTORY.createLiteral("foo", XSD.INTEGER));
+		}
+		String term = "\"foo\"^^<" + XSD.INTEGER + ">";
+		assertNativeParity(numericValueQuery("malformed", "?value >= " + term), List.of());
+		assertResultParity(numericValueQuery("malformed", term + " <= ?value"), List.of());
+		assertResultParity(numericValueQuery("malformed", "!(?value < " + term + ")"), List.of());
+		assertResultParity(numericValueQuery("malformed", "?value = " + term), subjectRows("bad"));
+	}
+
+	@Test
 	void numericTypeChecksRequireValidValues() {
 		var vf = VALUE_FACTORY;
 		try (SailRepositoryConnection conn = repository.getConnection()) {
