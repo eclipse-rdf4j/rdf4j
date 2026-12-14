@@ -185,6 +185,23 @@ class LmdbNativeOrderedPatternAdmissionTest {
 						.isEqualTo(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED));
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void disabledOrderedFactorizationIsAnExplicitAdmissionRefusal(boolean limited) throws Exception {
+		set("rdf4j.lmdb.orderedFactorizedRows.enabled", "false");
+		String query = "SELECT ?s ?age ?tag WHERE { ?s <" + AGE + "> ?age . ?s <" + TAG
+				+ "> ?tag } ORDER BY ?missing" + (limited ? " LIMIT 5" : "");
+		List<CapturedDecision> decisions = new ArrayList<>();
+		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(decisions)) {
+			explain(query, Explanation.Level.Optimized);
+		}
+		String id = limited ? LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K
+				: LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT;
+		Captured refused = candidate(onlyOrder(decisions), id);
+		assertThat(refused.admitted()).isFalse();
+		assertThat(refused.declineReason()).isEqualTo("disabled");
+	}
+
 	private Measured measureSinglePattern(boolean limited) throws Exception {
 		String query = "SELECT ?s ?age WHERE { ?s <" + AGE + "> ?age } ORDER BY DESC(?age)"
 				+ (limited ? " LIMIT 5" : "");
