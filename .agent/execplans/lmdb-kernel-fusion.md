@@ -9,8 +9,8 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] M1 Lower specialized scalar instructions once
 - [x] M2 Emit Java for specialized instructions
 - [x] M3 Bypass redundant scratch row operations
-- [in_progress] M4 Fuse numeric arithmetic and reductions
-- [ ] M5 Propagate multiplicity through correlated joins
+- [x] M4 Fuse numeric arithmetic and reductions
+- [in_progress] M5 Propagate multiplicity through correlated joins
 - [ ] M6 Reuse repeated path start traversals
 - [x] M7 Generalize bounded dictionary work partitioning
 - [x] M8 Stop comparing losing string candidates
@@ -64,3 +64,5 @@ Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.
 2026-12-14 01:53Z M8. Run 014959 check.txt. All 16 LmdbNativeStringExtremaTest cases passed. Two long ASCII losers visited two chunks instead of ten on both stores. Overlay consumed two lexical bytes, no length walk or copy. One short incumbent survived a codec collision. The internal cross-package Record.lexicalByteAt accessor keeps the token stream cursor scoped to the visitor.
 
 2026-12-14 01:57Z M10. Run 015226 red.txt showed one surplus isBoundValue call in each interpreted streaming wildcard case. Run 015533 green.txt passed all 29 wildcard cases and eight LIMIT cases, including DISTINCT with offset (four source reads instead of six), zero input demand, ordered controls and failing cleanup.
+
+2026-12-14 01:58Z M4. Run 015226 red.txt showed eight inlineNumber calls on four comparisons and two more on the computed decimal SUM. Run 015533 passed all six BooleanIntegerSumTest checks, 13 ExactArithmetic tests and four aggregate datatype tests. No such calls for compact inputs. The product 6.75 with weight three yielded 20.25. Overflow widened exactly. Values.packCompactExact is internal cross-package access for canonical result IDs. Decimal division and mixed scaled/IEEE promotion use the original evaluator.

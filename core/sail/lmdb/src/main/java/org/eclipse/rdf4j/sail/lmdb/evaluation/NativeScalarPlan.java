@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Datatype;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.HasLang;
 import org.eclipse.rdf4j.query.algebra.HasLangDir;
@@ -220,6 +221,11 @@ final class NativeScalarPlan {
 			}
 		});
 		return names;
+	}
+
+	KernelArithmetic.Operand arithmetic(LmdbNativeValueCodec codec, ValueStore store) {
+		return expression instanceof MathExpr && effect == EffectClass.PURE
+				? KernelArithmetic.compile(expression, frozenSlotResolver(), codec, store) : null;
 	}
 
 	KernelScalar.Direct directPredicate() {

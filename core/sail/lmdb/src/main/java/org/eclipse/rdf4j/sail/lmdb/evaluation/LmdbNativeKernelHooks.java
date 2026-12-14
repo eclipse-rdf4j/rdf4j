@@ -67,6 +67,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
 	private final KernelScalarInput scalarInput;
+	private final KernelArithmetic.Operand[] arithmetic;
+	private final boolean orderedArithmetic;
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
 	private final LmdbNativeKernelBindings.FilterHook[] filters;
@@ -195,10 +197,25 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
 			this.bindPrevious = new long[binds.length][];
+			var store = binds.length > 0 && source instanceof SyntheticValueSource && codec != null
+					&& codec.inlinesLiterals() ? codec.storeForSource(source) : null;
+			boolean compact = store != null && !store.getFormat().isLegacy();
+			this.orderedArithmetic = compact && store.getFormat().usesOrderedNumericIds();
+			KernelArithmetic.Operand[] programs = null;
 			for (int i = 0; i < binds.length; i++) {
 				bindInputs[i] = new long[binds[i].argSlots.length];
 				bindPrevious[i] = new long[binds[i].argSlots.length];
+				if (compact && binds[i].registerInput && binds[i].scalarPlan() != null) {
+					var program = binds[i].scalarPlan().arithmetic(codec, store);
+					if (program != null) {
+						if (programs == null) {
+							programs = new KernelArithmetic.Operand[binds.length];
+						}
+						programs[i] = program;
+					}
+				}
 			}
+			this.arithmetic = programs;
 			this.residuals = bindings.kernelResiduals;
 			this.groupLayout = bindings.groupLayout;
 			this.columnSlots = bindings.kernelColumnEngineSlots;
@@ -431,7 +448,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		int[] argSlots = hook.argSlots;
 		if (hook.registerInput && scalarInput.enter(argSlots, a0, a1, UNKNOWN)) {
-			return registerBind(hook);
+			return registerBind(bindId, hook);
 		}
 		long previous0 = UNKNOWN;
 		long previous1 = UNKNOWN;
@@ -476,7 +493,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			scratch.beginLogicalSolution();
 		}
 		if (hook.registerInput && scalarInput.enter(hook.argSlots, bindInputs[bindId])) {
-			return registerBind(hook);
+			return registerBind(bindId, hook);
 		}
 		long[] previous = bindPrevious[bindId];
 		int installed = 0;
@@ -498,7 +515,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 	}
 
-	private long registerBind(LmdbNativeKernelBindings.BindHook hook) {
+	private long registerBind(int bindId, LmdbNativeKernelBindings.BindHook hook) {
 		try {
 			CopyBinding copy = hook.copy;
 			var inline = copy == null ? hook.computed : copy.computed;
@@ -506,6 +523,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (inline != null) {
 				result = inline.id(scalarInput);
 			} else {
+				if (arithmetic != null && arithmetic[bindId] != null && source instanceof SyntheticValueSource scope
+						&& scope.acceptsInlineArithmetic() && arithmetic[bindId].read(scalarInput, scalarInput.arithmetic)) {
+					long packed = scalarInput.arithmetic.packed(orderedArithmetic);
+					if (packed != 0L) {
+						return packed;
+					}
+				}
 				var value = (copy == null ? hook.computedValue : copy.computedValue).value(scalarInput);
 				if (value == null || value.error() || !(source instanceof SyntheticValueSource synthetic)) {
 					result = UNKNOWN;
@@ -1250,7 +1274,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	 */
 	private static long fixedMemoryBytes(RowState liveRow, LmdbNativeKernelBindings bindings,
 			LmdbNativeKernelBindings.FilterHook[] filterHooks, LmdbNativeKernelBindings.BindHook[] bindHooks) {
-		long bytes = 512L + 64L; // includes the worker register view
+		long bytes = 512L + 96L; // includes the worker register view and arithmetic register
+		if (bindHooks.length != 0) {
+			bytes = addBytes(bytes, arrayBytes(bindHooks.length, Long.BYTES));
+		}
 		int slots = liveRow.layout.slotNames().length;
 		int trail = Math.max(8, Math.multiplyExact(slots, 4));
 		bytes = addBytes(bytes, arrayBytes(slots, Long.BYTES));

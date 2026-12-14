@@ -672,7 +672,8 @@ public final class LmdbNativeExpressionCompiler {
 				}
 			}
 		}
-		return anchoredComparison(compare.getLeftArg(), compare.getRightArg()) ? truth(mask, fallback) : null;
+		return anchoredComparison(compare.getLeftArg(), compare.getRightArg())
+				? truth(mask, KernelArithmetic.comparison(compare, slots, source, codec, fallback)) : null;
 	}
 
 	private LmdbNativeCompiledTruth compileMetadataComparison(Compare compare) {

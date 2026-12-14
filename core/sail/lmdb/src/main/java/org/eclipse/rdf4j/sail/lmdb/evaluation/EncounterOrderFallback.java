@@ -1632,7 +1632,7 @@ final class AggState {
 		return Math.addExact(subtotal, term);
 	}
 
-	private static long raiseScale(long coefficient, int from, int to) {
+	static long raiseScale(long coefficient, int from, int to) {
 		for (int scale = Math.max(0, from); scale < to; scale++) {
 			coefficient = Math.multiplyExact(coefficient, 10L);
 		}

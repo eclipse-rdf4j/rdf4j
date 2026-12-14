@@ -16,9 +16,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -33,7 +35,9 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -192,6 +196,93 @@ class LmdbNativeBooleanIntegerSumTest {
 					cast.bindForWorker(new NativeScalarPlan.WorkerContext(source, source.nativeValueCodec(), null)));
 		} finally {
 			registry.add(original);
+			store.close();
+		}
+	}
+
+	@Test
+	void arithmeticComparisonsStayInPrimitiveRegisters(@TempDir File directory) throws Exception {
+		var store = new ValueStore(directory, new LmdbStoreConfig().setInlineLiterals(true));
+		try {
+			var source = source(store);
+			var codec = spy(source.nativeValueCodec());
+			when(source.nativeValueCodec()).thenReturn(codec);
+			var product = new MathExpr(Var.of("price"), Var.of("quantity"), MathExpr.MathOp.MULTIPLY);
+			var net = new MathExpr(product, new ValueConstant(VF.createLiteral(1)), MathExpr.MathOp.MINUS);
+			var condition = new Compare(net, new ValueConstant(VF.createLiteral(100)), Compare.CompareOp.GT);
+			var filter = LmdbNativeExpressionCompiler.compileBoolean(condition, source,
+					name -> name.equals("price") ? 0 : 1, true);
+			assertNotNull(filter);
+			long two = integerId(store, "2");
+			for (String price : List.of("50", "51", "-1")) {
+				long id = integerId(store, price);
+				assertEquals(price.equals("51"), filter.accept(slot -> slot == 0 ? id : two));
+			}
+			long decimal = store.getFormat().tryInline(VF.createLiteral("50.51", CoreDatatype.XSD.DECIMAL));
+			assertEquals(true, filter.accept(slot -> slot == 0 ? decimal : two));
+			long binary = store.getFormat().tryInline(VF.createLiteral(51.0d));
+			long single = store.getFormat().tryInline(VF.createLiteral(50.0f));
+			assertEquals(true, filter.accept(slot -> slot == 0 ? binary : two));
+			assertEquals(false, filter.accept(slot -> slot == 0 ? single : two));
+			var quotient = new MathExpr(Var.of("price"), Var.of("quantity"), MathExpr.MathOp.DIVIDE);
+			var positive = LmdbNativeExpressionCompiler.compileBoolean(
+					new Compare(quotient, new ValueConstant(VF.createLiteral(0)), Compare.CompareOp.GT),
+					source, name -> name.equals("price") ? 0 : 1, true);
+			assertNotNull(positive);
+			long zero = integerId(store, "0");
+			long floatingZero = store.getFormat().tryInline(VF.createLiteral(0.0d));
+			assertEquals(true, positive.accept(slot -> slot == 0 ? binary : zero));
+			assertEquals(false, positive.accept(reader(floatingZero)));
+			verify(codec, never()).inlineNumber(anyLong(), anyInt());
+			assertEquals(false, positive.accept(slot -> slot == 0 ? two : zero));
+			long large = integerId(store, "10000000000");
+			assertEquals(true, filter.accept(reader(large)));
+			verify(codec, atLeastOnce()).inlineNumber(large, 0);
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void weightedArithmeticFeedsSumWithoutTermResolution(@TempDir File directory) throws Exception {
+		var store = new ValueStore(directory, new LmdbStoreConfig().setInlineLiterals(true));
+		try {
+			var raw = source(store);
+			var codec = spy(raw.nativeValueCodec());
+			when(raw.nativeValueCodec()).thenReturn(codec);
+			when(raw.lazyValue(anyLong(), anyInt())).thenAnswer(call -> store.getFormat().unpackLiteral(call.getArgument(0), VF));
+			when(raw.hasCanonicalIds()).thenReturn(true);
+			var source = new SyntheticValueSource(raw, PlanValueCatalog.EMPTY).forEvaluation();
+			try (var context = source.executionContext()) {
+				var price = new MathExpr(Var.of("x"), Var.of("y"), MathExpr.MathOp.MULTIPLY);
+				var value = LmdbNativeExpressionCompiler.compileComputedValue(price, source, name -> name.equals("x") ? 0 : 1, true);
+				assertNotNull(value);
+				long unit = store.getFormat().tryInline(VF.createLiteral("2.25", CoreDatatype.XSD.DECIMAL));
+				long count = integerId(store, "3");
+				var rows = SlotPlan.values(new ValuesRow[] { new ValuesRow(new int[] { 0, 1 }, new long[] { unit, count }) });
+				var extension = SlotPlan.extension(rows, new CopyBinding[] { CopyBinding.computedValue(2, value, true) });
+				var layout = new NativeSlotLayout(Map.of("x", 0, "y", 1, "price", 2), null);
+				layout.freeze(List.of("x", "y", "price"));
+				var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+				Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
+				row.recomputeBoundMask();
+				var lowered = LmdbNativeKernelLowering.lowerAggregate(extension, row, new int[0],
+						new AggregateSpec[] { AggregateSpec.slot("sum", 2, false, AggKind.SUM) }, null);
+				assertNotNull(lowered);
+				var hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
+				try {
+					long product = hooks.computeBind(0, unit, count);
+					verify(codec, never()).inlineNumber(anyLong(), anyInt());
+					assertEquals(store.getFormat().tryInline(VF.createLiteral("6.75", CoreDatatype.XSD.DECIMAL)), product);
+					hooks.accumulateNumericWeighted(0, 0, product, 3);
+					assertEquals(VF.createLiteral("20.25", CoreDatatype.XSD.DECIMAL), hooks.numericResult(0, 0));
+					verify(raw, never()).lazyValue(anyLong(), anyInt());
+				} finally {
+					hooks.closeFilters();
+					row.closeDecodedInputs();
+				}
+			}
+		} finally {
 			store.close();
 		}
 	}

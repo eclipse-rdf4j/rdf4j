@@ -193,6 +193,27 @@ public class Values {
 				: Integers.encodeZigZag(number));
 	}
 
+	/**
+	 * Inline a computed integer (scale -1) or nonnegative-scale decimal using the same bounds as the canonical
+	 * value encoders. Zero requests ordinary interning. The expression evaluator has already checked overflow.
+	 */
+	@InternalUseOnly
+	public static long packCompactExact(long coefficient, int scale, boolean ordered) {
+		if (scale == -1) {
+			if (coefficient < Integers.MIN_INTEGER || coefficient > Integers.MAX_INTEGER) {
+				return 0L;
+			}
+			return ordered ? ValueIds.createId(ValueIds.T_ORD_INTEGER, Integers.encodeBiased(coefficient))
+					: ValueIds.createId(ValueIds.T_INTEGER, Integers.encodeZigZag(coefficient));
+		}
+		if (scale < 0 || scale > Decimals.MAX_DECIMAL_SCALE || coefficient < Decimals.MIN_DECIMAL_VALUE.longValue()
+				|| coefficient > Decimals.MAX_DECIMAL_VALUE.longValue()) {
+			return 0L;
+		}
+		return ValueIds.createId(ValueIds.T_DECIMAL,
+				Integers.encodeZigZag(coefficient) << Decimals.DECIMAL_SCALE_BITS | scale);
+	}
+
 	private static long signedInteger(long id) {
 		return ValueIds.isOrderedInteger(id) ? ValueIds.orderedIntegerValue(id)
 				: Integers.decodeZigZag(ValueIds.getValue(id));

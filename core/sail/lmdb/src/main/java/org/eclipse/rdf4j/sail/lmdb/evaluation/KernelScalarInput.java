@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
  */
 final class KernelScalarInput implements LmdbNativeSlotReader {
 	private final RowState owner;
+	final KernelArithmetic.Register arithmetic = new KernelArithmetic.Register();
 	private int[] slots;
 	private long first;
 	private long second;
