@@ -348,7 +348,8 @@ final class LmdbNativeKernelExecution {
 					parallel);
 			if (!barePattern && !weightedPlanCount
 					&& !NativeAggregateKernelInput.canQuoteRootProgram(lowered, producer, parallel)
-					&& !NativeAggregateKernelInput.canQuoteAdjacencyCount(lowered, producer, parallel)) {
+					&& !NativeAggregateKernelInput.canQuoteAdjacencyCount(lowered, producer, parallel)
+					&& !NativeAggregateKernelInput.canQuoteAdjacencyEvents(lowered, producer, parallel)) {
 				return null;
 			}
 			if (!weightedPlanCount && !(producer instanceof LmdbNativeKernelIr.ScanQuad)
@@ -387,7 +388,8 @@ final class LmdbNativeKernelExecution {
 			}
 			NativeAggregateKernelInput producerPlan = new NativeAggregateKernelInput(input, lowered, interpreted,
 					parallel, workers, storage, hashing, null);
-			if (!barePattern || parallel && storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE) {
+			if (!barePattern || parallel && (storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE
+					|| storage == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS)) {
 				// A retained COUNT/DISTINCT sink can sort multiple event streams and spill under the shared
 				// ledger. A root event count alone does not certify that storage work.
 				if (storage == NativeAggregatePhysicalPlan.Retention.RETAINED_GROUPS) {

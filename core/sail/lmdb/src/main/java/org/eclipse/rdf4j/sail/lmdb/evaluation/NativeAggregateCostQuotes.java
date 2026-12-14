@@ -291,17 +291,23 @@ final class NativeAggregateCostQuotes {
 				startup.add(producerWork.coordinator());
 			}
 		}
+		boolean partitionedEvents = actual != null
+				&& actual.producer() instanceof NativeAggregateKernelInput producer
+				&& producer.quotesPartitionedEventWork();
+		// Ordered workers emit row inputs. Membership, value reduction, event sorting and publication share
+		// one coordinator store and must remain serial when the producer receives a worker speedup.
+		LmdbNativeCostVector.Builder reducer = partitionedEvents ? LmdbNativeCostVector.builder() : total;
 		double minimum = dependency ? description.lowRows > 0D ? 1D : 0D : description.lowRows;
 		if (dependency) {
 			// Cardinality of repeated dependency tuples is unknown before opening. Retain an explicit interval;
 			// prefix availability proves absence of sorting, not any particular compression ratio.
-			total.add(INTERPRETED_ROW, minimum, multiply(rows, domain.recipes.length),
+			reducer.add(INTERPRETED_ROW, minimum, multiply(rows, domain.recipes.length),
 					LmdbNativeCostVector.upperMultiply(description.highRows, domain.recipes.length));
 			// Domain reuse executes each recipe at most once per distinct dependency tuple. The number of tuples
 			// is estimated by input rows; it may be lower and cannot exceed their proven upper bound.
-			total.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.additionalCopies(domain.recipes), rows,
+			reducer.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.additionalCopies(domain.recipes), rows,
 					new LmdbNativeWork.RowBounds(0D, description.highRows)));
-			total.add(DECODED_ROW, 0D, multiply(rows, domain.dependencies.length),
+			reducer.add(DECODED_ROW, 0D, multiply(rows, domain.dependencies.length),
 					LmdbNativeCostVector.upperMultiply(description.highRows, domain.dependencies.length));
 			if (!projectedDomain) {
 				double comparisons = sortComparisons(rows);
@@ -311,7 +317,7 @@ final class NativeAggregateCostQuotes {
 						Math.ceil(LmdbNativeCostVector.upperMultiply(description.highRows, recordBytes) / arenaBytes));
 				// Two bounded sorts restore exact membership and encounter order. External runs add merge passes.
 				double mergePasses = Math.ceil(Math.log(runs) / Math.log(2D));
-				total.add(SORT_N_LOG2_N, 0D, multiply(2D, comparisons),
+				reducer.add(SORT_N_LOG2_N, 0D, multiply(2D, comparisons),
 						LmdbNativeCostVector.upperMultiply(2D + mergePasses, maximumComparisons));
 			}
 		}
@@ -329,7 +335,7 @@ final class NativeAggregateCostQuotes {
 			int recordsPerInput = owner.aggregates.length + 1;
 			if (partialWidth > 0) {
 				// The compact stream owns the group markers and additive lanes. Only the other lanes need events.
-				addCompactPartialWork(total, description, partialWidth, false);
+				addCompactPartialWork(reducer, description, partialWidth, false);
 				recordsPerInput = 0;
 				for (AggregateSpec aggregate : owner.aggregates) {
 					if (aggregate.reducer.additiveLongs() == 0) {
@@ -359,12 +365,12 @@ final class NativeAggregateCostQuotes {
 			// Membership and encounter sorting precede the at-most-one-row-per-group output sort. Spill merge
 			// passes extend the ceiling; expected charges the conservative all-eligible, all-distinct row case.
 			double expected = add(multiply(2D, maximumSort), sortComparisons(rows));
-			total.add(SORT_N_LOG2_N, 0D, expected,
+			reducer.add(SORT_N_LOG2_N, 0D, expected,
 					LmdbNativeCostVector.upperMultiply(1D + passes,
 							LmdbNativeCostVector.upperAdd(LmdbNativeCostVector.upperMultiply(2D, maximumSortHigh),
 									upperSortComparisons(description.highRows))));
 		} else if (compact) {
-			addCompactPartialWork(total, description,
+			addCompactPartialWork(reducer, description,
 					NativeTypedGroupStore.compactWidth(owner.groupSlots.length, owner.aggregates), true);
 		} else if (retainedGroups && !streaming
 				&& (actual == null || actual.retention() != NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE)) {
@@ -383,12 +389,12 @@ final class NativeAggregateCostQuotes {
 			// Group/distinct membership can spill under the same query ledger. Do not claim a spill in the fitted
 			// resident case; retain an external-merge ceiling when cardinality or shared pressure is uncertain.
 			double passes = Math.ceil(Math.log(maximumRuns) / Math.log(2D));
-			total.add(SORT_N_LOG2_N, 0D, runs > 1D ? comparisons : 0D,
+			reducer.add(SORT_N_LOG2_N, 0D, runs > 1D ? comparisons : 0D,
 					LmdbNativeCostVector.upperMultiply(1D + passes, maximumComparisons));
 		}
-		total.add(GROUP_UPDATE, minimum, rows, description.highRows);
+		reducer.add(GROUP_UPDATE, minimum, rows, description.highRows);
 		if (distinctChannels != 0) {
-			total.add(DISTINCT_UPDATE, 0D, multiply(rows, distinctChannels),
+			reducer.add(DISTINCT_UPDATE, 0D, multiply(rows, distinctChannels),
 					LmdbNativeCostVector.upperMultiply(description.highRows, distinctChannels));
 		}
 		long valueReads = 0L;
@@ -401,7 +407,7 @@ final class NativeAggregateCostQuotes {
 				}
 			}
 		}
-		total.add(DECODED_ROW, 0D, multiply(rows, valueReads),
+		reducer.add(DECODED_ROW, 0D, multiply(rows, valueReads),
 				LmdbNativeCostVector.upperMultiply(description.highRows, valueReads));
 		// Output adapters operate once per group. Reuse the merge estimate's available key domains instead of
 		// charging an adapter for every input row. Sampled domains change expectation only; the all-distinct
@@ -410,7 +416,12 @@ final class NativeAggregateCostQuotes {
 		double outputExpected = LmdbNativeStaticPrior.ParallelShape.groupRows(owner.arg, row, row.boundMask(),
 				owner.groupSlots, Math.min(rows, outputHigh));
 		double outputLow = owner.groupSlots.length == 0 && owner.havingCondition == null ? 1D : 0D;
-		total.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, outputHigh);
+		reducer.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, outputHigh);
+		if (partitionedEvents) {
+			LmdbNativeCostVector coordinator = reducer.build();
+			total.add(coordinator);
+			startup.add(coordinator);
+		}
 		LmdbNativeCostVector operations = total.build();
 		NativePhysicalWorkEvidence evidence = description.workEvidence();
 		// Child/source-owned feature totals cannot stand in for a combined total once this reducer adds work.

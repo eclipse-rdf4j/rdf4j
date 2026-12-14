@@ -491,7 +491,10 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			NativeAggregatePhysicalPlan aggregatePlan = proposal.aggregatePhysicalPlan();
 			if (physical != null && grantedWorkers > 1 && proposal.parallelShape != null && aggregatePlan != null
 					&& aggregatePlan.producer() instanceof NativeAggregateKernelInput input
-					&& input.quotesPartitionedResidentWork() && proposal.parallelShape.partitionable()) {
+					&& (input.quotesPartitionedResidentWork()
+							|| input.quotesPartitionedEventWork() && input.certifiedWork() != null
+									&& input.certifiedWork().coordinator() != null)
+					&& proposal.parallelShape.partitionable()) {
 				// Keep the physical count across all partitions. Estimate elapsed time from the workers'
 				// critical path and charge the serial setup, result and merge separately.
 				double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, grantedWorkers);

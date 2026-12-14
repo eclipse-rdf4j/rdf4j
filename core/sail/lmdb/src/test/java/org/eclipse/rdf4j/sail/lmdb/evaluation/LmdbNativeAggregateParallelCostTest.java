@@ -91,6 +91,37 @@ class LmdbNativeAggregateParallelCostTest {
 	}
 
 	@Test
+	void certifiedDeferredEventsPriceWorkerInputSeparatelyFromSerialReduction() {
+		var raw = LmdbNativeCostVector.builder()
+				.add(SCANNED_ROW, ROWS)
+				.add(GENERATED_ROW, ROWS)
+				.add(WORKER_START, WORKERS)
+				.build();
+		var coordinator = LmdbNativeCostVector.builder()
+				.add(GROUP_UPDATE, ROWS)
+				.add(DISTINCT_UPDATE, ROWS)
+				.add(DECODED_ROW, ROWS)
+				.add(SORT_N_LOG2_N, 10_000D)
+				.add(OUTPUT_MATERIALIZATION, 1D)
+				.build();
+		try (var proposal = proposal(new int[0], true, 1D,
+				NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS, raw, coordinator)) {
+			var quote = LmdbNativeStrategyProposal.quote(proposal);
+			double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, WORKERS);
+			assertThat(speedup).isGreaterThan(1D);
+			assertThat(quote.streaming().expected(SCANNED_ROW)).isEqualTo(ROWS / speedup);
+			assertThat(quote.streaming().high(SCANNED_ROW)).isEqualTo(ROWS);
+			for (var feature : List.of(GROUP_UPDATE, DISTINCT_UPDATE, DECODED_ROW, SORT_N_LOG2_N,
+					OUTPUT_MATERIALIZATION)) {
+				assertThat(quote.startup().expected(feature)).as("serial event phase %s", feature)
+						.isEqualTo(coordinator.expected(feature));
+				assertThat(quote.streaming().expected(feature)).as("no repeated event phase %s", feature).isZero();
+			}
+			assertThat(quote.startup().expected(WORKER_START)).isEqualTo(WORKERS);
+		}
+	}
+
+	@Test
 	void deferredEventReducerDoesNotReceiveWorkerSpeedupForCoordinatorReplay() {
 		var raw = rawWork(100D);
 		try (var proposal = proposal(new int[] { 0 }, false, 100D,

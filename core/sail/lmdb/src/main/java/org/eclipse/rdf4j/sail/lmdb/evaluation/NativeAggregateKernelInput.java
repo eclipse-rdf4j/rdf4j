@@ -100,8 +100,32 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 	}
 
 	static boolean canQuoteAdjacencyCount(LmdbNativeKernelLowering.Lowered lowered, Node producer, boolean parallel) {
-		if (!(producer instanceof EnumerateAdjKeys root) || root.wildcard || root.ctxActive()
-				|| !plainGlobalAggregate(lowered, false)) {
+		return plainGlobalAggregate(lowered, false) && canQuoteAdjacencyInput(lowered, producer, parallel);
+	}
+
+	static boolean canQuoteAdjacencyEvents(LmdbNativeKernelLowering.Lowered lowered, Node producer, boolean parallel) {
+		if (!parallel || !unmodifiedGlobalAggregate(lowered)) {
+			return false;
+		}
+		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
+		boolean orderedEvents = false;
+		for (int index = 0; index < aggregate.outputs.length; index++) {
+			if (aggregate.outputs[index].kind == LmdbNativeKernelIr.AGG_ROW_STATE) {
+				var reducer = lowered.bindings.groupLayout.outs[index].spec.reducer;
+				if (reducer.spillEncoding == NativeReducerCapabilities.SpillEncoding.OPAQUE) {
+					return false;
+				}
+				orderedEvents |= reducer.mergeLaw != NativeReducerCapabilities.MergeLaw.ELIGIBLE_SAMPLE;
+			}
+		}
+		// The worker replaces the aggregate terminal with emitted reducer inputs. This continuation proof
+		// counts that unfused input grain, while the shared event-store quote owns membership and sorting.
+		return orderedEvents && canQuoteAdjacencyInput(lowered, producer, true);
+	}
+
+	private static boolean canQuoteAdjacencyInput(LmdbNativeKernelLowering.Lowered lowered, Node producer,
+			boolean parallel) {
+		if (!(producer instanceof EnumerateAdjKeys root) || root.wildcard || root.ctxActive()) {
 			return false;
 		}
 		List<Node> nodes = lowered.kernel.pipeline;
@@ -178,11 +202,10 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 	private static boolean plainGlobalAggregate(LmdbNativeKernelLowering.Lowered lowered, boolean weightedNumeric) {
 		// Each worker retains only fixed scalar channels and reads the same producer program. Other terminal
 		// rewrites and retained grouping need their own proof of physical work.
-		if (!(lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate)
-				|| aggregate.groupCols.length != 0 || aggregate.having != null || aggregate.mods.orderKeys != null
-				|| aggregate.mods.limit >= 0 || aggregate.mods.offset > 0) {
+		if (!unmodifiedGlobalAggregate(lowered)) {
 			return false;
 		}
+		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
 		for (LmdbNativeKernelIr.AggregateOutput output : aggregate.outputs) {
 			if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR && output.kind != LmdbNativeKernelIr.AGG_COUNT
 					&& !(weightedNumeric
@@ -194,12 +217,27 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		return true;
 	}
 
+	private static boolean unmodifiedGlobalAggregate(LmdbNativeKernelLowering.Lowered lowered) {
+		return lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate
+				&& aggregate.groupCols.length == 0 && aggregate.having == null && aggregate.mods.orderKeys == null
+				&& aggregate.mods.limit < 0 && aggregate.mods.offset == 0;
+	}
+
 	boolean quotesPartitionedResidentWork() {
 		// Resident reducers scan and update each partition on its worker. Membership union and output
 		// sorting also have coordinator work, so the selector keeps those feature totals serial. Deferred
 		// event reducers replay their updates on the coordinator and need a separate phase description.
 		return parallel && storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE
 				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate;
+	}
+
+	boolean quotesPartitionedEventWork() {
+		return parallel && storage == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS
+				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate;
+	}
+
+	private boolean quotesPartitionedInputWork() {
+		return quotesPartitionedResidentWork() || quotesPartitionedEventWork();
 	}
 
 	@Override
@@ -214,7 +252,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		}
 		LmdbNativeProducerSchedule schedule = lowered.kernel.producerSchedules.forNode(producer);
 		boolean rootProgram = canQuoteRootProgram(lowered, producer, parallel);
-		boolean adjacencyCount = canQuoteAdjacencyCount(lowered, producer, parallel);
+		boolean adjacencyCount = canQuoteAdjacencyCount(lowered, producer, parallel)
+				|| canQuoteAdjacencyEvents(lowered, producer, parallel);
 		// Other continuations lack a proof of physical grain.
 		if (!rootProgram && !adjacencyCount && schedule != null
 				&& (schedule.programMask() != 0 || !schedule.aggregate || schedule.contextObserved)) {
@@ -229,7 +268,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			NativeAggregateCostQuotes.Input ordinary = NativeAggregateCostQuotes.describe(input, row, row.boundMask());
 			NativeAggregatePhysicalPlan.Work work = ordinary == null ? null
 					: work(row, ordinary, 1, ordinary.rows(), ordinary.highRows());
-			return work == null || !quotesPartitionedResidentWork() ? work
+			return work == null || !quotesPartitionedInputWork() ? work
 					: partitionedWork(row, work, scanWindows(row), 1D);
 		}
 		if (!(producer instanceof EnumerateWildcard wildcard) || wildcard.ctxActive()) {
@@ -246,7 +285,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			double low = 0D, high = 0D;
 			int nonempty = 0;
 			long rootUnits = 0L, preferredUnits = 0L, maximumUnits = 0L;
-			boolean windowed = quotesPartitionedResidentWork()
+			boolean windowed = quotesPartitionedInputWork()
 					&& LmdbNativeKernelPartitions.partitionableRootWildcardWindow(lowered.kernel.pipeline) >= 0;
 			boolean pages = windowed && LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, producer);
 			for (int ordinal = 0; ordinal < view.predicateCount(); ordinal++) {
@@ -290,7 +329,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 					view.predicateCount(), 0D, 0D, low, high,
 					LmdbNativeCostVector.bounds(SCANNED_ROW, low, high, high));
 			NativeAggregatePhysicalPlan.Work work = work(row, input, nonempty, low, high);
-			if (quotesPartitionedResidentWork()) {
+			if (quotesPartitionedInputWork()) {
 				// A page plan too small to occupy the workers falls back to the larger root domain.
 				if (windowed && preferredUnits < workers) {
 					preferredUnits = Math.max(preferredUnits, rootUnits);
@@ -407,7 +446,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			long roots = rootCount.orElse(-1L);
 			NativeAggregatePhysicalPlan.Work work = fixedWork(row, keys, schedule, rootProgram, adjacencyCount,
 					probe, view, roots);
-			return work == null || !quotesPartitionedResidentWork() ? work
+			return work == null || !quotesPartitionedInputWork() ? work
 					: partitionedWork(row, work, adjacencyWindows(row, keys, view, roots, work.input().rows()), 1D);
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
@@ -527,6 +566,12 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		// Descendant directory probes and the wildcard predicate catalog remain in their original features.
 		LmdbNativeCostVector extra = work.extra().plus(LmdbNativeCostVector.bounds(INDEX_SEEK, 0D,
 				Math.max(0D, windows.expected() - pricedPlanes), Math.max(0D, windows.high() - pricedPlanes)));
+		if (quotesPartitionedEventWork()) {
+			// Emitted row events enter one synchronized store. The aggregate quote adds that complete serial
+			// phase, so there are no resident worker/group partials to merge here.
+			return new NativeAggregatePhysicalPlan.Work(work.input(), extra, work.retainedRows(), work.outputProof(),
+					LmdbNativeCostVector.zero());
+		}
 		return partialReductions(row, new NativeAggregatePhysicalPlan.Work(work.input(), extra, work.retainedRows(),
 				work.outputProof(), work.coordinator()), windows);
 	}

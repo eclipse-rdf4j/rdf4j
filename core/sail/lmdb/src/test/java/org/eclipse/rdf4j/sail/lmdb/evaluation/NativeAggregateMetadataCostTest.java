@@ -756,8 +756,9 @@ class NativeAggregateMetadataCostTest {
 			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
 			assertEquals(PREDICATE_COUNT, expected(quote, OUTPUT_MATERIALIZATION),
 					"the snapshot predicate catalog bounds the number of emitted group keys");
-			assertTrue(quote.path("total").path(OUTPUT_MATERIALIZATION.name()).path("high").asDouble()
-					>= PREDICATE_COUNT, "an output estimate must preserve a conservative ceiling");
+			assertTrue(
+					quote.path("total").path(OUTPUT_MATERIALIZATION.name()).path("high").asDouble() >= PREDICATE_COUNT,
+					"an output estimate must preserve a conservative ceiling");
 		}
 	}
 
@@ -771,7 +772,8 @@ class NativeAggregateMetadataCostTest {
 		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
 		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
 			if (record.point() == LmdbNativeDecisionPoint.GROUP && id.equals(strategy)) {
-				selected.add(record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
+				selected.add(
+						record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
 			}
 		});
 		GenericPlanNode telemetry;
@@ -798,7 +800,8 @@ class NativeAggregateMetadataCostTest {
 		// rootsVisited. This fixture has exactly one p0 row for each of its 64 subjects.
 		long inputUpdates = query.equals(PREDICATES) ? roots : SUBJECTS;
 		if (!query.equals(PREDICATES)) {
-			assertTrue(candidate(quotes(telemetry), strategy).path("physicalPlan").asText()
+			assertTrue(candidate(quotes(telemetry), strategy).path("physicalPlan")
+					.asText()
 					.contains("producer=EnumerateAdjKeys"));
 		}
 		long updates = inputUpdates + localPartials + exchanged;
@@ -809,6 +812,43 @@ class NativeAggregateMetadataCostTest {
 
 	private static Stream<String> parallelPartialQueries() {
 		return Stream.of("SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o }", PREDICATES);
+	}
+
+	@ParameterizedTest
+	@MethodSource("orderedEventStrategies")
+	void parallelDistinctLengthPricesItsCoordinatorMembershipAndEventSort(String strategy) {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		String query = "SELECT (STRLEN(GROUP_CONCAT(DISTINCT ?other; SEPARATOR=\"|\")) AS ?length) WHERE { ?s <" + EX
+				+ "p0> ?o OPTIONAL { ?s <" + EX + "p1> ?other } }";
+		assertEquals(genericRows(query), rows(query, strategy));
+		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
+		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+			if ((record.point() == LmdbNativeDecisionPoint.GROUP
+					|| record.point() == LmdbNativeDecisionPoint.GROUP_PHYSICAL) && id.equals(strategy)) {
+				selected.add(
+						record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
+			}
+		});
+		GenericPlanNode telemetry;
+		try {
+			telemetry = explain(query, strategy);
+		} finally {
+			LmdbNativeDispatchLoop.observeSelections(null);
+		}
+		assertEquals("ordered-input-events", metric(telemetry, LmdbNativeParallelKernelAggregate.REDUCTION_METRIC),
+				telemetry::toString);
+		assertEquals(1, selected.size(), () -> "the parallel row-event candidate must actually open: " + telemetry);
+		var features = selected.getFirst().features();
+		assertTrue(features.high(LmdbNativeCostVector.Feature.DISTINCT_UPDATE) >= SUBJECTS,
+				() -> "the coordinator tests membership for every eligible input term: " + features);
+		assertTrue(features.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N) > 0D,
+				() -> "the ordered event store owns membership and encounter sorting: " + features);
+	}
+
+	private static Stream<String> orderedEventStrategies() {
+		return Stream.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
 	}
 
 	@Test
