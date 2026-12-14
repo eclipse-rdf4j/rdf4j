@@ -16,6 +16,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * A {@link org.eclipse.rdf4j.query.algebra.evaluation.function.Function} that tries to cast its argument to an
@@ -32,13 +33,15 @@ public class DoubleCast extends CastFunction {
 			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 
 			if (datatype != null && datatype.isNumericDatatype()) {
+				validateNumericSource(literal, datatype);
 				try {
 					if (datatype == CoreDatatype.XSD.FLOAT) {
-						return valueFactory.createLiteral((double) literal.floatValue());
+						return valueFactory.createLiteral((double) QueryOperands.floatValue(literal));
 					}
-					double doubleValue = literal.doubleValue();
+					double doubleValue = QueryOperands.doubleValue(literal);
 					if (Double.doubleToRawLongBits(doubleValue) == Long.MIN_VALUE
-							&& literal.decimalValue().signum() == 0) {
+							&& !datatype.isFloatingPointDatatype()
+							&& QueryOperands.decimalValue(literal).signum() == 0) {
 						doubleValue = 0.0;
 					}
 					return valueFactory.createLiteral(doubleValue);
@@ -46,8 +49,9 @@ public class DoubleCast extends CastFunction {
 					throw typeError(literal, e);
 				}
 			} else if (datatype == CoreDatatype.XSD.BOOLEAN) {
+				validateNumericSource(literal, datatype);
 				try {
-					return valueFactory.createLiteral(literal.booleanValue() ? 1.0 : 0.0);
+					return valueFactory.createLiteral(QueryOperands.booleanValue(literal) ? 1.0 : 0.0);
 				} catch (IllegalArgumentException e) {
 					throw typeError(literal, e);
 				}

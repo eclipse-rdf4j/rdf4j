@@ -1301,6 +1301,7 @@ final class LmdbNativeKernelEmitter {
 				}
 			}
 			source.append("    private KernelHooks hooks;\n    private KernelHooks keyHooks;\n")
+					.append("    private boolean directScalarEvaluation;\n")
 					.append("    private KernelContext context;\n")
 					.append("    private KernelRuntime.AggregateMemory aggregateMemory;\n")
 					.append("    private long aggregateArrayBytes;\n")
@@ -1933,7 +1934,8 @@ final class LmdbNativeKernelEmitter {
 						.append(");\n");
 			}
 			source.append("        hooks = context.hooks;\n")
-					.append("        keyHooks = hooks == null ? null : hooks.keySemantics();\n");
+					.append("        keyHooks = hooks == null ? null : hooks.keySemantics();\n")
+					.append("        directScalarEvaluation = hooks == null || hooks.supportsDirectScalarEvaluation();\n");
 			if (kernel.requirements.scans > 0) {
 				source.append("        scanner = context.scanner;\n");
 			}
@@ -5156,13 +5158,15 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private static String scalarCondition(FilterValue filter) {
+			String args = "(" + filter.filterId + ", a0, a1, a2)";
 			if (filter.direct != null) {
 				String condition = filter.direct.javaExpression();
-				return filter.observed ? "hooks.recordScalarOutcome(" + filter.filterId + ", " + condition + ")"
+				String result = filter.observed ? "hooks.recordScalarOutcome(" + filter.filterId + ", " + condition + ")"
 						: condition;
+				return "(directScalarEvaluation ? " + result + " : hooks.testFilter" + args + ")";
 			}
 			String method = filter.scalar == null ? "testFilter" : "testScalar";
-			return "hooks." + method + "(" + filter.filterId + ", a0, a1, a2)";
+			return "hooks." + method + args;
 		}
 
 		private void emitValueFilterMethods() {

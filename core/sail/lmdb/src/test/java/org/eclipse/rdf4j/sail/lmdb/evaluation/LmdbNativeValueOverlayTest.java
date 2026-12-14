@@ -35,10 +35,15 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -50,7 +55,6 @@ import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -228,15 +232,22 @@ class LmdbNativeValueOverlayTest {
 							VF.createLiteral("2024-01-02T00:00:00.123456789+01:00", XSD.DATETIME),
 							VF.createLiteral("2024-01-03T00:00:00.123456789+01:00", XSD.DATETIME)));
 			String threshold = "2024-01-02T00:00:00.00000002Z";
-			var compare = new Compare(Var.of("v"), new ValueConstant(VF.createLiteral(threshold, XSD.DATETIME)),
-					Compare.CompareOp.LT);
+			XMLGregorianCalendar calendar = XMLDatatypeUtil.parseCalendar(threshold);
+			AtomicInteger reads = new AtomicInteger();
+			Literal literal = new SimpleLiteral(threshold, XSD.DATETIME) {
+				@Override
+				public XMLGregorianCalendar calendarValue() {
+					reads.incrementAndGet();
+					return calendar;
+				}
+			};
+			var compare = new Compare(Var.of("v"), new ValueConstant(literal), Compare.CompareOp.LT);
 			var filter = probe.compile(compare);
-			try (var parser = mockStatic(QueryEvaluationUtility.class, CALLS_REAL_METHODS)) {
-				assertTrue(probe.accept(filter, ids[0]));
-				assertTrue(probe.accept(filter, ids[1]));
-				assertFalse(probe.accept(filter, ids[2]));
-				parser.verify(() -> QueryEvaluationUtility.parseCalendarOperand(threshold, CoreDatatype.XSD.DATETIME));
-			}
+			int readsBeforeEvaluation = reads.get();
+			assertTrue(probe.accept(filter, ids[0]));
+			assertTrue(probe.accept(filter, ids[1]));
+			assertFalse(probe.accept(filter, ids[2]));
+			assertEquals(readsBeforeEvaluation + 1, reads.get());
 		}
 	}
 

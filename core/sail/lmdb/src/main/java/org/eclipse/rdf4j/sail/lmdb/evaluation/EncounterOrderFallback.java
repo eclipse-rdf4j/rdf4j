@@ -32,7 +32,7 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
@@ -1278,7 +1278,7 @@ final class AggState {
 		}
 		if (context.encounterOrderChanging && coreDatatype.isFloatingPointDatatype()) {
 			// A malformed floating literal is an aggregate error independent of encounter order.
-			if (QueryEvaluationUtility.validatedNumericOperand(literal, coreDatatype) == null) {
+			if (QueryOperands.validatedNumericOperand(literal, coreDatatype) == null) {
 				return null;
 			}
 			context.preserveFloatingEncounterOrder(literal);
@@ -1400,7 +1400,7 @@ final class AggState {
 				return true;
 			}
 			Literal literal = numericLiteral(context, id, spec.positionMask);
-			return literal != null && QueryEvaluationUtility.validatedNumericOperand(literal,
+			return literal != null && QueryOperands.validatedNumericOperand(literal,
 					literal.getCoreDatatype().asXSDDatatypeOrNull()) != null;
 		}
 		return true;

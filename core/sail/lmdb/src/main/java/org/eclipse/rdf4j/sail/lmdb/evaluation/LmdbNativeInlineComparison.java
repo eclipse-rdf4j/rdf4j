@@ -33,11 +33,7 @@ interface LmdbNativeInlineComparison {
 			return LmdbNativePackedCalendar.prepare(constant, operator);
 		}
 		if (constant.coreDatatype() == XSD.BOOLEAN) {
-			Boolean bit = switch (constant.label()) {
-			case "true", "1" -> true;
-			case "false", "0" -> false;
-			default -> null;
-			};
+			Boolean bit = constant.booleanValue();
 			if (bit == null) {
 				return null;
 			}

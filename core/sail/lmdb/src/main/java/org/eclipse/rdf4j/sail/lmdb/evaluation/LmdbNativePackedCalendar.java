@@ -18,7 +18,7 @@ import javax.xml.datatype.DatatypeConstants;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.DecodedValue;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
@@ -120,7 +120,9 @@ final class LmdbNativePackedCalendar {
 			return null;
 		}
 		try {
-			var calendar = QueryEvaluationUtility.parseCalendarOperand(constant.label(), datatype);
+			var literal = constant.originalLiteral();
+			var calendar = literal == null ? QueryOperands.parseCalendarOperand(constant.label(), datatype)
+					: QueryOperands.calendarOperand(literal, datatype);
 			int zone = calendar.getTimezone();
 			int year = calendar.getYear();
 			if (zone == DatatypeConstants.FIELD_UNDEFINED || zone % 15 != 0 || calendar.getEon() != null

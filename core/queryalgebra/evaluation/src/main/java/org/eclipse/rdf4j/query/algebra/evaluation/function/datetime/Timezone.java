@@ -21,7 +21,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * The SPARQL built-in {@link Function} TIMEZONE, as defined in
@@ -49,8 +49,7 @@ public class Timezone implements Function {
 
 			if (datatype != null && datatype.isCalendarDatatype()) {
 				try {
-					XMLGregorianCalendar calValue = QueryEvaluationUtility.parseCalendarOperand(literal.getLabel(),
-							datatype);
+					XMLGregorianCalendar calValue = QueryOperands.calendarOperand(literal, datatype);
 
 					int timezoneOffset = calValue.getTimezone();
 

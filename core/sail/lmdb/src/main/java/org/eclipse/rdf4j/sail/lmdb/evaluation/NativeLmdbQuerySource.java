@@ -297,11 +297,13 @@ public interface NativeLmdbQuerySource {
 
 	/**
 	 * Installs a thread-confined dictionary reader scope for synchronous input evaluation. A null result leaves
-	 * ordinary access in place. Close the scope on the calling thread before handing control to the consumer.
+	 * ordinary access in place, as does the default no-op scope. Close the scope on the calling thread before handing
+	 * control to the consumer.
 	 */
 	@InternalUseOnly
 	default SailClosable openWorkerDictionaryReader() {
-		return null;
+		return () -> {
+		};
 	}
 
 	/** Materializes a value using the complete static position mask of its lexical binding. */

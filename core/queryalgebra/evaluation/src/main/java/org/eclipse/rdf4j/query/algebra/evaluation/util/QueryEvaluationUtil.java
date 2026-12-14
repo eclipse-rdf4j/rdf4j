@@ -24,6 +24,8 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.IntegerLiteral;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -57,6 +59,8 @@ public class QueryEvaluationUtil {
 
 	private static final ThreadLocal<CalendarValueCache> CALENDAR_VALUE_CACHE = ThreadLocal
 			.withInitial(CalendarValueCache::new);
+	private static final Class<?> TYPED_LITERAL_CLASS = SimpleValueFactory.getInstance()
+			.createLiteral("1", CoreDatatype.XSD.INT).getClass();
 
 	/*
 	 * ======================================================================= EBV helper
@@ -405,7 +409,7 @@ public class QueryEvaluationUtil {
 						return l.getLabel().equals(r.getLabel());
 					}
 					if (common == CoreDatatype.XSD.BOOLEAN) {
-						return l.booleanValue() == r.booleanValue();
+						return QueryOperands.booleanValue(l) == QueryOperands.booleanValue(r);
 					}
 
 					if (ld == rd && l.getLabel().equals(r.getLabel())) {
@@ -413,7 +417,7 @@ public class QueryEvaluationUtil {
 					}
 
 					if (common.isCalendarDatatype()) {
-						int c = QueryEvaluationUtility.compareCalendars(calendarValueForComparison(l),
+						int c = QueryOperands.compareCalendars(calendarValueForComparison(l),
 								calendarValueForComparison(r));
 						if (c == DatatypeConstants.INDETERMINATE && ld == rd
 								&& (ld == CoreDatatype.XSD.DATETIME || ld == CoreDatatype.XSD.TIME)) {
@@ -475,7 +479,7 @@ public class QueryEvaluationUtil {
 				}
 			}
 
-			XMLGregorianCalendar value = QueryEvaluationUtility.parseCalendarOperand(label,
+			XMLGregorianCalendar value = QueryOperands.calendarOperand(literal, label,
 					datatype.asXSDDatatypeOrNull());
 			int slot = next;
 			next = (next + 1) & (CACHE_SIZE - 1);
@@ -516,14 +520,16 @@ public class QueryEvaluationUtil {
 				|| left != right && !validIntegerOperand(rightLong, rightLabel, rightStart, rightEnd, rightType)) {
 			throw new NumberFormatException("Invalid integer comparison operand");
 		}
-		if (leftLong != Long.MIN_VALUE && rightLong != Long.MIN_VALUE) {
+		if (leftLong != Long.MIN_VALUE && rightLong != Long.MIN_VALUE
+				&& isLexicalIntegerLiteral(left) && isLexicalIntegerLiteral(right)) {
 			return Long.compare(leftLong, rightLong);
 		}
-		BigInteger l = leftStart == 0 && leftEnd == leftLabel.length() ? left.integerValue()
-				: new BigInteger(leftLabel.substring(leftStart, leftEnd));
-		BigInteger r = rightStart == 0 && rightEnd == rightLabel.length() ? right.integerValue()
-				: new BigInteger(rightLabel.substring(rightStart, rightEnd));
-		return l.compareTo(r);
+		return QueryOperands.integerValue(left).compareTo(QueryOperands.integerValue(right));
+	}
+
+	private static boolean isLexicalIntegerLiteral(Literal literal) {
+		Class<?> type = literal.getClass();
+		return type == SimpleLiteral.class || type == TYPED_LITERAL_CLASS;
 	}
 
 	private static boolean validIntegerOperand(long value, String lexical, int start, int end, CoreDatatype.XSD type) {
@@ -620,10 +626,10 @@ public class QueryEvaluationUtil {
 			if (common != null) {
 				try {
 					if (common == CoreDatatype.XSD.BOOLEAN) {
-						return _lt(Boolean.compare(l.booleanValue(), r.booleanValue()));
+						return _lt(Boolean.compare(QueryOperands.booleanValue(l), QueryOperands.booleanValue(r)));
 					}
 					if (common.isCalendarDatatype()) {
-						int c = QueryEvaluationUtility.compareCalendars(calendarValueForComparison(l),
+						int c = QueryOperands.compareCalendars(calendarValueForComparison(l),
 								calendarValueForComparison(r));
 						if (c == DatatypeConstants.INDETERMINATE && ld == rd
 								&& (ld == CoreDatatype.XSD.DATETIME || ld == CoreDatatype.XSD.TIME)) {

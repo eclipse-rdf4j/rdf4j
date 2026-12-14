@@ -12,9 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.numeric;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 
-import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -22,7 +20,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * The SPARQL built-in {@link Function} ROUND, as defined in
@@ -49,18 +47,20 @@ public class Round implements Function {
 
 			// function accepts only numeric literals
 			if (datatype != null && datatype.isNumericDatatype()) {
-				Literal operand = QueryEvaluationUtility.validatedNumericOperand(literal, datatype);
-				if (operand == null) {
+				if (QueryOperands.validatedNumericOperand(literal, datatype) == null) {
 					throw new ValueExprEvaluationException("Invalid numeric operand: " + literal);
 				}
 				if (datatype.isIntegerDatatype()) {
 					return literal;
 				} else if (datatype.isDecimalDatatype()) {
-					return valueFactory.createLiteral(round(operand.decimalValue()));
+					BigDecimal rounded = QueryOperands.round(QueryOperands.decimalValue(literal));
+					return QueryOperands.numericResult(valueFactory, rounded);
 				} else if (datatype == CoreDatatype.XSD.FLOAT) {
-					return valueFactory.createLiteral((float) round(operand.floatValue()));
+					float rounded = (float) QueryOperands.round(QueryOperands.floatValue(literal));
+					return QueryOperands.numericResult(valueFactory, rounded);
 				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
-					return valueFactory.createLiteral(round(operand.doubleValue()));
+					double rounded = QueryOperands.round(QueryOperands.doubleValue(literal));
+					return QueryOperands.numericResult(valueFactory, rounded);
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}
@@ -71,26 +71,6 @@ public class Round implements Function {
 			throw new ValueExprEvaluationException("unexpected input value for function: " + args[0]);
 		}
 
-	}
-
-	/** Rounds to a whole decimal, resolving ties toward positive infinity. */
-	@InternalUseOnly
-	public static BigDecimal round(BigDecimal value) {
-		return value.setScale(0, value.signum() < 0 ? RoundingMode.HALF_DOWN : RoundingMode.HALF_UP);
-	}
-
-	/** Rounds at floating-point precision without narrowing through an integer type. */
-	@InternalUseOnly
-	public static double round(double value) {
-		if (!Double.isFinite(value) || value == 0.0) {
-			return value;
-		}
-		if (value < 0.0 && value >= -0.5) {
-			return -0.0;
-		}
-		double lower = Math.floor(value);
-		// Inspect the distance to the lower integer. Adding 0.5 to the input could move it across a tie.
-		return value - lower >= 0.5 ? lower + 1.0 : lower;
 	}
 
 }

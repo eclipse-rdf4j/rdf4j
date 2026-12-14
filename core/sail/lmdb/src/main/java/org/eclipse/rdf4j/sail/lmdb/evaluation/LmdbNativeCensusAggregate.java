@@ -63,7 +63,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
@@ -1623,14 +1623,14 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			ValueExpr expression = resolve(input, 0);
 			if (expression instanceof ValueConstant constant && constant.getValue() instanceof Literal literal
 					&& literal.getCoreDatatype() instanceof CoreDatatype.XSD type && type.isIntegerDatatype()) {
-				Literal operand = QueryEvaluationUtility.validatedNumericOperand(literal, type);
+				Literal operand = QueryOperands.validatedNumericOperand(literal, type);
 				if (operand == null) {
 					return null;
 				}
 				try {
 					BigInteger[] values = new BigInteger[COMBINATIONS];
 					Literal[] terms = new Literal[COMBINATIONS];
-					Arrays.fill(values, operand.integerValue());
+					Arrays.fill(values, QueryOperands.integerValue(operand));
 					Arrays.fill(terms, literal);
 					return new IntegerExpression(values, terms, 0);
 				} catch (NumberFormatException invalid) {

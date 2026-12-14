@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * A {@link org.eclipse.rdf4j.query.algebra.evaluation.function.Function} that tries to cast its argument to an
@@ -35,17 +36,20 @@ public class DecimalCast extends CastFunction {
 			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 
 			if (datatype != null && datatype.isNumericDatatype()) {
+				validateNumericSource(literal, datatype);
 				try {
 					BigDecimal decimalValue = datatype.isFloatingPointDatatype()
 							? new BigDecimal(floatingPointValue(literal, datatype))
-							: literal.decimalValue();
+							: QueryOperands.decimalValue(literal);
 					return valueFactory.createLiteral(decimalValue.toPlainString(), CoreDatatype.XSD.DECIMAL);
 				} catch (NumberFormatException e) {
 					throw typeError(literal, e);
 				}
 			} else if (datatype == CoreDatatype.XSD.BOOLEAN) {
+				validateNumericSource(literal, datatype);
 				try {
-					return valueFactory.createLiteral(literal.booleanValue() ? "1.0" : "0.0", CoreDatatype.XSD.DECIMAL);
+					return valueFactory.createLiteral(QueryOperands.booleanValue(literal) ? "1.0" : "0.0",
+							CoreDatatype.XSD.DECIMAL);
 				} catch (IllegalArgumentException e) {
 					throw typeError(literal, e);
 				}

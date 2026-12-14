@@ -19,7 +19,9 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * Abstract superclass for {@link CastFunction}s that cast their arguments to an xsd:integer or one of its derived
@@ -35,8 +37,9 @@ public abstract class IntegerCastFunction extends CastFunction {
 			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 
 			if (datatype != null && datatype.isNumericDatatype()) {
+				validateNumericSource(literal, datatype);
 				if (datatype.isIntegerDatatype()) {
-					String lexicalValue = literal.getLabel();
+					String lexicalValue = XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel());
 					if (isValidForDatatype(lexicalValue)) {
 						return valueFactory.createLiteral(lexicalValue, getCoreXsdDatatype());
 					}
@@ -45,16 +48,17 @@ public abstract class IntegerCastFunction extends CastFunction {
 				try {
 					BigInteger integerValue = switch (datatype) {
 					case FLOAT, DOUBLE -> truncateFloatingPoint(literal, datatype);
-					case DECIMAL -> literal.decimalValue().toBigInteger();
-					default -> literal.integerValue();
+					case DECIMAL -> QueryOperands.decimalValue(literal).toBigInteger();
+					default -> QueryOperands.integerValue(literal);
 					};
 					return createTypedLiteral(valueFactory, integerValue).orElseThrow(() -> typeError(literal, null));
 				} catch (ArithmeticException | NumberFormatException e) {
 					throw typeError(literal, e);
 				}
 			} else if (datatype == CoreDatatype.XSD.BOOLEAN) {
+				validateNumericSource(literal, datatype);
 				try {
-					return createTypedLiteral(valueFactory, literal.booleanValue())
+					return createTypedLiteral(valueFactory, QueryOperands.booleanValue(literal))
 							.orElseThrow(() -> typeError(literal, null));
 				} catch (IllegalArgumentException e) {
 					throw typeError(literal, e);
@@ -105,9 +109,6 @@ public abstract class IntegerCastFunction extends CastFunction {
 	 *         successfully converted to the specific datatype.
 	 */
 	protected Optional<Literal> createTypedLiteral(ValueFactory vf, boolean booleanValue) {
-		String lexicalValue = booleanValue ? "1" : "0";
-		return isValidForDatatype(lexicalValue)
-				? Optional.of(vf.createLiteral(lexicalValue, getCoreXsdDatatype()))
-				: Optional.empty();
+		return Optional.of(vf.createLiteral(booleanValue ? "1" : "0", getCoreXsdDatatype()));
 	}
 }

@@ -30,6 +30,8 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.AbstractValueFactory;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -293,6 +295,25 @@ public class ValueComparatorTest {
 				assertEquals(previous, requests.get());
 			}
 		}
+	}
+
+	@Test
+	void calendarSortKeysReadCachedPartialCalendarWithoutChangingIt() {
+		String lexical = "2000+02:00";
+		XMLGregorianCalendar cached = XMLDatatypeUtil.parseCalendar(lexical);
+		AtomicInteger reads = new AtomicInteger();
+		Literal value = new SimpleLiteral(" \t" + lexical + "\n", XSD.GYEAR) {
+			@Override
+			public XMLGregorianCalendar calendarValue() {
+				reads.incrementAndGet();
+				return cached;
+			}
+		};
+		var comparator = new ValueComparator(QueryExecutionPolicy.DEFAULT, bytes -> true);
+		assertTrue(comparator.compare(value, vf.createLiteral("1999+02:00", XSD.GYEAR)) > 0);
+		assertTrue(comparator.compare(value, vf.createLiteral("2001+02:00", XSD.GYEAR)) < 0);
+		assertEquals(1, reads.get());
+		assertEquals(lexical, cached.toXMLFormat());
 	}
 
 	@Test

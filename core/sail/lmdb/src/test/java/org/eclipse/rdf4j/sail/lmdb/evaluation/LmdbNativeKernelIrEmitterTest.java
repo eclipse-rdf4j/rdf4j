@@ -80,6 +80,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
@@ -531,6 +534,27 @@ class LmdbNativeKernelIrEmitterTest {
 		assertEquals(7, hooks.lastFilterId);
 		assertEquals(-1L, hooks.lastA1);
 		assertEquals(-1L, hooks.lastA2);
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void directScalarPreservesCustomFilterHooks(boolean compiled) throws Exception {
+		FragmentIR predicate = FragmentIR.predicate(new FragmentNode.IsBound(new FragmentNode.Argument(0)));
+		var direct = new KernelScalar.Direct(predicate, FragmentCompiler.compilePredicate(predicate));
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.TRUTH, row -> true, direct, null);
+		var filter = new FilterValue(7, new Operand[] { Operand.col(0) }, true, null, binding);
+		Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+		TestHooks hooks = new TestHooks();
+		hooks.filterAccept = id -> id == 2L;
+		ContextBuilder inputs = context().domains(new long[] { 1L, 2L, 3L }).hooks(hooks);
+
+		assertRows(compiled ? run(ir, inputs) : runInterpreted(ir, inputs), new long[][] { { 2L } });
+		assertEquals(3, hooks.filterCalls);
+		assertEquals(7, hooks.lastFilterId);
+
+		ContextBuilder noHooks = context().domains(new long[] { 1L, 2L, 3L }).hooks(null);
+		assertRows(compiled ? run(ir, noHooks) : runInterpreted(ir, noHooks),
+				new long[][] { { 1L }, { 2L }, { 3L } });
 	}
 
 	// ------------------------------------------------------------------

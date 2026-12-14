@@ -66,11 +66,10 @@ public class MathUtil {
 	}
 
 	private static Literal validatedOperand(Literal input, CoreDatatype.XSD type) {
-		Literal operand = QueryEvaluationUtility.validatedNumericOperand(input, type);
-		if (operand == null) {
+		if (QueryOperands.validatedNumericOperand(input, type) == null) {
 			throw new ValueExprEvaluationException("Invalid numeric operand: " + input);
 		}
-		return operand;
+		return input;
 	}
 
 	private static Literal compute(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf,
@@ -109,8 +108,8 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdInteger(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		BigInteger left = leftLit.integerValue();
-		BigInteger right = rightLit.integerValue();
+		BigInteger left = QueryOperands.integerValue(leftLit);
+		BigInteger right = QueryOperands.integerValue(rightLit);
 
 		switch (op) {
 		case PLUS:
@@ -127,7 +126,7 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdDecimal(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		return computeForXsdDecimal(leftLit.decimalValue(), rightLit.decimalValue(), op, vf);
+		return computeForXsdDecimal(QueryOperands.decimalValue(leftLit), QueryOperands.decimalValue(rightLit), op, vf);
 	}
 
 	private static Literal computeForXsdDecimal(BigDecimal left, BigDecimal right, MathOp op, ValueFactory vf) {
@@ -194,23 +193,23 @@ public class MathUtil {
 	}
 
 	private static float promoteToFloat(Literal literal) {
-		float value = literal.floatValue();
+		float value = QueryOperands.floatValue(literal);
 		return Float.floatToRawIntBits(value) == Integer.MIN_VALUE && exactZero(literal) ? 0.0f : value;
 	}
 
 	private static double promoteToDouble(Literal literal) {
 		// A lexical float must round at its own precision before it is widened.
 		if (literal.getCoreDatatype() == CoreDatatype.XSD.FLOAT) {
-			return literal.floatValue();
+			return QueryOperands.floatValue(literal);
 		}
-		double value = literal.doubleValue();
+		double value = QueryOperands.doubleValue(literal);
 		return Double.doubleToRawLongBits(value) == Long.MIN_VALUE && exactZero(literal) ? 0.0d : value;
 	}
 
 	private static boolean exactZero(Literal literal) {
 		// Integer and decimal have a single zero. A negative nonzero value that underflows still becomes -0.
 		return !literal.getCoreDatatype().asXSDDatatypeOrNull().isFloatingPointDatatype()
-				&& literal.decimalValue().signum() == 0;
+				&& QueryOperands.decimalValue(literal).signum() == 0;
 	}
 
 	private static CoreDatatype.XSD determineCommonDatatype(MathOp op, CoreDatatype.XSD leftDatatype,
@@ -283,8 +282,8 @@ public class MathUtil {
 		}
 
 		private void addInteger(Literal addend) {
-			BigInteger left = subtotal instanceof BigInteger integer ? integer : value.integerValue();
-			BigInteger next = left.add(addend.integerValue());
+			BigInteger left = subtotal instanceof BigInteger integer ? integer : QueryOperands.integerValue(value);
+			BigInteger next = left.add(QueryOperands.integerValue(addend));
 			// Adding to zero can return an operand whose formatting is an observable callback.
 			if (next != null && next.getClass() == BigInteger.class) {
 				subtotal = next;
@@ -296,7 +295,7 @@ public class MathUtil {
 		}
 
 		private void addDecimal(Literal addend) {
-			BigDecimal next = decimalValue().add(addend.decimalValue());
+			BigDecimal next = decimalValue().add(QueryOperands.decimalValue(addend));
 			// Keep custom formatting callbacks and scale limits on the eager path.
 			if (next.getClass() == BigDecimal.class && next.scale() >= 0
 					&& (long) next.scale() + 3 <= Integer.MAX_VALUE) {
@@ -315,7 +314,7 @@ public class MathUtil {
 			if (subtotal instanceof BigInteger integer) {
 				return new BigDecimal(integer);
 			}
-			return value.decimalValue();
+			return QueryOperands.decimalValue(value);
 		}
 
 		public Literal sum() {

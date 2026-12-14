@@ -33,7 +33,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
@@ -269,12 +269,7 @@ final class LmdbNativeValueCodec {
 			return nativeTripleTermsEnabled() ? DecodedValue.triple(value) : DecodedValue.ERROR;
 		}
 		if (value instanceof Literal) {
-			Literal literal = (Literal) value;
-			String language = literal.getLanguage().orElse(null);
-			CoreDatatype coreDatatype = literal.getCoreDatatype();
-			String datatype = literal.getDatatype().stringValue();
-			return DecodedValue.literal(literal.getLabel(), language, datatype, coreDatatype,
-					literal.getBaseDirection());
+			return DecodedValue.suppliedLiteral((Literal) value);
 		}
 		if (value instanceof IRI) {
 			return DecodedValue.iri(value.stringValue());
@@ -338,7 +333,7 @@ final class LmdbNativeValueCodec {
 			}
 			return zeroFractions ? calendar : 0L;
 		}
-		if (!value.numeric() || value.originalLabel() != null) {
+		if (value.originalLabel() != null || !value.numeric()) {
 			return 0L;
 		}
 		CoreDatatype.XSD type = value.coreDatatype().asXSDDatatypeOrNull();
@@ -1054,7 +1049,7 @@ final class LmdbNativeValueCodec {
 				if (parse && size > CHUNK) {
 					return Decision.DECLINE;
 				}
-				if (!QueryEvaluationUtility.isValidNumericLexical(this, type)) {
+				if (!QueryOperands.isValidNumericLexical(this, type)) {
 					return Decision.FALSE;
 				}
 				if (parse) {
@@ -1489,6 +1484,81 @@ final class LmdbNativeValueCodec {
 			return value ? TRUE : FALSE;
 		}
 
+		/** Keep the caller's literal for value access and retain its original RDF spelling for term operations. */
+		static DecodedValue suppliedLiteral(Literal literal) {
+			CoreDatatype datatype = literal.getCoreDatatype();
+			String label = literal.getLabel();
+			String language = literal.getLanguage().orElse(null);
+			String datatypeIri = literal.getDatatype().stringValue();
+			Literal.BaseDirection direction = literal.getBaseDirection();
+			return datatype instanceof CoreDatatype.XSD type && type.isNumericDatatype()
+					? new SuppliedNumber(literal, label, language, datatypeIri, type, direction)
+					: new DecodedValue(Kind.LITERAL, label, language, datatypeIri, datatype, null, null, direction,
+							literal);
+		}
+
+		/** Read a supplied number lazily so term and text operations need only the original label. */
+		private static final class SuppliedNumber extends DecodedValue {
+			// Numeric reads produce a BigDecimal or a Double. The distinct sentinel also caches failed validation.
+			private static final Number INVALID = BigInteger.ZERO;
+			private volatile Number number;
+
+			private SuppliedNumber(Literal literal, String label, String language, String datatypeIri,
+					CoreDatatype.XSD type, Literal.BaseDirection direction) {
+				super(Kind.LITERAL, label, language, datatypeIri, type, null, null, direction, literal);
+			}
+
+			private Number number() {
+				Number cached = number;
+				if (cached == null) {
+					cached = readNumber();
+					number = cached;
+				}
+				return cached;
+			}
+
+			private Number readNumber() {
+				Literal literal = originalLiteral();
+				CoreDatatype.XSD type = (CoreDatatype.XSD) coreDatatype();
+				if (QueryOperands.validatedNumericOperand(literal, type) == null) {
+					return INVALID;
+				}
+				try {
+					return switch (type) {
+					case FLOAT -> (double) QueryOperands.floatValue(literal);
+					case DOUBLE -> QueryOperands.doubleValue(literal);
+					case DECIMAL -> QueryOperands.decimalValue(literal);
+					default -> new BigDecimal(QueryOperands.integerValue(literal));
+					};
+				} catch (IllegalArgumentException e) {
+					return INVALID;
+				}
+			}
+
+			@Override
+			BigDecimal decimalValue() {
+				return number() instanceof BigDecimal exact ? exact : null;
+			}
+
+			@Override
+			Double floatingValue() {
+				return number() instanceof Double binary ? binary : null;
+			}
+
+			@Override
+			boolean numeric() {
+				return number() != INVALID;
+			}
+
+			@Override
+			long ownedBytes() {
+				long valueBytes = ((CoreDatatype.XSD) coreDatatype()).isFloatingPointDatatype()
+						? FLOATING_OBJECT_BYTES
+						: NUMERIC_OBJECT_BYTES + 4L * originalLabel().length();
+				return Math.addExact(super.ownedBytes(), 8L + valueBytes);
+			}
+		}
+
 		static final DecodedValue ERROR = new DecodedValue(Kind.ERROR, null, null, null, CoreDatatype.NONE, null,
 				null, Literal.BaseDirection.NONE);
 
@@ -1500,7 +1570,7 @@ final class LmdbNativeValueCodec {
 		private final BigDecimal decimalValue;
 		private final Double floatingValue;
 		private final Literal.BaseDirection baseDirection;
-		/** Retains admitted triple or blank node authority, or a detached calendar literal for constant comparisons. */
+		/** Retains a supplied literal, scoped resource, or detached calendar constant. */
 		private final Value termValue;
 
 		private DecodedValue(Kind kind, String label, String language, String datatypeIri, CoreDatatype coreDatatype,
@@ -1547,6 +1617,10 @@ final class LmdbNativeValueCodec {
 			return termValue;
 		}
 
+		Literal originalLiteral() {
+			return termValue instanceof Literal literal ? literal : null;
+		}
+
 		static DecodedValue literal(String label, String language, String datatypeIri, CoreDatatype datatype) {
 			return literal(label, language, datatypeIri, datatype, Literal.BaseDirection.NONE);
 		}
@@ -1559,7 +1633,7 @@ final class LmdbNativeValueCodec {
 			Double floating = null;
 			if (datatype instanceof CoreDatatype.XSD type && type.isNumericDatatype()) {
 				String lexical = XMLDatatypeUtil.collapseWhiteSpace(label);
-				if (QueryEvaluationUtility.isValidNumericLexical(lexical, type)) {
+				if (QueryOperands.isValidNumericLexical(lexical, type)) {
 					if (type.isFloatingPointDatatype()) {
 						floating = parseFloatingLabel(lexical, type);
 					} else {
@@ -1700,6 +1774,26 @@ final class LmdbNativeValueCodec {
 
 		boolean numeric() {
 			return decimalValue != null || floatingValue != null;
+		}
+
+		/** Returns null for an ill-typed Boolean. */
+		Boolean booleanValue() {
+			Literal literal = originalLiteral();
+			if (literal != null) {
+				if (QueryOperands.validatedNumericOperand(literal, CoreDatatype.XSD.BOOLEAN) == null) {
+					return null;
+				}
+				try {
+					return QueryOperands.booleanValue(literal);
+				} catch (IllegalArgumentException e) {
+					return null;
+				}
+			}
+			return switch (XMLDatatypeUtil.collapseWhiteSpace(label())) {
+			case "true", "1" -> true;
+			case "false", "0" -> false;
+			default -> null;
+			};
 		}
 
 		/** Exact xsd:string construction shape; permits duplicate-key probing before allocating a Literal. */

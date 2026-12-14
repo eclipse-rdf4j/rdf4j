@@ -43,8 +43,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Abs;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Round;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -800,7 +799,7 @@ final class LmdbNativeScalarExpressionCompiler {
 			CoreDatatype resultType = value.coreDatatype;
 			if (value.decimal.signum() < 0 && resultType instanceof CoreDatatype.XSD type
 					&& type != CoreDatatype.XSD.INTEGER && type.isIntegerDatatype()) {
-				resultType = Abs.resultDatatype(type, magnitude.toBigIntegerExact());
+				resultType = QueryOperands.absResultDatatype(type, magnitude.toBigIntegerExact());
 			}
 			return LmdbNativeNumericValue.decimal(magnitude, resultType);
 		}
@@ -820,8 +819,8 @@ final class LmdbNativeScalarExpressionCompiler {
 							value.coreDatatype);
 		}
 		return value.floating
-				? LmdbNativeNumericValue.floating(Round.round(value.doubleValue), value.coreDatatype)
-				: LmdbNativeNumericValue.decimal(Round.round(value.decimal),
+				? LmdbNativeNumericValue.floating(QueryOperands.round(value.doubleValue), value.coreDatatype)
+				: LmdbNativeNumericValue.decimal(QueryOperands.round(value.decimal),
 						value.coreDatatype);
 	}
 

@@ -13,13 +13,21 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.xsd;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.math.BigInteger;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -43,6 +51,51 @@ class CalendarAndStringCastBoundaryTest {
 	}
 
 	@Test
+	void stringCastPreservesValidationAndLexicalFactoryHooks() {
+		String label = " \t a  b\n";
+		Literal input = VF.createLiteral(label);
+		Literal result = VF.createLiteral(label);
+		AtomicInteger validations = new AtomicInteger();
+		var cast = new StringCast() {
+			@Override
+			protected boolean isValidForDatatype(String lexicalValue) {
+				assertEquals("a b", lexicalValue);
+				validations.incrementAndGet();
+				return true;
+			}
+		};
+		ValueFactory factory = new SimpleValueFactory() {
+			@Override
+			public Literal createLiteral(String lexical, CoreDatatype datatype) {
+				assertEquals(label, lexical);
+				assertSame(CoreDatatype.XSD.STRING, datatype);
+				return result;
+			}
+		};
+		assertSame(result, cast.evaluate(factory, input));
+		assertEquals(1, validations.get());
+	}
+
+	@Test
+	void stringCastStillDispatchesToConvertWhenTheSubclassRejectsItsLexicalForm() {
+		Literal input = VF.createLiteral("  x  ");
+		Literal converted = VF.createLiteral("custom");
+		var cast = new StringCast() {
+			@Override
+			protected boolean isValidForDatatype(String lexicalValue) {
+				return false;
+			}
+
+			@Override
+			protected Literal convert(ValueFactory factory, Value value) {
+				assertSame(input, value);
+				return converted;
+			}
+		};
+		assertSame(converted, cast.evaluate(VF, input));
+	}
+
+	@Test
 	void dateCastsPreserveTheWholeYearAndLocalCalendarFields() {
 		var date = new DateCast();
 		var datetime = new DateTimeCast();
@@ -62,6 +115,51 @@ class CalendarAndStringCastBoundaryTest {
 						"0001-02-03T04:05:06.000000000001+14:00", XSD.DATETIME),
 				() -> assertThrows(ValueExprEvaluationException.class, () -> datetime.evaluate(VF,
 						VF.createLiteral("0001-02-03T04:05:06", XSD.DATETIMESTAMP))));
+	}
+
+	@Test
+	void typedCalendarCastsReadAndPreserveTheCachedCalendar() {
+		Function date = new DateCast();
+		Function dateTime = new DateTimeCast();
+		var leapSecond = new CachedCalendarLiteral("2017-01-01T00:59:60+01:00", XSD.DATETIME);
+		var largeYear = new CachedCalendarLiteral("12345678901234567890-02-03-14:00", XSD.DATE);
+		var stamp = new CachedCalendarLiteral("2000-02-03T04:05:06+00:00", XSD.DATETIMESTAMP);
+
+		assertAll(
+				() -> assertEquals(VF.createLiteral("2017-01-01+01:00", XSD.DATE), date.evaluate(VF, leapSecond)),
+				() -> assertEquals(VF.createLiteral("12345678901234567890-02-03T00:00:00-14:00", XSD.DATETIME),
+						dateTime.evaluate(VF, largeYear)),
+				() -> assertEquals(VF.createLiteral(stamp.getLabel(), XSD.DATETIME), dateTime.evaluate(VF, stamp)),
+				() -> assertSame(largeYear, date.evaluate(VF, largeYear)),
+				() -> assertSame(leapSecond, dateTime.evaluate(VF, leapSecond)));
+		assertAll(
+				() -> assertEquals(2, leapSecond.reads),
+				() -> assertEquals(2, largeYear.reads),
+				() -> assertEquals(leapSecond.getLabel(), leapSecond.calendar.toXMLFormat()),
+				() -> assertEquals(largeYear.getLabel(), largeYear.calendar.toXMLFormat()));
+	}
+
+	@Test
+	void dateCastReadsTheCalendarFromThePlainStringExtension() {
+		var leapSecond = new CachedCalendarLiteral("2017-01-01T00:59:60+01:00", XSD.STRING);
+		assertEquals(VF.createLiteral("2017-01-01+01:00", XSD.DATE), new DateCast().evaluate(VF, leapSecond));
+		assertEquals(1, leapSecond.reads);
+		assertEquals(leapSecond.getLabel(), leapSecond.calendar.toXMLFormat());
+	}
+
+	@Test
+	void yearUsesTheLexicalFactoryWithItsFullYear() {
+		String year = "12345678901234567890";
+		Literal result = VF.createLiteral(year, XSD.INTEGER);
+		ValueFactory factory = new SimpleValueFactory() {
+			@Override
+			public Literal createLiteral(String lexical, CoreDatatype datatype) {
+				assertEquals(year, lexical);
+				assertSame(CoreDatatype.XSD.INTEGER, datatype);
+				return result;
+			}
+		};
+		assertSame(result, new Year().evaluate(factory, VF.createLiteral(year + "-02-03Z", XSD.DATE)));
 	}
 
 	@Test
@@ -96,5 +194,21 @@ class CalendarAndStringCastBoundaryTest {
 
 	private static void assertCast(Function function, String input, IRI type, String expected, IRI expectedType) {
 		assertEquals(VF.createLiteral(expected, expectedType), function.evaluate(VF, VF.createLiteral(input, type)));
+	}
+
+	private static final class CachedCalendarLiteral extends SimpleLiteral {
+		private final XMLGregorianCalendar calendar;
+		private int reads;
+
+		private CachedCalendarLiteral(String lexical, IRI datatype) {
+			super(lexical, datatype);
+			this.calendar = XMLDatatypeUtil.parseCalendar(lexical);
+		}
+
+		@Override
+		public XMLGregorianCalendar calendarValue() {
+			reads++;
+			return calendar;
+		}
 	}
 }

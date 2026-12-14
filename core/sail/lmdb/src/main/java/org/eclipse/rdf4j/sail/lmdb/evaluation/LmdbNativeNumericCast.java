@@ -28,19 +28,15 @@ final class LmdbNativeNumericCast {
 			return DecodedValue.ERROR;
 		}
 		if (input.coreDatatype() == XSD.BOOLEAN) {
-			int bit = input == DecodedValue.bool(true) ? 1
-					: input == DecodedValue.bool(false) ? 0
-							: switch (XMLDatatypeUtil.collapseWhiteSpace(input.label())) {
-							case "true", "1" -> 1;
-							case "false", "0" -> 0;
-							default -> -1;
-							};
-			if (bit < 0) {
+			Boolean bool = input == DecodedValue.bool(true) ? Boolean.TRUE
+					: input == DecodedValue.bool(false) ? Boolean.FALSE : input.booleanValue();
+			if (bool == null) {
 				return DecodedValue.ERROR;
 			}
 			if (target == XSD.BOOLEAN) {
 				return input;
 			}
+			int bit = bool ? 1 : 0;
 			return switch (target) {
 			case FLOAT, DOUBLE -> DecodedValue.floating(bit, target);
 			case DECIMAL -> DecodedValue.decimal(BigDecimal.valueOf(bit).setScale(1), target);

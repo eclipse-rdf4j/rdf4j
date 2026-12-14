@@ -22,12 +22,15 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.mock;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.xml.datatype.XMLGregorianCalendar;
 
@@ -35,6 +38,8 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -145,6 +150,50 @@ public class QueryEvaluationUtilTest {
 						QueryEvaluationUtility.compareLiterals(noZone, stamp, LT)),
 				() -> assertTrue(QueryEvaluationUtil.compare(noZone, noZone, EQ)),
 				() -> assertTrue(new ValueComparator().compare(padded, stamp) < 0));
+	}
+
+	@Test
+	void calendarPredicatesReadTheLiteralCalendarAndKeepItUnchanged() {
+		String lexical = "2017-01-01T00:59:60+01:00";
+		XMLGregorianCalendar cached = XMLDatatypeUtil.parseCalendar(lexical);
+		AtomicInteger reads = new AtomicInteger();
+		Literal literal = new SimpleLiteral(" \t" + lexical + "\n", XSD.DATETIME) {
+			@Override
+			public XMLGregorianCalendar calendarValue() {
+				reads.incrementAndGet();
+				return cached;
+			}
+		};
+		Literal utc = f.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME);
+		Literal later = f.createLiteral("2017-01-01T00:00:00Z", XSD.DATETIME);
+
+		assertTrue(QueryEvaluationUtil.compare(literal, utc, EQ));
+		assertEquals(1, reads.get());
+		assertEquals(QueryEvaluationUtility.Result._true, QueryEvaluationUtility.compareLiterals(literal, later, LT));
+		assertEquals(2, reads.get());
+		assertEquals(lexical, cached.toXMLFormat());
+	}
+
+	@Test
+	void calendarPredicatesAcceptCalendarsFromDifferentImplementations() {
+		Literal jdk = f.createLiteral("2017-01-01T00:59:60+01:00", XSD.DATETIME);
+		Literal midnight = f.createLiteral("2017-01-01T00:00:00Z", XSD.DATETIME);
+		String lexical = "2017-01-01T00:59:60.0+01:00";
+		XMLGregorianCalendar custom = mock(XMLGregorianCalendar.class,
+				delegatesTo(XMLDatatypeUtil.parseCalendar(lexical)));
+		Literal literal = new SimpleLiteral(lexical, XSD.DATETIME) {
+			@Override
+			public XMLGregorianCalendar calendarValue() {
+				return custom;
+			}
+		};
+
+		assertAll(
+				() -> assertTrue(QueryEvaluationUtil.compare(jdk, literal, EQ)),
+				() -> assertEquals(QueryEvaluationUtility.Result._true,
+						QueryEvaluationUtility.compareLiterals(jdk, literal, EQ)),
+				() -> assertEquals(QueryEvaluationUtility.Result._true,
+						QueryEvaluationUtility.compareLiterals(literal, midnight, LT)));
 	}
 
 	@Test

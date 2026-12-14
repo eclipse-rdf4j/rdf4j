@@ -22,7 +22,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * The SPARQL built-in {@link Function} YEAR, as defined in
@@ -50,11 +50,10 @@ public class Year implements Function {
 
 			if (datatype != null && datatype.isCalendarDatatype()) {
 				try {
-					XMLGregorianCalendar calValue = QueryEvaluationUtility.parseCalendarOperand(literal.getLabel(),
-							datatype);
+					XMLGregorianCalendar calValue = QueryOperands.calendarOperand(literal, datatype);
 					BigInteger year = calValue.getEonAndYear();
 					if (year != null) {
-						return valueFactory.createLiteral(year);
+						return valueFactory.createLiteral(year.toString(), CoreDatatype.XSD.INTEGER);
 					} else {
 						throw new ValueExprEvaluationException("can not determine year from value: " + argValue);
 					}

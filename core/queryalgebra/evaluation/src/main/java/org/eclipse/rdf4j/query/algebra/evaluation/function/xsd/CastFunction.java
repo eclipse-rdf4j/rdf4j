@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * Abstract superclass for {@link org.eclipse.rdf4j.query.algebra.evaluation.function.Function}s that cast an argument
@@ -45,31 +46,23 @@ public abstract class CastFunction implements Function {
 
 		if (args[0] instanceof Literal literal) {
 			CoreDatatype datatype = literal.getCoreDatatype();
-			CoreDatatype.XSD target = getCoreXsdDatatype();
-
 			if (QueryEvaluationUtility.isStringLiteral(literal)) {
 				String lexicalValue = XMLDatatypeUtil.collapseWhiteSpace(literal.getLabel());
 				if (isValidForDatatype(lexicalValue)) {
-					return valueFactory.createLiteral(lexicalValue, target);
+					return valueFactory.createLiteral(lexicalValue, getCoreXsdDatatype());
 				}
-			} else {
-				if ((target.isNumericDatatype() || target == CoreDatatype.XSD.BOOLEAN)
-						&& datatype instanceof CoreDatatype.XSD source
-						&& (source.isNumericDatatype() || source == CoreDatatype.XSD.BOOLEAN)) {
-					Literal checked = QueryEvaluationUtility.validatedNumericOperand(literal, source);
-					if (checked == null) {
+			} else if (datatype != null && datatype == getCoreXsdDatatype()) {
+				CoreDatatype.XSD target = (CoreDatatype.XSD) datatype;
+				if (target.isCalendarDatatype()) {
+					try {
+						QueryOperands.calendarOperand(literal, target);
+					} catch (IllegalArgumentException e) {
 						throw typeError(literal, null);
 					}
-					if (datatype != target) {
-						literal = checked;
-					}
+				} else if (target.isNumericDatatype() || target == CoreDatatype.XSD.BOOLEAN) {
+					validateNumericSource(literal, target);
 				}
-				if (datatype == target) {
-					if (target.isCalendarDatatype() && !isValidForDatatype(literal.getLabel())) {
-						throw typeError(literal, null);
-					}
-					return literal;
-				}
+				return literal;
 			}
 			return convert(valueFactory, literal);
 		} else {
@@ -119,7 +112,7 @@ public abstract class CastFunction implements Function {
 
 	static boolean isValidCalendar(String lexicalValue, CoreDatatype.XSD type) {
 		try {
-			QueryEvaluationUtility.parseCalendarOperand(lexicalValue, type);
+			QueryOperands.parseCalendarOperand(lexicalValue, type);
 			return true;
 		} catch (IllegalArgumentException invalidCalendar) {
 			return false;
@@ -127,11 +120,17 @@ public abstract class CastFunction implements Function {
 	}
 
 	static boolean isFloatingPointLexical(String lexicalValue) {
-		return QueryEvaluationUtility.isFloatingPointLexical(lexicalValue);
+		return QueryOperands.isFloatingPointLexical(lexicalValue);
 	}
 
 	static double floatingPointValue(Literal literal, CoreDatatype.XSD datatype) {
-		return datatype == CoreDatatype.XSD.FLOAT ? literal.floatValue() : literal.doubleValue();
+		return datatype == CoreDatatype.XSD.FLOAT ? QueryOperands.floatValue(literal) : QueryOperands.doubleValue(literal);
+	}
+
+	final void validateNumericSource(Literal literal, CoreDatatype.XSD datatype) {
+		if (QueryOperands.validatedNumericOperand(literal, datatype) == null) {
+			throw typeError(literal, null);
+		}
 	}
 
 	/**

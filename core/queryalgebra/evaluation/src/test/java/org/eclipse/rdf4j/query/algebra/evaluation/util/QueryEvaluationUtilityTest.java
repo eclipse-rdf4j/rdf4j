@@ -373,11 +373,11 @@ public class QueryEvaluationUtilityTest {
 	void numericOperandValidationRequiresAsciiDigitsInDecimalMantissas() {
 		for (String lexical : List.of(".", "+.", "-.", ".١", "0.1e1")) {
 			Literal invalid = f.createLiteral(lexical, XSD.DECIMAL);
-			assertNull(QueryEvaluationUtility.validatedNumericOperand(invalid, CoreDatatype.XSD.DECIMAL), lexical);
+			assertNull(QueryOperands.validatedNumericOperand(invalid, CoreDatatype.XSD.DECIMAL), lexical);
 		}
 		for (String lexical : List.of(".1", "0.", "-0", "+.5", "5", "5.0")) {
 			Literal valid = f.createLiteral(lexical, XSD.DECIMAL);
-			assertSame(valid, QueryEvaluationUtility.validatedNumericOperand(valid, CoreDatatype.XSD.DECIMAL), lexical);
+			assertSame(valid, QueryOperands.validatedNumericOperand(valid, CoreDatatype.XSD.DECIMAL), lexical);
 		}
 	}
 
@@ -391,14 +391,14 @@ public class QueryEvaluationUtilityTest {
 		String decimal = "+.0" + "123456789".repeat(512) + "00";
 		String integer = "-000" + "123456789".repeat(512);
 		for (int i = 0; i < 10; i++) {
-			assertTrue(QueryEvaluationUtility.isValidNumericLexical(decimal, CoreDatatype.XSD.DECIMAL));
-			assertTrue(QueryEvaluationUtility.isValidNumericLexical(integer, CoreDatatype.XSD.NEGATIVE_INTEGER));
+			assertTrue(QueryOperands.isValidNumericLexical(decimal, CoreDatatype.XSD.DECIMAL));
+			assertTrue(QueryOperands.isValidNumericLexical(integer, CoreDatatype.XSD.NEGATIVE_INTEGER));
 		}
 		long before = allocationBean.getCurrentThreadAllocatedBytes();
 		int valid = 0;
 		for (int i = 0; i < 64; i++) {
-			valid += QueryEvaluationUtility.isValidNumericLexical(decimal, CoreDatatype.XSD.DECIMAL) ? 1 : 0;
-			valid += QueryEvaluationUtility.isValidNumericLexical(integer, CoreDatatype.XSD.NEGATIVE_INTEGER) ? 1 : 0;
+			valid += QueryOperands.isValidNumericLexical(decimal, CoreDatatype.XSD.DECIMAL) ? 1 : 0;
+			valid += QueryOperands.isValidNumericLexical(integer, CoreDatatype.XSD.NEGATIVE_INTEGER) ? 1 : 0;
 		}
 		long allocated = allocationBean.getCurrentThreadAllocatedBytes() - before;
 		assertEquals(128, valid);
@@ -418,17 +418,17 @@ public class QueryEvaluationUtilityTest {
 					"-9223372036854775808", "-9223372036854775809", "18446744073709551615", "18446744073709551616",
 					"-18446744073709551615", "+00018446744073709551615", "-" + "0".repeat(30))) {
 				assertEquals(XMLDatatypeUtil.isValidValue(label, type),
-						QueryEvaluationUtility.isValidNumericLexical(characterOnly(label), type), type + " " + label);
+						QueryOperands.isValidNumericLexical(characterOnly(label), type), type + " " + label);
 			}
 		}
 		for (CoreDatatype.XSD type : List.of(CoreDatatype.XSD.FLOAT, CoreDatatype.XSD.DOUBLE)) {
 			for (String label : List.of("INF", "-INF", "NaN", "1e+60", "-.42E-20", "1.E9", "+0000", "\tINF\r\n",
 					" \t+1.25e-7\n")) {
-				assertTrue(QueryEvaluationUtility.isValidNumericLexical(characterOnly(label), type), label);
+				assertTrue(QueryOperands.isValidNumericLexical(characterOnly(label), type), label);
 			}
 			for (String label : List.of("", ".", "+.", "+INF", "-NaN", "Infinity", "1e+", "1f", "１", "1 E2",
 					"\u000bINF", "1e\t-7", "\u00a0-1.2")) {
-				assertFalse(QueryEvaluationUtility.isValidNumericLexical(characterOnly(label), type), label);
+				assertFalse(QueryOperands.isValidNumericLexical(characterOnly(label), type), label);
 			}
 		}
 	}

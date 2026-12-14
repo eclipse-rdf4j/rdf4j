@@ -69,6 +69,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -1187,7 +1188,7 @@ public final class LmdbNativeExpressionCompiler {
 				} else {
 					result = value instanceof Literal literal
 							&& literal.getCoreDatatype() instanceof CoreDatatype.XSD xsd && xsd.isNumericDatatype()
-							&& QueryEvaluationUtility.validatedNumericOperand(literal, xsd) != null;
+							&& QueryOperands.validatedNumericOperand(literal, xsd) != null;
 				}
 				return result ? TRUE : FALSE;
 			}

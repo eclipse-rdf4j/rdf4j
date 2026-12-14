@@ -19,7 +19,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * The SPARQL built-in {@link Function} TZ, as defined in <a href="http://www.w3.org/TR/sparql11-query/#func-tz">SPARQL
@@ -46,14 +46,14 @@ public class Tz implements Function {
 			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 
 			if (datatype != null && datatype.isCalendarDatatype()) {
-				String lexical = literal.getLabel();
 				try {
-					var calendar = QueryEvaluationUtility.parseCalendarOperand(lexical, datatype);
+					var calendar = QueryOperands.calendarOperand(literal, datatype);
 					if (calendar.getTimezone() == DatatypeConstants.FIELD_UNDEFINED) {
 						return valueFactory.createLiteral("");
 					}
 					// Validation already collapsed XML whitespace. Read the suffix of the original label
 					// to keep the timezone spelling, including the sign of a zero offset.
+					String lexical = literal.getLabel();
 					int end = lexical.length();
 					while (" \t\r\n".indexOf(lexical.charAt(end - 1)) >= 0) {
 						end--;

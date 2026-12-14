@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.numeric;
 
 import java.math.BigInteger;
 
-import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -21,7 +20,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * The SPARQL built-in {@link Function} ABS, as defined in
@@ -48,19 +47,19 @@ public class Abs implements Function {
 
 			// ABS function accepts only numeric literals
 			if (datatype != null && datatype.isNumericDatatype()) {
-				Literal operand = QueryEvaluationUtility.validatedNumericOperand(literal, datatype);
-				if (operand == null) {
+				if (QueryOperands.validatedNumericOperand(literal, datatype) == null) {
 					throw new ValueExprEvaluationException("Invalid numeric operand: " + literal);
 				}
 				if (datatype.isIntegerDatatype()) {
-					BigInteger magnitude = operand.integerValue().abs();
-					return valueFactory.createLiteral(magnitude.toString(), resultDatatype(datatype, magnitude));
+					BigInteger magnitude = QueryOperands.decimalValue(literal).abs().toBigIntegerExact();
+					return valueFactory.createLiteral(magnitude.toString(),
+							QueryOperands.absResultDatatype(datatype, magnitude));
 				} else if (datatype.isDecimalDatatype()) {
-					return valueFactory.createLiteral(operand.decimalValue().abs());
+					return QueryOperands.numericResult(valueFactory, QueryOperands.decimalValue(literal).abs());
 				} else if (datatype == CoreDatatype.XSD.FLOAT) {
-					return valueFactory.createLiteral(Math.abs(operand.floatValue()));
+					return QueryOperands.numericResult(valueFactory, Math.abs(QueryOperands.floatValue(literal)));
 				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
-					return valueFactory.createLiteral(Math.abs(operand.doubleValue()));
+					return QueryOperands.numericResult(valueFactory, Math.abs(QueryOperands.doubleValue(literal)));
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}
@@ -71,21 +70,6 @@ public class Abs implements Function {
 			throw new ValueExprEvaluationException("unexpected input value for function: " + args[0]);
 		}
 
-	}
-
-	/** Uses the original integer datatype where it can represent the magnitude of a valid input. */
-	@InternalUseOnly
-	public static CoreDatatype.XSD resultDatatype(CoreDatatype.XSD datatype, BigInteger magnitude) {
-		boolean fits = switch (datatype) {
-		case BYTE -> magnitude.bitLength() < Byte.SIZE;
-		case SHORT -> magnitude.bitLength() < Short.SIZE;
-		case INT -> magnitude.bitLength() < Integer.SIZE;
-		case LONG -> magnitude.bitLength() < Long.SIZE;
-		case NEGATIVE_INTEGER -> false;
-		case NON_POSITIVE_INTEGER -> magnitude.signum() == 0;
-		default -> true;
-		};
-		return fits ? datatype : CoreDatatype.XSD.INTEGER;
 	}
 
 }

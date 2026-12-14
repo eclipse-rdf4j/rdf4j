@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CalendarValues;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -176,8 +177,8 @@ public class ValueComparator implements Comparator<Value> {
 			// Only inspect validity on the error path. Ill-typed terms sort after the valid group.
 			if (leftDatatype != null && rightDatatype != null && leftDatatype.isNumericDatatype()
 					&& rightDatatype.isNumericDatatype()) {
-				boolean leftValid = QueryEvaluationUtility.validatedNumericOperand(leftLit, leftDatatype) != null;
-				boolean rightValid = QueryEvaluationUtility.validatedNumericOperand(rightLit, rightDatatype) != null;
+				boolean leftValid = QueryOperands.validatedNumericOperand(leftLit, leftDatatype) != null;
+				boolean rightValid = QueryOperands.validatedNumericOperand(rightLit, rightDatatype) != null;
 				if (leftValid != rightValid) {
 					return leftValid ? -1 : 1;
 				}
@@ -259,14 +260,14 @@ public class ValueComparator implements Comparator<Value> {
 			String label = literal.getLabel();
 			Literal.BaseDirection baseDirection = literal.getBaseDirection();
 			try {
-				XMLGregorianCalendar localStart = QueryEvaluationUtility.parseCalendarOperand(label, datatype);
+				XMLGregorianCalendar localStart = CalendarValues.copy(QueryOperands.calendarOperand(literal, label, datatype));
 				int timezoneMinutes = localStart.getTimezone();
 				boolean timezoneDefined = timezoneMinutes != DatatypeConstants.FIELD_UNDEFINED;
 				Duration extent = canonicalizeLocalStart(localStart, datatype);
 
 				XMLGregorianCalendar localEnd = localStart;
 				if (extent != null) {
-					localEnd = (XMLGregorianCalendar) localStart.clone();
+					localEnd = CalendarValues.copy(localStart);
 					localEnd.add(extent);
 				}
 
@@ -353,7 +354,7 @@ public class ValueComparator implements Comparator<Value> {
 		}
 
 		private static CalendarBoundary normalizeWithTimezone(XMLGregorianCalendar value, int timezoneMinutes) {
-			return CalendarBoundary.from(QueryEvaluationUtility.normalizeCalendar(value, timezoneMinutes));
+			return CalendarBoundary.from(QueryOperands.normalizeCalendar(value, timezoneMinutes));
 		}
 
 		private int compareStrict(CalendarSortKey right, boolean exactTies) {

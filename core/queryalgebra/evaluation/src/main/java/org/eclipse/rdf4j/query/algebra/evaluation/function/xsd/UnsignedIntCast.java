@@ -18,6 +18,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 
 /**
  * A {@link IntegerCastFunction} that tries to cast its argument to an <var>xsd:unsignedInt</var> .
@@ -39,7 +40,8 @@ public class UnsignedIntCast extends IntegerCastFunction {
 	@Override
 	protected Optional<Literal> createTypedLiteral(ValueFactory vf, BigInteger integerValue)
 			throws ArithmeticException {
-		return createUnsignedLiteral(vf, integerValue, Integer.SIZE);
+		return integerValue.signum() >= 0 && integerValue.bitLength() <= Integer.SIZE
+				? Optional.of(vf.createLiteral(integerValue.toString(), XSD.UNSIGNED_INT)) : Optional.empty();
 	}
 
 }

@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -63,6 +64,7 @@ import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDistinctOrderMarker;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPartitionedDistinctSteps;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 
 /**
  * Evaluation strategy that opportunistically replaces safe LMDB-local basic graph patterns with a native ID/slot
@@ -191,7 +193,8 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 		NativeLmdbQuerySource extracted = extractNativeSource(tripleSource);
 		// legacy stores without canonical language tags can hold two ids for one RDF term, so every id-keyed
 		// native path could diverge from the generic engine there — decline them entirely
-		this.nativeSource = extracted != null && extracted.hasCanonicalIds() ? extracted : null;
+		this.nativeSource = extracted != null && extracted.hasCanonicalIds()
+				&& usesNativeValueFactory(tripleSource, extracted) ? extracted : null;
 		this.nativeEnabled = nativeEnabled;
 		this.forceRootGeneric = Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceRootGeneric");
 		this.forcedExecutionStrategy = resolveForcedExecutionStrategy();
@@ -770,6 +773,14 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 
 	EvaluationStatistics evaluationStatistics() {
 		return evaluationStatistics;
+	}
+
+	private static boolean usesNativeValueFactory(TripleSource tripleSource, NativeLmdbQuerySource source) {
+		// Keep the engine's direct scalar evaluators for its standard factories. The generic path invokes a
+		// factory supplied by a Sail extension through the same TripleSource that the extension provided.
+		ValueFactory factory = tripleSource.getValueFactory();
+		return factory == SimpleValueFactory.getInstance()
+				|| factory != null && factory.getClass() == ValueStore.class && factory == source.idSpace();
 	}
 
 	private static NativeLmdbQuerySource extractNativeSource(TripleSource tripleSource) {

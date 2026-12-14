@@ -89,6 +89,12 @@ public interface KernelHooks {
 	 */
 	boolean testFilter(int filterId, long a0, long a1, long a2);
 
+	/** Whether closed scalar fragments may replace this binding's filter callback. */
+	@InternalUseOnly
+	default boolean supportsDirectScalarEvaluation() {
+		return false;
+	}
+
 	/** Publishes an already evaluated fragment result when its wrapper tracks usage or selectivity. */
 	default boolean recordScalarOutcome(int filterId, boolean accepted) {
 		return accepted;

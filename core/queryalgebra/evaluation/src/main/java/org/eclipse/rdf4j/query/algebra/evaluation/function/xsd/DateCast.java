@@ -18,9 +18,10 @@ import javax.xml.datatype.XMLGregorianCalendar;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.base.CalendarValues;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * A {@link org.eclipse.rdf4j.query.algebra.evaluation.function.Function} that tries to cast its argument to an
@@ -41,14 +42,14 @@ public class DateCast extends CastFunction {
 	@Override
 	protected Literal convert(ValueFactory vf, Value value) throws ValueExprEvaluationException {
 		if (value instanceof Literal literal) {
-			CoreDatatype datatype = literal.getCoreDatatype();
+			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 			// Keep RDF4J's extension accepting a dateTime lexical form in a plain string.
 			if (datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.XSD.DATETIME
 					|| datatype == CoreDatatype.XSD.DATETIMESTAMP) {
 				try {
-					XMLGregorianCalendar calendar = QueryEvaluationUtility.parseCalendarOperand(literal.getLabel(),
-							datatype == CoreDatatype.XSD.DATETIMESTAMP ? CoreDatatype.XSD.DATETIMESTAMP
-									: CoreDatatype.XSD.DATETIME);
+					CoreDatatype.XSD calendarType = datatype == CoreDatatype.XSD.STRING ? CoreDatatype.XSD.DATETIME
+							: datatype;
+					XMLGregorianCalendar calendar = CalendarValues.copy(QueryOperands.calendarOperand(literal, calendarType));
 					calendar.setTime(FIELD_UNDEFINED, FIELD_UNDEFINED, FIELD_UNDEFINED);
 					return vf.createLiteral(formatConvertedCalendar(calendar), CoreDatatype.XSD.DATE);
 				} catch (IllegalArgumentException e) {

@@ -17,6 +17,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * A {@link org.eclipse.rdf4j.query.algebra.evaluation.function.Function} that tries to cast its argument to an
@@ -31,21 +32,25 @@ public class BooleanCast extends CastFunction {
 	protected Literal convert(ValueFactory valueFactory, Value value) throws ValueExprEvaluationException {
 		if (value instanceof Literal literal) {
 			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
+			if (datatype == null || !datatype.isNumericDatatype()) {
+				throw typeError(value, null);
+			}
+			validateNumericSource(literal, datatype);
 			boolean booleanValue;
 			try {
-				if (datatype != null && datatype.isFloatingPointDatatype()) {
+				if (datatype.isFloatingPointDatatype()) {
 					double floatingValue = floatingPointValue(literal, datatype);
 					booleanValue = floatingValue != 0.0 && !Double.isNaN(floatingValue);
 				} else if (datatype == CoreDatatype.XSD.DECIMAL) {
-					booleanValue = literal.decimalValue().signum() != 0;
-				} else if (datatype != null && datatype.isIntegerDatatype()) {
+					booleanValue = QueryOperands.decimalValue(literal).signum() != 0;
+				} else {
 					booleanValue = switch (datatype) {
 					case BYTE, SHORT, INT, LONG, UNSIGNED_BYTE, UNSIGNED_SHORT, UNSIGNED_INT ->
-						literal.longValue() != 0;
-					default -> literal.integerValue().signum() != 0;
+						QueryOperands.longValue(literal) != 0;
+					case INTEGER -> QueryOperands.integerValue(literal).signum() != 0;
+					default -> QueryOperands.isValidNumericLexical(literal.getLabel(), CoreDatatype.XSD.LONG)
+							? QueryOperands.longValue(literal) != 0 : QueryOperands.integerValue(literal).signum() != 0;
 					};
-				} else {
-					throw typeError(value, null);
 				}
 
 			} catch (NumberFormatException e) {

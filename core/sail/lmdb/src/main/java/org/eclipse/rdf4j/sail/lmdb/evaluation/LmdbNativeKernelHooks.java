@@ -370,6 +370,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	@Override
+	public boolean supportsDirectScalarEvaluation() {
+		return true;
+	}
+
+	@Override
 	public boolean recordScalarOutcome(int filterId, boolean accepted) {
 		var scalar = filters[filterId].scalar;
 		if (scalar != null && scalar.outcome() != null) {

@@ -38,8 +38,18 @@ public class StringCast extends CastFunction {
 					getXsdName() + " cast requires exactly 1 argument, got " + args.length);
 		}
 
-		if (args[0] instanceof Literal literal && QueryEvaluationUtility.isSimpleLiteral(literal)) {
-			return literal;
+		if (args[0] instanceof Literal literal) {
+			CoreDatatype datatype = literal.getCoreDatatype();
+			if (QueryEvaluationUtility.isSimpleLiteral(literal)) {
+				String label = literal.getLabel();
+				String lexical = XMLDatatypeUtil.collapseWhiteSpace(label);
+				if (isValidForDatatype(lexical)) {
+					CoreDatatype.XSD target = getCoreXsdDatatype();
+					return valueFactory.createLiteral(target == CoreDatatype.XSD.STRING ? label : lexical, target);
+				}
+			} else if (datatype != null && datatype == getCoreXsdDatatype()) {
+				return literal;
+			}
 		}
 		return convert(valueFactory, args[0]);
 	}

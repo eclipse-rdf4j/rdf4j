@@ -233,6 +233,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private KernelContext context;
 	private KernelHooks hooks;
 	private KernelHooks keyHooks;
+	private boolean directScalarEvaluation;
 	/** Query cancellation and optional private probe deadline; polled by every data-proportional loop. */
 	private KernelCancellation cancel;
 	private int pollTick;
@@ -399,6 +400,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		this.pullDone = false;
 		this.hooks = context.hooks;
 		this.keyHooks = hooks == null ? null : hooks.keySemantics();
+		this.directScalarEvaluation = hooks == null || hooks.supportsDirectScalarEvaluation();
 		this.cancel = context.cancellation;
 		this.v = new long[kernel.columnCount];
 		Arrays.fill(v, LmdbNativeKernelIr.NULL_ID);
@@ -5763,6 +5765,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		long a2 = filter.args.length > 2 ? read(filter.args[2]) : -1L;
 		workCounters.recordValueFilter();
 		if (filter.direct != null) {
+			if (!directScalarEvaluation) {
+				return hooks.testFilter(filter.filterId, a0, a1, a2);
+			}
 			boolean accepted = filter.direct.test(a0, a1, a2);
 			return filter.observed ? hooks.recordScalarOutcome(filter.filterId, accepted) : accepted;
 		}

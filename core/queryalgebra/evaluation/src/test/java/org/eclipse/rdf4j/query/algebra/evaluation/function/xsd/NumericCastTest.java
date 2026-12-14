@@ -15,9 +15,19 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -137,6 +147,125 @@ class NumericCastTest {
 		Literal padded = VF.createLiteral("\t -0.00 \n", XSD.DECIMAL);
 		assertSame(padded, cast(XSD.DECIMAL, padded));
 		assertEquals(VF.createLiteral(false), cast(XSD.BOOLEAN, padded));
+	}
+
+	@Test
+	void customCastControlsConversionOfNonStringSources() {
+		var supplied = new SimpleValueFactory() {
+		};
+		Literal operand = VF.createLiteral("unavailable", XSD.DECIMAL);
+		Literal fallback = supplied.createLiteral(-1);
+		var cast = new CastFunction() {
+			@Override
+			protected CoreDatatype.XSD getCoreXsdDatatype() {
+				return CoreDatatype.XSD.INT;
+			}
+
+			@Override
+			protected boolean isValidForDatatype(String lexicalValue) {
+				throw new AssertionError("Unexpected string validation");
+			}
+
+			@Override
+			protected Literal convert(ValueFactory factory, Value value) {
+				assertSame(supplied, factory);
+				assertSame(operand, value);
+				return fallback;
+			}
+		};
+		assertSame(fallback, cast.evaluate(supplied, operand));
+		assertThrows(ValueExprEvaluationException.class, () -> new IntCast().evaluate(supplied, operand));
+	}
+
+	@Test
+	void integerCastDelegatesToTheCorrespondingProtectedOverload() {
+		var supplied = new SimpleValueFactory() {
+		};
+		var calls = new ArrayList<String>();
+		var cast = new IntegerCastFunction() {
+			@Override
+			protected CoreDatatype.XSD getCoreXsdDatatype() {
+				return CoreDatatype.XSD.SHORT;
+			}
+
+			@Override
+			protected boolean isValidForDatatype(String lexicalValue) {
+				calls.add("lexical " + lexicalValue);
+				return true;
+			}
+
+			@Override
+			protected Optional<Literal> createTypedLiteral(ValueFactory factory, BigInteger value) {
+				assertSame(supplied, factory);
+				calls.add("integer " + value);
+				return Optional.of(factory.createLiteral(value.shortValueExact()));
+			}
+
+			@Override
+			protected Optional<Literal> createTypedLiteral(ValueFactory factory, boolean value) {
+				assertSame(supplied, factory);
+				calls.add("boolean " + value);
+				return super.createTypedLiteral(factory, value);
+			}
+		};
+		assertEquals(typed("short", "17"), cast.evaluate(supplied, VF.createLiteral(" 17 ", XSD.INT)));
+		assertEquals(typed("short", "3"), cast.evaluate(supplied, VF.createLiteral(" 3.99 ", XSD.DECIMAL)));
+		assertEquals(typed("short", "1"), cast.evaluate(supplied, VF.createLiteral(" true ", XSD.BOOLEAN)));
+		assertEquals(List.of("lexical 17", "integer 3", "boolean true"), calls);
+	}
+
+	@Test
+	void protectedConvertReceivesTheOriginalPaddedLiteral() {
+		Literal padded = VF.createLiteral(" \t12.5\n", XSD.DECIMAL);
+		var cast = new IntegerCast() {
+			@Override
+			protected Literal convert(ValueFactory valueFactory, Value value) {
+				assertSame(padded, value);
+				return super.convert(valueFactory, value);
+			}
+		};
+		assertEquals(typed("integer", "12"), cast.evaluate(VF, padded));
+	}
+
+	@Test
+	void paddedDecimalCastReadsTheCachedAccessor() {
+		AtomicInteger reads = new AtomicInteger();
+		Literal padded = new SimpleLiteral("\n 2.50 \t", XSD.DECIMAL) {
+			@Override
+			public BigDecimal decimalValue() {
+				reads.incrementAndGet();
+				return new BigDecimal("2.50");
+			}
+		};
+		assertEquals(VF.createLiteral(true), cast(XSD.BOOLEAN, padded));
+		assertEquals(1, reads.get());
+	}
+
+	@Test
+	void booleanIntegerConversionKeepsTheDefaultProtectedHook() {
+		var cast = new IntegerCast() {
+			@Override
+			protected boolean isValidForDatatype(String lexicalValue) {
+				throw new AssertionError("The default boolean conversion does not validate as string input");
+			}
+		};
+		assertEquals(typed("integer", "1"), cast.evaluate(VF, VF.createLiteral(true)));
+		assertThrows(ValueExprEvaluationException.class,
+				() -> new NegativeIntegerCast().evaluate(VF, VF.createLiteral(false)));
+	}
+
+	@Test
+	void unsignedIntConversionCallsTheIriFactoryOverload() {
+		Literal result = VF.createLiteral("4294967295", XSD.UNSIGNED_INT);
+		ValueFactory factory = new SimpleValueFactory() {
+			@Override
+			public Literal createLiteral(String label, IRI datatype) {
+				assertEquals("4294967295", label);
+				assertEquals(XSD.UNSIGNED_INT, datatype);
+				return result;
+			}
+		};
+		assertSame(result, new UnsignedIntCast().evaluate(factory, typed("decimal", "4294967295.75")));
 	}
 
 	private static Literal cast(IRI target, Literal source) {
