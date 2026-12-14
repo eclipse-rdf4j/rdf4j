@@ -28,13 +28,14 @@ import org.eclipse.rdf4j.model.Value;
 @Experimental
 final class LmdbNativeTermAuthority implements NativeTermAuthority {
 
+	private static final Object UNRESOLVED_ID_SPACE = new Object();
 	private final NativeLmdbQuerySource store;
-	private final Object storeIdSpace;
 	private final PlanValueCatalog catalog;
 	private final NativeExecutionContext context;
 	private final NativeCanonicalTermKeys canonicalKeys;
 	/** Exact complete synthetic id space shared only by proven same-catalog wrappers; null is conservative. */
 	private final Object completeSyntheticIdSpace;
+	private volatile Object storeIdSpace;
 	private volatile NativeValueResolver values;
 
 	LmdbNativeTermAuthority(NativeLmdbQuerySource store, PlanValueCatalog catalog, NativeExecutionContext context) {
@@ -44,7 +45,7 @@ final class LmdbNativeTermAuthority implements NativeTermAuthority {
 	LmdbNativeTermAuthority(NativeLmdbQuerySource store, PlanValueCatalog catalog, NativeExecutionContext context,
 			Object completeSyntheticIdSpace) {
 		this.store = store;
-		this.storeIdSpace = store instanceof SyntheticValueSource ? null : store.idSpace();
+		this.storeIdSpace = store instanceof SyntheticValueSource ? null : UNRESOLVED_ID_SPACE;
 		this.catalog = catalog;
 		this.context = context;
 		this.completeSyntheticIdSpace = completeSyntheticIdSpace;
@@ -61,7 +62,20 @@ final class LmdbNativeTermAuthority implements NativeTermAuthority {
 
 	/** Only a directly owned store namespace certifies the interpretation of its stored ID bits. */
 	boolean ownsStoreIds(Object idSpace) {
-		return storeIdSpace != null && storeIdSpace == idSpace && !context.isClosed();
+		if (idSpace == null) {
+			return false;
+		}
+		Object owned = storeIdSpace;
+		// Generated terms can use this authority without ever interpreting a store ID.
+		if (owned == UNRESOLVED_ID_SPACE && !context.isClosed()) {
+			synchronized (this) {
+				owned = storeIdSpace;
+				if (owned == UNRESOLVED_ID_SPACE) {
+					storeIdSpace = owned = store.idSpace();
+				}
+			}
+		}
+		return owned == idSpace && !context.isClosed();
 	}
 
 	@Override

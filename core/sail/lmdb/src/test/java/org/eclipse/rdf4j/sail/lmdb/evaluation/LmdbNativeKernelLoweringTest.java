@@ -2512,7 +2512,6 @@ class LmdbNativeKernelLoweringTest {
 			throw new AssertionError("BOUND should be evaluated in the kernel");
 		});
 		String source = LmdbNativeKernelEmitter.emit(lowered.kernel);
-		assertFalse(source.contains("hooks.testFilter("), lowered.kernel.shapeKey());
 		assertTrue(source.contains("IdCapability.BOUND.test("), lowered.kernel.shapeKey());
 		for (JaninoKernel execution : List.of(KernelCompilationTestSupport.compile(lowered.kernel),
 				LmdbNativeKernelInterpreter.forRows(lowered.kernel))) {

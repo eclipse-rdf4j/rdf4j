@@ -455,7 +455,8 @@ final class AggContext {
 	final boolean encounterOrderChanging;
 	final boolean deferDistinctValueAggregates;
 	private final LmdbNativeTermAuthority inlineNumericAuthority;
-	private final ValueStore inlineNumericStore;
+	private ValueStore inlineNumericStore;
+	private boolean inlineNumericStoreResolved;
 	private final KernelRuntime.MemoryAccount memory;
 	private final KernelRuntime.AggregateMemory ownedMemory;
 	private final long valueCacheLimit;
@@ -503,9 +504,6 @@ final class AggContext {
 		this.termAuthority = source instanceof SyntheticValueSource ? ((SyntheticValueSource) source).keyAuthority()
 				: null;
 		this.inlineNumericAuthority = source instanceof SyntheticValueSource synthetic ? synthetic.authority() : null;
-		Object idSpace = inlineNumericAuthority == null ? source.idSpace()
-				: ((SyntheticValueSource) source).delegate.idSpace();
-		this.inlineNumericStore = idSpace instanceof ValueStore store && validatedInlineNumerics(store) ? store : null;
 		this.encounterOrderChanging = encounterOrderChanging;
 		this.deferDistinctValueAggregates = deferDistinctValueAggregates;
 		this.ownedMemory = memory == null && source instanceof SyntheticValueSource synthetic
@@ -527,10 +525,21 @@ final class AggContext {
 	}
 
 	boolean ownsValidatedInlineId(long id) {
-		return inlineNumericStore != null && id != UNKNOWN && id != NULL_CONTEXT_ID && ValueIds.isInlined(id)
-				&& (termAuthority == null || inlineNumericAuthority != null
-						&& inlineNumericAuthority.ownsStoreIds(inlineNumericStore)
-						&& termAuthority.kind(id) == NativeIdKind.STORE);
+		if (source == null || id == UNKNOWN || id == NULL_CONTEXT_ID || !ValueIds.isInlined(id)
+				|| termAuthority != null
+						&& (inlineNumericAuthority == null || termAuthority.kind(id) != NativeIdKind.STORE)) {
+			return false;
+		}
+		if (!inlineNumericStoreResolved) {
+			NativeLmdbQuerySource dictionary = inlineNumericAuthority == null ? source
+					: ((SyntheticValueSource) source).delegate;
+			if (dictionary.idSpace() instanceof ValueStore store && validatedInlineNumerics(store)
+					&& (termAuthority == null || inlineNumericAuthority.ownsStoreIds(store))) {
+				inlineNumericStore = store;
+			}
+			inlineNumericStoreResolved = true;
+		}
+		return inlineNumericStore != null;
 	}
 
 	private boolean reserveCalendarKey(long bytes) {

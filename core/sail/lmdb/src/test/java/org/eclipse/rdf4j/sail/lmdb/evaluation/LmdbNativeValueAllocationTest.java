@@ -18,8 +18,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
+import java.lang.foreign.Arena;
+import java.lang.foreign.ValueLayout;
 import java.lang.management.ManagementFactory;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -113,14 +114,17 @@ class LmdbNativeValueAllocationTest {
 			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 				var source = (NativeLmdbQuerySource) dataset;
 				var execution = new SyntheticValueSource(source, PlanValueCatalog.EMPTY).forEvaluation();
-				try {
+				try (var matcherPayloads = Arena.ofConfined()) {
 					var row = new StoredSlot(execution);
 					var values = source.nativeValueCodec().storeForSource(source);
 					long[] ids = new long[labels.length];
-					ByteBuffer[] bytes = new ByteBuffer[labels.length];
+					long[] addresses = new long[labels.length];
+					int[] lengths = new int[labels.length];
 					for (int i = 0; i < ids.length; i++) {
 						ids[i] = values.getId(VF.createLiteral(labels[i]), false);
-						bytes[i] = ByteBuffer.wrap(labels[i].getBytes(StandardCharsets.UTF_8));
+						byte[] bytes = labels[i].getBytes(StandardCharsets.UTF_8);
+						addresses[i] = matcherPayloads.allocateFrom(ValueLayout.JAVA_BYTE, bytes).address();
+						lengths[i] = bytes.length;
 					}
 					var recipe = LmdbNativeStringMatcher.compile("needle", LmdbNativeStringMatcher.Kind.CONTAINS,
 							LmdbNativeStringMatcher.CaseMode.NONE);
@@ -133,8 +137,8 @@ class LmdbNativeValueAllocationTest {
 					ValueStore.ValueDataReader<Boolean> callback = (address, length) -> length > 0;
 					checkWindow(bean, source, Stage.BASELINE, index -> (index & 1) == 0);
 					checkWindow(bean, source, Stage.MATCHER,
-							index -> matcher.match(bytes[index], 0,
-									bytes[index].remaining()) == LmdbNativeStringMatcher.Decision.TRUE);
+							index -> matcher.match(addresses[index],
+									lengths[index]) == LmdbNativeStringMatcher.Decision.TRUE);
 					checkWindow(bean, source, Stage.DICTIONARY, index -> values.withData(ids[index], callback,
 							record -> {
 								throw new AssertionError("unexpected overlay");
@@ -169,9 +173,18 @@ class LmdbNativeValueAllocationTest {
 		for (int length : new int[] { 0, 2, 32, 256, 1022, 16384 }) {
 			long[] samples = new long[7];
 			for (int trial = 0; trial < samples.length; trial++) {
+				if (stage == Stage.FILTER) {
+					// Evict recent decisions using disjoint IDs in a separate lease. Leave the last two IDs
+					// untouched so the measured lease can be primed by one genuine read.
+					try (var evictionReader = source.openWorkerDictionaryReader()) {
+						assertNotNull(evictionReader);
+						int evictionReads = LABEL_COUNT / 2 - 2;
+						assertEquals(evictionReads / 2, scan(LABEL_COUNT / 2, evictionReads, check));
+					}
+				}
 				try (var reader = source.openWorkerDictionaryReader()) {
 					assertNotNull(reader);
-					assertTrue(check.test(0));
+					assertTrue(check.test(stage == Stage.FILTER ? LABEL_COUNT - 2 : 0));
 					long reads = LmdbNativeValueCodec.ZERO_COPY_READS.get();
 					long before = bean.getCurrentThreadAllocatedBytes();
 					int checksum = scan(length, check);
@@ -192,9 +205,13 @@ class LmdbNativeValueAllocationTest {
 	}
 
 	private static int scan(int length, StoredCheck check) throws Exception {
+		return scan(0, length, check);
+	}
+
+	private static int scan(int start, int length, StoredCheck check) throws Exception {
 		int hits = 0;
 		for (int i = 0; i < length; i++) {
-			hits += check.test(i % LABEL_COUNT) ? 1 : 0;
+			hits += check.test((start + i) % LABEL_COUNT) ? 1 : 0;
 		}
 		return hits;
 	}

@@ -85,7 +85,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	@Experimental
 	@InternalUseOnly
 	public static final class Owner implements AutoCloseable {
-		private final KernelAdjacencyCursor.ReusableRunOwner physical = new KernelAdjacencyCursor.ReusableRunOwner();
+		private final KernelAdjacencyCursor.ReusableRunOwner physical;
 		private final LmdbQueryMemoryManager.Reservation reservation;
 		private KernelProjectionCursor active;
 		// Admission covers one worker-local cursor. The first source binding fixes the adapter kind for this site.
@@ -96,6 +96,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 
 		private Owner(LmdbQueryMemoryManager.Reservation reservation) {
 			this.reservation = reservation;
+			this.physical = new KernelAdjacencyCursor.ReusableRunOwner(reservation);
 		}
 
 		/** Admits one reusable projection owner before any source lookup or scalar program execution. */
@@ -103,7 +104,8 @@ public final class KernelProjectionCursor implements AutoCloseable {
 			LmdbQueryMemoryManager.Reservation reservation = null;
 			try {
 				if (ledger != null) {
-					reservation = ledger.reserve(Math.addExact(BUFFER_BYTES,
+					reservation = ledger.reserve(Math.addExact(PROJECTION_STATE_BYTES
+							+ KernelAdjacencyCursor.MIN_REUSABLE_BATCH_BYTES,
 							Math.multiplyExact((long) retainedColumns, Long.BYTES)), null);
 					if (reservation == null) {
 						return null;
@@ -230,9 +232,9 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		}
 	}
 
-	// One physical batch, a possible bounded node-predicate row, and retained scalar columns. The reservation stays
-	// live across planes so growing aggregate state cannot revoke buffers after rows have already been emitted.
-	private static final long BUFFER_BYTES = 6L * 256L * Long.BYTES + 512L;
+	private static final long PROJECTION_STATE_BYTES = 512L;
+	// Standalone page projections allocate a full physical batch. Reusable runs admit their batch lanes on demand.
+	private static final long BUFFER_BYTES = 6L * 256L * Long.BYTES + PROJECTION_STATE_BYTES;
 	private Source source;
 	private Program program;
 	private int outputs;

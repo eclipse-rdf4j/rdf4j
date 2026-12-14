@@ -134,10 +134,17 @@ class KernelProjectionCursorLifecycleTest {
 					} else {
 						assertSame(firstCursor, cursor, "one producer site must retain one physical projection cursor");
 					}
-					List<Binding> rows = drain(cursor, program);
+					long activeBytes;
+					try (cursor) {
+						while (cursor.advance()) {
+						}
+						activeBytes = ledger.usedBytes();
+					}
 					int expected = root == 1L ? 3 : root == 4L ? 1 : 0;
-					assertEquals(expected, rows.size(), "missing and empty runs must produce no rows");
-					assertEquals(retained, ledger.usedBytes(), "activation close must retain the owner admission");
+					assertEquals(expected, program.bindings.size(), "missing and empty runs must produce no rows");
+					assertTrue(activeBytes >= retained, "an activation must preserve already allocated capacity");
+					assertEquals(activeBytes, ledger.usedBytes(), "activation close must retain the owner admission");
+					retained = activeBytes;
 				}
 				assertEquals(5, fixture.binds);
 				assertEquals(1, fixture.opens);
@@ -228,7 +235,7 @@ class KernelProjectionCursorLifecycleTest {
 
 	@Test
 	void ownerAdmissionHappensBeforeSourceLookupOrProgramExecution() {
-		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_096L, 4_096L);
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(512L, 512L);
 		BoundFixture boundFixture = new BoundFixture();
 		DynamicFixture dynamicFixture = new DynamicFixture();
 		CollectingProgram program = new CollectingProgram();

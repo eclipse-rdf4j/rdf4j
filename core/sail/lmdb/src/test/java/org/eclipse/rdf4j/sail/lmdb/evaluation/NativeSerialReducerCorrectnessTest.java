@@ -49,6 +49,21 @@ class NativeSerialReducerCorrectnessTest {
 	private static final int INPUT_SLOT = 1;
 
 	@Test
+	void weightedDictionaryOperandsDoNotResolvePackedStore() {
+		var source = source(VALUES.createLiteral(BigInteger.TWO));
+		AggregateSpec[] specs = { AggregateSpec.slot("sum", INPUT_SLOT, false, AggKind.SUM) };
+		var context = new AggContext(source, true);
+		try {
+			var state = new AggState(specs, 0, context, AggregateDistinctChannels.allHash(specs));
+			state.addWeighted(0, 2L, 3L);
+			assertEquals(VALUES.createLiteral(BigInteger.valueOf(6L)), state.sumValue(0));
+			verify(source, never()).idSpace();
+		} finally {
+			context.close();
+		}
+	}
+
+	@Test
 	void weightedPackedIntegersAndDecimalsAvoidLiteralLookup() {
 		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
 		var source = packedSource(format);
@@ -180,13 +195,15 @@ class NativeSerialReducerCorrectnessTest {
 				AggregateSpec.slot("extreme", INPUT_SLOT, false, maximum ? AggKind.MAX : AggKind.MIN) };
 		var comparator = new ValueComparator();
 		comparator.setStrict(true);
-		Value expected = List.of(two, ten, malformed)
-				.stream()
-				.min(maximum ? comparator.reversed() : comparator)
-				.orElseThrow();
+		var order = maximum ? comparator.reversed() : comparator;
+		Value expected = List.of(two, ten, malformed).stream().min(order).orElseThrow();
 		NativeResultRow ordered = reduce(source, specs, false, new long[] { 2, 3, 4 }, new long[] { 1, 1, 1 });
-		assertEquals(maximum ? malformed : two, expected);
+		assertEquals(malformed, expected);
 		assertEquals(expected, ordered.cell("extreme").value());
+		Value reverseExpected = List.of(malformed, ten, two).stream().min(order).orElseThrow();
+		NativeResultRow reversed = reduce(source, specs, false, new long[] { 4, 3, 2 }, new long[] { 1, 1, 1 });
+		assertEquals(two, reverseExpected);
+		assertEquals(reverseExpected, reversed.cell("extreme").value());
 
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("group", 0, "value", INPUT_SLOT), null);
 		layout.freeze(List.of("group", "value"));

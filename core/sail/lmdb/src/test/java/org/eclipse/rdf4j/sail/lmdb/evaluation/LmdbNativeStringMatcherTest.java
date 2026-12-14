@@ -28,8 +28,6 @@ import static org.mockito.Mockito.verify;
 import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -297,13 +295,20 @@ final class LmdbNativeStringMatcherTest {
 			assertTrue(matcher.admitted());
 			String smallLabel = "X".repeat(251) + "AlPhA";
 			String largeLabel = "X".repeat(16379) + "AlPhA";
-			ByteBuffer small = ByteBuffer.wrap(smallLabel.getBytes(StandardCharsets.UTF_8));
-			ByteBuffer large = ByteBuffer.wrap(largeLabel.getBytes(StandardCharsets.UTF_8));
-			long smallLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(small, 0, small.remaining()));
-			long largeLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(large, 0, large.remaining()));
-			System.out.printf("ASCII_MATCH_LOOP_ALLOCATION small=%d B, large=%d B%n", smallLoop, largeLoop);
-			assertEquals(0L, smallLoop);
-			assertEquals(0L, largeLoop);
+			// Measure the native-address entry point used by the dictionary. Allocate both inputs before sampling.
+			try (var stack = MemoryStack.stackPush()) {
+				var small = stack.UTF8(smallLabel, false);
+				var large = stack.UTF8(largeLabel, false);
+				long smallAddress = MemoryUtil.memAddress(small);
+				long largeAddress = MemoryUtil.memAddress(large);
+				int smallLength = small.remaining();
+				int largeLength = large.remaining();
+				long smallLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(smallAddress, smallLength));
+				long largeLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(largeAddress, largeLength));
+				System.out.printf("ASCII_MATCH_LOOP_ALLOCATION small=%d B, large=%d B%n", smallLoop, largeLoop);
+				assertEquals(0L, smallLoop);
+				assertEquals(0L, largeLoop);
+			}
 
 			// Cycle through more IDs than the matcher can retain so every call still reads a live record.
 			store.clearCompressedValueOverlay();
