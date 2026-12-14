@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -76,6 +77,15 @@ final class LmdbNativeScalarExpressionCompiler {
 	private final Function<ValueExpr, LmdbNativeCompiledString> childStringCompiler;
 	private final Function<FunctionCall, CompiledLength> childLengthCompiler;
 	private final Supplier<LmdbNativeScalarInvocation.Compiler> invocationCompiler;
+
+	// The string and value paths can reach the same CONCAT during fallback. Remember only declines on this
+	// compiler's expression tree. Successful compilations must still register their invocation-local consumers.
+	private IdentityHashMap<FunctionCall, ConcatDecline> declinedConcats;
+
+	private enum ConcatDecline {
+		PLAIN_ONLY,
+		BOTH
+	}
 
 	LmdbNativeScalarExpressionCompiler(NativeLmdbQuerySource source, LmdbNativeValueCodec codec,
 			LmdbNativeSlotResolver slots) {
@@ -293,10 +303,18 @@ final class LmdbNativeScalarExpressionCompiler {
 			return null;
 		}
 		if (FN.CONCAT.stringValue().equals(entry.uri)) {
+			if (declinedConcats != null && declinedConcats.get(call) == ConcatDecline.BOTH) {
+				return null;
+			}
 			LmdbNativeCompiledString concat = compilePlainConcat(call);
 			if (concat != null) {
 				return value(concat.requiredMask, row -> stringLiteral(concat.evaluator.eval(row)));
 			}
+			LmdbNativeCompiledValue fallback = compileLibraryArguments(args, entry.evaluator);
+			if (fallback == null) {
+				recordConcatDecline(call, ConcatDecline.BOTH);
+			}
+			return fallback;
 		}
 		if (FN.REPLACE.stringValue().equals(entry.uri)) {
 			Value flags = args.size() == 4 ? constantOperand(args.get(3)) : null;
@@ -342,6 +360,11 @@ final class LmdbNativeScalarExpressionCompiler {
 				});
 			}
 		}
+		return compileLibraryArguments(args, evaluator);
+	}
+
+	private LmdbNativeCompiledValue compileLibraryArguments(List<ValueExpr> args,
+			LmdbNativeFunctionLibrary.FunctionEvaluator evaluator) {
 		LmdbNativeCompiledValue[] compiled = new LmdbNativeCompiledValue[args.size()];
 		long mask = 0L;
 		for (int i = 0; i < args.size(); i++) {
@@ -361,14 +384,29 @@ final class LmdbNativeScalarExpressionCompiler {
 		});
 	}
 
+	private void recordConcatDecline(FunctionCall call, ConcatDecline decline) {
+		if (declinedConcats == null) {
+			declinedConcats = new IdentityHashMap<>();
+		}
+		declinedConcats.put(call, decline);
+	}
+
 	LmdbNativeCompiledString compilePlainConcat(FunctionCall call) {
+		if (declinedConcats != null && declinedConcats.containsKey(call)) {
+			return null;
+		}
 		List<ValueExpr> args = call.getArgs();
 		if (!plainConcatResult(call)
 				|| args.stream().anyMatch(arg -> NativeScalarPlan.effect(arg) != EffectClass.PURE)) {
 			return null;
 		}
 		LmdbNativeScalarInvocation.Compiler compiler = invocationCompiler == null ? null : invocationCompiler.get();
-		return compiler == null ? compileConcatOperands(args) : compiler.attempt(() -> compileConcatOperands(args));
+		LmdbNativeCompiledString concat = compiler == null ? compileConcatOperands(args)
+				: compiler.attempt(() -> compileConcatOperands(args));
+		if (concat == null) {
+			recordConcatDecline(call, ConcatDecline.PLAIN_ONLY);
+		}
+		return concat;
 	}
 
 	private LmdbNativeCompiledString compileConcatOperands(List<ValueExpr> args) {
