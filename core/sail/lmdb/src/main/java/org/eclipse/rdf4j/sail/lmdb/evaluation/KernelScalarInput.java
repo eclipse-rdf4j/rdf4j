@@ -14,9 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 
 /**
- * Operand view for a single worker. A bound scalar may read only its declared register arguments.
- * Unlike a RowState this view never owns bindings, trail entries or decoded values. A nested invocation
- * uses the ordinary scratch path, so it cannot overwrite its caller's arguments.
+ * Operand view for a single worker. A bound scalar may read only its declared register arguments. Unlike a RowState
+ * this view never owns bindings, trail entries or decoded values. A nested invocation uses the ordinary scratch path,
+ * so it cannot overwrite its caller's arguments.
  */
 final class KernelScalarInput implements LmdbNativeSlotReader {
 	private final RowState owner;

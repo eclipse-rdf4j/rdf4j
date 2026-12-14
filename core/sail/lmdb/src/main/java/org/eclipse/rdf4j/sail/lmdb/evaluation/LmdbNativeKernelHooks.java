@@ -44,15 +44,15 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.PredicateStatus;
 
 /**
  * Engine-side implementation of the generated-kernel callback SPI (plan:
- * plans/lmdb-native-engine/20-kernel-lowering-row.md). Value-tier filters evaluate through the registered
- * {@code NativeBooleanFilter}s against a private scratch {@code RowState}: argument ids are written into the filter's
- * registered slots (the id {@code -1} coincides with the engine's UNKNOWN sentinel, so a null argument leaves the slot
- * unbound — the load-bearing convention for {@code BOUND} and error-means-false semantics), the bound mask is
- * recomputed, {@code accept} runs, and the written slots are reset so calls stay independent. The scratch row carries
- * the live row's base binding-set so name-based fallback predicates resolve outer-fragment variables exactly as on the
- * live row. Value comparison follows the native ORDER BY logic: store-owned ordered-integer ids compare without
- * decoding, store values use decoded comparisons next, and PLAN/RUNTIME values resolve through their authority before
- * the SPARQL {@code ValueComparator} (unbound first) provides the general fallback.
+ * plans/lmdb-native-engine/20-kernel-lowering-row.md). Pure scalar operations use a worker-local register view.
+ * Remaining value-tier filters evaluate against a private scratch {@code RowState}. An argument ID of {@code -1}
+ * coincides with the engine's UNKNOWN sentinel, so a null argument leaves its slot unbound (the load-bearing convention
+ * for {@code BOUND} and error-means-false semantics), the bound mask is recomputed, {@code accept} runs, and the
+ * written slots are reset so calls stay independent. The scratch row carries the live row's base binding-set so
+ * name-based fallback predicates resolve outer-fragment variables exactly as on the live row. Value comparison follows
+ * the native ORDER BY logic: store-owned ordered-integer ids compare without decoding, store values use decoded
+ * comparisons next, and PLAN/RUNTIME values resolve through their authority before the SPARQL {@code ValueComparator}
+ * (unbound first) provides the general fallback.
  */
 @Experimental
 final class LmdbNativeKernelHooks implements KernelHooks {
@@ -545,7 +545,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					result = UNKNOWN;
 				} else {
 					result = copy == null ? synthetic.internComputedValue(value)
-							: synthetic.internComputedValue(copy, value, scratch.positionMask(copy.targetSlot), scalarInput);
+							: synthetic.internComputedValue(copy, value, scratch.positionMask(copy.targetSlot),
+									scalarInput);
 				}
 			}
 			return copy == null ? result : bindResult(copy, result);
@@ -820,11 +821,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	/** Hold one short store-owned incumbent across shared codec cache collisions. */
 	private LmdbNativeValueCodec.DecodedValue decodeStringExtremaIncumbent(long id, int position) {
-		if (stringExtremaIncumbent != null && stringExtremaIncumbentId == id && stringExtremaIncumbentPosition == position) {
+		if (stringExtremaIncumbent != null && stringExtremaIncumbentId == id
+				&& stringExtremaIncumbentPosition == position) {
 			return stringExtremaIncumbent;
 		}
 		var decoded = codec.decode(id, position);
-		if (decoded.plainStringLiteral() && decoded.label().length() <= LmdbNativeStringMatcher.CHUNK_BYTES / Character.BYTES) {
+		if (decoded.plainStringLiteral()
+				&& decoded.label().length() <= LmdbNativeStringMatcher.CHUNK_BYTES / Character.BYTES) {
 			long bytes = arrayBytes(decoded.label().length(), Character.BYTES) + 64L;
 			long increase = Math.max(0L, bytes - stringExtremaIncumbentBytes);
 			if (memory.tryReserve(increase)) {

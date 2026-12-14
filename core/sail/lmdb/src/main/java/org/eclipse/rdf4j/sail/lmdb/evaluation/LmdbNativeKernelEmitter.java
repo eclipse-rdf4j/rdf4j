@@ -726,7 +726,9 @@ final class LmdbNativeKernelEmitter {
 			source.append("    private static final class RowLimitReached extends RuntimeException {\n")
 					.append("        private RowLimitReached() { super(null, null, true, false); }\n    }\n\n")
 					.append("    private void run() {\n")
-					.append("        try { ").append(firstMethod).append("(); }\n")
+					.append("        try { ")
+					.append(firstMethod)
+					.append("(); }\n")
 					.append("        catch (RowLimitReached stop) {\n")
 					.append("            Throwable[] cleanup = stop.getSuppressed();\n")
 					.append("            if (cleanup.length == 0) return;\n")
@@ -4246,8 +4248,12 @@ final class LmdbNativeKernelEmitter {
 			boolean scopedRowLimit = materializedRowLimit() >= 0L;
 			StringBuilder close = new StringBuilder("    private void closeProjection").append(id);
 			if (scopedRowLimit) {
-				close.append("() { closeProjection").append(id).append("(null); }\n\n")
-						.append("    private void closeProjection").append(id).append("(Throwable cursorFailure");
+				close.append("() { closeProjection")
+						.append(id)
+						.append("(null); }\n\n")
+						.append("    private void closeProjection")
+						.append(id)
+						.append("(Throwable cursorFailure");
 			} else {
 				close.append('(');
 			}
@@ -4412,14 +4418,17 @@ final class LmdbNativeKernelEmitter {
 				return;
 			}
 			StringBuilder method = new StringBuilder("    private boolean rejectPhysical")
-					.append(site.id).append("() {\n");
+					.append(site.id)
+					.append("() {\n");
 			for (FilterValue filter : site.schedule.earlyPhysicalProofs) {
 				int proof = projectionProofIndex(site.schedule, filter);
 				String[] args = { "-1L", "-1L", "-1L" };
 				for (int index = 0; index < filter.args.length; index++) {
 					args[index] = filter.args[index].token();
 				}
-				method.append("        int fact").append(proof).append(" = ppIdFact")
+				method.append("        int fact")
+						.append(proof)
+						.append(" = ppIdFact")
 						.append(site.id)
 						.append('_')
 						.append(proof)
@@ -4430,9 +4439,11 @@ final class LmdbNativeKernelEmitter {
 						.append(", ")
 						.append(args[2])
 						.append(");\n")
-						.append("        if ((fact").append(proof)
+						.append("        if ((fact")
+						.append(proof)
 						.append(" & KernelTermKindProof.TRUE_BIT) == 0) return true;\n")
-						.append("        if (fact").append(proof)
+						.append("        if (fact")
+						.append(proof)
 						.append(" != KernelTermKindProof.TRUE_BIT) return false;\n");
 			}
 			methods.add(method.append("        return false;\n    }\n\n").toString());
@@ -4440,7 +4451,9 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitEarlyPhysicalProofGuard(StringBuilder body, String indent) {
 			if (activeProjectionSite != null && !activeProjectionSite.schedule.earlyPhysicalProofs.isEmpty()) {
-				body.append(indent).append("if (rejectPhysical").append(activeProjectionSite.id)
+				body.append(indent)
+						.append("if (rejectPhysical")
+						.append(activeProjectionSite.id)
 						.append("()) end = 0L;\n");
 			}
 		}
@@ -10204,14 +10217,26 @@ final class LmdbNativeKernelEmitter {
 					body.append(indent).append("    }\n");
 					body.append(indent).append("} else {\n");
 					if (!booleanMode && materializedRowLimit() >= 0L) {
-						body.append(indent).append("    try { ").append(armFirst).append("(); }\n")
-								.append(indent).append("    catch (RowLimitReached stop) {\n")
-								.append(indent).append("        if (lgrep").append(groupId).append(" != null) lgrep")
-								.append(groupId).append(".abandon();\n")
-								.append(indent).append("        throw stop;\n")
-								.append(indent).append("    }\n");
+						body.append(indent)
+								.append("    try { ")
+								.append(armFirst)
+								.append("(); }\n")
+								.append(indent)
+								.append("    catch (RowLimitReached stop) {\n")
+								.append(indent)
+								.append("        if (lgrep")
+								.append(groupId)
+								.append(" != null) lgrep")
+								.append(groupId)
+								.append(".abandon();\n")
+								.append(indent)
+								.append("        throw stop;\n")
+								.append(indent)
+								.append("    }\n");
 					} else {
-						body.append(indent).append("    ").append(armRun.replace("\n" + indent, "\n" + indent + "    "));
+						body.append(indent)
+								.append("    ")
+								.append(armRun.replace("\n" + indent, "\n" + indent + "    "));
 					}
 					body.append(indent)
 							.append("    if (lgrep")

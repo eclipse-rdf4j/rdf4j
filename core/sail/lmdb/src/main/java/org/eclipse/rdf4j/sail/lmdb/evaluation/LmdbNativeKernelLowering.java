@@ -6504,7 +6504,8 @@ final class LmdbNativeKernelLowering {
 			return orientReusableProducers(pipeline, columns, unionKey, false);
 		}
 
-		private List<Node> orientReusableProducers(List<Node> pipeline, int columns, int unionKey, boolean weightedCount) {
+		private List<Node> orientReusableProducers(List<Node> pipeline, int columns, int unionKey,
+				boolean weightedCount) {
 			if (!orientationReplaySafe(pipeline)) {
 				return pipeline;
 			}

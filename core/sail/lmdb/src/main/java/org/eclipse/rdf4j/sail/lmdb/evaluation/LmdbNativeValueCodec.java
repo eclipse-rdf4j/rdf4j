@@ -840,7 +840,7 @@ final class LmdbNativeValueCodec {
 					| ArithmeticException malformed) {
 				return DecodedValue.ERROR;
 			}
-			for (int i = 0; ; i++) {
+			for (int i = 0;; i++) {
 				if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
 					cancellationPoll.run();
 				}

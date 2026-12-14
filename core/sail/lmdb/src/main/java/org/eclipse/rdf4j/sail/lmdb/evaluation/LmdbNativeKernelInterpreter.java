@@ -663,8 +663,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	/**
 	 * Whether every node in a resumable row pipeline has a stateful pull representation. This deliberately mirrors
-	 * {@link #pullStage(Node, ProjectionProgram)} instead of treating {@link #supported(List)} as a demand guarantee: the latter only
-	 * answers whether the fused operation builder knows a node, while its final fallback collects all rows in a list.
+	 * {@link #pullStage(Node, ProjectionProgram)} instead of treating {@link #supported(List)} as a demand guarantee:
+	 * the latter only answers whether the fused operation builder knows a node, while its final fallback collects all
+	 * rows in a list.
 	 */
 	private static boolean pullSupported(List<Node> nodes) {
 		for (Node node : nodes) {

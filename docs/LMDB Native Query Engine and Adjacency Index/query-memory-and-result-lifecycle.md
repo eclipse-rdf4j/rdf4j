@@ -30,9 +30,13 @@ Close must cascade through the result wrapper to its input cursor, close native 
 
 The interpreted and generated parallel aggregate kernels claim disjoint ranges from a shared ordinal counter. A worker reuses a pair of endpoints. The full range count and the quotient and remainder of the division suffice to reconstruct every half-open interval. Increasing the range count retains no extra descriptors. A page that continues an earlier run still belongs to exactly one interval.
 
-Large, ungrouped incoming counts with pure, repeatable string filters on the object key can subdivide each ordinary window by up to the admitted worker count. A worker can then help with an expensive part of the dictionary after finishing its first interval. The scheduler caps the count by physical units and the existing minimum number of independent keys per scan range. Repeated statements increase a run's weight without increasing this key count. Grouped, distinct, ordered, composed and nonlexical scans keep their ordinary boundaries. This decision does not change worker admission or the serial prefix-run strategy.
+Large, ungrouped incoming scans can subdivide each ordinary window by up to the admitted worker count. This applies to independent lexical filters, numeric reductions of pure key-derived expressions and object extrema. The planner checks the inputs of every operation and can follow direct aliases. A worker can then help with an expensive part of the dictionary after finishing its first interval. The scheduler caps the count by physical units and the existing minimum number of independent keys per scan range. Repeated statements increase a run's weight without increasing this key count. Grouped, distinct, ordered and composed scans keep their ordinary boundaries. Metadata-only counts also keep the ordinary split. This decision does not change worker admission or the serial prefix-run strategy.
 
 ### Native operator state and join buffers
+
+A worker reads pure scalar operands from a register view. Its decoded-input memo checks the actual argument ID, codec and authority. Nested evaluation can still use the ordinary scratch row. No current solution or dictionary reference is held by the generated class cache.
+
+A count-only path site can retain completed endpoint counts for repeated starts. Each kernel activation owns a separate table for its fixed adjacency and path operator. Each key includes the start and every context operand. The table uses at most 2,048 longs, with at most 256 slots and half occupancy. A refused reservation or full table leaves exact traversal available. One discovered set tracks reachable nodes during traversal. For `p+`, the start becomes an endpoint only if an accepted edge returns to it. Cancellation and partial coverage never publish an entry. The aggregate memory owner releases the reservation on close.
 
 A native execution context publishes operator state in a concurrent map. A hit reads the map and checks for terminal close. A miss rechecks under the admission lock before starting a factory or waiting for another initializer. The execution scope or attempt still governs the lifetime of the returned value. For `EXISTS`, each worker's filter has its own state key. Reusing a prepared plan in another evaluation cannot reuse that state.
 
@@ -56,7 +60,7 @@ The shared IR hooks store a fitting integer or scaled decimal subtotal in the sa
 
 The in-memory group reducer reuses the counter slot of each eligible SUM or AVG for its coefficient and the subtotal slot for its scale. Memory accounting inspects retained values without formatting a subtotal. Promoted or spilled values keep their existing accounting.
 
-String extrema use the existing decoded-value cache for incumbents and replacements. There is no additional table of winning labels. The raw comparison borrows the current record. A compressed label of up to 64 KiB can borrow the decoder's thread-local byte array. The array is detached during the comparison so nested reads cannot overwrite it. The reader restores the array and clears references to the query on exit. Larger compressed labels follow ordinary decoding.
+Each worker can retain one short plain-string incumbent by store ID and position. The query ledger must admit that storage. A refusal leaves the ordinary decoded-value cache in use. The raw comparator borrows the current record. The overlay comparator reads lexical bytes from its scoped token cursor and can reject a loser without requesting its length. Only an owned decoded value may survive a visit. Closing the worker releases the incumbent and its reservation.
 
 ### Dictionary reads during evaluation
 

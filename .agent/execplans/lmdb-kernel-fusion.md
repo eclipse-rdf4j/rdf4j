@@ -17,7 +17,7 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] M9 Share physical rejection before decoding
 - [x] M10 Share termination and wildcard eligibility
 - [x] M11 Remove structurally useless kind proofs
-- [in_progress] M12 Verify composition and review changes
+- [x] M12 Verify composition and review changes
 
 ## Plan of work and acceptance
 
@@ -84,3 +84,9 @@ Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.
 2026-12-14 02:10Z M2. Review follow-up. Run 020715 passed leasedDirectPredicatesRetainOutcomeFeedbackAndErrorPolarity. A leased, recorded negated sameTerm retained a direct fragment. Five rows caused three evaluations and three recorded outcomes. KernelHooks.recordScalarOutcome is the internal cross-package bridge for recording without a second evaluation.
 
 2026-12-14 02:10Z M4. Review follow-up. Require known store format, canonical integer scale and a store-owned output ID. In 020715, arithmeticAndWeightedCountsReachEveryKernelRoute compared generic results to forced generated and interpreted routes, both serial and parallel. Telemetry confirmed two workers on parallel runs. The join and OPTIONAL each counted 576. The arithmetic sum matched its independent computation.
+
+2026-12-14 02:10Z M12. Reviewed the generated and interpreted diffs and worker ownership. Copyright and SPDX checks, single-thread process-resources formatting and git diff --check passed. The combined post-format run 20261214T020715.079867Z-56258-31d4ad7a/green.txt reports 681 tests across 31 report files, zero failures, errors or skips. These are focused checks. No benchmark, full module test, storage migration or change to runtime worker configuration.
+
+Reproduce the combined verification from the repository root with JAVA_TOOL_OPTIONS set to -XX:ActiveProcessorCount=2 -XX:+UseSerialGC.
+
+    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace lmdb-ir --threads 1 --retain-logs core/sail/lmdb -- -DskipITs -DforkCount=1 -Dtest='LmdbNativeKernelLoweringTest,LmdbNativeKernelTermKindProofTest,LmdbNativeIrAggregateParityMatrixTest,LmdbNativeScalarPlanTest,LmdbNativeProducerScheduleTest,LmdbNativeKernelIrEmitterTest,LmdbNativeWeightedPipelineTest,LmdbNativeWildcardPredicateKernelTest,LmdbNativeStringExtremaTest,LmdbNativeKernelHooksIdentityTest,LmdbNativeKernelHooksMemoryTest,LmdbNativeBooleanIntegerSumTest,LmdbNativeExactArithmeticTest,LmdbNativeInlineIdEncodingTest,LmdbNativeAggregateDatatypeErrorTest,KernelPathAllocationTest,KernelExpansionContractTest,WeightedPlanKernelContractTest,KernelTierParityContractTest,LmdbNativeKernelInterpreterParityTest,LmdbNativeKernelInterpreterRowParityTest,LmdbNativeIrAggregateParallelTest#nestedStringAggregatesBindAndExecuteEveryWorkerRung+correlatedExistsAggregatesExecuteIndependentWorkerPredicates+lexicalExistsAggregatesKeepIndependentWorkerFrames+unionSplitsEveryDisjointDriverWithoutDuplicatingGroups,LmdbNativeIrKernelParallelTest#earlyCloseReleasesParallelKernelWorkersAndKeepsStoreUsable+optionalKernelRunsParallelWithoutLosingParity+unionRootPreservesMultiplicity,KernelCancellationOrdinaryExecutionTest,KernelRuntimeFailureControlTest,NativeKernelExpansionCancellationTest,LmdbNativeFilterFusionTest,KernelTermKindProofTest,LmdbNativeExpressionRepeatabilityTest,LmdbNativeFunctionLibraryDifferentialTest,LmdbNativeKernelPartitionSafetyTest'

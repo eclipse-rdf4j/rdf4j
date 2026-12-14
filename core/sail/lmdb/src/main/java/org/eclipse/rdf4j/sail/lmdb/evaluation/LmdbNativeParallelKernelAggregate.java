@@ -2186,7 +2186,8 @@ final class LmdbNativeParallelKernelAggregate {
 				if (!independent.get(output.col)) {
 					return false;
 				}
-				lexicalWork |= (output.kind == LmdbNativeKernelIr.AGG_MIN_ID || output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
+				lexicalWork |= (output.kind == LmdbNativeKernelIr.AGG_MIN_ID
+						|| output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
 						&& rootAliases.get(output.col);
 			}
 			default -> {
@@ -2217,7 +2218,8 @@ final class LmdbNativeParallelKernelAggregate {
 	}
 
 	static boolean dictionaryRangeSplitWorthwhile(long keys, int workers) {
-		return workers > 1 && keys / LmdbNativeParallelPipelines.MIN_PARTITION_ROWS > (long) workers * RANGES_PER_WORKER;
+		return workers > 1
+				&& keys / LmdbNativeParallelPipelines.MIN_PARTITION_ROWS > (long) workers * RANGES_PER_WORKER;
 	}
 
 	/** Let every admitted worker help with one cold baseline window. Cap by independent keys, not run weights. */
