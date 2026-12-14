@@ -6061,11 +6061,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	protected byte[] getData(long id) throws IOException {
+		LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
 		return readTransaction(env, (stack, txn) -> {
 			try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
 				if (overlay != null) {
 					byte[] hit = overlay.get(id);
 					if (hit != null) {
+						if (telemetry != null)
+							telemetry.overlayRecordRead(hit.length);
 						return hit;
 					}
 				}
@@ -6074,10 +6077,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			LmdbUtil.setMDBValData(key, id2data(idBuffer(stack), id).flip());
 			MDBVal value = MDBVal.calloc(stack);
 			if (mdb_get(txn, dbi, key, value) != MDB_SUCCESS) {
+				if (telemetry != null)
+					telemetry.dictionaryRead(-1);
 				return null;
 			}
 			byte[] bytes = new byte[Math.toIntExact(LmdbUtil.mdbValSize(value))];
 			LmdbUtil.copyMemoryToByteArray(LmdbUtil.mdbValDataAddress(value), bytes, bytes.length);
+			if (telemetry != null)
+				telemetry.dictionaryRead(bytes.length);
 			return bytes;
 		});
 	}
@@ -6956,12 +6963,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private <T> T readData(MemoryStack stack, long txn, long id, ValueDataReader<T> reader,
 			Function<ValueStoreRecordVisitor.Record, T> overlayReader, WorkerDictionaryReader worker)
 			throws IOException {
+		LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
 		if (overlayReader != null) {
 			try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
 				if (overlay != null) {
 					OverlayRecordVisitor<T> visitor = worker == null ? new OverlayRecordVisitor<>()
 							: worker.overlayVisitor();
 					visitor.reader = overlayReader;
+					visitor.telemetry = telemetry;
 					try {
 						if (overlay.visitRecord(id, visitor)) {
 							return visitor.result;
@@ -6969,18 +6978,26 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					} finally {
 						visitor.reader = null;
 						visitor.result = null;
+						visitor.telemetry = null;
 					}
 				}
 			}
 		}
 		if (worker != null) {
-			return worker.readNative(id, reader);
+			return worker.readNative(id, reader, telemetry);
 		}
 		MDBVal keyData = MDBVal.calloc(stack);
 		LmdbUtil.setMDBValData(keyData, id2data(idBuffer(stack), id).flip());
 		MDBVal valueData = MDBVal.calloc(stack);
 		if (mdb_get(txn, dbi, keyData, valueData) == MDB_SUCCESS) {
-			return reader.read(LmdbUtil.mdbValDataAddress(valueData), LmdbUtil.mdbValSize(valueData));
+			int valueSize = LmdbUtil.mdbValSize(valueData);
+			if (telemetry != null) {
+				telemetry.dictionaryRead(valueSize);
+			}
+			return reader.read(LmdbUtil.mdbValDataAddress(valueData), valueSize);
+		}
+		if (telemetry != null) {
+			telemetry.dictionaryRead(-1);
 		}
 		return null;
 	}
@@ -6988,9 +7005,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final class OverlayRecordVisitor<T> implements ValueStoreRecordVisitor.Visitor {
 		private Function<ValueStoreRecordVisitor.Record, T> reader;
 		private T result;
+		private LmdbQueryTelemetry telemetry;
 
 		@Override
 		public void accept(ValueStoreRecordVisitor.Record record) {
+			if (telemetry != null) {
+				telemetry.overlayRead((long) record.lexicalByteLength() + record.languageByteLength());
+			}
 			result = reader.apply(record);
 		}
 	}
@@ -7000,6 +7021,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private byte[] getData(MemoryStack frameStack, long txn, long id) throws IOException {
+		LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
 		try (MemoryStack stack = frameStack.push()) {
 			// Both structs are fully written before use (the key by mv_data, the value by mdb_get), so no zeroing.
 			MDBVal keyData = MDBVal.malloc(stack);
@@ -7008,8 +7030,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (mdb_get(txn, dbi, keyData, valueData) == MDB_SUCCESS) {
 				byte[] valueBytes = new byte[valueData.mv_data().remaining()];
 				valueData.mv_data().get(valueBytes);
+				if (telemetry != null)
+					telemetry.dictionaryRead(valueBytes.length);
 				return valueBytes;
 			}
+			if (telemetry != null)
+				telemetry.dictionaryRead(-1);
 			return null;
 		}
 	}
@@ -7609,6 +7635,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean currentEpoch = idx >= 0 && caches.revision == completedRevision(valueRevision);
 		LmdbValue canonical = currentEpoch ? canonicalValue(caches.arrays, idx, id, bank) : null;
 		if (canonical != null) {
+			LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
+			if (telemetry != null) {
+				telemetry.valueCacheHit();
+			}
 			return outwardLookup ? canonical : finishLazyLookup(canonical, valueRevision, exposure);
 		}
 		// The canonical way was just scanned; a private shell lookup only has the completed payloads left to check.
@@ -7616,6 +7646,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				: currentEpoch ? completedValue(caches.arrays, idx, id, bank, valueRevision) : null;
 		if (cached != null) {
 			// Both the ID association and deferred nested children belong to this captured dictionary epoch.
+			LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
+			if (telemetry != null)
+				telemetry.valueCacheHit();
 			LmdbValue published = currentEpoch ? publishCanonicalValue(caches, idx, id, bank, cached) : cached;
 			return outwardLookup ? published : finishLazyLookup(published, valueRevision, exposure);
 		}
@@ -7642,6 +7675,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private LmdbValue createLazyValue(long id, ValueStoreRevision valueRevision, boolean outwardLookup,
 			ValueResolutionScope exposure, ValueCacheEpoch caches, boolean currentEpoch, int idx, int bank)
 			throws IOException {
+		LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
+		if (telemetry != null)
+			telemetry.lazyHandle();
 		valueRevision = scopedRevision(valueRevision, exposure);
 		int idType = ValueIds.getIdType(id);
 		LmdbValue value = switch (idType) {
@@ -7851,6 +7887,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	boolean resolveValue(long id, LmdbValue value, ValueStoreRevision valueRevision) {
+		LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
+		if (telemetry != null)
+			telemetry.lazyResolution();
 		// unpack inlined values if possible
 		if (ValueIds.isInlined(id)) {
 			// Only the label and base direction of the unpacked literal are used, so a plain literal carries them;
@@ -7866,6 +7905,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Try to get from cache
 		LmdbValue cached = cachedValue(id, valueRevision);
 		if (cached != null) {
+			if (telemetry != null)
+				telemetry.valueCacheHit();
 			value.setFromInitializedValue(cached);
 			return true;
 		}
@@ -12102,7 +12143,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			// The worker owns this visitor within readData's borrowed transaction. Nested withData calls bypass the
 			// worker. Both type-dependent fields are cleared before another invocation can choose its result type.
-			assert overlayVisitor.reader == null && overlayVisitor.result == null;
+			assert overlayVisitor.reader == null && overlayVisitor.result == null && overlayVisitor.telemetry == null;
 			return (OverlayRecordVisitor<T>) overlayVisitor;
 		}
 
@@ -12159,7 +12200,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		 * LMDB reuse the cursor's current leaf for nearby IDs without assuming that the next key is the requested ID.
 		 * Nested lookups use the borrowed transaction's ordinary path, leaving these descriptors private to the worker.
 		 */
-		private <T> T readNative(long id, ValueDataReader<T> consumer) throws IOException {
+		private <T> T readNative(long id, ValueDataReader<T> consumer, LmdbQueryTelemetry telemetry)
+				throws IOException {
 			if (cursor == null || cursorVersion != reader.version()) {
 				synchronized (reader) {
 					releaseCursor();
@@ -12176,10 +12218,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			LmdbUtil.setMDBValData(key, id2data(encodedKey.clear(), id).flip());
 			int rc = E(mdb_cursor_get(cursor.handle, key, data, MDB_SET));
 			if (rc == MDB_NOTFOUND) {
+				if (telemetry != null) {
+					telemetry.dictionaryRead(-1);
+				}
 				throw new MissingRetainedValueException(id);
 			}
 			long address = LmdbUtil.mdbValDataAddress(data);
 			int length = LmdbUtil.mdbValSize(data);
+			if (telemetry != null) {
+				telemetry.dictionaryRead(length);
+			}
 			if (ahead != null && ahead.advancing(address)) {
 				if (ahead.needsBound()) {
 					// The last key is only a second point known to lie inside this same mapping. It need not be
@@ -12908,6 +12956,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			};
 			snapshot.revision.track(value);
+			LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
+			if (telemetry != null)
+				telemetry.lazyHandle();
 			return value;
 		}
 	}
@@ -12950,6 +13001,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	boolean resolveValue(ReadSnapshot snapshot, long id, LmdbValue value) {
+		LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
+		if (telemetry != null)
+			telemetry.lazyResolution();
 		long stamp;
 		try {
 			stamp = txnManager.lockManager().readLock();

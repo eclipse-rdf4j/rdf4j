@@ -91,6 +91,7 @@ import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.UnsupportedQueryLanguageException;
 import org.eclipse.rdf4j.query.UpdateExecutionException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.ExplanationOptions;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
@@ -545,13 +546,26 @@ public class TransactionController extends AbstractController implements Disposa
 					throw new ClientHTTPException(SC_BAD_REQUEST,
 							"Tracked query explanations are only supported through the workbench UI.");
 				}
+				ExplanationOptions options;
 				try {
-					Explanation explanation = txn.explain(breakerHandle, query, explainLevel.get());
+					options = ExplanationOptions.fromParameters(
+							request.getParameter(Protocol.EXPLAIN_CONSUMPTION_PARAM_NAME),
+							request.getParameter(Protocol.EXPLAIN_RESULT_MIME_PARAM_NAME));
+					options.validate(explainLevel.get());
+					if (options.consumption() == ExplanationOptions.Consumption.SERIALIZED
+							&& !(query instanceof TupleQuery)) {
+						throw new IllegalArgumentException("Serialized Telemetry consumption requires a tuple query.");
+					}
+				} catch (IllegalArgumentException e) {
+					throw new ClientHTTPException(SC_BAD_REQUEST, e.getMessage(), e);
+				}
+				try {
+					Explanation explanation = txn.explain(breakerHandle, query, explainLevel.get(), options);
 					queryCircuitBreaker.complete(breakerHandle);
 					breakerHandle = null;
 					return explanation == null ? null : getExplainQueryResponse(explanation);
 				} catch (ExecutionException e) {
-					handleExplainExecutionException(query, e);
+					handleExplainExecutionException(query, options, e);
 				}
 			}
 
@@ -650,24 +664,21 @@ public class TransactionController extends AbstractController implements Disposa
 		return new ModelAndView(new ExplainQueryResultView(), model);
 	}
 
-	private void handleExplainExecutionException(Query query, ExecutionException e)
+	private void handleExplainExecutionException(Query query, ExplanationOptions options, ExecutionException e)
 			throws ClientHTTPException, ExecutionException {
-		if (containsCause(e, UnsupportedOperationException.class)) {
-			throw new ClientHTTPException(SC_BAD_REQUEST,
-					"Query explanations are not supported for query type: " + query.getClass().getName(), e);
+		for (Throwable cause = e.getCause(); cause != null; cause = cause.getCause()) {
+			if (cause instanceof UnsupportedOperationException) {
+				if (options.consumption() != ExplanationOptions.Consumption.ROWS) {
+					String message = cause.getMessage();
+					throw new ClientHTTPException(SC_BAD_REQUEST, message == null
+							? "Unsupported Telemetry consumption " + options.consumption().wireValue()
+							: message, e);
+				}
+				throw new ClientHTTPException(SC_BAD_REQUEST,
+						"Query explanations are not supported for query type: " + query.getClass().getName(), e);
+			}
 		}
 		throw e;
-	}
-
-	private boolean containsCause(Throwable throwable, Class<? extends Throwable> expectedType) {
-		Throwable current = throwable;
-		while (current != null) {
-			if (expectedType.isInstance(current)) {
-				return true;
-			}
-			current = current.getCause();
-		}
-		return false;
 	}
 
 	private QueryCircuitBreaker.CircuitBreakerException findCircuitBreakerException(Throwable throwable) {

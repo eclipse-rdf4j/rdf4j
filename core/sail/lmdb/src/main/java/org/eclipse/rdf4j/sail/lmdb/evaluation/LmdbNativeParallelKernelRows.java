@@ -481,7 +481,7 @@ final class LmdbNativeParallelKernelRows {
 						: hashBytesPerWorker * threads;
 				workerMemory = row.memoryScope
 						.ledger(LmdbNativeHashJoin.queryMemory())
-						.reserve(hashBytes, null);
+						.reserve(hashBytes, null, "parallel-hash-build");
 				if (workerMemory == null) {
 					LmdbNativeParallelPipelines.closeSources(sources, null);
 					reservation.close();

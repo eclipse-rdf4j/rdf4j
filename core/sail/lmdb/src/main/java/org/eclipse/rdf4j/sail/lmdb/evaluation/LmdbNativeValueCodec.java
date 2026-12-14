@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
@@ -84,6 +85,7 @@ final class LmdbNativeValueCodec {
 	};
 
 	private final ValueStore valueStore;
+	private final LmdbQueryTelemetry telemetry;
 
 	/**
 	 * Direct-mapped decode cache. Each slot holds ONE immutable (id, value) pair behind a single atomic reference: the
@@ -132,6 +134,7 @@ final class LmdbNativeValueCodec {
 			throw new IllegalArgumentException("negative decode cache budget");
 		}
 		this.valueStore = valueStore;
+		this.telemetry = LmdbQueryTelemetry.current();
 		cache = (AtomicReferenceArray<CacheEntry>[]) new AtomicReferenceArray<?>[5];
 		for (int bank = 0; bank < cache.length; bank++) {
 			cache[bank] = new AtomicReferenceArray<>(totalBudget / cache.length
@@ -179,6 +182,9 @@ final class LmdbNativeValueCodec {
 	}
 
 	private DecodedValue decodeKnown(long id, int positionMask) {
+		if (telemetry != null) {
+			telemetry.decodeRequest();
+		}
 		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
 		if (bank.length() == 0) {
 			return decodeUncached(id, positionMask);
@@ -186,6 +192,9 @@ final class LmdbNativeValueCodec {
 		int cacheIndex = cacheIndex(id, bank.length());
 		CacheEntry entry = bank.get(cacheIndex);
 		if (entry instanceof CachedDecode cached && cached.id == id) {
+			if (telemetry != null) {
+				telemetry.decodeCacheHit();
+			}
 			return cached.value;
 		}
 		// Only an inline ID proves a canonical spelling. Dictionary numbers retain their source label on disk.
@@ -199,6 +208,9 @@ final class LmdbNativeValueCodec {
 	private DecodedValue decodeUncached(long id, int positionMask) {
 		try {
 			if (ValueIds.isInlined(id)) {
+				if (telemetry != null) {
+					telemetry.inlineDecode();
+				}
 				return decodeInlined(id);
 			}
 			if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
@@ -570,6 +582,9 @@ final class LmdbNativeValueCodec {
 		int slot = metaIndex(datatypeId);
 		CachedText cached = datatypeIris.get(slot);
 		if (cached != null && cached.id == datatypeId) {
+			if (telemetry != null) {
+				telemetry.datatypeHit();
+			}
 			return cached.text;
 		}
 		StoredPayload data = readStoredPayload(datatypeId);
@@ -585,6 +600,9 @@ final class LmdbNativeValueCodec {
 		int slot = metaIndex(namespaceId);
 		CachedText cached = namespaces.get(slot);
 		if (cached != null && cached.id == namespaceId) {
+			if (telemetry != null) {
+				telemetry.namespaceHit();
+			}
 			return cached.text;
 		}
 		StoredPayload data = readStoredPayload(namespaceId);
@@ -847,11 +865,11 @@ final class LmdbNativeValueCodec {
 			try {
 				byte type = rawType(address);
 				if (type != LITERAL_VALUE) {
-					return codec.decodeStoredPayload(readRawPayload(type, address, length));
+					return codec.decodeStoredPayload(codec.readRawPayload(type, address, length));
 				}
 				header = readLiteralHeader(address, length);
 				if (!codec.isStoredSimpleString(header.referenceId, header.direction, header.languageLength)) {
-					return codec.decodeStoredLiteral(readRawLiteral(address, length, header));
+					return codec.decodeStoredLiteral(codec.readRawLiteral(address, length, header));
 				}
 			} catch (BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException
 					| ArithmeticException | IllegalStateException malformed) {
@@ -865,7 +883,7 @@ final class LmdbNativeValueCodec {
 				}
 				byte next = MemoryUtil.memGetByte(lexical + i);
 				if (next < 0) {
-					return plainString(decodeUtf8(lexical, lexicalLength));
+					return plainString(codec.decodeUtf8(lexical, lexicalLength));
 				}
 				ExtremaOrder order = compareAsciiByte(next, i);
 				if (order != ExtremaOrder.EQUAL) {
@@ -877,7 +895,7 @@ final class LmdbNativeValueCodec {
 
 		private ExtremaOrder finishRaw(ExtremaOrder order, long lexical, int length) {
 			if (replaces(order)) {
-				replacement = plainString(decodeUtf8(lexical, length));
+				replacement = plainString(codec.decodeUtf8(lexical, length));
 			}
 			return order;
 		}
@@ -888,7 +906,7 @@ final class LmdbNativeValueCodec {
 				if (record.kind() != ValueStoreRecordView.Kind.LITERAL
 						|| !codec.isStoredSimpleString(record.referenceId(), record.direction(),
 								record.languageByteLength())) {
-					return codec.decodeStoredPayload(readOverlayPayload(record));
+					return codec.decodeStoredPayload(codec.readOverlayPayload(record));
 				}
 			} catch (IOException e) {
 				throw new SailException(e);
@@ -919,8 +937,11 @@ final class LmdbNativeValueCodec {
 			}
 		}
 
-		private static DecodedValue decodeOverlayString(ValueStoreRecordVisitor.Record record) {
+		private DecodedValue decodeOverlayString(ValueStoreRecordVisitor.Record record) {
 			int length = record.lexicalByteLength();
+			if (codec.telemetry != null) {
+				codec.telemetry.utf8Bytes(length);
+			}
 			byte[] bytes = utf8Scratch(length);
 			record.copyLexical(0, bytes, 0, length);
 			return plainString(new String(bytes, 0, length, StandardCharsets.UTF_8));
@@ -1322,10 +1343,10 @@ final class LmdbNativeValueCodec {
 	private StoredPayload readStoredPayload(long id) throws IOException {
 		return valueStore.withData(id,
 				(address, length) -> length == 0 ? null : readRawPayload(rawType(address), address, length),
-				LmdbNativeValueCodec::readOverlayPayload);
+				this::readOverlayPayload);
 	}
 
-	private static StoredPayload readRawPayload(byte type, long address, int length) {
+	private StoredPayload readRawPayload(byte type, long address, int length) {
 		return switch (type) {
 		case URI_VALUE -> {
 			int offset = 1 + checkedWidth(address + 1, length - 1);
@@ -1339,7 +1360,7 @@ final class LmdbNativeValueCodec {
 		};
 	}
 
-	private static StoredPayload readRawLiteral(long address, int length, LiteralHeader header) {
+	private StoredPayload readRawLiteral(long address, int length, LiteralHeader header) {
 		String language = header.languageLength == 0 ? null
 				: decodeUtf8(address + header.languageOffset, header.languageLength);
 		int lexical = header.languageOffset + header.languageLength;
@@ -1347,7 +1368,7 @@ final class LmdbNativeValueCodec {
 				decodeUtf8(address + lexical, length - lexical));
 	}
 
-	private static StoredPayload readOverlayPayload(ValueStoreRecordVisitor.Record record) {
+	private StoredPayload readOverlayPayload(ValueStoreRecordVisitor.Record record) {
 		byte type = switch (record.kind()) {
 		case IRI -> URI_VALUE;
 		case LITERAL -> LITERAL_VALUE;
@@ -1356,6 +1377,9 @@ final class LmdbNativeValueCodec {
 		};
 		int lexicalLength = record.lexicalByteLength();
 		int languageLength = record.languageByteLength();
+		if (telemetry != null) {
+			telemetry.utf8Bytes((long) lexicalLength + languageLength);
+		}
 		byte[] scratch = utf8Scratch(Math.max(lexicalLength, languageLength));
 		record.copyLexical(0, scratch, 0, lexicalLength);
 		// Complete construction before reusing the staging bytes. Neither copying nor the JDK UTF-8
@@ -1388,13 +1412,22 @@ final class LmdbNativeValueCodec {
 	}
 
 	/** The caller has checked the interval against the borrowed payload. Only the owned string escapes. */
-	private static String decodeUtf8(long address, int length) {
+	private String decodeUtf8(long address, int length) {
+		if (telemetry != null) {
+			telemetry.utf8Bytes(length);
+		}
 		if (length == 0) {
 			return "";
 		}
 		byte[] scratch = utf8Scratch(length);
 		MemoryUtil.memCopy(address, scratch, 0, length);
 		return new String(scratch, 0, length, StandardCharsets.UTF_8);
+	}
+
+	void recordRowMemoHit() {
+		if (telemetry != null) {
+			telemetry.rowDecodeMemoHit();
+		}
 	}
 
 	private static int cacheIndex(long id, int capacity) {

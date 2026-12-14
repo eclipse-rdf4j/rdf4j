@@ -14177,7 +14177,6 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private final class ParallelSnapshotSource implements NativeLmdbQuerySource.ParallelSource {
-
 		private final Txn txn;
 		private final boolean explicit;
 		private final long snapshotId;
@@ -14385,6 +14384,12 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public boolean withProjectedValueAccess(ValueResolutionScope scope, Predicate<ProjectedValueAccess> capture) {
 			return withNativeProjectedValueAccess(lease.readView, scope, capture);
+		}
+
+		@Override
+		public Value diagnosticValue(long id) throws IOException {
+			return id == 0L || id == LmdbValue.UNKNOWN_ID ? null
+					: valueStore.getValue(lease.readView.valueSnapshot(), id);
 		}
 
 		@Override
@@ -15575,6 +15580,11 @@ class LmdbSailStore implements SailStore {
 						? directAdjacency.acquire(snapshotRevision)
 						: null;
 				this.adjacencyView = acquiredView;
+				LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
+				if (telemetry != null) {
+					telemetry.adjacency(acquiredView, snapshotRevision, adjacencyEligible, explicit,
+							directAdjacency != null, "dataset");
+				}
 				this.adjacencyOpenSnapshot = directAdjacency != null && logger.isInfoEnabled()
 						? directAdjacency.snapshotMetrics()
 						: null;
@@ -16309,6 +16319,11 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public boolean withProjectedValueAccess(ValueResolutionScope scope, Predicate<ProjectedValueAccess> capture) {
 			return withNativeProjectedValueAccess(readView, scope, capture);
+		}
+
+		@Override
+		public Value diagnosticValue(long id) throws IOException {
+			return id == 0L || id == LmdbValue.UNKNOWN_ID ? null : valueStore.getValue(readView.valueSnapshot(), id);
 		}
 
 		@Override
@@ -17740,6 +17755,11 @@ class LmdbSailStore implements SailStore {
 									admitted[i] = null;
 								}
 							}
+						}
+						LmdbQueryTelemetry telemetry = LmdbQueryTelemetry.current();
+						if (telemetry != null && count != 0) {
+							telemetry.adjacency(retainedAdjacency, snapshotRevision, adjacencyEligible, explicit,
+									directAdjacency != null, "parallel");
 						}
 						ParallelSnapshotSource[] result = pending;
 						pending = null;

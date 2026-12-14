@@ -295,6 +295,11 @@ public interface NativeLmdbQuerySource {
 
 	Value lazyValue(long id) throws QueryEvaluationException;
 
+	/** Resolves a diagnostic term from this source's own ID space while its snapshot is open. */
+	default Value diagnosticValue(long id) throws IOException {
+		return null;
+	}
+
 	/**
 	 * Installs a thread-confined dictionary reader scope for synchronous input evaluation. A null result leaves
 	 * ordinary access in place, as does the default no-op scope. Close the scope on the calling thread before handing
@@ -555,6 +560,12 @@ public interface NativeLmdbQuerySource {
 		default void measurement(boolean adjacency, long scannedRows, long matchedRows, long filteredRows,
 				boolean censored, boolean physicalScanCount) {
 			measurement(adjacency, scannedRows, matchedRows, filteredRows, censored);
+		}
+
+		/** Active iterator time excludes downstream pauses; index name describes the iterator actually opened. */
+		default void measurement(boolean adjacency, long scannedRows, long matchedRows, long filteredRows,
+				boolean censored, boolean physicalScanCount, long activeNanos, String indexName) {
+			measurement(adjacency, scannedRows, matchedRows, filteredRows, censored, physicalScanCount);
 		}
 	}
 
