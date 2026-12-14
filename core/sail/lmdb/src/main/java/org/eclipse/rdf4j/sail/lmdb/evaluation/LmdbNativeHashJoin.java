@@ -318,15 +318,18 @@ final class LmdbNativeHashJoin {
 	 * interpreted decline census must not double-count.
 	 * <p>
 	 * Admission compares against the derived-order probe chain whenever that chain is priceable from measured
-	 * statistics ({@link PatternPlan#hasDirectEstimateForBoundMask}): the hash plan is charged its probe-side
-	 * enumeration, one lookup per probe row, and the build drain multiplied by the parallel rung's expected per-unit
-	 * build replays (the parallel row engine creates one kernel instance per work unit and each instance re-drains the
-	 * build preamble — see {@link LmdbNativeParallelKernelRows#expectedBuildReplays()}). Strict interval domination
-	 * decides; overlap keeps the probe chain, mirroring the join-order tie-break doctrine. A chain link whose every
-	 * physical field is already bound (a membership probe on a fully-keyed lookup, such as the second pattern of
-	 * {@code ?a :p ?b . ?b :p ?a}) has no sampled fan-out, so it is priced as one seek per incoming row — the same cost
-	 * the former {@code leftRows * SEEK_WORK_UNITS} gate charged it. Any other unpriceable link declines hash
-	 * admission: structural pseudo-cardinalities would grossly overprice cheap bound probes.
+	 * statistics ({@link PatternPlan#hasDirectEstimateForBoundMask}); a keyed probe link (constant predicate, one end a
+	 * slot assured by an earlier link, the other end free) is priced as one seek plus its sampled fan-out, never as the
+	 * midpoint of the "key maybe unbound" interval that includes a full-predicate scan. The hash plan is charged its
+	 * probe-side enumeration (capped at the positioned-scan price SEEK + rows, so both sides use one model: scan = SEEK
+	 * + rows, keyed probe = SEEK + fan-out), one lookup per probe row, and the build drain multiplied by the parallel
+	 * rung's expected per-unit build replays (the parallel row engine creates one kernel instance per work unit and
+	 * each instance re-drains the build preamble — see {@link LmdbNativeParallelKernelRows#expectedBuildReplays()}).
+	 * Strict interval domination decides; overlap keeps the probe chain, mirroring the join-order tie-break doctrine. A
+	 * chain link whose every physical field is already bound (a membership probe on a fully-keyed lookup, such as the
+	 * second pattern of {@code ?a :p ?b . ?b :p ?a}) has no sampled fan-out, so it is priced as one seek per incoming
+	 * row — the same cost the former {@code leftRows * SEEK_WORK_UNITS} gate charged it. Any other unpriceable link
+	 * declines hash admission: structural pseudo-cardinalities would grossly overprice cheap bound probes.
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
@@ -365,8 +368,17 @@ final class LmdbNativeHashJoin {
 		}
 		long boundMask = row.boundMask();
 		double chainExpected = directChainExpectedWork(multiJoin, row, boundMask);
-		double buildExpected = LmdbNativeWork.expectedWork(build, row, boundMask);
-		double probeExpected = LmdbNativeWork.expectedWork(probe, row, boundMask);
+		double buildRows = Math.min(leftRows, rightRows);
+		double buildExpectedRaw = LmdbNativeWork.expectedWork(build, row, boundMask);
+		double buildExpected = Double.isFinite(buildExpectedRaw)
+				? Math.min(buildExpectedRaw, LmdbNativeWork.SEEK + buildRows)
+				: LmdbNativeWork.SEEK + buildRows;
+		// One cost model for both sides: a positioned scan costs SEEK + rows. expectedWork can add the "maybe unbound"
+		// interval midpoint on top, which would overprice the hash probe against a chain whose keyed links already use
+		// SEEK + fan-out.
+		double probeScan = LmdbNativeWork.SEEK + probeRows;
+		double probeExpectedRaw = LmdbNativeWork.expectedWork(probe, row, boundMask);
+		double probeExpected = Double.isFinite(probeExpectedRaw) ? Math.min(probeExpectedRaw, probeScan) : probeScan;
 		double hashExpected = buildExpected * LmdbNativeParallelKernelRows.expectedBuildReplays()
 				+ probeExpected + probeRows;
 		if (!Double.isFinite(chainExpected) || !Double.isFinite(hashExpected) || !(hashExpected < chainExpected)) {
@@ -382,12 +394,14 @@ final class LmdbNativeHashJoin {
 	 * finite uncorrelated static estimate, a sampled mean fan-out once earlier links bind one end of a constant
 	 * predicate, or a fully-keyed membership probe (every physical field constant or bound by earlier links) that costs
 	 * one index seek per incoming row and emits at most one row per seek. This is an expected-cost comparison only; it
-	 * does not narrow the conservative work interval. Structural pseudo-cardinality is deliberately excluded, and an
-	 * unpriceable chain declines hash admission instead of falling back to a separate coarse cross-product heuristic.
+	 * does not narrow the conservative work interval. A keyed probe link (see {@code isKeyedProbe}) costs one seek plus
+	 * its fan-out per incoming row. Structural pseudo-cardinality is deliberately excluded, and an unpriceable chain
+	 * declines hash admission instead of falling back to a separate coarse cross-product heuristic.
 	 */
 	private static double directChainExpectedWork(MultiJoinPlan multiJoin, RowState row, long boundMask) {
 		MultiJoinPlan.OrderedPlan derived = multiJoin.derivedPlan(boundMask);
 		long mask = boundMask;
+		long assured = 0L;
 		double expected = 0D;
 		double rowsIn = 1D;
 		for (SlotPlan child : derived.order) {
@@ -397,8 +411,12 @@ final class LmdbNativeHashJoin {
 			double linkWork;
 			double linkRows;
 			if (pattern.hasDirectEstimateForBoundMask(mask, row.source)) {
-				linkWork = LmdbNativeWork.expectedWork(pattern, row, mask);
 				linkRows = pattern.workRowsForBoundMask(mask, row.source);
+				// A keyed probe is one seek plus its sampled fan-out. expectedWork would add the "?a maybe unbound"
+				// full-predicate scan to the interval midpoint whenever adjacency is possible, which is wrong for a
+				// key the chain itself assures.
+				linkWork = isKeyedProbe(pattern, row, mask, assured) ? LmdbNativeWork.SEEK + linkRows
+						: LmdbNativeWork.expectedWork(pattern, row, mask);
 			} else if (isMembershipProbe(pattern, mask)) {
 				linkWork = LmdbNativeWork.SEEK * membershipScans(pattern);
 				linkRows = 1D;
@@ -411,8 +429,27 @@ final class LmdbNativeHashJoin {
 			expected += rowsIn * linkWork;
 			rowsIn *= linkRows;
 			mask |= child.producedMask();
+			assured |= SlotPlan.assuredMask(child);
 		}
 		return Double.isFinite(expected) ? expected : Double.NaN;
+	}
+
+	/**
+	 * A keyed probe: constant predicate, exactly one of subject/object is a slot, and that slot is assured by an
+	 * earlier link of the chain (not by the incoming row and not a constant) while the other end is free. It performs
+	 * one positioned lookup per incoming row and then reads its sampled fan-out.
+	 */
+	private static boolean isKeyedProbe(PatternPlan pattern, RowState row, long mask, long assuredByEarlierLinks) {
+		if (!pattern.p.isConstant()) {
+			return false;
+		}
+		Term known = termKnown(pattern.s, mask) && !termKnown(pattern.o, mask) ? pattern.s
+				: termKnown(pattern.o, mask) && !termKnown(pattern.s, mask) ? pattern.o : null;
+		if (known == null || known.isConstant() || known.slot < 0) {
+			return false;
+		}
+		long bit = 1L << known.slot;
+		return (row.boundMask() & bit) == 0L && (assuredByEarlierLinks & bit) != 0L;
 	}
 
 	/**
