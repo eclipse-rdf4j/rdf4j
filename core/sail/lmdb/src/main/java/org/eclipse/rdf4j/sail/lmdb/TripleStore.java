@@ -7716,6 +7716,80 @@ class TripleStore implements Closeable {
 	}
 
 	/**
+	 * Removes fully bound quads given as parallel arrays, any of which may be absent or repeated. Each touched chunk is
+	 * edited once per index. {@code handler} is called once for every quad that was stored, in input order, after the
+	 * native removal; absent quads and repeats are not reported.
+	 */
+	void removeQuads(long[] subj, long[] pred, long[] obj, long[] context, int count, boolean explicit,
+			Consumer<long[]> handler) throws IOException {
+		checkReplayFailure();
+		if (writeTxn == 0) {
+			throw new IllegalStateException("Mutation requires an active TripleStore write transaction");
+		}
+		if (count == 0) {
+			return;
+		}
+		if (autoGrow) {
+			prepareForMutation();
+		}
+		List<long[]> stored = storedQuadsInInputOrder(subj, pred, obj, context, count, explicit);
+		if (!stored.isEmpty()) {
+			removeSelectedBatch(stored, explicit, handler);
+		}
+	}
+
+	/**
+	 * Checks the quads against the main index in its order and returns the stored ones, each once, in input order. The
+	 * batch journals and reports what it is given, so it must only see quads that are there.
+	 */
+	private List<long[]> storedQuadsInInputOrder(long[] subj, long[] pred, long[] obj, long[] context, int count,
+			boolean explicit) throws IOException {
+		TripleIndex mainIndex = indexes.getFirst();
+		int[] mainOrder = new int[count];
+		for (int i = 0; i < count; i++) {
+			mainOrder[i] = i;
+		}
+		sortStatementIndicesByLeadingFields(mainOrder, count, mainIndex, subj, pred, obj, context);
+		int[] stored = new int[count];
+		int storedCount = 0;
+		long[] tuple = new long[4];
+		long[] previous = new long[4];
+		try (MemoryStack stack = stackPush()) {
+			MDBVal keyVal = MDBVal.malloc(stack);
+			MDBVal dataVal = MDBVal.calloc(stack);
+			ByteBuffer keyScratch = stack.malloc(4 * TripleIndex.MAX_KEY_LENGTH);
+			PointerBuffer handle = stack.mallocPointer(1);
+			E(mdb_cursor_open(writeTxn, mainIndex.getDB(explicit), handle));
+			long cursor = handle.get(0);
+			try {
+				boolean hasPrevious = false;
+				int splitPoint = mainIndex.getIndexSplitPosition();
+				for (int position : mainOrder) {
+					mainIndex.toEntry(tuple, subj[position], pred[position], obj[position], context[position]);
+					// the sort is stable, so the first of equal quads in input order comes first
+					if (hasPrevious && Chunks.compareTuples(tuple, previous, 4) == 0) {
+						continue;
+					}
+					System.arraycopy(tuple, 0, previous, 0, 4);
+					hasPrevious = true;
+					if (statementExists(tuple, splitPoint, cursor, keyVal, dataVal, keyScratch)) {
+						stored[storedCount++] = position;
+					}
+				}
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+		}
+		Arrays.sort(stored, 0, storedCount);
+		List<long[]> quads = new ArrayList<>(storedCount);
+		for (int i = 0; i < storedCount; i++) {
+			int position = stored[i];
+			quads.add(new long[] { subj[position], pred[position], obj[position], context[position] });
+		}
+		return quads;
+	}
+
+	/**
 	 * Applies the native part of removing {@code quads}: every index is edited through one {@link ChunkRemover} pass in
 	 * that index's order, so each touched chunk is loaded and written once. The main index decides which quads existed;
 	 * only those are removed from the other indexes, partial and staging indexes, and context counts.

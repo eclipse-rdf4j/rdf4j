@@ -28,11 +28,15 @@ import static org.mockito.Mockito.mockStatic;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -190,6 +194,119 @@ class TripleStoreBatchedRemoveTest {
 			assertThat(rows(reopened, -1, REMOVED, -1, -1, true)).isEmpty();
 			assertThat(rows(reopened, -1, KEPT, -1, -1, true)).hasSize(SUBJECTS * 24);
 		}
+	}
+
+	@Test
+	void removeQuadsRemovesOnlyStoredQuadsAndReportsThemInInputOrder() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			seed(store, true);
+			store.startTransaction();
+			store.storeTriple(9999, REMOVED, 60, 0, false);
+			store.commit();
+			List<long[]> input = removedQuads();
+			Collections.shuffle(input, new Random(42));
+			input.add(3, new long[] { 1, REMOVED, 99, 0 });
+			input.add(10, new long[] { 9999, REMOVED, 60, 0 });
+			input.add(20, input.get(500).clone());
+			Set<String> stored = new HashSet<>(rows(store, -1, REMOVED, -1, -1, true));
+			Set<String> expected = new LinkedHashSet<>();
+			for (long[] quad : input) {
+				if (stored.contains(Arrays.toString(quad))) {
+					expected.add(Arrays.toString(quad));
+				}
+			}
+
+			long before = store.chunkRemoverLoads();
+			List<long[]> reported = removeQuads(store, input, true);
+
+			assertThat(store.chunkRemoverLoads()).as("chunk remover used").isGreaterThan(before);
+			assertThat(reported).extracting(Arrays::toString).containsExactlyElementsOf(expected);
+			assertThat(rows(store, -1, REMOVED, -1, -1, true)).isEmpty();
+			assertThat(rowsByObject(store, true)).isEmpty();
+			assertThat(rows(store, -1, KEPT, -1, -1, true)).hasSize(SUBJECTS * 24);
+			assertThat(rows(store, 9999, REMOVED, 60, 0, false)).hasSize(1);
+			assertThat(contexts(store)).containsExactly(0L);
+			try (Txn txn = store.getTxnManager().createReadTxn()) {
+				assertThat(store.countTriples(txn, -1, -1, -1, -1, true)).isEqualTo(SUBJECTS * 24L);
+			}
+		}
+	}
+
+	@Test
+	void removeQuadsAfterMapFullReportsEachRemovedQuadOnce() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			seed(store, true);
+			long mapBefore = mapSize(store);
+			List<long[]> input = removedQuads();
+			input.add(0, new long[] { 1, REMOVED, 99, 0 });
+			input.add(new long[] { SUBJECTS + 1, REMOVED, 50, 3000 });
+			List<long[]> reported = new ArrayList<>();
+			int[] injected = { 0 };
+			boolean[] armed = { false };
+
+			store.startTransaction();
+			try (MockedStatic<LMDB> lmdb = mockStatic(LMDB.class, invocation -> {
+				if (armed[0] && invocation.getMethod().getName().equals("mdb_cursor_put")) {
+					armed[0] = false;
+					injected[0]++;
+					return MDB_MAP_FULL;
+				}
+				return invocation.callRealMethod();
+			})) {
+				armed[0] = true;
+				removeQuadsInTransaction(store, input, true, quad -> reported.add(quad.clone()));
+			}
+			store.commit();
+
+			assertThat(injected[0]).as("map-full injected").isEqualTo(1);
+			assertThat(mapSize(store)).as("map grew during replay").isGreaterThan(mapBefore);
+			assertThat(reported).extracting(Arrays::toString)
+					.containsExactlyElementsOf(removedQuads().stream().map(Arrays::toString).toList());
+			assertThat(rows(store, -1, REMOVED, -1, -1, true)).isEmpty();
+			assertThat(rowsByObject(store, true)).isEmpty();
+			assertThat(contexts(store)).containsExactly(0L);
+		}
+		try (TripleStore reopened = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			assertThat(rows(reopened, -1, REMOVED, -1, -1, true)).isEmpty();
+			assertThat(rows(reopened, -1, KEPT, -1, -1, true)).hasSize(SUBJECTS * 24);
+		}
+	}
+
+	/** The REMOVED quads of {@link #seed}, in subject order. */
+	private static List<long[]> removedQuads() {
+		List<long[]> quads = new ArrayList<>();
+		for (long subject = 1; subject <= SUBJECTS; subject++) {
+			for (int i = 0; i < 8; i++) {
+				quads.add(new long[] { subject, REMOVED, 50 + i, subject % 2 == 0 ? 3000 : 3001 });
+			}
+		}
+		return quads;
+	}
+
+	private static List<long[]> removeQuads(TripleStore store, List<long[]> quads, boolean explicit)
+			throws Exception {
+		List<long[]> reported = new ArrayList<>();
+		store.startTransaction();
+		removeQuadsInTransaction(store, quads, explicit, quad -> reported.add(quad.clone()));
+		store.commit();
+		return reported;
+	}
+
+	private static void removeQuadsInTransaction(TripleStore store, List<long[]> quads, boolean explicit,
+			Consumer<long[]> handler) throws Exception {
+		int n = quads.size();
+		long[] s = new long[n];
+		long[] p = new long[n];
+		long[] o = new long[n];
+		long[] c = new long[n];
+		for (int i = 0; i < n; i++) {
+			long[] quad = quads.get(i);
+			s[i] = quad[0];
+			p[i] = quad[1];
+			o[i] = quad[2];
+			c[i] = quad[3];
+		}
+		store.removeQuads(s, p, o, c, n, explicit, handler);
 	}
 
 	private static long mapSize(TripleStore store) {
