@@ -140,6 +140,10 @@ Planes can overlap; `readersActive` includes the work inside the scanner call, i
 is not disk-I/O utilization. Absent encoder and queue measurements remain blank because this build path has no independent
 encoder queue.
 
+If the sampler cannot capture a consistent worker state during a transition, it reports `timingCoverage=UNAVAILABLE`
+and `readersActive=-1`. Treat that occupancy as unknown. The next coherent observation establishes a new baseline
+for worker time, and the following compatible interval can report durations again.
+
 JFR uses a stable opaque repository label of the form `repo-` followed by 32 hexadecimal characters. Absolute repository
 paths do not enter custom event payloads. Correlate `buildId` with the established lifecycle log's repository field when a
 human needs to identify the store; the existing log field remains available for that purpose.

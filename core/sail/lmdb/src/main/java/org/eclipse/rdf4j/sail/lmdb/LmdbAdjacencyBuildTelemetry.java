@@ -954,7 +954,7 @@ final class LmdbAdjacencyBuildTelemetry {
 				Epoch epoch = owner.observeSampleGate();
 				boolean timed = epoch.enabled || owner.coordinator.slowEnabled();
 				References pressure = epoch.enabled ? owner.coordinator.pressureReferences() : References.NONE;
-				long now = timed ? clockTime() : UNOBSERVED;
+				long now = beginUpdate(timed);
 				Plane state = owner.planes[plane];
 				state.index(order);
 				if (state.claimed.getAndIncrement() == 0) {
@@ -978,7 +978,6 @@ final class LmdbAdjacencyBuildTelemetry {
 					}
 				}
 				state.furthest.accumulateAndGet(ordinal, Math::max);
-				beginUpdate();
 				long timingNow = timingTime(epoch, now);
 				ensureEpoch(epoch, timingNow);
 				accrue(timingNow, epoch);
@@ -1005,8 +1004,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			}
 			try {
 				Epoch epoch = owner.epoch.get();
-				long now = epoch.enabled || owner.infoEnabled ? clockTime() : UNOBSERVED;
-				beginUpdate();
+				long now = beginUpdate(epoch.enabled || owner.infoEnabled);
 				ensureEpoch(epoch, now);
 				counts[plane] += delta;
 				progressNanos = now;
@@ -1023,11 +1021,8 @@ final class LmdbAdjacencyBuildTelemetry {
 			try {
 				Epoch epoch = owner.observeSampleGate();
 				boolean slow = owner.coordinator.slowEnabled();
-				long now = epoch.enabled || slow || coordinatorRole && owner.infoEnabled
-						? clockTime()
-						: UNOBSERVED;
 				String previous = operation;
-				beginUpdate();
+				long now = beginUpdate(epoch.enabled || slow || coordinatorRole && owner.infoEnabled);
 				long timingNow = timingTime(epoch, now);
 				ensureEpoch(epoch, timingNow);
 				accrue(timingNow, epoch);
@@ -1070,10 +1065,9 @@ final class LmdbAdjacencyBuildTelemetry {
 			}
 			try {
 				Epoch epoch = owner.observeSampleGate();
-				long now = epoch.enabled || owner.coordinator.slowEnabled() ? clockTime() : UNOBSERVED;
 				int finishedPlane = plane;
 				long visits = counts[finishedPlane] - rangeVisitBaseline;
-				beginUpdate();
+				long now = beginUpdate(epoch.enabled || owner.coordinator.slowEnabled());
 				long timingNow = timingTime(epoch, now);
 				ensureEpoch(epoch, timingNow);
 				accrue(timingNow, epoch);
@@ -1117,10 +1111,8 @@ final class LmdbAdjacencyBuildTelemetry {
 			}
 			try {
 				Epoch epoch = owner.observeSampleGate();
-				long now = epoch.enabled || owner.coordinator.slowEnabled() || coordinatorRole && owner.infoEnabled
-						? clockTime()
-						: UNOBSERVED;
-				beginUpdate();
+				long now = beginUpdate(
+						epoch.enabled || owner.coordinator.slowEnabled() || coordinatorRole && owner.infoEnabled);
 				long timingNow = timingTime(epoch, now);
 				ensureEpoch(epoch, timingNow);
 				accrue(timingNow, epoch);
@@ -1175,10 +1167,12 @@ final class LmdbAdjacencyBuildTelemetry {
 			}
 		}
 
-		private void beginUpdate() {
+		private long beginUpdate(boolean timed) {
 			sequence++;
-			// Full fences also keep subsequent plain stores after the odd publication on weakly ordered CPUs.
+			// Publish the odd sequence before reading the clock. Otherwise a sampler can accept the old state
+			// at a later time than the transition, charging the next interval for work before it began.
 			VarHandle.fullFence();
+			return timed ? clockTime() : UNOBSERVED;
 		}
 
 		private void endUpdate() {

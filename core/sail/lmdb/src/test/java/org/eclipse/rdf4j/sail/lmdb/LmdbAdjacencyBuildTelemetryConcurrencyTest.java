@@ -29,6 +29,59 @@ import org.junit.jupiter.params.provider.EnumSource;
 class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 
 	@ParameterizedTest
+	@CsvSource({ "SCAN_BUILD, false, SCAN_BUILD", "SCAN_BUILD, true, IDLE",
+			"MEMORY_WAIT, false, MEMORY_WAIT", "MEMORY_WAIT, true, SCAN_BUILD" })
+	void samplingDuringWorkerTransitionCannotBackdateResidence(String operation, boolean closing, String expectedState)
+			throws Exception {
+		long second = TimeUnit.SECONDS.toNanos(1);
+		try (Fixture f = new Fixture(); var executor = Executors.newSingleThreadExecutor()) {
+			var worker = f.build.worker(0);
+			worker.claim(0, 0, "spoc");
+			boolean nested = operation.equals("MEMORY_WAIT");
+			try (var outer = nested ? worker.operation("SCAN_BUILD") : null) {
+				var started = closing ? worker.operation(operation) : null;
+				f.clock.now += second;
+				ReadPause pause = f.clock.pause(ReadPoint.AFTER_MONOTONIC_READ);
+				var transition = executor.submit(() -> {
+					pause.target = Thread.currentThread();
+					if (closing) {
+						started.close();
+						return null;
+					}
+					return worker.operation(operation);
+				});
+				try {
+					assertThat(pause.entered.await(10, TimeUnit.SECONDS)).isTrue();
+					// Sample after the worker captured its transition time, before publishing the new state.
+					f.clock.now += 2 * second;
+					f.runtime.tick();
+				} finally {
+					pause.released.countDown();
+				}
+				var overlapping = f.lastInterval();
+				try (var opened = transition.get(10, TimeUnit.SECONDS)) {
+					f.clock.now += second;
+					f.runtime.tick();
+					var next = f.lastInterval();
+					assertThat(next.intervalNanos).isEqualTo(second);
+					assertThat(next.scanBuildWorkerNanos).isEqualTo(-1);
+					assertThat(next.waitWorkerNanos).isEqualTo(-1);
+					assertThat(overlapping.timingCoverage).isEqualTo("UNAVAILABLE");
+					assertThat(overlapping.readersActive).isEqualTo(-1);
+
+					f.clock.now += second;
+					f.runtime.tick();
+					var recovered = f.lastInterval();
+					assertThat(recovered.scanBuildWorkerNanos)
+							.isEqualTo(expectedState.equals("SCAN_BUILD") ? second : 0);
+					assertThat(recovered.waitWorkerNanos).isEqualTo(expectedState.equals("MEMORY_WAIT") ? second : 0);
+				}
+			}
+			worker.finished(true);
+		}
+	}
+
+	@ParameterizedTest
 	@EnumSource(value = ReadPoint.class, names = { "WALL_START", "WALL" })
 	void pausedSamplingKeepsSingleReaderCountsAndResidenceAlignedWithObservationTime(ReadPoint point) throws Exception {
 		long second = TimeUnit.SECONDS.toNanos(1);
@@ -266,6 +319,7 @@ class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 
 	private enum ReadPoint {
 		MONOTONIC,
+		AFTER_MONOTONIC_READ,
 		WALL_START,
 		WALL
 	}
@@ -318,7 +372,11 @@ class LmdbAdjacencyBuildTelemetryConcurrencyTest {
 			if (current != null) {
 				current.await(ReadPoint.MONOTONIC);
 			}
-			return now;
+			long observed = now;
+			if (current != null) {
+				current.await(ReadPoint.AFTER_MONOTONIC_READ);
+			}
+			return observed;
 		}
 
 		@Override
