@@ -322,6 +322,10 @@ record LmdbNativeWork(double low, double high) {
 			return new ExpectedEstimate(input.rows(),
 					addExpected(input.work(), multiplyExpected(input.rows(), extension.copies.length)));
 		}
+		if (plan instanceof RowDistinctPlan distinct) {
+			ExpectedEstimate input = expectedEstimate(distinct.arg, row, boundMask);
+			return new ExpectedEstimate(rowsOut(distinct, row, boundMask), addExpected(input.work(), input.rows()));
+		}
 		if (plan instanceof JoinPlan join) {
 			return expectedJoinEstimate(join.left, join.right, row, boundMask, false);
 		}
@@ -467,11 +471,34 @@ record LmdbNativeWork(double low, double high) {
 		ExpectedEstimate rightEstimate = expectedEstimate(right, rightRow, rightBoundMask);
 		double rightMultiplier = leftJoin ? Math.max(1D, rightEstimate.rows()) : rightEstimate.rows();
 		double rows = multiplyRows(leftEstimate.rows(), rightMultiplier);
-		double rightWork = rightRow == row && right instanceof NativeKeyedSubqueryJoinPlan keyed
-				? LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, rightBoundMask, leftEstimate.rows())
+		double rightWork = rightRow == row
+				? expectedRepeatedWork(right, row, rightBoundMask, leftEstimate.rows())
 				: multiplyExpected(leftEstimate.rows(), rightEstimate.work());
 		double work = addExpected(leftEstimate.work(), rightWork);
 		return new ExpectedEstimate(rows, work);
+	}
+
+	/** Transparent operators repeat their own work while the nested keyed provider retains its attempt cache. */
+	private static double expectedRepeatedWork(SlotPlan plan, RowState row, long mask, double opens) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, opens);
+		}
+		SlotPlan input;
+		double perRow;
+		if (plan instanceof FilterPlan filter) {
+			input = filter.arg;
+			perRow = 1D;
+		} else if (plan instanceof ExtensionPlan extension) {
+			input = extension.arg;
+			perRow = extension.copies.length;
+		} else if (plan instanceof RowDistinctPlan distinct) {
+			input = distinct.arg;
+			perRow = 1D;
+		} else {
+			return multiplyExpected(opens, expectedWork(plan, row, mask));
+		}
+		return addExpected(expectedRepeatedWork(input, row, mask, opens),
+				multiplyExpected(opens, multiplyExpected(rowsOut(input, row, mask), perRow)));
 	}
 
 	private static double midpoint(LmdbNativeWork work) {
@@ -565,9 +592,7 @@ record LmdbNativeWork(double low, double high) {
 			SlotPlan child = children[i];
 			ExpectedEstimate estimate = expectedEstimate(child, row, mask);
 			double childRows = estimate.rows();
-			double expectedChild = child instanceof NativeKeyedSubqueryJoinPlan keyed
-					? LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, estimatedRows)
-					: multiplyExpected(estimatedRows, estimate.work());
+			double expectedChild = expectedRepeatedWork(child, row, mask, estimatedRows);
 			estimatedWork = addExpected(estimatedWork, expectedChild);
 			estimatedRows = multiplyExpected(estimatedRows, childRows);
 			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
@@ -651,7 +676,7 @@ record LmdbNativeWork(double low, double high) {
 			return planningPerRow(extension.arg, row, boundMask, extension.copies.length);
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
-			return planning(distinct.arg, row, boundMask);
+			return planningPerRow(distinct.arg, row, boundMask, 1D);
 		}
 		if (plan instanceof JoinPlan join) {
 			return planningProbeChain(join.left, join.right, row, boundMask);
@@ -765,12 +790,33 @@ record LmdbNativeWork(double low, double high) {
 			// The left side still has to run, so keep whatever floor it established.
 			return leftWork.known() ? atLeast(leftWork.low()) : UNKNOWN;
 		}
-		if (rightRow == row && right instanceof NativeKeyedSubqueryJoinPlan keyed) {
-			return leftWork.plus(exact(LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row,
-					rightBoundMask, leftRows)));
+		if (rightRow == row) {
+			return leftWork.plus(planningRepeatedWork(right, row, rightBoundMask, leftRows));
 		}
 		LmdbNativeWork rightWork = planning(right, rightRow, rightBoundMask);
 		return leftWork.plus(rightWork.times(leftRows));
+	}
+
+	private static LmdbNativeWork planningRepeatedWork(SlotPlan plan, RowState row, long mask, double opens) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return exact(LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, opens));
+		}
+		SlotPlan input;
+		double perRow;
+		if (plan instanceof FilterPlan filter) {
+			input = filter.arg;
+			perRow = 1D;
+		} else if (plan instanceof ExtensionPlan extension) {
+			input = extension.arg;
+			perRow = extension.copies.length;
+		} else if (plan instanceof RowDistinctPlan distinct) {
+			input = distinct.arg;
+			perRow = 1D;
+		} else {
+			return planning(plan, row, mask).times(opens);
+		}
+		return planningRepeatedWork(input, row, mask, opens)
+				.plus(exact(rowsOut(input, row, mask) * perRow).times(opens));
 	}
 
 	/**
@@ -789,9 +835,7 @@ record LmdbNativeWork(double low, double high) {
 			if (!childWork.known() || Double.isNaN(childRows)) {
 				return UNKNOWN;
 			}
-			work = work.plus(child instanceof NativeKeyedSubqueryJoinPlan keyed
-					? exact(LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, rows))
-					: childWork.times(rows));
+			work = work.plus(planningRepeatedWork(child, row, mask, rows));
 			rows *= childRows;
 			if (!Double.isFinite(rows)) {
 				return UNKNOWN;

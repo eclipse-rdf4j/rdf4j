@@ -692,6 +692,20 @@ final class LmdbNativeCostVectors {
 
 	private static LmdbNativeCostVector repeatedPlan(SlotPlan plan, RowState row, long mask, Feature rowFeature,
 			double opens, LmdbNativeWork.RowBounds bounds) {
+		if (plan instanceof FilterPlan filter) {
+			return repeatedPlan(filter.arg, row, mask, rowFeature, opens, bounds)
+					.plus(repeated(NativeScalarCosts.forInput(filterWork(filter.filter), filter.arg, row, mask),
+							opens, bounds));
+		}
+		if (plan instanceof ExtensionPlan extension) {
+			return repeatedPlan(extension.arg, row, mask, rowFeature, opens, bounds)
+					.plus(repeated(NativeScalarCosts.forInput(NativeScalarCosts.copies(extension.copies),
+							extension.arg, row, mask), opens, bounds));
+		}
+		if (plan instanceof RowDistinctPlan distinct) {
+			return repeatedPlan(distinct.arg, row, mask, rowFeature, opens, bounds)
+					.plus(repeated(perInputRow(Feature.MEMBERSHIP_TEST, 1D, distinct.arg, row, mask), opens, bounds));
+		}
 		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
 			return LmdbNativeKeyedSubqueryCosts.repeatedBody(keyed, row, mask, opens, bounds)
 					.plus(repeated(perInputRow(rowFeature, 1D, keyed, row, mask), opens, bounds));
