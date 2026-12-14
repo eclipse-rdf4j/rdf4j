@@ -74,7 +74,8 @@ class LmdbNativeParallelHashBuildQuoteTest {
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED;
 	private static final String NS = "urn:parallel-hash-build:";
 	private static final int BUILD_ROWS = 512;
-	private static final int PROBE_ROWS = 1024;
+	// A full feature-priced private build needs enough avoided probes to repay every root window.
+	private static final int PROBE_ROWS = 8192;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
