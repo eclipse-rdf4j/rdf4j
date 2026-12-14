@@ -17,6 +17,7 @@ import java.math.RoundingMode;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -81,10 +82,27 @@ final class LmdbNativeScalarExpressionCompiler {
 	// The string and value paths can reach the same CONCAT during fallback. Remember only declines on this
 	// compiler's expression tree. Successful compilations must still register their invocation-local consumers.
 	private IdentityHashMap<FunctionCall, ConcatDecline> declinedConcats;
+	private ConcatAnalysis concatAnalysis;
 
 	private enum ConcatDecline {
 		PLAIN_ONLY,
 		BOTH
+	}
+
+	/** Temporary facts for one CONCAT compilation, including its value-channel fallback. */
+	private static final class ConcatAnalysis {
+		private final NativeScalarPlan.EffectAnalysis effects = new NativeScalarPlan.EffectAnalysis();
+		private final IdentityHashMap<ValueExpr, Boolean> plainStrings = new IdentityHashMap<>();
+		private final Predicate<ValueExpr> childPlainString = this::plainString;
+
+		private boolean plainString(ValueExpr expression) {
+			Boolean plain = plainStrings.get(expression);
+			if (plain == null) {
+				plain = plainStringResult(expression, childPlainString);
+				plainStrings.put(expression, plain);
+			}
+			return plain;
+		}
 	}
 
 	LmdbNativeScalarExpressionCompiler(NativeLmdbQuerySource source, LmdbNativeValueCodec codec,
@@ -303,18 +321,7 @@ final class LmdbNativeScalarExpressionCompiler {
 			return null;
 		}
 		if (FN.CONCAT.stringValue().equals(entry.uri)) {
-			if (declinedConcats != null && declinedConcats.get(call) == ConcatDecline.BOTH) {
-				return null;
-			}
-			LmdbNativeCompiledString concat = compilePlainConcat(call);
-			if (concat != null) {
-				return value(concat.requiredMask, row -> stringLiteral(concat.evaluator.eval(row)));
-			}
-			LmdbNativeCompiledValue fallback = compileLibraryArguments(args, entry.evaluator);
-			if (fallback == null) {
-				recordConcatDecline(call, ConcatDecline.BOTH);
-			}
-			return fallback;
+			return withConcatAnalysis(() -> compileConcatValue(call, args, entry.evaluator));
 		}
 		if (FN.REPLACE.stringValue().equals(entry.uri)) {
 			Value flags = args.size() == 4 ? constantOperand(args.get(3)) : null;
@@ -391,15 +398,48 @@ final class LmdbNativeScalarExpressionCompiler {
 		declinedConcats.put(call, decline);
 	}
 
+	private LmdbNativeCompiledValue compileConcatValue(FunctionCall call, List<ValueExpr> args,
+			LmdbNativeFunctionLibrary.FunctionEvaluator evaluator) {
+		if (declinedConcats != null && declinedConcats.get(call) == ConcatDecline.BOTH) {
+			return null;
+		}
+		LmdbNativeCompiledString concat = compilePlainConcat(call, concatAnalysis);
+		if (concat != null) {
+			return value(concat.requiredMask, row -> stringLiteral(concat.evaluator.eval(row)));
+		}
+		LmdbNativeCompiledValue fallback = compileLibraryArguments(args, evaluator);
+		if (fallback == null) {
+			recordConcatDecline(call, ConcatDecline.BOTH);
+		}
+		return fallback;
+	}
+
+	private <T> T withConcatAnalysis(Supplier<T> compile) {
+		if (concatAnalysis != null) {
+			return compile.get();
+		}
+		concatAnalysis = new ConcatAnalysis();
+		try {
+			return compile.get();
+		} finally {
+			concatAnalysis = null;
+		}
+	}
+
 	LmdbNativeCompiledString compilePlainConcat(FunctionCall call) {
+		return FN.CONCAT.stringValue().equals(call.getURI())
+				? withConcatAnalysis(() -> compilePlainConcat(call, concatAnalysis))
+				: null;
+	}
+
+	private LmdbNativeCompiledString compilePlainConcat(FunctionCall call, ConcatAnalysis analysis) {
 		if (declinedConcats != null && declinedConcats.containsKey(call)) {
 			return null;
 		}
-		List<ValueExpr> args = call.getArgs();
-		if (!plainConcatResult(call)
-				|| args.stream().anyMatch(arg -> NativeScalarPlan.effect(arg) != EffectClass.PURE)) {
+		if (!analysis.plainString(call) || analysis.effects.effect(call) != EffectClass.PURE) {
 			return null;
 		}
+		List<ValueExpr> args = call.getArgs();
 		LmdbNativeScalarInvocation.Compiler compiler = invocationCompiler == null ? null : invocationCompiler.get();
 		LmdbNativeCompiledString concat = compiler == null ? compileConcatOperands(args)
 				: compiler.attempt(() -> compileConcatOperands(args));
@@ -436,11 +476,6 @@ final class LmdbNativeScalarExpressionCompiler {
 			}
 			return result == null ? null : result.toString();
 		});
-	}
-
-	private static boolean plainConcatResult(FunctionCall call) {
-		return FN.CONCAT.stringValue().equals(call.getURI()) && LmdbNativeFunctionLibrary.entry(call) != null
-				&& call.getArgs().stream().anyMatch(LmdbNativeScalarExpressionCompiler::plainStringResult);
 	}
 
 	static Value constantOperand(ValueExpr expr) {
@@ -495,23 +530,32 @@ final class LmdbNativeScalarExpressionCompiler {
 
 	/** True only when every successful evaluation produces a plain string. */
 	static boolean plainStringResult(ValueExpr expression) {
+		return plainStringResult(expression, LmdbNativeScalarExpressionCompiler::plainStringResult);
+	}
+
+	private static boolean plainStringResult(ValueExpr expression, Predicate<ValueExpr> childPlainString) {
 		if (expression instanceof Str || expression instanceof Lang || expression instanceof LangDir
 				|| expression instanceof Label || expression instanceof LocalName) {
 			return true;
 		}
 		if (expression instanceof If branch) {
-			return plainStringResult(branch.getResult()) && plainStringResult(branch.getAlternative());
+			return childPlainString.test(branch.getResult()) && childPlainString.test(branch.getAlternative());
 		}
 		if (expression instanceof Coalesce coalesce) {
-			return coalesce.getArguments().stream().allMatch(LmdbNativeScalarExpressionCompiler::plainStringResult);
+			return coalesce.getArguments().stream().allMatch(childPlainString);
 		}
 		if (expression instanceof FunctionCall call) {
-			if (call.getArgs().size() == 1 && (FN.LOWER_CASE.stringValue().equals(call.getURI())
-					|| FN.UPPER_CASE.stringValue().equals(call.getURI()))
-					&& LmdbNativeFunctionLibrary.entry(call) != null) {
-				return plainStringResult(call.getArgs().getFirst());
+			String uri = call.getURI();
+			if (FN.CONCAT.stringValue().equals(uri)) {
+				return LmdbNativeFunctionLibrary.entry(call) != null
+						&& call.getArgs().stream().anyMatch(childPlainString);
 			}
-			return plainConcatResult(call);
+			if ((FN.LOWER_CASE.stringValue().equals(uri) || FN.UPPER_CASE.stringValue().equals(uri))
+					&& call.getArgs().size() == 1
+					&& LmdbNativeFunctionLibrary.entry(call) != null) {
+				return childPlainString.test(call.getArgs().getFirst());
+			}
+			return false;
 		}
 		return simpleStringConstant(expression) != null;
 	}
@@ -579,7 +623,8 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 		if (expr instanceof Str) {
 			ValueExpr operand = ((Str) expr).getArg();
-			if (plainStringResult(operand)) {
+			boolean plain = concatAnalysis == null ? plainStringResult(operand) : concatAnalysis.plainString(operand);
+			if (plain) {
 				LmdbNativeCompiledString text = compileChildString(operand);
 				if (text != null) {
 					return text;
@@ -603,10 +648,10 @@ final class LmdbNativeScalarExpressionCompiler {
 			});
 		}
 		if (expr instanceof FunctionCall concat && FN.CONCAT.stringValue().equals(concat.getURI())) {
-			LmdbNativeCompiledString text = compilePlainConcat(concat);
-			if (text != null) {
-				return text;
-			}
+			return withConcatAnalysis(() -> {
+				LmdbNativeCompiledString text = compilePlainConcat(concat, concatAnalysis);
+				return text == null ? compileStringValue(concat) : text;
+			});
 		}
 		if (expr instanceof FunctionCall call && LmdbNativeFunctionLibrary.entry(call) != null
 				&& call.getArgs().size() == 1
@@ -621,6 +666,10 @@ final class LmdbNativeScalarExpressionCompiler {
 			return mapString(arg, FN.LOWER_CASE.stringValue().equals(call.getURI()) ? String::toLowerCase
 					: String::toUpperCase);
 		}
+		return compileStringValue(expr);
+	}
+
+	private LmdbNativeCompiledString compileStringValue(ValueExpr expr) {
 		// Convert the recursively compiled RDF value only after checking its string type. Calling the value
 		// channel here is safe: its scalar entry handles this expression, then recurses only into children.
 		// In particular STRLEN -> string -> STRBEFORE/IF/COALESCE no longer loses the outer compiler's coverage.

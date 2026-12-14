@@ -108,6 +108,7 @@ public final class LmdbNativeExpressionCompiler {
 	private final boolean inlineResultsAvailable;
 	/** Scratch used only during recursive compilation, discarded before the evaluator is published. */
 	private LmdbNativeScalarInvocation.Compiler invocationCompiler;
+	private NativeScalarPlan.SharingKeys invocationKeys;
 
 	private LmdbNativeExpressionCompiler(NativeLmdbQuerySource source, LmdbNativeValueCodec codec,
 			LmdbNativeSlotResolver slots, boolean strictCompare, long assuredMask) {
@@ -419,6 +420,7 @@ public final class LmdbNativeExpressionCompiler {
 		try {
 			return compiler.bind(compileTruthTree(expr, original, declined));
 		} finally {
+			invocationKeys = null;
 			invocationCompiler = null;
 		}
 	}
@@ -1546,15 +1548,22 @@ public final class LmdbNativeExpressionCompiler {
 		if (compiler == null) {
 			return scalar.compileString(expr);
 		}
-		Object key = NativeScalarPlan.sharingKey(expr, slots);
+		Object key = sharingKey(expr);
 		return key == null ? compiler.attempt(() -> scalar.compileString(expr))
 				: compiler.string(key, () -> scalar.compileString(expr));
 	}
 
 	private CompiledLength compileLength(FunctionCall call) {
-		Object key = invocationCompiler == null ? null : NativeScalarPlan.sharingKey(call, slots);
+		Object key = invocationCompiler == null ? null : sharingKey(call);
 		return key == null ? scalar.compileLength(call)
 				: invocationCompiler.length(key, () -> scalar.compileLength(call));
+	}
+
+	private Object sharingKey(ValueExpr expression) {
+		if (invocationKeys == null) {
+			invocationKeys = new NativeScalarPlan.SharingKeys(slots);
+		}
+		return invocationKeys.key(expression);
 	}
 
 	private String constantString(ValueExpr expr) {

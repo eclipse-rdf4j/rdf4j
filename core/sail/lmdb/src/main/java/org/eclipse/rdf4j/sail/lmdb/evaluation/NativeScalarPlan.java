@@ -12,17 +12,20 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
@@ -125,30 +128,34 @@ final class NativeScalarPlan {
 	 * so two aliases that resolve to the same slot compare as the same expression. Constant keys also retain language
 	 * tag spelling, which LANG can observe even when two literals denote the same RDF term.
 	 */
-	private record StructuralKey(String operator, Object attribute, List<StructuralKey> children) {
-		StructuralKey {
-			operator = Objects.requireNonNull(operator, "operator");
-			children = List.copyOf(children);
-		}
-	}
-
-	/** Identity-only marker for an unsupported expression; two unknown closures must never compare as equivalent. */
-	private static final class OpaqueExpressionKey {
-		private final ValueExpr expression;
-
-		private OpaqueExpressionKey(ValueExpr expression) {
-			this.expression = expression;
-		}
-
-		@Override
-		public boolean equals(Object obj) {
-			return obj instanceof OpaqueExpressionKey
-					&& expression == ((OpaqueExpressionKey) obj).expression;
+	private record StructuralKey(String operator, Object attribute, List<StructuralKey> children, int hash) {
+		private StructuralKey(String operator, Object attribute, List<StructuralKey> children) {
+			this(Objects.requireNonNull(operator, "operator"), attribute, List.copyOf(children),
+					31 * (31 * operator.hashCode() + Objects.hashCode(attribute)) + children.hashCode());
 		}
 
 		@Override
 		public int hashCode() {
-			return System.identityHashCode(expression);
+			return hash;
+		}
+	}
+
+	/** Identity for expressions and constants whose behavior cannot be inferred from equality. */
+	private static final class IdentityKey {
+		private final Object value;
+
+		private IdentityKey(Object value) {
+			this.value = value;
+		}
+
+		@Override
+		public boolean equals(Object obj) {
+			return obj instanceof IdentityKey other && value == other.value;
+		}
+
+		@Override
+		public int hashCode() {
+			return System.identityHashCode(value);
 		}
 	}
 
@@ -456,6 +463,25 @@ final class NativeScalarPlan {
 	}
 
 	static EffectClass effect(ValueExpr expression) {
+		return effect(expression, NativeScalarPlan::effect);
+	}
+
+	/** Memoizes effect proofs for one compiler traversal of an owned algebra tree. */
+	static final class EffectAnalysis {
+		private final IdentityHashMap<ValueExpr, EffectClass> effects = new IdentityHashMap<>();
+		private final Function<ValueExpr, EffectClass> childEffect = this::effect;
+
+		EffectClass effect(ValueExpr expression) {
+			EffectClass known = effects.get(expression);
+			if (known == null) {
+				known = NativeScalarPlan.effect(expression, childEffect);
+				effects.put(expression, known);
+			}
+			return known;
+		}
+	}
+
+	private static EffectClass effect(ValueExpr expression, Function<ValueExpr, EffectClass> childEffect) {
 		if (expression == null) {
 			return EffectClass.PURE;
 		}
@@ -468,23 +494,24 @@ final class NativeScalarPlan {
 			if (entry == null) {
 				return EffectClass.SIDE_EFFECTING_OR_UNSUPPORTED;
 			}
-			return join(entry.effect, childEffects(function.getArgs()));
+			return join(entry.effect, childEffects(function.getArgs(), childEffect));
 		}
 		if (expression instanceof BNodeGenerator) {
 			BNodeGenerator generator = (BNodeGenerator) expression;
 			ValueExpr label = generator.getNodeIdExpr();
-			return label == null ? EffectClass.VOLATILE : join(EffectClass.ROW_STABLE, effect(label));
+			return label == null ? EffectClass.VOLATILE : join(EffectClass.ROW_STABLE, childEffect.apply(label));
 		}
 		if (expression instanceof If) {
 			If branch = (If) expression;
-			return join(effect(branch.getCondition()), effect(branch.getResult()), effect(branch.getAlternative()));
+			return join(childEffect.apply(branch.getCondition()), childEffect.apply(branch.getResult()),
+					childEffect.apply(branch.getAlternative()));
 		}
 		if (expression instanceof Coalesce) {
-			return childEffects(((Coalesce) expression).getArguments());
+			return childEffects(((Coalesce) expression).getArguments(), childEffect);
 		}
 		if (expression instanceof MathExpr) {
 			MathExpr math = (MathExpr) expression;
-			return join(effect(math.getLeftArg()), effect(math.getRightArg()));
+			return join(childEffect.apply(math.getLeftArg()), childEffect.apply(math.getRightArg()));
 		}
 		if (expression instanceof Str || expression instanceof Lang || expression instanceof Datatype
 				|| expression instanceof IRIFunction || expression instanceof LangDir || expression instanceof Label
@@ -494,42 +521,45 @@ final class NativeScalarPlan {
 				|| expression instanceof IsBNode || expression instanceof IsTriple || expression instanceof IsNumeric
 				|| expression instanceof HasLang || expression instanceof HasLangDir || expression instanceof Bound
 				|| expression instanceof Not) {
-			return effect(unaryArg(expression));
+			return childEffect.apply(unaryArg(expression));
 		}
 		if (expression instanceof StrLangDir) {
 			StrLangDir node = (StrLangDir) expression;
-			return join(effect(node.getLexicalFormArg()), effect(node.getLangArg()), effect(node.getDirArg()));
+			return join(childEffect.apply(node.getLexicalFormArg()), childEffect.apply(node.getLangArg()),
+					childEffect.apply(node.getDirArg()));
 		}
 		if (expression instanceof ValueExprTripleRef) {
 			ValueExprTripleRef node = (ValueExprTripleRef) expression;
-			return join(effect(node.getSubjectExpr()), effect(node.getPredicateExpr()), effect(node.getObjectExpr()));
+			return join(childEffect.apply(node.getSubjectExpr()), childEffect.apply(node.getPredicateExpr()),
+					childEffect.apply(node.getObjectExpr()));
 		}
 		if (expression instanceof And) {
 			And node = (And) expression;
-			return join(effect(node.getLeftArg()), effect(node.getRightArg()));
+			return join(childEffect.apply(node.getLeftArg()), childEffect.apply(node.getRightArg()));
 		}
 		if (expression instanceof Or) {
 			Or node = (Or) expression;
-			return join(effect(node.getLeftArg()), effect(node.getRightArg()));
+			return join(childEffect.apply(node.getLeftArg()), childEffect.apply(node.getRightArg()));
 		}
 		if (expression instanceof SameTerm) {
 			SameTerm node = (SameTerm) expression;
-			return join(effect(node.getLeftArg()), effect(node.getRightArg()));
+			return join(childEffect.apply(node.getLeftArg()), childEffect.apply(node.getRightArg()));
 		}
 		if (expression instanceof Compare) {
 			Compare node = (Compare) expression;
-			return join(effect(node.getLeftArg()), effect(node.getRightArg()));
+			return join(childEffect.apply(node.getLeftArg()), childEffect.apply(node.getRightArg()));
 		}
 		if (expression instanceof Regex) {
 			Regex node = (Regex) expression;
-			return join(effect(node.getArg()), effect(node.getPatternArg()), effect(node.getFlagsArg()));
+			return join(childEffect.apply(node.getArg()), childEffect.apply(node.getPatternArg()),
+					childEffect.apply(node.getFlagsArg()));
 		}
 		if (expression instanceof LangMatches) {
 			LangMatches node = (LangMatches) expression;
-			return join(effect(node.getLeftArg()), effect(node.getRightArg()));
+			return join(childEffect.apply(node.getLeftArg()), childEffect.apply(node.getRightArg()));
 		}
 		if (expression instanceof ListMemberOperator) {
-			return childEffects(((ListMemberOperator) expression).getArguments());
+			return childEffects(((ListMemberOperator) expression).getArguments(), childEffect);
 		}
 		return EffectClass.SIDE_EFFECTING_OR_UNSUPPORTED;
 	}
@@ -595,10 +625,11 @@ final class NativeScalarPlan {
 		return null;
 	}
 
-	private static EffectClass childEffects(List<? extends ValueExpr> children) {
+	private static EffectClass childEffects(List<? extends ValueExpr> children,
+			Function<ValueExpr, EffectClass> childEffect) {
 		EffectClass result = EffectClass.PURE;
 		for (ValueExpr child : children) {
-			result = join(result, effect(child));
+			result = join(result, childEffect.apply(child));
 		}
 		return result;
 	}
@@ -623,10 +654,21 @@ final class NativeScalarPlan {
 		};
 	}
 
-	static Object sharingKey(ValueExpr expression, LmdbNativeSlotResolver slots) {
-		// Direct constants already capture their value in the evaluator. Only pure expressions can use a shared result.
-		return expression instanceof ValueConstant || expression instanceof Var v && v.hasValue()
-				|| effect(expression) != EffectClass.PURE ? null : structuralKey(expression, slots);
+	/** Shares the proofs and bottom-up keys built during one Boolean compilation. */
+	static final class SharingKeys {
+		private final LmdbNativeSlotResolver slots;
+		private final EffectAnalysis effects = new EffectAnalysis();
+		private final IdentityHashMap<ValueExpr, StructuralKey> keys = new IdentityHashMap<>();
+
+		SharingKeys(LmdbNativeSlotResolver slots) {
+			this.slots = slots;
+		}
+
+		Object key(ValueExpr expression) {
+			// Direct constants already capture their value. Only pure expressions can share an evaluation result.
+			return expression instanceof ValueConstant || expression instanceof Var v && v.hasValue()
+					|| effects.effect(expression) != EffectClass.PURE ? null : structuralKey(expression, slots, keys);
+		}
 	}
 
 	private record LanguageConstant(Value literal, String language) {
@@ -636,8 +678,15 @@ final class NativeScalarPlan {
 	}
 
 	private static Object constantKey(Value value) {
-		if (value instanceof Literal literal && literal.getLanguage().isPresent()) {
-			return new LanguageConstant(literal, literal.getLanguage().get());
+		if (value instanceof Literal literal) {
+			// Even RDF4J's built-in numeric literals can expose different accessors for the same RDF term.
+			// Only the exact lexical implementation derives all accessor results from the term itself.
+			if (literal.getClass() != SimpleLiteral.class) {
+				return new IdentityKey(literal);
+			}
+			if (literal.getLanguage().isPresent()) {
+				return new LanguageConstant(literal, literal.getLanguage().get());
+			}
 		}
 		if (value instanceof TripleTerm triple) {
 			return new TripleConstant(constantKey(triple.getSubject()), constantKey(triple.getPredicate()),
@@ -647,6 +696,24 @@ final class NativeScalarPlan {
 	}
 
 	private static StructuralKey structuralKey(ValueExpr expression, LmdbNativeSlotResolver slots) {
+		return structuralKey(expression, slots, null);
+	}
+
+	private static StructuralKey structuralKey(ValueExpr expression, LmdbNativeSlotResolver slots,
+			IdentityHashMap<ValueExpr, StructuralKey> cache) {
+		if (cache == null) {
+			return buildStructuralKey(expression, slots, null);
+		}
+		StructuralKey key = cache.get(expression);
+		if (key == null) {
+			key = buildStructuralKey(expression, slots, cache);
+			cache.put(expression, key);
+		}
+		return key;
+	}
+
+	private static StructuralKey buildStructuralKey(ValueExpr expression, LmdbNativeSlotResolver slots,
+			IdentityHashMap<ValueExpr, StructuralKey> cache) {
 		if (expression == null) {
 			return leaf("null", null);
 		}
@@ -664,37 +731,39 @@ final class NativeScalarPlan {
 				// An unknown function is deliberately opaque. Its URI alone is not a semantic proof: a custom
 				// implementation may have observable state or depend on query-local registration, so two independently
 				// compiled closures must never be treated as reusable just because their class and URI match.
-				return leaf("opaque-function", new OpaqueExpressionKey(function));
+				return leaf("opaque-function", new IdentityKey(function));
 			}
-			return node("function", function.getURI(), keys(function.getArgs(), slots));
+			return node("function", function.getURI(), keys(function.getArgs(), slots, cache));
 		}
 		if (expression instanceof BNodeGenerator) {
 			BNodeGenerator generator = (BNodeGenerator) expression;
 			return node("bnode", null, generator.getNodeIdExpr() == null ? List.of()
-					: List.of(structuralKey(generator.getNodeIdExpr(), slots)));
+					: List.of(structuralKey(generator.getNodeIdExpr(), slots, cache)));
 		}
 		if (expression instanceof If) {
 			If branch = (If) expression;
 			return node("if", null,
-					List.of(structuralKey(branch.getCondition(), slots), structuralKey(branch.getResult(), slots),
-							structuralKey(branch.getAlternative(), slots)));
+					List.of(structuralKey(branch.getCondition(), slots, cache),
+							structuralKey(branch.getResult(), slots, cache),
+							structuralKey(branch.getAlternative(), slots, cache)));
 		}
 		if (expression instanceof Coalesce) {
-			return node("coalesce", null, keys(((Coalesce) expression).getArguments(), slots));
+			return node("coalesce", null, keys(((Coalesce) expression).getArguments(), slots, cache));
 		}
 		if (expression instanceof MathExpr) {
 			MathExpr math = (MathExpr) expression;
 			return node("math", math.getOperator(),
-					List.of(structuralKey(math.getLeftArg(), slots), structuralKey(math.getRightArg(), slots)));
+					List.of(structuralKey(math.getLeftArg(), slots, cache),
+							structuralKey(math.getRightArg(), slots, cache)));
 		}
 		if (expression instanceof IRIFunction) {
 			IRIFunction iri = (IRIFunction) expression;
-			return node("iri", iri.getBaseURI(), List.of(structuralKey(iri.getArg(), slots)));
+			return node("iri", iri.getBaseURI(), List.of(structuralKey(iri.getArg(), slots, cache)));
 		}
 		if (expression instanceof TripleComponent) {
 			TripleComponent component = (TripleComponent) expression;
 			return node("triple-component", component.getRole(),
-					List.of(structuralKey(component.getTripleTermExpr(), slots)));
+					List.of(structuralKey(component.getTripleTermExpr(), slots, cache)));
 		}
 		if (expression instanceof Str || expression instanceof Lang || expression instanceof Datatype
 				|| expression instanceof LangDir || expression instanceof Label || expression instanceof LocalName
@@ -703,58 +772,67 @@ final class NativeScalarPlan {
 				|| expression instanceof IsBNode || expression instanceof IsTriple || expression instanceof IsNumeric
 				|| expression instanceof HasLang || expression instanceof HasLangDir || expression instanceof Bound
 				|| expression instanceof Not) {
-			return node(expression.getClass().getName(), null, List.of(structuralKey(unaryArg(expression), slots)));
+			return node(expression.getClass().getName(), null,
+					List.of(structuralKey(unaryArg(expression), slots, cache)));
 		}
 		if (expression instanceof StrLangDir) {
 			StrLangDir node = (StrLangDir) expression;
-			return node("str-lang-dir", null, List.of(structuralKey(node.getLexicalFormArg(), slots),
-					structuralKey(node.getLangArg(), slots), structuralKey(node.getDirArg(), slots)));
+			return node("str-lang-dir", null, List.of(structuralKey(node.getLexicalFormArg(), slots, cache),
+					structuralKey(node.getLangArg(), slots, cache), structuralKey(node.getDirArg(), slots, cache)));
 		}
 		if (expression instanceof ValueExprTripleRef) {
 			ValueExprTripleRef triple = (ValueExprTripleRef) expression;
-			return node("triple-ref", null, List.of(structuralKey(triple.getSubjectExpr(), slots),
-					structuralKey(triple.getPredicateExpr(), slots), structuralKey(triple.getObjectExpr(), slots)));
+			return node("triple-ref", null, List.of(structuralKey(triple.getSubjectExpr(), slots, cache),
+					structuralKey(triple.getPredicateExpr(), slots, cache),
+					structuralKey(triple.getObjectExpr(), slots, cache)));
 		}
 		if (expression instanceof And) {
 			And and = (And) expression;
 			return node("and", null,
-					List.of(structuralKey(and.getLeftArg(), slots), structuralKey(and.getRightArg(), slots)));
+					List.of(structuralKey(and.getLeftArg(), slots, cache),
+							structuralKey(and.getRightArg(), slots, cache)));
 		}
 		if (expression instanceof Or) {
 			Or or = (Or) expression;
 			return node("or", null,
-					List.of(structuralKey(or.getLeftArg(), slots), structuralKey(or.getRightArg(), slots)));
+					List.of(structuralKey(or.getLeftArg(), slots, cache),
+							structuralKey(or.getRightArg(), slots, cache)));
 		}
 		if (expression instanceof SameTerm) {
 			SameTerm sameTerm = (SameTerm) expression;
 			return node("same-term", null,
-					List.of(structuralKey(sameTerm.getLeftArg(), slots), structuralKey(sameTerm.getRightArg(), slots)));
+					List.of(structuralKey(sameTerm.getLeftArg(), slots, cache),
+							structuralKey(sameTerm.getRightArg(), slots, cache)));
 		}
 		if (expression instanceof Compare) {
 			Compare compare = (Compare) expression;
 			return node("compare", compare.getOperator(),
-					List.of(structuralKey(compare.getLeftArg(), slots), structuralKey(compare.getRightArg(), slots)));
+					List.of(structuralKey(compare.getLeftArg(), slots, cache),
+							structuralKey(compare.getRightArg(), slots, cache)));
 		}
 		if (expression instanceof Regex) {
 			Regex regex = (Regex) expression;
-			return node("regex", null, List.of(structuralKey(regex.getArg(), slots),
-					structuralKey(regex.getPatternArg(), slots), structuralKey(regex.getFlagsArg(), slots)));
+			return node("regex", null, List.of(structuralKey(regex.getArg(), slots, cache),
+					structuralKey(regex.getPatternArg(), slots, cache),
+					structuralKey(regex.getFlagsArg(), slots, cache)));
 		}
 		if (expression instanceof LangMatches) {
 			LangMatches matches = (LangMatches) expression;
 			return node("lang-matches", null,
-					List.of(structuralKey(matches.getLeftArg(), slots), structuralKey(matches.getRightArg(), slots)));
+					List.of(structuralKey(matches.getLeftArg(), slots, cache),
+							structuralKey(matches.getRightArg(), slots, cache)));
 		}
 		if (expression instanceof ListMemberOperator) {
-			return node("list-member", null, keys(((ListMemberOperator) expression).getArguments(), slots));
+			return node("list-member", null, keys(((ListMemberOperator) expression).getArguments(), slots, cache));
 		}
-		return leaf("opaque", new OpaqueExpressionKey(expression));
+		return leaf("opaque", new IdentityKey(expression));
 	}
 
-	private static List<StructuralKey> keys(List<? extends ValueExpr> expressions, LmdbNativeSlotResolver slots) {
+	private static List<StructuralKey> keys(List<? extends ValueExpr> expressions, LmdbNativeSlotResolver slots,
+			IdentityHashMap<ValueExpr, StructuralKey> cache) {
 		List<StructuralKey> result = new ArrayList<>(expressions.size());
 		for (ValueExpr expression : expressions) {
-			result.add(structuralKey(expression, slots));
+			result.add(structuralKey(expression, slots, cache));
 		}
 		return result;
 	}

@@ -13347,6 +13347,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
+	 * Identity of this store's committed dictionary payloads for an already-owned value ID. The token retains no store
+	 * resources. Writers and explicit borrowed transactions do not participate. Capture it before a payload read and
+	 * retain the result only if the same non-null token is visible afterward. A worker-retained dictionary reader has
+	 * its own epoch reservation, so its readable IDs cannot be recycled while the worker holds the reader.
+	 */
+	@InternalUseOnly
+	public Object valuePayloadGeneration() {
+		return readContext.get().borrowedTxn == 0L ? valueLookupGeneration : null;
+	}
+
+	/**
 	 * Identity of the current dictionary lookup view: both the read transaction and dictionary mutation generation.
 	 * Calls during ANY active dictionary mutation decline caching, not only calls from its write owner. getId also
 	 * consults shared positive caches; those can change independently of an individual reader's native snapshot. A

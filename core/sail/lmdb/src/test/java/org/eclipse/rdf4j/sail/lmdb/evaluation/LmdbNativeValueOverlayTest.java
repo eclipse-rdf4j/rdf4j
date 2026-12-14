@@ -475,12 +475,14 @@ class LmdbNativeValueOverlayTest {
 				NativeCancellationToken cancellation = new NativeCancellationToken();
 				try (var scope = cancellation.enter()) {
 					dictionary.onNextRead(cancellation::requestCancellation);
-					assertThrows(KernelQueryCancelledException.class, () -> probe.accept(crossingFilter, ids[0]));
+					assertThrows(KernelQueryCancelledException.class,
+							() -> probe.acceptInFreshEvaluation(crossingFilter, ids[0]));
 				}
 				LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.trippableOnly();
 				try (var scope = LmdbNativeProbeDeadline.inherit(deadline)) {
 					dictionary.onNextRead(deadline::trip);
-					assertThrows(LmdbNativeProbeDeadlineExceeded.class, () -> probe.accept(crossingFilter, ids[0]));
+					assertThrows(LmdbNativeProbeDeadlineExceeded.class,
+							() -> probe.acceptInFreshEvaluation(crossingFilter, ids[0]));
 				}
 				probe.expectByteMatch(crossingFilter, ids[0], true, overlay);
 			}

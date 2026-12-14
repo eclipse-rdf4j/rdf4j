@@ -634,17 +634,14 @@ final class LmdbNativeExpressionOps {
 		if (calendar != null) {
 			return compareOrdering(calendar, op) ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
 		}
-		if (left.literal() && right.literal() && (left.invalidNumericLexical() || right.invalidNumericLexical())) {
-			// An ill-typed number has no value to order. RDF term identity still decides equality.
-			if (equalityOp && left.coreDatatype() == right.coreDatatype() && left.label().equals(right.label())) {
-				return op == Compare.CompareOp.EQ ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
-			}
-			return LmdbNativeTruth.ERROR;
-		}
 		if (equalityOp) {
 			return rdfTermCompare(left, right, op, strict);
 		}
 		if (left.literal() && right.literal()) {
+			// An ill-typed number has no value to order, even when both operands denote the same RDF term.
+			if (left.invalidNumericLexical() || right.invalidNumericLexical()) {
+				return LmdbNativeTruth.ERROR;
+			}
 			// order comparisons the fast native comparison cannot decide (dates, booleans, durations, mixed
 			// datatypes, language-tagged pairs) delegate to the generic literal rules so both engines agree exactly
 			try {

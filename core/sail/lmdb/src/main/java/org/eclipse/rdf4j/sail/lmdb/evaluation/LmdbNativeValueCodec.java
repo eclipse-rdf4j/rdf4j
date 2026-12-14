@@ -644,29 +644,82 @@ final class LmdbNativeValueCodec {
 		}
 		// A nested store callback must not overwrite an outer invocation's pending arguments.
 		LiteralReader reader = LITERAL_READER.get();
+		Object generation = null;
+		Object matcherKey = matcher.memoKey();
 		if (reader.matcher != null) {
 			reader = new LiteralReader();
+		} else {
+			generation = valueStore.valuePayloadGeneration();
+			if (generation != null) {
+				Decision remembered = reader.rememberedDecision(matcherKey, generation, strAccess, id);
+				if (remembered != null) {
+					NativeCancellationToken.checkpoint();
+					return remembered;
+				}
+			}
 		}
 		reader.matcher = matcher;
 		reader.datatype = datatype;
 		reader.strAccess = strAccess;
 		try {
-			return literalDecision(id, reader, reader);
+			Decision decision = literalDecision(id, reader, reader);
+			if (generation != null && (decision == Decision.TRUE || decision == Decision.FALSE)
+					&& valueStore.valuePayloadGeneration() == generation) {
+				reader.rememberDecision(matcherKey, generation, strAccess, id, decision);
+			}
+			return decision;
 		} finally {
 			reader.matcher = null;
 			reader.datatype = null;
 		}
 	}
 
-	// A codec can be shared by workers. Keep only an empty callback carrier between reads, never a query or a
-	// payload. Both callback interfaces are invoked synchronously by withData on the calling thread.
+	// Both callbacks run synchronously on the calling thread. Between reads the carrier keeps only a bounded set
+	// of matcher and dictionary identities and Boolean outcomes. These identities retain no query or payload.
 	private static final ThreadLocal<LiteralReader> LITERAL_READER = ThreadLocal.withInitial(LiteralReader::new);
 
 	private static final class LiteralReader
 			implements ValueStore.ValueDataReader<Decision>, Function<ValueStoreRecordVisitor.Record, Decision> {
+		private static final int RECENT_MATCHES = 8;
+		private LiteralMatchMemo[] recentMatches;
+		private int nextMatch;
 		private LmdbNativeStringMatcher matcher;
 		private CoreDatatype datatype;
 		private boolean strAccess;
+
+		private Decision rememberedDecision(Object matcherKey, Object generation, boolean strAccess, long id) {
+			if (recentMatches != null) {
+				for (LiteralMatchMemo entry : recentMatches) {
+					if (entry == null) {
+						break;
+					}
+					if (entry.matcherKey == matcherKey && entry.generation == generation
+							&& entry.strAccess == strAccess && entry.id == id) {
+						return entry.decision;
+					}
+				}
+			}
+			return null;
+		}
+
+		private void rememberDecision(Object matcherKey, Object generation, boolean strAccess, long id,
+				Decision decision) {
+			if (recentMatches == null) {
+				recentMatches = new LiteralMatchMemo[RECENT_MATCHES];
+			}
+			LiteralMatchMemo entry = recentMatches[nextMatch];
+			if (entry == null) {
+				entry = new LiteralMatchMemo();
+				recentMatches[nextMatch] = entry;
+			}
+			// Reuse a fixed number of entries on this thread, including for streams of unique values.
+			nextMatch = (nextMatch + 1) % RECENT_MATCHES;
+			entry.matcherKey = matcherKey;
+			entry.generation = generation;
+			entry.strAccess = strAccess;
+			entry.id = id;
+			entry.decision = decision;
+		}
 
 		@Override
 		public Decision read(long address, int length) {
@@ -677,6 +730,14 @@ final class LmdbNativeValueCodec {
 		public Decision apply(ValueStoreRecordVisitor.Record record) {
 			return matchOverlayLiteral(record, datatype, strAccess, matcher);
 		}
+	}
+
+	private static final class LiteralMatchMemo {
+		private Object matcherKey;
+		private Object generation;
+		private long id;
+		private boolean strAccess;
+		private Decision decision;
 	}
 
 	private DecodedValue decodeStoredPayload(StoredPayload data) throws IOException {

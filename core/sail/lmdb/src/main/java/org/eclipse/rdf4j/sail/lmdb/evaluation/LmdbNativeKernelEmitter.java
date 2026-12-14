@@ -3325,7 +3325,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			source.append("    }\n\n");
 
-			if (bulkCountTail()) {
+			if (needsBulkCountUpdate()) {
 				emitBulkCountUpdate(source, aggregate);
 			}
 
@@ -3476,7 +3476,7 @@ final class LmdbNativeKernelEmitter {
 			emitStreamingAggregateUpdates(source, aggregate, false);
 			source.append("    }\n\n");
 
-			if (bulkCountTail()) {
+			if (needsBulkCountUpdate()) {
 				source.append("    private void updateBy(long n) {\n")
 						.append("        if (n <= 0L) return;\n")
 						.append("        beginGroup();\n");
@@ -4776,6 +4776,7 @@ final class LmdbNativeKernelEmitter {
 			int prefix = LmdbNativeProducerSchedule.vectorFilterPrefix(producer, filters);
 			List<Node> vectorized = filters.subList(0, prefix);
 			List<Node> residual = filters.subList(prefix, filters.size());
+			boolean countVectorTail = LmdbNativeProducerSchedule.vectorCountColumn(kernel) >= 0;
 
 			String indent = "        ";
 			String open;
@@ -4831,7 +4832,7 @@ final class LmdbNativeKernelEmitter {
 				body.append(open).append("    matched = true;\n");
 				body.append(open).append("}\n");
 			}
-			if (bulkCountTail() && vectorized.isEmpty()) {
+			if (countVectorTail && vectorized.isEmpty()) {
 				// Fully factorized count: nothing downstream reads a neighbor and nothing filters them, so the run's
 				// contribution is its length. No copy, no slice loop, no neighbor ever touched — counting a key's
 				// edges becomes a subtraction instead of work proportional to the number of edges.
@@ -4904,7 +4905,7 @@ final class LmdbNativeKernelEmitter {
 				}
 				selected = true;
 			}
-			if (bulkCountTail()) {
+			if (countVectorTail) {
 				// Factorized counting: the group and every counted column are constant across this slice, so the
 				// surviving row count folds into the accumulator in one step instead of one iteration per row. The
 				// guard matters — a zero-length slice must not intern a group the scalar loop would never have created.
@@ -5222,8 +5223,7 @@ final class LmdbNativeKernelEmitter {
 
 		/**
 		 * Emits {@code updateBy(long n)}, the factorized counterpart of {@code update()}: it resolves the group exactly
-		 * as {@code update()} does and then folds {@code n} rows into the counting accumulators at once. Only reachable
-		 * when {@link #bulkCountTail()} holds, which is what makes the shortcut sound.
+		 * as {@code update()} does and then folds {@code n} accepted rows into the counting accumulators at once.
 		 */
 		private void emitBulkCountUpdate(StringBuilder source, Aggregate aggregate) {
 			source.append("    private void updateBy(long n) {\n")
@@ -7917,14 +7917,8 @@ final class LmdbNativeKernelEmitter {
 			return operand.kind == Operand.COL && operand.index == column;
 		}
 
-		/**
-		 * True when the vector tail may fold a whole run slice into the aggregate accumulators in one step — the
-		 * factorized-counting case. It holds when the terminal counts, when every trailing filter vectorized (anything
-		 * left as a per-row guard forces the loop back), and when neither the group key nor any counted column is the
-		 * tail column, so both are constant for the entire slice. {@code COUNT(DISTINCT outer)} qualifies too: adding
-		 * the same value once is indistinguishable from adding it {@code cnt} times.
-		 */
-		private boolean bulkCountTail() {
+		/** Whether any counting route in this kernel can call {@code updateBy(long n)}. */
+		private boolean needsBulkCountUpdate() {
 			if (!(kernel.terminal instanceof Aggregate)) {
 				return false;
 			}

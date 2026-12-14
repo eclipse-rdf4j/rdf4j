@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterInConstants;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftProbe;
@@ -241,6 +242,22 @@ class LmdbNativeWeightedPipelineTest {
 				new Exists(false, List.of(member))), signatures, types, marker);
 		assertThat(types.neighborReads).isEqualTo(2);
 		assertThat(marker.finds).isEqualTo(2);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void weightedCountKeepsResidualVectorTailFilters(boolean compiled) {
+		var outer = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var inner = new CountingAdjacency(10, new long[][] { { 100, 10, 101 } });
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var optional = new LeftProbe(1, Operand.col(0), 2);
+		var dense = new FilterCompareId(true, Operand.col(2), Operand.constant(1));
+		var membership = new FilterInConstants(Operand.col(2), new int[] { 0 });
+		// The outer run contributes weight two. The residual filter accepts only neighbor 100 in either case.
+		assertAll(
+				() -> assertCount(compiled, 2, List.of(root, optional, membership), outer, inner),
+				() -> assertCount(compiled, 2, List.of(root, optional, dense, membership), outer, inner));
+		assertThat(outer.neighborReads).isZero();
 	}
 
 	@ParameterizedTest

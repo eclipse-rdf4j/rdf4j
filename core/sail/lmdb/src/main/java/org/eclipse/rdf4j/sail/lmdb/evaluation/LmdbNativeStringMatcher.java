@@ -60,6 +60,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 	private final Kind kind;
 	private final CaseMode mode;
 	private final long shortNeedle;
+	private final Object memoKey;
 	private final LmdbQueryMemoryManager.Reservation memory;
 
 	private LmdbNativeStringMatcher(byte[] needle, int[] prefix, Kind kind, CaseMode mode, long shortNeedle,
@@ -69,6 +70,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		this.kind = kind;
 		this.mode = mode;
 		this.shortNeedle = shortNeedle;
+		this.memoKey = memory == null ? null : new Object();
 		this.memory = memory;
 	}
 
@@ -104,9 +106,9 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		}
 
 		LmdbNativeStringMatcher prepare(LmdbQueryMemoryManager.QueryLedger ledger) {
-			// Conservatively include the matcher and array headers as well as the exact retained payload lengths.
+			// Include the matcher, its detached memo identity and array headers alongside the retained payload.
 			boolean substring = kind == Kind.CONTAINS;
-			long bytes = 128L + (long) (Byte.BYTES + (substring ? Integer.BYTES : 0)) * utf8Length;
+			long bytes = 144L + (long) (Byte.BYTES + (substring ? Integer.BYTES : 0)) * utf8Length;
 			LmdbQueryMemoryManager.Reservation memory = ledger.reserve(bytes, null);
 			if (memory == null) {
 				return REFUSED;
@@ -163,6 +165,11 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 
 	boolean admitted() {
 		return memory != null;
+	}
+
+	/** A worker can retain this identity without retaining the evaluation's matcher or memory reservation. */
+	Object memoKey() {
+		return memoKey;
 	}
 
 	Decision match(ByteBuffer buffer, int offset, int length) {

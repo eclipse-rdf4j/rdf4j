@@ -506,6 +506,31 @@ class LmdbNativeFilterFusionTest {
 		};
 	}
 
+	@Test
+	void rdfEqualSubstringOffsetsCanExposeDifferentAccessors() {
+		var codec = mock(LmdbNativeValueCodec.class);
+		when(codec.decode(LABEL_ID, ValuePosition.NONE)).thenReturn(decoded(VF.createLiteral("abc")));
+		var worker = worker(codec);
+		Literal one = suppliedIndex(1);
+		Literal two = suppliedIndex(2);
+		assertThat(one).isEqualTo(two);
+		ValueExpr first = call(FN.ENDS_WITH,
+				call(FN.SUBSTRING, new Str(Var.of("label")), integer(1), new ValueConstant(one)), text("a"));
+		ValueExpr second = call(FN.ENDS_WITH,
+				call(FN.SUBSTRING, new Str(Var.of("label")), integer(1), new ValueConstant(two)), text("b"));
+		assertThat(evaluate(new And(first, second), worker, LABEL_ID)).isEqualTo(LmdbNativeTruth.TRUE);
+		assertThat(evaluate(new And(second.clone(), first.clone()), worker, LABEL_ID)).isEqualTo(LmdbNativeTruth.TRUE);
+	}
+
+	private static Literal suppliedIndex(int index) {
+		return new SimpleLiteral("02", CoreDatatype.XSD.INTEGER) {
+			@Override
+			public int intValue() {
+				return index;
+			}
+		};
+	}
+
 	private static Compare region(IRI function, ValueExpr expected, ValueExpr... arguments) {
 		FunctionCall call = call(function, new Str(Var.of("label")));
 		for (ValueExpr argument : arguments) {

@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -204,10 +205,16 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 
 	private List<BindingSet> rowsWithNativePlan(SailRepository store, String query, boolean nativeEnabled,
 			String planFragment) {
+		return rowsWithNativePlan(store, query, nativeEnabled, planFragment, EmptyBindingSet.getInstance());
+	}
+
+	private List<BindingSet> rowsWithNativePlan(SailRepository store, String query, boolean nativeEnabled,
+			String planFragment, BindingSet bindings) {
 		String previous = System.getProperty(NATIVE_FLAG);
 		System.setProperty(NATIVE_FLAG, Boolean.toString(nativeEnabled));
 		try (SailRepositoryConnection conn = store.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) conn.prepareTupleQuery(query);
+			bindings.forEach(binding -> prepared.setBinding(binding.getName(), binding.getValue()));
 			if (nativeEnabled) {
 				// This fixture exercises native batch semantics; adaptive winner can depend on learned strategy costs.
 				prepared.setForcedLmdbExecutionStrategy("batch");
@@ -903,6 +910,34 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 			zero.addBinding(name, VALUE_FACTORY.createLiteral(List.of("eq", "ge", "le").contains(name)));
 		}
 		assertNativeResult(sameVariable.replace("ex:malformed", "ex:negativeZeroValue"), List.of(zero));
+	}
+
+	@Test
+	void malformedNumbersStillCompareForEqualityAgainstLanguageLiterals() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			addNumericValue(conn, VALUE_FACTORY, "malformed", "bad", VALUE_FACTORY.createLiteral("oops", XSD.INTEGER));
+		}
+		for (String term : List.of("\"oops\"@en", "\"oops\"@en--ltr")) {
+			assertNativeParity(numericValueQuery("malformed", "?value != " + term), subjectRows("bad"));
+			assertNativeParity(numericValueQuery("malformed", "!(" + term + " = ?value)"), subjectRows("bad"));
+			assertNativeParity(numericValueQuery("malformed", "!(" + term + " <= ?value)"), List.of());
+		}
+	}
+
+	@Test
+	void composedSubstringFiltersKeepSuppliedOffsetsIndependent() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			conn.add(VALUE_FACTORY.createIRI(EX, "sample"), VALUE_FACTORY.createIRI(EX, "substringInput"),
+					VALUE_FACTORY.createLiteral("abc"));
+		}
+		var bindings = new MapBindingSet();
+		bindings.addBinding("wideInteger", VALUE_FACTORY.createLiteral(BigInteger.valueOf(4_294_967_297L)));
+		bindings.addBinding("lexicalInteger", VALUE_FACTORY.createLiteral("4294967297", XSD.INTEGER));
+		String query = "SELECT ?s WHERE { ?s <" + EX + "substringInput> ?v "
+				+ "FILTER(STRSTARTS(SUBSTR(?v, 1, ?wideInteger), 'a') && STRENDS(SUBSTR(?v, 1, ?lexicalInteger), 'a')) }";
+		String planFragment = "nativePhysicalPlan=NativeRows(arg=Filter";
+		assertThat(rowsWithNativePlan(repository, query, false, planFragment, bindings)).isEmpty();
+		assertThat(rowsWithNativePlan(repository, query, true, planFragment, bindings)).isEmpty();
 	}
 
 	@Test

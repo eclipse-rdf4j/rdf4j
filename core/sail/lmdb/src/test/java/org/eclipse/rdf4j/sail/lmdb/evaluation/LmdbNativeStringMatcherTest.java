@@ -12,7 +12,10 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -32,9 +35,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -50,8 +55,13 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
@@ -62,6 +72,125 @@ final class LmdbNativeStringMatcherTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final String OVERLAY_BUDGET_PROPERTY = "rdf4j.lmdb.valueOverlay.maxBytes";
 	private static volatile LmdbNativeStringMatcher.Decision consumed;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void repeatedStoredLiteralMatchesReuseDecisions(boolean overlay, @TempDir File directory) throws Exception {
+		try (var store = new ObservedStore(new File(directory, "repeated-matches"), false);
+				var probe = new Probe(store, 32)) {
+			long id = store.insert(List.of(VF.createLiteral("a" + "b".repeat(32_767))))[0];
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			var starts = probe.compile(predicate(FN.STARTS_WITH, Var.of("v"), "a"));
+			var wrongStart = probe.compile(predicate(FN.STARTS_WITH, Var.of("v"), "b"));
+			var ends = probe.compile(predicate(FN.ENDS_WITH, Var.of("v"), "b"));
+			var missing = probe.compile(predicate(FN.CONTAINS, Var.of("v"), "abc"));
+			int raw = store.rawReads;
+			int compressed = store.overlayReads;
+			for (int row = 0; row < 8; row++) {
+				assertTrue(probe.accept(starts, id));
+				assertFalse(probe.accept(wrongStart, id));
+				assertTrue(probe.accept(ends, id));
+				assertFalse(probe.accept(missing, id));
+			}
+			assertEquals(overlay ? 0 : 4, store.rawReads - raw, "raw record callbacks");
+			assertEquals(overlay ? 4 : 0, store.overlayReads - compressed, "overlay record callbacks");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void interleavedStoredLiteralMatchesReuseDecisions(boolean overlay, @TempDir File directory) throws Exception {
+		try (var store = new ObservedStore(new File(directory, "interleaved-matches"), false);
+				var probe = new Probe(store)) {
+			String tail = "x".repeat(32_767);
+			long[] ids = store.insert(List.of(VF.createLiteral("a" + tail), VF.createLiteral("b" + tail)));
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			var starts = probe.compile(predicate(FN.STARTS_WITH, Var.of("v"), "a"));
+			int raw = store.rawReads;
+			int compressed = store.overlayReads;
+			for (int row = 0; row < 8; row++) {
+				assertTrue(probe.accept(starts, ids[0]));
+				assertFalse(probe.accept(starts, ids[1]));
+			}
+			assertEquals(overlay ? 0 : 2, store.rawReads - raw, "raw record callbacks");
+			assertEquals(overlay ? 2 : 0, store.overlayReads - compressed, "overlay record callbacks");
+		}
+	}
+
+	@Test
+	void storedLiteralDecisionsRespectAccessModeLocaleAndCancellation(@TempDir File directory) throws Exception {
+		Locale previousLocale = Locale.getDefault();
+		Locale previousDisplay = Locale.getDefault(Locale.Category.DISPLAY);
+		Locale previousFormat = Locale.getDefault(Locale.Category.FORMAT);
+		try (var store = new ObservedStore(new File(directory, "match-inputs"), false);
+				var probe = new Probe(store)) {
+			long[] ids = store.insert(List.of(VF.createLiteral("00250", XSD.INTEGER), VF.createLiteral("Istanbul")));
+			var digits = LmdbNativeStringMatcher.compile("0025", LmdbNativeStringMatcher.Kind.STARTS_WITH,
+					LmdbNativeStringMatcher.CaseMode.NONE);
+			var typed = probe.reader(ids[0]);
+			assertEquals(LmdbNativeStringMatcher.Decision.TRUE, probe.codec.matchStoredLiteral(typed, 0, true, digits));
+			assertEquals(LmdbNativeStringMatcher.Decision.DECLINE,
+					probe.codec.matchStoredLiteral(typed, 0, false, digits));
+
+			var lowercase = LmdbNativeStringMatcher.compile("i", LmdbNativeStringMatcher.Kind.STARTS_WITH,
+					LmdbNativeStringMatcher.CaseMode.LOWER);
+			var city = probe.reader(ids[1]);
+			Locale.setDefault(Locale.ROOT);
+			assertEquals(LmdbNativeStringMatcher.Decision.TRUE,
+					probe.codec.matchStoredLiteral(city, 0, false, lowercase));
+			var cancellation = new NativeCancellationToken();
+			try (var scope = cancellation.enter()) {
+				cancellation.requestCancellation();
+				assertThrows(KernelQueryCancelledException.class,
+						() -> probe.codec.matchStoredLiteral(city, 0, false, lowercase));
+			}
+			Locale.setDefault(Locale.forLanguageTag("tr"));
+			assertEquals(LmdbNativeStringMatcher.Decision.DECLINE,
+					probe.codec.matchStoredLiteral(city, 0, false, lowercase));
+		} finally {
+			Locale.setDefault(previousLocale);
+			Locale.setDefault(Locale.Category.DISPLAY, previousDisplay);
+			Locale.setDefault(Locale.Category.FORMAT, previousFormat);
+		}
+	}
+
+	@Test
+	void storedLiteralDecisionsRespectStoreAndDictionaryGeneration(@TempDir File directory) throws Exception {
+		try (var firstStore = new ObservedStore(new File(directory, "first"), false);
+				var secondStore = new ObservedStore(new File(directory, "second"), false);
+				var first = new Probe(firstStore)) {
+			long firstId = firstStore.insert(List.of(VF.createLiteral("apple")))[0];
+			long secondId = secondStore.insert(List.of(VF.createLiteral("berry")))[0];
+			assertEquals(firstId, secondId, "the dictionaries assigned the same ID to different literals");
+			var recipe = LmdbNativeStringMatcher.compile("a", LmdbNativeStringMatcher.Kind.STARTS_WITH,
+					LmdbNativeStringMatcher.CaseMode.NONE);
+			var firstRow = first.reader(firstId);
+			assertEquals(LmdbNativeStringMatcher.Decision.TRUE,
+					first.codec.matchStoredLiteral(firstRow, 0, false, recipe));
+			try (var inherited = SyntheticValueSource.attachEvaluation(first.execution);
+					var second = new Probe(secondStore)) {
+				assertSame(first.execution.executionContext().stringMatcher(recipe),
+						second.execution.executionContext().stringMatcher(recipe));
+				assertEquals(LmdbNativeStringMatcher.Decision.FALSE,
+						second.codec.matchStoredLiteral(second.reader(secondId), 0, false, recipe));
+			}
+			assertEquals(LmdbNativeStringMatcher.Decision.TRUE,
+					first.codec.matchStoredLiteral(firstRow, 0, false, recipe));
+			firstStore.insert(List.of(VF.createLiteral("an additional committed literal")));
+			int reads = firstStore.rawReads + firstStore.overlayReads;
+			assertEquals(LmdbNativeStringMatcher.Decision.TRUE,
+					first.codec.matchStoredLiteral(firstRow, 0, false, recipe));
+			assertEquals(reads + 1, firstStore.rawReads + firstStore.overlayReads, "reads after dictionary commit");
+		}
+	}
 
 	static void asciiMatchingPreservesCaseAndLocale(File directory) throws Exception {
 		Locale previousLocale = Locale.getDefault();
@@ -170,18 +299,29 @@ final class LmdbNativeStringMatcherTest {
 			String largeLabel = "X".repeat(16379) + "AlPhA";
 			ByteBuffer small = ByteBuffer.wrap(smallLabel.getBytes(StandardCharsets.UTF_8));
 			ByteBuffer large = ByteBuffer.wrap(largeLabel.getBytes(StandardCharsets.UTF_8));
-			long smallLoop = allocatedBytes(bean, thread, () -> consumed = matcher.match(small, 0, small.remaining()));
-			long largeLoop = allocatedBytes(bean, thread, () -> consumed = matcher.match(large, 0, large.remaining()));
+			long smallLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(small, 0, small.remaining()));
+			long largeLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(large, 0, large.remaining()));
 			System.out.printf("ASCII_MATCH_LOOP_ALLOCATION small=%d B, large=%d B%n", smallLoop, largeLoop);
 			assertEquals(0L, smallLoop);
 			assertEquals(0L, largeLoop);
 
-			// Measure dictionary and callback costs independently, with the compiled matcher already admitted.
+			// Cycle through more IDs than the matcher can retain so every call still reads a live record.
 			store.clearCompressedValueOverlay();
-			long[] ids = store.insert(List.of(VF.createLiteral(smallLabel), VF.createLiteral(largeLabel)));
+			int variants = 16;
+			var labels = new ArrayList<Value>(2 * variants);
+			for (int i = 0; i < variants; i++) {
+				char first = (char) ('A' + i);
+				labels.add(VF.createLiteral(first + smallLabel.substring(1)));
+				labels.add(VF.createLiteral(first + largeLabel.substring(1)));
+			}
+			long[] ids = store.insert(labels);
 			var codec = new LmdbNativeValueCodec(store, 0);
-			LmdbNativeSlotReader smallRow = probe.reader(ids[0]);
-			LmdbNativeSlotReader largeRow = probe.reader(ids[1]);
+			var smallRows = new LmdbNativeSlotReader[variants];
+			var largeRows = new LmdbNativeSlotReader[variants];
+			for (int i = 0; i < variants; i++) {
+				smallRows[i] = probe.reader(ids[2 * i]);
+				largeRows[i] = probe.reader(ids[2 * i + 1]);
+			}
 			for (boolean overlay : new boolean[] { false, true }) {
 				if (overlay) {
 					store.warmOverlay();
@@ -189,9 +329,9 @@ final class LmdbNativeStringMatcherTest {
 				int rawBefore = store.rawReads;
 				int overlayBefore = store.overlayReads;
 				double smallRead = allocatedBytes(bean, thread,
-						() -> consumed = codec.matchStoredLiteral(smallRow, 0, false, recipe)) / 1000.0;
+						i -> consumed = codec.matchStoredLiteral(smallRows[i % variants], 0, false, recipe)) / 1000.0;
 				double largeRead = allocatedBytes(bean, thread,
-						() -> consumed = codec.matchStoredLiteral(largeRow, 0, false, recipe)) / 1000.0;
+						i -> consumed = codec.matchStoredLiteral(largeRows[i % variants], 0, false, recipe)) / 1000.0;
 				double growth = (largeRead - smallRead) / (largeLabel.length() - smallLabel.length());
 				System.out.printf("ASCII_MATCH_READ_ALLOCATION path=%s small=%.3f B/read, large=%.3f B/read, "
 						+ "growth=%.6f B/ASCII-byte%n", overlay ? "overlay" : "raw", smallRead, largeRead, growth);
@@ -205,13 +345,13 @@ final class LmdbNativeStringMatcherTest {
 		}
 	}
 
-	private static long allocatedBytes(ThreadMXBean bean, long thread, Runnable match) {
+	private static long allocatedBytes(ThreadMXBean bean, long thread, IntConsumer match) {
 		for (int i = 0; i < 2000; i++) {
-			match.run();
+			match.accept(i);
 		}
 		long before = bean.getThreadAllocatedBytes(thread);
-		for (int i = 0; i < 1000; i++) {
-			match.run();
+		for (int i = 2000; i < 3000; i++) {
+			match.accept(i);
 		}
 		long bytes = bean.getThreadAllocatedBytes(thread) - before;
 		assertEquals(LmdbNativeStringMatcher.Decision.TRUE, consumed);
@@ -258,7 +398,18 @@ final class LmdbNativeStringMatcherTest {
 			return filter.accept(reader(id));
 		}
 
+		boolean acceptInFreshEvaluation(LmdbNativeCompiledBoolean filter, long id) {
+			var fresh = new SyntheticValueSource(source, PlanValueCatalog.EMPTY).forEvaluation();
+			try (var context = fresh.executionContext()) {
+				return filter.accept(reader(id, fresh));
+			}
+		}
+
 		LmdbNativeSlotReader reader(long id) {
+			return reader(id, execution);
+		}
+
+		private LmdbNativeSlotReader reader(long id, SyntheticValueSource scope) {
 			return new LmdbNativeSlotReader() {
 				@Override
 				public long id(int slot) {
@@ -267,12 +418,12 @@ final class LmdbNativeStringMatcherTest {
 
 				@Override
 				public NativeTermAuthority termAuthority() {
-					return execution.authority();
+					return scope.authority();
 				}
 
 				@Override
 				public SyntheticValueSource evaluationScope() {
-					return execution;
+					return scope;
 				}
 			};
 		}
@@ -282,7 +433,8 @@ final class LmdbNativeStringMatcherTest {
 			int raw = store.rawReads;
 			int compressed = store.overlayReads;
 			long zeroCopy = LmdbNativeValueCodec.ZERO_COPY_READS.get();
-			assertEquals(expected, accept(filter, id));
+			// These assertions exercise a live callback independently of earlier decisions in this fixture.
+			assertEquals(expected, acceptInFreshEvaluation(filter, id));
 			verify(codec, never()).decode(anyLong(), anyInt());
 			assertEquals(overlay ? 0 : 1, store.rawReads - raw, "raw record callbacks");
 			assertEquals(overlay ? 1 : 0, store.overlayReads - compressed, "overlay record callbacks");
