@@ -387,14 +387,16 @@ record LmdbNativeWork(double low, double high) {
 			return new ExpectedEstimate(rows, 0D);
 		}
 		NativeLmdbQuerySource source = row == null ? null : row.source;
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(pattern, row);
+		int physicalMask = pattern.physicalMask(boundMask);
 		double work;
 		if (pattern.hasDirectEstimateForBoundMask(boundMask, source)
 				&& expectedRowsRepresentScannedRows(pattern, boundMask)) {
-			work = addExpected(SEEK, rows);
-		} else if (pattern.accessProfile != null) {
+			work = addExpected(facts == null ? SEEK : facts.setupWork(physicalMask), rows);
+		} else if (facts != null) {
 			// Physical bounds retain the whole pinned source. Planning still uses the selected access's
 			// sampled prefix/fanout expectation rather than the midpoint of that complete-open ceiling.
-			work = LmdbNativeAccessFacts.forRow(pattern, row).quote(pattern.physicalMask(boundMask)).expected();
+			work = facts.expectedWork(physicalMask);
 		} else if (quote.known()) {
 			work = midpoint(quote);
 		} else {
@@ -710,7 +712,7 @@ record LmdbNativeWork(double low, double high) {
 		// and the adjacency path is priced when it can serve the shape.
 		LmdbNativeAccessFacts facts = row == null ? null : LmdbNativeAccessFacts.forRow(pattern, row);
 		if (facts != null) {
-			return exact(facts.quote(pattern.physicalMask(boundMask)).expected());
+			return exact(facts.expectedWork(pattern.physicalMask(boundMask)));
 		}
 		double rows = planningRows(pattern, row, boundMask);
 		if (Double.isNaN(rows)) {
@@ -921,17 +923,21 @@ record LmdbNativeWork(double low, double high) {
 	private static double probeWork(SlotPlan child, long entryMask, NativeLmdbQuerySource source, RowState row,
 			double rowsPerProbe) {
 		if (child instanceof PatternPlan pattern) {
-			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, source);
+			if (pattern.knownEmpty(row, entryMask)) {
+				return 0D;
+			}
+			LmdbNativeAccessFacts facts = row == null ? LmdbNativeAccessFacts.forPattern(pattern, source)
+					: LmdbNativeAccessFacts.forRow(pattern, row);
 			if (facts != null) {
-				return facts.quote(pattern.physicalMask(entryMask)).expected();
+				return facts.expectedWork(pattern.physicalMask(entryMask));
 			}
 		}
 		return LmdbNativeWork.SEEK + rowsPerProbe;
 	}
 
 	private static double childEstimate(SlotPlan child, long entryMask, NativeLmdbQuerySource source, RowState row) {
-		if (child instanceof PatternPlan) {
-			return ((PatternPlan) child).estimateForBoundMask(entryMask, source);
+		if (child instanceof PatternPlan pattern) {
+			return pattern.knownEmpty(row, entryMask) ? 0D : pattern.estimateForBoundMask(entryMask, source);
 		}
 		return row != null ? child.estimate(row) : Double.POSITIVE_INFINITY;
 	}

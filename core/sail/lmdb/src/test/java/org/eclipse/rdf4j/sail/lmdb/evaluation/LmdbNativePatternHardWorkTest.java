@@ -91,8 +91,7 @@ class LmdbNativePatternHardWorkTest {
 							.isLessThan(actualRows);
 					assertThat(LmdbNativeWork.planning(pattern, row, row.boundMask()).low())
 							.isEqualTo(LmdbNativeAccessFacts.forPattern(pattern, source)
-									.quote(pattern.physicalMask(row.boundMask()))
-									.expected());
+									.expectedWork(pattern.physicalMask(row.boundMask())));
 				} finally {
 					row.memoryScope.close();
 				}

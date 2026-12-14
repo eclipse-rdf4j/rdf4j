@@ -189,6 +189,22 @@ final class LmdbNativeAccessFacts {
 						row != null && row.directLmdbSweep);
 	}
 
+	/** Setup per physical source and actual context open, shared with the typed INDEX_SEEK feature. */
+	double setupWork(int physicalMask) {
+		int mask = physicalMask | constantMask();
+		int scans = pattern.contexts.isFixed() && (mask & CONTEXT) == 0 ? pattern.contexts.ids.length : 1;
+		return LmdbNativeWork.SEEK * profile.sources() * scans;
+	}
+
+	/**
+	 * Whole-access point cost in legacy work units. Adjacency's source-arbiter interval describes traversal only;
+	 * unlike the LMDB interval it does not already include the common per-open setup represented by INDEX_SEEK.
+	 */
+	double expectedWork(int physicalMask) {
+		Quote quote = quote(physicalMask);
+		return quote.expected() + (quote.selectedSource() == Source.ADJACENCY ? setupWork(physicalMask) : 0D);
+	}
+
 	/**
 	 * Complete-open work bounds from the pinned source, independently of the sampled planning interval. A concrete hot
 	 * key can contain the entire source even when the average prefix or adjacency run is small. An adjacency view may
