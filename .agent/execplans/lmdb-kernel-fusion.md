@@ -22,7 +22,7 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] (2026-12-14 03:36Z) R1 Protect counts against loop-carried dependencies
 - [x] (2026-12-14 03:38Z) R3 End rejected predicate scans immediately
 - [x] (2026-12-14 03:43Z) R4 Remove exception-based overlay end detection
-- [ ] [in_progress] R5 Review fixes and rerun focused controls
+- [x] (2026-12-14 03:43Z) R5 Review fixes and rerun focused controls
 
 ## Review follow-up
 
@@ -83,6 +83,11 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 2026-12-14. Sum an independent OPTIONAL arm before evaluating its continuation. Retain per-match execution when the suffix reads its payload. Defer weight overflow until acceptance. A path memo belongs to one physical site and activation, with distinct context tuples and reservation refusal. Decline an incomplete blocking count before output.
 
 ## Outcomes & Retrospective
+
+R5. Reviewed d228db9bb6, 45b014250b, a362d45c63 and 79e3c72cae. The copyright and SPDX check, scoped single-thread formatting and git diff --check passed. The post-format LMDB run 20261214T034008.813507Z-96895-47f6422d/evidence.txt records 366 passing tests with no failures, errors or skips. Together with the 50 core utility cases this covers 416 tests. No benchmark or full suite was run. Use the same workspace and set JAVA_TOOL_OPTIONS to -XX:ActiveProcessorCount=2 -XX:TieredStopAtLevel=1 to repeat the final selections.
+
+    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace ir-review --threads 1 --retain-logs QueryEvaluationUtilityTest
+    python3 .codex/skills/mvnf/scripts/mvnf.py --workspace ir-review --threads 1 --retain-logs core/sail/lmdb -- -DskipITs -DforkCount=1 -Dtest=LmdbNativeWeightedPipelineTest,LmdbNativeProducerScheduleTest,WeightedPlanKernelContractTest,LmdbNativeIrAggregateParityMatrixTest,LmdbNativeProducerRecurrenceTest,KernelOptionalReplayTest,LmdbNativeOptionalScanReplayTest,NativeLexicalLeftJoinReplayTest,LmdbNativePullRestoreTest,KernelTierParityContractTest,LmdbNativeWildcardPredicateKernelTest,LmdbNativeKernelTermKindProofTest,ValueOverlayPageAccessTest,LmdbNativeStringExtremaTest,LmdbNativeValueOverlayTest,LmdbNativeExpressionSemanticsDivergenceTest
 
 R4. Run 034008 passed 23 ValueOverlayPageAccessTest, 16 LmdbNativeStringExtremaTest and 22 LmdbNativeValueOverlayTest cases. All five page modes distinguish the lexical end from strict invalid indexing. The minimum of three 256-read samples was zero bytes, including first discovery of the token record's end, excluding record and callback setup. The in-range failure reached the caller.
 

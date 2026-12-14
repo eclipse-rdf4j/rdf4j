@@ -117,7 +117,8 @@ class LmdbNativeWeightedPipelineTest {
 		List<Node> ordered = List.of(seed, new BindAlias(Operand.constant(0), 4), frame,
 				new FilterCompareId(true, Operand.col(3), Operand.col(4)), overwrite, new BindAlias(Operand.col(3), 4));
 		assertThat(countKernel(ordered).countPlan.requiresRowOrder()).isTrue();
-		for (List<Node> pipeline : List.of(List.<Node>of(seed, frame), List.<Node>of(seed, frame, overwrite), ordered)) {
+		for (List<Node> pipeline : List.of(List.<Node>of(seed, frame), List.<Node>of(seed, frame, overwrite),
+				ordered)) {
 			var rows = new Kernel(5, pipeline, new Emit(new int[] { 3 }, false, OutputMods.none()));
 			var context = new KernelContext(new NativeAdjacency[] { links }, new long[] { 100, 10 }, new long[0], null);
 			assertAll(
