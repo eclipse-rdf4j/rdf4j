@@ -13,7 +13,7 @@ A grouped count or distinct count over two predicates should keep the same bindi
 - [x] (2026-12-14 08:33Z) Prepare reusable cursors after memory admission
 - [x] (2026-12-14 08:42Z) Inspect first tier and compilation replay
 - [x] (2026-12-14 09:04Z) Separate remaining scan and batch initialization
-- [ ] [in_progress] Verify final workload and compiler events
+- [x] (2026-12-14 09:14Z) Verify final workload and compiler events
 
 ## Surprises & Discoveries
 
@@ -44,6 +44,20 @@ The second milestone reduced predicate reads from nine to two for two planes and
 On 00e69cea47, optimized-01 validated 63 first responses and 15 repeats. The separate optimized-01-full-order replay validated 105 first responses and 25 repeats under heavier host load. Q50 and Q63 took 213 and 277 ms on the server in that full run, against 180 and 259 ms on b57d3f6f7e. The compiler events prompted another revision. A singleton scalar neighbor initially allocated 13,240 bytes. After separating run state and copy lanes, the same method passed its 4 KiB bound and verified one neighbor and zero context reads. See red-singleton.txt and post-09.txt. The retained plane test in red-plane.txt caught one size read after close.
 
 The resolved owner now verifies availability before reading the view. The focused test passed with zero size reads after close. All 12 lifecycle tests, 37 adjacency cursor tests and 48 wildcard cases passed. Across 14 classes, 336 of 337 passed with zero skips and the same existing spill-sort error. See post-11.txt and post-12.txt for selectors, reports and counts. Header validation, formatting and git diff --check passed. The 357-byte key-loop method now has a 172-byte dispatcher without a loop, an 85-byte ordinary loop, a 35-byte weighted loop, a 34-byte vector loop and a 204-byte restricted loop, measured with javap on the built classes.
+
+On 34fc212109 the boot jar contained the verified LMDB module (SHA-256 643405988da28f6d689178b4eee1876e7861b11465b231ad5ca5278a002b09f6). All 52 inspected class files matched the build. The separate compilation replay returned 95 rows across all 63 queries with unchanged routes. The tracked methods had zero uncommon traps and zero C2 invalidations in Q50 and Q63, down from 42 and 50 traps and five and seven invalidations respectively. Across the Q1 through Q63 request windows these methods had 229 traps, 25 C2 invalidations and 75 C2 installs, previously 341, 40 and 90. Workers can report multiple traps on one compiled method. Q53 still had four C2 invalidations, up from three on the previous branch and equal to main. Q50 still required initial compilation. Its two optimized loop entries became available 121 and 153 ms into the logged request, followed by the ordinary entry at 193 ms. See jit-comparison/optimized-02.json, jit-comparison/prefix-summary.json and optimized-02/compilation/hot-loops.txt.
+
+The matched unprofiled run used the same 613,629,327-statement DBLP import, query order and five warm rounds as the saved b57d3f6f7e and local main e49d201572 runs. The first pass returned 11,101,142 rows. Of 130 responses, 128 matched byte for byte, Q60 had identical bindings in order and the 16 alternative Q51 SAMPLE memberships were verified. All 105 first routes matched the previous branch. Q50 and Q63 ran interpreted parallel IR first and generated parallel IR on the repeats.
+
+| Query | First server ms, previous / final / main | Warm median server ms, previous / final / main |
+| --- | --- | --- |
+| Q50 | 180 / 172 / 91 | 47 / 52 / 51 |
+| Q53 | 330 / 396 / 337 | 43 / 45 / 47 |
+| Q63 | 259 / 195 / 191 | 103 / 110 / 103 |
+| Q97 | 10 / 11 / 12 | 5 / 4 / 4 |
+| Q104 | 186 / 190 / 175 | 72 / 77 / 69 |
+
+The summed first-pass client time was 41.678 s against 40.018 s previously and 58.181 s on main. The host load was higher than during the earlier branch run. Q63 process CPU fell from 3.545 to 2.356 seconds. Q50 took 2.018 CPU seconds against 1.963 previously. The trace demonstrates less recompilation. A single full pass under different load cannot establish an overall speedup. First compilation on Q50 and the warm-time differences remain open. The timing and per-request data are in optimized-02-full-order/summary.json and optimized-02-full-order/timing/official/request-diagnostics.json.
 
 ## Context and Orientation
 
@@ -91,3 +105,5 @@ Revision 2026-12-14. Add an allocation check for all-missing lookups. Prepare th
 Revision 2026-12-14. Record owner disposal and allocation tests, and the isolated baseline for the spill workspace failure. Verify compilation against the saved ordered workload.
 
 Revision 2026-12-14. Follow the remaining traps in optimized-01. Keep long scan loops outside the dispatch method. Separate run state from bulk copy storage so scalar probes can use the same prepared cursor without needing arrays. Include the archived warm query order when comparing latency.
+
+Revision 2026-12-14. Complete both validation passes on the same jar and document the remaining first compilation, budget failure and timing uncertainty.
