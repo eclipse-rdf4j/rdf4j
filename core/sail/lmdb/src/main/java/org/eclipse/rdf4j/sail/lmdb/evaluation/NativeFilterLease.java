@@ -110,6 +110,13 @@ final class NativeFilterLease {
 			return new LeftJoinPlan(borrow(leftJoin.left), borrow(leftJoin.right), leftJoin.lexicalSharedSlots,
 					leftJoin.lexicalHashKeys, leftJoin.lexicalProblemSlots);
 		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			NativeBooleanFilter[] conditions = new NativeBooleanFilter[check.conditions.length];
+			for (int i = 0; i < conditions.length; i++) {
+				conditions[i] = borrow(check.conditions[i]);
+			}
+			return new OptionalConditionCheckPlan(borrow(check.left), borrow(check.right), conditions);
+		}
 		if (plan instanceof UnionPlan union) {
 			return new UnionPlan(borrow(union.left), borrow(union.right));
 		}

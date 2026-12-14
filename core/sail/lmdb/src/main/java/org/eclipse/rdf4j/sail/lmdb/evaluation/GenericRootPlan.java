@@ -17,6 +17,8 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 
 /**
  * The hosted-generic root plan (M-A1a): a classified physical alternative wrapping generic evaluation of a root query
@@ -28,18 +30,55 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 @Experimental
 final class GenericRootPlan implements NativeDemandStep, LmdbNativePhysicalPlan {
 
+	private static final ScopedValue<Object> PREPARING_NOW = ScopedValue.newInstance();
 	private final QueryEvaluationStep generic;
 	private final String reason;
 	private final TupleExpr originalExpr;
+	private final QueryEvaluationContext structural;
+	private final LmdbNativeEvaluationStrategy strategy;
+	private final SyntheticValueSource source;
 
-	GenericRootPlan(QueryEvaluationStep generic, String reason) {
-		this(generic, reason, null);
+	GenericRootPlan(TupleExpr originalExpr, QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
+			NativeLmdbQuerySource invocationSource, String reason) {
+		this.originalExpr = originalExpr;
+		this.reason = reason;
+		this.strategy = strategy;
+		this.structural = invocationSource == null ? null : context;
+		this.source = structural == null ? null
+				: new SyntheticValueSource(invocationSource, PlanValueCatalog.EMPTY, strategy.getQueryExecutionPolicy(),
+						context);
+		// Keep the prepared operators, registry lookups and instrumentation. Only NOW's value is invocation-local.
+		this.generic = structural == null ? strategy.genericPrecompile(originalExpr, context)
+				: ScopedValue.where(PREPARING_NOW, context.getExecutionIdentity())
+						.call(() -> strategy.genericPrecompile(originalExpr, context));
 	}
 
-	GenericRootPlan(QueryEvaluationStep generic, String reason, TupleExpr originalExpr) {
-		this.originalExpr = originalExpr;
-		this.generic = generic;
-		this.reason = reason;
+	/** Includes callbacks prepared lazily inside a running host, such as GROUP member expressions. */
+	static boolean usesInvocationTime(QueryEvaluationContext context) {
+		if (PREPARING_NOW.isBound() && PREPARING_NOW.get() == context.getExecutionIdentity()) {
+			return true;
+		}
+		var active = SyntheticValueSource.activeEvaluation();
+		return active != null && active.executionContext().hosts(context);
+	}
+
+	private static SyntheticValueSource currentInvocation() {
+		var active = SyntheticValueSource.activeEvaluation();
+		if (active == null) {
+			throw new IllegalStateException("Hosted query evaluated outside its invocation");
+		}
+		return active;
+	}
+
+	/** A constant step would let enclosing expressions fold the first invocation's time into the retained plan. */
+	static QueryValueEvaluationStep invocationTime() {
+		return bindings -> currentInvocation().executionContext().genericContextOrNull().getNow();
+	}
+
+	/** A federated service may consume its input on another thread, outside the root iterator's activation. */
+	static QueryEvaluationStep carryInvocation(QueryEvaluationStep input) {
+		return bindings -> NativeExecutionContextCarrier.evaluate(() -> input.evaluate(bindings),
+				currentInvocation(), false);
 	}
 
 	String reason() {
@@ -55,7 +94,14 @@ final class GenericRootPlan implements NativeDemandStep, LmdbNativePhysicalPlan 
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		LmdbNativeDispatchLoop.logDirect(originalExpr, "generic dispatch",
 				LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK, reason);
-		return NativeResultSteps.evaluate(generic, bindings, demand);
+		if (structural == null || demand.empty()) {
+			return NativeResultSteps.evaluate(generic, bindings, demand);
+		}
+		var evaluation = source.forInvocation(bindings);
+		return NativeExecutionContextCarrier.evaluate(() -> {
+			evaluation.executionContext().initializeHostedScope(structural, strategy);
+			return NativeResultSteps.evaluate(generic, bindings, demand);
+		}, evaluation, true);
 	}
 
 	@Override

@@ -346,7 +346,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		BindingSet input = frameBindings(row, execution.queryBase());
 		BindingSet body = NativeEntryBindings.preserve(input, projection == null ? input
 				: ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, input, context));
-		NativePhysicalResultPlan recipe = inLexicalScope(row.source, row.cancellation,
+		NativePhysicalResultPlan recipe = inLexicalScope(row.source, row.cancellation, context,
 				() -> {
 					NativePhysicalResultPlan selected = boundedLexical ? nativeStep.boundedLexicalPlan(body, demand)
 							: nativeStep.physicalPlan(body, demand);
@@ -657,7 +657,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		NativeLmdbQuerySource source = row.source;
 		NativeCancellationToken cancellation = row.cancellation;
 		NativeRowDemand demand = row.remainingDemand();
-		NativeResultCursor delegate = inLexicalScope(source, cancellation, () -> {
+		NativeResultCursor delegate = inLexicalScope(source, cancellation, context, () -> {
 			if (prepared instanceof NativeRowsStep rows && (parallelInput
 					|| rows.orderSlots.length != 0 && rows.limit > 0 && independentJoinOperand()
 							&& LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy() == null)) {
@@ -673,7 +673,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 				try (var scope = ownedSession == null ? null : LmdbFusedSipFactorizedRuntime.attach(ownedSession);
 						NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
 								: cachedOwner.borrowCachedProducer()) {
-					return inLexicalScope(source, cancellation, () -> {
+					return inLexicalScope(source, cancellation, context, () -> {
 						cancellation.check();
 						NativeResultRow next = delegate.next();
 						cancellation.check();
@@ -703,7 +703,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 						var scope = ownedSession == null ? null : LmdbFusedSipFactorizedRuntime.attach(ownedSession);
 						NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
 								: cachedOwner.borrowCachedProducer()) {
-					inLexicalScope(source, cancellation, () -> {
+					inLexicalScope(source, cancellation, context, () -> {
 						delegate.close();
 						return null;
 					});
@@ -724,13 +724,21 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 	static <T> T inLexicalScope(NativeLmdbQuerySource source, NativeCancellationToken cancellation,
 			Supplier<T> action) {
+		return inLexicalScope(source, cancellation, null, action);
+	}
+
+	private static <T> T inLexicalScope(NativeLmdbQuerySource source, NativeCancellationToken cancellation,
+			QueryEvaluationContext context, Supplier<T> action) {
 		try (NativeCancellationToken.Scope cancellationScope = cancellation.enter();
 				SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(source)) {
 			// The enclosing decision owns forcing; children may select different physical operators. Restore the
 			// scope after every lazy advance and close, not only after constructing the child.
 			boolean nested = LmdbNativeEvaluationStrategy.enterKernelSubplan();
 			try {
-				return action.get();
+				NativeExecutionContext execution = source instanceof SyntheticValueSource synthetic
+						? synthetic.executionContext()
+						: null;
+				return execution == null ? action.get() : execution.withLexicalScope(context, action);
 			} finally {
 				LmdbNativeEvaluationStrategy.leaveKernelSubplan(nested);
 			}

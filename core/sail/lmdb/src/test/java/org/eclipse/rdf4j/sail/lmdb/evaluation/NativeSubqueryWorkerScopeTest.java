@@ -18,6 +18,8 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -32,16 +34,146 @@ import java.util.function.BiFunction;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class NativeSubqueryWorkerScopeTest {
+	@ParameterizedTest
+	@CsvSource({ "false, false", "false, true", "true, false" })
+	void quotedBindingAssignmentPlanRebindsToWorker(boolean grouped, boolean boundedLexical, @TempDir Path directory)
+			throws Exception {
+		String body = "WHERE { ?s <urn:worker:p> ?o . BIND(?o AS ?assigned) }";
+		String query = grouped ? "SELECT ?s (COUNT(?assigned) AS ?count) " + body + " GROUP BY ?s"
+				: "SELECT ?s ?assigned " + body;
+		String output = grouped ? "count" : "assigned";
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false));
+		var repository = new SailRepository(store);
+		repository.init();
+		try {
+			var values = repository.getValueFactory();
+			var first = values.createIRI("urn:worker:first");
+			var second = values.createIRI("urn:worker:second");
+			var predicate = values.createIRI("urn:worker:p");
+			var object = values.createIRI("urn:worker:o");
+			try (var connection = repository.getConnection()) {
+				connection.add(first, predicate, object);
+				connection.add(second, predicate, object);
+			}
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+						null, null, 0L, new EvaluationStatistics(), false);
+				var context = new QueryEvaluationContext.Minimal(null);
+				var root = (QueryRoot) new SPARQLParser().parseQuery(query, null).getTupleExpr();
+				var projection = (Projection) root.getArg();
+				var positions = NativeValuePositionAnalysis.analyze(root);
+				var layout = new NativeSlotLayout(Map.of("s", 0, output, 1), null);
+				layout.freeze(List.of("s", output));
+				var entry = EmptyBindingSet.getInstance();
+				var evaluation = SyntheticValueSource.forInvocation(source, entry);
+				try (var evaluationContext = evaluation.executionContext();
+						var workerSource = evaluation.openParallelSources(1)[0]) {
+					var prepared = strategy.withValuePositions(positions,
+							() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(projection, context, strategy,
+									source));
+					assertThat(prepared).isInstanceOf(NativeBindingAssignmentGuardStep.class);
+					var lexical = new NativeSubqueryPlan(prepared, new int[] { 0, 1 }, new String[] { "s", output },
+							new int[0], new String[0], new String[0], new String[0], projection, context, worker -> {
+								var copy = projection.clone();
+								NativeGraphFusion.linkLogicalOrigins(projection, copy);
+								var workerStrategy = strategy.forWorker(worker.source());
+								var step = workerStrategy.withValuePositions(positions.copySubtree(projection, copy),
+										() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(copy,
+												worker.evaluationContext(), workerStrategy, worker.source()));
+								return new NativeSubqueryPlan.BoundExecution(step, worker.evaluationContext(), null);
+							});
+					var quoted = lexical.withPhysicalPlan(new RowState(evaluation, layout, entry), boundedLexical);
+					assertThat(quoted).as("quoted lexical child").isNotNull();
+					assertThat(quoted.workerBindable()).isTrue();
+					var rebound = quoted.forWorker(NativeScalarPlan.WorkerContext.forSource(workerSource, context));
+					assertThat(rebound.physicalProperties()).isEqualTo(quoted.physicalProperties());
+					assertThat(rebound.physicalInput()).isEqualTo(quoted.physicalInput());
+					assertThat(rebound.outputEvidence().sameReceipt(quoted.outputEvidence())).isTrue();
+					var results = new ArrayList<Map.Entry<Value, Value>>();
+					var workerRow = new RowState(workerSource, layout, entry);
+					try (var cursor = rebound.openSinglePass(workerRow, null)) {
+						NativeResultRow row;
+						while ((row = cursor.next()) != null) {
+							results.add(Map.entry(row.cell("s").value(), row.cell(output).value()));
+						}
+					} finally {
+						workerRow.closeDecodedInputs();
+					}
+					Value expected = grouped ? values.createLiteral("1", XSD.INTEGER) : object;
+					assertThat(results).containsExactlyInAnyOrder(Map.entry(first, expected),
+							Map.entry(second, expected));
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void guardedWorkerRecipeRejectsIncompatibleTargetsAndOccupiedBindings() {
+		var values = SimpleValueFactory.getInstance();
+		var source = mock(NativeLmdbQuerySource.class);
+		var strategy = new LmdbNativeEvaluationStrategy(new NativeWorkerTripleSource(source, values),
+				null, null, 0L, new EvaluationStatistics(), false);
+		var context = new QueryEvaluationContext.Minimal(null);
+		var entry = EmptyBindingSet.getInstance();
+		var occupied = new QueryBindingSet();
+		occupied.setBinding("assigned", values.createLiteral(1));
+		var worker = new NativeScalarPlan.WorkerContext(source, null, context);
+		var delegate = mock(NativeResultStep.class);
+		var cost = new NativeAggregateCostQuotes.Input(1D, 1D, 0D, 0D, 0D);
+		var unrebindable = new NativePhysicalResultPlan(delegate, cost);
+		when(delegate.boundedLexicalPlan(entry)).thenReturn(unrebindable);
+		when(delegate.physicalPlan(entry))
+				.thenReturn(new NativePhysicalResultPlan(delegate, cost,
+						(prepared, workerContext, bindings) -> prepared == delegate ? unrebindable : null));
+		var expression = new SingletonSet();
+		var analysis = new NativeBindingAssignmentGuardStep.Analysis(Set.of("assigned"), false, expression, false);
+		var guarded = (NativeResultStep) NativeBindingAssignmentGuardStep.guard(delegate, analysis,
+				expression, context, strategy, source);
+		var different = NativeBindingAssignmentGuardStep.guard(delegate,
+				new NativeBindingAssignmentGuardStep.Analysis(Set.of("different"), false, expression, false),
+				expression,
+				context, strategy, source);
+
+		var plan = guarded.physicalPlan(entry);
+		assertThat(plan.rebind(guarded, worker, entry)).isSameAs(unrebindable);
+		assertThat(plan.rebind(different, worker, entry)).isNull();
+		assertThat(plan.rebind(delegate, worker, entry)).isNull();
+		assertThat(plan.rebind(guarded, worker, occupied)).isNull();
+		assertThat(guarded.physicalPlan(occupied)).isNull();
+		assertThat(guarded.boundedLexicalPlan(occupied)).isNull();
+		assertThat(guarded.boundedLexicalPlan(entry)).isSameAs(unrebindable);
+	}
+
 	@Test
 	void aBoundReplayProducerIsPricedOnceAndLaterReadersAreCharged() {
 		var source = SyntheticValueSource.forEvaluation(mock(NativeLmdbQuerySource.class));

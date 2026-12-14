@@ -54,11 +54,13 @@ import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Namespace;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.StrLangDir;
 import org.eclipse.rdf4j.query.algebra.TripleComponent;
+import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
@@ -195,7 +197,7 @@ final class NativeScalarPlan {
 		Objects.requireNonNull(resultKind, "resultKind");
 		Objects.requireNonNull(slots, "slots");
 		ValueExpr ownedExpression = QueryEvaluationUtility.pinPreparedFunctions(expression.clone());
-		Set<String> names = requiredNames(ownedExpression);
+		Set<String> names = requiredNamesAndPinTupleCalls(ownedExpression);
 		TreeMap<String, Integer> mapping = new TreeMap<>();
 		long dependencyMask = 0L;
 		for (String name : names) {
@@ -217,14 +219,22 @@ final class NativeScalarPlan {
 				scopedEvaluation);
 	}
 
-	private static Set<String> requiredNames(ValueExpr expression) {
+	private static Set<String> requiredNamesAndPinTupleCalls(ValueExpr ownedExpression) {
 		TreeSet<String> names = new TreeSet<>();
-		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+		ownedExpression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(Var var) {
 				if (!var.hasValue() && var.getName() != null) {
 					names.add(var.getName());
 				}
+			}
+
+			@Override
+			public void meetOther(QueryModelNode node) {
+				if (node instanceof TupleFunctionCall call) {
+					LmdbPreparedFunctions.pinTupleCall(call);
+				}
+				super.meetOther(node);
 			}
 		});
 		return names;

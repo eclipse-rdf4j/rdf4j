@@ -1716,7 +1716,14 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			TupleFunctionRegistry registry) {
 		TupleFunction func = registry.get(expr.getURI())
 				.orElseThrow(() -> new QueryEvaluationException("Unknown tuple function '" + expr.getURI() + "'"));
+		return prepareResolvedTupleFunction(expr, context, func);
+	}
 
+	/** Prepares a tuple operator with the implementation already selected by the enclosing backend plan. */
+	@InternalUseOnly
+	protected final QueryEvaluationStep prepareResolvedTupleFunction(TupleFunctionCall expr,
+			QueryEvaluationContext context,
+			TupleFunction func) {
 		List<ValueExpr> args = expr.getArgs();
 		QueryValueEvaluationStep[] argSteps = new QueryValueEvaluationStep[args.size()];
 		BlankNodeEffects effects = BlankNodeEffects.of(func);

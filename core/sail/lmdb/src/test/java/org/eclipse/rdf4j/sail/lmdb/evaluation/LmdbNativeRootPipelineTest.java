@@ -14,9 +14,15 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
+import java.lang.management.ManagementFactory;
+import java.lang.ref.Reference;
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -33,6 +39,7 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.MultiProjection;
@@ -41,19 +48,27 @@ import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.ArrayBindingBasedQueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.TupleFunctionEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
@@ -61,13 +76,18 @@ import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.SailConnection;
+import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+
+import com.sun.management.ThreadMXBean;
 
 /**
  * The ordered root stage pipeline (M-A2): wrapper stacks the flat row-root parser cannot represent — notably
@@ -83,6 +103,7 @@ public class LmdbNativeRootPipelineTest {
 	private static final CountingFunction COUNTING_FUNCTION = new CountingFunction();
 	private static final CountingTupleFunction COUNTING_TUPLE_FUNCTION = new CountingTupleFunction();
 	private static final ContractTupleFunction CONTRACT_TUPLE_FUNCTION = new ContractTupleFunction();
+	private static final VolatileOrderFunction VOLATILE_ORDER_FUNCTION = new VolatileOrderFunction();
 
 	@Test
 	void foreignFunctionOverrideKeepsItsOriginThroughNativeEnabledGroup() {
@@ -171,6 +192,396 @@ public class LmdbNativeRootPipelineTest {
 		Slice outerSlice = new Slice(order);
 		outerSlice.setLimit(outerSliceLimit);
 		return new QueryRoot(outerSlice);
+	}
+
+	private TupleExpr volatileFullSort() {
+		return volatileFullSort(false);
+	}
+
+	private TupleExpr volatileFullSort(boolean uniquePrimary) {
+		TupleExpr parsed = QueryParserUtil
+				.parseTupleQuery(QueryLanguage.SPARQL, "SELECT ?s ?o WHERE { ?s <" + EX + "p> ?o }", null)
+				.getTupleExpr();
+		TupleExpr projection = parsed instanceof QueryRoot ? ((QueryRoot) parsed).getArg() : parsed;
+		Order order = new Order(new Slice(projection.clone(), 1, -1));
+		if (uniquePrimary) {
+			order.addElement(new OrderElem(new Var("o"), true));
+		}
+		FunctionCall key = new FunctionCall(VolatileOrderFunction.URI);
+		key.addArg(new Var("o"));
+		order.addElement(new OrderElem(key, true));
+		return new QueryRoot(order);
+	}
+
+	@Test
+	void fullSortEvaluatesVolatileKeyOncePerInputOccurrence() {
+		FunctionRegistry.getInstance().add(VOLATILE_ORDER_FUNCTION);
+		try {
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			List<String> genericRows = withNativeOff(() -> evaluate(volatileFullSort(), "o"));
+			int genericCalls = VOLATILE_ORDER_FUNCTION.invocations.get();
+			assertThat(genericCalls).isEqualTo(3);
+
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			long pipelinesBefore = LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get();
+			List<String> nativeRows = evaluate(volatileFullSort(), "o");
+			assertThat(LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get()).isGreaterThan(pipelinesBefore);
+			assertThat(VOLATILE_ORDER_FUNCTION.invocations).hasValue(genericCalls);
+			assertThat(nativeRows).isEqualTo(genericRows);
+		} finally {
+			FunctionRegistry.getInstance().remove(VOLATILE_ORDER_FUNCTION);
+		}
+	}
+
+	@Test
+	void variableOnlyFullSortKeepsAllocationGrowthWithinCompactBufferBudget() {
+		var platformBean = ManagementFactory.getThreadMXBean();
+		assumeTrue(platformBean instanceof ThreadMXBean);
+		var allocations = (ThreadMXBean) platformBean;
+		assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+		BindingSet[] small = descendingOrderRows(8_192);
+		BindingSet[] large = descendingOrderRows(32_768);
+		var comparator = Comparator.comparing((BindingSet row) -> row.getValue("key"), new ValueComparator());
+		var order = new Order(new SingletonSet(), new OrderElem(Var.of("key"), true));
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var smallSort = prepareFullSort(dataset, order, small);
+			var largeSort = prepareFullSort(dataset, order, large);
+			for (int i = 0; i < 3; i++) {
+				referenceSortBytes(allocations, small, comparator);
+				referenceSortBytes(allocations, large, comparator);
+			}
+			long smallReference = referenceSortBytes(allocations, small, comparator);
+			long largeReference = referenceSortBytes(allocations, large, comparator);
+			long smallNative = nativeSortBytes(allocations, smallSort, small);
+			long largeNative = nativeSortBytes(allocations, largeSort, large);
+			// The larger fixture needs two extra backing arrays as the capacity doubles from 8,192 to 32,768.
+			long before = allocations.getCurrentThreadAllocatedBytes();
+			Object[] empty = new Object[0];
+			long arrayHeader = allocations.getCurrentThreadAllocatedBytes() - before;
+			Reference.reachabilityFence(empty);
+			assertThat(largeNative - smallNative)
+					.as("allocation growth for variable ORDER BY, small=%d bytes and large=%d bytes", smallNative,
+							largeNative)
+					.isLessThanOrEqualTo(8L * (largeReference - smallReference) + 2L * arrayHeader);
+		}
+	}
+
+	private BindingSet[] descendingOrderRows(int size) {
+		var factory = repository.getValueFactory();
+		var rows = new BindingSet[size];
+		for (int i = 0; i < size; i++) {
+			var row = new MapBindingSet(1);
+			row.addBinding("key", factory.createIRI(EX, Integer.toString(100_000 + size - i)));
+			rows[i] = row;
+		}
+		return rows;
+	}
+
+	private static long referenceSortBytes(ThreadMXBean allocations, BindingSet[] input,
+			Comparator<BindingSet> comparator) {
+		long before = allocations.getCurrentThreadAllocatedBytes();
+		BindingSet[] sorted = input.clone();
+		Arrays.sort(sorted, comparator);
+		long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+		assertThat(sorted[0]).isSameAs(input[input.length - 1]);
+		return allocated;
+	}
+
+	private static long nativeSortBytes(ThreadMXBean allocations, QueryEvaluationStep sort, BindingSet[] input) {
+		var output = new BindingSet[input.length];
+		long minimum = Long.MAX_VALUE;
+		for (int iteration = 0; iteration < 5; iteration++) {
+			long before = allocations.getCurrentThreadAllocatedBytes();
+			int count = 0;
+			try (var rows = sort.evaluate(EmptyBindingSet.getInstance())) {
+				while (rows.hasNext()) {
+					output[count++] = rows.next();
+				}
+			}
+			long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+			if (iteration > 1) {
+				minimum = Math.min(minimum, allocated);
+			}
+			assertThat(count).isEqualTo(input.length);
+		}
+		for (int i = 0; i < output.length; i++) {
+			assertThat(output[i]).isSameAs(input[input.length - 1 - i]);
+		}
+		return minimum;
+	}
+
+	@Test
+	void mixedFullOrderPreservesUnboundKeysAndStableTies() {
+		var calls = new ArrayList<Value>();
+		var volatileRank = new Function() {
+			@Override
+			public String getURI() {
+				return "urn:test:mixed-native-order";
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.VOLATILE;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory valueFactory, Value... args) {
+				calls.add(args[1]);
+				return args[0];
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		var previous = registry.add(volatileRank);
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var laterGroup = orderRow(2, 3, 1, "x", "laterGroup");
+			var firstTie = orderRow(1, 1, 1, "ab", "firstTie");
+			var highestRank = orderRow(1, 2, 3, "long", "highestRank");
+			var shorterText = orderRow(1, 1, 1, "y", "shorterText");
+			var secondTie = orderRow(1, 1, 1, "cd", "secondTie");
+			var unboundTail = orderRow(1, 1, null, "long", "unboundTail");
+			BindingSet[] input = { laterGroup, firstTie, highestRank, shorterText, secondTie, firstTie, unboundTail };
+			var order = new Order(new SingletonSet(), new OrderElem(Var.of("group"), true),
+					new OrderElem(new FunctionCall(volatileRank.getURI(), Var.of("rank"), Var.of("id")), false),
+					new OrderElem(Var.of("tail"), true),
+					new OrderElem(new FunctionCall(FN.STRING_LENGTH.stringValue(), Var.of("text")), true));
+			var sort = prepareFullSort(dataset, order, input);
+
+			assertThat(QueryResults.asList(sort.evaluate(EmptyBindingSet.getInstance())))
+					.containsExactly(highestRank, unboundTail, shorterText, firstTie, secondTie, firstTie, laterGroup);
+			assertThat(calls)
+					.containsExactly(Arrays.stream(input).map(row -> row.getValue("id")).toArray(Value[]::new));
+		} finally {
+			registry.remove(volatileRank);
+			previous.ifPresent(registry::add);
+		}
+	}
+
+	@Test
+	void variableOnlyFullOrderCapturesCustomRowReadsInEncounterOrder() {
+		var factory = repository.getValueFactory();
+		var readOrder = new ArrayList<String>();
+		BindingSet first = new ListBindingSet(List.of("key"), factory.createLiteral("a"));
+		BindingSet custom = new ListBindingSet(List.of("key"), factory.createLiteral("z")) {
+			@Override
+			public Value getValue(String name) {
+				readOrder.add(name);
+				// The prepared variable checks boundness and then reads the value for this occurrence.
+				return factory.createLiteral((readOrder.size() + 1) / 2);
+			}
+		};
+		BindingSet last = new ListBindingSet(List.of("key"), factory.createLiteral(1));
+		BindingSet[] input = { first, custom, last, custom };
+		var order = new Order(new SingletonSet(), new OrderElem(Var.of("key"), true));
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var sort = prepareFullSort(dataset, order, input);
+			var result = QueryResults.asList(sort.evaluate(EmptyBindingSet.getInstance()));
+			assertThat(readOrder).containsExactly("key", "key", "key", "key");
+			assertThat(result).hasSize(4);
+			assertThat(result.get(0)).isSameAs(custom);
+			assertThat(result.get(1)).isSameAs(last);
+			assertThat(result.get(2)).isSameAs(custom);
+			assertThat(result.get(3)).isSameAs(first);
+		}
+	}
+
+	@Test
+	void variableOnlyFullOrderUsesThePreparedArrayBindingAccessor() {
+		var factory = repository.getValueFactory();
+		var context = new ArrayBindingBasedQueryEvaluationContext(new QueryEvaluationContext.Minimal(null),
+				new String[] { "key", "other" }, new ValueComparator());
+		var first = new ArrayBindingSet("other", "key");
+		first.setBinding("other", factory.createLiteral(1));
+		first.setBinding("key", factory.createLiteral(2));
+		var second = new ArrayBindingSet("other", "key");
+		second.setBinding("other", factory.createLiteral(2));
+		second.setBinding("key", factory.createLiteral(1));
+		var order = new Order(new SingletonSet(), new OrderElem(Var.of("key"), true));
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var sort = prepareFullSort(dataset, order, new BindingSet[] { second, first }, context);
+			assertThat(QueryResults.asList(sort.evaluate(EmptyBindingSet.getInstance()))).containsExactly(first,
+					second);
+		}
+	}
+
+	@Test
+	void variableOnlyFullOrderCapturesListBackedKeysInEncounterOrder() {
+		var reads = new ArrayList<String>();
+		BindingSet third = observedOrderRow("c", reads);
+		BindingSet first = observedOrderRow("a", reads);
+		BindingSet second = observedOrderRow("b", reads);
+		var order = new Order(new SingletonSet(), new OrderElem(Var.of("key"), true));
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var sort = prepareFullSort(dataset, order, new BindingSet[] { third, first, second, third });
+			var result = QueryResults.asList(sort.evaluate(EmptyBindingSet.getInstance()));
+			assertThat(reads).containsExactly("c", "c", "a", "a", "b", "b", "c", "c");
+			assertThat(result).containsExactly(first, second, third, third);
+		}
+	}
+
+	private BindingSet observedOrderRow(String key, List<String> reads) {
+		Value keyValue = repository.getValueFactory().createLiteral(key);
+		return new ListBindingSet(List.of("key"), new AbstractList<Value>() {
+			@Override
+			public Value get(int index) {
+				reads.add(key);
+				return keyValue;
+			}
+
+			@Override
+			public int size() {
+				return 1;
+			}
+		});
+	}
+
+	private BindingSet orderRow(int group, int rank, Integer tail, String text, String id) {
+		var factory = repository.getValueFactory();
+		return new ListBindingSet(List.of("group", "rank", "tail", "text", "id"), factory.createLiteral(group),
+				factory.createLiteral(rank), tail == null ? null : factory.createLiteral(tail),
+				factory.createLiteral(text), factory.createLiteral(id));
+	}
+
+	private QueryEvaluationStep prepareFullSort(SailDataset dataset, Order order, BindingSet[] input) {
+		return prepareFullSort(dataset, order, input, new QueryEvaluationContext.Minimal(null));
+	}
+
+	private QueryEvaluationStep prepareFullSort(SailDataset dataset, Order order, BindingSet[] input,
+			QueryEvaluationContext context) {
+		var strategy = new LmdbNativeEvaluationStrategy(
+				new SailDatasetTripleTermSource(repository.getValueFactory(), dataset), null, null, 0L,
+				new EvaluationStatistics(), false);
+		List<BindingSet> rows = Arrays.asList(input);
+		var step = NativeRootPipeline.order(ignored -> new CloseableIteratorIteration<>(rows.iterator()), order,
+				strategy, context);
+		assertThat(step).isInstanceOf(LmdbNativePhysicalPlan.class);
+		assertThat(((LmdbNativePhysicalPlan) step).nativePhysicalPlan()).startsWith("NativeOrder(");
+		return step;
+	}
+
+	@Test
+	void fullSortAvoidsDiscardableSecondaryKeyWorkWhenPrimaryIsUnique() {
+		int extraRows = 8_192;
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI p = vf.createIRI(EX, "p");
+			conn.begin();
+			for (int i = 0; i < extraRows; i++) {
+				conn.add(vf.createIRI(EX, "order-s" + i), p, vf.createLiteral("order-" + i));
+			}
+			conn.commit();
+		}
+
+		String stem = "SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <" + EX + "p> ?o } GROUP BY ?o ORDER BY ?o";
+		String secondary = stem + " (STRLEN(CONCAT(STR(?o), STR(?n), STR(?o))))";
+		assertThat(explain(secondary)).contains("RootPipeline(stages=[Order(keys=2)], plan=NativeOrder(keys=2))");
+		List<String> expected = withNativeOff(() -> values(secondary, "o"));
+		assertThat(values(secondary, "o")).isEqualTo(expected).hasSize(extraRows + 4);
+
+		var platformBean = ManagementFactory.getThreadMXBean();
+		assumeTrue(platformBean instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platformBean;
+		assumeTrue(bean.isThreadAllocatedMemorySupported());
+		bean.setThreadAllocatedMemoryEnabled(true);
+		for (int i = 0; i < 3; i++) {
+			values(stem, "o");
+			values(secondary, "o");
+		}
+		long[] primarySamples = new long[3];
+		long[] secondarySamples = new long[3];
+		for (int i = 0; i < primarySamples.length; i++) {
+			primarySamples[i] = fullSortAllocatedBytes(bean, stem, extraRows + 4);
+			secondarySamples[i] = fullSortAllocatedBytes(bean, secondary, extraRows + 4);
+		}
+		Arrays.sort(primarySamples);
+		Arrays.sort(secondarySamples);
+		long primaryBytes = primarySamples[1];
+		long secondaryBytes = secondarySamples[1];
+		System.out.printf("Full ORDER allocation: primary=%d, secondary=%d, rows=%d%n", primaryBytes,
+				secondaryBytes, extraRows + 4);
+		assertThat(secondaryBytes - primaryBytes)
+				.as("discardable secondary key allocation per unique-primary row")
+				.isLessThan(extraRows * 256L);
+	}
+
+	private long fullSortAllocatedBytes(ThreadMXBean bean, String query, int expectedRows) {
+		long thread = Thread.currentThread().threadId();
+		long before = bean.getThreadAllocatedBytes(thread);
+		List<String> rows = values(query, "o");
+		long allocated = bean.getThreadAllocatedBytes(thread) - before;
+		assertThat(rows).hasSize(expectedRows);
+		return allocated;
+	}
+
+	@Test
+	void fullSortStillEvaluatesVolatileSecondaryKeyForEveryOccurrence() {
+		FunctionRegistry.getInstance().add(VOLATILE_ORDER_FUNCTION);
+		try {
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			List<String> genericRows = withNativeOff(() -> evaluate(volatileFullSort(true), "o"));
+			int genericCalls = VOLATILE_ORDER_FUNCTION.invocations.get();
+			assertThat(genericCalls).isEqualTo(3);
+
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			long pipelinesBefore = LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get();
+			List<String> nativeRows = evaluate(volatileFullSort(true), "o");
+			assertThat(LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get()).isGreaterThan(pipelinesBefore);
+			assertThat(VOLATILE_ORDER_FUNCTION.invocations).hasValue(genericCalls);
+			assertThat(nativeRows).isEqualTo(genericRows);
+		} finally {
+			FunctionRegistry.getInstance().remove(VOLATILE_ORDER_FUNCTION);
+		}
+	}
+
+	@Test
+	void fullSortStillEvaluatesExtensionSecondaryKeyForEveryOccurrence() {
+		String query = "SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <" + EX + "p> ?o } GROUP BY ?o "
+				+ "ORDER BY ?o <" + CountingFunction.URI + ">(?o)";
+		FunctionRegistry.getInstance().add(COUNTING_FUNCTION);
+		try {
+			COUNTING_FUNCTION.invocations.set(0);
+			List<String> genericRows = withNativeOff(() -> values(query, "o"));
+			int genericCalls = COUNTING_FUNCTION.invocations.get();
+			assertThat(genericCalls).isEqualTo(4);
+
+			COUNTING_FUNCTION.invocations.set(0);
+			assertThat(explain(query)).contains("RootPipeline(stages=[Order(keys=2)], plan=NativeOrder(keys=2))");
+			List<String> nativeRows = values(query, "o");
+			assertThat(COUNTING_FUNCTION.invocations).hasValue(genericCalls);
+			assertThat(nativeRows).isEqualTo(genericRows);
+		} finally {
+			FunctionRegistry.getInstance().remove(COUNTING_FUNCTION);
+		}
+	}
+
+	@Test
+	void fullSortUsesDiscardableSecondaryKeyToResolvePrimaryTies() {
+		String query = "SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <" + EX + "p> ?o } GROUP BY ?o "
+				+ "ORDER BY STRLEN(STR(?o)) (CONCAT(STR(?o), \"\"))";
+		assertThat(explain(query)).contains("RootPipeline(stages=[Order(keys=2)], plan=NativeOrder(keys=2))");
+		assertThat(values(query, "o")).isEqualTo(withNativeOff(() -> values(query, "o")));
+	}
+
+	@Test
+	void distinctDoesNotPruneOccurrencesBeforeVolatileOrderKey() {
+		String query = "SELECT DISTINCT ?o WHERE { ?s <" + EX
+				+ "p> ?o . VALUES ?unused { 1 2 } } ORDER BY <"
+				+ VolatileOrderFunction.URI + ">(?o)";
+		FunctionRegistry.getInstance().add(VOLATILE_ORDER_FUNCTION);
+		try {
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			List<String> genericRows = withNativeOff(() -> values(query, "o"));
+			int genericCalls = VOLATILE_ORDER_FUNCTION.invocations.get();
+			assertThat(genericCalls).isEqualTo(8);
+
+			VOLATILE_ORDER_FUNCTION.invocations.set(0);
+			long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
+			List<String> nativeRows = values(query, "o");
+			assertThat(LmdbNativeAggregateCompiler.COMPILED.get()).isGreaterThan(compiledBefore);
+			assertThat(VOLATILE_ORDER_FUNCTION.invocations).hasValue(genericCalls);
+			assertThat(nativeRows).isEqualTo(genericRows);
+		} finally {
+			FunctionRegistry.getInstance().remove(VOLATILE_ORDER_FUNCTION);
+		}
 	}
 
 	private List<String> evaluate(TupleExpr algebra) {
@@ -764,6 +1175,27 @@ public class LmdbNativeRootPipelineTest {
 		public Value evaluate(ValueFactory valueFactory, Value... args) {
 			invocations.incrementAndGet();
 			return valueFactory.createLiteral("spi:" + args[0].stringValue());
+		}
+	}
+
+	private static final class VolatileOrderFunction implements Function {
+		private static final String URI = "urn:rdf4j:test:volatile-order-key";
+		private final AtomicInteger invocations = new AtomicInteger();
+
+		@Override
+		public String getURI() {
+			return URI;
+		}
+
+		@Override
+		public Determinism getDeterminism() {
+			return Determinism.VOLATILE;
+		}
+
+		@Override
+		@SuppressWarnings("deprecation")
+		public Value evaluate(ValueFactory valueFactory, Value... args) {
+			return valueFactory.createLiteral(invocations.incrementAndGet());
 		}
 	}
 
