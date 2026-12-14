@@ -169,9 +169,7 @@ final class LmdbNativeKernelHashCostQuote {
 		FilterWork filters = filterWork(join, plan, row, probeRows, outputRows);
 		// Every work unit runs its entry guards before its private build, even for a small output slice.
 		LmdbNativeCostVector build = buildVector(plan, row, rowFeature).plus(filters.entry());
-		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows)
-				.plus(filters.probe())
-				.plus(filters.output());
+		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows);
 		LmdbNativeAccessFacts probeFacts = LmdbNativeAccessFacts.forPattern(plan.probe, row.source);
 		if (adjacencyRoot && probeFacts != null
 				&& probeFacts.quote(plan.probe.physicalMask(0L))
@@ -183,6 +181,9 @@ final class LmdbNativeKernelHashCostQuote {
 					producer.expected(Feature.INDEX_SEEK), producer.high(Feature.INDEX_SEEK)));
 			producer = withoutIndexSeeks(producer);
 		}
+		// Predicate witnesses position their own cursors per probe or matching payload. Keep those seeks with
+		// their producer page; only the root probe's cursor setup repeats with every private build window.
+		producer = producer.plus(filters.probe()).plus(filters.output());
 		build = LmdbNativeCostVectors.partitionedWorkerWork(replayBounds(build, windows, buildCeiling), workers,
 				speedup);
 		producer = LmdbNativeCostVectors.partitionedWorkerWork(withAlternativeBounds(producer,

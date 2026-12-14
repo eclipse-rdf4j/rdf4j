@@ -49,7 +49,9 @@ class LmdbNativeFilteredKernelHashCostTest {
 		set("rdf4j.lmdb.parallel.threads", "2");
 		set("rdf4j.lmdb.parallel.maxTasks", "2");
 		row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(1_000_000L)
-				.predicate(1L, 1D, 100L).predicate(2L, 1D, 10_000L).adjacencyServed(true));
+				.predicate(1L, 1D, 100L)
+				.predicate(2L, 1D, 10_000L)
+				.adjacencyServed(true));
 	}
 
 	@AfterEach
@@ -74,7 +76,8 @@ class LmdbNativeFilteredKernelHashCostTest {
 		int filter = indexOf(lowered.kernel.pipeline, LmdbNativeKernelIr.FilterValue.class);
 		assertThat(filter).as("the retained callback has a real physical placement").isNotNegative();
 		assertThat(payload ? filter > hash : filter < hash)
-				.as("only probe-only callbacks can run before HashProbe supplies the build payload").isTrue();
+				.as("only probe-only callbacks can run before HashProbe supplies the build payload")
+				.isTrue();
 		LmdbNativeCostQuote quote = quote(input, parallel);
 		LmdbNativeCostQuote plain = quote(new MultiJoinPlan(input.children, new MaskedFilter[0]), parallel);
 		double speedup = speedup(input, parallel);
@@ -83,8 +86,8 @@ class LmdbNativeFilteredKernelHashCostTest {
 		double population = payload ? LmdbNativeWork.rowsOut(input, row, 0L) : 10_000D;
 		assertThat(quote.total().expected(Feature.INTERPRETED_ROW)
 				- plain.total().expected(Feature.INTERPRETED_ROW))
-				.as("the quote charges the retained filter at the population its emitted IR really visits")
-				.isCloseTo(population / speedup, org.assertj.core.data.Offset.offset(1e-9));
+						.as("the quote charges the retained filter at the population its emitted IR really visits")
+						.isCloseTo(population / speedup, org.assertj.core.data.Offset.offset(1e-9));
 		assertThat(quote.forSlice(1D).expected(Feature.HASH_BUILD_ROW))
 				.as("a positive filtered result demand cannot truncate the private build")
 				.isGreaterThanOrEqualTo(100D / speedup);
@@ -99,17 +102,19 @@ class LmdbNativeFilteredKernelHashCostTest {
 		MultiJoinPlan input = plan(first, new MaskedFilter(pureFilter(2), 4L));
 		LmdbNativeKernelLowering.Lowered lowered = admitted(input);
 		int hash = indexOf(lowered.kernel.pipeline, LmdbNativeKernelIr.HashProbe.class);
-		long retained = lowered.kernel.pipeline.stream().filter(LmdbNativeKernelIr.FilterValue.class::isInstance)
+		long retained = lowered.kernel.pipeline.stream()
+				.filter(LmdbNativeKernelIr.FilterValue.class::isInstance)
 				.count();
 		assertThat(retained).isEqualTo(2L);
 		assertThat(indexOf(lowered.kernel.pipeline, LmdbNativeKernelIr.FilterValue.class)).isGreaterThan(hash);
 		LmdbNativeCostQuote quote = quote(input, parallel);
-		LmdbNativeCostQuote firstOnly = quote(new MultiJoinPlan(input.children, new MaskedFilter[] { first }), parallel);
+		LmdbNativeCostQuote firstOnly = quote(new MultiJoinPlan(input.children, new MaskedFilter[] { first }),
+				parallel);
 		assertThat(quote.total().expected(Feature.INTERPRETED_ROW)
 				- firstOnly.total().expected(Feature.INTERPRETED_ROW))
-				.as("the pure callback cannot cross its earlier observable filter boundary")
-				.isCloseTo(LmdbNativeWork.rowsOut(input, row, 0L) / speedup(input, parallel),
-						org.assertj.core.data.Offset.offset(1e-9));
+						.as("the pure callback cannot cross its earlier observable filter boundary")
+						.isCloseTo(LmdbNativeWork.rowsOut(input, row, 0L) / speedup(input, parallel),
+								org.assertj.core.data.Offset.offset(1e-9));
 	}
 
 	@ParameterizedTest
@@ -135,19 +140,76 @@ class LmdbNativeFilteredKernelHashCostTest {
 		double occurrences = parallel ? LmdbNativeParallelKernelRows.rootWindowCount(10_000L, 2) : 1D;
 		assertThat(quote.total().expected(Feature.INTERPRETED_ROW)
 				- plain.total().expected(Feature.INTERPRETED_ROW))
-				.as("entry callbacks follow the number of actual private kernels")
-				.isCloseTo(occurrences / speedup(input, parallel), org.assertj.core.data.Offset.offset(1e-9));
+						.as("entry callbacks follow the number of actual private kernels")
+						.isCloseTo(occurrences / speedup(input, parallel), org.assertj.core.data.Offset.offset(1e-9));
 		assertThat(quote.forSlice(1D).expected(Feature.INTERPRETED_ROW))
 				.as("the first output cannot bypass its entry callback")
 				.isGreaterThanOrEqualTo(1D / speedup(input, parallel));
 		assertThat(quote.total().low(Feature.HASH_BUILD_ROW))
-				.as("a short-circuiting entry predicate need not run the later build").isZero();
+				.as("a short-circuiting entry predicate need not run the later build")
+				.isZero();
 		assertThat(callbacks).as("pricing and lowering only inspect immutable predicate proofs").hasValue(0);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aPayloadWitnessRetainsOneSeekPerMatchAcrossPrivateBuilds(boolean parallel) {
+		parallel(parallel);
+		MultiJoinPlan input = payloadWitnessPlan();
+		LmdbNativeCostQuote quote = quote(input, parallel);
+		LmdbNativeCostQuote plain = quote(new MultiJoinPlan(input.children, new MaskedFilter[0]), parallel);
+		double population = LmdbNativeWork.rowsOut(input, row, 0L) / speedup(input, parallel);
+		assertThat(quote.total().expected(Feature.INDEX_SEEK) - plain.total().expected(Feature.INDEX_SEEK))
+				.as("a correlated witness executes once per matching payload, not once per match in every window")
+				.isCloseTo(population, org.assertj.core.data.Offset.offset(1e-9));
+		assertThat(quote.startup().expected(Feature.INDEX_SEEK) - plain.startup().expected(Feature.INDEX_SEEK))
+				.as("the build cannot evaluate an EXISTS guard that reads the matching build payload")
+				.isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aPayloadWitnessSeekFollowsItsProducerPageForTheFirstResult(boolean parallel) {
+		parallel(parallel);
+		MultiJoinPlan input = payloadWitnessPlan();
+		LmdbNativeCostQuote quote = quote(input, parallel);
+		LmdbNativeCostQuote plain = quote(new MultiJoinPlan(input.children, new MaskedFilter[0]), parallel);
+		LmdbNativeCostVector first = quote.forSlice(1D);
+		LmdbNativeCostVector firstPlain = plain.forSlice(1D);
+		double witnessRows = first.expected(Feature.SCANNED_ROW) - firstPlain.expected(Feature.SCANNED_ROW);
+		assertThat(witnessRows).as("the first producer page executes the retained witness").isPositive();
+		assertThat(first.expected(Feature.INDEX_SEEK) - firstPlain.expected(Feature.INDEX_SEEK))
+				.as("witness positioning and its first record belong to the same producer phase")
+				.isCloseTo(witnessRows, org.assertj.core.data.Offset.offset(1e-9));
+	}
+
+	private MultiJoinPlan payloadWitnessPlan() {
+		set(LmdbNativeKernelLowering.ROW_EXISTS_PROPERTY, "true");
+		NativeBooleanFilter witness = new StatementPatternExistsFilter(row.source, Term.slot(1), Term.constant(3L),
+				Term.unbound(), Term.unbound(), ContextConstraint.UNRESTRICTED, false);
+		var indexed = orderedProfile();
+		var adjacency = new NativeLmdbQuerySource.IndexAccessProfile(indexed.entries(), indexed.sources(),
+				indexed.prefixes(), true, -1L, -1L, -1L);
+		// The pinned profile admits adjacency, while a probe-first physical chain pays one seek per root.
+		MultiJoinPlan input = plan(adjacency, true, new MaskedFilter(witness, 2L));
+		var lowered = admitted(input);
+		var physical = LmdbNativeKernelLowering.preferredRowHashPlan(input, row);
+		assertThat(LmdbNativeAccessFacts.forPattern(physical.probe, row.source)
+				.quote(physical.probe.physicalMask(0L))
+				.selectedSource())
+						.as("the quote must actually exercise adjacency cursor setup transfer")
+						.isEqualTo(LmdbNativeAccessFacts.Source.ADJACENCY);
+		int hash = indexOf(lowered.kernel.pipeline, LmdbNativeKernelIr.HashProbe.class);
+		int exists = indexOf(lowered.kernel.pipeline, LmdbNativeKernelIr.Exists.class);
+		assertThat(exists).as("actual lowering emits the payload-dependent witness after HashProbe")
+				.isGreaterThan(hash);
+		return input;
 	}
 
 	private LmdbNativeKernelLowering.Lowered admitted(MultiJoinPlan input) {
 		assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(input, row))
-				.as("repeated residual prefix scans make this actual hash candidate favorable").isNotNull();
+				.as("repeated residual prefix scans make this actual hash candidate favorable")
+				.isNotNull();
 		var lowered = LmdbNativeKernelLowering.lowerRows(input, row, null);
 		assertThat(lowered).isNotNull();
 		assertThat(lowered.kernel.pipeline).anyMatch(LmdbNativeKernelIr.HashBuild.class::isInstance);
@@ -175,12 +237,17 @@ class LmdbNativeFilteredKernelHashCostTest {
 	}
 
 	private static MultiJoinPlan plan(MaskedFilter... filters) {
-		var profile = orderedProfile();
+		return plan(orderedProfile(), false, filters);
+	}
+
+	private static MultiJoinPlan plan(NativeLmdbQuerySource.IndexAccessProfile profile, boolean probeFirst,
+			MaskedFilter... filters) {
 		PatternPlan build = new PatternPlan(Term.slot(0), Term.constant(1L), Term.slot(1), Term.unbound(),
 				ContextConstraint.UNRESTRICTED, false, null, "", null, 100D, profile);
 		PatternPlan probe = new PatternPlan(Term.slot(0), Term.constant(2L), Term.slot(2), Term.unbound(),
 				ContextConstraint.UNRESTRICTED, false, null, "", null, 10_000D, profile);
-		return new MultiJoinPlan(new SlotPlan[] { build, probe }, filters);
+		return new MultiJoinPlan(probeFirst ? new SlotPlan[] { probe, build } : new SlotPlan[] { build, probe },
+				filters);
 	}
 
 	private static NativeLmdbQuerySource.IndexAccessProfile orderedProfile() {
