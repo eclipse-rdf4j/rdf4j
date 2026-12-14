@@ -2138,7 +2138,7 @@ final class LmdbNativeParallelKernelAggregate {
 		ConcurrentLinkedQueue<RootTask> taskQueue = rootTasks ? new ConcurrentLinkedQueue<>() : null;
 		if (composedWork != null) {
 			for (int index = 0; index < composedWork.size(); index++) {
-				taskQueue.add(new RootTask(null, composedWork.get(index), index));
+				taskQueue.add(new RootTask(null, composedWork.get(index), composedWork.get(index).ordinal(index)));
 			}
 		} else if (taskQueue != null) {
 			for (int index = 0; index < scanPartitions.length; index++) {

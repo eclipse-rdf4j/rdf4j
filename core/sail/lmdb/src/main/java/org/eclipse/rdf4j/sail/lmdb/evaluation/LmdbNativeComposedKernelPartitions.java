@@ -109,6 +109,19 @@ final class LmdbNativeComposedKernelPartitions {
 			};
 		}
 
+		/**
+		 * Position of this morsel's first unit in the serial order. Subquery morsels are queued heaviest first, so the
+		 * queue index no longer orders them; their first subquery row does.
+		 */
+		long ordinal(int queueIndex) {
+			return subqueryRows != null ? subqueryRows.from() : queueIndex;
+		}
+
+		/** A single subquery row heavier than a worker's fair share: the only morsels worth splitting further. */
+		boolean heavySubqueryRow() {
+			return subqueryRows != null && subqueryRows.heavy();
+		}
+
 		int completedProducer() {
 			return kind == Kind.SUBQUERY ? index : -1;
 		}
@@ -187,6 +200,119 @@ final class LmdbNativeComposedKernelPartitions {
 
 	private static final int SUBQUERY_MORSELS_PER_WORKER = 16;
 
+	/**
+	 * One contiguous window {@code [from, to)} of subquery rows and the summed weight of those rows. {@code heavy}
+	 * marks a window that holds a single row heavier than a whole worker's fair share ({@code total / workers}).
+	 */
+	record SubqueryMorselGroup(int from, int to, long weight, boolean heavy) {
+	}
+
+	/**
+	 * Packs subquery rows into contiguous morsels of at most {@code total / (workers * perWorker)} weight, gives every
+	 * row heavier than that its own morsel, and orders the morsels heaviest first (longest-processing-time first).
+	 * Contiguity is kept because the partial-result ordinal of a subquery morsel is its first row, which preserves the
+	 * serial group order in the canonical reduction. Equal weights pack like equal windows.
+	 */
+	static List<SubqueryMorselGroup> planSubqueryMorsels(long[] weights, int workers, int perWorker) {
+		int count = weights.length;
+		long total = 0L;
+		for (long weight : weights) {
+			total = Math.addExact(total, weight);
+		}
+		long target = Math.max(1L, total / ((long) workers * perWorker));
+		var groups = new ArrayList<SubqueryMorselGroup>();
+		int from = 0;
+		long packed = 0L;
+		for (int i = 0; i < count; i++) {
+			long weight = weights[i];
+			if (weight > target) {
+				if (i > from) {
+					groups.add(new SubqueryMorselGroup(from, i, packed, false));
+				}
+				groups.add(new SubqueryMorselGroup(i, i + 1, weight, weight > total / workers));
+				from = i + 1;
+				packed = 0L;
+				continue;
+			}
+			if (i > from && packed + weight > target) {
+				groups.add(new SubqueryMorselGroup(from, i, packed, false));
+				from = i;
+				packed = 0L;
+			}
+			packed += weight;
+		}
+		if (count > from) {
+			groups.add(new SubqueryMorselGroup(from, count, packed, false));
+		}
+		groups.sort((left, right) -> Long.compare(right.weight(), left.weight()));
+		return groups;
+	}
+
+	/**
+	 * The size of the adjacency run that the kernel probes with each subquery row, or null when no single, constant
+	 * predicate probe keyed on a subquery column can be identified or any lookup is not covered. Weights only steer
+	 * morsel sizing, never results.
+	 */
+	private static long[] subqueryWeights(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
+			int subquerySite, int[] slots, long[] values, int width, int count) throws IOException {
+		PlanRows producer = null;
+		for (Node node : template.pipeline) {
+			if (node instanceof PlanRows rows && rows.plan == subquerySite) {
+				if (producer != null) {
+					return null;
+				}
+				producer = rows;
+			}
+		}
+		if (producer == null || producer.inputs.length != 0
+				|| producer.outCols.length != bindings.planRequests[subquerySite].outputSlots.length) {
+			return null;
+		}
+		int[] outputSlots = bindings.planRequests[subquerySite].outputSlots;
+		Probe match = null;
+		int matchValue = -1;
+		for (Node node : template.pipeline) {
+			if (!(node instanceof Probe probe) || probe.key.kind != Operand.COL) {
+				continue;
+			}
+			for (int j = 0; j < producer.outCols.length; j++) {
+				if (producer.outCols[j] != probe.key.index) {
+					continue;
+				}
+				int value = -1;
+				for (int i = 0; i < slots.length; i++) {
+					if (slots[i] == outputSlots[j]) {
+						value = i;
+					}
+				}
+				if (value < 0 || match != null) {
+					return null;
+				}
+				match = probe;
+				matchValue = value;
+			}
+		}
+		if (match == null || match.adjacency >= bindings.adjacencies.length) {
+			return null;
+		}
+		var request = bindings.adjacencies[match.adjacency];
+		long[] weights = new long[count];
+		try (var probe = row.source.newProbe(row.cursorCancellation());
+				NativeAdjacency view = probe.adjacency(request.predicate, request.bySubject)) {
+			if (view == null) {
+				return null;
+			}
+			for (int r = 0; r < count; r++) {
+				long run = view.find(values[r * width + matchValue]);
+				if (run == NativeAdjacency.NOT_COVERED) {
+					return null;
+				}
+				weights[r] = run < 0 ? 1L : Math.max(1L, view.size(run));
+			}
+		}
+		return weights;
+	}
+
 	static PreparedSubquery prepareSubquery(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
 			int subquerySite, int workers, Function<Kernel, JaninoKernel> kernelFactory,
 			LmdbNativeParallelPipelines.TaskReservation outerReservation) throws IOException {
@@ -236,10 +362,23 @@ final class LmdbNativeComposedKernelPartitions {
 			// the rows are the unit of work: one row per morsel up to SUBQUERY_MORSELS_PER_WORKER * workers rows, equal
 			// windows beyond that. Workers pull morsels from the shared queue, so the extra morsels only cost one
 			// kernel instance and plan rebinding each.
-			for (long[] range : LmdbNativeKernelPartitions.ranges(count, workers, SUBQUERY_MORSELS_PER_WORKER)) {
-				var rows = new SubqueryRows(slots, values, width, (int) range[0], (int) range[1],
-						subquery.producedMask());
-				work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));
+			// Weigh each row by the adjacency run its downstream probe will walk, so big rows get their own morsel
+			// and are queued first. Without a clear weight (or with equal ones) the equal windows are used.
+			long[] weights = count <= workers ? null
+					: subqueryWeights(template, bindings, row, subquerySite, slots, values, width, count);
+			if (weights != null && Arrays.stream(weights).distinct().count() > 1) {
+				for (var group : planSubqueryMorsels(weights, workers, SUBQUERY_MORSELS_PER_WORKER)) {
+					var rows = new SubqueryRows(slots, values, width, group.from(), group.to(),
+							subquery.producedMask(), group.heavy());
+					work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));
+				}
+			} else {
+				for (long[] range : LmdbNativeKernelPartitions.ranges(count, workers,
+						SUBQUERY_MORSELS_PER_WORKER)) {
+					var rows = new SubqueryRows(slots, values, width, (int) range[0], (int) range[1],
+							subquery.producedMask(), false);
+					work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));
+				}
 			}
 			var prepared = new PreparedSubquery(work, memory);
 			retained = true;
@@ -251,7 +390,8 @@ final class LmdbNativeComposedKernelPartitions {
 		}
 	}
 
-	private record SubqueryRows(int[] slots, long[] values, int width, int from, int to, long producedMask)
+	private record SubqueryRows(int[] slots, long[] values, int width, int from, int to, long producedMask,
+			boolean heavy)
 			implements SlotPlan {
 		@Override
 		public RowCursor open(RowState row) {

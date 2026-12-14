@@ -52,7 +52,8 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 	private static final String WORK_METRIC = "nativeIrParallelPhysicalWorkPerWorkerActual";
 	private static final int WORKERS = 8;
 	private static final int LIMIT = 60;
-	private static final int TYPES = 65;
+	/** More matching types than the largest slice, so LIMIT really cuts the subquery. */
+	private static final int TYPES = 260;
 	private static final int[] BIG_TYPES = { 20, 21, 22 };
 	private static final int BIG_ROWS = 100_000;
 	private static final int SMALL_ROWS = 100;
@@ -62,13 +63,20 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 			"rdf4j.lmdb.parallel.maxTasks" };
 
 	private static String query(String aggregates) {
+		return query(aggregates, LIMIT);
+	}
+
+	private static String query(String aggregates, int limit) {
 		return "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> SELECT ?t ?label " + aggregates + " WHERE { "
 				+ "{ SELECT DISTINCT ?t WHERE { ?s0 a ?t . FILTER(STRSTARTS(STR(?t), \"" + ONT + "\")) } LIMIT "
-				+ LIMIT + " } ?s a ?t . OPTIONAL { ?t rdfs:label ?label } } GROUP BY ?t ?label";
+				+ limit + " } ?s a ?t . OPTIONAL { ?t rdfs:label ?label } } GROUP BY ?t ?label";
 	}
 
 	private static final String SAMPLE_QUERY = query("(SAMPLE(?s) AS ?ex)");
 	private static final String COUNT_QUERY = query("(COUNT(?s) AS ?n)");
+	/** More subquery rows than 16 * 4 workers, so a row-granular split is no longer possible. */
+	private static final int WIDE_LIMIT = 200;
+	private static final int WIDE_WORKERS = 4;
 
 	@TempDir
 	File dataDir;
@@ -159,15 +167,33 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 
 	@Test
 	public void sampleAggregateSpreadsAdjacentBigSubqueryRowsOverWorkers() {
-		assertBalanced(SAMPLE_QUERY);
+		assertBalanced(SAMPLE_QUERY, LIMIT);
 	}
 
 	@Test
 	public void countAggregateSpreadsAdjacentBigSubqueryRowsOverWorkers() {
-		assertBalanced(COUNT_QUERY);
+		assertBalanced(COUNT_QUERY, LIMIT);
 	}
 
-	private void assertBalanced(String query) {
+	@Test
+	public void wideSliceSpreadsAdjacentBigSubqueryRowsOverWorkers() {
+		System.setProperty("rdf4j.lmdb.parallel.threads", Integer.toString(WIDE_WORKERS));
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", Integer.toString(WIDE_WORKERS));
+		String count = query("(COUNT(?s) AS ?n)", WIDE_LIMIT);
+		String sample = query("(SAMPLE(?s) AS ?ex)", WIDE_LIMIT);
+		List<String> generic = counts(evaluateGeneric(count));
+		assertThat(generic).hasSize(WIDE_LIMIT);
+		for (String strategy : new String[] { "irAggregateInterpreted", "nestedLoop",
+				"irAggregateParallelInterpreted" }) {
+			assertThat(counts(evaluate(count, strategy))).as(strategy).containsExactlyInAnyOrderElementsOf(generic);
+		}
+		assertThat(groupKeys(evaluate(sample, "irAggregateParallelInterpreted")))
+				.containsExactlyInAnyOrderElementsOf(groupKeys(evaluateGeneric(sample)));
+		assertBalanced(count, WIDE_LIMIT);
+		assertBalanced(sample, WIDE_LIMIT);
+	}
+
+	private void assertBalanced(String query, int limit) {
 		String work;
 		try (SailRepositoryConnection c = repository.getConnection()) {
 			SailTupleQuery q = (SailTupleQuery) c.prepareTupleQuery(query);
@@ -188,7 +214,7 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 			total += rows;
 			max = Math.max(max, rows);
 		}
-		long expected = (long) BIG_TYPES.length * BIG_ROWS + (long) (LIMIT - BIG_TYPES.length) * SMALL_ROWS;
+		long expected = (long) BIG_TYPES.length * BIG_ROWS + (long) (limit - BIG_TYPES.length) * SMALL_ROWS;
 		assertThat(total).as("joined rows fed to the aggregate, per worker: %s", work).isEqualTo(expected);
 		double ratio = (double) max / total;
 		assertThat(ratio).as("max per-worker joined rows / total = %d/%d = %.3f (%s=%s)", max, total, ratio,
