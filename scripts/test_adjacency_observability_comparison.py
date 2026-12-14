@@ -8,12 +8,71 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
+
+
+class JavaLaunchSettingsTest(unittest.TestCase):
+    def setUp(self):
+        self.driver = runpy.run_path(str(Path(__file__).with_name("run-adjacency-observability-comparison.py")))
+        java = Path(os.environ["JAVA_HOME"]) / "bin/java" if "JAVA_HOME" in os.environ else Path(shutil.which("java"))
+        self.settings = dict(java=str(java), xms="32m", xmx="128m", processors=2)
+
+    def probe(self):
+        return self.driver["java_launch_settings"](self.settings, Path.cwd(), self.driver["java_environment"]())
+
+    def test_successful_probe_ignores_launcher_stdout(self):
+        real_run = subprocess.run
+        launcher = """
+import subprocess
+import sys
+
+print("[warning][perf,memops] Cannot use file /tmp/hsperfdata/123 because it is locked by another process", flush=True)
+result = subprocess.run(sys.argv[1:])
+print("Unrelated launcher output", flush=True)
+sys.exit(result.returncode)
+"""
+
+        def noisy_run(command, **kwargs):
+            return real_run([sys.executable, "-c", launcher, *command], **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=noisy_run):
+            actual = self.probe()
+        self.assertEqual(actual["effectiveJvm"]["availableProcessors"], 2)
+        self.assertGreater(actual["effectiveJvm"]["maxHeapBytes"], 0)
+        self.assertTrue(actual["effectiveJvm"]["javaVersion"])
+        self.assertTrue(Path(actual["javaHome"]).is_dir())
+
+    def test_successful_probe_requires_a_result_file(self):
+        with patch.object(subprocess, "run"):
+            with self.assertRaisesRegex(RuntimeError, "did not write its result"):
+                self.probe()
+
+    def test_successful_probe_requires_well_formed_settings(self):
+        def write_result(command, **kwargs):
+            Path(command[-1]).write_bytes(result)
+
+        for result in (b"27.0.1\n134217728\n2", b"27.0.1\n134217728\n2\n/jdk\nunexpected",
+                       b"\n134217728\n2\n/jdk", b"27.0.1\n0\n2\n/jdk", b"27.0.1\nheap\n2\n/jdk",
+                       b"27.0.1\n134217728\n0\n/jdk", b"27.0.1\n134217728\n2\nrelative",
+                       b"\xff\n134217728\n2\n/jdk"):
+            with self.subTest(result=result), patch.object(subprocess, "run", side_effect=write_result):
+                with self.assertRaisesRegex(RuntimeError, "wrote malformed settings"):
+                    self.probe()
+
+    def test_successful_probe_requires_the_requested_processor_count(self):
+        def write_result(command, **kwargs):
+            Path(command[-1]).write_text(f"27.0.1\n134217728\n1\n{Path.cwd()}", encoding="utf-8")
+
+        with patch.object(subprocess, "run", side_effect=write_result):
+            with self.assertRaisesRegex(RuntimeError, "did not apply the requested processor count"):
+                self.probe()
 
 
 class ComparisonResumeTest(unittest.TestCase):

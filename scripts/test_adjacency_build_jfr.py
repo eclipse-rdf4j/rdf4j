@@ -329,9 +329,15 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
     def rows(self, table, build):
         return [row for row in self.tables[table] if row["buildId"] == str(build)]
 
+    def plane_samples_by_sequence(self, build):
+        return sorted(self.rows("plane-samples", build), key=lambda row: int(row["sampleSequence"]))
+
+    def sample_at_sequence(self, table, build, sequence):
+        return next(row for row in self.rows(table, build) if row["sampleSequence"] == str(sequence))
+
     def test_short_planes_use_preserved_observation_intervals(self):
         for build, expected in [(10, 10), (11, 20)]:
-            rows = self.rows("plane-samples", build)
+            rows = self.plane_samples_by_sequence(build)
             self.assertEqual([row["countState"] for row in rows], ["BASELINE", "VALID"])
             self.assertEqual(rows[1]["scannedStatementsDelta"], str(expected))
             self.assertEqual(float(rows[1]["scanStatementsPerSecond"]), expected)
@@ -342,14 +348,14 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
         self.assertEqual(self.rows("build-samples", 10)[0]["countState"], "NON_INTERVAL")
 
     def test_first_observation_at_plane_end_has_no_rate_or_ordering_error(self):
-        rows = self.rows("plane-samples", 23)
+        rows = self.plane_samples_by_sequence(23)
         self.assertEqual([row["countState"] for row in rows], ["BASELINE", "NON_INTERVAL"])
         self.assertEqual(rows[1]["scannedStatements"], "128")
         self.assertEqual(rows[1]["countWindowNanos"], "")
         self.assertEqual(rows[1]["scanStatementsPerSecond"], "")
 
     def test_pressure_remains_shared_and_uses_its_own_window(self):
-        ends = [self.rows("timeline", build)[1] for build in (10, 11)]
+        ends = [self.sample_at_sequence("timeline", build, 2) for build in (10, 11)]
         self.assertEqual(ends[0]["processPressureRow"], ends[1]["processPressureRow"])
         self.assertEqual(ends[0]["cgroupPressureRow"], ends[1]["cgroupPressureRow"])
         self.assertEqual(ends[0]["processReferenceState"], "FOUND")
@@ -375,20 +381,20 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
         self.assertEqual(conflict["cgroupLocalMemoryHighBytes"], "")
 
     def test_gaps_reset_epochs_and_out_of_order_observations_do_not_invent_rates(self):
-        rows = self.rows("plane-samples", 12)
+        rows = self.plane_samples_by_sequence(12)
         self.assertEqual([row["countState"] for row in rows],
                          ["BASELINE", "UNAVAILABLE", "BASELINE", "COUNTER_RESET", "VALID", "STALE_COUNTS", "OUT_OF_ORDER"])
         self.assertEqual(rows[1]["scannedStatements"], "")
         self.assertEqual(rows[4]["scannedStatementsDelta"], "30")
         self.assertEqual(rows[5]["scanStatementsPerSecond"], "")
         self.assertEqual(rows[6]["scanStatementsPerSecond"], "")
-        epochs = self.rows("plane-samples", 13)
+        epochs = self.plane_samples_by_sequence(13)
         self.assertEqual(epochs[1]["countState"], "BASELINE")
         self.assertEqual(epochs[2]["countWindowNanos"], "2000000000")
         self.assertEqual(epochs[2]["countWindowSpansMissingInterval"], "true")
         self.assertEqual(float(epochs[2]["scanStatementsPerSecond"]), 5.0)
         self.assertEqual(epochs[2]["scanBuildWorkerNanos"], "")
-        unknown = self.rows("plane-samples", 16)[1]
+        unknown = self.sample_at_sequence("plane-samples", 16, 2)
         self.assertEqual(unknown["countState"], "FRESHNESS_UNKNOWN")
         self.assertEqual(unknown["scanStatementsPerSecond"], "")
         self.assertEqual(self.coverage["unknownCountFreshnessWindows"], 2)
@@ -406,16 +412,18 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
 
     def test_count_windows_ignore_delayed_commit_and_thread_buffer_order(self):
         for build in (17, 18):
-            rows = sorted(self.rows("plane-samples", build), key=lambda row: int(row["sampleSequence"]))
+            rows = self.plane_samples_by_sequence(build)
             self.assertEqual([row["countState"] for row in rows], ["BASELINE", "VALID", "VALID"])
             self.assertEqual([row["scannedStatementsDelta"] for row in rows], ["", "10", "20"])
             self.assertEqual([row["countWindowNanos"] for row in rows], ["", "1000000000", "1000000000"])
-        for build in (24, 25, 26):
-            self.assertEqual(self.rows("plane-samples", build)[1]["countState"], "OUT_OF_ORDER")
+        # Build 24 repeats sequence 1, so the decoder uses file order to break the tie.
+        self.assertEqual(self.rows("plane-samples", 24)[1]["countState"], "OUT_OF_ORDER")
+        for build in (25, 26):
+            self.assertEqual(self.sample_at_sequence("plane-samples", build, 2)["countState"], "OUT_OF_ORDER")
         self.assertEqual(self.coverage["outOfOrderCountObservations"], 4)
 
     def assert_fresh_count_recovery(self, build):
-        rows = sorted(self.rows("plane-samples", build), key=lambda row: int(row["sampleSequence"]))
+        rows = self.plane_samples_by_sequence(build)
         recovered, following = rows[-2:]
         self.assertEqual(recovered["scannedStatements"], "300")
         self.assertEqual(recovered["countsObservationAgeNanos"], "0")
@@ -429,11 +437,11 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
         self.assertEqual(float(following["scanStatementsPerSecond"]), 100.0)
 
     def test_stale_counts_require_a_fresh_baseline_before_rate_recovery(self):
-        self.assertEqual(self.rows("plane-samples", 19)[1]["countState"], "STALE_COUNTS")
+        self.assertEqual(self.sample_at_sequence("plane-samples", 19, 2)["countState"], "STALE_COUNTS")
         self.assert_fresh_count_recovery(19)
 
     def test_unknown_age_counts_require_a_fresh_baseline_before_rate_recovery(self):
-        self.assertEqual(self.rows("plane-samples", 20)[1]["countState"], "FRESHNESS_UNKNOWN")
+        self.assertEqual(self.sample_at_sequence("plane-samples", 20, 2)["countState"], "FRESHNESS_UNKNOWN")
         self.assert_fresh_count_recovery(20)
 
     def test_stale_first_retained_observation_cannot_supply_a_rate_baseline(self):
@@ -445,14 +453,14 @@ class AdjacencyBuildJfrTest(unittest.TestCase):
     def test_missing_sample_does_not_extend_count_freshness(self):
         for build in (27, 28):
             with self.subTest(build=build):
-                retained = self.rows("plane-samples", build)[1]
+                retained = self.sample_at_sequence("plane-samples", build, 3)
                 self.assertEqual(retained["countState"], "STALE_COUNTS")
                 self.assertEqual(retained["countWindowSpansMissingInterval"], "true")
                 self.assertEqual(retained["countWindowNanos"], "2000000000")
                 self.assertEqual(retained["scannedStatementsDelta"], "100")
                 self.assertEqual(retained["scanStatementsPerSecond"], "")
                 self.assert_fresh_count_recovery(build)
-        fresh = self.rows("plane-samples", 29)[1]
+        fresh = self.sample_at_sequence("plane-samples", 29, 3)
         self.assertEqual(fresh["countState"], "VALID")
         self.assertEqual(fresh["countWindowSpansMissingInterval"], "true")
         self.assertEqual(float(fresh["scanStatementsPerSecond"]), 50.0)

@@ -123,22 +123,39 @@ def java_launch_settings(settings, working_directory, environment):
     # Use the same flags as the measured child so heap alignment and VM defaults are measured directly.
     with tempfile.TemporaryDirectory(prefix="rdf4j-observability-jvm-") as temporary:
         source = Path(temporary) / "AdjacencyBenchmarkJvmSettings.java"
-        source.write_text("""class AdjacencyBenchmarkJvmSettings {
-    public static void main(String[] args) {
-        System.out.println(System.getProperty("java.runtime.version"));
-        System.out.println(Runtime.getRuntime().maxMemory());
-        System.out.println(Runtime.getRuntime().availableProcessors());
-        System.out.println(System.getProperty("java.home"));
+        result = Path(temporary) / "settings.txt"
+        source.write_text(r"""import java.nio.file.Files;
+import java.nio.file.Path;
+
+class AdjacencyBenchmarkJvmSettings {
+    public static void main(String[] args) throws java.io.IOException {
+        var runtime = Runtime.getRuntime();
+        Files.writeString(Path.of(args[0]), String.join("\n",
+                System.getProperty("java.runtime.version"),
+                Long.toString(runtime.maxMemory()),
+                Integer.toString(runtime.availableProcessors()),
+                System.getProperty("java.home")));
     }
 }
 """, encoding="utf-8")
-        probe = subprocess.run([*java_command(settings), str(source)], cwd=working_directory, env=environment,
-                               check=True, timeout=30, stdout=subprocess.PIPE, text=True)
-    version, heap, processors, home = probe.stdout.splitlines()
-    if int(processors) != settings["processors"]:
+        subprocess.run([*java_command(settings), str(source), str(result)], cwd=working_directory, env=environment,
+                       check=True, timeout=30, stdout=subprocess.DEVNULL)
+        try:
+            version, heap, processors, home = result.read_text(encoding="utf-8").split("\n")
+        except FileNotFoundError as error:
+            raise RuntimeError("Java settings probe did not write its result") from error
+        except ValueError as error:
+            raise RuntimeError("Java settings probe wrote malformed settings") from error
+    if (not version.strip() or not home.strip() or not Path(home).is_absolute()
+            or not all(value.isascii() and value.isdecimal() for value in (heap, processors))):
+        raise RuntimeError("Java settings probe wrote malformed settings")
+    heap, processors = int(heap), int(processors)
+    if heap <= 0 or processors <= 0:
+        raise RuntimeError("Java settings probe wrote malformed settings")
+    if processors != settings["processors"]:
         raise RuntimeError("Java runtime did not apply the requested processor count")
     return {"javaLauncherSha256": digest(Path(settings["java"])), "javaHome": str(Path(home).resolve()),
-            "effectiveJvm": {"javaVersion": version, "maxHeapBytes": int(heap), "availableProcessors": int(processors)}}
+            "effectiveJvm": {"javaVersion": version, "maxHeapBytes": heap, "availableProcessors": processors}}
 
 
 def evidence(result_path, plan_hash):
