@@ -1837,12 +1837,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				? LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT
 				: LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K;
 		boolean factorizedEnabled = orderedFactorizedEnabled();
-		LmdbNativeCostQuote orderedFactorized = factorizedEnabled ? orderedFactorizedQuote(row, emitCap, rows, quote)
-				: null;
+		boolean factorizedCorrelated = (arg.producedMask() & row.boundMask()) != 0L;
+		LmdbNativeCostQuote orderedFactorized = factorizedEnabled && !factorizedCorrelated
+				? orderedFactorizedQuote(row, emitCap, rows, quote) : null;
 		LmdbNativeCostQuote factorizedQuote = orderedFactorized == null ? null
 				: orderedFactorized.withInputSpread(quote.inputSpread());
 		strategies.add(LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ORDER, factorizedTag,
 				context -> !factorizedEnabled ? LmdbNativeAdmission.declined("disabled")
+						: factorizedCorrelated ? LmdbNativeAdmission.declined("correlated-entry")
 						: factorizedQuote == null ? LmdbNativeAdmission.declined("not-multi-join")
 						: LmdbNativeAdmission.of(LmdbNativeCandidate.of(factorizedTag, factorizedQuote,
 								() -> tryEvaluateOrderedFactorized(base, values, comparator, emitCap)))));

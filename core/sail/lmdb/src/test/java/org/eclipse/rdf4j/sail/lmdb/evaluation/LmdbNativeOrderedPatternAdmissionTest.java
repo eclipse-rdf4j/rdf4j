@@ -270,6 +270,32 @@ class LmdbNativeOrderedPatternAdmissionTest {
 		assertThat(refused.declineReason()).isEqualTo("disabled");
 	}
 
+	@Test
+	void correlatedOrderedFactorizationNeverEntersTheRankAndRetryLoop() throws Exception {
+		String query = "SELECT ?s ?age ?tag WHERE { ?s <" + AGE + "> ?age . ?s <" + TAG
+				+ "> ?tag } ORDER BY ?missing";
+		List<CapturedDecision> preview = new ArrayList<>();
+		List<CapturedDecision> execution = new ArrayList<>();
+		try (var connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			prepared.setBinding("s", connection.getValueFactory().createIRI(NS + 1));
+			prepared.setMaxExecutionTime(10);
+			try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(preview)) {
+				prepared.explain(Explanation.Level.Optimized);
+			}
+			try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(execution);
+					var result = prepared.evaluate()) {
+				assertThat(canonical(QueryResults.asList(result), true))
+						.containsExactly(NS + 1 + "|1|" + NS + "tag-1");
+			}
+		}
+		Captured refused = candidate(onlyOrder(preview), LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT);
+		assertThat(refused.admitted()).as("the opener always declines a factorization with correlated produced slots")
+				.isFalse();
+		assertThat(refused.declineReason()).isEqualTo("correlated-entry");
+		assertThat(execution.stream().filter(group -> group.point().equals("ORDER"))).hasSize(1);
+	}
+
 	private Measured measureSinglePattern(boolean limited) throws Exception {
 		String query = "SELECT ?s ?age WHERE { ?s <" + AGE + "> ?age } ORDER BY DESC(?age)"
 				+ (limited ? " LIMIT 5" : "");
