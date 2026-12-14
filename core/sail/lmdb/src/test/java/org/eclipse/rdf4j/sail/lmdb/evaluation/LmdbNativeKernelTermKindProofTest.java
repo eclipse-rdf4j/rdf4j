@@ -230,7 +230,8 @@ class LmdbNativeKernelTermKindProofTest {
 			kernel.bind(new KernelContext(new NativeAdjacency[0], new long[] { IRI_BITS }, new long[0], new long[0][],
 					mock(KernelHooks.class, CALLS_REAL_METHODS), null, new KernelPlan[0], 16,
 					new NodePredicates[] { predicates }, null, new WildcardAdjacency[] { plane })
-					.withMemoryLedger(ledger).withCancellation(cancellation));
+							.withMemoryLedger(ledger)
+							.withCancellation(cancellation));
 			try (var blocker = ledger.reserve(ledger.regularRemainingBytes() - 1L, null)) {
 				assertNotNull(blocker);
 				assertThrows(KernelCancelledException.class, () -> kernel.fill(new long[ir.stride()], 1));

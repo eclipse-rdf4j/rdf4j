@@ -736,7 +736,8 @@ final class LmdbNativeProducerSchedule {
 		// The ordinary pipeline already identifies every instruction. Record only their schedule here, so diagnostic
 		// readers see each producer/BIND once while the compiler key still distinguishes every placement decision.
 		key.append("schedule(")
-				.append(pipelineOrdinal).append(':')
+				.append(pipelineOrdinal)
+				.append(':')
 				.append(firstIndex)
 				.append("->")
 				.append(nextIndex)

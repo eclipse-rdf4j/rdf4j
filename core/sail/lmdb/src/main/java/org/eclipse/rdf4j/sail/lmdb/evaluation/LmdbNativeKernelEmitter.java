@@ -913,7 +913,8 @@ final class LmdbNativeKernelEmitter {
 			return methodName;
 		}
 
-		private String emitFlatRootExistsMethod(FlatRootExists shape, String methodName, boolean decoded, int keyCursorId,
+		private String emitFlatRootExistsMethod(FlatRootExists shape, String methodName, boolean decoded,
+				int keyCursorId,
 				int[] probeCursorIds) {
 			String cursor = "ak" + keyCursorId;
 			StringBuilder body = new StringBuilder(2048);
@@ -940,7 +941,8 @@ final class LmdbNativeKernelEmitter {
 					.append("                if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 			BitSet bound = new BitSet();
 			bound.set(shape.root.keyCol);
-			emitFlatExistsNodesDirect(body, shape.exists.pipeline, 0, "                ", decoded, bound, probeCursorIds);
+			emitFlatExistsNodesDirect(body, shape.exists.pipeline, 0, "                ", decoded, bound,
+					probeCursorIds);
 			body.append("            }\n")
 					.append("            ")
 					.append(cursor)
@@ -3737,7 +3739,8 @@ final class LmdbNativeKernelEmitter {
 					} else {
 						scheduledNext = terminalStatement;
 					}
-					int boundCursorId = schedule.producer instanceof Probe ? registerBoundRunCursor(schedule.producer) : -1;
+					int boundCursorId = schedule.producer instanceof Probe ? registerBoundRunCursor(schedule.producer)
+							: -1;
 					ProjectionSite site = new ProjectionSite(projectionSites.size(), schedule, boundCursorId);
 					projectionSites.add(site);
 					// The fallback sees only the producer and its absorbed scalar suffix. Both paths must retain
@@ -4186,7 +4189,10 @@ final class LmdbNativeKernelEmitter {
 				// An inconclusive proof leaves the later filters for row evaluation. Never reuse their previous page.
 				for (int i = 1; i < schedule.earlyPageProofs.size(); i++) {
 					int proof = projectionProofIndex(schedule, schedule.earlyPageProofs.get(i));
-					source.append("                    ppFact").append(id).append('_').append(proof)
+					source.append("                    ppFact")
+							.append(id)
+							.append('_')
+							.append(proof)
 							.append(" = KernelTermKindProof.ALL_OUTCOMES;\n");
 				}
 				source.append("                    ppPage")
@@ -4196,14 +4202,18 @@ final class LmdbNativeKernelEmitter {
 				for (FilterValue filter : schedule.earlyPageProofs) {
 					int proof = projectionProofIndex(schedule, filter);
 					String fact = "ppFact" + id + "_" + proof;
-					source.append("                        ").append(fact).append(" = ppProof")
+					source.append("                        ")
+							.append(fact)
+							.append(" = ppProof")
 							.append(proof)
 							.append(".evaluate(ppReader")
 							.append(proof)
 							.append(");\n")
-							.append("                        if ((").append(fact)
+							.append("                        if ((")
+							.append(fact)
 							.append(" & KernelTermKindProof.TRUE_BIT) == 0) return false;\n")
-							.append("                        if (").append(fact)
+							.append("                        if (")
+							.append(fact)
 							.append(" != KernelTermKindProof.TRUE_BIT) return true;\n");
 				}
 				source.append("                        return true;\n")

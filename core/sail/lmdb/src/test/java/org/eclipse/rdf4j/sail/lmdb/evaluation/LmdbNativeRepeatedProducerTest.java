@@ -104,7 +104,8 @@ class LmdbNativeRepeatedProducerTest {
 		var filter = new FilterCompareId(true, Operand.col(1), Operand.constant(0));
 		var witness = new Exists(false, List.of(new BindAlias(Operand.col(1), 0), second, filter));
 		var kernel = new Kernel(3,
-				List.of(new BindAlias(Operand.constant(0), 0), first, filter, new BindAlias(Operand.col(1), 2), witness),
+				List.of(new BindAlias(Operand.constant(0), 0), first, filter, new BindAlias(Operand.col(1), 2),
+						witness),
 				new Emit(new int[] { 2 }, false, OutputMods.none()));
 		assertNotNull(kernel.producerSchedules.get(kernel.pipeline, first));
 		assertNotNull(kernel.producerSchedules.get(witness.pipeline, second));
