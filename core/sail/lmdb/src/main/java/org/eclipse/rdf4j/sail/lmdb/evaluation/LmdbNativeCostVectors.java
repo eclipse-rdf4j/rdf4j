@@ -545,6 +545,10 @@ final class LmdbNativeCostVectors {
 			return plan(memo.original, row, boundMask, rowFeature);
 		}
 		LmdbNativeWork work = plan.estimateWork(row, boundMask);
+		if (!work.known() && plan instanceof PathPlan path) {
+			return LmdbNativePathCosts.optimizedBody(path, row, boundMask)
+					.plus(perInputRow(rowFeature, 1D, path, row, boundMask));
+		}
 		return work.known() ? LmdbNativeCostQuote.ofWork(work, Double.NaN).total()
 				: unpriced(plan, row, boundMask, rowFeature);
 	}

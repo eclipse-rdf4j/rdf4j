@@ -208,7 +208,7 @@ final class PathPlan implements SlotPlan {
 		return Math.min(reachableUpperBound, closure);
 	}
 
-	private OptionalDouble meanFanOut(NativeLmdbQuerySource source, boolean backward) {
+	OptionalDouble meanFanOut(NativeLmdbQuerySource source, boolean backward) {
 		if (source == null) {
 			return OptionalDouble.empty();
 		}

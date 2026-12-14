@@ -14,6 +14,11 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
+
+import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePlanExecutionProfile.Mode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWork.RowBounds;
@@ -22,6 +27,149 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWork.RowBounds;
 final class LmdbNativePathCosts {
 
 	private LmdbNativePathCosts() {
+	}
+
+	/** The optimized BFS scans adjacency runs or index ranges for every frontier node, including existence tests. */
+	static LmdbNativeCostVector optimizedBody(PathPlan path, RowState row, long mask) {
+		if (path.contexts.isEmpty()) {
+			return LmdbNativeCostVector.zero();
+		}
+		boolean subjectBound = endpointBound(path.subjSlot, path.subjConst, mask);
+		boolean objectBound = endpointBound(path.objSlot, path.objConst, mask);
+		if (subjectBound && objectBound && path.zeroLength) {
+			long subject = endpointValue(path.subjSlot, path.subjConst, row, mask);
+			if (subject != UNKNOWN && subject == endpointValue(path.objSlot, path.objConst, row, mask)) {
+				return LmdbNativeCostVector.zero();
+			}
+		}
+		boolean backward = !subjectBound && objectBound;
+		NativeLmdbQuerySource source = row == null ? null : row.source;
+		OptionalDouble fanOut = path.meanFanOut(source, backward);
+		double reachable = 0D;
+		double frontier = 1D;
+		double sorting = 0D;
+		if (fanOut.isPresent()) {
+			for (int level = 0; level < PathPlan.ESTIMATE_DEPTH_CAP; level++) {
+				frontier = multiply(frontier, fanOut.getAsDouble());
+				double width = Double.isFinite(path.staticEstimate) ? Math.min(frontier, path.staticEstimate)
+						: frontier;
+				reachable = add(reachable, width);
+				if (width > 1D) {
+					sorting = add(sorting, multiply(width, Math.log(width) / Math.log(2D)));
+				}
+			}
+		} else {
+			// Match the existing single-source closure prior when no per-predicate degree is available.
+			reachable = 64D;
+		}
+		if (Double.isFinite(path.staticEstimate)) {
+			reachable = Math.min(reachable, Math.max(0D, path.staticEstimate));
+		}
+		boolean bothFree = !subjectBound && !objectBound;
+		double starts = 1D;
+		if (bothFree) {
+			double total = Double.isFinite(path.staticEstimate) ? Math.max(0D, path.staticEstimate)
+					: statementEstimate(row, path.contexts.ids);
+			starts = Double.isFinite(total) ? total / Math.max(1D, fanOut.orElse(16D)) : 1D;
+		}
+		double expansions = multiply(starts, add(1D, reachable));
+		double levels = multiply(starts, PathPlan.ESTIMATE_DEPTH_CAP);
+		LmdbNativeCostVector body = LmdbNativeCostVector.zero();
+		LmdbNativeCostVector rawSeeds = LmdbNativeCostVector.zero();
+		double seedKeys = 0D;
+		boolean cachedSeeds = PathPlan.adjacencySeedsEnabled();
+		for (PathStep step : path.steps) {
+			PathAccess access = pathAccess(path, step, row, backward, true);
+			LmdbNativeCostVector expansion = access.raw;
+			if (access.cachedKeys >= 0L) {
+				LmdbNativeCostVector cached = uncertain(Feature.HASH_PROBE, 1D)
+						.plus(uncertain(Feature.SCANNED_ROW, access.rows))
+						.plus(uncertain(Feature.DECODED_ROW, access.rows));
+				expansion = fallback(cached, expansion);
+			}
+			body = body.plus(LmdbNativeCostVectors.repeated(expansion, expansions, RowBounds.UNKNOWN))
+					.plus(uncertain(Feature.MEMBERSHIP_TEST, multiply(2D, multiply(expansions, access.rows))));
+			if (access.cachedKeys < 0L && access.ordered) {
+				// An ordered frontier cursor opens once per breadth level and keeps one lookahead record.
+				body = body.plus(scan(levels, levels));
+			}
+			if (bothFree) {
+				PathAccess seeds = pathAccess(path, step, row, false, false);
+				rawSeeds = rawSeeds.plus(seeds.raw)
+						.plus(uncertain(Feature.MEMBERSHIP_TEST, seeds.rows));
+				cachedSeeds &= seeds.cachedKeys >= 0L;
+				seedKeys = add(seedKeys, Math.max(0L, seeds.cachedKeys));
+			}
+		}
+		body = body.plus(uncertain(Feature.SORT_N_LOG2_N, multiply(starts, sorting)));
+		if (bothFree) {
+			body = body.plus(cachedSeeds
+					? fallback(uncertain(Feature.SCANNED_ROW, seedKeys)
+							.plus(uncertain(Feature.MEMBERSHIP_TEST, seedKeys)), rawSeeds)
+					: rawSeeds);
+			if (path.zeroLength) {
+				double statements = statementEstimate(row, path.contexts.ids);
+				double identities = Double.isFinite(statements) ? statements : 0D;
+				body = body.plus(scan(identities, scopes(path.contexts.ids)))
+						.plus(uncertain(Feature.MEMBERSHIP_TEST, multiply(2D, identities)));
+			}
+		}
+		return body;
+	}
+
+	static double expectedOptimizedWork(PathPlan path, RowState row, long mask) {
+		return expectedWork(optimizedBody(path, row, mask));
+	}
+
+	private record PathAccess(LmdbNativeCostVector raw, double rows, long cachedKeys, boolean ordered) {
+	}
+
+	private static PathAccess pathAccess(PathPlan path, PathStep step, RowState row, boolean backward,
+			boolean nearBound) {
+		NativeLmdbQuerySource source = row == null ? null : row.source;
+		NativeLmdbQuerySource.IndexAccessProfile profile = source == null ? null : source.indexAccessProfile();
+		boolean bySubject = step.nearPos(backward) == TripleIndex.SUBJ_IDX;
+		double rows = nearBound ? 64D : Math.max(0D, step.staticEstimate);
+		OptionalDouble degree = source == null ? OptionalDouble.empty() : source.meanFanOut(step.predicate, bySubject);
+		if (nearBound && degree.isPresent() && Double.isFinite(degree.getAsDouble()) && degree.getAsDouble() >= 0D) {
+			rows = degree.getAsDouble();
+		}
+		if (!Double.isFinite(rows)) {
+			rows = 0D;
+		}
+		int scopes = path.contexts.isFixed() && !path.ctx.isConstant() ? path.contexts.ids.length : 1;
+		if (profile == null) {
+			return new PathAccess(scan(rows, scopes).plus(uncertain(Feature.DECODED_ROW, rows)), rows, -1L, false);
+		}
+		int physical = LmdbNativeAccessFacts.PREDICATE | (nearBound
+				? bySubject ? LmdbNativeAccessFacts.SUBJECT : LmdbNativeAccessFacts.OBJECT
+				: 0);
+		if (path.ctx.isConstant()) {
+			physical |= LmdbNativeAccessFacts.CONTEXT;
+		}
+		StatementOrder order = nearBound ? bySubject ? StatementOrder.S : StatementOrder.O : null;
+		boolean ordered = order != null && profile.prefixMask(order, physical) >= 0;
+		PatternPlan shape = new PatternPlan(Term.slot(0), Term.constant(step.predicate), Term.slot(1),
+				path.ctx.isConstant() ? path.ctx : Term.unbound(), path.contexts, path.namedContextScope,
+				ordered ? order : null, "", null, step.staticEstimate, profile);
+		LmdbNativeAccessFacts.Quote quote = LmdbNativeAccessFacts.forPattern(shape, source).quote(physical);
+		// A direct cached frontier view avoids record cursors. Declined view binding retains the raw fallback.
+		OptionalLong keys = profile.adjacencyPossible()
+				? source.adjacencyKeyDomainCardinality(step.predicate, bySubject)
+				: OptionalLong.empty();
+		long cachedKeys = keys.isPresent() && keys.getAsLong() >= 0L ? keys.getAsLong() : -1L;
+		return new PathAccess(quote.withoutAdjacency().vector(profile.sources(), scopes), quote.outputRows(),
+				cachedKeys,
+				ordered);
+	}
+
+	private static LmdbNativeCostVector fallback(LmdbNativeCostVector expected, LmdbNativeCostVector alternate) {
+		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			result.add(feature, Math.min(expected.low(feature), alternate.low(feature)), expected.expected(feature),
+					Math.max(expected.high(feature), alternate.high(feature)));
+		}
+		return result.build();
 	}
 
 	/** GeneralPathEvaluation eagerly runs its arbitrary step through native cursors in every enclosing tier. */

@@ -47,7 +47,12 @@ class LmdbNativePathMaskCostTest {
 				new ValuesRow(new int[] { 0 }, new long[] { 12L }) });
 		LmdbNativeCostVector quote = LmdbNativePlanExecutionProfile.profile(
 				new JoinPlan(prefix, path(9_000D)), row, 0L, mode);
-		assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(162D);
+		RowState bound = row(stats());
+		bound.slots[0] = 11L;
+		bound.recomputeBoundMask();
+		double traversal = LmdbNativePlanExecutionProfile.profile(path(9_000D), bound, 1L, mode)
+				.expected(Feature.SCANNED_ROW);
+		assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(2D * traversal);
 		assertThat(quote.high(Feature.SCANNED_ROW)).isEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
 	}
 

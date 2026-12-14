@@ -513,6 +513,10 @@ final class LmdbNativePlanExecutionProfile {
 			return LmdbNativeCostVectors.unpriced(plan, row, mask, rowFeature()).plus(graph.bodyWork(row, mask));
 		}
 		LmdbNativeWork work = plan.estimateWork(row, mask);
+		if (!work.known() && plan instanceof PathPlan path) {
+			return quotedChild(LmdbNativePathCosts.optimizedBody(path, row, mask))
+					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, path, row, mask));
+		}
 		return work.known() ? LmdbNativeCostQuote.ofWork(work, Double.NaN).total()
 				: LmdbNativeCostVectors.unpriced(plan, row, mask, rowFeature());
 	}

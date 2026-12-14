@@ -254,6 +254,10 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof PathPlan path && !path.estimateWork(row, boundMask).known()) {
+			return new ExpectedEstimate(rowsOut(path, row, boundMask),
+					LmdbNativePathCosts.expectedOptimizedWork(path, row, boundMask));
+		}
 		if (plan instanceof GeneralPathPlan path) {
 			return new ExpectedEstimate(rowsOut(path, row, boundMask),
 					LmdbNativePathCosts.expectedGeneralWork(path, row, boundMask));
@@ -529,6 +533,9 @@ record LmdbNativeWork(double low, double high) {
 	 * of work, and it never narrows a conservative quote.
 	 */
 	static LmdbNativeWork planning(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof PathPlan path && !path.estimateWork(row, boundMask).known()) {
+			return exact(LmdbNativePathCosts.expectedOptimizedWork(path, row, boundMask));
+		}
 		if (plan instanceof GeneralPathPlan path) {
 			return exact(LmdbNativePathCosts.expectedGeneralWork(path, row, boundMask));
 		}
