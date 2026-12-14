@@ -112,8 +112,9 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			bound.set(root.valueCol);
 		}
 		List<Node> continuation = nodes.subList(1, nodes.size());
-		return continuation.stream().anyMatch(node -> !(node instanceof Probe))
-				&& hasBoundAdjacencyKeys(continuation, bound);
+		// Inner probes use the same bound-key directory accesses as OPTIONAL and witness arms. The
+		// lowered count tail can fold its last run, and adjacencyWork prices that exact physical grain.
+		return hasBoundAdjacencyKeys(continuation, bound);
 	}
 
 	private static boolean hasBoundAdjacencyKeys(List<Node> nodes, BitSet bound) {

@@ -320,6 +320,26 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void aggregateKernelsQuotePlainAdjacencyJoinsAndFoldTheirCountTail() {
+		property("rdf4j.lmdb.packedFtree.enabled", "false");
+		for (String body : List.of("?s <" + EX + "p0> ?o . ?other <" + EX + "p1> ?o",
+				"?s <" + EX + "p0> ?first ; <" + EX + "p1> ?second ; <" + EX + "p2> ?third")) {
+			String query = "SELECT (COUNT(*) AS ?count) WHERE { " + body + " }";
+			for (String strategy : serialIrStrategies()) {
+				assertEquals(genericRows(query), rows(query, strategy));
+				JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+				assertNotNull(quote);
+				assertTrue(quote.path("physicalFeaturesKnown").asBoolean(),
+						() -> "each admitted adjacency lookup and its weighted tail has a physical quote: " + quote);
+				assertTrue(expected(quote, MEMBERSHIP_TEST) >= SUBJECTS, quote::toString);
+				assertEquals(SUBJECTS, expected(quote, GROUP_UPDATE),
+						"the final run contributes its exact count in one update per prefix mapping");
+				assertEquals(1D, expected(quote, INDEX_SEEK));
+			}
+		}
+	}
+
+	@Test
 	void aggregateKernelPricesAnExpandedAdjacencyThenPointWitness() {
 		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?first ; <" + EX
 				+ "p1> ?second . FILTER EXISTS { ?s <" + EX + "p2> ?w } }";
