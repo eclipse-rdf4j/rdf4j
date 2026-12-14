@@ -357,6 +357,8 @@ final class LmdbNativePlanExecutionProfile {
 			return witnessOf(filter.filter) || hasCorrelatedBody(filter.arg);
 		}
 		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan
+				|| plan instanceof GeneralPathPlan || plan instanceof ZeroLengthPathPlan
+				|| plan instanceof NativeKeyedSubqueryJoinPlan
 				|| plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput || isIsland(plan)) {
 			return true;
 		}
