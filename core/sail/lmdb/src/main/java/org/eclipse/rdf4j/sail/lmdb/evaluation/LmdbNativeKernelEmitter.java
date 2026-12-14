@@ -561,8 +561,12 @@ final class LmdbNativeKernelEmitter {
 
 		Emission(Kernel kernel) {
 			this.kernel = kernel;
+			this.weightedPipeline = LmdbNativeWeightedPipeline.create(kernel);
 			this.stride = kernel.stride();
 		}
+
+		private final LmdbNativeWeightedPipeline weightedPipeline;
+		private int countedLeftGroupSites;
 
 		private boolean telemetryEnabled() {
 			return kernel.telemetryMode == Kernel.TelemetryMode.FULL;
@@ -575,7 +579,7 @@ final class LmdbNativeKernelEmitter {
 		String render() {
 			String simpleName = kernel.className().substring(kernel.className().lastIndexOf('.') + 1);
 			boolean aggregate = kernel.terminal instanceof Aggregate;
-			String terminalCall = aggregate ? "update();" : "emitRow();";
+			String terminalCall = weightedPipeline != null ? "updateBy(1L);" : aggregate ? "update();" : "emitRow();";
 			if (kernel.aggregateProjections != null) {
 				nextProjectionMarginalId = kernel.aggregateProjections.layout.columns().length + 1;
 			}
@@ -651,6 +655,14 @@ final class LmdbNativeKernelEmitter {
 							: " implements JaninoKernel, KernelFactorPredicate {\n");
 
 			emitFields(source);
+			if (weightedPipeline != null) {
+				source.append("    private final KernelRuntime.CountWeights countWeights = new KernelRuntime.CountWeights(")
+						.append(weightedPipeline.sites()).append(");\n");
+			}
+			for (int i = 0; i < countedLeftGroupSites; i++) {
+				source.append("    private int armWeightMark").append(i).append(";\n")
+						.append("    private long armCount").append(i).append(";\n");
+			}
 			emitBind(source);
 			emitValueFilterMethods();
 			emitFill(source);
@@ -3654,6 +3666,9 @@ final class LmdbNativeKernelEmitter {
 			// short-circuiting witnesses (where vectorizing a loop we want to abandon early is pointless) or union
 			// branches, which reach their continuation through a shared method rather than a terminal statement.
 			int tail = nodes == kernel.pipeline && !booleanMode ? kernel.vectorTailIndex : -1;
+			if (tail >= 0 && weightedPipeline != null && weightedPipeline.overlaps(nodes, tail, nodes.size())) {
+				tail = -1;
+			}
 			int emitted = tail >= 0 ? tail + 1 : nodes.size();
 			for (int i = 0; i < emitted;) {
 				String next;
@@ -3664,7 +3679,8 @@ final class LmdbNativeKernelEmitter {
 					next = terminalStatement;
 				}
 				LmdbNativeProducerSchedule schedule = kernel.producerSchedules.get(nodes, nodes.get(i));
-				if (schedule != null && schedule.nextIndex <= emitted) {
+				if (schedule != null && schedule.nextIndex <= emitted && (weightedPipeline == null || booleanMode
+						|| !weightedPipeline.overlaps(nodes, i, schedule.nextIndex))) {
 					String scheduledNext;
 					String continuationMethod = null;
 					if (schedule.nextIndex < emitted) {
@@ -4235,7 +4251,11 @@ final class LmdbNativeKernelEmitter {
 					}
 				}
 				StringBuilder dispatcher = new StringBuilder("    private void ppUpdate").append(id)
-						.append("(int grain, long weight) {\n        switch (grain) {\n");
+						.append("(int grain, long weight) {\n");
+				if (weightedPipeline != null) {
+					dispatcher.append("        weight = countWeights.accepted(weight);\n");
+				}
+				dispatcher.append("        switch (grain) {\n");
 				for (int grain = LmdbNativeProducerSchedule.INPUT; grain < LmdbNativeProducerSchedule.GRAINS; grain++) {
 					if (schedule.channels[grain].length > 0) {
 						dispatcher.append("        case ")
@@ -5126,6 +5146,9 @@ final class LmdbNativeKernelEmitter {
 		 */
 		private void emitBulkCountUpdate(StringBuilder source, Aggregate aggregate) {
 			source.append("    private void updateBy(long n) {\n");
+			if (weightedPipeline != null) {
+				source.append("        n = countWeights.accepted(n);\n");
+			}
 			emitBoundedCountUpdate(source, aggregate, "n");
 			if (aggregate.groupCols.length == 0) {
 				source.append("        int g = 0;\n");
@@ -7816,7 +7839,7 @@ final class LmdbNativeKernelEmitter {
 			if (!(kernel.terminal instanceof Aggregate)) {
 				return false;
 			}
-			if (LmdbNativeKernelIr.factorPlan(kernel) != null
+			if (weightedPipeline != null || LmdbNativeKernelIr.factorPlan(kernel) != null
 					|| LmdbNativeKernelIr.weightedPlanCount(kernel) || nodeDomainIntersectionBulkCount()
 					|| LmdbNativeKernelIr.intersectionCountTail(kernel)) {
 				return true;
@@ -9320,6 +9343,7 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitNode(StringBuilder body, Node node, String nextTemplate, boolean booleanMode, int stateIndex) {
 			String indent = "        ";
+			boolean foldRun = !booleanMode && weightedPipeline != null && weightedPipeline.run(node);
 			if (node instanceof PlanFactors factors) {
 				emitPlanFactors(body, factors, nextTemplate);
 				return;
@@ -9528,7 +9552,7 @@ final class LmdbNativeKernelEmitter {
 				}
 				body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
 				emitEarlyPhysicalProofGuard(body, indent + "        ");
-				if (weighted) {
+				if (foldRun) {
 					emitWeightedContinuation(body, indent + "        ", "end", nextTemplate);
 					body.append(indent).append("    }\n");
 					endKeyCursorScope(body, indent + "    ", cursor);
@@ -9583,6 +9607,10 @@ final class LmdbNativeKernelEmitter {
 				body.append(next(nextTemplate, indent));
 			} else if (node instanceof Probe) {
 				Probe probe = (Probe) node;
+				if (foldRun) {
+					emitCountedProbe(body, indent, probe.adjacency, probe.key, false, nextTemplate);
+					return;
+				}
 				String cursor = "ar" + boundRunCursorId(probe);
 				body.append(indent)
 						.append("long key = ")
@@ -9921,7 +9949,9 @@ final class LmdbNativeKernelEmitter {
 							.append(indent)
 							.append("        }\n");
 				}
-				if (close.multiplicity && !booleanMode) {
+				if (foldRun) {
+					emitWeightedContinuation(body, indent + "        ", "m", nextTemplate);
+				} else if (close.multiplicity && !booleanMode) {
 					body.append(indent)
 							.append("        for (long r = 0L; r < m; r++) {\n")
 							.append(indent)
@@ -9983,6 +10013,10 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent).append("}\n");
 			} else if (node instanceof LeftProbe) {
 				LeftProbe probe = (LeftProbe) node;
+				if (foldRun) {
+					emitCountedProbe(body, indent, probe.adjacency, probe.key, true, nextTemplate);
+					return;
+				}
 				String a = "a" + probe.adjacency;
 				body.append(indent)
 						.append("boolean matched = false;\n")
@@ -10083,11 +10117,16 @@ final class LmdbNativeKernelEmitter {
 				endCursorScope(body, indent, "KernelRuntime.closeScanCursor(cur, cursorFailure);");
 			} else if (node instanceof LmdbNativeKernelIr.LeftGroup) {
 				LmdbNativeKernelIr.LeftGroup group = (LmdbNativeKernelIr.LeftGroup) node;
+				if (foldRun) {
+					emitCountedLeftGroup(body, indent, group, nextTemplate);
+					return;
+				}
 				// "Did the arm produce anything for this row" cannot be a local: the arm is emitted as its own methods,
 				// which set the flag from inside their own frames. One field per left group, reset on entry, so nesting
 				// and repetition inside a loop each get their own answer.
 				int[] restoreColumns = group.restoreColumns();
-				LmdbNativeOptionalReplay.Plan replayPlan = LmdbNativeOptionalReplay.plan(group, kernel);
+				LmdbNativeOptionalReplay.Plan replayPlan = weightedPipeline != null && weightedPipeline.weightedArm(group)
+						? null : LmdbNativeOptionalReplay.plan(group, kernel);
 				int groupId = registerLeftGroup(restoreColumns, replayPlan);
 				String flag = "lg" + groupId;
 				String armFirst = emitPipeline(group.arm, armTerminal(groupId, nextTemplate, false), booleanMode);
@@ -10519,6 +10558,43 @@ final class LmdbNativeKernelEmitter {
 				body.append(next(nextTemplate, indent + "        "));
 			}
 			body.append(indent).append("}\n");
+		}
+
+		private void emitCountedProbe(StringBuilder body, String indent, int adjacency, Operand key, boolean optional,
+				String nextTemplate) {
+			body.append(indent).append("long matches = KernelRuntime.completeRunCount(a")
+					.append(adjacency).append(", ").append(key.token()).append(");\n");
+			emitWeightedContinuation(body, indent, optional ? "Math.max(1L, matches)" : "matches", nextTemplate);
+		}
+
+		private void emitWeightedContinuation(StringBuilder body, String indent, String count, String nextTemplate) {
+			body.append(indent).append("if (").append(count).append(" > 0L) {\n");
+			emitWeightedCount(body, indent + "    ", count, nextTemplate);
+			body.append(indent).append("}\n");
+		}
+
+		private void emitWeightedCount(StringBuilder body, String indent, String count, String nextTemplate) {
+			body.append(indent).append("if ((++pollTick & 1023) == 0) KernelRuntime.checkCancelled(cancel);\n")
+					.append(indent).append("countWeights.enter(").append(count).append(");\n")
+					.append(indent).append("try {\n")
+					.append(next(nextTemplate, indent + "    "))
+					.append(indent).append("} finally {\n")
+					.append(indent).append("    countWeights.leave();\n")
+					.append(indent).append("}\n");
+		}
+
+		private void emitCountedLeftGroup(StringBuilder body, String indent, LeftGroup group, String nextTemplate) {
+			int site = countedLeftGroupSites++;
+			String mark = "armWeightMark" + site;
+			String count = "armCount" + site;
+			String arm = emitPipeline(group.arm, count + " = countWeights.addSince(" + mark + ", " + count + ");", false);
+			body.append(indent).append(mark).append(" = countWeights.mark();\n")
+					.append(indent).append(count).append(" = 0L;\n");
+			if (telemetryEnabled()) {
+				body.append(indent).append("workCounters.recordOptionalArmOpen();\n");
+			}
+			body.append(indent).append(arm).append("();\n");
+			emitWeightedCount(body, indent, count + " == 0L ? 1L : " + count, nextTemplate);
 		}
 
 		private void emitPathExpand(StringBuilder body, PathExpand path, String nextTemplate, String indent) {

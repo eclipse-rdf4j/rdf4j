@@ -102,6 +102,69 @@ public final class KernelRuntime {
 	public interface SuppressionDisabledControl {
 	}
 
+	/** Stack of run multiplicities for one blocking COUNT activation. */
+	@Experimental
+	@InternalUseOnly
+	public static final class CountWeights {
+		private static final long OVERFLOW = -1L;
+		private final long[] factors;
+		private int size;
+
+		public CountWeights(int sites) {
+			factors = new long[sites];
+		}
+
+		public void enter(long multiplicity) {
+			factors[size++] = multiplicity;
+		}
+
+		public void leave() {
+			size--;
+		}
+
+		public int mark() {
+			return size;
+		}
+
+		/** Adds an arm-local accepted weight while preserving a later continuation's right to reject the whole arm. */
+		public long addSince(int mark, long subtotal) {
+			if (subtotal == OVERFLOW) {
+				return OVERFLOW;
+			}
+			try {
+				return Math.addExact(subtotal, productSince(mark, 1L));
+			} catch (ArithmeticException overflow) {
+				return OVERFLOW;
+			}
+		}
+
+		public long accepted(long multiplicity) {
+			// Only a complete accepted solution contributes. An arbitrarily large prefix can still be rejected.
+			return multiplicity > 0L ? productSince(0, multiplicity) : multiplicity;
+		}
+
+		private long productSince(int mark, long multiplicity) {
+			for (int i = mark; i < size; i++) {
+				long factor = factors[i];
+				if (factor == OVERFLOW) {
+					throw new ArithmeticException("long overflow");
+				}
+				multiplicity = Math.multiplyExact(multiplicity, factor);
+			}
+			return multiplicity;
+		}
+	}
+
+	/** Exact size of the visible bound run in a snapshot-owned kernel adjacency view. */
+	@InternalUseOnly
+	public static long completeRunCount(NativeAdjacency adjacency, long key) {
+		if (key == -1L) {
+			return 0L;
+		}
+		long handle = adjacency.find(key);
+		return handle > 0L ? adjacency.size(handle) : 0L;
+	}
+
 	/**
 	 * Query-ledger-backed owner for one kernel activation's retained aggregate state. The owner deliberately keeps one
 	 * reservation and never closes the query ledger itself; the enclosing query still owns that ledger. Contexts

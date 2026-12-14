@@ -6427,7 +6427,8 @@ final class LmdbNativeKernelLowering {
 						&& Arrays.stream(outputs).allMatch(output -> output.isCountKind() && output.orderedDomain < 0)
 								? groupCols[0]
 								: -1;
-				pipeline = orientReusableProducers(pipeline, columnCount, unionKey);
+				pipeline = orientReusableProducers(pipeline, columnCount, unionKey,
+						LmdbNativeWeightedPipeline.plainCounts(terminal));
 				pipeline = orientObjectExtrema(pipeline, terminal);
 			}
 			Kernel semanticKernel = new Kernel(columnCount, pipeline, terminal);
@@ -6500,13 +6501,17 @@ final class LmdbNativeKernelLowering {
 		// ------------------------------------------------------------------
 
 		private List<Node> orientReusableProducers(List<Node> pipeline, int columns, int unionKey) {
+			return orientReusableProducers(pipeline, columns, unionKey, false);
+		}
+
+		private List<Node> orientReusableProducers(List<Node> pipeline, int columns, int unionKey, boolean weightedCount) {
 			if (!orientationReplaySafe(pipeline)) {
 				return pipeline;
 			}
 			int[] fixedReferences = new int[adjacencies.size()];
 			int[] wildcardReferences = new int[wildcardRequests.size()];
 			countOrientationViews(pipeline, fixedReferences, wildcardReferences);
-			return orientRegion(pipeline, columns, fixedReferences, wildcardReferences, unionKey);
+			return orientRegion(pipeline, columns, fixedReferences, wildcardReferences, unionKey, weightedCount);
 		}
 
 		/** A simple global extrema can compare each object key once when the incoming plane is covered. */
@@ -6611,11 +6616,17 @@ final class LmdbNativeKernelLowering {
 		}
 
 		private List<Node> orientRegion(List<Node> nodes, int columns, int[] fixed, int[] wildcard, int unionKey) {
+			return orientRegion(nodes, columns, fixed, wildcard, unionKey, false);
+		}
+
+		private List<Node> orientRegion(List<Node> nodes, int columns, int[] fixed, int[] wildcard, int unionKey,
+				boolean weightedCount) {
 			List<Node> result = new ArrayList<>(nodes);
 			for (int position = 0; position < nodes.size(); position++) {
 				Node node = nodes.get(position);
 				Node replacement = node;
 				if (nodes.size() == 1 && preferGroupedNeighbor(node, unionKey)
+						|| weightedCount && LmdbNativeWeightedPipeline.preferNeighborRoot(nodes, position)
 						|| LmdbNativeProducerSchedule.preferNeighborRoot(nodes, position, columns)) {
 					if (node instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && !keys.sipDriven) {
 						if (keys.wildcard && wildcard[keys.adjacency] == 1) {
