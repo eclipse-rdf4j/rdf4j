@@ -109,16 +109,14 @@ export function queryFixtures() {
     // The label search asks for the label as a term: ex:two has three statements, and nothing has this label in
     // another case, as a part of its label, or in a language that was not asked for.
     ["search", entitySearchQuery("Second resource", [...LABEL_PROPERTIES], ["en"], "default"), 3],
-    ["search-fenced", entitySearchQuery("Second resource", [...LABEL_PROPERTIES], ["en"], "default", true), 3],
-    ["search-other-case", entitySearchQuery("second resource", [...LABEL_PROPERTIES], ["en"], "default", true), 0],
-    ["search-part", entitySearchQuery("Second", [...LABEL_PROPERTIES], ["en"], "default", true), 0],
-    ["search-other-language", entitySearchQuery("er knyttet til", [...LABEL_PROPERTIES], ["en"], "default", true), 0],
-    ["search-language-range", entitySearchQuery("er knyttet til", [...LABEL_PROPERTIES], ["nb-no"], "default", true), 2],
-    ["search-property", entitySearchQuery("First resource", ["urn:ex:labelCode"], ["en"], "default", true), 6],
+    ["search-other-case", entitySearchQuery("second resource", [...LABEL_PROPERTIES], ["en"], "default"), 0],
+    ["search-part", entitySearchQuery("Second", [...LABEL_PROPERTIES], ["en"], "default"), 0],
+    ["search-other-language", entitySearchQuery("er knyttet til", [...LABEL_PROPERTIES], ["en"], "default"), 0],
+    ["search-language-range", entitySearchQuery("er knyttet til", [...LABEL_PROPERTIES], ["nb-no"], "default"), 2],
+    ["search-property", entitySearchQuery("First resource", ["urn:ex:labelCode"], ["en"], "default"), 6],
     // In a named graph: ex:named has two statements there, and ex:two's label is not in that graph.
     ["search-named", entitySearchQuery("Named resource", [], ["en"], "urn:ex:graph"), 2],
-    ["search-named-fenced", entitySearchQuery("Named resource", [], ["en"], "urn:ex:graph", true), 2],
-    ["search-named-elsewhere", entitySearchQuery("Second resource", [], ["en"], "urn:ex:graph", true), 0],
+    ["search-named-elsewhere", entitySearchQuery("Second resource", [], ["en"], "urn:ex:graph"), 0],
     // What "Add to graph" looks up while a label or a name is typed: the resources that have exactly the label, and
     // the first statements about a resource. Both run unasked, so both are index lookups of a few rows.
     ["label-match", labelMatchQuery("Second resource", [...LABEL_PROPERTIES], ["en"], "default"), 1],

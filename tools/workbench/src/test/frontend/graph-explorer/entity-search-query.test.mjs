@@ -59,17 +59,20 @@ test("the typed text cannot leave its literal", () => {
 });
 
 test("in a named graph the whole search is inside the graph: what it finds restricts the statements it reads", () => {
-  const query = entitySearchQuery("alice", ["urn:ex:labelCode"], ["en"], "urn:ex:graph", true);
+  const query = entitySearchQuery("alice", ["urn:ex:labelCode"], ["en"], "urn:ex:graph");
   assert.equal(query.match(/GRAPH/g).length, 1);
-  assert.match(query, /WHERE \{\s+GRAPH <urn:ex:graph> \{ VALUES \?label \{ "alice" "alice"@en \}\s+VALUES \?labelProperty \{[^}]*<urn:ex:labelCode>[^}]*\}\s+\?source \?labelProperty \?label \.\s+BIND\(\?source AS \?__matchedSource\)\s+\?source \?predicate \?target \. \}\s+\} LIMIT 100$/);
+  assert.match(query, /WHERE \{\s+GRAPH <urn:ex:graph> \{ VALUES \?label \{ "alice" "alice"@en \}\s+VALUES \?labelProperty \{[^}]*<urn:ex:labelCode>[^}]*\}\s+\?source \?labelProperty \?label \.\s+\?source \?predicate \?target \. \}\s+\} LIMIT 100$/);
 });
 
-test("the search is one basic pattern: no GRAPH in the default graph, and no subquery in any", () => {
+test("the search is one basic pattern: no GRAPH in the default graph, and no subquery or BIND in any", () => {
   const query = entitySearchQuery("alice", [], ["en"], "default");
-  assert.ok(!query.includes("GRAPH") && !query.includes("BIND"));
+  assert.ok(!query.includes("GRAPH"));
   assert.match(query, /\?source \?labelProperty \?label \.\s+\?source \?predicate \?target \.\s+\} LIMIT 100$/);
   for (const scope of ["default", "urn:ex:graph"]) {
-    assert.equal(entitySearchQuery("alice", [], ["en"], scope, true).match(/SELECT/g).length, 1);
+    // The LMDB store's native engine runs two patterns in a scope itself, but not a BIND between them in a GRAPH.
+    const scoped = entitySearchQuery("alice", [], ["en"], scope);
+    assert.equal(scoped.match(/SELECT/g).length, 1);
+    assert.ok(!scoped.includes("BIND"));
   }
 });
 

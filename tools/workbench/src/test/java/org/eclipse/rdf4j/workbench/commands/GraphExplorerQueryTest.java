@@ -196,7 +196,7 @@ class GraphExplorerQueryTest {
 	}
 
 	@ParameterizedTest(name = "{0} asks for its labels as terms")
-	@ValueSource(strings = { "search", "search-fenced", "search-named", "search-named-fenced", "label-match",
+	@ValueSource(strings = { "search", "search-named", "label-match",
 			"label-match-named", "resource-preview", "resource-preview-named", "label-parts", "label-parts-named",
 			"label-rule", "label-rule-named", "statement-check", "statement-check-named" })
 	void labelSearchReadsOnlyTheStatementsThatHaveItsLabel(String name) throws IOException {

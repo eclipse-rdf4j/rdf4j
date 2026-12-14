@@ -36,7 +36,8 @@ test('Find receives its shortcut in the same task and leaves editable shortcuts 
     await expect(find).toBeVisible();
     const focusedImmediately = await page.evaluate(() => {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
-        return document.activeElement === document.querySelector('.graph-explorer input[role="combobox"]');
+        // By its name: the form of the label rules has fields that suggest as well.
+        return document.activeElement === document.querySelector('.graph-explorer input[role="combobox"][aria-label^="Find a node"]');
     });
     expect(focusedImmediately).toBe(true);
     await page.keyboard.type('Alice');

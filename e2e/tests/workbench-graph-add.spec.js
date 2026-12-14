@@ -132,7 +132,9 @@ async function pasteOnPage(page, text) {
 	await page.evaluate((pasted) => {
 		const clipboardData = new DataTransfer();
 		clipboardData.setData('text/plain', pasted);
-		document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+		// Firefox leaves the clipboardData of a scripted event empty and fills it from its own dataType and data.
+		document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData, dataType: 'text/plain', data: pasted,
+			bubbles: true, cancelable: true }));
 	}, text);
 }
 

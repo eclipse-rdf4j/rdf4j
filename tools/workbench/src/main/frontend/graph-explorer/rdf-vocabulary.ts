@@ -704,13 +704,12 @@ export function entitySearchQuery(
   properties: string[],
   languages: readonly string[],
   scope: GraphScope,
-  fence = false,
 ) {
   // One basic pattern, all of it inside the scoped pattern: RDF4J evaluates a GRAPH pattern on its own, so resources
   // found outside it would not restrict it and their statements would be read from all of the graph (anchoredScoped).
-  // No subquery either: the LMDB store's native engine runs this shape itself (GraphExplorerNativeVariantsTest).
+  // No subquery and no BIND between the two patterns either: the LMDB store's native engine runs this shape itself,
+  // in a named graph as well (GraphExplorerNativeQueryTest).
   const found = `${labelLookup(search, properties, languages)}
- ${fence ? "BIND(?source AS ?__matchedSource)" : ""}
  ?source ?predicate ?target .`;
   return `SELECT DISTINCT ?source ?predicate ?target WHERE {
  ${scoped(found, scope)}
