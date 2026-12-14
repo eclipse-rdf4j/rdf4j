@@ -158,6 +158,9 @@ final class LmdbNativeCostVectors {
 
 	/** How far {@link #rows} can lie from the rows {@code plan} really emits; see {@link LmdbNativeRowSpread}. */
 	static LmdbNativeRowSpread rowSpread(SlotPlan plan, RowState row, long mask) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return rowSpread(keyed.probe, row, mask).mayRejectAll();
+		}
 		if (plan instanceof OrderedUnionPlan union) {
 			return rowSpread(union.left, row, mask).widest(rowSpread(union.right, row, mask));
 		}
@@ -474,6 +477,10 @@ final class LmdbNativeCostVectors {
 	 * {@code rowFeature}. Probes of a right side are repeated once per left row.
 	 */
 	static LmdbNativeCostVector plan(SlotPlan plan, RowState row, long boundMask, Feature rowFeature) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return LmdbNativeKeyedSubqueryCosts.body(keyed, row, boundMask)
+					.plus(perInputRow(rowFeature, 1D, keyed, row, boundMask));
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			long inputMask = boundMask & ~entry.restoredMask;
 			return plan(entry.arg, row, inputMask, rowFeature)
@@ -630,8 +637,22 @@ final class LmdbNativeCostVectors {
 		if (Double.isNaN(leftRows)) {
 			return leftVector.plus(sweep(row, rowFeature));
 		}
-		LmdbNativeCostVector rightVector = plan(right, rightRow, rightBoundMask, rowFeature);
-		return leftVector.plus(repeated(rightVector, leftRows, rowBounds(left, row, boundMask)));
+		if (rightRow != row) {
+			// A LATERAL occurrence owns a fresh attempt context, including its keyed index.
+			return leftVector.plus(repeated(plan(right, rightRow, rightBoundMask, rowFeature), leftRows,
+					rowBounds(left, row, boundMask)));
+		}
+		return leftVector.plus(repeatedPlan(right, row, rightBoundMask, rowFeature, leftRows,
+				rowBounds(left, row, boundMask)));
+	}
+
+	private static LmdbNativeCostVector repeatedPlan(SlotPlan plan, RowState row, long mask, Feature rowFeature,
+			double opens, LmdbNativeWork.RowBounds bounds) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return LmdbNativeKeyedSubqueryCosts.repeatedBody(keyed, row, mask, opens, bounds)
+					.plus(repeated(perInputRow(rowFeature, 1D, keyed, row, mask), opens, bounds));
+		}
+		return repeated(plan(plan, row, mask, rowFeature), opens, bounds);
 	}
 
 	/**
@@ -646,8 +667,8 @@ final class LmdbNativeCostVectors {
 		if (Double.isNaN(leftRows)) {
 			return leftVector.plus(sweep(row, rowFeature));
 		}
-		LmdbNativeCostVector rightVector = plan(right, row, boundMask | left.producedMask(), rowFeature);
-		return leftVector.plus(expectationOnly(repeated(rightVector, leftRows, rowBounds(left, row, boundMask))));
+		return leftVector.plus(expectationOnly(repeatedPlan(right, row, boundMask | left.producedMask(),
+				rowFeature, leftRows, rowBounds(left, row, boundMask))));
 	}
 
 	/** A nested-loop chain: each child is probed once per row of the prefix before it. */
@@ -663,8 +684,7 @@ final class LmdbNativeCostVectors {
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
 		long mask = boundMask;
 		for (int i = 0; i < length; i++) {
-			LmdbNativeCostVector child = plan(children[i], row, mask, rowFeature);
-			total = total.plus(repeated(child, prefixRows, prefixBounds));
+			total = total.plus(repeatedPlan(children[i], row, mask, rowFeature, prefixRows, prefixBounds));
 			double childRows = rows(children[i], row, mask);
 			if (Double.isNaN(childRows)) {
 				// this child is already priced (as a sweep when unpriceable); every later child loses its

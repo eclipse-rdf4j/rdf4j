@@ -299,6 +299,10 @@ final class NativeScalarCosts {
 		if (plan instanceof MultiValuePatternPlan multi) {
 			return LmdbNativeMultiValueCosts.scalar(multi, row, mask, execution);
 		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			JoinPlan ordered = keyed.orderedFallback(row);
+			return additionalForPlan(ordered == null ? keyed.probe : ordered, row, mask, Execution.ALL);
+		}
 		if (plan instanceof OrderedUnionPlan union) {
 			return additionalForPlan(union.left, row, mask, Execution.ALL)
 					.plus(additionalForPlan(union.right, row, mask, Execution.ALL));

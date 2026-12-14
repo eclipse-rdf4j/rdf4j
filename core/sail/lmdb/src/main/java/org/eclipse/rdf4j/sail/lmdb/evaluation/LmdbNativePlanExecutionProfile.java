@@ -121,6 +121,17 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector beforeFirstOutput(SlotPlan plan, long mask, long assuredMask, boolean openOnly) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+			JoinPlan ordered = keyed.orderedFallback(row);
+			LmdbNativeCostVector first = nativeProfile.beforeFirstOutput(ordered == null ? keyed.probe : ordered,
+					mask, assuredMask, openOnly);
+			first = scaleInterpreted(first, GENERIC_ROW_PREMIUM);
+			if (!openOnly && ordered == null) {
+				first = first.plus(LmdbNativeKeyedSubqueryCosts.parts(keyed, row, mask).cachedBuild());
+			}
+			return quotedChild(first);
+		}
 		if (plan instanceof OrderedUnionPlan union) {
 			if (openOnly) {
 				var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
@@ -427,6 +438,10 @@ final class LmdbNativePlanExecutionProfile {
 			return quotedChild(scaleInterpreted(work, GENERIC_ROW_PREMIUM))
 					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, multi, row, mask));
 		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return quotedChild(LmdbNativeKeyedSubqueryCosts.body(keyed, row, mask))
+					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, keyed, row, mask));
+		}
 		Execution local = scalarExecution.at(plan);
 		if (local != scalarExecution) {
 			// Preserve this producer's access profile while restoring the scalar callbacks it executes itself.
@@ -657,6 +672,12 @@ final class LmdbNativePlanExecutionProfile {
 	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, long prefixProducedMask,
 			double prefixRows,
 			LmdbNativeWork.RowBounds prefixBounds) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return quotedChild(LmdbNativeKeyedSubqueryCosts.repeatedBody(keyed, row, mask, prefixRows, prefixBounds))
+					.plus(LmdbNativeCostVectors.repeated(
+							LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, keyed, row, mask),
+							prefixRows, prefixBounds));
+		}
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()
 				&& lexical.physicalInput() != null) {
 			NativeAggregateCostQuotes.Input input = lexical.physicalInput();

@@ -135,6 +135,18 @@ record LmdbNativeWork(double low, double high) {
 		if (plan instanceof MultiValuePatternPlan multi) {
 			return LmdbNativeMultiValueCosts.bounds(multi, row, boundMask);
 		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			RowBounds probe = rowBounds(keyed.probe, row, boundMask);
+			if (probe.high() == 0D) {
+				return RowBounds.ZERO;
+			}
+			// Compiled probes assure their key. Retain the general replay envelope for a nullable/custom probe.
+			if (((boundMask | SlotPlan.assuredMask(keyed.probe)) & 1L << keyed.keySlot) != 0L
+					&& (row == null || row.summaryCell(keyed.keySlot) == null)) {
+				return new RowBounds(0D, probe.high());
+			}
+			return probe.times(rowBounds(keyed.subPlan, row, row == null ? 0L : row.baseBindingMask));
+		}
 		if (plan instanceof OrderedUnionPlan union) {
 			return rowBounds(union.left, row, boundMask).plus(rowBounds(union.right, row, boundMask));
 		}
@@ -251,6 +263,10 @@ record LmdbNativeWork(double low, double high) {
 		if (plan instanceof MultiValuePatternPlan multi) {
 			return new ExpectedEstimate(rowsOut(multi, row, boundMask),
 					LmdbNativeMultiValueCosts.expectedWork(multi, row, boundMask));
+		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return new ExpectedEstimate(rowsOut(keyed, row, boundMask),
+					LmdbNativeKeyedSubqueryCosts.expectedWork(keyed, row, boundMask));
 		}
 		if (plan instanceof OrderedUnionPlan union) {
 			ExpectedEstimate left = expectedEstimate(union.left, row, boundMask);
@@ -442,7 +458,10 @@ record LmdbNativeWork(double low, double high) {
 		ExpectedEstimate rightEstimate = expectedEstimate(right, rightRow, rightBoundMask);
 		double rightMultiplier = leftJoin ? Math.max(1D, rightEstimate.rows()) : rightEstimate.rows();
 		double rows = multiplyRows(leftEstimate.rows(), rightMultiplier);
-		double work = addExpected(leftEstimate.work(), multiplyExpected(leftEstimate.rows(), rightEstimate.work()));
+		double rightWork = rightRow == row && right instanceof NativeKeyedSubqueryJoinPlan keyed
+				? LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, rightBoundMask, leftEstimate.rows())
+				: multiplyExpected(leftEstimate.rows(), rightEstimate.work());
+		double work = addExpected(leftEstimate.work(), rightWork);
 		return new ExpectedEstimate(rows, work);
 	}
 
@@ -537,7 +556,9 @@ record LmdbNativeWork(double low, double high) {
 			SlotPlan child = children[i];
 			ExpectedEstimate estimate = expectedEstimate(child, row, mask);
 			double childRows = estimate.rows();
-			double expectedChild = multiplyExpected(estimatedRows, estimate.work());
+			double expectedChild = child instanceof NativeKeyedSubqueryJoinPlan keyed
+					? LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, estimatedRows)
+					: multiplyExpected(estimatedRows, estimate.work());
 			estimatedWork = addExpected(estimatedWork, expectedChild);
 			estimatedRows = multiplyExpected(estimatedRows, childRows);
 			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
@@ -577,6 +598,9 @@ record LmdbNativeWork(double low, double high) {
 	static LmdbNativeWork planning(SlotPlan plan, RowState row, long boundMask) {
 		if (plan instanceof MultiValuePatternPlan multi) {
 			return LmdbNativeMultiValueCosts.planning(multi, row, boundMask);
+		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return exact(LmdbNativeKeyedSubqueryCosts.expectedWork(keyed, row, boundMask));
 		}
 		if (plan instanceof OrderedUnionPlan union) {
 			return planning(union.left, row, boundMask).plus(planning(union.right, row, boundMask))
@@ -728,6 +752,10 @@ record LmdbNativeWork(double low, double high) {
 			// The left side still has to run, so keep whatever floor it established.
 			return leftWork.known() ? atLeast(leftWork.low()) : UNKNOWN;
 		}
+		if (rightRow == row && right instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			return leftWork.plus(exact(LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row,
+					rightBoundMask, leftRows)));
+		}
 		LmdbNativeWork rightWork = planning(right, rightRow, rightBoundMask);
 		return leftWork.plus(rightWork.times(leftRows));
 	}
@@ -748,7 +776,9 @@ record LmdbNativeWork(double low, double high) {
 			if (!childWork.known() || Double.isNaN(childRows)) {
 				return UNKNOWN;
 			}
-			work = work.plus(childWork.times(rows));
+			work = work.plus(child instanceof NativeKeyedSubqueryJoinPlan keyed
+					? exact(LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, rows))
+					: childWork.times(rows));
 			rows *= childRows;
 			if (!Double.isFinite(rows)) {
 				return UNKNOWN;

@@ -170,6 +170,14 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 		return new LmdbKeyedAdjacencyCountProvider(predicate, keyIsSubject, generic.forWorker(workerSub));
 	}
 
+	long predicate() {
+		return predicate;
+	}
+
+	boolean keyIsSubject() {
+		return keyIsSubject;
+	}
+
 	private int rootField() {
 		return keyIsSubject ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 	}
@@ -179,8 +187,8 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 	}
 
 	/** Whether this row's source can serve the planes: canonical ids and an adjacency plan at both grains. */
-	private boolean servesFromAdjacency(RowState row) {
-		if (!enabled() || !(row.source instanceof SyntheticValueSource synthetic) || synthetic.authority() == null
+	boolean servesFromAdjacency(RowState row) {
+		if (!enabled() || row == null || !(row.source instanceof SyntheticValueSource synthetic) || synthetic.authority() == null
 				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return false;
 		}
