@@ -232,6 +232,14 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
 - `graph-canvas-scope.ts` decides what the Graph view draws: resources and the links between them, while literal
   values and `rdf:type` links stay in the data (details card, tables, cards, timeline, map) unless “Values” is pressed.
   The 300- and 50,000-node stress tests in the Tools menu exist only under `npm run dev`.
+- What the browser keeps per repository (query tabs, the page left, the stored graph, label profile choices, the
+  SPARQL Update draft) is managed by `classic/workbenchWorkspace.ts`. A repository that is deleted or gone from the
+  repository list is not erased but set aside under an archive id (`retireRepository`, kept 30 days), and
+  `copyRepositoryState` with `copyStoredGraphs` copies state from a repository or an archive to another repository.
+  The router (`workbenchRouter.ts`, `offerState` and `copyState`) shows the bar that offers the copy when a repository
+  is opened for the first time, and for "Copy state from…" in the repository switcher. Before state is replaced it
+  dispatches `rdf4j-workbench-state-replacing` on the window, and an open Graph page then stops saving
+  (`use-stored-workspace.ts`), so that it does not write its graph over the copy.
 - The graph is kept in IndexedDB per repository (`use-stored-workspace.ts`, `workspace-storage.ts`): restored when the
   page mounts, saved at most every 800 ms while it changes (not while it moves; less often for large graphs), on hide
   and on unmount. The page starts empty. `workspace-format.ts` is the compact stored form (format 2: tables for nodes,

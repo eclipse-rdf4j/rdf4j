@@ -95,6 +95,13 @@ async function writeQuery(page, repositoryId, query) {
 	repositoryId)).toContain(query);
 }
 
+/** A button of the Graph page's Tools menu. */
+async function openTool(page, action) {
+	const explorer = page.locator('.graph-explorer');
+	await explorer.locator('summary[aria-label="Open workspace tools"]').click();
+	await explorer.getByRole('button', { name: action, exact: true }).click();
+}
+
 /** One browser for the three tests: what the first leaves in its storage is what the next ones start from. */
 let page;
 
@@ -123,6 +130,11 @@ test('a repository opened for the first time is offered the state of a deleted o
 	await expect(page.locator('.graph-stats')).toHaveText('2 nodes · 1 link');
 	await expect.poll(() => storedGraph(page, OLD_ID)).toBe(true);
 	await expect(page.locator('.workbench-statebar')).toHaveCount(0);
+	await openTool(page, 'Save in browser');
+	const save = page.getByRole('dialog', { name: 'Save graph' });
+	await save.getByLabel('Graph name').fill('People sample');
+	await save.getByRole('button', { name: 'Save', exact: true }).click();
+	await expect(save).toBeHidden();
 
 	expect(await deleteRepository(request, serverBaseUrl(), OLD_ID)).toBe(204);
 
@@ -147,6 +159,12 @@ test('a repository opened for the first time is offered the state of a deleted o
 	await expect(bar).toHaveCount(0);
 	await expect(page.locator('.graph-stats')).toHaveText('2 nodes · 1 link');
 	expect(await storedGraph(page, NEW_ID)).toBe(true);
+	// The graphs saved by name for the deleted repository come along.
+	await openTool(page, 'Open from browser');
+	const library = page.getByRole('dialog', { name: 'Open saved graph' });
+	await expect(library.locator('.workspace-library-item')).toHaveCount(1);
+	await expect(library.locator('.workspace-library-item')).toContainText('People sample');
+	await library.getByRole('button', { name: 'Close open saved graph' }).click();
 
 	await openQueryPage(page, NEW_ID);
 	expect(await editorText(page)).toBe(OLD_QUERY);

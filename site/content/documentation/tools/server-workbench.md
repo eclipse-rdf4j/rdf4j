@@ -748,6 +748,18 @@ You will be presented with a table listing of all the repositories available on 
 
 “Location” is the URL of the repository, useful for accessing it via the RDF4J REST API. “Id” is presented as a clickable hyperlink that will open that repository in the Workbench, bringing the user to a summary page for the repository.
 
+### Bringing your Workbench state to another repository
+
+The Workbench keeps, in your browser, what you had open for each repository: the query tabs, the graph on the Graph page and its saved graphs, the page each repository was left on, the label profiles switched on or off, and the SPARQL Update draft. A repository opens as you left it.
+
+When a repository is replaced by a new one (under the same name or another), that state can be copied to the new repository:
+
+- The state of a repository that is deleted, or that is no longer in the repository list, is kept for 30 days. Saved query results are not kept.
+- When you open a repository for the first time and such state is kept, a bar above the page offers “Copy query tabs, graph and pages from”, with the deleted repositories first in the list and then the other repositories your browser has state for. “Copy” copies the state and opens the page again; “×” dismisses the offer for that repository.
+- “Copy state from…” in the repository switcher (the repository name at the top) shows the same bar for the repository you are looking at, at any time. If that repository has query tabs or a graph of its own, the Workbench asks before it replaces them.
+
+The copy holds the text of the queries, not their results, and the source keeps its own state. Saved queries are stored on the server for each repository and are not copied.
+
 ###  Creating a Repository
 
 Click on “New repository” in the sidebar menu. This brings up the “New Repository” page. You are presented with a simple form that provides a “Type:” selector with several repository types:
