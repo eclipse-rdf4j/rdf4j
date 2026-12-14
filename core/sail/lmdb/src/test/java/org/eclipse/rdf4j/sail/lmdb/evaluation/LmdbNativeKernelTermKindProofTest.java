@@ -20,6 +20,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
@@ -90,6 +92,51 @@ class LmdbNativeKernelTermKindProofTest {
 		assertEquals(0, run(generated, List.of(new EnumerateAdjKeys(0, 0, 1),
 				isLiteral(Operand.col(0))), source, hooks));
 		verify(source, never()).neighborAt(anyLong(), anyLong());
+		verify(hooks, never()).testFilter(0, IRI_BITS, -1L, -1L);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void rejectedPhysicalRootsNeverDecodeFallbackPayload(boolean generated) throws Exception {
+		KernelHooks hooks = mock(KernelHooks.class);
+		NativeAdjacency source = adjacency(IRI_BITS);
+		doReturn(7L).when(source).contextAt(1L, 0L);
+		var producer = new EnumerateAdjKeys(0, 0, 1, 2, null, true);
+		Kernel ir = new Kernel(3, List.of(producer, isLiteral(Operand.col(0))),
+				new Emit(new int[] { 0, 1, 2 }, false, OutputMods.none()));
+		assertNotNull(ir.producerSchedules.forNode(producer));
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery(); var blocker = ledger.reserve(manager.maxBytes() - 1L, null)) {
+			assertNotNull(blocker, "the projection must use ordinary traversal after admission is declined");
+			assertEquals(0, run(generated, ir, new KernelContext(new NativeAdjacency[] { source }, new long[0],
+					new long[0], new long[0][], hooks).withMemoryLedger(ledger)));
+		}
+		verify(source, never()).contextAt(anyLong(), anyLong());
+		verify(source, never()).neighborAt(anyLong(), anyLong());
+		verify(hooks, never()).testFilter(0, IRI_BITS, -1L, -1L);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void fallbackDoesNotRejectBeforeAnInconclusiveEarlierProof(boolean generated) throws Exception {
+		NativeAdjacency source = adjacency(IRI_BITS);
+		KernelHooks hooks = mock(KernelHooks.class);
+		when(hooks.testFilter(1, IRI_BITS, -1L, -1L)).thenReturn(true);
+		var producer = new EnumerateAdjKeys(0, 0, 1);
+		var firstFilter = new FilterValue(1, new Operand[] { Operand.col(0) }, true,
+				KernelTermKindProof.and(KernelTermKindProof.unknown(),
+						KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_IRI)));
+		Kernel ir = new Kernel(3, List.of(producer, firstFilter, isLiteral(Operand.col(0))),
+				new Emit(new int[] { 0, 1 }, false, OutputMods.none()));
+		assertNotNull(ir.producerSchedules.forNode(producer));
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery(); var blocker = ledger.reserve(manager.maxBytes() - 1L, null)) {
+			assertNotNull(blocker);
+			assertEquals(0, run(generated, ir, new KernelContext(new NativeAdjacency[] { source }, new long[0],
+					new long[0], new long[0][], hooks).withMemoryLedger(ledger)));
+		}
+		verify(source, times(1)).neighborAt(1L, 0L);
+		verify(hooks).testFilter(1, IRI_BITS, -1L, -1L);
 		verify(hooks, never()).testFilter(0, IRI_BITS, -1L, -1L);
 	}
 
@@ -190,12 +237,16 @@ class LmdbNativeKernelTermKindProofTest {
 	private static int run(boolean generated, List<Node> nodes, NativeAdjacency source, KernelHooks hooks)
 			throws Exception {
 		Kernel ir = new Kernel(3, nodes, new Emit(new int[] { 0, 1, 2 }, false, OutputMods.none()));
+		return run(generated, ir, new KernelContext(new NativeAdjacency[] { source }, new long[] { LITERAL_BITS },
+				new long[0], new long[0][], hooks));
+	}
+
+	private static int run(boolean generated, Kernel ir, KernelContext context) throws Exception {
 		JaninoKernel kernel = generated ? KernelCompilationTestSupport.compile(ir)
 				: LmdbNativeKernelInterpreter.forRows(ir);
 		assertNotNull(kernel);
 		try {
-			kernel.bind(new KernelContext(new NativeAdjacency[] { source }, new long[] { LITERAL_BITS },
-					new long[0], new long[0][], hooks));
+			kernel.bind(context);
 			int rows = 0;
 			long[] buffer = new long[ir.stride()];
 			while (kernel.fill(buffer, 1) > 0) {

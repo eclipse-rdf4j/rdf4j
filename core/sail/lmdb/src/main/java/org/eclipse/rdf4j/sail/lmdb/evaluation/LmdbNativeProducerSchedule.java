@@ -61,6 +61,7 @@ final class LmdbNativeProducerSchedule {
 	final int[] instructionGrains;
 	final Layout layout;
 	final List<List<Node>> programs;
+	final List<FilterValue> earlyPhysicalProofs;
 	final int[][] savedColumns;
 	private final int programMask;
 	private final int retainedColumns;
@@ -80,6 +81,7 @@ final class LmdbNativeProducerSchedule {
 		this.instructionGrains = instructionGrains;
 		this.layout = layout;
 		this.programs = List.copyOf(programs);
+		this.earlyPhysicalProofs = earlyPhysicalProofs(this.programs, layout);
 		this.savedColumns = savedColumns;
 		int programMask = 0;
 		int retainedColumns = 0;
@@ -96,6 +98,29 @@ final class LmdbNativeProducerSchedule {
 		this.weightedNumeric = weightedNumeric;
 		this.contextObserved = contextObserved;
 		this.outputMask = outputMask;
+	}
+
+	/** The fallback may reject before payload decoding only while every preceding callback is settled by a proof. */
+	private static List<FilterValue> earlyPhysicalProofs(List<List<Node>> programs, Layout layout) {
+		List<FilterValue> result = new ArrayList<>();
+		for (List<Node> program : programs) {
+			for (Node node : program) {
+				if (node instanceof BindAlias) {
+					continue;
+				}
+				if (!(node instanceof FilterValue filter) || filter.pageProof == null || filter.args.length == 0) {
+					return List.copyOf(result);
+				}
+				for (Operand argument : filter.args) {
+					if (argument.kind != Operand.COL
+							|| (argument.index != layout.rootCol && argument.index != layout.predicateCol)) {
+						return List.copyOf(result);
+					}
+				}
+				result.add(filter);
+			}
+		}
+		return List.copyOf(result);
 	}
 
 	static final class Index {

@@ -14,7 +14,7 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [ ] M6 Reuse repeated path start traversals
 - [x] M7 Generalize bounded dictionary work partitioning
 - [ ] M8 Stop comparing losing string candidates
-- [ ] M9 Share physical rejection before decoding
+- [x] M9 Share physical rejection before decoding
 - [ ] M10 Share termination and wildcard eligibility
 - [x] M11 Remove structurally useless kind proofs
 - [ ] M12 Verify composition and review changes
@@ -54,3 +54,5 @@ Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.
 2026-12-14 01:45Z M11. Run 014217 passed LmdbNativeKernelLoweringTest#loweringOmitsAlwaysUnknownKindProofsAndRetainsUsefulUnknownConjuncts. Unknown-only proof and absent proof produce identical shape and generated code. Partial proofs retain their outcomes.
 
 2026-12-14 01:45Z M7. Run 014217 passed LmdbNativeIrAggregateParityMatrixTest#dictionaryRangesPreserveIndependentNumericAndExtremaReductions. Both worker tiers took nine windows for SUM, AVG and object extrema instead of eight on 36,864 keys. Changed orientation only for a covered global object extrema when the incoming key set is no larger.
+
+2026-12-14 01:45Z M9. Run 014217 passed all 15 LmdbNativeKernelTermKindProofTest cases including fallback payload reads and callback ordering. Rejected roots no longer read context or neighbor. Only an unbroken prefix of settled physical proofs may reject.

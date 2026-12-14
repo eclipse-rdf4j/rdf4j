@@ -658,7 +658,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	/**
 	 * Whether every node in a resumable row pipeline has a stateful pull representation. This deliberately mirrors
-	 * {@link #pullStage(Node)} instead of treating {@link #supported(List)} as a demand guarantee: the latter only
+	 * {@link #pullStage(Node, ProjectionProgram)} instead of treating {@link #supported(List)} as a demand guarantee: the latter only
 	 * answers whether the fused operation builder knows a node, while its final fallback collects all rows in a list.
 	 */
 	private static boolean pullSupported(List<Node> nodes) {
@@ -1062,8 +1062,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	}
 
 	private PullPipeline pullPipeline(List<Node> nodes) {
-		return pullRestoreTestMode == PullRestoreTestMode.VERIFY ? new VerifiedPullPipeline(nodes)
-				: new PullPipeline(nodes);
+		return pullPipeline(nodes, null);
+	}
+
+	private PullPipeline pullPipeline(List<Node> nodes, ProjectionProgram fallback) {
+		return pullRestoreTestMode == PullRestoreTestMode.VERIFY ? new VerifiedPullPipeline(nodes, fallback)
+				: new PullPipeline(nodes, fallback);
 	}
 
 	private class PullPipeline implements AutoCloseable {
@@ -1073,7 +1077,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		int depth;
 		boolean output, done;
 
-		PullPipeline(List<Node> nodes) {
+		PullPipeline(List<Node> nodes, ProjectionProgram fallback) {
 			List<PullStage> compiled = new ArrayList<>();
 			for (int i = 0; i < nodes.size();) {
 				LmdbNativeProducerSchedule schedule = kernel.producerSchedules.get(nodes, nodes.get(i));
@@ -1086,7 +1090,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					compiled.add(new VectorStage(nodes.get(i), filters.subList(0, prefix), residual));
 					break;
 				} else if (schedule == null) {
-					compiled.add(pullStage(nodes.get(i++)));
+					compiled.add(pullStage(nodes.get(i++), fallback));
 				} else {
 					compiled.add(pullProjection(schedule, List.copyOf(nodes.subList(i, schedule.nextIndex))));
 					i = schedule.nextIndex;
@@ -1236,8 +1240,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	}
 
 	private final class VerifiedPullPipeline extends PullPipeline {
-		VerifiedPullPipeline(List<Node> nodes) {
-			super(nodes);
+		VerifiedPullPipeline(List<Node> nodes, ProjectionProgram fallback) {
+			super(nodes, fallback);
 		}
 
 		@Override
@@ -1248,7 +1252,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	private PullStage pullProjection(LmdbNativeProducerSchedule schedule, List<Node> ordinary) {
 		ProjectionProgram program = new ProjectionProgram(schedule);
-		PullPipeline fallback = pullPipeline(ordinary);
+		PullPipeline fallback = pullPipeline(ordinary, program);
 		return new PullStage(schedule, fallback) {
 			boolean ordinaryActive;
 
@@ -1561,9 +1565,22 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			}
 			return KernelTermKindProof.ALL_TERM_KINDS;
 		}
+
+		boolean rejectsPhysicalPrefix() {
+			for (FilterValue filter : schedule.earlyPhysicalProofs) {
+				int outcomes = filter.pageProof.evaluate(idReaders.get(filter));
+				if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
+					return true;
+				}
+				if (outcomes != KernelTermKindProof.TRUE_BIT) {
+					return false;
+				}
+			}
+			return false;
+		}
 	}
 
-	private PullStage pullStage(Node node) {
+	private PullStage pullStage(Node node, ProjectionProgram fallback) {
 		if (node instanceof PlanRows plan) {
 			return new PullStage(node, PullReset.PRESERVES_ROW) {
 				final long[] values = new long[Math.max(1, plan.outCols.length)];
@@ -1827,6 +1844,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						}
 						position = 0;
 						end = cursor.runSize();
+						if (fallback != null) {
+							v[keys.keyCol] = key;
+							if (fallback.rejectsPhysicalPrefix()) {
+								end = 0L;
+							}
+						}
 					}
 				}
 
@@ -2098,11 +2121,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		if (node instanceof EnumeratePredicates enumerate
 				&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAYLOAD) {
-			return pullEnumeratePredicates(enumerate);
+			return pullEnumeratePredicates(enumerate, fallback);
 		}
 		if (node instanceof EnumerateWildcard enumerate
 				&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAYLOAD) {
-			return pullEnumerateWildcard(enumerate);
+			return pullEnumerateWildcard(enumerate, fallback);
 		}
 		if (node instanceof ProbeClose close) {
 			return pullProbeClose(close);
@@ -2124,7 +2147,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (node instanceof EnumerateEntry || node instanceof BindAlias || node instanceof BindHook
 				|| node instanceof FilterResidual || LmdbNativeKernelIr.isFilter(node)
 				|| node instanceof FilterEntryCompatible || node instanceof Exists || node instanceof HashBuild) {
-			Op scalar = buildNode(node, () -> true, false);
+			Op scalar = buildNode(node, () -> true, false, null, fallback);
 			return new PullStage(node, PullReset.PRESERVES_ROW) {
 				@Override
 				boolean advance() {
@@ -2141,7 +2164,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			final Op collect = buildNode(node, () -> {
 				rows.add(v.clone());
 				return false;
-			}, false);
+			}, false, null, fallback);
 			int position;
 
 			@Override
@@ -2230,9 +2253,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
-	private PullStage pullEnumeratePredicates(EnumeratePredicates enumerate) {
+	private PullStage pullEnumeratePredicates(EnumeratePredicates enumerate, ProjectionProgram fallback) {
 		if (enumerate.wildcard) {
-			return pullEnumerateWildcardPredicates(enumerate);
+			return pullEnumerateWildcardPredicates(enumerate, fallback);
 		}
 		NativeLmdbQuerySource.NodePredicates predicates = context.nodePredicates[enumerate.view];
 		return new PullStage(enumerate, PullReset.PRESERVES_ROW) {
@@ -2282,6 +2305,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					v[enumerate.predicateCol] = predicate;
 					run = cursor.runHandle();
 					end = predicates.size(run);
+					if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+						end = 0L;
+					}
 					position = 0L;
 				}
 				return false;
@@ -2296,7 +2322,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
-	private PullStage pullEnumerateWildcardPredicates(EnumeratePredicates enumerate) {
+	private PullStage pullEnumerateWildcardPredicates(EnumeratePredicates enumerate, ProjectionProgram fallback) {
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.view];
 		long[] keys = new long[1];
 		long[] runs = new long[1];
@@ -2304,6 +2330,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			int predicateOrdinal;
 			long key;
 			long target;
+			long predicate;
 			long run;
 			long position;
 			long end;
@@ -2342,7 +2369,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						if (enumerate.target != null && neighbor != target) {
 							continue;
 						}
-						v[enumerate.predicateCol] = wildcard.predicateAt(predicateOrdinal - 1);
+						v[enumerate.predicateCol] = predicate;
 						if (enumerate.valueCol >= 0) {
 							v[enumerate.valueCol] = neighbor;
 						}
@@ -2364,18 +2391,26 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						continue;
 					}
 					end = wildcard.size(run);
+					predicate = wildcard.predicateAt(current);
+					if (fallback != null) {
+						v[enumerate.predicateCol] = predicate;
+						if (fallback.rejectsPhysicalPrefix()) {
+							end = 0L;
+						}
+					}
 					position = 0L;
 				}
 			}
 		};
 	}
 
-	private PullStage pullEnumerateWildcard(EnumerateWildcard enumerate) {
+	private PullStage pullEnumerateWildcard(EnumerateWildcard enumerate, ProjectionProgram fallback) {
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.view];
 		return new PullStage(enumerate, PullReset.PRESERVES_ROW) {
 			int predicateOrdinal;
 			NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor cursor;
 			long key;
+			long predicate;
 			long position;
 			long end;
 
@@ -2405,7 +2440,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 							}
 						}
 						v[enumerate.keyCol] = key;
-						v[enumerate.predicateCol] = wildcard.predicateAt(predicateOrdinal - 1);
+						v[enumerate.predicateCol] = predicate;
 						v[enumerate.valueCol] = (enumerate.ctxActive() ? cursor.neighborInContextSpan(at)
 								: cursor.neighborAt(at));
 						return true;
@@ -2414,6 +2449,13 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						if (cursor.advance()) {
 							key = cursor.key();
 							end = cursor.runSize();
+							if (fallback != null) {
+								v[enumerate.keyCol] = key;
+								v[enumerate.predicateCol] = predicate;
+								if (fallback.rejectsPhysicalPrefix()) {
+									end = 0L;
+								}
+							}
 							position = 0L;
 							continue;
 						}
@@ -2427,6 +2469,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					int current = predicateOrdinal++;
 					poll();
 					wildcard.bind(current);
+					predicate = wildcard.predicateAt(current);
 					cursor = wildcard.openKeyRunCursor();
 					if (cursor == null) {
 						throw new IllegalStateException("wildcard plane refused key enumeration after bind");
@@ -2436,6 +2479,13 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					}
 					key = cursor.key();
 					end = cursor.runSize();
+					if (fallback != null) {
+						v[enumerate.keyCol] = key;
+						v[enumerate.predicateCol] = predicate;
+						if (fallback.rejectsPhysicalPrefix()) {
+							end = 0L;
+						}
+					}
 					position = 0L;
 				}
 			}
@@ -2967,8 +3017,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		LmdbNativeProducerSchedule schedule = kernel.producerSchedules.get(nodes, nodes.get(idx));
 		if (schedule != null) {
 			Op continuation = build(nodes, schedule.nextIndex, terminal, booleanMode);
-			Op fallback = buildNode(nodes.get(idx), build(nodes, idx + 1, terminal, booleanMode), booleanMode);
 			ProjectionProgram program = new ProjectionProgram(schedule);
+			Op ordinary = continuation;
+			for (int i = schedule.nextIndex - 1; i >= idx; i--) {
+				ordinary = buildNode(nodes.get(i), ordinary, booleanMode, null, program);
+			}
+			Op fallback = ordinary;
 			return () -> {
 				if (schedule.weightedNumeric && !hooks.supportsWeightedNumericAggregates()) {
 					return fallback.run();
@@ -3016,8 +3070,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	}
 
 	private Op buildNode(Node node, Op next, boolean booleanMode, VectorTail tail) {
+		return buildNode(node, next, booleanMode, tail, null);
+	}
+
+	private Op buildNode(Node node, Op next, boolean booleanMode, VectorTail tail, ProjectionProgram fallback) {
 		if (node instanceof EnumerateAdjKeys) {
-			return buildEnumerateAdjKeys((EnumerateAdjKeys) node, next, tail);
+			return buildEnumerateAdjKeys((EnumerateAdjKeys) node, next, tail, fallback);
 		}
 		if (node instanceof EnumerateDomain) {
 			return buildEnumerateDomain((EnumerateDomain) node, next);
@@ -3032,10 +3090,10 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			return buildEnumerateTerms((EnumerateTerms) node, next);
 		}
 		if (node instanceof EnumeratePredicates) {
-			return buildEnumeratePredicates((EnumeratePredicates) node, next);
+			return buildEnumeratePredicates((EnumeratePredicates) node, next, fallback);
 		}
 		if (node instanceof EnumerateWildcard) {
-			return buildEnumerateWildcard((EnumerateWildcard) node, next);
+			return buildEnumerateWildcard((EnumerateWildcard) node, next, fallback);
 		}
 		if (node instanceof Probe) {
 			return buildProbe((Probe) node, next, tail);
@@ -3126,7 +3184,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			return buildFilterResidual((FilterResidual) node, next);
 		}
 		if (LmdbNativeKernelIr.isFilter(node) || node instanceof FilterEntryCompatible) {
-			return buildFilterGuard(node, next);
+			return buildFilterGuard(node, next, telemetry ? registerFilterSite(node) : -1, fallback);
 		}
 		throw new IllegalStateException("unknown IR node " + node.getClass().getSimpleName());
 	}
@@ -3444,9 +3502,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 	}
 
-	private Op buildEnumerateAdjKeys(EnumerateAdjKeys enumerate, Op next, VectorTail tail) {
+	private Op buildEnumerateAdjKeys(EnumerateAdjKeys enumerate, Op next, VectorTail tail, ProjectionProgram fallback) {
 		if (enumerate.wildcard) {
-			return buildEnumerateWildcardKeys(enumerate, next);
+			return buildEnumerateWildcardKeys(enumerate, next, fallback);
 		}
 		NativeLmdbQuerySource.NativeAdjacency adjacency = context.adjacencies[enumerate.adjacency];
 		NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor[] slot = keyCursorSlot();
@@ -3506,6 +3564,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						tail.add(end, 0L, copy);
 						continue;
 					}
+					if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+						continue;
+					}
 					for (long i = 0; i < end; i++) {
 						poll();
 						if (ctxActive) {
@@ -3537,7 +3598,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
-	private Op buildEnumerateWildcardKeys(EnumerateAdjKeys enumerate, Op next) {
+	private Op buildEnumerateWildcardKeys(EnumerateAdjKeys enumerate, Op next, ProjectionProgram fallback) {
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.adjacency];
 		NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor[] slot = keyCursorSlot();
 		boolean ctxActive = enumerate.ctxActive();
@@ -3567,6 +3628,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						continue;
 					}
 					long end = cursor.runSize();
+					if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+						continue;
+					}
 					for (long runOffset = 0L; runOffset < end; runOffset++) {
 						poll();
 						if (ctxActive) {
@@ -3700,9 +3764,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
-	private Op buildEnumeratePredicates(EnumeratePredicates enumerate, Op next) {
+	private Op buildEnumeratePredicates(EnumeratePredicates enumerate, Op next, ProjectionProgram fallback) {
 		if (enumerate.wildcard) {
-			return buildEnumerateWildcardPredicates(enumerate, next);
+			return buildEnumerateWildcardPredicates(enumerate, next, fallback);
 		}
 		NativeLmdbQuerySource.NodePredicates np = context.nodePredicates[enumerate.view];
 		boolean ctxActive = enumerate.ctxActive();
@@ -3724,6 +3788,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					// Total resolution: every listed predicate carries a valid run handle by contract.
 					long rh = cursor.runHandle();
 					long end = np.size(rh);
+					if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+						continue;
+					}
 					for (long i = 0; i < end; i++) {
 						poll();
 						if (ctxActive) {
@@ -3749,7 +3816,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
-	private Op buildEnumerateWildcardPredicates(EnumeratePredicates enumerate, Op next) {
+	private Op buildEnumerateWildcardPredicates(EnumeratePredicates enumerate, Op next, ProjectionProgram fallback) {
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.view];
 		long[] keys = new long[1];
 		long[] runs = new long[1];
@@ -3774,14 +3841,17 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					continue;
 				}
 				long end = wildcard.size(run);
+				if (enumerate.demand != LmdbWildcardPhysicalDemand.Demand.NODE_ANY) {
+					v[enumerate.predicateCol] = wildcard.predicateAt(predicateOrdinal);
+					if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+						continue;
+					}
+				}
 				if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY
 						|| enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY
 						|| enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_PRESENCE) {
 					if (!hasAcceptedWildcardRun(wildcard, run, end, target, enumerate)) {
 						continue;
-					}
-					if (enumerate.demand != LmdbWildcardPhysicalDemand.Demand.NODE_ANY) {
-						v[enumerate.predicateCol] = wildcard.predicateAt(predicateOrdinal);
 					}
 					if (next.run()) {
 						return true;
@@ -3791,7 +3861,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					}
 					continue;
 				}
-				v[enumerate.predicateCol] = wildcard.predicateAt(predicateOrdinal);
 				for (long i = 0L; i < end; i++) {
 					poll();
 					if (ctxActive) {
@@ -3852,7 +3921,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		return false;
 	}
 
-	private Op buildEnumerateWildcard(EnumerateWildcard enumerate, Op next) {
+	private Op buildEnumerateWildcard(EnumerateWildcard enumerate, Op next, ProjectionProgram fallback) {
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.view];
 		NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor[] slot = keyCursorSlot();
 		boolean ctxActive = enumerate.ctxActive();
@@ -3876,11 +3945,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						}
 						if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY
 								|| enumerate.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY) {
+							if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY) {
+								v[enumerate.predicateCol] = wildcard.predicateAt(predicateOrdinal);
+								if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+									break;
+								}
+							}
 							if (!ctxActive || hasAcceptedContext(cursor, end, enumerate.ctxMatch,
 									enumerate.ctxExcludeDefault)) {
-								if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY) {
-									v[enumerate.predicateCol] = wildcard.predicateAt(predicateOrdinal);
-								}
 								if (next.run()) {
 									return true;
 								}
@@ -3893,6 +3965,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						}
 						v[enumerate.keyCol] = cursor.key();
 						v[enumerate.predicateCol] = wildcard.predicateAt(predicateOrdinal);
+						if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+							continue;
+						}
 						if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_PRESENCE) {
 							if ((!ctxActive || hasAcceptedContext(cursor, end, enumerate.ctxMatch,
 									enumerate.ctxExcludeDefault)) && next.run()) {
@@ -5424,11 +5499,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
-	private Op buildFilterGuard(Node node, Op next) {
-		return buildFilterGuard(node, next, telemetry ? registerFilterSite(node) : -1);
+	private Op buildFilterGuard(Node node, Op next, int filterSite) {
+		return buildFilterGuard(node, next, filterSite, null);
 	}
 
-	private Op buildFilterGuard(Node node, Op next, int filterSite) {
+	private Op buildFilterGuard(Node node, Op next, int filterSite, ProjectionProgram fallback) {
 		int sipSite = telemetry && node instanceof FilterInConstants && ((FilterInConstants) node).domain >= 0
 				? registerSipFilter((FilterInConstants) node)
 				: -1;
@@ -5440,7 +5515,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			if (sipSite >= 0) {
 				sipTest[sipSite]++;
 			}
-			if (testFilterCondition(node)) {
+			if (testFilterCondition(node, fallback)) {
 				if (filterSite >= 0) {
 					rfAccept[filterSite]++;
 				}
@@ -5456,7 +5531,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
-	private boolean testFilterCondition(Node node) {
+	private boolean testFilterCondition(Node node, ProjectionProgram fallback) {
 		if (node instanceof FilterCompareId) {
 			FilterCompareId filter = (FilterCompareId) node;
 			long left = read(filter.left);
@@ -5495,11 +5570,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					filter.op, filter.constantOnLeft, hooks, filter.filterId);
 		}
 		FilterValue filter = (FilterValue) node;
-		if (filter.reusable && filter.pageProof != null && activeProjection != null) {
-			Integer pageFact = activeProjection.pageFacts.get(filter);
+		ProjectionProgram projection = fallback != null ? fallback : activeProjection;
+		if (filter.reusable && filter.pageProof != null && projection != null) {
+			Integer pageFact = fallback == null ? projection.pageFacts.get(filter) : null;
 			int outcomes = pageFact == null ? KernelTermKindProof.ALL_OUTCOMES : pageFact;
 			if (outcomes != KernelTermKindProof.TRUE_BIT) {
-				IntUnaryOperator reader = activeProjection.idReaders.get(filter);
+				IntUnaryOperator reader = projection.idReaders.get(filter);
 				if (reader != null) {
 					outcomes = filter.pageProof.evaluate(reader);
 				}

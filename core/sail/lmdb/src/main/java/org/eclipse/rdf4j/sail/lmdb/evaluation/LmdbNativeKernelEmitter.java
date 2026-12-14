@@ -437,41 +437,6 @@ final class LmdbNativeKernelEmitter {
 			return -1;
 		}
 
-		/**
-		 * Returns the proof filters which can be evaluated before a producer decodes its neighbor payload. This is
-		 * intentionally conservative: every value filter in the scheduled prefix must have an exact term-kind proof and
-		 * every operand must be a physical root or predicate column. If another value filter is present, preserving its
-		 * original hook order is more important than moving this guard ahead of payload decoding.
-		 */
-		private static List<FilterValue> projectionEarlyProofs(LmdbNativeProducerSchedule schedule) {
-			List<FilterValue> result = new ArrayList<>();
-			for (List<Node> program : schedule.programs) {
-				for (Node node : program) {
-					if (!(node instanceof FilterValue filter)) {
-						continue;
-					}
-					if (filter.pageProof == null || !earlyPhysicalFilter(schedule, filter)) {
-						return List.of();
-					}
-					result.add(filter);
-				}
-			}
-			return result;
-		}
-
-		private static boolean earlyPhysicalFilter(LmdbNativeProducerSchedule schedule, FilterValue filter) {
-			int root = schedule.layout.rootCol();
-			int predicate = schedule.layout.predicateCol();
-			boolean hasPhysicalOperand = false;
-			for (Operand argument : filter.args) {
-				if (argument.kind != Operand.COL || (argument.index != root && argument.index != predicate)) {
-					return false;
-				}
-				hasPhysicalOperand = true;
-			}
-			return hasPhysicalOperand;
-		}
-
 		private int registerLeftGroup(int[] restoreColumns) {
 			return registerLeftGroup(restoreColumns, null);
 		}
@@ -4264,6 +4229,7 @@ final class LmdbNativeKernelEmitter {
 						+ "        return " + scalarCondition(filter) + ";\n"
 						+ "    }\n\n");
 			}
+			emitEarlyPhysicalProofMethod(site);
 		}
 
 		private String projectionSourceExpression(LmdbNativeProducerSchedule schedule, int siteId) {
@@ -4349,25 +4315,19 @@ final class LmdbNativeKernelEmitter {
 			return "KernelTermKindProof.maskForId(ppIdArgs" + siteId + '_' + proof + '[' + argumentPosition + "])";
 		}
 
-		/**
-		 * Emits payload-free rejection guards for exact physical root/predicate proofs in the active fallback.
-		 */
-		private void emitEarlyPhysicalProofGuards(StringBuilder body, String indent) {
-			if (activeProjectionSite == null) {
+		private void emitEarlyPhysicalProofMethod(ProjectionSite site) {
+			if (site.schedule.earlyPhysicalProofs.isEmpty()) {
 				return;
 			}
-			ProjectionSite site = activeProjectionSite;
-			for (FilterValue filter : projectionEarlyProofs(site.schedule)) {
+			StringBuilder method = new StringBuilder("    private boolean rejectPhysical")
+					.append(site.id).append("() {\n");
+			for (FilterValue filter : site.schedule.earlyPhysicalProofs) {
 				int proof = projectionProofIndex(site.schedule, filter);
-				if (proof < 0) {
-					continue;
-				}
 				String[] args = { "-1L", "-1L", "-1L" };
 				for (int index = 0; index < filter.args.length; index++) {
 					args[index] = filter.args[index].token();
 				}
-				body.append(indent)
-						.append("if ((ppIdFact")
+				method.append("        int fact").append(proof).append(" = ppIdFact")
 						.append(site.id)
 						.append('_')
 						.append(proof)
@@ -4377,7 +4337,19 @@ final class LmdbNativeKernelEmitter {
 						.append(args[1])
 						.append(", ")
 						.append(args[2])
-						.append(") & KernelTermKindProof.TRUE_BIT) == 0) continue;\n");
+						.append(");\n")
+						.append("        if ((fact").append(proof)
+						.append(" & KernelTermKindProof.TRUE_BIT) == 0) return true;\n")
+						.append("        if (fact").append(proof)
+						.append(" != KernelTermKindProof.TRUE_BIT) return false;\n");
+			}
+			methods.add(method.append("        return false;\n    }\n\n").toString());
+		}
+
+		private void emitEarlyPhysicalProofGuard(StringBuilder body, String indent) {
+			if (activeProjectionSite != null && !activeProjectionSite.schedule.earlyPhysicalProofs.isEmpty()) {
+				body.append(indent).append("if (rejectPhysical").append(activeProjectionSite.id)
+						.append("()) end = 0L;\n");
 			}
 		}
 
@@ -7351,6 +7323,7 @@ final class LmdbNativeKernelEmitter {
 							.append(a)
 							.append(");\n");
 					body.append(indent).append("            long end = ").append(view).append(".size(rh);\n");
+					emitEarlyPhysicalProofGuard(body, indent + "            ");
 					body.append(indent).append("            if (").append(b).append(" < 0) {\n");
 					body.append(indent).append("                ").append(b).append(" = 0L;\n");
 					body.append(indent).append("            }\n");
@@ -7427,6 +7400,7 @@ final class LmdbNativeKernelEmitter {
 							.append(cursor)
 							.append(".runHandle();\n");
 					body.append(indent).append("        long end = ").append(view).append(".size(rh);\n");
+					emitEarlyPhysicalProofGuard(body, indent + "        ");
 					body.append(indent)
 							.append("        if (")
 							.append(c)
@@ -7520,9 +7494,9 @@ final class LmdbNativeKernelEmitter {
 						.append(a)
 						.append(");\n");
 				body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
 				body.append(indent).append("        for (; ").append(b).append(" < end; ").append(b).append("++) {\n");
 				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				emitEarlyPhysicalProofGuards(body, indent + "            ");
 				String enumInner = emitKeyRunCtxEntry(body, indent + "            ", enumerate, cursor, b);
 				body.append(enumInner)
 						.append("v")
@@ -7617,9 +7591,9 @@ final class LmdbNativeKernelEmitter {
 							.append("++;\n");
 				}
 				body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
 				body.append(indent).append("        for (; ").append(b).append(" < end; ").append(b).append("++) {\n");
 				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				emitEarlyPhysicalProofGuards(body, indent + "            ");
 				String enumInner = emitKeyRunCtxEntry(body, indent + "            ", enumerate, cursor, b);
 				body.append(enumInner)
 						.append("v")
@@ -8515,13 +8489,16 @@ final class LmdbNativeKernelEmitter {
 					.append("            long end = ")
 					.append(view)
 					.append(".size(rh);\n");
-			if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY) {
+			if (!nodeAny) {
 				body.append(indent)
 						.append("            v")
 						.append(enumerate.predicateCol)
 						.append(" = ")
 						.append(view)
 						.append(".predicateAt(po);\n");
+				emitEarlyPhysicalProofGuard(body, indent + "            ");
+			}
+			if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY) {
 				if (wildcardMultiplicityTail(enumerate)) {
 					body.append(indent).append("            updateBy(end);\n");
 					body.append(indent)
@@ -8592,14 +8569,7 @@ final class LmdbNativeKernelEmitter {
 							.append("            }\n");
 				}
 				body.append(indent).append("            if (accepted) {\n");
-				if (!nodeAny) {
-					body.append(indent)
-							.append("                v")
-							.append(enumerate.predicateCol)
-							.append(" = ")
-							.append(view)
-							.append(".predicateAt(po);\n");
-				} else {
+				if (nodeAny) {
 					body.append(indent).append("                wildcardAny = true;\n");
 				}
 				body.append(next(nextTemplate, indent + "                "));
@@ -8658,11 +8628,9 @@ final class LmdbNativeKernelEmitter {
 			case NODE_ANY:
 			case PREDICATE_ANY:
 			case PAIR_PRESENCE:
-				emitWildcardAcceptance(body, indent + "        ", enumerate, cursor, "end");
-				body.append(indent).append("        if (accepted) {\n");
 				if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_PRESENCE) {
 					body.append(indent)
-							.append("            v")
+							.append("        v")
 							.append(enumerate.keyCol)
 							.append(" = ")
 							.append(cursor)
@@ -8670,12 +8638,15 @@ final class LmdbNativeKernelEmitter {
 				}
 				if (!nodeAny) {
 					body.append(indent)
-							.append("            v")
+							.append("        v")
 							.append(enumerate.predicateCol)
 							.append(" = ")
 							.append(view)
 							.append(".predicateAt(po);\n");
 				}
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
+				emitWildcardAcceptance(body, indent + "        ", enumerate, cursor, "end");
+				body.append(indent).append("        if (accepted) {\n");
 				if (nodeAny) {
 					body.append(indent).append("            wildcardAny = true;\n");
 				} else if (predicateAny) {
@@ -8697,6 +8668,7 @@ final class LmdbNativeKernelEmitter {
 						.append(" = ")
 						.append(view)
 						.append(".predicateAt(po);\n");
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
 				if (wildcardMultiplicityTail(enumerate)) {
 					body.append(indent).append("        updateBy(end);\n");
 					break;
@@ -8722,10 +8694,10 @@ final class LmdbNativeKernelEmitter {
 						.append(" = ")
 						.append(view)
 						.append(".predicateAt(po);\n");
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
 				body.append(indent).append("        for (long i = 0L; i < end; i++) {\n");
 				body.append(indent)
 						.append("            if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				emitEarlyPhysicalProofGuards(body, indent + "            ");
 				String payloadInner = emitKeyRunCtxEntry(body, indent + "            ", enumerate, cursor, "i");
 				body.append(payloadInner)
 						.append("v")
@@ -9559,9 +9531,16 @@ final class LmdbNativeKernelEmitter {
 							.append("++;\n");
 				}
 				body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
+				if (weighted) {
+					emitWeightedContinuation(body, indent + "        ", "end", nextTemplate);
+					body.append(indent).append("    }\n");
+					endKeyCursorScope(body, indent + "    ", cursor);
+					body.append(indent).append("}\n");
+					return;
+				}
 				body.append(indent).append("        for (long i = 0L; i < end; i++) {\n");
 				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				emitEarlyPhysicalProofGuards(body, indent + "            ");
 				String enumInner = emitKeyRunCtxEntry(body, indent + "            ", enumerate, cursor, "i");
 				body.append(enumInner)
 						.append("v")
@@ -9701,9 +9680,9 @@ final class LmdbNativeKernelEmitter {
 							.append(indent)
 							.append("            long end = ")
 							.append(v)
-							.append(".size(rh);\n")
-							.append(indent)
-							.append("            for (long i = 0L; i < end; i++) {\n");
+							.append(".size(rh);\n");
+					emitEarlyPhysicalProofGuard(body, indent + "            ");
+					body.append(indent).append("            for (long i = 0L; i < end; i++) {\n");
 					body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 					String enumInner = indent + "                ";
 					if (enumerate.target != null) {
@@ -9784,9 +9763,9 @@ final class LmdbNativeKernelEmitter {
 							.append(indent)
 							.append("            long end = ")
 							.append(v)
-							.append(".size(rh);\n")
-							.append(indent)
-							.append("            for (long i = 0L; i < end; i++) {\n");
+							.append(".size(rh);\n");
+					emitEarlyPhysicalProofGuard(body, indent + "            ");
+					body.append(indent).append("            for (long i = 0L; i < end; i++) {\n");
 					body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 					String enumInner = indent + "                ";
 					enumInner = emitCtxEntry(body, enumInner, enumerate, v, "i");
