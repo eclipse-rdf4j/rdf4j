@@ -307,6 +307,28 @@ class LmdbNativeWeightedPipelineTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void incompletePathCannotProveWitnessAbsence(boolean compiled) throws Exception {
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var links = new CountingAdjacency(10, new long[][] { { 100, 101 } });
+		var partial = new CountingAdjacency(10, new long[][] { { 11 } }) {
+			@Override
+			public long find(long key) {
+				return key == 11 ? NOT_COVERED : super.find(key);
+			}
+		};
+		var path = new PathExpand(1, Operand.col(0), 2, 1);
+		var missing = new FilterCompareId(false, Operand.col(2), Operand.constant(0));
+		// A real witness can short-circuit before the next hop. Failing to find one requires full coverage.
+		assertCount(compiled, 2, List.of(root, new Exists(false, List.of(path))), links, partial);
+		for (boolean negated : List.of(false, true)) {
+			var witness = new Exists(negated, List.of(path, missing));
+			assertThrows(IllegalStateException.class,
+					() -> assertCount(compiled, negated ? 2 : 0, List.of(root, witness), links, partial));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void incompleteRunsDeclineBeforePublishingACount(boolean compiled) {
 		var root = new EnumerateAdjKeys(0, 0, 1);
 		var links = new CountingAdjacency(10, new long[][] { { 100, 101 } });
@@ -319,7 +341,8 @@ class LmdbNativeWeightedPipelineTest {
 		var key = Operand.col(0);
 		assertAll(List.<Node>of(new Probe(1, key, 2), new LeftProbe(1, key, 2),
 				new ProbeClose(1, key, Operand.constant(0), true), new PathExpand(1, key, 2, 1),
-				new Exists(true, List.of(new Probe(1, key, 2))))
+				new Exists(true, List.of(new Probe(1, key, 2))),
+				new Exists(true, List.of(new PathExpand(1, key, 2, 1))))
 				.stream()
 				.map(node -> () -> assertThrows(IllegalStateException.class,
 						() -> assertCount(compiled, 0L, List.of(root, node), links, partial),

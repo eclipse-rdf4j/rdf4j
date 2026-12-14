@@ -59,12 +59,10 @@ public final class KernelPathCountMemo {
 		if (found >= 0) {
 			return entries[found + COUNT];
 		}
-		long total = 0L;
+		long total;
 		try (var path = new KernelExpansionCursors.Path(adjacency, start, minHops, contexts, cancellation)) {
-			while (path.next()) {
-				total = Math.incrementExact(total);
-			}
-			if (path.incomplete()) {
+			total = path.countRemaining();
+			if (total < 0L) {
 				return -1L;
 			}
 		}

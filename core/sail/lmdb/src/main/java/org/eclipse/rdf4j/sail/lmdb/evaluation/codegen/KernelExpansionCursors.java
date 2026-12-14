@@ -213,6 +213,14 @@ public final class KernelExpansionCursors {
 
 		@Override
 		public boolean next() {
+			boolean found = advance();
+			if (!found && incomplete) {
+				throw new IllegalStateException("Incomplete adjacency coverage in native path");
+			}
+			return found;
+		}
+
+		private boolean advance() {
 			if (done)
 				return false;
 			KernelRuntime.checkCancelled(cancellation);
@@ -273,8 +281,12 @@ public final class KernelExpansionCursors {
 			}
 		}
 
-		boolean incomplete() {
-			return incomplete;
+		long countRemaining() {
+			long count = 0L;
+			while (advance()) {
+				count = Math.incrementExact(count);
+			}
+			return incomplete ? -1L : count;
 		}
 
 		@Override
