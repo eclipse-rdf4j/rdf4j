@@ -25,6 +25,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -457,6 +458,52 @@ class LmdbNativeFilterFusionTest {
 		assertPrimitiveTruth(new Compare(text("unrelated"),
 				call(FN.SUBSTRING_AFTER, new Str(Var.of("label")), text("@@")), CompareOp.NE), worker, LABEL_ID,
 				LmdbNativeTruth.TRUE);
+	}
+
+	@Test
+	void lengthComparisonReadsSuppliedInteger() {
+		var codec = mock(LmdbNativeValueCodec.class);
+		when(codec.decode(LABEL_ID, ValuePosition.NONE)).thenReturn(decoded(VF.createLiteral("abcd")));
+		var worker = worker(codec);
+		var reads = new AtomicInteger();
+		var limit = new SimpleLiteral("04", CoreDatatype.XSD.INTEGER) {
+			@Override
+			public BigInteger integerValue() {
+				reads.incrementAndGet();
+				return BigInteger.valueOf(4);
+			}
+		};
+		var length = call(FN.STRING_LENGTH, new Str(Var.of("label")));
+		var predicate = new Compare(length, Var.of("limit", limit), CompareOp.EQ);
+
+		assertPrimitiveTruth(predicate, worker, LABEL_ID, LmdbNativeTruth.TRUE);
+		assertThat(reads.get()).isPositive();
+	}
+
+	@Test
+	void substringRegionReadsSuppliedOffsets() {
+		var codec = mock(LmdbNativeValueCodec.class);
+		when(codec.decode(LABEL_ID, ValuePosition.NONE)).thenReturn(decoded(VF.createLiteral("abcd")));
+		var worker = worker(codec);
+		var startReads = new AtomicInteger();
+		var widthReads = new AtomicInteger();
+		var start = Var.of("start", observedIndex(startReads));
+		var width = new ValueConstant(observedIndex(widthReads));
+
+		assertPrimitiveTruth(region(FN.SUBSTRING, text("bc"), start, width), worker, LABEL_ID,
+				LmdbNativeTruth.TRUE);
+		assertThat(startReads.get()).isPositive();
+		assertThat(widthReads.get()).isPositive();
+	}
+
+	private static Literal observedIndex(AtomicInteger reads) {
+		return new SimpleLiteral("02", CoreDatatype.XSD.INTEGER) {
+			@Override
+			public int intValue() {
+				reads.incrementAndGet();
+				return 2;
+			}
+		};
 	}
 
 	private static Compare region(IRI function, ValueExpr expected, ValueExpr... arguments) {

@@ -22,7 +22,6 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -43,9 +42,9 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -422,19 +421,38 @@ final class LmdbNativeScalarExpressionCompiler {
 	}
 
 	static BigInteger exactIntegerConstant(ValueExpr expr) {
+		Literal literal = validatedIntegerConstant(expr);
+		if (literal == null) {
+			return null;
+		}
+		try {
+			return QueryOperands.integerValue(literal);
+		} catch (NumberFormatException e) {
+			return null;
+		}
+	}
+
+	static Integer exactIntConstant(ValueExpr expr) {
+		Literal literal = validatedIntegerConstant(expr);
+		// Some integer accessors narrow large values. Leave those values to the generic function.
+		if (literal == null || !QueryOperands.isValidNumericLexical(literal.getLabel(), CoreDatatype.XSD.INT)) {
+			return null;
+		}
+		try {
+			return literal.intValue();
+		} catch (NumberFormatException e) {
+			return null;
+		}
+	}
+
+	private static Literal validatedIntegerConstant(ValueExpr expr) {
 		if (!(constantOperand(expr) instanceof Literal literal)) {
 			return null;
 		}
 		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		String label = literal.getLabel();
-		if (datatype == null || !datatype.isIntegerDatatype() || !XMLDatatypeUtil.isValidValue(label, datatype)) {
-			return null;
-		}
-		try {
-			return new BigInteger(label);
-		} catch (NumberFormatException e) {
-			return null;
-		}
+		return datatype == null || !datatype.isIntegerDatatype()
+				? null
+				: QueryOperands.validatedNumericOperand(literal, datatype);
 	}
 
 	/** True only when every successful evaluation produces a plain string. */

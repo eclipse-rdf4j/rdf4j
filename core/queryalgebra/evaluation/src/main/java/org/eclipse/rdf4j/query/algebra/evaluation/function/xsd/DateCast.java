@@ -49,7 +49,8 @@ public class DateCast extends CastFunction {
 				try {
 					CoreDatatype.XSD calendarType = datatype == CoreDatatype.XSD.STRING ? CoreDatatype.XSD.DATETIME
 							: datatype;
-					XMLGregorianCalendar calendar = CalendarValues.copy(QueryOperands.calendarOperand(literal, calendarType));
+					XMLGregorianCalendar calendar = CalendarValues
+							.copy(QueryOperands.calendarOperand(literal, calendarType));
 					calendar.setTime(FIELD_UNDEFINED, FIELD_UNDEFINED, FIELD_UNDEFINED);
 					return vf.createLiteral(formatConvertedCalendar(calendar), CoreDatatype.XSD.DATE);
 				} catch (IllegalArgumentException e) {

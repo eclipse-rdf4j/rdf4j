@@ -5161,7 +5161,8 @@ final class LmdbNativeKernelEmitter {
 			String args = "(" + filter.filterId + ", a0, a1, a2)";
 			if (filter.direct != null) {
 				String condition = filter.direct.javaExpression();
-				String result = filter.observed ? "hooks.recordScalarOutcome(" + filter.filterId + ", " + condition + ")"
+				String result = filter.observed
+						? "hooks.recordScalarOutcome(" + filter.filterId + ", " + condition + ")"
 						: condition;
 				return "(directScalarEvaluation ? " + result + " : hooks.testFilter" + args + ")";
 			}

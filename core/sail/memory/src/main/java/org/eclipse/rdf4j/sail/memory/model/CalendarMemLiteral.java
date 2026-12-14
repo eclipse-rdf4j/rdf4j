@@ -15,8 +15,8 @@ import java.io.IOException;
 
 import javax.xml.datatype.XMLGregorianCalendar;
 
-import org.eclipse.rdf4j.model.base.CalendarValues;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.base.CalendarValues;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 

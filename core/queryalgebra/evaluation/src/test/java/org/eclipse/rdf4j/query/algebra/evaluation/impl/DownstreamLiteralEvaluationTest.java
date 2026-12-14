@@ -45,8 +45,10 @@ class DownstreamLiteralEvaluationTest {
 		var excluded = new CachedInteger("1", "1");
 		var rows = evaluate("""
 				SELECT ?value ?derived WHERE {
-				  VALUES ?value { 0 }
-				  FILTER(?value > 2)
+				  {
+				    VALUES ?value { 0 }
+				    FILTER(?value > 2)
+				  }
 				  BIND(?value + 0.5 AS ?derived)
 				} ORDER BY ?value
 				""", larger, excluded, smaller);

@@ -900,21 +900,21 @@ public final class LmdbNativeExpressionCompiler {
 		if (args.size() < 2 || args.size() > 3) {
 			return null;
 		}
-		BigInteger start = LmdbNativeScalarExpressionCompiler.exactIntegerConstant(args.get(1));
-		if (start == null || start.bitLength() > Integer.SIZE - 1 || start.intValue() == Integer.MIN_VALUE) {
+		Integer start = LmdbNativeScalarExpressionCompiler.exactIntConstant(args.get(1));
+		if (start == null || start == Integer.MIN_VALUE) {
 			return null;
 		}
-		int offset = start.intValue() - 1;
+		int offset = start - 1;
 		int from = Math.max(0, offset);
 		if (args.size() == 2) {
 			return text -> compareRegion(text, from, text.length(), expected, equal);
 		}
-		BigInteger width = LmdbNativeScalarExpressionCompiler.exactIntegerConstant(args.get(2));
-		if (width == null || width.bitLength() > Integer.SIZE - 1) {
+		Integer width = LmdbNativeScalarExpressionCompiler.exactIntConstant(args.get(2));
+		if (width == null) {
 			return null;
 		}
-		long end = (long) offset + width.intValue();
-		if (width.signum() <= 0 || end < 0L) {
+		long end = (long) offset + width;
+		if (width <= 0 || end < 0L) {
 			LmdbNativeTruth empty = expected.isEmpty() == equal ? TRUE : FALSE;
 			return text -> empty;
 		}

@@ -58,11 +58,12 @@ public class Seconds implements Function {
 						BigDecimal fraction = calValue.getFractionalSecond();
 						BigDecimal wholeSeconds = BigDecimal.valueOf(seconds);
 						if (fraction == null) {
-							return valueFactory.createLiteral(wholeSeconds);
+							return QueryOperands.numericResult(valueFactory, wholeSeconds);
 						}
 						// Keep the established fractional spelling (10.0, 10.12) without rounding through double.
-						return valueFactory.createLiteral(fraction.signum() == 0 ? wholeSeconds.setScale(1)
-								: wholeSeconds.add(fraction.stripTrailingZeros()));
+						return QueryOperands.numericResult(valueFactory,
+								fraction.signum() == 0 ? wholeSeconds.setScale(1)
+										: wholeSeconds.add(fraction.stripTrailingZeros()));
 					} else {
 						throw new ValueExprEvaluationException("can not determine seconds from value: " + argValue);
 					}

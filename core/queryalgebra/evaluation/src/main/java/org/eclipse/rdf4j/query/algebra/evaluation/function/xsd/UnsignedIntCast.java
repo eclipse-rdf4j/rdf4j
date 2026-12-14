@@ -41,7 +41,8 @@ public class UnsignedIntCast extends IntegerCastFunction {
 	protected Optional<Literal> createTypedLiteral(ValueFactory vf, BigInteger integerValue)
 			throws ArithmeticException {
 		return integerValue.signum() >= 0 && integerValue.bitLength() <= Integer.SIZE
-				? Optional.of(vf.createLiteral(integerValue.toString(), XSD.UNSIGNED_INT)) : Optional.empty();
+				? Optional.of(vf.createLiteral(integerValue.toString(), XSD.UNSIGNED_INT))
+				: Optional.empty();
 	}
 
 }

@@ -60,7 +60,8 @@ public class QueryEvaluationUtil {
 	private static final ThreadLocal<CalendarValueCache> CALENDAR_VALUE_CACHE = ThreadLocal
 			.withInitial(CalendarValueCache::new);
 	private static final Class<?> TYPED_LITERAL_CLASS = SimpleValueFactory.getInstance()
-			.createLiteral("1", CoreDatatype.XSD.INT).getClass();
+			.createLiteral("1", CoreDatatype.XSD.INT)
+			.getClass();
 
 	/*
 	 * ======================================================================= EBV helper

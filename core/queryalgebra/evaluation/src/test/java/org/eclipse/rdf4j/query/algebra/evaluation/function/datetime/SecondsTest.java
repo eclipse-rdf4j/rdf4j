@@ -12,12 +12,16 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.datetime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -28,6 +32,23 @@ class SecondsTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private final Seconds seconds = new Seconds();
+
+	@Test
+	void suppliesExactSecondsToTheLexicalFactory() {
+		for (String lexical : List.of("07", "07.0", "07.000000000000000001")) {
+			String expected = lexical.substring(1);
+			Literal result = VF.createLiteral(expected, XSD.DECIMAL);
+			ValueFactory factory = new SimpleValueFactory() {
+				@Override
+				public Literal createLiteral(String label, CoreDatatype datatype) {
+					assertEquals(expected, label);
+					assertSame(CoreDatatype.XSD.DECIMAL, datatype);
+					return result;
+				}
+			};
+			assertSame(result, seconds.evaluate(factory, VF.createLiteral("12:00:" + lexical, XSD.TIME)));
+		}
+	}
 
 	@Test
 	void preservesExactFractionWithoutRoundingIntoTheNextMinute() {

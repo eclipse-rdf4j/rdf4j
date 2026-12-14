@@ -87,7 +87,8 @@ class NumericRangeComparisonTest {
 		var calls = new ArrayList<String>();
 		var right = new RecordingInteger("right", "18", BigInteger.valueOf(18), calls);
 		assertAll(List.of("17", " \t+17\n", "-9223372036854775808", "9223372036854775808", " 9223372036854775808 ")
-				.stream().map(label -> () -> {
+				.stream()
+				.map(label -> () -> {
 					calls.clear();
 					BigInteger expected = new BigInteger(label.strip());
 					var left = new RecordingInteger("left", label, expected, calls);

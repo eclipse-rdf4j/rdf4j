@@ -1987,7 +1987,8 @@ public class QueryEvaluationUtility {
 		} else if (datatype == CoreDatatype.XSD.BOOLEAN) {
 			try {
 				return QueryOperands.validatedNumericOperand(literal, datatype) == null
-						? Result.incompatibleValueExpression : Result.fromBoolean(QueryOperands.booleanValue(literal));
+						? Result.incompatibleValueExpression
+						: Result.fromBoolean(QueryOperands.booleanValue(literal));
 			} catch (IllegalArgumentException invalid) {
 				return Result.incompatibleValueExpression;
 			}
@@ -2169,7 +2170,8 @@ public class QueryEvaluationUtility {
 			}
 			if (leftType == CoreDatatype.XSD.FLOAT || rightType == CoreDatatype.XSD.FLOAT) {
 				// Promote both operands to float before widening; the widening itself is exact.
-				return floatingPointOrder(QueryOperands.floatValue(leftLit), QueryOperands.floatValue(rightLit), predicate);
+				return floatingPointOrder(QueryOperands.floatValue(leftLit), QueryOperands.floatValue(rightLit),
+						predicate);
 			}
 			return Order.from(QueryOperands.decimalValue(leftLit).compareTo(QueryOperands.decimalValue(rightLit)));
 		} catch (IllegalArgumentException invalidLexicalForm) {
@@ -2193,10 +2195,12 @@ public class QueryEvaluationUtility {
 			CoreDatatype.XSD leftCoreDatatype, CoreDatatype.XSD rightCoreDatatype, boolean leftLangLit,
 			boolean rightLangLit, CoreDatatype.XSD commonDatatype) {
 		if (commonDatatype == CoreDatatype.XSD.BOOLEAN) {
-			return Order.from(Boolean.compare(QueryOperands.booleanValue(leftLit), QueryOperands.booleanValue(rightLit)));
+			return Order
+					.from(Boolean.compare(QueryOperands.booleanValue(leftLit), QueryOperands.booleanValue(rightLit)));
 		} else if (commonDatatype.isCalendarDatatype()) {
 			XMLGregorianCalendar left = QueryOperands.calendarOperand(leftLit, leftCoreDatatype);
-			XMLGregorianCalendar right = leftLit == rightLit ? left : QueryOperands.calendarOperand(rightLit, rightCoreDatatype);
+			XMLGregorianCalendar right = leftLit == rightLit ? left
+					: QueryOperands.calendarOperand(rightLit, rightCoreDatatype);
 
 			int compare = QueryOperands.compareCalendars(left, right);
 

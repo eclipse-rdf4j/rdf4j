@@ -124,7 +124,8 @@ public abstract class CastFunction implements Function {
 	}
 
 	static double floatingPointValue(Literal literal, CoreDatatype.XSD datatype) {
-		return datatype == CoreDatatype.XSD.FLOAT ? QueryOperands.floatValue(literal) : QueryOperands.doubleValue(literal);
+		return datatype == CoreDatatype.XSD.FLOAT ? QueryOperands.floatValue(literal)
+				: QueryOperands.doubleValue(literal);
 	}
 
 	final void validateNumericSource(Literal literal, CoreDatatype.XSD datatype) {

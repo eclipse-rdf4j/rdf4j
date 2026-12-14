@@ -260,7 +260,8 @@ public class ValueComparator implements Comparator<Value> {
 			String label = literal.getLabel();
 			Literal.BaseDirection baseDirection = literal.getBaseDirection();
 			try {
-				XMLGregorianCalendar localStart = CalendarValues.copy(QueryOperands.calendarOperand(literal, label, datatype));
+				XMLGregorianCalendar localStart = CalendarValues
+						.copy(QueryOperands.calendarOperand(literal, label, datatype));
 				int timezoneMinutes = localStart.getTimezone();
 				boolean timezoneDefined = timezoneMinutes != DatatypeConstants.FIELD_UNDEFINED;
 				Duration extent = canonicalizeLocalStart(localStart, datatype);

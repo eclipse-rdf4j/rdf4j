@@ -49,7 +49,8 @@ public class BooleanCast extends CastFunction {
 						QueryOperands.longValue(literal) != 0;
 					case INTEGER -> QueryOperands.integerValue(literal).signum() != 0;
 					default -> QueryOperands.isValidNumericLexical(literal.getLabel(), CoreDatatype.XSD.LONG)
-							? QueryOperands.longValue(literal) != 0 : QueryOperands.integerValue(literal).signum() != 0;
+							? QueryOperands.longValue(literal) != 0
+							: QueryOperands.integerValue(literal).signum() != 0;
 					};
 				}
 
