@@ -2526,6 +2526,23 @@ class LmdbNativeKernelLoweringTest {
 		}
 	}
 
+	@Test
+	void pureBindBypassesScratchRowAndRetainsDuplicates() throws Exception {
+		var recipe = pureComputedInlineId(1);
+		var computed = new LmdbNativeCompiledInlineId(2L, true, input -> {
+			assertFalse(input instanceof RowState, "scratch row used by pure inline BIND");
+			return input.id(1);
+		}, recipe.scalarPlan());
+		var extension = new ExtensionPlan(pattern(Term.slot(0), Term.slot(1)),
+				new CopyBinding[] { CopyBinding.computed(2, computed) });
+		var lowered = LmdbNativeKernelLowering.lowerRows(extension, freshRow(), null);
+		assertNotNull(lowered);
+		var rows = runLoweredRows(lowered, new CseAdjacency(lowered.bindings.adjacencies[0].bySubject),
+				new AtomicInteger());
+		assertEquals(List.of("[10, 100, 100]", "[10, 100, 100]", "[10, 101, 101]",
+				"[20, 200, 200]", "[20, 200, 200]"), rows);
+	}
+
 	private static LmdbNativeCompiledInlineId countedPureComputedInlineId(int sourceSlot, AtomicInteger evaluations) {
 		LmdbNativeCompiledInlineId template = pureComputedInlineId(sourceSlot);
 		return new LmdbNativeCompiledInlineId(template.requiredMask(), template.encounterOrderReplaySafe(), row -> {

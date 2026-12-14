@@ -24,6 +24,7 @@ final class KernelScalarInput implements LmdbNativeSlotReader {
 	private long first;
 	private long second;
 	private long third;
+	private long[] wide;
 
 	KernelScalarInput(RowState owner) {
 		this.owner = owner;
@@ -40,12 +41,30 @@ final class KernelScalarInput implements LmdbNativeSlotReader {
 		return true;
 	}
 
+	boolean enter(int[] arguments, long[] inputs) {
+		if (slots != null) {
+			return false;
+		}
+		slots = arguments;
+		wide = inputs;
+		return true;
+	}
+
 	void leave() {
 		slots = null;
+		wide = null;
 	}
 
 	@Override
 	public long id(int slot) {
+		if (wide != null) {
+			for (int i = 0; i < slots.length; i++) {
+				if (slots[i] == slot) {
+					return wide[i];
+				}
+			}
+			throw new IllegalStateException("Undeclared scalar register " + slot);
+		}
 		if (slots.length > 0 && slot == slots[0]) {
 			return first;
 		}
@@ -56,6 +75,30 @@ final class KernelScalarInput implements LmdbNativeSlotReader {
 			return third;
 		}
 		throw new IllegalStateException("Undeclared scalar register " + slot);
+	}
+
+	long argumentOrUnknown(int slot) {
+		for (int arg : slots) {
+			if (arg == slot) {
+				return id(slot);
+			}
+		}
+		return NativeLmdbQuerySource.UNKNOWN_ID;
+	}
+
+	@Override
+	public boolean hasDecodedValue(int slot, LmdbNativeValueCodec codec) {
+		return owner.hasDecodedValue(slot, id(slot), codec);
+	}
+
+	@Override
+	public LmdbNativeValueCodec.DecodedValue decodedValue(int slot, LmdbNativeValueCodec codec, boolean assured) {
+		return owner.decodedValue(slot, id(slot), codec, assured);
+	}
+
+	@Override
+	public long unchangedStoredInputId(LmdbNativeValueCodec.DecodedValue value) {
+		return owner.unchangedStoredInputId(value, this);
 	}
 
 	@Override

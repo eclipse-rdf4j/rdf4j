@@ -426,6 +426,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			scratch.beginLogicalSolution();
 		}
 		int[] argSlots = hook.argSlots;
+		if (hook.registerInput && scalarInput.enter(argSlots, a0, a1, UNKNOWN)) {
+			return registerBind(hook);
+		}
 		long previous0 = UNKNOWN;
 		long previous1 = UNKNOWN;
 		int installed = 0;
@@ -468,6 +471,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (hook.startsSolution) {
 			scratch.beginLogicalSolution();
 		}
+		if (hook.registerInput && scalarInput.enter(hook.argSlots, bindInputs[bindId])) {
+			return registerBind(hook);
+		}
 		long[] previous = bindPrevious[bindId];
 		int installed = 0;
 		boolean nested = LmdbNativeEvaluationStrategy.enterKernelSubplan();
@@ -485,6 +491,28 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				--installed;
 				scratch.replaceSlot(hook.argSlots[installed], previous[installed]);
 			}
+		}
+	}
+
+	private long registerBind(LmdbNativeKernelBindings.BindHook hook) {
+		try {
+			CopyBinding copy = hook.copy;
+			var inline = copy == null ? hook.computed : copy.computed;
+			long result;
+			if (inline != null) {
+				result = inline.id(scalarInput);
+			} else {
+				var value = (copy == null ? hook.computedValue : copy.computedValue).value(scalarInput);
+				if (value == null || value.error() || !(source instanceof SyntheticValueSource synthetic)) {
+					result = UNKNOWN;
+				} else {
+					result = copy == null ? synthetic.internComputedValue(value)
+							: synthetic.internComputedValue(copy, value, scratch.positionMask(copy.targetSlot), scalarInput);
+				}
+			}
+			return copy == null ? result : bindResult(copy, result);
+		} finally {
+			scalarInput.leave();
 		}
 	}
 
@@ -1196,7 +1224,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	 */
 	private static long fixedMemoryBytes(RowState liveRow, LmdbNativeKernelBindings bindings,
 			LmdbNativeKernelBindings.FilterHook[] filterHooks, LmdbNativeKernelBindings.BindHook[] bindHooks) {
-		long bytes = 512L + 48L; // includes the worker register view
+		long bytes = 512L + 64L; // includes the worker register view
 		int slots = liveRow.layout.slotNames().length;
 		int trail = Math.max(8, Math.multiplyExact(slots, 4));
 		bytes = addBytes(bytes, arrayBytes(slots, Long.BYTES));

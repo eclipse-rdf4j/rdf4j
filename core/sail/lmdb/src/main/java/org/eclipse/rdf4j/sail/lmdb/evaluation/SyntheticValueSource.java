@@ -242,7 +242,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	long internComputedValue(CopyBinding assignment, LmdbNativeValueCodec.DecodedValue value, int positionMask,
-			RowState row) {
+			LmdbNativeSlotReader row) {
 		if (generatedKeyAuthority != null && generatedKeyPlan.discards(assignment)) {
 			return LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 		}

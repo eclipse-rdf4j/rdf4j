@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelScanner;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.TypeMatrixContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
  * Binding descriptor produced by {@code LmdbNativeKernelLowering} alongside a kernel IR tree (plan:
@@ -106,6 +107,7 @@ final class LmdbNativeKernelBindings {
 		final int[] argSlots; // engine slots receiving arguments, ascending mask order
 		final CopyBinding copy;
 		final boolean startsSolution;
+		final boolean registerInput;
 
 		BindHook(CopyBinding copy, int[] argSlots) {
 			this(null, null, copy, argSlots, false);
@@ -132,6 +134,9 @@ final class LmdbNativeKernelBindings {
 			this.argSlots = argSlots;
 			this.startsSolution = startsSolution;
 			this.builtin = builtin;
+			var plan = scalarPlan();
+			registerInput = !startsSolution && (builtin == Builtin.NULL_PLACEHOLDER_TO_UNBOUND
+					|| plan != null && plan.effect() == EffectClass.PURE && workerBindable());
 		}
 
 		/** An internal slot representation conversion, independent of RDF expressions, sources and query scope. */
@@ -190,8 +195,8 @@ final class LmdbNativeKernelBindings {
 			if (copy != null && !copy.encounterOrderReplaySafe) {
 				return false;
 			}
-			return plan.effect() == org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass.PURE
-					|| plan.effect() == org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass.QUERY_STABLE;
+			return plan.effect() == EffectClass.PURE
+					|| plan.effect() == EffectClass.QUERY_STABLE;
 		}
 
 		BindHook bindForWorker(NativeScalarPlan.WorkerContext context) {

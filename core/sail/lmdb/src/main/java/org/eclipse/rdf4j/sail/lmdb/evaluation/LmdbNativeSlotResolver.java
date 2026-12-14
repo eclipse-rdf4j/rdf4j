@@ -37,6 +37,10 @@ interface LmdbNativeSlotResolver {
 interface LmdbNativeSlotReader {
 	long id(int slot);
 
+	default long unchangedStoredInputId(LmdbNativeValueCodec.DecodedValue value) {
+		return NativeLmdbQuerySource.UNKNOWN_ID;
+	}
+
 	/** Internal physical lane; ordinary readers carry RDF term IDs only. */
 	default NativeResultCell summaryCell(int slot) {
 		return null;
