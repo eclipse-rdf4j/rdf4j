@@ -15,7 +15,9 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
 - [x] (2026-12-14 15:57Z) Profile recorded in `commit-sink-cost-spike.txt` (untracked, repository root); plan written.
 - [x] (2026-12-14 16:20Z) Milestone 0: `ReferenceChunkOutput` (frozen copy), `ChunkOutputGoldenTest` (3 tests, green, and shown to catch a one-character format change that `ChunkInputRoundTripTest` misses), `ChunkOutputBenchmark`, and baseline medians in `chunk-encoder-benchmark.txt` (untracked, repository root): `update` 22 tuples 856 ns (split 0) and 767 ns (split 1) per chunk.
 - [x] (2026-12-14 17:21Z) Milestone 1 (analysis, no production change): an update rewrites 3.7 chunks and each encode takes 1.92 µs in the store; real chunks are shaped differently from the first synthetic `update` data, so the benchmark's `update` distribution now mimics them (new baseline 908 / 847 ns for 22 tuples, split 0 / 1); the exact varint-length loop and the varint emit are the main costs; a branch-free length prototype is 18 to 22% faster with identical bytes. Candidate order recorded in the `Decision Log`. Evidence in `chunk-encoder-analysis.txt` (untracked, repository root).
-- [ ] Milestone 2: apply the chosen changes one at a time, each kept only if the golden test passes and the benchmark improves.
+- [x] (2026-12-14 17:45Z) Milestone 2, candidate 1 (branch-free varint length): kept. Golden and codec tests 7/7; `update` 22 tuples 888 to 669 ns (split 0, -25%) and 738 to 594 ns (split 1, -20%) against the old encoder in the same session; no case slower.
+- [ ] Milestone 2, candidate 2 (cheaper varint emit).
+- [ ] Milestone 2, candidate 3 (analysis in `addTuple`).
 - [ ] Milestone 3: end-to-end measurement and LMDB module run.
 
 
@@ -34,6 +36,14 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
       32 tuples: dense 716 / 636, sparse 2099 / 1691, update 1195 / 1082
 
 - Observation: encoding an update-like chunk of 22 tuples costs about 0.8 µs in the benchmark, less than half of the roughly 1.9 µs per chunk estimated from the profile (139 samples of 919 at 51 µs per update, assuming four chunk rewrites per update). Either an update rewrites more than four chunks (splits and merges of neighbouring chunks also encode), or the encoder runs slower inside the store (cold CPU caches, different data shapes, different compilation). Milestone 1 must settle this before choosing candidates, because the expected end-to-end gain depends on it.
+
+- Observation (Milestone 2, candidate 1): the branch-free length gains more in the benchmark than in the prototype timing, and helps every distribution.
+  Evidence (medians of 15 iterations, ns per chunk; old encoder `update` rows measured in the same session just before, other old rows from the Milestone 0 baseline):
+
+      update 22 split 0:  888 ->  669 (-25%)    update 22 split 1:  738 ->  594 (-20%)
+      update 32 split 0: 1103 ->  932 (-15%)    update 32 split 1: 1001 ->  820 (-18%)
+      dense  22 split 0:  531 ->  345 (-35%)    dense  32 split 0:  716 ->  499 (-30%)
+      sparse 22 split 0: 1295 ->  916 (-29%)    sparse 32 split 0: 2099 -> 1309 (-38%)
 
 - Observation (Milestone 1): the profile's assumption of four chunk rewrites per update holds, and the encoder really takes about 1.9 µs per chunk inside the store. JFR method timing (JDK 25 `jdk.MethodTiming`, enabled in the harness's in-process recording with `-Dscratch.methodTiming=<filter>`) over 300,000 updates counted 1,112,903 calls of `ChunkOutput.write` (3.7 per update, average 1.92 µs including instrumentation overhead), 542,752 of `ChunkUpdater.writeChunk` and 570,151 of `ChunkRemover.put`, and 23,912,482 of `addTuple` (21.5 tuples per chunk).
 
@@ -191,6 +201,13 @@ Baseline (Milestone 0, medians of 15 iterations, ns per chunk):
     32        sparse       1     1691
     32        update       0     1195
     32        update       1     1082
+
+The `update` rows above use the first synthetic shape. After Milestone 1 the `update` distribution mimics real harness chunks; its baseline (3 forks x 5 iterations, JMH score) is:
+
+    22        update       0      908
+    22        update       1      847
+    32        update       0     1261
+    32        update       1     1172
 
 Final benchmark table goes here after Milestone 2.
 

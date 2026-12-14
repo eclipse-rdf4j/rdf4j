@@ -219,7 +219,7 @@ public final class ChunkOutput {
 			if (maxAbsDelta > SINGLE_BYTE_VARINT_MAX && packedLength >= valueCount) {
 				varintLength = 0;
 				for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
-					varintLength += Varint.calcLengthUnsigned(deltaScratch[base + tupleIndex]);
+					varintLength += varintLength(deltaScratch[base + tupleIndex]);
 				}
 			}
 			int varintTotal = usedSignBytes + varintLength;
@@ -359,6 +359,16 @@ public final class ChunkOutput {
 			}
 			return pos;
 		}
+	}
+
+	/**
+	 * Returns {@link Varint#calcLengthUnsigned(long)} for {@code 0 <= value}, without branches: deltas of one column
+	 * often straddle the length boundaries, where the comparisons of {@code calcLengthUnsigned} mispredict.
+	 */
+	private static int varintLength(long value) {
+		// each (bound - value) >>> 63 is 1 if value > bound; above 67823 the length is 2 plus the value's byte count
+		return (int) (1 + ((240 - value) >>> 63) + ((2287 - value) >>> 63)
+				+ ((67823 - value) >>> 63) * (6 - (Long.numberOfLeadingZeros(value) >>> 3)));
 	}
 
 	private static int bitWidth(long value) {
