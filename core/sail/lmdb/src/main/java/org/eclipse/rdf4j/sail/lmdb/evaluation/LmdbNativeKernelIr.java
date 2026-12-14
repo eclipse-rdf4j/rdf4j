@@ -93,15 +93,33 @@ final class LmdbNativeKernelIr {
 			return null;
 		}
 		boolean hasProbe = false;
+		// The flat loop declares each output as a Java local. Reads of earlier roots and register overwrites
+		// require the general pipeline, which retains the scratch row across invocations.
+		BitSet unassigned = new BitSet(kernel.columnCount);
+		unassigned.set(0, kernel.columnCount);
+		unassigned.clear(root.keyCol);
 		for (Node node : exists.pipeline) {
+			if (Kernel.readsColumns(node, unassigned)) {
+				return null;
+			}
+			int output;
 			if (node instanceof Probe probe) {
 				if (probe.ctxActive()) {
 					return null;
 				}
 				hasProbe = true;
-			} else if (!(node instanceof BindAlias) && !LmdbNativeKernelIr.isFilter(node)) {
+				output = probe.valueCol;
+			} else if (node instanceof BindAlias alias) {
+				output = alias.dstCol;
+			} else if (LmdbNativeKernelIr.isFilter(node)) {
+				continue;
+			} else {
 				return null;
 			}
+			if (!unassigned.get(output)) {
+				return null;
+			}
+			unassigned.clear(output);
 		}
 		return hasProbe ? new FlatRootExists(root, exists) : null;
 	}

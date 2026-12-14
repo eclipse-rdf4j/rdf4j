@@ -56,6 +56,7 @@ final class LmdbNativeProducerSchedule {
 	static final int GRAINS = 5;
 
 	final Node producer;
+	private final int pipelineOrdinal;
 	final int firstIndex;
 	final int nextIndex;
 	final int[] instructionGrains;
@@ -72,12 +73,13 @@ final class LmdbNativeProducerSchedule {
 	final boolean contextObserved;
 	final int outputMask;
 
-	private LmdbNativeProducerSchedule(List<Node> nodes, int firstIndex, int nextIndex,
+	private LmdbNativeProducerSchedule(List<Node> nodes, int pipelineOrdinal, int firstIndex, int nextIndex,
 			int[] instructionGrains,
 			Layout layout, List<List<Node>> programs,
 			int[][] savedColumns, int[][] channels, boolean aggregate, boolean weightedNumeric,
 			boolean contextObserved, int outputMask) {
 		this.producer = nodes.get(firstIndex);
+		this.pipelineOrdinal = pipelineOrdinal;
 		this.firstIndex = firstIndex;
 		this.nextIndex = nextIndex;
 		this.instructionGrains = instructionGrains;
@@ -135,6 +137,7 @@ final class LmdbNativeProducerSchedule {
 	static final class Index {
 		private final Map<List<Node>, Map<Node, LmdbNativeProducerSchedule>> pipelines = new IdentityHashMap<>();
 		private final List<LmdbNativeProducerSchedule> ordered = new ArrayList<>();
+		private int nextPipeline;
 
 		LmdbNativeProducerSchedule get(List<Node> pipeline, Node producer) {
 			Map<Node, LmdbNativeProducerSchedule> sites = pipelines.get(pipeline);
@@ -161,7 +164,7 @@ final class LmdbNativeProducerSchedule {
 		 */
 		void removeForVectorTail(List<Node> pipeline, Node producer) {
 			Map<Node, LmdbNativeProducerSchedule> sites = pipelines.get(pipeline);
-			if (sites == null) {
+			if (sites == null || sites.isEmpty()) {
 				return;
 			}
 			LmdbNativeProducerSchedule removed = sites.remove(producer);
@@ -192,14 +195,26 @@ final class LmdbNativeProducerSchedule {
 	}
 
 	private static void visit(Index index, List<Node> nodes, Aggregate terminal, Terminal consumer, int columns) {
+		int ordinal = index.nextPipeline++;
+		// List.copyOf can retain a shared arm. A witness and a terminal UNION branch then have the same
+		// lookup key but different continuations. Visit descendants too, since they inherit the continuation.
+		Map<Node, LmdbNativeProducerSchedule> previous = index.pipelines.get(nodes);
+		if (previous != null) {
+			index.ordered.removeAll(previous.values());
+		}
+		Map<Node, LmdbNativeProducerSchedule> sites = Map.of();
 		for (int position = 0; position < nodes.size(); position++) {
 			Node node = nodes.get(position);
 			Layout layout = Layout.of(node);
-			if (layout != null) {
-				LmdbNativeProducerSchedule schedule = build(nodes, position, layout, terminal, consumer, columns);
-				// This index is keyed by pipeline and producer identity. Reused nodes can have different suffixes.
-				if (schedule != null && nodes.indexOf(node) == nodes.lastIndexOf(node)) {
-					index.pipelines.computeIfAbsent(nodes, ignored -> new IdentityHashMap<>()).put(node, schedule);
+			// Reused nodes in the same pipeline can also have different suffixes.
+			if (previous == null && layout != null && nodes.indexOf(node) == nodes.lastIndexOf(node)) {
+				LmdbNativeProducerSchedule schedule = build(nodes, ordinal, position, layout, terminal, consumer,
+						columns);
+				if (schedule != null) {
+					if (sites.isEmpty()) {
+						sites = new IdentityHashMap<>();
+					}
+					sites.put(node, schedule);
 					index.ordered.add(schedule);
 				}
 			}
@@ -218,9 +233,10 @@ final class LmdbNativeProducerSchedule {
 				visit(index, hash.pipeline, null, consumer, columns);
 			}
 		}
+		index.pipelines.put(nodes, sites);
 	}
 
-	private static LmdbNativeProducerSchedule build(List<Node> nodes, int position, Layout layout,
+	private static LmdbNativeProducerSchedule build(List<Node> nodes, int ordinal, int position, Layout layout,
 			Aggregate terminal, Terminal consumer, int columns) {
 		int[] grain = new int[columns];
 		int[] readGrain = new int[columns];
@@ -389,7 +405,7 @@ final class LmdbNativeProducerSchedule {
 			programs.set(g, List.copyOf(programs.get(g)));
 			savedColumns[g] = saved[g].stream().toArray();
 		}
-		return new LmdbNativeProducerSchedule(nodes, position, end,
+		return new LmdbNativeProducerSchedule(nodes, ordinal, position, end,
 				instructionGrains.stream().mapToInt(Integer::intValue).toArray(), layout, programs, savedColumns,
 				channels,
 				fold, weightedNumeric, contextObserved, outputMask);
@@ -720,6 +736,7 @@ final class LmdbNativeProducerSchedule {
 		// The ordinary pipeline already identifies every instruction. Record only their schedule here, so diagnostic
 		// readers see each producer/BIND once while the compiler key still distinguishes every placement decision.
 		key.append("schedule(")
+				.append(pipelineOrdinal).append(':')
 				.append(firstIndex)
 				.append("->")
 				.append(nextIndex)

@@ -366,9 +366,7 @@ final class LmdbNativeKernelEmitter {
 		private final List<LexicalFrameLeftJoin> lexicalFrames = new ArrayList<>();
 		private int nextPredicateEnumId;
 		private int nextKeyRunCursorId;
-		private final IdentityHashMap<Node, Integer> keyRunCursorIds = new IdentityHashMap<>();
-		private int nextBoundRunCursorId;
-		private final IdentityHashMap<Node, Integer> boundRunCursorIds = new IdentityHashMap<>();
+		private final BitSet keyRunCursorBuffers = new BitSet();
 		private final List<Node> boundRunCursorNodes = new ArrayList<>();
 		/**
 		 * Exact-domain guards that keep a direct primitive comparison but publish one aggregated SIP observation.
@@ -388,7 +386,6 @@ final class LmdbNativeKernelEmitter {
 		/**
 		 * Fused sorted-domain/key-domain batches that probe another adjacency with findBatch.
 		 */
-		private final IdentityHashMap<Node, Integer> sipBatchProbeSiteIds = new IdentityHashMap<>();
 		private final List<Node> sipBatchProbeSites = new ArrayList<>();
 		/**
 		 * Semantically lowered filter sites; counters are primitive fields and are published once when the kernel
@@ -419,10 +416,12 @@ final class LmdbNativeKernelEmitter {
 			final int id;
 			final LmdbNativeProducerSchedule schedule;
 			final List<String> programs;
+			final int boundCursorId;
 
-			ProjectionSite(int id, LmdbNativeProducerSchedule schedule) {
+			ProjectionSite(int id, LmdbNativeProducerSchedule schedule, int boundCursorId) {
 				this.id = id;
 				this.schedule = schedule;
+				this.boundCursorId = boundCursorId;
 				this.programs = new ArrayList<>();
 			}
 		}
@@ -760,25 +759,25 @@ final class LmdbNativeKernelEmitter {
 					.append("        }\n    }\n\n");
 		}
 
-		private int keyRunCursorId(Node producer) {
-			Integer existing = keyRunCursorIds.get(producer);
-			if (existing != null) {
-				return existing;
-			}
-			int id = nextKeyRunCursorId++;
-			keyRunCursorIds.put(producer, id);
+		private String keyRunBuffer(int cursorId) {
+			keyRunCursorBuffers.set(cursorId);
+			return "akb" + cursorId;
+		}
+
+		/** Registers mutable run state for one emitted occurrence, which can outlive a nested continuation. */
+		private int registerBoundRunCursor(Node probe) {
+			int id = boundRunCursorNodes.size();
+			boundRunCursorNodes.add(probe);
 			return id;
 		}
 
-		private int boundRunCursorId(Node probe) {
-			Integer existing = boundRunCursorIds.get(probe);
-			if (existing != null) {
-				return existing;
-			}
-			int id = nextBoundRunCursorId++;
-			boundRunCursorIds.put(probe, id);
-			boundRunCursorNodes.add(probe);
-			return id;
+		private String boundRunCursor(Probe probe) {
+			// The scheduled producer is the only probe in its fallback and programs. The fallback can share its
+			// projection's cursor because only one route runs for a given activation.
+			int id = activeProjectionSite != null && activeProjectionSite.schedule.producer == probe
+					? activeProjectionSite.boundCursorId
+					: registerBoundRunCursor(probe);
+			return "ar" + id;
 		}
 
 		private static int boundRunAdjacency(Node node) {
@@ -847,13 +846,8 @@ final class LmdbNativeKernelEmitter {
 			return id;
 		}
 
-		private int sipBatchProbeSite(Node probe) {
-			Integer existing = sipBatchProbeSiteIds.get(probe);
-			if (existing != null) {
-				return existing;
-			}
+		private int registerSipBatchProbe(Node probe) {
 			int id = sipBatchProbeSites.size();
-			sipBatchProbeSiteIds.put(probe, id);
 			sipBatchProbeSites.add(probe);
 			return id;
 		}
@@ -898,9 +892,11 @@ final class LmdbNativeKernelEmitter {
 		private String emitFlatRootExists(FlatRootExists shape) {
 			int pipelineId = nextPipelineId++;
 			String methodName = "fx" + pipelineId;
-			for (Node node : shape.exists.pipeline) {
-				if (node instanceof Probe probe) {
-					boundRunCursorId(probe);
+			int keyCursorId = nextKeyRunCursorId++;
+			int[] probeCursorIds = new int[shape.exists.pipeline.size()];
+			for (int i = 0; i < probeCursorIds.length; i++) {
+				if (shape.exists.pipeline.get(i) instanceof Probe probe) {
+					probeCursorIds[i] = registerBoundRunCursor(probe);
 				}
 			}
 			String decodedMethod = methodName + "d";
@@ -912,13 +908,13 @@ final class LmdbNativeKernelEmitter {
 					+ "            " + genericMethod + "();\n"
 					+ "        }\n"
 					+ "    }\n\n");
-			methods.add(emitFlatRootExistsMethod(shape, decodedMethod, true));
-			methods.add(emitFlatRootExistsMethod(shape, genericMethod, false));
+			methods.add(emitFlatRootExistsMethod(shape, decodedMethod, true, keyCursorId, probeCursorIds));
+			methods.add(emitFlatRootExistsMethod(shape, genericMethod, false, keyCursorId, probeCursorIds));
 			return methodName;
 		}
 
-		private String emitFlatRootExistsMethod(FlatRootExists shape, String methodName, boolean decoded) {
-			int keyCursorId = keyRunCursorId(shape.root);
+		private String emitFlatRootExistsMethod(FlatRootExists shape, String methodName, boolean decoded, int keyCursorId,
+				int[] probeCursorIds) {
 			String cursor = "ak" + keyCursorId;
 			StringBuilder body = new StringBuilder(2048);
 			body.append("    private void ")
@@ -944,7 +940,7 @@ final class LmdbNativeKernelEmitter {
 					.append("                if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 			BitSet bound = new BitSet();
 			bound.set(shape.root.keyCol);
-			emitFlatExistsNodesDirect(body, shape.exists.pipeline, 0, "                ", decoded, bound);
+			emitFlatExistsNodesDirect(body, shape.exists.pipeline, 0, "                ", decoded, bound, probeCursorIds);
 			body.append("            }\n")
 					.append("            ")
 					.append(cursor)
@@ -959,7 +955,7 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private void emitFlatExistsNodesDirect(StringBuilder body, List<Node> nodes, int index, String indent,
-				boolean decoded, BitSet boundColumns) {
+				boolean decoded, BitSet boundColumns, int[] probeCursorIds) {
 			if (index == nodes.size()) {
 				body.append(indent)
 						.append("matchedRoots++;\n")
@@ -969,8 +965,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			Node node = nodes.get(index);
 			if (node instanceof Probe probe) {
-				int cursorId = boundRunCursorId(probe);
-				String cursor = (decoded ? "dr" : "ar") + cursorId;
+				String cursor = (decoded ? "dr" : "ar") + probeCursorIds[index];
 				String suffix = Integer.toString(index);
 				boolean keyBound = operandGuaranteedBound(probe.key, boundColumns);
 				String key = probe.key.token();
@@ -1047,7 +1042,7 @@ final class LmdbNativeKernelEmitter {
 				}
 				BitSet nested = (BitSet) boundColumns.clone();
 				nested.set(probe.valueCol);
-				emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "        ", decoded, nested);
+				emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "        ", decoded, nested, probeCursorIds);
 				body.append(indent)
 						.append("    }\n")
 						.append(indent)
@@ -1069,7 +1064,7 @@ final class LmdbNativeKernelEmitter {
 				if (operandGuaranteedBound(alias.source, boundColumns)) {
 					nested.set(alias.dstCol);
 				}
-				emitFlatExistsNodesDirect(body, nodes, index + 1, indent, decoded, nested);
+				emitFlatExistsNodesDirect(body, nodes, index + 1, indent, decoded, nested, probeCursorIds);
 				return;
 			}
 			int filterSite = runtimeFilterSite(node);
@@ -1092,7 +1087,7 @@ final class LmdbNativeKernelEmitter {
 			if (filterSite >= 0) {
 				body.append(indent).append("    rfAccept").append(filterSite).append("++;\n");
 			}
-			emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "    ", decoded, boundColumns);
+			emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "    ", decoded, boundColumns, probeCursorIds);
 			body.append(indent).append("} else {\n");
 			if (filterSite >= 0) {
 				body.append(indent).append("    factorRejected++;\n");
@@ -1122,7 +1117,7 @@ final class LmdbNativeKernelEmitter {
 			for (int i = 0; i < kernel.requirements.adjacencies; i++) {
 				source.append("    private NativeLmdbQuerySource.NativeAdjacency a").append(i).append(";\n");
 			}
-			for (int i = 0; i < nextBoundRunCursorId; i++) {
+			for (int i = 0; i < boundRunCursorNodes.size(); i++) {
 				source.append("    private NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor ar")
 						.append(i)
 						.append(";\n");
@@ -1139,7 +1134,7 @@ final class LmdbNativeKernelEmitter {
 				source.append("    private NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor ak")
 						.append(i)
 						.append(";\n");
-				if (flatRootExistsShape == null) {
+				if (keyRunCursorBuffers.get(i)) {
 					source.append("    private final long[] akb")
 							.append(i)
 							.append(" = new long[")
@@ -2296,7 +2291,7 @@ final class LmdbNativeKernelEmitter {
 			for (int i = 0; i < expansionCursorTypes.size(); i++) {
 				emitCloseResource(source, "xc" + i);
 			}
-			for (int i = 0; i < nextBoundRunCursorId; i++) {
+			for (int i = 0; i < boundRunCursorNodes.size(); i++) {
 				emitCloseResource(source, "ar" + i);
 				if (flatRootExistsShape != null) {
 					emitCloseResource(source, "dr" + i);
@@ -3742,7 +3737,8 @@ final class LmdbNativeKernelEmitter {
 					} else {
 						scheduledNext = terminalStatement;
 					}
-					ProjectionSite site = new ProjectionSite(projectionSites.size(), schedule);
+					int boundCursorId = schedule.producer instanceof Probe ? registerBoundRunCursor(schedule.producer) : -1;
+					ProjectionSite site = new ProjectionSite(projectionSites.size(), schedule, boundCursorId);
 					projectionSites.add(site);
 					// The fallback sees only the producer and its absorbed scalar suffix. Both paths must retain
 					// the same row while a downstream loop or an enclosing continuation is paused.
@@ -4224,13 +4220,13 @@ final class LmdbNativeKernelEmitter {
 				source.append(" = ppOwner")
 						.append(id)
 						.append(".activate(")
-						.append(projectionSourceExpression(schedule, id))
+						.append(projectionSourceExpression(site))
 						.append(", ppProgram")
 						.append(id)
 						.append(", ");
 			} else {
 				source.append(" = KernelProjectionCursor.open(")
-						.append(projectionSourceExpression(schedule, id))
+						.append(projectionSourceExpression(site))
 						.append(", ppProgram")
 						.append(id)
 						.append(", ");
@@ -4343,7 +4339,9 @@ final class LmdbNativeKernelEmitter {
 			emitEarlyPhysicalProofMethod(site);
 		}
 
-		private String projectionSourceExpression(LmdbNativeProducerSchedule schedule, int siteId) {
+		private String projectionSourceExpression(ProjectionSite site) {
+			LmdbNativeProducerSchedule schedule = site.schedule;
+			int siteId = site.id;
 			Node producer = schedule.producer;
 			if (producer instanceof EnumerateAdjKeys keys) {
 				return keys.wildcard
@@ -4356,8 +4354,8 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (producer instanceof Probe probe) {
 				if (reusableProjection(schedule)) {
-					return "KernelProjectionCursor.probe(ppOwner" + siteId + ", "
-							+ boundRunCursorExpression(probe) + ", " + probe.key.token() + ")";
+					return "KernelProjectionCursor.probe(ppOwner" + siteId + ", ar" + site.boundCursorId + ", "
+							+ probe.key.token() + ")";
 				}
 				return "KernelProjectionCursor.probe(a" + probe.adjacency + ", " + probe.key.token() + ")";
 			}
@@ -4384,12 +4382,6 @@ final class LmdbNativeKernelEmitter {
 			}
 			throw new IllegalStateException("scheduled producer has no physical source: "
 					+ producer.getClass().getSimpleName());
-		}
-
-		private String boundRunCursorExpression(Node probe) {
-			String cursor = "ar" + boundRunCursorId(probe);
-			return flatRootExistsShape == null ? cursor
-					: "(flatDecoded ? dr" + boundRunCursorId(probe) + " : " + cursor + ")";
 		}
 
 		private String projectionArgumentMask(LmdbNativeProducerSchedule schedule, Operand argument, int siteId) {
@@ -4532,7 +4524,7 @@ final class LmdbNativeKernelEmitter {
 				keyCol = keyEnumeration.keyCol;
 			}
 			String a = (dynamic ? "dy" : "a") + adjacency;
-			String keyRunCursor = keyEnumeration == null ? null : "ak" + keyRunCursorId(keyEnumeration);
+			String keyRunCursor = keyEnumeration == null ? null : "ak" + nextKeyRunCursorId++;
 			// Probe pauses at (run position, slice offset). Key enumeration retains its physical key/run cursor and
 			// uses the same two counters; stA remains reserved so the state layout stays stable across kernel shapes.
 			String keyState = "stA" + stateIndex;
@@ -4755,7 +4747,7 @@ final class LmdbNativeKernelEmitter {
 				keyCol = keyEnumeration.keyCol;
 			}
 			String a = (dynamic ? "dy" : "a") + adjacency;
-			String keyRunCursor = keyEnumeration == null ? null : "ak" + keyRunCursorId(keyEnumeration);
+			String keyRunCursor = keyEnumeration == null ? null : "ak" + nextKeyRunCursorId++;
 
 			int prefix = LmdbNativeProducerSchedule.vectorFilterPrefix(producer, filters);
 			List<Node> vectorized = filters.subList(0, prefix);
@@ -5596,7 +5588,7 @@ final class LmdbNativeKernelEmitter {
 		private void emitResumableSipDomainProbe(StringBuilder body, SipDomainProbe probe, String nextTemplate,
 				String batchState, String laneState, String runState, boolean tailmost) {
 			String indent = "        ";
-			int site = sipBatchProbeSite(probe);
+			int site = registerSipBatchProbe(probe);
 			String adjacency = "a" + probe.probeAdjacency;
 			String decodedCursor = "sipDR" + site;
 			body.append(indent)
@@ -5844,7 +5836,7 @@ final class LmdbNativeKernelEmitter {
 		private void emitResumableSipKeyProbe(StringBuilder body, SipKeyProbe probe, String nextTemplate,
 				String laneState, String countState, String runState, String endState, boolean tailmost) {
 			String indent = "        ";
-			int site = sipBatchProbeSite(probe);
+			int site = registerSipBatchProbe(probe);
 			String domainAdjacency = "a" + probe.domainAdjacency;
 			String adjacency = "a" + probe.probeAdjacency;
 			String cursor = "sipC" + site;
@@ -6317,9 +6309,9 @@ final class LmdbNativeKernelEmitter {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
 			String runs = "waR" + probe.wildcardView;
-			int cursorId = keyRunCursorId(probe);
+			int cursorId = nextKeyRunCursorId++;
 			String cursor = "ak" + cursorId;
-			String keys = "akb" + cursorId;
+			String keys = keyRunBuffer(cursorId);
 			body.append(indent)
 					.append("if (")
 					.append(predicateState)
@@ -6821,7 +6813,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (node instanceof LeftProbe) {
 				LeftProbe probe = (LeftProbe) node;
-				String cursor = "ar" + boundRunCursorId(probe);
+				String cursor = "ar" + registerBoundRunCursor(probe);
 				int groupId = registerLeftGroup(new int[0]);
 				String matched = "lg" + groupId;
 				body.append(indent).append("if (").append(c).append(" < 0) {\n");
@@ -7172,7 +7164,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (node instanceof Probe) {
 				Probe probe = (Probe) node;
-				String cursor = "ar" + boundRunCursorId(probe);
+				String cursor = boundRunCursor(probe);
 				body.append(indent).append("long key = ").append(probe.key.token()).append(";\n");
 				body.append(indent).append("if (key != -1L) {\n");
 				body.append(indent).append("    if (").append(a).append(" < 0) {\n");
@@ -7664,7 +7656,7 @@ final class LmdbNativeKernelEmitter {
 				EnumerateAdjKeys enumerate = (EnumerateAdjKeys) node;
 				int implicitSipSite = implicitSipDrivenSite(enumerate);
 				String view = (enumerate.wildcard ? "wa" : "a") + enumerate.adjacency;
-				String cursor = "ak" + keyRunCursorId(enumerate);
+				String cursor = "ak" + nextKeyRunCursorId++;
 				if (enumerate.valueCol < 0) {
 					body.append(indent).append("if (").append(cursor).append(" == null) {\n");
 					emitOpenKeyCursor(body, indent + "    ", enumerate, view, cursor);
@@ -7963,7 +7955,7 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitSipDomainProbe(StringBuilder body, SipDomainProbe probe, String nextTemplate) {
 			String indent = "        ";
-			int site = sipBatchProbeSite(probe);
+			int site = registerSipBatchProbe(probe);
 			String adjacency = "a" + probe.probeAdjacency;
 			String decodedCursor = "sipDR" + site;
 			body.append(indent)
@@ -8095,7 +8087,7 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitSipKeyProbe(StringBuilder body, SipKeyProbe probe, String nextTemplate) {
 			String indent = "        ";
-			int site = sipBatchProbeSite(probe);
+			int site = registerSipBatchProbe(probe);
 			String domainAdjacency = "a" + probe.domainAdjacency;
 			String adjacency = "a" + probe.probeAdjacency;
 			String decodedCursor = "sipDR" + site;
@@ -8314,9 +8306,9 @@ final class LmdbNativeKernelEmitter {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
 			String runs = "waR" + probe.wildcardView;
-			int cursorId = keyRunCursorId(probe);
+			int cursorId = nextKeyRunCursorId++;
 			String cursor = "ak" + cursorId;
-			String keys = "akb" + cursorId;
+			String keys = keyRunBuffer(cursorId);
 			boolean stopPerPredicate = probe.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY
 					|| probe.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY;
 			body.append(indent)
@@ -9568,9 +9560,10 @@ final class LmdbNativeKernelEmitter {
 				EnumerateAdjKeys enumerate = (EnumerateAdjKeys) node;
 				int implicitSipSite = implicitSipDrivenSite(enumerate);
 				String adjacency = (enumerate.wildcard ? "wa" : "a") + enumerate.adjacency;
-				String cursor = "ak" + keyRunCursorId(enumerate);
+				int cursorId = nextKeyRunCursorId++;
+				String cursor = "ak" + cursorId;
 				if (enumerate.valueCol < 0) {
-					String keyBuffer = "akb" + keyRunCursorId(enumerate);
+					String keyBuffer = keyRunBuffer(cursorId);
 					emitOpenKeyCursor(body, indent, enumerate, adjacency, cursor);
 					body.append(indent).append("if (").append(cursor).append(" != null) {\n");
 					beginCursorScope(body, indent + "    ");
@@ -9681,7 +9674,7 @@ final class LmdbNativeKernelEmitter {
 					emitCountedProbe(body, indent, probe.adjacency, probe.key, false, nextTemplate);
 					return;
 				}
-				String cursor = "ar" + boundRunCursorId(probe);
+				String cursor = boundRunCursor(probe);
 				body.append(indent)
 						.append("long key = ")
 						.append(probe.key.token())

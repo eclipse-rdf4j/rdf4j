@@ -250,10 +250,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private KernelOrderSink orderedRows;
 
 	// --- cursors and per-site scratch -----------------------------------------------------
-	/** BoundRunCursors opened in bind, one per Probe node (in op-construction order). */
+	/** BoundRunCursors opened in bind, one per probe occurrence in op-construction order. */
 	private final List<NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor> boundCursors = new ArrayList<>();
-	/** The ordinary cursor belonging to each probe site, shared with its scheduled projection when one exists. */
-	private final IdentityHashMap<Node, NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor> boundCursorSites = new IdentityHashMap<>();
 	private final List<KernelExpansionCursors.Intersection> intersectionCursors = new ArrayList<>();
 	/** Key-run cursors held during an activation (EnumerateAdjKeys / SipKeyProbe); swept by close(). */
 	private final List<NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor[]> activeKeyCursors = new ArrayList<>();
@@ -563,7 +561,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			failure = KernelRuntime.closeResource(cursor, failure);
 		}
 		boundCursors.clear();
-		boundCursorSites.clear();
 		for (KernelExpansionCursors.Intersection cursor : intersectionCursors)
 			failure = KernelRuntime.closeResource(cursor, failure);
 		intersectionCursors.clear();
@@ -1298,6 +1295,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		AdjacencyPageCursor proofPage;
 		KernelProjectionCursor cursor;
 		KernelProjectionCursor.Owner owner;
+		NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor boundProbe;
 
 		ProjectionProgram(LmdbNativeProducerSchedule schedule) {
 			this.schedule = schedule;
@@ -1409,8 +1407,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 
 		private boolean reusableSource() {
-			return schedule.producer instanceof Probe probe && boundCursorSites.containsKey(probe)
-					|| schedule.producer instanceof ProbeVariable || schedule.producer instanceof EnumeratePredicates;
+			return boundProbe != null || schedule.producer instanceof ProbeVariable
+					|| schedule.producer instanceof EnumeratePredicates;
 		}
 
 		private KernelProjectionCursor.Source source(KernelProjectionCursor.Owner reusableOwner) {
@@ -1425,9 +1423,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				return KernelProjectionCursor.wildcard(context.wildcardAdjacencies[wildcard.view]);
 			}
 			if (producer instanceof Probe probe) {
-				NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor bound = boundCursorSites.get(probe);
-				return reusableOwner != null && bound != null
-						? KernelProjectionCursor.probe(reusableOwner, bound, read(probe.key))
+				return reusableOwner != null
+						? KernelProjectionCursor.probe(reusableOwner, boundProbe, read(probe.key))
 						: KernelProjectionCursor.probe(context.adjacencies[probe.adjacency], read(probe.key));
 			}
 			if (producer instanceof ProbeVariable probe) {
@@ -1756,8 +1753,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (node instanceof Probe probe) {
 			NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor cursor = context.adjacencies[probe.adjacency]
 					.openBoundRunCursor();
-			boundCursors.add(cursor);
-			boundCursorSites.put(probe, cursor);
+			registerBoundProbe(probe, cursor, fallback);
 			return new PullStage(node, PullReset.PRESERVES_ROW) {
 				long position, end;
 
@@ -3116,7 +3112,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (node instanceof Probe) {
 			Probe probe = (Probe) node;
 			return weighted ? buildCountedProbe(probe.adjacency, probe.key, false, next)
-					: buildProbe(probe, next, tail);
+					: buildProbe(probe, next, tail, fallback);
 		}
 		if (node instanceof ProbeVariable) {
 			return buildProbeVariable((ProbeVariable) node, next, tail);
@@ -4064,12 +4060,20 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		return false;
 	}
 
-	private Op buildProbe(Probe probe, Op next, VectorTail tail) {
+	private void registerBoundProbe(Probe probe, NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor cursor,
+			ProjectionProgram fallback) {
+		boundCursors.add(cursor);
+		if (fallback != null && fallback.schedule.producer == probe) {
+			// A projection and its own fallback never run concurrently and can reuse the same bound run.
+			fallback.boundProbe = cursor;
+		}
+	}
+
+	private Op buildProbe(Probe probe, Op next, VectorTail tail, ProjectionProgram fallback) {
 		if (tail == null && !probe.ctxActive()
 				&& context.adjacencies[probe.adjacency] instanceof LmdbDecodedNativeAdjacency decoded) {
 			var cursor = decoded.openDecodedBoundRunCursor();
-			boundCursors.add(cursor);
-			boundCursorSites.put(probe, cursor);
+			registerBoundProbe(probe, cursor, fallback);
 			return () -> {
 				long key = read(probe.key);
 				if (key == -1L) {
@@ -4088,8 +4092,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor cursor = context.adjacencies[probe.adjacency]
 				.openBoundRunCursor();
-		boundCursors.add(cursor);
-		boundCursorSites.put(probe, cursor);
+		registerBoundProbe(probe, cursor, fallback);
 		boolean ctxActive = probe.ctxActive();
 		NeighborCopy copy = tail == null ? null
 				: (handle, offset, length, target, start) -> cursor.copyNeighbors(offset, length, target, start);
