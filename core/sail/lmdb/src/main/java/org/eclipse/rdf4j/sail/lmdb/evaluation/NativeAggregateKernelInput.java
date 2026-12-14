@@ -514,8 +514,35 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			double mergeHigh = global && !flushEachFill ? Math.min(workers, localHigh) : localHigh;
 			coordinator = LmdbNativeCostVector.bounds(GROUP_UPDATE, 0D, mergeExpected, mergeHigh);
 		}
-		return new NativeAggregatePhysicalPlan.Work(work.input(), work.extra().plus(local), work.retainedRows(),
+		LmdbNativeCostVector extra = windows.completedGroups() ? completedRangeHashWork(work) : work.extra();
+		return new NativeAggregatePhysicalPlan.Work(work.input(), extra.plus(local), work.retainedRows(),
 				work.outputProof(), coordinator);
+	}
+
+	private LmdbNativeCostVector completedRangeHashWork(NativeAggregatePhysicalPlan.Work work) {
+		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;
+		int channels = aggregate.groupCols.length > 0
+				&& lowered.kernel.aggregateStateMode == LmdbNativeKernelIr.Kernel.AggregateStateMode.HASHED ? 1 : 0;
+		for (int index = 0; index < aggregate.outputs.length; index++) {
+			var output = aggregate.outputs[index];
+			if (output.isDistinctKind()
+					&& lowered.kernel.aggregateDistinctModes[index] == LmdbNativeKernelIr.Kernel.AggregateDistinctMode.HASH
+					|| output.kind == LmdbNativeKernelIr.AGG_ROW_STATE
+							&& lowered.bindings.groupLayout.outs[index].spec.distinct) {
+				channels++;
+			}
+		}
+		// Completed ranges bypass both partial maps and retain the original kernel's ordered DISTINCT modes.
+		// Only its own group/membership tables can allocate, insert and rehash; streamed keys need no table.
+		LmdbNativeCostVector.Builder extra = LmdbNativeCostVector.builder();
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			if (feature != HASH_BUILD_ROW && feature != HASH_PROBE) {
+				extra.add(feature, work.extra().low(feature), work.extra().expected(feature), work.extra().high(feature));
+			}
+		}
+		extra.add(HASH_BUILD_ROW, 0D, multiply(work.input().rows(), channels),
+				LmdbNativeCostVector.upperMultiply(3D * channels, work.input().highRows()));
+		return extra.build();
 	}
 
 	private static long addUnits(long left, long right) {
