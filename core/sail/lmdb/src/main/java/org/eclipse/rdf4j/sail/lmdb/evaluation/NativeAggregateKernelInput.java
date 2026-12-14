@@ -595,7 +595,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			AdjacencyAccess access = adjacencyAccess(node);
 			LmdbNativeKernelBindings.AdjacencyRequest request = lowered.bindings.adjacencies[access.adjacency];
 			OptionalLong keys = row.source.adjacencyKeyDomainCardinality(request.predicate, request.bySubject);
-			if (keys.isEmpty()) {
+			if (keys.isEmpty() || keys.getAsLong() < 0L) {
 				return null;
 			}
 			// A native adjacency lookup uses the directory. A point witness stops at its first entry.
