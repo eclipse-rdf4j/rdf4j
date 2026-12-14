@@ -32,6 +32,7 @@ before and after.
 - [x] (2026-12-14 12:40Z) Milestone 0: update phase in the scratch harness; baseline numbers; add path confirmed
   (`BulkAddQuadsOperation`). The baseline shows the expected gain is small for this workload; work is paused before
   Milestone 1 until the direction is decided (see Surprises and Decision Log).
+- [x] (2026-12-14 15:47Z) Milestone 0 repeated after the direction-switch flush fix (`core/sail/lmdb/execplan-no-direction-switch-flush.md`, commits ec8c99935b and following). An update now costs 48 to 60 µs, about one insert plus one removal; the chunk writers are 29% of it and the merge would save roughly 7%, at most about 15% (see Surprises). Still paused; see Decision Log.
 - [ ] Milestone 1: `ChunkMerger`, a streaming writer that applies sorted removals and additions in one pass.
 - [ ] Milestone 2: `TripleStore` merged entry point with journaling and map-full recovery.
 - [ ] Milestone 3: the LMDB sink keeps the last removal round pending and hands it to the first add batch.
@@ -54,6 +55,16 @@ before and after.
   the old and new statement share subject and predicate and usually the chunk; in `posc` the old and new object sort
   to different places, so those chunks are touched once anyway. The saving is therefore at most about one quarter of
   the 14% chunk share, roughly 3–4% of update time, far below the 25–35% of store-side work estimated in the design.
+
+- Observation (re-baseline after the direction-switch flush fix): with the connection no longer flushing between each removal and addition, an alternating update costs 48 to 60 µs, against 278 to 354 µs in the first baseline and 151 to 162 µs on a quiet machine before the fix. It is now about the sum of one insert (19 to 29 µs) and one removal (16 to 19 µs) measured in the same runs.
+  Evidence: `merge-pass-m0-rebaseline.txt` at the repository root (untracked):
+
+      SCRATCH txn=1000 update: 100000 updates in 5170.5 ms (51.70 us/update)
+      SCRATCH txn=1000 update: 100000 updates in 4787.7 ms (47.88 us/update)
+      SCRATCH txn=1000 update: 100000 updates in 6018.8 ms (60.19 us/update)   (with JFR)
+
+- Observation (re-baseline): the chunk writers' share doubled. Of 409 main-thread samples in the update phase, the commit takes 186 (45%), the connection-side `SailSourceConnection.remove` 147 (36%), `ChunkRemover` 61 and `ChunkUpdater` 58 (together 119, 29%, up from 14%). `AbstractSailConnection.flush` and `acquireMutationDataset` no longer appear; the new removal pass over the write buffer (`Changeset.getApprovedStatements`) costs 8 samples (2%). Value lookups (`ValueStore`) appear in 98 samples (24%) spread over both sides. The connection-side remove has no dominant leaf; it is spread over value resolution, iterator setup and one chunk decode per lookup.
+- Observation (re-baseline): the estimate of what the merge can save keeps its shape but grows with the chunk share. Only chunks touched by both a removal and an addition benefit. In `spoc` the old and new statement share subject and predicate and usually the chunk; in `posc` the old and new objects sort to different places, so those chunks are visited once anyway. With `spoc` and `posc` taking about equal shares, the merge removes about half of the `spoc` work, a quarter of 29%: roughly 7% of update time, about 3.5 µs per update. Even if one complete pass over every touched chunk disappeared, the gain would stay below about 15%.
 
 ## Decision Log
 
@@ -92,6 +103,9 @@ before and after.
   Rationale: Milestone 0 measured that the merge targets about 14% of update time and can remove at most a quarter of
   that, while the connection layer takes about 42%.
   Date/Author: 2026-12-14, Claude Code.
+- Decision (2026-12-14, after the re-baseline): stay paused; do not start Milestone 1.
+  Rationale: the expected gain rose from 3 to 4% to about 7% of update time (upper bound about 15%), for a new streaming writer, a new merged `TripleStore` entry point with journaling and map-full recovery, and a pending-removal window in the sink whose every boundary must drain correctly. The cost and risk are unchanged while the gain is still single-digit. Larger shares now sit in the commit's non-chunk work (`deprecateAll` and `approveAll` outside the chunk writers, value lookups) and in the connection-side removal lookup; those are the better next targets. Resume this plan only for a workload where removals and additions share chunks in every index, or once the other costs have shrunk enough that 29% chunk work dominates.
+  Date/Author: 2026-12-14, Claude Code.
 - Decision: stores with partial-index maintenance (`TripleStore.hasPartialIndexMaintenance()`) do not merge.
   Rationale: their add path already falls back to one statement at a time, so there is no batch to merge with. The
   pending removals are drained before the batch instead.
@@ -105,6 +119,8 @@ once a transaction already holds additions (about 42%). Either redirect the effo
 continue this plan only for workloads where removals and additions share chunks in every index (for example
 removing and re-adding statements with the same object in another graph, which shares chunks in `spoc` and
 `posc`).
+
+(2026-12-14, after the re-baseline) Still paused. With the direction-switch flush removed, an update costs about an insert plus a removal (48 to 60 µs), and the chunk writers are 29% of it. The merge would save about 7% (at most about 15%), which does not yet justify its complexity. See the re-baseline entries in `Surprises & Discoveries` and the latest `Decision Log` entry.
 
 ## Context and Orientation
 
@@ -395,3 +411,5 @@ Milestone 1. New package-private `TripleStore.storeTriplesAlignedWithRemovals(..
 
 Revision note (2026-12-14): Milestone 0 results added to Progress, Surprises, Decision Log and Outcomes; the plan is
 paused before Milestone 1 because the measured gain is much smaller than the design estimate.
+
+Revision note (2026-12-14, later): Milestone 0 repeated after the direction-switch flush fix; results added to Progress, Surprises, Decision Log and Outcomes; the plan stays paused.
