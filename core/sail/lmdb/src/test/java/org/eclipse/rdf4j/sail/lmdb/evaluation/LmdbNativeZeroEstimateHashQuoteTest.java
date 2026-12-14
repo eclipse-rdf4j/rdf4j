@@ -72,7 +72,7 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 	private static final String NS = "urn:zero-estimate-hash:";
 	private static final int BUILD_ROWS = 16;
-	private static final int PROBE_ROWS = 16;
+	private static final int PROBE_ROWS = 512;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
@@ -262,6 +262,11 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")
 					.isInstanceOf(NativeRowsStep.class);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) compiled);
+			parsed = NativeHashQuoteTestFixture.probeFirst(parsed, PROBE);
+			compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
+			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
 			NativeRowsStep step = (NativeRowsStep) compiled;
 			RowState row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
 			LmdbNativeCostQuote unknownQuote;
@@ -283,31 +288,8 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 				assertThat(counted.buildOpens + counted.probeOpens)
 						.as("the quote may inspect metadata but cannot open either input cursor")
 						.isEqualTo(cursorsBeforeQuote);
-				PatternPlan left = (PatternPlan) join.children[0], right = (PatternPlan) join.children[1];
-				LmdbNativeHashJoin.KernelHashPlan planned = LmdbNativeHashJoin.tryPlanKernel(join, left, right, row);
-				System.out.printf("hash admission=%s mask=%d replay=%.1f leftRows=%.3f rightRows=%.3f "
-						+ "leftWork=%s rightWork=%s leftExpected=%.3f rightExpected=%.3f leftOrder=%s rightOrder=%s%n",
-						planned != null, row.boundMask(), LmdbNativeParallelKernelRows.expectedBuildReplays(),
-						left.estimateForBoundMask(row.boundMask(), row.source),
-						right.estimateForBoundMask(row.boundMask(), row.source),
-						left.estimateWork(row, row.boundMask()), right.estimateWork(row, row.boundMask()),
-						LmdbNativeWork.expectedWork(left, row, row.boundMask()),
-						LmdbNativeWork.expectedWork(right, row, row.boundMask()), left.statementOrder,
-						right.statementOrder);
-				long mask = row.boundMask();
-				double prefix = 1D, chain = 0D;
-				for (SlotPlan child : join.derivedPlan(mask).order) {
-					PatternPlan pattern = (PatternPlan) child;
-					double work = LmdbNativeWork.expectedWork(pattern, row, mask);
-					double population = pattern.workRowsForBoundMask(mask, row.source);
-					System.out.printf("hash chain predicate=%d mask=%d direct=%s rows=%.6f work=%.3f prefix=%.3f%n",
-							pattern.p.constant, mask, pattern.hasDirectEstimateForBoundMask(mask, row.source),
-							population, work, prefix);
-					chain += prefix * work;
-					prefix *= population;
-					mask |= pattern.producedMask();
-				}
-				System.out.printf("hash diagnostic chain=%.3f%n", chain);
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row))
+						.as("the explicit larger-probe-first chain justifies the real complete hash work").isNotNull();
 				LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, parsed,
 						false);
 				assertThat(lowered).isNotNull();
