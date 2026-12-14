@@ -2280,6 +2280,7 @@ final class LmdbNativeKernelIr {
 		final KernelTermKindProof pageProof;
 		final KernelScalar.Operation scalar;
 		final KernelScalar.Direct direct;
+		final boolean observed;
 
 		FilterValue(int filterId, Operand[] args) {
 			this(filterId, args, false);
@@ -2297,6 +2298,7 @@ final class LmdbNativeKernelIr {
 				KernelScalar.Binding binding) {
 			this.scalar = binding == null ? null : binding.operation();
 			this.direct = binding == null ? null : binding.direct();
+			this.observed = binding != null && binding.outcome() != null;
 			if (args.length > 3) {
 				throw new IllegalArgumentException("value filters take at most 3 arguments");
 			}
@@ -2316,6 +2318,9 @@ final class LmdbNativeKernelIr {
 				key.append(",scalar=").append(scalar);
 				if (direct != null) {
 					key.append(",fragment=").append(direct.ir().shapeKey());
+					if (observed) {
+						key.append(",observed");
+					}
 				}
 			}
 			if (pageProof != null) {

@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -38,14 +40,18 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.If;
+import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
@@ -426,7 +432,9 @@ class LmdbNativeKernelLoweringTest {
 		assertEquals(LmdbNativeKernelEmitter.emit(absent.kernel), LmdbNativeKernelEmitter.emit(useless.kernel));
 		var filter = useful.kernel.pipeline.stream()
 				.filter(LmdbNativeKernelIr.FilterValue.class::isInstance)
-				.map(LmdbNativeKernelIr.FilterValue.class::cast).findFirst().orElseThrow();
+				.map(LmdbNativeKernelIr.FilterValue.class::cast)
+				.findFirst()
+				.orElseThrow();
 		assertNotNull(filter.pageProof);
 		assertEquals(KernelTermKindProof.ALL_OUTCOMES, filter.pageProof.evaluate(ignored -> iriKind));
 		assertEquals(KernelTermKindProof.FALSE_BIT,
@@ -2523,6 +2531,53 @@ class LmdbNativeKernelLoweringTest {
 				execution.close();
 				hooks.closeFilters();
 			}
+		}
+	}
+
+	@Test
+	void leasedDirectPredicatesRetainOutcomeFeedbackAndErrorPolarity() throws Exception {
+		for (boolean compiled : List.of(false, true)) {
+			var expression = new Not(new SameTerm(Var.of("a"), Var.of("b")));
+			var recipe = NativeScalarPlan.create(expression, name -> name.equals("a") ? 0 : 1,
+					NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+			var predicate = new LmdbNativeCompiledBoolean(3L, input -> {
+				throw new AssertionError("direct predicate returned to the evaluator");
+			}, recipe);
+			var statistics = mock(EvaluationStatistics.class);
+			var filter = new Filter(new SingletonSet(), expression);
+			var lease = new NativeFilterLease();
+			var observed = lease.borrow(new RecordingNativeBooleanFilter(predicate, filter, statistics));
+			var lowered = LmdbNativeKernelLowering.lowerRows(
+					new FilterPlan(pattern(Term.slot(0), Term.slot(1)), observed, 3L), freshRow(), null);
+			assertNotNull(lowered);
+			assertTrue(lowered.kernel.shapeKey().contains("fragment="), lowered.kernel.shapeKey());
+			var direct = recipe.directPredicate();
+			assertNotNull(direct);
+			assertFalse(direct.test(-1L, 3L, -1L));
+			assertFalse(direct.test(3L, 0L, -1L));
+			assertFalse(direct.test(3L, 3L, -1L));
+			assertTrue(direct.test(3L, 4L, -1L));
+			var execution = compiled ? KernelCompilationTestSupport.compile(lowered.kernel)
+					: LmdbNativeKernelInterpreter.forRows(lowered.kernel);
+			var hooks = new LmdbNativeKernelHooks(freshRow(), lowered.bindings);
+			try {
+				var adjacency = new CseAdjacency(lowered.bindings.adjacencies[0].bySubject);
+				execution.bind(new KernelContext(new NativeAdjacency[] { adjacency }, lowered.bindings.constants,
+						new long[0], new long[0][], hooks));
+				long[] buffer = new long[lowered.kernel.stride()];
+				int rows = 0;
+				while (execution.fill(buffer, 1) > 0) {
+					rows++;
+				}
+				assertEquals(5, rows);
+				// The producer visits three unique pairs and emits two of them twice. Feedback counts tests.
+				assertEquals(3L, execution.workCounters().valueFilterEvaluations());
+			} finally {
+				execution.close();
+				hooks.closeFilters();
+				lease.commit();
+			}
+			verify(statistics).recordFilterOutcome(filter, 3L, 0L);
 		}
 	}
 

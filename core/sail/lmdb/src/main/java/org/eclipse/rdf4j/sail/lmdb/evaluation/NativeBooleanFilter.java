@@ -323,8 +323,7 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public KernelScalar.Binding scalarBinding() {
 		var binding = delegate.scalarBinding();
-		return binding == null ? null : new KernelScalar.Binding(binding.operation(),
-				input -> record(binding.evaluate().test(input)));
+		return binding == null ? null : binding.observe(input -> record(binding.evaluate().test(input)), this::record);
 	}
 
 	private boolean record(boolean accepted) {

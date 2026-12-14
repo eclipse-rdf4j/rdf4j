@@ -23,27 +23,41 @@ import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.LongPredicateFragment;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.PredicateStatus;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** A scalar instruction has no store or query identity. Its evaluator is kept in the worker binding only. */
 final class KernelScalar {
+	private static final int DIRECT_BYTECODE_BUDGET = 256;
+
 	private KernelScalar() {
 	}
 
 	enum Operation {
-		CONTAINS, STARTS_WITH, ENDS_WITH, TRUTH
+		CONTAINS,
+		STARTS_WITH,
+		ENDS_WITH,
+		TRUTH
 	}
 
-	record Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate, Direct direct) {
-		// Wrappers with observable call accounting always retain the register evaluator.
-		Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate) {
-			this(operation, evaluate, null);
+	@FunctionalInterface
+	interface Outcome {
+		void accept(boolean result);
+	}
+
+	record Binding(Operation operation, Predicate<LmdbNativeSlotReader> evaluate, Direct direct, Outcome outcome) {
+		Binding observe(Predicate<LmdbNativeSlotReader> wrapped, Outcome observer) {
+			// Ordinary evaluators already notify their owners. Only a closed fragment bypasses those wrappers.
+			Outcome combined = direct == null ? null : outcome == null ? observer : result -> {
+				outcome.accept(result);
+				observer.accept(result);
+			};
+			return new Binding(operation, wrapped, direct, combined);
 		}
 	}
 
@@ -86,7 +100,9 @@ final class KernelScalar {
 		}
 		FragmentIR ir = FragmentIR.predicate(root);
 		// Leave room for counters and branches inside a small inlineable generated method.
-		return ir.estimatedBytecodeSize() <= 256 ? new Direct(ir, FragmentCompiler.compilePredicate(ir)) : null;
+		return ir.estimatedBytecodeSize() <= DIRECT_BYTECODE_BUDGET
+				? new Direct(ir, FragmentCompiler.compilePredicate(ir))
+				: null;
 	}
 
 	private static FragmentNode.Argument argument(ValueExpr expression, NativeScalarPlan plan) {
@@ -141,7 +157,7 @@ final class KernelScalar {
 		if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != filter.requiredMask()) {
 			return null;
 		}
-		return new Binding(plan.scalarOperation(), filter::accept, plan.directPredicate());
+		return new Binding(plan.scalarOperation(), filter::accept, plan.directPredicate(), null);
 	}
 
 	static Operation operation(FunctionCall call) {

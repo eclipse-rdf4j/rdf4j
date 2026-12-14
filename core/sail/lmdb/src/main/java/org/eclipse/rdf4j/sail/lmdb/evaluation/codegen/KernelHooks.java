@@ -89,6 +89,11 @@ public interface KernelHooks {
 	 */
 	boolean testFilter(int filterId, long a0, long a1, long a2);
 
+	/** Publishes an already evaluated fragment result when its wrapper tracks usage or selectivity. */
+	default boolean recordScalarOutcome(int filterId, boolean accepted) {
+		return accepted;
+	}
+
 	/** A lowered operand evaluator. Custom bindings can use their exact row evaluator. */
 	default boolean testScalar(int filterId, long a0, long a1, long a2) {
 		return testFilter(filterId, a0, a1, a2);

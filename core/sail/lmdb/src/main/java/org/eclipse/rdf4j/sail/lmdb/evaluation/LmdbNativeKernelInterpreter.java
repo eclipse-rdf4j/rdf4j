@@ -5644,7 +5644,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		long a2 = filter.args.length > 2 ? read(filter.args[2]) : -1L;
 		workCounters.recordValueFilter();
 		if (filter.direct != null) {
-			return filter.direct.test(a0, a1, a2);
+			boolean accepted = filter.direct.test(a0, a1, a2);
+			return filter.observed ? hooks.recordScalarOutcome(filter.filterId, accepted) : accepted;
 		}
 		return filter.scalar == null ? hooks.testFilter(filter.filterId, a0, a1, a2)
 				: hooks.testScalar(filter.filterId, a0, a1, a2);

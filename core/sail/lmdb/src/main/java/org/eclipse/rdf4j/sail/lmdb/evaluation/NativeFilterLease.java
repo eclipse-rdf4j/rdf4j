@@ -256,10 +256,10 @@ final class NativeFilterLease {
 		@Override
 		public KernelScalar.Binding scalarBinding() {
 			var binding = entry.attempt.scalarBinding();
-			return binding == null ? null : new KernelScalar.Binding(binding.operation(), input -> {
+			return binding == null ? null : binding.observe(input -> {
 				entry.used = true;
 				return binding.evaluate().test(input);
-			});
+			}, result -> entry.used = true);
 		}
 
 		@Override

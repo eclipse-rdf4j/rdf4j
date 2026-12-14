@@ -370,6 +370,15 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	@Override
+	public boolean recordScalarOutcome(int filterId, boolean accepted) {
+		var scalar = filters[filterId].scalar;
+		if (scalar != null && scalar.outcome() != null) {
+			scalar.outcome().accept(accepted);
+		}
+		return accepted;
+	}
+
+	@Override
 	public boolean testScalar(int filterId, long a0, long a1, long a2) {
 		var hook = filters[filterId];
 		if (hook.scalar == null || !scalarInput.enter(hook.argSlots, a0, a1, a2)) {
