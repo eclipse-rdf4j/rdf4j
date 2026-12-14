@@ -177,11 +177,7 @@ final class LmdbNativeCostVectors {
 			return pattern.rowSpread(mask, row == null ? null : row.source);
 		}
 		if (plan instanceof MultiValuePatternPlan multi) {
-			LmdbNativeRowSpread spread = LmdbNativeRowSpread.EXACT;
-			for (PatternPlan alternative : multi.alternatives) {
-				spread = spread.widest(rowSpread(alternative, row, mask));
-			}
-			return spread;
+			return LmdbNativeMultiValueCosts.spread(multi, row, mask);
 		}
 		if (plan instanceof MultiJoinPlan join) {
 			LmdbNativeRowSpread spread = LmdbNativeRowSpread.EXACT;
@@ -515,15 +511,10 @@ final class LmdbNativeCostVectors {
 		if (plan instanceof ValuesPlan values) {
 			return perRow(rowFeature, values.rows.length);
 		}
-		if (plan instanceof MultiValuePatternPlan multi && multi.alternatives.length > 0) {
-			// every alternative is positioned on its own: their access adds up, one row feature per row
-			LmdbNativeCostVector total = LmdbNativeCostVector.zero();
-			for (PatternPlan alternative : multi.alternatives) {
-				total = total.plus(pattern(alternative, row, boundMask));
-			}
-			boolean selected = multi.constrainedSlot >= 0 && (boundMask & (1L << multi.constrainedSlot)) != 0L;
-			return (selected ? total.scale(1D / multi.alternatives.length) : total)
-					.plus(perInputRow(rowFeature, 1D, plan, row, boundMask));
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return rowFeature == Feature.GENERATED_ROW
+					? LmdbNativeMultiValueCosts.domain(multi, row, boundMask, rowFeature)
+					: LmdbNativeMultiValueCosts.vector(multi, row, boundMask, rowFeature);
 		}
 		if (plan instanceof UnionPlan union) {
 			return plan(union.left, row, boundMask, rowFeature).plus(plan(union.right, row, boundMask, rowFeature));

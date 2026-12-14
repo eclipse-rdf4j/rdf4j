@@ -325,6 +325,9 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** Whether the plan has a body (EXISTS, MINUS, OPTIONAL, island) the generic chain prices as a probe chain. */
 	static boolean hasCorrelatedBody(SlotPlan plan) {
+		if (plan instanceof MultiValuePatternPlan) {
+			return true;
+		}
 		if (plan instanceof OrderedUnionPlan) {
 			return true;
 		}
@@ -411,6 +414,19 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector price(SlotPlan plan, long mask, long assuredMask) {
+		if (plan instanceof MultiValuePatternPlan multi) {
+			if (mode == Mode.KERNEL && !scalarExecution.nativePlans().contains(plan)) {
+				// lowerMultiValuePattern enumerates its exact constant domain even when other slots are bound.
+				return LmdbNativeMultiValueCosts.domain(multi, row, mask, Feature.GENERATED_ROW);
+			}
+			LmdbNativeCostVector work = LmdbNativeMultiValueCosts.vector(multi, row, mask, Feature.INTERPRETED_ROW);
+			if (mode == Mode.SEQUENTIAL) {
+				return work;
+			}
+			// The native plan has no direct batch cursor; a delegated producer keeps its scalar fallback.
+			return quotedChild(scaleInterpreted(work, GENERIC_ROW_PREMIUM))
+					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, multi, row, mask));
+		}
 		Execution local = scalarExecution.at(plan);
 		if (local != scalarExecution) {
 			// Preserve this producer's access profile while restoring the scalar callbacks it executes itself.

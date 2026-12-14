@@ -132,6 +132,9 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	static RowBounds rowBounds(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return LmdbNativeMultiValueCosts.bounds(multi, row, boundMask);
+		}
 		if (plan instanceof OrderedUnionPlan union) {
 			return rowBounds(union.left, row, boundMask).plus(rowBounds(union.right, row, boundMask));
 		}
@@ -223,25 +226,7 @@ record LmdbNativeWork(double low, double high) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
 			return rowsOnlyChain(ordered.order, ordered.order.length, row, boundMask);
 		}
-		if (plan instanceof MultiValuePatternPlan multi && multi.alternatives.length > 0) {
-			// each alternative is one pattern with its constant in place: their rows add up under the bound mask
-			// (the plan's own estimate reports its unbound static size whatever is bound: medical q4 and q7 quoted
-			// two billion rows for every strategy, 2026-11-03); a bound constrained slot selects one of them
-			double sum = 0D;
-			for (PatternPlan alternative : multi.alternatives) {
-				double rows = rowsOut(alternative, row, boundMask);
-				if (Double.isNaN(rows)) {
-					sum = Double.NaN;
-					break;
-				}
-				sum += rows;
-			}
-			if (!Double.isNaN(sum)) {
-				return multi.constrainedSlot >= 0 && (boundMask & (1L << multi.constrainedSlot)) != 0L
-						? sum / multi.alternatives.length
-						: sum;
-			}
-		}
+
 		// The dedicated channel first: it uses NaN for unknown, so it can distinguish "no idea" from "very many".
 		double declared = plan.estimateRows(row, boundMask);
 		if (Double.isFinite(declared) && declared >= 0D) {
@@ -263,6 +248,10 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return new ExpectedEstimate(rowsOut(multi, row, boundMask),
+					LmdbNativeMultiValueCosts.expectedWork(multi, row, boundMask));
+		}
 		if (plan instanceof OrderedUnionPlan union) {
 			ExpectedEstimate left = expectedEstimate(union.left, row, boundMask);
 			ExpectedEstimate right = expectedEstimate(union.right, row, boundMask);
@@ -586,6 +575,9 @@ record LmdbNativeWork(double low, double high) {
 	 * of work, and it never narrows a conservative quote.
 	 */
 	static LmdbNativeWork planning(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return LmdbNativeMultiValueCosts.planning(multi, row, boundMask);
+		}
 		if (plan instanceof OrderedUnionPlan union) {
 			return planning(union.left, row, boundMask).plus(planning(union.right, row, boundMask))
 					.plus(exact(union.mergeRowWork(row)).times(rowsOut(union, row, boundMask)));
