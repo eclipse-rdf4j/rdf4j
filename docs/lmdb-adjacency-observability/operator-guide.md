@@ -10,9 +10,10 @@ third-party libraries. Run the commands below from the repository root, with the
 Use a new capture directory and keep the recording, decoded tables, application INFO log and completed manifest together.
 
 If an attempt reports `NOT_BUILDABLE_WITH_INDEX_CONFIG`, check the statement indexes visible to the build's snapshot.
-An adjacency build needs `spoc` for outgoing rows and `posc` for incoming rows. Within each row, the neighbor must
-precede the context. Indexes such as `spco` and `pocs` cannot supply that order across contexts. After a background
-reindex, a new snapshot can use the new indexes once that generation becomes readable.
+Outgoing rows need either `spoc` or `psoc`. Incoming rows need `posc`. Within each row, the neighbor must precede
+the context. Indexes such as `spco` and `pocs` cannot supply that order across contexts. If a background reindex
+adds the missing order, the store retries the build as soon as the new indexes become readable, even without a
+data commit.
 
 ## Delivery and shutdown semantics
 
@@ -23,10 +24,10 @@ Use the captured observation timestamps for samples and the explicit span durati
 ## 1. Select the evidence and retention window
 
 Ordinary INFO logging produces lifecycle messages and approximately one progress line per active build every ten
-seconds. The line reports actual elapsed time, build identity, current phase, the set of active planes and reader
-configuration/admission/occupancy. It does not require JFR. Its count is source-cursor visits, including visited rows
-discarded by coverage filtering. A statement visited in both directions contributes once to each direction. A seek past
-unvisited records does not count them. Compare rates only within compatible observations.
+seconds. The line reports actual elapsed time, build identity, current phase, active planes and reader counts without
+requiring JFR. `scannedStatements` counts source-cursor visits, including rows discarded by coverage filtering.
+A statement visited in both directions contributes once to each direction. A seek past unvisited records does not
+count them. Compare rates only within compatible observations.
 
 Configure build progress with the `org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyBuildTelemetry` logger. Memory milestones
 use the independent `org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount` logger, including during a build.
@@ -136,9 +137,17 @@ additions. Missing numeric observations are blank.
 
 Plane IDs are 0 outgoing explicit, 1 incoming explicit, 2 outgoing inferred and 3 incoming inferred. Blank plane in the
 aggregate build table represents the raw event's `plane=-1`. Empty or unavailable planes need not have active samples.
-Planes can overlap; `readersActive` includes the work inside the scanner call, including synchronous inline encoding. It
-is not disk-I/O utilization. Absent encoder and queue measurements remain blank because this build path has no independent
-encoder queue.
+Planes can overlap. To see what limited scan concurrency, compare the reader counts in INFO progress and JFR samples.
+
+- `readersConfigured` gives the configured maximum.
+- `readersPinned` gives the number of LMDB readers that pinned the same snapshot. Available reader slots can limit
+  this count. It is unavailable until pinning succeeds.
+- `readersAdmitted` gives the worker count after range planning and workspace reservation. A refusal before the
+  workspace is ready leaves this count at zero, even when readers already pinned the snapshot.
+- `readersActive` counts workers inside the scanner call, including synchronous inline encoding. Use the pressure
+  samples to investigate disk activity separately.
+
+Absent encoder and queue measurements remain blank because this build path has no independent encoder queue.
 
 If the sampler cannot capture a consistent worker state during a transition, it reports `timingCoverage=UNAVAILABLE`
 and `readersActive=-1`. Treat that occupancy as unknown. The next coherent observation establishes a new baseline
@@ -151,7 +160,8 @@ human needs to identify the store; the existing log field remains available for 
 Build sample time comes from `buildElapsedNanos` and `observationEpochMillis`, which preserve the actual observation even
 when emission is later. Count differences are keyed by build, plane and sampling epoch. `PLANE_END` closes a preceding
 valid count window, so a plane that finishes before the first periodic tick still has useful evidence. If sampling
-starts at the closing observation, the baseline and end share one timestamp and count. The decoder marks that end
+starts or resumes during the last range, the closing sample belongs to the new epoch. If sampling starts at
+the closing observation, the baseline and end share one timestamp and count. The decoder marks that end
 `NON_INTERVAL` and leaves the rate blank. Build boundaries are an alternative aggregate view and must not be added
 to plane counts.
 
@@ -299,7 +309,12 @@ production-sized or periodic-overhead benchmark.
 
 This small example proves the capture/decoder path. It usually finishes before a ten-second INFO tick and cannot establish
 periodic overhead. Increase the fixture size/distribution for performance comparisons until each individual timed build
-arm exceeds thirty seconds. The `control`, `sample`, `pressure` and `all` harness modes use identical ordinary settings:
+arm exceeds thirty seconds.
+
+For a run in `control`, `sample`, `pressure` or `all` mode, supply `--recording <file.jfr>`. The `disabled` and `info`
+modes reject `--recording` so an earlier capture cannot supply event counts for the current run.
+
+The `control`, `sample`, `pressure` and `all` harness modes use identical ordinary settings:
 JDK `default` minus environment, property, process and launch snapshots. Before each recording starts, the harness
 disables `jdk.InitialEnvironmentVariable`, `jdk.InitialSystemProperty`, `jdk.JVMInformation` and `jdk.SystemProcess`.
 These settings differ from the operator preset above. Compare matched harness modes to each other and retain that

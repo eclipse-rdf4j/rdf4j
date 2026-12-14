@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,10 +25,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
@@ -194,6 +199,8 @@ class LmdbAdjacencyBuildStoreJfrTest {
 					assertThat(event.getString("outcome")).isEqualTo("UNAVAILABLE");
 					assertThat(event.getString("phaseDetail")).isEqualTo("READER_CAPACITY");
 					assertThat(event.getBoolean("snapshotRevisionKnown")).isFalse();
+					assertThat(event.getInt("readersPinned")).isEqualTo(-1);
+					assertThat(event.getInt("readersAdmitted")).isZero();
 					assertThat(events.stream()
 							.filter(span -> span.getEventType().getName().equals(LmdbAdjacencyBuildSlowWorkEvent.NAME))
 							.filter(span -> span.getLong("buildId") == event.getLong("buildId"))
@@ -201,6 +208,72 @@ class LmdbAdjacencyBuildStoreJfrTest {
 									.extracting(span -> span.getString("outcome"))
 									.containsExactly("REFUSED");
 				});
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void pinnedReadersAreReportedSeparatelyFromAdmittedWorkers(boolean refuseWorkspace) throws Exception {
+		Path data = Files.createDirectory(temporary.resolve("reader-admission"));
+		Path recordingPath = temporary.resolve("reader-admission.jfr");
+		int readersConfigured = 8;
+		LmdbStoreConfig config = config(false).setPageCardinalityEstimator(false);
+		try (TripleStore store = new TripleStore(data.toFile(), config, null); Recording recording = new Recording()) {
+			store.startTransaction();
+			store.storeTriple(5, 2, 20, 31, true);
+			store.storeTriple(5, 2, 10, 32, true);
+			store.storeTriple(20, 2, 5, 31, true);
+			store.storeTriple(10, 2, 5, 32, true);
+			store.commit();
+			recording.enable(LmdbAdjacencyBuildSampleEvent.NAME);
+			recording.start();
+			var account = new LmdbAdjacencyMemoryAccount(1L << 30, store.repositoryId());
+			if (refuseWorkspace) {
+				account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
+			}
+			var observation = LmdbAdjacencyBuildTelemetry.start(store.repositoryId(), readersConfigured);
+			try (var sources = new LmdbAdjacencyBuildTxnFamily(store, readersConfigured, observation)) {
+				assertThat(sources.workerScannerCount()).isEqualTo(readersConfigured);
+				if (refuseWorkspace) {
+					assertThatThrownBy(() -> buildBase(sources, account, readersConfigured, observation))
+							.isInstanceOf(LmdbAdjacencyMemoryRefusedException.class)
+							.hasMessageContaining("build-workspace");
+					observation.terminal("MEMORY_REFUSED", "MEMORY_LIMIT");
+				} else {
+					try (var base = buildBase(sources, account, readersConfigured, observation)) {
+						observation.candidateBuilt(base.baseRevision());
+						observation.terminal("CANCELLED", "TEST_PRIVATE_CANDIDATE");
+					}
+				}
+			} finally {
+				observation.terminal("CANCELLED", "TEST_CLEANUP");
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitEventDelivery(10, TimeUnit.SECONDS))
+					.isTrue();
+			recording.stop();
+			recording.dump(recordingPath);
+		}
+		assertThat(RecordingFile.readAllEvents(recordingPath)).filteredOn(event -> event.getEventType()
+				.getName()
+				.equals(LmdbAdjacencyBuildSampleEvent.NAME) && "BUILD_TERMINAL".equals(event.getString("sampleKind")))
+				.singleElement()
+				.satisfies(event -> {
+					assertThat(event.getInt("readersConfigured")).isEqualTo(readersConfigured);
+					assertThat(event.getInt("readersAdmitted")).isEqualTo(refuseWorkspace ? 0 : 2);
+					assertThat(event.hasField("readersPinned")).isTrue();
+					assertThat(event.getInt("readersPinned")).isEqualTo(readersConfigured);
+					assertThat(event.getInt("readersActive")).isZero();
+					assertThat(event.getLong("claimedRanges")).isEqualTo(refuseWorkspace ? 0 : 2);
+					assertThat(event.getString("outcome")).isEqualTo(refuseWorkspace ? "MEMORY_REFUSED" : "CANCELLED");
+				});
+	}
+
+	private static LmdbInMemoryAdjacencyIndex buildBase(LmdbAdjacencyBuildTxnFamily sources,
+			LmdbAdjacencyMemoryAccount account, int readersConfigured, LmdbAdjacencyBuildTelemetry observation)
+			throws Exception {
+		return LmdbPagedCsfBaseBuilder.build(sources, LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 20,
+				readersConfigured, null, LmdbNodePredicateOptions.DISABLED,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, observation);
 	}
 
 	private static LmdbStoreConfig config(boolean enabled) {

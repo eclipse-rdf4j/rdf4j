@@ -226,6 +226,59 @@ class LmdbAdjacencyBuildTelemetryTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void recordingEnabledWhileLastRangeFinishesStillReceivesTheEnd(boolean restart) {
+		try (Fixture f = new Fixture()) {
+			f.gates.sample = restart;
+			var build = f.start(1, 1, 0, 0, 0);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				worker.visits(42);
+				f.advance(1);
+			}
+			long previousEpoch = 0;
+			if (restart) {
+				f.runtime.tick();
+				previousEpoch = f.last("PLANE_BASELINE", 0).measurementEpoch;
+				f.gates.sample = false;
+				f.runtime.tick();
+			}
+
+			f.gates.duringSlowGate = () -> {
+				f.gates.sample = true;
+				f.advance(1);
+				f.runtime.tick();
+				f.advance(2);
+			};
+			worker.finished(true);
+			var baseline = f.last("PLANE_BASELINE", 0);
+			assertThat(baseline.measurementEpoch).isGreaterThan(previousEpoch);
+			assertThat(baseline.scannedStatements).isEqualTo(42);
+			f.advance(1);
+			f.runtime.tick();
+			assertThat(f.samples).filteredOn(event -> "PLANE_END".equals(event.sampleKind))
+					.singleElement()
+					.satisfies(end -> {
+						assertThat(end.plane).isZero();
+						assertThat(end.measurementEpoch).isEqualTo(baseline.measurementEpoch);
+						assertThat(end.buildElapsedNanos - baseline.buildElapsedNanos).isEqualTo(seconds(2));
+						assertThat(end.countsValid).isTrue();
+						assertThat(end.scannedStatements).isEqualTo(42);
+						assertThat(end.completedRanges).isOne();
+					});
+
+			f.gates.sample = false;
+			f.runtime.tick();
+			f.gates.sample = true;
+			f.runtime.tick();
+			build.terminal("PUBLISHED", null);
+			assertThat(f.samples).filteredOn(event -> "PLANE_END".equals(event.sampleKind)).hasSize(1);
+			assertThat(f.last("PLANE_BASELINE", 0)).isSameAs(baseline);
+		}
+	}
+
 	@Test
 	void observedRecordingGapCreatesNewEpochWithoutResettingBuildCounts() {
 		try (Fixture f = new Fixture()) {
@@ -357,6 +410,44 @@ class LmdbAdjacencyBuildTelemetryTest {
 			build.terminal("PUBLISHED", null);
 			assertThat(f.samples).isEmpty();
 			assertThat(f.pressureReads).isZero();
+		}
+	}
+
+	@Test
+	void infoAndSamplesDistinguishConfiguredPinnedAndAdmittedReaders() {
+		try (Fixture f = new Fixture()) {
+			f.gates.info = true;
+			f.gates.sample = true;
+			var build = f.runtime.start("reader-counts", 8);
+			var accepted = f.last("BUILD_BOUNDARY", -1);
+			assertThat(accepted.readersPinned).isEqualTo(-1);
+			assertThat(accepted.readersAdmitted).isZero();
+			f.advance(10);
+			f.runtime.tick();
+			assertThat(f.progress().getLast().format).endsWith("readersPinned={}");
+			assertThat(f.progress().getLast().args).endsWith(8, 0, -1);
+
+			build.pinned(37, 6);
+			build.pinned(37);
+			build.admitted(2);
+			build.plannedRanges(new int[] { 1, 0, 0, 0 });
+			build.phase("SCANNING", null);
+			var worker = build.worker(0);
+			worker.claim(0, 0, "spoc");
+			try (var scan = worker.operation("SCAN_BUILD")) {
+				f.advance(10);
+				worker.visits(42);
+				f.runtime.tick();
+				assertThat(f.progress().getLast().format).endsWith("readersPinned={}");
+				assertThat(f.progress().getLast().args).endsWith(8, 2, 1, 6);
+				var interval = f.last("PLANE_INTERVAL", 0);
+				assertThat(interval.readersConfigured).isEqualTo(8);
+				assertThat(interval.readersPinned).isEqualTo(6);
+				assertThat(interval.readersAdmitted).isEqualTo(2);
+				assertThat(interval.readersActive).isOne();
+			}
+			worker.finished(true);
+			build.terminal("PUBLISHED", null);
 		}
 	}
 
@@ -1017,6 +1108,7 @@ class LmdbAdjacencyBuildTelemetryTest {
 		private boolean slow;
 		private boolean pressure;
 		private boolean info;
+		private Runnable duringSlowGate;
 		private Runnable duringPressureGate;
 
 		@Override
@@ -1031,6 +1123,11 @@ class LmdbAdjacencyBuildTelemetryTest {
 
 		@Override
 		public boolean slowWork() {
+			if (duringSlowGate != null) {
+				Runnable action = duringSlowGate;
+				duringSlowGate = null;
+				action.run();
+			}
 			return slow;
 		}
 

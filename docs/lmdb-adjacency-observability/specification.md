@@ -141,11 +141,12 @@ While an attempt remains active, the coordinator proposes at most one periodic I
 
 The rate is the difference between valid attempt counter observations divided by the actual monotonic elapsed interval, not a fixed 10 seconds. Round only the display value. Reset the rate baseline after an observation gap or incompatible counter observation. If INFO starts disabled or a disabled INFO gate is observed, the first later progress line has no rate. Subsequent rates require two compatible fresh endpoints. Gate changes entirely between coordinator observations are not observable. Coherent counts whose publication age spans the observation interval, or whose age is unknown, cannot seed a rate. Retain their cumulative count, report the rate as unavailable, and require a fresh baseline followed by another compatible fresh endpoint before rates resume. This uses existing batch-publication timestamps and adds no worker timing. No percent-complete estimate is allowed without a denominator representing the same work.
 
-Reader fields distinguish configuration and occupancy:
+Each reader count describes a different stage of the build.
 
-- `readersConfigured`: configured build-reader maximum.
-- `readersAdmitted`: actual reader/worker capacity admitted to scan/build after existing resource decisions; preserve separate pinned-reader capacity if it differs and is needed to explain the limit.
-- `readersActive`: workers inside the source-scan call in this scope, including synchronous inline work; this is not disk-I/O utilization. Wait states are separately visible in detailed samples.
+- `readersConfigured` is the configured build-reader maximum.
+- `readersPinned` records how many LMDB readers successfully pinned the source snapshot, or -1 when unavailable.
+- `readersAdmitted` counts workers admitted to scan after range planning and initial workspace reservations. If those reservations fail, zero workers have been admitted.
+- `readersActive` counts workers inside the source-scan call in this scope, including synchronous inline work. Detailed samples report wait states separately.
 
 Optional separate encoder or queue fields are present only when that architecture exists. Guard formatting, summaries and varargs construction with the relevant logging gate. Worker hot paths only publish primitive diagnostic state. No logger call, platform read or event payload formatting is added inside a cursor callback or lock-critical section.
 
@@ -187,6 +188,8 @@ Strings use stable bounded codes. Unknown strings are null. Numeric nonnegative 
 
 This is an instantaneous event with no slow-work threshold. Emit at most one periodic sample per active plane per approximately one-second tick during scanning. Emit aggregate build boundary/terminal events and one aggregate heartbeat per tick outside scanning. Emit initial and final plane samples even for short planes. When sampling is enabled before a plane begins, retain its primitive count baseline and observation time before its first visit, then a final flushed observation after its last real range becomes terminal. A later coordinator emission preserves those actual observations; it must not reconstruct both from one later counter read. Keep only fixed initial/final cells for each of four planes, without a per-range event queue. For mid-plane enablement, baseline the actual observed counters rather than inventing an initial zero. Notifications never add a build barrier.
 
+If sampling starts or resumes while the last range is finishing, close the plane in the epoch that observed it active. A later epoch must not replay a completed plane.
+
 A periodic observation must not overtake an already captured final plane observation. Within a plane and measurement epoch, observation times remain monotonic in producer sequence, including when final-snapshot publication is delayed or a periodic snapshot is already in flight. Preserve the real closing interval without adding a worker lock or barrier.
 
 | Field(s) | Type/unit | Contract |
@@ -204,7 +207,7 @@ A periodic observation must not overtake an already captured final plane observa
 | `scannedStatements`, `outputRows` | long, counts | Cumulative source visits and optional logical output rows in the stated scope. |
 | `countsValid`, `countsObservationAgeNanos` | boolean, long/ns | Whether counts are a coherent usable observation and age of the oldest contribution. |
 | `claimedRanges`, `completedRanges` | long, counts | Defined in section 3.2. |
-| `readersConfigured`, `readersAdmitted`, `readersActive` | int, workers | Defined in section 4; configuration/admission may repeat for interpretability. |
+| `readersConfigured`, `readersPinned`, `readersAdmitted`, `readersActive` | int, readers | Section 4 defines these counts. Each sample retains the values at observation time. |
 | `lowestUnfinishedRangeOrdinal`, `furthestClaimedRangeOrdinal`, `oldestRangeOrdinal` | long | Valid real ordinals or -1. |
 | `oldestRangeAgeNanos`, `oldestStateAgeNanos` | long, ns | Actual observed ages or -1. |
 | `oldestRangeState`, `workerRole`, `timingCoverage` | String | Coarse state; `READER`, `ENCODER`, `COORDINATOR` or null; `FULL`, `OBSERVED_SUFFIX`, `UNAVAILABLE`. |

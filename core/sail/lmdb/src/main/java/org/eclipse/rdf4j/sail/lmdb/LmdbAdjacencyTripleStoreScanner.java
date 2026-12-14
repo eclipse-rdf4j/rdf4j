@@ -29,9 +29,10 @@ import org.slf4j.LoggerFactory;
 /**
  * Production {@link AdjacencySourceScanner} over one pinned LMDB read transaction (plan 27).
  * <p>
- * Whole outgoing scans use {@code spoc}, and whole incoming scans use {@code posc}. The index order keeps each group's
- * pairs strictly ascending by unsigned neighbor and then context. If the required order is absent, that direction is
- * {@code NOT_BUILDABLE_WITH_INDEX_CONFIG}. The scanner is thread-confined and never mutates the store.
+ * Whole outgoing cursors prefer {@code spoc} and can also stream {@code psoc}. Whole incoming scans use {@code posc}.
+ * These indexes keep each group's pairs strictly ascending by unsigned neighbor and then context. Without a suitable
+ * index, that direction is {@code NOT_BUILDABLE_WITH_INDEX_CONFIG}. The scanner is thread-confined and never mutates
+ * the store.
  * <p>
  * Snapshot validity has two guards: the transaction's map-resize version must not change (a renewal silently rebinds to
  * a newer snapshot), and — until the Milestone-6 commit collector supplies online catch-up — the process-local data

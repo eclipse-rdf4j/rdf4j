@@ -17,12 +17,11 @@ import java.io.IOException;
 /**
  * Ordered source streams for one pinned base-build snapshot (plan 27).
  * <p>
- * A scanner exposes the four logical streams the builder consumes: outgoing and incoming, explicit and inferred. An
- * outgoing stream produces {@code (subject, predicate)} groups in ascending unsigned subject-then-predicate order (the
- * {@code spoc} shape); an incoming stream produces {@code (predicate, object)} groups whose keys are objects, in
- * ascending unsigned predicate-then-object order (the {@code posc} shape). Within a group, pairs are strictly unsigned
- * {@code (neighbor, rawContext)} ascending. The production scanner wraps pinned-transaction LMDB iterators and is
- * thread-confined; tests provide primitive synthetic scanners.
+ * A scanner exposes outgoing and incoming streams for explicit and inferred statements. An outgoing group is a
+ * {@code (subject, predicate)} row, and an incoming group is an {@code (object, predicate)} row. Groups are contiguous,
+ * and row keys for a predicate are in unsigned ascending order. A stream can therefore order groups by row key first or
+ * by predicate first. Within each group, pairs are strictly ascending by unsigned neighbor and then raw context. The
+ * production scanner wraps pinned-transaction LMDB iterators and is thread-confined.
  */
 interface AdjacencySourceScanner extends AutoCloseable {
 
@@ -142,8 +141,8 @@ interface AdjacencySourceScanner extends AutoCloseable {
 	}
 
 	/**
-	 * True when the configured indexes can stream the given direction in the required grouping order without an
-	 * in-memory global sort. When false, that direction is {@code NOT_BUILDABLE_WITH_INDEX_CONFIG}.
+	 * True when the configured indexes can stream the given direction with contiguous groups and ordered rows and pairs
+	 * without an in-memory global sort. When false, that direction is {@code NOT_BUILDABLE_WITH_INDEX_CONFIG}.
 	 */
 	default boolean supportsOrderedScan(boolean outgoing) {
 		return true;

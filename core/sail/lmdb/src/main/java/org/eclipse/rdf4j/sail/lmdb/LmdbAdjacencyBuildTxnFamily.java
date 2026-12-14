@@ -95,7 +95,7 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 			throw e;
 		}
 		snapshotRevision = revision;
-		observation.pinned(revision);
+		observation.pinned(revision, transactions.length);
 	}
 
 	@Override

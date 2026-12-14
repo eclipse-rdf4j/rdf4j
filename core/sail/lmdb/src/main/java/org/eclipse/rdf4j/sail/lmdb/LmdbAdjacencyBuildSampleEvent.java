@@ -66,6 +66,7 @@ final class LmdbAdjacencyBuildSampleEvent extends Event {
 	long claimedRanges = -1;
 	long completedRanges = -1;
 	int readersConfigured = -1;
+	int readersPinned = -1;
 	int readersAdmitted = -1;
 	int readersActive = -1;
 	long lowestUnfinishedRangeOrdinal = -1;

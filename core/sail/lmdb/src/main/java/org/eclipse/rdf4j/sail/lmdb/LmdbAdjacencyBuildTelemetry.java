@@ -74,7 +74,8 @@ final class LmdbAdjacencyBuildTelemetry {
 	private volatile boolean cancellationRequested;
 	private volatile boolean incompleteTerminal;
 	private volatile long replayRevision = -1;
-	private volatile int readersAdmitted = -1;
+	private int readersPinned = -1;
+	private int readersAdmitted;
 	private volatile long adjacencyAccountBytes = -1;
 	private volatile boolean infoEnabled;
 	private volatile boolean memoryInfoEnabled;
@@ -175,6 +176,10 @@ final class LmdbAdjacencyBuildTelemetry {
 	}
 
 	void pinned(long revision) {
+		pinned(revision, -1);
+	}
+
+	void pinned(long revision, int readers) {
 		if (coordinator == null || terminal.get()) {
 			return;
 		}
@@ -182,6 +187,9 @@ final class LmdbAdjacencyBuildTelemetry {
 			if (!terminal.get()) {
 				snapshotRevision = revision;
 				snapshotRevisionKnown = true;
+				if (readers >= 0) {
+					readersPinned = readers;
+				}
 			}
 		}
 	}
@@ -218,20 +226,27 @@ final class LmdbAdjacencyBuildTelemetry {
 	}
 
 	void admitted(int count) {
-		if (coordinator == null || terminal.get() || count <= 0) {
+		if (coordinator == null || terminal.get() || count <= 0 || workers.length != 0) {
 			return;
 		}
 		try {
-			if (workers.length == 0) {
-				Worker[] admitted = new Worker[count];
-				for (int index = 0; index < count; index++) {
-					admitted[index] = new Worker(this, false);
+			Worker[] admitted = new Worker[count];
+			for (int index = 0; index < count; index++) {
+				admitted[index] = new Worker(this, false);
+			}
+			synchronized (lifecycleMetadata) {
+				if (!terminal.get()) {
+					workers = admitted;
+					readersAdmitted = count;
 				}
-				workers = admitted;
-				readersAdmitted = count;
 			}
 		} catch (Throwable diagnosticFailure) {
 			// A failed diagnostic allocation does not refuse the real build workspace.
+			synchronized (lifecycleMetadata) {
+				if (!terminal.get()) {
+					readersAdmitted = -1;
+				}
+			}
 		}
 	}
 
@@ -498,20 +513,21 @@ final class LmdbAdjacencyBuildTelemetry {
 		previousInfo = current.countsValid ? current : null;
 		previousInfoFresh = fresh;
 		String activePlanes = activePlanes();
-		if ("SCANNING".equals(phase)) {
+		if ("SCANNING".equals(current.phase)) {
 			double rate = before != null && beforeFresh && fresh && interval > 0 && current.count >= before.count
 					? (current.count - before.count) * 1_000_000_000.0 / interval
 					: Double.NaN;
 			coordinator.info("LMDB adjacency build progress: repository={} buildId={} phase={} activePlanes={} "
 					+ "scannedStatements={} scanStatementsPerSecond={} readersConfigured={} readersAdmitted={} "
-					+ "readersActive={}", repository, buildId, phase, activePlanes,
+					+ "readersActive={} readersPinned={}", repository, buildId, current.phase, activePlanes,
 					current.countsValid ? current.count : -1, Double.isNaN(rate) ? "unavailable" : Math.round(rate),
-					readersConfigured, readersAdmitted, current.active);
+					readersConfigured, current.readersAdmitted, current.active, current.readersPinned);
 		} else {
 			coordinator.info("LMDB adjacency build progress: repository={} buildId={} phase={} phaseDetail={} "
-					+ "operation={} operationAgeNanos={} buildElapsedNanos={} readersConfigured={} readersAdmitted={}",
-					repository, buildId, phase, phaseDetail, current.state, current.stateAge,
-					current.nanos - createdNanos, readersConfigured, readersAdmitted);
+					+ "operation={} operationAgeNanos={} buildElapsedNanos={} readersConfigured={} readersAdmitted={} "
+					+ "readersPinned={}", repository, buildId, current.phase, current.detail, current.state,
+					current.stateAge, current.nanos - createdNanos, readersConfigured, current.readersAdmitted,
+					current.readersPinned);
 		}
 	}
 
@@ -585,6 +601,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			result.candidateBuilt = candidateBuilt;
 			result.outcome = outcome;
 			result.cancellationRequested = cancellationRequested;
+			result.readersPinned = readersPinned;
 			result.readersAdmitted = readersAdmitted;
 			result.accountBytes = adjacencyAccountBytes;
 			return result;
@@ -635,7 +652,7 @@ final class LmdbAdjacencyBuildTelemetry {
 			}
 		}
 		alignWallTime(result);
-		if (incompleteTerminal) {
+		if (incompleteTerminal || result.readersAdmitted < 0) {
 			result.countsValid = false;
 			result.timingValid = false;
 		}
@@ -777,6 +794,7 @@ final class LmdbAdjacencyBuildTelemetry {
 		event.claimedRanges = current.claimed;
 		event.completedRanges = current.completed;
 		event.readersConfigured = readersConfigured;
+		event.readersPinned = current.readersPinned;
 		event.readersAdmitted = current.readersAdmitted;
 		event.readersActive = current.active;
 		event.lowestUnfinishedRangeOrdinal = current.lowest;
@@ -877,7 +895,8 @@ final class LmdbAdjacencyBuildTelemetry {
 		private boolean candidateBuilt;
 		private String outcome;
 		private boolean cancellationRequested;
-		private int readersAdmitted = -1;
+		private int readersPinned = -1;
+		private int readersAdmitted;
 		private long accountBytes = -1;
 		private long count;
 		private boolean countsValid = true;
@@ -1087,8 +1106,11 @@ final class LmdbAdjacencyBuildTelemetry {
 				}
 				if (state.ended.incrementAndGet() == state.planned) {
 					try {
-						if (epoch.enabled && !owner.terminal.get()) {
-							Observation end = owner.observe(finishedPlane, epoch);
+						// A new epoch can observe this plane while the final worker is closing its range.
+						// Pair the sealed counts with the epoch at plane close, independently of range timing.
+						Epoch closingEpoch = owner.epoch.get();
+						if (closingEpoch.enabled && !owner.terminal.get()) {
+							Observation end = owner.observe(finishedPlane, closingEpoch);
 							// All ranges are terminal. Counts are exact even if another plane contends.
 							end.count = state.closedVisits.get();
 							end.countsValid = !owner.incompleteTerminal;

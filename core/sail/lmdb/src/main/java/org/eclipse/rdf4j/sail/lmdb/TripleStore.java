@@ -3672,10 +3672,13 @@ class TripleStore implements Closeable {
 	RecordIterator getAdjacencyBuildTriples(Txn txn, AdjacencyBuildOrder order, long pred, boolean explicit)
 			throws IOException {
 		return withGeneration(txn, generation -> {
-			TripleIndex index = findIndex(generation, order.indexName);
+			TripleIndex index = findAdjacencyScanIndex(generation, order);
 			if (index == null) {
+				String required = order == AdjacencyBuildOrder.OUTGOING
+						? order.indexName + " or " + AdjacencyBuildOrder.OUTGOING_BY_PREDICATE.indexName
+						: order.indexName;
 				throw new LmdbAdjacencyBuildUnavailableException(
-						"NOT_BUILDABLE_WITH_INDEX_CONFIG: adjacency scan requires " + order.indexName);
+						"NOT_BUILDABLE_WITH_INDEX_CONFIG: adjacency scan requires " + required);
 			}
 			boolean rangeSearch = index.getPatternScore(-1, pred, -1, -1) > 0;
 			return getTriplesUsingIndex(txn, -1, pred, -1, -1, explicit, index, rangeSearch);
@@ -3789,7 +3792,7 @@ class TripleStore implements Closeable {
 
 	String adjacencyBuildIndexName(Txn txn, AdjacencyBuildOrder order) {
 		return selectGeneration(txn, generation -> {
-			TripleIndex index = findIndex(generation, order.indexName);
+			TripleIndex index = findAdjacencyScanIndex(generation, order);
 			return index == null ? null : index.toString();
 		});
 	}
@@ -3800,8 +3803,17 @@ class TripleStore implements Closeable {
 	}
 
 	private static boolean supportsAdjacencyBuild(IndexGeneration generation) {
-		return findIndex(generation, AdjacencyBuildOrder.OUTGOING.indexName) != null
-				&& findIndex(generation, AdjacencyBuildOrder.INCOMING.indexName) != null;
+		return findAdjacencyScanIndex(generation, AdjacencyBuildOrder.OUTGOING) != null
+				&& findAdjacencyScanIndex(generation, AdjacencyBuildOrder.INCOMING) != null;
+	}
+
+	/** Both outgoing orders keep each subject-predicate row contiguous and sort its pairs by neighbor and context. */
+	private static TripleIndex findAdjacencyScanIndex(IndexGeneration generation, AdjacencyBuildOrder order) {
+		TripleIndex index = findIndex(generation, order.indexName);
+		if (index == null && order == AdjacencyBuildOrder.OUTGOING) {
+			return findIndex(generation, AdjacencyBuildOrder.OUTGOING_BY_PREDICATE.indexName);
+		}
+		return index;
 	}
 
 	/** Snapshot-local index shapes and entry count, captured once during native plan compilation. */
@@ -3877,6 +3889,7 @@ class TripleStore implements Closeable {
 			return null;
 		}
 		return selectGeneration(txn, generation -> {
+			// Raw range boundaries must use the requested order's prefix fields.
 			TripleIndex index = findIndex(generation, order.indexName);
 			return index == null ? null : new LmdbPrefixRunPlan(index, order.prefixFields, order.prefixFields.length);
 		});

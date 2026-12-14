@@ -161,19 +161,26 @@ class LmdbAdjacencyBuildScanObservationTest {
 	void emptyStoreDoesNotInventAnActivePlane() throws Exception {
 		List<LmdbAdjacencyBuildSampleEvent> events = new ArrayList<>();
 		try (TripleStore store = new TripleStore(directory.toFile(), config("spoc,posc"), null);
-				LmdbAdjacencyBuildTelemetryCoordinator coordinator = coordinator(events);
-				LmdbAdjacencyBuildTxnFamily family = new LmdbAdjacencyBuildTxnFamily(store, 1)) {
+				LmdbAdjacencyBuildTelemetryCoordinator coordinator = coordinator(events)) {
 			LmdbAdjacencyBuildTelemetry observation = coordinator.start("empty", 1);
 			LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(256L << 20);
-			try (LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
-					LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 20, 1, null,
-					LmdbNodePredicateOptions.DISABLED, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE,
-					observation)) {
+			try (var family = new LmdbAdjacencyBuildTxnFamily(store, 1, observation);
+					LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
+							LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 20, 1, null,
+							LmdbNodePredicateOptions.DISABLED, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE,
+							observation)) {
 				assertThat(index.statementCount()).isZero();
 			} finally {
 				observation.terminal("CANCELLED", "TEST_CANDIDATE_CLOSED");
 			}
 			assertThat(events).allMatch(event -> event.plane == -1);
+			assertThat(events).filteredOn(event -> "BUILD_TERMINAL".equals(event.sampleKind))
+					.singleElement()
+					.satisfies(event -> {
+						assertThat(event.readersPinned).isOne();
+						assertThat(event.readersAdmitted).isZero();
+						assertThat(event.readersActive).isZero();
+					});
 			assertThat(account.totalChargedBytes()).isZero();
 		}
 	}

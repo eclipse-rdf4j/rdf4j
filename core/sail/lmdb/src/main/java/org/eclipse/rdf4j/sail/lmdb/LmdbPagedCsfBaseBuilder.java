@@ -173,7 +173,6 @@ final class LmdbPagedCsfBaseBuilder {
 		workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
 				scanPlan, workspace.workerCount, fixedOutputBytes);
 		int effectiveBuildThreads = workspace.workerCount;
-		observation.admitted(effectiveBuildThreads);
 		int[] plannedRanges = new int[LmdbAdjacencyPlane.PLANE_COUNT];
 		if (!scanPlan.syntheticEmptyFragment) {
 			for (ScanRange range : scanPlan.ranges) {
@@ -217,6 +216,9 @@ final class LmdbPagedCsfBaseBuilder {
 				StreamingPass streaming;
 				try {
 					StagingPool stages = new StagingPool(account, workspace, metrics);
+					if (!scanPlan.syntheticEmptyFragment) {
+						observation.admitted(effectiveBuildThreads);
+					}
 					preparation.close();
 					observation.phase(scanPlan.syntheticEmptyFragment ? "FINALIZING" : "SCANNING",
 							scanPlan.syntheticEmptyFragment ? "EMPTY_SOURCE" : null);

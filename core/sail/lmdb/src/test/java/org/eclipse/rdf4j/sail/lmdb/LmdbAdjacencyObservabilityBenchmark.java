@@ -141,19 +141,19 @@ public final class LmdbAdjacencyObservabilityBenchmark {
 				}
 				// Built.close verifies the account reached zero before this result can be published.
 				output.put("releasedAccountBytes", 0L);
-			}
-			if (options.recording != null && Files.exists(options.recording)) {
-				output.put("recordingBytes", Files.size(options.recording));
-				Map<String, Long> counts = new LinkedHashMap<>();
-				try (RecordingFile file = new RecordingFile(options.recording)) {
-					while (file.hasMoreEvents()) {
-						String name = file.readEvent().getEventType().getName();
-						if (name.startsWith(PREFIX)) {
-							counts.merge(name, 1L, Long::sum);
+				if (recording != null) {
+					output.put("recordingBytes", Files.size(options.recording));
+					Map<String, Long> counts = new LinkedHashMap<>();
+					try (RecordingFile file = new RecordingFile(options.recording)) {
+						while (file.hasMoreEvents()) {
+							String name = file.readEvent().getEventType().getName();
+							if (name.startsWith(PREFIX)) {
+								counts.merge(name, 1L, Long::sum);
+							}
 						}
 					}
+					output.put("customEventCounts", counts);
 				}
-				output.put("customEventCounts", counts);
 			}
 			String json = json(output);
 			if (options.output != null) {
@@ -269,6 +269,9 @@ public final class LmdbAdjacencyObservabilityBenchmark {
 			case "control", "sample", "pressure", "all" -> true;
 			default -> throw new IllegalArgumentException("unknown diagnostic mode: " + mode);
 			};
+			if (!records && recording != null) {
+				throw new IllegalArgumentException("--recording requires a recording mode");
+			}
 			if (action.equals("run") && records && recording == null) {
 				throw new IllegalArgumentException("recording modes require --recording <file.jfr>");
 			}
