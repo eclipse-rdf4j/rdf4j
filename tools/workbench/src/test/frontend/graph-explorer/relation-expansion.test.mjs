@@ -161,10 +161,15 @@ test("a relation that brings no value Values would show leaves Values as it is",
   const before = { revision: 1, nodes: [film], edges: [] };
   const resources = { revision: 2, nodes: [film, sequel], edges: [{ id: "s", source: film.id, target: sequel.id, predicate: "urn:sequel", label: "sequel" }] };
   assert.equal(valuesRevealedBy(before, resources), null, "resources show without Values");
+});
+
+test("a label relation brings its value as any other relation does, although the value repeats the card's title", () => {
+  const film = { id: "urn:film:1", label: "A New Hope", kind: "iri" };
   const title = { id: '"A New Hope"', label: "A New Hope", kind: "literal" };
+  const before = { revision: 1, nodes: [film], edges: [] };
   const labels = { revision: 2, nodes: [film, title],
     edges: [{ id: "l", source: film.id, target: title.id, predicate: "http://www.w3.org/2000/01/rdf-schema#label", label: "label" }] };
-  assert.equal(valuesRevealedBy(before, labels), null, "a label that repeats the card's title is not drawn with Values either");
+  assert.deepEqual(valuesRevealedBy(before, labels), new Set([title.id]), "the user expanded the relation: Values turn on for its value");
 });
 
 test("the lists loaded whole with a relation are not its links, and their items do not turn Values on", () => {

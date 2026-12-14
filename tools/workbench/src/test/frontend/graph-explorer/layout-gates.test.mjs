@@ -29,12 +29,14 @@ import { layoutMetrics } from './support/benchmark-layout.mjs';
 // arrow's ends to the sides that face each other (a hub's column of leaves) or detours it. Separate components a
 // component gap apart (2026-10-27, wider than any arrow so whitespace says what is not connected) grew the area of
 // the shapes with several: the expanded hub 1.96M → 2.66M, social communities 2.72M → 3.43M.
+// The tree with values on draws its 86 label values too since 2026-12-14 (a label is a value like any other, see
+// canvasGraph): twice the cards, and 11.4M → 17.3M.
 const BUDGETS = [
   ['expanded hub with long labels', () => hashHub(), { crossings: 0, edgeNode: 12, routed: 0, area: 2.8e6 }],
   ['demo graph, values on', () => canvasGraph(demoGraph(), true), { crossings: 0, edgeNode: 0, routed: 0, area: 1.03e6 }],
   ['demo graph, values off', () => canvasGraph(demoGraph(), false), { crossings: 0, edgeNode: 0, routed: 0, area: 0.37e6 }],
   ['three-level tree', () => geoTree(), { crossings: 0, edgeNode: 0, routed: 0, area: 4.0e6 }],
-  ['three-level tree, values on', () => canvasGraph(geoTree(5, 4, 3, { values: true }), true), { crossings: 0, edgeNode: 0, routed: 0, area: 11.4e6 }],
+  ['three-level tree, values on', () => canvasGraph(geoTree(5, 4, 3, { values: true }), true), { crossings: 0, edgeNode: 0, routed: 0, area: 17.3e6 }],
   ['conference hub', () => conferenceHub(), { crossings: 313, edgeNode: 73, routed: 0, area: 2.23e6 }],
   ['students and courses', () => studentCourses(), { crossings: 355, edgeNode: 41, routed: 0, area: 1.29e6 }],
   ['product catalog', () => productCatalog(), { crossings: 112, edgeNode: 17, routed: 0, area: 1.2e6 }],

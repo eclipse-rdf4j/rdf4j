@@ -1739,17 +1739,11 @@ export function GraphExplorerApp({
     card: Boolean(focusedNodeId || focusedEdgeId || (inspectorOpen && inspectorNode)),
     selection: manualSelectedNodeIds.size > 0,
   };
-  const inspectorDetails = useMemo(() => {
-    if (!inspectorNode) return null;
-    const details = nodeDetails(inspectorNode, graph.edges, metadataNodeById);
-    // A value that only repeats the card's title (its label or name) says nothing new.
-    return {
-      ...details,
-      values: details.values.filter(
-        (group) => !group.items.every((item) => (item.termValue ?? item.label) === inspectorNode.label),
-      ),
-    };
-  }, [graph.edges, inspectorNode, metadataNodeById]);
+  // Every value is listed, the one the card takes its title from like any other.
+  const inspectorDetails = useMemo(
+    () => (inspectorNode ? nodeDetails(inspectorNode, graph.edges, metadataNodeById) : null),
+    [graph.edges, inspectorNode, metadataNodeById],
+  );
   const focusedEdge = useMemo(
     () => (focusedEdgeId ? (graph.edges.find((edge) => edge.id === focusedEdgeId) ?? null) : null),
     [focusedEdgeId, graph.edges],
