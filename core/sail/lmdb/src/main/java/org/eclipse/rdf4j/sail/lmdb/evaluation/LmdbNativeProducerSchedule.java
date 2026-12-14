@@ -61,6 +61,7 @@ final class LmdbNativeProducerSchedule {
 	final int[] instructionGrains;
 	final Layout layout;
 	final List<List<Node>> programs;
+	final List<FilterValue> earlyPageProofs;
 	final List<FilterValue> earlyPhysicalProofs;
 	final int[][] savedColumns;
 	private final int programMask;
@@ -71,17 +72,19 @@ final class LmdbNativeProducerSchedule {
 	final boolean contextObserved;
 	final int outputMask;
 
-	private LmdbNativeProducerSchedule(Node producer, int firstIndex, int nextIndex, int[] instructionGrains,
+	private LmdbNativeProducerSchedule(List<Node> nodes, int firstIndex, int nextIndex,
+			int[] instructionGrains,
 			Layout layout, List<List<Node>> programs,
 			int[][] savedColumns, int[][] channels, boolean aggregate, boolean weightedNumeric,
 			boolean contextObserved, int outputMask) {
-		this.producer = producer;
+		this.producer = nodes.get(firstIndex);
 		this.firstIndex = firstIndex;
 		this.nextIndex = nextIndex;
 		this.instructionGrains = instructionGrains;
 		this.layout = layout;
 		this.programs = List.copyOf(programs);
-		this.earlyPhysicalProofs = earlyPhysicalProofs(this.programs, layout);
+		this.earlyPageProofs = proofPrefix(nodes, firstIndex + 1, nextIndex);
+		this.earlyPhysicalProofs = physicalPrefix(earlyPageProofs, layout);
 		this.savedColumns = savedColumns;
 		int programMask = 0;
 		int retainedColumns = 0;
@@ -100,27 +103,33 @@ final class LmdbNativeProducerSchedule {
 		this.outputMask = outputMask;
 	}
 
-	/** The fallback may reject before payload decoding only while every preceding callback is settled by a proof. */
-	private static List<FilterValue> earlyPhysicalProofs(List<List<Node>> programs, Layout layout) {
+	/** Use instruction order, before grouping by grain. The schedule ends before any loop-carried write. */
+	private static List<FilterValue> proofPrefix(List<Node> nodes, int start, int end) {
 		List<FilterValue> result = new ArrayList<>();
-		for (List<Node> program : programs) {
-			for (Node node : program) {
-				if (node instanceof BindAlias) {
-					continue;
-				}
-				if (!(node instanceof FilterValue filter) || filter.pageProof == null || filter.args.length == 0) {
-					return List.copyOf(result);
-				}
-				for (Operand argument : filter.args) {
-					if (argument.kind != Operand.COL
-							|| (argument.index != layout.rootCol && argument.index != layout.predicateCol)) {
-						return List.copyOf(result);
-					}
-				}
-				result.add(filter);
+		for (int i = start; i < end; i++) {
+			Node node = nodes.get(i);
+			if (node instanceof BindAlias) {
+				continue;
 			}
+			if (!(node instanceof FilterValue filter) || filter.pageProof == null || filter.args.length == 0) {
+				break;
+			}
+			result.add(filter);
 		}
 		return List.copyOf(result);
+	}
+
+	/** Ordinary traversal has only the root and predicate available before it visits the payload. */
+	private static List<FilterValue> physicalPrefix(List<FilterValue> proofs, Layout layout) {
+		for (int i = 0; i < proofs.size(); i++) {
+			for (Operand argument : proofs.get(i).args) {
+				if (argument.kind != Operand.COL
+						|| (argument.index != layout.rootCol && argument.index != layout.predicateCol)) {
+					return proofs.subList(0, i);
+				}
+			}
+		}
+		return proofs;
 	}
 
 	static final class Index {
@@ -255,8 +264,9 @@ final class LmdbNativeProducerSchedule {
 			BitSet reads = reads(node, columns);
 			BitSet writes = new BitSet(columns);
 			node.produced(writes);
-			if (writes.intersects(physical)) {
-				break; // coordinate rewrites belong to their original row continuation
+			if (writes.intersects(physical) || writes.intersects(carried)) {
+				// A later filter can reject this mapping, but the next mapping must still see this write.
+				break;
 			}
 			int level = controlGrain;
 			for (int col = reads.nextSetBit(0); col >= 0; col = reads.nextSetBit(col + 1)) {
@@ -379,7 +389,7 @@ final class LmdbNativeProducerSchedule {
 			programs.set(g, List.copyOf(programs.get(g)));
 			savedColumns[g] = saved[g].stream().toArray();
 		}
-		return new LmdbNativeProducerSchedule(nodes.get(position), position, end,
+		return new LmdbNativeProducerSchedule(nodes, position, end,
 				instructionGrains.stream().mapToInt(Integer::intValue).toArray(), layout, programs, savedColumns,
 				channels,
 				fold, weightedNumeric, contextObserved, outputMask);

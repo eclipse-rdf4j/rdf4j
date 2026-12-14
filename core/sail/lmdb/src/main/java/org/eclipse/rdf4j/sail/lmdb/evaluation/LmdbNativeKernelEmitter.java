@@ -4178,7 +4178,7 @@ final class LmdbNativeKernelEmitter {
 						.append("                    }\n")
 						.append("                };\n");
 			}
-			if (!proofs.isEmpty()) {
+			if (!schedule.earlyPageProofs.isEmpty()) {
 				source.append("\n                @Override\n")
 						.append("                public boolean acceptsPage(long predicate, NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page) {\n")
 						.append("                    restore(KernelProjectionCursor.PLANE);\n");
@@ -4187,40 +4187,32 @@ final class LmdbNativeKernelEmitter {
 							.append(schedule.layout.predicateCol())
 							.append(" = predicate;\n");
 				}
+				// An inconclusive proof leaves the later filters for row evaluation. Never reuse their previous page.
+				for (int i = 1; i < schedule.earlyPageProofs.size(); i++) {
+					int proof = projectionProofIndex(schedule, schedule.earlyPageProofs.get(i));
+					source.append("                    ppFact").append(id).append('_').append(proof)
+							.append(" = KernelTermKindProof.ALL_OUTCOMES;\n");
+				}
 				source.append("                    ppPage")
 						.append(id)
 						.append(" = page;\n")
 						.append("                    try {\n");
-				for (int proof = 0; proof < proofs.size(); proof++) {
-					source.append("                        ppFact")
-							.append(id)
-							.append('_')
-							.append(proof)
-							.append(" = ppProof")
+				for (FilterValue filter : schedule.earlyPageProofs) {
+					int proof = projectionProofIndex(schedule, filter);
+					String fact = "ppFact" + id + "_" + proof;
+					source.append("                        ").append(fact).append(" = ppProof")
 							.append(proof)
 							.append(".evaluate(ppReader")
 							.append(proof)
 							.append(");\n")
-							.append("                        if ((ppFact")
-							.append(id)
-							.append('_')
-							.append(proof)
-							.append(" & KernelTermKindProof.TRUE_BIT) == 0) return false;\n");
+							.append("                        if ((").append(fact)
+							.append(" & KernelTermKindProof.TRUE_BIT) == 0) return false;\n")
+							.append("                        if (").append(fact)
+							.append(" != KernelTermKindProof.TRUE_BIT) return true;\n");
 				}
 				source.append("                        return true;\n")
-						.append("                    } finally {\n");
-				for (int proof = 0; proof < proofs.size(); proof++) {
-					source.append("                        if (ppFact")
-							.append(id)
-							.append('_')
-							.append(proof)
-							.append(" == 0) ppFact")
-							.append(id)
-							.append('_')
-							.append(proof)
-							.append(" = KernelTermKindProof.ALL_OUTCOMES;\n");
-				}
-				source.append("                        ppPage")
+						.append("                    } finally {\n")
+						.append("                        ppPage")
 						.append(id)
 						.append(" = null;\n")
 						.append("                    }\n                }\n");

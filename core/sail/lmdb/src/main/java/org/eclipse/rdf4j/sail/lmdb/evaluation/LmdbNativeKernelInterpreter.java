@@ -1311,10 +1311,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				}
 				for (Node node : schedule.programs.get(level)) {
 					if (node instanceof FilterValue filter && filter.pageProof != null) {
-						pageReaders.put(filter, argument -> pageArgumentMask(filter.args[argument]));
 						idReaders.put(filter, argument -> idArgumentMask(filter.args[argument]));
 					}
 				}
+			}
+			for (FilterValue filter : schedule.earlyPageProofs) {
+				pageReaders.put(filter, argument -> pageArgumentMask(filter.args[argument]));
 			}
 			projectionPrograms.add(this);
 		}
@@ -1525,11 +1527,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			clearPageFacts();
 			proofPage = page;
 			try {
-				for (Map.Entry<FilterValue, IntUnaryOperator> proof : pageReaders.entrySet()) {
-					int outcomes = proof.getKey().pageProof.evaluate(proof.getValue());
-					pageFacts.put(proof.getKey(), outcomes);
+				for (FilterValue filter : schedule.earlyPageProofs) {
+					int outcomes = filter.pageProof.evaluate(pageReaders.get(filter));
+					pageFacts.put(filter, outcomes);
 					if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
 						return false;
+					}
+					if (outcomes != KernelTermKindProof.TRUE_BIT) {
+						break;
 					}
 				}
 				return true;
@@ -2312,6 +2317,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					run = cursor.runHandle();
 					end = predicates.size(run);
 					if (fallback != null && fallback.rejectsPhysicalPrefix()) {
+						poll(); // The rejected run bypasses the payload loop's poll.
 						end = 0L;
 					}
 					position = 0L;
@@ -2459,6 +2465,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 								v[enumerate.keyCol] = key;
 								v[enumerate.predicateCol] = predicate;
 								if (fallback.rejectsPhysicalPrefix()) {
+									poll();
 									end = 0L;
 								}
 							}

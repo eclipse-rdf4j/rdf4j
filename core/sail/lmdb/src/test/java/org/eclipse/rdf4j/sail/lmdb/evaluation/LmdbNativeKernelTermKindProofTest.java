@@ -39,23 +39,30 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumeratePredicates;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NodePredicates;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.WildcardAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeKernelTermKindProofTest {
@@ -152,6 +159,86 @@ class LmdbNativeKernelTermKindProofTest {
 			}
 		}
 		assertTrue(reads.get() <= 1_024, () -> "advanced " + reads.get() + " rejected keys before cancellation");
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void rejectedKeyStillUpdatesTheNextRowsInput(boolean generated, boolean refuseProjection) throws Exception {
+		NativeAdjacency source = adjacency(IRI_BITS);
+		doReturn(2L).when(source).keyCount();
+		doReturn(LITERAL_BITS).when(source).keyAt(1L);
+		when(source.find(LITERAL_BITS)).thenReturn(2L);
+		when(source.size(2L)).thenReturn(1L);
+		when(source.neighborAt(2L, 0L)).thenReturn(IRI_BITS);
+		KernelHooks hooks = mock(KernelHooks.class, CALLS_REAL_METHODS);
+		doReturn(true).when(hooks).testFilter(0, LITERAL_BITS, -1L, -1L);
+		doReturn(true).when(hooks).testFilter(1, IRI_BITS, -1L, -1L);
+		// Save the previous key before assigning this one. The rejected IRI supplies the next row's input.
+		Kernel ir = countAll(List.of(new BindAlias(Operand.constant(0), 2), new EnumerateAdjKeys(0, 0, 1),
+				new BindAlias(Operand.col(2), 3), new BindAlias(Operand.col(0), 2), isLiteral(Operand.col(0)),
+				new FilterValue(1, new Operand[] { Operand.col(3) }, true,
+						KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_IRI))));
+		var manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		JaninoKernel kernel = generated ? KernelCompilationTestSupport.compile(ir)
+				: LmdbNativeKernelInterpreter.forAggregate(ir);
+		try (var ledger = manager.openQuery(); AutoCloseable close = kernel::close) {
+			kernel.bind(new KernelContext(new NativeAdjacency[] { source }, new long[] { LITERAL_BITS }, new long[0],
+					new long[0][], hooks).withMemoryLedger(ledger));
+			try (var blocker = refuseProjection ? ledger.reserve(ledger.regularRemainingBytes() - 1L, null) : null) {
+				if (refuseProjection) {
+					assertNotNull(blocker);
+				}
+				long[] out = new long[ir.stride()];
+				assertEquals(1, kernel.fill(out, 1));
+				assertEquals(1L, out[0]);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void rejectedResumableRunsStillPollCancellation(boolean generated, boolean wildcard) throws Exception {
+		Node producer = wildcard
+				? new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 0, 1, 2, -1, null, false)
+				: new EnumeratePredicates(0, Operand.constant(0), 1, 2);
+		Kernel ir = new Kernel(3, List.of(producer, isLiteral(Operand.col(wildcard ? 0 : 1))),
+				new Emit(new int[] { 1, 2 }, false, OutputMods.none()));
+		assertTrue(ir.resumable);
+		assertNotNull(ir.producerSchedules.forNode(producer));
+		AtomicInteger advances = new AtomicInteger();
+		var plane = mock(WildcardAdjacency.class);
+		var keys = mock(NativeAdjacency.KeyRunCursor.class);
+		when(plane.predicateCount()).thenReturn(1);
+		when(plane.predicateAt(0)).thenReturn(IRI_BITS);
+		when(plane.openKeyRunCursor()).thenReturn(keys);
+		when(keys.advance()).thenAnswer(inv -> advances.incrementAndGet() <= 5_000);
+		when(keys.key()).thenAnswer(inv -> ValueIds.createId(ValueIds.T_URI, advances.get()));
+		when(keys.runSize()).thenReturn(1L);
+		var predicates = mock(NodePredicates.class);
+		var row = mock(NodePredicates.PredicateRowCursor.class);
+		when(predicates.openRow(IRI_BITS)).thenReturn(row);
+		when(row.advance()).thenAnswer(inv -> advances.incrementAndGet() <= 5_000);
+		when(row.predicate()).thenAnswer(inv -> ValueIds.createId(ValueIds.T_URI, advances.get()));
+		when(row.runHandle()).thenReturn(1L);
+		when(predicates.size(1L)).thenReturn(1L);
+
+		var manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		var cancellation = KernelCancellation.forOrdinaryExecution(() -> advances.get() > 8, null, null);
+		JaninoKernel kernel = generated ? KernelCompilationTestSupport.compile(ir)
+				: LmdbNativeKernelInterpreter.forRows(ir);
+		try (var ledger = manager.openQuery(); AutoCloseable close = kernel::close) {
+			kernel.bind(new KernelContext(new NativeAdjacency[0], new long[] { IRI_BITS }, new long[0], new long[0][],
+					mock(KernelHooks.class, CALLS_REAL_METHODS), null, new KernelPlan[0], 16,
+					new NodePredicates[] { predicates }, null, new WildcardAdjacency[] { plane })
+					.withMemoryLedger(ledger).withCancellation(cancellation));
+			try (var blocker = ledger.reserve(ledger.regularRemainingBytes() - 1L, null)) {
+				assertNotNull(blocker);
+				assertThrows(KernelCancelledException.class, () -> kernel.fill(new long[ir.stride()], 1));
+			}
+		}
+		assertTrue(advances.get() <= 1_024, () -> "advanced " + advances.get() + " rejected runs");
+		verify(keys, never()).neighborAt(anyLong());
+		verify(predicates, never()).neighborAt(anyLong(), anyLong());
 	}
 
 	@ParameterizedTest
