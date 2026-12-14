@@ -170,7 +170,7 @@ final class LmdbNativeCostVectors {
 			return rowSpread(join.left, row, mask).times(rowSpread(join.right, row, mask | join.left.producedMask()));
 		}
 		if (plan instanceof LateralPlan join) {
-			return rowSpread(join.left, row, mask).times(rowSpread(join.right, row, mask | join.left.producedMask()));
+			return rowSpread(join.left, row, mask).times(rowSpread(join.right, row, join.rightBoundMask(mask)));
 		}
 		if (plan instanceof UnionPlan union) {
 			return rowSpread(union.left, row, mask).widest(rowSpread(union.right, row, mask));
@@ -325,7 +325,8 @@ final class LmdbNativeCostVectors {
 			return joinedBounds(join.left, join.right, row, mask);
 		}
 		if (plan instanceof LateralPlan join) {
-			return joinedBounds(join.left, join.right, row, mask);
+			return new LmdbNativeWork.RowBounds(0D, productBounds(rowBounds(join.left, row, mask),
+					rowBounds(join.right, row, join.rightBoundMask(mask))).high());
 		}
 		if (plan instanceof UnionPlan union) {
 			LmdbNativeWork.RowBounds left = rowBounds(union.left, row, mask);
@@ -468,7 +469,7 @@ final class LmdbNativeCostVectors {
 			return unprovenProbe(leftJoin.left, leftJoin.right, row, boundMask, rowFeature);
 		}
 		if (plan instanceof LateralPlan lateral) {
-			return probe(lateral.left, lateral.right, row, boundMask, rowFeature);
+			return probe(lateral.left, lateral.right, row, boundMask, lateral.rightBoundMask(boundMask), rowFeature);
 		}
 		if (plan instanceof MinusPlan minus) {
 			return unprovenProbe(minus.left, minus.right, row, boundMask, rowFeature);
@@ -506,12 +507,17 @@ final class LmdbNativeCostVectors {
 	/** Left side once, right side once per left row. */
 	static LmdbNativeCostVector probe(SlotPlan left, SlotPlan right, RowState row, long boundMask,
 			Feature rowFeature) {
+		return probe(left, right, row, boundMask, boundMask | left.producedMask(), rowFeature);
+	}
+
+	private static LmdbNativeCostVector probe(SlotPlan left, SlotPlan right, RowState row, long boundMask,
+			long rightBoundMask, Feature rowFeature) {
 		LmdbNativeCostVector leftVector = plan(left, row, boundMask, rowFeature);
 		double leftRows = rows(left, row, boundMask);
 		if (Double.isNaN(leftRows)) {
 			return leftVector.plus(sweep(row, rowFeature));
 		}
-		LmdbNativeCostVector rightVector = plan(right, row, boundMask | left.producedMask(), rowFeature);
+		LmdbNativeCostVector rightVector = plan(right, row, rightBoundMask, rowFeature);
 		return leftVector.plus(repeated(rightVector, leftRows, rowBounds(left, row, boundMask)));
 	}
 

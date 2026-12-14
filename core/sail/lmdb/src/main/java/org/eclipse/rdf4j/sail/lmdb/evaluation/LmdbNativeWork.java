@@ -276,6 +276,10 @@ record LmdbNativeWork(double low, double high) {
 		if (plan instanceof LeftJoinPlan leftJoin) {
 			return expectedJoinEstimate(leftJoin.left, leftJoin.right, row, boundMask, true);
 		}
+		if (plan instanceof LateralPlan lateral) {
+			return expectedJoinEstimate(lateral.left, lateral.right, row, boundMask,
+					lateral.rightBoundMask(boundMask), false);
+		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			return expectedMultiJoinEstimate(multiJoin, row, boundMask);
 		}
@@ -362,11 +366,16 @@ record LmdbNativeWork(double low, double high) {
 
 	private static ExpectedEstimate expectedJoinEstimate(SlotPlan left, SlotPlan right, RowState row, long boundMask,
 			boolean leftJoin) {
+		return expectedJoinEstimate(left, right, row, boundMask, boundMask | left.producedMask(), leftJoin);
+	}
+
+	private static ExpectedEstimate expectedJoinEstimate(SlotPlan left, SlotPlan right, RowState row, long boundMask,
+			long rightBoundMask, boolean leftJoin) {
 		ExpectedEstimate leftEstimate = expectedEstimate(left, row, boundMask);
 		if (leftEstimate.rows() == 0D) {
 			return new ExpectedEstimate(0D, leftEstimate.work());
 		}
-		ExpectedEstimate rightEstimate = expectedEstimate(right, row, boundMask | left.producedMask());
+		ExpectedEstimate rightEstimate = expectedEstimate(right, row, rightBoundMask);
 		double rightMultiplier = leftJoin ? Math.max(1D, rightEstimate.rows()) : rightEstimate.rows();
 		double rows = multiplyRows(leftEstimate.rows(), rightMultiplier);
 		double work = addExpected(leftEstimate.work(), multiplyExpected(leftEstimate.rows(), rightEstimate.work()));
@@ -530,7 +539,7 @@ record LmdbNativeWork(double low, double high) {
 			return planningProbeChain(leftJoin.left, leftJoin.right, row, boundMask);
 		}
 		if (plan instanceof LateralPlan lateral) {
-			return planningProbeChain(lateral.left, lateral.right, row, boundMask);
+			return planningProbeChain(lateral.left, lateral.right, row, boundMask, lateral.rightBoundMask(boundMask));
 		}
 		if (plan instanceof MinusPlan minus) {
 			return planningProbeChain(minus.left, minus.right, row, boundMask);
@@ -591,13 +600,18 @@ record LmdbNativeWork(double low, double high) {
 
 	/** Planning quote of a two-sided plan that drives the left side once and re-probes the right per left row. */
 	static LmdbNativeWork planningProbeChain(SlotPlan left, SlotPlan right, RowState row, long boundMask) {
+		return planningProbeChain(left, right, row, boundMask, boundMask | left.producedMask());
+	}
+
+	private static LmdbNativeWork planningProbeChain(SlotPlan left, SlotPlan right, RowState row, long boundMask,
+			long rightBoundMask) {
 		LmdbNativeWork leftWork = planning(left, row, boundMask);
 		double leftRows = planningRows(left, row, boundMask);
 		if (!leftWork.known() || Double.isNaN(leftRows)) {
 			// The left side still has to run, so keep whatever floor it established.
 			return leftWork.known() ? atLeast(leftWork.low()) : UNKNOWN;
 		}
-		LmdbNativeWork rightWork = planning(right, row, boundMask | left.producedMask());
+		LmdbNativeWork rightWork = planning(right, row, rightBoundMask);
 		return leftWork.plus(rightWork.times(leftRows));
 	}
 
