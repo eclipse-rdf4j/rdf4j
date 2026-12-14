@@ -892,7 +892,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 						return true;
 					}
 					wildcard.findBatch(key, 0, 1, handle, 0);
-					run = handle[0];
+					run = KernelRuntime.requireCovered(handle[0]);
 					if (run > 0L) {
 						return true;
 					}

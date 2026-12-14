@@ -3449,6 +3449,7 @@ final class LmdbNativeKernelEmitter {
 
 			if (bulkCountTail()) {
 				source.append("    private void updateBy(long n) {\n")
+						.append("        if (n <= 0L) return;\n")
 						.append("        beginGroup();\n");
 				emitStreamingAggregateUpdates(source, aggregate, true);
 				source.append("    }\n\n");
@@ -5194,7 +5195,8 @@ final class LmdbNativeKernelEmitter {
 		 * when {@link #bulkCountTail()} holds, which is what makes the shortcut sound.
 		 */
 		private void emitBulkCountUpdate(StringBuilder source, Aggregate aggregate) {
-			source.append("    private void updateBy(long n) {\n");
+			source.append("    private void updateBy(long n) {\n")
+					.append("        if (n <= 0L) return;\n");
 			if (weightedPipeline != null) {
 				source.append("        n = countWeights.accepted(n);\n");
 			}
@@ -7565,7 +7567,8 @@ final class LmdbNativeKernelEmitter {
 					return false;
 				}
 				String view = "wa" + enumerate.view;
-				String cursor = "ak" + keyRunCursorId(enumerate);
+				// A suspended outer occurrence and its continuation can use the same IR node simultaneously.
+				String cursor = "ak" + nextKeyRunCursorId++;
 				body.append(indent).append("if (").append(a).append(" < 0) {\n");
 				body.append(indent).append("    ").append(a).append(" = 0;\n");
 				body.append(indent).append("}\n");
@@ -7893,8 +7896,7 @@ final class LmdbNativeKernelEmitter {
 					|| LmdbNativeKernelIr.intersectionCountTail(kernel)) {
 				return true;
 			}
-			if (!kernel.pipeline.isEmpty()
-					&& LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, kernel.pipeline.getLast())) {
+			if (kernel.wildcardMultiplicityTail != null) {
 				return true;
 			}
 			return LmdbNativeProducerSchedule.vectorCountColumn(kernel) >= 0;
@@ -8421,7 +8423,7 @@ final class LmdbNativeKernelEmitter {
 					.append(predicateOrdinal)
 					.append(");\n");
 			if (demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, probe)) {
+					&& kernel.wildcardMultiplicityTail == probe) {
 				body.append(indent).append("updateBy(end);\n");
 				return;
 			}
@@ -8567,7 +8569,7 @@ final class LmdbNativeKernelEmitter {
 				emitEarlyPhysicalProofGuard(body, indent + "            ");
 			}
 			if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY) {
-				if (LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, enumerate)) {
+				if (kernel.wildcardMultiplicityTail == enumerate) {
 					body.append(indent).append("            updateBy(end);\n");
 					body.append(indent)
 							.append("        }\n")
@@ -8654,7 +8656,9 @@ final class LmdbNativeKernelEmitter {
 		private void emitEnumerateWildcard(StringBuilder body, EnumerateWildcard enumerate, String nextTemplate) {
 			String indent = "        ";
 			String view = "wa" + enumerate.view;
-			String cursor = "ak" + keyRunCursorId(enumerate);
+			// Blocking invocations own their cursor until the finally block, even when the continuation reuses the
+			// node.
+			String cursor = "wildcardCursor";
 			boolean nodeAny = enumerate.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY;
 			boolean predicateAny = enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY;
 			if (nodeAny) {
@@ -8669,7 +8673,7 @@ final class LmdbNativeKernelEmitter {
 			body.append(indent).append("    if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 			body.append(indent).append("    ").append(view).append(".bind(po);\n");
 			body.append(indent)
-					.append("    ")
+					.append("    NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor ")
 					.append(cursor)
 					.append(" = ")
 					.append(view)
@@ -8737,7 +8741,7 @@ final class LmdbNativeKernelEmitter {
 						.append(view)
 						.append(".predicateAt(po);\n");
 				emitEarlyPhysicalProofGuard(body, indent + "        ");
-				if (LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, enumerate)) {
+				if (kernel.wildcardMultiplicityTail == enumerate) {
 					body.append(indent).append("        updateBy(end);\n");
 					break;
 				}
@@ -9739,9 +9743,9 @@ final class LmdbNativeKernelEmitter {
 							.append(runs)
 							.append(", 0);\n")
 							.append(indent)
-							.append("        long rh = ")
+							.append("        long rh = KernelRuntime.requireCovered(")
 							.append(runs)
-							.append("[0];\n")
+							.append("[0]);\n")
 							.append(indent)
 							.append("        if (rh > 0L) {\n")
 							.append(indent)

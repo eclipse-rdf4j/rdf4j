@@ -188,7 +188,8 @@ final class LmdbNativeProducerSchedule {
 			Layout layout = Layout.of(node);
 			if (layout != null) {
 				LmdbNativeProducerSchedule schedule = build(nodes, position, layout, terminal, consumer, columns);
-				if (schedule != null) {
+				// This index is keyed by pipeline and producer identity. Reused nodes can have different suffixes.
+				if (schedule != null && nodes.indexOf(node) == nodes.lastIndexOf(node)) {
 					index.pipelines.computeIfAbsent(nodes, ignored -> new IdentityHashMap<>()).put(node, schedule);
 					index.ordered.add(schedule);
 				}

@@ -120,11 +120,11 @@ final class LmdbNativeKernelIr {
 	}
 
 	/** A wildcard run can be weighted when its payload is absent from all remaining observations. */
-	static boolean wildcardMultiplicityTail(Kernel kernel, Node producer) {
-		if (!(kernel.terminal instanceof Aggregate aggregate)
-				|| kernel.pipeline.isEmpty() || kernel.pipeline.get(kernel.pipeline.size() - 1) != producer) {
-			return false;
+	private static Node wildcardMultiplicityTail(Kernel kernel) {
+		if (!(kernel.terminal instanceof Aggregate aggregate) || kernel.pipeline.isEmpty()) {
+			return null;
 		}
+		Node producer = kernel.pipeline.getLast();
 		int valueCol;
 		int ctxCol;
 		if (producer instanceof EnumeratePredicates enumerate && enumerate.wildcard
@@ -148,21 +148,28 @@ final class LmdbNativeKernelIr {
 			valueCol = wildcard.valueCol;
 			ctxCol = wildcard.ctxCol;
 		} else {
-			return false;
+			return null;
 		}
 		for (int groupCol : aggregate.groupCols) {
 			if (groupCol == valueCol || groupCol == ctxCol) {
-				return false;
+				return null;
 			}
 		}
 		for (AggregateOutput output : aggregate.outputs) {
 			if (output.kind != AGG_COUNT_STAR
 					&& (output.kind != AGG_COUNT
 							|| output.col == valueCol || output.col == ctxCol)) {
-				return false;
+				return null;
 			}
 		}
-		return true;
+		// Both tiers dispatch by identity. A reused node can have a different continuation, e.g. an EXISTS witness.
+		int[] occurrences = { 0 };
+		visitNodes(kernel.pipeline, node -> {
+			if (node == producer) {
+				occurrences[0]++;
+			}
+		});
+		return occurrences[0] == 1 ? producer : null;
 	}
 
 	/** No per-value continuation or grouping can observe the intersection members. */
@@ -3611,6 +3618,7 @@ final class LmdbNativeKernelIr {
 		final Requirements requirements;
 		final FactorCountGuards factorCountGuards;
 		final AggregateProjections aggregateProjections;
+		final Node wildcardMultiplicityTail;
 		final LmdbNativeWeightedPipeline.Analysis countPlan;
 		final LmdbNativeProducerSchedule.Index producerSchedules;
 		/** Emission choice is captured once and participates in the compiler cache identity. */
@@ -3855,6 +3863,7 @@ final class LmdbNativeKernelIr {
 			this.aggregateDistinctModes = aggregateProperties.distinctModes;
 			this.orderedInputsRequired = aggregateProperties.orderedInputsRequired;
 			this.uniqueDomainsRequired = (BitSet) aggregateProperties.uniqueDomainsRequired.clone();
+			this.wildcardMultiplicityTail = wildcardMultiplicityTail(this);
 			this.countPlan = LmdbNativeWeightedPipeline.analyze(this);
 			this.producerSchedules = LmdbNativeProducerSchedule.create(this);
 			int vectorTail = !countPlan.requiresRowOrder() && vectorTailEnabled() ? findVectorTail(this.pipeline) : -1;
@@ -3880,6 +3889,9 @@ final class LmdbNativeKernelIr {
 					: vectorTail;
 			StringBuilder key = new StringBuilder("ir1:");
 			producerSchedules.key(key);
+			if (wildcardMultiplicityTail != null) {
+				key.append("wm1;");
+			}
 			if (aggregateProjections != null)
 				key.append("marginals1;");
 			if (boundedOrder)

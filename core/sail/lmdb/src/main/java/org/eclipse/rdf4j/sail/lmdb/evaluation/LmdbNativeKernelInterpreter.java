@@ -3844,7 +3844,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		long[] keys = new long[1];
 		long[] runs = new long[1];
 		boolean ctxActive = enumerate.ctxActive();
-		boolean foldMultiplicity = LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, enumerate);
+		boolean foldMultiplicity = kernel.wildcardMultiplicityTail == enumerate;
 		return () -> {
 			long key = read(enumerate.key);
 			long target = enumerate.target == null ? -1L : read(enumerate.target);
@@ -3860,7 +3860,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				poll();
 				wildcard.bind(predicateOrdinal);
 				wildcard.findBatch(keys, 0, 1, runs, 0);
-				long run = runs[0];
+				long run = KernelRuntime.requireCovered(runs[0]);
 				if (run <= 0L) {
 					continue;
 				}
@@ -3953,7 +3953,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.view];
 		NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor[] slot = keyCursorSlot();
 		boolean ctxActive = enumerate.ctxActive();
-		boolean foldMultiplicity = LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, enumerate);
+		boolean foldMultiplicity = kernel.wildcardMultiplicityTail == enumerate;
 		return () -> {
 			int predicateCount = wildcard.predicateCount();
 			for (int predicateOrdinal = 0; predicateOrdinal < predicateCount; predicateOrdinal++) {
@@ -4473,7 +4473,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			long end = wildcard.size(run);
 			v[keyCol] = keys[keyOffset + lane];
 			if (demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, producer)) {
+					&& kernel.wildcardMultiplicityTail == producer) {
 				v[predicateCol] = wildcard.predicateAt(predicateOrdinal);
 				updateTerminalBy(end);
 				continue;
