@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -186,6 +187,20 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 		TupleResponseAdmission admission = new TupleResponseAdmission(this, response, previous);
 		TUPLE_RESPONSE_ADMISSION.set(admission);
 		return admission;
+	}
+
+	/**
+	 * Preserves decoder admission when an RDF4J query implementation decorates the result returned by this session.
+	 * Only the exact admitted result in the current session's scope may transfer its identity to a decorator.
+	 */
+	@InternalUseOnly
+	public void transferTupleResponseAdmission(TupleQueryResult original, TupleQueryResult replacement) {
+		Objects.requireNonNull(original, "Original result was null");
+		Objects.requireNonNull(replacement, "Replacement result was null");
+		TupleResponseAdmission admission = TUPLE_RESPONSE_ADMISSION.get();
+		if (admission != null && admission.session == this && admission.result == original) {
+			admission.result = replacement;
+		}
 	}
 
 	@InternalUseOnly

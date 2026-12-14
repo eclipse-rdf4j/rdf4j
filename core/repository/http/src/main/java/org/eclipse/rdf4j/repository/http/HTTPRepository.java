@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.GraphQueryResult;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
@@ -123,8 +124,8 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 	private final ConcurrentMap<String, RDF4JProtocolSession> activeExplainSessions = new ConcurrentHashMap<>();
 
 	/**
-	 * Outgoing requests of queries that are currently being sent, by the id of the (incoming) query they belong to,
-	 * then by the id that was actually sent to the remote endpoint.
+	 * Outgoing requests with an active evaluation or streaming result, by the id of the (incoming) query they belong
+	 * to, then by the id that was actually sent to the remote endpoint.
 	 */
 	private final ConcurrentMap<String, ConcurrentMap<String, RDF4JProtocolSession>> activeQuerySessions = new ConcurrentHashMap<>();
 
@@ -365,7 +366,8 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 	 * example one per SERVICE clause); the endpoint rejects a request id that is already active, so the incoming id
 	 * cannot be reused for each of them.
 	 * <p>
-	 * The returned handle must be closed when the request has been sent.
+	 * The returned handle restores the calling thread's request context when closed. A streaming result must retain the
+	 * registration until it is closed, exhausted, or fails.
 	 */
 	OutgoingQuery beginOutgoingQuery(RDF4JProtocolSession session) {
 		Objects.requireNonNull(session, "Session was null");
@@ -375,14 +377,44 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 			};
 		}
 		String outgoingId = incomingId + "~" + UUID.randomUUID();
-		activeQuerySessions.computeIfAbsent(incomingId, k -> new ConcurrentHashMap<>()).put(outgoingId, session);
+		activeQuerySessions.compute(incomingId, (k, sessions) -> {
+			if (sessions == null) {
+				sessions = new ConcurrentHashMap<>();
+			}
+			// Insertion and removal of the parent mapping must hold the same per-key map lock.
+			sessions.put(outgoingId, session);
+			return sessions;
+		});
 		QueryRequestContext.Activation activation = QueryRequestContext.activate(outgoingId);
-		return () -> {
-			activation.close();
-			activeQuerySessions.computeIfPresent(incomingId, (k, sessions) -> {
-				sessions.remove(outgoingId, session);
-				return sessions.isEmpty() ? null : sessions;
-			});
+		Runnable unregister = () -> activeQuerySessions.computeIfPresent(incomingId, (k, sessions) -> {
+			sessions.remove(outgoingId, session);
+			return sessions.isEmpty() ? null : sessions;
+		});
+		return new OutgoingQuery() {
+			private boolean retained;
+
+			@Override
+			public TupleQueryResult retain(TupleQueryResult result) {
+				TupleQueryResult registered = RegisteredQueryResult.wrap(result, unregister);
+				session.transferTupleResponseAdmission(result, registered);
+				retained = true;
+				return registered;
+			}
+
+			@Override
+			public GraphQueryResult retain(GraphQueryResult result) {
+				GraphQueryResult registered = RegisteredQueryResult.wrap(result, unregister);
+				retained = true;
+				return registered;
+			}
+
+			@Override
+			public void close() {
+				activation.close();
+				if (!retained) {
+					unregister.run();
+				}
+			}
 		};
 	}
 
@@ -390,13 +422,21 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 	 * Handle for a query request that is being sent to the remote endpoint, returned by
 	 * {@link #beginOutgoingQuery(RDF4JProtocolSession)}.
 	 * <p>
-	 * Closing it unregisters the request, so that it can no longer be cancelled through
-	 * {@link HTTPRepository#cancelQuery(String)}, and restores the query request id that was active on the current
-	 * thread before the request was started. It must be closed on the thread that obtained it.
+	 * Closing it restores the caller's request context and unregisters the request unless a streaming result has
+	 * retained the registration. The scope must be closed on its creating thread; the retained result may be closed on
+	 * another thread without changing that thread's request context.
 	 */
 	interface OutgoingQuery extends AutoCloseable {
+		default TupleQueryResult retain(TupleQueryResult result) {
+			return result;
+		}
+
+		default GraphQueryResult retain(GraphQueryResult result) {
+			return result;
+		}
+
 		/**
-		 * Unregisters the request and restores the previous query request id. Does not throw.
+		 * Restores the previous query request id and releases any registration not retained by a result.
 		 */
 		@Override
 		void close();
