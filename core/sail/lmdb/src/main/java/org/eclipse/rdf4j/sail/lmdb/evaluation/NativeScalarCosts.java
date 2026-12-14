@@ -311,7 +311,9 @@ final class NativeScalarCosts {
 			return join(join.left, join.right, row, mask, execution);
 		}
 		if (plan instanceof LateralPlan lateral) {
-			return join(lateral.left, lateral.right, row, mask, execution);
+			return additionalForPlan(lateral.left, row, mask, execution)
+					.plus(forInput(additionalForPlan(lateral.right, row, lateral.rightBoundMask(mask), execution),
+							lateral.left, row, mask));
 		}
 		if (plan instanceof MinusPlan minus) {
 			return join(minus.left, minus.right, row, mask, execution);
