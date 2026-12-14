@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { compileLabelRules } from "../../../main/frontend/graph-explorer/label-rules.ts";
 import { RdfExplorer } from "../../../main/frontend/graph-explorer/rdf-explorer.ts";
+import { QueryFailure } from "../../../main/frontend/graph-explorer/request-batching.ts";
 
 // The explorer names nodes by label rules: it reads what the rules need for the nodes they apply to, and the first
 // rule that yields a label wins over the node's usual label.
@@ -26,14 +27,18 @@ const node = (id, ...types) => ({ id, label: id, kind: "iri", types: types.map((
 const graphOf = (nodes) => ({ nodes, edges: [], revision: 0 });
 let endpoints = 0;
 
-/** An explorer whose repository answers the rule queries from `answer(query)`; other queries find nothing. */
+/**
+ * An explorer whose repository answers the rule queries from `answer(query, bindings)`; other queries find nothing.
+ * `bound` holds what each query was asked with: the resources ?resource was bound to, or undefined.
+ */
 function explorerWith(rules, answer, languages = ["en"]) {
-  const queries = [];
-  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, languages, async (query) => {
+  const queries = [], bound = [];
+  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, languages, async (query, _signal, bindings) => {
     queries.push(query);
-    return { results: { bindings: answer(query) ?? [] } };
+    bound.push(bindings);
+    return { results: { bindings: answer(query, bindings) ?? [] } };
   }, "default", false, "label-rules", [], compile(rules));
-  return { explorer, queries };
+  return { explorer, queries, bound };
 }
 
 const PERSON = FOAF + "Person";
@@ -91,19 +96,74 @@ test("a value is taken in the user's language, and a resource as a value is said
 });
 
 test("a query rule names nodes by its pattern; the first rule that yields a label wins", async () => {
-  const answer = (query) => {
-    if (query.includes("foaf:accountName")) return query.includes(`<${EX}ada>`) ? [{ resource: iri(EX + "ada"), label: literal("@ada") }] : [];
+  const answer = (query, bindings) => {
+    if (query.includes("foaf:accountName")) return bindings?.resource.includes(`<${EX}ada>`) ? [{ resource: iri(EX + "ada"), label: literal("@ada") }] : [];
     return partsOf(query);
   };
-  const { explorer, queries } = explorerWith([
+  const { explorer, queries, bound } = explorerWith([
     { type: PERSON, query: "?resource foaf:account ?account . ?account foaf:accountName ?label" },
     { type: PERSON, format: "{foaf:familyName}" },
   ], answer);
   await explorer.resolveRules([node(EX + "ada", PERSON), node(EX + "grace", PERSON)]);
   assert.equal(explorer.label(EX + "ada"), "@ada");
   assert.equal(explorer.label(EX + "grace"), "Hopper", "the query found nothing for her, the next rule did");
-  const asked = queries.find((query) => query.includes("foaf:accountName"));
-  assert.match(asked, /^PREFIX foaf: <http:\/\/xmlns.com\/foaf\/0.1\/>\nSELECT \?resource \?label WHERE \{\n VALUES \?resource \{ <http:\/\/example.org\/ada> <http:\/\/example.org\/grace> \} \?resource foaf:account/);
+  // The pattern is the whole query: the nodes are not written into it, ?resource is bound to each of them in turn.
+  const at = queries.findIndex((query) => query.includes("foaf:accountName"));
+  assert.equal(queries[at], `PREFIX foaf: <${FOAF}>\nSELECT ?resource ?label WHERE {\n ?resource foaf:account ?account . ?account foaf:accountName ?label\n\n} LIMIT 4096`);
+  assert.deepEqual(bound[at], { resource: [`<${EX}ada>`, `<${EX}grace>`] });
+  assert.equal(queries.filter((query) => query.includes("foaf:accountName")).length, 1);
+});
+
+test("a pattern that aggregates is asked for each node alone: its subquery starts from the node", async () => {
+  const pattern = "{ SELECT ?resource (MAX(?alias) AS ?label) WHERE { ?resource ex:alias ?alias } GROUP BY ?resource }";
+  const { explorer, queries, bound } = explorerWith([{ type: PERSON, query: pattern }],
+    (query, bindings) => (query.includes("ex:alias") ? bindings.resource.map((id) => ({ resource: iri(id.slice(1, -1)), label: literal(`max of ${id.slice(EX.length + 1, -1)}`) })) : []));
+  await explorer.resolveRules([node(EX + "ada", PERSON), node(EX + "grace", PERSON)]);
+  assert.equal(explorer.label(EX + "ada"), "max of ada");
+  assert.equal(explorer.label(EX + "grace"), "max of grace");
+  assert.doesNotMatch(queries.find((query) => query.includes("ex:alias")), /VALUES/);
+  assert.deepEqual(bound.filter(Boolean), [{ resource: [`<${EX}ada>`, `<${EX}grace>`] }]);
+});
+
+test("many nodes are asked for in several requests, none with more resources than an address holds", async () => {
+  const many = Array.from({ length: 130 }, (_, index) => node(`${EX}person/${"x".repeat(60)}/${index}`, PERSON));
+  const { explorer, bound } = explorerWith([{ type: PERSON, query: "?resource foaf:nick ?label" }],
+    (query, bindings) => (bindings ? bindings.resource.map((id) => ({ resource: iri(id.slice(1, -1)), label: literal(`n${id.slice(id.lastIndexOf("/") + 1, -1)}`) })) : []));
+  await explorer.resolveRules(many);
+  const requests = bound.filter(Boolean);
+  assert.ok(requests.length > 1, "more than one request");
+  assert.equal(requests.flatMap((request) => request.resource).length, 130, "every node once");
+  for (const request of requests) {
+    assert.ok(request.resource.length <= 50);
+    assert.ok(request.resource.reduce((length, value) => length + encodeURIComponent(value).length + 12, 0) <= 3000, "short enough for a URL");
+  }
+  assert.equal(explorer.label(many[129].id), "n129");
+});
+
+test("a bound answer that the server cut is asked again for fewer nodes", async () => {
+  const nodes = [node(EX + "ada", PERSON), node(EX + "grace", PERSON)];
+  const queries = [];
+  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, ["en"], async (query, _signal, bindings) => {
+    if (!bindings) return { results: { bindings: [] } };
+    queries.push(bindings.resource);
+    // The row limit cut the answer after the first node's rows.
+    const rows = [{ resource: iri(bindings.resource[0].slice(1, -1)), label: literal(`label of ${bindings.resource[0].slice(EX.length + 1, -1)}`) }];
+    return { results: { bindings: rows }, "rdf4j:truncated": bindings.resource.length > 1 };
+  }, "default", false, "label-rules", [], compile([{ type: PERSON, query: "?resource ex:alias ?label" }]));
+  await explorer.resolveRules(nodes);
+  assert.equal(explorer.label(EX + "ada"), "label of ada");
+  assert.equal(explorer.label(EX + "grace"), "label of grace");
+  assert.deepEqual(queries, [[`<${EX}ada>`, `<${EX}grace>`], [`<${EX}ada>`], [`<${EX}grace>`]]);
+});
+
+test("a blank node cannot be bound by its reference: it is named in the query, as before", async () => {
+  const blank = { id: "<_:address1>", label: "address1", kind: "blank", types: [{ id: EX + "Address", label: "Address" }] };
+  const { explorer, queries, bound } = explorerWith([{ type: EX + "Address", query: "?resource ex:street ?label" }],
+    (query) => (query.includes("ex:street") && query.includes("<_:address1>") ? [{ resource: { type: "bnode", value: "address1" }, label: literal("Main Street") }] : []));
+  await explorer.resolveRules([blank]);
+  const at = queries.findIndex((query) => query.includes("ex:street"));
+  assert.match(queries[at], /VALUES \?resource \{ <_:address1> \} \?resource ex:street \?label/);
+  assert.equal(bound[at], undefined);
 });
 
 test("a query rule that fails names nothing, says why, and is not asked again for the same nodes", async () => {
@@ -114,7 +174,8 @@ test("a query rule that fails names nothing, says why, and is not asked again fo
     queries.push(query);
     if (query.includes("foaf:broken")) {
       failures++;
-      throw new Error("Malformed query.");
+      // As the Workbench answers a pattern the repository cannot read.
+      throw new QueryFailure("Malformed query.", 400);
     }
     return { results: { bindings: partsOf(query) ?? [] } };
   }, "default", false, "label-rules", [], compile(rules));
@@ -124,6 +185,63 @@ test("a query rule that fails names nothing, says why, and is not asked again fo
   assert.deepEqual([...explorer.ruleProblems().values()], ["Malformed query."]);
   await explorer.resolveRules(nodes);
   assert.equal(failures, 1);
+});
+
+test("a rule one of whose requests failed says so, although its other requests were answered", async () => {
+  const many = Array.from({ length: 130 }, (_, index) => node(`${EX}person/${index}`, PERSON));
+  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, ["en"], async (_query, _signal, bindings) => {
+    if (!bindings) return { results: { bindings: [] } };
+    // The request with the first node is refused; the others are answered after it.
+    if (bindings.resource.includes(`<${EX}person/0>`)) throw new QueryFailure("The repository refused the query.", 400);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { results: { bindings: bindings.resource.map((id) => ({ resource: iri(id.slice(1, -1)), label: literal("named") })) } };
+  }, "default", false, "label-rules", [], compile([{ type: PERSON, query: "?resource foaf:nick ?label" }]));
+  await explorer.resolveRules(many);
+  assert.equal(explorer.label(many[129].id), "named");
+  assert.equal(explorer.label(many[0].id), "0", "its request failed");
+  assert.deepEqual([...explorer.ruleProblems().values()], ["The repository refused the query."]);
+});
+
+test("a request that failed for a passing reason is made again, and what the other rules found is kept meanwhile", async () => {
+  let failing = true;
+  const asked = [];
+  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, ["en"], async (query, _signal, bindings) => {
+    if (bindings) {
+      asked.push(bindings.resource);
+      // The connection dropped, or the Workbench was busy: nothing is wrong with the rule.
+      if (failing) throw new QueryFailure("The Workbench returned HTTP 503.", 503);
+      return { results: { bindings: [{ resource: iri(EX + "grace"), label: literal("Amazing Grace") }] } };
+    }
+    return { results: { bindings: partsOf(query) ?? [] } };
+  }, "default", false, "label-rules", [], compile([
+    { type: PERSON, query: "?resource foaf:nick ?label" }, { type: PERSON, format: "{foaf:familyName}" }]));
+  const nodes = [node(EX + "grace", PERSON)];
+  // The caller asks again when the lookup rejects (GraphExplorerApp), and applies the labels that were found.
+  await assert.rejects(explorer.resolveRules(nodes), /HTTP 503/);
+  assert.equal(explorer.label(EX + "grace"), "Hopper", "the next rule names her until the first one answers");
+  assert.deepEqual([...explorer.ruleProblems().values()], ["The Workbench returned HTTP 503."]);
+  failing = false;
+  assert.equal(await explorer.resolveRules(nodes), true);
+  assert.equal(explorer.label(EX + "grace"), "Amazing Grace");
+  assert.equal(explorer.ruleProblems().size, 0);
+  assert.equal(asked.length, 2);
+});
+
+test("a rule that keeps failing is given up: its nodes are not asked about again", async () => {
+  let asked = 0;
+  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, ["en"], async (_query, _signal, bindings) => {
+    if (!bindings) return { results: { bindings: [] } };
+    asked++;
+    throw new QueryFailure("Metadata query timed out.", 408);
+  }, "default", false, "label-rules", [], compile([{ type: PERSON, query: "?resource foaf:slow ?label" }]));
+  const nodes = [node(EX + "grace", PERSON)];
+  await assert.rejects(explorer.resolveRules(nodes), /timed out/);
+  await assert.rejects(explorer.resolveRules(nodes), /timed out/);
+  // The third failure in a row is the last: the rule says why it is not used, and the graph is not held up by it.
+  assert.equal(await explorer.resolveRules(nodes), false);
+  assert.equal(await explorer.resolveRules(nodes), false);
+  assert.equal(asked, 3);
+  assert.deepEqual([...explorer.ruleProblems().values()], ["Metadata query timed out."]);
 });
 
 test("parts that could not be read leave the nodes to be tried again", async () => {

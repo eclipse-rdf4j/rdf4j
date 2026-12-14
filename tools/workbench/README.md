@@ -271,8 +271,12 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   it added and asks about the rest (`add-document-choices.tsx`): the statements are in view (up to ten listed, more
   counted by property, `summarizeRest`), and two switches say where they go: shown on the graph, and, only together
   with that, uploaded to the repository. With neither ticked they are left out. The upload asks a second time and
-  then posts the statements that were read, as N-Quads with the graphs the text names, to the Add RDF servlet
-  (`uploadRdf` in `transport.ts`); the explorer has no other way to write. It is offered when the Graph servlet's
+  then posts the statements the repository lacks (`rowsToUpload`; what it has is not written again, into another
+  graph than the one it is in), as N-Quads with the graphs the text names, to the Add RDF servlet
+  (`uploadRdf` in `transport.ts`); the explorer has no other way to write. Where one graph is explored, a statement
+  the text puts in no graph goes to that graph, the one that was asked about. A value's language tag is asked about
+  in the ways data writes one (as the text has it, in lower case and in BCP 47's case) and uploaded as the text has
+  it. The upload is offered when the Graph servlet's
   page data says `can-add` (a writable repository whose Add RDF page the policy allows) and the text was read
   whole; a read-only repository (`writeable`) and a text that was cut say so beside the switch.
   A deployment switches showing and uploading off in `workbench.properties`
@@ -290,13 +294,20 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
 - Label rules (`label-rules.ts`) name resources that one label predicate does not: a rule is for one class (or every
   resource) and is a format (`{foaf:givenName} {foaf:familyName}[ ({ex:born})]`: parts without a value drop out, a
   bracketed part needs all of its values) or a query (a SPARQL pattern that binds `?label` for `?resource`).
-  `RdfExplorer.resolveRules` reads what the rules need for the nodes whose classes are known (`labelPartsQuery`,
-  `labelRuleQuery`: both start from `VALUES ?resource`, and `GraphExplorerQueryTest` holds them to the plan rule of the
-  label search), and the first rule that yields a label wins over the usual label. The user's rules are kept in
+  `RdfExplorer.resolveRules` reads what the rules need for the nodes whose classes are known. The parts of a format
+  come from `labelPartsQuery`, which starts from `VALUES ?resource`. A rule's own pattern is asked for each IRI on its
+  own with `?resource` bound to it (`boundLabelRuleQuery`; `GraphServlet` evaluates the query once per `$resource`
+  value of the request, at most a hundred of them, which share the time one query gets), so that a subquery that
+  aggregates starts from the resource as well; blank nodes, which a
+  binding cannot carry by their references, are named in the query (`labelRuleQuery`). `GraphExplorerQueryTest` holds
+  all three to starting from their resources. The first rule that yields a label wins over the usual label. A rule
+  one of whose requests failed says so in the panel; where the failure may pass (a timeout, a dropped connection) its
+  nodes are asked about again a few times, and where the repository refused the pattern they are not. The user's rules are kept in
   `localStorage` for every repository (`label-profiles.ts`, edited in `label-rules-panel.tsx`). The panel's form adds a
   rule or changes one (`label-rule-form.ts`: a rule is read into the form as it was written and saved in its place),
-  and suggests what can be typed (`rule-suggestions.ts`, `suggest-input.tsx`): the repository's classes
-  (`classesQuery`, asked for once and kept) and the predicates of a class's instances (`classPredicatesQuery`, a
+  and suggests what can be typed (`rule-suggestions.ts`, `suggest-input.tsx`): classes (`classesQuery`, a bounded
+  read of the repository's `rdf:type` statements, asked for once and kept, with the classes of the resources on the
+  graph) and the predicates of a class's instances (`classPredicatesQuery`, a
   bounded read, once per class). A deployment provides
   rules as label profiles in `workbench.properties` (`graph.label-profiles`, `WorkbenchLabelProfiles.java`, served
   at `/label-profiles`): on for the repositories it names, and switched per repository in the same panel. The Spring

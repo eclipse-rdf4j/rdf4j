@@ -257,17 +257,36 @@ function storedLanguageTag(tag: string) {
 }
 
 /**
+ * The ways a language tag is written in data: as given, in lower case, and in BCP 47's case ("en-GB"). A repository
+ * holds a tag as its data wrote it, so a value that must be found whichever way that was is asked for in each of them.
+ */
+export function languageTagSpellings(tag: string): string[] {
+  return [...new Set([tag, tag.toLowerCase(), storedLanguageTag(tag)])];
+}
+
+/**
  * Convert a canonical graph node ID back into a safe SPARQL VALUES token.
  * Ordinary `_:` labels and uncertified document IDs cannot name an existing node. Certified fixed references can.
+ * A node ID holds a language tag in lower case: the token has it in BCP 47's case.
  */
 export function sparqlFacetValueToken(nodeId: string): string | null {
+  return sparqlValueTokenWritten(nodeId, undefined);
+}
+
+/**
+ * sparqlFacetValueToken with the value's language tag as `language` writes it, when that is the same tag: for a value
+ * that is asked about or written as its text had it. Without `language` the tag is in BCP 47's case.
+ */
+export function sparqlValueTokenWritten(nodeId: string, language: string | undefined): string | null {
   const term = sparqlTermFromNodeId(nodeId);
   if (!term) return null;
   if (term.type === "uri") return `<${term.value}>`;
   if (term.type === "bnode") return term["rdf4j:reference"] === true ? fixedBlankNodeReference(term.value) : null;
   const value = `"${escapedSparqlString(term.value)}"`;
   if (term["xml:lang"] && SAFE_LANGUAGE.test(term["xml:lang"])) {
-    return `${value}@${storedLanguageTag(term["xml:lang"])}${term["its:dir"] ? `--${term["its:dir"]}` : ""}`;
+    const tag = language !== undefined && language.toLowerCase() === term["xml:lang"].toLowerCase()
+      ? language : storedLanguageTag(term["xml:lang"]);
+    return `${value}@${tag}${term["its:dir"] ? `--${term["its:dir"]}` : ""}`;
   }
   if (term.datatype && isSafeSparqlIri(term.datatype)) {
     return `${value}^^<${term.datatype}>`;

@@ -30,11 +30,31 @@ const prefixes = { known: Object.keys(known), resolve: (prefix) => known[prefix]
 const uri = (value) => ({ type: "uri", value });
 const literal = (value, language) => ({ type: "literal", value, ...(language ? { "xml:lang": language } : {}) });
 
-test("the classes of the repository are asked for in one query, in the graph scope", () => {
-  assert.equal(classesQuery("default"),
-    `SELECT DISTINCT ?type WHERE {\n ?resource <${RDF_TYPE}> ?type .\n} LIMIT 5001`);
-  assert.match(classesQuery("urn:ex:graph", 10), /WHERE \{\n GRAPH <urn:ex:graph> \{ \?resource <[^>]+#type> \?type \. \}\n\} LIMIT 10$/);
+test("the classes are read from a bounded number of rdf:type statements, in the graph scope", () => {
+  // Not from all of them: a repository of any size answers as quickly, with the classes it comes to first.
+  assert.equal(classesQuery("default"), `SELECT DISTINCT ?type WHERE {
+ { SELECT ?type WHERE { ?resource <${RDF_TYPE}> ?type . } LIMIT 100000 }
+} LIMIT 5001`);
+  assert.doesNotMatch(classesQuery("default"), /FILTER/i);
+  assert.match(classesQuery("urn:ex:graph", 10, 200),
+    /SELECT \?type WHERE \{ GRAPH <urn:ex:graph> \{ \?resource <[^>]+#type> \?type \. \} \} LIMIT 200 \}\n\} LIMIT 10$/);
   assert.throws(() => classesQuery("default", 0));
+  assert.throws(() => classesQuery("default", 10, 0));
+});
+
+test("the classes the graph shows are suggested with the ones that were read, each once", async () => {
+  const { ask } = repository();
+  const shown = [{ iri: EX + "Engine", label: "Engine" }, { iri: FOAF + "Person", label: "person" }];
+  const withGraph = new RuleVocabulary({
+    ask, scope: "default", languages: ["en"], labelProperties: [RDFS_LABEL], shownClasses: () => shown,
+  });
+  assert.deepEqual(await withGraph.classes(), [
+    { iri: EX + "Engine", label: "Engine" }, { iri: EX + "Place" }, { iri: FOAF + "Person", label: "Person" },
+  ], "a class that was read keeps the label that was read");
+  // The graph as it is when the classes are asked for.
+  shown.push({ iri: EX + "Compiler" });
+  assert.deepEqual((await withGraph.classes()).map((term) => term.iri),
+    [EX + "Compiler", EX + "Engine", EX + "Place", FOAF + "Person"]);
 });
 
 test("the predicates of a class are read from a bounded number of its instances' statements", () => {
@@ -77,7 +97,7 @@ function repository() {
     }
     throw new Error(`unexpected query ${query}`);
   };
-  return { asked, vocabulary: new RuleVocabulary({ ask, scope: "default", languages: ["en"], labelProperties: [RDFS_LABEL] }) };
+  return { asked, ask, vocabulary: new RuleVocabulary({ ask, scope: "default", languages: ["en"], labelProperties: [RDFS_LABEL] }) };
 }
 
 test("the classes are loaded once and kept, with their labels in the user's language", async () => {

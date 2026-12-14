@@ -39,6 +39,7 @@ import {
   labelMatchQuery,
   labelPartsQuery,
   labelRuleQuery,
+  boundLabelRuleQuery,
   classesQuery,
   classPredicatesQuery,
   resourcePreviewQuery,
@@ -135,6 +136,15 @@ export function queryFixtures() {
       { ex: "urn:ex:" }, "default"), 1],
     ["label-rule-named", labelRuleQuery(["urn:ex:named", "urn:ex:one"], "?resource rdfs:label ?label",
       { rdfs: "http://www.w3.org/2000/01/rdf-schema#" }, "urn:ex:graph"), 1],
+    // A rule's pattern as it is asked for resources that are IRIs: nothing names them, ?resource is bound to each in
+    // turn (GraphServlet), so a subquery that aggregates starts from the resource as well. Unbound, as the fixtures
+    // are counted, the patterns answer for every resource: ex:one has a code, ex:named a label in its graph.
+    ["label-rule-bound", boundLabelRuleQuery('?resource ex:labelCode ?code . BIND(CONCAT("Code: ", STR(?code)) AS ?label)',
+      { ex: "urn:ex:" }, "default"), 1],
+    ["label-rule-bound-named", boundLabelRuleQuery("?resource rdfs:label ?label",
+      { rdfs: "http://www.w3.org/2000/01/rdf-schema#" }, "urn:ex:graph"), 1],
+    ["label-rule-bound-aggregate", boundLabelRuleQuery(
+      "{ SELECT ?resource (MAX(?tag) AS ?label) WHERE { ?resource ex:tag ?tag } GROUP BY ?resource }", { ex: "urn:ex:" }, "default"), 1],
     // What the form of "Label rules" suggests (rule-suggestions.ts): the classes that have instances (ex:Thing and
     // rdf:Statement; none in the named graph), and the predicates of a class's instances, or of any resource, each
     // with whether a value of it is a literal (ex:Thing: ex:relation, rdf:type, ex:labelCode and skos:prefLabel).

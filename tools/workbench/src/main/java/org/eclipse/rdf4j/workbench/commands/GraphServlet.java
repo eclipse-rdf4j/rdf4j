@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.workbench.commands;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -22,15 +23,21 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.exception.RDF4JException;
+import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleNamespace;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.GraphQuery;
 import org.eclipse.rdf4j.query.GraphQueryResult;
 import org.eclipse.rdf4j.query.MalformedQueryException;
@@ -67,8 +74,12 @@ import jakarta.servlet.http.HttpServletResponse;
  * POST runs one SPARQL SELECT, CONSTRUCT or DESCRIBE query for the browser-side graph explorer and streams the result
  * as SPARQL Results JSON (statements of a graph query as {@code ?source ?predicate ?target} solutions). The query text
  * arrives either as an {@code application/sparql-query} body or as the form parameter {@code query}. The document's
- * {@code rdf4j:truncated} says whether the row limit cut the result. A POST with {@code parse=document} reads its body
- * as RDF instead (text pasted into "Add to graph") and answers the statements it states in the same form.
+ * {@code rdf4j:truncated} says whether the row limit cut the result. A SELECT query can be asked with one of its
+ * variables bound: {@code $name=<iri>} in the address, as the RDF4J protocol writes a binding. Given several times, the
+ * query is evaluated once for each value and the solutions follow one another: this is how a label rule's pattern is
+ * asked for the resources the page shows, each on its own. The evaluations share the time one query gets. A POST with
+ * {@code parse=document} reads its body as RDF instead (text pasted into "Add to graph") and answers the statements it
+ * states in the same form.
  */
 public class GraphServlet extends TransformationServlet {
 
@@ -98,6 +109,21 @@ public class GraphServlet extends TransformationServlet {
 
 	/** In the query string of a POST: the body is text to read as RDF, not a query. */
 	private static final String PARSE_DOCUMENT = "parse=document";
+
+	private static final Pattern VARIABLE_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+
+	/**
+	 * The most values a request binds its variable to: each is an evaluation of its own, and the page asks about fifty
+	 * resources at a time (rdf-explorer.ts).
+	 */
+	static final int MAX_BINDING_VALUES = 100;
+
+	/** The variable a query is asked with, and the IRIs it takes: one evaluation for each. */
+	private record Binding(String name, List<IRI> values) {
+	}
+
+	/** The clock the evaluations of a bound query are timed by; tests give another. */
+	LongSupplier nanoTime = System::nanoTime;
 
 	private int maxQueryLength = DEFAULT_MAX_QUERY_LENGTH;
 	private int maxResultRows = DEFAULT_MAX_RESULT_ROWS;
@@ -225,18 +251,33 @@ public class GraphServlet extends TransformationServlet {
 					"The graph explorer runs SELECT, CONSTRUCT or DESCRIBE queries.");
 			return;
 		}
+		Binding binding;
+		try {
+			binding = binding(req);
+		} catch (IllegalArgumentException e) {
+			reject(resp, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+			return;
+		}
+		if (binding != null && !(parsed instanceof ParsedTupleQuery)) {
+			reject(resp, HttpServletResponse.SC_BAD_REQUEST,
+					"Only a SELECT query is asked with ?" + binding.name() + " bound.");
+			return;
+		}
 		try (RepositoryConnection connection = repository.getConnection()) {
 			HTTPRepository.setBNodeOriginEnabled(connection, true);
 			Query query = parsed instanceof ParsedGraphQuery
 					? connection.prepareGraphQuery(QueryLanguage.SPARQL, queryText)
 					: connection.prepareTupleQuery(QueryLanguage.SPARQL, queryText);
 			query.setIncludeInferred(includeInferred(req));
-			query.setMaxExecutionTime(queryTimeout(req));
+			int timeout = queryTimeout(req);
+			query.setMaxExecutionTime(timeout);
 			ValueFactory factory = connection.getValueFactory();
 			long limit = rowLimit(req);
 			try {
 				if (query instanceof GraphQuery graphQuery) {
 					writeStatements(graphQuery, resp, factory, limit);
+				} else if (binding != null) {
+					writeBoundSolutions((TupleQuery) query, binding, timeout, resp, factory, limit);
 				} else {
 					writeSolutions((TupleQuery) query, resp, factory, limit);
 				}
@@ -441,6 +482,95 @@ public class GraphServlet extends TransformationServlet {
 			writer.truncated(written > limit);
 			writer.endQueryResult();
 		}
+	}
+
+	/**
+	 * The solutions of a SELECT query for each value of its binding in turn, at most {@code limit} of them in all. They
+	 * are collected before the response starts, so that an evaluation that fails is answered with its own status,
+	 * whichever value it was for.
+	 * <p>
+	 * The evaluations share {@code timeout} seconds, the time one query gets: each is given what is left of them when
+	 * it starts, and none is started once they are used up. The request then fails as a query that took too long.
+	 */
+	private void writeBoundSolutions(TupleQuery query, Binding binding, int timeout, HttpServletResponse resp,
+			ValueFactory factory, long limit) throws IOException {
+		List<String> names = List.of();
+		List<BindingSet> rows = new ArrayList<>();
+		boolean cut = false;
+		long deadline = nanoTime.getAsLong() + TimeUnit.SECONDS.toNanos(timeout);
+		for (IRI value : binding.values()) {
+			long left = deadline - nanoTime.getAsLong();
+			if (left <= 0) {
+				throw new QueryInterruptedException("Query evaluation took too long.");
+			}
+			// In whole seconds, rounded up.
+			query.setMaxExecutionTime((int) TimeUnit.NANOSECONDS.toSeconds(left + TimeUnit.SECONDS.toNanos(1) - 1));
+			query.setBinding(binding.name(), value);
+			try (TupleQueryResult solutions = query.evaluate()) {
+				names = solutions.getBindingNames();
+				while (!cut && solutions.hasNext()) {
+					if (rows.size() < limit) {
+						rows.add(solutions.next());
+					} else {
+						cut = true;
+					}
+				}
+			}
+			if (cut) {
+				break;
+			}
+		}
+		OriginJSONWriter writer = startResponse(resp, factory);
+		writer.startQueryResult(names);
+		for (BindingSet row : rows) {
+			writer.handleSolution(row);
+		}
+		writer.truncated(cut);
+		writer.endQueryResult();
+	}
+
+	/**
+	 * The binding a request asks its query with: one variable, given as {@code $name} in the address with an IRI in
+	 * angle brackets for each value (the RDF4J protocol's form), or null. It is read from the request itself, not from
+	 * cookies. A variable takes at most {@link #MAX_BINDING_VALUES} values.
+	 *
+	 * @throws IllegalArgumentException with what is wrong with it, for the browser
+	 */
+	private static Binding binding(WorkbenchRequest req) {
+		Binding found = null;
+		for (Map.Entry<String, String[]> parameter : req.getRequest().getParameterMap().entrySet()) {
+			if (!parameter.getKey().startsWith(Protocol.BINDING_PREFIX)) {
+				continue;
+			}
+			String name = parameter.getKey().substring(Protocol.BINDING_PREFIX.length());
+			if (!VARIABLE_NAME.matcher(name).matches()) {
+				throw new IllegalArgumentException("“" + name + "” is not the name of a variable.");
+			}
+			if (found != null) {
+				throw new IllegalArgumentException("A query is asked with one variable bound: both ?" + found.name()
+						+ " and ?" + name + " were given.");
+			}
+			if (parameter.getValue().length > MAX_BINDING_VALUES) {
+				throw new IllegalArgumentException("?" + name + " is bound to at most " + MAX_BINDING_VALUES
+						+ " values in one request; " + parameter.getValue().length + " were given.");
+			}
+			List<IRI> values = new ArrayList<>();
+			for (String encoded : parameter.getValue()) {
+				Value value;
+				try {
+					value = Protocol.decodeValue(encoded, SimpleValueFactory.getInstance());
+				} catch (IllegalArgumentException e) {
+					value = null;
+				}
+				if (!(value instanceof IRI iri)) {
+					throw new IllegalArgumentException(
+							"?" + name + " is bound to an IRI in angle brackets; “" + encoded + "” is not one.");
+				}
+				values.add(iri);
+			}
+			found = new Binding(name, values);
+		}
+		return found;
 	}
 
 	/**

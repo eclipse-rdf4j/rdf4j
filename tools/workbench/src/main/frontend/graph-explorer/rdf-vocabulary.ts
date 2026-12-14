@@ -762,8 +762,9 @@ export function labelPartsQuery(ids: string[], predicates: readonly string[], sc
 }
 
 /**
- * A label rule's query for the resources: the rule's pattern (it binds ?label for ?resource) placed right after the
- * resources it is asked about, so that it starts from them. `prefixes` are declared for the pattern. The pattern is
+ * A label rule's query for resources that a binding cannot carry (blank nodes, by their references; IRIs are asked
+ * with boundLabelRuleQuery): the rule's pattern (it binds ?label for ?resource) placed right after the resources it
+ * is asked about, so that it starts from them. `prefixes` are declared for the pattern. The pattern is
  * the rule author's: checkLabelPattern (label-rules.ts) has seen that its braces pair up.
  */
 export function labelRuleQuery(
@@ -773,26 +774,44 @@ export function labelRuleQuery(
   scope: GraphScope,
   cap = 4096,
 ) {
-  const declarations = Object.entries(prefixes)
+  const resources = [...new Set(ids)].map(resourceToken).join(" ");
+  // The line break keeps a comment at the end of the pattern from reaching the closing brace.
+  return `${prefixDeclarations(prefixes)}SELECT ?resource ?label WHERE {
+ ${scoped(`VALUES ?resource { ${resources} } ${pattern}\n`, scope)}
+} LIMIT ${checkedCap(cap, 10_000)}`;
+}
+
+function prefixDeclarations(prefixes: Readonly<Record<string, string>>) {
+  return Object.entries(prefixes)
     .map(([prefix, namespace]) => {
       if (!/^(?:[A-Za-z][A-Za-z0-9_.-]*)?$/.test(prefix)) throw new Error("Invalid prefix.");
       return `PREFIX ${prefix}: ${iriToken(namespace)}\n`;
     })
     .join("");
-  const resources = [...new Set(ids)].map(resourceToken).join(" ");
+}
+
+/**
+ * A label rule's query for resources that are IRIs: the rule's pattern and nothing else. No resource is written into
+ * it: the Workbench evaluates it once for each resource with ?resource bound to it (GraphServlet, `$resource`). Every
+ * part of the pattern then starts from that resource, a subquery that aggregates too, which a VALUES block beside it
+ * would leave to read the statements of every resource.
+ */
+export function boundLabelRuleQuery(pattern: string, prefixes: Readonly<Record<string, string>>, scope: GraphScope, cap = 4096) {
   // The line break keeps a comment at the end of the pattern from reaching the closing brace.
-  return `${declarations}SELECT ?resource ?label WHERE {
- ${scoped(`VALUES ?resource { ${resources} } ${pattern}\n`, scope)}
+  return `${prefixDeclarations(prefixes)}SELECT ?resource ?label WHERE {
+ ${scoped(`${pattern}\n`, scope)}
 } LIMIT ${checkedCap(cap, 10_000)}`;
 }
 
 /**
- * The classes that have instances in the scope: what the class of a label rule is suggested from (rule-suggestions.ts).
- * The repository reads its rdf:type statements for it, so the answer is asked for once and kept.
+ * The classes among a bounded number of rdf:type statements in the scope: what the class of a label rule is suggested
+ * from (rule-suggestions.ts). It reads at most `rows` statements, so it is as quick in a repository of any size, and
+ * answers the classes it comes to first; nothing is compared or filtered. A repository with more rdf:type statements
+ * than that may have classes this does not answer: the form takes any class that is typed.
  */
-export function classesQuery(scope: GraphScope, cap = 5001) {
+export function classesQuery(scope: GraphScope, cap = 5001, rows = 100_000) {
   return `SELECT DISTINCT ?type WHERE {
- ${scoped(`?resource <${RDF_TYPE_IRI}> ?type .`, scope)}
+ { SELECT ?type WHERE { ${scoped(`?resource <${RDF_TYPE_IRI}> ?type .`, scope)} } LIMIT ${checkedCap(rows, 100_000)} }
 } LIMIT ${checkedCap(cap, 100_000)}`;
 }
 

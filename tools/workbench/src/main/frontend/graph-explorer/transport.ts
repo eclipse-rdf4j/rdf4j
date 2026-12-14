@@ -164,9 +164,19 @@ function csrfTokenFor(endpoint: string): string | null {
   return /^[0-9a-f]{64}$/.test(token) ? token : null;
 }
 
-export async function queryRepository(endpoint: string, query: string, signal?: AbortSignal, serverIdentity?: string): Promise<SparqlResponse> {
+/**
+ * Runs a query through the Workbench. With `bindings`, the query is evaluated once for each term a variable is bound
+ * to (an IRI in angle brackets) and the solutions follow one another: they travel in the address as the RDF4J protocol
+ * writes a binding, `$name=<iri>` (GraphServlet).
+ */
+export async function queryRepository(
+  endpoint: string, query: string, signal?: AbortSignal, serverIdentity?: string,
+  bindings?: Readonly<Record<string, readonly string[]>>,
+): Promise<SparqlResponse> {
   const csrfToken = csrfTokenFor(endpoint);
-  const response = await fetch(endpoint, {
+  const bound = String(new URLSearchParams(
+    Object.entries(bindings ?? {}).flatMap(([name, terms]) => terms.map((term) => [`$${name}`, term]))));
+  const response = await fetch(bound ? `${endpoint}${endpoint.includes("?") ? "&" : "?"}${bound}` : endpoint, {
     method: "POST",
     headers: {
       accept: "application/sparql-results+json",

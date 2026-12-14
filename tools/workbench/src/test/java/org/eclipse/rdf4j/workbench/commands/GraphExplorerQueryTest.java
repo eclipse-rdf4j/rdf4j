@@ -61,6 +61,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -211,6 +212,28 @@ class GraphExplorerQueryTest {
 			String plan = explanation.toString();
 			assertThat(unrestrictedScans(explanation.toGenericPlanNode(), new ArrayList<>())).as(plan).isEmpty();
 			assertThat(plan).as(plan).doesNotContain("HashJoinIteration").doesNotContain("Filter");
+		}
+	}
+
+	@ParameterizedTest(name = "{0} starts from the resource it is bound to")
+	@CsvSource({ "label-rule-bound, urn:ex:one", "label-rule-bound-named, urn:ex:named",
+			"label-rule-bound-aggregate, urn:ex:hub" })
+	void aLabelRulesQueryStartsFromTheResourceItIsBoundTo(String name, String resource) throws IOException {
+		// A rule's pattern is asked for one resource at a time, with ?resource bound to it. Every pattern then starts
+		// from that resource, and so does a subquery that aggregates: a list of resources beside the subquery would
+		// leave it to read the statements of every resource.
+		try (RepositoryConnection connection = repository.getConnection()) {
+			TupleQuery query = connection.prepareTupleQuery(QueryLanguage.SPARQL, fixture(name + ".rq"));
+			query.setBinding("resource", connection.getValueFactory().createIRI(resource));
+			List<String> rows = new ArrayList<>();
+			try (TupleQueryResult result = query.evaluate()) {
+				result.forEach(row -> rows.add(row.getValue("resource").stringValue()));
+			}
+			assertThat(rows).as(name).containsExactly(resource);
+			Explanation explanation = query.explain(Explanation.Level.Executed);
+			String plan = explanation.toString();
+			assertThat(unrestrictedScans(explanation.toGenericPlanNode(), new ArrayList<>())).as(plan).isEmpty();
+			assertThat(plan).as(plan).doesNotContain("HashJoinIteration");
 		}
 	}
 

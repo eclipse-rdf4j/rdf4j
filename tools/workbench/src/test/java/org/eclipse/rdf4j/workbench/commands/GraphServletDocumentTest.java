@@ -12,9 +12,11 @@
 package org.eclipse.rdf4j.workbench.commands;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.Mockito.mock;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -346,5 +348,27 @@ class GraphServletDocumentTest {
 		} else {
 			assertThat(response.getStatus()).isEqualTo(400);
 		}
+	}
+
+	@Test
+	void textThatIsNoRdfIsRefusedAsQuicklyWhateverWhiteSpaceItHolds() throws Exception {
+		// Whether a Turtle snippet lacks its final full stop is seen at the end of the text. Looking for it from every
+		// full stop took time that grew with the square of the white space after one: minutes for a text like this.
+		String text = "<urn:a> <urn:b> <urn:c> ." + " ".repeat(150_000) + "x";
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		assertTimeoutPreemptively(Duration.ofSeconds(10), () -> servlet.service(documentPost(text), response));
+
+		assertThat(response.getStatus()).isEqualTo(400);
+		assertThat(response.getContentAsString()).contains("Could not read this as RDF");
+	}
+
+	@Test
+	void aSnippetEndsWithItsFullStopAlsoWhenACommentFollowsIt() throws Exception {
+		// The full stop a snippet lacks is added only where it lacks one: a comment after the last one is no statement.
+		assertThat(statements(parsed("ex:ada ex:knows ex:charles . # as told\n# by Ada")))
+				.containsExactly("http://example.org/ada http://example.org/knows http://example.org/charles");
+		assertThat(statements(parsed("ex:ada ex:knows ex:charles # as told")))
+				.containsExactly("http://example.org/ada http://example.org/knows http://example.org/charles");
 	}
 }

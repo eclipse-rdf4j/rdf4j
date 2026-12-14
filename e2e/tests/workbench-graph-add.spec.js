@@ -754,6 +754,65 @@ test('RDF can be uploaded to the repository, after a second question that says w
 	}
 });
 
+test('an upload writes the statements the repository lacks, not the ones it has in another graph', async ({ page, request }) => {
+	const met = `${REPOSITORY_URL}/statements?subj=${encodeURIComponent('<http://example.org/ada>')}`
+		+ `&pred=${encodeURIComponent('<http://example.org/met>')}`;
+	const stored = async () => (await request.get(met, { headers: { Accept: 'application/n-quads' } })).text();
+	try {
+		// The repository has one of the two statements, in a named graph.
+		const diary = await request.post(`${REPOSITORY_URL}/statements?context=${encodeURIComponent('<http://example.org/diary>')}`, {
+			headers: { 'Content-Type': 'text/turtle' },
+			data: '<http://example.org/ada> <http://example.org/met> <http://example.org/grace> .'
+		});
+		expect([200, 204]).toContain(diary.status());
+		await openGraph(page);
+		await page.keyboard.press('a');
+		const field = fieldOf(page);
+		await field.fill('ex:ada ex:met ex:grace .\nex:ada ex:met ex:alan .');
+		await field.press('ControlOrMeta+Enter');
+		const choices = choicesOf(page);
+		await expect(titleOf(page)).toHaveText('Added 1 of 2 statements to the graph');
+		await expect(restLineOf(page)).toHaveText('The other one is not in the repository.');
+		await choices.getByRole('checkbox', { name: 'Show it on the graph too' }).check();
+		await choices.getByRole('checkbox', { name: `and upload it to ${REPOSITORY_ID}` }).check();
+		await choices.getByRole('button', { name: 'Upload and show it…' }).click();
+		await expect(restLineOf(page)).toHaveText(`Upload the other one to ${REPOSITORY_ID}?`);
+		await choices.getByRole('button', { name: 'Upload it', exact: true }).click();
+		await expect(dialogOf(page)).toBeHidden();
+
+		// The one it lacked is written. The one it had stays where it was: it is not in the default graph as well.
+		expect((await stored()).split('\n').filter(Boolean).sort()).toEqual([
+			'<http://example.org/ada> <http://example.org/met> <http://example.org/alan> .',
+			'<http://example.org/ada> <http://example.org/met> <http://example.org/grace> <http://example.org/diary> .'
+		]);
+	} finally {
+		// The other tests' repository is as it was.
+		await request.delete(met);
+	}
+});
+
+test('a dialog that the browser closed by itself opens again', async ({ page }) => {
+	const graph = await openGraph(page);
+	const add = graph.getByRole('button', { name: 'Add to graph' }).first();
+	await add.click();
+	await expect(dialogOf(page)).toBeVisible();
+	await fieldOf(page).fill('ex:ada');
+	// A browser can close a dialog without asking the page: Chrome does on a second Escape after one the page held
+	// back (for its suggestions). The page hears only that it closed.
+	await page.evaluate(() => document.querySelector('dialog.add-dialog')?.close());
+	await expect(dialogOf(page)).toBeHidden();
+
+	// Add opens it again, with what was typed.
+	await add.click();
+	await expect(dialogOf(page)).toBeVisible();
+	await expect(fieldOf(page)).toHaveValue('ex:ada');
+	await page.keyboard.press('Escape');
+	await page.keyboard.press('Escape');
+	await expect(dialogOf(page)).toBeHidden();
+	await page.keyboard.press('a');
+	await expect(dialogOf(page)).toBeVisible();
+});
+
 /**
  * Serves the Graph page as a deployment does that has switched Graph features off in workbench.properties
  * (graph.feature.<name>.enabled=false). The Graph servlet's page data says each switch; this turns the named ones off

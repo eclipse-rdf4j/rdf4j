@@ -41,7 +41,7 @@ import { useUndoHistory } from "./use-undo-history.ts";
 import { restoredIds } from "./history-stack.ts";
 import { additionsKey, bindingsQuery, parseNTriplesTerm, returnAdditions, statementBinding, statementsQuery, takeAdditions, type GraphAddition } from "./graph-additions.ts";
 import { AddDialog, droppedText, type AddOutcome } from "./add-dialog.tsx";
-import { checkStatements, shownAsLocal, summarizeRest, toNQuads, uploadOnce, type StatementCheck } from "./add-document.ts";
+import { checkStatements, rowsToUpload, shownAsLocal, summarizeRest, toNQuads, uploadOnce, type StatementCheck } from "./add-document.ts";
 import { canAnswer, describeAdded, describeAnswer, describeLeftOut, describeQuestion, type AddDecision, type AddQuestion } from "./add-document-choices.tsx";
 import { takesTextItself, type AddInput } from "./add-input.ts";
 import { dataRevisionKey, writeDataRevision } from "./data-revision.ts";
@@ -71,7 +71,7 @@ import { listFlowApplies } from "./graph-layout-collections.ts";
 import type {GraphLayoutResult} from "./graph-layout-protocol.ts";
 import { expansionMovableIds } from "./graph-layout-expansion.ts";
 import { describeRelayoutChanges, laidOutGraph, readLayoutTiming, relayoutEstimate, relayoutSuggestion, writeLayoutTiming, type LaidOutGraph, type LayoutMode, type LayoutTiming } from "./relayout-suggestion.ts";
-import { LINK_COUNT_CAP, RdfExplorer, clearMetadataCache } from "./rdf-explorer.ts";
+import { LINK_COUNT_CAP, RdfExplorer, clearMetadataCache, type QueryBindings } from "./rdf-explorer.ts";
 import { bringsNewLinks, linkCountCap, linkTotalStale, loadedLinkCounts, loadedLinksOf, moreLinks, type LinkTotal } from "./link-counts.ts";
 import { EXPAND_PAGE_LIMIT } from "./explorer-config.ts";
 import { RELATION_CONFIRM_LINKS, loadedRelationLinks, mergeRelationExpansion, relationCountCap, relationLimits, relationPlan, type RelationAmount } from "./relation-expansion.ts";
@@ -290,8 +290,8 @@ export function GraphExplorerApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [namespacesLoaded],
   );
-  const queryRepository = useCallback((endpoint: string, query: string, signal?: AbortSignal) =>
-    foreground.track(executeRepositoryQuery(endpoint, query, signal, serverIdentity)), [foreground, serverIdentity]);
+  const queryRepository = useCallback((endpoint: string, query: string, signal?: AbortSignal, bindings?: QueryBindings) =>
+    foreground.track(executeRepositoryQuery(endpoint, query, signal, serverIdentity, bindings)), [foreground, serverIdentity]);
   const backgroundQuery = useCallback((endpoint: string, query: string, signal?: AbortSignal) =>
     executeRepositoryQuery(endpoint, query, signal, serverIdentity), [serverIdentity]);
   const [query, setQuery] = useState(DEFAULT_QUERY);
@@ -1322,7 +1322,7 @@ export function GraphExplorerApp({
   const explorerLabelRules = useMemo(() => compiledLabelRules.rules, [labelRuleSignature]);
   const explorer = useMemo(() => {
     void metadataEpoch;
-    return new RdfExplorer(endpoint,languages,(queryToRun,signal)=>queryRepository(endpoint,queryToRun,signal),graphScope,true,workspaceScope,labelProperties,explorerLabelRules);
+    return new RdfExplorer(endpoint,languages,(queryToRun,signal,bindings)=>queryRepository(endpoint,queryToRun,signal,bindings),graphScope,true,workspaceScope,labelProperties,explorerLabelRules);
   }, [endpoint,languages,graphScope,workspaceScope,labelProperties,metadataEpoch,explorerLabelRules]);
   // The explorer's label predicates, a new list when it learns one: the canvas asks again for the labels checked without
   // it (the label effect), and the Filters panel asks for its values' labels with them and leaves them out as filters.
@@ -1332,11 +1332,21 @@ export function GraphExplorerApp({
     labelEvidence.explorer === explorer ? labelEvidence.evidence : EMPTY_LABEL_EVIDENCE, dismissedLabelGuidance),
     [labelPolicy, labelEvidence, explorer, dismissedLabelGuidance]);
   useEffect(() => () => explorer.dispose(), [explorer]);
-  // What the form of "Label rules" suggests: the repository's classes and the predicates of their instances. They are
-  // kept until the repository, the graph scope or the label settings change, or the page is refreshed.
+  // What the form of "Label rules" suggests: classes and the predicates of their instances, read from a bounded part
+  // of the repository, and the classes of the resources on the graph. What was read is kept until the repository, the
+  // graph scope or the label settings change, or the page is refreshed.
   const ruleVocabulary = useMemo(() => new RuleVocabulary({
     ask: (queryToRun, signal) => backgroundQuery(endpoint, queryToRun, signal), scope: graphScope as GraphScope,
     languages, labelProperties,
+    shownClasses: () => {
+      const classes = new Map<string, { iri: string; label?: string }>();
+      for (const node of graphRef.current.nodes) {
+        for (const type of node.types ?? []) {
+          if (!classes.has(type.id)) classes.set(type.id, { iri: type.id, ...(type.label ? { label: type.label } : {}) });
+        }
+      }
+      return [...classes.values()];
+    },
   }), [backgroundQuery, endpoint, graphScope, languages, labelProperties, metadataEpoch]);
   useEffect(() => () => ruleVocabulary.dispose(), [ruleVocabulary]);
   // A layout worker is started while the page is idle, so a large answer's layout does not wait for one to start.
@@ -1386,7 +1396,8 @@ export function GraphExplorerApp({
       labelRuleRetryRef.current.attempts = 0;
       settle(changed);
     }, () => {
-      settle(false);
+      // A lookup that is to be made again has kept what its other requests found: those labels are applied now.
+      settle(true);
       const retry = labelRuleRetryRef.current;
       if (ruleExplorerRef.current !== explorer || retry.attempts >= 4) return;
       retry.attempts += 1;
@@ -3641,9 +3652,13 @@ export function GraphExplorerApp({
           if (!canUpload || document.truncated) return { ok: false, message: "This text cannot be uploaded from here." };
           setStatus(`Uploading to ${repositoryId}…`);
           try {
-            // The text as it was read: what the repository has already is not written twice. Nor is the text, where
-            // this answer is given again because the drawing failed after the upload.
-            if (await uploadOnce(read, () => uploadRdf(addEndpoint(basePath, repositoryId), toNQuads(rows), undefined, serverIdentity))) {
+            // The statements the repository lacks, as the question counted them: what it has is not written again, into
+            // another graph than the one it is in. Where one graph is explored they go to that graph, the one that was
+            // asked about. Nor is the text written twice, where this answer is given again because the drawing failed
+            // after the upload.
+            const lacking = rowsToUpload(rows, read.check), exploredGraph = graphScope === "default" ? undefined : graphScope;
+            if (await uploadOnce(read, () =>
+              uploadRdf(addEndpoint(basePath, repositoryId), toNQuads(lacking, exploredGraph), undefined, serverIdentity))) {
               // The repository changed: other tabs hear of it, and what this page cached of it is dropped, as Refresh
               // drops it. The explorer itself is renewed once this answer has drawn with it (renewed, below).
               writeDataRevision(dataRevisionKey(basePath, repositoryId, serverIdentity));

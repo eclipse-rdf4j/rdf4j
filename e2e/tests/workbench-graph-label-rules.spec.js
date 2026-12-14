@@ -247,7 +247,9 @@ test('a query names resources by a SPARQL pattern, and says so when the reposito
 	const asked = queries.map((query) => decodeURIComponent(query.replace(/\+/g, ' '))).filter((query) => query.includes('foaf:accountName'));
 	expect(asked.length).toBeGreaterThan(0);
 	expect(asked[0]).toMatch(/PREFIX foaf: <http:\/\/xmlns\.com\/foaf\/0\.1\/>/);
-	expect(asked[0]).toMatch(/WHERE \{\s*VALUES \?resource \{[^}]*<http:\/\/example\.org\/ada>[^}]*\} \?resource foaf:account/);
+	// The pattern is the query: the people are what ?resource is bound to, one after the other, not part of its text.
+	expect(asked[0]).toMatch(/WHERE \{\s*\?resource foaf:account/);
+	expect(asked[0]).not.toMatch(/VALUES/);
 
 	// A pattern the repository cannot read is reported under the rule; nothing else changes.
 	await panel.getByLabel('Class the rule names', { exact: true }).fill('ex:Machine');
@@ -256,6 +258,28 @@ test('a query names resources by a SPARQL pattern, and says so when the reposito
 	await expect(panel.locator('.label-rule-problem')).toContainText('Not used:');
 	await expect(nodeNamed(graph, 'Analytical Engine')).toHaveCount(1);
 	await expect(nodeNamed(graph, '@ada1815')).toHaveCount(1);
+});
+
+test('a pattern that aggregates is asked for each resource on its own', async ({ page }) => {
+	const { graph, panel } = await openGraphWithAda(page);
+	const addresses = [];
+	page.on('request', (request) => {
+		if (request.method() === 'POST' && /\/graph\?/.test(request.url())) addresses.push(decodeURIComponent(request.url()));
+	});
+	await panel.getByLabel('Class the rule names', { exact: true }).fill('foaf:Person');
+	await panel.getByRole('button', { name: 'Use a query instead', exact: true }).click();
+	await panel.getByLabel('Label query pattern', { exact: true }).fill(
+		'{ SELECT ?resource (COUNT(?name) AS ?names) WHERE { ?resource foaf:givenName|foaf:familyName ?name } GROUP BY ?resource } '
+		+ 'BIND(CONCAT(STR(?names), " names") AS ?label)');
+	await panel.getByRole('button', { name: 'Add rule', exact: true }).click();
+
+	// Ada has a given and a family name, Grace a family name: each is counted for herself.
+	await expect(nodeNamed(graph, '2 names')).toHaveCount(1);
+	await expect(nodeNamed(graph, '1 names')).toHaveCount(1);
+	await expect(nodeNamed(graph, 'Analytical Engine')).toHaveCount(1);
+	// The people are given as the values ?resource is bound to.
+	expect(addresses.some((address) => address.includes('$resource=<http://example.org/ada>'))).toBe(true);
+	expect(addresses.some((address) => address.includes('$resource=<http://example.org/grace>'))).toBe(true);
 });
 
 test('a label profile of the deployment names resources without any setting, until it is switched off here', async ({ page }) => {

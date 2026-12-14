@@ -41,6 +41,7 @@ import {
   LABEL_PARTS_PREDICATES,
   LABEL_PARTS_ROWS,
   labelRuleQuery,
+  boundLabelRuleQuery,
   languageRank,
   vocabularyQuery,
   discoveryQuery,
@@ -55,10 +56,25 @@ import {
   type GraphScope,
 } from "./rdf-vocabulary.ts";
 export type RdfBinding = Record<string, SparqlTerm | undefined>;
+/** What a query is asked with: a variable and the terms (IRIs in angle brackets) it is bound to, each in turn. */
+export type QueryBindings = Readonly<Record<string, readonly string[]>>;
 export type RdfQuery = (
   query: string,
   signal?: AbortSignal,
+  bindings?: QueryBindings,
 ) => Promise<{ results?: { bindings?: RdfBinding[] }; "rdf4j:truncated"?: boolean }>;
+
+/** How many resources one bound query is asked for, and how long their part of the address may get. */
+const BOUND_RESOURCES = 50;
+const BOUND_ADDRESS_LENGTH = 3000;
+/** How many times in a row a query rule is asked again after requests that failed for a passing reason. */
+const RULE_ATTEMPTS = 3;
+/**
+ * Whether a request that failed may be answered when it is made again: a timeout, a dropped connection, a busy or
+ * failing server. Not the repository's refusal of the query (a pattern it cannot read), which stays what it is.
+ */
+const mayPass = (error: unknown) =>
+  !(error instanceof QueryFailure) || error.status < 400 || error.status >= 500 || error.status === 408 || error.status === 429;
 type CachedLabels = { candidates: LabelCandidate[]; checked: boolean; observed?: { properties: string[]; languages: string[] } };
 const metadata = new BoundedCache<CachedLabels>();
 const STORAGE = "graph-field-metadata-v4";
@@ -147,6 +163,8 @@ export class RdfExplorer {
   /** The classes a node had when the rules were tried for it (as one string), and the array they were read from. */
   private ruleTried = new Map<string, { types: GraphNode["types"]; signature: string }>();
   private ruleFailures = new Map<string, string>();
+  /** How many times in a row a rule's requests failed for a passing reason, by the rule's key. */
+  private ruleAttempts = new Map<string, number>();
   constructor(
     endpoint: string,
     languages: string[],
@@ -161,12 +179,12 @@ export class RdfExplorer {
     this.endpoint = endpoint;
     this.languages = languages;
     const scheduler = new QueryScheduler(3);
-    this.query = (q, signal) =>
+    this.query = (q, signal, bindings) =>
       scheduler.run(async () => {
         const timeout = AbortSignal.timeout(20000),
           combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
         try {
-          return await query(q, combined);
+          return await query(q, combined, bindings);
         } catch (error) {
           if (timeout.aborted && !signal?.aborted)
             throw new QueryFailure("Metadata query timed out.", 408);
@@ -555,8 +573,11 @@ export class RdfExplorer {
    * first rule that yields one. A node none names keeps its usual label. Resolves to true when a label changed, for
    * the caller to apply the labels again.
    *
-   * A query rule that fails names nothing and says why in ruleProblems; it is not asked again for those nodes. A
-   * failure to read the parts leaves the nodes to be tried again.
+   * A query rule one of whose requests fails says why in ruleProblems, whatever became of its other requests, and
+   * names nothing for the nodes of that request. Where the repository refused the query they are not asked about
+   * again. Where the failure may pass (a timeout, a dropped connection) they are left to be tried again and this
+   * rejects, with the labels that were found in place for the caller to apply: a few times in a row, after which the
+   * rule is given up like one that was refused. A failure to read the parts leaves the nodes to be tried again too.
    */
   async resolveRules(nodes: readonly Pick<GraphNode, "id" | "kind" | "types">[], signal?: AbortSignal): Promise<boolean> {
     if (!this.rules.length || this.stopped) return false;
@@ -596,6 +617,14 @@ export class RdfExplorer {
     const chunks = (ids: string[]) => Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) => ids.slice(index * 100, index * 100 + 100));
     const parts = new Map<string, Map<string, SparqlTerm[]>>();
     const answers = new Map<CompiledLabelRule, Map<string, SparqlTerm[]>>();
+    // What went wrong with a query rule in this call: the first failure, and the nodes of the requests that may be
+    // answered when they are made again.
+    const failures = new Map<CompiledLabelRule, { error: unknown; again: string[] }>();
+    const failed = (rule: CompiledLabelRule, error: unknown, again: string[]) => {
+      const failure = failures.get(rule);
+      if (failure) failure.again.push(...again);
+      else failures.set(rule, { error, again: [...again] });
+    };
     const collect = (into: Map<string, SparqlTerm[]>, key: string, term: SparqlTerm) => {
       const terms = into.get(key);
       if (terms) terms.push(term);
@@ -625,19 +654,58 @@ export class RdfExplorer {
     try {
       await Promise.all([
         ...chunks([...formatted]).flatMap((chunk) => propertyChunks.map((named) => readParts(chunk, named))),
-        ...[...asked].flatMap(([rule, ids]) => chunks(ids).map(async (chunk) => {
-          try {
-            const reply = await this.query(labelRuleQuery(chunk, rule.query!, rule.prefixes, this.scope), signal);
+        ...[...asked].flatMap(([rule, ids]) => {
+          const take = (reply: Awaited<ReturnType<RdfQuery>>) => {
             if (!answers.has(rule)) answers.set(rule, new Map());
             for (const row of reply.results?.bindings ?? []) {
               if (isSparqlTerm(row.resource) && isSparqlTerm(row.label)) collect(answers.get(rule)!, sparqlNodeId(row.resource), row.label);
             }
-            this.ruleFailures.delete(rule.key);
+          };
+          const requests: Array<{ ids: string[]; run: () => Promise<void> }> = [];
+          try {
+            // The queries are written before anything is asked: one that cannot be written is the rule's own fault.
+            const pattern = boundLabelRuleQuery(rule.query!, rule.prefixes, this.scope);
+            // The pattern is asked for each IRI on its own, with ?resource bound to it: so many of them in a request.
+            // An answer the server cut at its row limit is asked again for half of them.
+            const bound = async (terms: string[]): Promise<void> => {
+              const reply = await this.query(pattern, signal, { resource: terms });
+              if (terms.length > 1 && reply["rdf4j:truncated"] === true) {
+                const half = Math.ceil(terms.length / 2);
+                await Promise.all([bound(terms.slice(0, half)), bound(terms.slice(half))]);
+              } else take(reply);
+            };
+            const request = (terms: string[]) => requests.push({ ids: terms.map((term) => term.slice(1, -1)), run: () => bound(terms) });
+            let terms: string[] = [], length = 0;
+            for (const id of ids) {
+              if (!isSafeSparqlIri(id)) continue;
+              const term = `<${id}>`, cost = encodeURIComponent(term).length + 12;
+              if (terms.length && (terms.length === BOUND_RESOURCES || length + cost > BOUND_ADDRESS_LENGTH)) {
+                request(terms);
+                terms = [];
+                length = 0;
+              }
+              terms.push(term);
+              length += cost;
+            }
+            if (terms.length) request(terms);
+            // A blank node is named by its reference, which only the text of a query can hold.
+            for (const chunk of chunks(ids.filter((id) => !isSafeSparqlIri(id)))) {
+              const named = labelRuleQuery(chunk, rule.query!, rule.prefixes, this.scope);
+              requests.push({ ids: chunk, run: async () => take(await this.query(named, signal)) });
+            }
           } catch (error) {
-            if (signal?.aborted) throw error;
-            this.ruleFailures.set(rule.key, error instanceof Error ? error.message : "The query failed.");
+            failed(rule, error, []);
+            return [];
           }
-        })),
+          return requests.map(async ({ ids: requested, run }) => {
+            try {
+              await run();
+            } catch (error) {
+              if (signal?.aborted) throw error;
+              failed(rule, error, mayPass(error) ? requested : []);
+            }
+          });
+        }),
       ]);
     } catch (error) {
       again();
@@ -646,6 +714,26 @@ export class RdfExplorer {
     if (this.stopped || signal?.aborted) {
       again();
       return false;
+    }
+
+    // A rule says what failed although other requests of it were answered; one all of whose requests were says nothing
+    // any more. The nodes of requests that may yet be answered are tried again, a few times in a row.
+    const retried = new Set<string>();
+    let passing: unknown;
+    for (const rule of asked.keys()) {
+      const failure = failures.get(rule);
+      if (!failure) {
+        this.ruleFailures.delete(rule.key);
+        this.ruleAttempts.delete(rule.key);
+        continue;
+      }
+      this.ruleFailures.set(rule.key, failure.error instanceof Error ? failure.error.message : "The query failed.");
+      if (!failure.again.length) continue;
+      const attempts = (this.ruleAttempts.get(rule.key) ?? 0) + 1;
+      this.ruleAttempts.set(rule.key, attempts);
+      if (attempts >= RULE_ATTEMPTS) continue;
+      failure.again.forEach((id) => retried.add(id));
+      passing ??= failure.error;
     }
 
     // One value among several: the user's language first, then the same one every time.
@@ -678,6 +766,12 @@ export class RdfExplorer {
     if (changed) {
       this.labelVersion += 1;
       this.labelMemo.clear();
+    }
+    if (retried.size) {
+      for (const entry of pending) {
+        if (retried.has(entry.id) && mine(entry)) this.ruleTried.delete(entry.id);
+      }
+      throw passing;
     }
     return changed;
   }

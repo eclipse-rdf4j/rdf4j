@@ -62,9 +62,6 @@ final class GraphDocumentReader {
 	private static final Pattern XML_START = Pattern
 			.compile("^<(?:[?!]|[A-Za-z_][\\w.-]*(?::[A-Za-z_][\\w.-]*)?[\\s/>])");
 
-	/** Turtle's final full stop, possibly followed by a comment. */
-	private static final Pattern ENDS_WITH_FULL_STOP = Pattern.compile("\\.\\s*(?:#[^\\n]*)?\\s*$");
-
 	private GraphDocumentReader() {
 	}
 
@@ -162,7 +159,7 @@ final class GraphDocumentReader {
 			return parse(format, document, namespaces, limit);
 		} catch (RuntimeException e) {
 			if ((RDFFormat.TURTLE.equals(format) || RDFFormat.TRIG.equals(format))
-					&& !ENDS_WITH_FULL_STOP.matcher(document).find()) {
+					&& !endsWithFullStop(document)) {
 				try {
 					return parse(format, document + "\n.", namespaces, limit);
 				} catch (RuntimeException stillUnreadable) {
@@ -171,6 +168,37 @@ final class GraphDocumentReader {
 			}
 			throw e;
 		}
+	}
+
+	/**
+	 * Whether the text ends with Turtle's final full stop, possibly followed by a comment: a full stop is its last
+	 * character, or is what a comment on its last line follows. The text has no white space at its end. Only its last
+	 * line and the white space before that are looked at, so this takes no longer than the text is long.
+	 */
+	private static boolean endsWithFullStop(String document) {
+		int lastLine = document.lastIndexOf('\n') + 1;
+		int before = lastLine - 1;
+		while (before >= 0 && isSpace(document.charAt(before))) {
+			before--;
+		}
+		// The last character that is not white space, before where the scan of the last line is.
+		char previous = before < 0 ? ' ' : document.charAt(before);
+		for (int index = lastLine; index < document.length(); index++) {
+			char character = document.charAt(index);
+			if (character == '#' && previous == '.') {
+				return true;
+			}
+			if (!isSpace(character)) {
+				previous = character;
+			}
+		}
+		return previous == '.';
+	}
+
+	/** White space as Turtle has it between its tokens. */
+	private static boolean isSpace(char character) {
+		return character == ' ' || character == '\t' || character == '\n' || character == '\r' || character == '\f'
+				|| character == 0x0B;
 	}
 
 	private static Document parse(RDFFormat format, String document, Set<Namespace> namespaces, long limit)

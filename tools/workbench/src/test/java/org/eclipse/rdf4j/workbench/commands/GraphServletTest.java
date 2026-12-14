@@ -13,8 +13,10 @@
 package org.eclipse.rdf4j.workbench.commands;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -27,10 +29,16 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
@@ -55,6 +63,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletContext;
@@ -388,6 +397,154 @@ class GraphServletTest {
 		MockHttpServletResponse response = new MockHttpServletResponse();
 		servlet.service(unlimited, response);
 		assertThat(JSON_MAPPER.readTree(response.getContentAsString()).path("results").path("bindings")).hasSize(2);
+	}
+
+	private static final String LAST_ALIAS = "SELECT ?resource ?label WHERE { { SELECT ?resource (MAX(?alias) AS ?label) "
+			+ "WHERE { ?resource <urn:test:alias> ?alias } GROUP BY ?resource } }";
+
+	/** Ada has two aliases, Grace and Alan one each; the servlet takes queries as long as {@link #LAST_ALIAS}. */
+	private void addAliases() throws Exception {
+		ValueFactory factory = repository.getValueFactory();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.add(factory.createIRI("urn:test:ada"), factory.createIRI("urn:test:alias"),
+					factory.createLiteral("Ada"));
+			connection.add(factory.createIRI("urn:test:ada"), factory.createIRI("urn:test:alias"),
+					factory.createLiteral("Countess"));
+			connection.add(factory.createIRI("urn:test:grace"), factory.createIRI("urn:test:alias"),
+					factory.createLiteral("Amazing Grace"));
+			connection.add(factory.createIRI("urn:test:alan"), factory.createIRI("urn:test:alias"),
+					factory.createLiteral("Prof"));
+		}
+		servlet.destroy();
+		servlet = newServlet("graph-max-query-length", "2000");
+	}
+
+	private static List<String> resourceLabels(JsonNode json) {
+		List<String> rows = new ArrayList<>();
+		json.path("results")
+				.path("bindings")
+				.forEach(row -> rows.add(row.path("resource").path("value").asText() + " "
+						+ row.path("label").path("value").asText()));
+		return rows;
+	}
+
+	@Test
+	void aQueryRunsOnceForEveryValueItsVariableIsBoundTo() throws Exception {
+		// A label rule's pattern is asked for the resources shown, one at a time: the page gives them as the values
+		// of ?resource, as the RDF4J protocol writes a binding, and the answers follow one another.
+		addAliases();
+		MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+		request.addParameter("$resource", "<urn:test:ada>", "<urn:test:nobody>", "<urn:test:grace>");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		servlet.service(request, response);
+
+		assertThat(response.getStatus()).isEqualTo(200);
+		JsonNode json = JSON_MAPPER.readTree(response.getContentAsString());
+		assertThat(json.path("head").path("vars")).extracting(JsonNode::asText).containsExactly("resource", "label");
+		assertThat(resourceLabels(json)).containsExactly("urn:test:ada Countess", "urn:test:grace Amazing Grace");
+		assertThat(json.path("rdf4j:truncated").asBoolean()).isFalse();
+	}
+
+	@Test
+	void theRowLimitCountsTheRowsOfEveryValueOfABinding() throws Exception {
+		addAliases();
+		MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+		request.addParameter("$resource", "<urn:test:ada>", "<urn:test:grace>");
+		request.setParameter("row-limit", "1");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		servlet.service(request, response);
+
+		JsonNode json = JSON_MAPPER.readTree(response.getContentAsString());
+		assertThat(resourceLabels(json)).containsExactly("urn:test:ada Countess");
+		assertThat(json.path("rdf4j:truncated").asBoolean()).isTrue();
+	}
+
+	@Test
+	void aBindingIsOneVariableWithIrisForASelectQuery() throws Exception {
+		addAliases();
+		// A value is an IRI in angle brackets.
+		for (String value : List.of("urn:test:ada", "\"Ada\"", "<not an iri>", "")) {
+			MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+			request.addParameter("$resource", value);
+			MockHttpServletResponse response = new MockHttpServletResponse();
+			servlet.service(request, response);
+			assertThat(response.getStatus()).as(value).isEqualTo(400);
+			assertThat(response.getContentAsString()).as(value).contains("resource");
+		}
+		// One variable is bound, and it has a name a query can hold.
+		MockHttpServletRequest two = sparqlPost(LAST_ALIAS);
+		two.addParameter("$resource", "<urn:test:ada>");
+		two.addParameter("$alias", "<urn:test:x>");
+		MockHttpServletResponse refused = new MockHttpServletResponse();
+		servlet.service(two, refused);
+		assertThat(refused.getStatus()).isEqualTo(400);
+		MockHttpServletRequest odd = sparqlPost(LAST_ALIAS);
+		odd.addParameter("$re source", "<urn:test:ada>");
+		refused = new MockHttpServletResponse();
+		servlet.service(odd, refused);
+		assertThat(refused.getStatus()).isEqualTo(400);
+		// Statements are not asked for one resource at a time.
+		MockHttpServletRequest construct = sparqlPost("CONSTRUCT { ?resource ?p ?o } WHERE { ?resource ?p ?o }");
+		construct.addParameter("$resource", "<urn:test:ada>");
+		refused = new MockHttpServletResponse();
+		servlet.service(construct, refused);
+		assertThat(refused.getStatus()).isEqualTo(400);
+	}
+
+	@Test
+	void aBindingTakesNoMoreValuesThanThePageAsksAboutAtOnce() throws Exception {
+		// Each value is an evaluation of its own: a request does not start more of them than the page ever asks for.
+		// The page asks about fifty resources at a time (rdf-explorer.ts); the servlet takes a hundred.
+		addAliases();
+		assertThat(GraphServlet.MAX_BINDING_VALUES).isEqualTo(100);
+		MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+		for (int i = 0; i <= GraphServlet.MAX_BINDING_VALUES; i++) {
+			request.addParameter("$resource", "<urn:test:person" + i + ">");
+		}
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		servlet.service(request, response);
+
+		assertThat(response.getStatus()).isEqualTo(400);
+		assertThat(response.getContentAsString()).contains("resource").contains("100");
+	}
+
+	@Test
+	void theValuesOfABindingShareTheTimeOneQueryGets() throws Exception {
+		// Every value is an evaluation of its own, and together they get the time one query gets: a pattern that is
+		// slow for each resource does not keep the Workbench busy for as many timeouts as there are resources.
+		AtomicLong now = new AtomicLong();
+		TupleQuery query = mock(TupleQuery.class);
+		when(query.evaluate()).thenAnswer(invocation -> {
+			now.addAndGet(TimeUnit.SECONDS.toNanos(25));
+			return new IteratingTupleQueryResult(List.of("resource", "label"), List.<BindingSet>of());
+		});
+		RepositoryConnection connection = mock(RepositoryConnection.class);
+		when(connection.getValueFactory()).thenReturn(SimpleValueFactory.getInstance());
+		when(connection.prepareTupleQuery(QueryLanguage.SPARQL, LAST_ALIAS)).thenReturn(query);
+		Repository slow = mock(Repository.class);
+		when(slow.getConnection()).thenReturn(connection);
+		GraphServlet bounded = newServlet(slow, "graph-max-query-length", "2000");
+		bounded.nanoTime = now::get;
+		try {
+			MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+			request.addParameter("$resource", "<urn:test:a>", "<urn:test:b>", "<urn:test:c>", "<urn:test:d>");
+			MockHttpServletResponse response = new MockHttpServletResponse();
+
+			bounded.service(request, response);
+
+			// Sixty seconds in all (graph-max-query-timeout): three evaluations of 25 seconds use them up, each
+			// with what was left when it started, and the fourth is not started.
+			assertThat(response.getStatus()).isEqualTo(408);
+			verify(query, times(3)).evaluate();
+			ArgumentCaptor<Integer> seconds = ArgumentCaptor.forClass(Integer.class);
+			verify(query, atLeastOnce()).setMaxExecutionTime(seconds.capture());
+			assertThat(seconds.getAllValues()).endsWith(60, 35, 10);
+		} finally {
+			bounded.destroy();
+		}
 	}
 
 	@Test

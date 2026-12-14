@@ -69,6 +69,36 @@ test("Graph Explorer sends the Workbench request token on its same-origin POST",
   }
 });
 
+test("a query's bindings travel in the address as the RDF4J protocol writes them, and the token still goes along", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalDocument = globalThis.document;
+  const token = "a".repeat(64);
+  globalThis.document = {
+    cookie: `rdf4j-workbench-csrf=${token}`,
+    location: { href: "https://example.test/wb/repositories/repo/graph", origin: "https://example.test" }
+  };
+  const asked = [];
+  globalThis.fetch = async (url, options) => {
+    asked.push({ url: String(url), body: options.body, token: options.headers["X-RDF4J-CSRF-Token"] });
+    return new Response(JSON.stringify({head:{vars:[]},results:{bindings:[]}}), {status:200});
+  };
+  try {
+    const endpoint = "https://example.test/wb/repositories/repo/graph";
+    await queryRepository(endpoint, "SELECT ?resource ?label {}", undefined, undefined,
+      { resource: ["<http://example.org/a b?c=d&e>", "<http://example.org/ø>"] });
+    await queryRepository(endpoint, "SELECT * {}", undefined, undefined, {});
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.document = originalDocument;
+  }
+  const url = new URL(asked[0].url);
+  assert.equal(url.origin + url.pathname, "https://example.test/wb/repositories/repo/graph");
+  assert.deepEqual(url.searchParams.getAll("$resource"), ["<http://example.org/a b?c=d&e>", "<http://example.org/ø>"]);
+  assert.equal(asked[0].body, "SELECT ?resource ?label {}", "the query is the body, as it was");
+  assert.equal(asked[0].token, token);
+  assert.equal(asked[1].url, "https://example.test/wb/repositories/repo/graph", "no bindings, no parameters");
+});
+
 test("Graph Explorer does not send the Workbench token to an external endpoint", async () => {
   const originalFetch = globalThis.fetch;
   const originalDocument = globalThis.document;

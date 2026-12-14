@@ -23,9 +23,11 @@ import {
 } from "./rdf-vocabulary.ts";
 
 /**
- * What the form of "Label rules" suggests while a rule is typed (label-rules-panel.tsx): the classes of the repository
- * for the class a rule names, and the predicates the instances of that class have for the {predicates} of a format.
- * Both come from the repository and are kept: the classes are loaded once, the predicates once per class.
+ * What the form of "Label rules" suggests while a rule is typed (label-rules-panel.tsx): classes for the class a rule
+ * names, and the predicates the instances of that class have for the {predicates} of a format. Both are read from a
+ * bounded number of the repository's statements (classesQuery, classPredicatesQuery) and kept: the classes are read
+ * once, the predicates once per class. The classes of the resources the graph shows are suggested as well, whether
+ * or not they were among the ones read.
  */
 export type VocabularyTerm = {
   iri: string;
@@ -43,7 +45,11 @@ const byIri = (a: VocabularyTerm, b: VocabularyTerm) => (a.iri < b.iri ? -1 : a.
 
 /** The classes and predicates of one repository in one graph scope, as far as they were asked for. */
 export class RuleVocabulary {
-  private readonly options: { ask: Ask; scope: GraphScope; languages: string[]; labelProperties: readonly string[] };
+  private readonly options: {
+    ask: Ask; scope: GraphScope; languages: string[]; labelProperties: readonly string[];
+    /** The classes of the resources the graph shows, as it is when they are asked for. */
+    shownClasses?: () => readonly VocabularyTerm[];
+  };
   private readonly controller = new AbortController();
   private loadedClasses: Promise<VocabularyTerm[]> | undefined;
   private readonly loadedPredicates = new Map<string, Promise<VocabularyTerm[]>>();
@@ -52,15 +58,27 @@ export class RuleVocabulary {
     this.options = options;
   }
 
-  /** The classes that have instances: loaded once and kept. An answer that failed is asked for again. */
+  /**
+   * The classes to suggest: the ones read from the repository (once, and kept; an answer that failed is asked for
+   * again), with the classes of the resources the graph shows now. A class that was read keeps the label read for it.
+   */
   classes(): Promise<VocabularyTerm[]> {
-    return (this.loadedClasses ??= this.load(classesQuery(this.options.scope), (rows) =>
+    const read = (this.loadedClasses ??= this.load(classesQuery(this.options.scope), (rows) =>
       [...new Set(rows.flatMap((row) => (row.type?.type === "uri" && isSafeSparqlIri(row.type.value) ? [row.type.value] : [])))]
         .map((iri) => ({ iri })).sort(byIri),
     ).catch((error) => {
       this.loadedClasses = undefined;
       throw error;
     }));
+    const shownClasses = this.options.shownClasses;
+    if (!shownClasses) return read;
+    return read.then((terms) => {
+      const classes = new Map(terms.map((term) => [term.iri, term] as const));
+      for (const shown of shownClasses()) {
+        if (isSafeSparqlIri(shown.iri) && !classes.has(shown.iri)) classes.set(shown.iri, shown);
+      }
+      return classes.size === terms.length ? terms : [...classes.values()].sort(byIri);
+    });
   }
 
   /**

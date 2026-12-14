@@ -481,6 +481,9 @@ export function AddDialog({
         if (listShownRef.current) closeList();
         else onClose();
       }}
+      // A browser may close the dialog without asking (after a cancel that was held back, on the next Escape): the
+      // page then hears only that it closed, and puts the dialog away as it does itself.
+      onClose={() => onClose()}
       // A press and release beside the dialog puts it away; what was typed is kept (onDraft). A selection that is
       // dragged out of the field ends beside the dialog too, but did not start there.
       onMouseDown={(event) => {
