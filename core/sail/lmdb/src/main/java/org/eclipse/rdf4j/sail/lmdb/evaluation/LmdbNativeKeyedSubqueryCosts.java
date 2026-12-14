@@ -35,11 +35,15 @@ final class LmdbNativeKeyedSubqueryCosts {
 	}
 
 	static Parts parts(NativeKeyedSubqueryJoinPlan keyed, RowState row, long mask) {
+		return parts(keyed, row, mask, row == null ? 0L : row.boundMask() & mask);
+	}
+
+	static Parts parts(NativeKeyedSubqueryJoinPlan keyed, RowState row, long mask, long assuredMask) {
 		JoinPlan ordered = keyed.orderedFallback(row);
 		if (ordered != null) {
-			return new Parts(nativeBody(ordered, row, mask), LmdbNativeCostVector.zero());
+			return new Parts(nativeBody(ordered, row, mask, assuredMask), LmdbNativeCostVector.zero());
 		}
-		LmdbNativeCostVector probe = nativeBody(keyed.probe, row, mask);
+		LmdbNativeCostVector probe = nativeBody(keyed.probe, row, mask, assuredMask);
 		LmdbNativeWork.RowBounds probeBounds = LmdbNativeCostVectors.rowBounds(keyed.probe, row, mask);
 		if (probeBounds.high() == 0D) {
 			return new Parts(probe, LmdbNativeCostVector.zero());
@@ -74,15 +78,24 @@ final class LmdbNativeKeyedSubqueryCosts {
 		return parts(keyed, row, mask).total();
 	}
 
+	static LmdbNativeCostVector body(NativeKeyedSubqueryJoinPlan keyed, RowState row, long mask, long assuredMask) {
+		return parts(keyed, row, mask, assuredMask).total();
+	}
+
 	static LmdbNativeCostVector repeatedBody(NativeKeyedSubqueryJoinPlan keyed, RowState row, long mask,
 			double opens, LmdbNativeWork.RowBounds bounds) {
 		return parts(keyed, row, mask).repeated(opens, bounds);
 	}
 
+	static LmdbNativeCostVector repeatedBody(NativeKeyedSubqueryJoinPlan keyed, RowState row, long mask,
+			long assuredMask, double opens, LmdbNativeWork.RowBounds bounds) {
+		return parts(keyed, row, mask, assuredMask).repeated(opens, bounds);
+	}
+
 	private static LmdbNativeCostVector genericBuild(NativeKeyedSubqueryJoinPlan keyed, RowState row,
 			long entryMask) {
 		NativeSubqueryPlan sub = keyed.subPlan;
-		LmdbNativeCostVector body = nativeBody(sub, row, entryMask);
+		LmdbNativeCostVector body = nativeBody(sub, row, entryMask, entryMask);
 		if (sub.physicalInput() == null) {
 			body = body.plus(LmdbNativeCostVectors.perInputRow(Feature.REPLAY_PUBLICATION_ROW, 1D,
 					sub, row, entryMask));
@@ -130,8 +143,8 @@ final class LmdbNativeKeyedSubqueryCosts {
 				.build();
 	}
 
-	private static LmdbNativeCostVector nativeBody(SlotPlan plan, RowState row, long mask) {
-		return LmdbNativePlanExecutionProfile.profile(plan, row, mask, Mode.SEQUENTIAL);
+	private static LmdbNativeCostVector nativeBody(SlotPlan plan, RowState row, long mask, long assuredMask) {
+		return LmdbNativePlanExecutionProfile.profile(plan, row, mask, assuredMask, Mode.SEQUENTIAL);
 	}
 
 	private static double finiteRows(double rows) {

@@ -91,9 +91,14 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** Separate work that must finish before the first result from work that can earn LIMIT credit. */
 	static Phases phases(SlotPlan plan, RowState row, long mask, Mode mode, Feature kernelRowFeature) {
+		return phases(plan, row, mask, mask, mode, kernelRowFeature);
+	}
+
+	private static Phases phases(SlotPlan plan, RowState row, long mask, long assuredMask, Mode mode,
+			Feature kernelRowFeature) {
 		var profile = new LmdbNativePlanExecutionProfile(row, mode, Execution.ALL, mode == Mode.SEQUENTIAL);
-		LmdbNativeCostVector total = profile.price(plan, mask, mask);
-		LmdbNativeCostVector required = profile.beforeFirstOutput(plan, mask, mask, false);
+		LmdbNativeCostVector total = profile.price(plan, mask, assuredMask);
+		LmdbNativeCostVector required = profile.beforeFirstOutput(plan, mask, assuredMask, false);
 		if (mode == Mode.SEQUENTIAL) {
 			total = scaleInterpreted(total, GENERIC_ROW_PREMIUM);
 			required = scaleInterpreted(required, GENERIC_ROW_PREMIUM);
@@ -128,7 +133,7 @@ final class LmdbNativePlanExecutionProfile {
 					mask, assuredMask, openOnly);
 			first = scaleInterpreted(first, GENERIC_ROW_PREMIUM);
 			if (!openOnly && ordered == null) {
-				first = first.plus(LmdbNativeKeyedSubqueryCosts.parts(keyed, row, mask).cachedBuild());
+				first = first.plus(LmdbNativeKeyedSubqueryCosts.parts(keyed, row, mask, assuredMask).cachedBuild());
 			}
 			return quotedChild(first);
 		}
@@ -141,7 +146,8 @@ final class LmdbNativePlanExecutionProfile {
 						GENERIC_ROW_PREMIUM));
 			}
 			// The merge cannot choose its first result until it has pulled both branch heads.
-			LmdbNativeCostVector heads = firstNativeHead(union.left, mask).plus(firstNativeHead(union.right, mask));
+			LmdbNativeCostVector heads = firstNativeHead(union.left, mask, assuredMask)
+					.plus(firstNativeHead(union.right, mask, assuredMask));
 			double copies = row == null ? Long.bitCount(union.producedMask) : row.slots.length;
 			LmdbNativeCostVector headCopy = LmdbNativeCostVector.point(Feature.INTERPRETED_ROW,
 					copies * GENERIC_ROW_PREMIUM);
@@ -152,7 +158,8 @@ final class LmdbNativePlanExecutionProfile {
 			return quotedChild(heads);
 		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
-			return beforeFirstOutput(entry.arg, mask & ~entry.restoredMask, assuredMask & ~entry.restoredMask, openOnly);
+			return beforeFirstOutput(entry.arg, mask & ~entry.restoredMask, assuredMask & ~entry.restoredMask,
+					openOnly);
 		}
 		if (plan instanceof DrainGuardPlan guard) {
 			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
@@ -161,7 +168,8 @@ final class LmdbNativePlanExecutionProfile {
 				var drain = guard.drainCost(row, mask);
 				first = first.plus(drain.apply(nativeProfile.price(guard.drained, drain.mask(),
 						guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
-								? nativeProfile.assuredAfter(guard.delegate, mask, assuredMask) : assuredMask)));
+								? nativeProfile.assuredAfter(guard.delegate, mask, assuredMask)
+								: assuredMask)));
 			}
 			return quotedChild(scaleInterpreted(first, GENERIC_ROW_PREMIUM));
 		}
@@ -272,12 +280,13 @@ final class LmdbNativePlanExecutionProfile {
 				LmdbNativeCostVectors.rowBounds(left, row, mask));
 	}
 
-	private LmdbNativeCostVector firstNativeHead(SlotPlan plan, long mask) {
-		Phases phases = phases(plan, row, mask, Mode.SEQUENTIAL, Feature.GENERATED_ROW);
+	private LmdbNativeCostVector firstNativeHead(SlotPlan plan, long mask, long assuredMask) {
+		Phases phases = phases(plan, row, mask, assuredMask, Mode.SEQUENTIAL, Feature.GENERATED_ROW);
 		double count = rows(plan, mask);
 		double fraction = Double.isFinite(count) && count > 1D ? 1D / count : 1D;
-		return phases.startup().plus(LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(), phases.streaming(),
-				fraction));
+		return phases.startup()
+				.plus(LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(), phases.streaming(),
+						fraction));
 	}
 
 	/** Scales cursor dispatch independently from scalar callbacks shared by the cursor and kernel tiers. */
@@ -441,7 +450,7 @@ final class LmdbNativePlanExecutionProfile {
 					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, multi, row, mask));
 		}
 		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
-			return quotedChild(LmdbNativeKeyedSubqueryCosts.body(keyed, row, mask))
+			return quotedChild(LmdbNativeKeyedSubqueryCosts.body(keyed, row, mask, assuredMask))
 					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, keyed, row, mask));
 		}
 		Execution local = scalarExecution.at(plan);
@@ -471,7 +480,8 @@ final class LmdbNativePlanExecutionProfile {
 			LmdbNativeCostVector work = nativeProfile.price(guard.delegate, mask, assuredMask)
 					.plus(drain.apply(nativeProfile.price(guard.drained, drain.mask(),
 							guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
-									? nativeProfile.assuredAfter(guard.delegate, mask, assuredMask) : assuredMask)));
+									? nativeProfile.assuredAfter(guard.delegate, mask, assuredMask)
+									: assuredMask)));
 			work = quotedChild(scaleInterpreted(work, GENERIC_ROW_PREMIUM));
 			return mode == Mode.SEQUENTIAL ? work
 					: work.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, guard, row, mask));
@@ -707,10 +717,11 @@ final class LmdbNativePlanExecutionProfile {
 							1D, distinct.arg, row, mask), prefixRows, prefixBounds));
 		}
 		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
-			return quotedChild(LmdbNativeKeyedSubqueryCosts.repeatedBody(keyed, row, mask, prefixRows, prefixBounds))
-					.plus(LmdbNativeCostVectors.repeated(
-							LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, keyed, row, mask),
-							prefixRows, prefixBounds));
+			return quotedChild(LmdbNativeKeyedSubqueryCosts.repeatedBody(keyed, row, mask, assuredMask, prefixRows,
+					prefixBounds))
+							.plus(LmdbNativeCostVectors.repeated(
+									LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, keyed, row, mask),
+									prefixRows, prefixBounds));
 		}
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()
 				&& lexical.physicalInput() != null) {
