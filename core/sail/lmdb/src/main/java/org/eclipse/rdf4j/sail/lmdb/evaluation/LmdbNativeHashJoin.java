@@ -290,9 +290,9 @@ final class LmdbNativeHashJoin {
 				// The expected build already exceeds the row cap: price the discarded prefix and actual fallback.
 				LmdbNativeCostVector setup = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
 						buildWork.low(Feature.INDEX_SEEK));
-				LmdbNativeCostVector partial = setup.plus(LmdbNativeCostVector.consumed(
-						LmdbNativeCostVector.zero(), LmdbNativeCostQuote.remainder(buildWork, setup),
-						Math.min(1D, (limit + 1D) / buildRows))).plus(insertion);
+				LmdbNativeCostVector partial = setup.plus(discardedBuildPrefix(
+						LmdbNativeCostQuote.remainder(buildWork, setup), limit + 1D, buildRows,
+						build instanceof PatternPlan)).plus(insertion);
 				LmdbNativeCostVector fallbackStartup = partial.plus(fallbackPhases.startup());
 				LmdbNativeCostVector preferred = startup.plus(probeWork).plus(output);
 				return new LmdbNativeCostQuote(optionalFloor(fallbackStartup),
@@ -315,6 +315,24 @@ final class LmdbNativeHashJoin {
 		}
 		quote = quote.withInputSpread(LmdbNativeCostVectors.rowSpread(plan, row, mask));
 		return outputBounds.high() == 0D ? quote.withProvenEmptyOutput() : quote;
+	}
+
+	private static LmdbNativeCostVector discardedBuildPrefix(LmdbNativeCostVector work, double consumed,
+			double buildRows, boolean rawPages) {
+		double rowFraction = Math.min(1D, consumed / buildRows);
+		double sourceFraction = rawPages
+				? Math.min(1D, Math.ceil(consumed / NativeBatch.DEFAULT_ROWS) * NativeBatch.DEFAULT_ROWS / buildRows)
+				: rowFraction;
+		var prefix = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			// sweepPattern fills matching raw quads before applying the insertion cap. All source work,
+			// including residual key seeks, has paid for that page; binding and insertion stop at the cap.
+			boolean sourceWork = feature == Feature.INDEX_SEEK || feature == Feature.SCANNED_ROW
+					|| feature == Feature.DECODED_ROW;
+			double expected = work.expected(feature) * (sourceWork ? sourceFraction : rowFraction);
+			prefix.add(feature, 0D, expected, work.high(feature));
+		}
+		return prefix.build();
 	}
 
 	private static LmdbNativeCostVector rows(Feature feature, double expected, RowBounds bounds, RowState row) {

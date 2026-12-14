@@ -12,14 +12,22 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePlanExecutionProfile.Mode;
@@ -43,7 +51,8 @@ class LmdbNativeBatchHashCostTest {
 		set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "1048576");
 		set(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "false");
 		row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100_000L)
-				.predicate(1L, 1D, 10_000L).predicate(2L, 1D, 100L));
+				.predicate(1L, 1D, 10_000L)
+				.predicate(2L, 1D, 100L));
 	}
 
 	@AfterEach
@@ -121,10 +130,61 @@ class LmdbNativeBatchHashCostTest {
 	}
 
 	@Test
+	void aCappedPatternBuildHasAlreadyReadItsCompleteRawPage() throws Exception {
+		set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "1");
+		MultiJoinPlan base = plan(100D);
+		PatternPlan build = spy((PatternPlan) base.children[1]);
+		AtomicInteger read = new AtomicInteger();
+		RecordIterator records = new RecordIterator() {
+			@Override
+			public long[] next() {
+				int index = read.get();
+				if (index == 100) {
+					return null;
+				}
+				read.incrementAndGet();
+				return new long[] { index + 1L, 2L, index + 101L, 0L };
+			}
+
+			@Override
+			public void close() {
+			}
+		};
+		doReturn(new PatternCursor().resetSingle(records)).when(build)
+				.openRawUnbinding(same(row), anyLong(), isNull());
+		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { base.children[0], build }, new MaskedFilter[0]);
+		try (HashJoinBatchCursor cursor = new HashJoinBatchCursor(plan, (PatternPlan) base.children[0], build,
+				row, new int[] { 0 }, 32, 1, 100D)) {
+			assertThat(cursor.build()).isFalse();
+			assertThat(read.get()).as("the source filled its raw page before insertion hit the cap").isEqualTo(100);
+		}
+		assertThat(quote(plan, 32).startup().expected(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(read.get());
+	}
+
+	@Test
+	void aCappedRawPageIncludesItsResidualSourceSeeks() {
+		set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "1");
+		var residual = new NativeLmdbQuerySource.IndexAccessProfile(100_000L, 1,
+				new int[StatementOrder.values().length + 1][16], false, -1L, -1L, -1L);
+		PatternPlan build = new PatternPlan(Term.slot(0), Term.constant(2L), Term.slot(2), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 100D, residual);
+		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { plan(100D).children[0], build },
+				new MaskedFilter[0]);
+		LmdbNativeCostVector fullSource = LmdbNativeCostVectors.pattern(build, row, 0L);
+		// The raw fill consumes all 100 matching quads before the cap refuses its second insertion. Residual
+		// LMDB key seeks belong to that completed source fill, just as its scanned and decoded records do.
+		assertThat(quote(plan, 32).startup().expected(Feature.INDEX_SEEK))
+				.isGreaterThanOrEqualTo(fullSource.expected(Feature.INDEX_SEEK));
+		assertThat(quote(plan, 32).startup().expected(Feature.SCANNED_ROW))
+				.isGreaterThanOrEqualTo(fullSource.expected(Feature.SCANNED_ROW));
+	}
+
+	@Test
 	void aPositiveSliceStillPaysTheCompleteBuild() {
 		LmdbNativeCostQuote quote = quote(plan(100D), 32);
 		assertThat(quote.forSlice(1D).expected(Feature.HASH_BUILD_ROW))
-				.isEqualTo(quote.total().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100D);
+				.isEqualTo(quote.total().expected(Feature.HASH_BUILD_ROW))
+				.isEqualTo(100D);
 	}
 
 	private MultiJoinPlan plan(double buildRows) {
