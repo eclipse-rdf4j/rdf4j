@@ -656,11 +656,7 @@ final class LmdbNativeKernelEmitter {
 			emitFill(source);
 			emitClose(source);
 
-			source.append("    private void run() {\n")
-					.append("        ")
-					.append(firstMethod)
-					.append("();\n")
-					.append("    }\n\n");
+			emitRun(source, firstMethod);
 
 			if (flatRootExists == null) {
 				emitFlush(source);
@@ -681,6 +677,35 @@ final class LmdbNativeKernelEmitter {
 			}
 			source.append("}\n");
 			return LmdbNativeGeneratedSourceOptimizer.optimize(source.toString(), telemetryEnabled());
+		}
+
+		private long materializedRowLimit() {
+			OutputMods mods = kernel.terminal.mods;
+			return !kernel.resumable && kernel.terminal instanceof Emit && mods.limit > 0L && mods.orderKeys == null
+					? NativeSliceMath.limitPlusOffset(mods.limit, mods.offset)
+					: -1L;
+		}
+
+		private void emitRun(StringBuilder source, String firstMethod) {
+			if (materializedRowLimit() < 0L) {
+				source.append("    private void run() {\n        ").append(firstMethod).append("();\n    }\n\n");
+				return;
+			}
+			// Suspend nothing: unwind every activation-local cursor like a completed pipeline. Existing scoped
+			// cleanup attaches any failure to this signal, and the first such failure remains the primary error.
+			source.append("    private static final class RowLimitReached extends RuntimeException {\n")
+					.append("        private RowLimitReached() { super(null, null, true, false); }\n    }\n\n")
+					.append("    private void run() {\n")
+					.append("        try { ").append(firstMethod).append("(); }\n")
+					.append("        catch (RowLimitReached stop) {\n")
+					.append("            Throwable[] cleanup = stop.getSuppressed();\n")
+					.append("            if (cleanup.length == 0) return;\n")
+					.append("            Throwable primary = cleanup[0];\n")
+					.append("            for (int i = 1; i < cleanup.length; i++) {\n")
+					.append("                if (cleanup[i] != primary) primary.addSuppressed(cleanup[i]);\n")
+					.append("            }\n")
+					.append("            KernelRuntime.rethrowCloseFailure(primary);\n")
+					.append("        }\n    }\n\n");
 		}
 
 		private int keyRunCursorId(Node producer) {
@@ -2329,6 +2354,10 @@ final class LmdbNativeKernelEmitter {
 						.append("    }\n\n");
 				return;
 			}
+			if (kernel.terminal.mods.limit == 0L) {
+				source.append("    private int fillOpen(long[] rowBuffer, int maxRows) { return 0; }\n\n");
+				return;
+			}
 			source.append("    private int fillOpen(long[] rowBuffer, int maxRows) {\n")
 					.append(kernel.boundedGroups
 							? "        if (groupSink != null) { if (closed || maxRows <= 0) return 0; if ((long)maxRows * "
@@ -2514,16 +2543,14 @@ final class LmdbNativeKernelEmitter {
 				if (emit.distinct) {
 					emitDistinctGuard(source, emit);
 				}
-				OutputMods mods = emit.mods;
-				if (mods.limit >= 0 && mods.orderKeys == null) {
+				source.append("        appendRow();\n");
+				long limit = materializedRowLimit();
+				if (limit >= 0L) {
 					source.append("        if ((long) outCount >= ")
-							.append(NativeSliceMath.limitPlusOffset(mods.limit, mods.offset))
-							.append("L) {\n")
-							.append("            return;\n")
-							.append("        }\n");
+							.append(limit)
+							.append("L) throw new RowLimitReached();\n");
 				}
-				source.append("        appendRow();\n")
-						.append("    }\n\n");
+				source.append("    }\n\n");
 			}
 			if (kernel.boundedOrder) {
 				source.append("    private void appendRow() { orderedRows.add(rowScratch); }\n\n");
@@ -3851,6 +3878,14 @@ final class LmdbNativeKernelEmitter {
 				return;
 			}
 
+			if (!booleanMode && materializedRowLimit() >= 0L) {
+				beginCursorScope(body, indent);
+				body.append(indent).append("    while (ppCursor").append(siteId).append(".advance()) {\n");
+				body.append(next(continuation, indent + "        "));
+				body.append(indent).append("    }\n");
+				endCursorScope(body, indent, "closeProjection" + siteId + "(cursorFailure);");
+				return;
+			}
 			body.append(indent)
 					.append("while (ppCursor")
 					.append(siteId)
@@ -4164,8 +4199,15 @@ final class LmdbNativeKernelEmitter {
 					.append(";\n    }\n\n");
 			methods.add(source.toString());
 
-			StringBuilder close = new StringBuilder("    private void closeProjection").append(id)
-					.append("() {\n")
+			boolean scopedRowLimit = materializedRowLimit() >= 0L;
+			StringBuilder close = new StringBuilder("    private void closeProjection").append(id);
+			if (scopedRowLimit) {
+				close.append("() { closeProjection").append(id).append("(null); }\n\n")
+						.append("    private void closeProjection").append(id).append("(Throwable cursorFailure");
+			} else {
+				close.append('(');
+			}
+			close.append(") {\n")
 					.append("        KernelProjectionCursor owned = ppCursor")
 					.append(id)
 					.append(";\n")
@@ -4176,7 +4218,9 @@ final class LmdbNativeKernelEmitter {
 					.append(id)
 					.append(" = false;\n")
 					.append("        if (owned != null) {\n")
-					.append("            try { owned.close(); } finally { workCounters.addProjection(owned); }\n")
+					.append(scopedRowLimit ? "            try { KernelRuntime.closeCursor(owned, cursorFailure); }"
+							: "            try { owned.close(); }")
+					.append(" finally { workCounters.addProjection(owned); }\n")
 					.append("        }\n    }\n\n");
 			methods.add(close.toString());
 
@@ -4668,6 +4712,7 @@ final class LmdbNativeKernelEmitter {
 			} else {
 				body.append(indent).append(keyRunCursor).append(" = ").append(a).append(".openKeyRunCursor();\n");
 				body.append(indent).append("if (").append(keyRunCursor).append(" != null) {\n");
+				beginCursorScope(body, indent + "    ");
 				body.append(indent).append("    while (").append(keyRunCursor).append(".advance()) {\n");
 				body.append(indent)
 						.append("        if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
@@ -4885,8 +4930,7 @@ final class LmdbNativeKernelEmitter {
 				// field so
 				// the kernel-wide close method remains idempotent.
 				body.append(indent).append("    }\n");
-				body.append(indent).append("    ").append(keyRunCursor).append(".close();\n");
-				body.append(indent).append("    ").append(keyRunCursor).append(" = null;\n");
+				endKeyCursorScope(body, indent + "    ", keyRunCursor);
 				body.append(indent).append("}\n");
 			} else if (keyed) {
 				body.append(indent).append("    }\n");
@@ -7777,7 +7821,8 @@ final class LmdbNativeKernelEmitter {
 					|| LmdbNativeKernelIr.intersectionCountTail(kernel)) {
 				return true;
 			}
-			if (wildcardMultiplicityTail()) {
+			if (!kernel.pipeline.isEmpty()
+					&& LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, kernel.pipeline.getLast())) {
 				return true;
 			}
 			return LmdbNativeProducerSchedule.vectorCountColumn(kernel) >= 0;
@@ -7794,58 +7839,6 @@ final class LmdbNativeKernelEmitter {
 			}
 			for (AggregateOutput output : aggregate.outputs) {
 				if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR) {
-					return false;
-				}
-			}
-			return true;
-		}
-
-		private boolean wildcardMultiplicityTail() {
-			if (kernel.pipeline.isEmpty()) {
-				return false;
-			}
-			return wildcardMultiplicityTail(kernel.pipeline.get(kernel.pipeline.size() - 1));
-		}
-
-		private boolean wildcardMultiplicityTail(Node producer) {
-			if (!(kernel.terminal instanceof Aggregate aggregate)
-					|| kernel.pipeline.isEmpty() || kernel.pipeline.get(kernel.pipeline.size() - 1) != producer) {
-				return false;
-			}
-			int valueCol;
-			int ctxCol;
-			if (producer instanceof EnumeratePredicates enumerate && enumerate.wildcard
-					&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& enumerate.target == null && !enumerate.ctxActive()) {
-				valueCol = enumerate.valueCol;
-				ctxCol = enumerate.ctxCol;
-			} else if (producer instanceof EnumerateWildcard enumerate
-					&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& !enumerate.ctxActive()) {
-				valueCol = enumerate.valueCol;
-				ctxCol = enumerate.ctxCol;
-			} else if (producer instanceof SipDomainWildcard wildcard
-					&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& !wildcard.ctxActive()) {
-				valueCol = wildcard.valueCol;
-				ctxCol = wildcard.ctxCol;
-			} else if (producer instanceof SipKeyWildcard wildcard
-					&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& !wildcard.ctxActive()) {
-				valueCol = wildcard.valueCol;
-				ctxCol = wildcard.ctxCol;
-			} else {
-				return false;
-			}
-			for (int groupCol : aggregate.groupCols) {
-				if (groupCol == valueCol || groupCol == ctxCol) {
-					return false;
-				}
-			}
-			for (AggregateOutput output : aggregate.outputs) {
-				if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR
-						&& (output.kind != LmdbNativeKernelIr.AGG_COUNT
-								|| output.col == valueCol || output.col == ctxCol)) {
 					return false;
 				}
 			}
@@ -8356,7 +8349,7 @@ final class LmdbNativeKernelEmitter {
 					.append(predicateOrdinal)
 					.append(");\n");
 			if (demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& wildcardMultiplicityTail(probe)) {
+					&& LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, probe)) {
 				body.append(indent).append("updateBy(end);\n");
 				return;
 			}
@@ -8502,7 +8495,7 @@ final class LmdbNativeKernelEmitter {
 				emitEarlyPhysicalProofGuard(body, indent + "            ");
 			}
 			if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY) {
-				if (wildcardMultiplicityTail(enumerate)) {
+				if (LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, enumerate)) {
 					body.append(indent).append("            updateBy(end);\n");
 					body.append(indent)
 							.append("        }\n")
@@ -8672,7 +8665,7 @@ final class LmdbNativeKernelEmitter {
 						.append(view)
 						.append(".predicateAt(po);\n");
 				emitEarlyPhysicalProofGuard(body, indent + "        ");
-				if (wildcardMultiplicityTail(enumerate)) {
+				if (LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, enumerate)) {
 					body.append(indent).append("        updateBy(end);\n");
 					break;
 				}
@@ -9735,10 +9728,9 @@ final class LmdbNativeKernelEmitter {
 							.append(cursor)
 							.append(" = ")
 							.append(v)
-							.append(".openRow(key);\n")
-							.append(indent)
-							.append("    try {\n")
-							.append(indent)
+							.append(".openRow(key);\n");
+					beginCursorScope(body, indent + "    ");
+					body.append(indent)
 							.append("        if (")
 							.append(cursor)
 							.append(" == null) {\n")
@@ -9783,19 +9775,9 @@ final class LmdbNativeKernelEmitter {
 					body.append(indent)
 							.append("            }\n")
 							.append(indent)
-							.append("        }\n")
-							.append(indent)
-							.append("    } finally {\n")
-							.append(indent)
-							.append("        if (")
-							.append(cursor)
-							.append(" != null) ")
-							.append(cursor)
-							.append(".close();\n")
-							.append(indent)
-							.append("    }\n")
-							.append(indent)
-							.append("}\n");
+							.append("        }\n");
+					endCursorScope(body, indent + "    ", "KernelRuntime.closeCursor(" + cursor + ", cursorFailure);");
+					body.append(indent).append("}\n");
 				}
 			} else if (node instanceof ProbeVariable) {
 				ProbeVariable probe = (ProbeVariable) node;
@@ -10150,10 +10132,17 @@ final class LmdbNativeKernelEmitter {
 					body.append(next(nextTemplate, indent + "        "));
 					body.append(indent).append("    }\n");
 					body.append(indent).append("} else {\n");
+					if (!booleanMode && materializedRowLimit() >= 0L) {
+						body.append(indent).append("    try { ").append(armFirst).append("(); }\n")
+								.append(indent).append("    catch (RowLimitReached stop) {\n")
+								.append(indent).append("        if (lgrep").append(groupId).append(" != null) lgrep")
+								.append(groupId).append(".abandon();\n")
+								.append(indent).append("        throw stop;\n")
+								.append(indent).append("    }\n");
+					} else {
+						body.append(indent).append("    ").append(armRun.replace("\n" + indent, "\n" + indent + "    "));
+					}
 					body.append(indent)
-							.append("    ")
-							.append(armRun.replace("\n" + indent, "\n" + indent + "    "))
-							.append(indent)
 							.append("    if (lgrep")
 							.append(groupId)
 							.append(" != null) lgrep")
@@ -10257,13 +10246,19 @@ final class LmdbNativeKernelEmitter {
 							.append(lexical.problemCols[i])
 							.append(" = -1L;\n");
 				}
+				boolean scopedRowLimit = !booleanMode && materializedRowLimit() >= 0L;
+				String restoreIndent = scopedRowLimit ? indent + "    " : indent;
 				if (booleanMode) {
 					body.append(indent).append("boolean accepted = ").append(leftFirst).append("();\n");
+				} else if (scopedRowLimit) {
+					body.append(indent).append("try {\n");
+					body.append(restoreIndent).append(leftFirst).append("();\n");
+					body.append(indent).append("} finally {\n");
 				} else {
 					body.append(indent).append(leftFirst).append("();\n");
 				}
 				for (int i = 0; i < lexical.problemCols.length; i++) {
-					body.append(indent)
+					body.append(restoreIndent)
 							.append('v')
 							.append(lexical.problemCols[i])
 							.append(" = ")
@@ -10274,6 +10269,8 @@ final class LmdbNativeKernelEmitter {
 				}
 				if (booleanMode) {
 					body.append(indent).append("if (accepted) { return true; }\n");
+				} else if (scopedRowLimit) {
+					body.append(indent).append("}\n");
 				}
 			} else if (node instanceof Exists) {
 				Exists exists = (Exists) node;

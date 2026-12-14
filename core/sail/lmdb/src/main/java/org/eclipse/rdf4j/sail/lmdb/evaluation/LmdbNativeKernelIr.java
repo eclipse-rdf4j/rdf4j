@@ -119,6 +119,52 @@ final class LmdbNativeKernelIr {
 		return true;
 	}
 
+	/** A wildcard run can be weighted when its payload is absent from all remaining observations. */
+	static boolean wildcardMultiplicityTail(Kernel kernel, Node producer) {
+		if (!(kernel.terminal instanceof Aggregate aggregate)
+				|| kernel.pipeline.isEmpty() || kernel.pipeline.get(kernel.pipeline.size() - 1) != producer) {
+			return false;
+		}
+		int valueCol;
+		int ctxCol;
+		if (producer instanceof EnumeratePredicates enumerate && enumerate.wildcard
+				&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& enumerate.target == null && !enumerate.ctxActive()) {
+			valueCol = enumerate.valueCol;
+			ctxCol = enumerate.ctxCol;
+		} else if (producer instanceof EnumerateWildcard enumerate
+				&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !enumerate.ctxActive()) {
+			valueCol = enumerate.valueCol;
+			ctxCol = enumerate.ctxCol;
+		} else if (producer instanceof SipDomainWildcard wildcard
+				&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !wildcard.ctxActive()) {
+			valueCol = wildcard.valueCol;
+			ctxCol = wildcard.ctxCol;
+		} else if (producer instanceof SipKeyWildcard wildcard
+				&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !wildcard.ctxActive()) {
+			valueCol = wildcard.valueCol;
+			ctxCol = wildcard.ctxCol;
+		} else {
+			return false;
+		}
+		for (int groupCol : aggregate.groupCols) {
+			if (groupCol == valueCol || groupCol == ctxCol) {
+				return false;
+			}
+		}
+		for (AggregateOutput output : aggregate.outputs) {
+			if (output.kind != AGG_COUNT_STAR
+					&& (output.kind != AGG_COUNT
+							|| output.col == valueCol || output.col == ctxCol)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	/** No per-value continuation or grouping can observe the intersection members. */
 	static boolean intersectionTotalCountTail(Kernel kernel) {
 		if (!intersectionCountTail(kernel))

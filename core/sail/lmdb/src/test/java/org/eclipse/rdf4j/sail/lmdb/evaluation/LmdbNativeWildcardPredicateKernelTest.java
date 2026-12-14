@@ -15,8 +15,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -52,6 +58,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /** Direct generated/interpreted contracts for projection-free wildcard-predicate IR nodes. */
 class LmdbNativeWildcardPredicateKernelTest {
@@ -411,6 +419,43 @@ class LmdbNativeWildcardPredicateKernelTest {
 		assertEquals(false, allSource.contains(".neighborAt("), allSource);
 		assertAggregateDemand(boundRoot, new long[] { 1 }, 3L);
 		assertAggregateDemand(allUnbound, new long[0], 4L);
+	}
+
+	@ParameterizedTest(name = "compiled={0}, root bound={1}")
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void wildcardMultiplicityCountsOncePerPhysicalRun(boolean compiled, boolean rootBound) throws Exception {
+		var demand = LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY;
+		var producer = rootBound
+				? new EnumeratePredicates(0, true, true, demand, Operand.constant(0), null, 1, -1, -1, null, false)
+				: new EnumerateWildcard(0, true, demand, 0, 1, 2, -1, null, false);
+		Kernel ir = new Kernel(3, List.of(producer),
+				new Aggregate(new int[] { 1 }, new AggregateOutput[] { AggregateOutput.count(1) },
+						null, OutputMods.none()));
+		assertEquals(Kernel.AggregateStateMode.STREAMING_GROUPS, ir.aggregateStateMode);
+		assertNull(ir.producerSchedules.forNode(producer), "exercise ordinary wildcard traversal");
+		FixtureWildcard wildcard = fixture();
+		KernelHooks hooks = mock(KernelHooks.class);
+		when(hooks.keySemantics()).thenReturn(ID_HOOKS);
+		when(hooks.isBoundValue(anyLong())).thenReturn(true);
+		JaninoKernel kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forAggregate(ir);
+		assertNotNull(kernel);
+		try {
+			kernel.bind(new KernelContext(new NativeLmdbQuerySource.NativeAdjacency[0], new long[] { 1L }, new long[0],
+					new long[0][], hooks, null, new KernelPlan[0], 16,
+					new NativeLmdbQuerySource.NodePredicates[0], new NativeLmdbQuerySource.DynamicAdjacency[0],
+					new NativeLmdbQuerySource.WildcardAdjacency[] { wildcard }));
+			long[] result = new long[ir.stride()];
+			assertEquals(1, kernel.fill(result, 1));
+			assertEquals(10L, result[0]);
+			assertEquals(rootBound ? 2L : 3L, result[1]);
+			assertEquals(1, kernel.fill(result, 1));
+			assertEquals(20L, result[0]);
+			assertEquals(1L, result[1]);
+		} finally {
+			kernel.close();
+		}
+		verify(hooks, times(rootBound ? 2 : 3)).isBoundValue(anyLong());
+		assertEquals(0, wildcard.neighborReads);
 	}
 
 	@Test

@@ -15,7 +15,7 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] M7 Generalize bounded dictionary work partitioning
 - [x] M8 Stop comparing losing string candidates
 - [x] M9 Share physical rejection before decoding
-- [ ] M10 Share termination and wildcard eligibility
+- [x] M10 Share termination and wildcard eligibility
 - [x] M11 Remove structurally useless kind proofs
 - [ ] M12 Verify composition and review changes
 
@@ -62,3 +62,5 @@ Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.
 2026-12-14 01:52Z M3. Run 014959 check.txt. LmdbNativeKernelLoweringTest#pureBindBypassesScratchRowAndRetainsDuplicates kept five rows including two repeated pairs. All 27 LmdbNativeKernelHooksIdentityTest and LmdbNativeKernelHooksMemoryTest cases passed. The internal reader contract now supplies the unchanged-input check for row and register views.
 
 2026-12-14 01:53Z M8. Run 014959 check.txt. All 16 LmdbNativeStringExtremaTest cases passed. Two long ASCII losers visited two chunks instead of ten on both stores. Overlay consumed two lexical bytes, no length walk or copy. One short incumbent survived a codec collision. The internal cross-package Record.lexicalByteAt accessor keeps the token stream cursor scoped to the visitor.
+
+2026-12-14 01:57Z M10. Run 015226 red.txt showed one surplus isBoundValue call in each interpreted streaming wildcard case. Run 015533 green.txt passed all 29 wildcard cases and eight LIMIT cases, including DISTINCT with offset (four source reads instead of six), zero input demand, ordered controls and failing cleanup.

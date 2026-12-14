@@ -3821,6 +3821,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		long[] keys = new long[1];
 		long[] runs = new long[1];
 		boolean ctxActive = enumerate.ctxActive();
+		boolean foldMultiplicity = LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, enumerate);
 		return () -> {
 			long key = read(enumerate.key);
 			long target = enumerate.target == null ? -1L : read(enumerate.target);
@@ -3859,6 +3860,10 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY) {
 						return false;
 					}
+					continue;
+				}
+				if (foldMultiplicity) {
+					updateTerminalBy(end);
 					continue;
 				}
 				for (long i = 0L; i < end; i++) {
@@ -3925,6 +3930,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = context.wildcardAdjacencies[enumerate.view];
 		NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor[] slot = keyCursorSlot();
 		boolean ctxActive = enumerate.ctxActive();
+		boolean foldMultiplicity = LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, enumerate);
 		return () -> {
 			int predicateCount = wildcard.predicateCount();
 			for (int predicateOrdinal = 0; predicateOrdinal < predicateCount; predicateOrdinal++) {
@@ -3973,6 +3979,10 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 									enumerate.ctxExcludeDefault)) && next.run()) {
 								return true;
 							}
+							continue;
+						}
+						if (foldMultiplicity) {
+							updateTerminalBy(end);
 							continue;
 						}
 						for (long runOffset = 0L; runOffset < end; runOffset++) {
@@ -4412,7 +4422,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			long end = wildcard.size(run);
 			v[keyCol] = keys[keyOffset + lane];
 			if (demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& wildcardMultiplicityTail(producer)) {
+					&& LmdbNativeKernelIr.wildcardMultiplicityTail(kernel, producer)) {
 				v[predicateCol] = wildcard.predicateAt(predicateOrdinal);
 				updateTerminalBy(end);
 				continue;
@@ -4460,41 +4470,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			}
 		}
 		return 0;
-	}
-
-	private boolean wildcardMultiplicityTail(Node producer) {
-		if (aggregate == null || kernel.pipeline.isEmpty()
-				|| kernel.pipeline.get(kernel.pipeline.size() - 1) != producer) {
-			return false;
-		}
-		int valueCol;
-		int ctxCol;
-		if (producer instanceof SipDomainWildcard wildcard
-				&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-				&& !wildcard.ctxActive()) {
-			valueCol = wildcard.valueCol;
-			ctxCol = wildcard.ctxCol;
-		} else if (producer instanceof SipKeyWildcard wildcard
-				&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-				&& !wildcard.ctxActive()) {
-			valueCol = wildcard.valueCol;
-			ctxCol = wildcard.ctxCol;
-		} else {
-			return false;
-		}
-		for (int groupCol : aggregate.groupCols) {
-			if (groupCol == valueCol || groupCol == ctxCol) {
-				return false;
-			}
-		}
-		for (AggregateOutput output : aggregate.outputs) {
-			if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR
-					&& (output.kind != LmdbNativeKernelIr.AGG_COUNT
-							|| output.col == valueCol || output.col == ctxCol)) {
-				return false;
-			}
-		}
-		return true;
 	}
 
 	private boolean hasAcceptedWildcardSipContext(NativeLmdbQuerySource.WildcardAdjacency wildcard, long run,
