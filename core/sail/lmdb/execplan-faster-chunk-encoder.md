@@ -13,7 +13,7 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
 ## Progress
 
 - [x] (2026-12-14 15:57Z) Profile recorded in `commit-sink-cost-spike.txt` (untracked, repository root); plan written.
-- [ ] Milestone 0: golden test against a frozen copy of today's encoder, JMH benchmark, baseline numbers.
+- [x] (2026-12-14 16:24Z) Milestone 0: `ReferenceChunkOutput` (frozen copy), `ChunkOutputGoldenTest` (3 tests, green, and shown to catch a one-character format change that `ChunkInputRoundTripTest` misses), `ChunkOutputBenchmark`, and baseline medians in `chunk-encoder-benchmark.txt` (untracked, repository root): `update` 22 tuples 856 ns (split 0) and 767 ns (split 1) per chunk.
 - [ ] Milestone 1 (analysis, no production change): find where the encoder spends its time and choose the candidate changes.
 - [ ] Milestone 2: apply the chosen changes one at a time, each kept only if the golden test passes and the benchmark improves.
 - [ ] Milestone 3: end-to-end measurement and LMDB module run.
@@ -25,10 +25,24 @@ After this change, encoding a chunk takes at most half as long, and the bytes it
   Evidence (`commit-sink-cost-spike.txt`, 919 main-thread samples, 51 µs per update): `ChunkOutput.write` 139 samples (15%), of which 105 in the method itself and 32 in its private `writeVarint`; in `ChunkRemover.put` the encoder takes 63 of 71 samples against 5 for `mdb_cursor_put`; in `ChunkUpdater.writeChunk` 76 of 83 against 4. Decoding (`ChunkInput.decodeColumn` and its callers) takes about 110 samples in the commit.
 
 
+- Observation: the golden test detects format changes that the existing round-trip test cannot. With the tie rule between packed and varint flipped (`packedTotal <= varintTotal` instead of `<`, a probe that was reverted at once), all three golden tests failed, for example `reused value differs, split 0, tuples [[7, 7], [8, 8]] ==> array contents differ at index [3], expected: <0> but was: <-127>`, while `ChunkInputRoundTripTest` still passed, because the decoder reads both encodings.
+
+- Observation: on this 5-core desktop machine single JMH iterations spike by 2 to 4 times (for example `32, sparse, 0` fork 2: `2034 4376 7906 6778 3787` ns while forks 1 and 3 stayed near 1800 to 2300), and a one-fork run gave errors up to ±4141 ns. The spikes are isolated iterations, not whole forks, so they come from machine interference, not from different JIT outcomes. Use 3 forks of 5 iterations and compare medians.
+  Evidence (`chunk-encoder-benchmark.txt`), baseline medians of 15 iterations in ns per chunk:
+
+      22 tuples: dense 531 (split 0) / 445 (split 1), sparse 1295 / 1271, update 856 / 767
+      32 tuples: dense 716 / 636, sparse 2099 / 1691, update 1195 / 1082
+
+- Observation: encoding an update-like chunk of 22 tuples costs about 0.8 µs in the benchmark, less than half of the roughly 1.9 µs per chunk estimated from the profile (139 samples of 919 at 51 µs per update, assuming four chunk rewrites per update). Either an update rewrites more than four chunks (splits and merges of neighbouring chunks also encode), or the encoder runs slower inside the store (cold CPU caches, different data shapes, different compilation). Milestone 1 must settle this before choosing candidates, because the expected end-to-end gain depends on it.
+
 ## Decision Log
 
 - Decision: the encoder's output must stay byte-identical for every input, enforced by a test that compares it with a frozen copy of today's encoder.
   Rationale: the bytes are the on-disk format of every existing LMDB store and are read by `ChunkInput`, `ChunkRemover`, `ChunkUpdater`, `LmdbRecordIterator` and the replay journal. Keeping them identical makes the change a pure performance refactor: correctness reduces to one equality check that can be run on millions of random and edge-case chunks, and no format version or migration is needed. A smaller or different encoding would be a separate, much larger change.
+  Date/Author: 2026-12-14 / Claude.
+
+- Decision: benchmark acceptance uses medians of 3 forks with 5 measurement iterations each (`--forks 3`), and the benchmark covers 22 and 32 tuples for every distribution (a superset of the plan's first description, which had 32 only for `dense`).
+  Rationale: see the noise observation in `Surprises & Discoveries`; medians are robust against the isolated spikes, and covering both sizes for all shapes costs little.
   Date/Author: 2026-12-14 / Claude.
 
 - Decision: decide the concrete optimizations only after Milestone 1's analysis, and keep each one only if it improves the benchmark by at least 5% on its own.
@@ -98,7 +112,8 @@ Expected: `Tests run: <n>, Failures: 0, Errors: 0`. A failure of the golden test
 Benchmark:
 
     scripts/run-single-benchmark.sh --module core/sail/lmdb \
-        --class org.eclipse.rdf4j.sail.lmdb.benchmark.ChunkOutputBenchmark --method encode
+        --class org.eclipse.rdf4j.sail.lmdb.benchmark.ChunkOutputBenchmark --method encode \
+        --warmup-iterations 5 --measurement-iterations 5 --forks 3
     scripts/run-single-benchmark.sh --module core/sail/lmdb \
         --class org.eclipse.rdf4j.sail.lmdb.benchmark.ChunkOutputBenchmark --method encode \
         --param distribution=update --enable-jfr
@@ -148,7 +163,23 @@ Profile excerpt that motivates the plan (`commit-sink-cost-spike.txt`):
        76 lmdb/util/ChunkOutput.write
         4 org/lwjgl/util/lmdb/LMDB.mdb_cursor_put
 
-Baseline and final benchmark tables go here as milestones complete.
+Baseline (Milestone 0, medians of 15 iterations, ns per chunk):
+
+    chunkSize distribution split  median
+    22        dense        0      531
+    22        dense        1      445
+    22        sparse       0     1295
+    22        sparse       1     1271
+    22        update       0      856
+    22        update       1      767
+    32        dense        0      716
+    32        dense        1      636
+    32        sparse       0     2099
+    32        sparse       1     1691
+    32        update       0     1195
+    32        update       1     1082
+
+Final benchmark table goes here after Milestone 2.
 
 
 ## Interfaces and Dependencies
