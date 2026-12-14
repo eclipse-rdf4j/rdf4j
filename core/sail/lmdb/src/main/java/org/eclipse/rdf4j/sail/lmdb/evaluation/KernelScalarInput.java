@@ -79,9 +79,17 @@ final class KernelScalarInput implements LmdbNativeSlotReader {
 	}
 
 	long argumentOrUnknown(int slot) {
-		for (int arg : slots) {
-			if (arg == slot) {
-				return id(slot);
+		for (int i = 0; i < slots.length; i++) {
+			if (slots[i] == slot) {
+				if (wide != null) {
+					return wide[i];
+				}
+				return switch (i) {
+				case 0 -> first;
+				case 1 -> second;
+				case 2 -> third;
+				default -> throw new IllegalStateException("Undeclared scalar register " + slot);
+				};
 			}
 		}
 		return NativeLmdbQuerySource.UNKNOWN_ID;

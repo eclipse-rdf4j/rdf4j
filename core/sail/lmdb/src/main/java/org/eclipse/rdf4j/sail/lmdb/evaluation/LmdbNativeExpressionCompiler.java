@@ -540,7 +540,7 @@ public final class LmdbNativeExpressionCompiler {
 		if (arg == null) {
 			return null;
 		}
-		return truth(arg.requiredMask, row -> {
+		LmdbNativeTruthEvaluator fallback = row -> {
 			LmdbNativeValueCodec.DecodedValue decoded = arg.evaluator.eval(row);
 			if (decoded.error()) {
 				return ERROR;
@@ -553,7 +553,8 @@ public final class LmdbNativeExpressionCompiler {
 							&& decoded.baseDirection() != Literal.BaseDirection.NONE
 					: decoded.language().isPresent();
 			return result ? TRUE : FALSE;
-		});
+		};
+		return compileStoredLanguageTest(argExpr, arg.requiredMask, requireDirection ? null : TRUE, false, fallback);
 	}
 
 	/**
@@ -740,22 +741,29 @@ public final class LmdbNativeExpressionCompiler {
 		});
 	}
 
-	/** {@code whenPresent} is the known truth for nonempty tags when tag spelling cannot affect the test. */
 	private LmdbNativeCompiledTruth compileLanguageTest(Lang language, LmdbNativeTruth whenPresent,
 			Predicate<String> test) {
 		LmdbNativeCompiledString decoded = compileString(language);
 		if (decoded == null) {
 			return null;
 		}
-		StoredMetadata metadata = whenPresent == null ? null : storedMetadata(language.getArg());
+		return compileStoredLanguageTest(language.getArg(), decoded.requiredMask, whenPresent, true,
+				row -> testLanguage(decoded.evaluator.eval(row), test));
+	}
+
+	/** {@code whenPresent} is null when language presence alone cannot decide the test. */
+	private LmdbNativeCompiledTruth compileStoredLanguageTest(ValueExpr input, long requiredMask,
+			LmdbNativeTruth whenPresent, boolean requireLiteral, LmdbNativeTruthEvaluator fallback) {
+		StoredMetadata metadata = whenPresent == null ? null : storedMetadata(input);
 		if (metadata == null) {
-			return truth(decoded.requiredMask, row -> testLanguage(decoded.evaluator.eval(row), test));
+			return truth(requiredMask, fallback);
 		}
 		LmdbNativeTruth whenAbsent = whenPresent == TRUE ? FALSE : TRUE;
-		return truth(decoded.requiredMask, row -> {
+		return truth(requiredMask, row -> {
 			int tag = metadata.tag(row);
 			if (tag == NOT_LITERAL) {
-				return ERROR;
+				// For hasLANG, decoding preserves errors from unbound inputs and disabled triple terms.
+				return requireLiteral ? ERROR : fallback.eval(row);
 			}
 			if (tag == LANGUAGE_TAG || tag == DIRECTIONAL_LANGUAGE_TAG) {
 				// A dictionary can retain a reserved datatype even when the language field is empty.
@@ -763,14 +771,11 @@ public final class LmdbNativeExpressionCompiler {
 				case TRUE -> whenPresent;
 				case FALSE -> whenAbsent;
 				case ERROR -> ERROR;
-				case DECLINE -> testLanguage(decoded.evaluator.eval(row), test);
+				case DECLINE -> fallback.eval(row);
 				};
 			}
-			if (tag != 0) {
-				return whenAbsent;
-			}
-			// Legacy references, custom datatypes and temporary terms still use the exact LANG spelling policy.
-			return testLanguage(decoded.evaluator.eval(row), test);
+			// Legacy references, custom datatypes and temporary terms still use the decoded evaluator.
+			return tag != 0 ? whenAbsent : fallback.eval(row);
 		});
 	}
 

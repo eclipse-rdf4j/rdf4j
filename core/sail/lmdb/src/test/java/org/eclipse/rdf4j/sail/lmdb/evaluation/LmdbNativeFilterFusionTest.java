@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.HasLang;
 import org.eclipse.rdf4j.query.algebra.IRIFunction;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LangMatches;
@@ -168,12 +169,14 @@ class LmdbNativeFilterFusionTest {
 			when(source.queryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
 			var codec = new LmdbNativeValueCodec(store, 0);
 			var worker = new NativeScalarPlan.WorkerContext(source, codec, null);
+			ValueExpr hasLang = new HasLang(Var.of("label"));
 			for (long id : ids) {
 				assertThat(codec.decode(id).language()).isEmpty();
 				assertThat(evaluate(new Compare(new Lang(Var.of("label")), text(""), CompareOp.EQ), worker, id))
 						.isEqualTo(LmdbNativeTruth.TRUE);
 				assertThat(evaluate(new LangMatches(new Lang(Var.of("label")), text("*")), worker, id))
 						.isEqualTo(LmdbNativeTruth.FALSE);
+				assertThat(evaluate(hasLang, worker, id)).isEqualTo(LmdbNativeTruth.FALSE);
 			}
 		} finally {
 			store.close();
@@ -230,12 +233,15 @@ class LmdbNativeFilterFusionTest {
 			ValueExpr noLanguage = new Compare(new Lang(Var.of("label")), text(""), CompareOp.EQ);
 			ValueExpr hasLanguage = new Compare(text(""), new Lang(Var.of("label")), CompareOp.NE);
 			ValueExpr anyLanguage = new LangMatches(new Lang(Var.of("label")), text("*"));
+			ValueExpr hasLang = new HasLang(Var.of("label"));
 			long before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
 			assertThat(evaluate(stringType, worker, plain)).isEqualTo(LmdbNativeTruth.TRUE);
 			assertThat(evaluate(integerType, worker, integer)).isEqualTo(LmdbNativeTruth.TRUE);
 			assertThat(evaluate(stringType, worker, left)).isEqualTo(LmdbNativeTruth.FALSE);
 			assertThat(evaluate(noLanguage, worker, plain)).isEqualTo(LmdbNativeTruth.TRUE);
 			assertThat(evaluate(anyLanguage, worker, integer)).isEqualTo(LmdbNativeTruth.FALSE);
+			assertThat(evaluate(hasLang, worker, plain)).isEqualTo(LmdbNativeTruth.FALSE);
+			assertThat(evaluate(hasLang, worker, integer)).isEqualTo(LmdbNativeTruth.FALSE);
 			for (long tagged : new long[] { english, british, left, right }) {
 				IRI datatype = tagged == left || tagged == right ? RDF.DIRLANGSTRING : RDF.LANGSTRING;
 				assertThat(evaluate(new Compare(new Datatype(Var.of("label")), new ValueConstant(datatype),
@@ -250,15 +256,34 @@ class LmdbNativeFilterFusionTest {
 			for (long tagged : new long[] { english, british, left, right }) {
 				assertThat(evaluate(hasLanguage, worker, tagged)).isEqualTo(LmdbNativeTruth.TRUE);
 				assertThat(evaluate(anyLanguage, worker, tagged)).isEqualTo(LmdbNativeTruth.TRUE);
+				assertThat(evaluate(hasLang, worker, tagged)).isEqualTo(LmdbNativeTruth.TRUE);
 			}
 			assertThat(LmdbNativeValueCodec.ZERO_COPY_READS.get() - before)
 					.as("one header lookup per ambiguous language check")
-					.isEqualTo(8);
+					.isEqualTo(12);
 			verify(codec, never()).decode(anyLong(), anyInt());
 			before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
 			assertThat(evaluate(stringType, worker, unknown)).isEqualTo(LmdbNativeTruth.FALSE);
 			assertThat(LmdbNativeValueCodec.ZERO_COPY_READS.get()).as("custom datatype must decode")
 					.isGreaterThan(before);
+
+			for (long tagless : new long[] { iri, unknown }) {
+				assertThat(evaluate(hasLang, worker, tagless)).isEqualTo(LmdbNativeTruth.FALSE);
+			}
+			ValueExpr missingLanguage = new Not(hasLang.clone());
+			assertThat(evaluate(missingLanguage, worker, iri)).isEqualTo(LmdbNativeTruth.TRUE);
+			for (long unbound : new long[] { NativeLmdbQuerySource.UNKNOWN_ID, 0L }) {
+				assertThat(evaluate(missingLanguage, worker, unbound)).isEqualTo(LmdbNativeTruth.ERROR);
+			}
+			assertThat(evaluate(new HasLang(new Str(Var.of("label"))), worker, english))
+					.isEqualTo(LmdbNativeTruth.FALSE);
+
+			var cachedCodec = new LmdbNativeValueCodec(store, 5);
+			var cachedWorker = new NativeScalarPlan.WorkerContext(source, cachedCodec, null);
+			assertThat(cachedCodec.decode(english).language()).contains("en");
+			before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
+			assertThat(evaluate(hasLang, cachedWorker, english)).isEqualTo(LmdbNativeTruth.TRUE);
+			assertThat(LmdbNativeValueCodec.ZERO_COPY_READS.get() - before).as("reuse the cached decode").isZero();
 
 			ValueExpr englishEquality = new Compare(new Lang(Var.of("label")), text("en"), CompareOp.EQ);
 			ValueExpr englishRange = new LangMatches(new Lang(Var.of("label")), text("en"));
@@ -283,6 +308,7 @@ class LmdbNativeFilterFusionTest {
 				}
 			};
 			assertThat(truth(anyLanguage, worker).evaluator.eval(row)).isEqualTo(LmdbNativeTruth.TRUE);
+			assertThat(truth(hasLang, worker).evaluator.eval(row)).isEqualTo(LmdbNativeTruth.TRUE);
 			assertThat(truth(englishEquality, worker).evaluator.eval(row)).isEqualTo(LmdbNativeTruth.FALSE);
 			assertThat(
 					truth(new Compare(new Lang(Var.of("label")), text("EN"), CompareOp.EQ), worker).evaluator.eval(row))

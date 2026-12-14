@@ -16,6 +16,7 @@ import java.math.RoundingMode;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.DecodedValue;
 
 /** Casts over validated binary inputs and canonical computed results. A null result requests the registered cast. */
@@ -63,7 +64,8 @@ final class LmdbNativeNumericCast {
 			}
 			// IntegerCastFunction preserves a compatible spelling, including leading zeroes and an optional plus.
 			String lexical = XMLDatatypeUtil.collapseWhiteSpace(input.originalLabel());
-			return DecodedValue.decimal(XMLDatatypeUtil.isValidValue(lexical, target) ? lexical : null, exact, target);
+			return DecodedValue.decimal(QueryOperands.isValidNumericLexical(lexical, target) ? lexical : null, exact,
+					target);
 		}
 		return switch (target) {
 		case BOOLEAN -> DecodedValue.bool(binary != null ? binary != 0 && !binary.isNaN() : exact.signum() != 0);

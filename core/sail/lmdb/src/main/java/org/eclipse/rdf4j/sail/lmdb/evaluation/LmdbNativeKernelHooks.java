@@ -800,7 +800,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				rightDecoded = codec.decode(right, rightPositionMask);
 			}
 			if (!requireExtremaDomain
-					|| supportsUnorderedExtrema(leftDecoded) && supportsUnorderedExtrema(rightDecoded)) {
+					|| NativeReducerCapabilities.supportsUnorderedExtrema(leftDecoded)
+							&& NativeReducerCapabilities.supportsUnorderedExtrema(rightDecoded)) {
 				Integer decoded = LmdbNativeExpressionCompiler.compareDecoded(leftDecoded, rightDecoded);
 				if (decoded != null) {
 					return decoded;
@@ -853,12 +854,6 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		CoreDatatype datatype = value.coreDatatype();
 		return (!ValueIds.isCoreLiteralReference(id) || datatype == ValueIds.coreDatatypeOfCoreLiteral(id))
 				&& (datatype != CoreDatatype.RDF.DIRLANGSTRING || value.baseDirection() != Literal.BaseDirection.NONE);
-	}
-
-	private static boolean supportsUnorderedExtrema(LmdbNativeValueCodec.DecodedValue value) {
-		return value.resource()
-				|| value.literal()
-						&& NativeReducerCapabilities.supportsUnorderedExtrema(value.coreDatatype(), value.label());
 	}
 
 	@Override

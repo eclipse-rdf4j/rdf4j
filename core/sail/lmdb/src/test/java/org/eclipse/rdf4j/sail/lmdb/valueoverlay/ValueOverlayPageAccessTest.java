@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.sun.management.ThreadMXBean;
 
@@ -110,6 +111,33 @@ class ValueOverlayPageAccessTest {
 			assertThrows(IndexOutOfBoundsException.class, () -> record.lexicalByteAt(0));
 			assertThrows(IndexOutOfBoundsException.class, () -> record.lexicalStartsWith(new byte[] { 'a' }));
 		}));
+	}
+
+	@Test
+	void tokenCopiesPreserveForwardAndBackwardReads() {
+		PhysicalRecord[] records = records(PageCodec.Mode.TOKEN);
+		byte[] expected = records[0].bytes();
+		try (NativeSlabAllocator allocator = new NativeSlabAllocator(1 << 20)) {
+			long handle = allocator.copy(page(PageCodec.Mode.TOKEN, records));
+			RecordByteAccess source = PageCodec.openRecord(allocator, handle, 0);
+			byte[] actual = new byte[expected.length];
+			int chunkSize = 32;
+			for (int from = 0; from < actual.length; from += chunkSize) {
+				source.copy(from, actual, from, Math.min(chunkSize, actual.length - from));
+			}
+			assertArrayEquals(expected, actual);
+			assertEquals(-1, source.byteAtOrEnd(actual.length));
+
+			int suffixStart = actual.length / 2;
+			for (RecordByteAccess reader : new RecordByteAccess[] { source,
+					PageCodec.openRecord(allocator, handle, 0) }) {
+				byte[] suffix = new byte[actual.length - suffixStart];
+				reader.copy(suffixStart, suffix, 0, suffix.length);
+				assertArrayEquals(Arrays.copyOfRange(expected, suffixStart, actual.length), suffix);
+				assertEquals(expected[0] & 255, reader.byteAt(0));
+				assertEquals(expected[actual.length - 1] & 255, reader.byteAt(actual.length - 1));
+			}
+		}
 	}
 
 	@Test
@@ -201,12 +229,25 @@ class ValueOverlayPageAccessTest {
 		badCommand[payload] = (byte) 255;
 		assertCorrupt(badCommand, true);
 		// One-record TOKEN page whose sole encoded byte claims a 128-byte literal run.
-		byte[] truncatedRun = new byte[65];
-		ByteBuffer h = ByteBuffer.wrap(truncatedRun).order(ByteOrder.LITTLE_ENDIAN);
-		h.putInt(0, PageCodec.MAGIC).putShort(4, (short) 1).put(6, (byte) 1).put(7, (byte) 2);
-		h.putShort(10, (short) 5).putInt(12, 1).putInt(16, 48).putInt(20, 64).putInt(24, 1).putInt(28, 65);
-		h.put(36, (byte) 1).put(48, (byte) 1).put(64, (byte) 191);
-		assertCorrupt(truncatedRun, true);
+		assertCorrupt(tokenPage(new byte[] { (byte) 191 }), true);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 191, 255 })
+	void rejectsCorruptTokenAfterFailedRead(int command) {
+		byte[] page = tokenPage(new byte[] { 64, 'a', (byte) command, 64, 'b' });
+		if (command == 0) {
+			// The only dictionary token claims an endpoint beyond the dictionary.
+			ByteBuffer.wrap(page).order(ByteOrder.LITTLE_ENDIAN).putShort(39, (short) 65535);
+		}
+		try (NativeSlabAllocator allocator = new NativeSlabAllocator(1 << 20)) {
+			RecordByteAccess source = PageCodec.openRecord(allocator, allocator.copy(page), 0);
+			assertEquals('a', source.byteAt(0));
+			IllegalStateException first = assertThrows(IllegalStateException.class, () -> source.byteAt(1));
+			IllegalStateException copy = assertThrows(IllegalStateException.class,
+					() -> source.copy(1, new byte[1], 0, 1));
+			assertEquals(first.getMessage(), copy.getMessage());
+		}
 	}
 
 	@Test
@@ -254,6 +295,21 @@ class ValueOverlayPageAccessTest {
 				assertThrows(IndexOutOfBoundsException.class, () -> source.byteAt(expected.length));
 			}
 		}
+	}
+
+	private static byte[] tokenPage(byte[] encodedRecord) {
+		byte[] page = new byte[64 + encodedRecord.length];
+		ByteBuffer header = ByteBuffer.wrap(page).order(ByteOrder.LITTLE_ENDIAN);
+		int bits = Integer.SIZE - Integer.numberOfLeadingZeros(encodedRecord.length);
+		header.putInt(0, PageCodec.MAGIC).putShort(4, (short) 1).put(6, (byte) bits).put(7, (byte) 2);
+		header.putShort(10, (short) 5)
+				.putInt(12, 1)
+				.putInt(16, 48)
+				.putInt(20, 64)
+				.putInt(24, encodedRecord.length)
+				.putInt(28, page.length);
+		header.put(36, (byte) 1).putLong(48, encodedRecord.length).put(64, encodedRecord);
+		return page;
 	}
 
 	private static void assertCorrupt(byte[] page, boolean readLength) {

@@ -21,8 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -44,6 +46,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
@@ -247,6 +250,59 @@ class LmdbNativeKernelHooksMemoryTest {
 					hooks.numericResult(0, 0));
 			assertTrue(manager.usedBytes() > initial);
 			assertEquals(vf.createLiteral("1.00", CoreDatatype.XSD.DECIMAL), hooks.numericResult(1, 0));
+		} finally {
+			close(hooks, row, source);
+		}
+		assertEquals(0, manager.usedBytes());
+	}
+
+	@Test
+	void compactScaleAlignmentChecksTheLongBoundary() {
+		assertEquals(0L, AggState.raiseScale(0L, 0, 19));
+		assertEquals(Long.MIN_VALUE, AggState.raiseScale(Long.MIN_VALUE, 4, 2));
+		assertEquals(9_000_000_000_000_000_000L, AggState.raiseScale(9L, AggState.INTEGER_SCALE, 18));
+		assertEquals(-9_000_000_000_000_000_000L, AggState.raiseScale(-9L, 1, 19));
+		assertThrows(ArithmeticException.class, () -> AggState.raiseScale(10L, 0, 18));
+		assertThrows(ArithmeticException.class, () -> AggState.raiseScale(-1L, 0, 19));
+	}
+
+	@Test
+	void packedCalendarExtremaPreserveTimelineAndTermOrdering() {
+		var vf = SimpleValueFactory.getInstance();
+		var earlier = vf.createLiteral("2024-02-29T10:30:00Z", CoreDatatype.XSD.DATETIME);
+		var later = vf.createLiteral("2024-02-29T12:30:00Z", CoreDatatype.XSD.DATETIME);
+		var sameInstant = vf.createLiteral("2024-02-29T12:30:00.0Z", CoreDatatype.XSD.DATETIME);
+		long earlierId = Values.packLiteral(earlier, true, true);
+		long laterId = Values.packLiteral(later, true, true);
+		long sameInstantId = Values.packLiteral(sameInstant, true, true);
+		for (long id : new long[] { earlierId, laterId, sameInstantId }) {
+			assertEquals(ValueIds.T_DATETIME, ValueIds.getIdType(id));
+		}
+		var store = mock(ValueStore.class);
+		when(store.inlinesLiterals()).thenReturn(true);
+		when(store.getFormat()).thenReturn(LmdbStoreFormat.forNewStore(new LmdbStoreConfig()));
+		var codec = spy(new LmdbNativeValueCodec(store));
+		var packedEarlier = spy(codec.decode(earlierId));
+		var packedLater = spy(codec.decode(laterId));
+		doReturn(packedEarlier).when(codec).decode(earlierId, ValuePosition.NONE);
+		doReturn(packedLater).when(codec).decode(laterId, ValuePosition.NONE);
+		var delegate = mock(NativeLmdbQuerySource.class);
+		when(delegate.idSpace()).thenReturn(store);
+		when(delegate.nativeValueCodec()).thenReturn(codec);
+		when(delegate.lazyValue(laterId, ValuePosition.NONE)).thenReturn(later);
+		when(delegate.lazyValue(sameInstantId, ValuePosition.NONE)).thenReturn(sameInstant);
+		var manager = installManager();
+		var source = new SyntheticValueSource(delegate, PlanValueCatalog.EMPTY).forEvaluation();
+		var row = row(source);
+		var hooks = hooks(row, AggregateSpec.slot("min", 0, false, AggKind.MIN));
+		try {
+			assertTrue(hooks.replacesWinner(earlierId, laterId, true));
+			assertTrue(hooks.replacesWinner(laterId, earlierId, false));
+			verify(delegate, never()).lazyValue(anyLong(), anyInt());
+
+			assertThrows(EncounterOrderFallback.class, () -> hooks.replacesWinner(laterId, sameInstantId, true));
+			verify(packedEarlier, never()).label();
+			verify(packedLater, never()).label();
 		} finally {
 			close(hooks, row, source);
 		}

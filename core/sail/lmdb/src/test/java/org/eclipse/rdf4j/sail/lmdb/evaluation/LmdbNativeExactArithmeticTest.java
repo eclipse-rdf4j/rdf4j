@@ -301,6 +301,10 @@ class LmdbNativeExactArithmeticTest {
 	void castsReuseValidatedLexicalOperands() {
 		for (var pair : List.of(
 				List.of(VF.createLiteral("  +0007 ", XSD.INTEGER), VF.createLiteral("+0007", XSD.LONG)),
+				List.of(VF.createLiteral("-000128", XSD.INTEGER), VF.createLiteral("-000128", XSD.BYTE)),
+				List.of(VF.createLiteral("-0000", XSD.INTEGER), VF.createLiteral("-0000", XSD.UNSIGNED_BYTE)),
+				List.of(VF.createLiteral("+018446744073709551615", XSD.INTEGER),
+						VF.createLiteral("+018446744073709551615", XSD.UNSIGNED_LONG)),
 				List.of(VF.createLiteral("  +0007 ", XSD.INTEGER), VF.createLiteral("  +0007 ", XSD.INTEGER)),
 				List.of(VF.createLiteral("0007", XSD.INTEGER), VF.createLiteral("7", XSD.DECIMAL)),
 				List.of(VF.createLiteral("0.1000000000000000001", XSD.DECIMAL), VF.createLiteral(0.1d)),

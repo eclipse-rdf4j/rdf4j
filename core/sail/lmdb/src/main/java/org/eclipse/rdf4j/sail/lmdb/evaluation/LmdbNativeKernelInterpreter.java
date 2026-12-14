@@ -1642,12 +1642,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					context.scanner, terms.scan, cancel), terms.col);
 		}
 		if (node instanceof PathExpand path) {
+			long[] contextScratch = new long[path.contexts.length];
 			return expansionStage(node, () -> {
-				long[] contexts = new long[path.contexts.length];
-				for (int i = 0; i < contexts.length; i++)
-					contexts[i] = read(path.contexts[i]);
+				readPathContexts(path, contextScratch);
 				return new KernelExpansionCursors.Path(
-						context.adjacencies[path.adjacency], read(path.source), path.minHops, contexts, cancel);
+						context.adjacencies[path.adjacency], read(path.source), path.minHops, contextScratch, cancel);
 			}, path.dstCol);
 		}
 		if (node instanceof Intersect intersect) {
@@ -5364,21 +5363,25 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		};
 	}
 
+	private void readPathContexts(PathExpand path, long[] contexts) {
+		for (int i = 0; i < contexts.length; i++) {
+			contexts[i] = read(path.contexts[i]);
+		}
+	}
+
 	private Op buildPathExpand(PathExpand path, Op next, boolean weighted) {
 		KernelPathCountMemo countMemo = weighted ? new KernelPathCountMemo(aggregateMemory, path.contexts.length)
 				: null;
-		long[] contextScratch = weighted ? new long[path.contexts.length] : null;
+		long[] contextScratch = new long[path.contexts.length];
 		return () -> {
-			long[] contexts = contextScratch != null ? contextScratch : new long[path.contexts.length];
-			for (int i = 0; i < contexts.length; i++)
-				contexts[i] = read(path.contexts[i]);
+			readPathContexts(path, contextScratch);
 			long start = read(path.source);
 			var view = context.adjacencies[path.adjacency];
 			if (countMemo != null) {
-				return runWeighted(countMemo.completeCount(view, start, path.minHops, contexts, cancel), next);
+				return runWeighted(countMemo.completeCount(view, start, path.minHops, contextScratch, cancel), next);
 			}
 			try (var cursor = new KernelExpansionCursors.Path(
-					view, start, path.minHops, contexts, cancel)) {
+					view, start, path.minHops, contextScratch, cancel)) {
 				while (cursor.next()) {
 					v[path.dstCol] = cursor.value();
 					if (next.run())

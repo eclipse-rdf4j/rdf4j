@@ -777,6 +777,11 @@ final class AggContext {
 @Experimental
 final class AggState {
 	static final int INTEGER_SCALE = -1;
+	private static final long[] POWERS_OF_TEN = {
+			1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L, 100_000_000L, 1_000_000_000L,
+			10_000_000_000L, 100_000_000_000L, 1_000_000_000_000L, 10_000_000_000_000L, 100_000_000_000_000L,
+			1_000_000_000_000_000L, 10_000_000_000_000_000L, 100_000_000_000_000_000L, 1_000_000_000_000_000_000L
+	};
 	private static final LongHashSet[] NO_DISTINCT_SETS = new LongHashSet[0];
 	private static final boolean[] NO_CHANNEL_FLAGS = new boolean[0];
 	private static final long[] NO_CHANNEL_IDS = new long[0];
@@ -1637,10 +1642,15 @@ final class AggState {
 	}
 
 	static long raiseScale(long coefficient, int from, int to) {
-		for (int scale = Math.max(0, from); scale < to; scale++) {
-			coefficient = Math.multiplyExact(coefficient, 10L);
+		int sourceScale = Math.max(0, from);
+		if (coefficient == 0L || to <= sourceScale) {
+			return coefficient;
 		}
-		return coefficient;
+		int increase = to - sourceScale;
+		if (increase >= POWERS_OF_TEN.length) {
+			throw new ArithmeticException("long overflow");
+		}
+		return Math.multiplyExact(coefficient, POWERS_OF_TEN[increase]);
 	}
 
 	static Literal compactSum(long coefficient, int scale) {

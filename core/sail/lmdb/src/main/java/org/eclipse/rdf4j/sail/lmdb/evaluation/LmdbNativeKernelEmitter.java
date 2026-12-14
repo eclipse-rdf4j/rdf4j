@@ -588,8 +588,11 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private final LmdbNativeWeightedPipeline weightedPipeline;
-		private final List<PathExpand> countedPathSites = new ArrayList<>();
+		private final List<PathSite> pathSites = new ArrayList<>();
 		private int countedLeftGroupSites;
+
+		private record PathSite(int contextCount, boolean weighted) {
+		}
 
 		private boolean telemetryEnabled() {
 			return kernel.telemetryMode == Kernel.TelemetryMode.FULL;
@@ -692,15 +695,18 @@ final class LmdbNativeKernelEmitter {
 						.append(i)
 						.append(";\n");
 			}
-			for (int i = 0; i < countedPathSites.size(); i++) {
-				source.append(
-						"    private org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo pathCount")
-						.append(i)
-						.append(";\n")
-						.append("    private final long[] pathContexts")
+			for (int i = 0; i < pathSites.size(); i++) {
+				PathSite site = pathSites.get(i);
+				if (site.weighted()) {
+					source.append(
+							"    private org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo pathCount")
+							.append(i)
+							.append(";\n");
+				}
+				source.append("    private final long[] pathContexts")
 						.append(i)
 						.append(" = new long[")
-						.append(countedPathSites.get(i).contexts.length)
+						.append(site.contextCount())
 						.append("];\n");
 			}
 			emitBind(source);
@@ -1670,12 +1676,15 @@ final class LmdbNativeKernelEmitter {
 					"        aggregateMemory = KernelRuntime.AggregateMemory.forLedger(context.groupMemoryLedger());\n")
 					.append("        aggregateArrayBytes = 0L;\n")
 					.append("        ran = false;\n");
-			for (int i = 0; i < countedPathSites.size(); i++) {
-				source.append("        pathCount")
-						.append(i)
-						.append(" = new org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo(aggregateMemory, ")
-						.append(countedPathSites.get(i).contexts.length)
-						.append(");\n");
+			for (int i = 0; i < pathSites.size(); i++) {
+				PathSite site = pathSites.get(i);
+				if (site.weighted()) {
+					source.append("        pathCount")
+							.append(i)
+							.append(" = new org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo(aggregateMemory, ")
+							.append(site.contextCount())
+							.append(");\n");
+				}
 			}
 			if (leftGroupReplayPlans.stream().anyMatch(plan -> plan != null)) {
 				source.append(
@@ -2074,8 +2083,10 @@ final class LmdbNativeKernelEmitter {
 		private void emitClose(StringBuilder source) {
 			source.append("    public void close() {\n")
 					.append("        if (closed) return;\n        closed = true;\n");
-			for (int i = 0; i < countedPathSites.size(); i++) {
-				source.append("        pathCount").append(i).append(" = null;\n");
+			for (int i = 0; i < pathSites.size(); i++) {
+				if (pathSites.get(i).weighted()) {
+					source.append("        pathCount").append(i).append(" = null;\n");
+				}
 			}
 			source.append("        Throwable closeFailure = null;\n        try {\n");
 			for (int i = 0; i < sipFilterSites.size(); i++) {
@@ -6570,6 +6581,7 @@ final class LmdbNativeKernelEmitter {
 		 */
 		private boolean emitExpansionCursor(StringBuilder body, Node node, String nextTemplate, int stateIndex) {
 			String type, arguments;
+			String beforeOpen = "";
 			int column;
 			if (node instanceof EnumerateTerms terms) {
 				type = "Terms";
@@ -6582,13 +6594,11 @@ final class LmdbNativeKernelEmitter {
 			} else if (node instanceof PathExpand path) {
 				type = "Path";
 				column = path.dstCol;
-				StringBuilder contexts = new StringBuilder("new long[]{");
-				for (int i = 0; i < path.contexts.length; i++) {
-					contexts.append(i == 0 ? "" : ", ").append(path.contexts[i].token());
-				}
-				contexts.append('}');
-				arguments = "a" + path.adjacency + ", " + path.source.token() + ", " + path.minHops + ", " + contexts
-						+ ", cancel";
+				StringBuilder contextAssignments = new StringBuilder();
+				int site = emitPathContexts(contextAssignments, "            ", path, false);
+				beforeOpen = contextAssignments.toString();
+				arguments = "a" + path.adjacency + ", " + path.source.token() + ", " + path.minHops + ", pathContexts"
+						+ site + ", cancel";
 			} else if (node instanceof Intersect intersection) {
 				type = "Intersection";
 				column = intersection.valueCol;
@@ -6608,6 +6618,7 @@ final class LmdbNativeKernelEmitter {
 			body.append("        if (")
 					.append(cursor)
 					.append(" == null) {\n")
+					.append(beforeOpen)
 					.append("            ")
 					.append(cursor)
 					.append(" = new org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors.")
@@ -10780,22 +10791,27 @@ final class LmdbNativeKernelEmitter {
 			emitWeightedCount(body, indent, count + " == 0L ? 1L : " + count, nextTemplate);
 		}
 
+		private int emitPathContexts(StringBuilder body, String indent, PathExpand path, boolean weighted) {
+			int site = pathSites.size();
+			pathSites.add(new PathSite(path.contexts.length, weighted));
+			for (int i = 0; i < path.contexts.length; i++) {
+				body.append(indent)
+						.append("pathContexts")
+						.append(site)
+						.append('[')
+						.append(i)
+						.append("] = ")
+						.append(path.contexts[i].token())
+						.append(";\n");
+			}
+			return site;
+		}
+
 		private void emitPathExpand(StringBuilder body, PathExpand path, String nextTemplate, String indent,
 				boolean weighted) {
-			String pathContexts;
+			int site = emitPathContexts(body, indent, path, weighted);
+			String pathContexts = "pathContexts" + site;
 			if (weighted) {
-				int site = countedPathSites.size();
-				countedPathSites.add(path);
-				pathContexts = "pathContexts" + site;
-				for (int i = 0; i < path.contexts.length; i++) {
-					body.append(indent)
-							.append(pathContexts)
-							.append('[')
-							.append(i)
-							.append("] = ")
-							.append(path.contexts[i].token())
-							.append(";\n");
-				}
 				body.append(indent)
 						.append("long endpoints = pathCount")
 						.append(site)
@@ -10810,12 +10826,6 @@ final class LmdbNativeKernelEmitter {
 						.append(", cancel);\n");
 				emitWeightedContinuation(body, indent, "endpoints", nextTemplate);
 				return;
-			} else {
-				StringBuilder contexts = new StringBuilder("new long[]{");
-				for (int i = 0; i < path.contexts.length; i++) {
-					contexts.append(i == 0 ? "" : ", ").append(path.contexts[i].token());
-				}
-				pathContexts = contexts.append('}').toString();
 			}
 			body.append(indent)
 					.append("{\n")
