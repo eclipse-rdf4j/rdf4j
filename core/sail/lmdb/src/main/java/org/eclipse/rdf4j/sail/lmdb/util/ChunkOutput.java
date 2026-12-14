@@ -194,7 +194,9 @@ public final class ChunkOutput {
 				long value = valueTuples[base + tupleIndex];
 				long delta = value - prevValue;
 				long sign = delta >>> 63;
-				long absDelta = delta < 0 ? -delta : delta;
+				// branch-free absolute value: signs of one column are often random, where a branch mispredicts
+				long signMask = delta >> 63;
+				long absDelta = (delta ^ signMask) - signMask;
 				deltaScratch[base + tupleIndex] = absDelta;
 				// the shift distance of a long shift is taken modulo 64
 				signWords[signBase + (tupleIndex >>> 6)] |= sign << tupleIndex;
