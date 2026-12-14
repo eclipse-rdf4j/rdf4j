@@ -308,6 +308,10 @@ final class NativeScalarCosts {
 			return join(join.left, join.right, row, mask, execution);
 		}
 		if (plan instanceof LeftJoinPlan join) {
+			if (join.lexicalSharedSlots != null && join.lexicalProblemSlots == null) {
+				return additionalForPlan(join.left, row, mask, execution)
+						.plus(additionalForPlan(join.right, row, mask, execution));
+			}
 			return join(join.left, join.right, row, mask, execution);
 		}
 		if (plan instanceof LateralPlan lateral) {
@@ -316,6 +320,12 @@ final class NativeScalarCosts {
 							lateral.left, row, mask));
 		}
 		if (plan instanceof MinusPlan minus) {
+			if (minus.sharedMask == 0L) {
+				return additionalForPlan(minus.left, row, mask, execution)
+						.plus(LmdbNativeCostVectors.firstOpen(additionalForPlan(minus.right, row, mask, execution),
+								LmdbNativeCostVectors.rows(minus.left, row, mask),
+								LmdbNativeCostVectors.rowBounds(minus.left, row, mask)));
+			}
 			return join(minus.left, minus.right, row, mask, execution);
 		}
 		if (plan instanceof MultiJoinPlan multi) {

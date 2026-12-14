@@ -419,6 +419,16 @@ final class LmdbNativeCostVectors {
 		return result.build();
 	}
 
+	/** Work opened lazily after the first input row; a sampled zero is not a proof that it stays unopened. */
+	static LmdbNativeCostVector firstOpen(LmdbNativeCostVector vector, double expected,
+			LmdbNativeWork.RowBounds inputBounds) {
+		LmdbNativeWork.RowBounds opens = new LmdbNativeWork.RowBounds(Math.min(1D, inputBounds.low()),
+				Math.min(1D, inputBounds.high()));
+		double nominal = opens.high() == 0D ? 0D
+				: Double.isFinite(expected) ? Math.min(1D, Math.max(0D, expected)) : 1D;
+		return repeated(vector, nominal, opens);
+	}
+
 	/** Access features of one statement pattern under a bound mask. */
 	static LmdbNativeCostVector pattern(PatternPlan pattern, RowState row, long boundMask) {
 		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row == null ? null : row.source);
@@ -492,12 +502,27 @@ final class LmdbNativeCostVectors {
 			return probe(join.left, join.right, row, boundMask, rowFeature);
 		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
+			if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
+				LmdbNativeCostVector left = plan(leftJoin.left, row, boundMask, rowFeature);
+				LmdbNativeCostVector right = plan(leftJoin.right, row, boundMask, rowFeature);
+				double leftRows = rows(leftJoin.left, row, boundMask);
+				LmdbNativeCostVector replay = repeated(perInputRow(Feature.DECODED_ROW, 1D, leftJoin.right, row,
+						boundMask), Double.isFinite(leftRows) ? leftRows : 0D,
+						rowBounds(leftJoin.left, row, boundMask));
+				return left.plus(expectationOnly(right.plus(replay)));
+			}
 			return unprovenProbe(leftJoin.left, leftJoin.right, row, boundMask, rowFeature);
 		}
 		if (plan instanceof LateralPlan lateral) {
 			return probe(lateral.left, lateral.right, row, boundMask, lateral.rightBoundMask(boundMask), rowFeature);
 		}
 		if (plan instanceof MinusPlan minus) {
+			if (minus.sharedMask == 0L) {
+				LmdbNativeCostVector left = plan(minus.left, row, boundMask, rowFeature);
+				LmdbNativeCostVector right = plan(minus.right, row, boundMask, rowFeature);
+				return left.plus(expectationOnly(firstOpen(right, rows(minus.left, row, boundMask),
+						rowBounds(minus.left, row, boundMask))));
+			}
 			return unprovenProbe(minus.left, minus.right, row, boundMask, rowFeature);
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {

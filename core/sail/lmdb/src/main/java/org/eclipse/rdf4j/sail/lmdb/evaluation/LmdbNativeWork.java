@@ -274,6 +274,11 @@ record LmdbNativeWork(double low, double high) {
 			return expectedJoinEstimate(join.left, join.right, row, boundMask, false);
 		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
+			if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
+				ExpectedEstimate left = expectedEstimate(leftJoin.left, row, boundMask);
+				ExpectedEstimate right = expectedEstimate(leftJoin.right, row, boundMask);
+				return new ExpectedEstimate(rowsOut(leftJoin, row, boundMask), addExpected(left.work(), right.work()));
+			}
 			return expectedJoinEstimate(leftJoin.left, leftJoin.right, row, boundMask, true);
 		}
 		if (plan instanceof LateralPlan lateral) {
@@ -536,12 +541,23 @@ record LmdbNativeWork(double low, double high) {
 			return planningProbeChain(join.left, join.right, row, boundMask);
 		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
+			if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
+				return planning(leftJoin.left, row, boundMask).plus(planning(leftJoin.right, row, boundMask));
+			}
 			return planningProbeChain(leftJoin.left, leftJoin.right, row, boundMask);
 		}
 		if (plan instanceof LateralPlan lateral) {
 			return planningProbeChain(lateral.left, lateral.right, row, boundMask, lateral.rightBoundMask(boundMask));
 		}
 		if (plan instanceof MinusPlan minus) {
+			if (minus.sharedMask == 0L) {
+				LmdbNativeWork left = planning(minus.left, row, boundMask);
+				double leftRows = planningRows(minus.left, row, boundMask);
+				if (Double.isNaN(leftRows)) {
+					return left.known() ? atLeast(left.low()) : UNKNOWN;
+				}
+				return left.plus(planning(minus.right, row, boundMask).times(Math.min(1D, leftRows)));
+			}
 			return planningProbeChain(minus.left, minus.right, row, boundMask);
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {

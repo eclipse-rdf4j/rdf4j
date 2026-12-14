@@ -251,7 +251,8 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof MergeOrderedJoinPlan merge) {
 			LmdbNativeCostQuote quote = LmdbNativeMergeJoin.orderedQuote(merge, row, mask);
 			return quote == null ? price(merge.orderedFallback, mask, assuredMask)
-					: quotedChild(quote.total()).plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, merge, row, mask));
+					: quotedChild(quote.total())
+							.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, merge, row, mask));
 		}
 		if (plan instanceof UnionPlan union) {
 			return price(union.left, mask, assuredMask).plus(price(union.right, mask, assuredMask));
@@ -953,8 +954,16 @@ final class LmdbNativePlanExecutionProfile {
 		if (Double.isNaN(leftRows)) {
 			return left.plus(sweep());
 		}
+		LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(minus.left, row, mask);
+		if (leftRows == 0D && leftBounds.high() == 0D) {
+			return left;
+		}
 		// MinusPlan.estimateWork: the right side has no common bound across its alternatives, so this is expected work.
-		return left.plus(LmdbNativeCostVectors.expectationOnly(minusProbes(minus, leftRows, mask, assuredMask)));
+		LmdbNativeCostVector probes = minusProbes(minus, leftRows == 0D ? 1D : leftRows, mask, assuredMask);
+		if (leftRows == 0D) {
+			probes = LmdbNativeCostVectors.repeated(probes, 0D, leftBounds);
+		}
+		return left.plus(LmdbNativeCostVectors.expectationOnly(probes));
 	}
 
 	private LmdbNativeCostVector minusProbes(MinusPlan minus, double leftRows, long mask, long assuredMask) {
@@ -965,8 +974,9 @@ final class LmdbNativePlanExecutionProfile {
 				? perRow(Feature.INTERPRETED_ROW, leftRows).plus(perRow(Feature.BATCH_ROW, leftRows))
 				: LmdbNativeCostVector.zero();
 		if (minus.sharedMask == 0L) {
-			// nothing to correlate on: the right side is drained once
-			return price(right, mask, assuredMask).plus(conversion);
+			// Nothing to correlate on: the first left row drains the right side once.
+			return LmdbNativeCostVectors.firstOpen(price(right, mask, assuredMask), leftRows,
+					LmdbNativeCostVectors.rowBounds(minus.left, row, mask)).plus(conversion);
 		}
 		if (mode == Mode.KERNEL) {
 			long availableMask = mask | minus.left.producedMask();
@@ -1025,11 +1035,33 @@ final class LmdbNativePlanExecutionProfile {
 	private LmdbNativeCostVector leftJoin(LeftJoinPlan leftJoin, long mask, long assuredMask) {
 		LmdbNativeCostVector left = price(leftJoin.left, mask, assuredMask);
 		double leftRows = rows(leftJoin.left, mask);
+		if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
+			// LexicalLeftJoinCursor drains the independent right relation before it opens the left operand.
+			// Its own materialization and a borrowed lexical replay both obey this eager contract.
+			LmdbNativeCostVector right = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL,
+					Execution.ALL, cursorPremium).price(leftJoin.right, mask, assuredMask);
+			double rightRows = rows(leftJoin.right, mask);
+			LmdbNativeCostVector replay = Double.isFinite(rightRows)
+					? LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, rightRows,
+							LmdbNativeCostVectors.rowBounds(leftJoin.right, row, mask))
+					: perRow(Feature.DECODED_ROW, rightRows);
+			return left.plus(LmdbNativeCostVectors.expectationOnly(right.plus(LmdbNativeCostVectors.repeated(replay,
+					Double.isFinite(leftRows) ? leftRows : 0D,
+					LmdbNativeCostVectors.rowBounds(leftJoin.left, row, mask)))));
+		}
 		if (Double.isNaN(leftRows)) {
 			return left.plus(sweep());
 		}
+		LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(leftJoin.left, row, mask);
+		if (leftRows == 0D && leftBounds.high() == 0D) {
+			return left;
+		}
 		// LeftJoinPlan.estimateWork: the cursor can retain and replay the right side, so this is expected work.
-		return left.plus(LmdbNativeCostVectors.expectationOnly(leftJoinProbes(leftJoin, leftRows, mask, assuredMask)));
+		LmdbNativeCostVector probes = leftJoinProbes(leftJoin, leftRows == 0D ? 1D : leftRows, mask, assuredMask);
+		if (leftRows == 0D) {
+			probes = LmdbNativeCostVectors.repeated(probes, 0D, leftBounds);
+		}
+		return left.plus(LmdbNativeCostVectors.expectationOnly(probes));
 	}
 
 	private LmdbNativeCostVector leftJoinProbes(LeftJoinPlan leftJoin, double leftRows, long mask, long assuredMask) {
