@@ -29,6 +29,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
@@ -286,6 +287,45 @@ class LmdbNativeWildcardPredicateKernelTest {
 		assertEquals(0, interpreted.pageContextReads[0] + interpreted.pageLegacyContextReads[0],
 				"interpreted rejected page decoded a context payload");
 		assertTrue(interpreted.pageHeaderReads > 0, "interpreted path did not inspect page headers");
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+	void predicateOnlyFallbackStopsAfterTheFirstDecisiveRun(boolean compiled, boolean accept) throws Exception {
+		var producer = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY,
+				0, 1, 2, -1, null, false);
+		int kind = accept ? ValueIds.TERM_KIND_IRI : ValueIds.TERM_KIND_LITERAL;
+		var filter = new FilterValue(0, new Operand[] { Operand.col(1) }, true,
+				KernelTermKindProof.forKind(0, 1 << kind));
+		Kernel ir = new Kernel(3, List.of(producer, filter), emit(1));
+		assertNotNull(ir.producerSchedules.forNode(producer));
+		var source = new FixtureWildcard(
+				new Plane(ValueIds.createId(ValueIds.T_URI, 10), new long[] { 1, 4, 5 },
+						new long[][] { { 2 }, { 3 }, { 6 } }, new long[][] { { 0 }, { 0 }, { 0 } }),
+				new Plane(ValueIds.createId(ValueIds.T_URI, 20), new long[] { 7 },
+						new long[][] { { 8 } }, new long[][] { { 0 } }));
+		var context = new KernelContext(new NativeLmdbQuerySource.NativeAdjacency[0], new long[0], new long[0],
+				new long[0][], ID_HOOKS, null, new KernelPlan[0], 16, null, null, new FixtureWildcard[] { source });
+		var manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery(); var blocker = ledger.reserve(manager.maxBytes() - 1L, null)) {
+			assertNotNull(blocker, "force the projection's ordinary cursor fallback");
+			var kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forRows(ir);
+			assertNotNull(kernel);
+			try {
+				kernel.bind(context.withMemoryLedger(ledger));
+				long[] output = new long[3];
+				assertEquals(accept ? 2 : 0, kernel.fill(output, 3));
+				if (accept) {
+					assertEquals(source.predicateAt(0), output[0]);
+					assertEquals(source.predicateAt(1), output[1]);
+				}
+				assertEquals(0, kernel.fill(output, 3));
+			} finally {
+				kernel.close();
+			}
+		}
+		assertEquals(2, source.keyAdvances, "one key cursor advance per predicate");
+		assertEquals(0, source.neighborReads);
 	}
 
 	@Test
@@ -952,6 +992,7 @@ class LmdbNativeWildcardPredicateKernelTest {
 		private int bound = -1;
 		private long notCoveredPredicate = Long.MIN_VALUE;
 		private int corruptPlane = -1;
+		private int keyAdvances;
 		private int neighborReads;
 		private int contextReads;
 		private boolean contextProofs;
@@ -1107,6 +1148,7 @@ class LmdbNativeWildcardPredicateKernelTest {
 
 				@Override
 				public boolean advance() {
+					keyAdvances++;
 					return ++root < plane.keys.length;
 				}
 

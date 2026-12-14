@@ -4450,11 +4450,15 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private void emitEarlyPhysicalProofGuard(StringBuilder body, String indent) {
+			emitEarlyPhysicalProofGuard(body, indent, false);
+		}
+
+		private void emitEarlyPhysicalProofGuard(StringBuilder body, String indent, boolean predicateOnly) {
 			if (activeProjectionSite != null && !activeProjectionSite.schedule.earlyPhysicalProofs.isEmpty()) {
 				body.append(indent)
 						.append("if (rejectPhysical")
 						.append(activeProjectionSite.id)
-						.append("()) end = 0L;\n");
+						.append(predicateOnly ? "()) break;\n" : "()) end = 0L;\n");
 			}
 		}
 
@@ -8678,11 +8682,10 @@ final class LmdbNativeKernelEmitter {
 			}
 			body.append(indent)
 					.append("    while (")
+					.append(predicateAny ? "!predicateAny && " : "")
+					.append(nodeAny ? "!wildcardAny && " : "")
 					.append(cursor)
-					.append(".advance()")
-					.append(predicateAny ? " && !predicateAny" : "")
-					.append(nodeAny ? " && !wildcardAny" : "")
-					.append(") {\n");
+					.append(".advance()) {\n");
 			body.append(indent)
 					.append("        if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 			body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
@@ -8706,7 +8709,8 @@ final class LmdbNativeKernelEmitter {
 							.append(view)
 							.append(".predicateAt(po);\n");
 				}
-				emitEarlyPhysicalProofGuard(body, indent + "        ");
+				// A predicate-only proof is invariant across every key in this predicate's plane.
+				emitEarlyPhysicalProofGuard(body, indent + "        ", predicateAny);
 				emitWildcardAcceptance(body, indent + "        ", enumerate, cursor, "end");
 				body.append(indent).append("        if (accepted) {\n");
 				if (nodeAny) {
