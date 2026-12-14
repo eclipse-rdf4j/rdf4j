@@ -363,7 +363,10 @@ final class NativeScalarCosts {
 								LmdbNativeCostVectors.rows(minus.left, row, mask),
 								LmdbNativeCostVectors.rowBounds(minus.left, row, mask)));
 			}
-			return join(minus.left, minus.right, row, mask, execution);
+			return additionalForPlan(minus.left, row, mask, execution)
+					.plus(forInput(additionalForPlan(minus.right, row,
+							minus.rightBoundMask(row, mask | minus.left.producedMask()), execution),
+							minus.left, row, mask));
 		}
 		if (plan instanceof MultiJoinPlan multi) {
 			LmdbNativeCostVector total = LmdbNativeCostVector.zero();

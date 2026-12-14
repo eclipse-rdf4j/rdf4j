@@ -358,7 +358,8 @@ record LmdbNativeWork(double low, double high) {
 				ExpectedEstimate right = expectedEstimate(minus.right, row, MinusPlan.independentBoundMask(row, boundMask));
 				return new ExpectedEstimate(left.rows(), addExpected(left.work(), right.work()));
 			}
-			ExpectedEstimate right = expectedEstimate(minus.right, row, boundMask | minus.left.producedMask());
+			ExpectedEstimate right = expectedEstimate(minus.right, row,
+					minus.rightBoundMask(row, boundMask | minus.left.producedMask()));
 			return new ExpectedEstimate(left.rows(),
 					addExpected(left.work(), multiplyExpected(left.rows(), right.work())));
 		}
@@ -678,7 +679,8 @@ record LmdbNativeWork(double low, double high) {
 				return left.plus(planning(minus.right, row, MinusPlan.independentBoundMask(row, boundMask))
 						.times(Math.min(1D, leftRows)));
 			}
-			return planningProbeChain(minus.left, minus.right, row, boundMask);
+			return planningProbeChain(minus.left, minus.right, row, boundMask,
+					minus.rightBoundMask(row, boundMask | minus.left.producedMask()));
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);

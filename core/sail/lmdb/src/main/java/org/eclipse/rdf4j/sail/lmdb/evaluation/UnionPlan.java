@@ -665,6 +665,18 @@ final class MinusPlan implements SlotPlan {
 		return row == null ? 0L : boundMask & row.lexicalInputMask;
 	}
 
+	/** A correlated compatibility probe retains only shared and semantic input bindings. */
+	static long correlatedBoundMask(RowState row, long boundMask, long sharedMask) {
+		return boundMask & sharedMask | independentBoundMask(row, boundMask);
+	}
+
+	/** The same nullable-shared gate used by MinusCursor.openAndCheckRight. */
+	long rightBoundMask(RowState row, long availableMask) {
+		return (availableMask & sharedMask & ~SlotPlan.assuredMask(right)) == 0L
+				? correlatedBoundMask(row, availableMask, sharedMask)
+				: independentBoundMask(row, availableMask);
+	}
+
 	@Override
 	public RowCursor open(RowState row) throws IOException {
 		if (right instanceof PatternPlan pattern) {
@@ -883,7 +895,7 @@ final class MinusCursor implements FactorizedRowCursor {
 	 * is still physical probe state and must not leak into the right operand.
 	 */
 	boolean openCorrelatedRight() throws IOException {
-		long clearMask = row.boundMask() & ~(sharedMask | row.lexicalInputMask);
+		long clearMask = row.boundMask() & ~MinusPlan.correlatedBoundMask(row, row.boundMask(), sharedMask);
 		int clearedCount = clearSlots(clearMask);
 		NativeRowDemand previousDemand = row.demand;
 		row.demand = NativeRowDemand.FIRST;

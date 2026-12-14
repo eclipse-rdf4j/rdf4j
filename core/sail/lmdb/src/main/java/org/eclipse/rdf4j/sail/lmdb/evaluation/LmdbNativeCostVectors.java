@@ -617,7 +617,8 @@ final class LmdbNativeCostVectors {
 				return left.plus(expectationOnly(firstOpen(right, rows(minus.left, row, boundMask),
 						rowBounds(minus.left, row, boundMask))));
 			}
-			return unprovenProbe(minus.left, minus.right, row, boundMask, rowFeature);
+			return unprovenProbe(minus.left, minus.right, row, boundMask,
+					minus.rightBoundMask(row, boundMask | minus.left.producedMask()), rowFeature);
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
@@ -697,12 +698,17 @@ final class LmdbNativeCostVectors {
 	 */
 	private static LmdbNativeCostVector unprovenProbe(SlotPlan left, SlotPlan right, RowState row, long boundMask,
 			Feature rowFeature) {
+		return unprovenProbe(left, right, row, boundMask, boundMask | left.producedMask(), rowFeature);
+	}
+
+	private static LmdbNativeCostVector unprovenProbe(SlotPlan left, SlotPlan right, RowState row, long boundMask,
+			long rightMask, Feature rowFeature) {
 		LmdbNativeCostVector leftVector = plan(left, row, boundMask, rowFeature);
 		double leftRows = rows(left, row, boundMask);
 		if (Double.isNaN(leftRows)) {
 			return leftVector.plus(sweep(row, rowFeature));
 		}
-		return leftVector.plus(expectationOnly(repeatedPlan(right, row, boundMask | left.producedMask(),
+		return leftVector.plus(expectationOnly(repeatedPlan(right, row, rightMask,
 				rowFeature, leftRows, rowBounds(left, row, boundMask))));
 	}
 

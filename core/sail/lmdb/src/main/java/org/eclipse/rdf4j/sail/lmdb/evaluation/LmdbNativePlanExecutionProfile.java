@@ -1258,7 +1258,8 @@ final class LmdbNativePlanExecutionProfile {
 
 	private LmdbNativeCostVector minusProbes(MinusPlan minus, double leftRows, long mask, long assuredMask) {
 		SlotPlan right = minus.right;
-		long correlatedMask = mask | (minus.left.producedMask() & minus.sharedMask);
+		long availableMask = mask | minus.left.producedMask();
+		long correlatedMask = MinusPlan.correlatedBoundMask(row, availableMask, minus.sharedMask);
 		// the batch cursor is vectorised for a pattern right side; any other right side wraps the row cursor
 		LmdbNativeCostVector conversion = mode == Mode.BATCH && !(right instanceof PatternPlan)
 				? perRow(Feature.INTERPRETED_ROW, leftRows).plus(perRow(Feature.BATCH_ROW, leftRows))
@@ -1270,7 +1271,6 @@ final class LmdbNativePlanExecutionProfile {
 					LmdbNativeCostVectors.rowBounds(minus.left, row, mask)).plus(conversion);
 		}
 		if (mode == Mode.KERNEL) {
-			long availableMask = mask | minus.left.producedMask();
 			LmdbNativeCostVector nativeProducer = nativeMinusProducer(minus, leftRows, availableMask);
 			if (!requiresNativeWitness(right) && LmdbNativeKernelLowering.minusWitnessArmSupported(right, availableMask)
 					&& LmdbNativeKernelLowering.minusWitnessEligible(minus, availableMask, adjacencyUnavailable())) {
@@ -1286,12 +1286,14 @@ final class LmdbNativePlanExecutionProfile {
 					.plus(perRow(Feature.MEMBERSHIP_TEST, leftRows))
 					.plus(conversion);
 		}
-		boolean assured = (minus.sharedMask & ~SlotPlan.assuredMask(right)) == 0L;
+		boolean assured = (availableMask & minus.sharedMask & ~SlotPlan.assuredMask(right)) == 0L;
+		long rightMask = minus.rightBoundMask(row, availableMask);
 		LmdbNativeCostVector perProbe = assured
 				// the right side binds every shared slot on every row: a correlated first match answers it
 				? firstMatchPlan(right, correlatedMask, assuredAfter(minus.left, mask, assuredMask) & correlatedMask)
 				// the right side is evaluated independently and compared per row
-				: price(right, mask, assuredMask).plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
+				: price(right, rightMask, assuredMask & rightMask)
+						.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
 		LmdbNativeCostVector memo = memoReadMask(right) >= 0L ? perRow(Feature.MEMBERSHIP_TEST, leftRows)
 				: LmdbNativeCostVector.zero();
 		return perProbe.scale(leftRows).plus(memo).plus(conversion);
