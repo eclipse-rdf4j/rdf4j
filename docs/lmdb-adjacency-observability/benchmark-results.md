@@ -294,18 +294,24 @@ python3 scripts/run-adjacency-observability-comparison.py \
 Substitute checkout-local paths on another machine and record its actual platform, JDK and limits. The driver compiles
 the identical common source into separate baseline/current harness directories, records source hashes and exact
 commands, and writes one result/log per arm plus a JFR file for recording arms. For new runs, the driver fingerprints
-the ordered classpaths, including the compiled harness, classes, resources and jars. It expands wildcard JAR entries in
-sorted order and resolves relative classpath entries from the original working directory. Resumption and the disabled
-follow-up use that directory for the measured JVMs, including when the controller is started from elsewhere.
+the ordered classpaths, including harness classes, resources, jars and contents reached through symlinked packages.
+Unreadable entries and directory cycles stop validation. The driver expands wildcard JAR entries in sorted order and
+resolves relative entries from the original working directory. Resumption and the disabled follow-up use that directory
+for the measured JVMs, including when the controller is started from elsewhere.
 
 The controllers run Java with their explicit JVM arguments and omit `JDK_JAVA_OPTIONS`, `JAVA_TOOL_OPTIONS` and
 `_JAVA_OPTIONS` from the subprocess environment. They fingerprint the launcher, record the Java installation path and
 verify the effective runtime version, maximum heap and processor count against every recorded arm.
 
-Keep the original output directory and each arm's `-evidence.json` in place. The driver verifies the settings, classpath
-fingerprints, commands and raw results before launching any missing arms. Start a new directory for older runs without
-working-directory and JVM metadata. Failed logs are preserved. A timeout, output mismatch, gate mismatch or
-sub-thirty-second construction prevents completed acceptance.
+Keep the original output directory, each arm's `-evidence.json`, and all timed `.jfr` files in place. The driver verifies
+the settings, classpath fingerprints, commands, raw results and recorded JFR sizes and SHA-256 hashes before launching
+any missing arms. Start a new directory when the original evidence schema differs. Failed logs are preserved. A timeout,
+output mismatch, gate mismatch or sub-thirty-second construction prevents completed acceptance.
+
+Either controller reaps its Java child on timeout, SIGINT or SIGTERM, including during setup. After cleanup it exits
+with the original signal when interrupted. A comparison arm that left only its command and log can resume. If an
+interrupted arm left an unsealed `.jfr`, archive it under a different name before resuming. If sealed evidence remains
+without the result JSON, restore the original result and any recording from backup or start in a new output directory.
 
 ## Initial 35-run acceptance results
 
@@ -368,8 +374,9 @@ original 35-arm summary to be complete and to pass duration, parity and event-ga
 It reuses the original argument vectors and compiled harness classes, changing only result/log destinations. The same
 fixture, revisions, JVM settings, one real warmup, 30-second minimum construction duration and 300-second per-arm
 deadline apply. Both arms keep INFO and custom JFR disabled. Original raw files and command vectors are preserved;
-the controller records their hashes and checks every new output against the original canonical/physical/admission/
-count parity tuple, with zero released account charges. It performs no automatic retry of an incomplete prior arm.
+the controller checks their hashes and the sizes and hashes of the original recordings. It checks every new output
+against the original canonical/physical/admission/count parity tuple, with zero released account charges. It performs
+no automatic retry of an incomplete prior arm.
 
 Let A denote `original-disabled` and B denote `disabled`. The new pair order is fixed before those data are collected:
 

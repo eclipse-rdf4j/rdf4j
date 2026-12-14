@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
+import stat
 import statistics
 import subprocess
 import tempfile
@@ -37,7 +39,8 @@ COMPARISONS = {
 }
 EVENT_PREFIX = "org.eclipse.rdf4j.lmdb.AdjacencyBuild"
 EVENTS = {name: EVENT_PREFIX + name for name in ("Sample", "PressureSample", "SlowWork")}
-SETTINGS_VERSION = 3
+RECORDING_MODES = {"control", "sample", "pressure", "all"}
+SETTINGS_VERSION = 4
 JAVA_OPTION_VARIABLES = {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"}
 
 
@@ -103,10 +106,28 @@ def classpath_digest(classpath):
     for entry in classpath.split(os.pathsep):
         path = Path(entry)
         checksum.update(json.dumps(["entry", entry]).encode())
-        files = (p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
-        for file in sorted(files):
+        for file in classpath_files(path, set()):
             checksum.update(json.dumps([str(file), digest(file)]).encode())
     return checksum.hexdigest()
+
+
+def classpath_files(path, ancestors):
+    status = path.stat()
+    if stat.S_ISREG(status.st_mode):
+        yield path
+        return
+    if not stat.S_ISDIR(status.st_mode):
+        raise RuntimeError(f"{path}: classpath content must be a regular file or directory")
+    # The JVM resolves symlinked packages. Track the current branch so separate aliases still hash their contents.
+    identity = status.st_dev, status.st_ino
+    if identity in ancestors:
+        raise RuntimeError(f"cyclic classpath directory: {path}")
+    ancestors.add(identity)
+    try:
+        for child in sorted(path.iterdir()):
+            yield from classpath_files(child, ancestors)
+    finally:
+        ancestors.remove(identity)
 
 
 def java_environment():
@@ -138,8 +159,8 @@ class AdjacencyBenchmarkJvmSettings {
     }
 }
 """, encoding="utf-8")
-        subprocess.run([*java_command(settings), str(source), str(result)], cwd=working_directory, env=environment,
-                       check=True, timeout=30, stdout=subprocess.DEVNULL)
+        run_process([*java_command(settings), str(source), str(result)], cwd=working_directory, env=environment,
+                    timeout=30, stdout=subprocess.DEVNULL)
         try:
             version, heap, processors, home = result.read_text(encoding="utf-8").split("\n")
         except FileNotFoundError as error:
@@ -158,15 +179,35 @@ class AdjacencyBenchmarkJvmSettings {
             "effectiveJvm": {"javaVersion": version, "maxHeapBytes": heap, "availableProcessors": processors}}
 
 
-def evidence(result_path, plan_hash):
+def read_evidence(result_path, plan_hash, arm):
     command_path = result_path.with_name(result_path.stem + "-command.json")
-    return {"settingsSha256": plan_hash, "commandSha256": digest(command_path), "resultSha256": digest(result_path)}
+    result_bytes = result_path.read_bytes()
+    result = json.loads(result_bytes)
+    fingerprints = {"settingsSha256": plan_hash, "commandSha256": digest(command_path),
+                    "resultSha256": hashlib.sha256(result_bytes).hexdigest()}
+    if ARMS[arm][1] in RECORDING_MODES:
+        recording = result_path.with_suffix(".jfr")
+        if not recording.is_file():
+            raise RuntimeError(f"{recording}: expected recording is missing or unreadable")
+        expected_bytes = result.get("recordingBytes")
+        if type(expected_bytes) is not int or expected_bytes <= 0 or recording.stat().st_size != expected_bytes:
+            raise RuntimeError(f"{recording}: recording size differs from the original result")
+        fingerprints["recordingSha256"] = digest(recording)
+    return result, fingerprints
 
 
-def check_evidence(result_path, plan_hash):
-    path = result_path.with_name(result_path.stem + "-evidence.json")
-    if not path.exists() or json.loads(path.read_text()) != evidence(result_path, plan_hash):
+def arm_evidence_path(result_path):
+    return result_path.with_name(result_path.stem + "-evidence.json")
+
+
+def check_evidence(result_path, plan_hash, arm):
+    path = arm_evidence_path(result_path)
+    if not path.is_file():
+        raise RuntimeError(f"{result_path}: missing evidence for the original run")
+    result, fingerprints = read_evidence(result_path, plan_hash, arm)
+    if json.loads(path.read_text()) != fingerprints:
         raise RuntimeError(f"{result_path}: missing or inconsistent evidence for the original run")
+    return result, fingerprints
 
 
 def run_series(jobs, settings, plan, timeout, *, working_directory, environment, retry):
@@ -177,12 +218,16 @@ def run_series(jobs, settings, plan, timeout, *, working_directory, environment,
         saved = path.with_name(path.stem + "-command.json")
         if saved.exists() and json.loads(saved.read_text()) != command:
             raise RuntimeError(f"{saved}: saved command differs")
-        if path.exists():
+        if os.path.lexists(path):
             if not saved.exists():
                 raise RuntimeError(f"{path}: missing original command")
-            check_evidence(path, plan_hash)
-            cached[path] = json.loads(path.read_text())
-            validate_identity(arm, cached[path], settings)
+            result, _ = check_evidence(path, plan_hash, arm)
+            validate_identity(arm, result, settings)
+            cached[path] = result
+        elif os.path.lexists(arm_evidence_path(path)):
+            raise RuntimeError(f"{path}: result is missing but its sealed evidence remains")
+        elif ARMS[arm][1] in RECORDING_MODES and os.path.lexists(path.with_suffix(".jfr")):
+            raise RuntimeError(f"{path}: result is missing but its recording remains; choose another output directory")
         elif not retry and path.with_suffix(".log").exists():
             raise RuntimeError(f"{path}: an incomplete prior attempt is preserved; no automatic retry")
 
@@ -195,9 +240,9 @@ def run_series(jobs, settings, plan, timeout, *, working_directory, environment,
                 save(saved, command)
             print("BEGIN", path.stem, flush=True)
             run_arm(command, path.with_suffix(".log"), timeout, working_directory, environment)
-            result = json.loads(path.read_text())
+            result, fingerprints = read_evidence(path, plan_hash, arm)
             validate_identity(arm, result, settings)
-            save(path.with_name(path.stem + "-evidence.json"), evidence(path, plan_hash))
+            save(arm_evidence_path(path), fingerprints)
         yield block, arm, path.stem, result
 
 
@@ -214,26 +259,70 @@ def validate_identity(arm, result, settings):
             raise RuntimeError(f"{arm}: result differs from comparison settings for {key}")
 
 
-def run_arm(command, log_path, timeout, working_directory, environment):
-    # The controller owns this child directly. A bad fixture cannot leave a JVM running after this controller exits.
-    # Append when resuming so a failed arm's original log remains reviewable.
-    with log_path.open("a") as log:
-        with subprocess.Popen(command, cwd=working_directory, env=environment, stdout=log,
-                              stderr=subprocess.STDOUT) as child:
+class ProcessInterrupted(BaseException):
+    pass
+
+
+def stop_process(child, timeout, interrupt_log):
+    try:
+        if interrupt_log is not None:
+            interrupt_log.write(f"\nCOMPARISON_CHILD_INTERRUPTED_OR_TIMED_OUT timeoutSeconds={timeout}\n")
+            interrupt_log.flush()
+    finally:
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def run_process(command, *, cwd, env, timeout, stdout=None, stderr=None, interrupt_log=None):
+    received_signal = None
+    waiting = False
+
+    def interrupt(signum, _frame):
+        nonlocal received_signal
+        if received_signal is None:
+            received_signal = signum
+            # During process creation, defer interruption until Popen returns the handle we own.
+            if waiting:
+                raise ProcessInterrupted
+
+    previous = {signum: signal.signal(signum, interrupt) for signum in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        if received_signal is not None:
+            raise ProcessInterrupted
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr) as child:
             try:
-                code = child.wait(timeout=timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                log.write(f"\nCOMPARISON_CHILD_INTERRUPTED_OR_TIMED_OUT timeoutSeconds={timeout}\n")
-                log.flush()
-                child.terminate()
                 try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
+                    waiting = True
+                    if received_signal is not None:
+                        raise ProcessInterrupted
+                    code = child.wait(timeout=timeout)
+                finally:
+                    waiting = False
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, ProcessInterrupted):
+                stop_process(child, timeout, interrupt_log)
                 raise
             if code:
                 raise subprocess.CalledProcessError(code, command)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        if received_signal is not None:
+            signal.raise_signal(received_signal)
+            # A previously ignored signal or a returning handler must not resume the interrupted run.
+            signal.signal(received_signal, signal.SIG_DFL)
+            signal.raise_signal(received_signal)
+            raise SystemExit(128 + received_signal)
+
+
+def run_arm(command, log_path, timeout, working_directory, environment):
+    # Append when resuming so a failed arm's original log remains reviewable.
+    with log_path.open("a") as log:
+        run_process(command, cwd=working_directory, env=environment, timeout=timeout, stdout=log,
+                    stderr=subprocess.STDOUT, interrupt_log=log)
 
 
 def ordered_arms(round_index):
@@ -328,8 +417,8 @@ def main():
     plan = args.output / "comparison-settings.json"
     original_settings = json.loads(plan.read_text()) if plan.exists() else None
     if original_settings is not None and original_settings.get("schemaVersion") != SETTINGS_VERSION:
-        raise RuntimeError("comparison settings predate working directory and JVM validation; choose another output directory")
-    if original_settings is None and any(args.output.glob("round-*.json")):
+        raise RuntimeError("comparison settings use a different evidence schema; choose another output directory")
+    if original_settings is None and any(path.suffix in (".json", ".jfr") for path in args.output.glob("round-*")):
         raise RuntimeError("missing original comparison settings; choose another output directory")
     working_directory = Path.cwd() if original_settings is None else Path(original_settings["workingDirectory"])
     environment = java_environment()
@@ -361,8 +450,8 @@ def main():
             if version == "current":
                 files.append(str(source / "LmdbAdjacencyObservedBuildBenchmark.java"))
             javac = args.java.with_name("javac" + args.java.suffix)
-            subprocess.run([str(javac), "-cp", classpaths[version], "-d", str(classes), *files],
-                           cwd=working_directory, env=environment, check=True, timeout=120)
+            run_process([str(javac), "-cp", classpaths[version], "-d", str(classes), *files],
+                        cwd=working_directory, env=environment, timeout=120)
         classpaths[version] = str(classes) + os.pathsep + classpaths[version]
     settings["classpathSha256"] = {key: classpath_digest(value) for key, value in classpaths.items()}
     if original_settings is not None:
@@ -384,8 +473,8 @@ def main():
                        "--warmup", "1", "--mode", mode, "--revision",
                        args.baseline_revision if version == "baseline" else args.current_revision,
                        "--output", str(result_path)]
-            if mode in ("control", "sample", "pressure", "all"):
-                command.extend(["--recording", str(args.output / (stem + ".jfr"))])
+            if mode in RECORDING_MODES:
+                command.extend(["--recording", str(result_path.with_suffix(".jfr"))])
             jobs.append((block, arm, result_path, command))
     results = {}
     parity = None

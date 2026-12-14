@@ -5,14 +5,17 @@
 """Run the comparison driver with tiny Java launchers, without building an LMDB fixture."""
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -20,15 +23,18 @@ import zipfile
 
 class JavaLaunchSettingsTest(unittest.TestCase):
     def setUp(self):
-        self.driver = runpy.run_path(str(Path(__file__).with_name("run-adjacency-observability-comparison.py")))
+        driver_path = Path(__file__).with_name("run-adjacency-observability-comparison.py")
+        spec = importlib.util.spec_from_file_location("adjacency_comparison", driver_path)
+        self.driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.driver)
         java = Path(os.environ["JAVA_HOME"]) / "bin/java" if "JAVA_HOME" in os.environ else Path(shutil.which("java"))
         self.settings = dict(java=str(java), xms="32m", xmx="128m", processors=2)
 
     def probe(self):
-        return self.driver["java_launch_settings"](self.settings, Path.cwd(), self.driver["java_environment"]())
+        return self.driver.java_launch_settings(self.settings, Path.cwd(), self.driver.java_environment())
 
     def test_successful_probe_ignores_launcher_stdout(self):
-        real_run = subprocess.run
+        real_run = self.driver.run_process
         launcher = """
 import subprocess
 import sys
@@ -42,7 +48,7 @@ sys.exit(result.returncode)
         def noisy_run(command, **kwargs):
             return real_run([sys.executable, "-c", launcher, *command], **kwargs)
 
-        with patch.object(subprocess, "run", side_effect=noisy_run):
+        with patch.object(self.driver, "run_process", side_effect=noisy_run):
             actual = self.probe()
         self.assertEqual(actual["effectiveJvm"]["availableProcessors"], 2)
         self.assertGreater(actual["effectiveJvm"]["maxHeapBytes"], 0)
@@ -50,7 +56,7 @@ sys.exit(result.returncode)
         self.assertTrue(Path(actual["javaHome"]).is_dir())
 
     def test_successful_probe_requires_a_result_file(self):
-        with patch.object(subprocess, "run"):
+        with patch.object(self.driver, "run_process"):
             with self.assertRaisesRegex(RuntimeError, "did not write its result"):
                 self.probe()
 
@@ -62,7 +68,7 @@ sys.exit(result.returncode)
                        b"\n134217728\n2\n/jdk", b"27.0.1\n0\n2\n/jdk", b"27.0.1\nheap\n2\n/jdk",
                        b"27.0.1\n134217728\n0\n/jdk", b"27.0.1\n134217728\n2\nrelative",
                        b"\xff\n134217728\n2\n/jdk"):
-            with self.subTest(result=result), patch.object(subprocess, "run", side_effect=write_result):
+            with self.subTest(result=result), patch.object(self.driver, "run_process", side_effect=write_result):
                 with self.assertRaisesRegex(RuntimeError, "wrote malformed settings"):
                     self.probe()
 
@@ -70,9 +76,162 @@ sys.exit(result.returncode)
         def write_result(command, **kwargs):
             Path(command[-1]).write_text(f"27.0.1\n134217728\n1\n{Path.cwd()}", encoding="utf-8")
 
-        with patch.object(subprocess, "run", side_effect=write_result):
+        with patch.object(self.driver, "run_process", side_effect=write_result):
             with self.assertRaisesRegex(RuntimeError, "did not apply the requested processor count"):
                 self.probe()
+
+
+class ClasspathDigestTest(unittest.TestCase):
+    def setUp(self):
+        driver = runpy.run_path(str(Path(__file__).with_name("run-adjacency-observability-comparison.py")))
+        self.digest = driver["classpath_digest"]
+        directory = tempfile.TemporaryDirectory(prefix="rdf4j-classpath-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.classes = self.root / "classes"
+        self.classes.mkdir()
+
+    def test_digest_includes_loose_classes_in_symlinked_packages(self):
+        external = self.root / "loose-package"
+        external.mkdir()
+        original = external / "Example.class"
+        original.write_bytes(b"original bytecode")
+        (self.classes / "example").symlink_to(external, target_is_directory=True)
+        (self.classes / "another").symlink_to(external, target_is_directory=True)
+        first = self.digest(str(self.classes))
+        original.write_bytes(b"modified bytecode")
+        self.assertNotEqual(first, self.digest(str(self.classes)))
+
+    def test_digest_rejects_a_classpath_directory_cycle(self):
+        package = self.classes / "example"
+        package.mkdir()
+        (package / "loop").symlink_to(self.classes, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "cyclic classpath directory"):
+            self.digest(str(self.classes))
+
+    def test_digest_cannot_ignore_an_unreadable_symlink_target(self):
+        (self.classes / "missing").symlink_to(self.root / "unavailable", target_is_directory=True)
+        with self.assertRaises(OSError):
+            self.digest(str(self.classes))
+
+
+@unittest.skipUnless(os.name == "posix", "requires POSIX process signals")
+class ArmTerminationTest(unittest.TestCase):
+    def test_sigterm_preserves_controller_signal_and_reaps_active_child(self):
+        self.assert_child_is_reaped(signal.SIGTERM)
+
+    def test_sigterm_defers_unwinding_until_process_creation_returns(self):
+        self.assert_child_is_reaped(signal.SIGTERM, during_launch=True)
+
+    def test_sigint_preserves_controller_signal_and_reaps_active_child(self):
+        self.assert_child_is_reaped(signal.SIGINT)
+
+    def test_sigterm_reaps_the_java_settings_probe(self):
+        self.assert_child_is_reaped(signal.SIGTERM, target="probe")
+
+    def test_sigterm_reaps_the_java_compiler(self):
+        self.assert_child_is_reaped(signal.SIGTERM, target="compiler")
+
+    def test_previously_ignored_sigterm_ends_the_controller_after_cleanup(self):
+        self.assert_child_is_reaped(signal.SIGTERM, ignore_signal=True)
+
+    def test_previously_ignored_sigint_ends_the_controller_after_cleanup(self):
+        self.assert_child_is_reaped(signal.SIGINT, ignore_signal=True)
+
+    def assert_child_is_reaped(self, signum, during_launch=False, target="arm", ignore_signal=False):
+        driver = Path(__file__).with_name("run-adjacency-observability-comparison.py").resolve()
+        controller_source = """
+from pathlib import Path
+import runpy
+import signal
+import subprocess
+import sys
+from unittest.mock import patch
+
+driver, worker, workspace = map(Path, sys.argv[1:4])
+stage, target, ignored = sys.argv[4:]
+if int(ignored):
+    signal.signal(int(ignored), signal.SIG_IGN)
+entry = runpy.run_path(str(driver))
+start = subprocess.Popen
+
+def start_and_interrupt(*args, **kwargs):
+    child = start(*args, **kwargs)
+    (workspace / "launched.pid").write_text(str(child.pid))
+    signal.raise_signal(signal.SIGTERM)
+    return child
+
+def run_arm():
+    entry["run_arm"]([sys.executable, str(worker)], workspace / "arm.log", 60, workspace, None)
+
+if target == "probe":
+    settings = dict(java=str(worker), xms="32m", xmx="128m", processors=2)
+    entry["java_launch_settings"](settings, workspace, None)
+elif target == "compiler":
+    sys.argv = [str(driver), "--java", str(workspace / "java"), "--fixture", "fixture",
+                "--baseline-classpath-file", "classpath.txt", "--current-classpath-file", "classpath.txt",
+                "--baseline-revision", "base", "--current-revision", "head", "--statements", "1000",
+                "--output", "results"]
+    entry["main"]()
+elif stage == "launch":
+    with patch.object(subprocess, "Popen", side_effect=start_and_interrupt):
+        run_arm()
+else:
+    run_arm()
+"""
+        worker_source = """#!/usr/bin/env python3
+import os
+from pathlib import Path
+import time
+
+pending = Path("worker.pid.pending")
+pending.write_text(str(os.getpid()))
+pending.rename("worker.pid")
+workspace = Path.cwd()
+for _ in range(300):
+    if Path("release").exists() or not workspace.is_dir():
+        break
+    time.sleep(0.05)
+"""
+        with tempfile.TemporaryDirectory(prefix="rdf4j-arm-") as directory:
+            workspace = Path(directory)
+            worker = workspace / ("javac" if target == "compiler" else "java")
+            worker.write_text(worker_source)
+            worker.chmod(0o700)
+            if target == "compiler":
+                (workspace / "fixture").mkdir()
+                (workspace / "fixture/observability-fixture.properties").write_text("statements=1000\n")
+                (workspace / "classes").mkdir()
+                (workspace / "classpath.txt").write_text("classes\n")
+                probe = workspace / "java"
+                probe.write_text(r'''#!/usr/bin/env python3
+import sys
+from pathlib import Path
+Path(sys.argv[-1]).write_text(f"27.0.1\n134217728\n2\n{Path.cwd()}")
+''')
+                probe.chmod(0o700)
+            stage = "launch" if during_launch else "wait"
+            ignored = str(int(signum)) if ignore_signal else "0"
+            command = [sys.executable, "-B", "-c", controller_source, driver, worker, workspace, stage, target, ignored]
+            controller_log = workspace / "controller.log"
+            with controller_log.open("w") as log, subprocess.Popen(command, cwd=workspace, stderr=log) as controller:
+                try:
+                    pid_file = workspace / ("launched.pid" if during_launch else "worker.pid")
+                    if not during_launch:
+                        until = time.monotonic() + 10
+                        while not pid_file.exists() and controller.poll() is None and time.monotonic() < until:
+                            time.sleep(0.025)
+                        self.assertTrue(pid_file.is_file(), controller_log.read_text())
+                        controller.send_signal(signum)
+                    self.assertEqual(controller.wait(timeout=15), -signum, controller_log.read_text())
+                    self.assertTrue(pid_file.is_file(), f"{target} child did not start")
+                    pid = int(pid_file.read_text())
+                    with self.assertRaises(ProcessLookupError, msg=f"{target} child survived signal {signum}"):
+                        os.kill(pid, 0)
+                finally:
+                    (workspace / "release").touch()
+                    if controller.poll() is None:
+                        controller.kill()
 
 
 class ComparisonResumeTest(unittest.TestCase):
@@ -96,6 +255,7 @@ class ComparisonResumeTest(unittest.TestCase):
 package org.eclipse.rdf4j.sail.lmdb;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 class NAME {
@@ -103,6 +263,10 @@ class NAME {
         var options = List.of(args);
         var output = Path.of(options.get(options.indexOf("--output") + 1));
         var fixture = Path.of(options.get(options.indexOf("--directory") + 1));
+        if (options.contains("--recording")) {
+            var recording = Path.of(options.get(options.indexOf("--recording") + 1));
+            Files.copy(fixture.resolve("fixture.jfr"), recording, StandardCopyOption.REPLACE_EXISTING);
+        }
         var result = Files.readString(fixture.resolve(output.getFileName()));
         var runtime = Runtime.getRuntime();
         Files.writeString(output, result.substring(0, result.length() - 1)
@@ -115,6 +279,9 @@ class NAME {
         fixture = root / "fixture"
         fixture.mkdir()
         (fixture / "observability-fixture.properties").write_text("statements=1000\ninputSha256=input\n")
+        example = (driver.resolve().parents[1] / "docs/lmdb-adjacency-observability/examples"
+                   / "store-publication/store-publication.jfr")
+        fixture_recording = shutil.copyfile(example, fixture / "fixture.jfr")
         prefix = "org.eclipse.rdf4j.lmdb.AdjacencyBuild"
         for arm in ("original-disabled", "disabled", "info", "control", "sample", "pressure", "all"):
             baseline = arm == "original-disabled"
@@ -129,6 +296,8 @@ class NAME {
             events = {"sample": ["Sample"], "pressure": ["PressureSample"],
                       "all": ["Sample", "PressureSample", "SlowWork"]}
             result["customEventCounts"] = {prefix + name: 2 for name in events.get(arm, [])}
+            if arm in ("control", "sample", "pressure", "all"):
+                result["recordingBytes"] = fixture_recording.stat().st_size
             for block in range(1, 6):
                 result["mainThreadAllocatedBytes"] = 100 + block
                 (fixture / f"round-{block:02d}-{arm}.json").write_text(json.dumps(result))
@@ -171,6 +340,17 @@ class NAME {
         self.assertNotIn("BEGIN ", run.stdout)
         self.assertEqual(evidence, {p: p.read_bytes() for p in self.output.glob("*.json")})
 
+    def replace_recording(self):
+        path = self.output / "round-05-all.jfr"
+        recording = bytearray(path.read_bytes())
+        recording[-1] ^= 1
+        path.write_bytes(recording)
+
+    def mark_arm_incomplete(self, stem):
+        (self.output / (stem + ".json")).unlink()
+        (self.output / (stem + "-evidence.json")).unlink()
+        (self.output / (stem + ".jfr")).unlink(missing_ok=True)
+
     def test_unchanged_run_resumes_without_rerunning_arms(self):
         run = self.resume()
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -193,14 +373,14 @@ class NAME {
         self.assert_rejected()
 
     def test_incomplete_run_executes_only_the_missing_arm(self):
-        (self.output / "round-02-disabled.json").unlink()
+        self.mark_arm_incomplete("round-02-disabled")
         run = self.resume()
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual([line for line in run.stdout.splitlines() if line.startswith("BEGIN ")],
                          ["BEGIN round-02-disabled"])
 
     def test_comparison_resumes_from_another_directory(self):
-        (self.output / "round-02-disabled.json").unlink()
+        self.mark_arm_incomplete("round-02-disabled")
         command = self.command.copy()
         for option in ("--baseline-classpath-file", "--current-classpath-file", "--output"):
             index = command.index(option) + 1
@@ -213,7 +393,7 @@ class NAME {
     def test_launcher_environment_cannot_change_effective_settings_on_resume(self):
         path = self.output / "round-05-all.json"
         original = json.loads(path.read_text())
-        path.unlink()
+        self.mark_arm_incomplete(path.stem)
         run = self.resume({**os.environ, "_JAVA_OPTIONS": "-XX:ActiveProcessorCount=1 -Xmx96m",
                            "JAVA_TOOL_OPTIONS": "-Dbenchmark.fixture=sensitive-test-value",
                            "JDK_JAVA_OPTIONS": "-Dbenchmark.fixture=sensitive-test-value"})
@@ -224,7 +404,7 @@ class NAME {
         self.assertNotIn("sensitive-test-value", path.with_suffix(".log").read_text())
 
     def test_mismatched_jvm_metadata_rejects_saved_runs_before_launch(self):
-        (self.output / "round-01-original-disabled.json").unlink()
+        self.mark_arm_incomplete("round-01-original-disabled")
         path = self.output / "round-05-all.json"
         result = json.loads(path.read_text())
         result["availableProcessors"] = 1
@@ -245,9 +425,47 @@ class NAME {
         self.assert_rejected()
 
     def test_check_all_cached_arms_before_resuming_an_incomplete_run(self):
-        (self.output / "round-01-original-disabled.json").unlink()
+        self.mark_arm_incomplete("round-01-original-disabled")
         result = self.output / "round-05-info.json"
         result.write_text(json.dumps({**json.loads(result.read_text()), "revision": "older"}))
+        self.assert_rejected()
+
+    def test_missing_recording_rejects_resume_before_launching_a_missing_arm(self):
+        self.mark_arm_incomplete("round-01-original-disabled")
+        (self.output / "round-05-all.jfr").unlink()
+        self.assert_rejected()
+
+    def test_replaced_recording_rejects_resume_before_launching_a_missing_arm(self):
+        self.mark_arm_incomplete("round-01-original-disabled")
+        self.replace_recording()
+        self.assert_rejected()
+
+    def test_interrupted_recording_is_not_overwritten_when_resuming(self):
+        (self.output / "round-05-all.json").unlink()
+        (self.output / "round-05-all-evidence.json").unlink()
+        recording = self.output / "round-05-all.jfr"
+        partial = b"partial recording from an interrupted JVM"
+        recording.write_bytes(partial)
+        self.assert_rejected()
+        self.assertEqual(recording.read_bytes(), partial)
+
+    def test_recording_arm_with_only_sealed_evidence_is_not_rerun(self):
+        (self.output / "round-05-all.json").unlink()
+        (self.output / "round-05-all.jfr").unlink()
+        self.assert_rejected()
+
+    def test_sealed_evidence_and_recording_are_preserved_when_result_is_missing(self):
+        (self.output / "round-05-all.json").unlink()
+        recording = self.output / "round-05-all.jfr"
+        sidecar = self.output / "round-05-all-evidence.json"
+        original_recording = recording.read_bytes()
+        original_evidence = sidecar.read_bytes()
+        self.assert_rejected()
+        self.assertEqual(recording.read_bytes(), original_recording)
+        self.assertEqual(sidecar.read_bytes(), original_evidence)
+
+    def test_nonrecording_arm_with_only_sealed_evidence_is_not_rerun(self):
+        (self.output / "round-05-disabled.json").unlink()
         self.assert_rejected()
 
     def test_orphaned_result_cannot_be_adopted(self):
@@ -269,6 +487,20 @@ class NAME {
         run = subprocess.run(command, cwd=self.work, capture_output=True, text=True)
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertNotIn("BEGIN ", run.stdout)
+
+    def assert_followup_rejects_recording_change(self):
+        command = [sys.executable, self.followup, "--initial-output", "results", "--output", "pairs"]
+        run = subprocess.run(command, cwd=self.work, capture_output=True, text=True)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertNotIn("BEGIN ", run.stdout)
+
+    def test_missing_initial_recording_rejects_followup(self):
+        (self.output / "round-05-all.jfr").unlink()
+        self.assert_followup_rejects_recording_change()
+
+    def test_replaced_initial_recording_rejects_followup(self):
+        self.replace_recording()
+        self.assert_followup_rejects_recording_change()
 
     def test_followup_can_run_away_from_the_original_working_directory(self):
         # The comparison runs below the tooling root with paths relative to its launch directory.

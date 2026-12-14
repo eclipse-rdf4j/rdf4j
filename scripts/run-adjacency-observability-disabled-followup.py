@@ -112,7 +112,7 @@ def main():
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     require(settings.get("schemaVersion") == helper.SETTINGS_VERSION,
-            "original comparison settings predate working directory and JVM validation")
+            "original comparison settings use a different evidence schema")
     working_directory = Path(settings["workingDirectory"])
     environment = helper.java_environment()
     launch_settings = helper.java_launch_settings(settings, working_directory, environment)
@@ -133,18 +133,19 @@ def main():
         for arm in helper.ARMS:
             stem = f"round-{block:02d}-{arm}"
             result_path = initial / (stem + ".json")
-            helper.check_evidence(result_path, settings_hash)
-            result = read_json(result_path)
+            result, fingerprints = helper.check_evidence(result_path, settings_hash, arm)
             helper.validate_identity(arm, result, settings)
             require(indexed[(block, arm)] == {"round": block, "arm": arm, **result},
                     f"{stem}: original raw result and completed summary differ")
             validate_result(helper, arm, result, parity, stem)
-            original_hashes[result_path.name] = digest(result_path)
+            original_hashes[result_path.name] = fingerprints["resultSha256"]
+            if "recordingSha256" in fingerprints:
+                original_hashes[result_path.with_suffix(".jfr").name] = fingerprints["recordingSha256"]
             if arm in (CONTROL, TREATMENT):
                 initial_pairs[block - 1][arm] = result
                 command_path = initial / (stem + "-command.json")
                 command = read_json(command_path)
-                original_hashes[command_path.name] = digest(command_path)
+                original_hashes[command_path.name] = fingerprints["commandSha256"]
                 normalized = with_output(command, "<output>")
                 if arm not in templates:
                     templates[arm] = command
