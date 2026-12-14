@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.IOException;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -34,7 +35,7 @@ final class NativeHashQuoteTestFixture {
 			assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout)).isTrue();
 			assertThat(step.arg).isInstanceOf(MultiJoinPlan.class);
 			assertThat(LmdbNativeKernelLowering.preferredRowHashPlan((MultiJoinPlan) step.arg, row))
-					.as("the optimized smaller-first chain is cheaper than eight complete private builds")
+					.as("the optimized smaller-first indexed chain is cheaper than the independent hash inputs")
 					.isNull();
 		} finally {
 			row.memoryScope.close();
@@ -48,13 +49,15 @@ final class NativeHashQuoteTestFixture {
 
 			@Override
 			public void meet(Join join) {
-				if (join.getLeftArg() instanceof StatementPattern left
-						&& join.getRightArg() instanceof StatementPattern right) {
+				TupleExpr leftInput = join.getLeftArg();
+				TupleExpr rightInput = join.getRightArg();
+				if (statement(leftInput) instanceof StatementPattern
+						&& statement(rightInput) instanceof StatementPattern right) {
 					assertThat(right.getPredicateVar().getValue()).isEqualTo(probePredicate);
 					// The compiler accepts an explicit physical order. Preserve the optimizer's real cardinalities
 					// and every statement, then choose the larger-first chain whose real seeks favor this hash.
-					join.setLeftArg(right);
-					join.setRightArg(left);
+					join.setLeftArg(rightInput);
+					join.setRightArg(leftInput);
 					joins++;
 				} else {
 					super.meet(join);
@@ -65,5 +68,9 @@ final class NativeHashQuoteTestFixture {
 		result.visit(visitor);
 		assertThat(visitor.joins).as("the exact two-pattern physical fixture").isEqualTo(1);
 		return result;
+	}
+
+	private static TupleExpr statement(TupleExpr operand) {
+		return operand instanceof Filter filter ? statement(filter.getArg()) : operand;
 	}
 }

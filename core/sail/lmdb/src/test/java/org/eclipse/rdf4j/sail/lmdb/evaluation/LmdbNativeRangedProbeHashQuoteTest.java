@@ -74,7 +74,7 @@ class LmdbNativeRangedProbeHashQuoteTest {
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 	private static final String NS = "urn:ranged-probe-hash:";
-	// Keep the real ranged producer small enough that its source-arbiter sort estimate still favors hash.
+	// This real producer fits one page; the complete build and probe remain visible even at LIMIT 1.
 	private static final int ROWS = 128;
 	private static final int FIRST = ROWS / 2;
 	private static final int BUILD_ROWS = ROWS / 2 - 8;
@@ -199,7 +199,7 @@ class LmdbNativeRangedProbeHashQuoteTest {
 			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false));
 			doReturn(ROUTE).when(strategy).forcedExecutionStrategyName();
-			TupleExpr parsed = optimized.expression();
+			TupleExpr parsed = NativeHashQuoteTestFixture.probeFirst(optimized.expression(), PROBE);
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")
