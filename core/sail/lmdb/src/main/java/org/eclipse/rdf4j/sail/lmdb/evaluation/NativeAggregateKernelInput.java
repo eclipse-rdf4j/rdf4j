@@ -203,7 +203,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		}
 		if (producer instanceof LmdbNativeKernelIr.ScanQuad) {
 			NativeAggregateCostQuotes.Input ordinary = NativeAggregateCostQuotes.describe(input, row, row.boundMask());
-			return ordinary == null ? null : work(ordinary, 1, ordinary.rows(), ordinary.highRows());
+			return ordinary == null ? null : work(row, ordinary, 1, ordinary.rows(), ordinary.highRows());
 		}
 		if (!(producer instanceof EnumerateWildcard wildcard) || wildcard.ctxActive()) {
 			return null;
@@ -250,7 +250,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			NativeAggregateCostQuotes.Input input = new NativeAggregateCostQuotes.Input(high, 0D,
 					view.predicateCount(), 0D, 0D, low, high,
 					LmdbNativeCostVector.bounds(SCANNED_ROW, low, high, high));
-			NativeAggregatePhysicalPlan.Work work = work(input, nonempty, low, high);
+			NativeAggregatePhysicalPlan.Work work = work(row, input, nonempty, low, high);
 			if (lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate
 					&& aggregate.groupCols.length == 0) {
 				boolean predicateSetsOnly = true;
@@ -301,24 +301,24 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				// loop if the projection cannot open. Both are bounded by the visible plane's quad count.
 				long ceiling = keys.valueCol < 0 || roots == 0L ? roots : view.quadCount();
 				return roots < 0L || ceiling < roots ? null
-						: scheduledRoots(roots, ceiling, schedule.programs.get(ROOT));
+						: scheduledRoots(row, roots, ceiling, schedule.programs.get(ROOT));
 			}
 			boolean rootsOnly = keys.valueCol < 0 || schedule != null
 					&& (schedule.outputMask & ~((1 << LmdbNativeProducerSchedule.INPUT)
 							| (1 << LmdbNativeProducerSchedule.PLANE) | (1 << LmdbNativeProducerSchedule.ROOT))) == 0;
 			if (rootsOnly) {
 				return roots < 0L ? null
-						: work(new NativeAggregateCostQuotes.Input(roots, roots, 1D, 0D, 0D), 1, roots, roots);
+						: work(row, new NativeAggregateCostQuotes.Input(roots, roots, 1D, 0D, 0D), 1, roots, roots);
 			}
 			long quads = view.quadCount();
 			if (roots >= 0L && quads >= roots) {
-				return work(new NativeAggregateCostQuotes.Input(quads, 0D, 1D, 0D, 0D, roots, quads,
+				return work(row, new NativeAggregateCostQuotes.Input(quads, 0D, 1D, 0D, 0D, roots, quads,
 						LmdbNativeCostVector.bounds(SCANNED_ROW, roots, quads, quads)), 1, roots, quads);
 			}
 			// Expanded rows retain their existing captured logical estimate when exact physical headers are absent.
 			// A keys-only producer cannot use that fallback: its row grain is different.
 			NativeAggregateCostQuotes.Input ordinary = NativeAggregateCostQuotes.describe(input, row, row.boundMask());
-			return ordinary == null ? null : work(ordinary, 1, ordinary.lowRows(), ordinary.highRows());
+			return ordinary == null ? null : work(row, ordinary, 1, ordinary.lowRows(), ordinary.highRows());
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
 		}
@@ -342,7 +342,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			return null;
 		}
 		// Logical empty input and a nonempty aggregate state have separate bounds.
-		return work(new NativeAggregateCostQuotes.Input(output.expected, 0D, 1D, 0D, 0D, output.low,
+		return work(row, new NativeAggregateCostQuotes.Input(output.expected, 0D, 1D, 0D, 0D, output.low,
 				output.high, operations.build()), 1, output.low, output.expected, output.high);
 	}
 
@@ -402,7 +402,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		return rows;
 	}
 
-	private NativeAggregatePhysicalPlan.Work scheduledRoots(long roots, long ceiling, List<Node> program) {
+	private NativeAggregatePhysicalPlan.Work scheduledRoots(RowState row, long roots, long ceiling,
+			List<Node> program) {
 		LmdbNativeCostVector.Feature execution = interpreted ? INTERPRETED_ROW : GENERATED_ROW;
 		// A page proof can reject roots before enumeration. Otherwise each root is visited and reaches the
 		// first predicate. A later predicate or reducer only sees roots accepted by every earlier predicate.
@@ -427,7 +428,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		}
 		// A surviving root contributes its adjacency multiplicity in one event per fragment. Selectivity
 		// is unknown, including whether any fragment reaches the reducer.
-		return work(new NativeAggregateCostQuotes.Input(roots, 0D, 1D, 0D, 0D, 0D, ceiling, operations.build()),
+		return work(row, new NativeAggregateCostQuotes.Input(roots, 0D, 1D, 0D, 0D, 0D, ceiling, operations.build()),
 				1, visitFloor, roots, ceiling);
 	}
 
@@ -465,12 +466,12 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				: null;
 	}
 
-	private NativeAggregatePhysicalPlan.Work work(NativeAggregateCostQuotes.Input input, int planes,
+	private NativeAggregatePhysicalPlan.Work work(RowState row, NativeAggregateCostQuotes.Input input, int planes,
 			double low, double high) {
-		return work(input, planes, low, high, high);
+		return work(row, input, planes, low, high, high);
 	}
 
-	private NativeAggregatePhysicalPlan.Work work(NativeAggregateCostQuotes.Input input, int planes,
+	private NativeAggregatePhysicalPlan.Work work(RowState row, NativeAggregateCostQuotes.Input input, int planes,
 			double low, double expected, double high) {
 		LmdbNativeCostVector.Builder extra = LmdbNativeCostVector.builder()
 				.add(interpreted ? INTERPRETED_ROW : GENERATED_ROW, Math.min(Double.MAX_VALUE, low),
@@ -503,7 +504,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				&& lowered.kernel.terminal.mods.orderKeys != null
 				&& lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate) {
 			double groups = aggregate.groupCols.length == 0 ? 1D : high;
-			double expectedGroups = aggregate.groupCols.length == 0 ? 1D : expected;
+			double expectedGroups = expectedOutputGroups(row, aggregate, expected);
 			double comparisons = expectedGroups <= 1D ? 0D
 					: multiply(expectedGroups, Math.log(expectedGroups) / Math.log(2D));
 			// An explicit output ORDER owns a separate sort even when membership stays in primitive tables.
@@ -514,6 +515,23 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			extra.add(WORKER_START, Math.min(1D, workers), workers, workers);
 		}
 		return new NativeAggregatePhysicalPlan.Work(input, extra.build());
+	}
+
+	private double expectedOutputGroups(RowState row, LmdbNativeKernelIr.Aggregate aggregate, double rows) {
+		if (aggregate.groupCols.length == 0) {
+			return 1D;
+		}
+		int[] mapping = lowered.bindings.kernelColumnEngineSlots;
+		int[] groupSlots = new int[aggregate.groupCols.length];
+		for (int index = 0; index < groupSlots.length; index++) {
+			int column = aggregate.groupCols[index];
+			if (column < 0 || column >= mapping.length || mapping[column] < 0 || mapping[column] >= Long.SIZE) {
+				// A scratch grouping column has no source-slot domain witness.
+				return rows;
+			}
+			groupSlots[index] = mapping[column];
+		}
+		return LmdbNativeStaticPrior.ParallelShape.groupRows(input, row, row.boundMask(), groupSlots, rows);
 	}
 
 	private static double add(double left, double right) {
