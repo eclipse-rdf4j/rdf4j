@@ -117,9 +117,18 @@ final class LmdbNativeParallelAggregation {
 		// partially claimed factorization never runs the sunk order without its payoff
 		FactorizedTail.Selection orderSelection = FactorizedTail.select(plan, row, it.groupSlots, it.aggregates,
 				LmdbNativeAttemptMetrics.direct());
-		if (orderSelection.tail != null) {
-			orderSelection.tail.discardUnopenedProbe();
+		try {
+			return proposeOrdered(it, plan, row, parentMetrics, orderSelection, desiredWorkers, totalWork);
+		} finally {
+			if (orderSelection.tail != null) {
+				orderSelection.tail.discardUnopenedProbe();
+			}
 		}
+	}
+
+	private static LmdbNativeStrategyProposal<List<BindingSet>> proposeOrdered(NativeGroupIteration it,
+			MultiJoinPlan plan, RowState row, LmdbNativeAttemptMetrics parentMetrics,
+			FactorizedTail.Selection orderSelection, int desiredWorkers, double totalWork) {
 		MultiJoinPlan.OrderedPlan derived = orderSelection.derived;
 		PatternPlan root = (PatternPlan) derived.order[0];
 		long preflightAggregateSlots = preflightAggregateSlots(it, plan, derived, root, row);
@@ -150,16 +159,17 @@ final class LmdbNativeParallelAggregation {
 		// declare the genuinely front-loaded worker-start cost separately (gap-analysis C4): workers, snapshot
 		// sources and read transactions all exist before the first group can be produced, exactly as in the
 		// parallel row pipelines' proposal
-		// the workers run the derived order as batch pipelines over the whole join (its access work included, as
-		// the row site prices it) and update a group per joined row; the streaming part scales by the measured
-		// parallel speed-up and every worker is started up front
+		// Both partition and queue workers stop their pipeline at the selected tail and fold its
+		// multiplicities directly. Only a declined tail enumerates the full join.
 		long boundMask = row.boundMask();
 		LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(plan, row,
 				boundMask, it.groupSlots);
-		LmdbNativeCostVector streaming = LmdbNativePlanExecutionProfile.batchJoin(plan, derived, row, boundMask)
-				.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
-						LmdbNativeWork.rowsOut(plan, row, boundMask), row))
-				.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, threads));
+		LmdbNativeCostVector work = orderSelection.tail != null
+				? orderSelection.tailWork(plan.filters, row, it.groupSlots.length > 0, shape.rowsOut(), threads)
+				: LmdbNativePlanExecutionProfile.batchJoin(plan, derived, row, boundMask)
+						.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
+								shape.rowsOut(), row));
+		LmdbNativeCostVector streaming = work.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, threads));
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D)
 				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, threads))
 				.plus(LmdbNativeStaticPrior.parallelMerge(shape, threads));

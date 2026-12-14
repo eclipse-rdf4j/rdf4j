@@ -20,12 +20,17 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.math.BigInteger;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -75,6 +80,61 @@ public class TurtleParserTest extends AbstractParserTest {
 	@Override
 	protected RDFParser createRDFParser() {
 		return new TurtleParser();
+	}
+
+	@Test
+	public void testInputStreamBuffersDecodedCharactersBeforeReaderDispatch() throws IOException {
+		List<Reader> readers = new ArrayList<>();
+		TurtleParser dispatchParser = new TurtleParser() {
+			@Override
+			public synchronized void parse(Reader reader, String baseURI) throws IOException {
+				readers.add(reader);
+				super.parse(reader, baseURI);
+			}
+		};
+		String data = "<s> <p> <o> .";
+		dispatchParser.parse(new ByteArrayInputStream(data.getBytes(StandardCharsets.UTF_8)), baseURI);
+		assertInstanceOf(BufferedReader.class, readers.getFirst());
+
+		dispatchParser.parse(new StringReader(data) {
+			@Override
+			public int read(char[] characters, int offset, int length) throws IOException {
+				assertTrue(length <= 1, "A caller-supplied Reader should not be buffered");
+				return super.read(characters, offset, length);
+			}
+		}, baseURI);
+	}
+
+	@Test
+	public void testInputStreamDecodesBomUnicodeAndEscapesAcrossBufferRefills() throws IOException {
+		String literalStart = "<s> <p> \"";
+		String padding = "x".repeat(8191 - literalStart.length());
+		String data = "\uFEFF" + literalStart + padding + "😀\\n\\U0001F642\" .\r\n";
+
+		InputStream stream = new FilterInputStream(new ByteArrayInputStream(data.getBytes(StandardCharsets.UTF_8))) {
+			@Override
+			public int read(byte[] bytes, int offset, int length) throws IOException {
+				return super.read(bytes, offset, Math.min(length, 3));
+			}
+
+			@Override
+			public void close() {
+				fail("The parser must leave the caller's input stream open");
+			}
+		};
+		parser.parse(stream, baseURI);
+
+		assertThat(statementCollector.getStatements()).containsExactly(vf.createStatement(vf.createIRI(baseURI, "s"),
+				vf.createIRI(baseURI, "p"), vf.createLiteral(padding + "😀\n🙂")));
+	}
+
+	@Test
+	public void testInputStreamReportsLineAfterCrLfAcrossBufferRefills() {
+		String data = "#" + "x".repeat(8190) + "\r\n<s> <p> .";
+		RDFParseException error = assertThrows(RDFParseException.class,
+				() -> parser.parse(new ByteArrayInputStream(data.getBytes(StandardCharsets.UTF_8)), baseURI));
+
+		assertEquals(2, error.getLineNumber());
 	}
 
 	@Test

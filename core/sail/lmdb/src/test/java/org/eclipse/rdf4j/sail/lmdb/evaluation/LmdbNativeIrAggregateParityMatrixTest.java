@@ -12,19 +12,27 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -36,14 +44,15 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
 /**
- * Differential end-to-end coverage for the complete aggregate pipeline. Every case is compared with the generic
- * evaluator, generated IR, interpreted IR, and generated IR with the bounded parallel scheduler enabled. The cases
- * deliberately vary algebraic structure so parity does not depend on one query spelling or one root producer.
+ * End-to-end coverage for the aggregate pipeline in generated and interpreted IR, with serial and bounded parallel
+ * scheduling. Cases with shared expression semantics also compare results with the generic evaluator. Queries vary
+ * their algebraic structure and root producers.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -159,6 +168,140 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	}
 
 	@Test
+	void dictionaryRangesPreserveWeightedCounts() {
+		String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s ex:category ?o FILTER(CONTAINS(LCASE(?o), 'energy')) }";
+		String[] labels = { "Renewable ENERGY companies", "Renewable ENERGY companies", "Renewable ENERGY companies",
+				"Energy services", "Transport services", "Transport services" };
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI category = vf.createIRI(EX, "category");
+			connection.begin();
+			for (int i = 0; i < labels.length; i++) {
+				connection.add(vf.createIRI(EX, "item" + i), category,
+						i < 4 ? vf.createLiteral(labels[i]) : vf.createLiteral(labels[i], "en"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			List<String> tiny = rows(query, Mode.GENERIC, null);
+			assertThat(tiny).containsExactly("n=" + vf.createLiteral("4", XSD.INTEGER));
+			for (Mode mode : Mode.values()) {
+				assertThat(rows(query, mode, null)).as("tiny %s", mode).isEqualTo(tiny);
+			}
+
+			// More than eight full scan windows on two workers, plus repetitions of the original labels.
+			int roots = Math.toIntExact(12 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS);
+			connection.begin();
+			for (int i = 0; i < roots; i++) {
+				connection.add(vf.createIRI(EX, "extra" + i), category,
+						vf.createLiteral((i % 2 == 0 ? "renewable energy " : "transport services ") + i));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			List<String> expected = rows(query, Mode.GENERIC, null);
+			assertThat(expected).containsExactly("n=" + vf.createLiteral(Integer.toString(roots / 2 + 4), XSD.INTEGER));
+			assertThat(rows(query, Mode.GENERATED_SERIAL, "irAggregate")).isEqualTo(expected);
+			assertThat(rows(query, Mode.INTERPRETED_SERIAL, "irAggregateInterpreted")).isEqualTo(expected);
+			assertThat(rows(query, Mode.GENERATED_PARALLEL, null)).isEqualTo(expected);
+			for (Mode mode : List.of(Mode.INTERPRETED_PARALLEL, Mode.GENERATED_PARALLEL)) {
+				configure(mode);
+				set("rdf4j.lmdb.parallel.threads", "2");
+				String route = mode.janino ? "irAggregateParallel" : "irAggregateParallelInterpreted";
+				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+				prepared.setForcedLmdbExecutionStrategy(route);
+				try (TupleQueryResult result = prepared.evaluate()) {
+					assertThat(canonical(QueryResults.asList(result))).as(route).isEqualTo(expected);
+				}
+				String telemetry = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString();
+				assertThat(telemetry).contains("nativeIrSelectedOperatorActual=EnumerateAdjKeys")
+						.contains("nativeIrParallelWorkersStartedActual=2")
+						.contains("nativeExecutionPath=" + route + ",")
+						.contains("nativeIrParallelPartitionCountActual=12");
+				SailTupleQuery metadata = (SailTupleQuery) connection.prepareTupleQuery(PREFIX
+						+ "SELECT (COUNT(*) AS ?n) WHERE { ?s ex:category ?o FILTER(isLiteral(?o)) }");
+				metadata.setForcedLmdbExecutionStrategy(route);
+				assertThat(metadata.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString())
+						.contains("nativeIrParallelWorkersStartedActual=2")
+						.contains("nativeIrParallelPartitionCountActual=8,");
+			}
+			connection.begin();
+			connection.remove(vf.createIRI(EX, "extra0"), category, vf.createLiteral("renewable energy 0"));
+			connection.add(vf.createIRI(EX, "named"), category, vf.createLiteral("energy in graph"),
+					vf.createIRI(EX, "changes"));
+			connection.commit();
+			for (String variant : List.of(query, query.replace("energy", "absent"), query.replace("?s ex:category ?o",
+					"GRAPH ex:changes { ?s ex:category ?o }"))) {
+				var reference = rows(variant, Mode.GENERIC, null);
+				assertThat(rows(variant, Mode.GENERATED_PARALLEL, null)).isEqualTo(reference);
+				assertThat(rows(variant, Mode.INTERPRETED_PARALLEL, null)).isEqualTo(reference);
+			}
+		}
+	}
+
+	@Test
+	void dictionaryRangesPreserveIndependentNumericAndExtremaReductions() {
+		int roots = Math.toIntExact(9 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI category = vf.createIRI(EX, "dictionaryCategory");
+			connection.begin();
+			for (int i = 0; i < roots; i++) {
+				Literal label = vf.createLiteral((i % 2 == 0 ? "renewable energy " : "transport services ") + i);
+				connection.add(vf.createIRI(EX, "first" + i), category, label);
+				connection.add(vf.createIRI(EX, "second" + i), category, label);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+		}
+		String body = " WHERE { ?s ex:dictionaryCategory ?o }";
+		String prefix = "xsd:integer(STRSTARTS(STR(?o), 'renewable'))";
+		String suffix = "xsd:integer(STRENDS(STR(?o), '1'))";
+		List<String> queries = List.of("SELECT (SUM(" + prefix + ") AS ?saw)" + body,
+				"SELECT (AVG(" + suffix + ") AS ?rate)" + body,
+				"SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) (COUNT(*) AS ?total)" + body);
+		List<Executable> comparisons = new ArrayList<>();
+		for (String query : queries) {
+			List<String> expected = rows(query, Mode.GENERIC, null);
+			assertThat(expected).hasSize(1);
+			for (Mode mode : List.of(Mode.GENERATED_PARALLEL, Mode.INTERPRETED_PARALLEL)) {
+				comparisons.add(() -> {
+					String route = mode.janino ? "irAggregateParallel" : "irAggregateParallelInterpreted";
+					configure(mode);
+					set("rdf4j.lmdb.parallel.threads", "2");
+					try (SailRepositoryConnection connection = repository.getConnection()) {
+						SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+						prepared.setForcedLmdbExecutionStrategy(route);
+						try (TupleQueryResult result = prepared.evaluate()) {
+							assertThat(canonical(QueryResults.asList(result))).as(query).isEqualTo(expected);
+						}
+						GenericPlanNode plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+						assertThat(plan.toString()).as("%s via %s", query, route)
+								.contains("nativeIrSelectedOperatorActual=EnumerateAdjKeys")
+								.contains("nativeIrParallelWorkersStartedActual=2")
+								.contains("nativeExecutionPath=" + route + ",")
+								.contains("nativeIrParallelPartitionCountActual=9,");
+						assertThat(longMetric(plan, "nativeIrParallelRootsVisitedActual")).isEqualTo((long) roots);
+						assertThat(longMetric(plan, "nativeIrParallelNeighborValuesCopiedActual")).isZero();
+					}
+				});
+			}
+		}
+		assertAll(comparisons);
+	}
+
+	private static Long longMetric(GenericPlanNode plan, String name) {
+		Long value = plan.getLongMetricActual(name);
+		if (value == null && plan.getPlans() != null) {
+			for (GenericPlanNode child : plan.getPlans()) {
+				value = longMetric(child, name);
+				if (value != null) {
+					break;
+				}
+			}
+		}
+		return value;
+	}
+
+	@Test
 	void completeBindingsRemainEqualAcrossAllExecutionRungs() {
 		for (Case testCase : cases()) {
 			List<String> generic = rows(testCase.query(), Mode.GENERIC, null);
@@ -231,6 +374,440 @@ class LmdbNativeIrAggregateParityMatrixTest {
 						.isEqualTo(generic);
 			}
 		}
+	}
+
+	@Test
+	void unfilteredStringExtremaRetainTheirTermsAcrossKernelRungs() {
+		String predicate = "https://dblp.org/rdf/schema#signatureDblpName";
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI name = vf.createIRI(predicate);
+			IRI candidate = vf.createIRI(EX, "extremaCandidate");
+			IRI mixed = vf.createIRI(EX, "mixedExtrema");
+			connection.begin();
+			for (int i = 0; i < 192; i++) {
+				IRI subject = vf.createIRI(EX, "signature" + i);
+				connection.add(subject, candidate, vf.createLiteral(true));
+				connection.add(subject, name, vf.createLiteral("Stored author signature " + i));
+				if (i % 3 == 0) {
+					connection.add(subject, mixed, vf.createLiteral("Comparable English text " + i, "en"));
+				} else if (i % 3 == 1) {
+					connection.add(subject, mixed, vf.createLiteral("Comparable generic text " + i));
+				}
+			}
+			connection.add(vf.createIRI(EX, "signature0"), name, vf.createLiteral("Stored author signature \uE000"));
+			connection.add(vf.createIRI(EX, "signature0"), name,
+					vf.createLiteral("Stored author signature \uD800\uDC00"));
+			connection.add(vf.createIRI(EX, "signature0"), mixed,
+					vf.createLiteral("001", vf.createIRI("urn:unproved-datatype")));
+			connection.commit();
+		}
+		for (String aggregate : List.of("MIN", "MAX")) {
+			String query = "SELECT (" + aggregate + "(?o) AS ?extreme) WHERE { ?s <" + predicate + "> ?o }";
+			List<String> generic = rows(query, Mode.GENERIC, null);
+			assertThat(generic).hasSize(1);
+			assertThat(rows(query, Mode.GENERATED_SERIAL, "irAggregate")).isEqualTo(generic);
+			assertThat(rows(query, Mode.INTERPRETED_SERIAL, "irAggregateInterpreted")).isEqualTo(generic);
+			long before = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+			assertThat(rows(query, Mode.GENERATED_PARALLEL, "irAggregateParallel")).isEqualTo(generic);
+			assertThat(rows(query, Mode.INTERPRETED_PARALLEL, "irAggregateParallelInterpreted")).isEqualTo(generic);
+			assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isGreaterThanOrEqualTo(before + 2);
+		}
+		String mixedQuery = """
+				SELECT (MIN(?o) AS ?min) (MAX(?o) AS ?max) WHERE {
+				  ?s ex:extremaCandidate true .
+				  OPTIONAL { ?s ex:mixedExtrema ?o . }
+				}
+				""";
+		List<String> genericMixed = rows(mixedQuery, Mode.GENERIC, null);
+		assertThat(rows(mixedQuery, Mode.GENERATED_PARALLEL, null)).isEqualTo(genericMixed);
+		assertThat(rows(mixedQuery, Mode.INTERPRETED_PARALLEL, null)).isEqualTo(genericMixed);
+	}
+
+	@Test
+	void exactLiteralAggregatesMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI decimal = vf.createIRI(EX, "exactDecimal");
+			IRI integer = vf.createIRI(EX, "exactInteger");
+			Literal lowerDecimal = vf.createLiteral("9223372036854775808.49999999999999999997", XSD.DECIMAL);
+			Literal upperDecimal = vf.createLiteral("+09223372036854775808.50000000000000000003", XSD.DECIMAL);
+			Literal lowerInteger = vf.createLiteral("-09223372036854775816", XSD.INTEGER);
+			Literal upperInteger = vf.createLiteral("+09223372036854775814", XSD.INTEGER);
+			// Repeated values exercise multiplicity, while six distinct object keys allow two workers to partition.
+			List<Literal> decimals = List.of(lowerDecimal,
+					vf.createLiteral("9223372036854775808.49999999999999999998", XSD.DECIMAL),
+					vf.createLiteral("9223372036854775808.49999999999999999999", XSD.DECIMAL),
+					vf.createLiteral("9223372036854775808.50000000000000000001", XSD.DECIMAL),
+					vf.createLiteral("9223372036854775808.50000000000000000002", XSD.DECIMAL), upperDecimal);
+			List<Literal> integers = List.of(lowerInteger, vf.createLiteral("-9223372036854775812", XSD.INTEGER),
+					vf.createLiteral("9223372036854775808", XSD.INTEGER),
+					vf.createLiteral("9223372036854775810", XSD.INTEGER),
+					vf.createLiteral("9223372036854775811", XSD.INTEGER), upperInteger);
+			connection.begin();
+			for (int i = 0; i < 192; i++) {
+				IRI subject = vf.createIRI(EX, "exactNumber" + i);
+				connection.add(subject, decimal, decimals.get(i % decimals.size()));
+				connection.add(subject, integer, integers.get(i % integers.size()));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+
+			List<String> names = List.of("sum", "avg", "min", "max", "upper");
+			assertExactAggregateRoutes(connection, "exactDecimal", "9223372036854775808.5",
+					new ListBindingSet(names,
+							vf.createLiteral("1770887431076116955232.00000000000000000000", XSD.DECIMAL),
+							vf.createLiteral("9223372036854775808.50000000000000000000", XSD.DECIMAL),
+							lowerDecimal, upperDecimal, vf.createLiteral("96", XSD.INTEGER)));
+			assertExactAggregateRoutes(connection, "exactInteger", "9223372036854775809",
+					new ListBindingSet(names, vf.createLiteral("590295810358705651680", XSD.INTEGER),
+							vf.createLiteral("3074457345618258602.5", XSD.DECIMAL), lowerInteger, upperInteger,
+							vf.createLiteral("96", XSD.INTEGER)));
+		}
+	}
+
+	@Test
+	void compactAndWidenedAggregatesMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI decimal = vf.createIRI(EX, "scaledDecimal");
+			IRI integer = vf.createIRI(EX, "compactInteger");
+			List<Literal> mixed = List.of(vf.createLiteral("1.20", XSD.DECIMAL), vf.createLiteral("2", XSD.INTEGER),
+					vf.createLiteral("2.125", XSD.DECIMAL), vf.createLiteral("-1.125", XSD.DECIMAL),
+					vf.createLiteral("1.0000", XSD.DECIMAL), vf.createLiteral("0.80", XSD.DECIMAL));
+			// Each input fits an inline integer. The overall subtotal exceeds Long.MAX_VALUE.
+			long base = 30_000_000_000_000_000L;
+			int[] offsets = { 0, 1, 2, 4, 5, 6 };
+			connection.begin();
+			for (int i = 0; i < 384; i++) {
+				IRI subject = vf.createIRI(EX, "compactNumber" + i);
+				connection.add(subject, decimal, mixed.get(i % mixed.size()));
+				connection.add(subject, integer, vf.createLiteral(base + offsets[i % offsets.length]));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+
+			List<String> names = List.of("sum", "avg", "min", "max", "upper");
+			Literal half = vf.createLiteral("192", XSD.INTEGER);
+			assertExactAggregateRoutes(connection, "scaledDecimal", "1",
+					new ListBindingSet(names, vf.createLiteral("384.0000", XSD.DECIMAL),
+							vf.createLiteral("1.0000", XSD.DECIMAL), mixed.get(3), mixed.get(2), half));
+			assertExactAggregateRoutes(connection, "compactInteger", "30000000000000003",
+					new ListBindingSet(names, vf.createLiteral("11520000000000001152", XSD.INTEGER),
+							vf.createLiteral("30000000000000003", XSD.DECIMAL), vf.createLiteral(base),
+							vf.createLiteral(base + 6), half));
+		}
+	}
+
+	@Test
+	void mixedLiteralLexicalAggregatesMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI predicate = vf.createIRI(EX, "mixedLiteral");
+			List<Literal> values = List.of(vf.createLiteral("INF", XSD.FLOAT), vf.createLiteral("-INF", XSD.FLOAT),
+					vf.createLiteral("INF", XSD.DOUBLE), vf.createLiteral("-INF", XSD.DOUBLE),
+					vf.createLiteral("0", XSD.BOOLEAN), vf.createLiteral("1", XSD.BOOLEAN),
+					vf.createLiteral("P1DT2H", XSD.DAYTIMEDURATION), vf.createLiteral("0aFF", XSD.HEXBINARY));
+			connection.begin();
+			for (int i = 0; i < 192; i++) {
+				connection.add(vf.createIRI(EX, "mixedLiteral" + i), predicate, values.get(i % values.size()));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+
+			String query = """
+					SELECT (SUM(xsd:integer(STR(?v) = "INF")) AS ?positiveInfinity)
+					       (SUM(xsd:integer(STR(?v) = "-INF")) AS ?negativeInfinity)
+					       (SUM(xsd:integer(DATATYPE(?v) = xsd:boolean && STR(xsd:boolean(?v)) = STR(?v)))
+					        AS ?booleanSpelling)
+					       (SUM(xsd:integer(STR(?v) = "P1DT2H")) AS ?duration)
+					       (SUM(xsd:integer(STR(?v) = "0aFF")) AS ?binary)
+					WHERE { ?s ex:mixedLiteral ?v }
+					""";
+			Literal fortyEight = vf.createLiteral("48", XSD.INTEGER);
+			Literal twentyFour = vf.createLiteral("24", XSD.INTEGER);
+			assertAggregateRoutes(connection, query, "mixed literal spellings",
+					new ListBindingSet(
+							List.of("positiveInfinity", "negativeInfinity", "booleanSpelling", "duration", "binary"),
+							fortyEight, fortyEight, fortyEight, twentyFour, twentyFour));
+		}
+	}
+
+	@Test
+	void fractionalFloatPromotionMatchesEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "fractionalFloat", List.of(vf.createLiteral(0.1f),
+					vf.createLiteral(0.125f), vf.createLiteral(0.25f), vf.createLiteral(0.5f),
+					vf.createLiteral(-0.1f), vf.createLiteral(0.0f)));
+			assertNativeDatatypeCounts(connection, "fractional float promotion", """
+					SELECT (SUM(xsd:integer(?v > 0.1e0)) AS ?compared)
+					       (SUM(xsd:integer((?v + 0e0) > 0.1e0)) AS ?added)
+					       (SUM(xsd:integer(xsd:double(?v) > 0.1e0)) AS ?cast)
+					WHERE { ?s ex:fractionalFloat ?v }
+					""", List.of("compared", "added", "cast"), 128, 128, 128);
+		}
+	}
+
+	@Test
+	void timeOffsetsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "timeOffset", List.of(
+					vf.createLiteral("08:00:00+09:00", XSD.TIME),
+					vf.createLiteral("17:00:00-06:00", XSD.TIME),
+					vf.createLiteral("00:59:60+01:00", XSD.TIME),
+					vf.createLiteral("23:59:60Z", XSD.TIME),
+					vf.createLiteral("18:59:60-05:00", XSD.TIME),
+					vf.createLiteral("23:59:59", XSD.TIME)));
+			assertAggregatesMatchGeneric(connection, "time offsets", """
+					SELECT (COUNT(?v < "23:59:60Z"^^xsd:time) AS ?defined)
+					       (SUM(xsd:integer(COALESCE(?v < "23:59:60Z"^^xsd:time, false))) AS ?before)
+					       (SUM(xsd:integer(COALESCE(?v = "23:00:00Z"^^xsd:time, false))) AS ?equal)
+					WHERE { ?s ex:timeOffset ?v }
+					""");
+		}
+	}
+
+	@Test
+	void leapSecondsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "leap", List.of(
+					vf.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME),
+					vf.createLiteral("2016-12-31T23:59:60.25Z", XSD.DATETIME),
+					vf.createLiteral("2016-12-31T18:59:59.125-05:00", XSD.DATETIME),
+					vf.createLiteral("2017-01-01T00:00:00Z", XSD.DATETIME),
+					vf.createLiteral("2017-01-01T01:00:00+01:00", XSD.DATETIME),
+					vf.createLiteral("2016-12-31T23:59:59Z", XSD.DATETIME)));
+			assertDatatypeCounts(connection, "leap seconds", """
+					SELECT (SUM(xsd:integer(SECONDS(?v) >= 60)) AS ?leaps)
+					       (SUM(xsd:integer(SECONDS(?v) = 60.25)) AS ?fractionalLeap)
+					       (SUM(xsd:integer(?v < "2017-01-01T00:00:00Z"^^xsd:dateTime)) AS ?before)
+					       (SUM(xsd:integer(?v = "2017-01-01T00:00:00Z"^^xsd:dateTime)) AS ?midnight)
+					WHERE { ?s ex:leap ?v }
+					""", List.of("leaps", "fractionalLeap", "before", "midnight"), 64, 32, 128, 64);
+		}
+	}
+
+	@Test
+	void calendarValidityMatchesEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "calendarValidity", List.of(
+					vf.createLiteral("2000-02-29T04:05:06.125Z", XSD.DATETIME),
+					vf.createLiteral("2001-02-03T04:05:06", XSD.DATETIME),
+					vf.createLiteral("2001-02-03T04:05:06.0625+05:30", XSD.DATETIME),
+					vf.createLiteral("2000-02-29-05:00", XSD.DATE),
+					vf.createLiteral("04:05:06.5+01:00", XSD.TIME),
+					vf.createLiteral("7", XSD.INTEGER)));
+			assertDatatypeCounts(connection, "calendar operand validity",
+					"""
+							SELECT (COUNT(YEAR(?v)) AS ?years) (COUNT(SECONDS(?v)) AS ?seconds)
+							       (COUNT(TZ(?v)) AS ?zones) (COUNT(TIMEZONE(?v)) AS ?offsets)
+							       (COUNT(xsd:dateTime(?v)) AS ?timestamps)
+							       (SUM(xsd:integer(COALESCE(sameTerm(SECONDS(?v), "6.0625"^^xsd:decimal), false))) AS ?fineSeconds)
+							WHERE { ?s ex:calendarValidity ?v }
+							""",
+					List.of("years", "seconds", "zones", "offsets", "timestamps", "fineSeconds"),
+					128, 128, 160, 128, 128, 32);
+		}
+	}
+
+	@Test
+	void numericValidityMatchesEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "numericValidity", List.of(vf.createLiteral("256", XSD.UNSIGNED_BYTE),
+					vf.createLiteral("128", XSD.BYTE), vf.createLiteral("0x1p0", XSD.FLOAT),
+					vf.createLiteral("1E3", XSD.DECIMAL), vf.createLiteral(" \t+007 ", XSD.INT),
+					vf.createLiteral("18446744073709551616", XSD.INTEGER), vf.createLiteral(12)));
+			assertNativeDatatypeCounts(connection, "validated operands", """
+					SELECT (SUM(xsd:integer(isNumeric(?v))) AS ?numeric)
+					       (COUNT(?v + 1) AS ?computed)
+					       (SUM(xsd:integer(COALESCE(?v > 0, false))) AS ?positive)
+					WHERE { ?s ex:numericValidity ?v }
+					""", List.of("numeric", "computed", "positive"), 96, 96, 96);
+		}
+	}
+
+	@Test
+	void numericBooleanCastsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "numericBoolean", List.of(vf.createLiteral("NaN", XSD.FLOAT),
+					vf.createLiteral("NaN", XSD.DOUBLE), vf.createLiteral("INF", XSD.FLOAT),
+					vf.createLiteral("-INF", XSD.DOUBLE), vf.createLiteral(-0.0f), vf.createLiteral(-0.0d),
+					vf.createLiteral("0.000", XSD.DECIMAL), vf.createLiteral("0." + "0".repeat(350), XSD.DECIMAL),
+					vf.createLiteral("0." + "0".repeat(350) + "1", XSD.DECIMAL), vf.createLiteral(2)));
+			assertNativeDatatypeCounts(connection, "numeric boolean casts", """
+					SELECT (SUM(xsd:integer(sameTerm(xsd:boolean(?v), false))) AS ?falseValues)
+					       (SUM(xsd:integer(sameTerm(xsd:boolean(?v), true) &&
+					                         (sameTerm(?v, "INF"^^xsd:float) || sameTerm(?v, "-INF"^^xsd:double)
+					                          || ?v = 2 || STRENDS(STR(?v), "1")))) AS ?expectedTrueValues)
+					WHERE { ?s ex:numericBoolean ?v }
+					""", List.of("falseValues", "expectedTrueValues"), 192, 128);
+		}
+	}
+
+	@Test
+	void decimalRoundTiesMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "decimalTie", List.of("-2.50", "-1.5", "-0.5", "0.5", "1.5", "2.5")
+					.stream()
+					.map(label -> vf.createLiteral(label, XSD.DECIMAL))
+					.toList());
+			assertNativeDatatypeCounts(connection, "decimal round ties", """
+					SELECT (SUM(xsd:integer(ROUND(?v))) AS ?rounded)
+					       (SUM(xsd:integer(sameTerm(ROUND(?v), "-2"^^xsd:decimal))) AS ?negativeTie)
+					WHERE { ?s ex:decimalTie ?v }
+					""", List.of("rounded", "negativeTie"), 96, 32);
+		}
+	}
+
+	@Test
+	void packedCalendarCastsAndFineThresholdsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "calendarCasts", List.of(
+					vf.createLiteral("2024-02-29T23:59:59.999Z", XSD.DATETIME),
+					vf.createLiteral("2024-03-01T00:00:00.00Z", XSD.DATETIME),
+					vf.createLiteral("2024-03-01T00:00:00.001Z", XSD.DATETIME),
+					vf.createLiteral("2024-03-01T01:00:00.0000002+01:00", XSD.DATETIME)));
+			assertDatatypeCounts(connection, "packed calendar comparisons and casts", """
+					SELECT (SUM(xsd:integer(?v < "2024-03-01T00:00:00.0000001Z"^^xsd:dateTime)) AS ?before)
+					       (SUM(xsd:integer("2024-03-01T00:00:00.0000001Z"^^xsd:dateTime < ?v)) AS ?after)
+					       (SUM(xsd:integer(DAY(xsd:date(?v)) = 29)) AS ?leap)
+					       (SUM(xsd:integer(TZ(xsd:date(?v)) = "-00:00")) AS ?converted)
+					WHERE { ?s ex:calendarCasts ?v }
+					""", List.of("before", "after", "leap", "converted"), 64, 64, 32, 96);
+		}
+	}
+
+	@Test
+	void fractionalSecondsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "fractionalSeconds", List.of(
+					vf.createLiteral("2026-01-02T03:04:59Z", XSD.DATETIME),
+					vf.createLiteral("2026-01-02T03:04:59.00Z", XSD.DATETIME),
+					vf.createLiteral("2026-01-02T03:04:59.000Z", XSD.DATETIME),
+					vf.createLiteral("2026-01-02T03:04:59.120Z", XSD.DATETIMESTAMP),
+					vf.createLiteral("2026-01-02T03:04:59.001Z", XSD.DATETIME),
+					vf.createLiteral("2026-01-02T03:04:59.123456789123456789Z", XSD.DATETIME),
+					vf.createLiteral("2026-01-02", XSD.DATE)));
+			assertAggregatesMatchGeneric(connection, "seconds precision", """
+					SELECT (COUNT(SECONDS(?v)) AS ?defined)
+					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59"^^xsd:decimal))) AS ?whole)
+					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.0"^^xsd:decimal))) AS ?zeroMillis)
+					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.12"^^xsd:decimal))) AS ?twoDigits)
+					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.001"^^xsd:decimal))) AS ?millis)
+					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.123456789123456789"^^xsd:decimal))) AS ?precise)
+					WHERE { ?s ex:fractionalSeconds ?v }
+					""");
+		}
+	}
+
+	@Test
+	void derivedIntegerCastsMatchEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			populateDatatypeInputs(connection, "integerCast", List.of(vf.createLiteral("-128.9", XSD.DECIMAL),
+					vf.createLiteral("127.9", XSD.DECIMAL), vf.createLiteral(128), vf.createLiteral(-129),
+					vf.createLiteral("007", XSD.BYTE), vf.createLiteral("NaN", XSD.FLOAT)));
+			assertNativeDatatypeCounts(connection, "derived integer casts", """
+					SELECT (COUNT(xsd:byte(?v)) AS ?valid)
+					       (SUM(xsd:integer(sameTerm(COALESCE(xsd:byte(?v), "error"), "007"^^xsd:byte))) AS ?preserved)
+					       (SUM(xsd:integer(sameTerm(COALESCE(xsd:byte(?v), "error"), "-128"^^xsd:byte))) AS ?minimum)
+					       (SUM(xsd:integer(sameTerm(COALESCE(xsd:byte(?v), "error"), "127"^^xsd:byte))) AS ?maximum)
+					WHERE { ?s ex:integerCast ?v }
+					""", List.of("valid", "preserved", "minimum", "maximum"), 96, 32, 32, 32);
+		}
+	}
+
+	private void populateDatatypeInputs(SailRepositoryConnection connection, String predicate, List<Literal> values) {
+		ValueFactory vf = connection.getValueFactory();
+		IRI property = vf.createIRI(EX, predicate);
+		connection.begin();
+		for (int i = 0; i < 32 * values.size(); i++) {
+			connection.add(vf.createIRI(EX, predicate + i), property, values.get(i % values.size()));
+		}
+		connection.commit();
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+	}
+
+	private void assertDatatypeCounts(SailRepositoryConnection connection, String description, String query,
+			List<String> names, int... expectedCounts) {
+		assertAggregateRoutes(connection, query, description, datatypeCounts(connection, names, expectedCounts));
+	}
+
+	private void assertNativeDatatypeCounts(SailRepositoryConnection connection, String description, String query,
+			List<String> names, int... expectedCounts) {
+		assertNativeAggregateRoutes(connection, query, description,
+				canonical(List.of(datatypeCounts(connection, names, expectedCounts))));
+	}
+
+	private static BindingSet datatypeCounts(SailRepositoryConnection connection, List<String> names,
+			int[] expectedCounts) {
+		ValueFactory vf = connection.getValueFactory();
+		return new ListBindingSet(names, Arrays.stream(expectedCounts)
+				.mapToObj(count -> vf.createLiteral(Integer.toString(count), XSD.INTEGER))
+				.toList());
+	}
+
+	private void assertExactAggregateRoutes(SailRepositoryConnection connection, String predicate, String threshold,
+			BindingSet expected) {
+		String query = """
+				SELECT (SUM(?v) AS ?sum) (AVG(?v) AS ?avg) (MIN(?v) AS ?min) (MAX(?v) AS ?max)
+				       (SUM(xsd:integer(?v > %s)) AS ?upper)
+				WHERE { ?s ex:%s ?v }
+				""".formatted(threshold, predicate);
+		assertAggregateRoutes(connection, query, predicate, expected);
+	}
+
+	private void assertAggregateRoutes(SailRepositoryConnection connection, String query, String description,
+			BindingSet expected) {
+		List<String> expectedRows = canonical(List.of(expected));
+		assertAll(description,
+				() -> assertThat(rows(query, Mode.GENERIC, null)).as("generic %s", description)
+						.isEqualTo(expectedRows),
+				() -> assertNativeAggregateRoutes(connection, query, description, expectedRows));
+	}
+
+	private void assertAggregatesMatchGeneric(SailRepositoryConnection connection, String description, String query) {
+		List<String> genericRows = rows(query, Mode.GENERIC, null);
+		assertThat(genericRows).as("generic %s", description).hasSize(1);
+		assertNativeAggregateRoutes(connection, query, description, genericRows);
+	}
+
+	private void assertNativeAggregateRoutes(SailRepositoryConnection connection, String query, String description,
+			List<String> expectedRows) {
+		List<Executable> checks = new ArrayList<>();
+		for (Mode mode : List.of(Mode.GENERATED_SERIAL, Mode.INTERPRETED_SERIAL, Mode.GENERATED_PARALLEL,
+				Mode.INTERPRETED_PARALLEL)) {
+			checks.add(() -> {
+				String route = mode.aggregateRoute();
+				configure(mode);
+				if (mode.parallel) {
+					set("rdf4j.lmdb.parallel.threads", "2");
+				}
+				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+				prepared.setForcedLmdbExecutionStrategy(route);
+				List<String> actual;
+				try (TupleQueryResult result = prepared.evaluate()) {
+					actual = canonical(QueryResults.asList(result));
+				}
+				var telemetry = assertThat(prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString())
+						.as("%s %s", description, route)
+						.contains("nativeExecutionPath=" + route + ",");
+				if (mode.parallel) {
+					telemetry.contains("nativeIrParallelWorkersStartedActual=2");
+				}
+				assertThat(actual).as("%s %s", description, route).isEqualTo(expectedRows);
+			});
+		}
+		assertAll(description, checks);
 	}
 
 	@Test
@@ -388,6 +965,83 @@ class LmdbNativeIrAggregateParityMatrixTest {
 		return result;
 	}
 
+	@Test
+	void arithmeticAndWeightedCountsReachEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			// Each of 16 stream keys has six incoming links and six distinct numeric objects.
+			assertDatatypeCounts(connection, "weighted joins",
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s ex:link ?stream . ?stream ex:value ?type }",
+					List.of("n"), 576);
+			assertDatatypeCounts(connection, "weighted optional",
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s ex:link ?stream OPTIONAL { ?stream ex:value ?type } }",
+					List.of("n"), 576);
+			assertDatatypeCounts(connection, "arithmetic filter and sum",
+					"SELECT (SUM(?square) AS ?n) WHERE { ?s ex:link ?stream . ?stream ex:value ?v "
+							+ "FILTER(?v * 2 + 1 > 5) BIND(?v * ?v AS ?square) }",
+					List.of("n"), 6 * IntStream.range(0, 96)
+							.map(i -> 1 + i % 7)
+							.filter(v -> v > 2)
+							.map(v -> v * v)
+							.sum());
+		}
+	}
+
+	@Test
+	void booleanIntegerAggregationMatchesEveryKernelRoute() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI predicate = vf.createIRI(EX, "label");
+			connection.begin();
+			for (int i = 0; i < 96; i++) {
+				connection.add(vf.createIRI(EX, "repeat" + i), predicate,
+						vf.createLiteral(i < 80 ? "plain-repeated" : "other repeated label"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+		}
+		String query = "SELECT (SUM(xsd:integer(STRSTARTS(?label, 'plain-'))) AS ?sum) "
+				+ "WHERE { ?s ex:label ?label }";
+		List<String> expected = rows(query, Mode.GENERIC, null);
+		assertThat(expected).containsExactly("sum=\"144\"^^<" + XSD.INTEGER + ">");
+		for (Mode mode : List.of(Mode.GENERATED_SERIAL, Mode.INTERPRETED_SERIAL, Mode.GENERATED_PARALLEL,
+				Mode.INTERPRETED_PARALLEL)) {
+			String route = mode.aggregateRoute();
+			long priorParallelRuns = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+			LmdbNativeKernelExecution.resetMetrics();
+			assertThat(rows(query, mode, route)).as(route).isEqualTo(expected);
+			if (mode.parallel) {
+				assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).as(route)
+						.isGreaterThan(priorParallelRuns);
+			} else {
+				assertThat((mode.janino ? LmdbNativeKernelExecution.AGG_COMPILED_BINDS
+						: LmdbNativeKernelExecution.AGG_INTERPRETED_BINDS).get()).as(route).isPositive();
+			}
+		}
+	}
+
+	@Test
+	void booleanIntegerBindingsMatchGenericAcrossComposition() {
+		for (String query : List.of(
+				"SELECT (SUM(xsd:integer(STRSTARTS(?label, 'z'))) AS ?sum) WHERE { ?s ex:label ?label }",
+				"SELECT (SUM(xsd:integer(STRSTARTS(?v, 'a'))) AS ?sum) WHERE { ?s ex:value ?v }",
+				"SELECT (SUM(xsd:integer(STRSTARTS(?v, 'a'))) AS ?sum) WHERE { ?s ex:absent ?v }",
+				"SELECT ?s (SUM(?integer) AS ?sum) (SUM(DISTINCT ?integer) AS ?distinct) (AVG(?integer) AS ?avg) "
+						+ "WHERE { ?s ex:lexical ?v BIND(xsd:integer(STRENDS(?v, '1')) AS ?integer) } GROUP BY ?s "
+						+ "HAVING(COUNT(*) > 1)",
+				"SELECT ?integer (COUNT(*) AS ?count) WHERE { ?s ex:lexical ?v "
+						+ "BIND(xsd:integer(STRSTARTS(?v, 'plain-')) AS ?integer) } GROUP BY ?integer",
+				"SELECT (SUM(?value) AS ?sum) WHERE { "
+						+ "{ SELECT ?s ?value WHERE { ?s ex:label ?label "
+						+ "BIND(xsd:integer(STRSTARTS(?label, 'plain-')) AS ?value) } } "
+						+ "UNION { ?s ex:value ?value OPTIONAL { ?s ex:label ?label } } "
+						+ "FILTER EXISTS { ?s ex:label ?seen } MINUS { ?s ex:blocked ?blocked } }")) {
+			List<String> expected = rows(query, Mode.GENERIC, null);
+			for (Mode mode : List.of(Mode.GENERATED_PARALLEL, Mode.INTERPRETED_PARALLEL)) {
+				assertThat(rows(query, mode, null)).as("%s %s", mode, query).isEqualTo(expected);
+			}
+		}
+	}
+
 	private record Case(String name, String query) {
 	}
 
@@ -406,6 +1060,16 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			this.nativeEngine = nativeEngine;
 			this.janino = janino;
 			this.parallel = parallel;
+		}
+
+		String aggregateRoute() {
+			return switch (this) {
+			case GENERATED_SERIAL -> "irAggregate";
+			case INTERPRETED_SERIAL -> "irAggregateInterpreted";
+			case GENERATED_PARALLEL -> "irAggregateParallel";
+			case INTERPRETED_PARALLEL -> "irAggregateParallelInterpreted";
+			case GENERIC -> throw new IllegalStateException("Generic evaluation has no native aggregate route");
+			};
 		}
 	}
 }

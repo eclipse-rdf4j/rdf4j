@@ -837,6 +837,40 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		FOREIGN_PROBE
 	}
 
+	@Test
+	void outerCancellationReleasesWorkersBlockedOnRowOutput() throws Exception {
+		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		CountDownLatch snapshotsClosed = new CountDownLatch(2);
+		// The coordinator takes one page at startup and the two workers can queue four more pages.
+		CountDownLatch outputBackedUp = new CountDownLatch(6);
+		ProbeSource source = new ProbeSource(null, false, false, null, snapshotsClosed);
+		Scenario scenario = scenario(source);
+		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(plan, scenario.row, null);
+		assertThat(lowered).isNotNull();
+		try (RowCursor cursor = openParallelRowsWithKernel(lowered, plan, scenario, kernel -> new JaninoKernel() {
+			@Override
+			public void bind(KernelContext context) {
+			}
+
+			@Override
+			public int fill(long[] rowBuffer, int maxRows) {
+				Arrays.fill(rowBuffer, 0, kernel.stride(), 1L);
+				outputBackedUp.countDown();
+				return 1;
+			}
+		})) {
+			assertThat(cursor).isNotNull();
+			assertThat(outputBackedUp.await(10L, TimeUnit.SECONDS)).isTrue();
+			assertThat(scenario.emitter.requestCancellation()).isTrue();
+			assertThat(snapshotsClosed.await(10L, TimeUnit.SECONDS))
+					.as("workers must release snapshots even when result close is waiting for their read operations")
+					.isTrue();
+		} finally {
+			scenario.emitter.close();
+		}
+	}
+
 	@ParameterizedTest
 	@EnumSource(CloseControl.class)
 	void rowCursorCloseDistinguishesItsWorkerStopFromProbeFailures(CloseControl control) throws Exception {

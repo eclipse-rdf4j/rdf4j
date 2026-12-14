@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -64,6 +65,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -459,6 +461,93 @@ public class LmdbTypeMatrixTest {
 		// kernel at 8x, 2026-11-03)
 		assertThat(parallel.getOrDefault("GROUP_UPDATE", 0D)).as("parallel merge: %s", features)
 				.isLessThanOrEqualTo(10D * 10D * 3D);
+	}
+
+	@ParameterizedTest(name = "generated={0}, parallel={1}")
+	@CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+	void filteredTypeMatrixReusesPredicateDictionaryReader(boolean generated, boolean parallel) {
+		String nativeEnabled = "rdf4j.lmdb.nativeQueryEngine.enabled";
+		captureProperty(nativeEnabled);
+		enableTypeMatrixIr(generated);
+		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		System.setProperty("rdf4j.lmdb.parallel.threads", parallel ? "2" : "1");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", parallel ? "2" : "1");
+
+		int predicateCount = 64;
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc,psoc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setValueOverlayEnabled(false));
+		repository = new SailRepository(store);
+		String query = LINKAGE_MATRIX.replace("?p != rdf:type",
+				"STRSTARTS(LCASE(STR(?p)), \"" + EX + "keep\")");
+		String route = "irAggregateTypeMatrix" + (parallel ? "Parallel" : "") + (generated ? "" : "Interpreted");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			seedPredicateFilterMatrix(connection, predicateCount);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store))
+					.as(store.getDirectAdjacencyReadinessDescription())
+					.isTrue();
+			System.setProperty(nativeEnabled, "false");
+			SailTupleQuery reference = prepare(connection, query, null);
+			reference.setIncludeInferred(false);
+			reference.setLmdbResultCacheRequested(false);
+			var expected = QueryResults.asList(reference.evaluate());
+			assertThat(expected).hasSize(2);
+
+			System.setProperty(nativeEnabled, "true");
+			SailTupleQuery nativeQuery = prepare(connection, query, route);
+			nativeQuery.setIncludeInferred(false);
+			nativeQuery.setLmdbResultCacheRequested(false);
+			AtomicInteger admissions = new AtomicInteger();
+			Thread coordinator = Thread.currentThread();
+			NativeQuerySourceAccess.setDictionaryAdmissionObserver(store, () -> {
+				if (Thread.currentThread() == coordinator) {
+					admissions.incrementAndGet();
+				}
+			});
+			long readsBefore = LmdbNativeValueCodec.ZERO_COPY_READS.get();
+			long reads;
+			try {
+				assertThat(QueryResults.asList(nativeQuery.evaluate())).containsExactlyElementsOf(expected);
+				reads = LmdbNativeValueCodec.ZERO_COPY_READS.get() - readsBefore;
+			} finally {
+				NativeQuerySourceAccess.setDictionaryAdmissionObserver(store, null);
+			}
+			String executed = nativeQuery.explain(Explanation.Level.Telemetry).toString();
+			assertThat(executed).containsPattern("nativeExecutionPath=" + route + "\\b")
+					.contains("nativeIrSelectedOperatorActual=TypeMatrixAggregate");
+			if (parallel) {
+				assertThat(executed)
+						.containsPattern("nativeIrParallelWorkersWithNonZeroWorkActual=(?:[2-9]|[1-9][0-9]+)\\b");
+			}
+			System.out.printf("%s used %d dictionary admissions for %d raw payload reads%n",
+					route, admissions.get(), reads);
+			assertThat(reads).as("one lexical predicate input per distinct edge predicate")
+					.isGreaterThanOrEqualTo(predicateCount);
+			assertThat(admissions.get()).as("%s coordinator dictionary admissions", route)
+					.isPositive()
+					.isLessThan(predicateCount / 4);
+		}
+	}
+
+	private static void seedPredicateFilterMatrix(SailRepositoryConnection connection, int predicateCount) {
+		ValueFactory factory = connection.getValueFactory();
+		IRI person = factory.createIRI(EX, "Person");
+		IRI employee = factory.createIRI(EX, "Employee");
+		IRI place = factory.createIRI(EX, "Place");
+		IRI target = factory.createIRI(EX, "target");
+		connection.begin();
+		connection.add(target, RDF.TYPE, place);
+		for (int i = 0; i < 32; i++) {
+			IRI source = factory.createIRI(EX, "source" + i);
+			connection.add(source, RDF.TYPE, i % 2 == 0 ? person : employee);
+			for (int p = 0; p < predicateCount; p++) {
+				IRI predicate = factory.createIRI(EX, (p % 2 == 0 ? "KEEP" : "drop") + p);
+				connection.add(source, predicate, target);
+			}
+		}
+		connection.commit();
 	}
 
 	private static void enableTypeMatrixIr(boolean janinoEnabled) {
