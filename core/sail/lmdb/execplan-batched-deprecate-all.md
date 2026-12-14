@@ -29,7 +29,9 @@ connection getting faster per statement; the baselines are about 52–59 µs and
 - [x] (2026-12-14 09:40Z) Milestone 1: `TripleStore.removeQuads` for fully bound quads that may be missing. The two
   new `TripleStoreBatchedRemoveTest` tests failed to compile without the method (`cannot find symbol` at
   `store.removeQuads`) and pass with it; the class is 9/9.
-- [ ] Milestone 2: `LmdbSailSink.deprecateAll` override.
+- [x] (2026-12-14 06:05Z) Milestone 2: `LmdbSailSink.deprecateAll` override. `LmdbBatchedDeprecateAllTest`: the two
+  batching tests failed at "chunk remover used" before the override and pass after; the inferred-only guard passed
+  before and after. Regression set 136/136.
 - [ ] Milestone 3: round size, measurement and full module run.
 
 ## Surprises & Discoveries

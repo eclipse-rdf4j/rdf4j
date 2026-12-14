@@ -4134,6 +4134,14 @@ class LmdbSailStore implements SailStore {
 	/**
 	 * An operation publishes its terminal failure before publishing completion to its waiting caller.
 	 */
+	/** Statements resolved per round when a sink removes a committed changeset's statements. */
+	private static final int DEPRECATE_ROUND_SIZE = 4096;
+
+	@FunctionalInterface
+	private interface IORemoval {
+		long run() throws IOException;
+	}
+
 	abstract static class StatefulOperation implements Operation {
 		volatile boolean finished;
 		Throwable failure;
@@ -12615,28 +12623,8 @@ class LmdbSailStore implements SailStore {
 				throws IOException {
 			long[] removeCount = { 0 };
 			try {
+				Consumer<long[]> removed = removedQuadHandler(explicit, removeCount);
 				for (long contextId : contexts) {
-					Consumer<long[]> removed = quad -> {
-						removeCount[0]++;
-						if (backupPublicationEnabled || explicit && sketchBasedJoinEstimator != null) {
-							try {
-								Statement removedStatement = valueStore.withWriterCaptureContext(
-										(stack, txn) -> captureBackupStatement(quadToStatement(quad)));
-								queueBackupRemove(removedStatement);
-								if (explicit) {
-									queueEstimatorRemove(removedStatement);
-								}
-							} catch (IOException e) {
-								throw new UncheckedIOException(e);
-							}
-						}
-						for (long id : quad) {
-							if (id != ValueIds.NULL_CONTEXT && !ValueIds.isInlined(id)) {
-								// only add references, exclude inlined values
-								mutationUnusedIds().add(id);
-							}
-						}
-					};
 					if (valueStore.getFormat().isLegacy() && LegacySemanticScope.containsLanguage(expected)) {
 						tripleStore.removeTriples(matchingWriterRecords(subj, pred, obj, contextId, explicit, expected),
 								explicit, removed);
@@ -12648,6 +12636,147 @@ class LmdbSailStore implements SailStore {
 				throw e.getCause();
 			}
 			return removeCount[0];
+		}
+
+		/**
+		 * The callback for every removed quad: counts it, publishes it to backup and the join estimator, and marks its
+		 * value IDs as possibly unused.
+		 */
+		private Consumer<long[]> removedQuadHandler(boolean explicit, long[] removeCount) {
+			return quad -> {
+				removeCount[0]++;
+				if (backupPublicationEnabled || explicit && sketchBasedJoinEstimator != null) {
+					try {
+						Statement removedStatement = valueStore.withWriterCaptureContext(
+								(stack, txn) -> captureBackupStatement(quadToStatement(quad)));
+						queueBackupRemove(removedStatement);
+						if (explicit) {
+							queueEstimatorRemove(removedStatement);
+						}
+					} catch (IOException e) {
+						throw new UncheckedIOException(e);
+					}
+				}
+				for (long id : quad) {
+					if (id != ValueIds.NULL_CONTEXT && !ValueIds.isInlined(id)) {
+						// only add references, exclude inlined values
+						mutationUnusedIds().add(id);
+					}
+				}
+			};
+		}
+
+		/**
+		 * Removes a committed changeset's statements in rounds of resolved quads, each edited into the indexes as one
+		 * batch. NONE isolation with native checkpoints keeps its own per-statement protocol.
+		 */
+		@Override
+		public void deprecateAll(Set<Statement> deprecated) throws SailException {
+			if (deprecated.isEmpty()) {
+				return;
+			}
+			if (nativeCheckpoints || deprecated.size() == 1) {
+				SailSink.super.deprecateAll(deprecated);
+				return;
+			}
+			Statement last = null;
+			acquireMutationStoreAccess();
+			try (SailWriteContinuation.Scope continuation = beginNativeContinuation()) {
+				startTransaction(false);
+				flushPendingBulkAdd();
+				// Removal can retire values the fresh session still maps; later additions must look them up.
+				invalidateFreshValueSession();
+				boolean legacy = valueStore.getFormat().isLegacy();
+				int capacity = Math.min(deprecated.size(), DEPRECATE_ROUND_SIZE);
+				long[] subj = new long[capacity];
+				long[] pred = new long[capacity];
+				long[] obj = new long[capacity];
+				long[] context = new long[capacity];
+				int size = 0;
+				Map<Value, Long> ids = new HashMap<>();
+				for (Statement statement : deprecated) {
+					last = statement;
+					long subjId = valueStore.getId(statement.getSubject());
+					long predId = cachedId(ids, statement.getPredicate());
+					long objId = valueStore.getId(statement.getObject());
+					Resource contextValue = statement.getContext();
+					long contextId = contextValue == null ? ValueIds.NULL_CONTEXT
+							: cachedId(ids, contextValue);
+					if (subjId == LmdbValue.UNKNOWN_ID || predId == LmdbValue.UNKNOWN_ID
+							|| objId == LmdbValue.UNKNOWN_ID || contextId == LmdbValue.UNKNOWN_ID) {
+						// a statement using an unknown value cannot be stored
+						continue;
+					}
+					if (legacy && LegacySemanticScope.containsLanguage(statement.getObject())) {
+						long objectId = objId;
+						Value object = statement.getObject();
+						long[] contexts = { contextId };
+						runRemoval(() -> removeStatements(subjId, predId, objectId, object, explicit, contexts));
+						continue;
+					}
+					subj[size] = subjId;
+					pred[size] = predId;
+					obj[size] = objId;
+					context[size] = contextId;
+					if (++size == capacity) {
+						removeRound(subj, pred, obj, context, size);
+						size = 0;
+						ids.clear();
+					}
+				}
+				if (size > 0) {
+					removeRound(subj, pred, obj, context, size);
+				}
+			} catch (IOException e) {
+				rollbackAfterMutationFailure(e);
+				throw new SailException(e);
+			} catch (RuntimeException | Error e) {
+				rollbackAfterMutationFailure(e);
+				reportMutationFailure(writerOwner(),
+						"Encountered an unexpected problem while trying to remove statements",
+						last, false, e);
+				throw e;
+			} finally {
+				sinkStoreAccessLock.unlock();
+			}
+		}
+
+		private long cachedId(Map<Value, Long> ids, Value value) throws IOException {
+			Long id = ids.get(value);
+			if (id == null) {
+				id = valueStore.getId(value);
+				ids.put(value, id);
+			}
+			return id;
+		}
+
+		private void removeRound(long[] subj, long[] pred, long[] obj, long[] context, int size) throws IOException {
+			Consumer<long[]> removed = removedQuadHandler(explicit, new long[1]);
+			runRemoval(() -> {
+				try {
+					tripleStore.removeQuads(subj, pred, obj, context, size, explicit, removed);
+				} catch (UncheckedIOException e) {
+					throw e.getCause();
+				}
+				return 0L;
+			});
+		}
+
+		/** Runs a removal on the native writer thread when one owns the transaction, else on this thread. */
+		private long runRemoval(IORemoval removal) throws IOException {
+			if (multiThreadingActive) {
+				long[] removeCount = new long[1];
+				StatefulOperation removeOp = new StatefulOperation() {
+					@Override
+					void executeCaptured() throws IOException {
+						removeCount[0] = removal.run();
+					}
+				};
+				enqueueAsync(removeOp);
+				awaitStatefulOperation(removeOp);
+				return removeCount[0];
+			}
+			return removal.run();
 		}
 
 		private long removeStatements(Resource subj, IRI pred, Value obj, boolean explicit, Resource... contexts)
@@ -12709,21 +12838,7 @@ class LmdbSailStore implements SailStore {
 					}
 				}
 
-				if (multiThreadingActive) {
-					long[] removeCount = new long[1];
-					StatefulOperation removeOp = new StatefulOperation() {
-						@Override
-						void executeCaptured() throws IOException {
-							removeCount[0] = removeStatements(subjID, predID, objID, obj, explicit, contextIds);
-						}
-					};
-
-					enqueueAsync(removeOp);
-					awaitStatefulOperation(removeOp);
-					return removeCount[0];
-				} else {
-					return removeStatements(subjID, predID, objID, obj, explicit, contextIds);
-				}
+				return runRemoval(() -> removeStatements(subjID, predID, objID, obj, explicit, contextIds));
 			} catch (IOException e) {
 				rollbackAfterMutationFailure(e);
 				throw new SailException(e);
