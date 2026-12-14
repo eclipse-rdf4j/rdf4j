@@ -18,6 +18,8 @@ import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -195,9 +197,22 @@ class LmdbNativeBatchHashCostTest {
 	}
 
 	private LmdbNativeCostQuote quote(MultiJoinPlan plan, int capacity) {
-		try (var proposal = LmdbNativeHashJoin.propose(plan, row, capacity)) {
-			assertThat(proposal).as("a hash-beneficial indexed fixture").isNotNull();
-			return LmdbNativeStrategyProposal.quote(proposal);
+		try {
+			// Exercise the concrete route even when the complete admission model correctly declines it.
+			// Admission behavior has its own source-aware tests; these fixtures verify the cursor's quote.
+			Class<?> candidateType = Class.forName(LmdbNativeHashJoin.class.getName() + "$Candidate");
+			Constructor<?> constructor = candidateType.getDeclaredConstructor(PatternPlan.class, SlotPlan.class,
+					int[].class, int.class, double.class, double.class);
+			constructor.setAccessible(true);
+			Object candidate = constructor.newInstance(plan.children[0], plan.children[1], new int[] { 0 },
+					Integer.getInteger(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY), 0D,
+					LmdbNativeCostVectors.rows(plan.children[1], row, 0L));
+			Method method = LmdbNativeHashJoin.class.getDeclaredMethod("costQuote", SlotPlan.class,
+					MaskedFilter[].class, candidateType, RowState.class, int.class);
+			method.setAccessible(true);
+			return (LmdbNativeCostQuote) method.invoke(null, plan, plan.filters, candidate, row, capacity);
+		} catch (ReflectiveOperationException failure) {
+			throw new AssertionError(failure);
 		}
 	}
 

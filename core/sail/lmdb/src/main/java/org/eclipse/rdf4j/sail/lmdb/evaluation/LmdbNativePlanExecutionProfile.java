@@ -978,6 +978,18 @@ final class LmdbNativePlanExecutionProfile {
 		return plan instanceof PathPlan && mode != Mode.KERNEL && (memoReadMask(plan) & prefixProducedMask) == 0L;
 	}
 
+	/** JoinPlan.openBatch bridges its left batch to rows, runs the ordinary right cursor, then packs results. */
+	static LmdbNativeCostVector batchJoinFallback(JoinPlan join, RowState row, long mask, long assuredMask) {
+		var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+		LmdbNativeCostVector right = nativeProfile.repeated(LmdbNativeCostVector.zero(), join.left, join.right,
+				mask, assuredMask);
+		return profile(join.left, row, mask, assuredMask, Mode.BATCH)
+				.plus(scaleInterpreted(right, GENERIC_ROW_PREMIUM))
+				.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, GENERIC_ROW_PREMIUM, join.left, row,
+						mask))
+				.plus(LmdbNativeCostVectors.perInputRow(Feature.BATCH_ROW, 1D, join, row, mask));
+	}
+
 	static LmdbNativeCostVector batchJoin(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan order, RowState row,
 			long boundMask) {
 		return new LmdbNativePlanExecutionProfile(row, Mode.BATCH).multiJoin(plan, order, boundMask, boundMask);
@@ -1047,6 +1059,13 @@ final class LmdbNativePlanExecutionProfile {
 			double runs) {
 		// This filter runs on the prefix cursor's representative, with its lexical slots already bound.
 		return new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL).filter(guard, runs, available, available);
+	}
+
+	/** A hash kernel's filter population is determined by whether its operands exist before HashProbe. */
+	static LmdbNativeCostVector kernelFilter(NativeBooleanFilter filter, RowState row, long available,
+			double rows, LmdbNativeWork.RowBounds bounds) {
+		var profile = new LmdbNativePlanExecutionProfile(row, Mode.KERNEL);
+		return LmdbNativeCostVectors.repeated(profile.filter(filter, 1D, available, available), rows, bounds);
 	}
 
 	/** Native predicates executed outside a general cursor or kernel, with a separately established input size. */

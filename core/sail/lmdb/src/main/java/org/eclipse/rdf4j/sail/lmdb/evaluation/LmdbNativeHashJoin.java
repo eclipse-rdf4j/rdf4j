@@ -175,15 +175,12 @@ final class LmdbNativeHashJoin {
 		}
 		PatternPlan probe;
 		SlotPlan build;
-		boolean probeIsLeft;
 		if (plan.left instanceof PatternPlan && !(plan.right instanceof PatternPlan)) {
 			probe = (PatternPlan) plan.left;
 			build = plan.right;
-			probeIsLeft = true;
 		} else if (plan.right instanceof PatternPlan && !(plan.left instanceof PatternPlan)) {
 			probe = (PatternPlan) plan.right;
 			build = plan.left;
-			probeIsLeft = false;
 		} else {
 			return reject(row, "bushy-shape");
 		}
@@ -222,14 +219,8 @@ final class LmdbNativeHashJoin {
 		if (probeRows < minimumRows) {
 			return reject(row, "below-min-rows");
 		}
-		double hashCost = LmdbNativeWork.batchCost(probeRows, buildRows);
-		double outerRows = probeIsLeft ? probeRows : buildRows;
-		double indexNestedLoopCost = outerRows * RuntimeBuildAdmission.SEEK_WORK_UNITS;
-		if (!Double.isFinite(hashCost) || !(hashCost < indexNestedLoopCost)) {
-			return reject(row, "higher-cost");
-		}
-		return new Candidate(probe, build, slotsOf(keyMask),
-				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), hashCost, buildRows);
+		return cheaperCandidate(plan, new MaskedFilter[0], probe, build, keyMask, buildRows, row,
+				LmdbNativePlanExecutionProfile.batchJoinFallback(plan, row, row.boundMask(), row.boundMask()));
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
@@ -403,14 +394,28 @@ final class LmdbNativeHashJoin {
 		if (probeRows < minimumRows) {
 			return reject(row, "below-min-rows");
 		}
-		double indexNestedLoopCost = leftRows * RuntimeBuildAdmission.SEEK_WORK_UNITS;
-		double hashCost = LmdbNativeWork.batchCost(leftRows, rightRows);
-		if (!Double.isFinite(hashCost) || !(hashCost < indexNestedLoopCost)) {
+		return cheaperCandidate(plan, plan.filters, probe, build, keyMask, Math.min(leftRows, rightRows), row,
+				LmdbNativePlanExecutionProfile.profile(plan, row, row.boundMask(), Mode.SEQUENTIAL));
+	}
+
+	/** Compare expected feature prices, independently of the physical floors and ceilings retained in each quote. */
+	private static Candidate cheaperCandidate(SlotPlan plan, MaskedFilter[] filters, PatternPlan probe, SlotPlan build,
+			long keyMask, double buildRows, RowState row, LmdbNativeCostVector fallback) {
+		Candidate candidate = new Candidate(probe, build, slotsOf(keyMask),
+				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), 0D, buildRows);
+		LmdbNativeCostVector hash = costQuote(plan, filters, candidate, row, NativeBatch.DEFAULT_ROWS).total();
+		double hashPrice = LmdbNativeStaticPrior.DEFAULT.expected(hash);
+		double fallbackPrice = LmdbNativeStaticPrior.DEFAULT.expected(fallback);
+		if (!Double.isFinite(hashPrice) || !Double.isFinite(fallbackPrice) || !(hashPrice < fallbackPrice)) {
 			return reject(row, "higher-cost");
 		}
-		return new Candidate(probe, build, slotsOf(keyMask),
-				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), hashCost,
-				Math.min(leftRows, rightRows));
+		// The legacy channel remains in operation units; the selector receives the same complete typed quote.
+		double work = 0D;
+		for (Feature feature : Feature.values()) {
+			double coefficient = feature == Feature.INDEX_SEEK ? LmdbNativeWork.SEEK : 1D;
+			work = Math.min(Double.MAX_VALUE, work + hash.expected(feature) * coefficient);
+		}
+		return new Candidate(probe, build, candidate.keySlots, candidate.maxBuildRows, work, buildRows);
 	}
 
 	/**
@@ -420,11 +425,11 @@ final class LmdbNativeHashJoin {
 	 * interpreted decline census must not double-count.
 	 * <p>
 	 * Admission compares against the derived-order probe chain whenever that chain is priceable from measured
-	 * statistics ({@link PatternPlan#hasDirectEstimateForBoundMask}): the hash plan is charged its probe-side
-	 * enumeration, one lookup per probe row, and the build drain multiplied by the parallel rung's expected per-unit
-	 * build replays (the parallel row engine creates one kernel instance per work unit and each instance re-drains the
-	 * build preamble — see {@link LmdbNativeParallelKernelRows#expectedBuildReplays()}). Strict interval domination
-	 * decides; overlap keeps the probe chain, mirroring the join-order tie-break doctrine. A chain link whose every
+	 * statistics ({@link PatternPlan#hasDirectEstimateForBoundMask}). Both routes use expected physical-feature prices:
+	 * the hash plan includes its source access, table insertion, probe and matching-payload visits, and filter callbacks
+	 * at their actual placement. The complete build is multiplied by the parallel rung's expected per-unit replays
+	 * ({@link LmdbNativeParallelKernelRows#expectedBuildReplays()}). Conservative work intervals remain evidence bounds,
+	 * separate from this planning comparison. A chain link whose every
 	 * physical field is already bound (a membership probe on a fully-keyed lookup, such as the second pattern of
 	 * {@code ?a :p ?b . ?b :p ?a}) has no sampled fan-out, so it is priced as one seek per incoming row — the same cost
 	 * the former {@code leftRows * SEEK_WORK_UNITS} gate charged it. Any other unpriceable link declines hash
@@ -466,17 +471,20 @@ final class LmdbNativeHashJoin {
 			return null;
 		}
 		long boundMask = row.boundMask();
-		double chainExpected = directChainExpectedWork(multiJoin, row, boundMask);
-		double buildExpected = LmdbNativeWork.expectedWork(build, row, boundMask);
-		double probeExpected = LmdbNativeWork.expectedWork(probe, row, boundMask);
-		double hashExpected = buildExpected * LmdbNativeParallelKernelRows.expectedBuildReplays()
-				+ probeExpected + probeRows;
-		if (!Double.isFinite(chainExpected) || !Double.isFinite(hashExpected) || !(hashExpected < chainExpected)) {
+		if (!Double.isFinite(directChainExpectedWork(multiJoin, row, boundMask))) {
 			return null;
 		}
-		return new KernelHashPlan(probe, build, slotsOf(keyMask),
-				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS),
-				Math.min(leftRows, rightRows));
+		KernelHashPlan candidate = new KernelHashPlan(probe, build, slotsOf(keyMask),
+				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), Math.min(leftRows, rightRows));
+		if (candidate.buildRowsEstimate > Math.max(1, candidate.maxBuildRows)) {
+			return null; // The expected build already refuses before the ordinary chain can run.
+		}
+		double chainExpected = LmdbNativeStaticPrior.DEFAULT.expected(
+				LmdbNativePlanExecutionProfile.kernelVector(multiJoin, row, boundMask, Feature.GENERATED_ROW));
+		LmdbNativeCostVector hash = LmdbNativeKernelHashCostQuote.admissionVector(multiJoin, candidate, row);
+		double hashExpected = hash == null ? Double.NaN : LmdbNativeStaticPrior.DEFAULT.expected(hash);
+		return Double.isFinite(chainExpected) && Double.isFinite(hashExpected) && hashExpected < chainExpected
+				? candidate : null;
 	}
 
 	/**

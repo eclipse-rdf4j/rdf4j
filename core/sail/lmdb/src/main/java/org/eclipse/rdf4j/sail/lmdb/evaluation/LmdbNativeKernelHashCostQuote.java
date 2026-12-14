@@ -21,6 +21,49 @@ final class LmdbNativeKernelHashCostQuote {
 	private LmdbNativeKernelHashCostQuote() {
 	}
 
+	/** The gate shares the proposal's source, insertion, lookup and payload populations before lowering. */
+	static LmdbNativeCostVector admissionVector(MultiJoinPlan join, LmdbNativeHashJoin.KernelHashPlan plan,
+			RowState row) {
+		long mask = row.boundMask();
+		double probeRows = LmdbNativeCostVectors.rows(plan.probe, row, mask);
+		double outputRows = LmdbNativeWork.rowsOut(join, row, mask);
+		if (!finite(plan.buildRowsEstimate) || !finite(probeRows) || !finite(outputRows)) {
+			return null;
+		}
+		LmdbNativeCostVector work = buildVector(plan, row, Feature.GENERATED_ROW)
+				.scale(LmdbNativeParallelKernelRows.expectedBuildReplays())
+				.plus(probeVector(plan, row, Feature.GENERATED_ROW, probeRows, outputRows));
+		FilterWork filters = filterWork(join, plan, row, probeRows, outputRows);
+		return work.plus(filters.probe()).plus(filters.output());
+	}
+
+	record FilterWork(LmdbNativeCostVector probe, LmdbNativeCostVector output) {
+	}
+
+	/** Pure probe-only guards can run before HashProbe; build payload and fixed-placement guards run after it. */
+	static FilterWork filterWork(MultiJoinPlan join, LmdbNativeHashJoin.KernelHashPlan plan, RowState row,
+			double probeRows, double outputRows) {
+		long mask = row.boundMask();
+		long probeMask = mask | plan.probe.producedMask();
+		long outputMask = probeMask | plan.build.producedMask();
+		LmdbNativeCostVector probe = LmdbNativeCostVector.zero();
+		LmdbNativeCostVector output = LmdbNativeCostVector.zero();
+		for (MaskedFilter filter : join.filters) {
+			long reads = NativePredicateCapabilities.groupedReadMask(filter.filter, filter.mask);
+			boolean atProbe = reads >= 0L && !filter.filter.capabilities().fixedPlacement()
+					&& (reads & ~probeMask) == 0L;
+			LmdbNativeCostVector predicate = LmdbNativePlanExecutionProfile.kernelFilter(filter.filter, row,
+					atProbe ? probeMask : outputMask, atProbe ? probeRows : outputRows,
+					atProbe ? plan.probe.rowBounds(row, mask) : outputBounds(plan, row));
+			if (atProbe) {
+				probe = probe.plus(predicate);
+			} else {
+				output = output.plus(predicate);
+			}
+		}
+		return new FilterWork(probe, output);
+	}
+
 	static LmdbNativeCostQuote quote(SlotPlan input, RowState row, Feature rowFeature, double outputRows,
 			int fillRows) {
 		if (row.boundMask() != 0L || !(input instanceof MultiJoinPlan join) || join.filters.length != 0
