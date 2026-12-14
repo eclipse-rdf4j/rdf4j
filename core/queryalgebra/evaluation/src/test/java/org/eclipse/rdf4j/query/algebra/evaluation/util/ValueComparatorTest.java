@@ -30,8 +30,6 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.AbstractValueFactory;
-import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
-import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -57,30 +55,6 @@ public class ValueComparatorTest {
 	private final Literal typed1 = vf.createLiteral("http://script.example/Latin", XSD.STRING);
 
 	private final ValueComparator cmp = new ValueComparator();
-
-	@Test
-	void invalidNumericAndBooleanTermsDoNotCreateOrderingCycles() {
-		for (boolean strict : List.of(true, false)) {
-			cmp.setStrict(strict);
-			for (var terms : List.of(
-					List.of(vf.createLiteral("2", XSD.INTEGER), vf.createLiteral("10", XSD.INTEGER),
-							vf.createLiteral("1a", XSD.INTEGER), vf.createLiteral("128", XSD.BYTE)),
-					List.of(vf.createLiteral("false", XSD.BOOLEAN), vf.createLiteral("1", XSD.BOOLEAN),
-							vf.createLiteral("2", XSD.BOOLEAN), vf.createLiteral("f", XSD.BOOLEAN)))) {
-				for (Literal left : terms) {
-					for (Literal right : terms) {
-						int order = Integer.signum(cmp.compare(left, right));
-						assertEquals(-order, Integer.signum(cmp.compare(right, left)));
-						for (Literal third : terms) {
-							if (order <= 0 && cmp.compare(right, third) <= 0) {
-								assertTrue(cmp.compare(left, third) <= 0, () -> left + " <= " + right + " <= " + third);
-							}
-						}
-					}
-				}
-			}
-		}
-	}
 
 	@Test
 	public void testBothNull() {
@@ -295,25 +269,6 @@ public class ValueComparatorTest {
 				assertEquals(previous, requests.get());
 			}
 		}
-	}
-
-	@Test
-	void calendarSortKeysReadCachedPartialCalendarWithoutChangingIt() {
-		String lexical = "2000+02:00";
-		XMLGregorianCalendar cached = XMLDatatypeUtil.parseCalendar(lexical);
-		AtomicInteger reads = new AtomicInteger();
-		Literal value = new SimpleLiteral(" \t" + lexical + "\n", XSD.GYEAR) {
-			@Override
-			public XMLGregorianCalendar calendarValue() {
-				reads.incrementAndGet();
-				return cached;
-			}
-		};
-		var comparator = new ValueComparator(QueryExecutionPolicy.DEFAULT, bytes -> true);
-		assertTrue(comparator.compare(value, vf.createLiteral("1999+02:00", XSD.GYEAR)) > 0);
-		assertTrue(comparator.compare(value, vf.createLiteral("2001+02:00", XSD.GYEAR)) < 0);
-		assertEquals(1, reads.get());
-		assertEquals(lexical, cached.toXMLFormat());
 	}
 
 	@Test

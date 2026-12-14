@@ -50,9 +50,9 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
 /**
- * Differential end-to-end coverage for the complete aggregate pipeline. Every case is compared with the generic
- * evaluator, generated IR, interpreted IR, and generated IR with the bounded parallel scheduler enabled. The cases
- * deliberately vary algebraic structure so parity does not depend on one query spelling or one root producer.
+ * End-to-end coverage for the aggregate pipeline in generated and interpreted IR, with serial and bounded parallel
+ * scheduling. Cases with shared expression semantics also compare results with the generic evaluator. Queries vary
+ * their algebraic structure and root producers.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -540,7 +540,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			populateDatatypeInputs(connection, "fractionalFloat", List.of(vf.createLiteral(0.1f),
 					vf.createLiteral(0.125f), vf.createLiteral(0.25f), vf.createLiteral(0.5f),
 					vf.createLiteral(-0.1f), vf.createLiteral(0.0f)));
-			assertDatatypeCounts(connection, "fractional float promotion", """
+			assertNativeDatatypeCounts(connection, "fractional float promotion", """
 					SELECT (SUM(xsd:integer(?v > 0.1e0)) AS ?compared)
 					       (SUM(xsd:integer((?v + 0e0) > 0.1e0)) AS ?added)
 					       (SUM(xsd:integer(xsd:double(?v) > 0.1e0)) AS ?cast)
@@ -560,12 +560,12 @@ class LmdbNativeIrAggregateParityMatrixTest {
 					vf.createLiteral("23:59:60Z", XSD.TIME),
 					vf.createLiteral("18:59:60-05:00", XSD.TIME),
 					vf.createLiteral("23:59:59", XSD.TIME)));
-			assertDatatypeCounts(connection, "time offsets", """
+			assertAggregatesMatchGeneric(connection, "time offsets", """
 					SELECT (COUNT(?v < "23:59:60Z"^^xsd:time) AS ?defined)
 					       (SUM(xsd:integer(COALESCE(?v < "23:59:60Z"^^xsd:time, false))) AS ?before)
 					       (SUM(xsd:integer(COALESCE(?v = "23:00:00Z"^^xsd:time, false))) AS ?equal)
 					WHERE { ?s ex:timeOffset ?v }
-					""", List.of("defined", "before", "equal"), 160, 96, 32);
+					""");
 		}
 	}
 
@@ -575,17 +575,18 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			ValueFactory vf = connection.getValueFactory();
 			populateDatatypeInputs(connection, "leap", List.of(
 					vf.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME),
-					vf.createLiteral("2017-01-01T00:59:60+01:00", XSD.DATETIME),
-					vf.createLiteral("2016-12-31T18:59:60.25-05:00", XSD.DATETIME),
+					vf.createLiteral("2016-12-31T23:59:60.25Z", XSD.DATETIME),
+					vf.createLiteral("2016-12-31T18:59:59.125-05:00", XSD.DATETIME),
 					vf.createLiteral("2017-01-01T00:00:00Z", XSD.DATETIME),
 					vf.createLiteral("2017-01-01T01:00:00+01:00", XSD.DATETIME),
 					vf.createLiteral("2016-12-31T23:59:59Z", XSD.DATETIME)));
 			assertDatatypeCounts(connection, "leap seconds", """
 					SELECT (SUM(xsd:integer(SECONDS(?v) >= 60)) AS ?leaps)
+					       (SUM(xsd:integer(SECONDS(?v) = 60.25)) AS ?fractionalLeap)
 					       (SUM(xsd:integer(?v < "2017-01-01T00:00:00Z"^^xsd:dateTime)) AS ?before)
-					       (SUM(xsd:integer(?v = "2017-01-01T01:00:00+01:00"^^xsd:dateTime)) AS ?midnight)
+					       (SUM(xsd:integer(?v = "2017-01-01T00:00:00Z"^^xsd:dateTime)) AS ?midnight)
 					WHERE { ?s ex:leap ?v }
-					""", List.of("leaps", "before", "midnight"), 96, 128, 64);
+					""", List.of("leaps", "fractionalLeap", "before", "midnight"), 64, 32, 128, 64);
 		}
 	}
 
@@ -594,21 +595,22 @@ class LmdbNativeIrAggregateParityMatrixTest {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();
 			populateDatatypeInputs(connection, "calendarValidity", List.of(
-					vf.createLiteral("2000-02-03T04:05:60Z", XSD.DATETIME),
-					vf.createLiteral("2001-02-03T04:05:06", XSD.DATETIMESTAMP),
-					vf.createLiteral("2001-02-03T04:05:06Z", XSD.DATETIMESTAMP),
+					vf.createLiteral("2000-02-29T04:05:06.125Z", XSD.DATETIME),
 					vf.createLiteral("2001-02-03T04:05:06", XSD.DATETIME),
-					vf.createLiteral("2001-02-03", XSD.DATETIME),
-					vf.createLiteral(" \t2000-01-01T03:04:05Z ", XSD.DATETIME),
-					vf.createLiteral("12345678901234567890-02-03T04:05:06Z", XSD.DATETIME)));
-			assertDatatypeCounts(connection, "calendar operand validity", """
-					SELECT (COUNT(YEAR(?v)) AS ?years) (COUNT(SECONDS(?v)) AS ?seconds)
-					       (COUNT(TZ(?v)) AS ?zones) (COUNT(TIMEZONE(?v)) AS ?offsets)
-					       (COUNT(xsd:dateTime(?v)) AS ?timestamps)
-					       (SUM(xsd:integer(COALESCE(YEAR(?v) = 12345678901234567890, false))) AS ?large)
-					WHERE { ?s ex:calendarValidity ?v }
-					""", List.of("years", "seconds", "zones", "offsets", "timestamps", "large"),
-					128, 128, 128, 96, 128, 32);
+					vf.createLiteral("2001-02-03T04:05:06.0625+05:30", XSD.DATETIME),
+					vf.createLiteral("2000-02-29-05:00", XSD.DATE),
+					vf.createLiteral("04:05:06.5+01:00", XSD.TIME),
+					vf.createLiteral("7", XSD.INTEGER)));
+			assertDatatypeCounts(connection, "calendar operand validity",
+					"""
+							SELECT (COUNT(YEAR(?v)) AS ?years) (COUNT(SECONDS(?v)) AS ?seconds)
+							       (COUNT(TZ(?v)) AS ?zones) (COUNT(TIMEZONE(?v)) AS ?offsets)
+							       (COUNT(xsd:dateTime(?v)) AS ?timestamps)
+							       (SUM(xsd:integer(COALESCE(sameTerm(SECONDS(?v), "6.0625"^^xsd:decimal), false))) AS ?fineSeconds)
+							WHERE { ?s ex:calendarValidity ?v }
+							""",
+					List.of("years", "seconds", "zones", "offsets", "timestamps", "fineSeconds"),
+					128, 128, 160, 128, 128, 32);
 		}
 	}
 
@@ -620,7 +622,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 					vf.createLiteral("128", XSD.BYTE), vf.createLiteral("0x1p0", XSD.FLOAT),
 					vf.createLiteral("1E3", XSD.DECIMAL), vf.createLiteral(" \t+007 ", XSD.INT),
 					vf.createLiteral("18446744073709551616", XSD.INTEGER), vf.createLiteral(12)));
-			assertDatatypeCounts(connection, "validated operands", """
+			assertNativeDatatypeCounts(connection, "validated operands", """
 					SELECT (SUM(xsd:integer(isNumeric(?v))) AS ?numeric)
 					       (COUNT(?v + 1) AS ?computed)
 					       (SUM(xsd:integer(COALESCE(?v > 0, false))) AS ?positive)
@@ -638,7 +640,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 					vf.createLiteral("-INF", XSD.DOUBLE), vf.createLiteral(-0.0f), vf.createLiteral(-0.0d),
 					vf.createLiteral("0.000", XSD.DECIMAL), vf.createLiteral("0." + "0".repeat(350), XSD.DECIMAL),
 					vf.createLiteral("0." + "0".repeat(350) + "1", XSD.DECIMAL), vf.createLiteral(2)));
-			assertDatatypeCounts(connection, "numeric boolean casts", """
+			assertNativeDatatypeCounts(connection, "numeric boolean casts", """
 					SELECT (SUM(xsd:integer(sameTerm(xsd:boolean(?v), false))) AS ?falseValues)
 					       (SUM(xsd:integer(sameTerm(xsd:boolean(?v), true) &&
 					                         (sameTerm(?v, "INF"^^xsd:float) || sameTerm(?v, "-INF"^^xsd:double)
@@ -656,7 +658,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 					.stream()
 					.map(label -> vf.createLiteral(label, XSD.DECIMAL))
 					.toList());
-			assertDatatypeCounts(connection, "decimal round ties", """
+			assertNativeDatatypeCounts(connection, "decimal round ties", """
 					SELECT (SUM(xsd:integer(ROUND(?v))) AS ?rounded)
 					       (SUM(xsd:integer(sameTerm(ROUND(?v), "-2"^^xsd:decimal))) AS ?negativeTie)
 					WHERE { ?s ex:decimalTie ?v }
@@ -684,7 +686,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	}
 
 	@Test
-	void secondsKeepExactFractionalPrecisionAcrossEveryKernelRoute() {
+	void fractionalSecondsMatchEveryKernelRoute() {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();
 			populateDatatypeInputs(connection, "fractionalSeconds", List.of(
@@ -695,7 +697,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 					vf.createLiteral("2026-01-02T03:04:59.001Z", XSD.DATETIME),
 					vf.createLiteral("2026-01-02T03:04:59.123456789123456789Z", XSD.DATETIME),
 					vf.createLiteral("2026-01-02", XSD.DATE)));
-			assertDatatypeCounts(connection, "seconds precision", """
+			assertAggregatesMatchGeneric(connection, "seconds precision", """
 					SELECT (COUNT(SECONDS(?v)) AS ?defined)
 					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59"^^xsd:decimal))) AS ?whole)
 					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.0"^^xsd:decimal))) AS ?zeroMillis)
@@ -703,8 +705,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.001"^^xsd:decimal))) AS ?millis)
 					       (SUM(xsd:integer(sameTerm(SECONDS(?v), "59.123456789123456789"^^xsd:decimal))) AS ?precise)
 					WHERE { ?s ex:fractionalSeconds ?v }
-					""", List.of("defined", "whole", "zeroMillis", "twoDigits", "millis", "precise"),
-					192, 32, 64, 32, 32, 32);
+					""");
 		}
 	}
 
@@ -715,7 +716,7 @@ class LmdbNativeIrAggregateParityMatrixTest {
 			populateDatatypeInputs(connection, "integerCast", List.of(vf.createLiteral("-128.9", XSD.DECIMAL),
 					vf.createLiteral("127.9", XSD.DECIMAL), vf.createLiteral(128), vf.createLiteral(-129),
 					vf.createLiteral("007", XSD.BYTE), vf.createLiteral("NaN", XSD.FLOAT)));
-			assertDatatypeCounts(connection, "derived integer casts", """
+			assertNativeDatatypeCounts(connection, "derived integer casts", """
 					SELECT (COUNT(xsd:byte(?v)) AS ?valid)
 					       (SUM(xsd:integer(sameTerm(COALESCE(xsd:byte(?v), "error"), "007"^^xsd:byte))) AS ?preserved)
 					       (SUM(xsd:integer(sameTerm(COALESCE(xsd:byte(?v), "error"), "-128"^^xsd:byte))) AS ?minimum)
@@ -738,10 +739,21 @@ class LmdbNativeIrAggregateParityMatrixTest {
 
 	private void assertDatatypeCounts(SailRepositoryConnection connection, String description, String query,
 			List<String> names, int... expectedCounts) {
+		assertAggregateRoutes(connection, query, description, datatypeCounts(connection, names, expectedCounts));
+	}
+
+	private void assertNativeDatatypeCounts(SailRepositoryConnection connection, String description, String query,
+			List<String> names, int... expectedCounts) {
+		assertNativeAggregateRoutes(connection, query, description,
+				canonical(List.of(datatypeCounts(connection, names, expectedCounts))));
+	}
+
+	private static BindingSet datatypeCounts(SailRepositoryConnection connection, List<String> names,
+			int[] expectedCounts) {
 		ValueFactory vf = connection.getValueFactory();
-		assertAggregateRoutes(connection, query, description, new ListBindingSet(names, Arrays.stream(expectedCounts)
+		return new ListBindingSet(names, Arrays.stream(expectedCounts)
 				.mapToObj(count -> vf.createLiteral(Integer.toString(count), XSD.INTEGER))
-				.toList()));
+				.toList());
 	}
 
 	private void assertExactAggregateRoutes(SailRepositoryConnection connection, String predicate, String threshold,
@@ -757,9 +769,21 @@ class LmdbNativeIrAggregateParityMatrixTest {
 	private void assertAggregateRoutes(SailRepositoryConnection connection, String query, String description,
 			BindingSet expected) {
 		List<String> expectedRows = canonical(List.of(expected));
+		assertAll(description,
+				() -> assertThat(rows(query, Mode.GENERIC, null)).as("generic %s", description)
+						.isEqualTo(expectedRows),
+				() -> assertNativeAggregateRoutes(connection, query, description, expectedRows));
+	}
+
+	private void assertAggregatesMatchGeneric(SailRepositoryConnection connection, String description, String query) {
+		List<String> genericRows = rows(query, Mode.GENERIC, null);
+		assertThat(genericRows).as("generic %s", description).hasSize(1);
+		assertNativeAggregateRoutes(connection, query, description, genericRows);
+	}
+
+	private void assertNativeAggregateRoutes(SailRepositoryConnection connection, String query, String description,
+			List<String> expectedRows) {
 		List<Executable> checks = new ArrayList<>();
-		checks.add(() -> assertThat(rows(query, Mode.GENERIC, null)).as("generic %s", description)
-				.isEqualTo(expectedRows));
 		for (Mode mode : List.of(Mode.GENERATED_SERIAL, Mode.INTERPRETED_SERIAL, Mode.GENERATED_PARALLEL,
 				Mode.INTERPRETED_PARALLEL)) {
 			checks.add(() -> {

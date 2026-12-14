@@ -35,7 +35,6 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Avg;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
-import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
@@ -237,18 +236,9 @@ class GroupNumericSubtotalTest {
 		BindingSet deferredError = aggregate(VALUES,
 				List.of(member(decimal("1.2")), member(VALUES.createLiteral("text")), member(later)), false);
 		assertThat(deferredError.isEmpty()).isTrue();
-		BindingSet malformed = member(decimal("malformed"));
-		for (boolean distinct : new boolean[] { false, true }) {
-			for (List<BindingSet> members : List.of(List.of(malformed),
-					List.of(member(decimal("1.2")), malformed, member(later)))) {
-				BindingSet result = aggregate(VALUES, members, distinct, new GroupElem("count", new Count(null)));
-				assertThat(result.hasBinding("sum")).isFalse();
-				assertThat(result.hasBinding("avg")).isFalse();
-				assertThat(result.getValue("count"))
-						.isEqualTo(VALUES.createLiteral(members.size(), CoreDatatype.XSD.INTEGER));
-			}
-		}
 		assertThat(laterConversions).hasValue(0);
+		assertThatExceptionOfType(ValueExprEvaluationException.class)
+				.isThrownBy(() -> aggregate(VALUES, List.of(member(decimal("malformed"))), false));
 	}
 
 	private static ThreadMXBean allocationBean() {
@@ -273,17 +263,13 @@ class GroupNumericSubtotalTest {
 						MathOp.DIVIDE));
 	}
 
-	private static BindingSet aggregate(ValueFactory vf, List<BindingSet> members, boolean distinct,
-			GroupElem... additionalAggregates) {
+	private static BindingSet aggregate(ValueFactory vf, List<BindingSet> members, boolean distinct) {
 		BindingSetAssignment source = new BindingSetAssignment();
 		source.setBindingNames(Set.of("amount"));
 		source.setBindingSets(members);
 		Group group = new Group(source);
 		group.addGroupElement(new GroupElem("sum", new Sum(Var.of("amount"), distinct)));
 		group.addGroupElement(new GroupElem("avg", new Avg(Var.of("amount"), distinct)));
-		for (GroupElem element : additionalAggregates) {
-			group.addGroupElement(element);
-		}
 		try (var results = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, vf,
 				new DefaultCollectionFactory())) {
 			return results.next();

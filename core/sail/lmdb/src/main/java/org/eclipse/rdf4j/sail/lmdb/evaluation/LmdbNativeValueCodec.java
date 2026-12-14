@@ -1776,6 +1776,13 @@ final class LmdbNativeValueCodec {
 			return decimalValue != null || floatingValue != null;
 		}
 
+		// A failed decode can also mean that a supplied literal cannot provide its typed value.
+		// Only reject an invalid spelling or facet here, so valid values can still use the evaluator.
+		boolean invalidNumericLexical() {
+			return coreDatatype() instanceof CoreDatatype.XSD type && type.isNumericDatatype() && !numeric()
+					&& !QueryOperands.isValidNumericLexical(label(), type);
+		}
+
 		/** Returns null for an ill-typed Boolean. */
 		Boolean booleanValue() {
 			Literal literal = originalLiteral();

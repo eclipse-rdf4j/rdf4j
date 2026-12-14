@@ -43,9 +43,10 @@ final class LmdbNativeNumericCast {
 			default -> integer(BigDecimal.valueOf(bit), target);
 			};
 		}
-		// The decoder only supplies numeric fields for operands that passed lexical and range validation.
 		if (!input.numeric()) {
-			return null;
+			// An unavailable numeric accessor on an otherwise valid supplied literal can still have a
+			// lexical conversion in the registered cast. Reject ill-typed numeric terms before that fallback.
+			return input.invalidNumericLexical() ? DecodedValue.ERROR : null;
 		}
 		XSD source = input.coreDatatype().asXSDDatatypeOrNull();
 		if (source == null) {

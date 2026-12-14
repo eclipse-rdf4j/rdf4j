@@ -19,13 +19,22 @@ An extension compiled for RDF4J 6.1.0 should be able to cache a numeric or calen
 - [x] Verify the independent LMDB change set.
 - [x] Check the combined source and tests.
 
+- [x] Isolate approved performance work from corrections.
+- [x] Verify each independent branch with regressions.
+- [x] Check normal and squash merge results.
+- [ ] (in_progress) Publish and confirm both remote branches.
+
 ## Surprises & Discoveries
 
 After the first push the focused evaluator run passed 220 of 222 tests. A recording factory still received a BigDecimal instead of a typed string in SECONDS. The generic test also needed a subgroup to express that FILTER should run before BIND. The native arithmetic compiler checks registered functions even inside nested arithmetic. Separate tests reproduced and verified the string optimizer’s integer constant handling for STRLEN and SUBSTR.
 
 The 6.1.0 source uses integerValue for integer comparisons. The label shortcut in be1f4ad254 is in the 6.2.0-M2 milestone. NumericRangeComparisonTest deliberately supplied inconsistent labels and values to distinguish callbacks. Preserve that distinction with explicit observations of valid values, wide operands and invalid input.
 
+A generic assertion failed in the original #6640 split at LmdbZeroFractionDateTimeTest line 216. With native evaluation disabled the registered MONTH accepted an extended year with a leading zero. The earlier matrix also included generic failures in cast, rounding and calendar cases. Separate generic expected results from native path checks.
+
 ## Decision Log
+
+On 2026-12-14 the user prioritized independent review and allowed rare edge cases to land in #6643. Supersede the previous 16-file boundary. Keep LMDB, Turtle, Maven and the shared performance paths on #6640. Move generic behavior and its tests to #6643. Both start from origin/main at 7d99941763. Retain the immutable starting commits 47af33c9b5 and 2454f9be24 for comparing results.
 
 On 2026-12-14 paired microbenchmarks showed that skipping primitive parsing for custom integer operands made MemoryStore comparisons slower. Keep the measured implementation. Preserve the supplied factory overload and the entire XML year range.
 
@@ -96,3 +105,19 @@ Updated 2026-12-14 after pushing f939656f81. All 354 focused checks passed. The 
 Revised 2026-12-14 for the requested review split, explicit performance scope and final verification.
 
 Revised 2026-12-14 to verify the independent LMDB-first merge order.
+
+## Second split and verification
+
+In core/queryalgebra/evaluation keep the optimized integer and subtotal paths and the internal operand utilities used by core/sail/lmdb. Move generic functions, casting, calendar ownership, sorting and error handling to the separate shared-sparql-operands checkout. Generic assertions exercise the supplied factories and disabled native engine there. In the LMDB checkout keep checks on actual native execution and handle invalid stored numeric operands at decoding or conversion. Keep the CONCAT decline cache in a separate commit.
+
+Use python3 .codex/skills/mvnf/scripts/mvnf.py --workspace concat --threads 12 --retain-logs core/sail/lmdb -- -DskipITs -Dtest=LmdbNativeExactArithmeticTest,LmdbZeroFractionDateTimeTest for a focused check, then expand to the matrix and expression suites. Use the shared-sparql-operands workspace in the other checkout. Check git merge-base and git merge-tree --write-tree for both orders of parent construction (merge commit and squash of #6640 followed by #6643). Compare the merged core sources to the complete generic implementation. Push only fast-forward updates to the two existing branches.
+
+Revised 2026-12-14 after permission to defer rare generic correctness changes to the independent follow-up PR.
+
+The LMDB branch retains the character-sequence lexical scanner, typed operand helpers, integer comparison fast paths and subtotal promotion. Calendar comparisons and their normalization now live in a separate package-private class in the evaluator PR, leaving model and model-api untouched in the LMDB PR. The only changes to existing query evaluator production files in the LMDB PR are in MathUtil and QueryEvaluationUtil.
+
+The native decoder and aggregate reader reject malformed numbers before falling back to generic arithmetic. Direct Boolean and negative-integer casts remain native. Test their results against explicit terms because the pre-fix generic evaluator gets nonzero doubles and Boolean-to-negative-integer conversion wrong. When a function is delegated, compare to the registered implementation. Check the stricter generic semantics separately in ScalarNumericOperandTest and ScalarAggregateOperandTest.
+
+The independent LMDB checkout passed 364 tests across Turtle, query evaluation and LMDB. The final 152-test rerun also covered same-slot comparison of malformed numbers, NaN and negative zero. The separate compilation check passed all five nested CONCAT tests and 16 comparison compiler tests. The shared checkout passed 441 selected tests across the model, model API, query evaluator, MemoryStore and the LMDB calendar round trip.
+
+Both simulated merge strategies yielded identical trees. The follow-up changes four model-api files, four model files, 50 query evaluation files and two MemoryStore files, with no additional LMDB changes. Check the published PR heads against the local commits after pushing.

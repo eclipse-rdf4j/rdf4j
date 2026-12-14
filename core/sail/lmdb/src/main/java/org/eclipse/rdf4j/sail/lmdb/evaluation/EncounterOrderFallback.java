@@ -1273,14 +1273,11 @@ final class AggState {
 			return null;
 		}
 		CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (coreDatatype == null || !coreDatatype.isNumericDatatype()) {
+		if (coreDatatype == null || !coreDatatype.isNumericDatatype()
+				|| QueryOperands.validatedNumericOperand(literal, coreDatatype) == null) {
 			return null;
 		}
 		if (context.encounterOrderChanging && coreDatatype.isFloatingPointDatatype()) {
-			// A malformed floating literal is an aggregate error independent of encounter order.
-			if (QueryOperands.validatedNumericOperand(literal, coreDatatype) == null) {
-				return null;
-			}
 			context.preserveFloatingEncounterOrder(literal);
 		}
 		return literal;
@@ -1399,9 +1396,7 @@ final class AggState {
 					|| LmdbNativeValueCodec.inlineInteger(id) != LmdbNativeValueCodec.NO_INLINE_INTEGER)) {
 				return true;
 			}
-			Literal literal = numericLiteral(context, id, spec.positionMask);
-			return literal != null && QueryOperands.validatedNumericOperand(literal,
-					literal.getCoreDatatype().asXSDDatatypeOrNull()) != null;
+			return numericLiteral(context, id, spec.positionMask) != null;
 		}
 		return true;
 	}

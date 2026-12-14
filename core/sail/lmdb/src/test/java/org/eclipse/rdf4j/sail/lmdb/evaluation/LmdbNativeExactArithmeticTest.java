@@ -24,6 +24,7 @@ import java.util.List;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -182,6 +183,55 @@ class LmdbNativeExactArithmeticTest {
 	}
 
 	@Test
+	void castsDeclineValidSuppliedNumbersWhenTheNumericAccessorCannotSupplyAValue() {
+		var supplied = new SimpleLiteral("007", CoreDatatype.XSD.INTEGER) {
+			@Override
+			public BigInteger integerValue() {
+				throw new NumberFormatException("this literal supplies its integer as a lexical form");
+			}
+		};
+		var input = LmdbNativeValueCodec.fromValue(supplied);
+		assertThat(LmdbNativeNumericCast.convert(input, CoreDatatype.XSD.INTEGER)).isNull();
+		assertThat(LmdbNativeNumericCast.convert(input, CoreDatatype.XSD.INT)).isNull();
+		var compiler = new LmdbNativeScalarExpressionCompiler(null, null, name -> 0);
+		var cast = compiler.compileValue(new FunctionCall(XSD.INT.stringValue(), new ValueConstant(supplied)));
+		assertThat(LmdbNativeValueCodec.toValue(cast.evaluator.eval(slot -> 0)))
+				.isEqualTo(VF.createLiteral("007", XSD.INT));
+	}
+
+	@Test
+	void castsFromBooleansEnforceIntegerFacets() {
+		var whenTrue = LmdbNativeValueCodec.DecodedValue.bool(true);
+		var whenFalse = LmdbNativeValueCodec.DecodedValue.bool(false);
+		assertThat(LmdbNativeNumericCast.convert(whenTrue, CoreDatatype.XSD.NEGATIVE_INTEGER).error()).isTrue();
+		assertThat(LmdbNativeNumericCast.convert(whenFalse, CoreDatatype.XSD.NEGATIVE_INTEGER).error()).isTrue();
+		assertThat(LmdbNativeNumericCast.convert(whenTrue, CoreDatatype.XSD.NON_POSITIVE_INTEGER).error()).isTrue();
+		assertThat(LmdbNativeNumericCast.convert(whenFalse, CoreDatatype.XSD.POSITIVE_INTEGER).error()).isTrue();
+		assertThat(LmdbNativeValueCodec.toValue(
+				LmdbNativeNumericCast.convert(whenTrue, CoreDatatype.XSD.POSITIVE_INTEGER)))
+						.isEqualTo(VF.createLiteral("1", XSD.POSITIVE_INTEGER));
+		assertThat(LmdbNativeValueCodec.toValue(
+				LmdbNativeNumericCast.convert(whenFalse, CoreDatatype.XSD.NON_POSITIVE_INTEGER)))
+						.isEqualTo(VF.createLiteral("0", XSD.NON_POSITIVE_INTEGER));
+	}
+
+	@Test
+	void unorderedExtremaUseValidatedDecimalOperands() {
+		for (String lexical : List.of(".", "+.", "-.", "1 2", "\t+.\r")) {
+			assertThat(NativeReducerCapabilities.supportsUnorderedExtrema(CoreDatatype.XSD.DECIMAL, lexical))
+					.as("decimal lexical form %s", lexical)
+					.isFalse();
+		}
+		for (String lexical : List.of("1.", ".5", "\t+1.5\r")) {
+			assertThat(NativeReducerCapabilities.supportsUnorderedExtrema(CoreDatatype.XSD.DECIMAL, lexical))
+					.as("decimal lexical form %s", lexical)
+					.isTrue();
+		}
+		assertThat(NativeReducerCapabilities.supportsUnorderedExtrema(CoreDatatype.XSD.BOOLEAN, "true")).isTrue();
+		assertThat(NativeReducerCapabilities.supportsUnorderedExtrema(CoreDatatype.XSD.BOOLEAN, "TRUE")).isFalse();
+	}
+
+	@Test
 	void castsOfPackedAndComputedNumbersStayTyped() {
 		ValueStore store = mock(ValueStore.class);
 		when(store.inlinesLiterals()).thenReturn(true);
@@ -258,7 +308,12 @@ class LmdbNativeExactArithmeticTest {
 				List.of(VF.createLiteral("1", XSD.BOOLEAN), VF.createLiteral(1L)),
 				List.of(VF.createLiteral("0", XSD.BOOLEAN), VF.createLiteral("0", XSD.BOOLEAN)),
 				List.of(VF.createLiteral("1.5e1", XSD.DOUBLE), VF.createLiteral((byte) 15)),
-				List.of(VF.createLiteral("NaN", XSD.FLOAT), VF.createLiteral(false)))) {
+				List.of(VF.createLiteral("18446744073709551616", XSD.INTEGER), VF.createLiteral(true)),
+				List.of(VF.createLiteral("0", XSD.UNSIGNED_LONG), VF.createLiteral(false)),
+				List.of(VF.createLiteral("NaN", XSD.FLOAT), VF.createLiteral(false)),
+				List.of(VF.createLiteral(-3.5d), VF.createLiteral(true)),
+				List.of(VF.createLiteral("0.000", XSD.DECIMAL), VF.createLiteral(false)),
+				List.of(VF.createLiteral("18446744073709551615", XSD.UNSIGNED_LONG), VF.createLiteral(true)))) {
 			var input = LmdbNativeValueCodec.fromValue(pair.getFirst());
 			var expected = pair.getLast();
 			var actual = LmdbNativeNumericCast.convert(input, expected.getCoreDatatype().asXSDDatatypeOrNull());

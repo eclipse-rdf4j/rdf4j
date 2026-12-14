@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.CalendarLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Seconds;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Tz;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Year;
@@ -179,7 +180,7 @@ class LmdbNativeZeroFractionDateTimeTest {
 	}
 
 	@Test
-	void calendarFunctionsComposeWithPackedCastResultsAndStoredFallbacks() {
+	void calendarFunctionsComposeWithPackedCastResults() {
 		var date = LmdbNativeFunctionLibrary.entry(new DateCast().getURI()).evaluator;
 		var dateTime = LmdbNativeFunctionLibrary.entry(new DateTimeCast().getURI()).evaluator;
 		var seconds = LmdbNativeFunctionLibrary.entry(new Seconds().getURI()).evaluator;
@@ -199,15 +200,36 @@ class LmdbNativeZeroFractionDateTimeTest {
 				.isEqualTo(VF.createLiteral("0", CoreDatatype.XSD.DECIMAL));
 		assertThat(LmdbNativeValueCodec.toValue(year.apply(arg(midnight))))
 				.isEqualTo(VF.createLiteral("2000", CoreDatatype.XSD.INTEGER));
+	}
 
-		var leapSecond = LmdbNativeValueCodec.fromValue(
-				VF.createLiteral("2016-12-31T23:59:60.123456789123Z", CoreDatatype.XSD.DATETIME));
-		assertThat(LmdbNativeValueCodec.toValue(seconds.apply(arg(leapSecond))))
-				.isEqualTo(VF.createLiteral("60.123456789123", CoreDatatype.XSD.DECIMAL));
-		var wideYear = LmdbNativeValueCodec.fromValue(
-				VF.createLiteral("12345678901234567890-02-03", CoreDatatype.XSD.DATE));
-		assertThat(LmdbNativeValueCodec.toValue(year.apply(arg(dateTime.apply(arg(wideYear))))))
-				.isEqualTo(VF.createLiteral("12345678901234567890", CoreDatatype.XSD.INTEGER));
+	@Test
+	void nonPackedCalendarFunctionsMatchTheRegisteredFunctions() {
+		var registry = FunctionRegistry.getInstance();
+		var secondsUri = new Seconds().getURI();
+		var genericSeconds = registry.get(secondsUri).orElseThrow();
+		var nativeSeconds = LmdbNativeFunctionLibrary.entry(secondsUri).evaluator;
+		for (String fraction : List.of(".123456789123", ".123456789123456789")) {
+			var leapSecond = VF.createLiteral("2016-12-31T23:59:60" + fraction + "Z", CoreDatatype.XSD.DATETIME);
+			var operand = LmdbNativeValueCodec.fromValue(leapSecond);
+			assertThat(operand.packedCalendarId()).isZero();
+			assertThat(LmdbNativeValueCodec.toValue(nativeSeconds.apply(arg(operand))))
+					.isEqualTo(genericSeconds.evaluate(VF, leapSecond));
+		}
+
+		var dateTimeUri = new DateTimeCast().getURI();
+		var yearUri = new Year().getURI();
+		var genericDateTime = registry.get(dateTimeUri).orElseThrow();
+		var genericYear = registry.get(yearUri).orElseThrow();
+		var nativeDateTime = LmdbNativeFunctionLibrary.entry(dateTimeUri).evaluator;
+		var nativeYear = LmdbNativeFunctionLibrary.entry(yearUri).evaluator;
+		var wideYear = VF.createLiteral("12345678901234567890-02-03", CoreDatatype.XSD.DATE);
+		var operand = LmdbNativeValueCodec.fromValue(wideYear);
+		assertThat(operand.packedCalendarId()).isZero();
+		var genericCast = genericDateTime.evaluate(VF, wideYear);
+		var nativeCast = nativeDateTime.apply(arg(operand));
+		assertThat(LmdbNativeValueCodec.toValue(nativeCast)).isEqualTo(genericCast);
+		assertThat(LmdbNativeValueCodec.toValue(nativeYear.apply(arg(nativeCast))))
+				.isEqualTo(genericYear.evaluate(VF, genericCast));
 	}
 
 	private static LmdbNativeValueCodec.DecodedValue[] arg(LmdbNativeValueCodec.DecodedValue value) {

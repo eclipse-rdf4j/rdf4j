@@ -1353,11 +1353,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 						Literal literal = (Literal) v;
 						CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 						if (coreDatatype != null && coreDatatype.isNumericDatatype()) {
-							try {
-								sum.subtotal.add(literal);
-							} catch (ValueExprEvaluationException typeError) {
-								sum.setTypeError(typeError);
-							}
+							sum.subtotal.add(literal);
 						} else {
 							sum.setTypeError(new ValueExprEvaluationException("not a number: " + v));
 						}
@@ -1391,11 +1387,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 					CoreDatatype.XSD datatype = nextLiteral.getCoreDatatype().asXSDDatatypeOrNull();
 
 					if (datatype != null && datatype.isNumericDatatype()) {
-						try {
-							avg.subtotal.add(nextLiteral);
-						} catch (ValueExprEvaluationException typeError) {
-							avg.setTypeError(typeError);
-						}
+						avg.subtotal.add(nextLiteral);
 					} else {
 						avg.setTypeError(new ValueExprEvaluationException("not a number: " + v));
 					}

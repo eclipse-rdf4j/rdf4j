@@ -59,17 +59,15 @@ public class MathUtil {
 	 */
 	public static Literal compute(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf)
 			throws ValueExprEvaluationException {
-		CoreDatatype.XSD leftType = validateNumericArgument(leftLit, leftLit.getCoreDatatype());
-		CoreDatatype.XSD rightType = validateNumericArgument(rightLit, rightLit.getCoreDatatype());
-		return compute(validatedOperand(leftLit, leftType), validatedOperand(rightLit, rightType), op, vf,
-				determineCommonDatatype(op, leftType, rightType));
+
+		return compute(leftLit, rightLit, op, vf, commonDatatype(leftLit, rightLit, op));
 	}
 
-	private static Literal validatedOperand(Literal input, CoreDatatype.XSD type) {
-		if (QueryOperands.validatedNumericOperand(input, type) == null) {
-			throw new ValueExprEvaluationException("Invalid numeric operand: " + input);
-		}
-		return input;
+	private static CoreDatatype.XSD commonDatatype(Literal left, Literal right, MathOp op) {
+		CoreDatatype leftType = left.getCoreDatatype();
+		CoreDatatype rightType = right.getCoreDatatype();
+		return determineCommonDatatype(op, validateNumericArgument(left, leftType),
+				validateNumericArgument(right, rightType));
 	}
 
 	private static Literal compute(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf,
@@ -108,8 +106,8 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdInteger(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		BigInteger left = QueryOperands.integerValue(leftLit);
-		BigInteger right = QueryOperands.integerValue(rightLit);
+		BigInteger left = leftLit.integerValue();
+		BigInteger right = rightLit.integerValue();
 
 		switch (op) {
 		case PLUS:
@@ -126,7 +124,7 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdDecimal(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		return computeForXsdDecimal(QueryOperands.decimalValue(leftLit), QueryOperands.decimalValue(rightLit), op, vf);
+		return computeForXsdDecimal(leftLit.decimalValue(), rightLit.decimalValue(), op, vf);
 	}
 
 	private static Literal computeForXsdDecimal(BigDecimal left, BigDecimal right, MathOp op, ValueFactory vf) {
@@ -144,8 +142,11 @@ public class MathUtil {
 				// try to return the exact quotient if possible.
 				result = left.divide(right, MathContext.UNLIMITED);
 			} catch (ArithmeticException e) {
-				// Round the quotient once, using the original operands even when their scale exceeds the result's.
-				result = left.divide(right, getDecimalExpansionScale(), RoundingMode.HALF_UP);
+				// non-terminating decimal expansion in quotient, using
+				// scaling and rounding.
+				result = left.setScale(getDecimalExpansionScale(), RoundingMode.HALF_UP)
+						.divide(right,
+								RoundingMode.HALF_UP);
 			}
 
 			return vf.createLiteral(result);
@@ -155,10 +156,9 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdFloat(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		return computeForXsdFloat(promoteToFloat(leftLit), promoteToFloat(rightLit), op, vf);
-	}
+		float left = leftLit.floatValue();
+		float right = rightLit.floatValue();
 
-	private static Literal computeForXsdFloat(float left, float right, MathOp op, ValueFactory vf) {
 		switch (op) {
 		case PLUS:
 			return vf.createLiteral(left + right);
@@ -174,10 +174,9 @@ public class MathUtil {
 	}
 
 	private static Literal computeForXsdDouble(Literal leftLit, Literal rightLit, MathOp op, ValueFactory vf) {
-		return computeForXsdDouble(promoteToDouble(leftLit), promoteToDouble(rightLit), op, vf);
-	}
+		double left = leftLit.doubleValue();
+		double right = rightLit.doubleValue();
 
-	private static Literal computeForXsdDouble(double left, double right, MathOp op, ValueFactory vf) {
 		switch (op) {
 		case PLUS:
 			return vf.createLiteral(left + right);
@@ -190,26 +189,6 @@ public class MathUtil {
 		default:
 			throw new IllegalArgumentException("Unknown operator: " + op);
 		}
-	}
-
-	private static float promoteToFloat(Literal literal) {
-		float value = QueryOperands.floatValue(literal);
-		return Float.floatToRawIntBits(value) == Integer.MIN_VALUE && exactZero(literal) ? 0.0f : value;
-	}
-
-	private static double promoteToDouble(Literal literal) {
-		// A lexical float must round at its own precision before it is widened.
-		if (literal.getCoreDatatype() == CoreDatatype.XSD.FLOAT) {
-			return QueryOperands.floatValue(literal);
-		}
-		double value = QueryOperands.doubleValue(literal);
-		return Double.doubleToRawLongBits(value) == Long.MIN_VALUE && exactZero(literal) ? 0.0d : value;
-	}
-
-	private static boolean exactZero(Literal literal) {
-		// Integer and decimal have a single zero. A negative nonzero value that underflows still becomes -0.
-		return !literal.getCoreDatatype().asXSDDatatypeOrNull().isFloatingPointDatatype()
-				&& QueryOperands.decimalValue(literal).signum() == 0;
 	}
 
 	private static CoreDatatype.XSD determineCommonDatatype(MathOp op, CoreDatatype.XSD leftDatatype,
@@ -253,37 +232,32 @@ public class MathUtil {
 				value = compute(value, addend, MathOp.PLUS);
 				return;
 			}
-			CoreDatatype.XSD addendType = validateNumericArgument(addend, addend.getCoreDatatype());
-			Literal operand = validatedOperand(addend, addendType);
-			CoreDatatype.XSD subtotalType = subtotal == null ? value.getCoreDatatype().asXSDDatatypeOrNull()
-					: subtotal instanceof BigDecimal ? CoreDatatype.XSD.DECIMAL : CoreDatatype.XSD.INTEGER;
-			CoreDatatype.XSD datatype = determineCommonDatatype(MathOp.PLUS, subtotalType, addendType);
+			CoreDatatype.XSD datatype = subtotal == null ? commonDatatype(value, addend, MathOp.PLUS)
+					: determineCommonDatatype(MathOp.PLUS, subtotal instanceof BigDecimal ? CoreDatatype.XSD.DECIMAL
+							: CoreDatatype.XSD.INTEGER, validateNumericArgument(addend, addend.getCoreDatatype()));
 			try {
-				switch (datatype) {
-				case INTEGER -> addInteger(operand);
-				case DECIMAL -> addDecimal(operand);
-				case FLOAT, DOUBLE -> addFloatingPoint(operand, datatype);
-				default -> throw new AssertionError(datatype);
+				if (datatype == CoreDatatype.XSD.FLOAT || datatype == CoreDatatype.XSD.DOUBLE) {
+					if (subtotal == null) {
+						value = compute(value, addend, MathOp.PLUS, VALUES, datatype);
+					} else if (datatype == CoreDatatype.XSD.FLOAT) {
+						value = VALUES.createLiteral(subtotal.floatValue() + QueryOperands.floatValue(addend));
+					} else {
+						value = VALUES.createLiteral(subtotal.doubleValue() + QueryOperands.doubleValue(addend));
+					}
+					subtotal = null;
+				} else if (datatype == CoreDatatype.XSD.INTEGER) {
+					addInteger(addend);
+				} else {
+					addDecimal(addend);
 				}
 			} catch (NumberFormatException | ArithmeticException e) {
 				throw new ValueExprEvaluationException(e);
 			}
 		}
 
-		private void addFloatingPoint(Literal addend, CoreDatatype.XSD datatype) {
-			if (subtotal == null) {
-				value = compute(value, addend, MathOp.PLUS, VALUES, datatype);
-			} else if (datatype == CoreDatatype.XSD.FLOAT) {
-				value = computeForXsdFloat(subtotal.floatValue(), promoteToFloat(addend), MathOp.PLUS, VALUES);
-			} else {
-				value = computeForXsdDouble(subtotal.doubleValue(), promoteToDouble(addend), MathOp.PLUS, VALUES);
-			}
-			subtotal = null;
-		}
-
 		private void addInteger(Literal addend) {
-			BigInteger left = subtotal instanceof BigInteger integer ? integer : QueryOperands.integerValue(value);
-			BigInteger next = left.add(QueryOperands.integerValue(addend));
+			BigInteger left = subtotal instanceof BigInteger integer ? integer : value.integerValue();
+			BigInteger next = left.add(addend.integerValue());
 			// Adding to zero can return an operand whose formatting is an observable callback.
 			if (next != null && next.getClass() == BigInteger.class) {
 				subtotal = next;
@@ -295,7 +269,7 @@ public class MathUtil {
 		}
 
 		private void addDecimal(Literal addend) {
-			BigDecimal next = decimalValue().add(QueryOperands.decimalValue(addend));
+			BigDecimal next = decimalValue().add(addend.decimalValue());
 			// Keep custom formatting callbacks and scale limits on the eager path.
 			if (next.getClass() == BigDecimal.class && next.scale() >= 0
 					&& (long) next.scale() + 3 <= Integer.MAX_VALUE) {
@@ -314,7 +288,7 @@ public class MathUtil {
 			if (subtotal instanceof BigInteger integer) {
 				return new BigDecimal(integer);
 			}
-			return QueryOperands.decimalValue(value);
+			return value.decimalValue();
 		}
 
 		public Literal sum() {

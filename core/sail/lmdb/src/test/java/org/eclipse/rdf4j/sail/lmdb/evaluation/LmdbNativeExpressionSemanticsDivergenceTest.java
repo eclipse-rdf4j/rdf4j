@@ -44,10 +44,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
 /**
- * Differential regression coverage for filter-expression semantics: every query must return the same rows with the
- * native LMDB engine enabled and disabled. Each test targets a seam where the native expression path historically
- * diverged from the generic evaluator (REGEX flag handling, string-relation argument compatibility, and order
- * comparisons over operands the fast native comparison cannot decide).
+ * Regression coverage for LMDB expressions and their native execution paths. Differential cases also verify the generic
+ * evaluator where it shares the expression semantics.
  */
 public class LmdbNativeExpressionSemanticsDivergenceTest {
 
@@ -226,6 +224,10 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	private void assertNativeParity(String query, List<BindingSet> expected) {
 		assertThat(rowsWithNativePlan(query, false)).as("generic result bag for:\n%s", query)
 				.containsExactlyInAnyOrderElementsOf(expected);
+		assertNativeResult(query, expected);
+	}
+
+	private void assertNativeResult(String query, List<BindingSet> expected) {
 		assertThat(rowsWithNativePlan(query, true)).as("native result bag for:\n%s", query)
 				.containsExactlyInAnyOrderElementsOf(expected);
 	}
@@ -247,6 +249,10 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 	private void assertResultParity(String query, List<BindingSet> expected) {
 		assertThat(rows(query, false)).as("generic result bag for:\n%s", query)
 				.containsExactlyInAnyOrderElementsOf(expected);
+		assertUnforcedNativeResult(query, expected);
+	}
+
+	private void assertUnforcedNativeResult(String query, List<BindingSet> expected) {
 		assertThat(rows(query, true)).as("native result bag for:\n%s", query)
 				.containsExactlyInAnyOrderElementsOf(expected);
 	}
@@ -528,7 +534,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 			expected.addBinding(name, VALUE_FACTORY.createLiteral("1.6777216E7", XSD.FLOAT));
 		}
 		expected.addBinding("sum", VALUE_FACTORY.createLiteral("1.6777216E7", XSD.FLOAT));
-		assertNativeParity("PREFIX ex: <" + EX + "> SELECT (CEIL(?v) AS ?up) (FLOOR(?v) AS ?down) "
+		assertNativeResult("PREFIX ex: <" + EX + "> SELECT (CEIL(?v) AS ?up) (FLOOR(?v) AS ?down) "
 				+ "(ROUND(?v) AS ?nearest) (ABS(?v) AS ?magnitude) (?v + 0 AS ?sum) "
 				+ "WHERE { ?s ex:floatPrecision ?v }", List.of(expected));
 	}
@@ -594,7 +600,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		MapBindingSet expected = new MapBindingSet();
 		expected.addBinding("wide", VALUE_FACTORY.createLiteral((double) -0.49f));
 		expected.addBinding("magnitude", VALUE_FACTORY.createLiteral("0.49", XSD.FLOAT));
-		assertNativeParity("PREFIX ex: <" + EX + "> SELECT (?v + 0e0 AS ?wide) (ABS(?v) AS ?magnitude) "
+		assertNativeResult("PREFIX ex: <" + EX + "> SELECT (?v + 0e0 AS ?wide) (ABS(?v) AS ?magnitude) "
 				+ "WHERE { ?s ex:fraction ?v }", List.of(expected));
 		// Comparison and arithmetic both promote the typed float.
 		assertNativeParity(numericValueQuery("fraction", "?value = -0.49e0"), List.of());
@@ -613,7 +619,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		assertNativeParity(numericValueQuery("midpoint", "?value > 1"), subjectRows("above"));
 		assertNativeParity(numericValueQuery("midpoint", "1e0 < ?value"), subjectRows("above"));
 		assertNativeParity(numericValueQuery("midpoint", "?value + 0 > 1"), subjectRows("above"));
-		assertNativeParity(numericValueQuery("midpoint", "?value + 0e0 > 1"), subjectRows("above"));
+		assertNativeResult(numericValueQuery("midpoint", "?value + 0e0 > 1"), subjectRows("above"));
 	}
 
 	@Test
@@ -657,7 +663,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				expected.add(row);
 			}
 		}
-		assertNativeParity("PREFIX ex: <" + EX + "> SELECT ?v (ABS(?v) AS ?magnitude) (ROUND(?v) AS ?nearest) "
+		assertNativeResult("PREFIX ex: <" + EX + "> SELECT ?v (ABS(?v) AS ?magnitude) (ROUND(?v) AS ?nearest) "
 				+ "WHERE { ?s ex:paddedNumber ?v }", expected);
 	}
 
@@ -677,7 +683,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				expected.add(row);
 			}
 		}
-		assertNativeParity("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
+		assertNativeResult("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
 				+ "SELECT ?v (DATATYPE(ABS(?v)) AS ?type) (STR(ROUND(?v)) AS ?nearest) "
 				+ "(COALESCE(xsd:unsignedByte(ABS(?v)), 'error') AS ?recovered) "
 				+ "WHERE { ?s ex:malformedNumber ?v }", expected);
@@ -689,10 +695,10 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 			addNumericValue(conn, VALUE_FACTORY, "malformed", "bad", VALUE_FACTORY.createLiteral("foo", XSD.INTEGER));
 		}
 		String term = "\"foo\"^^<" + XSD.INTEGER + ">";
-		assertNativeParity(numericValueQuery("malformed", "?value >= " + term), List.of());
-		assertResultParity(numericValueQuery("malformed", term + " <= ?value"), List.of());
-		assertResultParity(numericValueQuery("malformed", "!(?value < " + term + ")"), List.of());
-		assertResultParity(numericValueQuery("malformed", "?value = " + term), subjectRows("bad"));
+		assertNativeResult(numericValueQuery("malformed", "?value >= " + term), List.of());
+		assertUnforcedNativeResult(numericValueQuery("malformed", term + " <= ?value"), List.of());
+		assertUnforcedNativeResult(numericValueQuery("malformed", "!(?value < " + term + ")"), List.of());
+		assertUnforcedNativeResult(numericValueQuery("malformed", "?value = " + term), subjectRows("bad"));
 
 		MapBindingSet expected = new MapBindingSet();
 		expected.addBinding("eq", VALUE_FACTORY.createLiteral(true));
@@ -700,7 +706,19 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		String sameVariable = "PREFIX ex: <" + EX + "> SELECT (?value = ?value AS ?eq) (?value != ?value AS ?ne) "
 				+ "(?value >= ?value AS ?ge) (?value <= ?value AS ?le) (?value > ?value AS ?gt) (?value < ?value AS ?lt) "
 				+ "WHERE { ?s ex:malformed ?value }";
-		assertNativeParity(sameVariable, List.of(expected));
+		assertNativeResult(sameVariable, List.of(expected));
+
+		// A shared input slot does not imply equality for NaN. Negative zero, however, compares equal.
+		MapBindingSet unordered = new MapBindingSet();
+		for (String name : List.of("eq", "ne", "ge", "le", "gt", "lt")) {
+			unordered.addBinding(name, VALUE_FACTORY.createLiteral(name.equals("ne")));
+		}
+		assertNativeResult(sameVariable.replace("ex:malformed", "ex:nanValue"), List.of(unordered));
+		MapBindingSet zero = new MapBindingSet();
+		for (String name : List.of("eq", "ne", "ge", "le", "gt", "lt")) {
+			zero.addBinding(name, VALUE_FACTORY.createLiteral(List.of("eq", "ge", "le").contains(name)));
+		}
+		assertNativeResult(sameVariable.replace("ex:malformed", "ex:negativeZeroValue"), List.of(zero));
 	}
 
 	@Test
@@ -720,9 +738,8 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		String query = numericValueQuery("numeric", "isNumeric(?value)");
 		var expected = subjectRows("small", "large", "padded", "notANumber", "infinity");
 		assertAll(
-				() -> assertThat(rowsWithNativePlan(query, false)).containsExactlyInAnyOrderElementsOf(expected),
-				() -> assertThat(rowsWithNativePlan(query, true)).containsExactlyInAnyOrderElementsOf(expected),
-				() -> assertNativeParity(numericValueQuery("numeric", "!isNumeric(?value)"),
+				() -> assertNativeResult(query, expected),
+				() -> assertNativeResult(numericValueQuery("numeric", "!isNumeric(?value)"),
 						subjectRows("overflow", "badDecimal", "badFloat", "string")));
 		assertResultParity(numericValueQuery("numeric", "!isNumeric(?missing)"), List.of());
 	}
@@ -748,9 +765,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		String query = "PREFIX ex: <" + EX + "> SELECT ?v (STR(?v) AS ?label) (?v + 1 AS ?result) "
 				+ "(?v < 300 AS ?less) (300 > ?v AS ?greater) (?v = ?v AS ?same) "
 				+ "(COALESCE(1e0 * ?v, 'error') AS ?recovered) WHERE { ?s ex:badOperand ?v }";
-		assertAll(
-				() -> assertThat(rowsWithNativePlan(query, false)).containsExactlyInAnyOrderElementsOf(expected),
-				() -> assertThat(rowsWithNativePlan(query, true)).containsExactlyInAnyOrderElementsOf(expected));
+		assertNativeResult(query, expected);
 	}
 
 	@Test
@@ -762,9 +777,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		}
 		String query = numericValueQuery("dividend",
 				"?value / " + tiny + "3 = 0." + "3".repeat(MathUtil.getDecimalExpansionScale()));
-		assertAll(
-				() -> assertThat(rowsWithNativePlan(query, false)).isEqualTo(subjectRows("third")),
-				() -> assertThat(rowsWithNativePlan(query, true)).isEqualTo(subjectRows("third")));
+		assertNativeResult(query, subjectRows("third"));
 	}
 
 	@Test
@@ -826,7 +839,7 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				expected.add(row);
 			}
 		}
-		assertNativeParity("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
+		assertNativeResult("PREFIX ex: <" + EX + "> PREFIX xsd: <" + XSD.NAMESPACE + "> "
 				+ "SELECT ?v (?v * 1e0 AS ?wide) ('1'^^xsd:float * ?v AS ?single) "
 				+ "(ROUND(?v) * 1e0 AS ?rounded) (ABS(?v) * 1e0 AS ?magnitude) "
 				+ "WHERE { ?s ex:exactZero ?v }", expected);

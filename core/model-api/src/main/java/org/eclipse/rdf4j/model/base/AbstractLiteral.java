@@ -1013,7 +1013,7 @@ public abstract class AbstractLiteral implements Literal {
 
 		CalendarLiteral(XMLGregorianCalendar calendar) {
 
-			this.value = CalendarValues.copy(calendar);
+			this.value = calendar;
 
 			this.label = calendar.toXMLFormat();
 			QName qname = calendar.getXMLSchemaType();

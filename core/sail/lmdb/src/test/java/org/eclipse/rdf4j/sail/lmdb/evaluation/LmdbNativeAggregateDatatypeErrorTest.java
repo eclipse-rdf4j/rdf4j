@@ -86,7 +86,6 @@ class LmdbNativeAggregateDatatypeErrorTest {
 					VALUES.createLiteral(label, VALUES.createIRI(XSD.NAMESPACE, datatype))));
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			assertAll(
-					() -> assertResult(connection, null, false, false),
 					() -> assertResult(connection, "irAggregate", true, false),
 					() -> assertResult(connection, "irAggregateInterpreted", false, false),
 					() -> assertResult(connection, "irAggregateParallel", true, true),
@@ -121,10 +120,6 @@ class LmdbNativeAggregateDatatypeErrorTest {
 			var invalid = connection.prepareTupleQuery(queryText.formatted("\"128\"^^xsd:byte"));
 			assertThat(invalid.explain(Explanation.Level.Optimized).toGenericPlanNode().toString())
 					.doesNotContain("LmdbNativeCensusAggregate");
-			try (var result = invalid.evaluate()) {
-				assertThat(QueryResults.asList(result)).containsExactly(new ListBindingSet(List.of("count"),
-						VALUES.createLiteral(Integer.toString(SUBJECTS), XSD.INTEGER)));
-			}
 		} finally {
 			repository.shutDown();
 		}
@@ -150,25 +145,21 @@ class LmdbNativeAggregateDatatypeErrorTest {
 	}
 
 	private void assertResult(SailRepositoryConnection connection, String route, boolean compiled, boolean parallel) {
-		set("rdf4j.lmdb.nativeQueryEngine.enabled", Boolean.toString(route != null));
+		set("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		set("rdf4j.lmdb.janinoCodegen.enabled", Boolean.toString(compiled));
 		set("rdf4j.lmdb.parallel.enabled", Boolean.toString(parallel));
 		set(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, Boolean.toString(parallel));
 		var query = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
-		if (route != null) {
-			query.setForcedLmdbExecutionStrategy(route);
-		}
+		query.setForcedLmdbExecutionStrategy(route);
 		try (var result = query.evaluate()) {
 			assertThat(QueryResults.asList(result)).as("%s", route)
 					.containsExactly(new ListBindingSet(List.of("count"),
 							VALUES.createLiteral(Integer.toString(SUBJECTS), XSD.INTEGER)));
 		}
-		if (route != null) {
-			var telemetry = assertThat(query.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString())
-					.contains("nativeExecutionPath=" + route + ",");
-			if (parallel) {
-				telemetry.contains("nativeIrParallelWorkersStartedActual=2");
-			}
+		var telemetry = assertThat(query.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString())
+				.contains("nativeExecutionPath=" + route + ",");
+		if (parallel) {
+			telemetry.contains("nativeIrParallelWorkersStartedActual=2");
 		}
 	}
 

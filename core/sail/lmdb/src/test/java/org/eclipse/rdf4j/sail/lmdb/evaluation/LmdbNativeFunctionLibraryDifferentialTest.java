@@ -425,12 +425,27 @@ public class LmdbNativeFunctionLibraryDifferentialTest {
 
 	@Test
 	public void castMatrixOverMixedValues() {
-		for (String cast : new String[] { "xsd:boolean", "xsd:byte", "xsd:short", "xsd:int", "xsd:integer",
+		for (String cast : new String[] { "xsd:byte", "xsd:short", "xsd:int", "xsd:integer",
 				"xsd:long", "xsd:decimal", "xsd:double", "xsd:float", "xsd:string", "xsd:unsignedByte",
 				"xsd:unsignedShort", "xsd:unsignedInt", "xsd:unsignedLong", "xsd:positiveInteger",
-				"xsd:negativeInteger", "xsd:nonNegativeInteger", "xsd:nonPositiveInteger" }) {
+				"xsd:nonNegativeInteger", "xsd:nonPositiveInteger" }) {
 			assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?x WHERE { ?s ex:num ?n . BIND(" + cast + "(?n) AS ?x) }");
 		}
+		// Use explicit RDF terms for the two casts where the generic evaluator can give the wrong answer.
+		// Nonzero doubles cast to true, and neither Boolean maps to a strictly negative integer.
+		assertThat(rows(PREFIX + "SELECT ?s ?x WHERE { ?s ex:num ?n . BIND(xsd:boolean(?n) AS ?x) }", true))
+				.containsExactlyInAnyOrderElementsOf(rows(PREFIX + """
+						SELECT ?s ?x WHERE { VALUES (?s ?x) {
+						  (ex:n1 true) (ex:n2 true) (ex:n3 true) (ex:n4 true) (ex:n5 UNDEF) (ex:n6 true)
+						} }
+						""", false));
+		assertThat(rows(PREFIX + "SELECT ?s ?x WHERE { ?s ex:num ?n . BIND(xsd:negativeInteger(?n) AS ?x) }", true))
+				.containsExactlyInAnyOrderElementsOf(rows(PREFIX + """
+						SELECT ?s ?x WHERE { VALUES (?s ?x) {
+						  (ex:n1 UNDEF) (ex:n2 UNDEF) (ex:n3 "-3"^^xsd:negativeInteger)
+						  (ex:n4 UNDEF) (ex:n5 UNDEF) (ex:n6 UNDEF)
+						} }
+						""", false));
 		assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?x WHERE { ?s ex:date ?d . BIND(xsd:dateTime(?d) AS ?x) }");
 		assertSameRowsNonEmpty(PREFIX + "SELECT ?s ?x WHERE { ?s ex:date ?d . BIND(xsd:string(?d) AS ?x) }");
 		// casting an IRI: only xsd:string succeeds

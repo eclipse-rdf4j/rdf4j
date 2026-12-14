@@ -631,6 +631,16 @@ public final class LmdbNativeExpressionCompiler {
 			return strings;
 		}
 		LmdbNativeCompiledValue left = compileValue(compare.getLeftArg());
+		if (left != null && compare.getLeftArg() instanceof Var variable && !variable.hasValue()
+				&& variable.equals(compare.getRightArg())) {
+			// Read a shared slot once. NaN and ill-typed literals still require value comparison.
+			CompareOp operator = compare.getOperator();
+			boolean strict = strictCompare;
+			return truth(left.requiredMask, row -> {
+				var operand = left.evaluator.eval(row);
+				return LmdbNativeExpressionOps.compareValues(operand, operand, operator, strict);
+			});
+		}
 		LmdbNativeCompiledValue right = compileValue(compare.getRightArg());
 		if (left == null || right == null) {
 			return null;

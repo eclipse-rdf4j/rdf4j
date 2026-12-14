@@ -15,6 +15,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /** Shared semantic laws; physical routes must additionally supply the stated ordering and ownership proofs. */
 final class NativeReducerCapabilities {
@@ -165,8 +166,8 @@ final class NativeReducerCapabilities {
 		if (type == CoreDatatype.XSD.STRING || type.isCalendarDatatype()) {
 			return true;
 		}
-		return (type == CoreDatatype.XSD.BOOLEAN || type.isDecimalDatatype())
-				&& XMLDatatypeUtil.isValidValue(label, type);
+		return type == CoreDatatype.XSD.BOOLEAN ? XMLDatatypeUtil.isValidValue(label, type)
+				: type.isDecimalDatatype() && QueryOperands.isValidNumericLexical(label, type);
 	}
 
 	static boolean separatesCodePoints(String separator) {

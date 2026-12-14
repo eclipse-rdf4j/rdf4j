@@ -1953,8 +1953,10 @@ public class QueryEvaluationUtility {
 	 * Determines the effective boolean value (EBV) of the supplied value as defined in the
 	 * <a href="http://www.w3.org/TR/rdf-sparql-query/#ebv">SPARQL specification</a>:
 	 * <ul>
-	 * <li>The EBV of an ill-typed numeric literal is false (e.g. "abc"^^xsd:integer).
-	 * <li>If the argument is a valid xsd:boolean literal, the EBV is its value. An ill-typed Boolean is an error.
+	 * <li>The EBV of any literal whose type is CoreDatatype.XSD:boolean or numeric is false if the lexical form is not
+	 * valid for that datatype (e.g. "abc"^^xsd:integer).
+	 * <li>If the argument is a typed literal with a datatype of CoreDatatype.XSD:boolean, the EBV is the value of that
+	 * argument.
 	 * <li>If the argument is a plain literal or a typed literal with a datatype of CoreDatatype.XSD:string, the EBV is
 	 * false if the operand value has zero length; otherwise the EBV is true.
 	 * <li>If the argument is a numeric type or a typed literal with a datatype derived from a numeric type, the EBV is
@@ -1980,39 +1982,48 @@ public class QueryEvaluationUtility {
 	}
 
 	private static Result getEffectiveBooleanValueSlow(Value value) {
-		Literal literal = (Literal) value;
-		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (datatype == CoreDatatype.XSD.STRING) {
-			return Result.fromBoolean(!literal.getLabel().isEmpty());
-		} else if (datatype == CoreDatatype.XSD.BOOLEAN) {
-			try {
-				return QueryOperands.validatedNumericOperand(literal, datatype) == null
-						? Result.incompatibleValueExpression
-						: Result.fromBoolean(QueryOperands.booleanValue(literal));
-			} catch (IllegalArgumentException invalid) {
-				return Result.incompatibleValueExpression;
-			}
-		} else if (datatype != null && datatype.isNumericDatatype()) {
-			return numericEffectiveBooleanValue(literal, datatype);
-		}
-		return Result.incompatibleValueExpression;
-	}
+		if (value.isLiteral()) {
+			Literal literal = (Literal) value;
+			String label = literal.getLabel();
+			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 
-	private static Result numericEffectiveBooleanValue(Literal literal, CoreDatatype.XSD datatype) {
-		try {
-			if (QueryOperands.validatedNumericOperand(literal, datatype) == null) {
-				return Result._false;
+			if (datatype == CoreDatatype.XSD.STRING) {
+				return Result.fromBoolean(!label.isEmpty());
+			} else if (datatype == CoreDatatype.XSD.BOOLEAN) {
+				if ("true".equals(label) || "1".equals(label)) {
+					return Result._true;
+				} else if ("false".equals(label) || "0".equals(label)) {
+					return Result._false;
+				} else {
+					// ill-typed literal — "z"^^xsd:boolean etc. must be a type error
+					return Result.incompatibleValueExpression;
+				}
+			} else if (datatype == CoreDatatype.XSD.DECIMAL) {
+				try {
+					String normDec = XMLDatatypeUtil.normalizeDecimal(label);
+					return Result.fromBoolean(!normDec.equals("0.0"));
+				} catch (IllegalArgumentException e) {
+					return Result.fromBoolean(false);
+				}
+			} else if (datatype != null && datatype.isIntegerDatatype()) {
+				try {
+					String normInt = XMLDatatypeUtil.normalize(label, datatype);
+					return Result.fromBoolean(!normInt.equals("0"));
+				} catch (IllegalArgumentException e) {
+					return Result.fromBoolean(false);
+				}
+			} else if (datatype != null && datatype.isFloatingPointDatatype()) {
+				try {
+					String normFP = XMLDatatypeUtil.normalize(label, datatype);
+					return Result.fromBoolean(!normFP.equals("0.0E0") && !normFP.equals("NaN"));
+				} catch (IllegalArgumentException e) {
+					return Result.fromBoolean(false);
+				}
 			}
-			if (datatype.isFloatingPointDatatype()) {
-				double number = datatype == CoreDatatype.XSD.FLOAT ? QueryOperands.floatValue(literal)
-						: QueryOperands.doubleValue(literal);
-				return Result.fromBoolean(number != 0.0 && !Double.isNaN(number));
-			}
-			return Result.fromBoolean(datatype.isIntegerDatatype() ? QueryOperands.integerValue(literal).signum() != 0
-					: QueryOperands.decimalValue(literal).signum() != 0);
-		} catch (NumberFormatException invalid) {
-			return Result._false;
+
 		}
+
+		return Result.incompatibleValueExpression;
 	}
 
 	public static Result compare(Value leftVal, Value rightVal, CompareOp operator) {
@@ -2067,10 +2078,6 @@ public class QueryEvaluationUtility {
 
 		CoreDatatype.XSD leftXSDDatatype = leftCoreDatatype.asXSDDatatype().orElse(null);
 		CoreDatatype.XSD rightXSDDatatype = rightCoreDatatype.asXSDDatatype().orElse(null);
-		Order numeric = compareNumericOrder(leftLit, rightLit, leftXSDDatatype, rightXSDDatatype, false);
-		if (numeric != null) {
-			return numeric;
-		}
 
 		// for purposes of query evaluation in SPARQL, simple literals and string-typed literals with the same lexical
 		// value are considered equal.
@@ -2097,9 +2104,6 @@ public class QueryEvaluationUtility {
 						return order;
 					}
 				} catch (IllegalArgumentException e) {
-					if (commonDatatype.isCalendarDatatype()) {
-						return leftLit.equals(rightLit) ? Order.unorderedEqual : Order.incompatibleValueExpression;
-					}
 					if (leftLit.equals(rightLit)) {
 						return Order.equal;
 					}
@@ -2129,9 +2133,9 @@ public class QueryEvaluationUtility {
 	 *         otherwise.
 	 */
 	public static Result compareLiterals(Literal leftLit, Literal rightLit, CompareOp operator, boolean strict) {
-		Result numeric = compareNumericLiterals(leftLit, rightLit, operator);
-		if (numeric != null) {
-			return numeric;
+		Result floating = compareFloatingPointLiterals(leftLit, rightLit, operator);
+		if (floating != null) {
+			return floating;
 		}
 		Order order = compareLiterals(leftLit, rightLit, strict);
 		return order.toResult(operator);
@@ -2139,76 +2143,68 @@ public class QueryEvaluationUtility {
 
 	/**
 	 * Numeric predicates use IEEE comparison, independently of the total order used for sorting. A null result leaves
-	 * non-numeric pairs to the caller.
+	 * non-floating pairs and invalid lexical forms to the caller's existing RDF-term/error handling.
 	 */
-	static Result compareNumericLiterals(Literal leftLit, Literal rightLit, CompareOp operator) {
+	static Result compareFloatingPointLiterals(Literal leftLit, Literal rightLit, CompareOp operator) {
 		CoreDatatype.XSD leftType = leftLit.getCoreDatatype().asXSDDatatypeOrNull();
 		CoreDatatype.XSD rightType = rightLit.getCoreDatatype().asXSDDatatypeOrNull();
-		Order order = compareNumericOrder(leftLit, rightLit, leftType, rightType, true);
-		return order == null ? null : order.toResult(operator);
-	}
-
-	private static Order compareNumericOrder(Literal leftLit, Literal rightLit, CoreDatatype.XSD leftType,
-			CoreDatatype.XSD rightType, boolean predicate) {
-		if (leftType == null || rightType == null || !leftType.isNumericDatatype() || !rightType.isNumericDatatype()) {
+		if (leftType == null || rightType == null || !leftType.isNumericDatatype() || !rightType.isNumericDatatype()
+				|| !(leftType.isFloatingPointDatatype() || rightType.isFloatingPointDatatype())) {
 			return null;
 		}
 		try {
-			if (leftType.isIntegerDatatype() && rightType.isIntegerDatatype()) {
-				return Order.from(QueryEvaluationUtil.compareIntegerLiterals(leftLit, rightLit, leftType, rightType));
-			}
-			if (QueryOperands.validatedNumericOperand(leftLit, leftType) == null
-					|| (leftLit != rightLit && QueryOperands.validatedNumericOperand(rightLit, rightType) == null)) {
-				return invalidNumericOrder(leftLit, rightLit);
-			}
+			double left;
+			double right;
 			if (leftType == CoreDatatype.XSD.DOUBLE || rightType == CoreDatatype.XSD.DOUBLE) {
-				double l = leftType == CoreDatatype.XSD.FLOAT ? QueryOperands.floatValue(leftLit)
-						: QueryOperands.doubleValue(leftLit);
-				double r = rightType == CoreDatatype.XSD.FLOAT ? QueryOperands.floatValue(rightLit)
-						: QueryOperands.doubleValue(rightLit);
-				return floatingPointOrder(l, r, predicate);
-			}
-			if (leftType == CoreDatatype.XSD.FLOAT || rightType == CoreDatatype.XSD.FLOAT) {
+				left = leftType == CoreDatatype.XSD.FLOAT ? leftLit.floatValue() : leftLit.doubleValue();
+				right = rightType == CoreDatatype.XSD.FLOAT ? rightLit.floatValue() : rightLit.doubleValue();
+			} else {
 				// Promote both operands to float before widening; the widening itself is exact.
-				return floatingPointOrder(QueryOperands.floatValue(leftLit), QueryOperands.floatValue(rightLit),
-						predicate);
+				left = leftLit.floatValue();
+				right = rightLit.floatValue();
 			}
-			return Order.from(QueryOperands.decimalValue(leftLit).compareTo(QueryOperands.decimalValue(rightLit)));
+			return Result.fromBoolean(switch (operator) {
+			case EQ -> left == right;
+			case NE -> left != right;
+			case LT -> left < right;
+			case LE -> left <= right;
+			case GT -> left > right;
+			case GE -> left >= right;
+			});
 		} catch (IllegalArgumentException invalidLexicalForm) {
-			return invalidNumericOrder(leftLit, rightLit);
+			return null;
 		}
-	}
-
-	private static Order invalidNumericOrder(Literal left, Literal right) {
-		// RDF term equality can decide EQ and NE for malformed literals.
-		return left == right || left.equals(right) ? Order.unorderedEqual : Order.incompatibleValueExpression;
-	}
-
-	private static Order floatingPointOrder(double left, double right, boolean predicate) {
-		if (predicate && (Double.isNaN(left) || Double.isNaN(right))) {
-			return Order.unorderedNumeric;
-		}
-		return left == right ? Order.equal : Order.from(Double.compare(left, right));
 	}
 
 	private static Order handleCommonDatatype(Literal leftLit, Literal rightLit, boolean strict,
 			CoreDatatype.XSD leftCoreDatatype, CoreDatatype.XSD rightCoreDatatype, boolean leftLangLit,
 			boolean rightLangLit, CoreDatatype.XSD commonDatatype) {
-		if (commonDatatype == CoreDatatype.XSD.BOOLEAN) {
-			return Order
-					.from(Boolean.compare(QueryOperands.booleanValue(leftLit), QueryOperands.booleanValue(rightLit)));
+		if (commonDatatype == CoreDatatype.XSD.DOUBLE) {
+			double left = leftCoreDatatype == CoreDatatype.XSD.FLOAT ? leftLit.floatValue() : leftLit.doubleValue();
+			double right = rightCoreDatatype == CoreDatatype.XSD.FLOAT ? rightLit.floatValue() : rightLit.doubleValue();
+			return left == right ? Order.equal : Order.from(Double.compare(left, right));
+		} else if (commonDatatype == CoreDatatype.XSD.FLOAT) {
+			float left = leftLit.floatValue();
+			float right = rightLit.floatValue();
+			return left == right ? Order.equal : Order.from(Float.compare(left, right));
+		} else if (commonDatatype == CoreDatatype.XSD.DECIMAL) {
+			return Order.from(leftLit.decimalValue().compareTo(rightLit.decimalValue()));
+		} else if (commonDatatype.isIntegerDatatype()) {
+			return Order.from(leftLit.integerValue().compareTo(rightLit.integerValue()));
+		} else if (commonDatatype == CoreDatatype.XSD.BOOLEAN) {
+			return Order.from(Boolean.compare(leftLit.booleanValue(), rightLit.booleanValue()));
 		} else if (commonDatatype.isCalendarDatatype()) {
-			XMLGregorianCalendar left = QueryOperands.calendarOperand(leftLit, leftCoreDatatype);
-			XMLGregorianCalendar right = leftLit == rightLit ? left
-					: QueryOperands.calendarOperand(rightLit, rightCoreDatatype);
+			XMLGregorianCalendar left = leftLit.calendarValue();
+			XMLGregorianCalendar right = rightLit.calendarValue();
 
-			int compare = QueryOperands.compareCalendars(left, right);
+			int compare = left.compare(right);
 
 			// Note: XMLGregorianCalendar.compare() returns compatible values (-1, 0, 1) but INDETERMINATE
 			// needs special treatment
 			if (compare == DatatypeConstants.INDETERMINATE) {
-				if (leftCoreDatatype == rightCoreDatatype && (leftCoreDatatype == CoreDatatype.XSD.DATETIME
-						|| leftCoreDatatype == CoreDatatype.XSD.TIME)) {
+				// If we compare two CoreDatatype.XSD:dateTime we should use the specific comparison specified in SPARQL
+				// 1.1
+				if (leftCoreDatatype == CoreDatatype.XSD.DATETIME && rightCoreDatatype == CoreDatatype.XSD.DATETIME) {
 					return Order.incompatibleValueExpression;
 				}
 			} else {
@@ -2284,6 +2280,18 @@ public class QueryEvaluationUtility {
 		if (leftCoreDatatype != null && rightCoreDatatype != null) {
 			if (leftCoreDatatype == rightCoreDatatype) {
 				return leftCoreDatatype;
+			} else if (leftCoreDatatype.isNumericDatatype() && rightCoreDatatype.isNumericDatatype()) {
+				// left and right arguments have different datatypes, try to find a more general, shared datatype
+				if (leftCoreDatatype == CoreDatatype.XSD.DOUBLE || rightCoreDatatype == CoreDatatype.XSD.DOUBLE) {
+					return CoreDatatype.XSD.DOUBLE;
+				} else if (leftCoreDatatype == CoreDatatype.XSD.FLOAT || rightCoreDatatype == CoreDatatype.XSD.FLOAT) {
+					return CoreDatatype.XSD.FLOAT;
+				} else if (leftCoreDatatype == CoreDatatype.XSD.DECIMAL
+						|| rightCoreDatatype == CoreDatatype.XSD.DECIMAL) {
+					return CoreDatatype.XSD.DECIMAL;
+				} else {
+					return CoreDatatype.XSD.INTEGER;
+				}
 			} else if (!strict && leftCoreDatatype.isCalendarDatatype() && rightCoreDatatype.isCalendarDatatype()) {
 				// We're not running in strict eval mode so we use extended datatype comparsion.
 				return CoreDatatype.XSD.DATETIME;
@@ -2480,8 +2488,6 @@ public class QueryEvaluationUtility {
 		greater(1),
 		equal(0),
 		notEqual(0),
-		unorderedEqual(0),
-		unorderedNumeric(0),
 		incompatibleValueExpression(0),
 		illegalArgument(0);
 
@@ -2513,9 +2519,6 @@ public class QueryEvaluationUtility {
 		}
 
 		public Result toResult(CompareOp operator) {
-			if (this == unorderedNumeric) {
-				return Result.fromBoolean(operator == CompareOp.NE);
-			}
 			if (!isValid()) {
 				if (this == incompatibleValueExpression) {
 					return Result.incompatibleValueExpression;
@@ -2525,12 +2528,12 @@ public class QueryEvaluationUtility {
 				}
 			}
 
-			if (this == notEqual || this == unorderedEqual) {
+			if (this == notEqual) {
 				switch (operator) {
 				case EQ:
-					return Result.fromBoolean(this == unorderedEqual);
+					return Result._false;
 				case NE:
-					return Result.fromBoolean(this == notEqual);
+					return Result._true;
 				case LT:
 				case LE:
 				case GE:
