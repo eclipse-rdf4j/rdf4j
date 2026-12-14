@@ -547,10 +547,12 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 				// Hashing and membership include the coordinator union; compilation, output sorting and
 				// result publication are serial. Retain totals that do not isolate the worker share.
 				elapsed.add(feature, total.low(feature), total.expected(feature), total.high(feature));
-			default ->
-				// Perfect balance is a lower bound. Skew can leave one worker with all the work.
-				elapsed.add(feature, total.low(feature) / workers, total.expected(feature) / speedup,
-						total.high(feature));
+			default -> {
+				// Perfect balance is a lower bound. Skew can leave one worker with all the work. A measured
+				// slowdown can also raise expectation above that count, without overflowing finite evidence.
+				double expected = Math.min(Double.MAX_VALUE, total.expected(feature) / speedup);
+				elapsed.add(feature, total.low(feature) / workers, expected, Math.max(total.high(feature), expected));
+			}
 			}
 		}
 		return elapsed.build();

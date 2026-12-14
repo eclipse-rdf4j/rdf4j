@@ -47,6 +47,35 @@ class LmdbNativeAggregateParallelCostTest {
 	}
 
 	@Test
+	void unknownRootParallelPenaltyKeepsTheExpectedCountInsideItsCeiling() {
+		var raw = rawWork(100D);
+		try (var proposal = proposal(new int[] { 0 }, false, 100D,
+				NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, raw)
+						.withParallelShape(
+								new LmdbNativeStaticPrior.ParallelShape(true, Double.NaN, true, 100D, ROWS))) {
+			var quote = LmdbNativeStrategyProposal.quote(proposal);
+			double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, WORKERS);
+			assertThat(speedup).isLessThan(1D);
+			assertThat(quote.streaming().expected(SCANNED_ROW)).isEqualTo(ROWS / speedup);
+			assertThat(quote.streaming().high(SCANNED_ROW))
+					.isGreaterThanOrEqualTo(quote.streaming().expected(SCANNED_ROW));
+		}
+	}
+
+	@Test
+	void unknownRootParallelPenaltySaturatesFiniteExpectedWork() {
+		var raw = LmdbNativeCostVector.point(SCANNED_ROW, Double.MAX_VALUE);
+		try (var proposal = proposal(new int[] { 0 }, false, 100D,
+				NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, raw)
+						.withParallelShape(
+								new LmdbNativeStaticPrior.ParallelShape(true, Double.NaN, true, 100D, ROWS))) {
+			var quote = LmdbNativeStrategyProposal.quote(proposal);
+			assertThat(quote.streaming().expected(SCANNED_ROW)).isEqualTo(Double.MAX_VALUE);
+			assertThat(quote.streaming().high(SCANNED_ROW)).isEqualTo(Double.MAX_VALUE);
+		}
+	}
+
+	@Test
 	void deferredEventReducerDoesNotReceiveWorkerSpeedupForCoordinatorReplay() {
 		var raw = rawWork(100D);
 		try (var proposal = proposal(new int[] { 0 }, false, 100D,
