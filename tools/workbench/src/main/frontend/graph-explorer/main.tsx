@@ -146,7 +146,10 @@ export function mount(outlet: HTMLElement, ctx?: GraphRouteContext): GraphExplor
   const renderExplorer = (identity: string) => root.render(
     <GraphExplorerApp key={identity} basePath={basePath} repositoryId={repositoryId!} serverIdentity={identity} serverUser={serverUser} limits={limits}
       canUpload={host.dataset.canAdd === "true"}
-      repositoryWritable={host.dataset.writeable === "true" ? true : host.dataset.writeable === "false" ? false : undefined} />,
+      repositoryWritable={host.dataset.writeable === "true" ? true : host.dataset.writeable === "false" ? false : undefined}
+      // The deployment's switches (graph.feature.* in workbench.properties): each is on unless the page data says off.
+      showMissingStatements={host.dataset.showMissingStatements !== "false"}
+      uploadMissingStatements={host.dataset.uploadMissingStatements !== "false"} />,
   );
   const renderRoute = () => {
     if (repositoryId && serverIdentity) {

@@ -21,8 +21,10 @@ let server;
 let AddDialog;
 let droppedText;
 let AddDocumentChoices;
+let canAnswer;
 let describeAdded;
 let describeAnswer;
+let describeLeftOut;
 let describeQuestion;
 let describeRest;
 let describeUpload;
@@ -30,8 +32,8 @@ let ExplorerToolbar;
 before(async () => {
   server = await createServer({ server: { middlewareMode: true }, optimizeDeps: { noDiscovery: true } });
   ({ AddDialog, droppedText } = await server.ssrLoadModule("/graph-explorer/add-dialog.tsx"));
-  ({ AddDocumentChoices, describeAdded, describeAnswer, describeQuestion, describeRest, describeUpload } =
-    await server.ssrLoadModule("/graph-explorer/add-document-choices.tsx"));
+  ({ AddDocumentChoices, canAnswer, describeAdded, describeAnswer, describeLeftOut, describeQuestion, describeRest,
+    describeUpload } = await server.ssrLoadModule("/graph-explorer/add-document-choices.tsx"));
   ({ ExplorerToolbar } = await server.ssrLoadModule("/graph-explorer/explorer-toolbar.tsx"));
 });
 after(async () => { await server?.close(); });
@@ -336,6 +338,58 @@ test("an upload that cannot be made says why beside its switch, and is not there
   // No upload at all: one switch.
   assert.deepEqual(switchesOf(choices({ ...partly, upload: null })).map((entry) => entry.text), ["Show them on the graph too"]);
   assert.doesNotMatch(choices({ ...partly, upload: null }), /Open Add RDF/);
+});
+
+// A deployment can switch off showing what the repository lacks, uploading it, or both (workbench.properties,
+// graph.feature.show-missing-statements and graph.feature.upload-missing-statements).
+test("where the Workbench does not show what the repository lacks, the one switch uploads and shows", () => {
+  const html = choices({ ...partly, show: false });
+  assert.equal(lineOf(html), "The other 2 are not in the repository.");
+  assert.deepEqual(switchesOf(html), [
+    { text: "Upload them to people and show them on the graph", checked: false, disabled: false, says: null },
+  ]);
+  assert.deepEqual(buttonsOf(html), [["primary", "Leave them out"]]);
+  assert.doesNotMatch(html, /Show them on the graph too/);
+
+  const ticked = choices({ ...partly, show: false }, { choice: "upload" });
+  assert.deepEqual(switchesOf(ticked), [
+    { text: "Upload them to people and show them on the graph", checked: true, disabled: false, says: "Repository and graph: +2" },
+  ]);
+  assert.deepEqual(buttonsOf(ticked), [["danger", "Upload and show 2…"]]);
+  // One statement, and nothing of the text in the graph yet.
+  const one = { total: 1, known: 0, blank: 0, rest: { statements: [two.statements[0]] }, upload, show: false };
+  assert.deepEqual(switchesOf(choices(one)).map((entry) => entry.text), ["Upload it to people and show it on the graph"]);
+  assert.deepEqual(buttonsOf(choices(one)), [["primary", "Close"]]);
+});
+
+test("there is a question only where something can become of the rest", () => {
+  const readOnly = { repository: "people", unavailable: "people is read-only" };
+  assert.equal(canAnswer(partly), true);
+  assert.equal(canAnswer({ ...partly, upload: null }), true, "it can be shown");
+  assert.equal(canAnswer({ ...partly, upload: readOnly }), true, "it can be shown");
+  assert.equal(canAnswer({ ...partly, show: false }), true, "it can be uploaded");
+  assert.equal(canAnswer({ ...partly, show: false, upload: null }), false);
+  assert.equal(canAnswer({ ...partly, show: false, upload: readOnly }), false);
+});
+
+test("where nothing can become of the rest, the line says what was added and what was left out", () => {
+  const of = (question) => ({ blank: 0, upload: null, show: false, ...question });
+  assert.equal(describeLeftOut(of({ total: 4, known: 2, added: "added" }), 2),
+    "Added 2 statements. 2 are not in the repository and were left out.");
+  assert.equal(describeLeftOut(of({ total: 4800, known: 3560, added: "added" }), 3560),
+    "Added 3,560 statements. 1,240 are not in the repository and were left out.");
+  assert.equal(describeLeftOut(of({ total: 4, known: 3, added: "added" }), 1),
+    "Added 1 statement; 2 were already in the graph. 1 is not in the repository and was left out.");
+  assert.equal(describeLeftOut(of({ total: 4, known: 2, added: "already" }), 0),
+    "2 statements were already in the graph. 2 are not in the repository and were left out.");
+  // Nothing is in the graph of the text: the repository has none of it, could not be asked, or it could not be drawn.
+  assert.equal(describeLeftOut(of({ total: 4, known: 0 }), 0), "None of the 4 statements are in the repository. Nothing was added.");
+  assert.equal(describeLeftOut(of({ total: 1, known: 0, blank: 1 }), 0),
+    "This statement is not in the repository (1 has a blank node). Nothing was added.");
+  assert.equal(describeLeftOut(of({ total: 3, known: null, reason: "The Workbench returned HTTP 503." }), 0),
+    "Could not check the repository: The Workbench returned HTTP 503. Nothing was added.");
+  assert.equal(describeLeftOut(of({ total: 4, known: 2, added: { failed: "Adding failed: no." } }), 0),
+    "Adding failed: no. The other 2 are not in the repository. Nothing was added.");
 });
 
 test("uploading asks a second time, says what it changes, and the way back takes the focus", () => {

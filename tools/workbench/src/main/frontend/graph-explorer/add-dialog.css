@@ -407,7 +407,8 @@
   border-top: 1px solid var(--line-soft);
 }
 
-.graph-explorer #graph-explorer-app .add-dialog-switch--upload {
+/* Under the switch that shows, the upload is set in: it goes with it. Alone (showing is switched off) it is not. */
+.graph-explorer #graph-explorer-app .add-dialog-switch + .add-dialog-switch--upload {
   padding-left: 38px;
 }
 

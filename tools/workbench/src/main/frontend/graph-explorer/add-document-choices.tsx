@@ -43,9 +43,15 @@ export type AddQuestion = {
   /** How many statements of the text were read, where it has more than the Workbench reads. */
   cut?: number;
   /**
+   * False where the Workbench does not show statements the repository does not have (the deployment's switch
+   * graph.feature.show-missing-statements): they can then be uploaded, which shows them, or left out.
+   */
+  show?: boolean;
+  /**
    * The repository an upload writes to. `unavailable` says why this text cannot be uploaded from here, or why nothing
    * can (a read-only repository); `addPage` is the page that takes a text this dialog cannot. Null where the Workbench
-   * does not offer uploads (its Add RDF page is hidden).
+   * does not offer uploads (its Add RDF page is hidden, or the deployment has switched
+   * graph.feature.upload-missing-statements off).
    */
   upload: { repository: string; unavailable?: string; addPage?: string } | null;
 };
@@ -89,7 +95,14 @@ export function describeQuestion(question: AddQuestion): string {
   return added ? `${added.replace(/ to the graph$/, "")}. ${describeRest(question)}` : describeRest(question);
 }
 
-/** The second question, before an upload. What it changes is said under the statements (UPLOAD_CHANGES). */
+/**
+ * Whether anything can become of the statements the repository does not have: they can be shown, or uploaded (which
+ * shows them). Where neither is possible there is nothing to ask, and they are left out (describeLeftOut).
+ */
+export function canAnswer(question: AddQuestion): boolean {
+  return question.show !== false || (question.upload !== null && !question.upload.unavailable);
+}
+
 const statementsOf = (count: number) => `${counted(count)} ${count === 1 ? "statement" : "statements"}`;
 
 /** How many of `total` statements of a text were new to the graph (`fresh`). */
@@ -120,6 +133,20 @@ export function describeAnswer({ decision, known, rest, fresh, checked, reposito
   return `${drawn} ${all === 1 ? "It is not in the repository." : "None of them are in the repository."}`;
 }
 
+/**
+ * What is said where nothing can become of the statements the repository does not have (canAnswer): what was added of
+ * the text, of which `fresh` statements were new to the graph, and that the rest was left out; or, where nothing of
+ * it is in the graph, why.
+ */
+export function describeLeftOut(question: AddQuestion, fresh: number): string {
+  const { total, known } = question;
+  if (!known || describeAdded(question) === null) return `${describeRest(question)} Nothing was added.`;
+  const rest = total - known;
+  const left = `${counted(rest)} ${rest === 1 ? "is" : "are"} not in the repository and ${rest === 1 ? "was" : "were"} left out.`;
+  return `${describeDrawn(Math.min(fresh, known), known)} ${left}`;
+}
+
+/** The second question, before an upload. What it changes is said under the statements (UPLOAD_CHANGES). */
 export function describeUpload(question: AddQuestion): string {
   const count = restCount(question);
   const what = describeAdded(question) ? others(count) : count === 1 ? "this statement" : `the ${counted(count)} statements`;
@@ -198,6 +225,9 @@ function RestTable({ rest }: { rest: RestSummary }) {
  * <repository>", which can be ticked only with the first. A switch says what it adds once it is ticked. One button
  * carries the answer out and reads accordingly: it leaves them out, shows them, or uploads and shows them.
  *
+ * Where the Workbench does not show what the repository lacks (`question.show` is false) there is one switch, which
+ * uploads and shows; where it offers no upload (`question.upload` is null) there is only the one that shows.
+ *
  * Uploading writes to the repository, so it is asked a second time (`confirming`, describeUpload) before
  * `onDecide("upload")`. The button to press takes the focus when the question appears, and the way back does when the
  * upload asks again: neither Enter nor a second click uploads by accident.
@@ -232,6 +262,8 @@ export function AddDocumentChoices({
   const number = count === 1 ? "it" : counted(count);
   const { upload } = question;
   const canUpload = upload !== null && !upload.unavailable;
+  // Without the switch that only shows, the upload is the one way onto the graph: it needs no other switch ticked.
+  const showable = question.show !== false;
   const shown = choice !== "leave";
   const uploaded = choice === "upload" && canUpload;
   // Where something is in the graph already the rest joins it, and leaving the rest out is an answer; where nothing
@@ -264,22 +296,30 @@ export function AddDocumentChoices({
       ) : (
         <>
           <div className="add-dialog-switches">
-            <label className="add-dialog-switch" data-on={shown ? "" : undefined}>
-              <input type="checkbox" checked={shown} disabled={working}
-                // Unticking it unticks the upload with it: there is no upload without showing.
-                onChange={(event) => onChoice(event.target.checked ? "show" : "leave")} />
-              <span className="add-dialog-switch-text">{`Show ${them} on the graph${added ? " too" : ""}`}</span>
-              {shown ? <span className="add-dialog-switch-says">{`Graph: ${adds}`}</span> : null}
-            </label>
+            {showable ? (
+              <label className="add-dialog-switch" data-on={shown ? "" : undefined}>
+                <input type="checkbox" checked={shown} disabled={working}
+                  // Unticking it unticks the upload with it: there is no upload without showing.
+                  onChange={(event) => onChoice(event.target.checked ? "show" : "leave")} />
+                <span className="add-dialog-switch-text">{`Show ${them} on the graph${added ? " too" : ""}`}</span>
+                {shown ? <span className="add-dialog-switch-says">{`Graph: ${adds}`}</span> : null}
+              </label>
+            ) : null}
             {upload ? (
               <label className="add-dialog-switch add-dialog-switch--upload" data-on={uploaded ? "" : undefined}
-                data-off={!shown || !canUpload ? "" : undefined}>
-                <input type="checkbox" checked={uploaded} disabled={working || !shown || !canUpload}
-                  onChange={(event) => onChoice(event.target.checked ? "upload" : "show")} />
-                <span className="add-dialog-switch-text">{`and upload ${them} to ${upload.repository}`}</span>
+                data-off={(showable && !shown) || !canUpload ? "" : undefined}>
+                <input type="checkbox" checked={uploaded} disabled={working || (showable && !shown) || !canUpload}
+                  onChange={(event) => onChoice(event.target.checked ? "upload" : showable ? "show" : "leave")} />
+                <span className="add-dialog-switch-text">
+                  {showable
+                    ? `and upload ${them} to ${upload.repository}`
+                    : `Upload ${them} to ${upload.repository} and show ${them} on the graph`}
+                </span>
                 {upload.unavailable
                   ? <span className="add-dialog-switch-says">{upload.unavailable}</span>
-                  : uploaded ? <span className="add-dialog-switch-says">{`Repository: ${adds}`}</span> : null}
+                  : uploaded
+                    ? <span className="add-dialog-switch-says">{showable ? `Repository: ${adds}` : `Repository and graph: ${adds}`}</span>
+                    : null}
               </label>
             ) : null}
           </div>

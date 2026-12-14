@@ -42,7 +42,7 @@ import { restoredIds } from "./history-stack.ts";
 import { additionsKey, bindingsQuery, parseNTriplesTerm, returnAdditions, statementBinding, statementsQuery, takeAdditions, type GraphAddition } from "./graph-additions.ts";
 import { AddDialog, droppedText, type AddOutcome } from "./add-dialog.tsx";
 import { checkStatements, summarizeRest, toNQuads, type StatementCheck } from "./add-document.ts";
-import { describeAnswer, describeQuestion, type AddDecision, type AddQuestion } from "./add-document-choices.tsx";
+import { canAnswer, describeAdded, describeAnswer, describeLeftOut, describeQuestion, type AddDecision, type AddQuestion } from "./add-document-choices.tsx";
 import type { AddInput } from "./add-input.ts";
 import { labelsPreview, resourcePreview, PREVIEW_RESOURCES, PREVIEW_STATEMENTS, type AddPreview } from "./add-preview.ts";
 import { readAdditions, rememberAddition, writeAdditions } from "./add-suggestions.ts";
@@ -161,6 +161,13 @@ export type GraphExplorerProps = {
   canUpload?: boolean;
   /** Whether the repository can be written to (page data, writeable); unknown where the page does not say. */
   repositoryWritable?: boolean;
+  /**
+   * The deployment's switches for statements of pasted RDF that the repository does not have (workbench.properties,
+   * graph.feature.show-missing-statements and graph.feature.upload-missing-statements): whether "Add to graph" may show
+   * them on the graph, and whether it offers to upload them at all. Both are on unless the page data says otherwise.
+   */
+  showMissingStatements?: boolean;
+  uploadMissingStatements?: boolean;
 };
 
 const EMPTY_LABEL_EVIDENCE: LabelEvidence = { properties: [], languages: [], complete: false };
@@ -214,7 +221,10 @@ function browserStorage() {
   }
 }
 
-export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serverUser = "", limits, canUpload = false, repositoryWritable }: GraphExplorerProps) {
+export function GraphExplorerApp({
+  basePath, repositoryId, serverIdentity, serverUser = "", limits, canUpload = false, repositoryWritable,
+  showMissingStatements = true, uploadMissingStatements = true,
+}: GraphExplorerProps) {
   const workspaceScope = repositoryScope(basePath, repositoryId, serverIdentity, serverUser);
   // This browser session's graph from before graphs were kept per user, brought along once.
   const sessionWorkspaceScope = sessionRepositoryScope(basePath, repositoryId, serverIdentity);
@@ -3492,7 +3502,9 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
    *
    * Of a document, the statements the repository has are added (add-document.ts says which). Where it does not have
    * them all the outcome is a question about the rest, and the user's `decision` comes back with the same input: leave
-   * them out, show them on the graph, or upload them to the repository and show them.
+   * them out, show them on the graph, or upload them to the repository and show them. A deployment can switch showing
+   * and uploading off (showMissingStatements, uploadMissingStatements): the question offers what is left, and where
+   * nothing is, there is no question and the rest is left out.
    */
   const addFromInput = useCallback(
     async (input: AddInput, decision?: AddDecision): Promise<AddOutcome> => {
@@ -3567,13 +3579,22 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
               rest: summarizeRest(rest, compactForAdd),
               nodes: mergeTriples(withKnown, bindingsToTriples(rest)).nodes.length - withKnown.nodes.length,
               ...(document.truncated ? { cut: rows.length } : {}),
+              ...(showMissingStatements ? {} : { show: false }),
               // A text that was cut would upload a part while it looks like all of it: the Add RDF page takes it whole.
-              upload: canUpload
+              // Where the deployment has switched the upload off, it is not mentioned.
+              upload: !uploadMissingStatements ? null : canUpload
                 ? document.truncated
                   ? { repository: repositoryId, unavailable: "too long to upload here", addPage: addEndpoint(basePath, repositoryId) }
                   : { repository: repositoryId }
                 : repositoryWritable === false ? { repository: repositoryId, unavailable: `${repositoryId} is read-only` } : null,
             };
+            if (!canAnswer(question)) {
+              // Neither shown nor uploaded here: there is nothing to ask, and the rest is left out.
+              readDocumentRef.current = null;
+              const message = describeLeftOut(question, read.drawn ?? 0) + cut;
+              setStatus(message);
+              return describeAdded(question) ? { ok: true, message } : { ok: false, message, readAsRdf: true };
+            }
             const message = describeQuestion(question);
             setStatus(message);
             return { ok: false, message, question };
@@ -3598,6 +3619,10 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           const message = answered(read.drawn ?? 0);
           setStatus(message);
           return { ok: true, message };
+        }
+        // The dialog does not offer what the deployment has switched off; nor is it done if asked for all the same.
+        if (decision === "show" && !showMissingStatements) {
+          return { ok: false, message: "Statements that are not in the repository are not shown here." };
         }
         if (decision === "upload") {
           if (!canUpload || document.truncated) return { ok: false, message: "This text cannot be uploaded from here." };
@@ -3659,7 +3684,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       }
       return { ok: false, message: input.kind === "unsupported" ? input.reason : "There is nothing to add." };
     },
-    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, graphScope, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus],
+    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, graphScope, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus, showMissingStatements, uploadMissingStatements],
   );
 
 

@@ -51,7 +51,7 @@ import org.eclipse.rdf4j.workbench.commands.TypesServlet;
 import org.eclipse.rdf4j.workbench.commands.UpdateServlet;
 
 /**
- * Immutable, validated Workbench menu, route, query-feature, and deployment-theme policy.
+ * Immutable, validated Workbench menu, route, query-feature, graph-feature, and deployment-theme policy.
  *
  * <p>
  * The policy is built once from packaged defaults, the classpath override, and the external workbench.properties file.
@@ -102,6 +102,12 @@ public final class WorkbenchPolicy {
 			"editor-namespaces", "editor-sidebar", "editor-fullscreen", "query-tabs");
 	private static final Set<String> BUILT_IN_FEATURE_IDS = Collections.unmodifiableSet(
 			new LinkedHashSet<>(BUILT_IN_FEATURE_ID_LIST));
+	private static final String GRAPH_FEATURE_PREFIX = "graph.feature.";
+	/**
+	 * What the Graph page may do with statements of pasted or dropped RDF that the repository does not have: show them
+	 * on the graph, and upload them to the repository. IDs are configuration contracts, like the query features'.
+	 */
+	private static final Set<String> GRAPH_FEATURE_IDS = Set.of("show-missing-statements", "upload-missing-statements");
 	private static final Set<String> BUILT_IN_GROUP_IDS = Set.copyOf(DEFAULT_GROUP_IDS);
 	private static final Map<String, PageDefinition> BUILT_IN_PAGES = builtInPages();
 	private static final Map<String, String> BUILT_IN_ROUTE_IDS = builtInRouteIds();
@@ -381,6 +387,21 @@ public final class WorkbenchPolicy {
 		return parseBoolean(properties, "query.feature." + featureId + ".enabled", true);
 	}
 
+	/**
+	 * Returns whether a capability of the Graph page is enabled ({@code graph.feature.<id>.enabled}): showing
+	 * statements of pasted RDF that the repository does not have ({@code show-missing-statements}), and uploading them
+	 * from the page ({@code upload-missing-statements}). Capabilities are enabled unless the policy switches them off.
+	 *
+	 * @param featureId stable Graph feature ID
+	 * @return whether the capability is enabled
+	 */
+	public boolean isGraphFeatureEnabled(String featureId) {
+		if (!GRAPH_FEATURE_IDS.contains(featureId)) {
+			throw new IllegalArgumentException("Workbench graph feature is not built in: " + featureId);
+		}
+		return parseBoolean(properties, GRAPH_FEATURE_PREFIX + featureId + ".enabled", true);
+	}
+
 	/** Returns the fixed result-download default, with zero meaning all results. */
 	public int getQueryDownloadDefaultLimit() {
 		return queryDownloadDefaultLimit;
@@ -545,6 +566,14 @@ public final class WorkbenchPolicy {
 			if (key.startsWith("query.feature.")) {
 				String[] parts = key.substring("query.feature.".length()).split("\\.", 2);
 				if (parts.length != 2 || !"enabled".equals(parts[1]) || !featureIds.contains(parts[0])) {
+					throw new IllegalArgumentException("Unknown or undeclared Workbench property: " + key);
+				}
+				parseBoolean(values, key, true);
+				continue;
+			}
+			if (key.startsWith(GRAPH_FEATURE_PREFIX)) {
+				String[] parts = key.substring(GRAPH_FEATURE_PREFIX.length()).split("\\.", 2);
+				if (parts.length != 2 || !"enabled".equals(parts[1]) || !GRAPH_FEATURE_IDS.contains(parts[0])) {
 					throw new IllegalArgumentException("Unknown or undeclared Workbench property: " + key);
 				}
 				parseBoolean(values, key, true);

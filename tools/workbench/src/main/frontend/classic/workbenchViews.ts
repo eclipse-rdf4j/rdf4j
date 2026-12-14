@@ -2948,12 +2948,16 @@ namespace workbench {
             // The servlet's limits: results stop at max-result-rows without a marker, so the explorer batches below it.
             // can-add: whether pasted RDF may be uploaded (a writable repository, and the Add RDF page is allowed).
             // writeable: whether the repository can be written to at all, so that the explorer can say why it cannot.
+            // show-missing-statements, upload-missing-statements: the deployment's switches (graph.feature.* in
+            // workbench.properties) for statements of pasted RDF that the repository does not have.
             return runtime.html`<div id="graph-explorer-mount" class="graph-explorer-mount" data-graph-explorer-mount
                 data-repository-id="${context.repositoryId || ''}"
                 data-max-query-length="${text(pageValue(model, 'max-query-length'))}"
                 data-max-result-rows="${text(pageValue(model, 'max-result-rows'))}"
                 data-can-add="${text(pageValue(model, 'can-add'))}"
-                data-writeable="${text(pageValue(model, 'writeable'))}"></div>`;
+                data-writeable="${text(pageValue(model, 'writeable'))}"
+                data-show-missing-statements="${text(pageValue(model, 'show-missing-statements'))}"
+                data-upload-missing-statements="${text(pageValue(model, 'upload-missing-statements'))}"></div>`;
         }
 
         function explorePage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {

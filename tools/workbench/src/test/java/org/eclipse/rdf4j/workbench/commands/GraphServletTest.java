@@ -528,7 +528,8 @@ class GraphServletTest {
 				.containsExactly("head", "view", "vars", "links", "rows", "end");
 		assertThat(records.get(1).path("id").asText()).isEqualTo("graph");
 		assertThat(records.get(2).toString()).contains("\"id\"", "\"readable\"", "\"writeable\"",
-				"\"max-query-length\"", "\"max-result-rows\"", "\"can-add\"");
+				"\"max-query-length\"", "\"max-result-rows\"", "\"can-add\"", "\"show-missing-statements\"",
+				"\"upload-missing-statements\"");
 		assertThat(records.get(3).path("values")).extracting(JsonNode::asText).containsExactly("info");
 		JsonNode rows = records.get(4).path("values");
 		assertThat(rows).hasSize(1);
@@ -538,6 +539,13 @@ class GraphServletTest {
 
 	/** The page model's can-add: whether the explorer may offer to upload pasted RDF. */
 	private boolean canAdd(boolean writable) throws Exception {
+		return pageFlag("can-add", writable);
+	}
+
+	/**
+	 * A true or false of the page model, as a fresh servlet for a repository that can or cannot be written to says it.
+	 */
+	private boolean pageFlag(String column, boolean writable) throws Exception {
 		servlet.destroy();
 		servlet = newServlet(repository);
 		RepositoryInfo info = new RepositoryInfo();
@@ -553,7 +561,8 @@ class GraphServletTest {
 		List<JsonNode> records = response.getContentAsString().lines().map(JSON_MAPPER::readTree).toList();
 		List<String> vars = new ArrayList<>();
 		records.get(2).path("values").forEach(name -> vars.add(name.asText()));
-		JsonNode cell = records.get(4).path("values").get(0).get(vars.indexOf("can-add"));
+		assertThat(vars).as("the page model's columns").contains(column);
+		JsonNode cell = records.get(4).path("values").get(0).get(vars.indexOf(column));
 		return Boolean.parseBoolean(cell.path("value").asText());
 	}
 
@@ -577,6 +586,45 @@ class GraphServletTest {
 		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
 				WorkbenchPolicy.fromProperties(hidden, Set.of()));
 		assertThat(canAdd(true)).as("Add RDF is hidden").isFalse();
+	}
+
+	@Test
+	void pageDataSaysWhatMayBecomeOfStatementsTheRepositoryLacks() throws Exception {
+		// "Add to graph" may show pasted statements that the repository does not have, and may upload them. A
+		// deployment switches either off in workbench.properties; the page is told, and offers what is left.
+		String show = "show-missing-statements";
+		String upload = "upload-missing-statements";
+		assertThat(pageFlag(show, true)).as("shown, with no policy").isTrue();
+		assertThat(pageFlag(upload, true)).as("uploaded, with no policy").isTrue();
+
+		Properties properties = new Properties();
+		try (InputStream input = GraphServletTest.class
+				.getResourceAsStream("/org/eclipse/rdf4j/common/app/config/defaults/workbench.properties")) {
+			assertThat(input).as("packaged Workbench defaults").isNotNull();
+			properties.load(input);
+		}
+		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
+				WorkbenchPolicy.fromProperties(properties, Set.of()));
+		assertThat(pageFlag(show, true)).as("shown, by the packaged policy").isTrue();
+		assertThat(pageFlag(upload, true)).as("uploaded, by the packaged policy").isTrue();
+		// The switch is the deployment's, whatever the repository: a read-only one says so by writeable and can-add.
+		assertThat(pageFlag(upload, false)).as("the upload switch, for a read-only repository").isTrue();
+		assertThat(canAdd(false)).as("a read-only repository").isFalse();
+
+		properties.setProperty("graph.feature.show-missing-statements.enabled", "false");
+		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
+				WorkbenchPolicy.fromProperties(properties, Set.of()));
+		assertThat(pageFlag(show, true)).as("showing is switched off").isFalse();
+		assertThat(pageFlag(upload, true)).as("uploading has its own switch").isTrue();
+		assertThat(canAdd(true)).as("uploading has its own switch").isTrue();
+
+		properties.setProperty("graph.feature.show-missing-statements.enabled", "true");
+		properties.setProperty("graph.feature.upload-missing-statements.enabled", "false");
+		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
+				WorkbenchPolicy.fromProperties(properties, Set.of()));
+		assertThat(pageFlag(show, true)).as("showing has its own switch").isTrue();
+		assertThat(pageFlag(upload, true)).as("uploading is switched off").isFalse();
+		assertThat(canAdd(true)).as("so nothing can be uploaded from the Graph page").isFalse();
 	}
 
 	@Test

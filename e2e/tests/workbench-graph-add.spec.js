@@ -754,6 +754,121 @@ test('RDF can be uploaded to the repository, after a second question that says w
 	}
 });
 
+/**
+ * Serves the Graph page as a deployment does that has switched Graph features off in workbench.properties
+ * (graph.feature.<name>.enabled=false). The Graph servlet's page data says each switch; this turns the named ones off
+ * on its way to the page, and with the upload what follows from it (can-add).
+ */
+async function switchOff(page, ...features) {
+	await page.route(/\/repositories\/[^/]+\/graph(\?.*)?$/, async (route) => {
+		const request = route.request();
+		if (request.method() !== 'GET' || !/ndjson/.test(request.headers().accept ?? '')) {
+			await route.continue();
+			return;
+		}
+		const response = await route.fetch();
+		const records = (await response.text()).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+		const names = records.find((record) => record.type === 'vars')?.values ?? [];
+		const row = records.find((record) => record.type === 'rows')?.values?.[0] ?? [];
+		const off = features.includes('upload-missing-statements') ? [...features, 'can-add'] : features;
+		for (const name of off) {
+			if (names.includes(name)) row[names.indexOf(name)].value = 'false';
+		}
+		await route.fulfill({ response, body: `${records.map((record) => JSON.stringify(record)).join('\n')}\n` });
+	});
+}
+/** The Graph page's mount, which carries the switches to the explorer. */
+const mountOf = (page) => page.locator('[data-graph-explorer-mount]');
+
+test('where showing what the repository lacks is switched off, it can be uploaded or left out', async ({ page }) => {
+	await switchOff(page, 'show-missing-statements');
+	const graph = await openGraph(page);
+	await expect(mountOf(page)).toHaveAttribute('data-show-missing-statements', 'false');
+	await expect(mountOf(page)).toHaveAttribute('data-upload-missing-statements', 'true');
+	await page.keyboard.press('a');
+	const field = fieldOf(page);
+	await field.fill(PARTLY_KNOWN);
+	await field.press('ControlOrMeta+Enter');
+
+	// What the repository has is added as ever. One switch is left for the rest: what is uploaded is shown, and
+	// nothing is shown that the repository does not have.
+	const choices = choicesOf(page);
+	const upload = choices.getByRole('checkbox', { name: `Upload them to ${REPOSITORY_ID} and show them on the graph` });
+	await expect(titleOf(page)).toHaveText('Added 2 of 4 statements to the graph');
+	await expect(restLineOf(page)).toHaveText('The other 2 are not in the repository.');
+	await expect(choices.getByRole('checkbox')).toHaveCount(1);
+	await expect(upload).toBeEnabled();
+	await expect(upload).not.toBeChecked();
+	await expect(choices.getByRole('button')).toHaveText(['Leave them out']);
+	await upload.check();
+	await expect(saysOf(page)).toHaveText(['Repository and graph: +2']);
+	await expect(choices.getByRole('button')).toHaveText(['Upload and show 2…']);
+
+	// It asks again, like any upload. Back, and left out: the graph has only what the repository has.
+	await choices.getByRole('button', { name: 'Upload and show 2…' }).click();
+	await expect(restLineOf(page)).toHaveText(`Upload the other 2 to ${REPOSITORY_ID}?`);
+	await choices.getByRole('button', { name: 'Back' }).click();
+	await upload.uncheck();
+	await choices.getByRole('button', { name: 'Leave them out' }).click();
+	await expect(dialogOf(page)).toBeHidden();
+	await expect(graph.locator('.status-text')).toHaveText('Added 2 statements. 2 were left out.');
+	await expect(node(graph, 'Charles Babbage')).toBeVisible();
+	await expect(node(graph, 'Somebody new')).toHaveCount(0);
+	await expect(dashedLinks(graph)).toHaveCount(0);
+});
+
+test('where uploading from the Graph page is switched off, what the repository lacks can only be shown', async ({ page }) => {
+	await switchOff(page, 'upload-missing-statements');
+	const graph = await openGraph(page);
+	await expect(mountOf(page)).toHaveAttribute('data-upload-missing-statements', 'false');
+	await expect(mountOf(page)).toHaveAttribute('data-show-missing-statements', 'true');
+	await page.keyboard.press('a');
+	const field = fieldOf(page);
+	await field.fill(PARTLY_KNOWN);
+	await field.press('ControlOrMeta+Enter');
+
+	const choices = choicesOf(page);
+	await expect(titleOf(page)).toHaveText('Added 2 of 4 statements to the graph');
+	await expect(choices.getByRole('checkbox')).toHaveCount(1);
+	await expect(choices).not.toContainText(/upload/i);
+	await choices.getByRole('checkbox', { name: 'Show them on the graph too' }).check();
+	await choices.getByRole('button', { name: 'Show 2' }).click();
+	await expect(dialogOf(page)).toBeHidden();
+	await expect(node(graph, 'Somebody new')).toBeVisible();
+	await expect(dashedLinks(graph)).toHaveCount(1);
+});
+
+test('with both switched off, Add adds what the repository has and says what it left out', async ({ page }) => {
+	await switchOff(page, 'show-missing-statements', 'upload-missing-statements');
+	const graph = await openGraph(page);
+	await expect(mountOf(page)).toHaveAttribute('data-show-missing-statements', 'false');
+	await expect(mountOf(page)).toHaveAttribute('data-upload-missing-statements', 'false');
+	await page.keyboard.press('a');
+	const field = fieldOf(page);
+	await field.fill(PARTLY_KNOWN);
+	await field.press('ControlOrMeta+Enter');
+
+	// There is nothing to ask: the dialog goes, and the line under the graph says what became of the text.
+	await expect(dialogOf(page)).toBeHidden();
+	await expect(graph.locator('.status-text')).toHaveText('Added 2 statements. 2 are not in the repository and were left out.');
+	await expect(node(graph, 'Charles Babbage')).toBeVisible();
+	await expect(node(graph, 'A-0 compiler')).toBeVisible();
+	await expect(node(graph, 'Somebody new')).toHaveCount(0);
+	await expect(dashedLinks(graph)).toHaveCount(0);
+
+	// A text the repository has nothing of stays in the dialog, which says so. The resources it mentions can still be
+	// added with what the repository has for them; it was read as RDF, so it is not offered as a label.
+	await page.keyboard.press('a');
+	await field.fill('ex:ada ex:admires ex:somebody .');
+	await field.press('ControlOrMeta+Enter');
+	const alert = dialogOf(page).getByRole('alert');
+	await expect(alert.locator('p')).toHaveText('This statement is not in the repository. Nothing was added.');
+	await expect(alert.getByRole('button')).toHaveText(['Add the 3 resources it mentions']);
+	await expect(choicesOf(page)).toHaveCount(0);
+	await expect(field).toHaveValue('ex:ada ex:admires ex:somebody .');
+	await expect(node(graph, 'Somebody new')).toHaveCount(0);
+});
+
 // The line is the field with Add beside it, and under both what adding will do. Below 900px the Workbench's buttons are
 // higher, and the field with them.
 for (const width of [1280, 800]) {

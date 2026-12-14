@@ -275,6 +275,13 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   (`uploadRdf` in `transport.ts`); the explorer has no other way to write. It is offered when the Graph servlet's
   page data says `can-add` (a writable repository whose Add RDF page the policy allows) and the text was read
   whole; a read-only repository (`writeable`) and a text that was cut say so beside the switch.
+  A deployment switches showing and uploading off in `workbench.properties`
+  (`graph.feature.show-missing-statements.enabled`, `graph.feature.upload-missing-statements.enabled`;
+  `WorkbenchPolicy.isGraphFeatureEnabled`). The Graph servlet's page data carries both switches to the mount
+  (`data-show-missing-statements`, `data-upload-missing-statements`), and `can-add` is false where the upload is off.
+  Without showing, the question has one switch, which uploads and shows. With neither there is nothing to ask
+  (`canAnswer`): what the repository has is added and the line under the graph says what was left out
+  (`describeLeftOut`).
   Statements that are shown without being uploaded are a load batch marked `local` (`local-statements.ts`). Both
   renderers draw them dashed in the warning colour, and a node that only they hold likewise; a saved graph keeps the
   mark. The line under the graph offers to remove them again, and so does the load's entry in Load history. A later

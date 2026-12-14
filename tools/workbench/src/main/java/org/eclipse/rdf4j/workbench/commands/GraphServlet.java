@@ -91,6 +91,10 @@ public class GraphServlet extends TransformationServlet {
 	private static final String SPARQL_RESULTS_JSON = "application/sparql-results+json";
 
 	private static final String QUERY_EXECUTION_FEATURE = "query-execution";
+	/** Whether "Add to graph" may show statements of pasted RDF that the repository does not have. */
+	private static final String SHOW_MISSING_STATEMENTS_FEATURE = "show-missing-statements";
+	/** Whether "Add to graph" may upload such statements, which it does through the Add RDF page's servlet. */
+	private static final String UPLOAD_MISSING_STATEMENTS_FEATURE = "upload-missing-statements";
 
 	/** In the query string of a POST: the body is text to read as RDF, not a query. */
 	private static final String PARSE_DOCUMENT = "parse=document";
@@ -152,23 +156,33 @@ public class GraphServlet extends TransformationServlet {
 		TupleResultBuilder builder = getTupleResultBuilder(req, resp, resp.getOutputStream());
 		// Results stop at max-result-rows (saying so with rdf4j:truncated); the explorer sizes its batches below it.
 		// can-add: whether the explorer may offer to upload pasted RDF, which it sends to the Add RDF page's servlet.
-		builder.start("id", "readable", "writeable", "max-query-length", "max-result-rows", "can-add");
+		// The last two are the deployment's switches for statements of pasted RDF that the repository does not have:
+		// whether they may be shown on the graph, and whether the page offers to upload them at all.
+		builder.start("id", "readable", "writeable", "max-query-length", "max-result-rows", "can-add",
+				SHOW_MISSING_STATEMENTS_FEATURE, UPLOAD_MISSING_STATEMENTS_FEATURE);
 		builder.link(List.of(INFO));
 		builder.result(info.getId(), info.isReadable(), info.isWritable(), maxQueryLength, maxResultRows,
-				mayAddRdf());
+				mayAddRdf(), isGraphFeatureEnabled(SHOW_MISSING_STATEMENTS_FEATURE),
+				isGraphFeatureEnabled(UPLOAD_MISSING_STATEMENTS_FEATURE));
 		builder.end();
 	}
 
 	/**
-	 * Whether RDF can be added to this repository through the Workbench: the repository is writable and the deployment
-	 * has not hidden the Add RDF page, whose servlet does the writing (this one writes nothing).
+	 * Whether RDF can be added to this repository from the Graph page: the repository is writable, and the deployment
+	 * has neither switched the upload off nor hidden the Add RDF page, whose servlet does the writing (this one writes
+	 * nothing).
 	 */
 	private boolean mayAddRdf() {
-		if (!info.isWritable()) {
+		if (!info.isWritable() || !isGraphFeatureEnabled(UPLOAD_MISSING_STATEMENTS_FEATURE)) {
 			return false;
 		}
 		WorkbenchPolicy policy = getWorkbenchPolicy();
 		return policy == null || policy.isRouteAllowed("add", AddServlet.class);
+	}
+
+	private boolean isGraphFeatureEnabled(String featureId) {
+		WorkbenchPolicy policy = getWorkbenchPolicy();
+		return policy == null || policy.isGraphFeatureEnabled(featureId);
 	}
 
 	@Override

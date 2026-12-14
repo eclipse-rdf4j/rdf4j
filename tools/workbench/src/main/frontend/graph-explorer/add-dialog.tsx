@@ -47,7 +47,13 @@ import "./add-dialog.css";
  * An outcome with a `question` is RDF of which the repository does not have every statement: what it has is added,
  * and the user says what to do with the rest (add-document-choices.tsx): leave it out, show it, or upload and show it.
  */
-export type AddOutcome = { ok: true; message?: string } | { ok: false; message: string; question?: AddQuestion };
+/**
+ * What became of an addition. A failure may come with a question (about RDF of which the repository lacks a part), or
+ * say that the text was read as RDF (`readAsRdf`): it is then not offered as a label to look up instead.
+ */
+export type AddOutcome =
+  | { ok: true; message?: string }
+  | { ok: false; message: string; question?: AddQuestion; readAsRdf?: true };
 
 export type AddDialogProps = {
   /** What the dialog opens with: a paste, a dropped file, or what was typed before it was closed. */
@@ -146,7 +152,7 @@ export function AddDialog({
   const listId = useId();
   const [text, setText] = useState(initialText);
   const [working, setWorking] = useState(false);
-  const [failure, setFailure] = useState<{ message: string; text: string } | null>(null);
+  const [failure, setFailure] = useState<{ message: string; text: string; readAsRdf?: true } | null>(null);
   // What the repository does not have of the RDF in the field, which of the two switches about it are ticked, and
   // whether an upload is being confirmed.
   const [question, setQuestion] = useState<{ question: AddQuestion; text: string } | null>(null);
@@ -259,7 +265,8 @@ export function AddDialog({
     () => (failed && input.kind === "document" ? mentionedResources(text, resolvePrefix) : []),
     [failed, input.kind, text, resolvePrefix],
   );
-  const searchable = failed && input.kind === "document" && !text.includes("\n") && text.trim().length <= 200;
+  // One line that could not be read as RDF may be a label after all; a text that was read is what it says.
+  const searchable = failed && !failed.readAsRdf && input.kind === "document" && !text.includes("\n") && text.trim().length <= 200;
   // A label nothing has: the same words in other capitals, each looked up only when it is picked.
   const missed = input.kind === "search" && (failed || (shownPreview && previewIsEmpty(shownPreview)));
   const variants = missed && input.kind === "search" ? labelCaseVariants(input.term) : [];
@@ -356,7 +363,7 @@ export function AddDialog({
     } else {
       // A choice that failed (a refused upload, say) leaves the other choices where they were.
       setConfirming(false);
-      setFailure({ message: outcome.message, text: attempted });
+      setFailure({ message: outcome.message, text: attempted, ...(outcome.readAsRdf ? { readAsRdf: true as const } : {}) });
       textRef.current?.focus();
       const stopped = what.kind === "document" ? errorLine(outcome.message) : null;
       const range = stopped ? lineRange(attempted, stopped.line) : null;
