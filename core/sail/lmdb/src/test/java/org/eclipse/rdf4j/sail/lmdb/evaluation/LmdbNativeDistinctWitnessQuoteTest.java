@@ -291,6 +291,36 @@ class LmdbNativeDistinctWitnessQuoteTest {
 	}
 
 	@Test
+	void parallelDistinctKeepsTheSerialProducerCeilingWhenRootWorkCanBeSkewed() {
+		try (Fixture fixture = new Fixture(5_000, false, 5_000)) {
+			int workers = 4;
+			int[] retained = { 0, 1 };
+			double speedup = LmdbNativeStaticPrior.parallelSpeedup(
+					LmdbNativeStaticPrior.ParallelShape.rows(fixture.join, fixture.row, fixture.row.boundMask()),
+					workers);
+			assertThat(speedup).as("the fixture exercises a discounted expected worker phase").isGreaterThan(1D);
+			LmdbNativeCostQuote serial = LmdbNativeDistinctRowCostQuote.quote(fixture.join, fixture.row, retained,
+					true, 1);
+			LmdbNativeCostQuote parallel = LmdbNativeDistinctRowCostQuote.quote(fixture.join, fixture.row, retained,
+					true, workers);
+			assertThat(serial).isNotNull();
+			assertThat(parallel).isNotNull();
+			assertThat(parallel.total().expected(Feature.INTERPRETED_ROW))
+					.isCloseTo(serial.total().expected(Feature.INTERPRETED_ROW) / speedup, within(1e-8));
+			assertThat(parallel.total().expected(Feature.OUTPUT_MATERIALIZATION))
+					.isEqualTo(serial.total().expected(Feature.OUTPUT_MATERIALIZATION));
+			assertThat(parallel.startup().expected(Feature.OPEN)).isEqualTo(serial.startup().expected(Feature.OPEN));
+			assertThat(parallel.startup().expected(Feature.WORKER_START)).isEqualTo(workers);
+			for (Feature feature : List.of(Feature.SCANNED_ROW, Feature.INTERPRETED_ROW)) {
+				assertThat(serial.total().high(feature)).isFinite().isPositive();
+				assertThat(parallel.total().high(feature))
+						.as("root partitioning does not prove balanced %s work", feature)
+						.isGreaterThanOrEqualTo(serial.total().high(feature));
+			}
+		}
+	}
+
+	@Test
 	void parallelDistinctChargesItsPrivateUpdatesAndTheQueryThreadMergeSeparately() throws Exception {
 		try (Fixture fixture = new Fixture(100, true, 1)) {
 			fixture.set("rdf4j.lmdb.parallel.enabled", "true");

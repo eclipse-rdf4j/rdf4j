@@ -47,6 +47,19 @@ final class LmdbNativeCostVectors {
 	private LmdbNativeCostVectors() {
 	}
 
+	/**
+	 * Elapsed worker work without assuming balanced partitions. Ideal balance supplies a floor and the measured speedup
+	 * supplies an expectation; one skewed partition can still execute the full physical ceiling.
+	 */
+	static LmdbNativeCostVector partitionedWorkerWork(LmdbNativeCostVector total, int workers, double speedup) {
+		LmdbNativeCostVector.Builder elapsed = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			double expected = Math.min(Double.MAX_VALUE, total.expected(feature) / speedup);
+			elapsed.add(feature, total.low(feature) / workers, expected, Math.max(total.high(feature), expected));
+		}
+		return elapsed.build();
+	}
+
 	/** A vector whose ceiling is unknown: it takes part in no comparison. */
 	static LmdbNativeCostVector unbounded() {
 		return LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, 0D, LmdbNativeCostQuote.UNBOUNDED_COUNT);

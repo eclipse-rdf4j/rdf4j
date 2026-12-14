@@ -94,7 +94,7 @@ final class LmdbNativeKernelHashCostQuote {
 		}
 		long windows = exactDomain ? LmdbNativeParallelKernelRows.rootWindowCount(keys.getAsLong(), workers)
 				: 2L * workers;
-		double scale = 1D / LmdbNativeStaticPrior.parallelSpeedup(
+		double speedup = LmdbNativeStaticPrior.parallelSpeedup(
 				LmdbNativeStaticPrior.ParallelShape.rows(input, row, 0L), workers);
 		int target = LmdbNativeParallelPipelines.rangePartitionTarget(workers, input.estimate(row));
 		OptionalLong buildCeiling = replayCeiling(plan.probe, null, row, workers, target);
@@ -112,9 +112,10 @@ final class LmdbNativeKernelHashCostQuote {
 					producer.expected(Feature.INDEX_SEEK), producer.high(Feature.INDEX_SEEK)));
 			producer = withoutIndexSeeks(producer);
 		}
-		build = replayBounds(build, windows, buildCeiling).scale(scale);
-		producer = withAlternativeBounds(producer,
-				replayBounds(fallbackVector(join, plan, row, rowFeature), 1D, fallbackCeiling)).scale(scale);
+		build = LmdbNativeCostVectors.partitionedWorkerWork(replayBounds(build, windows, buildCeiling), workers,
+				speedup);
+		producer = LmdbNativeCostVectors.partitionedWorkerWork(withAlternativeBounds(producer,
+				replayBounds(fallbackVector(join, plan, row, rowFeature), 1D, fallbackCeiling)), workers, speedup);
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D)
 				.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers));
 		if (!(outputRows > 0D) || !Double.isFinite(outputRows)) {
