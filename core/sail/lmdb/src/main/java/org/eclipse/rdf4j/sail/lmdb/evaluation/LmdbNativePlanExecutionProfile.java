@@ -121,6 +121,25 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector beforeFirstOutput(SlotPlan plan, long mask, long assuredMask, boolean openOnly) {
+		if (plan instanceof OrderedUnionPlan union) {
+			if (openOnly) {
+				var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+				return quotedChild(scaleInterpreted(
+						nativeProfile.beforeFirstOutput(union.left, mask, assuredMask, true)
+								.plus(nativeProfile.beforeFirstOutput(union.right, mask, assuredMask, true)),
+						GENERIC_ROW_PREMIUM));
+			}
+			// The merge cannot choose its first result until it has pulled both branch heads.
+			LmdbNativeCostVector heads = firstNativeHead(union.left, mask).plus(firstNativeHead(union.right, mask));
+			double copies = row == null ? Long.bitCount(union.producedMask) : row.slots.length;
+			LmdbNativeCostVector headCopy = LmdbNativeCostVector.point(Feature.INTERPRETED_ROW,
+					copies * GENERIC_ROW_PREMIUM);
+			for (SlotPlan child : new SlotPlan[] { union.left, union.right }) {
+				heads = heads.plus(LmdbNativeCostVectors.firstOpen(headCopy, rows(child, mask),
+						LmdbNativeCostVectors.rowBounds(child, row, mask)));
+			}
+			return quotedChild(heads);
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return beforeFirstOutput(entry.arg, mask & ~entry.restoredMask, assuredMask & ~entry.restoredMask, openOnly);
 		}
@@ -233,6 +252,14 @@ final class LmdbNativePlanExecutionProfile {
 				LmdbNativeCostVectors.rowBounds(left, row, mask));
 	}
 
+	private LmdbNativeCostVector firstNativeHead(SlotPlan plan, long mask) {
+		Phases phases = phases(plan, row, mask, Mode.SEQUENTIAL, Feature.GENERATED_ROW);
+		double count = rows(plan, mask);
+		double fraction = Double.isFinite(count) && count > 1D ? 1D / count : 1D;
+		return phases.startup().plus(LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(), phases.streaming(),
+				fraction));
+	}
+
 	/** Scales cursor dispatch independently from scalar callbacks shared by the cursor and kernel tiers. */
 	private static LmdbNativeCostVector scaleInterpreted(LmdbNativeCostVector vector, double interpretedScale) {
 		if (vector.high(Feature.INTERPRETED_ROW) <= 0D) {
@@ -289,6 +316,9 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** Whether the plan has a body (EXISTS, MINUS, OPTIONAL, island) the generic chain prices as a probe chain. */
 	static boolean hasCorrelatedBody(SlotPlan plan) {
+		if (plan instanceof OrderedUnionPlan) {
+			return true;
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan) {
 			return true;
 		}
@@ -376,6 +406,16 @@ final class LmdbNativePlanExecutionProfile {
 		if (local != scalarExecution) {
 			// Preserve this producer's access profile while restoring the scalar callbacks it executes itself.
 			return new LmdbNativePlanExecutionProfile(row, mode, local, cursorPremium).price(plan, mask, assuredMask);
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+			LmdbNativeCostVector work = nativeProfile.price(union.left, mask, assuredMask)
+					.plus(nativeProfile.price(union.right, mask, assuredMask))
+					.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, union.mergeRowWork(row),
+							union, row, mask));
+			work = quotedChild(scaleInterpreted(work, GENERIC_ROW_PREMIUM));
+			return mode == Mode.SEQUENTIAL ? work
+					: work.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, union, row, mask));
 		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			long inputMask = mask & ~entry.restoredMask;

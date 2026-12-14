@@ -158,6 +158,9 @@ final class LmdbNativeCostVectors {
 
 	/** How far {@link #rows} can lie from the rows {@code plan} really emits; see {@link LmdbNativeRowSpread}. */
 	static LmdbNativeRowSpread rowSpread(SlotPlan plan, RowState row, long mask) {
+		if (plan instanceof OrderedUnionPlan union) {
+			return rowSpread(union.left, row, mask).widest(rowSpread(union.right, row, mask));
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return rowSpread(entry.arg, row, mask & ~entry.restoredMask).mayRejectAll();
 		}
@@ -325,6 +328,12 @@ final class LmdbNativeCostVectors {
 
 	/** Complete-open output bounds, including the derived order of a flat join. Samples are never bounds. */
 	static LmdbNativeWork.RowBounds rowBounds(SlotPlan plan, RowState row, long mask) {
+		if (plan instanceof OrderedUnionPlan union) {
+			var left = rowBounds(union.left, row, mask);
+			var right = rowBounds(union.right, row, mask);
+			return new LmdbNativeWork.RowBounds(Math.min(Double.MAX_VALUE, left.low() + right.low()),
+					LmdbNativeCostVector.upperAdd(left.high(), right.high()));
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return new LmdbNativeWork.RowBounds(0D, rowBounds(entry.arg, row, mask & ~entry.restoredMask).high());
 		}
@@ -470,7 +479,7 @@ final class LmdbNativeCostVectors {
 					.plus(perInputRow(rowFeature == Feature.GENERATED_ROW ? rowFeature : Feature.INTERPRETED_ROW,
 							2D * entry.slots.length, entry.arg, row, inputMask));
 		}
-		if (plan instanceof DrainGuardPlan) {
+		if (plan instanceof DrainGuardPlan || plan instanceof OrderedUnionPlan) {
 			LmdbNativeCostVector nativeWork = LmdbNativePlanExecutionProfile.profile(plan, row, boundMask,
 					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
 			return rowFeature == null || rowFeature == Feature.INTERPRETED_ROW ? nativeWork

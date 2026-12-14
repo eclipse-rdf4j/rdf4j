@@ -296,6 +296,10 @@ final class NativeScalarCosts {
 	private static LmdbNativeCostVector additionalForPlan(SlotPlan plan, RowState row, long mask,
 			Execution execution) {
 		execution = execution.at(plan);
+		if (plan instanceof OrderedUnionPlan union) {
+			return additionalForPlan(union.left, row, mask, Execution.ALL)
+					.plus(additionalForPlan(union.right, row, mask, Execution.ALL));
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return additionalForPlan(entry.arg, row, mask & ~entry.restoredMask, execution);
 		}

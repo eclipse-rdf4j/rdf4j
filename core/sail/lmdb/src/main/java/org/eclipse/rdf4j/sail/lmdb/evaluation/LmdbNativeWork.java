@@ -132,6 +132,9 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	static RowBounds rowBounds(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OrderedUnionPlan union) {
+			return rowBounds(union.left, row, boundMask).plus(rowBounds(union.right, row, boundMask));
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return new RowBounds(0D, rowBounds(entry.arg, row, boundMask & ~entry.restoredMask).high());
 		}
@@ -260,6 +263,13 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OrderedUnionPlan union) {
+			ExpectedEstimate left = expectedEstimate(union.left, row, boundMask);
+			ExpectedEstimate right = expectedEstimate(union.right, row, boundMask);
+			double rows = addRows(left.rows(), right.rows());
+			return new ExpectedEstimate(rows, addExpected(addExpected(left.work(), right.work()),
+					multiplyExpected(rows, union.mergeRowWork(row))));
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			ExpectedEstimate input = expectedEstimate(entry.arg, row, boundMask & ~entry.restoredMask);
 			return new ExpectedEstimate(input.rows(), addExpected(input.work(),
@@ -560,6 +570,10 @@ record LmdbNativeWork(double low, double high) {
 	 * of work, and it never narrows a conservative quote.
 	 */
 	static LmdbNativeWork planning(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof OrderedUnionPlan union) {
+			return planning(union.left, row, boundMask).plus(planning(union.right, row, boundMask))
+					.plus(exact(union.mergeRowWork(row)).times(rowsOut(union, row, boundMask)));
+		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return planningPerRow(entry.arg, row, boundMask & ~entry.restoredMask, 2D * entry.slots.length);
 		}
