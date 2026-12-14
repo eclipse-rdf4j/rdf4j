@@ -210,7 +210,7 @@ final class LmdbNativeCostVectors {
 					left.times(rowSpread(join.right, row, mask | join.left.producedMask())).up());
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return rowSpread(alias.original, row, mask);
+			return rowSpread(alias.select(row, mask), row, mask);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return rowSpread(memo.original, row, mask);
@@ -372,7 +372,7 @@ final class LmdbNativeCostVectors {
 					productBounds(left, new LmdbNativeWork.RowBounds(0D, Math.max(1D, right.high()))).high());
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return rowBounds(alias.original, row, mask);
+			return rowBounds(alias.select(row, mask), row, mask);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return rowBounds(memo.original, row, mask);
@@ -539,7 +539,7 @@ final class LmdbNativeCostVectors {
 					ordered.filterDepth);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return plan(alias.original, row, boundMask, rowFeature);
+			return plan(alias.select(row, boundMask), row, boundMask, rowFeature);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return plan(memo.original, row, boundMask, rowFeature);

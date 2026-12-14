@@ -33,11 +33,18 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 /** Scalar work shared by cursor and generated plans, whose hooks use the same expression evaluators. */
 final class NativeScalarCosts {
 	/** A native producer executes its own callbacks; outer kernel hook elimination does not apply inside it. */
-	record Execution(Predicate<CopyBinding> copies, Predicate<NativeBooleanFilter> filters, Set<SlotPlan> nativePlans) {
-		static final Execution ALL = new Execution(copy -> true, filter -> true, Set.of());
+	record Execution(Predicate<CopyBinding> copies, Predicate<NativeBooleanFilter> filters, Set<SlotPlan> nativePlans,
+			boolean preserveAliasOrder) {
+		static final Execution ALL = new Execution(copy -> true, filter -> true, Set.of(), false);
 
 		Execution at(SlotPlan plan) {
 			return nativePlans.contains(plan) ? ALL : this;
+		}
+
+		SlotPlan aliasPlan(NativeAliasJoinPlan alias, RowState row, long mask) {
+			// Aggregate lowering deliberately keeps the original alias order. A delegated native producer
+			// restores ALL at its boundary and makes the ordinary cursor's own guarded choice instead.
+			return preserveAliasOrder ? alias.original : alias.select(row, mask);
 		}
 	}
 
@@ -245,7 +252,7 @@ final class NativeScalarCosts {
 	}
 
 	static Execution execution(LmdbNativeKernelBindings.BindHook[] hooks) {
-		return new Execution(executedCopies(hooks), filter -> true, Set.of());
+		return new Execution(executedCopies(hooks), filter -> true, Set.of(), false);
 	}
 
 	static Execution execution(LmdbNativeKernelBindings bindings) {
@@ -265,7 +272,8 @@ final class NativeScalarCosts {
 		}
 		return new Execution(executedCopies(bindings.bindHooks),
 				filter -> filters.contains(NativeFilterLease.inspect(filter)),
-				Collections.unmodifiableSet(nativePlans));
+				Collections.unmodifiableSet(nativePlans),
+				bindings.groupLayout != null);
 	}
 
 	static Predicate<CopyBinding> executedCopies(LmdbNativeKernelBindings.BindHook[] hooks) {
@@ -362,7 +370,7 @@ final class NativeScalarCosts {
 			return total;
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return additionalForPlan(alias.original, row, mask, execution);
+			return additionalForPlan(execution.aliasPlan(alias, row, mask), row, mask, execution);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan alias) {
 			return additionalForPlan(alias.original, row, mask, execution);

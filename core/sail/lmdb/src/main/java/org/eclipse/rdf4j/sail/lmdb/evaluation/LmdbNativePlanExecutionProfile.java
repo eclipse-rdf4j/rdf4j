@@ -275,6 +275,11 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** Whether the plan has a body (EXISTS, MINUS, OPTIONAL, island) the generic chain prices as a probe chain. */
 	static boolean hasCorrelatedBody(SlotPlan plan) {
+		if (plan instanceof NativeAliasJoinPlan) {
+			// Aggregate IR preserves this node's original order while row strategies may invert it. The
+			// admitted program's bindings must select its profile instead of inheriting a generic row quote.
+			return true;
+		}
 		if (plan instanceof FilterPlan filter) {
 			return witnessOf(filter.filter) || hasCorrelatedBody(filter.arg);
 		}
@@ -412,7 +417,7 @@ final class LmdbNativePlanExecutionProfile {
 					.plus(LmdbNativeCostVectors.perInputRow(Feature.MEMBERSHIP_TEST, 1D, distinct.arg, row, mask));
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return price(alias.original, mask, assuredMask);
+			return price(scalarExecution.aliasPlan(alias, row, mask), mask, assuredMask);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return price(memo.original, mask, assuredMask);
@@ -474,7 +479,7 @@ final class LmdbNativePlanExecutionProfile {
 			return assuredAfter(distinct.arg, mask, assuredMask);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return assuredAfter(alias.original, mask, assuredMask);
+			return assuredAfter(scalarExecution.aliasPlan(alias, row, mask), mask, assuredMask);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return assuredAfter(memo.original, mask, assuredMask);

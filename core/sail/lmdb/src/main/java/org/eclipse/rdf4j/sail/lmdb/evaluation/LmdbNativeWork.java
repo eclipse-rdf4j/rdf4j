@@ -319,6 +319,12 @@ record LmdbNativeWork(double low, double high) {
 			return new ExpectedEstimate(left.rows(),
 					addExpected(left.work(), multiplyExpected(left.rows(), right.work())));
 		}
+		if (plan instanceof NativeAliasJoinPlan alias) {
+			return expectedEstimate(alias.select(row, boundMask), row, boundMask);
+		}
+		if (plan instanceof NativeAliasJoinMemoPlan memo) {
+			return expectedEstimate(memo.original, row, boundMask);
+		}
 		double rows = rowsOut(plan, row, boundMask);
 		LmdbNativeWork quote = plan.estimateWork(row, boundMask);
 		if (quote.known()) {
@@ -595,7 +601,7 @@ record LmdbNativeWork(double low, double high) {
 			return planningChain(ordered.order, ordered.order.length, row, boundMask);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return planning(alias.original, row, boundMask);
+			return planning(alias.select(row, boundMask), row, boundMask);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return planning(memo.original, row, boundMask);

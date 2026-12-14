@@ -212,7 +212,7 @@ final class LmdbNativeAdvisoryLearner {
 			return firstAccess(distinct.arg, row, boundMask, lexicalInputMask, lexicalScope);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return firstAccess(alias.original, row, boundMask, lexicalInputMask, lexicalScope);
+			return firstAccess(alias.select(row, boundMask), row, boundMask, lexicalInputMask, lexicalScope);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return firstAccess(memo.original, row, boundMask, lexicalInputMask, lexicalScope);
