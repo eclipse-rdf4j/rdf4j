@@ -66,6 +66,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
+	private final KernelScalarInput scalarInput;
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
 	private final LmdbNativeKernelBindings.FilterHook[] filters;
@@ -185,6 +186,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			System.arraycopy(liveRow.slots, 0, scratch.slots, 0, liveRow.slots.length);
 			this.scratch.recomputeBoundMask();
 			this.codec = liveRow.source.nativeValueCodec();
+			this.scalarInput = new KernelScalarInput(scratch);
 			this.filters = filterHooks;
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
@@ -344,6 +346,19 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			throw new QueryEvaluationException("raw source cannot represent the imported RDF term");
 		}
 		return imported;
+	}
+
+	@Override
+	public boolean testScalar(int filterId, long a0, long a1, long a2) {
+		var hook = filters[filterId];
+		if (hook.scalar == null || !scalarInput.enter(hook.argSlots, a0, a1, a2)) {
+			return testFilter(filterId, a0, a1, a2);
+		}
+		try {
+			return hook.scalar.evaluate().test(scalarInput);
+		} finally {
+			scalarInput.leave();
+		}
 	}
 
 	@Override
@@ -1181,7 +1196,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	 */
 	private static long fixedMemoryBytes(RowState liveRow, LmdbNativeKernelBindings bindings,
 			LmdbNativeKernelBindings.FilterHook[] filterHooks, LmdbNativeKernelBindings.BindHook[] bindHooks) {
-		long bytes = 512L;
+		long bytes = 512L + 48L; // includes the worker register view
 		int slots = liveRow.layout.slotNames().length;
 		int trail = Math.max(8, Math.multiplyExact(slots, 4));
 		bytes = addBytes(bytes, arrayBytes(slots, Long.BYTES));

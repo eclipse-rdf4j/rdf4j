@@ -45,6 +45,11 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 interface NativeBooleanFilter {
 	boolean accept(RowState row);
 
+	/** Null keeps the full row protocol, including any unrecognized decorator. */
+	default KernelScalar.Binding scalarBinding() {
+		return null;
+	}
+
 	/** Attach immutable compiler proof before the predicate is published, preserving intrinsic specializations. */
 	default NativeBooleanFilter plannedBy(NativeScalarPlan plan) {
 		return plan == null ? this : new PlannedNativeBooleanFilter(this, plan);
@@ -136,6 +141,11 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public NativeScalarCosts.ScalarWork scalarWork() {
 		return NativeScalarCosts.filterWork(plan);
+	}
+
+	@Override
+	public KernelScalar.Binding scalarBinding() {
+		return delegate.scalarBinding();
 	}
 
 	@Override
@@ -307,7 +317,17 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 
 	@Override
 	public boolean accept(RowState row) {
-		boolean accepted = delegate.accept(row);
+		return record(delegate.accept(row));
+	}
+
+	@Override
+	public KernelScalar.Binding scalarBinding() {
+		var binding = delegate.scalarBinding();
+		return binding == null ? null : new KernelScalar.Binding(binding.operation(),
+				input -> record(binding.evaluate().test(input)));
+	}
+
+	private boolean record(boolean accepted) {
 		if (accepted) {
 			localPassed++;
 		} else {
@@ -496,6 +516,11 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public void explainStrategies() {
 		LmdbNativeStrategyPreview.inspect(delegate);
+	}
+
+	@Override
+	public KernelScalar.Binding scalarBinding() {
+		return delegate.scalarBinding();
 	}
 
 	@Override

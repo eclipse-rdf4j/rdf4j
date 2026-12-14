@@ -4372,7 +4372,7 @@ final class LmdbNativeKernelLowering {
 				return true;
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
-					delegate.pageProof(argSlots)), filterDepth);
+					delegate.pageProof(argSlots), filterHooks.get(filterId).scalar), filterDepth);
 			return true;
 		}
 
@@ -5992,7 +5992,7 @@ final class LmdbNativeKernelLowering {
 			NativeBooleanFilter delegate = inspectFilter(masked.filter);
 			filterHooks.add(new LmdbNativeKernelBindings.FilterHook(masked, argSlots));
 			pipeline.add(new LmdbNativeKernelIr.FilterValue(filterHooks.size() - 1, args,
-					filterReusable(delegate), delegate.pageProof(argSlots)));
+					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar));
 			return true;
 		}
 

@@ -254,6 +254,15 @@ final class NativeFilterLease {
 		}
 
 		@Override
+		public KernelScalar.Binding scalarBinding() {
+			var binding = entry.attempt.scalarBinding();
+			return binding == null ? null : new KernelScalar.Binding(binding.operation(), input -> {
+				entry.used = true;
+				return binding.evaluate().test(input);
+			});
+		}
+
+		@Override
 		public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
 			entry.used = true;
 			return entry.attempt.selectBatch(batch, sel, n, scratch);

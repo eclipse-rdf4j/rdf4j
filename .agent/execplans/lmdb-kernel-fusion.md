@@ -1,0 +1,52 @@
+# Reduce work in the LMDB native IR kernels
+
+## Purpose and orientation
+
+Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-string-filters, carry less data through each query and avoid repeating an operation when its inputs are unchanged. IR is the intermediate program shared by the interpreter and Janino Java generator. Work in core/sail/lmdb/src/{main,test}/java/org/eclipse/rdf4j/sail/lmdb/evaluation. NativeScalarPlan owns pinned SPARQL semantics. LmdbNativeKernelLowering builds symbolic programs. LmdbNativeKernelBindings supplies values separately per worker. Keep both row and aggregate consumers consistent across serial and parallel execution.
+
+## Progress
+
+- [x] M1 Lower specialized scalar instructions once
+- [in_progress] M2 Emit Java for specialized instructions
+- [ ] M3 Bypass redundant scratch row operations
+- [ ] M4 Fuse numeric arithmetic and reductions
+- [ ] M5 Propagate multiplicity through correlated joins
+- [ ] M6 Reuse repeated path start traversals
+- [ ] M7 Generalize bounded dictionary work partitioning
+- [ ] M8 Stop comparing losing string candidates
+- [ ] M9 Share physical rejection before decoding
+- [ ] M10 Share termination and wildcard eligibility
+- [ ] M11 Remove structurally useless kind proofs
+- [ ] M12 Verify composition and review changes
+
+## Plan of work and acceptance
+
+M1–M4. Add a shape-only scalar description alongside filter and bind sites. Carry operands, typed operations and a fallback, respecting the bound plan, effect class, scope and strictness. Reuse fragment semantics and the existing typed readers for numeric, Boolean, string, metadata, calendar, conditional and cast expressions. Bind mutable storage per execution. Generate simple direct Java guarded operations, keeping query data out of the cache. Prove direct evaluator use, scratch independence, lazy errors, replacement functions and exact numeric promotion including large integers, decimals, floating exceptions and DISTINCT. Compute shared pure values only on demand.
+
+M5–M6. For count-only tails consuming a complete visible run of weight w and n compatible right solutions, multiply w by n for joins, by max(1,n) for OPTIONAL and by membership or absence for semijoins or anti joins. MINUS needs shared bound variables. Keep exact correlation, context and checked arithmetic. Verify repeated probes and paths with counting cursors. A path counts distinct endpoints for one seed, including cycles and the different zero-hop rule for star. Decline incomplete runs, observable bindings or unsafe effects.
+
+M7–M8. Extend the existing bounded incoming window scheduler to independent dictionary reductions, testing complete disjoint ownership and metadata-only controls. Compare string candidates from raw and overlay records, stopping at a decisive losing prefix. Preserve winning terms, equal-term policies and full fallback.
+
+M9–M11. Share rejection before reading neighbors, wildcard bulk counts and safe unordered limit termination. Preserve DISTINCT before slicing, order and continuation cleanup. Elide unknown proofs only when the entire expression is uninformative. Count reads, callbacks and emitted instructions on both tiers.
+
+M12. Check normal and forced routes against reference bags or ordered rows. Exercise serial, parallel, interpreted and Janino, nested OPTIONAL, UNION, MINUS, EXISTS, GRAPH, subqueries, temporary IDs, query reuse, cancellation and refusal. Inspect the complete diff and update engine documentation.
+
+## Concrete steps, recovery and artifacts
+
+Use JDK 25+, JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 and one low-priority reactor. From repository root run python3 scripts/mvn-agent.py --workspace lmdb-ir --threads 1 -- -B -ntp -o -Dmaven.compiler.showWarnings=false -Pquick clean install. For each selector listed below use python3 .codex/skills/mvnf/scripts/mvnf.py --workspace lmdb-ir --threads 1 --retain-logs SELECTOR. Save the first report to initial-evidence.lmdb-ir.txt and retain .mvnf/workspaces/lmdb-ir/logs. Check failing assertions before editing their production path and repeat the same selection. Keep tests small and serialized. Check headers, formatting and git diff --check before delivery. No benchmarks. Commit and push each verified milestone. No persisted changes, new switches, unbounded caches or data migration. On refusal retain exact behavior and never replay output. Restore scopes on every exit.
+
+## Surprises & Discoveries
+
+The existing fragment representation already supports arithmetic. RowState.replaceSlot already returns early for an unchanged ID. The additional opportunity is to avoid the installation protocol entirely.
+
+## Decision Log
+
+2026-12-14. Keep query-specific state out of code generation and reuse existing compilers and reader ownership. CPU limits apply only to development. Use deterministic observations in place of latency claims.
+
+## Outcomes & Retrospective
+
+No speedup claimed. Append selection, report, work counts and limitations with each verified change.
+
+Baseline evidence in .mvnf/workspaces/lmdb-ir/logs and initial-evidence.lmdb-ir.txt. Clean install 20261214T013256 passed. Run 013548 had eight failing assertions in nine tests. The initial LIMIT fixture was resumable. After selecting the non-resumable mode, run 013853 had ten failures among seventeen tests and no errors or skips. Generated LIMIT consumed six instead of four, path probes performed 20,000 lookups instead of 200 and two losing candidates visited ten chunks instead of two. Wildcard controls passed at baseline. Work counts only.
+
+2026-12-14 01:44Z M1. Run 014217 green.txt, 130 tests passed including LmdbNativeKernelLoweringTest#pureKernelScalarsReadOperandsWithoutInstallingScratchSlots, LmdbNativeScalarPlanTest and LmdbNativeProducerScheduleTest. CONTAINS reads live register inputs. An unplanned evaluator retains its row hook. New default KernelHooks.testScalar bridges the internal Janino SPI without changing custom bindings.

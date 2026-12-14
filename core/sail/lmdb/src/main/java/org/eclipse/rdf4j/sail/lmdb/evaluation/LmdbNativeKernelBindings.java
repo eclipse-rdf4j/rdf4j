@@ -71,10 +71,12 @@ final class LmdbNativeKernelBindings {
 	/** One value-tier filter registration, index-aligned with the IR's {@code FilterValue.filterId}. */
 	static final class FilterHook {
 		final MaskedFilter source;
+		final KernelScalar.Binding scalar;
 		final int[] argSlots; // engine slots receiving testFilter's a0..aN, ascending mask order
 
 		FilterHook(MaskedFilter source, int[] argSlots) {
 			this.source = source;
+			this.scalar = source.filter.scalarBinding();
 			this.argSlots = argSlots;
 		}
 

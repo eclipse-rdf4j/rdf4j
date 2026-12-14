@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -2422,6 +2423,37 @@ class LmdbNativeKernelLoweringTest {
 		assertNotNull(compiled, "the compiler-produced STRLEN(STR(?b)) plan must be a real pure expression");
 		assertNotNull(compiled.scalarPlan());
 		return compiled;
+	}
+
+	private static LmdbNativeKernelLowering.Lowered scalarFilter(ValueExpr expression,
+			LmdbNativeTruthEvaluator evaluator) {
+		NativeScalarPlan recipe = NativeScalarPlan.create(expression, name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, evaluator, recipe);
+		var lowered = LmdbNativeKernelLowering.lowerRows(
+				new FilterPlan(pattern(Term.slot(0), Term.slot(1)), filter, 2L), freshRow(), null);
+		assertNotNull(lowered);
+		return lowered;
+	}
+
+	@Test
+	void pureKernelScalarsReadOperandsWithoutInstallingScratchSlots() throws Exception {
+		var expression = new FunctionCall(FN.CONTAINS.stringValue(), new Str(new Var("b")),
+				new ValueConstant(SimpleValueFactory.getInstance().createLiteral("1")));
+		AtomicInteger evaluations = new AtomicInteger();
+		var lowered = scalarFilter(expression, input -> {
+			assertFalse(input instanceof RowState, "generic scratch row used for pure scalar");
+			evaluations.incrementAndGet();
+			return input.id(1) < 200 ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
+		});
+		assertTrue(lowered.kernel.shapeKey().contains("CONTAINS"), lowered.kernel.shapeKey());
+		assertEquals(3, runLoweredRows(lowered, new CseAdjacency(lowered.bindings.adjacencies[0].bySubject),
+				evaluations).size());
+		assertTrue(evaluations.get() > 0);
+		var opaque = LmdbNativeKernelLowering.lowerRows(new FilterPlan(pattern(Term.slot(0), Term.slot(1)),
+				new LmdbNativeCompiledBoolean(2L, row -> LmdbNativeTruth.TRUE), 2L), freshRow(), null);
+		assertNotNull(opaque);
+		assertFalse(opaque.kernel.shapeKey().contains("CONTAINS"));
 	}
 
 	private static LmdbNativeCompiledInlineId countedPureComputedInlineId(int sourceSlot, AtomicInteger evaluations) {

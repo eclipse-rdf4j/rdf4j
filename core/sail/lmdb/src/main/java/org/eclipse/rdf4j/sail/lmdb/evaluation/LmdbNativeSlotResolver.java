@@ -213,6 +213,11 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 		return scalarPlan == null ? null : scalarPlan.termKindProof(argSlots);
 	}
 
+	@Override
+	public KernelScalar.Binding scalarBinding() {
+		return KernelScalar.bind(this);
+	}
+
 	boolean accept(LmdbNativeSlotReader row) {
 		return NativeExpressionDomain.truth(row, this, scalarPlan, evaluator) == LmdbNativeTruth.TRUE;
 	}

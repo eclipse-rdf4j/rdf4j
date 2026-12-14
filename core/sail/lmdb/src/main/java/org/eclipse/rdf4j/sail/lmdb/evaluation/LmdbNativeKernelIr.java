@@ -2232,6 +2232,7 @@ final class LmdbNativeKernelIr {
 		final Operand[] args;
 		final boolean reusable;
 		final KernelTermKindProof pageProof;
+		final KernelScalar.Operation scalar;
 
 		FilterValue(int filterId, Operand[] args) {
 			this(filterId, args, false);
@@ -2242,6 +2243,12 @@ final class LmdbNativeKernelIr {
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof) {
+			this(filterId, args, reusable, pageProof, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding) {
+			this.scalar = binding == null ? null : binding.operation();
 			if (args.length > 3) {
 				throw new IllegalArgumentException("value filters take at most 3 arguments");
 			}
@@ -2256,6 +2263,9 @@ final class LmdbNativeKernelIr {
 			key.append("fv(").append(filterId);
 			for (Operand arg : args) {
 				key.append(',').append(arg.token());
+			}
+			if (scalar != null) {
+				key.append(",scalar=").append(scalar);
 			}
 			if (pageProof != null) {
 				key.append(",proof=").append(pageProof.canonicalKey());

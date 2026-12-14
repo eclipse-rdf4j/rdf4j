@@ -4261,7 +4261,7 @@ final class LmdbNativeKernelEmitter {
 						+ "        if ((idFact & KernelTermKindProof.TRUE_BIT) == 0) return false;\n"
 						+ "        if (idFact == KernelTermKindProof.TRUE_BIT) return true;\n"
 						+ "        workCounters.recordValueFilter();\n"
-						+ "        return hooks.testFilter(" + filter.filterId + ", a0, a1, a2);\n"
+						+ "        return " + scalarCondition(filter) + ";\n"
 						+ "    }\n\n");
 			}
 		}
@@ -5045,13 +5045,18 @@ final class LmdbNativeKernelEmitter {
 			return id;
 		}
 
+		private static String scalarCondition(FilterValue filter) {
+			String method = filter.scalar == null ? "testFilter" : "testScalar";
+			return "hooks." + method + "(" + filter.filterId + ", a0, a1, a2)";
+		}
+
 		private void emitValueFilterMethods() {
 			for (int i = 0; i < valueFilterMethods.size(); i++) {
 				FilterValue filter = valueFilterMethods.get(i);
 				methods.add("    private boolean vf" + i
 						+ "(long a0, long a1, long a2) {\n"
 						+ "        workCounters.recordValueFilter();\n"
-						+ "        return hooks.testFilter(" + filter.filterId + ", a0, a1, a2);\n"
+						+ "        return " + scalarCondition(filter) + ";\n"
 						+ "    }\n\n");
 			}
 		}
