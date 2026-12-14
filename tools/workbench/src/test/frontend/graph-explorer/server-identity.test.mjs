@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { additionsKey, takeAdditions, returnAdditions } from "../../../main/frontend/graph-explorer/graph-additions.ts";
 import { queryRepository, resolveServerIdentity } from "../../../main/frontend/graph-explorer/transport.ts";
-import { repositoryScope } from "../../../main/frontend/graph-explorer/repository-identity.ts";
+import { repositoryScope, scopeIsOf } from "../../../main/frontend/graph-explorer/repository-identity.ts";
 import { saveWorkspaceText, loadWorkspaceText } from "../../../main/frontend/graph-explorer/workspace-storage.ts";
 import { RdfExplorer } from "../../../main/frontend/graph-explorer/rdf-explorer.ts";
 
@@ -178,4 +178,15 @@ test("standalone entry resolves the authoritative identity with a no-store page 
     globalThis.fetch=async()=>new Response('');
     await assert.rejects(resolveServerIdentity('/wb/repositories/repo/graph'),/could not be identified/);
   } finally {globalThis.fetch=original;}
+});
+
+test("a scope is of the repository, server and user the Workbench names when it replaces their state", () => {
+  const server = "sha256:" + "a".repeat(64);
+  const scope = repositoryScope("/wb", "people", server + ":session", "ada");
+  assert.equal(scopeIsOf(scope, { digest: server, user: "ada", repositoryId: "people" }), true);
+  assert.equal(scopeIsOf(scope, { digest: server, user: "", repositoryId: "people" }), false, "another user's state");
+  assert.equal(scopeIsOf(scope, { digest: server, user: "ada", repositoryId: "other" }), false);
+  assert.equal(scopeIsOf(scope, { digest: "sha256:" + "b".repeat(64), user: "ada", repositoryId: "people" }), false);
+  assert.equal(scopeIsOf(scope, null), false);
+  assert.equal(scopeIsOf("not a scope", { digest: server, user: "ada", repositoryId: "people" }), false);
 });

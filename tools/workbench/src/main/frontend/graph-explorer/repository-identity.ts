@@ -31,6 +31,22 @@ export function repositoryScope(basePath: string, repositoryId: string, serverId
   return JSON.stringify(["repository-v3", basePath.replace(/\/+$/, ""), serverDigest(serverIdentity), serverUser || "", repositoryId]);
 }
 
+/** Dispatched on the window by the Workbench before it replaces what this browser keeps for a repository. */
+export const STATE_REPLACING_EVENT = "rdf4j-workbench-state-replacing";
+
+/** Whether a repository scope is of the server (by its digest), user and repository that such an event names. */
+export function scopeIsOf(scope: string, target: unknown): boolean {
+  if (!target || typeof target !== "object") return false;
+  const { digest, user, repositoryId } = target as Record<string, unknown>;
+  try {
+    const parts: unknown = JSON.parse(scope);
+    return Array.isArray(parts) && parts.length === 5 && parts[0] === "repository-v3" && parts[2] === digest &&
+      parts[3] === user && parts[4] === repositoryId;
+  } catch {
+    return false;
+  }
+}
+
 /** The repository itself, for every user: what changes with its data (the data revision). */
 export function repositoryPlace(basePath: string, repositoryId: string, serverIdentity: string): string {
   if (!serverIdentity) throw new Error("The repository server identity is unavailable.");

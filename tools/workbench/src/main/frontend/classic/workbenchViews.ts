@@ -1205,6 +1205,8 @@ namespace workbench {
                                 icon(runtime, 'repository')}All repositories</a>` : ''}
                             ${pageEnabled(context, 'create') ? h`<a href=${urlFor(context, 'create')}>${
                                 icon(runtime, 'create')}Create repository</a>` : ''}
+                            ${state.repositoryId ? h`<button type="button" data-workbench-copy-state>${
+                                icon(runtime, 'copy')}Copy state from…</button>` : ''}
                         </div>
                     </div>
                 </div>
@@ -5107,19 +5109,19 @@ namespace workbench {
             return (basePath || '').replace(/\/+$/, '') + '/repositories/' + encodeURIComponent(repositoryId) + '/' + view;
         }
 
-        /** What this browser keeps for repositories this user no longer sees on the server goes (workbench.workspace). */
+        /** What this browser keeps for repositories this user no longer sees on the server is set aside (workbench.workspace). */
         function forgetMissingRepositories(document: any, model: PageModel, repositories: any[]): void {
             const shared: any = (workbench as any).workspace;
             const app = document && document.getElementById ? document.getElementById('workbench-app') : null;
             const identity = app ? app.getAttribute('data-workbench-server-identity') : '';
-            if (!shared || typeof shared.forgetMissingRepositories !== 'function' || !identity) {
+            if (!shared || typeof shared.retireMissingRepositories !== 'function' || !identity) {
                 return;
             }
             try {
                 const digest = shared.serverDigest(identity);
                 const user = app.getAttribute('data-workbench-server-user') || '';
                 if (workspace.matchesRepositoryListScope(model, digest, user)) {
-                    shared.forgetMissingRepositories(digest, user, repositories.map((repository: any) => repository.id));
+                    shared.retireMissingRepositories(digest, user, repositories.map((repository: any) => repository.id));
                 }
             } catch (error) {
                 // What the browser keeps for them stays.
@@ -5327,6 +5329,18 @@ namespace workbench {
                 const panel = document.getElementById(button.getAttribute('aria-controls'));
                 if (panel) { popover.bind(button, panel, { onOpen: (opened: any) => placeHelpPanel(button, opened) }); }
             }, true);
+        }
+
+        /**
+         * Ask the server for the repository list now, as opening the repository switcher does: what this browser
+         * keeps for repositories that are gone is set aside. Resolves once the list was read.
+         */
+        export function checkRepositories(document: any): Promise<void> {
+            const panel = document && document.getElementById
+                ? document.getElementById('workbench-repository-popover') : null;
+            const app = panel ? document.getElementById('workbench-app') : null;
+            return panel ? loadRepositoryOptions(panel, app ? app.getAttribute('data-workbench-repository-id') || '' : '')
+                : Promise.resolve();
         }
 
         export function bindContextBar(appMount: any, context: ViewContext): () => void {
