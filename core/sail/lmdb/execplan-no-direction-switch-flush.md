@@ -16,8 +16,8 @@ After this change, an LMDB transaction that alternates removals and additions co
 
 - [x] (2026-12-14 11:53Z) Investigation recorded in `connection-mixed-txn-spike.txt` at the repository root (measurements and profile); see `Surprises & Discoveries`.
 - [x] (2026-12-14 11:53Z) Plan written.
-- [x] (2026-12-14 13:20Z) Milestone 1: `LmdbMixedTransactionSemanticsTest` added (9 sequences x 5 isolation levels x 2 methods = 90 cases), green on the unchanged code; every predicted listener event list matched.
-- [ ] Milestone 2: failing test that counts flushes, then the hook in `AbstractSailConnection` and the sink-aware removal in `SailSourceConnection`, with LMDB opting in.
+- [x] (2026-12-14 13:14Z) Milestone 1: `LmdbMixedTransactionSemanticsTest` added (9 sequences x 5 isolation levels x 2 methods = 90 cases), green on the unchanged code; every predicted listener event list matched.
+- [x] (2026-12-14 13:30Z) Milestone 2: `LmdbDirectionSwitchFlushTest` failed before the change (199 flushes for 100 alternating updates) and passes after it; hook `flushesOnDirectionSwitch()` added to `AbstractSailConnection`, explicit-only second removal pass added to `SailSourceConnection.remove`, `LmdbStoreConnection` opts in above `NONE`; `LmdbMixedTransactionSemanticsTest` still 90/90.
 - [ ] Milestone 3: measurements, LMDB module run, and the shared Sail test suites.
 - [ ] Milestone 4 (decision only): whether the memory and native stores should opt in too.
 
@@ -43,6 +43,18 @@ After this change, an LMDB transaction that alternates removals and additions co
 - Observation: the untracked scratch file `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScratchRefCountFormatTest.java` does not compile against the current code and breaks every test run of the module. Move it out of the source tree for the duration of a run and put it back afterwards; never delete or commit it.
   Evidence: `cannot find symbol ... NAMESPACE_EDGES_DATABASE` during `testCompile`.
 
+- Observation: the flush-count test needed no tuning; before the change a transaction of 100 alternating updates at `SNAPSHOT_READ` ended its write scope 199 times before commit.
+  Evidence (`direction-switch-flush-pre-evidence.txt`, untracked, repository root):
+
+      LmdbDirectionSwitchFlushTest.alternatingUpdatesDoNotFlushOnEverySwitch -- FAILURE!
+      Expecting actual:
+        199
+      to be less than or equal to:
+        1
+
+- Observation: `LmdbMixedTransactionSemanticsTest` does guard the new removal pass. With the pass disabled (probe only, reverted) and the hook still opting LMDB out of the flush, 48 of 90 cases failed: the six sequences that remove a statement added earlier in the transaction, at the four isolation levels above `NONE`, in both test methods.
+  Evidence: `Tests run: 90, Failures: 48`, split into 24 `[inside the transaction]` and 24 `[listener events]` failures.
+
 
 ## Decision Log
 
@@ -52,6 +64,10 @@ After this change, an LMDB transaction that alternates removals and additions co
 
 - Decision: when a removal runs, it must also remove matching statements that the same transaction added earlier and that are still in the connection's write buffer, instead of relying on a flush to make them visible to the read view.
   Rationale: this is the only reason the remove-after-add flush is needed. The read view a removal searches does not contain the write buffer's own additions; without a flush, `add(s, p, o2)` followed by `remove(s, p, null)` would leave `o2` in the store. The write buffer is a `Changeset`, which can already list its added statements by pattern (`Changeset.getApprovedStatements`), so the removal can look there directly.
+  Date/Author: 2026-12-14 / Claude.
+
+- Decision: run the new removal pass for explicit removals only (`inferred == false`).
+  Rationale: the private `remove(...)` also serves `removeInferredStatement`, whose sink and read view are opened together and never flushed in between. Today an inferred removal therefore does not reach inferred statements added earlier in the same scope; letting the new pass run there would change inferencer behaviour for every `SailSourceConnection` store, opted in or not. Restricted to explicit removals, the pass is inert for stores that keep the flush, because their explicit sink holds no additions when a removal starts (the flush emptied it).
   Date/Author: 2026-12-14 / Claude.
 
 - Decision: keep the flush at isolation level `NONE` on LMDB.
@@ -109,7 +125,7 @@ Then add the hook. In `AbstractSailConnection` add
 
 with Javadoc stating the contract: a subclass may return `false` only if a removal issued without an update context also removes matching statements added earlier in the same transaction and not yet flushed, and an addition after a removal needs no flush. Change the three guards to `if (statementsRemoved && flushesOnDirectionSwitch())` and `if (pendingAdds() && flushesOnDirectionSwitch())`. Reads, `clear`, `prepare` and `commit` keep their unconditional `flushPendingUpdates()`. The flags themselves are still set exactly as today, so a later read still flushes. `@InternalUseOnly` is `org.eclipse.rdf4j.common.annotation.InternalUseOnly`; check that `core/sail/api` already depends on the module providing it (it is used elsewhere in the same module); if not, stop and record this, because adding a dependency needs the user's approval. The hook is `protected` because only subclasses override it and `public` is not needed.
 
-In `SailSourceConnection.remove(...)`, after the loop over `dataset.getStatements(...)` (and only on that branch, not on the `deprecateByQuery` branch), add a second pass: if `sink instanceof Changeset changeset`, iterate `changeset.getApprovedStatements(subj, pred, obj, contexts)` and for each statement call `sink.deprecate(st)`, set `statementsRemoved = true` and call `notifyStatementRemoved(st, inferred)`. Because the first pass already called `deprecate`, which removes the statement from the approved set, a statement that is both stored and freshly added is reported once. When the flush has happened, the approved set is empty and the pass does nothing, so this is safe for every store whether or not it opts in. Pass the `contexts` array through unchanged, since `Model.getStatements` has the same "empty means all contexts" rule as `dataset.getStatements`.
+In `SailSourceConnection.remove(...)`, after the loop over `dataset.getStatements(...)` (and only on that branch, not on the `deprecateByQuery` branch), add a second pass: if the removal is explicit (`!inferred`) and `sink instanceof Changeset changeset`, iterate `changeset.getApprovedStatements(subj, pred, obj, contexts)` and for each statement call `sink.deprecate(st)`, set `statementsRemoved = true` and call `notifyStatementRemoved(st, inferred)`. Because the first pass already called `deprecate`, which removes the statement from the approved set, a statement that is both stored and freshly added is reported once. When the flush has happened, the approved set is empty and the pass does nothing, so this is safe for every store whether or not it opts in. Pass the `contexts` array through unchanged, since `Model.getStatements` has the same "empty means all contexts" rule as `dataset.getStatements`.
 
 In `LmdbStoreConnection` override `flushesOnDirectionSwitch()` to return `false` when a transaction is active and its isolation level is not compatible with `NONE` (`!IsolationLevels.NONE.isCompatibleWith(getTransactionIsolation())`), and `true` otherwise. Use the narrowest visibility the override allows (`protected`) and annotate it `@InternalUseOnly` to match.
 
@@ -206,6 +222,6 @@ In `core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStoreConnection
     @Override
     protected boolean flushesOnDirectionSwitch()   // false inside a transaction above isolation NONE
 
-In `core/sail/base/src/main/java/org/eclipse/rdf4j/sail/base/SailSourceConnection.java`, the private `remove(...)` method gains the second pass over `Changeset.getApprovedStatements(...)`; its signature does not change, and `Changeset.getApprovedStatements` keeps its package-private visibility (both classes are in `org.eclipse.rdf4j.sail.base`).
+In `core/sail/base/src/main/java/org/eclipse/rdf4j/sail/base/SailSourceConnection.java`, the private `remove(...)` method gains the second pass over `Changeset.getApprovedStatements(...)`, for explicit removals only; its signature does not change, and `Changeset.getApprovedStatements` keeps its package-private visibility (both classes are in `org.eclipse.rdf4j.sail.base`).
 
 New tests in `core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/`: `LmdbMixedTransactionSemanticsTest` and `LmdbDirectionSwitchFlushTest`.
