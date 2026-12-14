@@ -46,7 +46,9 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	static final long MIN_REUSABLE_BATCH_BYTES = reusableBatchBytes(1, 5);
 
 	private enum RunBatch {
-		GRAPH_ROWS(2), FIBERS(2), CONTEXTS(1);
+		GRAPH_ROWS(2),
+		FIBERS(2),
+		CONTEXTS(1);
 
 		final int lanes;
 
@@ -371,9 +373,9 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	}
 
 	/**
-	 * Owns one physical run cursor and its batch lanes across logical projection activations. The bound
-	 * adjacency cursor remains owned by the kernel's ordinary producer path; this owner only borrows it while a run is
-	 * active and releases the physical cursor state between activations.
+	 * Owns one physical run cursor and its batch lanes across logical projection activations. The bound adjacency
+	 * cursor remains owned by the kernel's ordinary producer path; this owner only borrows it while a run is active and
+	 * releases the physical cursor state between activations.
 	 */
 	static final class ReusableRunOwner implements AutoCloseable {
 		private final ReusableRunCursor runs = new ReusableRunCursor();

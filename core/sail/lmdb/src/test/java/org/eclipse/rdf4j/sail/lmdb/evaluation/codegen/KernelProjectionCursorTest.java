@@ -76,7 +76,8 @@ class KernelProjectionCursorTest {
 	void reusableProjectionFitsWithoutAFullBatch(long multiplicity) {
 		SingleFiber adjacency = new SingleFiber(multiplicity);
 		var manager = LmdbQueryMemoryManager.createForTesting(1024L, 1024L);
-		try (var ledger = manager.openQuery(); var bound = adjacency.openBoundRunCursor();
+		try (var ledger = manager.openQuery();
+				var bound = adjacency.openBoundRunCursor();
 				var owner = KernelProjectionCursor.Owner.open(ledger, 0)) {
 			assertNotNull(owner);
 			var program = new CountingProgram() {
