@@ -177,12 +177,62 @@ class LmdbNativeOrderedPatternAdmissionTest {
 		assertThat(ordered).as("compiler fallback serves within the selected open").hasSize(1);
 		assertThat(candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL).admitted()).isTrue();
 		assertThat(candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL).winner()).isTrue();
+		Captured compiledQuote = candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
+		Captured interpretedQuote = candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED);
+		assertThat(compiledQuote.expectedFeatures()[LmdbNativeCostVector.Feature.GENERATED_ROW.ordinal()])
+				.as("the ordered compiled producer has its own generated execution work").isPositive();
+		assertThat(interpretedQuote.expectedFeatures()[LmdbNativeCostVector.Feature.INTERPRETED_ROW.ordinal()])
+				.as("the interpreted peer prices its actual tier").isPositive();
+		assertThat(compiledQuote.expectedFeatures()[LmdbNativeCostVector.Feature.INDEX_SEEK.ordinal()])
+				.as("both tiers keep the native source accesses").isPositive();
+		assertThat(compiledQuote.expectedFeatures()[LmdbNativeCostVector.Feature.SORT_N_LOG2_N.ordinal()])
+				.as("an unbound ORDER key disappears from the lowered terminal").isZero();
 		assertThat(candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED).admitted())
 				.isTrue();
 		assertThat(selected.stream().filter(selection -> selection.point().equals("ORDER")))
 				.singleElement()
 				.satisfies(selection -> assertThat(selection.id())
 						.isEqualTo(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED));
+	}
+
+	@Test
+	void aConstantOrderPricesOnlyTheBindingSetsPublishedAfterItsSlice() throws Exception {
+		set("rdf4j.lmdb.orderedFactorizedRows.enabled", "false");
+		String query = "SELECT ?s ?age ?tag WHERE { ?s <" + AGE + "> ?age . ?s <" + TAG
+				+ "> ?tag } ORDER BY ?missing LIMIT 5 OFFSET 3";
+		List<CapturedDecision> decisions = new ArrayList<>();
+		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(decisions)) {
+			assertThat(evaluate(repository, query)).hasSize(5);
+		}
+		CapturedDecision ordered = onlyOrder(decisions);
+		for (String id : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED)) {
+			Captured quote = candidate(ordered, id);
+			assertThat(quote.admitted()).isTrue();
+			assertThat(quote.expectedFeatures()[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()])
+					.as("OFFSET rows never reach the BindingSet adapter").isEqualTo(5D);
+			assertThat(quote.highFeatures()[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()])
+					.as("the sunk LIMIT bounds adapter allocations").isEqualTo(5D);
+		}
+	}
+
+	@Test
+	void aConstantOrderPreservesProvenEmptyPublicationBeyondItsInputCeiling() throws Exception {
+		set("rdf4j.lmdb.orderedFactorizedRows.enabled", "false");
+		String query = "SELECT ?s ?age ?tag WHERE { ?s <" + AGE + "> ?age . ?s <" + TAG
+				+ "> ?tag } ORDER BY ?missing LIMIT 5 OFFSET " + Long.MAX_VALUE;
+		List<CapturedDecision> decisions = new ArrayList<>();
+		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(decisions)) {
+			assertThat(evaluate(repository, query)).isEmpty();
+		}
+		CapturedDecision ordered = onlyOrder(decisions);
+		for (String id : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED)) {
+			Captured quote = candidate(ordered, id);
+			assertThat(quote.admitted()).isTrue();
+			assertThat(quote.highFeatures()[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()])
+					.as("the exact OFFSET consumes every physically possible row before publication").isZero();
+		}
 	}
 
 	@ParameterizedTest

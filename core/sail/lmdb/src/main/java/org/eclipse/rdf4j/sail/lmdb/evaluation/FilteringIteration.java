@@ -1823,15 +1823,15 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				.ordered(true)
 				.withInputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		List<LmdbNativeStrategy<Void, List<BindingSet>>> strategies = new ArrayList<>(5);
-		// A pending compiled kernel declines its own candidate. The independently offered interpreter can then
-		// serve under its actual tier, and neither serial candidate may silently open a parallel worker group.
+		// A cold compiled kernel can recover through the interpreter under its actual serving identity.
+		// Both candidates quote that fallback envelope and retain serial worker ownership.
 		boolean streamingKernel = !LmdbNativeKernelExecution.hasFusionOpportunity(arg)
 				|| LmdbNativeKernelExecution.orderedRowsMayStream(arg, row.boundMask(), orderSlots);
 		if (streamingKernel) {
 			if (LmdbNativeKernelExecution.wildcardIrCandidate(arg) && row.source.mayHaveWildcardViews()) {
-				addOrderedKernelStrategies(strategies, row, values, quote, true);
+				addOrderedKernelStrategies(strategies, row, values, true);
 			}
-			addOrderedKernelStrategies(strategies, row, values, quote, false);
+			addOrderedKernelStrategies(strategies, row, values, false);
 		}
 		String factorizedTag = emitCap == Long.MAX_VALUE
 				? LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT
@@ -1850,24 +1850,61 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private void addOrderedKernelStrategies(List<LmdbNativeStrategy<Void, List<BindingSet>>> strategies, RowState row,
-			AggContext values, LmdbNativeCostQuote quote, boolean wildcard) {
+			AggContext values, boolean wildcard) {
 		String staticDecline = LmdbNativeKernelExecution.hasFusionOpportunity(arg) ? null : "no-fusion-opportunity";
 		if (LmdbNativeJaninoCodegen.enabled()) {
 			String tag = wildcard ? LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD
 					: LmdbNativeAttemptMetrics.PATH_IR_KERNEL;
 			strategies.add(LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ORDER, tag,
 					context -> staticDecline != null ? LmdbNativeAdmission.declined(staticDecline)
-							: LmdbNativeAdmission.of(LmdbNativeCandidate.of(tag, quote,
-									() -> tryEvaluateOrderedKernel(row, values, false, wildcard)))));
+							: LmdbNativeAdmission.of(orderedKernelCandidate(row, values, tag, false, wildcard))));
 		}
 		if (LmdbNativeKernelInterpreter.enabled()) {
 			String tag = wildcard ? LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD_INTERPRETED
 					: LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 			strategies.add(LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ORDER, tag,
 					context -> staticDecline != null ? LmdbNativeAdmission.declined(staticDecline)
-							: LmdbNativeAdmission.of(LmdbNativeCandidate.of(tag, quote,
-									() -> tryEvaluateOrderedKernel(row, values, true, wildcard)))));
+							: LmdbNativeAdmission.of(orderedKernelCandidate(row, values, tag, true, wildcard))));
 		}
+	}
+
+	private LmdbNativeCandidate<List<BindingSet>> orderedKernelCandidate(RowState row, AggContext values, String tag,
+			boolean interpreted, boolean wildcard) {
+		// Only a resumable Emit can serve this bridge. Its retained ORDER keys are therefore empty; source
+		// accesses, private builds and execution tier are the ordinary row kernel's physical work.
+		LmdbNativeCostQuote input = cursorQuote(tag, row, 1, true);
+		double consumed = limit < 0L ? Double.POSITIVE_INFINITY
+				: NativeSliceMath.limitPlusOffset(limit, Math.max(0L, offset));
+		LmdbNativeCostVector work = input.forSlice(consumed);
+		LmdbNativeCostVector.Builder total = LmdbNativeCostVector.builder();
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			if (feature != LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION) {
+				total.add(feature, work.low(feature), work.expected(feature), work.high(feature));
+			}
+		}
+		// OFFSET is consumed inside the terminal, before the adapter creates a BindingSet. LIMIT bounds
+		// those allocations even when source selectivity leaves the physical input ceiling unknown.
+		double output = Double.isFinite(input.outputRows()) ? Math.max(0D, input.outputRows() - Math.max(0L, offset))
+				: Double.NaN;
+		double maximum = Math.max(0D,
+				LmdbNativeCostVectors.rowBounds(arg, row, row.boundMask()).high() - Math.max(0L, offset));
+		if (limit >= 0L) {
+			output = Math.min(output, limit);
+			maximum = Math.min(maximum, limit);
+		}
+		output = Math.min(output, maximum);
+		total.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 0D,
+				Double.isFinite(output) ? output : 0D, maximum);
+		// This opener returns a complete list, so every quoted phase precedes its first consumer row.
+		LmdbNativeCostQuote quote = new LmdbNativeCostQuote(total.build(), LmdbNativeCostVector.zero(), output,
+				true, false).withInputSpread(input.inputSpread());
+		if (maximum == 0D) {
+			quote = quote.withProvenEmptyOutput();
+		}
+		return LmdbNativeStrategyProposal.candidate(new LmdbNativeStrategyProposal<List<BindingSet>>(
+				() -> tryEvaluateOrderedKernel(row, values, interpreted, wildcard), LmdbNativeWork.UNKNOWN,
+				LmdbNativeWork.ZERO, output, tag, () -> {
+				}).withCostQuote(quote));
 	}
 
 	/**
@@ -2583,6 +2620,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	 * worker count and pay one worker start per worker; DISTINCT-sinking variants pay a distinct update per row.
 	 */
 	private LmdbNativeCostQuote cursorQuote(String tag, RowState row, int quotedWorkers) {
+		return cursorQuote(tag, row, quotedWorkers, orderSlots.length == 0);
+	}
+
+	private LmdbNativeCostQuote cursorQuote(String tag, RowState row, int quotedWorkers, boolean resumableRows) {
 		long boundMask = row.boundMask();
 		boolean pipelines = LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES.equals(tag);
 		LmdbNativeCostVector.Feature rowFeature = pipelines ? LmdbNativeCostVector.Feature.BATCH_ROW
@@ -2595,7 +2636,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD_INTERPRETED.equals(tag);
 		boolean ordinaryParallel = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL.equals(tag)
 				|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED.equals(tag);
-		if ((ordinarySerial || ordinaryParallel) && orderSlots.length == 0) {
+		if ((ordinarySerial || ordinaryParallel) && resumableRows) {
 			LmdbNativeCostQuote hash = ordinarySerial
 					? LmdbNativeKernelHashCostQuote.quote(arg, row, rowFeature, rows,
 							LmdbNativeKernelExecution.rowFillSize(replaySafe))
@@ -2657,7 +2698,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		// to quote fractional producer work before that buffer has been filled.
 		int fillRows = ordinarySerial || wildcardSerial ? LmdbNativeKernelExecution.rowFillSize(replaySafe)
 				: ordinaryParallel ? parallelRowPageSize(arg, row, rows, workers) : 0;
-		if (orderSlots.length == 0 && fillRows > 1 && onlyBufferedPatternWork(arg)
+		if (resumableRows && fillRows > 1 && onlyBufferedPatternWork(arg)
 				&& rows > 0D && Double.isFinite(rows)) {
 			// The row bridge fills a complete producer buffer before exposing its first row. BindingSet output
 			// still follows consumed demand in its explicit streaming interval, never rounded to this buffer.
