@@ -217,6 +217,11 @@ final class LmdbNativeAdvisoryLearner {
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return firstAccess(memo.original, row, boundMask, lexicalInputMask, lexicalScope);
 		}
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			JoinPlan ordered = keyed.orderedFallback(row);
+			return firstAccess(ordered == null ? keyed.probe : ordered, row, boundMask, lexicalInputMask,
+					lexicalScope);
+		}
 		if (plan instanceof JoinPlan join) {
 			FirstAccess left = firstAccess(join.left, row, boundMask, lexicalInputMask, lexicalScope);
 			return left.pattern != null ? left
