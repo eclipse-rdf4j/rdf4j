@@ -477,12 +477,7 @@ final class LmdbNativePlanExecutionProfile {
 					: work.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, guard, row, mask));
 		}
 		if (plan instanceof FilterPlan filter) {
-			return price(filter.arg, mask, assuredMask)
-					.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, filter.arg, row, mask))
-					.plus(NativeScalarCosts.forInput(scalarFilter(filter.filter), filter.arg, row, mask))
-					.plus(LmdbNativeCostVectors.expectationOnly(
-							witness(filter.filter, rows(filter.arg, mask), mask | filter.arg.producedMask(),
-									assuredAfter(filter.arg, mask, assuredMask))));
+			return price(filter.arg, mask, assuredMask).plus(filterWork(filter, mask, assuredMask));
 		}
 		if (plan instanceof MinusPlan minus) {
 			return minus(minus, mask, assuredMask);
@@ -521,17 +516,7 @@ final class LmdbNativePlanExecutionProfile {
 			return price(union.left, mask, assuredMask).plus(price(union.right, mask, assuredMask));
 		}
 		if (plan instanceof ExtensionPlan extension) {
-			LmdbNativeCostVector scalar = NativeScalarCosts.additionalCopies(extension.copies,
-					scalarExecution.copies());
-			// The final generic-cursor premium applies to dispatch and slot writes, not to a scalar evaluator
-			// that is identical when invoked from a generated BindHook.
-			if (cursorPremium) {
-				scalar = scaleInterpreted(scalar, 1D / GENERIC_ROW_PREMIUM);
-			}
-			return price(extension.arg, mask, assuredMask)
-					.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, extension.copies.length,
-							extension.arg, row, mask))
-					.plus(NativeScalarCosts.forInput(scalar, extension.arg, row, mask));
+			return price(extension.arg, mask, assuredMask).plus(extensionWork(extension, mask));
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
 			return price(distinct.arg, mask, assuredMask)
@@ -566,6 +551,24 @@ final class LmdbNativePlanExecutionProfile {
 			return island(plan, mask);
 		}
 		return LmdbNativeCostVectors.plan(plan, row, mask, rowFeature());
+	}
+
+	private LmdbNativeCostVector filterWork(FilterPlan filter, long mask, long assuredMask) {
+		return LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, filter.arg, row, mask)
+				.plus(NativeScalarCosts.forInput(scalarFilter(filter.filter), filter.arg, row, mask))
+				.plus(LmdbNativeCostVectors.expectationOnly(
+						witness(filter.filter, rows(filter.arg, mask), mask | filter.arg.producedMask(),
+								assuredAfter(filter.arg, mask, assuredMask))));
+	}
+
+	private LmdbNativeCostVector extensionWork(ExtensionPlan extension, long mask) {
+		LmdbNativeCostVector scalar = NativeScalarCosts.additionalCopies(extension.copies, scalarExecution.copies());
+		// A scalar evaluator has the same price inside a cursor and inside a generated BindHook.
+		if (cursorPremium) {
+			scalar = scaleInterpreted(scalar, 1D / GENERIC_ROW_PREMIUM);
+		}
+		return LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, extension.copies.length,
+				extension.arg, row, mask).plus(NativeScalarCosts.forInput(scalar, extension.arg, row, mask));
 	}
 
 	/** Keep the selected child's already-priced work in its own execution tier. */
@@ -678,6 +681,30 @@ final class LmdbNativePlanExecutionProfile {
 	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, long prefixProducedMask,
 			double prefixRows,
 			LmdbNativeWork.RowBounds prefixBounds) {
+		return child(plan, mask, assuredMask, prefixProducedMask, prefixRows, prefixBounds, true);
+	}
+
+	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, long prefixProducedMask,
+			double prefixRows, LmdbNativeWork.RowBounds prefixBounds, boolean directJoinChild) {
+		Execution local = scalarExecution.at(plan);
+		if (local != scalarExecution) {
+			return new LmdbNativePlanExecutionProfile(row, mode, local, cursorPremium).child(plan, mask,
+					assuredMask, prefixProducedMask, prefixRows, prefixBounds, directJoinChild);
+		}
+		if (plan instanceof FilterPlan filter) {
+			return child(filter.arg, mask, assuredMask, prefixProducedMask, prefixRows, prefixBounds, false)
+					.plus(LmdbNativeCostVectors.repeated(filterWork(filter, mask, assuredMask), prefixRows,
+							prefixBounds));
+		}
+		if (plan instanceof ExtensionPlan extension) {
+			return child(extension.arg, mask, assuredMask, prefixProducedMask, prefixRows, prefixBounds, false)
+					.plus(LmdbNativeCostVectors.repeated(extensionWork(extension, mask), prefixRows, prefixBounds));
+		}
+		if (plan instanceof RowDistinctPlan distinct) {
+			return child(distinct.arg, mask, assuredMask, prefixProducedMask, prefixRows, prefixBounds, false)
+					.plus(LmdbNativeCostVectors.repeated(LmdbNativeCostVectors.perInputRow(Feature.MEMBERSHIP_TEST,
+							1D, distinct.arg, row, mask), prefixRows, prefixBounds));
+		}
 		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
 			return quotedChild(LmdbNativeKeyedSubqueryCosts.repeatedBody(keyed, row, mask, prefixRows, prefixBounds))
 					.plus(LmdbNativeCostVectors.repeated(
@@ -693,7 +720,7 @@ final class LmdbNativePlanExecutionProfile {
 			return LmdbNativeCostVectors.repeated(first, Math.min(1D, prefixRows), firstOpen)
 					.plus(input.reread(prefixRows, prefixBounds));
 		}
-		if (replaysIsland(plan, mask, prefixProducedMask)) {
+		if ((directJoinChild || !(plan instanceof PathPlan)) && replaysIsland(plan, mask, prefixProducedMask)) {
 			double replayed = rows(plan, mask);
 			LmdbNativeCostVector replay = Double.isFinite(replayed)
 					? LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, replayed,
