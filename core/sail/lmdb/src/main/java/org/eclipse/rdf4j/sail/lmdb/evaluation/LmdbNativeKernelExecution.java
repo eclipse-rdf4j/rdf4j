@@ -384,7 +384,7 @@ final class LmdbNativeKernelExecution {
 			}
 			NativeAggregateKernelInput producerPlan = new NativeAggregateKernelInput(input, lowered, interpreted,
 					parallel, workers, storage, hashing, null);
-			if (!barePattern) {
+			if (!barePattern || parallel && storage == NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE) {
 				// A retained COUNT/DISTINCT sink can sort multiple event streams and spill under the shared
 				// ledger. A root event count alone does not certify that storage work.
 				if (storage == NativeAggregatePhysicalPlan.Retention.RETAINED_GROUPS) {
@@ -393,10 +393,14 @@ final class LmdbNativeKernelExecution {
 				// Keep the legacy proposal and its ranking when this optional physical proof is unavailable.
 				NativeAggregatePhysicalPlan.Work proof = producerPlan.quote(row);
 				if (proof == null) {
-					return null;
+					if (!barePattern) {
+						return null;
+					}
+				} else {
+					// The same successful metadata quote owns the worker/coordinator split during ranking.
+					producerPlan = new NativeAggregateKernelInput(input, lowered, interpreted, parallel, workers,
+							storage, hashing, proof);
 				}
-				producerPlan = new NativeAggregateKernelInput(input, lowered, interpreted, parallel, workers, storage,
-						hashing, proof);
 			}
 			return new NativeAggregatePhysicalPlan(input, storage, producerPlan);
 		}

@@ -280,9 +280,16 @@ final class NativeAggregateCostQuotes {
 		}
 		double rows = description.rows;
 		LmdbNativeCostVector.Builder total = LmdbNativeCostVector.builder().add(OPEN, 1D);
+		LmdbNativeCostVector.Builder startup = LmdbNativeCostVector.builder().add(OPEN, 1D);
 		description.addTo(total);
 		if (producerWork != null) {
 			total.add(producerWork.extra());
+			if (producerWork.coordinator() != null) {
+				// Worker partials and the coordinator reduce independently. Coordinator merges happen before
+				// result publication and cannot receive the producer's worker speedup.
+				total.add(producerWork.coordinator());
+				startup.add(producerWork.coordinator());
+			}
 		}
 		double minimum = dependency ? description.lowRows > 0D ? 1D : 0D : description.lowRows;
 		if (dependency) {
@@ -431,7 +438,7 @@ final class NativeAggregateCostQuotes {
 					.withMissingProof("FULL GROUP_CONCAT additional text materialization/copy work is unproved");
 		}
 		NativePhysicalWorkQuote estimate = NativePhysicalWorkQuote.of(
-				LmdbNativeCostVector.builder().add(OPEN, 1D).build(),
+				startup.build(),
 				operations, outputExpected, evidence);
 		if (outputHigh == 0D) {
 			// A grouped reducer cannot emit a key when its input is proved empty. Unlike an estimated zero,

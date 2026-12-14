@@ -496,8 +496,10 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 				startup = startup.plus(LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.WORKER_START,
 						streaming.low(LmdbNativeCostVector.Feature.WORKER_START),
 						streaming.expected(LmdbNativeCostVector.Feature.WORKER_START),
-						streaming.high(LmdbNativeCostVector.Feature.WORKER_START)))
-						.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, grantedWorkers));
+						streaming.high(LmdbNativeCostVector.Feature.WORKER_START)));
+				if (input.certifiedWork() == null || input.certifiedWork().coordinator() == null) {
+					startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, grantedWorkers));
+				}
 				streaming = partitionedResidentWallWork(streaming, grantedWorkers, speedup);
 			} else if (workerStarts > 0D && workerStarts < 2D) {
 				// the typed estimate books one worker start and divides the streaming work by the worker count; a

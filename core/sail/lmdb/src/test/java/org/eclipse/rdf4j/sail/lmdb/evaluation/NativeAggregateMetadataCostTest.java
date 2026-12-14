@@ -738,6 +738,56 @@ class NativeAggregateMetadataCostTest {
 		}
 	}
 
+	@ParameterizedTest
+	@MethodSource("parallelPartialQueries")
+	void parallelAggregatePricesKernelPartialsAndEveryCoordinatorMerge(String query) {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		String strategy = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		assertEquals(genericRows(query), rows(query, strategy));
+		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
+		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+			if (record.point() == LmdbNativeDecisionPoint.GROUP && id.equals(strategy)) {
+				selected.add(record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
+			}
+		});
+		GenericPlanNode telemetry;
+		try {
+			telemetry = explain(query, strategy);
+		} finally {
+			LmdbNativeDispatchLoop.observeSelections(null);
+		}
+		assertEquals(1, selected.size(), "the quoted resident parallel candidate must actually open");
+		assertEquals("canonical-group-partials", metric(telemetry, LmdbNativeParallelKernelAggregate.REDUCTION_METRIC));
+		Long roots = longMetric(telemetry, "nativeIrParallelRootsVisitedActual");
+		Long exchanged = longMetric(telemetry, "nativeIrParallelExchangeRowsActual");
+		assertNotNull(roots, telemetry::toString);
+		assertNotNull(exchanged, telemetry::toString);
+		String workerRows = metric(telemetry, "nativeIrParallelRowsPerWorkerActual");
+		long localPartials = 0L;
+		for (String worker : workerRows.split(",")) {
+			localPartials += Long.parseLong(worker.substring(worker.indexOf(':') + 1));
+		}
+		assertTrue(roots >= 0L && localPartials > 0L && exchanged > 0L,
+				"the physical witness must include root reduction, kernel partials and coordinator exchange: roots="
+						+ roots + ", workerRows=" + workerRows + ", exchanged=" + exchanged);
+		// The COUNT tail's KeyRunCursor loop updates once per root, but only projection cursors publish
+		// rootsVisited. This fixture has exactly one p0 row for each of its 64 subjects.
+		long inputUpdates = query.equals(PREDICATES) ? roots : SUBJECTS;
+		if (!query.equals(PREDICATES)) {
+			assertTrue(candidate(quotes(telemetry), strategy).path("physicalPlan").asText()
+					.contains("producer=EnumerateAdjKeys"));
+		}
+		long updates = inputUpdates + localPartials + exchanged;
+		assertTrue(selected.getFirst().features().high(GROUP_UPDATE) >= updates,
+				() -> "root updates=" + inputUpdates + ", kernel partial rows=" + workerRows + ", coordinator merges="
+						+ exchanged + ", quote=" + selected.getFirst().features());
+	}
+
+	private static Stream<String> parallelPartialQueries() {
+		return Stream.of("SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o }", PREDICATES);
+	}
+
 	@Test
 	void parallelPredicateDistinctDoesNotInventExternalSortWorkForItsPrimitiveSet() {
 		List<String> generic = genericRows(PREDICATES);
@@ -949,6 +999,22 @@ class NativeAggregateMetadataCostTest {
 
 	private static double expectedInVector(JsonNode vector, LmdbNativeCostVector.Feature feature) {
 		return vector.path(feature.name()).path("expected").asDouble(Double.NaN);
+	}
+
+	private static Long longMetric(GenericPlanNode node, String key) {
+		Long value = node.getLongMetricActual(key);
+		if (value != null) {
+			return value;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				Long nested = longMetric(child, key);
+				if (nested != null) {
+					return nested;
+				}
+			}
+		}
+		return null;
 	}
 
 	private static String metric(GenericPlanNode node, String key) {

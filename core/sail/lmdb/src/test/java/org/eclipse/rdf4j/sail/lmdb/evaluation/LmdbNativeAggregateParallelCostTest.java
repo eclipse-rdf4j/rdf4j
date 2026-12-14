@@ -76,6 +76,21 @@ class LmdbNativeAggregateParallelCostTest {
 	}
 
 	@Test
+	void certifiedCoordinatorUpdatesRemainSerialWithoutAddingTheFallbackMergeAgain() {
+		var raw = rawWork(100D);
+		var coordinator = LmdbNativeCostVector.point(GROUP_UPDATE, 20D);
+		try (var proposal = proposal(new int[] { 0 }, false, 100D,
+				NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, raw, coordinator)) {
+			var quote = LmdbNativeStrategyProposal.quote(proposal);
+			double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, WORKERS);
+			assertThat(speedup).isGreaterThan(1D);
+			assertThat(quote.startup().expected(GROUP_UPDATE)).isEqualTo(20D);
+			assertThat(quote.streaming().expected(GROUP_UPDATE)).isEqualTo(raw.expected(GROUP_UPDATE) / speedup);
+			assertThat(quote.streaming().high(GROUP_UPDATE)).isEqualTo(raw.high(GROUP_UPDATE));
+		}
+	}
+
+	@Test
 	void deferredEventReducerDoesNotReceiveWorkerSpeedupForCoordinatorReplay() {
 		var raw = rawWork(100D);
 		try (var proposal = proposal(new int[] { 0 }, false, 100D,
@@ -131,6 +146,11 @@ class LmdbNativeAggregateParallelCostTest {
 
 	private static LmdbNativeStrategyProposal<String> proposal(int[] groups, boolean distinct, double groupCount,
 			NativeAggregatePhysicalPlan.Retention storage, LmdbNativeCostVector raw) {
+		return proposal(groups, distinct, groupCount, storage, raw, null);
+	}
+
+	private static LmdbNativeStrategyProposal<String> proposal(int[] groups, boolean distinct, double groupCount,
+			NativeAggregatePhysicalPlan.Retention storage, LmdbNativeCostVector raw, LmdbNativeCostVector coordinator) {
 		var input = mock(PatternPlan.class);
 		var terminal = new LmdbNativeKernelIr.Aggregate(groups,
 				new LmdbNativeKernelIr.AggregateOutput[] {
@@ -140,14 +160,21 @@ class LmdbNativeAggregateParallelCostTest {
 		var kernel = new LmdbNativeKernelIr.Kernel(1,
 				List.of(new LmdbNativeKernelIr.EnumerateAdjKeys(0, 0, -1)), terminal);
 		var lowered = new LmdbNativeKernelLowering.Lowered(kernel, mock(LmdbNativeKernelBindings.class));
-		var physical = new NativeAggregateKernelInput(input, lowered, false, true, WORKERS, storage, true, null);
+		var proof = coordinator == null ? null
+				: new NativeAggregatePhysicalPlan.Work(
+						new NativeAggregateCostQuotes.Input(ROWS, ROWS, 0D, 0D, 0D), LmdbNativeCostVector.zero(),
+						Double.NaN,
+						null, coordinator);
+		var physical = new NativeAggregateKernelInput(input, lowered, false, true, WORKERS, storage, true, proof);
 		var reservation = mock(LmdbNativeParallelPipelines.TaskReservation.class);
 		when(reservation.grantedWorkers()).thenReturn(WORKERS);
 		var shape = new LmdbNativeStaticPrior.ParallelShape(true, ROWS, true, groupCount, ROWS);
 		return new LmdbNativeStrategyProposal<>(() -> "grouped", ROWS,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL, () -> {
 				}).withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(input, storage, physical))
-						.withPhysicalQuote(NativePhysicalWorkQuote.of(LmdbNativeCostVector.zero(), raw, groupCount))
+						.withPhysicalQuote(NativePhysicalWorkQuote.of(
+								coordinator == null ? LmdbNativeCostVector.zero() : coordinator,
+								coordinator == null ? raw : raw.plus(coordinator), groupCount))
 						.withParallelShape(shape)
 						.withParallelReservation(reservation);
 	}

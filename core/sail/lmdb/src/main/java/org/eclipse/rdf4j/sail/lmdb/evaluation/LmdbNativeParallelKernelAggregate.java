@@ -107,7 +107,7 @@ final class LmdbNativeParallelKernelAggregate {
 
 	private static final int FILL_ROWS = 256;
 	/** Bounds how many detached group states may be waiting for the coordinator from one worker. */
-	private static final int PARTIAL_BATCH_GROUPS = 32;
+	static final int PARTIAL_BATCH_GROUPS = 32;
 	private static final int RANGES_PER_WORKER = 4;
 	private static final String SELECTED_OPERATOR_METRIC = "nativeIrSelectedOperatorActual";
 	private static final String PARTITION_COUNT_METRIC = "nativeIrParallelPartitionCountActual";
@@ -375,11 +375,7 @@ final class LmdbNativeParallelKernelAggregate {
 		if (lowered.kernel.countPlan.requiresRowOrder()) {
 			return debugDecline(explainTarget, "loop-carried-count");
 		}
-		LmdbNativeWeightedPipeline weighted = lowered.kernel.countPlan.weights();
-		boolean pageProducer = producerSchedule != null && producerSchedule.aggregate
-				&& producerSchedule.layout.additivePageWeights()
-				&& (weighted == null || !weighted.overlaps(lowered.kernel.pipeline, producerSchedule.firstIndex,
-						producerSchedule.nextIndex));
+		boolean pageProducer = usesPagePartitions(lowered.kernel, rootProducer);
 		boolean requireContexts = producerSchedule != null
 				&& (producerSchedule.contextObserved || producerSchedule.layout.contextMatch() != null
 						|| producerSchedule.layout.excludeDefault());
@@ -637,6 +633,35 @@ final class LmdbNativeParallelKernelAggregate {
 		return true;
 	}
 
+	/** The same producer projection controls execution partitioning and metadata-only work quotes. */
+	static boolean usesPagePartitions(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelIr.Node root) {
+		LmdbNativeProducerSchedule schedule = root == null ? null : kernel.producerSchedules.forNode(root);
+		LmdbNativeWeightedPipeline weighted = kernel.countPlan.weights();
+		return schedule != null && schedule.aggregate && schedule.layout.additivePageWeights()
+				&& (weighted == null || !weighted.overlaps(kernel.pipeline, schedule.firstIndex, schedule.nextIndex));
+	}
+
+	static boolean ownsCompleteAdjacencyGroups(List<LmdbNativeKernelIr.Node> pipeline, Aggregate aggregate,
+			KernelGroupLayout layout, LmdbNativeKernelIr.EnumerateAdjKeys root, RowState row) {
+		if (layout == null || !supportsCompletedRanges(layout)) {
+			return false;
+		}
+		NativeLmdbQuerySource source = row.source;
+		while (source instanceof SyntheticValueSource synthetic) {
+			source = synthetic.delegate;
+		}
+		if (!source.hasCanonicalIds()) {
+			return false;
+		}
+		BitSet rootAliases = LmdbNativeKernelPartitions.preservedKeyColumns(pipeline, root, root.keyCol);
+		for (int column : aggregate.groupCols) {
+			if (rootAliases.get(column)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** A preserved, unique producer key in GROUP BY puts every occurrence of its groups in one root window. */
 	private static boolean ownsCompletePackedRanges(List<LmdbNativeKernelIr.Node> pipeline, Aggregate aggregate,
 			KernelGroupLayout layout, LmdbNativeKernelIr.Node root, int rootAdjacency,
@@ -645,14 +670,7 @@ final class LmdbNativeParallelKernelAggregate {
 		int keyColumn;
 		if (root instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && rootAdjacency >= 0
 				&& partitions != null && !partitions.usesPages()) {
-			NativeLmdbQuerySource source = row.source;
-			while (source instanceof SyntheticValueSource synthetic) {
-				source = synthetic.delegate;
-			}
-			if (!source.hasCanonicalIds()) {
-				return false;
-			}
-			keyColumn = keys.keyCol;
+			return ownsCompleteAdjacencyGroups(pipeline, aggregate, layout, keys, row);
 		} else if (root instanceof LmdbNativeKernelIr.EnumerateDomain domain) {
 			keyColumn = domain.col;
 		} else if (root instanceof LmdbNativeKernelIr.SipDomainProbe domain) {
@@ -2135,7 +2153,7 @@ final class LmdbNativeParallelKernelAggregate {
 	 * Finer windows amortize independent dictionary work on incoming keys. Track root-derived columns through pure
 	 * scalar instructions and aliases. Other producers can repeat work in each window or observe encounter order.
 	 */
-	private static boolean dictionaryReduction(LmdbNativeKernelLowering.Lowered lowered, Aggregate aggregate) {
+	static boolean dictionaryReduction(LmdbNativeKernelLowering.Lowered lowered, Aggregate aggregate) {
 		var pipeline = lowered.kernel.pipeline;
 		var bindings = lowered.bindings;
 		if (aggregate.groupCols.length != 0 || aggregate.mods.orderKeys != null
