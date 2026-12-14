@@ -240,7 +240,6 @@ final class LmdbNativeStringMatcherTest {
 				Locale.setDefault(Locale.ENGLISH);
 				probe.expectByteMatch(lowerI, ids[1], true, overlay);
 			}
-			assertAsciiMatcherAllocation(store, probe);
 			assertPreparedQueryCaseReuse(directory);
 		} finally {
 			Locale.setDefault(previousLocale);
@@ -279,7 +278,21 @@ final class LmdbNativeStringMatcherTest {
 		}
 	}
 
-	private static void assertAsciiMatcherAllocation(ObservedStore store, Probe probe) throws Exception {
+	static void assertAsciiMatcherAllocation(File directory) throws Exception {
+		Locale.setDefault(Locale.ROOT);
+		System.setProperty(OVERLAY_BUDGET_PROPERTY, "0");
+		try (var store = new ObservedStore(new File(directory, "ascii-matcher-allocation"), false)) {
+			var codec = new LmdbNativeValueCodec(store, 0);
+			var execution = new SyntheticValueSource(new DictionarySource(store, codec), PlanValueCatalog.EMPTY)
+					.forEvaluation();
+			try (var context = execution.executionContext()) {
+				assertAsciiMatcherAllocation(store, execution, codec);
+			}
+		}
+	}
+
+	private static void assertAsciiMatcherAllocation(ObservedStore store, SyntheticValueSource execution,
+			LmdbNativeValueCodec codec) throws Exception {
 		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
 		ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
 		assumeTrue(bean.isThreadAllocatedMemorySupported());
@@ -291,7 +304,7 @@ final class LmdbNativeStringMatcherTest {
 			var recipe = LmdbNativeStringMatcher.compile("alpha", LmdbNativeStringMatcher.Kind.CONTAINS,
 					LmdbNativeStringMatcher.CaseMode.LOWER);
 			assertNotNull(recipe);
-			var matcher = probe.execution.executionContext().stringMatcher(recipe);
+			var matcher = execution.executionContext().stringMatcher(recipe);
 			assertTrue(matcher.admitted());
 			String smallLabel = "X".repeat(251) + "AlPhA";
 			String largeLabel = "X".repeat(16379) + "AlPhA";
@@ -320,12 +333,11 @@ final class LmdbNativeStringMatcherTest {
 				labels.add(VF.createLiteral(first + largeLabel.substring(1)));
 			}
 			long[] ids = store.insert(labels);
-			var codec = new LmdbNativeValueCodec(store, 0);
 			var smallRows = new LmdbNativeSlotReader[variants];
 			var largeRows = new LmdbNativeSlotReader[variants];
 			for (int i = 0; i < variants; i++) {
-				smallRows[i] = probe.reader(ids[2 * i]);
-				largeRows[i] = probe.reader(ids[2 * i + 1]);
+				smallRows[i] = slotReader(ids[2 * i], execution);
+				largeRows[i] = slotReader(ids[2 * i + 1], execution);
 			}
 			for (boolean overlay : new boolean[] { false, true }) {
 				if (overlay) {
@@ -375,6 +387,25 @@ final class LmdbNativeStringMatcherTest {
 		return new FunctionCall(FN.UPPER_CASE.stringValue(), value);
 	}
 
+	private static LmdbNativeSlotReader slotReader(long id, SyntheticValueSource scope) {
+		return new LmdbNativeSlotReader() {
+			@Override
+			public long id(int slot) {
+				return id;
+			}
+
+			@Override
+			public NativeTermAuthority termAuthority() {
+				return scope.authority();
+			}
+
+			@Override
+			public SyntheticValueSource evaluationScope() {
+				return scope;
+			}
+		};
+	}
+
 	static final class Probe implements AutoCloseable {
 		private final ObservedStore store;
 		private final LmdbNativeValueCodec codec;
@@ -406,31 +437,12 @@ final class LmdbNativeStringMatcherTest {
 		boolean acceptInFreshEvaluation(LmdbNativeCompiledBoolean filter, long id) {
 			var fresh = new SyntheticValueSource(source, PlanValueCatalog.EMPTY).forEvaluation();
 			try (var context = fresh.executionContext()) {
-				return filter.accept(reader(id, fresh));
+				return filter.accept(slotReader(id, fresh));
 			}
 		}
 
 		LmdbNativeSlotReader reader(long id) {
-			return reader(id, execution);
-		}
-
-		private LmdbNativeSlotReader reader(long id, SyntheticValueSource scope) {
-			return new LmdbNativeSlotReader() {
-				@Override
-				public long id(int slot) {
-					return id;
-				}
-
-				@Override
-				public NativeTermAuthority termAuthority() {
-					return scope.authority();
-				}
-
-				@Override
-				public SyntheticValueSource evaluationScope() {
-					return scope;
-				}
-			};
+			return slotReader(id, execution);
 		}
 
 		void expectByteMatch(LmdbNativeCompiledBoolean filter, long id, boolean expected, boolean overlay) {

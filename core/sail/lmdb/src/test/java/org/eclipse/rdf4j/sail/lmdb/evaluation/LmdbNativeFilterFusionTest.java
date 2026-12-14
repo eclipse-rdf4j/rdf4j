@@ -853,6 +853,7 @@ class LmdbNativeFilterFusionTest {
 	@Test
 	void asciiMatchingPreservesCaseAndLocale(@TempDir File directory) throws Exception {
 		LmdbNativeStringMatcherTest.asciiMatchingPreservesCaseAndLocale(directory);
+		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.ASCII_MATCHER, directory);
 	}
 
 	@Test

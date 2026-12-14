@@ -85,6 +85,10 @@ class LmdbNativeValueAllocationTest {
 
 	@Test
 	void storedFilterAllocationsAreIndependentOfPayloadCountWithinLease() throws Exception {
+		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.STORED_FILTER, directory);
+	}
+
+	static void assertStoredFilterAllocation(File directory) throws Exception {
 		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
 		var bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
 		assumeTrue(bean.isThreadAllocatedMemorySupported());
