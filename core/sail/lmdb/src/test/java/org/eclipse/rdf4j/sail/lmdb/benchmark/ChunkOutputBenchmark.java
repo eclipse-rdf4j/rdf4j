@@ -40,9 +40,10 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
  * tuple to {@code write}.
  * <p>
  * {@code dense}: constant leading columns and small steps in the last one. {@code sparse}: random values with large
- * gaps. {@code update}: chunks shaped like those rewritten by an update workload, alternating an {@code spoc}-like
- * chunk (one subject, eight predicates in runs, object IDs with wide gaps) and a {@code posc}-like chunk (one
- * predicate, ascending object IDs with wide gaps, subjects jumping back and forth).
+ * gaps. {@code update}: chunks shaped like the real {@code spoc} and {@code posc} chunks of the update harness
+ * (measured from its value IDs), alternating an {@code spoc}-like chunk (two or three neighbouring subjects, eight
+ * predicates, inline literal object IDs near 2^62 with wide gaps) and a {@code posc}-like chunk (one predicate,
+ * ascending inline literal object IDs with small gaps, subjects jumping back and forth).
  * </p>
  */
 @State(Scope.Benchmark)
@@ -134,29 +135,37 @@ public class ChunkOutputBenchmark {
 		return chunk;
 	}
 
-	/** One subject, eight predicates, object IDs with wide gaps, default context. */
+	/** IDs as the update harness's value store assigns them: resources 128 apart, inline literals near 2^62. */
+	private static final long FIRST_SUBJECT = 514;
+	private static final long FIRST_PREDICATE = 2_560_770;
+	private static final long ID_STEP = 128;
+	private static final long INLINE_LITERAL = 1L << 62;
+
+	/** Two or three neighbouring subjects, eight predicates, inline literal objects with wide gaps. */
 	private long[][] spocLike(SplittableRandom random) {
 		long[][] chunk = new long[chunkSize][ELEMENTS];
-		long subject = 1 + random.nextLong(20_000L);
+		long subject = random.nextLong(20_000L);
 		for (int t = 0; t < chunkSize; t++) {
-			chunk[t][0] = subject;
-			chunk[t][1] = 20_001 + random.nextInt(8);
-			chunk[t][2] = 30_000 + random.nextLong(1L << 32);
+			chunk[t][0] = FIRST_SUBJECT + ID_STEP * (subject + random.nextInt(3));
+			chunk[t][1] = FIRST_PREDICATE + ID_STEP * random.nextInt(8);
+			chunk[t][2] = INLINE_LITERAL + random.nextLong(1L << 27);
 			chunk[t][3] = 0;
 		}
 		Arrays.sort(chunk, Chunks::compareTuples);
 		return chunk;
 	}
 
-	/** One predicate, ascending object IDs with wide gaps, random subjects, default context. */
+	/** One predicate, ascending inline literal objects with small gaps, random subjects, default context. */
 	private long[][] poscLike(SplittableRandom random) {
 		long[][] chunk = new long[chunkSize][ELEMENTS];
-		long predicate = 20_001 + random.nextInt(8);
+		long predicate = FIRST_PREDICATE + ID_STEP * random.nextInt(8);
+		long object = INLINE_LITERAL + random.nextLong(1L << 27);
 		for (int t = 0; t < chunkSize; t++) {
 			chunk[t][0] = predicate;
-			chunk[t][1] = 30_000 + random.nextLong(1L << 32);
-			chunk[t][2] = 1 + random.nextLong(20_000L);
+			chunk[t][1] = object;
+			chunk[t][2] = FIRST_SUBJECT + ID_STEP * random.nextLong(20_000L);
 			chunk[t][3] = 0;
+			object += random.nextInt(600);
 		}
 		Arrays.sort(chunk, Chunks::compareTuples);
 		return chunk;
