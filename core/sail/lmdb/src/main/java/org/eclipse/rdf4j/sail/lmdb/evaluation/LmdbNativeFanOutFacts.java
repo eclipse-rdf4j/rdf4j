@@ -143,7 +143,7 @@ final class LmdbNativeFanOutFacts {
 	/** Distinct keys of a predicate on one side: exact from the adjacency index, else the sampled statistic. */
 	static double keyDomain(NativeLmdbQuerySource source, long predicate, boolean bySubject) {
 		java.util.OptionalLong exact = source.adjacencyKeyDomainCardinality(predicate, bySubject);
-		if (exact.isPresent()) {
+		if (exact.isPresent() && exact.getAsLong() >= 0L) {
 			return exact.getAsLong();
 		}
 		java.util.OptionalDouble sampled = source.distinctFanOutKeys(predicate, bySubject);

@@ -721,6 +721,24 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void groupedKernelMaterializesTheKnownGroupDomainInsteadOfEveryInputRow() {
+		String query = "SELECT ?p (COUNT(DISTINCT ?o) AS ?count) WHERE { ?s ?p ?o } GROUP BY ?p";
+		List<String> reference = genericRows(query);
+		assertEquals(PREDICATE_COUNT, reference.size());
+		for (String strategy : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED)) {
+			assertEquals(reference, rows(query, strategy));
+			JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(PREDICATE_COUNT, expected(quote, OUTPUT_MATERIALIZATION),
+					"the snapshot predicate catalog bounds the number of emitted group keys");
+			assertTrue(quote.path("total").path(OUTPUT_MATERIALIZATION.name()).path("high").asDouble()
+					>= PREDICATE_COUNT, "an output estimate must preserve a conservative ceiling");
+		}
+	}
+
+	@Test
 	void parallelPredicateDistinctDoesNotInventExternalSortWorkForItsPrimitiveSet() {
 		List<String> generic = genericRows(PREDICATES);
 		String serialStrategy = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED;

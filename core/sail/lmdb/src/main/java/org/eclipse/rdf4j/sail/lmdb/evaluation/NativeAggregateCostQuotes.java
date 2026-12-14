@@ -396,10 +396,12 @@ final class NativeAggregateCostQuotes {
 		}
 		total.add(DECODED_ROW, 0D, multiply(rows, valueReads),
 				LmdbNativeCostVector.upperMultiply(description.highRows, valueReads));
-		// Output adapters are real work even when the number of groups is not known. The all-distinct input is
-		// a conservative estimate/ceiling, not an exact group count or a measured output counter.
+		// Output adapters operate once per group. Reuse the merge estimate's available key domains instead of
+		// charging an adapter for every input row. Sampled domains change expectation only; the all-distinct
+		// physical input remains the conservative ceiling, not an exact measured group count.
 		double outputHigh = owner.groupSlots.length == 0 ? 1D : description.highRows;
-		double outputExpected = owner.groupSlots.length == 0 ? 1D : Math.min(rows, outputHigh);
+		double outputExpected = LmdbNativeStaticPrior.ParallelShape.groupRows(owner.arg, row, row.boundMask(),
+				owner.groupSlots, Math.min(rows, outputHigh));
 		double outputLow = owner.groupSlots.length == 0 && owner.havingCondition == null ? 1D : 0D;
 		total.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, outputHigh);
 		LmdbNativeCostVector operations = total.build();
