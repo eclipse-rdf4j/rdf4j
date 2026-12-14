@@ -637,7 +637,8 @@ final class LmdbNativeCostVectors {
 			return plan(alias.select(row, boundMask), row, boundMask, rowFeature);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
-			return plan(memo.original, row, boundMask, rowFeature);
+			return LmdbNativeAliasMemoCosts.body(memo, row, boundMask)
+					.plus(perInputRow(rowFeature, 1D, memo, row, boundMask));
 		}
 		LmdbNativeWork work = plan.estimateWork(row, boundMask);
 		if (!work.known() && plan instanceof PathPlan path) {

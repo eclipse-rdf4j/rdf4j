@@ -526,7 +526,8 @@ final class LmdbNativePlanExecutionProfile {
 			return price(scalarExecution.aliasPlan(alias, row, mask), mask, assuredMask);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
-			return price(memo.original, mask, assuredMask);
+			return quotedChild(LmdbNativeAliasMemoCosts.body(memo, row, mask, assuredMask))
+					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, memo, row, mask));
 		}
 		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive
 				&& exclusive.lexical().physicalInput() != null) {
