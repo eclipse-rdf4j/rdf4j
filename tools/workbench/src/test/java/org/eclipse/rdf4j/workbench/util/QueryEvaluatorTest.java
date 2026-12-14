@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.ExplanationImpl;
 import org.eclipse.rdf4j.query.explanation.ExplanationOptions;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.explanation.StrategyDecision;
@@ -188,6 +189,32 @@ class QueryEvaluatorTest {
 		QueryEvaluator.INSTANCE.explain(connection, text, prepared);
 		assertThat(ExplanationOptions.current()).isEqualTo(ExplanationOptions.rows());
 		verify(query, never()).evaluate();
+	}
+
+	@Test
+	void telemetryAcceptsLegacyRemotePlansWithoutRetryingOrClaimingConsumption() throws Exception {
+		String text = "SELECT * WHERE {?s ?p ?o}";
+		RepositoryConnection connection = mock(RepositoryConnection.class);
+		TupleQuery query = mock(TupleQuery.class);
+		when(connection.prepareQuery(QueryLanguage.SPARQL, text)).thenReturn(query);
+		Explanation legacy = new ExplanationImpl(new GenericPlanNode("Projection"), false, null);
+		when(query.explain(Explanation.Level.Telemetry)).thenAnswer(invocation -> {
+			ExplanationOptions options = ExplanationOptions.current();
+			assertThat(options).isEqualTo(ExplanationOptions.values());
+			return options.requireConsumption(legacy);
+		});
+		WorkbenchRequest request = mock(WorkbenchRequest.class);
+		when(request.getParameter("queryLn")).thenReturn("SPARQL");
+		when(request.getParameter("explain")).thenReturn("Telemetry");
+		when(request.getParameter("explain-format")).thenReturn("json");
+
+		var result = QueryEvaluator.INSTANCE.explain(connection, text, request);
+
+		assertThat(result.getContent()).isEqualTo(legacy.toJson())
+				.doesNotContain("executionProfile", "consumptionMode");
+		verify(query).explain(Explanation.Level.Telemetry);
+		verify(query, never()).evaluate();
+		assertThat(ExplanationOptions.current()).isEqualTo(ExplanationOptions.rows());
 	}
 
 	@Test

@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -57,6 +58,55 @@ public record QueryExecutionProfile(int schemaVersion, String status, String det
 			List<Worker> workers, List<Diagnostic> diagnostics, long droppedEvents) {
 		this(schemaVersion, status, detail, elapsedNanos, properties, phases, stages, attempts, workers, diagnostics,
 				droppedEvents, null, null);
+	}
+
+	/**
+	 * Captures the contributor for the Telemetry explanation on the current thread. Workers can use the captured
+	 * contributor during that execution, including on threads with no active explanation of their own.
+	 *
+	 * @return an empty optional when the current thread has no active Telemetry explanation
+	 */
+	@Experimental
+	public static Optional<Contributor> currentContributor() {
+		Collector collector = QueryExplanationContext.telemetry();
+		return collector == null ? Optional.empty() : Optional.of(collector.contributor());
+	}
+
+	/**
+	 * Accepts query-local evidence from a custom store or evaluation strategy. Use component-specific stage IDs and
+	 * publish before the explanation returns. The owning report applies the same limits as for built-in evidence.
+	 */
+	@Experimental
+	public interface Contributor {
+		void stage(Stage stage);
+
+		void attempt(Attempt attempt);
+
+		void worker(Worker worker);
+
+		void diagnostic(Diagnostic diagnostic);
+	}
+
+	private record CollectorContributor(Collector collector) implements Contributor {
+		@Override
+		public void stage(Stage stage) {
+			collector.stage(stage);
+		}
+
+		@Override
+		public void attempt(Attempt attempt) {
+			collector.attempt(attempt);
+		}
+
+		@Override
+		public void worker(Worker worker) {
+			collector.worker(worker);
+		}
+
+		@Override
+		public void diagnostic(Diagnostic diagnostic) {
+			collector.diagnostic(diagnostic);
+		}
 	}
 
 	/** Counts remain longs, preserving exact values beyond the integer precision of a JSON double. */
@@ -205,11 +255,19 @@ public record QueryExecutionProfile(int schemaVersion, String status, String det
 		private final Map<String, Worker> workers = new LinkedHashMap<>();
 		private final Map<String, Supplier<Contribution>> sources = new LinkedHashMap<>();
 		private final List<Diagnostic> diagnostics = new ArrayList<>();
+		private Contributor contributor;
 		private String status = "RUNNING";
 		private String detail;
 		private long finishedElapsedNanos = -1;
 		private long droppedEvents;
 		private GenericPlanNode inputPlan;
+
+		private synchronized Contributor contributor() {
+			if (contributor == null) {
+				contributor = new CollectorContributor(this);
+			}
+			return contributor;
+		}
 
 		public synchronized void inputPlan(GenericPlanNode inputPlan) {
 			this.inputPlan = inputPlan;

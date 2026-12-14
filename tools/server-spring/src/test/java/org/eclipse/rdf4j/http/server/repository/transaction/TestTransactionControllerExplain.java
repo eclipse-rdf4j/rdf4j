@@ -29,7 +29,10 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.ExplanationImpl;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -40,6 +43,8 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpMethod;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -178,6 +183,38 @@ class TestTransactionControllerExplain {
 			assertThat(profile.path("stages").findValue("rowsConsumed").path("count").asLong()).isEqualTo(1);
 			assertThat(profile.path("properties").path("resultMimeType").asText())
 					.isEqualTo("application/sparql-results+json");
+		} finally {
+			closeQuietly(txn);
+			deregisterQuietly(txn);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "values", "serialized" })
+	void shouldIdentifyUnreportedTelemetryConsumption(String mode) throws Exception {
+		Repository customRepository = mock(Repository.class);
+		RepositoryConnection connection = mock(RepositoryConnection.class);
+		TupleQuery query = mock(TupleQuery.class);
+		when(customRepository.getConnection()).thenReturn(connection);
+		when(connection.getParserConfig()).thenReturn(new ParserConfig());
+		when(connection.prepareQuery(QueryLanguage.SPARQL, SELECT_ALL_QUERY, null)).thenReturn(query);
+		when(query.explain(Explanation.Level.Telemetry))
+				.thenReturn(new ExplanationImpl(new GenericPlanNode("legacy"), false, null));
+
+		Transaction txn = new Transaction(customRepository);
+		ActiveTransactionRegistry.INSTANCE.register(txn);
+		try {
+			configureExplainRequest(txn.getID());
+			request.setParameter(Protocol.EXPLAIN_PARAM_NAME, "Telemetry");
+			request.setParameter(Protocol.EXPLAIN_CONSUMPTION_PARAM_NAME, mode);
+			if ("serialized".equals(mode)) {
+				request.setParameter(Protocol.EXPLAIN_RESULT_MIME_PARAM_NAME, "application/sparql-results+json");
+			}
+			assertThatThrownBy(() -> new TransactionController().handleRequestInternal(request, response))
+					.isInstanceOfSatisfying(ClientHTTPException.class, error -> {
+						assertThat(error.getStatusCode()).isEqualTo(400);
+						assertThat(error.getMessage()).contains("consumption", mode);
+					});
 		} finally {
 			closeQuietly(txn);
 			deregisterQuietly(txn);

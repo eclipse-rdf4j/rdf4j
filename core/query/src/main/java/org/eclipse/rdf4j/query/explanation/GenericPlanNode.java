@@ -30,6 +30,7 @@ import org.apache.commons.text.StringEscapeUtils;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 
 /**
  * This is an experimental feature. The interface may be changed, moved or potentially removed in a future release.
@@ -150,7 +151,10 @@ public class GenericPlanNode {
 	private Map<String, Long> longMetricsPlanned = new LinkedHashMap<>();
 	private Map<String, Double> doubleMetricsPlanned = new LinkedHashMap<>();
 	private Map<String, String> stringMetricsPlanned = new LinkedHashMap<>();
+	// Bind the fields directly so downstream subclasses' getters and setters take precedence in both directions.
+	@JsonProperty
 	private String operator;
+	@JsonProperty
 	private Map<String, Object> arguments;
 	private Map<String, Object> actualAttributes;
 	private PhysicalPlan plannedPhysicalPlan;
@@ -176,19 +180,24 @@ public class GenericPlanNode {
 		this.executionProfile = executionProfile;
 	}
 
-	public String getOperator() {
+	/** Name of the logical operator, independent of its human-readable signature. */
+	@JsonIgnore
+	public String getOperatorName() {
 		return operator;
 	}
 
-	public void setOperator(String operator) {
+	public void setOperatorName(String operator) {
 		this.operator = operator;
 	}
 
-	public Map<String, Object> getArguments() {
-		return arguments;
+	/** Structured arguments of the logical operator, if provided by the plan producer. */
+	@JsonIgnore
+	public Map<String, Object> getOperatorArguments() {
+		// Jackson can populate the field directly with a mutable map.
+		return arguments == null || arguments.isEmpty() ? null : Collections.unmodifiableMap(arguments);
 	}
 
-	public void setArguments(Map<String, Object> arguments) {
+	public void setOperatorArguments(Map<String, Object> arguments) {
 		this.arguments = PhysicalPlan.copyFields(arguments);
 	}
 

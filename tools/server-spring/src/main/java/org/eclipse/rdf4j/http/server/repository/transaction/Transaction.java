@@ -317,7 +317,7 @@ class Transaction implements AutoCloseable {
 
 	private Explanation explainWithOptions(Query query, Explanation.Level level, ExplanationOptions options) {
 		try (ExplanationOptions.Activation ignored = options.activate()) {
-			return query.explain(level);
+			return options.requireConsumption(query.explain(level));
 		}
 	}
 

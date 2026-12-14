@@ -109,6 +109,8 @@ public interface Query extends Operation {
 	/**
 	 * Explains the query using explicitly selected result consumption. In Telemetry, values can be resolved or tuple
 	 * results can be serialized through an installed result writer; the report identifies that additional work.
+	 *
+	 * @throws UnsupportedOperationException if the query implementation cannot report the requested consumption
 	 */
 	@Experimental
 	default Explanation explain(Explanation.Level level, ExplanationOptions options) {
@@ -117,7 +119,7 @@ public interface Query extends Operation {
 			throw new IllegalArgumentException("Serialized Telemetry consumption requires a tuple query.");
 		}
 		try (ExplanationOptions.Activation ignored = options.activate()) {
-			return explain(level);
+			return options.requireConsumption(explain(level));
 		}
 	}
 

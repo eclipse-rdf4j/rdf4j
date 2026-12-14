@@ -646,10 +646,10 @@ public final class QueryEvaluator {
 
 	private ExplainQueryResult explain(final Query query, final ExplainRequest req) throws BadRequestException {
 		Explanation.Level level = req.getExplainLevel();
-		ExplanationOptions options = level == Explanation.Level.Telemetry ? ExplanationOptions.values()
-				: ExplanationOptions.rows();
 		Explanation explanation;
-		try (ExplanationOptions.Activation ignored = options.activate()) {
+		try (ExplanationOptions.Activation ignored = level == Explanation.Level.Telemetry
+				? ExplanationOptions.preferValues()
+				: ExplanationOptions.rows().activate()) {
 			explanation = query.explain(level);
 		} catch (UnsupportedOperationException e) {
 			throw new BadRequestException("Explain is not supported for this query or repository.", e);

@@ -12,9 +12,11 @@
 package org.eclipse.rdf4j.query.explanation;
 
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * Explicit result consumption for a telemetry explanation. The default advances result rows without resolving lazy
@@ -84,6 +86,34 @@ public record ExplanationOptions(Consumption consumption, String resultMimeType)
 		}
 	}
 
+	/**
+	 * Checks the report from an existing explain implementation. Row-only requests and the Workbench's implicit
+	 * preference for values also accept legacy plans without an execution profile.
+	 */
+	@InternalUseOnly
+	public Explanation requireConsumption(Explanation explanation) {
+		if (consumption == Consumption.ROWS) {
+			return explanation;
+		}
+		GenericPlanNode plan = explanation == null ? null : explanation.toGenericPlanNode();
+		QueryExecutionProfile profile = plan == null ? null : plan.getExecutionProfile();
+		if (plan != null && profile == null) {
+			State state = CURRENT.get();
+			if (state != null && state.options == this && state.allowLegacyPlan) {
+				return explanation;
+			}
+		}
+		Map<String, String> properties = profile == null ? Map.of() : profile.properties();
+		String mode = consumption.wireValue();
+		if (mode.equals(properties.get("consumptionMode"))
+				&& (resultMimeType == null || resultMimeType.equalsIgnoreCase(properties.get("resultMimeType")))) {
+			return explanation;
+		}
+		String request = resultMimeType == null ? mode : mode + " (" + resultMimeType + ")";
+		throw new UnsupportedOperationException(
+				"Query explanation did not report the requested Telemetry consumption " + request);
+	}
+
 	public static ExplanationOptions current() {
 		State state = CURRENT.get();
 		return state == null ? ROWS : state.options;
@@ -93,8 +123,21 @@ public record ExplanationOptions(Consumption consumption, String resultMimeType)
 	 * Activate only around the synchronous explain call; capture the options before scheduling work on another thread.
 	 */
 	public Activation activate() {
+		return activate(false);
+	}
+
+	/**
+	 * Let Workbench request resolved values while accepting a legacy server's plan without an execution profile.
+	 * Explicit requests via {@link #activate()} still require the requested consumption to be reported.
+	 */
+	@InternalUseOnly
+	public static Activation preferValues() {
+		return VALUES.activate(true);
+	}
+
+	private Activation activate(boolean allowLegacyPlan) {
 		State previous = CURRENT.get();
-		State state = new State(this, previous);
+		State state = new State(this, allowLegacyPlan);
 		CURRENT.set(state);
 		return () -> {
 			if (CURRENT.get() == state) {
@@ -112,6 +155,6 @@ public record ExplanationOptions(Consumption consumption, String resultMimeType)
 		void close();
 	}
 
-	private record State(ExplanationOptions options, State previous) {
+	private record State(ExplanationOptions options, boolean allowLegacyPlan) {
 	}
 }

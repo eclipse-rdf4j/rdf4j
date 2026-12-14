@@ -33,6 +33,7 @@ import static org.mockito.Mockito.when;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -86,6 +87,7 @@ import org.eclipse.rdf4j.query.explanation.ExplanationExecutionException;
 import org.eclipse.rdf4j.query.explanation.ExplanationOptions;
 import org.eclipse.rdf4j.query.explanation.ExplanationResultConsumerFactory;
 import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile;
+import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile.Stage;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
@@ -1452,6 +1454,35 @@ public class SnapshotSailStoreTest {
 			assertThat(json).contains("\"executionProfile\"", "COMPLETE", "sourceAcquisition", "optimization",
 					"compilation", "execution", "cleanup", "rows");
 			verify(row, never()).iterator();
+		} finally {
+			sail.shutDown();
+		}
+	}
+
+	@Test
+	public void testEvaluationStrategyCanContributeToTelemetryExplanation() {
+		EvaluationStrategy strategy = mock(EvaluationStrategy.class);
+		var stage = new Stage("example-store/scan", null, null, "Scan", "example-store", null, "COMPLETE",
+				Map.of(), Map.of());
+		AtomicInteger contributions = new AtomicInteger();
+		when(strategy.precompile(any())).thenReturn(bindings -> {
+			QueryExecutionProfile.currentContributor().ifPresent(contributor -> {
+				contributor.stage(stage);
+				contributions.incrementAndGet();
+			});
+			return new EmptyIteration<>();
+		});
+		Sail sail = createExplainTestSail(strategy);
+		try (SailConnection connection = sail.getConnection()) {
+			TupleExpr pattern = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));
+			connection.explain(Explanation.Level.Executed, pattern.clone(), null, EmptyBindingSet.getInstance(), false,
+					10);
+			assertThat(contributions).hasValue(0);
+			var result = connection.explain(Explanation.Level.Telemetry, pattern, null, EmptyBindingSet.getInstance(),
+					false, 10);
+			assertThat(result.toGenericPlanNode().getExecutionProfile().stages()).contains(stage);
+			assertThat(contributions).hasValue(1);
+			assertThat(QueryExecutionProfile.currentContributor()).isEmpty();
 		} finally {
 			sail.shutDown();
 		}

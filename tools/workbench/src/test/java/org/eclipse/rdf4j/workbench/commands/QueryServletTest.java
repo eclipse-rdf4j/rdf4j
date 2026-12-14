@@ -1246,6 +1246,21 @@ public class QueryServletTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void explainJsonDefaultsToLegacyStringContent(boolean tracked) throws Exception {
+		Explanation explanation = mock(Explanation.class);
+		String plan = "{\n  \"type\": \"Join\", \"calls\": 9223372036854775807\n}";
+		when(explanation.toJson()).thenReturn(plan);
+		MockHttpServletResponse response = explainResponse(explanation, "json", tracked, null);
+		JsonNode envelope = new ObjectMapper().readTree(response.getContentAsString());
+
+		assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_OK);
+		assertThat(envelope.path("format").asText()).isEqualTo("json");
+		assertThat(envelope.path("content").isTextual()).isTrue();
+		assertThat(envelope.path("content").textValue()).isEqualTo(plan);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void explainJsonReturnsThePlanObjectWithExactCountersAndMetadata(boolean tracked) throws Exception {
 		GenericPlanNode plan = new GenericPlanNode("Join");
 		plan.setStrategyDecisions(List.of(new StrategyDecision("join", 1, "normal", "nestedLoop", null,
@@ -1258,7 +1273,7 @@ public class QueryServletTest {
 			leaf = child;
 		}
 		leaf.setLongMetricActual("calls", Long.MAX_VALUE);
-		MockHttpServletResponse response = explainResponse(new ExplanationImpl(plan, true, null), "json", tracked);
+		MockHttpServletResponse response = explainResponse(new ExplanationImpl(plan, true, null), "json", tracked, "1");
 		ObjectMapper reader = JsonMapper.builder(JsonFactory.builder()
 				.streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(600).build())
 				.build()).build();
@@ -1285,7 +1300,7 @@ public class QueryServletTest {
 		Explanation explanation = mock(Explanation.class);
 		String graph = "digraph plan {\n  join -> scan [label=\"input\"];\n}";
 		when(explanation.toDot()).thenReturn(graph);
-		MockHttpServletResponse response = explainResponse(explanation, "dot", true);
+		MockHttpServletResponse response = explainResponse(explanation, "dot", true, "1");
 		JsonNode envelope = new ObjectMapper().readTree(response.getContentAsString());
 
 		assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_OK);
@@ -1298,7 +1313,7 @@ public class QueryServletTest {
 	void explainJsonRejectsInvalidPlanContent(String json) throws Exception {
 		Explanation explanation = mock(Explanation.class);
 		when(explanation.toJson()).thenReturn(json);
-		MockHttpServletResponse response = explainResponse(explanation, "json", true);
+		MockHttpServletResponse response = explainResponse(explanation, "json", true, "1");
 		JsonNode envelope = new ObjectMapper().readTree(response.getContentAsString());
 
 		assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
@@ -1306,8 +1321,8 @@ public class QueryServletTest {
 		assertThat(envelope.has("content")).isFalse();
 	}
 
-	private MockHttpServletResponse explainResponse(Explanation explanation, String format, boolean tracked)
-			throws Exception {
+	private MockHttpServletResponse explainResponse(Explanation explanation, String format, boolean tracked,
+			String schema) throws Exception {
 		Repository repository = mock(Repository.class);
 		RepositoryConnection connection = mock(RepositoryConnection.class);
 		TupleQuery tupleQuery = mock(TupleQuery.class);
@@ -1323,6 +1338,9 @@ public class QueryServletTest {
 		request.addParameter("queryLn", "SPARQL");
 		request.addParameter("explain", "Optimized");
 		request.addParameter("explain-format", format);
+		if (schema != null) {
+			request.addParameter("explain-schema", schema);
+		}
 		if (tracked) {
 			request.addParameter("explain-request-id", "response-shape-check");
 		}

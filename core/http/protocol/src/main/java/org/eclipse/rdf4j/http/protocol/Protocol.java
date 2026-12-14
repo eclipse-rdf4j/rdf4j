@@ -238,6 +238,14 @@ public abstract class Protocol {
 
 	public static final String EXPLAIN_PARAM_NAME = "explain";
 
+	/** Request the structured JSON explanation schema. */
+	@Experimental
+	public static final String EXPLAIN_SCHEMA_PARAM_NAME = "explain-schema";
+
+	/** Value for {@link #EXPLAIN_SCHEMA_PARAM_NAME} selecting the structured plan and Telemetry profile. */
+	@Experimental
+	public static final String STRUCTURED_EXPLAIN_SCHEMA = "1";
+
 	/** Explicit Telemetry workload: rows (default), values, or serialized. */
 	public static final String EXPLAIN_CONSUMPTION_PARAM_NAME = "explain-consumption";
 

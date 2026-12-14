@@ -12,12 +12,17 @@
 package org.eclipse.rdf4j.query.explanation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.query.GraphQuery;
+import org.eclipse.rdf4j.query.TupleQuery;
 import org.junit.jupiter.api.Test;
 
 class ExplanationOptionsTest {
@@ -58,5 +63,106 @@ class ExplanationOptionsTest {
 				() -> graph.explain(Explanation.Level.Telemetry,
 						ExplanationOptions.serialized("application/sparql-results+json")));
 		assertEquals(ExplanationOptions.rows(), ExplanationOptions.current());
+	}
+
+	@Test
+	void rejectsValuesWhenLegacyExplainOmitsTheProfile() {
+		TupleQuery query = tupleQuery(level -> {
+			assertEquals(Explanation.Level.Telemetry, level);
+			assertEquals(ExplanationOptions.values(), ExplanationOptions.current());
+			return new ExplanationImpl(new GenericPlanNode("legacy"), false, null);
+		});
+		ExplanationOptions outerOptions = ExplanationOptions.serialized("text/csv");
+		try (var outer = outerOptions.activate()) {
+			assertThrows(UnsupportedOperationException.class,
+					() -> query.explain(Explanation.Level.Telemetry, ExplanationOptions.values()));
+			assertEquals(outerOptions, ExplanationOptions.current());
+		}
+		assertEquals(ExplanationOptions.rows(), ExplanationOptions.current());
+	}
+
+	@Test
+	void explicitRequestsRemainStrictInsideAndAroundTheValuesPreference() {
+		Explanation legacy = new ExplanationImpl(new GenericPlanNode("legacy"), false, null);
+		TupleQuery query = tupleQuery(level -> legacy);
+		ExplanationOptions values = ExplanationOptions.values();
+		try (var outer = values.activate()) {
+			try (var preference = ExplanationOptions.preferValues()) {
+				assertSame(legacy, ExplanationOptions.current().requireConsumption(legacy));
+				assertThrows(UnsupportedOperationException.class,
+						() -> query.explain(Explanation.Level.Telemetry, values));
+				assertThrows(UnsupportedOperationException.class,
+						() -> query.explain(Explanation.Level.Telemetry, ExplanationOptions.serialized("text/csv")));
+				assertSame(legacy, ExplanationOptions.current().requireConsumption(legacy));
+			}
+			assertThrows(UnsupportedOperationException.class,
+					() -> ExplanationOptions.current().requireConsumption(legacy));
+		}
+		assertEquals(ExplanationOptions.rows(), ExplanationOptions.current());
+	}
+
+	@Test
+	void valuesPreferenceAcceptsOnlyLegacyPlansOrMatchingProfiles() {
+		try (var preference = ExplanationOptions.preferValues()) {
+			ExplanationOptions options = ExplanationOptions.current();
+			Explanation values = explanation(Map.of("consumptionMode", "values"));
+			assertSame(values, options.requireConsumption(values));
+			assertThrows(UnsupportedOperationException.class, () -> options.requireConsumption(null));
+			assertThrows(UnsupportedOperationException.class, () -> options.requireConsumption(explanation(Map.of())));
+			assertThrows(UnsupportedOperationException.class,
+					() -> options.requireConsumption(explanation(Map.of("consumptionMode", "rows"))));
+		}
+	}
+
+	@Test
+	void rejectsWrongOrMissingSerializedConsumptionEvidence() {
+		for (var properties : List.of(
+				Map.of("resultMimeType", "text/csv"),
+				Map.of("consumptionMode", "rows", "resultMimeType", "text/csv"),
+				Map.of("consumptionMode", "serialized"),
+				Map.of("consumptionMode", "serialized", "resultMimeType", "application/sparql-results+json"))) {
+			TupleQuery query = tupleQuery(level -> explanation(properties));
+			assertThrows(UnsupportedOperationException.class,
+					() -> query.explain(Explanation.Level.Telemetry, ExplanationOptions.serialized("text/csv")),
+					properties.toString());
+		}
+	}
+
+	@Test
+	void returnsAnExplanationWhenItReportsTheRequestedConsumption() {
+		Explanation values = explanation(Map.of("consumptionMode", "values"));
+		assertSame(values,
+				tupleQuery(level -> values).explain(Explanation.Level.Telemetry, ExplanationOptions.values()));
+
+		Explanation serialized = explanation(Map.of("consumptionMode", "serialized", "resultMimeType", "Text/CSV"));
+		assertSame(serialized, tupleQuery(level -> serialized)
+				.explain(Explanation.Level.Telemetry, ExplanationOptions.serialized("text/csv")));
+	}
+
+	@Test
+	void rowsAcceptTheLegacyExplanationWithoutAProfile() {
+		Explanation legacy = new ExplanationImpl(new GenericPlanNode("legacy"), false, null);
+		TupleQuery query = tupleQuery(level -> legacy);
+		assertSame(legacy, query.explain(Explanation.Level.Telemetry, ExplanationOptions.rows()));
+		assertSame(legacy, query.explain(Explanation.Level.Optimized));
+	}
+
+	private static Explanation explanation(Map<String, String> properties) {
+		var collector = new QueryExecutionProfile.Collector();
+		properties.forEach(collector::property);
+		var node = new GenericPlanNode("query");
+		node.setExecutionProfile(collector.snapshot());
+		return new ExplanationImpl(node, false, null);
+	}
+
+	private static TupleQuery tupleQuery(Function<Explanation.Level, Explanation> explain) {
+		return (TupleQuery) Proxy.newProxyInstance(TupleQuery.class.getClassLoader(),
+				new Class<?>[] { TupleQuery.class },
+				(proxy, method, arguments) -> {
+					if (method.getName().equals("explain") && method.getParameterCount() == 1) {
+						return explain.apply((Explanation.Level) arguments[0]);
+					}
+					return InvocationHandler.invokeDefault(proxy, method, arguments);
+				});
 	}
 }

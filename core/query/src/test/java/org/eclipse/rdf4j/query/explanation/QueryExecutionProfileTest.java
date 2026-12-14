@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.explanation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -22,19 +23,58 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile.Attempt;
 import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile.Collector;
 import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile.Contribution;
+import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile.Diagnostic;
 import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile.Metric;
 import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile.Stage;
+import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile.Worker;
 import org.junit.jupiter.api.Test;
 
 import tools.jackson.databind.json.JsonMapper;
 
 class QueryExecutionProfileTest {
+	@Test
+	void publicContributorPublishesToItsQueryAcrossWorkerAndNestedScopes() throws Exception {
+		assertTrue(QueryExecutionProfile.currentContributor().isEmpty());
+		Stage outerStage = stage(Map.of());
+		Attempt attempt = new Attempt(outerStage.id(), "remote", "ACCEPTED", null, null, null, Map.of());
+		Worker worker = new Worker(outerStage.id(), 0, 2L, 1L, null, 1L, true, Map.of());
+		Diagnostic diagnostic = new Diagnostic("provider-warning", outerStage.id(), "info", "Example", List.of());
+		try (var executor = Executors.newSingleThreadExecutor();
+				var outerScope = QueryExplanationContext.enter(Explanation.Level.Telemetry)) {
+			var outer = QueryExecutionProfile.currentContributor().orElseThrow();
+			outer.stage(outerStage);
+			try (var ordinaryScope = QueryExplanationContext.enter(Explanation.Level.Executed)) {
+				assertTrue(QueryExecutionProfile.currentContributor().isEmpty());
+			}
+			try (var nestedScope = QueryExplanationContext.enter(Explanation.Level.Telemetry)) {
+				assertNotSame(outer, QueryExecutionProfile.currentContributor().orElseThrow());
+				executor.submit(() -> {
+					assertTrue(QueryExecutionProfile.currentContributor().isEmpty());
+					outer.attempt(attempt);
+					outer.worker(worker);
+					outer.diagnostic(diagnostic);
+				}).get(5, TimeUnit.SECONDS);
+				assertTrue(QueryExplanationContext.telemetry().snapshot().stages().isEmpty());
+				assertTrue(QueryExplanationContext.telemetry().snapshot().workers().isEmpty());
+			}
+			assertSame(outer, QueryExecutionProfile.currentContributor().orElseThrow());
+			var report = QueryExplanationContext.telemetry().snapshot();
+			assertEquals(List.of(outerStage), report.stages());
+			assertEquals(List.of(attempt), report.attempts());
+			assertEquals(List.of(worker), report.workers());
+			assertTrue(report.diagnostics().contains(diagnostic));
+		}
+		assertTrue(QueryExecutionProfile.currentContributor().isEmpty());
+	}
+
 	@Test
 	void sourceIsLazyQueryLocalAndSnapshotsAreDeeplyImmutable() {
 		Collector collector = new Collector();

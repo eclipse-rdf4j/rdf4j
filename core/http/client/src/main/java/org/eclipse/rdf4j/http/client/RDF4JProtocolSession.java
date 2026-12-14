@@ -1054,6 +1054,8 @@ public class RDF4JProtocolSession extends SPARQLProtocolSession {
 		options.validate(level);
 		HttpRequest queryMethod = getQueryMethod(ql, query, baseURI, dataset, includeInferred, maxQueryTime, bindings);
 		HttpRequest explainMethod = withQueryParam(queryMethod, Protocol.EXPLAIN_PARAM_NAME, level.name());
+		explainMethod = withQueryParam(explainMethod, Protocol.EXPLAIN_SCHEMA_PARAM_NAME,
+				Protocol.STRUCTURED_EXPLAIN_SCHEMA);
 		if (options.consumption() != ExplanationOptions.Consumption.ROWS) {
 			explainMethod = withQueryParam(explainMethod, Protocol.EXPLAIN_CONSUMPTION_PARAM_NAME,
 					options.consumption().wireValue());
@@ -1072,7 +1074,7 @@ public class RDF4JProtocolSession extends SPARQLProtocolSession {
 		if (explainRequestId != null) {
 			explainMethod = withQueryParam(explainMethod, Protocol.EXPLAIN_REQUEST_ID_PARAM_NAME, explainRequestId);
 		}
-		return getQueryExplanation(explainMethod, level);
+		return options.requireConsumption(getQueryExplanation(explainMethod, level));
 	}
 
 	public void cancelQueryExplanation(String explainRequestId)

@@ -3569,6 +3569,7 @@ namespace workbench {
             if (!seenFormat) {
                 serializedForm.push({ name: 'explain-format', value: transportFormat });
             }
+            serializedForm.push({ name: 'explain-schema', value: '1' });
             if (!seenForcedLmdbExecutionStrategy) {
                 serializedForm.push({ name: 'lmdb-forced-strategy', value: forcedLmdbExecutionStrategy });
             }

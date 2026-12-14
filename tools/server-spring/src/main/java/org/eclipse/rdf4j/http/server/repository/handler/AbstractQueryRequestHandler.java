@@ -209,9 +209,22 @@ public abstract class AbstractQueryRequestHandler implements QueryRequestHandler
 			requestLoggingContext = QueryLoggingContext.activateMdc(loggingContext);
 
 			if (!headersOnly && explainLevel.isPresent() && explainRequestId.isPresent()) {
-				return handleRegisteredExplainRequest(request, response, repository, repositoryId, repositoryCon, query,
-						explainLevel.get(), explainOptions,
-						explainRequestId.get(), breakerHandle);
+				final AsyncExplainCoordinator.Handle handle;
+				try {
+					handle = asyncExplainCoordinator.register(repositoryId, explainRequestId.get(), remoteCancel);
+				} catch (IllegalStateException e) {
+					response.sendError(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
+					closeConnection(repositoryCon);
+					queryCircuitBreaker.complete(breakerHandle);
+					return null;
+				}
+				// The registered handler owns both resources, including when explanation or rendering fails.
+				RepositoryConnection explainConnection = repositoryCon;
+				QueryCircuitBreakerHandle explainBreaker = breakerHandle;
+				repositoryCon = null;
+				breakerHandle = null;
+				return handleRegisteredExplainRequest(request, response, handle, explainConnection, query,
+						explainLevel.get(), explainOptions, explainBreaker);
 			}
 
 			if (registeredQueryRequestId != null && explainLevel.isEmpty()) {
@@ -399,29 +412,23 @@ public abstract class AbstractQueryRequestHandler implements QueryRequestHandler
 	}
 
 	private Explanation explainQuery(Query query, Explanation.Level level, ExplanationOptions options)
-			throws ServerHTTPException {
+			throws HTTPException {
 		try (ExplanationOptions.Activation ignored = options.activate()) {
-			return explainQuery(query, level);
+			return options.requireConsumption(explainQuery(query, level));
+		} catch (UnsupportedOperationException unavailable) {
+			if (options.consumption() == ExplanationOptions.Consumption.ROWS) {
+				throw unavailable;
+			}
+			String message = unavailable.getMessage();
+			throw new ClientHTTPException(message == null ? "Requested Telemetry consumption is unavailable" : message,
+					unavailable);
 		}
 	}
 
 	private ModelAndView handleRegisteredExplainRequest(HttpServletRequest request, HttpServletResponse response,
-			Repository repository, String repositoryId, RepositoryConnection repositoryCon, Query query,
-			Explanation.Level explainLevel, ExplanationOptions explainOptions,
-			String explainRequestId, QueryCircuitBreakerHandle breakerHandle)
+			AsyncExplainCoordinator.Handle handle, RepositoryConnection repositoryCon, Query query,
+			Explanation.Level explainLevel, ExplanationOptions explainOptions, QueryCircuitBreakerHandle breakerHandle)
 			throws IOException, HTTPException {
-		final AsyncExplainCoordinator.Handle handle;
-		try {
-			handle = asyncExplainCoordinator.register(repositoryId, explainRequestId,
-					createRemoteExplainCancelAction(repository,
-							explainRequestId));
-		} catch (IllegalStateException e) {
-			closeConnection(repositoryCon);
-			queryCircuitBreaker.complete(breakerHandle);
-			response.sendError(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
-			return null;
-		}
-
 		try {
 			Explanation explanation = asyncExplainCoordinator.execute(handle, repositoryCon,
 					currentHandle -> {

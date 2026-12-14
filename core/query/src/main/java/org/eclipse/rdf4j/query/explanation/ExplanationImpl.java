@@ -20,9 +20,11 @@ import java.util.List;
 import java.util.Map;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 import com.fasterxml.jackson.annotation.JsonAutoDetect;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonIncludeProperties;
 import com.fasterxml.jackson.annotation.PropertyAccessor;
 
 import tools.jackson.core.StreamWriteConstraints;
@@ -39,6 +41,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class ExplanationImpl implements Explanation {
 
 	private static final int DEFAULT_JSON_NESTING_DEPTH = StreamWriteConstraints.defaults().getMaxNestingDepth();
+	private static final ScopedValue<Boolean> LEGACY_JSON = ScopedValue.newInstance();
 
 	private final GenericPlanNode genericPlanNode;
 	private final Object tupleExpr;
@@ -61,26 +64,49 @@ public class ExplanationImpl implements Explanation {
 		return genericPlanNode;
 	}
 
+	/**
+	 * Render the legacy HTTP plan schema while preserving the implementation's own {@link Explanation#toJson()}
+	 * override. The scope also covers subclasses and wrappers delegating to this serializer.
+	 */
+	@InternalUseOnly
+	public static String toLegacyJson(Explanation explanation) {
+		return ScopedValue.where(LEGACY_JSON, true).call(explanation::toJson);
+	}
+
 	@Override
 	public String toJson() {
-		// TODO: Consider removing pretty printer
+		boolean legacy = LEGACY_JSON.isBound();
 		GenericPlanNode plan = toGenericPlanNode();
-		ObjectMapper objectMapper = objectMapperForPlanDepth(jsonContainerDepth(plan));
+		ObjectMapper objectMapper = objectMapperForPlanDepth(jsonContainerDepth(plan, legacy), legacy);
 		return objectMapper
 				.writerWithDefaultPrettyPrinter()
 				.writeValueAsString(plan);
 	}
 
-	private static ObjectMapper objectMapperForPlanDepth(int maxDepth) {
+	private static ObjectMapper objectMapperForPlanDepth(int maxDepth, boolean legacy) {
 		JsonFactory jsonFactory = JsonFactory.builder()
 				.streamWriteConstraints(StreamWriteConstraints.builder().maxNestingDepth(maxDepth).build())
 				.build();
-		return JsonMapper.builder(jsonFactory)
+		JsonMapper.Builder builder = JsonMapper.builder(jsonFactory)
 				.changeDefaultVisibility(vc -> vc
 						.withVisibility(PropertyAccessor.ALL, JsonAutoDetect.Visibility.PUBLIC_ONLY)
 						.withVisibility(PropertyAccessor.FIELD, JsonAutoDetect.Visibility.NONE))
-				.changeDefaultPropertyInclusion(incl -> incl.withValueInclusion(JsonInclude.Include.NON_NULL))
-				.build();
+				.changeDefaultPropertyInclusion(incl -> incl.withValueInclusion(JsonInclude.Include.NON_NULL));
+		if (legacy) {
+			builder.addMixIn(GenericPlanNode.class, LegacyPlanFields.class);
+		}
+		return builder.build();
+	}
+
+	// The strict RDF4J 5.3.3 HTTP reader recognizes this set at each plan node. Keep metric maps intact.
+	@JsonIncludeProperties({ "type", "timedOut", "costEstimate", "resultSizeEstimate", "resultSizeActual",
+			"totalTimeActual", "selfTimeActual", "hasNextCallCountActual", "hasNextTrueCountActual",
+			"hasNextTimeNanosActual", "nextCallCountActual", "nextTimeNanosActual", "joinRightIteratorsCreatedActual",
+			"joinLeftBindingsConsumedActual", "joinRightBindingsConsumedActual", "sourceRowsScannedActual",
+			"sourceRowsMatchedActual", "sourceRowsFilteredActual", "runtimeTelemetryEnabled",
+			"estimateStabilityMetricsEnabled", "longMetricsActual", "doubleMetricsActual", "stringMetricsActual",
+			"newScope", "algorithm", "plans" })
+	private interface LegacyPlanFields {
 	}
 
 	/**
@@ -89,7 +115,7 @@ public class ExplanationImpl implements Explanation {
 	 * Repeated plan nodes are memoized so a shared subtree is counted once, while a node encountered on the active path
 	 * is rejected as a cycle.
 	 */
-	private static int jsonContainerDepth(GenericPlanNode root) {
+	private static int jsonContainerDepth(GenericPlanNode root, boolean legacy) {
 		if (root == null) {
 			return DEFAULT_JSON_NESTING_DEPTH;
 		}
@@ -103,10 +129,10 @@ public class ExplanationImpl implements Explanation {
 		while (!pending.isEmpty()) {
 			PlanNodeVisit visit = pending.pop();
 			GenericPlanNode node = visit.node();
-			QueryExecutionProfile profile = node.getExecutionProfile();
+			QueryExecutionProfile profile = legacy ? null : node.getExecutionProfile();
 			GenericPlanNode inputPlan = profile == null ? null : profile.inputPlan();
 			if (visit.exit()) {
-				int depth = metadataContainerDepth(node, profile, structuredDepths);
+				int depth = legacy ? 2 : metadataContainerDepth(node, profile, structuredDepths); // Node and metric map
 				if (inputPlan != null) {
 					depth = Math.max(depth, addJsonContainerDepth(subtreeDepths.get(inputPlan), 2));
 				}
@@ -162,7 +188,8 @@ public class ExplanationImpl implements Explanation {
 						addJsonContainerDepth(structuredDepth(stage.attributes(), structuredDepths), 4));
 			}
 		}
-		depth = Math.max(depth, addJsonContainerDepth(structuredDepth(node.getArguments(), structuredDepths), 1));
+		depth = Math.max(depth,
+				addJsonContainerDepth(structuredDepth(node.getOperatorArguments(), structuredDepths), 1));
 		depth = Math.max(depth,
 				addJsonContainerDepth(structuredDepth(node.getActualAttributes(), structuredDepths), 1));
 		depth = Math.max(depth,

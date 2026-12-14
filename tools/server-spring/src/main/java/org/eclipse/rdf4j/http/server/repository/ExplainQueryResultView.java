@@ -20,6 +20,7 @@ import org.apache.http.HttpStatus;
 import org.eclipse.rdf4j.common.webapp.util.HttpServerUtil;
 import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.ExplanationImpl;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -58,8 +59,16 @@ public class ExplainQueryResultView extends QueryResultView {
 		response.setContentType(mimeType);
 
 		try (PrintWriter writer = response.getWriter()) {
-			writer.write(MIME_JSON.equals(mimeType) ? explanation.toJson() : explanation.toString());
+			writer.write(MIME_JSON.equals(mimeType) ? explanationJson(explanation, request) : explanation.toString());
 		}
+	}
+
+	private String explanationJson(Explanation explanation, HttpServletRequest request) {
+		String consumption = request.getParameter(Protocol.EXPLAIN_CONSUMPTION_PARAM_NAME);
+		boolean structured = Protocol.STRUCTURED_EXPLAIN_SCHEMA.equals(
+				request.getParameter(Protocol.EXPLAIN_SCHEMA_PARAM_NAME))
+				|| (consumption != null && !consumption.isBlank());
+		return structured ? explanation.toJson() : ExplanationImpl.toLegacyJson(explanation);
 	}
 
 	private String getRequestedMimeType(HttpServletRequest request, HttpServletResponse response) {

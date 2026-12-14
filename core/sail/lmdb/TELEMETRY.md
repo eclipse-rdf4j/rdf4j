@@ -19,7 +19,7 @@ QueryExecutionProfile profile = serialized.toGenericPlanNode().getExecutionProfi
 System.out.println(serialized.toJson());
 ```
 
-The explanation types are in `org.eclipse.rdf4j.query.explanation`. Values mode reads each binding's lexical value and literal datatype/language. Serialized mode invokes the installed tuple result writer and counts the bytes actually written to a non-retaining sink. The result-IO API supplies the consumer through a service provider; the desired format module must also be installed. Supported streaming formats are JSON, XML, binary, CSV, and TSV. ODS and XLSX are rejected before creating a writer because their resources cannot be closed independently after a failed or cancelled query. JSON and binary result writers can be selected in Workbench. Serialized mode is restricted to tuple queries, and non-default consumption requires the Telemetry level.
+The explanation types are in `org.eclipse.rdf4j.query.explanation`. Values mode reads each binding's lexical value and literal datatype/language. Serialized mode invokes the installed tuple result writer and counts the bytes actually written to a non-retaining sink. Install the result-IO API and the desired format module. Supported streaming formats are JSON, XML, binary, CSV, and TSV. ODS and XLSX are rejected before creating a writer because their resources cannot be closed independently after a failed or cancelled query. Serialized mode is restricted to tuple queries, and non-default consumption requires the Telemetry level.
 
 Serialization here measures writer work. It does not measure socket writes, HTTP compression, network transfer, or client rendering. Result consumption can trigger deferred dictionary reads; these are included in the query's value counters. Engine expressions can also decode values in rows mode.
 
@@ -27,11 +27,31 @@ The HTTP protocol carries the same options through ordinary, registered, proxied
 
 ```text
 explain=Telemetry
+explain-schema=1
 explain-consumption=rows|values|serialized
 explain-result-mime=application/sparql-results+json
 ```
 
-Omit the MIME parameter unless consumption is `serialized`. Omitting both new parameters preserves row-only behavior. Workbench exposes the options beside the Telemetry controls, includes them in the request identity, and marks existing results stale when they change.
+Omit the MIME parameter unless consumption is `serialized`. Omitting the consumption parameter preserves row-only behavior. Request `explain-schema=1` for the structured JSON plan. An explicit consumption parameter also opts into the structured plan. Without either parameter the server sends the built-in plan fields understood by the 5.3.3 HTTP client. The RDF4J Java client automatically requests the structured plan. Older servers can still return a basic plan, so check for a profile before reading it.
+
+Workbench requests values mode for Telemetry. If an older server returns a plan without an execution profile, Workbench displays it without rerunning the query. The consumption mode of that plan is unknown. Explicit values and serialized requests through the Java API still require a matching report.
+
+The Workbench AJAX response wraps the plan in a `content` field. For JSON output that field is a string by default and a JSON object with `explain-schema=1`. The bundled browser requests the object and can also read older string responses.
+
+## Extend an evaluation engine
+
+Existing implementations can keep overriding `Query.explain(Level)`. The default overload activates the options for that call. A custom implementation can read `ExplanationOptions.current()` on the request thread. If it delegates to another thread, capture the options first and use `try (var scope = options.activate())` around the worker's call. An engine that handles a non-default workload must report `consumptionMode` in the profile properties and include `resultMimeType` for serialized output. When this evidence is missing or mismatched, the overload throws `UnsupportedOperationException`. This prevents a comparison from silently measuring a different workload.
+
+During a Telemetry explanation a custom evaluation strategy can contribute measured work to the same report as the built-in stages. For example, publish a scan's final row count once the scan completes.
+
+```java
+QueryExecutionProfile.currentContributor().ifPresent(contributor ->
+        contributor.stage(new QueryExecutionProfile.Stage(
+                "my-store/scan", null, null, "Scan", "my-store", null, "COMPLETE",
+                Map.of("rows", QueryExecutionProfile.Metric.count(rowsScanned, "rows")), Map.of())));
+```
+
+Use a distinct stage ID for each operation. The experimental contributor also accepts attempts, workers and diagnostics. It is absent outside Telemetry. Capture it before dispatching parallel work, complete all contributions before returning the explanation and release the reference when the query ends. A nested explanation has its own contributor.
 
 ## Read the profile before interpreting totals
 
@@ -113,7 +133,9 @@ Effective concurrency derives from elapsed worker intervals divided by their wal
 
 ### 9. Truthful metric names and unavailable values
 
-Unknown fixed counters are not converted to zero. A parent's observed duration is preserved even when child durations overlap or exceed it; exclusive time becomes unavailable when subtraction is not justified. Abstract optimizer costs are not divided by elapsed milliseconds. Child cardinality-error dispersion is not presented as estimate confidence. A derived matched/scanned fraction is called `sourceMatchFractionActual`, while explicit legacy fields can still be read.
+An unknown counter stays unknown. When child durations overlap or exceed a parent's observed time, the report preserves the parent duration and omits exclusive time if subtraction would be misleading.
+
+If a dashboard previously read the derived `indexHitRateActual`, use `sourceMatchFractionActual` for the fraction of scanned rows that matched. An engine can still supply its own index hit rate. The report no longer derives `costErrorRatio` from abstract optimizer costs and milliseconds, or `confidenceScoreActual` from dispersion in child cardinality errors. All three legacy fields remain readable when explicitly supplied.
 
 ### 10. Evidence-driven presentation and comparison
 
@@ -125,7 +147,7 @@ Dataset context uses complete graph names, blank-node graph identities, default-
 
 ## Partial execution and failure
 
-Timeout results retain the available profile and explicitly identify partial execution. Local explanation failures preserve the original exception and attach an `ExplanationExecutionException` as suppressed diagnostic data. Its `getExecutionProfile()` returns the immutable partial profile. Repository layers can wrap the original failure, so inspect its cause chain as well as suppressed exceptions when collecting diagnostic data programmatically.
+Timeout results retain the available profile and explicitly identify partial execution. Local explanation failures preserve the original exception and attach an `ExplanationExecutionException` as suppressed diagnostic data. Its `getExecutionProfile()` returns the partial profile. Repository layers can wrap the original failure, so inspect its cause chain as well as suppressed exceptions. When Java serializes the failure, the diagnostic travels as a standard `RuntimeException` carrying its message. The full profile remains local so clients running older RDF4J versions can deserialize the failure.
 
 Successful query semantics and strategy-learning completion rules remain separate from diagnostic retention. Discarded or incomplete work is useful evidence but must not become a successful cost-model training sample.
 

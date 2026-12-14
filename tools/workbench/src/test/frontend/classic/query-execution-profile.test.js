@@ -215,6 +215,7 @@ test('Telemetry explain, rerun, and compare all use the same request settings', 
     assert.equal(harness.pendingExplainRequests.length, 4);
     for (const { params } of harness.pendingExplainRequests) {
         assert.equal(params.get('explain'), 'Telemetry');
+        assert.equal(params.get('explain-schema'), '1');
         assert.equal(params.has('explain-consumption'), false);
         assert.equal(params.has('explain-result-mime'), false);
     }

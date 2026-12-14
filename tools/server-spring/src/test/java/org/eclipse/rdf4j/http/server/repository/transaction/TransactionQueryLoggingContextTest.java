@@ -30,14 +30,16 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.ExplanationImpl;
 import org.eclipse.rdf4j.query.explanation.ExplanationOptions;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.explanation.QueryExecutionProfile;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.rio.ParserConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.MDC;
 
 class TransactionQueryLoggingContextTest {
@@ -54,12 +56,19 @@ class TransactionQueryLoggingContextTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void telemetryOptionsAndLoggingContextAreRestoredOnReusableWorker(boolean fail) throws Exception {
+	@EnumSource
+	void telemetryOptionsAndLoggingContextAreRestoredOnReusableWorker(TelemetryOutcome outcome) throws Exception {
 		Repository repository = mock(Repository.class);
 		RepositoryConnection connection = mock(RepositoryConnection.class);
 		TupleQuery query = mock(TupleQuery.class);
-		Explanation explanation = mock(Explanation.class);
+		var plan = new GenericPlanNode("Projection");
+		if (outcome == TelemetryOutcome.MATCHES) {
+			var collector = new QueryExecutionProfile.Collector();
+			collector.property("consumptionMode", "serialized");
+			collector.property("resultMimeType", "application/sparql-results+json");
+			plan.setExecutionProfile(collector.snapshot());
+		}
+		Explanation explanation = new ExplanationImpl(plan, false, null);
 		QueryEvaluationException failure = new QueryEvaluationException("expected explain failure");
 		when(repository.getConnection()).thenReturn(connection);
 		when(connection.getParserConfig()).thenReturn(new ParserConfig());
@@ -70,7 +79,7 @@ class TransactionQueryLoggingContextTest {
 			observedLogging.set(QueryLoggingContext.capture());
 			observedOptions.set(ExplanationOptions.current());
 			evaluationThread.set(Thread.currentThread());
-			if (fail) {
+			if (outcome == TelemetryOutcome.EVALUATION_FAILED) {
 				throw failure;
 			}
 			return explanation;
@@ -94,10 +103,14 @@ class TransactionQueryLoggingContextTest {
 					"telemetry-request", QueryLoggingContext.REPOSITORY_ID, "test-repo",
 					QueryLoggingContext.TRACE_ID, "trace-one")); var options = ExplanationOptions.values().activate()) {
 				Map<String, String> callerLoggingBefore = QueryLoggingContext.captureMdc();
-				if (fail) {
+				if (outcome == TelemetryOutcome.EVALUATION_FAILED) {
 					assertThatThrownBy(() -> transaction.explain(null, query, Explanation.Level.Telemetry, requested))
 							.isInstanceOf(ExecutionException.class)
 							.hasCause(failure);
+				} else if (outcome == TelemetryOutcome.MISSING_PROFILE) {
+					assertThatThrownBy(() -> transaction.explain(null, query, Explanation.Level.Telemetry, requested))
+							.isInstanceOf(ExecutionException.class)
+							.hasCauseInstanceOf(UnsupportedOperationException.class);
 				} else {
 					assertThat(transaction.explain(null, query, Explanation.Level.Telemetry, requested))
 							.isSameAs(explanation);
@@ -238,5 +251,11 @@ class TransactionQueryLoggingContextTest {
 		TUPLE,
 		GRAPH,
 		EXPLAIN
+	}
+
+	private enum TelemetryOutcome {
+		MATCHES,
+		EVALUATION_FAILED,
+		MISSING_PROFILE
 	}
 }

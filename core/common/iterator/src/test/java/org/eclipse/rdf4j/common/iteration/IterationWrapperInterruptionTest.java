@@ -43,7 +43,10 @@ class IterationWrapperInterruptionTest {
 		IllegalStateException cleanup = new IllegalStateException("delegate close failed");
 		try (var iteration = iteration(closes, null, cleanup)) {
 			Thread.currentThread().interrupt();
-			assertThat(assertThrows(IllegalStateException.class, iteration::next)).isSameAs(cleanup);
+			NoSuchElementException interrupted = assertThrows(NoSuchElementException.class, iteration::next);
+			assertThat(interrupted).hasMessage("The iteration has been interrupted.")
+					.hasCauseInstanceOf(InterruptedException.class);
+			assertThat(interrupted.getSuppressed()).containsExactly(cleanup);
 			assertThat(Thread.currentThread().isInterrupted()).isTrue();
 		} finally {
 			Thread.interrupted();

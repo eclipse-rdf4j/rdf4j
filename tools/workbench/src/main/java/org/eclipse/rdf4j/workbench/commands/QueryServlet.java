@@ -677,7 +677,7 @@ public class QueryServlet extends TransformationServlet {
 	private void writeExplainResponse(final WorkbenchRequest req, final HttpServletResponse resp) throws IOException {
 		try (RepositoryConnection con = repository.getConnection()) {
 			con.setParserConfig(NON_VERIFYING_PARSER_CONFIG);
-			writeExplainSuccessResponse(resp, EVAL.explain(con, getQueryText(req), req));
+			writeExplainSuccessResponse(req, resp, EVAL.explain(con, getQueryText(req), req));
 		} catch (BadRequestException e) {
 			writeExplainErrorResponse(resp, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
 		} catch (MalformedQueryException e) {
@@ -741,7 +741,7 @@ public class QueryServlet extends TransformationServlet {
 								.activate(currentHandle.getExplainRequestId())::close,
 						() -> EVAL.explain(con, queryText, explainRequest));
 				if (explainQueryResult != null && handle.isActive()) {
-					writeExplainSuccessResponse(resp, explainQueryResult);
+					writeExplainSuccessResponse(req, resp, explainQueryResult);
 				}
 			} catch (Throwable t) {
 				connectionFailure = t;
@@ -870,12 +870,14 @@ public class QueryServlet extends TransformationServlet {
 		};
 	}
 
-	private void writeExplainSuccessResponse(final HttpServletResponse resp,
+	private void writeExplainSuccessResponse(final WorkbenchRequest req, final HttpServletResponse resp,
 			QueryEvaluator.ExplainQueryResult explainQueryResult) throws IOException {
 		ObjectNode jsonObject = mapper.createObjectNode();
 		jsonObject.put("format", explainQueryResult.getFormat());
 		String content = explainQueryResult.getContent();
-		if ("json".equals(explainQueryResult.getFormat())) {
+		if ("json".equals(explainQueryResult.getFormat())
+				&& req.isParameterPresent(Protocol.EXPLAIN_SCHEMA_PARAM_NAME)
+				&& Protocol.STRUCTURED_EXPLAIN_SCHEMA.equals(req.getParameter(Protocol.EXPLAIN_SCHEMA_PARAM_NAME))) {
 			if (!isExplainJsonObject(content)) {
 				writeExplainErrorResponse(resp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
 						"The query explanation could not be returned as a JSON object.");

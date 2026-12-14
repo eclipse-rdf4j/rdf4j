@@ -173,8 +173,8 @@ public class QueryModelTreeToGenericPlanNode extends AbstractQueryModelVisitor<R
 
 	private GenericPlanNode buildPlanNode(QueryModelNode node, String logicalPath) {
 		GenericPlanNode genericPlanNode = new GenericPlanNode(node.getSignature());
-		genericPlanNode.setOperator(node.getClass().getSimpleName());
-		genericPlanNode.setArguments(LogicalPlanArguments.fromNode(node));
+		genericPlanNode.setOperatorName(node.getClass().getSimpleName());
+		genericPlanNode.setOperatorArguments(LogicalPlanArguments.fromNode(node));
 		genericPlanNode.setLogicalPath(logicalPath);
 		if (includesExecutionSummary()) {
 			Object nodeAttributes = node.getQueryModelMetadata(PhysicalPlan.ACTUAL_ATTRIBUTES_METADATA_KEY);
