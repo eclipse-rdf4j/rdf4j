@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
@@ -480,15 +481,17 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	}
 
 	NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask) {
-		return compileBoolean(expr, assuredMask, true);
+		return compileBoolean(expr, assuredMask, expr instanceof And || expr instanceof Or
+				? Collections.newSetFromMap(new IdentityHashMap<>())
+				: null);
 	}
 
-	private NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask, boolean considerSharing) {
+	private NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask, Set<ValueExpr> declined) {
 		// EXISTS-bearing expressions are exempt from the synthetic-var short-circuit (plan 22, Step 0): the guard's
 		// purpose — never raw-id-compare a plan-local synthetic id against store ids — is enforced recursively at every
 		// non-EXISTS leaf compiler. Exempting only an EXISTS at the root poisoned a surrounding AND/OR into one
 		// unintrospectable generic predicate, hiding both its ordinary local conditions and its witness sub-plan.
-		if (!containsExists(expr) && !syntheticVarNames.isEmpty()
+		if (!syntheticVarNames.isEmpty() && !containsExists(expr)
 				&& !Collections.disjoint(VarNameCollector.process(expr), syntheticVarNames)) {
 			// raw-id shortcuts (IN, sameTerm, = against constants) must never compare a plan-local
 			// synthetic id against a real store id; the generic path materializes values instead
@@ -505,20 +508,22 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		if (expr instanceof And || expr instanceof Or) {
 			BinaryValueOperator booleanExpr = (BinaryValueOperator) expr;
-			boolean checkChildren = considerSharing;
 			// A direct ID-only child cannot share text with its sibling. A nested comparison, however, can
 			// sit between two users of the same text and must not prevent compiling their common parent.
-			if (considerSharing && !isIdComparison(booleanExpr.getLeftArg())
+			if (declined != null && !declined.contains(expr) && !isIdComparison(booleanExpr.getLeftArg())
 					&& !isIdComparison(booleanExpr.getRightArg())) {
 				var shared = LmdbNativeExpressionCompiler.compileSharedBoolean(expr, source, this::existingSlot,
-						strictCompare(), assuredMask);
-				if (shared.filter() != null) {
-					return fragmentBacked(expr, shared.filter());
+						strictCompare(), assuredMask, declined);
+				if (shared != null) {
+					return fragmentBacked(expr, shared);
 				}
-				checkChildren = !shared.compiledWithoutSharing();
+				// Only a partial compilation can leave independent children with useful sharing.
+				if (!declined.contains(expr)) {
+					declined = null;
+				}
 			}
-			NativeBooleanFilter left = compileBoolean(booleanExpr.getLeftArg(), assuredMask, checkChildren);
-			NativeBooleanFilter right = compileBoolean(booleanExpr.getRightArg(), assuredMask, checkChildren);
+			NativeBooleanFilter left = compileBoolean(booleanExpr.getLeftArg(), assuredMask, declined);
+			NativeBooleanFilter right = compileBoolean(booleanExpr.getRightArg(), assuredMask, declined);
 			return left == null || right == null ? null
 					: new BooleanCombinationFilter(left, right, expr instanceof And);
 		}

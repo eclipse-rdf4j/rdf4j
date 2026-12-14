@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -49,6 +50,7 @@ import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.Datatype;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.IRIFunction;
 import org.eclipse.rdf4j.query.algebra.Lang;
@@ -56,6 +58,7 @@ import org.eclipse.rdf4j.query.algebra.LangMatches;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -639,6 +642,45 @@ class LmdbNativeFilterFusionTest {
 	}
 
 	@Test
+	void declinedFusionDoesNotRecompilePatternsAtEveryAncestor() {
+		var source = querySource();
+		when(source.nativeValueCodec()).thenReturn(mock(LmdbNativeValueCodec.class));
+		var strategy = mock(LmdbNativeEvaluationStrategy.class);
+		when(strategy.getQueryEvaluationMode()).thenReturn(QueryEvaluationMode.STRICT);
+		when(strategy.precompile(any(ValueExpr.class), any(QueryEvaluationContext.class)))
+				.thenReturn(bindings -> VF.createLiteral(false));
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null), strategy,
+				source);
+		planner.slot("label");
+		planner.slot("pattern");
+
+		for (ValueExpr unsupported : List.of(
+				new Exists(new StatementPattern(Var.of("label"), Var.of("p"), Var.of("o"))),
+				new Regex(Var.of("label"), Var.of("pattern"), null))) {
+			AtomicInteger reads = new AtomicInteger();
+			Literal pattern = new SimpleLiteral("[a-z]0") {
+				@Override
+				public String getLabel() {
+					reads.incrementAndGet();
+					return super.getLabel();
+				}
+			};
+			ValueExpr first = new Regex(new Str(Var.of("label")), new ValueConstant(pattern), null);
+			ValueExpr condition = new Or(unsupported, first);
+			assertThat(planner.compileBoolean(condition)).isInstanceOf(BooleanCombinationFilter.class);
+			int shallow = reads.getAndSet(0);
+			assertThat(shallow).isPositive();
+			for (int i = 1; i <= 12; i++) {
+				var next = new Regex(new Str(Var.of("label")), text("[a-z]" + i), null);
+				condition = i % 2 == 0 ? new Or(condition, next) : new And(next, condition);
+			}
+			assertThat(planner.compileBoolean(condition)).isInstanceOf(BooleanCombinationFilter.class);
+			assertThat(reads.get()).as("constant pattern reads with %s", unsupported.getSignature())
+					.isEqualTo(shallow);
+		}
+	}
+
+	@Test
 	void invalidRegexKeepsDependenciesWithoutSharingUnusedText() {
 		var codec = mock(LmdbNativeValueCodec.class);
 		when(codec.decode(LABEL_ID, ValuePosition.NONE)).thenReturn(decoded(VF.createLiteral("Oslo")));
@@ -678,6 +720,10 @@ class LmdbNativeFilterFusionTest {
 		});
 		assertThat(filter.accept(row)).isTrue();
 		assertThat(reads.get()).as("one normalized text read through the normal filter planner").isOne();
+		reads.set(0);
+		Exists witness = new Exists(new StatementPattern(Var.of("label"), Var.of("p"), Var.of("o")));
+		assertThat(planner.compileBoolean(new Or(compound.clone(), witness)).accept(row)).isTrue();
+		assertThat(reads.get()).as("sharing survives in a sibling of an unsupported expression").isOne();
 		ValueExpr rawComparison = new Compare(Var.of("label"), Var.of("other"), CompareOp.LT);
 		NativeBooleanFilter mixed = planner.compileBoolean(new Or(compound.clone(), rawComparison));
 		assertThat(mixed).isInstanceOfSatisfying(BooleanCombinationFilter.class,

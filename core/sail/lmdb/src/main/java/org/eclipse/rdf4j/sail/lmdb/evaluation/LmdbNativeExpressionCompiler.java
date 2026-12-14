@@ -15,6 +15,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -34,6 +35,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
+import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -133,21 +135,15 @@ public final class LmdbNativeExpressionCompiler {
 
 	static LmdbNativeCompiledBoolean compileBoolean(ValueExpr expr, NativeLmdbQuerySource source,
 			LmdbNativeSlotResolver slots, boolean strictCompare, long assuredMask) {
-		return asBoolean(compileBooleanTruth(expr, source, slots, strictCompare, assuredMask));
+		return asBoolean(compileBooleanTruth(expr, source, slots, strictCompare, assuredMask, null));
 	}
 
-	record SharedBoolean(LmdbNativeCompiledBoolean filter, boolean compiledWithoutSharing) {
-		private static final SharedBoolean DECLINED = new SharedBoolean(null, false);
-		private static final SharedBoolean UNSHARED = new SharedBoolean(null, true);
-	}
-
-	static SharedBoolean compileSharedBoolean(ValueExpr expr, NativeLmdbQuerySource source,
-			LmdbNativeSlotResolver slots, boolean strictCompare, long assuredMask) {
-		LmdbNativeCompiledTruth compiled = compileBooleanTruth(expr, source, slots, strictCompare, assuredMask);
-		if (compiled == null || compiled.scalarPlan() == null || !compiled.scalarPlan().workerBindable()) {
-			return SharedBoolean.DECLINED;
-		}
-		return compiled.invocationShared() ? new SharedBoolean(asBoolean(compiled), false) : SharedBoolean.UNSHARED;
+	static LmdbNativeCompiledBoolean compileSharedBoolean(ValueExpr expr, NativeLmdbQuerySource source,
+			LmdbNativeSlotResolver slots, boolean strictCompare, long assuredMask, Set<ValueExpr> declined) {
+		LmdbNativeCompiledTruth compiled = compileBooleanTruth(expr, source, slots, strictCompare, assuredMask,
+				declined);
+		return compiled != null && compiled.invocationShared() && compiled.scalarPlan() != null
+				&& compiled.scalarPlan().workerBindable() ? asBoolean(compiled) : null;
 	}
 
 	private static LmdbNativeCompiledBoolean asBoolean(LmdbNativeCompiledTruth compiled) {
@@ -159,7 +155,7 @@ public final class LmdbNativeExpressionCompiler {
 	}
 
 	private static LmdbNativeCompiledTruth compileBooleanTruth(ValueExpr expr, NativeLmdbQuerySource source,
-			LmdbNativeSlotResolver slots, boolean strictCompare, long assuredMask) {
+			LmdbNativeSlotResolver slots, boolean strictCompare, long assuredMask, Set<ValueExpr> declined) {
 		if (!enabled()) {
 			return null;
 		}
@@ -173,7 +169,7 @@ public final class LmdbNativeExpressionCompiler {
 		}
 		LmdbNativeCompiledTruth compiled = new LmdbNativeExpressionCompiler(source, codec, slots, strictCompare,
 				assuredMask)
-						.compileTruth(ownedExpression);
+						.compileTruth(ownedExpression, expr, declined);
 		return compiled == null ? null
 				: new LmdbNativeCompiledTruth(compiled.requiredMask, compiled.evaluator, scalarPlan,
 						compiled.invocationShared());
@@ -410,38 +406,50 @@ public final class LmdbNativeExpressionCompiler {
 
 	/** Compiles Boolean-producing expressions, without applying the effective Boolean value of other result types. */
 	private LmdbNativeCompiledTruth compileTruth(ValueExpr expr) {
+		return compileTruth(expr, expr, null);
+	}
+
+	private LmdbNativeCompiledTruth compileTruth(ValueExpr expr, ValueExpr original, Set<ValueExpr> declined) {
 		if (invocationCompiler != null || !(expr instanceof And || expr instanceof Or || expr instanceof If)) {
-			return compileTruthTree(expr);
+			return compileTruthTree(expr, original, declined);
 		}
 		LmdbNativeScalarInvocation.Compiler compiler = new LmdbNativeScalarInvocation.Compiler();
 		invocationCompiler = compiler;
 		try {
-			return compiler.bind(compileTruthTree(expr));
+			return compiler.bind(compileTruthTree(expr, original, declined));
 		} finally {
 			invocationCompiler = null;
 		}
 	}
 
-	private LmdbNativeCompiledTruth compileTruthTree(ValueExpr expr) {
-		if (expr instanceof And and) {
-			LmdbNativeCompiledTruth left = compileTruth(and.getLeftArg());
-			LmdbNativeCompiledTruth right = compileTruth(and.getRightArg());
-			return left == null || right == null ? null : truth(left.requiredMask | right.requiredMask, row -> {
-				LmdbNativeTruth l = left.evaluator.eval(row);
-				if (l == FALSE) {
-					return FALSE;
+	private LmdbNativeCompiledTruth compileTruthTree(ValueExpr expr, ValueExpr original, Set<ValueExpr> declined) {
+		if (expr instanceof And || expr instanceof Or) {
+			// Function pinning preserves the Boolean tree. Record failures against the planner's original
+			// nodes so fallback can skip every failed ancestor while still fusing independent siblings.
+			BinaryValueOperator binary = (BinaryValueOperator) expr;
+			BinaryValueOperator input = (BinaryValueOperator) original;
+			var left = compileTruthTree(binary.getLeftArg(), input.getLeftArg(), declined);
+			var right = compileTruthTree(binary.getRightArg(), input.getRightArg(), declined);
+			if (left == null || right == null) {
+				if (declined != null) {
+					declined.add(original);
 				}
-				LmdbNativeTruth r = right.evaluator.eval(row);
-				if (r == FALSE) {
-					return FALSE;
-				}
-				return l == ERROR || r == ERROR ? ERROR : TRUE;
-			});
-		}
-		if (expr instanceof Or or) {
-			LmdbNativeCompiledTruth left = compileTruth(or.getLeftArg());
-			LmdbNativeCompiledTruth right = compileTruth(or.getRightArg());
-			return left == null || right == null ? null : truth(left.requiredMask | right.requiredMask, row -> {
+				return null;
+			}
+			if (expr instanceof And) {
+				return truth(left.requiredMask | right.requiredMask, row -> {
+					LmdbNativeTruth l = left.evaluator.eval(row);
+					if (l == FALSE) {
+						return FALSE;
+					}
+					LmdbNativeTruth r = right.evaluator.eval(row);
+					if (r == FALSE) {
+						return FALSE;
+					}
+					return l == ERROR || r == ERROR ? ERROR : TRUE;
+				});
+			}
+			return truth(left.requiredMask | right.requiredMask, row -> {
 				LmdbNativeTruth l = left.evaluator.eval(row);
 				if (l == TRUE) {
 					return TRUE;
