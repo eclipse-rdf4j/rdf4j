@@ -55,13 +55,18 @@ public class Seconds implements Function {
 					int seconds = calValue.getSecond();
 					if (DatatypeConstants.FIELD_UNDEFINED != seconds) {
 						BigDecimal fraction = calValue.getFractionalSecond();
-						BigDecimal decimalSeconds = BigDecimal.valueOf(seconds);
-						if (fraction != null) {
-							decimalSeconds = fraction.signum() == 0 ? decimalSeconds.setScale(1)
-									: decimalSeconds.add(fraction.stripTrailingZeros());
+						String lexicalSeconds;
+						if (fraction == null) {
+							lexicalSeconds = Integer.toString(seconds);
+						} else if (fraction.signum() == 0) {
+							lexicalSeconds = seconds + ".0";
+						} else {
+							lexicalSeconds = BigDecimal.valueOf(seconds)
+									.add(fraction.stripTrailingZeros())
+									.toPlainString();
 						}
 
-						return valueFactory.createLiteral(decimalSeconds.toPlainString(), CoreDatatype.XSD.DECIMAL);
+						return valueFactory.createLiteral(lexicalSeconds, CoreDatatype.XSD.DECIMAL);
 					} else {
 						throw new ValueExprEvaluationException("can not determine minutes from value: " + argValue);
 					}

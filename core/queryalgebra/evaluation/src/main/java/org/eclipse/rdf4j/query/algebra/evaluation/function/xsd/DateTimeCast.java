@@ -73,7 +73,8 @@ public class DateTimeCast extends CastFunction {
 
 					if (DatatypeConstants.FIELD_UNDEFINED != year && DatatypeConstants.FIELD_UNDEFINED != month
 							&& DatatypeConstants.FIELD_UNDEFINED != day) {
-						StringBuilder dtBuilder = new StringBuilder();
+						// Room for a four-digit year, the date and time, and a numeric offset.
+						StringBuilder dtBuilder = new StringBuilder(25);
 						dtBuilder.append(year);
 						dtBuilder.append("-");
 						if (month < 10) {

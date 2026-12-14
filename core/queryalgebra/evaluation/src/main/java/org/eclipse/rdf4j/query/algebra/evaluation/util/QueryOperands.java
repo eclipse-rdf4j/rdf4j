@@ -241,7 +241,8 @@ public final class QueryOperands {
 		if (calendar.getSecond() == 60) {
 			return !possibleLeapSecond(calendar);
 		}
-		return calendar.getFractionalSecond() != null && calendar.getFractionalSecond().signum() != 0
+		BigDecimal fraction = calendar.getFractionalSecond();
+		return fraction != null && fraction.signum() != 0
 				&& lexical.startsWith("24:", lexical.indexOf('T') + 1);
 	}
 

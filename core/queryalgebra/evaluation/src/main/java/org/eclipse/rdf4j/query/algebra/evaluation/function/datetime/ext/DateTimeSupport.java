@@ -370,9 +370,12 @@ public final class DateTimeSupport {
 	/** Seconds since the epoch of the value (UTC assumed when no timezone), with nanosecond precision. */
 	static BigDecimal epochSeconds(Temporal t) {
 		Instant instant = t.toInstant();
-		return BigDecimal.valueOf(instant.getEpochSecond())
-				.add(BigDecimal.valueOf(instant.getNano(), 9))
-				.stripTrailingZeros();
+		BigDecimal seconds = BigDecimal.valueOf(instant.getEpochSecond());
+		int nanos = instant.getNano();
+		if (nanos != 0) {
+			seconds = seconds.add(BigDecimal.valueOf(nanos, 9));
+		}
+		return seconds.stripTrailingZeros();
 	}
 
 	static Literal decimalLiteral(ValueFactory vf, BigDecimal value) {
