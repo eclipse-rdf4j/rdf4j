@@ -100,11 +100,11 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		StatementPattern pattern = (StatementPattern) exists.getSubQuery();
-		Set<String> hidden = new HashSet<>();
+		Set<String> seen = new HashSet<>();
 		for (Var var : pattern.getVarList()) {
-			if (!var.hasValue() && !bindingScope.retainsAllBindings()
-					&& !bindingScope.bindingNames().contains(var.getName()) && !hidden.add(var.getName())) {
-				// An unbound term is a wildcard, so repeated local names need the ordinary pattern's equality check.
+			if (!var.hasValue() && !seen.add(var.getName())) {
+				// A correlated term may also be unbound at runtime. The direct probe treats it as a wildcard
+				// and cannot enforce equality between repeated positions; PatternPlan.bind can.
 				return null;
 			}
 		}
@@ -429,7 +429,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		LeftJoin leftJoin = (LeftJoin) filter.getArg();
-		if (leftJoin.hasCondition() && !isNativeRepeatable(leftJoin.getCondition())) {
+		// The witness below tests only the outer filter. A separate join condition must also hold.
+		if (leftJoin.hasCondition()) {
 			return null;
 		}
 		Set<String> rightNames = rightOnlyBindingNames(leftJoin);

@@ -405,6 +405,10 @@ final class LmdbNativeExplain {
 			return kind + "(left=" + describe(leftJoin.left, slotNames, boundMask) + ", right="
 					+ describe(leftJoin.right, slotNames, boundMask) + ")";
 		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			return "OptionalConditionCheck(left=" + describe(check.left, slotNames, boundMask) + ", right="
+					+ describe(check.right, slotNames, boundMask | SlotPlan.assuredMask(check.left)) + ")";
+		}
 		if (plan instanceof LateralPlan lateral) {
 			return "Lateral(inputs=" + describeBoundMask(lateral.rightInputMask, slotNames) + ", left="
 					+ describe(lateral.left, slotNames, boundMask) + ", right="
