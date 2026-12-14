@@ -456,20 +456,55 @@ final class LmdbNativeCostVectors {
 
 	/** Access features of one statement pattern under a bound mask. */
 	static LmdbNativeCostVector pattern(PatternPlan pattern, RowState row, long boundMask) {
-		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row == null ? null : row.source);
+		return pattern(pattern, row, boundMask, row == null ? 0L : row.boundMask());
+	}
+
+	/** Sampled expectations keep the preferred shape; feature bounds cover every nullable binding subset. */
+	static LmdbNativeCostVector pattern(PatternPlan pattern, RowState row, long boundMask, long assuredMask) {
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(pattern, row);
 		if (facts == null) {
 			LmdbNativeWork work = pattern.estimateWork(row, boundMask);
 			return work.known() ? LmdbNativeCostQuote.ofWork(work, Double.NaN).total()
 					: unpriced(pattern, row, boundMask, null);
 		}
 		int physicalMask = pattern.physicalMask(boundMask);
-		LmdbNativeAccessFacts.Quote quote = facts.quote(physicalMask);
+		LmdbNativeCostVector preferred = patternAccess(pattern, facts, physicalMask);
+		int varying = pattern.hypotheticalPhysicalMask(boundMask & ~assuredMask);
+		if (varying == 0) {
+			return preferred;
+		}
+		Feature[] features = Feature.values();
+		double[] low = new double[features.length];
+		double[] high = new double[features.length];
+		for (Feature feature : features) {
+			low[feature.ordinal()] = preferred.low(feature);
+			high[feature.ordinal()] = preferred.high(feature);
+		}
+		int subset = varying;
+		do {
+			subset = (subset - 1) & varying;
+			LmdbNativeCostVector alternative = patternAccess(pattern, facts, (physicalMask & ~varying) | subset);
+			for (Feature feature : features) {
+				int index = feature.ordinal();
+				low[index] = Math.min(low[index], alternative.low(feature));
+				high[index] = Math.max(high[index], alternative.high(feature));
+			}
+		} while (subset != 0);
+		LmdbNativeCostVector.Builder bounds = LmdbNativeCostVector.builder();
+		for (Feature feature : features) {
+			bounds.add(feature, low[feature.ordinal()], preferred.expected(feature), high[feature.ordinal()]);
+		}
+		return bounds.build();
+	}
+
+	private static LmdbNativeCostVector patternAccess(PatternPlan pattern, LmdbNativeAccessFacts facts,
+			int physicalMask) {
 		// The quote adds CONTEXT for a fixed dataset; only the original binding tells us whether every
 		// graph needs its own seek or one already-bound graph suffices.
 		int scans = pattern.contexts.isFixed() && (physicalMask & LmdbNativeAccessFacts.CONTEXT) == 0
 				? pattern.contexts.ids.length
 				: 1;
-		return quote.vector(pattern.accessProfile.sources(), scans);
+		return facts.quote(physicalMask).vectorWithSourceBounds(pattern.accessProfile.sources(), scans);
 	}
 
 	/**

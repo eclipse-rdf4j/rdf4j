@@ -526,14 +526,13 @@ final class PatternPlan implements SlotPlan {
 		if (accessProfile == null) {
 			return LmdbNativeWork.atLeast(hypotheticalSynthetic ? 0D : LmdbNativeWork.SEEK);
 		}
-		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(this, row.source);
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(this, row);
 		int mask = physicalMask(boundMask);
 		// The entry row supplies concrete bindings; slots added while costing an upstream producer might be
 		// unbound on some of its rows (VALUES UNDEF, UNION, OPTIONAL, and expression errors). Enumerate the
 		// at-most-four physical fields rather than treating the producer's union mask as a guarantee.
 		long hypothetical = boundMask & ~row.boundMask();
-		int varying = (termHypothetical(s, hypothetical) ? 1 : 0) | (termHypothetical(p, hypothetical) ? 2 : 0)
-				| (termHypothetical(o, hypothetical) ? 4 : 0) | (termHypothetical(c, hypothetical) ? 8 : 0);
+		int varying = hypotheticalPhysicalMask(hypothetical);
 		double low = Double.POSITIVE_INFINITY;
 		double high = 0D;
 		int subset = varying;
@@ -551,6 +550,12 @@ final class PatternPlan implements SlotPlan {
 			subset = (subset - 1) & varying;
 		}
 		return LmdbNativeWork.between(low, high);
+	}
+
+	/** Physical fields supplied only by potentially nullable upstream slots. Constants never vary. */
+	int hypotheticalPhysicalMask(long hypothetical) {
+		return (termHypothetical(s, hypothetical) ? 1 : 0) | (termHypothetical(p, hypothetical) ? 2 : 0)
+				| (termHypothetical(o, hypothetical) ? 4 : 0) | (termHypothetical(c, hypothetical) ? 8 : 0);
 	}
 
 	private boolean termHypothetical(Term term, long hypothetical) {

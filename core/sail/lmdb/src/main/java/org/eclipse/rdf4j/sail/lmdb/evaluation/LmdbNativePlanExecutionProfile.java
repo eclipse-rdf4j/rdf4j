@@ -558,6 +558,10 @@ final class LmdbNativePlanExecutionProfile {
 			return quotedChild(LmdbNativePathCosts.zeroLengthBody(path, row, mask))
 					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, path, row, mask));
 		}
+		if (plan instanceof PatternPlan pattern) {
+			return LmdbNativeCostVectors.pattern(pattern, row, mask, assuredMask)
+					.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, pattern, row, mask));
+		}
 		if (isIsland(plan)) {
 			return island(plan, mask);
 		}
@@ -1170,7 +1174,7 @@ final class LmdbNativePlanExecutionProfile {
 	 */
 	private LmdbNativeCostVector firstMatchPlan(SlotPlan plan, long mask, long assuredMask) {
 		if (plan instanceof PatternPlan pattern) {
-			return firstMatch(LmdbNativeCostVectors.pattern(pattern, row, mask))
+			return firstMatch(LmdbNativeCostVectors.pattern(pattern, row, mask, assuredMask))
 					.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
 		}
 		if (plan instanceof FilterPlan filter) {

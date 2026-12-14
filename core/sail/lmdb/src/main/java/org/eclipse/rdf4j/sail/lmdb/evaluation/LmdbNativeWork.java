@@ -390,7 +390,7 @@ record LmdbNativeWork(double low, double high) {
 		} else if (pattern.accessProfile != null) {
 			// Physical bounds retain the whole pinned source. Planning still uses the selected access's
 			// sampled prefix/fanout expectation rather than the midpoint of that complete-open ceiling.
-			work = LmdbNativeAccessFacts.forPattern(pattern, source).quote(pattern.physicalMask(boundMask)).expected();
+			work = LmdbNativeAccessFacts.forRow(pattern, row).quote(pattern.physicalMask(boundMask)).expected();
 		} else if (quote.known()) {
 			work = midpoint(quote);
 		} else {
@@ -700,7 +700,7 @@ record LmdbNativeWork(double low, double high) {
 		}
 		// The planning quote sees the index set: a probe that no index covers is priced as the sweep it will run,
 		// and the adjacency path is priced when it can serve the shape.
-		LmdbNativeAccessFacts facts = row == null ? null : LmdbNativeAccessFacts.forPattern(pattern, row.source);
+		LmdbNativeAccessFacts facts = row == null ? null : LmdbNativeAccessFacts.forRow(pattern, row);
 		if (facts != null) {
 			return exact(facts.quote(pattern.physicalMask(boundMask)).expected());
 		}
