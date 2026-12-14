@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -195,8 +196,8 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 
 	private List<BindingSet> rowsWithNativePlan(SailRepository store, String query, boolean nativeEnabled) {
 		return rowsWithNativePlan(store, query, nativeEnabled, query.contains("FILTER(")
-				? "nativePhysicalPlan=NativeRows(arg=Filter"
-				: "nativePhysicalPlan=NativeRows(arg=Extension");
+				? "NativeRows(arg=Filter"
+				: "NativeRows(arg=Extension");
 	}
 
 	private List<BindingSet> rowsWithNativePlan(String query, boolean nativeEnabled, String planFragment) {
@@ -223,9 +224,14 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 			String telemetry = prepared.explain(Explanation.Level.Telemetry).toString();
 			if (nativeEnabled) {
 				assertThat(telemetry)
-						.contains("plannedExecutionEngine=lmdb-native", "nativePhysicalPlan=NativeRows")
+						.contains("plannedExecutionEngine=lmdb-native", "NativeRows(arg=")
 						.contains("nativeExecutionPath=batch")
 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
+				if (TupleExprs.containsExtension(prepared.getParsedQuery().getTupleExpr())) {
+					assertThat(telemetry).contains("nativePhysicalPlan=BindingAssignmentGuard(targets=[");
+				} else {
+					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows");
+				}
 				assertThat(telemetry).contains(planFragment);
 			} else {
 				assertThat(telemetry).doesNotContain("nativeInvocationsActual=");
@@ -934,10 +940,10 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 			String query = "PREFIX ex: <" + EX + "> SELECT ?v (" + condition + " AS ?check) "
 					+ "WHERE { ?s ex:comparedNumber ?v FILTER(" + condition + ") }";
 			assertAll(
-					() -> assertThat(rowsWithNativePlan(query, false, "nativePhysicalPlan=NativeRows"))
+					() -> assertThat(rowsWithNativePlan(query, false, "NativeRows(arg=Extension"))
 							.as("generic result for %s", condition)
 							.containsExactlyInAnyOrderElementsOf(expected),
-					() -> assertThat(rowsWithNativePlan(query, true, "nativePhysicalPlan=NativeRows"))
+					() -> assertThat(rowsWithNativePlan(query, true, "NativeRows(arg=Extension"))
 							.as("native batch result for %s", condition)
 							.containsExactlyInAnyOrderElementsOf(expected));
 		}

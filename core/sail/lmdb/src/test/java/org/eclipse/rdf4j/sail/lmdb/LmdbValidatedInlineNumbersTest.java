@@ -173,7 +173,8 @@ class LmdbValidatedInlineNumbersTest {
 			String telemetry = query.explain(Explanation.Level.Telemetry).toString();
 			if (nativeEnabled) {
 				assertThat(telemetry).as("native route for %s", encoding)
-						.contains("nativePhysicalPlan=NativeRows(arg=Extension", "nativeExecutionPath=batch")
+						.contains("nativePhysicalPlan=BindingAssignmentGuard(targets=[cast, magnitude], "
+								+ "NativeRows(arg=Extension(", "nativeExecutionPath=batch")
 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
 			} else {
 				assertThat(telemetry).doesNotContain("nativeInvocationsActual=");

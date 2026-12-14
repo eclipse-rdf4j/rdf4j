@@ -496,6 +496,12 @@ interface NativeBindingSetValueEvaluator {
 	default NativeValueOutcome evaluate(BindingSet bindings, NativeExecutionContext executionContext) {
 		return evaluate(bindings);
 	}
+
+	/** ORDER BY treats both unbound values and expression errors as a missing key. */
+	default Value evaluateOrNull(BindingSet bindings, NativeExecutionContext executionContext) {
+		NativeValueOutcome outcome = evaluate(bindings, executionContext);
+		return outcome.isBound() ? outcome.value() : null;
+	}
 }
 
 /** Value-led semantic compiler independent of LMDB id availability. */
@@ -523,13 +529,26 @@ final class NativeBindingSetValueCompiler {
 
 			@Override
 			public NativeValueOutcome evaluate(BindingSet bindings, NativeExecutionContext executionContext) {
+				try {
+					return NativeValueOutcome.bound(readValue(bindings, executionContext));
+				} catch (ValueExprEvaluationException e) {
+					return NativeValueOutcome.ERROR;
+				}
+			}
+
+			@Override
+			public Value evaluateOrNull(BindingSet bindings, NativeExecutionContext executionContext) {
+				try {
+					return readValue(bindings, executionContext);
+				} catch (ValueExprEvaluationException e) {
+					return null;
+				}
+			}
+
+			private Value readValue(BindingSet bindings, NativeExecutionContext executionContext) {
 				SyntheticValueSource source = executionContext == null ? null : executionContext.evaluationSource();
 				try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(source)) {
-					try {
-						return NativeValueOutcome.bound(valueStep.evaluate(bindings));
-					} catch (ValueExprEvaluationException e) {
-						return NativeValueOutcome.ERROR;
-					}
+					return valueStep.evaluate(bindings);
 				}
 			}
 		};

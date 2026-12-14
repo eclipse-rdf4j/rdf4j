@@ -1401,9 +1401,9 @@ public final class LmdbNativeExpressionCompiler {
 			CoreDatatype.XSD.BOOLEAN);
 
 	/**
-	 * Mirrors {@code QueryValueEvaluationStepSupplier.iriFunction} exactly: a literal's label resolves against the
-	 * node's base URI (relative references without a base are a type error), an IRI passes through, everything else is
-	 * a type error.
+	 * Mirrors {@code QueryValueEvaluationStepSupplier.iriFunction} exactly: a simple literal's label resolves against
+	 * the node's base URI (relative references without a base are a type error), an IRI passes through, everything else
+	 * is a type error.
 	 */
 	private LmdbNativeCompiledValue compileIriFunction(IRIFunction node) {
 		String baseURI = node.getBaseURI();
@@ -1420,7 +1420,7 @@ public final class LmdbNativeExpressionCompiler {
 		}
 		return new LmdbNativeCompiledValue(arg.requiredMask, row -> {
 			LmdbNativeValueCodec.DecodedValue decoded = arg.evaluator.eval(row);
-			if (decoded.literal()) {
+			if (decoded.plainStringLiteral()) {
 				return iriFromString(decoded.label(), baseURI);
 			}
 			return decoded.iri() ? decoded : LmdbNativeValueCodec.DecodedValue.ERROR;

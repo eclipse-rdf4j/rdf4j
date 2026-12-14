@@ -20,6 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
@@ -65,7 +70,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.IntegerCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.StringCast;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.tuple.SplitTupleFunction;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -422,6 +433,38 @@ public class QueryEvaluationUtilityTest {
 		call.addResultVar(Var.of("result"));
 
 		assertFalse(QueryEvaluationUtility.isRepeatable(call));
+	}
+
+	@Test
+	void serializedTupleFunctionCallRemainsNonrepeatable() throws IOException, ClassNotFoundException {
+		assertFalse(QueryEvaluationUtility.isRepeatable(roundTripSplitCall()));
+	}
+
+	@Test
+	void serializedTupleFunctionCallCanPrepareInExistingContext() throws IOException, ClassNotFoundException {
+		TupleFunctionCall call = roundTripSplitCall();
+		var context = AdaptiveFilterEvaluationStep.planningContext(call, new QueryEvaluationContext.Minimal(null));
+		var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		try (var rows = strategy.precompile(call, context).evaluate(EmptyBindingSet.getInstance())) {
+			assertEquals(f.createLiteral("first"), rows.next().getValue("part"));
+			assertEquals(f.createLiteral("second"), rows.next().getValue("part"));
+			assertFalse(rows.hasNext());
+		}
+	}
+
+	private TupleFunctionCall roundTripSplitCall() throws IOException, ClassNotFoundException {
+		var call = new TupleFunctionCall();
+		call.setURI(new SplitTupleFunction().getURI());
+		call.addArg(new ValueConstant(f.createLiteral("first,second")));
+		call.addArg(new ValueConstant(f.createLiteral(",")));
+		call.addResultVar(Var.of("part"));
+		var bytes = new ByteArrayOutputStream();
+		try (var output = new ObjectOutputStream(bytes)) {
+			output.writeObject(call);
+		}
+		try (var input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+			return (TupleFunctionCall) input.readObject();
+		}
 	}
 
 	@Test

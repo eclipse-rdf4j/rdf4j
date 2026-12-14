@@ -124,7 +124,8 @@ class LmdbNativeCalendarParityTest {
 			String telemetry = prepared.explain(Explanation.Level.Telemetry).toString();
 			if (nativeEnabled) {
 				assertThat(telemetry)
-						.contains("nativePhysicalPlan=NativeRows(arg=Extension", "nativeExecutionPath=batch")
+						.contains("nativePhysicalPlan=BindingAssignmentGuard(targets=[", "], NativeRows(arg=Extension(",
+								"nativeExecutionPath=batch")
 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
 			} else {
 				assertThat(telemetry).doesNotContain("nativeInvocationsActual=");
