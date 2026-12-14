@@ -157,10 +157,156 @@ final class LmdbNativeAdvisoryLearner {
 	}
 
 	private static LmdbNativeAccessFacts.Source accessSource(SlotPlan plan, RowState row, long boundMask) {
-		PatternPlan root = LmdbNativeStaticPrior.ParallelShape.firstPattern(plan);
-		LmdbNativeAccessFacts facts = root == null ? null : LmdbNativeAccessFacts.forPattern(root, row.source);
+		FirstAccess access = firstAccess(plan, row, boundMask, row.lexicalInputMask, row.lexicalScopeDepth > 0);
+		LmdbNativeAccessFacts facts = access.pattern == null ? null
+				: LmdbNativeAccessFacts.forPattern(access.pattern, row.source);
 		return facts == null ? LmdbNativeAccessFacts.Source.LMDB
-				: facts.quote(root.physicalMask(boundMask)).selectedSource();
+				: facts.quote(access.pattern.physicalMask(access.boundMask)).selectedSource();
+	}
+
+	/**
+	 * The first exposed statement access and its input frame. A pattern-free prefix carries only bindings it assures,
+	 * so VALUES and plain BINDs can affect source selection without treating an OPTIONAL or UNDEF output as bound. This
+	 * traversal is separate from the mandatory-pattern collector used to prove aggregate group domains.
+	 */
+	private static FirstAccess firstAccess(SlotPlan plan, RowState row, long boundMask, long lexicalInputMask,
+			boolean lexicalScope) {
+		if (plan instanceof PatternPlan pattern) {
+			return new FirstAccess(pattern, boundMask);
+		}
+		if (plan instanceof ValuesPlan values) {
+			long assured = values.producedMask();
+			for (ValuesRow value : values.rows) {
+				long present = 0L;
+				for (int i = 0; i < value.slots.length; i++) {
+					if (value.values[i] != LmdbNativeAggregateCompiler.UNKNOWN) {
+						present |= 1L << value.slots[i];
+					}
+				}
+				assured &= present;
+			}
+			return new FirstAccess(null, boundMask | assured);
+		}
+		if (plan instanceof ExtensionPlan extension) {
+			FirstAccess child = firstAccess(extension.arg, row, boundMask, lexicalInputMask, lexicalScope);
+			if (child.pattern != null) {
+				return child;
+			}
+			long assured = child.boundMask;
+			for (CopyBinding copy : extension.copies) {
+				if (copy.computed != null || copy.computedValue != null || copy.semanticValue != null
+						|| copy.termChecked || !copy.encounterOrderReplaySafe) {
+					continue;
+				}
+				if (copy.sourceSlot >= 0 ? (assured & 1L << copy.sourceSlot) != 0L
+						: copy.constant != LmdbNativeAggregateCompiler.UNKNOWN) {
+					assured |= 1L << copy.targetSlot;
+				}
+			}
+			return new FirstAccess(null, assured);
+		}
+		if (plan instanceof FilterPlan filter) {
+			return firstAccess(filter.arg, row, boundMask, lexicalInputMask, lexicalScope);
+		}
+		if (plan instanceof RowDistinctPlan distinct) {
+			return firstAccess(distinct.arg, row, boundMask, lexicalInputMask, lexicalScope);
+		}
+		if (plan instanceof NativeAliasJoinPlan alias) {
+			return firstAccess(alias.original, row, boundMask, lexicalInputMask, lexicalScope);
+		}
+		if (plan instanceof NativeAliasJoinMemoPlan memo) {
+			return firstAccess(memo.original, row, boundMask, lexicalInputMask, lexicalScope);
+		}
+		if (plan instanceof JoinPlan join) {
+			FirstAccess left = firstAccess(join.left, row, boundMask, lexicalInputMask, lexicalScope);
+			return left.pattern != null ? left
+					: firstAccess(join.right, row, left.boundMask, lexicalInputMask, lexicalScope);
+		}
+		if (plan instanceof MultiJoinPlan multi) {
+			for (SlotPlan child : multi.derivedPlan(boundMask).order) {
+				FirstAccess access = firstAccess(child, row, boundMask, lexicalInputMask, lexicalScope);
+				if (access.pattern != null) {
+					return access;
+				}
+				boundMask = access.boundMask;
+			}
+			return new FirstAccess(null, boundMask);
+		}
+		if (plan instanceof LateralPlan lateral) {
+			FirstAccess left = firstAccess(lateral.left, row, boundMask, lexicalInputMask, lexicalScope);
+			if (left.pattern != null) {
+				return left;
+			}
+			long visible = boundMask | left.boundMask & lateral.rightInputMask;
+			FirstAccess right = firstAccess(lateral.right, row, visible, visible, true);
+			return right.pattern != null ? right : new FirstAccess(null, left.boundMask | right.boundMask);
+		}
+		if (plan instanceof UnionPlan union) {
+			return firstBranchAccess(union.left, union.right, row, boundMask, lexicalInputMask, lexicalScope);
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			return firstBranchAccess(union.left, union.right, row, boundMask, lexicalInputMask, lexicalScope);
+		}
+		if (plan instanceof LeftJoinPlan optional) {
+			if (optional.lexicalProblemSlots == null && optional.lexicalSharedSlots != null) {
+				// The lexical cursor materializes its independent right arm before opening the left.
+				FirstAccess right = firstAccess(optional.right, row, boundMask, lexicalInputMask, lexicalScope);
+				return right.pattern != null ? right
+						: firstAccess(optional.left, row, boundMask, lexicalInputMask, lexicalScope);
+			}
+			long leftMask = boundMask;
+			if (optional.lexicalProblemSlots != null) {
+				for (int slot : optional.lexicalProblemSlots) {
+					leftMask &= ~((1L << slot) & ~(lexicalScope ? lexicalInputMask : 0L));
+				}
+			}
+			FirstAccess left = firstAccess(optional.left, row, leftMask, lexicalInputMask, lexicalScope);
+			if (left.pattern != null) {
+				return left;
+			}
+			// The frame cursor restores hidden entry values before its first right probe.
+			FirstAccess right = firstAccess(optional.right, row, boundMask | left.boundMask, lexicalInputMask,
+					lexicalScope);
+			return right.pattern != null ? right : new FirstAccess(null, boundMask | left.boundMask);
+		}
+		if (plan instanceof MinusPlan minus) {
+			FirstAccess left = firstAccess(minus.left, row, boundMask, lexicalInputMask, lexicalScope);
+			if (left.pattern != null) {
+				return left;
+			}
+			long shared = left.boundMask & minus.sharedMask;
+			if (minus.sharedMask != 0L && ((boundMask | minus.left.producedMask()) & minus.sharedMask) == 0L) {
+				return left;
+			}
+			// A disjoint or nullable right arm is read independently. A correlated existence probe may also
+			// retain shared left bindings, but physical bindings from surrounding joins never leak into it.
+			long visible = lexicalInputMask;
+			if (minus.sharedMask != 0L && (shared & ~SlotPlan.assuredMask(minus.right)) == 0L) {
+				visible |= minus.sharedMask;
+			}
+			FirstAccess right = firstAccess(minus.right, row, left.boundMask & visible, lexicalInputMask,
+					lexicalScope);
+			return right.pattern != null ? right : left;
+		}
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			FirstAccess child = firstAccess(entry.arg, row, boundMask & ~entry.restoredMask, lexicalInputMask,
+					lexicalScope);
+			return child.pattern != null ? child : new FirstAccess(null, child.boundMask | entry.restoredMask);
+		}
+		return new FirstAccess(null, boundMask | SlotPlan.assuredMask(plan));
+	}
+
+	private static FirstAccess firstBranchAccess(SlotPlan leftPlan, SlotPlan rightPlan, RowState row, long boundMask,
+			long lexicalInputMask, boolean lexicalScope) {
+		FirstAccess left = firstAccess(leftPlan, row, boundMask, lexicalInputMask, lexicalScope);
+		if (left.pattern != null) {
+			return left;
+		}
+		FirstAccess right = firstAccess(rightPlan, row, boundMask, lexicalInputMask, lexicalScope);
+		return right.pattern != null ? right : new FirstAccess(null, left.boundMask & right.boundMask);
+	}
+
+	private record FirstAccess(PatternPlan pattern, long boundMask) {
 	}
 
 	private static int boundMaskClass(long boundMask) {
