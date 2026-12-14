@@ -94,7 +94,7 @@ final class LmdbNativePlanExecutionProfile {
 		return phases(plan, row, mask, mask, mode, kernelRowFeature);
 	}
 
-	private static Phases phases(SlotPlan plan, RowState row, long mask, long assuredMask, Mode mode,
+	static Phases phases(SlotPlan plan, RowState row, long mask, long assuredMask, Mode mode,
 			Feature kernelRowFeature) {
 		var profile = new LmdbNativePlanExecutionProfile(row, mode, Execution.ALL, mode == Mode.SEQUENTIAL);
 		LmdbNativeCostVector total = profile.price(plan, mask, assuredMask);
@@ -229,6 +229,21 @@ final class LmdbNativePlanExecutionProfile {
 							optional.rightBoundMask(mask), assuredMask));
 		}
 		if (plan instanceof JoinPlan join) {
+			if (mode == Mode.BATCH) {
+				var bushy = LmdbNativeHashJoin.bushyQuote(join, row, mask, assuredMask, NativeBatch.DEFAULT_ROWS);
+				if (bushy != null && bushy.selected()) {
+					// Constructing HashJoinBatchCursor is lazy; its complete build starts with the first fill.
+					return openOnly ? LmdbNativeCostVector.zero() : bushy.quote().startup();
+				}
+				LmdbNativeCostVector fallback = beforeFirstOutput(join.left, mask, assuredMask, openOnly);
+				if (!openOnly) {
+					var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
+					fallback = fallback.plus(scaleInterpreted(nativeProfile.firstChildStartup(join.left, join.right,
+							mask, mask | join.left.producedMask(), assuredMask), GENERIC_ROW_PREMIUM));
+				}
+				return bushy == null ? fallback : withFallbackBounds(fallback,
+						openOnly ? LmdbNativeCostVector.zero() : bushy.quote().startup());
+			}
 			LmdbNativeCostVector left = beforeFirstOutput(join.left, mask, assuredMask, openOnly);
 			return openOnly ? left
 					: left.plus(firstChildStartup(join.left, join.right, mask,
@@ -531,6 +546,20 @@ final class LmdbNativePlanExecutionProfile {
 			return leftJoin(leftJoin, mask, assuredMask);
 		}
 		if (plan instanceof JoinPlan join) {
+			if (mode == Mode.BATCH) {
+				var bushy = LmdbNativeHashJoin.bushyQuote(join, row, mask, assuredMask, NativeBatch.DEFAULT_ROWS);
+				if (bushy != null && bushy.selected()) {
+					return bushy.quote().total();
+				}
+				LmdbNativeCostVector fallback = batchJoinFallback(join, row, mask, assuredMask);
+				if (join.right instanceof PatternPlan right
+						&& LmdbWildcardPredicateBatch.payloadBatchCandidate(join.left, right, mask)) {
+					LmdbNativeCostVector wildcard = repeated(price(join.left, mask, assuredMask), join.left, right,
+							mask, assuredMask);
+					fallback = withFallbackBounds(wildcard, fallback);
+				}
+				return bushy == null ? fallback : withFallbackBounds(fallback, bushy.quote().total());
+			}
 			return repeated(price(join.left, mask, assuredMask), join.left, join.right, mask, assuredMask);
 		}
 		if (plan instanceof LateralPlan lateral) {

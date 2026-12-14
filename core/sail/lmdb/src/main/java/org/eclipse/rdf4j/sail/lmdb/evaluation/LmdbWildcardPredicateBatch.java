@@ -483,20 +483,26 @@ final class LmdbWildcardPredicateBatch {
 		return tryOpenPayload(SlotPlan.singleton(), pattern, row, capacity);
 	}
 
+	/** Structural preview of the payload opener; source and scratch admission remain runtime decisions. */
+	static boolean payloadBatchCandidate(SlotPlan prefix, PatternPlan pattern, long entryMask) {
+		if (!enabled() || !NativeBatch.enabled() || !Shape.batchEligible(pattern)) {
+			return false;
+		}
+		long available = entryMask | SlotPlan.assuredMask(prefix);
+		return prefix == SlotPlan.singleton() || Shape.available(pattern.s, available)
+				|| Shape.available(pattern.o, available);
+	}
+
 	/** Opens one wildcard pattern as a composable stage over an arbitrary batch-capable prefix. */
 	static BatchCursor tryOpenPayload(SlotPlan prefix, PatternPlan pattern, RowState row, int capacity)
 			throws IOException {
-		if (!enabled() || !NativeBatch.enabled() || !Shape.isWildcardPredicate(pattern)
-				|| pattern.statementOrder != null || pattern.range != null || pattern.contexts.isEmpty()) {
+		if (!payloadBatchCandidate(prefix, pattern, row.boundMask())) {
 			return null;
 		}
 		long available = row.boundMask() | SlotPlan.assuredMask(prefix);
 		boolean subjectAvailable = Shape.available(pattern.s, available);
 		boolean objectAvailable = Shape.available(pattern.o, available);
 		boolean scanAll = !subjectAvailable && !objectAvailable;
-		if (scanAll && prefix != SlotPlan.singleton()) {
-			return null;
-		}
 		boolean bySubject = subjectAvailable || !objectAvailable;
 		Term root = bySubject ? pattern.s : pattern.o;
 		int nodeSlot = root.hasSlot() ? root.slot : -1;

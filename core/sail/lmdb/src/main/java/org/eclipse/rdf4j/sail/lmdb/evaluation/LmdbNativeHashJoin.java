@@ -166,12 +166,17 @@ final class LmdbNativeHashJoin {
 	}
 
 	private static Candidate tryPlanBushy(JoinPlan plan, RowState row) {
+		return tryPlanBushy(plan, row, row.boundMask(), row.boundMask(), true);
+	}
+
+	private static Candidate tryPlanBushy(JoinPlan plan, RowState row, long mask, long assuredMask,
+			boolean recordDeclines) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))
 				|| !Boolean.parseBoolean(System.getProperty(BUSHY_BUILD_PROPERTY, "true"))) {
-			return reject(row, "bushy-disabled");
+			return reject(row, recordDeclines, "bushy-disabled");
 		}
 		if (row.source == null) {
-			return reject(row, "source-unavailable");
+			return reject(row, recordDeclines, "source-unavailable");
 		}
 		PatternPlan probe;
 		SlotPlan build;
@@ -182,45 +187,79 @@ final class LmdbNativeHashJoin {
 			probe = (PatternPlan) plan.right;
 			build = plan.left;
 		} else {
-			return reject(row, "bushy-shape");
+			return reject(row, recordDeclines, "bushy-shape");
 		}
-		if (probe.hasRuntimeBoundSlot(row)) {
+		if ((probe.producedMask() & mask) != 0L) {
 			// correlated entry: this cursor is re-opened per outer row; the build sweep would repeat per entry
-			return reject(row, "correlated-entry");
+			return reject(row, recordDeclines, "correlated-entry");
 		}
 		long readMask = memoReadMask(build);
 		if (readMask < 0L) {
-			return reject(row, "bushy-opaque-build");
+			return reject(row, recordDeclines, "bushy-opaque-build");
 		}
-		long keyMask = probe.producedMask() & build.producedMask() & ~row.boundMask();
+		long keyMask = probe.producedMask() & build.producedMask() & ~mask;
 		int keyWidth = Long.bitCount(keyMask);
 		if (keyWidth == 0 || keyWidth > 4) {
-			return reject(row, "join-key-width");
+			return reject(row, recordDeclines, "join-key-width");
 		}
-		if ((readMask & probe.producedMask() & ~row.boundMask()) != keyMask) {
+		if ((readMask & probe.producedMask() & ~mask) != keyMask) {
 			// the build reads a probe-produced slot beyond the join keys: its sweep is not input-independent
-			return reject(row, "bushy-correlated-build");
+			return reject(row, recordDeclines, "bushy-correlated-build");
 		}
 		if ((keyMask & ~SlotPlan.assuredMask(build)) != 0L) {
 			// a build row could leave a key slot unbound and would then match every probe key
-			return reject(row, "bushy-unassured-key");
+			return reject(row, recordDeclines, "bushy-unassured-key");
 		}
 		long remaining = keyMask;
 		while (remaining != 0L) {
 			int slot = Long.numberOfTrailingZeros(remaining);
 			if (probe.quadPositionOfSlot(slot) == TripleIndex.CONTEXT_IDX && !probe.namedContextScope) {
-				return reject(row, "context-key");
+				return reject(row, recordDeclines, "context-key");
 			}
 			remaining &= remaining - 1;
 		}
-		double probeRows = probe.estimateForBoundMask(row.boundMask(), row.source);
-		double buildRows = LmdbNativeWork.rowsOut(build, row, row.boundMask());
+		double probeRows = probe.estimateForBoundMask(mask, row.source);
+		double buildRows = LmdbNativeWork.rowsOut(build, row, mask);
 		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
 		if (probeRows < minimumRows) {
-			return reject(row, "below-min-rows");
+			return reject(row, recordDeclines, "below-min-rows");
 		}
-		return cheaperCandidate(plan, new MaskedFilter[0], probe, build, keyMask, buildRows, row,
-				LmdbNativePlanExecutionProfile.batchJoinFallback(plan, row, row.boundMask(), row.boundMask()));
+		return cheaperCandidate(plan, new MaskedFilter[0], probe, build, keyMask, buildRows, row, mask, assuredMask,
+				LmdbNativePlanExecutionProfile.batchJoinFallback(plan, row, mask, assuredMask), recordDeclines);
+	}
+
+	/** A pure preview of the same batch opener, including a hash route behind nullable entry bindings. */
+	record BushyQuote(LmdbNativeCostQuote quote, boolean selected) {
+	}
+
+	static BushyQuote bushyQuote(JoinPlan plan, RowState row, long mask, long assuredMask, int capacity) {
+		if (row == null) {
+			return null;
+		}
+		Candidate candidate = tryPlanBushy(plan, row, mask, assuredMask, false);
+		boolean selected = candidate != null;
+		long quoteMask = mask;
+		if (candidate == null) {
+			PatternPlan probe = plan.left instanceof PatternPlan left ? left
+					: plan.right instanceof PatternPlan right ? right : null;
+			if (probe == null || (probe.producedMask() & assuredMask) != 0L
+					|| (probe.producedMask() & mask) == 0L) {
+				return null;
+			}
+			// A nullable prefix is a planning hint, not proof of the runtime correlated-entry rejection.
+			quoteMask &= ~probe.producedMask();
+			candidate = tryPlanBushy(plan, row, quoteMask, assuredMask & quoteMask, false);
+			if (candidate == null) {
+				return null;
+			}
+		}
+		// JoinPlan offers wildcard payload transport first; source or scratch admission can still decline it.
+		if (plan.right instanceof PatternPlan right
+				&& LmdbWildcardPredicateBatch.payloadBatchCandidate(plan.left, right, mask)) {
+			selected = false;
+		}
+		return new BushyQuote(costQuote(plan, new MaskedFilter[0], candidate, row, quoteMask,
+				assuredMask & quoteMask, capacity), selected);
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
@@ -236,7 +275,11 @@ final class LmdbNativeHashJoin {
 	/** The raw build completes first; probe hashing and filtered output are produced in complete pages. */
 	private static LmdbNativeCostQuote costQuote(SlotPlan plan, MaskedFilter[] filters, Candidate candidate,
 			RowState row, int capacity) {
-		long mask = row.boundMask();
+		return costQuote(plan, filters, candidate, row, row.boundMask(), row.boundMask(), capacity);
+	}
+
+	private static LmdbNativeCostQuote costQuote(SlotPlan plan, MaskedFilter[] filters, Candidate candidate,
+			RowState row, long mask, long assuredMask, int capacity) {
 		SlotPlan build = candidate.build;
 		PatternPlan probe = candidate.probe;
 		double buildRows = LmdbNativeCostVectors.rows(build, row, mask);
@@ -247,12 +290,12 @@ final class LmdbNativeHashJoin {
 		RowBounds outputBounds = new RowBounds(0D,
 				LmdbNativeCostVectors.productBounds(buildBounds, probeBounds).high());
 		int limit = Math.max(1, candidate.maxBuildRows);
-		LmdbNativeCostVector buildWork = build instanceof PatternPlan
-				? LmdbNativeCostVectors.plan(build, row, mask, Feature.BATCH_ROW)
-				: LmdbNativePlanExecutionProfile.profile(build, row, mask, Mode.SEQUENTIAL);
+		LmdbNativeCostVector buildWork = LmdbNativePlanExecutionProfile.profile(build, row, mask, assuredMask,
+				build instanceof PatternPlan ? Mode.BATCH : Mode.SEQUENTIAL);
 		LmdbNativeCostVector insertion = rows(Feature.HASH_BUILD_ROW, Math.min(buildRows, limit),
 				new RowBounds(0D, Math.min(buildBounds.high(), limit)), row);
-		LmdbNativeCostVector probeWork = LmdbNativeCostVectors.plan(probe, row, mask, Feature.BATCH_ROW);
+		LmdbNativeCostVector probeWork = LmdbNativePlanExecutionProfile.profile(probe, row, mask, assuredMask,
+				Mode.BATCH);
 		// build() opens the probe cursor even for an empty table; only pulling and hashing require a build row.
 		LmdbNativeCostVector probeOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
 				probeWork.low(Feature.INDEX_SEEK));
@@ -273,7 +316,7 @@ final class LmdbNativeHashJoin {
 			// untouched row-tier join is opened. Retain both physical routes without claiming sampled counts.
 			SlotPlan fallbackPlan = plan instanceof MultiJoinPlan multi
 					? new MultiJoinPlan(multi.children, new MaskedFilter[0]) : plan;
-			var fallbackPhases = LmdbNativePlanExecutionProfile.phases(fallbackPlan, row, mask, Mode.SEQUENTIAL,
+			var fallbackPhases = LmdbNativePlanExecutionProfile.phases(fallbackPlan, row, mask, assuredMask, Mode.SEQUENTIAL,
 					Feature.GENERATED_ROW);
 			// Candidate.open keeps its outer FilterBatchCursor around both the hash and row fallback.
 			LmdbNativeCostVector fallbackStream = fallbackPhases.streaming().plus(output);
@@ -401,13 +444,21 @@ final class LmdbNativeHashJoin {
 	/** Compare expected feature prices, independently of the physical floors and ceilings retained in each quote. */
 	private static Candidate cheaperCandidate(SlotPlan plan, MaskedFilter[] filters, PatternPlan probe, SlotPlan build,
 			long keyMask, double buildRows, RowState row, LmdbNativeCostVector fallback) {
+		return cheaperCandidate(plan, filters, probe, build, keyMask, buildRows, row, row.boundMask(), row.boundMask(),
+				fallback, true);
+	}
+
+	private static Candidate cheaperCandidate(SlotPlan plan, MaskedFilter[] filters, PatternPlan probe, SlotPlan build,
+			long keyMask, double buildRows, RowState row, long mask, long assuredMask, LmdbNativeCostVector fallback,
+			boolean recordDeclines) {
 		Candidate candidate = new Candidate(probe, build, slotsOf(keyMask),
 				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), 0D, buildRows);
-		LmdbNativeCostVector hash = costQuote(plan, filters, candidate, row, NativeBatch.DEFAULT_ROWS).total();
+		LmdbNativeCostVector hash = costQuote(plan, filters, candidate, row, mask, assuredMask,
+				NativeBatch.DEFAULT_ROWS).total();
 		double hashPrice = LmdbNativeStaticPrior.DEFAULT.expected(hash);
 		double fallbackPrice = LmdbNativeStaticPrior.DEFAULT.expected(fallback);
 		if (!Double.isFinite(hashPrice) || !Double.isFinite(fallbackPrice) || !(hashPrice < fallbackPrice)) {
-			return reject(row, "higher-cost");
+			return reject(row, recordDeclines, "higher-cost");
 		}
 		// The legacy channel remains in operation units; the selector receives the same complete typed quote.
 		double work = 0D;
@@ -569,6 +620,10 @@ final class LmdbNativeHashJoin {
 			this.maxBuildRows = maxBuildRows;
 			this.buildRowsEstimate = buildRowsEstimate;
 		}
+	}
+
+	private static Candidate reject(RowState row, boolean recordDeclines, String reason) {
+		return recordDeclines ? reject(row, reason) : null;
 	}
 
 	private static Candidate reject(RowState row, String reason) {
