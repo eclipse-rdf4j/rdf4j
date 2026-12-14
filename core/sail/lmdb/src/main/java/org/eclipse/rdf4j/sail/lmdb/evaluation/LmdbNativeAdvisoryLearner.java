@@ -280,8 +280,17 @@ final class LmdbNativeAdvisoryLearner {
 						LmdbNativeAccessFacts.Source.valueOf(cells[3]), Integer.parseInt(cells[4]),
 						Integer.parseInt(cells[5]));
 				if (key.indexGeneration() == indexGeneration) {
-					learner.evidence.put(key, new Evidence(Long.parseLong(cells[6]), Double.parseDouble(cells[7]),
-							Double.parseDouble(cells[8])));
+					long samples = Long.parseLong(cells[6]);
+					double weight = Double.parseDouble(cells[7]);
+					double meanLogRatio = Double.parseDouble(cells[8]);
+					// Parsing a floating-point value also accepts NaN and infinities. Persisted evidence must
+					// obey the same finite, bounded recurrence as observations before it can narrow a quote.
+					if (samples <= 0L || !Double.isFinite(weight) || weight <= 0D
+							|| weight > Math.min(samples, 1D / (1D - FORGETTING_FACTOR))
+							|| !Double.isFinite(meanLogRatio) || Math.abs(meanLogRatio) > MAX_LOG_RATIO) {
+						throw new IOException("invalid advisory evidence");
+					}
+					learner.evidence.put(key, new Evidence(samples, weight, meanLogRatio));
 				}
 			}
 		} catch (IOException | IllegalArgumentException failure) {
