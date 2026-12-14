@@ -320,6 +320,29 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void aggregateKernelsQuoteTheWeightedPlanCountBridge() {
+		property("rdf4j.lmdb.packedFtree.enabled", "true");
+		for (String body : List.of("?s <" + EX + "p0> ?o . ?other <" + EX + "p1> ?o",
+				"?s <" + EX + "p0> ?first ; <" + EX + "p1> ?second ; <" + EX + "p2> ?third")) {
+			String query = "SELECT (COUNT(*) AS ?count) WHERE { " + body + " }";
+			List<String> reference = genericRows(query);
+			for (String strategy : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED)) {
+				assertEquals(reference, rows(query, strategy));
+				JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+				assertNotNull(quote);
+				assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+				assertTrue(quote.path("physicalPlan").asText().contains("producer=PlanRows"), quote::toString);
+				assertEquals(1D, expected(quote, GROUP_UPDATE),
+						"an empty weighted projection transfers one count per packed root chunk");
+				assertTrue(expected(quote, SCANNED_ROW) > 0D, "the bridge still pays for its source traversal");
+				assertTrue(expected(quote, LmdbNativeCostVector.Feature.BATCH_ROW) > 0D,
+						"the bridge still pays for packed lane construction and subtree counts");
+			}
+		}
+	}
+
+	@Test
 	void aggregateKernelsQuotePlainAdjacencyJoinsAndFoldTheirCountTail() {
 		property("rdf4j.lmdb.packedFtree.enabled", "false");
 		for (String body : List.of("?s <" + EX + "p0> ?o . ?other <" + EX + "p1> ?o",

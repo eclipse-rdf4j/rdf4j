@@ -344,11 +344,14 @@ final class LmdbNativeKernelExecution {
 			}
 			LmdbNativeKernelIr.Node producer = lowered.kernel.pipeline.getFirst();
 			boolean barePattern = input instanceof PatternPlan && lowered.kernel.pipeline.size() == 1;
-			if (!barePattern && !NativeAggregateKernelInput.canQuoteRootProgram(lowered, producer, parallel)
+			boolean weightedPlanCount = NativeAggregateKernelInput.canQuoteWeightedPlanCount(lowered, producer,
+					parallel);
+			if (!barePattern && !weightedPlanCount
+					&& !NativeAggregateKernelInput.canQuoteRootProgram(lowered, producer, parallel)
 					&& !NativeAggregateKernelInput.canQuoteAdjacencyCount(lowered, producer, parallel)) {
 				return null;
 			}
-			if (!(producer instanceof LmdbNativeKernelIr.ScanQuad)
+			if (!weightedPlanCount && !(producer instanceof LmdbNativeKernelIr.ScanQuad)
 					&& !(producer instanceof LmdbNativeKernelIr.EnumerateAdjKeys)
 					&& !(producer instanceof LmdbNativeKernelIr.EnumerateWildcard)) {
 				return null;

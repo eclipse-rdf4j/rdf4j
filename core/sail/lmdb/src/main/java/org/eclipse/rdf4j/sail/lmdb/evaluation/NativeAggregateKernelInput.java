@@ -118,6 +118,25 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		return hasBoundAdjacencyKeys(continuation, bound);
 	}
 
+	static boolean canQuoteWeightedPlanCount(LmdbNativeKernelLowering.Lowered lowered, Node producer,
+			boolean parallel) {
+		if (parallel || !(producer instanceof LmdbNativeKernelIr.PlanRows planRows)
+				|| !LmdbNativeKernelIr.weightedPlanCount(lowered.kernel) || !plainGlobalAggregate(lowered, false)) {
+			return false;
+		}
+		var request = lowered.bindings.planRequests[planRows.plan];
+		if (!request.batchSafe || request.inputSlots.length != 0 || request.outputSlots.length != 0
+				|| !(request.plan instanceof MultiJoinPlan join) || join.filters.length != 0) {
+			return false;
+		}
+		for (SlotPlan child : join.children) {
+			if (!(child instanceof PatternPlan pattern) || !pattern.p.isConstant()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private static boolean hasBoundAdjacencyKeys(List<Node> nodes, BitSet bound) {
 		for (Node node : nodes) {
 			if (node instanceof LeftGroup group) {
@@ -189,6 +208,9 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			return certifiedWork;
 		}
 		Node producer = lowered.kernel.pipeline.getFirst();
+		if (canQuoteWeightedPlanCount(lowered, producer, parallel)) {
+			return weightedPlanCount(row, (LmdbNativeKernelIr.PlanRows) producer);
+		}
 		LmdbNativeProducerSchedule schedule = lowered.kernel.producerSchedules.forNode(producer);
 		boolean rootProgram = canQuoteRootProgram(lowered, producer, parallel);
 		boolean adjacencyCount = canQuoteAdjacencyCount(lowered, producer, parallel);
@@ -301,6 +323,74 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
 		}
+	}
+
+	private NativeAggregatePhysicalPlan.Work weightedPlanCount(RowState row, LmdbNativeKernelIr.PlanRows producer) {
+		MultiJoinPlan join = (MultiJoinPlan) lowered.bindings.planRequests[producer.plan].plan;
+		if (!LmdbNativePackedFtree.enabled() || !LmdbNativePackedFtree.borrowedFactorsEnabled()
+				|| row.encounterOrderRequired || (join.producedMask() & row.boundMask()) != 0L) {
+			return null;
+		}
+		var packedPlan = LmdbNativePackedFtree.Planner.plan(join, row, new int[0]);
+		if (packedPlan == null) {
+			return null;
+		}
+		double logicalRows = LmdbNativeWork.rowsOut(join, row, row.boundMask());
+		LmdbNativeCostQuote packed = LmdbNativePackedFtreeQuote.quote(packedPlan, row,
+				LmdbNativePackedFtreeQuote.Site.AGGREGATE, 0L, logicalRows);
+		if (packed == null) {
+			return null;
+		}
+		LmdbNativeCostVector preferred = packed.total();
+		// BoundPlan first tries the empty packed projection. A capability or memory refusal can then
+		// try a full factor cursor before selecting merge/hash transport or the ordinary row chain.
+		// Those attempts do not change the expected packed grain, but all belong to its upper envelope.
+		LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
+				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+		if (LmdbNativeFactorRows.enabled()) {
+			var factorPlan = LmdbNativePackedFtree.Planner.plan(join, row,
+					LmdbNativeAggregateCompiler.slotsOf(join.producedMask()));
+			if (factorPlan != null) {
+				LmdbNativeCostQuote factors = LmdbNativePackedFtreeQuote.quote(factorPlan, row,
+						LmdbNativePackedFtreeQuote.Site.ROWS, 0L, logicalRows);
+				if (factors == null) {
+					return null;
+				}
+				fallback = fallback.plus(factors.total());
+			}
+			try (LmdbNativeStrategyProposal<BatchCursor> batch = join.proposeBatch(row, NativeBatch.configuredRows())) {
+				if (batch != null) {
+					fallback = fallback.plus(batch.costQuote().total());
+					if (batch.costQuote().total().high(HASH_BUILD_ROW) > 0D) {
+						// The grouped hash bridge can grow and rehash its build before declining to the chain.
+						// A sampled build estimate does not bound the number of keys it might insert.
+						double relationHigh = 0D;
+						for (SlotPlan child : join.children) {
+							relationHigh = LmdbNativeCostVector.upperAdd(relationHigh,
+									LmdbNativeCostVectors.rowBounds(child, row, row.boundMask()).high());
+						}
+						fallback = fallback.plus(LmdbNativeCostVector.bounds(HASH_BUILD_ROW, 0D, 0D,
+								LmdbNativeCostVector.upperMultiply(3D, relationHigh)))
+								.plus(LmdbNativeCostVector.bounds(HASH_PROBE, 0D, 0D, relationHigh));
+					}
+				}
+			}
+		}
+		LmdbNativeCostVector.Builder inherited = LmdbNativeCostVector.builder();
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			if (feature != GROUP_UPDATE) {
+				inherited.add(feature, 0D, preferred.expected(feature),
+						LmdbNativeCostVector.upperAdd(preferred.high(feature), fallback.high(feature)));
+			}
+		}
+		// The empty projection transfers one weighted count per root chunk, while fallback can transfer
+		// every logical row. The aggregate owner adds these updates exactly once, outside producer work.
+		double updates = preferred.expected(GROUP_UPDATE);
+		double maximum = Math.max(preferred.high(GROUP_UPDATE),
+				LmdbNativeCostVectors.rowBounds(join, row, row.boundMask()).high());
+		var description = new NativeAggregateCostQuotes.Input(updates, 0D, 0D, 0D, 0D, 0D, maximum,
+				inherited.build());
+		return work(row, description, 1, 0D, updates, maximum);
 	}
 
 	private NativeAggregatePhysicalPlan.Work fixed(RowState row, EnumerateAdjKeys keys,
