@@ -1541,6 +1541,21 @@ final class LmdbNativeKernelExecution {
 			LmdbNativeParallelPipelines.TaskReservation quotedReservation, Boolean wildcardFamily, boolean suppressHash,
 			NativeParallelRank rank)
 			throws IOException {
+		if (parallelExecution == ParallelExecution.PREFER) {
+			// These are distinct programs: a failed parallel admission must not impose its repeated-build
+			// decision on the serial fallback. Each attempt closes its resources before the next one opens.
+			if (rowParallelProposalEnabled()) {
+				RowCursor parallel = tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered,
+						scanPredicates, scanVariablePredicates, ParallelExecution.REQUIRE, requestedTier,
+						quotedReservation, wildcardFamily, suppressHash, rank);
+				if (parallel != null) {
+					return parallel;
+				}
+			}
+			return tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered, scanPredicates,
+					scanVariablePredicates, ParallelExecution.DISABLE, requestedTier, null, wildcardFamily,
+					suppressHash, null);
+		}
 		try {
 			return tryOpenRowsAttempt(arg, row, originalExpr, preferScans, distinctSlots, ordered, scanPredicates,
 					scanVariablePredicates, parallelExecution, requestedTier, quotedReservation, wildcardFamily,
@@ -1585,15 +1600,18 @@ final class LmdbNativeKernelExecution {
 		NativeLmdbQuerySource.NativeAdjacency[] views = null;
 		org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation hashReservation = null;
 		try {
+			int admittedWorkers = parallelExecution == ParallelExecution.DISABLE ? 1
+					: quotedReservation == null ? parallelProposalWorkers() : quotedReservation.grantedWorkers();
+			double buildReplays = LmdbNativeParallelKernelRows.expectedBuildReplays(admittedWorkers);
 			LmdbNativeKernelLowering.Lowered semantic = ordered != null
 					? LmdbNativeKernelLowering.lowerOrderedRows(arg, row, preferScans, ordered.orderSlots,
 							ordered.ascending, ordered.limit, ordered.offset, ordered.strictCompare, scanPredicates,
-							scanVariablePredicates, suppressHash)
+							scanVariablePredicates, suppressHash, buildReplays)
 					: distinctSlots != null
 							? LmdbNativeKernelLowering.lowerDistinctRows(arg, row, originalExpr, preferScans,
 									distinctSlots, scanPredicates, scanVariablePredicates)
 							: LmdbNativeKernelLowering.lowerRows(arg, row, originalExpr, preferScans,
-									scanPredicates, scanVariablePredicates, suppressHash);
+									scanPredicates, scanVariablePredicates, suppressHash, buildReplays);
 			if (semantic == null) {
 				if (ordered != null) {
 					// Quiet: the ordinary ladder still sorts outside the kernel; see tryOpenOrderedRows.

@@ -242,8 +242,12 @@ final class LmdbNativeParallelKernelRows {
 		if (!enabled() || !LmdbNativeParallelPipelines.enabled()) {
 			return 1D;
 		}
-		int threads = LmdbNativeParallelPipelines.configuredThreads();
-		return threads >= 2 ? (double) threads * RANGES_PER_WORKER : 1D;
+		return expectedBuildReplays(LmdbNativeParallelPipelines.configuredThreads());
+	}
+
+	/** A quoted route owns its admitted worker count, independently of other globally enabled peers. */
+	static double expectedBuildReplays(int workers) {
+		return workers >= 2 ? (double) workers * RANGES_PER_WORKER : 1D;
 	}
 
 	/**

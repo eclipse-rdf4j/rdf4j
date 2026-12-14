@@ -23,7 +23,7 @@ final class LmdbNativeKernelHashCostQuote {
 
 	/** The gate shares the proposal's source, insertion, lookup and payload populations before lowering. */
 	static LmdbNativeCostVector admissionVector(MultiJoinPlan join, LmdbNativeHashJoin.KernelHashPlan plan,
-			RowState row) {
+			RowState row, double buildReplays) {
 		long mask = row.boundMask();
 		double probeRows = LmdbNativeCostVectors.rows(plan.probe, row, mask);
 		double outputRows = LmdbNativeWork.rowsOut(join, row, mask);
@@ -31,7 +31,7 @@ final class LmdbNativeKernelHashCostQuote {
 			return null;
 		}
 		LmdbNativeCostVector work = buildVector(plan, row, Feature.GENERATED_ROW)
-				.scale(LmdbNativeParallelKernelRows.expectedBuildReplays())
+				.scale(buildReplays)
 				.plus(probeVector(plan, row, Feature.GENERATED_ROW, probeRows, outputRows));
 		FilterWork filters = filterWork(join, plan, row, probeRows, outputRows);
 		return work.plus(filters.probe()).plus(filters.output());
@@ -70,7 +70,7 @@ final class LmdbNativeKernelHashCostQuote {
 				|| fillRows < 1) {
 			return null;
 		}
-		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
+		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeKernelLowering.preferredRowHashPlan(join, row, 1D);
 		if (plan == null) {
 			return null;
 		}
@@ -109,7 +109,8 @@ final class LmdbNativeKernelHashCostQuote {
 				|| !(input instanceof MultiJoinPlan join) || join.filters.length != 0) {
 			return null;
 		}
-		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
+		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeKernelLowering.preferredRowHashPlan(join, row,
+				LmdbNativeParallelKernelRows.expectedBuildReplays(workers));
 		if (plan == null || plan.probe.range != null || plan.build.p.constant == plan.probe.p.constant) {
 			return null;
 		}

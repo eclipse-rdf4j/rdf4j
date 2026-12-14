@@ -436,6 +436,14 @@ final class LmdbNativeHashJoin {
 	 * admission: structural pseudo-cardinalities would grossly overprice cheap bound probes.
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
+		return tryPlanKernel(multiJoin, left, right, row, 1D);
+	}
+
+	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row,
+			double buildReplays) {
+		if (!Double.isFinite(buildReplays) || buildReplays < 1D) {
+			return null;
+		}
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
 			return null;
 		}
@@ -481,7 +489,7 @@ final class LmdbNativeHashJoin {
 		}
 		double chainExpected = LmdbNativeStaticPrior.DEFAULT.expected(
 				LmdbNativePlanExecutionProfile.kernelVector(multiJoin, row, boundMask, Feature.GENERATED_ROW));
-		LmdbNativeCostVector hash = LmdbNativeKernelHashCostQuote.admissionVector(multiJoin, candidate, row);
+		LmdbNativeCostVector hash = LmdbNativeKernelHashCostQuote.admissionVector(multiJoin, candidate, row, buildReplays);
 		double hashExpected = hash == null ? Double.NaN : LmdbNativeStaticPrior.DEFAULT.expected(hash);
 		return Double.isFinite(chainExpected) && Double.isFinite(hashExpected) && hashExpected < chainExpected
 				? candidate : null;
