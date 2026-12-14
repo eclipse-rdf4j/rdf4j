@@ -36,6 +36,8 @@ export type StatementDetailsCardProps = {
   onCopy: (text: string) => void;
   onFollow: (nodeId: string) => void;
   onAdd: (card: StatementCard) => void;
+  /** Adds the statement's predicate to the graph: a property is a resource, with statements of its own. */
+  onAddProperty: () => void;
 };
 
 const CARD_KIND: Record<StatementCard["kind"], string> = {
@@ -104,6 +106,7 @@ export function StatementDetailsCard({
   onCopy,
   onFollow,
   onAdd,
+  onAddProperty,
 }: StatementDetailsCardProps) {
   const { info, uses, cards } = details;
   const description = info?.descriptions
@@ -160,6 +163,11 @@ export function StatementDetailsCard({
           <Icon name="explore" />
         </a>
       </div>
+      <p className="statement-details-actions">
+        <button className="workbench-action workbench-action--secondary" type="button" onClick={onAddProperty}>
+          <Icon name="add" />Add property to graph as a node
+        </button>
+      </p>
       {description ? (
         <p className="statement-details-description" dir={descriptionLanguage.dir}>
           {description.text}

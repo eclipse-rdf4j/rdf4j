@@ -293,7 +293,11 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   `RdfExplorer.resolveRules` reads what the rules need for the nodes whose classes are known (`labelPartsQuery`,
   `labelRuleQuery`: both start from `VALUES ?resource`, and `GraphExplorerQueryTest` holds them to the plan rule of the
   label search), and the first rule that yields a label wins over the usual label. The user's rules are kept in
-  `localStorage` for every repository (`label-profiles.ts`, edited in `label-rules-panel.tsx`). A deployment provides
+  `localStorage` for every repository (`label-profiles.ts`, edited in `label-rules-panel.tsx`). The panel's form adds a
+  rule or changes one (`label-rule-form.ts`: a rule is read into the form as it was written and saved in its place),
+  and suggests what can be typed (`rule-suggestions.ts`, `suggest-input.tsx`): the repository's classes
+  (`classesQuery`, asked for once and kept) and the predicates of a class's instances (`classPredicatesQuery`, a
+  bounded read, once per class). A deployment provides
   rules as label profiles in `workbench.properties` (`graph.label-profiles`, `WorkbenchLabelProfiles.java`, served
   at `/label-profiles`): on for the repositories it names, and switched per repository in the same panel. The Spring
   Boot runner registers that servlet itself (`Rdf4jServerWorkbenchApplication`), as it does every servlet of `web.xml`.

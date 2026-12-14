@@ -89,6 +89,7 @@ import { LabelPreferences } from "./label-preferences.tsx";
 import { compileLabelRules } from "./label-rules.ts";
 import { LabelRules, type LabelRuleProblems } from "./label-rules-panel.tsx";
 import { profileIsOn } from "./label-profiles.ts";
+import { RuleVocabulary } from "./rule-suggestions.ts";
 import { useLabelRules } from "./use-label-rules.ts";
 import { LabelGuidanceNotice } from "./label-guidance.tsx";
 import { labelGuidance, type LabelEvidence } from "./label-policy.ts";
@@ -1331,6 +1332,13 @@ export function GraphExplorerApp({
     labelEvidence.explorer === explorer ? labelEvidence.evidence : EMPTY_LABEL_EVIDENCE, dismissedLabelGuidance),
     [labelPolicy, labelEvidence, explorer, dismissedLabelGuidance]);
   useEffect(() => () => explorer.dispose(), [explorer]);
+  // What the form of "Label rules" suggests: the repository's classes and the predicates of their instances. They are
+  // kept until the repository, the graph scope or the label settings change, or the page is refreshed.
+  const ruleVocabulary = useMemo(() => new RuleVocabulary({
+    ask: (queryToRun, signal) => backgroundQuery(endpoint, queryToRun, signal), scope: graphScope as GraphScope,
+    languages, labelProperties,
+  }), [backgroundQuery, endpoint, graphScope, languages, labelProperties, metadataEpoch]);
+  useEffect(() => () => ruleVocabulary.dispose(), [ruleVocabulary]);
   // A layout worker is started while the page is idle, so a large answer's layout does not wait for one to start.
   useEffect(() => retainGraphLayoutWorker(), []);
   useEffect(() => () => window.clearTimeout(detailsArrivalTimerRef.current), []);
@@ -5171,7 +5179,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
             rules={<LabelRules rules={labelRules.rules} onRules={labelRules.updateRules}
               profiles={labelRules.profiles.map(profile=>({profile,on:profileIsOn(profile,repositoryId,labelRules.choices)}))}
               onProfile={labelRules.setProfile} problems={labelRuleProblems} resolvePrefix={resolvePrefix}
-              prefixes={addPrefixes} compact={compactTerm} />} />
+              prefixes={addPrefixes} compact={compactTerm} vocabulary={ruleVocabulary} />} />
           <ListPreferences style={listStyle} onStyle={changeListStyle} />
         </QueryDrawer>
 
@@ -5527,6 +5535,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                 onCopy={(text) => void copyText(text)}
                 onFollow={focusLinkedNode}
                 onAdd={addStatementCard}
+                onAddProperty={() => void addToGraph([sparqlNodeId({ type: "uri", value: focusedEdge.predicate })], [], "")}
               />
             ) : inspectorOpen && inspectorNode && inspectorDetails ? (
               <NodeDetailsCard

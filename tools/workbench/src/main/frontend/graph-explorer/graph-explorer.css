@@ -465,6 +465,15 @@ html[data-theme="dark"] .graph-explorer {
   grid-column: 1 / -1;
 }
 
+/* A rule has a fourth control, to change it; the one open in the form is marked. */
+.graph-explorer #graph-explorer-app .label-preferences .label-rules li {
+  grid-template-columns: minmax(0, 1fr) repeat(4, 28px);
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .label-rules li.is-editing span {
+  font-weight: 600;
+}
+
 .graph-explorer #graph-explorer-app .label-rule-form {
   display: grid;
   gap: 6px;
@@ -478,6 +487,62 @@ html[data-theme="dark"] .graph-explorer {
 .graph-explorer #graph-explorer-app .label-rule-form textarea {
   resize: vertical;
   font-family: var(--mono);
+  font-size: 12px;
+}
+
+/* What can be typed in a field of the form is suggested in a list under it (suggest-input.tsx). */
+.graph-explorer #graph-explorer-app .rule-suggest {
+  position: relative;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 4px);
+  left: 0;
+  width: 100%;
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--panel);
+  box-shadow: var(--popover-shadow);
+  list-style: none;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: calc(var(--control-radius) - 2px);
+  cursor: pointer;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions li.is-active {
+  background: var(--selected);
+}
+
+/* A term is read whole; its label follows it. */
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions li span {
+  overflow: visible;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions li small {
+  margin-left: auto;
+  font-size: 12px;
+  text-align: right;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions-status {
+  padding: 8px;
   font-size: 12px;
 }
 
@@ -1833,6 +1898,11 @@ html[data-theme="dark"] .graph-explorer {
   margin: 0;
   padding: 0 14px 6px;
   color: var(--muted);
+}
+
+/* What can be done with the statement's predicate. */
+.graph-explorer #graph-explorer-app .statement-details-actions {
+  margin: 6px 14px 4px;
 }
 
 .graph-explorer #graph-explorer-app :is(.statement-details-description, .statement-details-note) {

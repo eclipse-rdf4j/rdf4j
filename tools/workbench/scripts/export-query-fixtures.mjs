@@ -39,6 +39,8 @@ import {
   labelMatchQuery,
   labelPartsQuery,
   labelRuleQuery,
+  classesQuery,
+  classPredicatesQuery,
   resourcePreviewQuery,
   statementCheckQuery,
   seedQuery,
@@ -133,6 +135,15 @@ export function queryFixtures() {
       { ex: "urn:ex:" }, "default"), 1],
     ["label-rule-named", labelRuleQuery(["urn:ex:named", "urn:ex:one"], "?resource rdfs:label ?label",
       { rdfs: "http://www.w3.org/2000/01/rdf-schema#" }, "urn:ex:graph"), 1],
+    // What the form of "Label rules" suggests (rule-suggestions.ts): the classes that have instances (ex:Thing and
+    // rdf:Statement; none in the named graph), and the predicates of a class's instances, or of any resource, each
+    // with whether a value of it is a literal (ex:Thing: ex:relation, rdf:type, ex:labelCode and skos:prefLabel).
+    ["rule-classes", classesQuery("default"), 2],
+    ["rule-classes-named", classesQuery("urn:ex:graph"), 0],
+    ["rule-class-predicates", classPredicatesQuery("urn:ex:Thing", "default"), 4],
+    ["rule-class-predicates-named", classPredicatesQuery("urn:ex:Thing", "urn:ex:graph"), 0],
+    ["rule-predicates", classPredicatesQuery(undefined, "default"), 28],
+    ["rule-predicates-named", classPredicatesQuery(undefined, "urn:ex:graph"), 3],
     // "Add to graph" asks which statements of pasted RDF the repository has (add-document.ts): one that is in two
     // graphs, one with a literal, and one the repository does not have.
     ["statement-check", statementCheckQuery([

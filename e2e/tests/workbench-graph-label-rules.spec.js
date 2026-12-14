@@ -108,7 +108,7 @@ test('a format names the resources of a class from several predicates, and parts
 		.toContainText(['foaf:Person: {foaf:givenName} {foaf:familyName}[ ({ex:born})]']);
 	// The parts are read for the people shown, by subject and predicate.
 	// (People whose classes arrive at different moments are asked about in different queries.)
-	const parts = queries.filter((query) => query.includes('?resource ?p ?o'));
+	const parts = queries.filter((query) => query.startsWith('SELECT ?resource ?p ?o'));
 	expect(parts.some((query) => query.includes('<http://example.org/ada>'))).toBe(true);
 	for (const query of parts) {
 		expect(query).toMatch(/WHERE \{\s*VALUES \?resource \{ (<http:\/\/example\.org\/[a-z]+> )+\} VALUES \?p \{ /);
@@ -130,6 +130,95 @@ test('a format names the resources of a class from several predicates, and parts
 	await panel.getByRole('button', { name: /^Remove the rule foaf:Person/ }).click();
 	await expect(nodeNamed(graph, 'Ada Lovelace (1815)')).toHaveCount(0);
 	await expect(panel.getByRole('list', { name: 'Label rules' })).toHaveCount(0);
+});
+
+test('a rule is opened in the form to be changed, and what is saved takes its place', async ({ page }) => {
+	const { graph, panel } = await openGraphWithAda(page);
+	const type = panel.getByLabel('Class the rule names', { exact: true });
+	const format = panel.getByLabel('Label format', { exact: true });
+	const rules = panel.getByRole('list', { name: 'Label rules' }).locator('li');
+	await type.fill('foaf:Person');
+	await format.fill('{foaf:givenName}');
+	await panel.getByRole('button', { name: 'Add rule', exact: true }).click();
+	await type.fill('ex:Machine');
+	await format.fill('{rdfs:label}!');
+	await panel.getByRole('button', { name: 'Add rule', exact: true }).click();
+	await expect(nodeNamed(graph, 'Ada')).toHaveCount(1);
+	await expect(nodeNamed(graph, 'Analytical Engine!')).toHaveCount(1);
+
+	// The rule is read into the form as it was written, and is typed on at once.
+	await panel.getByRole('button', { name: /^Edit the rule foaf:Person/ }).click();
+	await expect(type).toHaveValue('foaf:Person');
+	await expect(format).toHaveValue('{foaf:givenName}');
+	await expect(format).toBeFocused();
+	await expect(rules.first()).toHaveAttribute('aria-current', 'true');
+	await expect(panel.getByRole('button', { name: 'Add rule', exact: true })).toHaveCount(0);
+
+	// What cannot be read is refused, and the rule stays as it was.
+	await format.fill('{foaf:familyName');
+	await panel.getByRole('button', { name: 'Save rule', exact: true }).click();
+	await expect(panel.getByRole('alert')).toHaveText('A { is not closed.');
+	await expect(nodeNamed(graph, 'Ada')).toHaveCount(1);
+
+	await format.fill('{foaf:familyName}[, {foaf:givenName}]');
+	await panel.getByRole('button', { name: 'Save rule', exact: true }).click();
+	await expect(nodeNamed(graph, 'Lovelace, Ada')).toHaveCount(1);
+	await expect(nodeNamed(graph, 'Hopper')).toHaveCount(1);
+	await expect(rules).toContainText(['foaf:Person: {foaf:familyName}[, {foaf:givenName}]', 'ex:Machine: {rdfs:label}!']);
+	await expect(rules).toHaveCount(2);
+	// The form adds again, and is empty.
+	await expect(panel.getByRole('button', { name: 'Add rule', exact: true })).toBeDisabled();
+	await expect(type).toHaveValue('');
+
+	// Cancel leaves the rule as it is.
+	await panel.getByRole('button', { name: /^Edit the rule ex:Machine/ }).click();
+	await format.fill('{rdfs:label}?');
+	await panel.getByRole('button', { name: 'Cancel', exact: true }).click();
+	await expect(format).toHaveValue('');
+	await expect(nodeNamed(graph, 'Analytical Engine!')).toHaveCount(1);
+	await expect(rules).toHaveCount(2);
+});
+
+test('the classes of the repository and the predicates of their instances are suggested while a rule is typed', async ({ page }) => {
+	const { graph, panel } = await openGraphWithAda(page);
+	const queries = queriesOf(page);
+	const type = panel.getByLabel('Class the rule names', { exact: true });
+	const format = panel.getByLabel('Label format', { exact: true });
+	const classes = panel.getByRole('listbox', { name: 'Classes of the repository' });
+
+	// Every class that has instances; then the ones that match what is typed, by local name here.
+	await type.click();
+	await expect(classes.getByRole('option')).toContainText(['ex:Machine', 'foaf:OnlineAccount', 'foaf:Person']);
+	await type.pressSequentially('pers');
+	await expect(classes.getByRole('option')).toHaveCount(1);
+	await type.press('ArrowDown');
+	await type.press('Enter');
+	await expect(type).toHaveValue('foaf:Person');
+	await expect(classes).toHaveCount(0);
+
+	// The predicates the people have are offered as soon as the format is typed in: those with values to show first.
+	await format.click();
+	const predicates = panel.getByRole('listbox', { name: 'Predicates of the class' });
+	await expect(predicates.getByRole('option')).toContainText(['ex:born', 'foaf:familyName', 'foaf:givenName']);
+	await expect(predicates.getByRole('option', { name: 'foaf:accountName' })).toHaveCount(0);
+	await predicates.getByRole('option', { name: 'foaf:givenName' }).click();
+	await expect(format).toHaveValue('{foaf:givenName}');
+	await expect(predicates).toHaveCount(0);
+	// Inside a placeholder its name is completed, and Enter takes the first match.
+	await format.pressSequentially(' {fam');
+	await expect(predicates.getByRole('option')).toHaveCount(1);
+	await format.press('Enter');
+	await expect(format).toHaveValue('{foaf:givenName} {foaf:familyName}');
+	await format.press('Enter');
+	await expect(nodeNamed(graph, 'Ada Lovelace')).toHaveCount(1);
+
+	// The classes were asked for once, the predicates of the class by its instances; nothing is filtered.
+	const asked = queries.map((query) => decodeURIComponent(query.replace(/\+/g, ' ')));
+	expect(asked.filter((query) => query.includes('SELECT DISTINCT ?type WHERE')).length).toBe(1);
+	const ofClass = asked.filter((query) => query.includes('isLiteral(?o) AS ?literal'));
+	expect(ofClass.length).toBe(1);
+	expect(ofClass[0]).toMatch(/\?resource <[^>]+#type> <http:\/\/xmlns\.com\/foaf\/0\.1\/Person> \. \?resource \?p \?o \. \} LIMIT 5000/);
+	expect(ofClass[0]).not.toMatch(/FILTER/i);
 });
 
 test('a format that cannot be read is refused where it is typed', async ({ page }) => {

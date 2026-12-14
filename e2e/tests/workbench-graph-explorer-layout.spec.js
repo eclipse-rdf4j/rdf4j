@@ -73,7 +73,8 @@ test('with Values on, a label value is drawn like any other value, next to the c
 
 test('the type links of a class with many instances appear only for the card pointed at', async ({ page }) => {
     const explorer = await openWithValues(page);
-    await expect(explorer.locator('g.edge title', { hasText: '→ Human' })).toHaveCount(0);
+    // (The class's own label is a value now, with a link of its own: only the type links are meant.)
+    await expect(explorer.locator('g.edge title', { hasText: 'type → Human' })).toHaveCount(0);
     await expect(explorer.locator('.class-link')).toHaveCount(0);
     await node(explorer, 'Person 3').hover();
     await expect(explorer.locator('.class-link')).toHaveCount(1);

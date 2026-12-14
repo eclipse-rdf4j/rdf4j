@@ -58,7 +58,8 @@ export type CompiledLabelRule = {
 };
 
 const TEXT_LIMIT = 4000;
-const RULE_LIMIT = 64;
+/** How many rules the user can keep. */
+export const LABEL_RULE_LIMIT = 64;
 const PREFIX_NAME = /^(?:[A-Za-z][A-Za-z0-9_.-]*)?$/;
 
 /** The IRI a term names: `<iri>`, a prefixed name, or an absolute IRI written out. Throws with a message for the user. */
@@ -204,7 +205,7 @@ function isLabelRule(value: unknown): value is LabelRule {
 /** The rules among stored or served values, as plain copies; anything that is no rule is left out. */
 export function parseLabelRules(value: unknown): LabelRule[] {
   if (!Array.isArray(value)) return [];
-  return value.filter(isLabelRule).slice(0, RULE_LIMIT).map((rule) => ({
+  return value.filter(isLabelRule).slice(0, LABEL_RULE_LIMIT).map((rule) => ({
     ...(rule.type ? { type: rule.type } : {}),
     ...(rule.format?.trim() ? { format: rule.format } : { query: rule.query }),
     ...(rule.prefixes && Object.keys(rule.prefixes).length ? { prefixes: { ...rule.prefixes } } : {}),
@@ -225,6 +226,61 @@ export function prefixesIn(pattern: string, known: readonly string[], resolvePre
   return declared;
 }
 
+/** A rule as it is typed: its class as written (empty: every resource), its format or pattern, and which of the two. */
+export type LabelRuleDraft = { type: string; text: string; asQuery: boolean };
+
+/** A rule's own prefixes before the page's: what compileLabelRules reads the rule with. */
+const ownFirst = (own: Readonly<Record<string, string>>, resolvePrefix: PrefixResolver): PrefixResolver =>
+  (prefix) => (Object.hasOwn(own, prefix) ? own[prefix] : resolvePrefix(prefix));
+
+/**
+ * How an IRI is written where a term is typed: as a prefixed name when one of the prefixes says it (the longest
+ * namespace, and a local name of plain characters), else written out in angle brackets. resolveTerm reads it back.
+ */
+export function termOf(iri: string, prefixes: readonly string[], resolvePrefix: PrefixResolver): string {
+  let best: { name: string; length: number } | undefined;
+  for (const prefix of prefixes) {
+    const namespace = PREFIX_NAME.test(prefix) ? resolvePrefix(prefix) : undefined;
+    if (!namespace || !iri.startsWith(namespace) || (best && namespace.length <= best.length)) continue;
+    const local = iri.slice(namespace.length);
+    if (/^[A-Za-z0-9_.-]*$/.test(local)) best = { name: `${prefix}:${local}`, length: namespace.length };
+  }
+  return best?.name ?? `<${iri}>`;
+}
+
+/**
+ * The rule a draft says, with the prefixes its format or pattern uses. `own` are the prefixes of the rule the draft
+ * was read from, which come before the page's (`known`, `resolvePrefix`): a rule that is changed keeps reading as it
+ * did. Throws an Error whose message says what is wrong with the draft.
+ */
+export function labelRuleOf(
+  draft: LabelRuleDraft, known: readonly string[], resolvePrefix: PrefixResolver, own: Readonly<Record<string, string>> = {},
+): LabelRule {
+  const resolve = ownFirst(own, resolvePrefix);
+  const body = draft.text.trim();
+  const rule: LabelRule = draft.type.trim() ? { type: resolveTerm(draft.type, resolve) } : {};
+  if (draft.asQuery) {
+    checkLabelPattern(body);
+    rule.query = body;
+  } else {
+    parseLabelFormat(body, resolve);
+    rule.format = body;
+  }
+  const used = prefixesIn(body, [...new Set([...known, ...Object.keys(own)])], resolve);
+  if (Object.keys(used).length) rule.prefixes = used;
+  return rule;
+}
+
+/** A rule as it is typed again, to be changed: labelRuleOf with the rule's prefixes gives the rule back. */
+export function draftOfLabelRule(rule: LabelRule, known: readonly string[], resolvePrefix: PrefixResolver): LabelRuleDraft {
+  const own = rule.prefixes ?? {};
+  return {
+    type: rule.type ? termOf(rule.type, [...new Set([...Object.keys(own), ...known])], ownFirst(own, resolvePrefix)) : "",
+    text: rule.format ?? rule.query ?? "",
+    asQuery: rule.format === undefined,
+  };
+}
+
 /**
  * Makes rules ready to apply. `resolvePrefix` and `knownPrefixes` are the page's; a rule's own prefixes come first.
  * A rule that cannot be used (a format that does not parse, a pattern that does not hold together) is left out and
@@ -239,7 +295,7 @@ export function compileLabelRules(
   const problems: Array<{ index: number; message: string }> = [];
   rules.forEach((rule, index) => {
     const own = rule.prefixes ?? {};
-    const resolve: PrefixResolver = (prefix) => (Object.hasOwn(own, prefix) ? own[prefix] : resolvePrefix(prefix));
+    const resolve = ownFirst(own, resolvePrefix);
     try {
       if (rule.type !== undefined && !isSafeSparqlIri(rule.type)) throw new Error("The class is not an IRI a query can hold.");
       const base = { key: JSON.stringify([index, rule.type ?? "", rule.format ?? "", rule.query ?? ""]), ...(rule.type ? { type: rule.type } : {}) };

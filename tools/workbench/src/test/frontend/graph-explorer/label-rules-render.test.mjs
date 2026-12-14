@@ -45,8 +45,8 @@ const render = (more = {}) => renderToStaticMarkup(createElement(LabelRules, {
 test("without rules the section is a heading and the form to add one", () => {
   const html = render();
   assert.match(html, /<h3>Label rules<\/h3>/);
-  assert.match(html, /<input aria-label="Class the rule names"/);
-  assert.match(html, /<input aria-label="Label format"[^>]*placeholder="\{foaf:givenName\} \{foaf:familyName\}"/);
+  assert.match(html, /<input[^>]*aria-label="Class the rule names"/);
+  assert.match(html, /<input[^>]*aria-label="Label format"[^>]*placeholder="\{foaf:givenName\} \{foaf:familyName\}"/);
   assert.match(html, /<button[^>]*disabled=""[^>]*>Add rule<\/button>/);
   assert.match(html, /aria-pressed="false"[^>]*>Use a query instead</);
   assert.doesNotMatch(html, /aria-label="Label rules"|Label profiles/);
@@ -60,6 +60,23 @@ test("the user's rules are listed in the order they are tried, each with its con
   assert.match(html, /aria-label="Try the rule foaf:Person: \{foaf:givenName\} \{foaf:familyName\} earlier" disabled=""/);
   assert.match(html, /aria-label="Try the rule foaf:Person: \{foaf:givenName\} \{foaf:familyName\} later">/);
   assert.match(html, /aria-label="Remove the rule Every resource: query \?resource foaf:accountName \?label"/);
+});
+
+test("the class and the format are typed with suggestions, which are closed until asked for", () => {
+  const html = render();
+  assert.match(html, /<input[^>]*role="combobox"[^>]*aria-label="Class the rule names"[^>]*aria-autocomplete="list"[^>]*aria-expanded="false"/);
+  assert.match(html, /<input[^>]*role="combobox"[^>]*aria-label="Label format"[^>]*aria-autocomplete="list"[^>]*aria-expanded="false"/);
+  assert.doesNotMatch(html, /role="listbox"/);
+});
+
+test("each rule can be opened in the form to change it", () => {
+  const html = render({ rules: [person, account] });
+  assert.match(html, /<button[^>]*title="Edit this rule" aria-label="Edit the rule foaf:Person: \{foaf:givenName\} \{foaf:familyName\}"/);
+  assert.match(html, /aria-label="Edit the rule Every resource: query \?resource foaf:accountName \?label"/);
+  assert.equal(html.match(/title="Edit this rule"/g).length, 2);
+  // Nothing is being changed yet: the form adds.
+  assert.match(html, />Add rule<\/button>/);
+  assert.doesNotMatch(html, /Save rule|>Cancel</);
 });
 
 test("a rule that cannot be used says why under it", () => {

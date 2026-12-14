@@ -787,6 +787,28 @@ export function labelRuleQuery(
 }
 
 /**
+ * The classes that have instances in the scope: what the class of a label rule is suggested from (rule-suggestions.ts).
+ * The repository reads its rdf:type statements for it, so the answer is asked for once and kept.
+ */
+export function classesQuery(scope: GraphScope, cap = 5001) {
+  return `SELECT DISTINCT ?type WHERE {
+ ${scoped(`?resource <${RDF_TYPE_IRI}> ?type .`, scope)}
+} LIMIT ${checkedCap(cap, 100_000)}`;
+}
+
+/**
+ * The predicates the instances of a class have, each with whether a value of it is a literal: what the {predicates} of
+ * a label format are suggested from. It reads at most `rows` statements, of the class's instances (of any resource
+ * without a class), so it is as quick on a class of any size; nothing is compared or filtered.
+ */
+export function classPredicatesQuery(type: string | undefined, scope: GraphScope, rows = 5000, cap = 1001) {
+  const statements = `${type === undefined ? "" : `?resource <${RDF_TYPE_IRI}> ${iriToken(type)} . `}?resource ?p ?o .`;
+  return `SELECT DISTINCT ?p (isLiteral(?o) AS ?literal) WHERE {
+ { SELECT ?p ?o WHERE { ${scoped(statements, scope)} } LIMIT ${checkedCap(rows, 100_000)} }
+} LIMIT ${checkedCap(cap, 10_000)}`;
+}
+
+/**
  * Which of the statements the repository has: "Add to graph" asks before it draws RDF that was pasted
  * (add-document.ts). Each row gives a statement's three terms, so each is one lookup of that statement; nothing is
  * compared or filtered, and a statement that is in several graphs is answered once.

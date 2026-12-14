@@ -13,7 +13,7 @@
 /**
  * Stroke icons in the Workbench's style: 24px paths drawn with currentColor at 1.75px (the workbench-action-icon
  * rule in styles/workbench-refresh.css sizes and strokes them). Where the Workbench has an icon for the same meaning
- * (query, chevron, close, search, settings, explore, copy, execute, help) the path is the Workbench's own
+ * (query, chevron, close, search, settings, explore, copy, execute, edit, help) the path is the Workbench's own
  * (actionIconCatalog in classic/workbenchViews.ts).
  */
 const ICON_PATHS = {
@@ -41,6 +41,7 @@ const ICON_PATHS = {
   copy: "M8 8h11v12H8zM6 16H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h8.5A1.5 1.5 0 0 1 15 5v1",
   clear: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16Zm-3 5 6 6m0-6-6 6",
   delete: "M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5",
+  edit: "m4 20 4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Zm10-13 3 3",
   values: "M10 7H6v5h4v1a3 3 0 0 1-3 3M19 7h-4v5h4v1a3 3 0 0 1-3 3",
   expand: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17ZM12 8.5v7M8.5 12h7",
   pin: "M9 4h6l-1 6 3 3H7l3-3-1-6ZM12 13v7",

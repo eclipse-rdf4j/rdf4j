@@ -214,6 +214,20 @@ class GraphExplorerQueryTest {
 		}
 	}
 
+	@ParameterizedTest(name = "{0} starts from the instances of its class")
+	@ValueSource(strings = { "rule-class-predicates", "rule-class-predicates-named" })
+	void thePredicatesOfAClassAreReadFromItsInstances(String name) throws IOException {
+		// The form of "Label rules" suggests the predicates the instances of a class have: the instances come from the
+		// class, their statements from the instances, in a named graph as well. Nothing is joined against a scan.
+		try (RepositoryConnection connection = repository.getConnection()) {
+			TupleQuery query = connection.prepareTupleQuery(QueryLanguage.SPARQL, fixture(name + ".rq"));
+			Explanation explanation = query.explain(Explanation.Level.Executed);
+			String plan = explanation.toString();
+			assertThat(unrestrictedScans(explanation.toGenericPlanNode(), new ArrayList<>())).as(plan).isEmpty();
+			assertThat(plan).as(plan).doesNotContain("HashJoinIteration").doesNotContain("Filter");
+		}
+	}
+
 	/**
 	 * The statement patterns and property paths whose subject and object are both free where they run: each reads every
 	 * statement of its scope (with its predicate) instead of starting from a node.
