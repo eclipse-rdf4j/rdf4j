@@ -15344,6 +15344,11 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return directAdjacency != null;
+		}
+
+		@Override
 		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 			checkOpen();
 			if (!hasStatementsInSource()) {
@@ -16266,6 +16271,15 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public Value lazyValue(long id) throws QueryEvaluationException {
 			return lazyValue(id, ValuePosition.NONE);
+		}
+
+		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			if (closed.get() || storeTxnStarted.get()) {
+				return null;
+			}
+			// The read snapshot reserves its epoch independently, including when the dataset retires mid-scan.
+			return readView.valueSnapshot().openWorkerDictionaryReader();
 		}
 
 		@Override
@@ -17497,6 +17511,11 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> hasStatementsInSource()
 					? tripleStore.distinctFanOutKeys(predicate, bySubject, explicit)
 					: OptionalDouble.empty());
+		}
+
+		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return directAdjacency != null;
 		}
 
 		@Override

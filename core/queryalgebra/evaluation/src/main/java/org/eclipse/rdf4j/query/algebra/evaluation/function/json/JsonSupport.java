@@ -486,7 +486,11 @@ public final class JsonSupport {
 				break;
 			default:
 				if (c < 0x20) {
-					escape = String.format("\\u%04x", (int) c);
+					sb.append(s, start, i)
+							.append("\\u00")
+							.append(Character.forDigit(c >>> 4, 16))
+							.append(Character.forDigit(c & 0xf, 16));
+					start = i + 1;
 				}
 			}
 			if (escape != null) {

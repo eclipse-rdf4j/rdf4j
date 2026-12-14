@@ -458,6 +458,18 @@ final class LmdbNativePlanExecutionProfile {
 		return new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL).filter(guard, runs, available, available);
 	}
 
+	/** Native predicates executed outside a general cursor or kernel, with a separately established input size. */
+	static LmdbNativeCostVector nativeFilter(NativeBooleanFilter filter, RowState row, long available,
+			double rows, LmdbNativeWork.RowBounds bounds) {
+		LmdbNativePlanExecutionProfile profile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL);
+		if (bounds.high() == 0D) {
+			return LmdbNativeCostVector.zero();
+		}
+		double expected = Double.isNaN(rows) ? LmdbNativeCostVectors.perRow(Feature.INTERPRETED_ROW, rows, row)
+				.expected(Feature.INTERPRETED_ROW) : rows;
+		return LmdbNativeCostVectors.repeated(profile.filter(filter, 1D, available, 0L), expected, bounds);
+	}
+
 	/** The access work an EXISTS witness in {@code filter} does over {@code rows} rows bound by {@code mask}. */
 	private LmdbNativeCostVector witness(NativeBooleanFilter filter, double rows, long mask, long assuredMask) {
 		// One unsupported operand rolls back every provisional witness in the family, including valid siblings.

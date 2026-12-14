@@ -56,6 +56,10 @@ final class LmdbNativeOptionalReplay {
 	}
 
 	static Plan plan(LeftGroup group, Kernel kernel) {
+		// A continuation can change the next match of the same arm without changing the arm's entry key.
+		if (kernel.countPlan.requiresRowOrder()) {
+			return null;
+		}
 		BitSet inputs = new BitSet(kernel.columnCount);
 		boolean[] scanBacked = new boolean[1];
 		BitSet outputs = proveGroup(group, kernel, new BitSet(kernel.columnCount), inputs, scanBacked);

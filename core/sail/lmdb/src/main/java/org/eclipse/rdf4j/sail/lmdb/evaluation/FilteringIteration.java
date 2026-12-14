@@ -318,6 +318,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	final NativeLmdbQuerySource source;
 	final SlotPlan arg;
 	final boolean replaySafe;
+	final boolean dictionaryInput;
 	final NativeSlotLayout layout;
 	final int[] sourceSlots;
 	final String[] targetNames;
@@ -389,6 +390,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		this.source = source;
 		this.arg = arg;
 		this.replaySafe = SlotPlan.encounterOrderReplaySafe(arg);
+		this.dictionaryInput = SlotPlan.mayReadDictionary(arg);
 		this.layout = layout;
 		this.sourceSlots = sourceSlots;
 		this.targetNames = targetNames;
@@ -1071,7 +1073,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			snapshots.cancellationPoll(row.cancellation::check);
 			long ordinal = 0L;
 			long[] packed = new long[sortLayout.liveToPlan.length];
-			try (RowCursor cursor = openSortInput(row, parallelInput)) {
+			try (RowCursor cursor = openSortInput(row, parallelInput).materializedRows()) {
 				while (row.advance(cursor)) {
 					sortLayout.pack(row.slots, packed);
 					snapshots.add(packed, ordinal++);
@@ -1232,7 +1234,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			snapshots.cancellationPoll(row.cancellation::check);
 			long[] packed = new long[sortLayout.liveToPlan.length];
 			long ordinal = 0L;
-			try (RowCursor cursor = openSortInput(row, parallelInput)) {
+			NativeUnorderedInput input = openSortInput(row, parallelInput);
+			try (RowCursor cursor = input.materializedRows();
+					var dictionaryReader = LmdbNativeKernelExecution.scopesDictionaryFills(input.cursor) ? null
+							: row.source.openWorkerDictionaryReader()) {
 				while (row.advance(cursor)) {
 					if (topKDistinct == null || topKDistinct.add(row.slots)) {
 						sortLayout.pack(row.slots, packed);
@@ -1293,12 +1298,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return null;
 	}
 
-	private RowCursor openSortInput(RowState row, boolean parallelInput) throws IOException {
+	private NativeUnorderedInput openSortInput(RowState row, boolean parallelInput) throws IOException {
 		// Only the ranked merge carries worker range ordinals. If it cannot serve this subquery, the sort
 		// assigns ordinals as it reads. Taking pages in arrival order would change which ties survive the slice.
 		// This row belongs to the sort and must retain the requirement throughout lazy input consumption.
 		row.encounterOrderRequired |= parallelInput;
-		return openUnorderedInput(row).materializedRows();
+		return openUnorderedInput(row);
 	}
 
 	private static boolean safeTopKCapacity(long emitCap, int slotCount) {
@@ -4144,7 +4149,10 @@ final class NativeRowsIteration
 		while (!closed) {
 			cancellation.check();
 			if (batchIndex >= batch.selectedCount) {
-				int filled = unorderedInput.fill();
+				int filled;
+				try (var dictionaryReader = step.dictionaryInput ? row.source.openWorkerDictionaryReader() : null) {
+					filled = unorderedInput.fill();
+				}
 				batch = unorderedInput.batch;
 				cancellation.check();
 				if (filled == 0) {

@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -30,9 +31,13 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.rio.RDFFormat;
@@ -75,7 +80,7 @@ class LmdbZeroFractionDateTimeTest {
 		}
 		StoreProperties properties = new StoreProperties(directory);
 		assertThat(properties.load()).isTrue();
-		assertThat(properties.getVersion()).isEqualTo("7");
+		assertThat(properties.getVersion()).isEqualTo("8");
 		assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 		SailRepository reopened = new SailRepository(new LmdbStore(directory, config));
 		try {
@@ -188,6 +193,11 @@ class LmdbZeroFractionDateTimeTest {
 		Literal endOfDay = VF.createLiteral("2024-12-31T24:00:00Z", XSD.DATETIME);
 		Literal yearZero = VF.createLiteral("0000-01-01", XSD.DATE);
 		var inputs = List.of(inline, negative, padded, leapSecond, endOfDay, yearZero);
+		var validParts = Map.of(inline, List.of("2000", "2"), negative, List.of("-500", "7"),
+				leapSecond, List.of("2016", "12"), endOfDay, List.of("2025", "1"));
+		var registry = FunctionRegistry.getInstance();
+		var year = registry.get(FN.YEAR_FROM_DATETIME.stringValue()).orElseThrow();
+		var month = registry.get(FN.MONTH_FROM_DATETIME.stringValue()).orElseThrow();
 		var config = config().setNativeEvaluationEnabled(false)
 				.setDirectAdjacencyEnabled(false)
 				.setInlineLiterals(true);
@@ -209,23 +219,20 @@ class LmdbZeroFractionDateTimeTest {
 					for (Literal expected : inputs) {
 						var row = answers.next();
 						assertThat(row.getValue("stamp")).isEqualTo(expected);
-						try {
-							var calendar = expected.calendarValue();
-							assertThat(row.getValue("year"))
-									.isEqualTo(VF.createLiteral(Integer.toString(calendar.getYear()),
-											XSD.INTEGER));
-							assertThat(row.getValue("month"))
-									.isEqualTo(VF.createLiteral(Integer.toString(calendar.getMonth()),
-											XSD.INTEGER));
-						} catch (IllegalArgumentException malformed) {
-							assertThat(row.hasBinding("year")).isFalse();
-							assertThat(row.hasBinding("month")).isFalse();
-						}
+						var parts = validParts.get(expected);
+						// The registered functions determine whether malformed terms bind a date part.
+						Value expectedYear = parts == null ? evaluateCalendarPart(year, expected)
+								: VF.createLiteral(parts.get(0), XSD.INTEGER);
+						Value expectedMonth = parts == null ? evaluateCalendarPart(month, expected)
+								: VF.createLiteral(parts.get(1), XSD.INTEGER);
+						assertThat(row.getValue("year")).as("YEAR(%s)", expected).isEqualTo(expectedYear);
+						assertThat(row.getValue("month")).as("MONTH(%s)", expected).isEqualTo(expectedMonth);
 					}
 					assertThat(answers.hasNext()).isFalse();
 				}
 			}
 			var values = (ValueStore) store.getValueFactory();
+			assertThat(((Literal) values.getValue(values.getId(padded))).calendarValue().getYear()).isOne();
 			long id = values.getId(inline);
 			assertThat(ValueIds.isInlined(id)).isTrue();
 			for (Literal dictionary : inputs.subList(1, inputs.size())) {
@@ -242,6 +249,14 @@ class LmdbZeroFractionDateTimeTest {
 			assertThat(values.getValue(id)).isEqualTo(inline);
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	private static Value evaluateCalendarPart(Function function, Literal literal) {
+		try {
+			return function.evaluate(VF, literal);
+		} catch (ValueExprEvaluationException malformed) {
+			return null;
 		}
 	}
 
@@ -262,11 +277,11 @@ class LmdbZeroFractionDateTimeTest {
 
 	@Test
 	void futureStoreVersionIsRejectedBeforeReadingValues() {
-		new StoreProperties(directory).setVersion("8").save();
+		new StoreProperties(directory).setVersion("9").save();
 		LmdbStore store = new LmdbStore(directory, config());
 		try (var cleanup = LmdbTestUtil.onClose(store::shutDown)) {
 			assertThatThrownBy(store::init).isInstanceOf(SailException.class)
-					.hasStackTraceContaining("supported persisted formats are 2 and 7");
+					.hasStackTraceContaining("supported persisted formats are 2 and 8");
 		}
 	}
 
@@ -275,7 +290,7 @@ class LmdbZeroFractionDateTimeTest {
 		try (LmdbNativeBulkStore ignored = new LmdbNativeBulkStore(directory.toPath(), config())) {
 			StoreProperties properties = new StoreProperties(directory);
 			assertThat(properties.load()).isTrue();
-			assertThat(properties.getVersion()).isEqualTo("7");
+			assertThat(properties.getVersion()).isEqualTo("8");
 			assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 		}
 	}
@@ -300,7 +315,7 @@ class LmdbZeroFractionDateTimeTest {
 
 		StoreProperties properties = new StoreProperties(target.toFile());
 		assertThat(properties.load()).isTrue();
-		assertThat(properties.getVersion()).isEqualTo("7");
+		assertThat(properties.getVersion()).isEqualTo("8");
 		assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 
 		List<Literal> literals = zeroFractions();

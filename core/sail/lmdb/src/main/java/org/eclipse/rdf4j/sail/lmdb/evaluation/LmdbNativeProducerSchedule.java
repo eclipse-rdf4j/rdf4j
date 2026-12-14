@@ -56,11 +56,14 @@ final class LmdbNativeProducerSchedule {
 	static final int GRAINS = 5;
 
 	final Node producer;
+	private final int pipelineOrdinal;
 	final int firstIndex;
 	final int nextIndex;
 	final int[] instructionGrains;
 	final Layout layout;
 	final List<List<Node>> programs;
+	final List<FilterValue> earlyPageProofs;
+	final List<FilterValue> earlyPhysicalProofs;
 	final int[][] savedColumns;
 	private final int programMask;
 	private final int retainedColumns;
@@ -70,16 +73,20 @@ final class LmdbNativeProducerSchedule {
 	final boolean contextObserved;
 	final int outputMask;
 
-	private LmdbNativeProducerSchedule(Node producer, int firstIndex, int nextIndex, int[] instructionGrains,
+	private LmdbNativeProducerSchedule(List<Node> nodes, int pipelineOrdinal, int firstIndex, int nextIndex,
+			int[] instructionGrains,
 			Layout layout, List<List<Node>> programs,
 			int[][] savedColumns, int[][] channels, boolean aggregate, boolean weightedNumeric,
 			boolean contextObserved, int outputMask) {
-		this.producer = producer;
+		this.producer = nodes.get(firstIndex);
+		this.pipelineOrdinal = pipelineOrdinal;
 		this.firstIndex = firstIndex;
 		this.nextIndex = nextIndex;
 		this.instructionGrains = instructionGrains;
 		this.layout = layout;
 		this.programs = List.copyOf(programs);
+		this.earlyPageProofs = proofPrefix(nodes, firstIndex + 1, nextIndex);
+		this.earlyPhysicalProofs = physicalPrefix(earlyPageProofs, layout);
 		this.savedColumns = savedColumns;
 		int programMask = 0;
 		int retainedColumns = 0;
@@ -98,9 +105,39 @@ final class LmdbNativeProducerSchedule {
 		this.outputMask = outputMask;
 	}
 
+	/** Use instruction order, before grouping by grain. The schedule ends before any loop-carried write. */
+	private static List<FilterValue> proofPrefix(List<Node> nodes, int start, int end) {
+		List<FilterValue> result = new ArrayList<>();
+		for (int i = start; i < end; i++) {
+			Node node = nodes.get(i);
+			if (node instanceof BindAlias) {
+				continue;
+			}
+			if (!(node instanceof FilterValue filter) || filter.pageProof == null || filter.args.length == 0) {
+				break;
+			}
+			result.add(filter);
+		}
+		return List.copyOf(result);
+	}
+
+	/** Ordinary traversal has only the root and predicate available before it visits the payload. */
+	private static List<FilterValue> physicalPrefix(List<FilterValue> proofs, Layout layout) {
+		for (int i = 0; i < proofs.size(); i++) {
+			for (Operand argument : proofs.get(i).args) {
+				if (argument.kind != Operand.COL
+						|| (argument.index != layout.rootCol && argument.index != layout.predicateCol)) {
+					return proofs.subList(0, i);
+				}
+			}
+		}
+		return proofs;
+	}
+
 	static final class Index {
 		private final Map<List<Node>, Map<Node, LmdbNativeProducerSchedule>> pipelines = new IdentityHashMap<>();
 		private final List<LmdbNativeProducerSchedule> ordered = new ArrayList<>();
+		private int nextPipeline;
 
 		LmdbNativeProducerSchedule get(List<Node> pipeline, Node producer) {
 			Map<Node, LmdbNativeProducerSchedule> sites = pipelines.get(pipeline);
@@ -127,7 +164,7 @@ final class LmdbNativeProducerSchedule {
 		 */
 		void removeForVectorTail(List<Node> pipeline, Node producer) {
 			Map<Node, LmdbNativeProducerSchedule> sites = pipelines.get(pipeline);
-			if (sites == null) {
+			if (sites == null || sites.isEmpty()) {
 				return;
 			}
 			LmdbNativeProducerSchedule removed = sites.remove(producer);
@@ -148,6 +185,9 @@ final class LmdbNativeProducerSchedule {
 
 	static Index create(Kernel kernel) {
 		Index result = new Index();
+		if (kernel.countPlan.requiresRowOrder()) {
+			return result;
+		}
 		Aggregate terminal = kernel.terminal instanceof Aggregate aggregate
 				&& kernel.aggregateStateMode == Kernel.AggregateStateMode.HASHED ? aggregate : null;
 		visit(result, kernel.pipeline, terminal, kernel.terminal, kernel.columnCount);
@@ -155,13 +195,26 @@ final class LmdbNativeProducerSchedule {
 	}
 
 	private static void visit(Index index, List<Node> nodes, Aggregate terminal, Terminal consumer, int columns) {
+		int ordinal = index.nextPipeline++;
+		// List.copyOf can retain a shared arm. A witness and a terminal UNION branch then have the same
+		// lookup key but different continuations. Visit descendants too, since they inherit the continuation.
+		Map<Node, LmdbNativeProducerSchedule> previous = index.pipelines.get(nodes);
+		if (previous != null) {
+			index.ordered.removeAll(previous.values());
+		}
+		Map<Node, LmdbNativeProducerSchedule> sites = Map.of();
 		for (int position = 0; position < nodes.size(); position++) {
 			Node node = nodes.get(position);
 			Layout layout = Layout.of(node);
-			if (layout != null) {
-				LmdbNativeProducerSchedule schedule = build(nodes, position, layout, terminal, consumer, columns);
+			// Reused nodes in the same pipeline can also have different suffixes.
+			if (previous == null && layout != null && nodes.indexOf(node) == nodes.lastIndexOf(node)) {
+				LmdbNativeProducerSchedule schedule = build(nodes, ordinal, position, layout, terminal, consumer,
+						columns);
 				if (schedule != null) {
-					index.pipelines.computeIfAbsent(nodes, ignored -> new IdentityHashMap<>()).put(node, schedule);
+					if (sites.isEmpty()) {
+						sites = new IdentityHashMap<>();
+					}
+					sites.put(node, schedule);
 					index.ordered.add(schedule);
 				}
 			}
@@ -180,9 +233,10 @@ final class LmdbNativeProducerSchedule {
 				visit(index, hash.pipeline, null, consumer, columns);
 			}
 		}
+		index.pipelines.put(nodes, sites);
 	}
 
-	private static LmdbNativeProducerSchedule build(List<Node> nodes, int position, Layout layout,
+	private static LmdbNativeProducerSchedule build(List<Node> nodes, int ordinal, int position, Layout layout,
 			Aggregate terminal, Terminal consumer, int columns) {
 		int[] grain = new int[columns];
 		int[] readGrain = new int[columns];
@@ -226,8 +280,9 @@ final class LmdbNativeProducerSchedule {
 			BitSet reads = reads(node, columns);
 			BitSet writes = new BitSet(columns);
 			node.produced(writes);
-			if (writes.intersects(physical)) {
-				break; // coordinate rewrites belong to their original row continuation
+			if (writes.intersects(physical) || writes.intersects(carried)) {
+				// A later filter can reject this mapping, but the next mapping must still see this write.
+				break;
 			}
 			int level = controlGrain;
 			for (int col = reads.nextSetBit(0); col >= 0; col = reads.nextSetBit(col + 1)) {
@@ -350,7 +405,7 @@ final class LmdbNativeProducerSchedule {
 			programs.set(g, List.copyOf(programs.get(g)));
 			savedColumns[g] = saved[g].stream().toArray();
 		}
-		return new LmdbNativeProducerSchedule(nodes.get(position), position, end,
+		return new LmdbNativeProducerSchedule(nodes, ordinal, position, end,
 				instructionGrains.stream().mapToInt(Integer::intValue).toArray(), layout, programs, savedColumns,
 				channels,
 				fold, weightedNumeric, contextObserved, outputMask);
@@ -608,29 +663,81 @@ final class LmdbNativeProducerSchedule {
 	}
 
 	private static BitSet loopCarriedColumns(List<Node> nodes, int start, int columns, BitSet physical) {
-		BitSet initialized = (BitSet) physical.clone();
-		BitSet exposedReads = new BitSet(columns);
-		BitSet writes = new BitSet(columns);
-		for (int index = start; index < nodes.size(); index++) {
+		LoopDependencies loop = new LoopDependencies();
+		for (int index = nodes.size() - 1; index >= start; index--) {
 			Node node = nodes.get(index);
-			BitSet inputs = reads(node, columns);
-			inputs.andNot(initialized);
-			exposedReads.or(inputs);
-			LmdbNativeKernelIr.visitNodes(List.of(node), nested -> nested.produced(writes));
 			// Conditional and nested producers do not establish an unconditional definition on every mapping.
-			if (node instanceof BindAlias || node instanceof BindHook) {
-				node.produced(initialized);
+			loop.prepend(node, reads(node, columns), node instanceof BindAlias || node instanceof BindHook);
+		}
+		BitSet carried = loop.exposedReads;
+		carried.and(loop.writes);
+		carried.andNot(physical);
+		return carried;
+	}
+
+	/** Backwards summary of one continuation, shared by projection scheduling and weighted COUNT. */
+	static final class LoopDependencies {
+		private final BitSet exposedReads = new BitSet();
+		private final BitSet writes = new BitSet();
+
+		void prepend(Node node, BitSet inputs, boolean definesOutputs) {
+			if (definesOutputs) {
+				BitSet outputs = new BitSet();
+				node.produced(outputs);
+				exposedReads.andNot(outputs);
+				writes.or(outputs);
+			} else {
+				LmdbNativeKernelIr.visitNodes(List.of(node), nested -> nested.produced(writes));
+			}
+			// A read in the defining instruction still observes the previous value.
+			exposedReads.or(inputs);
+		}
+
+		boolean carriesValues() {
+			return writesTo(this);
+		}
+
+		boolean writesTo(LoopDependencies next) {
+			return writes.intersects(next.exposedReads);
+		}
+
+		boolean writesAny(BitSet inputs) {
+			return writes.intersects(inputs);
+		}
+
+		LoopDependencies copy() {
+			LoopDependencies result = new LoopDependencies();
+			result.merge(this);
+			return result;
+		}
+
+		void merge(LoopDependencies other) {
+			exposedReads.or(other.exposedReads);
+			writes.or(other.writes);
+		}
+
+		void reset(int[] columns) {
+			for (int column : columns) {
+				exposedReads.clear(column);
+				writes.set(column);
 			}
 		}
-		exposedReads.and(writes);
-		exposedReads.andNot(physical);
-		return exposedReads;
+
+		/** The frame reads the entry values and restores them on exit, hiding all intervening writes. */
+		void restore(int[] columns) {
+			for (int column : columns) {
+				exposedReads.set(column);
+				writes.clear(column);
+			}
+		}
 	}
 
 	private void key(StringBuilder key) {
 		// The ordinary pipeline already identifies every instruction. Record only their schedule here, so diagnostic
 		// readers see each producer/BIND once while the compiler key still distinguishes every placement decision.
 		key.append("schedule(")
+				.append(pipelineOrdinal)
+				.append(':')
 				.append(firstIndex)
 				.append("->")
 				.append(nextIndex)

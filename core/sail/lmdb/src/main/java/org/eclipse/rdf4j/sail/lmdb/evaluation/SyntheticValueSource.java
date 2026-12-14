@@ -225,6 +225,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		generatedKeyAuthority = new NativeGeneratedKeyAuthority(authority, context);
 	}
 
+	boolean acceptsInlineArithmetic() {
+		return context != null && !context.isClosed() && generatedKeyAuthority == null
+				&& !context.hasQueryScopedValues();
+	}
+
 	long internComputedValue(CopyBinding assignment, Value value, int positionMask) {
 		if (value == null) {
 			return UNKNOWN;
@@ -242,7 +247,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	long internComputedValue(CopyBinding assignment, LmdbNativeValueCodec.DecodedValue value, int positionMask,
-			RowState row) {
+			LmdbNativeSlotReader row) {
 		if (generatedKeyAuthority != null && generatedKeyPlan.discards(assignment)) {
 			return LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 		}
@@ -417,6 +422,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	@Override
 	public Object valueLookupScope() {
 		return delegate.valueLookupScope();
+	}
+
+	@Override
+	public SailClosable openWorkerDictionaryReader() {
+		return delegate.openWorkerDictionaryReader();
 	}
 
 	@Override
@@ -915,6 +925,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public boolean supportsBorrowedFactorCounts() {
+		return delegate.supportsBorrowedFactorCounts();
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return synthetic(predicate) ? OptionalLong.empty()
 				: delegate.adjacencyKeyDomainCardinality(predicate, bySubject);
@@ -1081,11 +1096,6 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 			// themselves
 			// stay in the shared id space and therefore remain valid when partial results are merged before close.
 			installGeneratedKeyPolicy(generatedKeyPlan);
-		}
-
-		@Override
-		public SailClosable openWorkerDictionaryReader() {
-			return owned.openWorkerDictionaryReader();
 		}
 
 		@Override

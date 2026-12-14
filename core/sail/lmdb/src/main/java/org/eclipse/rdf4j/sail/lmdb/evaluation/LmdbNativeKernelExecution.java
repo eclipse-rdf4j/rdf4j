@@ -87,6 +87,14 @@ final class LmdbNativeKernelExecution {
 		return replaySafe ? FILL_ROWS : 1;
 	}
 
+	/** True when this cursor scopes its buffered input reads. */
+	static boolean scopesDictionaryFills(RowCursor cursor) {
+		while (cursor instanceof FusedRuntimeRowCursor fused) {
+			cursor = fused.delegate;
+		}
+		return cursor instanceof KernelRowCursor kernel && kernel.dictionaryFills;
+	}
+
 	/** Publishes a completed worker-local counter set after its cursors have released any prefetched payload. */
 	static void publishKernelWork(TupleExpr target, KernelWorkCounters counters) {
 		if (counters == null) {
@@ -844,6 +852,7 @@ final class LmdbNativeKernelExecution {
 			long[] buffer = new long[stride * FILL_ROWS];
 			JaninoKernel acceptedKernel = kernel;
 			LmdbNativeKernelHooks acceptedHooks = hooks;
+			boolean dictionaryInput = lowered.bindings.mayReadDictionary();
 			// Aggregate kernels finish input and reduction before their first fill emits a row.
 			List<BindingSet> results = NativeReplayBindingList.copyCompleted(new NativeReplayBindingList.BindingRows() {
 				private int next, filled;
@@ -851,7 +860,9 @@ final class LmdbNativeKernelExecution {
 				@Override
 				public BindingSet next() {
 					if (next >= filled) {
-						filled = LmdbNativeJaninoCodegen.fill(acceptedKernel, buffer, FILL_ROWS, route);
+						try (var dictionaryReader = dictionaryInput ? row.source.openWorkerDictionaryReader() : null) {
+							filled = LmdbNativeJaninoCodegen.fill(acceptedKernel, buffer, FILL_ROWS, route);
+						}
 						next = 0;
 						if (filled == 0) {
 							return null;
@@ -1868,13 +1879,14 @@ final class LmdbNativeKernelExecution {
 			// Preserve the bound kernel's query/private-probe control before publishing a buffered row owner.
 			KernelRuntime.checkCancelled(kernelContext.cancellation);
 			int fillRows = rowFillSize(SlotPlan.encounterOrderReplaySafe(arg));
+			boolean dictionaryInput = lowered.bindings.mayReadDictionary();
 			long[] initialBuffer = null;
 			int initialRows = 0;
 			if (hashReservation != null) {
 				// A hash build drains before the probe loop. Finish that potentially refusing build before returning
 				// the cursor, retaining any first output page so no row or filter evaluation is repeated on success.
 				initialBuffer = new long[Math.max(lowered.bindings.columnEngineSlots.length, 1) * fillRows];
-				try {
+				try (var dictionaryReader = dictionaryInput ? row.source.openWorkerDictionaryReader() : null) {
 					initialRows = LmdbNativeJaninoCodegen.fill(kernel, initialBuffer, fillRows, route);
 				} catch (KernelRuntime.HashBuildRefusedException refused) {
 					throw new SerialHashBuildRefusal(refused);
@@ -1895,7 +1907,7 @@ final class LmdbNativeKernelExecution {
 
 			KernelRowCursor cursor = new KernelRowCursor(kernel, lowered.kernel, probe, scanner, hooks, views, row,
 					lowered.bindings.columnEngineSlots, lowered.bindings.residualFilters, hashReservation, route,
-					fillRows, initialBuffer, initialRows);
+					fillRows, dictionaryInput && fillRows > 1, initialBuffer, initialRows);
 			// Ownership has moved to the cursor. Null every local so the finally block cannot double-close it.
 			kernel = null;
 			probe = null;
@@ -2399,6 +2411,7 @@ final class LmdbNativeKernelExecution {
 		private final TerminalPackedRow terminalRow;
 		private final long[] buffer;
 		private final int fillRows;
+		private final boolean dictionaryFills;
 		private int bufferRows;
 		private int bufferPos;
 		private int activeMark = -1;
@@ -2413,7 +2426,7 @@ final class LmdbNativeKernelExecution {
 				NativeLmdbQuerySource.NativeAdjacency[] views, RowState row, int[] columnSlots,
 				List<MaskedFilter> residualFilters,
 				org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation hashReservation, String route,
-				int fillRows, long[] initialBuffer, int initialRows) {
+				int fillRows, boolean dictionaryFills, long[] initialBuffer, int initialRows) {
 			this.route = route;
 			this.kernel = kernel;
 			this.program = program;
@@ -2427,6 +2440,7 @@ final class LmdbNativeKernelExecution {
 			this.terminalRow = residualFilters.isEmpty() ? TerminalPackedRow.prove(row, columnSlots) : null;
 			this.hashReservation = hashReservation;
 			this.fillRows = fillRows;
+			this.dictionaryFills = dictionaryFills;
 			this.buffer = initialBuffer == null ? new long[Math.max(columnSlots.length, 1) * fillRows] : initialBuffer;
 			this.bufferRows = initialRows;
 		}
@@ -2474,7 +2488,7 @@ final class LmdbNativeKernelExecution {
 					if (terminalRow != null) {
 						terminalRow.clear();
 					}
-					try {
+					try (var dictionaryReader = dictionaryFills ? row.source.openWorkerDictionaryReader() : null) {
 						bufferRows = LmdbNativeJaninoCodegen.fill(kernel, buffer, fillRows, route);
 					} catch (LmdbNativeKernelBindings.PlanFailure problem) {
 						throw problem.ioCause();

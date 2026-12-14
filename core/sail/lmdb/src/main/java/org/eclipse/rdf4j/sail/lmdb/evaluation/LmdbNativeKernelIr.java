@@ -93,15 +93,33 @@ final class LmdbNativeKernelIr {
 			return null;
 		}
 		boolean hasProbe = false;
+		// The flat loop declares each output as a Java local. Reads of earlier roots and register overwrites
+		// require the general pipeline, which retains the scratch row across invocations.
+		BitSet unassigned = new BitSet(kernel.columnCount);
+		unassigned.set(0, kernel.columnCount);
+		unassigned.clear(root.keyCol);
 		for (Node node : exists.pipeline) {
+			if (Kernel.readsColumns(node, unassigned)) {
+				return null;
+			}
+			int output;
 			if (node instanceof Probe probe) {
 				if (probe.ctxActive()) {
 					return null;
 				}
 				hasProbe = true;
-			} else if (!(node instanceof BindAlias) && !LmdbNativeKernelIr.isFilter(node)) {
+				output = probe.valueCol;
+			} else if (node instanceof BindAlias alias) {
+				output = alias.dstCol;
+			} else if (LmdbNativeKernelIr.isFilter(node)) {
+				continue;
+			} else {
 				return null;
 			}
+			if (!unassigned.get(output)) {
+				return null;
+			}
+			unassigned.clear(output);
 		}
 		return hasProbe ? new FlatRootExists(root, exists) : null;
 	}
@@ -117,6 +135,59 @@ final class LmdbNativeKernelIr {
 			if (output.kind != AGG_COUNT_STAR && output.kind != AGG_COUNT)
 				return false;
 		return true;
+	}
+
+	/** A wildcard run can be weighted when its payload is absent from all remaining observations. */
+	private static Node wildcardMultiplicityTail(Kernel kernel) {
+		if (!(kernel.terminal instanceof Aggregate aggregate) || kernel.pipeline.isEmpty()) {
+			return null;
+		}
+		Node producer = kernel.pipeline.getLast();
+		int valueCol;
+		int ctxCol;
+		if (producer instanceof EnumeratePredicates enumerate && enumerate.wildcard
+				&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& enumerate.target == null && !enumerate.ctxActive()) {
+			valueCol = enumerate.valueCol;
+			ctxCol = enumerate.ctxCol;
+		} else if (producer instanceof EnumerateWildcard enumerate
+				&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !enumerate.ctxActive()) {
+			valueCol = enumerate.valueCol;
+			ctxCol = enumerate.ctxCol;
+		} else if (producer instanceof SipDomainWildcard wildcard
+				&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !wildcard.ctxActive()) {
+			valueCol = wildcard.valueCol;
+			ctxCol = wildcard.ctxCol;
+		} else if (producer instanceof SipKeyWildcard wildcard
+				&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
+				&& !wildcard.ctxActive()) {
+			valueCol = wildcard.valueCol;
+			ctxCol = wildcard.ctxCol;
+		} else {
+			return null;
+		}
+		for (int groupCol : aggregate.groupCols) {
+			if (groupCol == valueCol || groupCol == ctxCol) {
+				return null;
+			}
+		}
+		for (AggregateOutput output : aggregate.outputs) {
+			if (output.kind != AGG_COUNT_STAR
+					&& (output.kind != AGG_COUNT
+							|| output.col == valueCol || output.col == ctxCol)) {
+				return null;
+			}
+		}
+		// Both tiers dispatch by identity. A reused node can have a different continuation, e.g. an EXISTS witness.
+		int[] occurrences = { 0 };
+		visitNodes(kernel.pipeline, node -> {
+			if (node == producer) {
+				occurrences[0]++;
+			}
+		});
+		return occurrences[0] == 1 ? producer : null;
 	}
 
 	/** No per-value continuation or grouping can observe the intersection members. */
@@ -339,6 +410,8 @@ final class LmdbNativeKernelIr {
 		int nodePredicateViews;
 		int dynamicViews;
 		int wildcardViews;
+		private BitSet usedWildcardViews;
+		private BitSet sharedWildcardViews;
 		int nodeDomainIntersections;
 		int typeMatrices;
 		boolean hooks;
@@ -355,6 +428,16 @@ final class LmdbNativeKernelIr {
 
 		void wildcardView(int index) {
 			wildcardViews = Math.max(wildcardViews, index + 1);
+			if (usedWildcardViews == null) {
+				usedWildcardViews = new BitSet();
+			}
+			if (usedWildcardViews.get(index)) {
+				if (sharedWildcardViews == null) {
+					sharedWildcardViews = new BitSet();
+				}
+				sharedWildcardViews.set(index);
+			}
+			usedWildcardViews.set(index);
 		}
 
 		void nodeDomainIntersection(int index) {
@@ -513,6 +596,11 @@ final class LmdbNativeKernelIr {
 		EnumerateAdjKeys reversed() {
 			return new EnumerateAdjKeys(adjacency, wildcard, runtimePredicate, !bySubject, valueCol, keyCol,
 					ctxCol, ctxMatch, ctxExcludeDefault, sipDriven, sipConsumer);
+		}
+
+		EnumerateAdjKeys withSipConsumer(String consumer) {
+			return new EnumerateAdjKeys(adjacency, wildcard, runtimePredicate, bySubject, keyCol, valueCol,
+					ctxCol, ctxMatch, ctxExcludeDefault, true, consumer);
 		}
 
 		@Override
@@ -2227,6 +2315,9 @@ final class LmdbNativeKernelIr {
 		final Operand[] args;
 		final boolean reusable;
 		final KernelTermKindProof pageProof;
+		final KernelScalar.Operation scalar;
+		final KernelScalar.Direct direct;
+		final boolean observed;
 
 		FilterValue(int filterId, Operand[] args) {
 			this(filterId, args, false);
@@ -2237,13 +2328,21 @@ final class LmdbNativeKernelIr {
 		}
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof) {
+			this(filterId, args, reusable, pageProof, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding) {
+			this.scalar = binding == null ? null : binding.operation();
+			this.direct = binding == null ? null : binding.direct();
+			this.observed = binding != null && binding.outcome() != null;
 			if (args.length > 3) {
 				throw new IllegalArgumentException("value filters take at most 3 arguments");
 			}
 			this.filterId = filterId;
 			this.args = args;
 			this.reusable = reusable;
-			this.pageProof = pageProof;
+			this.pageProof = pageProof == KernelTermKindProof.unknown() ? null : pageProof;
 		}
 
 		@Override
@@ -2251,6 +2350,15 @@ final class LmdbNativeKernelIr {
 			key.append("fv(").append(filterId);
 			for (Operand arg : args) {
 				key.append(',').append(arg.token());
+			}
+			if (scalar != null) {
+				key.append(",scalar=").append(scalar);
+				if (direct != null) {
+					key.append(",fragment=").append(direct.ir().shapeKey());
+					if (observed) {
+						key.append(",observed");
+					}
+				}
 			}
 			if (pageProof != null) {
 				key.append(",proof=").append(pageProof.canonicalKey());
@@ -3415,6 +3523,25 @@ final class LmdbNativeKernelIr {
 		return Boolean.parseBoolean(System.getProperty(WILDCARD_PREDICATES_PROPERTY, "true"));
 	}
 
+	private static int wildcardView(Node node) {
+		if (node instanceof EnumerateAdjKeys keys && keys.wildcard) {
+			return keys.adjacency;
+		}
+		if (node instanceof EnumeratePredicates predicates && predicates.wildcard) {
+			return predicates.view;
+		}
+		if (node instanceof EnumerateWildcard wildcard) {
+			return wildcard.view;
+		}
+		if (node instanceof SipDomainWildcard wildcard) {
+			return wildcard.wildcardView;
+		}
+		if (node instanceof SipKeyWildcard wildcard) {
+			return wildcard.wildcardView;
+		}
+		return -1;
+	}
+
 	/**
 	 * A pipeline can stream when its terminal writes plain rows with no post-pass over the whole result — ordering
 	 * needs every row in hand before the first can be served; LIMIT/OFFSET are streaming counters — and when every node
@@ -3540,6 +3667,8 @@ final class LmdbNativeKernelIr {
 		final Requirements requirements;
 		final FactorCountGuards factorCountGuards;
 		final AggregateProjections aggregateProjections;
+		final Node wildcardMultiplicityTail;
+		final LmdbNativeWeightedPipeline.Analysis countPlan;
 		final LmdbNativeProducerSchedule.Index producerSchedules;
 		/** Emission choice is captured once and participates in the compiler cache identity. */
 		final boolean countSpecialization;
@@ -3682,6 +3811,15 @@ final class LmdbNativeKernelIr {
 			}
 		}
 
+		/** Only a shared wildcard slot needs to restore its predicate when a nested scan returns. */
+		int sharedWildcardView(Node node) {
+			if (requirements.sharedWildcardViews == null) {
+				return -1;
+			}
+			int view = wildcardView(node);
+			return view >= 0 && requirements.sharedWildcardViews.get(view) ? view : -1;
+		}
+
 		/** Register effects of audited native operations, including fused programs that share the pull register row. */
 		void addNodeWrites(Node node, BitSet writes) {
 			switch (node) {
@@ -3783,8 +3921,10 @@ final class LmdbNativeKernelIr {
 			this.aggregateDistinctModes = aggregateProperties.distinctModes;
 			this.orderedInputsRequired = aggregateProperties.orderedInputsRequired;
 			this.uniqueDomainsRequired = (BitSet) aggregateProperties.uniqueDomainsRequired.clone();
+			this.wildcardMultiplicityTail = wildcardMultiplicityTail(this);
+			this.countPlan = LmdbNativeWeightedPipeline.analyze(this);
 			this.producerSchedules = LmdbNativeProducerSchedule.create(this);
-			int vectorTail = vectorTailEnabled() ? findVectorTail(this.pipeline) : -1;
+			int vectorTail = !countPlan.requiresRowOrder() && vectorTailEnabled() ? findVectorTail(this.pipeline) : -1;
 			if (vectorTail >= 0) {
 				Node tailProducer = this.pipeline.get(vectorTail);
 				LmdbNativeProducerSchedule schedule = producerSchedules.get(this.pipeline, tailProducer);
@@ -3807,6 +3947,9 @@ final class LmdbNativeKernelIr {
 					: vectorTail;
 			StringBuilder key = new StringBuilder("ir1:");
 			producerSchedules.key(key);
+			if (wildcardMultiplicityTail != null) {
+				key.append("wm1;");
+			}
 			if (aggregateProjections != null)
 				key.append("marginals1;");
 			if (boundedOrder)
