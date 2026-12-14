@@ -155,6 +155,27 @@ export function summarizeRest(rows: readonly Binding[], compact: (iri: string) =
   return { properties, others: { properties: others.length, count: others.reduce((sum, [, count]) => sum + count, 0) } };
 }
 
+/**
+ * Uploads a text once (`read` is what "Add to graph" keeps of it between a question and its answers): an answer that
+ * is given again because the drawing failed after the upload does not write the statements a second time. Resolves to
+ * whether it uploaded now; an upload that fails was none.
+ */
+export async function uploadOnce(read: { uploaded?: boolean }, upload: () => Promise<void>): Promise<boolean> {
+  if (read.uploaded) return false;
+  await upload();
+  read.uploaded = true;
+  return true;
+}
+
+/**
+ * Whether the statements an answer shows are drawn as not in the repository: the ones that are shown without having
+ * been uploaded. That holds where the repository could not be asked as well: nothing says it has them, and a load that
+ * brings them later takes them over (mergeTriples, adopt).
+ */
+export function shownAsLocal(decision: "leave" | "show" | "upload" | undefined, read: { uploaded?: boolean }): boolean {
+  return decision === "show" && !read.uploaded;
+}
+
 /** A blank node label N-Quads can write as it is. */
 const PLAIN_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$/;
 

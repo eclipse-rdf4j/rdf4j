@@ -213,6 +213,16 @@ export function needsRoom(text: string, input: AddInput): boolean {
 }
 
 /**
+ * Whether what is pasted or dropped on `target` belongs to it and not to "Add to graph": it is in a dialog, or in a
+ * field that takes text itself (Find, the query editor, a preference).
+ */
+export function takesTextItself(target: unknown): boolean {
+  const element = target as { closest?: (selectors: string) => unknown } | null;
+  return typeof element?.closest === "function" &&
+    Boolean(element.closest("dialog[open], input, textarea, select, [contenteditable]"));
+}
+
+/**
  * What Enter does in the field of "Add to graph". It starts a new line, as in any text field, and never adds: the
  * dialog grows for the line. With ⌘ or Ctrl it adds what the field holds. While the arrow keys are on a suggestion
  * (`onSuggestion`) Enter alone takes the suggestion.

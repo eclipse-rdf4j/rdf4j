@@ -280,6 +280,19 @@ class GraphServletDocumentTest {
 	}
 
 	@Test
+	void turtleThatStartsWithAnIriLikeAnXmlTagIsReportedAsTurtle() throws Exception {
+		// <urn:a> has the shape of a start tag with a namespace prefix, but the text does not end as XML does.
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		servlet.service(documentPost("<urn:a> <urn:b> <urn:c> ; oops"), response);
+
+		assertThat(response.getStatus()).isEqualTo(400);
+		assertThat(response.getContentAsString()).contains("Read as Turtle").doesNotContain("RDF/XML");
+
+		assertThat(statements(parsed("<urn:a> <urn:b> <urn:c> ."))).containsExactly("urn:a urn:b urn:c");
+	}
+
+	@Test
 	void aDocumentThatStatesNothingAnswersBadRequest() throws Exception {
 		for (String text : List.of("   ", "# only a comment", "{ \"name\": \"no context\" }")) {
 			MockHttpServletResponse response = new MockHttpServletResponse();

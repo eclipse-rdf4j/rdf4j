@@ -195,3 +195,15 @@ test("the lists loaded whole with a relation are not its links, and their items 
   assert.equal(again.added, 0);
   assert.equal(again.changed, true);
 });
+
+test("a relation that only finds statements shown without being in the repository changes the graph: they are in it", () => {
+  const row = (source, predicate, target) => ({ source: uri(source), predicate: uri(predicate), target: uri(target) });
+  const pasted = [row("urn:film:1", CHARACTER, "urn:luke")];
+  const before = mergeTriples({ nodes: [], edges: [], revision: 0 }, bindingsToTriples(pasted), false, "pasted");
+  const result = mergeRelationExpansion(before, pasted, [], "batch-1", true, new Set(["pasted"]));
+  assert.equal(result.added, 0, "no link is new");
+  assert.equal(result.merged.edges[0].batchId, "batch-1");
+  assert.equal(result.changed, true, "the statement moved to a load of the repository");
+  // The same answer for a statement the repository was known to have changes nothing.
+  assert.equal(mergeRelationExpansion(before, pasted, [], "batch-1", true).changed, false);
+});

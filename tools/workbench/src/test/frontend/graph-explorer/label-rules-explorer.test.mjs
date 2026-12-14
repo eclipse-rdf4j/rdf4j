@@ -145,3 +145,69 @@ test("without rules nothing is asked", async () => {
   assert.equal(await explorer.resolveRules([node(EX + "ada", PERSON)]), false);
   assert.deepEqual(queries, []);
 });
+
+test("an answer that arrives after a later one for the same node does not undo it", async () => {
+  // The lookup made before the node's class was known is held back until the one made with it has named the node.
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let lookups = 0;
+  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, ["en"], async (query) => {
+    if (!query.includes("?resource ?p ?o")) return { results: { bindings: [] } };
+    if (lookups++ === 0) {
+      await held;
+      return { results: { bindings: [] } };
+    }
+    return { results: { bindings: partsOf(query) } };
+  }, "default", false, "label-rules", [], compile([
+    { type: PERSON, format: "{foaf:givenName} {foaf:familyName}" },
+    { format: "{ex:code}" },
+  ]));
+  const early = explorer.resolveRules([{ id: EX + "ada", label: "ada", kind: "iri" }]);
+  assert.equal(await explorer.resolveRules([node(EX + "ada", PERSON)]), true);
+  assert.equal(explorer.label(EX + "ada"), "Ada Lovelace");
+  release();
+  assert.equal(await early, false, "it has nothing to say about a node that was tried again since");
+  assert.equal(explorer.label(EX + "ada"), "Ada Lovelace");
+  assert.equal(await explorer.resolveRules([node(EX + "ada", PERSON)]), false, "and the node is not asked about again");
+});
+
+test("an answer that was cut is asked again for fewer nodes, so that none goes without its parts", async () => {
+  // Ada has so many values that an answer for several nodes stops before it reaches the others.
+  const flood = Array.from({ length: 4096 }, () => ({ resource: iri(EX + "ada"), p: iri(FOAF + "givenName"), o: literal("Ada") }));
+  const answer = (query) => {
+    if (!query.includes("?resource ?p ?o")) return null;
+    const asked = Object.keys(people).filter((id) => query.includes(`<${id}>`));
+    return asked.length > 1 && asked.includes(EX + "ada") ? flood : partsOf(query);
+  };
+  const { explorer } = explorerWith([{ type: PERSON, format: "{foaf:givenName} {foaf:familyName}" }], answer);
+  await explorer.resolveRules([node(EX + "ada", PERSON), node(EX + "grace", PERSON), node(EX + "nobody", PERSON)]);
+  assert.equal(explorer.label(EX + "ada"), "Ada Lovelace");
+  assert.equal(explorer.label(EX + "grace"), "Hopper");
+});
+
+test("a server that cuts the answer at its own row limit says so, and is asked again as well", async () => {
+  const answered = [];
+  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, ["en"], async (query) => {
+    if (!query.includes("?resource ?p ?o")) return { results: { bindings: [] } };
+    const asked = Object.keys(people).filter((id) => query.includes(`<${id}>`));
+    answered.push(asked.length);
+    return asked.length > 1
+      ? { results: { bindings: partsOf(query).slice(0, 1) }, "rdf4j:truncated": true }
+      : { results: { bindings: partsOf(query) } };
+  }, "default", false, "label-rules", [], compile([{ type: PERSON, format: "{foaf:givenName} {foaf:familyName}" }]));
+  await explorer.resolveRules([node(EX + "ada", PERSON), node(EX + "grace", PERSON)]);
+  assert.equal(explorer.label(EX + "ada"), "Ada Lovelace");
+  assert.equal(explorer.label(EX + "grace"), "Hopper");
+  assert.deepEqual(answered, [2, 1, 1]);
+});
+
+test("more predicates than one lookup names are read in several, and none is left out", async () => {
+  // A hundred predicates, of which the node has only the last: one lookup names ninety-six.
+  const format = Array.from({ length: 100 }, (_, index) => `{ex:p${index}}`).join("");
+  const answer = (query) => query.includes("?resource ?p ?o") && query.includes(`<${EX}p99>`)
+    ? [{ resource: iri(EX + "thing"), p: iri(EX + "p99"), o: literal("named by the last") }] : [];
+  const { explorer, queries } = explorerWith([{ format }], answer);
+  await explorer.resolveRules([node(EX + "thing")]);
+  assert.equal(explorer.label(EX + "thing"), "named by the last");
+  assert.equal(queries.filter((query) => query.includes("?resource ?p ?o")).length, 2);
+});

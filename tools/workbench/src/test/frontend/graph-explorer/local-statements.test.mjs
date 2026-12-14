@@ -18,6 +18,7 @@ import { createGraphVertexCache } from "../../../main/frontend/graph-explorer/gr
 import { createBatch } from "../../../main/frontend/graph-explorer/load-batches.ts";
 import {
   NO_LOCAL_STATEMENTS,
+  adoptedEdges,
   localStatements,
   settledBatches,
   withoutBatches,
@@ -185,4 +186,15 @@ test("merging the oldest loads of a long history leaves the local ones as they a
   assert.equal(trimmed.some((batch) => batch.id === "batch-201"), false);
   assert.equal(trimmed[2].id, "batch-202");
   assert.equal(trimmed.at(-1).id, "batch-1199");
+});
+
+test("the statements a load took over are counted, also where it brought nothing new", () => {
+  const graph = both();
+  const local = localStatements(graph, batches);
+  // The repository answers with two of the pasted statements and one it was known to have.
+  const merged = mergeTriples(graph, bindingsToTriples([pasted[0], pasted[2], repository[0]]), false, "expanded", local.batches);
+  assert.equal(merged.edges.length, graph.edges.length, "nothing new to draw");
+  assert.equal(adoptedEdges(graph, merged), 2);
+  assert.equal(adoptedEdges(graph, mergeTriples(graph, bindingsToTriples([repository[0]]), false, "expanded", local.batches)), 0);
+  assert.equal(adoptedEdges(graph, graph), 0);
 });

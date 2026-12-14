@@ -41,9 +41,10 @@ import { useUndoHistory } from "./use-undo-history.ts";
 import { restoredIds } from "./history-stack.ts";
 import { additionsKey, bindingsQuery, parseNTriplesTerm, returnAdditions, statementBinding, statementsQuery, takeAdditions, type GraphAddition } from "./graph-additions.ts";
 import { AddDialog, droppedText, type AddOutcome } from "./add-dialog.tsx";
-import { checkStatements, summarizeRest, toNQuads, type StatementCheck } from "./add-document.ts";
+import { checkStatements, shownAsLocal, summarizeRest, toNQuads, uploadOnce, type StatementCheck } from "./add-document.ts";
 import { canAnswer, describeAdded, describeAnswer, describeLeftOut, describeQuestion, type AddDecision, type AddQuestion } from "./add-document-choices.tsx";
-import type { AddInput } from "./add-input.ts";
+import { takesTextItself, type AddInput } from "./add-input.ts";
+import { dataRevisionKey, writeDataRevision } from "./data-revision.ts";
 import { labelsPreview, resourcePreview, PREVIEW_RESOURCES, PREVIEW_STATEMENTS, type AddPreview } from "./add-preview.ts";
 import { readAdditions, rememberAddition, writeAdditions } from "./add-suggestions.ts";
 import { LargeGraphCanvas } from "./large-graph-canvas.tsx";
@@ -52,7 +53,7 @@ import { NodeDetailsCard } from "./node-details-card.tsx";
 import { NodeMenu } from "./node-menu.tsx";
 import { LoadHistoryPanel, NavigatorPanel } from "./side-panels.tsx";
 import { StatusBar, type StatusAction } from "./status-bar.tsx";
-import { isLocal, localStatements, settledBatches, withoutBatches, withoutLocalStatements } from "./local-statements.ts";
+import { adoptedEdges, isLocal, localStatements, settledBatches, withoutBatches, withoutLocalStatements } from "./local-statements.ts";
 import { ExplorerToolbar } from "./explorer-toolbar.tsx";
 import { QueryDrawer } from "./query-drawer.tsx";
 import { exactSearchResource } from "./repository-search.ts";
@@ -982,8 +983,7 @@ export function GraphExplorerApp({
   // Pasting anywhere but into a text field adds what was pasted: the dialog opens with it and says what it is.
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
-      const target = event.target;
-      if (target instanceof Element && target.closest("dialog[open], input, textarea, select, [contenteditable]")) return;
+      if (takesTextItself(event.target)) return;
       const text = event.clipboardData?.getData("text/plain") ?? "";
       if (!text.trim()) return;
       event.preventDefault();
@@ -992,9 +992,9 @@ export function GraphExplorerApp({
     document.addEventListener("paste", onPaste);
     return () => document.removeEventListener("paste", onPaste);
   }, [openAdd]);
-  // A file or text dropped on the explorer is added the same way.
+  // A file or text dropped on the explorer is added the same way; dropped on a text field, it is the field's.
   const dropOnExplorer = useCallback((event: ReactDragEvent<HTMLElement>) => {
-    if (event.target instanceof Element && event.target.closest("dialog[open]")) return;
+    if (takesTextItself(event.target)) return;
     event.preventDefault();
     void droppedText(event.dataTransfer).then(
       (dropped) => {
@@ -3337,6 +3337,14 @@ export function GraphExplorerApp({
           merged.edges.length - currentGraph.edges.length +
           (merged.statementLinks?.length ?? 0) - (currentGraph.statementLinks?.length ?? 0);
         if (!addedEdges) {
+          // Nothing new to draw, but statements that were marked as not in the repository are in it now (as addToGraph).
+          const adopted = adoptedEdges(currentGraph, merged);
+          if (adopted) {
+            pushHistory();
+            setProvenanceBatches((current) => settledBatches([...current, { ...batch, tripleCount: adopted }], merged));
+            skipLayoutRevisionRef.current = merged.revision;
+            setGraph(merged);
+          }
           setStatus(`${subject[0].toUpperCase()}${subject.slice(1)} has no more links to load.`);
           return true;
         }
@@ -3493,7 +3501,10 @@ export function GraphExplorerApp({
     text: string; document: RdfDocument; check: StatementCheck | null; added?: AddQuestion["added"];
     /** How many of the statements the repository has were new to the graph when they were added. */
     drawn?: number;
+    /** The text was uploaded: an answer given again (the drawing failed) does not upload it again (uploadOnce). */
+    uploaded?: boolean;
   } | null>(null);
+  const refreshRepositoryFacets = repositoryFacets.refresh;
 
   /**
    * "Add to graph" on this page (add-dialog.tsx): adds what the user typed or pasted, whatever it is. Resources come
@@ -3628,8 +3639,15 @@ export function GraphExplorerApp({
           if (!canUpload || document.truncated) return { ok: false, message: "This text cannot be uploaded from here." };
           setStatus(`Uploading to ${repositoryId}…`);
           try {
-            // The text as it was read: what the repository has already is not written twice.
-            await uploadRdf(addEndpoint(basePath, repositoryId), toNQuads(rows), undefined, serverIdentity);
+            // The text as it was read: what the repository has already is not written twice. Nor is the text, where
+            // this answer is given again because the drawing failed after the upload.
+            if (await uploadOnce(read, () => uploadRdf(addEndpoint(basePath, repositoryId), toNQuads(rows), undefined, serverIdentity))) {
+              // The repository changed: other tabs hear of it, and what this page cached of it is dropped, as Refresh
+              // drops it. The explorer itself is renewed once this answer has drawn with it (renewed, below).
+              writeDataRevision(dataRevisionKey(basePath, repositoryId, serverIdentity));
+              clearMetadataCache();
+              refreshRepositoryFacets();
+            }
           } catch (error) {
             const message = error instanceof Error ? error.message : "The upload failed.";
             setStatus(message);
@@ -3639,8 +3657,15 @@ export function GraphExplorerApp({
         // What was uploaded stays uploaded, whatever becomes of drawing it.
         const uploaded = decision === "upload"
           ? `Uploaded ${rest.length.toLocaleString()} ${rest.length === 1 ? "statement" : "statements"} to ${repositoryId}. ` : "";
-        const failure = (result: false | { message: string }) =>
-          result ? { ok: false, message: uploaded + result.message } : outcomeOf(result);
+        // What the explorer remembers of the repository is from before an upload: it is renewed, as Refresh renews
+        // it, when this answer is done with it. Not where something else has started since, which is using it.
+        const renewed = () => {
+          if (decision === "upload") setMetadataEpoch((value) => value + 1);
+        };
+        const failure = (result: false | { message: string }) => {
+          if (result) renewed();
+          return result ? { ok: false, message: uploaded + result.message } : outcomeOf(result);
+        };
         // The statements the repository has could not be drawn when they were added: an answer that shows tries again.
         if (typeof read.added === "object" && known.length) {
           const drawn = newToGraph(statementIdsOf(known));
@@ -3649,8 +3674,9 @@ export function GraphExplorerApp({
           read.added = again.message === ALREADY_IN_GRAPH ? "already" : "added";
           read.drawn = drawn;
         }
-        // Shown without being uploaded, the statements the repository was found not to have are marked as such.
-        const marked = decision === "show" && read.check !== null;
+        // Shown without being uploaded, the statements are marked as not in the repository: the ones it was found not
+        // to have, and all of them where it could not be asked (shownAsLocal).
+        const marked = shownAsLocal(decision, read);
         const restIds = statementIdsOf(rest);
         const fresh = (read.drawn ?? 0) + newToGraph(restIds);
         const result = await add(rest, marked);
@@ -3664,6 +3690,7 @@ export function GraphExplorerApp({
             setStatusAction({ status: message, label: rest.length === 1 ? "Remove it" : "Remove them", mark: "local",
               run: () => removeLocalStatementsRef.current(restIds) });
           }
+          renewed();
           return { ok: true, message };
         }
         return failure(result);
@@ -3684,7 +3711,7 @@ export function GraphExplorerApp({
       }
       return { ok: false, message: input.kind === "unsupported" ? input.reason : "There is nothing to add." };
     },
-    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, graphScope, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus, showMissingStatements, uploadMissingStatements],
+    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, graphScope, refreshRepositoryFacets, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus, showMissingStatements, uploadMissingStatements],
   );
 
 
@@ -5117,7 +5144,8 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       }}
       onDragOver={(event) => {
         // Only what Add to graph takes is droppable: files and text, not a node being dragged.
-        if (event.dataTransfer.types.some((type) => type === "Files" || type === "text/plain" || type === "text/uri-list"))
+        if (!takesTextItself(event.target) &&
+          event.dataTransfer.types.some((type) => type === "Files" || type === "text/plain" || type === "text/uri-list"))
           event.preventDefault();
       }}
       onDrop={dropOnExplorer}

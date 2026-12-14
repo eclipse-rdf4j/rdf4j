@@ -20,6 +20,7 @@ import {
   lineRange,
   mentionedResources,
   needsRoom,
+  takesTextItself,
 } from "../../../main/frontend/graph-explorer/add-input.ts";
 import { namespaceOfPrefix, setNamespaces } from "../../../main/frontend/graph-explorer/graph-terms.ts";
 
@@ -282,4 +283,15 @@ test("Enter starts a new line and never adds; with ⌘ or Ctrl it adds; on a sug
   assert.equal(enterKeyAction(plain, true), "pick");
   assert.equal(enterKeyAction({ ...plain, shiftKey: true }, true), "line");
   assert.equal(enterKeyAction({ ...plain, ctrlKey: true }, true), "add");
+});
+
+test("what is pasted or dropped on a dialog or a text field belongs to it, not to Add to graph", () => {
+  // An element inside one of `own`: closest() finds it for a selector list that names it.
+  const within = (...own) => ({ closest: (selectors) => (selectors.split(", ").some((selector) => own.includes(selector)) ? {} : null) });
+  for (const own of ["dialog[open]", "input", "textarea", "select", "[contenteditable]"]) {
+    assert.equal(takesTextItself(within(own)), true, own);
+  }
+  assert.equal(takesTextItself(within("svg")), false, "the canvas takes it for the graph");
+  assert.equal(takesTextItself(null), false);
+  assert.equal(takesTextItself({}), false, "a target that is no element");
 });

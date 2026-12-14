@@ -20,6 +20,7 @@ import { mergeTriples } from "./graph-operations.ts";
 import { bindingsToTriples } from "./graph-terms.ts";
 import type { Graph } from "./graph-types.ts";
 import { isDocumentBlank, linkCountCap, loadedLinksOf } from "./link-counts.ts";
+import { adoptedEdges } from "./local-statements.ts";
 import type { LoadedLinks } from "./rdf-vocabulary.ts";
 import { mergeStatementLinks, statementLinksOf } from "./statement-links.ts";
 
@@ -189,7 +190,8 @@ export function mergeRelationExpansion(
   return {
     merged,
     added: size(own) - size(current),
-    changed: size(merged) > size(current),
+    // Statements that were shown without being in the repository and came back are in it: that is a change too.
+    changed: size(merged) > size(current) || adoptedEdges(current, merged) > 0,
     revealed: valuesShown ? null : valuesRevealedBy(current, own),
   };
 }

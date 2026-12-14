@@ -745,13 +745,17 @@ export function labelMatchQuery(
 } LIMIT ${checkedCap(cap, 100)}`;
 }
 
+/** The most predicates one labelPartsQuery names and the most rows it answers: for more, the caller asks in several. */
+export const LABEL_PARTS_PREDICATES = 96;
+export const LABEL_PARTS_ROWS = 4096;
+
 /**
  * The values of `predicates` for each of the resources: the parts a label format is made of (label-rules.ts). Subject
  * and predicate are given, so it reads only those statements.
  */
-export function labelPartsQuery(ids: string[], predicates: readonly string[], scope: GraphScope, cap = 4096) {
+export function labelPartsQuery(ids: string[], predicates: readonly string[], scope: GraphScope, cap = LABEL_PARTS_ROWS) {
   const resources = [...new Set(ids)].map(resourceToken).join(" ");
-  const properties = [...new Set(predicates)].slice(0, 96).map(iriToken).join(" ");
+  const properties = [...new Set(predicates)].slice(0, LABEL_PARTS_PREDICATES).map(iriToken).join(" ");
   return `SELECT ?resource ?p ?o WHERE {
  ${scoped(`VALUES ?resource { ${resources} } VALUES ?p { ${properties} } ?resource ?p ?o .`, scope)}
 } LIMIT ${checkedCap(cap, 10_000)}`;

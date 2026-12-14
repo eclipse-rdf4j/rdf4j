@@ -38,6 +38,8 @@ import {
   looksLikeLabelProperty,
   labelQuery,
   labelPartsQuery,
+  LABEL_PARTS_PREDICATES,
+  LABEL_PARTS_ROWS,
   labelRuleQuery,
   languageRank,
   vocabularyQuery,
@@ -558,7 +560,7 @@ export class RdfExplorer {
    */
   async resolveRules(nodes: readonly Pick<GraphNode, "id" | "kind" | "types">[], signal?: AbortSignal): Promise<boolean> {
     if (!this.rules.length || this.stopped) return false;
-    const pending: Array<{ id: string; rules: CompiledLabelRule[] }> = [];
+    const pending: Array<{ id: string; rules: CompiledLabelRule[]; tried: { types: GraphNode["types"]; signature: string } }> = [];
     for (const node of nodes) {
       if (node.kind === "literal" || !isQueryableResource(node.id)) continue;
       const tried = this.ruleTried.get(node.id);
@@ -569,11 +571,17 @@ export class RdfExplorer {
         tried.types = node.types;
         continue;
       }
-      this.ruleTried.set(node.id, { types: node.types, signature });
-      pending.push({ id: node.id, rules: rulesFor(classes, this.rules) });
+      const entry = { types: node.types, signature };
+      this.ruleTried.set(node.id, entry);
+      pending.push({ id: node.id, rules: rulesFor(classes, this.rules), tried: entry });
     }
     if (!pending.length) return false;
-    const again = () => pending.forEach((entry) => this.ruleTried.delete(entry.id));
+    // A later call may have tried a node again, with the classes it has since: what that call finds is the node's, and
+    // this one neither names the node nor has it tried once more.
+    const mine = (entry: (typeof pending)[number]) => this.ruleTried.get(entry.id) === entry.tried;
+    const again = () => pending.forEach((entry) => {
+      if (mine(entry)) this.ruleTried.delete(entry.id);
+    });
 
     const formatted = new Set<string>(), predicates = new Set<string>();
     const asked = new Map<CompiledLabelRule, string[]>();
@@ -593,17 +601,30 @@ export class RdfExplorer {
       if (terms) terms.push(term);
       else into.set(key, [term]);
     };
+    // One lookup names so many predicates and answers so many rows (labelPartsQuery). More predicates are read in
+    // several lookups; an answer that was cut, by that limit or by the server's, is asked again for half the nodes, so
+    // that none goes without its parts.
+    const properties = [...predicates];
+    const propertyChunks = Array.from({ length: Math.ceil(properties.length / LABEL_PARTS_PREDICATES) },
+      (_, index) => properties.slice(index * LABEL_PARTS_PREDICATES, (index + 1) * LABEL_PARTS_PREDICATES));
+    const readParts = async (ids: string[], named: string[]): Promise<void> => {
+      const reply = await this.query(labelPartsQuery(ids, named, this.scope), signal);
+      const rows = reply.results?.bindings ?? [];
+      if (ids.length > 1 && (rows.length >= LABEL_PARTS_ROWS || reply["rdf4j:truncated"] === true)) {
+        const half = Math.ceil(ids.length / 2);
+        await Promise.all([readParts(ids.slice(0, half), named), readParts(ids.slice(half), named)]);
+        return;
+      }
+      for (const row of rows) {
+        if (!isSparqlTerm(row.resource) || !isSparqlTerm(row.p) || !isSparqlTerm(row.o)) continue;
+        const id = sparqlNodeId(row.resource);
+        if (!parts.has(id)) parts.set(id, new Map());
+        collect(parts.get(id)!, row.p.value, row.o);
+      }
+    };
     try {
       await Promise.all([
-        ...chunks([...formatted]).map(async (chunk) => {
-          const reply = await this.query(labelPartsQuery(chunk, [...predicates], this.scope), signal);
-          for (const row of reply.results?.bindings ?? []) {
-            if (!isSparqlTerm(row.resource) || !isSparqlTerm(row.p) || !isSparqlTerm(row.o)) continue;
-            const id = sparqlNodeId(row.resource);
-            if (!parts.has(id)) parts.set(id, new Map());
-            collect(parts.get(id)!, row.p.value, row.o);
-          }
-        }),
+        ...chunks([...formatted]).flatMap((chunk) => propertyChunks.map((named) => readParts(chunk, named))),
         ...[...asked].flatMap(([rule, ids]) => chunks(ids).map(async (chunk) => {
           try {
             const reply = await this.query(labelRuleQuery(chunk, rule.query!, rule.prefixes, this.scope), signal);
@@ -640,6 +661,7 @@ export class RdfExplorer {
     };
     let changed = false;
     for (const entry of pending) {
+      if (!mine(entry)) continue;
       let label: string | undefined;
       for (const rule of entry.rules) {
         label = rule.format

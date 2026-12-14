@@ -61,6 +61,18 @@ export function localStatements(
 }
 
 /**
+ * How many statements of `before` a merge moved to another load (mergeTriples keeps their places): the ones a load
+ * from the repository took over. A merge that brought nothing new has still changed the graph when there are any.
+ */
+export function adoptedEdges(before: Pick<Graph, "edges">, after: Pick<Graph, "edges">): number {
+  let adopted = 0;
+  for (let index = 0; index < before.edges.length; index++) {
+    if (after.edges[index]?.batchId !== before.edges[index].batchId) adopted++;
+  }
+  return adopted;
+}
+
+/**
  * The load batches without the local ones none of whose statements is on the graph any more: they were taken out, or
  * a later load found them in the repository and took them over. The same list when there is none.
  */

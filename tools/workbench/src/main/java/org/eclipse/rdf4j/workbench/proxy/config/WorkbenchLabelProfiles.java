@@ -56,7 +56,8 @@ final class WorkbenchLabelProfiles {
 	private static final Pattern ID = Pattern.compile("[A-Za-z][A-Za-z0-9_-]*");
 	/** The prefixes the page accepts in a rule: a subset of SPARQL's, which may be empty. */
 	private static final Pattern PREFIX = Pattern.compile("(?:[A-Za-z][A-Za-z0-9_.-]*)?");
-	private static final Pattern NUMBER = Pattern.compile("[0-9]{1,6}");
+	/** Without leading zeros: rule.01 would be rule.1 a second time, and one of the two would be dropped. */
+	private static final Pattern NUMBER = Pattern.compile("0|[1-9][0-9]{0,5}");
 	private static final Pattern RESOURCE = Pattern.compile("[?$]resource\\b");
 	private static final Pattern LABEL = Pattern.compile("[?$]label\\b");
 	/** The limits of the page (label-rules.ts): what is beyond them it would leave out without a word. */

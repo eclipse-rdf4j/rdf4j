@@ -120,6 +120,10 @@ class WorkbenchLabelProfilesTest {
 				Map.entry(new String[] { "graph.label-profiles", "p", rule + ".format", "{<urn:a>}",
 						"graph.label-profile.p.rule.one.format", "{<urn:a>}" },
 						"graph.label-profile.p.rule.one.format"),
+				// rule.01 would be rule 1 a second time: one of the two formats would be dropped without a word.
+				Map.entry(new String[] { "graph.label-profiles", "p", rule + ".format", "{<urn:a>}",
+						"graph.label-profile.p.rule.01.format", "{<urn:b>}" },
+						"graph.label-profile.p.rule.01.format"),
 				Map.entry(new String[] { "graph.label-profiles", "p", rule + ".format", "{<urn:a>}",
 						rule + ".query", "?resource <urn:a> ?label" }, rule + " needs one of"),
 				Map.entry(new String[] { "graph.label-profiles", "p", rule + ".type", "<urn:T>" },

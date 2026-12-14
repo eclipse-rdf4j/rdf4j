@@ -122,7 +122,7 @@ final class GraphDocumentReader {
 		if (first == '{' || first == '[') {
 			// Read as RDF/JSON instead when it has that strict shape (readAs).
 			candidates.add(RDFFormat.JSONLD);
-		} else if (XML_START.matcher(document).find()) {
+		} else if (looksLikeXml(document)) {
 			candidates.add(RDFFormat.RDFXML);
 			candidates.add(RDFFormat.TRIX);
 		}
@@ -130,6 +130,19 @@ final class GraphDocumentReader {
 		// A deployment may leave a syntax's parser out.
 		candidates.removeIf(format -> !RDFParserRegistry.getInstance().has(format));
 		return candidates;
+	}
+
+	/**
+	 * Whether text that starts as XML does is XML, as the page decides it (add-input.ts, documentSyntax): a
+	 * declaration, a comment or a doctype says so, and a start tag does when the text also ends as XML does.
+	 * {@code <urn:a> <urn:b> <urn:c> .} starts with an IRI that has the shape of a tag.
+	 */
+	private static boolean looksLikeXml(String document) {
+		if (!XML_START.matcher(document).find()) {
+			return false;
+		}
+		return document.startsWith("<?") || document.startsWith("<!")
+				|| document.endsWith(">") && (document.contains("</") || document.contains("/>"));
 	}
 
 	private static Document readAs(RDFFormat format, String document, Set<Namespace> namespaces, long limit)
