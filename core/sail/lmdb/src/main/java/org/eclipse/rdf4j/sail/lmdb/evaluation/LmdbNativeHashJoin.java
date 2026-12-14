@@ -18,6 +18,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -298,7 +299,8 @@ final class LmdbNativeHashJoin {
 		// Scalar consumers of a build payload force HashJoinFactorCursor to visit every matching payload.
 		double outputRows = groupedOutput ? Math.min(logicalRows, probeRows) : logicalRows;
 		RowBounds outputBounds = groupedOutput
-				? new RowBounds(0D, Math.min(logicalBounds.high(), probeBounds.high())) : logicalBounds;
+				? new RowBounds(0D, Math.min(logicalBounds.high(), probeBounds.high()))
+				: logicalBounds;
 		int limit = Math.max(1, candidate.maxBuildRows);
 		LmdbNativeCostVector buildWork = LmdbNativePlanExecutionProfile.profile(build, row, mask, assuredMask,
 				build instanceof PatternPlan ? Mode.BATCH : Mode.SEQUENTIAL);
@@ -319,13 +321,16 @@ final class LmdbNativeHashJoin {
 			// A preflight can refuse without opening the build, or a partial build can be discarded before the
 			// untouched row-tier join is opened. Retain both physical routes without claiming sampled counts.
 			SlotPlan fallbackPlan = plan instanceof MultiJoinPlan multi
-					? new MultiJoinPlan(multi.children, new MaskedFilter[0]) : plan;
-			var fallbackPhases = LmdbNativePlanExecutionProfile.phases(fallbackPlan, row, mask, assuredMask, Mode.SEQUENTIAL,
+					? new MultiJoinPlan(multi.children, new MaskedFilter[0])
+					: plan;
+			var fallbackPhases = LmdbNativePlanExecutionProfile.phases(fallbackPlan, row, mask, assuredMask,
+					Mode.SEQUENTIAL,
 					Feature.GENERATED_ROW);
 			// Both output adapters keep their filters around the fallback. The factor cursor's fallback is a
 			// scalar producer, so its publication and callbacks still visit the complete logical population.
 			LmdbNativeCostVector fallbackOutput = groupedOutput
-					? outputWork(plan, filters, row, mask, logicalRows, logicalBounds) : output;
+					? outputWork(plan, filters, row, mask, logicalRows, logicalBounds)
+					: output;
 			LmdbNativeCostVector fallbackStream = fallbackPhases.streaming().plus(fallbackOutput);
 			if (Double.isFinite(buildRows) && buildRows > limit) {
 				// The expected build already exceeds the row cap: price the discarded prefix and actual fallback.
@@ -466,7 +471,8 @@ final class LmdbNativeHashJoin {
 		boolean groupedOutput = factors && (scalarDemand & payloadMask) == 0L;
 		return cheaperCandidate(plan, plan.filters, probe, build, keyMask, Math.min(leftRows, rightRows), row,
 				row.boundMask(), row.boundMask(),
-				LmdbNativePlanExecutionProfile.profile(plan, row, row.boundMask(), Mode.SEQUENTIAL), true, groupedOutput);
+				LmdbNativePlanExecutionProfile.profile(plan, row, row.boundMask(), Mode.SEQUENTIAL), true,
+				groupedOutput);
 	}
 
 	/** Compare expected feature prices, independently of the physical floors and ceilings retained in each quote. */
@@ -506,24 +512,21 @@ final class LmdbNativeHashJoin {
 	 * <p>
 	 * Admission compares against the derived-order probe chain whenever that chain is priceable from measured
 	 * statistics ({@link PatternPlan#hasDirectEstimateForBoundMask}). Both routes use expected physical-feature prices:
-	 * the hash plan includes its source access, table insertion, probe and matching-payload visits, and filter callbacks
-	 * at their actual placement. The complete build is multiplied by the parallel rung's expected per-unit replays
-	 * ({@link LmdbNativeParallelKernelRows#expectedBuildReplays()}). Conservative work intervals remain evidence bounds,
-	 * separate from this planning comparison. A chain link whose every
-	 * physical field is already bound (a membership probe on a fully-keyed lookup, such as the second pattern of
-	 * {@code ?a :p ?b . ?b :p ?a}) has no sampled fan-out, so it is priced as one seek per incoming row — the same cost
-	 * the former {@code leftRows * SEEK_WORK_UNITS} gate charged it. Any other unpriceable link declines hash
-	 * admission: structural pseudo-cardinalities would grossly overprice cheap bound probes.
+	 * the hash plan includes its source access, table insertion, probe and matching-payload visits, and filter
+	 * callbacks at their actual placement. The complete build follows the route's expected private-table schedule
+	 * ({@link KernelSchedule}). Conservative work intervals remain evidence bounds, separate from this planning
+	 * comparison. A chain link whose every physical field is already bound (a membership probe on a fully-keyed lookup,
+	 * such as the second pattern of {@code ?a :p ?b . ?b :p ?a}) has no sampled fan-out, so it is priced as one seek
+	 * per incoming row — the same cost the former {@code leftRows * SEEK_WORK_UNITS} gate charged it. Any other
+	 * unpriceable link declines hash admission: structural pseudo-cardinalities would grossly overprice cheap bound
+	 * probes.
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
-		return tryPlanKernel(multiJoin, left, right, row, 1D);
+		return tryPlanKernel(multiJoin, left, right, row, KernelSchedule.SERIAL);
 	}
 
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row,
-			double buildReplays) {
-		if (!Double.isFinite(buildReplays) || buildReplays < 1D) {
-			return null;
-		}
+			KernelSchedule schedule) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
 			return null;
 		}
@@ -569,10 +572,12 @@ final class LmdbNativeHashJoin {
 		}
 		double chainExpected = LmdbNativeStaticPrior.DEFAULT.expected(
 				LmdbNativePlanExecutionProfile.kernelVector(multiJoin, row, boundMask, Feature.GENERATED_ROW));
-		LmdbNativeCostVector hash = LmdbNativeKernelHashCostQuote.admissionVector(multiJoin, candidate, row, buildReplays);
+		LmdbNativeCostVector hash = LmdbNativeKernelHashCostQuote.admissionVector(multiJoin, candidate, row,
+				schedule.expectedBuilds(probe, row));
 		double hashExpected = hash == null ? Double.NaN : LmdbNativeStaticPrior.DEFAULT.expected(hash);
 		return Double.isFinite(chainExpected) && Double.isFinite(hashExpected) && hashExpected < chainExpected
-				? candidate : null;
+				? candidate
+				: null;
 	}
 
 	/**
@@ -631,6 +636,38 @@ final class LmdbNativeHashJoin {
 
 	private static boolean termKnown(Term term, long mask) {
 		return term.isConstant() || term.slot >= 0 && (mask & (1L << term.slot)) != 0L;
+	}
+
+	/** One route's private table ownership, shared by admission, lowering and its physical quote. */
+	record KernelSchedule(int workers, boolean ranked) {
+		static final KernelSchedule SERIAL = new KernelSchedule(1, false);
+
+		KernelSchedule {
+			if (workers < 1) {
+				throw new IllegalArgumentException("a kernel schedule requires at least one worker");
+			}
+		}
+
+		OptionalLong rootKeys(PatternPlan probe, RowState row) {
+			// A constant endpoint lowers to one run's domain; the whole predicate's key count cannot size it.
+			return probe.range == null && probe.s.hasSlot() && !probe.s.isConstant()
+					&& probe.o.hasSlot() && !probe.o.isConstant() && row.source != null
+							? row.source.adjacencyKeyDomainCardinality(probe.p.constant, true)
+							: OptionalLong.empty();
+		}
+
+		long expectedBuilds(PatternPlan probe, RowState row) {
+			if (workers == 1) {
+				return 1L;
+			}
+			if (ranked) {
+				return workers; // Rank assigns one complete consecutive interval to each worker.
+			}
+			OptionalLong keys = rootKeys(probe, row);
+			return keys.isPresent() && keys.getAsLong() >= 0L
+					? Math.max(1L, LmdbNativeParallelKernelRows.rootWindowCount(keys.getAsLong(), workers))
+					: 2L * workers; // The same metadata-free preferred schedule used by the physical quote.
+		}
 	}
 
 	/** The kernel lowering's slice of a hash-favored two-pattern plan (M8). */

@@ -1132,6 +1132,14 @@ final class LmdbNativeKernelExecution {
 								parallelExecution, requestedTier, reservation, wildcardFamily, false, rank)),
 				work, startup, rows, tag, () -> {
 				}).withPlanningWork(planning).withParallelReservation(reservation);
+		if (rank != null && parallelExecution == ParallelExecution.REQUIRE) {
+			// The route tag cannot express rank's one consecutive interval per worker. Preserve that ownership
+			// before the outer cursor wrapper attaches its ordinary serial/parallel quote.
+			proposal.withOptionalCostQuote(LmdbNativeKernelHashCostQuote.parallelQuote(arg, row,
+					interpretedTier ? LmdbNativeCostVector.Feature.INTERPRETED_ROW
+							: LmdbNativeCostVector.Feature.GENERATED_ROW,
+					rows, workers, true));
+		}
 		return Boolean.FALSE.equals(wildcardFamily)
 				? proposal.withDominates(ordinaryKernelDominates(interpretedTier))
 				: proposal;
@@ -1359,9 +1367,9 @@ final class LmdbNativeKernelExecution {
 	}
 
 	/**
-	 * Row lowering emits fresh produced slots for composed inputs as well as pattern joins. Sorting by any such
-	 * column makes OutputMods non-resumable, so neither row-kernel tier can open it. Bound or missing keys can
-	 * disappear during lowering and retain their ordinary lowering opportunity.
+	 * Row lowering emits fresh produced slots for composed inputs as well as pattern joins. Sorting by any such column
+	 * makes OutputMods non-resumable, so neither row-kernel tier can open it. Bound or missing keys can disappear
+	 * during lowering and retain their ordinary lowering opportunity.
 	 */
 	static boolean orderedRowsMayStream(SlotPlan arg, long boundMask, int[] orderSlots) {
 		long emitted = arg.producedMask() & ~boundMask;
@@ -1602,16 +1610,16 @@ final class LmdbNativeKernelExecution {
 		try {
 			int admittedWorkers = parallelExecution == ParallelExecution.DISABLE ? 1
 					: quotedReservation == null ? parallelProposalWorkers() : quotedReservation.grantedWorkers();
-			double buildReplays = LmdbNativeParallelKernelRows.expectedBuildReplays(admittedWorkers);
+			var hashSchedule = new LmdbNativeHashJoin.KernelSchedule(admittedWorkers, rank != null);
 			LmdbNativeKernelLowering.Lowered semantic = ordered != null
 					? LmdbNativeKernelLowering.lowerOrderedRows(arg, row, preferScans, ordered.orderSlots,
 							ordered.ascending, ordered.limit, ordered.offset, ordered.strictCompare, scanPredicates,
-							scanVariablePredicates, suppressHash, buildReplays)
+							scanVariablePredicates, suppressHash, hashSchedule)
 					: distinctSlots != null
 							? LmdbNativeKernelLowering.lowerDistinctRows(arg, row, originalExpr, preferScans,
 									distinctSlots, scanPredicates, scanVariablePredicates)
 							: LmdbNativeKernelLowering.lowerRows(arg, row, originalExpr, preferScans,
-									scanPredicates, scanVariablePredicates, suppressHash, buildReplays);
+									scanPredicates, scanVariablePredicates, suppressHash, hashSchedule);
 			if (semantic == null) {
 				if (ordered != null) {
 					// Quiet: the ordinary ladder still sorts outside the kernel; see tryOpenOrderedRows.

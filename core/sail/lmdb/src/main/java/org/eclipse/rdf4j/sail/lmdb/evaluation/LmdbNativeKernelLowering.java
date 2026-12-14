@@ -293,11 +293,11 @@ final class LmdbNativeKernelLowering {
 	 * stay with the caller; this does not open a view or prove that the preferred adjacency will bind.
 	 */
 	static LmdbNativeHashJoin.KernelHashPlan preferredRowHashPlan(MultiJoinPlan multiJoin, RowState row) {
-		return preferredRowHashPlan(multiJoin, row, 1D);
+		return preferredRowHashPlan(multiJoin, row, LmdbNativeHashJoin.KernelSchedule.SERIAL);
 	}
 
 	static LmdbNativeHashJoin.KernelHashPlan preferredRowHashPlan(MultiJoinPlan multiJoin, RowState row,
-			double buildReplays) {
+			LmdbNativeHashJoin.KernelSchedule schedule) {
 		if (!hashJoinKernelEnabled() || multiJoin.children.length != 2
 				|| !(multiJoin.children[0] instanceof PatternPlan first)
 				|| !(multiJoin.children[1] instanceof PatternPlan second)
@@ -305,7 +305,7 @@ final class LmdbNativeKernelLowering {
 			return null;
 		}
 		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeHashJoin.tryPlanKernel(multiJoin, first, second, row,
-				buildReplays);
+				schedule);
 		// A retained range replaces its FILTER. The private build must be able to open that exact interval while
 		// all its slots are still fresh; the builder repeats the freshness check before committing the hash plan.
 		return plan != null && plan.build.range != null
@@ -576,12 +576,14 @@ final class LmdbNativeKernelLowering {
 	/** A refused private hash build retries the same plan with the ordinary producer chain. */
 	static Lowered lowerRows(SlotPlan arg, RowState row, TupleExpr declineTarget, boolean preferScans,
 			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash) {
-		return lowerRows(arg, row, declineTarget, preferScans, scanPredicates, scanVariablePredicates, suppressHash, 1D);
+		return lowerRows(arg, row, declineTarget, preferScans, scanPredicates, scanVariablePredicates, suppressHash,
+				LmdbNativeHashJoin.KernelSchedule.SERIAL);
 	}
 
 	/** The independently lowered route supplies its actual private-build population. */
 	static Lowered lowerRows(SlotPlan arg, RowState row, TupleExpr declineTarget, boolean preferScans,
-			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash, double buildReplays) {
+			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash,
+			LmdbNativeHashJoin.KernelSchedule schedule) {
 		if (SlotPlan.requiresPhysicalCells(arg)) {
 			decline(declineTarget, "row:typed-native-result-boundary");
 			return null;
@@ -628,7 +630,7 @@ final class LmdbNativeKernelLowering {
 			}
 		}
 		return lowerRowCore(arg, core, optionalArms, outerFilters, row, declineTarget, preferScans, scanPredicates,
-				scanVariablePredicates, suppressHash, buildReplays);
+				scanVariablePredicates, suppressHash, schedule);
 	}
 
 	/**
@@ -739,17 +741,18 @@ final class LmdbNativeKernelLowering {
 			boolean[] orderAscending, long limit, long offset, boolean strictCompare,
 			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash) {
 		return lowerOrderedRows(arg, row, preferScans, orderSlots, orderAscending, limit, offset, strictCompare,
-				scanPredicates, scanVariablePredicates, suppressHash, 1D);
+				scanPredicates, scanVariablePredicates, suppressHash, LmdbNativeHashJoin.KernelSchedule.SERIAL);
 	}
 
 	static Lowered lowerOrderedRows(SlotPlan arg, RowState row, boolean preferScans, int[] orderSlots,
 			boolean[] orderAscending, long limit, long offset, boolean strictCompare,
-			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash, double buildReplays) {
+			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash,
+			LmdbNativeHashJoin.KernelSchedule schedule) {
 		if (!outputModsEnabled()) {
 			return null;
 		}
 		Lowered lowered = lowerRows(arg, row, null, preferScans, scanPredicates, scanVariablePredicates, suppressHash,
-				buildReplays);
+				schedule);
 		if (lowered == null || lowered.planBridgeReason != null) {
 			// Bridge-fed kernels bring no fusion win over the engine-side sort machinery; let the ladder serve.
 			declineQuiet("order-sink:" + (lowered == null ? "lowering-declined" : "plan-bridge"));
@@ -1666,13 +1669,14 @@ final class LmdbNativeKernelLowering {
 	 */
 	private static Lowered lowerRowCore(SlotPlan original, SlotPlan core, List<SlotPlan> optionalArms,
 			List<MaskedFilter> outerFilters, RowState row, TupleExpr declineTarget, boolean preferScans,
-			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash, double buildReplays) {
+			java.util.Set<Long> scanPredicates, boolean scanVariablePredicates, boolean suppressHash,
+			LmdbNativeHashJoin.KernelSchedule schedule) {
 		Builder builder = new Builder(row, "");
 		builder.preferScans = preferScans;
 		builder.scanPredicates = scanPredicates;
 		builder.scanVariablePredicates = scanVariablePredicates;
 		builder.suppressHash = suppressHash;
-		builder.hashBuildReplays = buildReplays;
+		builder.hashSchedule = schedule;
 		List<MaskedFilter> coreFilters = new ArrayList<>(0);
 		if (!builder.lowerJoinOperand(core, coreFilters, row)) {
 			return rowDeclineOrBridge(original, row, declineTarget, builder.reason);
@@ -1806,7 +1810,7 @@ final class LmdbNativeKernelLowering {
 		/** Try a direct LMDB scan before any adjacency view; set on the rungs' retry after a bind-time view failure. */
 		boolean preferScans;
 		boolean suppressHash;
-		double hashBuildReplays = 1D;
+		LmdbNativeHashJoin.KernelSchedule hashSchedule = LmdbNativeHashJoin.KernelSchedule.SERIAL;
 		/** Predicates whose adjacency views bind time reported unavailable (M10 mixed binding); null = none. */
 		java.util.Set<Long> scanPredicates;
 		/** Bind-time fallback for incomplete wildcard coverage; fixed covered predicates retain adjacency access. */
@@ -4733,7 +4737,7 @@ final class LmdbNativeKernelLowering {
 			if (anyProducedSlotColumned(first) || anyProducedSlotColumned(second)) {
 				return false;
 			}
-			LmdbNativeHashJoin.KernelHashPlan plan = preferredRowHashPlan(multiJoin, row, hashBuildReplays);
+			LmdbNativeHashJoin.KernelHashPlan plan = preferredRowHashPlan(multiJoin, row, hashSchedule);
 			if (plan == null) {
 				return false;
 			}

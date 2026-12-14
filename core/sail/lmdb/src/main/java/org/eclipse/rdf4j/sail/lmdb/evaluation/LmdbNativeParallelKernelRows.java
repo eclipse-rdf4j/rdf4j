@@ -86,7 +86,15 @@ final class LmdbNativeParallelKernelRows {
 
 	/** Number of independent kernel instances for an adjacency root, shared with cost-only DISTINCT merge pricing. */
 	static long rootWindowCount(long rootKeys, int workers) {
-		return LmdbNativeKernelPartitions.rangeCount(rootKeys, workers, RANGES_PER_WORKER);
+		return rootWindowCount(rootKeys, workers, false);
+	}
+
+	static long rootWindowCount(long rootKeys, int workers, boolean ranked) {
+		return LmdbNativeKernelPartitions.rangeCount(rootKeys, workers, rangesPerWorker(ranked));
+	}
+
+	private static int rangesPerWorker(boolean ranked) {
+		return ranked ? 1 : RANGES_PER_WORKER;
 	}
 
 	/**
@@ -525,7 +533,7 @@ final class LmdbNativeParallelKernelRows {
 			Reservation workerMemory, NativeParallelRank rank) {
 		// One work queue either way: key-ordinal windows over an adjacency or domain root, or planned scan ranges.
 		ConcurrentLinkedQueue<long[]> ranges = rootScan >= 0 || composedWork != null ? null
-				: LmdbNativeKernelPartitions.ranges(rootKeys, threads, rank == null ? RANGES_PER_WORKER : 1);
+				: LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(rank != null));
 		Queue<Morsel> composedQueue = composedWork == null ? null : new ConcurrentLinkedQueue<>(composedWork);
 		ConcurrentLinkedQueue<LmdbRootScanPartition> scanQueue = rootScan >= 0
 				? new ConcurrentLinkedQueue<>(java.util.Arrays.asList(scanPartitions))
