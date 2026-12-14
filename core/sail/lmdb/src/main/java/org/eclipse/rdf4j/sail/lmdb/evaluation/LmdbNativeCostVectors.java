@@ -450,7 +450,9 @@ final class LmdbNativeCostVectors {
 		}
 		if (plan instanceof FilterPlan filter) {
 			return plan(filter.arg, row, boundMask, rowFeature)
-					.plus(perInputRow(Feature.INTERPRETED_ROW, 1D, filter.arg, row, boundMask));
+					.plus(perInputRow(Feature.INTERPRETED_ROW, 1D, filter.arg, row, boundMask))
+					.plus(NativeScalarCosts.forInput(NativeScalarCosts.additionalFilter(filter.filter),
+							filter.arg, row, boundMask));
 		}
 		if (plan instanceof ExtensionPlan extension) {
 			return plan(extension.arg, row, boundMask, rowFeature)
@@ -476,7 +478,8 @@ final class LmdbNativeCostVectors {
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
-			return chain(ordered.order, ordered.order.length, row, boundMask, rowFeature);
+			return chain(ordered.order, ordered.order.length, row, boundMask, rowFeature, multiJoin.filters,
+					ordered.filterDepth);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
 			return plan(alias.original, row, boundMask, rowFeature);
@@ -540,6 +543,11 @@ final class LmdbNativeCostVectors {
 	/** A nested-loop chain: each child is probed once per row of the prefix before it. */
 	static LmdbNativeCostVector chain(SlotPlan[] children, int length, RowState row, long boundMask,
 			Feature rowFeature) {
+		return chain(children, length, row, boundMask, rowFeature, null, null);
+	}
+
+	private static LmdbNativeCostVector chain(SlotPlan[] children, int length, RowState row, long boundMask,
+			Feature rowFeature, MaskedFilter[] filters, int[] filterDepth) {
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		double prefixRows = 1D;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
@@ -554,13 +562,53 @@ final class LmdbNativeCostVectors {
 				for (int j = i + 1; j < length; j++) {
 					total = total.plus(repeated(sweep(row, rowFeature), prefixRows, prefixBounds));
 				}
+				if (filters != null) {
+					LmdbNativeWork.RowBounds unknown = prefixBounds;
+					long unknownMask = mask;
+					for (int depth = i; depth < length; depth++) {
+						unknown = productBounds(unknown, rowBounds(children[depth], row, unknownMask));
+						unknownMask |= children[depth].producedMask();
+						for (int filter = 0; filter < filters.length; filter++) {
+							if (filterDepth[filter] == depth) {
+								total = total.plus(repeated(filterWork(filters[filter].filter), 0D,
+										new LmdbNativeWork.RowBounds(0D, unknown.high())));
+							}
+						}
+					}
+					for (int filter = 0; filter < filters.length; filter++) {
+						if (filterDepth[filter] < 0 || filterDepth[filter] >= length) {
+							total = total.plus(repeated(filterWork(filters[filter].filter), 0D,
+									new LmdbNativeWork.RowBounds(0D, unknown.high())));
+						}
+					}
+				}
 				return total;
 			}
 			prefixBounds = productBounds(prefixBounds, rowBounds(children[i], row, mask));
 			prefixRows = Math.min(Double.MAX_VALUE, prefixRows * childRows);
 			mask |= children[i].producedMask();
+			if (filters != null) {
+				for (int filter = 0; filter < filters.length; filter++) {
+					if (filterDepth[filter] == i) {
+						total = total.plus(repeated(filterWork(filters[filter].filter), prefixRows, prefixBounds));
+						prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+					}
+				}
+			}
+		}
+		if (filters != null) {
+			for (int filter = 0; filter < filters.length; filter++) {
+				if (filterDepth[filter] < 0 || filterDepth[filter] >= length) {
+					total = total.plus(repeated(filterWork(filters[filter].filter), prefixRows, prefixBounds));
+					prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+				}
+			}
 		}
 		return total;
+	}
+
+	private static LmdbNativeCostVector filterWork(NativeBooleanFilter filter) {
+		return LmdbNativeCostVector.point(Feature.INTERPRETED_ROW, 1D).plus(NativeScalarCosts.additionalFilter(filter));
 	}
 
 	/**

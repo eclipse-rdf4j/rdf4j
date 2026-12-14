@@ -218,6 +218,7 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof FilterPlan filter) {
 			return price(filter.arg, mask, assuredMask)
 					.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, filter.arg, row, mask))
+					.plus(NativeScalarCosts.forInput(scalarFilter(filter.filter), filter.arg, row, mask))
 					.plus(LmdbNativeCostVectors.expectationOnly(
 							witness(filter.filter, rows(filter.arg, mask), mask | filter.arg.producedMask(),
 									assuredAfter(filter.arg, mask, assuredMask))));
@@ -511,8 +512,18 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	private LmdbNativeCostVector filter(NativeBooleanFilter filter, double rows, long mask, long assuredMask) {
-		return perRow(Feature.INTERPRETED_ROW, rows)
+		LmdbNativeCostVector dispatch = perRow(Feature.INTERPRETED_ROW, rows);
+		double expected = Double.isFinite(rows) ? rows : dispatch.expected(Feature.INTERPRETED_ROW);
+		LmdbNativeWork.RowBounds bounds = Double.isFinite(rows) ? new LmdbNativeWork.RowBounds(rows, rows)
+				: new LmdbNativeWork.RowBounds(0D, LmdbNativeCostQuote.UNBOUNDED_COUNT);
+		return dispatch.plus(LmdbNativeCostVectors.repeated(scalarFilter(filter), expected, bounds))
 				.plus(LmdbNativeCostVectors.expectationOnly(witness(filter, rows, mask, assuredMask)));
+	}
+
+	private LmdbNativeCostVector scalarFilter(NativeBooleanFilter filter) {
+		LmdbNativeCostVector scalar = NativeScalarCosts.additionalFilter(filter, scalarExecution.filters());
+		// The same predicate evaluator runs behind cursor, batch and kernel hooks.
+		return cursorPremium ? scaleInterpreted(scalar, 1D / GENERIC_ROW_PREMIUM) : scalar;
 	}
 
 	static LmdbNativeCostVector prefixRunGuard(NativeBooleanFilter guard, RowState row, long available,
@@ -760,7 +771,57 @@ final class LmdbNativePlanExecutionProfile {
 		int patterns = Math.max(1, patternCount(body));
 		return LmdbNativeCostVectors.perRowProduct(Feature.INDEX_SEEK, rows, patterns, row)
 				.plus(perRow(Feature.SCANNED_ROW, rows))
-				.plus(perRow(Feature.DECODED_ROW, rows));
+				.plus(perRow(Feature.DECODED_ROW, rows))
+				.plus(kernelWitnessScalars(body).scale(rows));
+	}
+
+	/** The nominal first witness visits each retained predicate once; rejected rows remain an unbounded alternative. */
+	private LmdbNativeCostVector kernelWitnessScalars(SlotPlan plan) {
+		if (plan instanceof FilterPlan filter) {
+			return kernelWitnessScalars(filter.arg).plus(scalarFilter(filter.filter))
+					.plus(nestedWitnessScalars(filter.filter));
+		}
+		if (plan instanceof MultiJoinPlan multi) {
+			LmdbNativeCostVector total = LmdbNativeCostVector.zero();
+			for (SlotPlan child : multi.children) {
+				total = total.plus(kernelWitnessScalars(child));
+			}
+			for (MaskedFilter filter : multi.filters) {
+				total = total.plus(scalarFilter(filter.filter)).plus(nestedWitnessScalars(filter.filter));
+			}
+			return total;
+		}
+		if (plan instanceof JoinPlan join) {
+			return kernelWitnessScalars(join.left).plus(kernelWitnessScalars(join.right));
+		}
+		if (plan instanceof UnionPlan union) {
+			return kernelWitnessScalars(union.left).plus(kernelWitnessScalars(union.right));
+		}
+		if (plan instanceof LeftJoinPlan join) {
+			return kernelWitnessScalars(join.left).plus(kernelWitnessScalars(join.right));
+		}
+		if (plan instanceof MinusPlan minus) {
+			return kernelWitnessScalars(minus.left).plus(kernelWitnessScalars(minus.right));
+		}
+		if (plan instanceof ExtensionPlan extension) {
+			return kernelWitnessScalars(extension.arg);
+		}
+		return LmdbNativeCostVector.zero();
+	}
+
+	private LmdbNativeCostVector nestedWitnessScalars(NativeBooleanFilter filter) {
+		filter = NativeFilterLease.inspect(filter);
+		if (filter instanceof RecordingNativeBooleanFilter recording) {
+			return nestedWitnessScalars(recording.delegate);
+		}
+		if (filter instanceof NegatedNativeBooleanFilter negated) {
+			return nestedWitnessScalars(negated.delegate);
+		}
+		if (filter instanceof BooleanCombinationFilter combination) {
+			return nestedWitnessScalars(combination.left).plus(nestedWitnessScalars(combination.right));
+		}
+		return filter instanceof ExistsFilter exists ? kernelWitnessScalars(exists.subPlan)
+				: LmdbNativeCostVector.zero();
 	}
 
 	private static int patternCount(SlotPlan plan) {
@@ -822,7 +883,9 @@ final class LmdbNativePlanExecutionProfile {
 		}
 		if (plan instanceof FilterPlan filter) {
 			LmdbNativeCostVector first = firstMatchPlan(filter.arg, mask, assuredMask)
-					.plus(LmdbNativeCostVector.point(Feature.INTERPRETED_ROW, 1D));
+					.plus(new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, cursorPremium)
+							.filter(filter.filter, 1D, mask | filter.arg.producedMask(),
+									assuredAfter(filter.arg, mask, assuredMask)));
 			// One accepted witness may follow every rejected input row, or never arrive. Keep the nominal
 			// first-match expectation, but include the complete native body and all its predicates in the ceiling.
 			return withNativeBodyBounds(first, filter, mask, assuredMask);
@@ -843,7 +906,11 @@ final class LmdbNativePlanExecutionProfile {
 				boundAssured = assuredAfter(child, bound, boundAssured);
 				bound |= child.producedMask();
 			}
-			total = total.plus(perRow(Feature.INTERPRETED_ROW, multiJoin.filters.length));
+			LmdbNativePlanExecutionProfile nativeBody = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL,
+					Execution.ALL, cursorPremium);
+			for (MaskedFilter filter : multiJoin.filters) {
+				total = total.plus(nativeBody.filter(filter.filter, 1D, bound, boundAssured));
+			}
 			if (multiJoin.filters.length == 0 && ordered.order.length <= 1) {
 				return total;
 			}
