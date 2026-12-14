@@ -39,6 +39,7 @@ public final class KernelWorkCounters {
 	private long optionalArmReplays;
 	private long optionalCacheBypasses;
 	private long scanOpens;
+	private long planRowsOpens;
 
 	public void recordBind() {
 		bindEvaluations = increment(bindEvaluations);
@@ -66,6 +67,11 @@ public final class KernelWorkCounters {
 		scanOpens = increment(scanOpens);
 	}
 
+	/** An engine-owned correlated plan producer ({@code PlanRows}) was opened once by the interpreted kernel. */
+	public void recordPlanRowsOpen() {
+		planRowsOpens = increment(planRowsOpens);
+	}
+
 	/** Adds counters observed by a producer projection cursor after that cursor has been closed. */
 	public void addProjection(KernelProjectionCursor projection) {
 		Objects.requireNonNull(projection, "projection");
@@ -91,6 +97,7 @@ public final class KernelWorkCounters {
 			optionalArmReplays = add(optionalArmReplays, optionalArmReplays);
 			optionalCacheBypasses = add(optionalCacheBypasses, optionalCacheBypasses);
 			scanOpens = add(scanOpens, scanOpens);
+			planRowsOpens = add(planRowsOpens, planRowsOpens);
 			return;
 		}
 		pagesVisited = add(pagesVisited, other.pagesVisited);
@@ -104,6 +111,7 @@ public final class KernelWorkCounters {
 		optionalArmReplays = add(optionalArmReplays, other.optionalArmReplays);
 		optionalCacheBypasses = add(optionalCacheBypasses, other.optionalCacheBypasses);
 		scanOpens = add(scanOpens, other.scanOpens);
+		planRowsOpens = add(planRowsOpens, other.planRowsOpens);
 	}
 
 	public long pagesVisited() {
@@ -148,6 +156,10 @@ public final class KernelWorkCounters {
 
 	public long scanOpens() {
 		return scanOpens;
+	}
+
+	public long planRowsOpens() {
+		return planRowsOpens;
 	}
 
 	private static long increment(long value) {

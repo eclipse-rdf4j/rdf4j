@@ -2746,10 +2746,16 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 								recipeLateralFrames, recipeDeclaredInputs));
 			};
 		}
+		long assured = 0L;
+		for (String name : expr.getAssuredBindingNames()) {
+			if (expr.getBindingNames().contains(name)) {
+				assured |= 1L << slot(name);
+			}
+		}
 		return new NativeSubqueryPlan(prepared.step(), outSlots, outNames, frameInputSlots, sourceNames, parameterNames,
 				privateParameters.toArray(String[]::new), boundary, prepared.context(), workerFactory,
 				prepared.lateralStepFactory(), canDiscardWithoutEvaluation(expr),
-				LmdbNativeCostVectors.algebraRowLimit(expr));
+				LmdbNativeCostVectors.algebraRowLimit(expr), assured);
 	}
 
 	/** One lexical preparation recipe, bound independently to the coordinator or an actual worker authority. */

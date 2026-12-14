@@ -218,6 +218,9 @@ interface SlotPlan {
 		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
 			return keyed.assuredMask();
 		}
+		if (plan instanceof NativeSubqueryPlan subquery) {
+			return subquery.assuredMask();
+		}
 		if (plan instanceof LmdbNativePackedMorsels.Leaf leaf)
 			return assuredMask(leaf.template);
 		if (plan instanceof PatternPlan || plan instanceof MultiValuePatternPlan || plan instanceof TupleFunctionPlan) {

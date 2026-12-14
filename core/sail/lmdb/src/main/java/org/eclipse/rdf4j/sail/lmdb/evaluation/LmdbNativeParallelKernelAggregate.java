@@ -119,6 +119,7 @@ final class LmdbNativeParallelKernelAggregate {
 	private static final String CONTEXT_VALUES_COPIED_METRIC = "nativeIrParallelContextValuesCopiedActual";
 	private static final String BIND_EVALUATIONS_METRIC = "nativeIrParallelBindEvaluationsActual";
 	private static final String VALUE_FILTER_EVALUATIONS_METRIC = "nativeIrParallelValueFilterEvaluationsActual";
+	private static final String PLAN_ROWS_OPENS_METRIC = "nativeIrParallelPlanRowsOpensActual";
 	private static final String WORKER_COUNTERS_METRIC = "nativeIrParallelWorkerCountersActual";
 	private static final String DECLINE_REASON_METRIC = "nativeIrParallelDeclineReasonActual";
 	static final String REDUCTION_METRIC = "nativeIrParallelReductionActual";
@@ -4151,6 +4152,7 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeExplain.setRuntimeMetric(target, BIND_EVALUATIONS_METRIC, total.bindEvaluations());
 			LmdbNativeExplain.setRuntimeMetric(target, VALUE_FILTER_EVALUATIONS_METRIC,
 					total.valueFilterEvaluations());
+			LmdbNativeExplain.setRuntimeMetric(target, PLAN_ROWS_OPENS_METRIC, total.planRowsOpens());
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_COUNTERS_METRIC, render(workerCounters));
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_OVERLAP_NANOS_METRIC, workerOverlapNanos());
 			long mergeNanos = mergeStartNanos == 0L ? 0L : Math.max(0L, System.nanoTime() - mergeStartNanos);

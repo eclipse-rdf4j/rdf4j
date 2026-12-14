@@ -5029,6 +5029,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				bound.setInput(i, read(plan.inputs[i]));
 			}
 			KernelPlan.Cursor cursor = bound.open();
+			workCounters.recordPlanRowsOpen();
 			planCursors[plan.plan] = cursor;
 			long[] buffer = planBuffers[plan.plan];
 			if (buffer == null) {

@@ -69,6 +69,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 	private final Projection projection;
 	private final QueryEvaluationContext context;
 	private final long producedMask;
+	private final long assuredMask;
 	private final WorkerFactory workerFactory;
 	private final boolean discardable;
 	private final long outputRowLimit;
@@ -122,6 +123,19 @@ final class NativeSubqueryPlan implements SlotPlan {
 			Projection projection, QueryEvaluationContext context, WorkerFactory workerFactory,
 			BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory,
 			boolean discardable, long outputRowLimit) {
+		this(step, outSlots, outNames, frameInputSlots, frameInputNames, frameParameterNames, privateGraphParameters,
+				projection, context, workerFactory, lateralStepFactory, discardable, outputRowLimit, 0L);
+	}
+
+	/**
+	 * @param assuredMask output slots that every emitted row binds; callers derive it from the lexical subquery
+	 *                    algebra. Slots that are not output slots are ignored.
+	 */
+	NativeSubqueryPlan(QueryEvaluationStep step, int[] outSlots, String[] outNames, int[] frameInputSlots,
+			String[] frameInputNames, String[] frameParameterNames, String[] privateGraphParameters,
+			Projection projection, QueryEvaluationContext context, WorkerFactory workerFactory,
+			BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory,
+			boolean discardable, long outputRowLimit, long assuredMask) {
 		this.step = step;
 		this.outSlots = outSlots.clone();
 		this.outNames = outNames.clone();
@@ -149,6 +163,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 			mask |= 1L << slot;
 		}
 		this.producedMask = mask;
+		this.assuredMask = assuredMask & mask;
 	}
 
 	/** Select a fixed physical recipe or keep the original step for the exclusive root consumer. */
@@ -165,6 +180,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		projection = original.projection;
 		context = original.context;
 		producedMask = original.producedMask;
+		assuredMask = original.assuredMask;
 		workerFactory = original.workerFactory;
 		discardable = original.discardable;
 		outputRowLimit = original.outputRowLimit;
@@ -379,7 +395,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		NativeSubqueryPlan result = new NativeSubqueryPlan(bound.step(), outSlots, outNames, frameInputSlots,
 				frameInputNames,
 				frameParameterNames, privateGraphParameters, projection, bound.context(), workerFactory,
-				bound.lateralStepFactory(), discardable, outputRowLimit);
+				bound.lateralStepFactory(), discardable, outputRowLimit, assuredMask);
 		if (physicalInput != null) {
 			NativePhysicalResultPlan recipe;
 			try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource
@@ -407,6 +423,11 @@ final class NativeSubqueryPlan implements SlotPlan {
 	@Override
 	public long producedMask() {
 		return producedMask;
+	}
+
+	/** Output slots bound on every emitted row, so a consumer need not treat them as possibly unbound. */
+	long assuredMask() {
+		return assuredMask;
 	}
 
 	/** Slots whose current outer-row values parameterize this boundary (the active GRAPH frame, LATERAL inputs). */
