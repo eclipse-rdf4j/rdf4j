@@ -30,8 +30,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeScalarCosts.Execution;
  * replayed per left row when the right memo applies, else the right side per left row;</li>
  * <li>a multi-join's filters at the depth they are placed, with their witnesses;</li>
  * <li>a sequential island (subquery, generic evaluation, path, graph, tuple function) from its own work estimate, once
- * when it is not correlated with the prefix (its rows are replayed per prefix row), per prefix row otherwise, and the
- * store sweep only where nothing is known.</li>
+ * when its execution contract actually replays the same input, per prefix row otherwise, and the store sweep only where
+ * nothing is known.</li>
  * </ul>
  * {@link Mode#BATCH} charges a batch row per produced row and, where the batch cursor falls back to a row cursor
  * (MINUS, OPTIONAL, an unplannable filter), an interpreted row plus a batch row per converted row. {@link Mode#KERNEL}
@@ -372,12 +372,14 @@ final class LmdbNativePlanExecutionProfile {
 			return left.plus(sweep());
 		}
 		return left.plus(
-				child(right, mask | leftPlan.producedMask(), assuredAfter(leftPlan, mask, assuredMask), leftRows,
+				child(right, mask | leftPlan.producedMask(), assuredAfter(leftPlan, mask, assuredMask),
+						leftPlan.producedMask(), leftRows,
 						LmdbNativeCostVectors.rowBounds(leftPlan, row, mask)));
 	}
 
-	/** A child entered {@code prefixRows} times: per prefix row, unless it is an island the prefix does not reach. */
-	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, double prefixRows,
+	/** A child entered {@code prefixRows} times, respecting the island's actual reuse contract. */
+	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, long prefixProducedMask,
+			double prefixRows,
 			LmdbNativeWork.RowBounds prefixBounds) {
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()
 				&& lexical.physicalInput() != null) {
@@ -388,15 +390,63 @@ final class LmdbNativePlanExecutionProfile {
 			return LmdbNativeCostVectors.repeated(first, Math.min(1D, prefixRows), firstOpen)
 					.plus(input.reread(prefixRows, prefixBounds));
 		}
-		if (isIsland(plan) && !correlated(plan, mask)) {
+		if (replaysIsland(plan, mask, prefixProducedMask)) {
 			double replayed = rows(plan, mask);
 			LmdbNativeCostVector replay = Double.isFinite(replayed)
 					? LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, replayed,
 							LmdbNativeCostVectors.rowBounds(plan, row, mask))
 					: perRow(Feature.DECODED_ROW, replayed);
-			return island(plan, mask).plus(LmdbNativeCostVectors.repeated(replay, prefixRows, prefixBounds));
+			// Even a mandatory materialization is lazy: it is opened only after a left row exists. A sampled
+			// zero is not proof of an empty prefix, so retain the possible first open in the upper channel.
+			LmdbNativeWork.RowBounds firstOpen = new LmdbNativeWork.RowBounds(Math.min(1D, prefixBounds.low()),
+					Math.min(1D, prefixBounds.high()));
+			LmdbNativeCostVector input = LmdbNativeCostVectors.repeated(island(plan, mask),
+					Math.min(1D, prefixRows), firstOpen);
+			LmdbNativeCostVector retained = input
+					.plus(LmdbNativeCostVectors.repeated(replay, prefixRows, prefixBounds));
+			if (plan instanceof PathPlan) {
+				// The join cursor's bounded path replay may refuse retention and reopen the traversal.
+				LmdbNativeCostVector rescanned = LmdbNativeCostVectors.repeated(price(plan, mask, assuredMask),
+						prefixRows, prefixBounds);
+				return Double.isFinite(replayed) && replayed <= JoinCursor.MAX_MATERIALIZED_ROWS
+						? withFallbackBounds(retained, rescanned)
+						: withFallbackBounds(rescanned, retained);
+			}
+			return retained;
 		}
 		return LmdbNativeCostVectors.repeated(price(plan, mask, assuredMask), prefixRows, prefixBounds);
+	}
+
+	/** Absence of varying bindings alone does not make a stateful or mapping-parameterized producer replayable. */
+	private boolean replaysIsland(SlotPlan plan, long mask, long prefixProducedMask) {
+		if (plan instanceof NativeSubqueryPlan lexical) {
+			long frame = lexical.frameInputMask();
+			return lexical.independentOfOuterRow()
+					|| frame != 0L && (frame & mask & ~row.boundMask()) == 0L;
+		}
+		if (plan instanceof GenericEvalPlan generic) {
+			if (generic.descriptor == null || generic.descriptor.mappingParameterized()) {
+				return false;
+			}
+			// GenericEvalPlan.correlated uses the subtree's observed names, not every physically bound slot.
+			// Non-base entry bindings also count: the generic executor may re-evaluate them on every open.
+			long extra = mask & ~row.baseBindingMask;
+			while (extra != 0L) {
+				int slot = Long.numberOfTrailingZeros(extra);
+				extra &= extra - 1L;
+				if (generic.varNames.contains(row.layout.slotName(slot))) {
+					return false;
+				}
+			}
+			return !(generic.descriptor.repeatable()
+					&& "REEVALUATE_PER_INPUT".equals(System.getProperty(GenericEvalPlan.FORCE_REUSE_MODE)));
+		}
+		if (plan instanceof NativeGraphPlan graph) {
+			return graph.publishesReplay() && (graph.frameInputMask() & mask & ~row.boundMask()) == 0L;
+		}
+		// Path replay belongs to JoinCursor. Generated PathExpand/PlanRows reopens the producer; the cursor's
+		// own eligibility test includes prefix-produced slots that were already occupied in the entry row.
+		return plan instanceof PathPlan && mode != Mode.KERNEL && (memoReadMask(plan) & prefixProducedMask) == 0L;
 	}
 
 	static LmdbNativeCostVector batchJoin(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan order, RowState row,
@@ -414,9 +464,10 @@ final class LmdbNativePlanExecutionProfile {
 		double prefixRows = 1D;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
 		long mask = boundMask;
+		long prefixProducedMask = 0L;
 		for (int i = 0; i < ordered.order.length; i++) {
 			SlotPlan child = ordered.order[i];
-			total = total.plus(child(child, mask, assuredMask, prefixRows, prefixBounds));
+			total = total.plus(child(child, mask, assuredMask, prefixProducedMask, prefixRows, prefixBounds));
 			double childRows = rows(child, mask);
 			if (Double.isNaN(childRows)) {
 				for (int j = i + 1; j < ordered.order.length; j++) {
@@ -429,6 +480,7 @@ final class LmdbNativePlanExecutionProfile {
 			prefixRows = multiply(prefixRows, childRows);
 			assuredMask = assuredAfter(child, mask, assuredMask);
 			mask |= child.producedMask();
+			prefixProducedMask |= child.producedMask();
 			for (int f = 0; f < multiJoin.filters.length; f++) {
 				if (ordered.filterDepth[f] == i) {
 					total = total.plus(LmdbNativeCostVectors.repeated(
@@ -906,7 +958,7 @@ final class LmdbNativePlanExecutionProfile {
 				? perRow(Feature.INTERPRETED_ROW, leftRows).plus(perRow(Feature.BATCH_ROW, leftRows))
 				: LmdbNativeCostVector.zero();
 		if (leftJoin.lexicalSharedSlots != null || leftJoin.lexicalProblemSlots != null) {
-			return child(right, rightMask, rightAssuredMask, leftRows,
+			return child(right, rightMask, rightAssuredMask, leftJoin.left.producedMask(), leftRows,
 					LmdbNativeCostVectors.rowBounds(leftJoin.left, row, mask)).plus(conversion);
 		}
 		boolean patternRight = right instanceof PatternPlan
@@ -925,7 +977,7 @@ final class LmdbNativePlanExecutionProfile {
 					.plus(LmdbNativeCostVectors.perRowProduct(Feature.DECODED_ROW, rightRows, leftRows, row))
 					.plus(conversion);
 		}
-		return child(right, rightMask, rightAssuredMask, leftRows,
+		return child(right, rightMask, rightAssuredMask, leftJoin.left.producedMask(), leftRows,
 				LmdbNativeCostVectors.rowBounds(leftJoin.left, row, mask)).plus(conversion);
 	}
 
