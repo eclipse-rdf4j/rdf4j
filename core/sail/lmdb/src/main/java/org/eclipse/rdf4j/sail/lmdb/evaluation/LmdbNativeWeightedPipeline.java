@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeClose;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ScanQuad;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeProducerSchedule.LoopDependencies;
 
 /** Marks complete runs whose payload cannot affect any remaining operation in a pure COUNT pipeline. */
 final class LmdbNativeWeightedPipeline {
@@ -46,20 +47,30 @@ final class LmdbNativeWeightedPipeline {
 	private final Set<Node> observedRuns = Collections.newSetFromMap(new IdentityHashMap<>());
 	private final Set<LeftGroup> weightedArms = Collections.newSetFromMap(new IdentityHashMap<>());
 	private int sites;
+	private boolean requiresRowOrder;
 
-	static LmdbNativeWeightedPipeline create(Kernel kernel) {
+	/** A loop-carried count must also keep projection and terminal shortcuts from eliding register writes. */
+	record Analysis(LmdbNativeWeightedPipeline weights, boolean requiresRowOrder) {
+		private static final Analysis ORDINARY = new Analysis(null, false);
+		private static final Analysis ORDERED = new Analysis(null, true);
+	}
+
+	static Analysis analyze(Kernel kernel) {
 		if (!(kernel.terminal instanceof Aggregate aggregate) || !plainCounts(aggregate)
 				|| kernel.pipeline.isEmpty() || kernel.aggregateProjections != null || !replaySafe(kernel.pipeline)) {
-			return null;
+			return Analysis.ORDINARY;
 		}
 		var pipeline = new LmdbNativeWeightedPipeline();
-		pipeline.mark(kernel.pipeline, new BitSet(kernel.columnCount));
+		pipeline.mark(kernel.pipeline, new BitSet(kernel.columnCount), new LoopDependencies(), false);
+		if (pipeline.requiresRowOrder) {
+			return Analysis.ORDERED;
+		}
 		// IR objects can be reused by sibling regions. A shared node must be safe at all its occurrences.
 		pipeline.runs.removeAll(pipeline.observedRuns);
 		// A single tail is already served by the terminal run-count specialization.
 		return pipeline.runs.stream().anyMatch(node -> node instanceof PathExpand || node != kernel.pipeline.getLast())
-				? pipeline
-				: null;
+				? new Analysis(pipeline, false)
+				: Analysis.ORDINARY;
 	}
 
 	static boolean plainCounts(Aggregate aggregate) {
@@ -107,15 +118,24 @@ final class LmdbNativeWeightedPipeline {
 		return sites;
 	}
 
-	private void mark(List<Node> nodes, BitSet live) {
+	private LoopDependencies mark(List<Node> nodes, BitSet live, LoopDependencies loop, boolean witness) {
 		for (int i = nodes.size() - 1; i >= 0; i--) {
 			Node node = nodes.get(i);
-			boolean folded = switch (node) {
+			BitSet inputs = new BitSet();
+			addReads(node, inputs);
+			// A later probe can supply an earlier filter's operand on the next iteration. Even an apparently dead
+			// inner payload then has to be written. A scalar definition before that filter can break the cycle.
+			if (loop.carriesValues() && !(node instanceof BindAlias || node instanceof Exists
+					|| node instanceof FilterEntryCompatible || LmdbNativeKernelIr.isFilter(node))) {
+				requiresRowOrder = true;
+				return loop;
+			}
+			boolean folded = !witness && switch (node) {
 			case EnumerateAdjKeys keys -> !keys.wildcard && keys.valueCol >= 0 && !keys.ctxActive()
 					&& !live.get(keys.valueCol);
 			case Probe probe -> !probe.ctxActive() && !live.get(probe.valueCol);
 			case LeftProbe probe -> !live.get(probe.valueCol);
-			case LeftGroup group -> canFoldGroup(group, live);
+			case LeftGroup group -> !loop.writesAny(inputs) && canFoldGroup(group, live);
 			case ProbeClose probe -> probe.multiplicity;
 			case PathExpand path -> !live.get(path.dstCol);
 			default -> false;
@@ -128,29 +148,47 @@ final class LmdbNativeWeightedPipeline {
 			}
 			if (node instanceof LeftGroup group) {
 				int before = sites;
-				mark(group.arm, (BitSet) live.clone());
+				LoopDependencies matched = mark(group.arm, (BitSet) live.clone(), loop.copy(), witness);
+				loop.reset(group.resetColumns());
+				loop.restore(group.restoreColumns());
+				loop.merge(matched);
 				if (sites != before) {
 					weightedArms.add(group);
 				}
 			} else if (node instanceof Union union) {
+				LoopDependencies branches = new LoopDependencies();
 				for (List<Node> branch : union.branches) {
-					mark(branch, (BitSet) live.clone());
+					branches.merge(mark(branch, (BitSet) live.clone(), loop.copy(), witness));
 				}
+				branches.reset(union.resetColumns());
+				loop = branches;
 			} else if (node instanceof LexicalFrameLeftJoin join) {
 				BitSet right = (BitSet) live.clone();
 				// The lexical compatibility check observes both arms' values for these columns.
 				for (int column : join.problemCols) {
 					right.set(column);
 				}
-				mark(join.right, (BitSet) right.clone());
+				// The continuation borrows the caller's frame without overwriting the right arm's bindings.
+				loop.restore(join.problemCols);
+				LoopDependencies matched = mark(join.right, (BitSet) right.clone(), loop.copy(), witness);
+				loop.reset(join.resetColumns());
+				loop.merge(matched);
+				loop.reset(join.problemCols);
 				for (Node child : join.right) {
 					addReads(child, right);
 				}
-				mark(join.left, right);
+				loop = mark(join.left, right, loop, witness);
+				loop.restore(join.problemCols);
+			} else if (node instanceof Exists exists) {
+				// A short-circuiting witness can leave writes behind, but cannot guarantee a definition to its caller.
+				loop.merge(mark(exists.pipeline, new BitSet(), new LoopDependencies(), true));
+			} else {
+				loop.prepend(node, inputs, true);
 			}
 			// Retaining earlier dependencies through redefinitions is conservative for nullable writes and nested arms.
-			addReads(node, live);
+			live.or(inputs);
 		}
+		return loop;
 	}
 
 	private static boolean canFoldGroup(LeftGroup group, BitSet live) {
@@ -177,6 +215,10 @@ final class LmdbNativeWeightedPipeline {
 		LmdbNativeKernelIr.visitNodes(List.of(node), nested -> {
 			if (nested instanceof LexicalFrameLeftJoin join) {
 				for (int column : join.problemCols) {
+					reads.set(column);
+				}
+			} else if (nested instanceof LeftGroup group) {
+				for (int column : group.restoreColumns()) {
 					reads.set(column);
 				}
 			}

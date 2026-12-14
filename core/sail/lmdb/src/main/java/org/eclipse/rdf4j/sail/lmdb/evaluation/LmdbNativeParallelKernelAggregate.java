@@ -372,7 +372,10 @@ final class LmdbNativeParallelKernelAggregate {
 		boolean composedRoot = unionRoot || graphSite >= 0 || subquerySite >= 0;
 		LmdbNativeProducerSchedule producerSchedule = rootProducer == null ? null
 				: lowered.kernel.producerSchedules.forNode(rootProducer);
-		LmdbNativeWeightedPipeline weighted = LmdbNativeWeightedPipeline.create(lowered.kernel);
+		if (lowered.kernel.countPlan.requiresRowOrder()) {
+			return debugDecline(explainTarget, "loop-carried-count");
+		}
+		LmdbNativeWeightedPipeline weighted = lowered.kernel.countPlan.weights();
 		boolean pageProducer = producerSchedule != null && producerSchedule.aggregate
 				&& producerSchedule.layout.additivePageWeights()
 				&& (weighted == null || !weighted.overlaps(lowered.kernel.pipeline, producerSchedule.firstIndex,

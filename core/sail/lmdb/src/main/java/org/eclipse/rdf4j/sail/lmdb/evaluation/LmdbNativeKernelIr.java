@@ -3611,6 +3611,7 @@ final class LmdbNativeKernelIr {
 		final Requirements requirements;
 		final FactorCountGuards factorCountGuards;
 		final AggregateProjections aggregateProjections;
+		final LmdbNativeWeightedPipeline.Analysis countPlan;
 		final LmdbNativeProducerSchedule.Index producerSchedules;
 		/** Emission choice is captured once and participates in the compiler cache identity. */
 		final boolean countSpecialization;
@@ -3854,8 +3855,9 @@ final class LmdbNativeKernelIr {
 			this.aggregateDistinctModes = aggregateProperties.distinctModes;
 			this.orderedInputsRequired = aggregateProperties.orderedInputsRequired;
 			this.uniqueDomainsRequired = (BitSet) aggregateProperties.uniqueDomainsRequired.clone();
+			this.countPlan = LmdbNativeWeightedPipeline.analyze(this);
 			this.producerSchedules = LmdbNativeProducerSchedule.create(this);
-			int vectorTail = vectorTailEnabled() ? findVectorTail(this.pipeline) : -1;
+			int vectorTail = !countPlan.requiresRowOrder() && vectorTailEnabled() ? findVectorTail(this.pipeline) : -1;
 			if (vectorTail >= 0) {
 				Node tailProducer = this.pipeline.get(vectorTail);
 				LmdbNativeProducerSchedule schedule = producerSchedules.get(this.pipeline, tailProducer);

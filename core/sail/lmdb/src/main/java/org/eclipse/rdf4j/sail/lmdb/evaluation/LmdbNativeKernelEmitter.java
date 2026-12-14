@@ -561,7 +561,7 @@ final class LmdbNativeKernelEmitter {
 
 		Emission(Kernel kernel) {
 			this.kernel = kernel;
-			this.weightedPipeline = LmdbNativeWeightedPipeline.create(kernel);
+			this.weightedPipeline = kernel.countPlan.weights();
 			this.stride = kernel.stride();
 		}
 
@@ -10293,7 +10293,13 @@ final class LmdbNativeKernelEmitter {
 						.append(compatible)
 						.append(") {\n");
 				for (int i = 0; i < lexical.problemCols.length; i++) {
-					rightTerminal.append("%I%    v")
+					rightTerminal.append("%I%    long ")
+							.append(prefix)
+							.append('r')
+							.append(i)
+							.append(" = v")
+							.append(lexical.problemCols[i])
+							.append(";\n%I%    v")
 							.append(lexical.problemCols[i])
 							.append(" = ")
 							.append(prefix)
@@ -10301,7 +10307,17 @@ final class LmdbNativeKernelEmitter {
 							.append(i)
 							.append(";\n");
 				}
-				rightTerminal.append("%I%    ").append(nextTemplate).append("\n%I%}");
+				rightTerminal.append("%I%    try {\n%I%        ").append(nextTemplate).append("\n%I%    } finally {\n");
+				for (int i = 0; i < lexical.problemCols.length; i++) {
+					rightTerminal.append("%I%        v")
+							.append(lexical.problemCols[i])
+							.append(" = ")
+							.append(prefix)
+							.append('r')
+							.append(i)
+							.append(";\n");
+				}
+				rightTerminal.append("%I%    }\n%I%}");
 				String rightFirst = emitPipeline(lexical.right, rightTerminal.toString(), booleanMode);
 
 				StringBuilder leftTerminal = new StringBuilder(prefix).append("Exists = false;\n");

@@ -173,6 +173,9 @@ final class LmdbNativeProducerSchedule {
 
 	static Index create(Kernel kernel) {
 		Index result = new Index();
+		if (kernel.countPlan.requiresRowOrder()) {
+			return result;
+		}
 		Aggregate terminal = kernel.terminal instanceof Aggregate aggregate
 				&& kernel.aggregateStateMode == Kernel.AggregateStateMode.HASHED ? aggregate : null;
 		visit(result, kernel.pipeline, terminal, kernel.terminal, kernel.columnCount);
@@ -633,23 +636,69 @@ final class LmdbNativeProducerSchedule {
 	}
 
 	private static BitSet loopCarriedColumns(List<Node> nodes, int start, int columns, BitSet physical) {
-		BitSet initialized = (BitSet) physical.clone();
-		BitSet exposedReads = new BitSet(columns);
-		BitSet writes = new BitSet(columns);
-		for (int index = start; index < nodes.size(); index++) {
+		LoopDependencies loop = new LoopDependencies();
+		for (int index = nodes.size() - 1; index >= start; index--) {
 			Node node = nodes.get(index);
-			BitSet inputs = reads(node, columns);
-			inputs.andNot(initialized);
-			exposedReads.or(inputs);
-			LmdbNativeKernelIr.visitNodes(List.of(node), nested -> nested.produced(writes));
 			// Conditional and nested producers do not establish an unconditional definition on every mapping.
-			if (node instanceof BindAlias || node instanceof BindHook) {
-				node.produced(initialized);
+			loop.prepend(node, reads(node, columns), node instanceof BindAlias || node instanceof BindHook);
+		}
+		BitSet carried = loop.exposedReads;
+		carried.and(loop.writes);
+		carried.andNot(physical);
+		return carried;
+	}
+
+	/** Backwards summary of one continuation, shared by projection scheduling and weighted COUNT. */
+	static final class LoopDependencies {
+		private final BitSet exposedReads = new BitSet();
+		private final BitSet writes = new BitSet();
+
+		void prepend(Node node, BitSet inputs, boolean definesOutputs) {
+			if (definesOutputs) {
+				BitSet outputs = new BitSet();
+				node.produced(outputs);
+				exposedReads.andNot(outputs);
+				writes.or(outputs);
+			} else {
+				LmdbNativeKernelIr.visitNodes(List.of(node), nested -> nested.produced(writes));
+			}
+			// A read in the defining instruction still observes the previous value.
+			exposedReads.or(inputs);
+		}
+
+		boolean carriesValues() {
+			return exposedReads.intersects(writes);
+		}
+
+		boolean writesAny(BitSet inputs) {
+			return writes.intersects(inputs);
+		}
+
+		LoopDependencies copy() {
+			LoopDependencies result = new LoopDependencies();
+			result.merge(this);
+			return result;
+		}
+
+		void merge(LoopDependencies other) {
+			exposedReads.or(other.exposedReads);
+			writes.or(other.writes);
+		}
+
+		void reset(int[] columns) {
+			for (int column : columns) {
+				exposedReads.clear(column);
+				writes.set(column);
 			}
 		}
-		exposedReads.and(writes);
-		exposedReads.andNot(physical);
-		return exposedReads;
+
+		/** The frame reads the entry values and restores them on exit, hiding all intervening writes. */
+		void restore(int[] columns) {
+			for (int column : columns) {
+				exposedReads.set(column);
+				writes.clear(column);
+			}
+		}
 	}
 
 	private void key(StringBuilder key) {

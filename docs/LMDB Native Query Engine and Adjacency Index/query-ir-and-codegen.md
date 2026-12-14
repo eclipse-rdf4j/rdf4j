@@ -20,6 +20,8 @@ A global `COUNT(*)` may carry the size of a visible adjacency run through an ind
 
 The analysis checks which columns later operations read in each arm, including lexical compatibility tests. It retains the original traversal for observed payloads, unproved effects, grouping and distinct inputs. Wildcard pair counts use a separate terminal rule that also checks grouping columns and each counted argument. Projection schedules and parallel range ownership must agree with any folded runs.
 
+Both tiers check whether a register written during one iteration can be read on the next before it is assigned again. For example, a probe can supply the value used by an earlier filter on the next row. Such counts keep serial row order and the individual register writes, including at the last probe. A register assigned unconditionally before use can still participate in a counted run.
+
 For an unordered materialized row kernel, the generated sink can finish when enough rows survive duplicate elimination to cover both offset and limit. It unwinds open cursors and propagates cleanup failures. A zero limit requests no input. Ordered queries retain the ordering step and resumable row kernels retain their own continuation protocol.
 
 ## Janino whole-stage route

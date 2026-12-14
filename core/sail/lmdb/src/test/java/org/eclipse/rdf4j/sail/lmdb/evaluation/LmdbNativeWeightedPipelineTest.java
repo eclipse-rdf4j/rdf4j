@@ -19,14 +19,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LexicalFrameLeftJoin;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
@@ -43,6 +47,109 @@ class LmdbNativeWeightedPipelineTest {
 
 	private static final int PUBLICATIONS_PER_STREAM = 100;
 	private static final int STREAMS = 100;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void weightedRunsPreserveLoopCarriedComparisons(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var seed = new BindAlias(Operand.constant(0), 2);
+		var changed = new FilterCompareId(true, Operand.col(0), Operand.col(2));
+		var remember = new BindAlias(Operand.col(0), 2);
+		// Only the first row changes the previous key from 100 to 10. Neither row needs the payload.
+		assertAll(
+				() -> assertCount(compiled, 1, List.of(seed, root, changed, remember), links),
+				() -> assertCount(compiled, 1, List.of(seed, new LeftGroup(List.of(root)), changed, remember),
+						links),
+				() -> assertCount(compiled, 1, List.of(seed, new LeftGroup(List.of(root, changed)),
+						new BindAlias(Operand.constant(1), 2)), links),
+				() -> assertCount(compiled, 1, List.of(seed, new Union(List.of(List.of(root), List.of(root))),
+						changed, remember), links),
+				() -> assertCount(compiled, 1, List.of(seed, root, new Exists(false, List.of(changed)), remember),
+						links));
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void nestedRunWritesRemainVisibleToTheNextOuterRow(boolean compiled) throws Exception {
+		var outer = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var inner = new CountingAdjacency(10, new long[][] { { 10 } });
+		// The probe's payload is read on the next outer iteration, not by its immediate suffix.
+		List<Node> pipeline = List.of(new BindAlias(Operand.constant(0), 2), new EnumerateAdjKeys(0, 0, 1),
+				new FilterCompareId(true, Operand.col(0), Operand.col(2)), new Probe(1, Operand.col(0), 2));
+		List<Node> withSuffix = new ArrayList<>(pipeline);
+		withSuffix.add(new BindAlias(Operand.constant(0), 3));
+		assertAll(() -> assertCount(compiled, 1, withSuffix, outer, inner),
+				() -> assertCount(compiled, 1, pipeline, outer, inner));
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void optionalFeedbackCannotReplayAnEarlierMatchCount(boolean compiled) throws Exception {
+		var outer = new CountingAdjacency(10, new long[][] { { 10, 100 } });
+		var inner = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var arm = new LeftGroup(List.of(new Probe(1, Operand.constant(1), 3),
+				new FilterCompareId(false, Operand.col(2), Operand.constant(0))));
+		List<Node> pipeline = List.of(new EnumerateAdjKeys(0, 0, 1), new BindAlias(Operand.constant(0), 2),
+				arm, new BindAlias(Operand.col(1), 2));
+		Kernel kernel = countKernel(pipeline);
+		var manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery()) {
+			var context = new KernelContext(new NativeAdjacency[] { outer, inner }, new long[] { 100, 10 },
+					new long[0], null).withMemoryLedger(ledger);
+			// Both openings start with 100. The continuation overwrites it with 10 only on the first opening.
+			assertThat(KernelExpansionContractTest.execute(kernel, context, compiled, 1)).containsExactly("[3]");
+			assertThat(inner.finds).isEqualTo(2L);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void lexicalRightRetainsItsBindingAcrossCompatibleMatches(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var seed = new BindAlias(Operand.constant(0), 2);
+		var frame = new LexicalFrameLeftJoin(List.of(new BindAlias(Operand.constant(0), 0)),
+				List.of(seed, new Probe(0, Operand.constant(1), 3),
+						new FilterCompareId(false, Operand.col(2), Operand.constant(0))),
+				new int[] { 2 });
+		// The right-hand BIND precedes the probe. Both neighbors see 100, including when the caller overwrites it.
+		var overwrite = new BindAlias(Operand.col(3), 2);
+		List<Node> ordered = List.of(seed, new BindAlias(Operand.constant(0), 4), frame,
+				new FilterCompareId(true, Operand.col(3), Operand.col(4)), overwrite, new BindAlias(Operand.col(3), 4));
+		assertThat(countKernel(ordered).countPlan.requiresRowOrder()).isTrue();
+		for (List<Node> pipeline : List.of(List.<Node>of(seed, frame), List.<Node>of(seed, frame, overwrite), ordered)) {
+			var rows = new Kernel(5, pipeline, new Emit(new int[] { 3 }, false, OutputMods.none()));
+			var context = new KernelContext(new NativeAdjacency[] { links }, new long[] { 100, 10 }, new long[0], null);
+			assertAll(
+					() -> assertThat(KernelExpansionContractTest.execute(rows, context, compiled, 1))
+							.containsExactly("[20]", "[21]"),
+					() -> assertCount(compiled, 2, pipeline, links));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void witnessAndLexicalFrameLocalsDoNotEscape(boolean compiled) throws Exception {
+		var outer = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var inner = new CountingAdjacency(10, new long[][] { { 100 } });
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var local = new Probe(1, Operand.col(0), 2);
+		var check = new FilterCompareId(false, Operand.col(2), Operand.constant(0));
+		assertCount(compiled, 2, List.of(root, new Exists(false, List.of(local, check))), outer, inner);
+		assertCount(compiled, 2, List.of(new BindAlias(Operand.constant(0), 2), root,
+				new LexicalFrameLeftJoin(List.of(new BindAlias(Operand.col(0), 3)), List.of(local), new int[] { 2 }),
+				check), outer, inner);
+		assertThat(outer.neighborReads).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void weightedRunsStillFoldReinitializedRegisters(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		assertCount(compiled, 2, List.of(new EnumerateAdjKeys(0, 0, 1), new BindAlias(Operand.constant(0), 2),
+				new FilterCompareId(true, Operand.col(0), Operand.col(2)), new BindAlias(Operand.col(0), 2)), links);
+		assertThat(links.neighborReads).isZero();
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -201,11 +308,15 @@ class LmdbNativeWeightedPipelineTest {
 
 	private static void assertCount(boolean compiled, long expected, List<Node> pipeline, NativeAdjacency... views)
 			throws Exception {
-		Kernel kernel = new Kernel(5, pipeline, new Aggregate(new int[0],
-				new AggregateOutput[] { AggregateOutput.countStar() }, null, OutputMods.none()));
-		KernelContext context = new KernelContext(views, new long[] { 100 }, new long[0], null);
+		Kernel kernel = countKernel(pipeline);
+		KernelContext context = new KernelContext(views, new long[] { 100, 10 }, new long[0], null);
 		assertThat(KernelExpansionContractTest.execute(kernel, context, compiled, 1))
 				.containsExactly("[" + expected + "]");
+	}
+
+	private static Kernel countKernel(List<Node> pipeline) {
+		return new Kernel(5, pipeline, new Aggregate(new int[0],
+				new AggregateOutput[] { AggregateOutput.countStar() }, null, OutputMods.none()));
 	}
 
 	private static long[] sequence(int size, long first) {

@@ -19,8 +19,8 @@ Starting at a1c9605afb66bc55326ea19c4fba8daa9fd465e9 on GH-0000-lmdb-native-stri
 - [x] M11 Remove structurally useless kind proofs
 - [x] M12 Verify composition and review changes
 - [x] (2026-12-14 03:07Z) R2 Reproduce and correct malformed numeric ordering
-- [ ] [in_progress] R1 Protect counts against loop-carried dependencies
-- [ ] R3 End rejected predicate scans immediately
+- [x] (2026-12-14 03:36Z) R1 Protect counts against loop-carried dependencies
+- [ ] [in_progress] R3 End rejected predicate scans immediately
 - [ ] R4 Remove exception-based overlay end detection
 - [ ] R5 Review fixes and rerun focused controls
 
@@ -46,6 +46,10 @@ Use JDK 25+, JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 and one low-priority r
 
 ## Surprises & Discoveries
 
+2026-12-14. Replaying an OPTIONAL can return the previous invocation's match count when a continuation writes an arm input. A separate lexical-frame issue emerged during review. Interpreted synchronous traversal cleared the right binding and generated traversal left the caller's value installed. Both projected neighbors 20 and 21, but an overwrite by the caller made COUNT return only one. The original synthetic check assumed clearing was authoritative. The revised test uses the two projected rows as the reference for COUNT.
+
+2026-12-14. An inner probe can write the value that the next outer iteration reads. Skipping its output or projecting an OPTIONAL filter once per key can each reproduce the same overcount after weighting declines. A local witness definition and a lexical frame restoration must also be distinguished from a write visible to the next caller.
+
 2026-12-14. The old floating-point identity test required a malformed double to pass GE and LE when compared with itself. The corresponding comparison with an equal copy raised an error. The same-variable regression also exercises projected expression errors as absent bindings.
 
 The existing fragment representation already supports arithmetic. RowState.replaceSlot already returns early for an unchanged ID. The additional opportunity is to avoid the installation protocol entirely.
@@ -58,6 +62,10 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 
 ## Decision Log
 
+2026-12-14. An ordered count declines OPTIONAL replay. A compatible lexical match temporarily installs the caller's bindings and restores the right arm's own values in a finally block. The interpreter reserves a register-sized array per operator and the emitter uses local longs.
+
+2026-12-14. Compute the COUNT decision once in the kernel. Preserve row order for a replay-safe plain count when a later iteration may observe an earlier write. Keep ordinary weighting when an assignment always precedes the read, including inside a witness.
+
 2026-12-14. Use unorderedEqual for both forms of equal malformed numeric terms. Keep the malformed double in the six-operator predicate test and check sorting separately.
 
 2026-12-14. Keep query-specific state out of code generation and reuse existing compilers and reader ownership. CPU limits apply only to development. Use deterministic observations in place of latency claims.
@@ -67,6 +75,10 @@ Run 020146 reproduced incomplete view handling in both tiers. A missing key and 
 2026-12-14. Sum an independent OPTIONAL arm before evaluating its continuation. Retain per-match execution when the suffix reads its payload. Defer weight overflow until acceptance. A path memo belongs to one physical site and activation, with distinct context tuples and reservation refusal. Decline an incomplete blocking count before output.
 
 ## Outcomes & Retrospective
+
+R1 follow-up. Run 032339 reproduced an OPTIONAL replay count of 2 instead of 3. Run 032622 corrected replay and exposed a lexical discrepancy. In 033009 both tiers projected the two right neighbors but could count only one. In 033323 all 220 tests passed with no skips. The exact command and reports are in that run's evidence.txt. This includes reinitialized registers, multiple scopes, terminal producers, both tiers, the aggregate route matrix and replay with a live memory ledger. Counts with proven feedback conservatively retain serial traversal for the full kernel.
+
+R1. In 030411 all five variants of weightedRunsPreserveLoopCarriedComparisons returned 2 instead of 1 in both tiers. Runs 030901 and 031315 reproduced the nested register write with and without a trailing alias. Run 031619 fixed those bindings but the witness and lexical-frame control measured four avoidable payload reads. Run 032025 passed 141 tests, including zero reads in that control. Review added two further OPTIONAL checks before sign-off.
 
 Review runs below use UTC prefixes under .mvnf/workspaces/ir-review/logs. R2. QueryEvaluationUtilityTest#equalMalformedNumericTermsHaveNoNumericOrder failed GE in 025526 (initial-evidence.ir-review.txt). The old identity test errored in 025809. All 50 QueryEvaluationUtilityTest methods passed in 030116. In 030411 LmdbNativeExpressionSemanticsDivergenceTest#malformedNumericTermEqualityDoesNotImplyOrdering passed the generic and native comparison, including the same-variable projection. The same run captured the remaining pre-fix failures and exact selectors in evidence.txt.
 

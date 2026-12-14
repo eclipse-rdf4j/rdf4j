@@ -348,7 +348,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		this.aggregate = kernel.terminal instanceof Aggregate ? (Aggregate) kernel.terminal : null;
 		this.globalCountStar = aggregate != null && aggregate.groupCols.length == 0 && aggregate.outputs.length == 1
 				&& aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR;
-		this.weightedPipeline = LmdbNativeWeightedPipeline.create(kernel);
+		this.weightedPipeline = kernel.countPlan.weights();
 		this.countWeights = weightedPipeline == null ? null : new KernelRuntime.CountWeights(weightedPipeline.sites());
 		this.emit = kernel.terminal instanceof LmdbNativeKernelIr.Emit ? (LmdbNativeKernelIr.Emit) kernel.terminal
 				: null;
@@ -5360,6 +5360,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	private Op buildLexicalFrameLeftJoin(LexicalFrameLeftJoin lexical, Op next, boolean booleanMode) {
 		long[] saved = new long[lexical.problemCols.length];
+		long[] rightBindings = new long[lexical.problemCols.length];
 		boolean[] rightExists = new boolean[1];
 		int[] resetColumns = lexical.resetColumns();
 		Op compatibleRight = () -> {
@@ -5370,11 +5371,15 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				if (expected != -1L && actual != -1L && actual != expected) {
 					return false;
 				}
+				rightBindings[i] = actual;
 			}
 			restoreLexicalFrame(lexical.problemCols, saved);
-			boolean accepted = next.run();
-			clearLexicalFrame(lexical.problemCols);
-			return accepted;
+			try {
+				return next.run();
+			} finally {
+				// A binding established before an inner probe is still in scope for its next match.
+				restoreLexicalFrame(lexical.problemCols, rightBindings);
+			}
 		};
 		Op right = build(lexical.right, 0, compatibleRight, booleanMode);
 		Op left = build(lexical.left, 0, () -> {
