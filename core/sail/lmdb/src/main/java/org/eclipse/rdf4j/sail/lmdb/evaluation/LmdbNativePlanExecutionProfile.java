@@ -633,6 +633,10 @@ final class LmdbNativePlanExecutionProfile {
 		long rightMask = mask | check.left.producedMask();
 		long rightAssured = assuredMask | SlotPlan.assuredMask(check.left);
 		LmdbNativeCostVector probe = optionalFirstWitness(check.right, rightMask, rightAssured);
+		FirstWitnessCache cache = optionalWitnessCache(check.right, rightMask, rightAssured);
+		if (cache != null) {
+			probe = withoutWitnessCache(probe, cache);
+		}
 		LmdbNativeCostVector conditions = LmdbNativeCostVector.zero();
 		for (NativeBooleanFilter condition : check.conditions) {
 			conditions = conditions.plus(filter(condition, 1D, rightMask | check.right.producedMask(),
@@ -644,8 +648,83 @@ final class LmdbNativePlanExecutionProfile {
 			leftRows = LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, check.left, row, mask)
 					.expected(Feature.INTERPRETED_ROW);
 		}
-		return left.plus(LmdbNativeCostVectors.repeated(probe, leftRows, bounds))
+		LmdbNativeCostVector retained = cache == null ? LmdbNativeCostVector.zero()
+				: LmdbNativeCostVectors.firstOpen(cache.retained(), leftRows, bounds);
+		return left.plus(retained).plus(LmdbNativeCostVectors.repeated(probe, leftRows, bounds))
 				.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, check.left, row, mask));
+	}
+
+	private record FirstWitnessCache(LmdbNativeCostVector retained, LmdbNativeCostVector completePerOpen) {
+	}
+
+	private FirstWitnessCache optionalWitnessCache(SlotPlan plan, long mask, long assuredMask) {
+		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
+			var parts = LmdbNativeKeyedSubqueryCosts.parts(keyed, row, mask, assuredMask);
+			if (parts.cachedBuild().isZero()) {
+				return null;
+			}
+			LmdbNativeCostVector perOpen = quotedChild(parts.perOpen())
+					.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, keyed, row, mask))
+					.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
+			return new FirstWitnessCache(quotedChild(parts.cachedBuild()), perOpen);
+		}
+		if (plan instanceof FilterPlan filter) {
+			FirstWitnessCache child = optionalWitnessCache(filter.arg, mask, assuredMask);
+			return child == null ? null : new FirstWitnessCache(child.retained(),
+					child.completePerOpen().plus(filterWork(filter, mask, assuredMask)));
+		}
+		if (plan instanceof ExtensionPlan extension) {
+			FirstWitnessCache child = optionalWitnessCache(extension.arg, mask, assuredMask);
+			return child == null ? null : new FirstWitnessCache(child.retained(),
+					child.completePerOpen().plus(extensionWork(extension, mask)));
+		}
+		if (plan instanceof RowDistinctPlan distinct) {
+			FirstWitnessCache child = optionalWitnessCache(distinct.arg, mask, assuredMask);
+			return child == null ? null : new FirstWitnessCache(child.retained(), child.completePerOpen()
+					.plus(LmdbNativeCostVectors.perInputRow(Feature.MEMBERSHIP_TEST, 1D, distinct.arg, row, mask)));
+		}
+		if (plan instanceof EntryBindingCompatibilityPlan entry) {
+			long inputMask = mask & ~entry.restoredMask;
+			FirstWitnessCache child = optionalWitnessCache(entry.arg, inputMask, assuredMask & inputMask);
+			return child == null ? null : new FirstWitnessCache(child.retained(), child.completePerOpen()
+					.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 2D * entry.slots.length,
+							entry.arg, row, inputMask)));
+		}
+		if (plan instanceof DrainGuardPlan guard) {
+			FirstWitnessCache delegate = optionalWitnessCache(guard.delegate, mask, assuredMask);
+			var drain = guard.drainCost(row, mask);
+			long drainAssured = guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
+					? assuredMask | SlotPlan.assuredMask(guard.delegate) : assuredMask;
+			FirstWitnessCache effect = optionalWitnessCache(guard.drained, drain.mask(), drainAssured);
+			if (delegate == null && effect == null) {
+				return null;
+			}
+			LmdbNativeCostVector retained = delegate == null ? LmdbNativeCostVector.zero() : delegate.retained();
+			if (effect != null) {
+				retained = retained.plus(drain.apply(effect.retained()));
+			}
+			LmdbNativeCostVector perOpen = delegate == null ? price(guard.delegate, mask, assuredMask)
+					: delegate.completePerOpen();
+			perOpen = perOpen.plus(drain.apply(effect == null ? price(guard.drained, drain.mask(), drainAssured)
+					: effect.completePerOpen()));
+			return new FirstWitnessCache(retained, perOpen);
+		}
+		// A new lexical occurrence, including LATERAL, is a different ownership boundary.
+		return null;
+	}
+
+	/** A keyed index survives these cursor closes; only the first occurrence can own its build. */
+	private static LmdbNativeCostVector withoutWitnessCache(LmdbNativeCostVector head, FirstWitnessCache cache) {
+		LmdbNativeCostVector.Builder perOpen = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			double expected = Math.max(0D, head.expected(feature) - cache.retained().expected(feature));
+			double low = Math.min(expected, Math.max(0D, head.low(feature) - cache.retained().high(feature)));
+			// The full uncached cursor is an independent ceiling for its prefix. Do not leave an already paid
+			// build in every prefix ceiling merely because phase subtraction retained overlapping uncertainty.
+			double high = Math.max(expected, Math.min(head.high(feature), cache.completePerOpen().high(feature)));
+			perOpen.add(feature, low, expected, high);
+		}
+		return perOpen.build();
 	}
 
 	private LmdbNativeCostVector optionalFirstWitness(SlotPlan plan, long mask, long assuredMask) {
