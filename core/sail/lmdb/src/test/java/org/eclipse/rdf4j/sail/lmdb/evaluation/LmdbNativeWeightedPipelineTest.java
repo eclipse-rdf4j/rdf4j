@@ -71,6 +71,25 @@ class LmdbNativeWeightedPipelineTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void unionBranchesObservePreviousContinuationWrites(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 10, 20 } });
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var seed = new BindAlias(Operand.constant(1), 2);
+		var first = new FilterCompareId(false, Operand.col(0), Operand.constant(1));
+		var second = new FilterCompareId(false, Operand.col(2), Operand.constant(1));
+		var union = new Union(List.of(List.of(first), List.of(second)));
+		var accepted = new FilterCompareId(false, Operand.col(0), Operand.constant(1));
+		// Each root row seeds 10. The first branch emits twice and leaves 20 for the second branch to reject.
+		for (Node write : List.<Node>of(new LeftProbe(0, Operand.col(0), 2), new Probe(0, Operand.col(0), 2),
+				new LeftGroup(List.of(new Probe(0, Operand.col(0), 2))), new PathExpand(0, Operand.col(0), 2, 1))) {
+			List<Node> pipeline = List.of(root, seed, union, write, accepted);
+			assertCount(compiled, 4, pipeline, links);
+			assertThat(countKernel(pipeline).countPlan.requiresRowOrder()).isTrue();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void nestedRunWritesRemainVisibleToTheNextOuterRow(boolean compiled) throws Exception {
 		var outer = new CountingAdjacency(10, new long[][] { { 20, 21 } });
 		var inner = new CountingAdjacency(10, new long[][] { { 10 } });

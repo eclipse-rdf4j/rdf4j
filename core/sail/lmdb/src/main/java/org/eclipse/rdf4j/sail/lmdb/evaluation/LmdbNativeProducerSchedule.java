@@ -667,7 +667,11 @@ final class LmdbNativeProducerSchedule {
 		}
 
 		boolean carriesValues() {
-			return exposedReads.intersects(writes);
+			return writesTo(this);
+		}
+
+		boolean writesTo(LoopDependencies next) {
+			return writes.intersects(next.exposedReads);
 		}
 
 		boolean writesAny(BitSet inputs) {

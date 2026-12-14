@@ -157,10 +157,17 @@ final class LmdbNativeWeightedPipeline {
 				}
 			} else if (node instanceof Union union) {
 				LoopDependencies branches = new LoopDependencies();
+				int[] reset = union.resetColumns();
 				for (List<Node> branch : union.branches) {
-					branches.merge(mark(branch, (BitSet) live.clone(), loop.copy(), witness));
+					LoopDependencies arm = mark(branch, (BitSet) live.clone(), loop.copy(), witness);
+					arm.reset(reset);
+					// The continuation runs between arms. A definition before the UNION cannot kill this dependency.
+					if (branches.writesTo(arm)) {
+						requiresRowOrder = true;
+						return branches;
+					}
+					branches.merge(arm);
 				}
-				branches.reset(union.resetColumns());
 				loop = branches;
 			} else if (node instanceof LexicalFrameLeftJoin join) {
 				BitSet right = (BitSet) live.clone();
