@@ -1301,6 +1301,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private final class ProjectionProgram implements KernelProjectionCursor.Program {
 		final LmdbNativeProducerSchedule schedule;
 		final boolean directAggregate;
+		final int[] physicalColumns;
 		final Op[] entry = new Op[LmdbNativeProducerSchedule.GRAINS];
 		final long[][] saved = new long[LmdbNativeProducerSchedule.GRAINS][];
 		final Map<FilterValue, IntUnaryOperator> pageReaders = new IdentityHashMap<>();
@@ -1314,6 +1315,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		ProjectionProgram(LmdbNativeProducerSchedule schedule) {
 			this.schedule = schedule;
 			this.directAggregate = directAggregate(schedule);
+			var layout = schedule.layout;
+			physicalColumns = new int[] { -1, layout.predicateCol(), layout.rootCol(), layout.neighborCol(),
+					layout.contextCol() };
 			for (int level = 0; level < entry.length; level++) {
 				if (!schedule.programs.get(level).isEmpty()) {
 					entry[level] = build(schedule.programs.get(level), 0, () -> true, true);
@@ -1468,31 +1472,20 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 		@Override
 		public boolean enter(int level, long predicate, KernelAdjacencyCursor physical) {
-			var layout = schedule.layout;
-			switch (level) {
-			case LmdbNativeProducerSchedule.PLANE:
+			if (level == LmdbNativeProducerSchedule.PLANE) {
 				clearPageFacts();
-				if (layout.predicateCol() >= 0) {
-					v[layout.predicateCol()] = predicate;
-				}
-				break;
-			case LmdbNativeProducerSchedule.ROOT:
-				if (layout.rootCol() >= 0) {
-					v[layout.rootCol()] = physical.rootId();
-				}
-				break;
-			case LmdbNativeProducerSchedule.FIBER:
-				if (layout.neighborCol() >= 0) {
-					v[layout.neighborCol()] = physical.neighborId();
-				}
-				break;
-			case LmdbNativeProducerSchedule.QUAD:
-				if (layout.contextCol() >= 0) {
-					v[layout.contextCol()] = physical.contextId();
-				}
-				break;
-			default:
-				break;
+			}
+			// A bound root and an unobserved coordinate need no physical read. Check the bound layout once,
+			// before dispatching to the accessor for the current grain.
+			int column = physicalColumns[level];
+			if (column >= 0) {
+				v[column] = switch (level) {
+				case LmdbNativeProducerSchedule.PLANE -> predicate;
+				case LmdbNativeProducerSchedule.ROOT -> physical.rootId();
+				case LmdbNativeProducerSchedule.FIBER -> physical.neighborId();
+				case LmdbNativeProducerSchedule.QUAD -> physical.contextId();
+				default -> throw new IllegalStateException("no physical coordinate for grain " + level);
+				};
 			}
 			if (directAggregate) {
 				return true;
@@ -3635,21 +3628,13 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			slot[0] = ak;
 			Throwable cursorFailure = null;
 			try {
-				// Select once per cursor. Keep counted runs and physical proofs out of the ordinary neighbor loop.
+				// Keep all loop backedges out of dispatch. A hot weighted scan should not specialize the
+				// dispatch method for subsequent queries that need neighbors.
 				if (weighted) {
-					while (ak.advance()) {
-						bindAdjacencyKey(ak, enumerate.keyCol, implicitSipSite);
-						if (runWeighted(ak.runSize(), next)) {
-							return true;
-						}
-					}
-					return false;
+					return scanKeyWeights(ak, enumerate.keyCol, implicitSipSite, next);
 				}
 				if (tail != null) {
-					while (ak.advance()) {
-						bindAdjacencyKey(ak, enumerate.keyCol, implicitSipSite);
-						tail.add(ak.runSize(), 0L, copy);
-					}
+					scanKeyBatches(ak, enumerate.keyCol, implicitSipSite, tail, copy);
 					return false;
 				}
 				return plain ? scanKeyValues(ak, enumerate, implicitSipSite, next)
@@ -3669,6 +3654,24 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		v[column] = ak.key();
 		if (implicitSipSite >= 0) {
 			implicitSipDriven[implicitSipSite]++;
+		}
+	}
+
+	private boolean scanKeyWeights(KeyRunCursor ak, int column, int implicitSipSite, Op next) {
+		while (ak.advance()) {
+			bindAdjacencyKey(ak, column, implicitSipSite);
+			if (runWeighted(ak.runSize(), next)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private void scanKeyBatches(KeyRunCursor ak, int column, int implicitSipSite, VectorTail tail,
+			NeighborCopy copy) {
+		while (ak.advance()) {
+			bindAdjacencyKey(ak, column, implicitSipSite);
+			tail.add(ak.runSize(), 0L, copy);
 		}
 	}
 

@@ -85,7 +85,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	@Experimental
 	@InternalUseOnly
 	public static final class Owner implements AutoCloseable {
-		private KernelAdjacencyCursor.ReusableRunOwner physical;
+		private final KernelAdjacencyCursor.ReusableRunOwner physical = new KernelAdjacencyCursor.ReusableRunOwner();
 		private final LmdbQueryMemoryManager.Reservation reservation;
 		private KernelProjectionCursor active;
 		// Admission covers one worker-local cursor. The first source binding fixes the adapter kind for this site.
@@ -167,27 +167,10 @@ public final class KernelProjectionCursor implements AutoCloseable {
 			}
 		}
 
-		// The ledger reserves the batch at admission. Only allocate its arrays if a source actually finds a run.
-		private KernelAdjacencyCursor.ReusableRunOwner physicalRuns() {
-			if (physical == null) {
-				ensureOpen();
-				physical = new KernelAdjacencyCursor.ReusableRunOwner();
-			}
-			return physical;
-		}
-
-		private void release(KernelAdjacencyCursor cursor) {
-			physical.release(cursor);
-		}
-
-		private void ensureOpen() {
+		private void ensureAvailable() {
 			if (closed) {
 				throw new IllegalStateException("projection owner is closed");
 			}
-		}
-
-		private void ensureAvailable() {
-			ensureOpen();
 			if (active != null) {
 				throw new IllegalStateException("projection owner already has an active cursor");
 			}
@@ -237,7 +220,6 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				}
 			}
 			failure = KernelRuntime.closeResource(physical, failure);
-			physical = null;
 			failure = KernelRuntime.closeResource(reservation, failure);
 			active = null;
 			reusable.clearOwnerReferences();
@@ -903,7 +885,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				RunView view = fixed != null ? fixed
 						: dynamic != null ? dynamic : wildcard != null ? wildcard : predicates;
 				if (owner != null) {
-					return owner.physicalRuns().activateResolved(view, root, run, view.size(run), cancellation);
+					return owner.physical.activateResolved(view, root, run, cancellation);
 				}
 				return KernelAdjacencyCursor.openRun(view, root, run, cancellation, null);
 			}
@@ -920,7 +902,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		@Override
 		public void release(KernelAdjacencyCursor cursor) {
 			if (owner != null) {
-				owner.release(cursor);
+				owner.physical.release(cursor);
 			} else {
 				Source.super.release(cursor);
 			}
@@ -974,12 +956,12 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		@Override
 		public KernelAdjacencyCursor open(Predicate<AdjacencyPageCursor> proof, boolean contexts,
 				KernelCancellation cancellation) {
-			return owner.physicalRuns().activateBound(bound, root, run, cancellation);
+			return owner.physical.activateBound(bound, root, run, cancellation);
 		}
 
 		@Override
 		public void release(KernelAdjacencyCursor cursor) {
-			owner.release(cursor);
+			owner.physical.release(cursor);
 		}
 	}
 }

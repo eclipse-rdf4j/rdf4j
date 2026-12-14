@@ -11,7 +11,9 @@ A grouped count or distinct count over two predicates should keep the same bindi
 - [x] (2026-12-14 08:02Z) Establish focused baseline and allocation evidence
 - [x] (2026-12-14 08:07Z) Separate ordinary and specialized adjacency scans
 - [x] (2026-12-14 08:33Z) Prepare reusable cursors after memory admission
-- [ ] [in_progress] Verify tier parity and JVM compilation
+- [x] (2026-12-14 08:42Z) Inspect first tier and compilation replay
+- [x] (2026-12-14 09:04Z) Separate remaining scan and batch initialization
+- [ ] [in_progress] Verify final workload and compiler events
 
 ## Surprises & Discoveries
 
@@ -21,11 +23,15 @@ The first projection change passes the two-plane test with two predicate reads. 
 
 The initial eight-class run had 216 passes and one aggregate memory refusal in LmdbNativeIrKernelParallelTest#serialSubqueryKeepsRowsAcrossFilteredOptionalPages. The same method failed in isolation on an independent clean build of b57d3f6f7e. See post-05.txt and baseline-optional-evidence.txt.
 
+The first optimized replay reduced C2 invalidations among the tracked methods from five to one during Q50 and from seven to four during Q63. The weighted dispatch in the same method as a long loop still triggered 14 traps on Q50. The first allocation of the physical cursor triggered 13 traps in Q63, and checking for a root output column triggered 29. A missing column is normal for a bound probe.
+
 ## Decision Log
 
 On 2026-12-14 Codex chose to preserve admission, routing, generated operations and public interfaces. Isolate loop modes under the existing cursor lifetime and share the projection implementation across tiers. Keep performance evidence independent of unit tests.
 
 On 2026-12-14 Codex kept the same ledger admission but split allocation into a ready logical cursor at admission and one physical batch on the first found run. Reuse the page proof while reading the current plane predicate once. Check for closed owners only on the allocation path, in addition to the existing checks on source binding.
+
+The first replay showed the remaining initialization check for a found run still invalidated optimized callers. On 2026-12-14 Codex moved the physical traversal state to admission and separated the primitive lanes by copy operation. Empty runs and scalar neighbors need none. A retained resolved source must check ownership before even asking the view for the run size. The interpreter now binds its physical columns by grain once and each weighted, vector, ordinary or restricted loop is outside the dispatcher.
 
 ## Outcomes & Retrospective
 
@@ -34,6 +40,10 @@ The pre-change comparison in logs/sparqloscope-slowdowns-b57d3f6f7e-20261214 mea
 The first milestone split the plain neighbor scan from the weighted, vector and restricted cases, and selected vector probes when binding the operator. The baseline method passed again. LmdbNativeRepeatedProducerTest, LmdbNativeWeightedPipelineTest, LmdbNativeProducerRecurrenceTest, LmdbNativeKernelAggregatePollPointTest and LmdbNativeKernelInterpreterParityTest passed all 70 cases including the new grouped probe multiplicity check. See post-01.txt and post-02.txt.
 
 The second milestone reduced predicate reads from nine to two for two planes and reused one page decision across two activations. The empty batch and retained-source regressions failed then passed individually without skips. See pre-proof.txt, post-03.txt, red-empty.txt, red-closed.txt and post-06.txt through post-08.txt. All ten lifecycle tests passed. The combined run passed 226 out of 227 tests, with no skips. HotSpot exception logging traced the existing error at the 16,384-byte invocation to NativeSpillSort.admitMergeWorkspace when compacting a full spill level during Top-K. Neither the projection ledger charge nor the sorter was changed.
+
+On 00e69cea47, optimized-01 validated 63 first responses and 15 repeats. The separate optimized-01-full-order replay validated 105 first responses and 25 repeats under heavier host load. Q50 and Q63 took 213 and 277 ms on the server in that full run, against 180 and 259 ms on b57d3f6f7e. The compiler events prompted another revision. A singleton scalar neighbor initially allocated 13,240 bytes. After separating run state and copy lanes, the same method passed its 4 KiB bound and verified one neighbor and zero context reads. See red-singleton.txt and post-09.txt. The retained plane test in red-plane.txt caught one size read after close.
+
+The resolved owner now verifies availability before reading the view. The focused test passed with zero size reads after close. All 12 lifecycle tests, 37 adjacency cursor tests and 48 wildcard cases passed. Across 14 classes, 336 of 337 passed with zero skips and the same existing spill-sort error. See post-11.txt and post-12.txt for selectors, reports and counts. Header validation, formatting and git diff --check passed. The 357-byte key-loop method now has a 172-byte dispatcher without a loop, an 85-byte ordinary loop, a 35-byte weighted loop, a 34-byte vector loop and a 204-byte restricted loop, measured with javap on the built classes.
 
 ## Context and Orientation
 
@@ -51,6 +61,8 @@ Run the following commands from the repository root using Java 25 or newer and t
     python3 .codex/skills/mvnf/scripts/mvnf.py KernelProjectionCursorLifecycleTest --retain-logs
     python3 .codex/skills/mvnf/scripts/mvnf.py 'KernelProjectionCursorLifecycleTest#missingRunsLeaveThePhysicalBatchUnallocated' --retain-logs
     python3 .codex/skills/mvnf/scripts/mvnf.py 'KernelProjectionCursorLifecycleTest#retainedSourceCannotAllocateAfterOwnerClose' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'KernelProjectionCursorLifecycleTest#singletonRunsLeaveThePhysicalBatchUnallocated' --retain-logs
+    python3 .codex/skills/mvnf/scripts/mvnf.py 'KernelProjectionCursorLifecycleTest#retainedPlaneCannotReadTheRunAfterOwnerClose' --retain-logs
 
 Add a focused test for page proof reuse, run it against the original implementation and verify it passes after the change. Run targeted interpreter and generated parity, weighted count, projection and parallel execution checks. Run scripts/checkCopyrightPresent.sh from scripts, then mvn -o -Dmaven.repo.local=.m2_repo -q -T 2C process-resources and git diff --check.
 
@@ -77,3 +89,5 @@ Revision 2026-12-14. Recorded scan selection and verification before changing pr
 Revision 2026-12-14. Add an allocation check for all-missing lookups. Prepare the logical projection at admission and defer the physical batch until a usable run exists.
 
 Revision 2026-12-14. Record owner disposal and allocation tests, and the isolated baseline for the spill workspace failure. Verify compilation against the saved ordered workload.
+
+Revision 2026-12-14. Follow the remaining traps in optimized-01. Keep long scan loops outside the dispatch method. Separate run state from bulk copy storage so scalar probes can use the same prepared cursor without needing arrays. Include the archived warm query order when comparing latency.

@@ -1403,8 +1403,7 @@ class KernelAdjacencyCursorTest {
 		}
 		KernelAdjacencyCursor.ReusableRunOwner owner = new KernelAdjacencyCursor.ReusableRunOwner();
 		if ("resolved".equals(path)) {
-			return new RunCursorHandle(owner.activateResolved(view, root, 1L, view.size(1L), cancellation), owner,
-					null);
+			return new RunCursorHandle(owner.activateResolved(view, root, 1L, cancellation), owner, null);
 		}
 		if ("bound".equals(path)) {
 			BoundRunCursor bound = view.openBoundRunCursor();

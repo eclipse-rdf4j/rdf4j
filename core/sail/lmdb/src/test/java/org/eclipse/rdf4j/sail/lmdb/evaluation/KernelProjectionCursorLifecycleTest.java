@@ -41,25 +41,40 @@ class KernelProjectionCursorLifecycleTest {
 
 	@Test
 	void missingRunsLeaveThePhysicalBatchUnallocated() {
+		assertNoBatchForScalarProbe(3L, false);
+	}
+
+	@Test
+	void singletonRunsLeaveThePhysicalBatchUnallocated() {
+		assertNoBatchForScalarProbe(4L, true);
+	}
+
+	private static void assertNoBatchForScalarProbe(long key, boolean hit) {
 		var platformBean = ManagementFactory.getThreadMXBean();
 		assumeTrue(platformBean instanceof ThreadMXBean);
 		var bean = (ThreadMXBean) platformBean;
 		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
 		long minimum = Long.MAX_VALUE;
 		var program = new CollectingProgram();
+		int fiber = 1 << KernelProjectionCursor.FIBER;
 		try (var bound = new BoundFixture().openBoundRunCursor()) {
 			for (int i = 0; i < 5; i++) {
 				long before = bean.getCurrentThreadAllocatedBytes();
 				try (var owner = KernelProjectionCursor.Owner.open(null, 0);
-						var cursor = activate(owner, KernelProjectionCursor.probe(owner, bound, 3L), program, false,
-								false, -1L, false, null)) {
+						var cursor = owner.activate(KernelProjectionCursor.probe(owner, bound, key), program, fiber,
+								fiber, false, false, -1L, false, null)) {
+					if (hit) {
+						assertTrue(cursor.advance());
+						assertEquals(1L, cursor.neighborValuesCopied());
+						assertEquals(0L, cursor.contextValuesCopied());
+					}
 					assertFalse(cursor.advance());
 				}
 				minimum = Math.min(minimum, bean.getCurrentThreadAllocatedBytes() - before);
 			}
 		}
-		// Even the six primitive arrays of a single physical batch would exceed this bound.
-		assertTrue(minimum < 6L * 256 * Long.BYTES, "empty activation allocated " + minimum + " bytes");
+		// The neighbor and multiplicity lanes alone would exceed this bound.
+		assertTrue(minimum < 2L * 256 * Long.BYTES, "scalar activation allocated " + minimum + " bytes");
 	}
 
 	@Test
@@ -75,6 +90,19 @@ class KernelProjectionCursorLifecycleTest {
 			assertEquals(0L, ledger.usedBytes());
 			assertThrows(IllegalStateException.class, () -> retained.open(null, false, null));
 		}
+	}
+
+	@Test
+	void retainedPlaneCannotReadTheRunAfterOwnerClose() {
+		var view = new DynamicFixture();
+		KernelProjectionCursor.Source retained;
+		try (var owner = KernelProjectionCursor.Owner.open(null, 0)) {
+			retained = KernelProjectionCursor.dynamic(owner, view, 1L, 10L);
+			assertTrue(retained.advance());
+		}
+		assertEquals(1, view.lookups);
+		assertThrows(IllegalStateException.class, () -> retained.open(null, false, null));
+		assertEquals(0, view.sizeReads, "the view may no longer be positioned or even open");
 	}
 
 	@Test
@@ -452,6 +480,7 @@ class KernelProjectionCursorLifecycleTest {
 		private final long[][] neighbors = { { 501L, 502L }, {} };
 		private final long[][] contexts = { { 7L, 0L }, {} };
 		int lookups;
+		int sizeReads;
 
 		@Override
 		public long runFor(long node, long rawPredicate) {
@@ -461,6 +490,7 @@ class KernelProjectionCursorLifecycleTest {
 
 		@Override
 		public long size(long handle) {
+			sizeReads++;
 			return neighbors[Math.toIntExact(handle - 1L)].length;
 		}
 
