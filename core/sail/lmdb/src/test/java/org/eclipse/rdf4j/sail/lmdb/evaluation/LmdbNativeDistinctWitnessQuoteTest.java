@@ -153,6 +153,52 @@ class LmdbNativeDistinctWitnessQuoteTest {
 	}
 
 	@Test
+	void aColdGeneratedQuoteRetainsTheInterpreterWorkThatActuallyServesItsOwnProducer() throws Exception {
+		try (Fixture fixture = new Fixture(100, false, 1)) {
+			fixture.set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true");
+			fixture.set(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "false");
+			fixture.set(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, Long.toString(Long.MAX_VALUE));
+			String requested = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT;
+			try (var proposal = LmdbNativeKernelExecution.proposeDistinctRows(fixture.join, fixture.row, null,
+					new int[] { 0, 1 }, false)) {
+				assertThat(proposal).isNotNull();
+				assertThat(proposal.costQuote()).isNotNull();
+				assertThat(proposal.costQuote().total().expected(Feature.GENERATED_ROW))
+						.as("this is a generated producer quote, not a generic legacy work placeholder").isPositive();
+				var candidate = LmdbNativeStrategyProposal.candidate(proposal);
+				var strategy = LmdbNativeStrategy.<Void, RowCursor>of(LmdbNativeDecisionPoint.ROW, requested,
+						ignored -> LmdbNativeAdmission.of(candidate));
+				long compiledBefore = LmdbNativeKernelExecution.COMPILED_BINDS.get();
+				long interpretedBefore = LmdbNativeKernelExecution.INTERPRETED_BINDS.get();
+				long emittedBefore = LmdbNativeKernelExecution.KERNEL_ROWS.get();
+				var selected = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, List.of(strategy), null)
+						.dispatch(null);
+				assertThat(selected).isNotNull();
+				assertThat(selected.id()).isEqualTo(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_INTERPRETED);
+				assertThat(selected.expectedNanos()).isNaN();
+				assertThat(selected.observation()).isNull();
+				int outputs = 0;
+				try (RowCursor cursor = selected.value()) {
+					while (fixture.row.advance(cursor)) {
+						outputs++;
+					}
+				}
+				assertThat(outputs).isEqualTo(ROOTS);
+				assertThat(LmdbNativeKernelExecution.COMPILED_BINDS.get() - compiledBefore).isZero();
+				assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get() - interpretedBefore).isEqualTo(1L);
+				long interpretedRows = LmdbNativeKernelExecution.KERNEL_ROWS.get() - emittedBefore;
+				assertThat(interpretedRows).isEqualTo(ROOTS);
+				var quoted = selected.record().entries().stream().filter(entry -> entry.id().equals(requested))
+						.findFirst().orElseThrow().features();
+				assertThat(quoted.low(Feature.GENERATED_ROW)).isZero();
+				assertThat(quoted.high(Feature.INTERPRETED_ROW))
+						.as("the requested producer keeps a ceiling for its actual interpreted serving tier")
+						.isGreaterThanOrEqualTo(interpretedRows);
+			}
+		}
+	}
+
+	@Test
 	void unknownRetainedKeyDomainsDoNotBorrowThePrunedInputCountForSliceCredit() throws Exception {
 		try (Fixture fixture = new Fixture(100, false, 1)) {
 			fixture.source.exposeKeyDomains = false;

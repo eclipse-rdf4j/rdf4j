@@ -591,7 +591,44 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 						quote.outputProvenEmpty());
 			}
 		}
-		return withQuotedParallelStartup(proposal, quote);
+		return withQuotedParallelStartup(proposal, withCompilerFallback(proposal, quote));
+	}
+
+	/** The requested compiled family can serve the same bound IR through its recoverable interpreter. */
+	private static LmdbNativeCostQuote withCompilerFallback(LmdbNativeStrategyProposal<?> proposal,
+			LmdbNativeCostQuote quote) {
+		if (!LmdbNativeDispatchLoop.compilesKernel(baseTag(proposal.tag))
+				|| quote.total().high(LmdbNativeCostVector.Feature.GENERATED_ROW) == 0D) {
+			return quote;
+		}
+		// Keep the warm expectation and the asynchronous compilation policy. Cache misses, pending compiles and
+		// recoverable failures can instead execute interpreted rows; no generated work is then mandatory.
+		return new LmdbNativeCostQuote(withCompilerFallback(quote.startup()),
+				withCompilerFallback(quote.streaming()), quote.outputRows(), quote.ordered(), quote.distinct(),
+				withCompilerFallback(quote.chunked()), quote.inputSpread(), quote.outputProvenEmpty());
+	}
+
+	private static LmdbNativeCostQuote.ChunkedWork withCompilerFallback(LmdbNativeCostQuote.ChunkedWork work) {
+		return work == null ? null
+				: new LmdbNativeCostQuote.ChunkedWork(withCompilerFallback(work.rawRootWork()),
+						withCompilerFallback(work.descendantWork()), work.rootCount(), work.acceptedRootCount(),
+						work.batchSize(), withCompilerFallback(work.perChunkSetup()), work.setupBatchSize(),
+						withCompilerFallback(work.independent()), work.bufferedConsumer());
+	}
+
+	private static LmdbNativeCostVector withCompilerFallback(LmdbNativeCostVector work) {
+		double generatedHigh = work.high(LmdbNativeCostVector.Feature.GENERATED_ROW);
+		if (generatedHigh == 0D) {
+			return work;
+		}
+		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			double low = feature == LmdbNativeCostVector.Feature.GENERATED_ROW ? 0D : work.low(feature);
+			double high = feature == LmdbNativeCostVector.Feature.INTERPRETED_ROW
+					? LmdbNativeCostVector.upperAdd(work.high(feature), generatedHigh) : work.high(feature);
+			result.add(feature, low, work.expected(feature), high);
+		}
+		return result.build();
 	}
 
 	/** Exact worker ownership is startup even when a physical producer reported it in its total work only. */

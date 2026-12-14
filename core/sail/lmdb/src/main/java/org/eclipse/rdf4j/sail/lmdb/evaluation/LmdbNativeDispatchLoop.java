@@ -402,7 +402,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private static final ThreadLocal<String> ACTIVE_FORCING = new ThreadLocal<>();
 	private static final ThreadLocal<ServingAttempt> ACTIVE_SERVING = new ThreadLocal<>();
 
-	private static boolean compilesKernel(String route) {
+	static boolean compilesKernel(String route) {
 		return (route.startsWith(LmdbNativeAttemptMetrics.PATH_IR_KERNEL)
 				|| route.startsWith(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE)
 				|| route.equals(LmdbNativeAttemptMetrics.PATH_JANINO_AGGREGATE))
