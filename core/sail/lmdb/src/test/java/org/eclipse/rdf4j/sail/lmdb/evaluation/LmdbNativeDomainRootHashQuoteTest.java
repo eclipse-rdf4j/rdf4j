@@ -174,7 +174,8 @@ class LmdbNativeDomainRootHashQuoteTest {
 		// The domain's actual size is observed only at binding, not invented as cost-only exact metadata.
 		double required = limit < 0 ? 2D * 2D * BUILD_ROWS : BUILD_ROWS;
 		assertThat(measured.features().expected(Feature.OUTPUT_MATERIALIZATION))
-				.isEqualTo(limit < 0 ? BUILD_ROWS : limit);
+				.as("the probe-first membership point expects one match per probe; the actual bag is checked separately")
+				.isEqualTo(limit < 0 ? PROBE_ROWS : limit);
 		assertThat(measured.features().expected(Feature.HASH_BUILD_ROW))
 				.as("a domain-root parallel run retains its minimum preferred full schedule and first-output build")
 				.isGreaterThanOrEqualTo(required / measured.speedup());
@@ -199,7 +200,11 @@ class LmdbNativeDomainRootHashQuoteTest {
 			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false));
 			doReturn(ROUTE).when(strategy).forcedExecutionStrategyName();
-			TupleExpr parsed = optimized.expression();
+			QueryEvaluationStep optimizedCompiled = LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
+			assertThat(optimizedCompiled).isInstanceOf(NativeRowsStep.class);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) optimizedCompiled);
+			TupleExpr parsed = NativeHashQuoteTestFixture.probeFirst(optimized.expression(), PROBE);
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")

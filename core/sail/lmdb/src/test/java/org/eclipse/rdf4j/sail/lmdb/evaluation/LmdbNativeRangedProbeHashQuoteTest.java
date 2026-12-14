@@ -74,9 +74,10 @@ class LmdbNativeRangedProbeHashQuoteTest {
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 	private static final String NS = "urn:ranged-probe-hash:";
-	private static final int ROWS = 1024;
+	// Keep the real ranged producer small enough that its source-arbiter sort estimate still favors hash.
+	private static final int ROWS = 128;
 	private static final int FIRST = ROWS / 2;
-	private static final int BUILD_ROWS = ROWS / 4;
+	private static final int BUILD_ROWS = ROWS / 2 - 8;
 	private static final int PROBE_ROWS = ROWS - FIRST;
 	private static final IRI YES = SimpleValueFactory.getInstance().createIRI(NS + "yes");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "smallBuild");
@@ -283,7 +284,7 @@ class LmdbNativeRangedProbeHashQuoteTest {
 			assertThat(counted.probeOpens).isEqualTo(1);
 			assertThat(counted.probeCloses).isEqualTo(counted.probeOpens);
 			long produced = LmdbNativeKernelExecution.KERNEL_ROWS.get() - producedBefore;
-			assertThat(produced).as("the first bridge page retains the complete 256-key hash result")
+			assertThat(produced).as("the first bridge page retains the complete hash result")
 					.isEqualTo(BUILD_ROWS);
 			assertThat(counted.probeReturned).isBetween((long) BUILD_ROWS, (long) PROBE_ROWS);
 			assertThat(counted.probeScanned).as("the actual ranged RecordIterator exposes scan telemetry")
