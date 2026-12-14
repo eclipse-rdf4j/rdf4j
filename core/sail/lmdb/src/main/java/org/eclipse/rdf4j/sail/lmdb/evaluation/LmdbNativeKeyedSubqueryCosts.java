@@ -47,9 +47,10 @@ final class LmdbNativeKeyedSubqueryCosts {
 		double probeRows = LmdbNativeCostVectors.rows(keyed.probe, row, mask);
 		// openSolutions reads the query-entry lexical frame, never the key supplied by this probe occurrence.
 		long entryMask = row == null ? 0L : row.baseBindingMask;
-		LmdbNativeCostVector build = genericBuild(keyed, row, entryMask);
-		LmdbNativeCostVector lookups = LmdbNativeCostVectors.perInputRow(Feature.HASH_PROBE, 1D,
-				keyed.probe, row, mask);
+		// UNKNOWN or summary keys can bypass the provider entirely, even when a probe row is mandatory.
+		LmdbNativeCostVector build = optionalWork(genericBuild(keyed, row, entryMask));
+		LmdbNativeCostVector lookups = optionalWork(LmdbNativeCostVectors.perInputRow(Feature.HASH_PROBE, 1D,
+				keyed.probe, row, mask));
 		LmdbNativeCostVector payload = LmdbNativeCostVectors.perInputRow(Feature.MEMBERSHIP_TEST,
 				Math.max(1, keyed.payloadSlots.length), keyed, row, mask);
 		LmdbNativeCostVector fallback = legacyReplay(keyed, row, entryMask, mask);
@@ -135,6 +136,14 @@ final class LmdbNativeKeyedSubqueryCosts {
 
 	private static double finiteRows(double rows) {
 		return Double.isFinite(rows) && rows >= 0D ? rows : 0D;
+	}
+
+	private static LmdbNativeCostVector optionalWork(LmdbNativeCostVector work) {
+		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			result.add(feature, 0D, work.expected(feature), work.high(feature));
+		}
+		return result.build();
 	}
 
 	private static LmdbNativeCostVector possible(LmdbNativeCostVector work) {
