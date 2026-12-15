@@ -112,7 +112,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	private final AtomicInteger observingReaders = new AtomicInteger();
 	private final Object writePreflightLock = new Object();
 	private WritePreflightRegistration writePreflight;
-	private SailSource.WriteWarning writeWarning;
+	private volatile SailSource.WriteWarning writeWarning;
 	private final StreamingWritePreflight streamingPreflight = new StreamingWritePreflight(this);
 	/** Carrier identity and reservation ownership differ after an ordinary SERIALIZABLE flush. Guarded by semaphore. */
 	private final Map<SailSink, Preparation> preparations = new IdentityHashMap<>();
@@ -1682,6 +1682,13 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 	private void preflightBufferedWriteIfNeeded() throws SailException {
 		if (!backingSource.tracksWriteIntent()) {
+			return;
+		}
+		// This signal can only start a warning. While one is active there is no reason to rescan pending
+		// changesets or query map capacity. Expired warnings still recheck ownership under writePreflightLock
+		// in beginBufferedWriteWarning, and final prepare always sizes the complete write.
+		SailSource.WriteWarning warning = writeWarning;
+		if (warning != null && warning.isActive()) {
 			return;
 		}
 		long bufferedOperations = 0L;
