@@ -1,0 +1,75 @@
+name: LMDB 200k transaction Docker profile
+on:
+  push:
+    branches: [experiment/lmdb-200k-transaction-overhead]
+    paths:
+      - '.github/workflows/experiment-lmdb-200k-docker.yml'
+      - 'scripts/lmdb-200k-transaction/**'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run matched Java 25 benchmarks and CPU-time JFR in Docker
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p docker-lmdb-evidence
+          docker pull amazoncorretto:25.0.5-al2023
+          docker image inspect amazoncorretto:25.0.5-al2023 --format '{{json .RepoDigests}}' > docker-lmdb-evidence/image-digest.json
+          docker run --rm -i --cpus=4 --memory=5g --tmpfs /tmp:rw,exec,size=2g \
+            -v "$PWD:/repo" -w /repo amazoncorretto:25.0.5-al2023 bash -se <<'DOCKER_SCRIPT'
+          set -euo pipefail
+          ART=/repo/docker-lmdb-evidence
+          M=/tmp/maven.tar.gz
+          URL=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.11/apache-maven-3.9.11-bin.tar.gz
+          curl -fsSL "$URL" -o "$M"
+          expected=$(curl -fsSL "$URL.sha512" | awk '{print $1}')
+          printf '%s  %s\n' "$expected" "$M" | sha512sum -c
+          tar xzf "$M" -C /tmp
+          export PATH="/tmp/apache-maven-3.9.11/bin:$PATH"
+          java -version 2>&1 | tee "$ART/jdk.txt"
+          mvn -B -ntp -T 2 -pl core/sail/lmdb -am -Dmaven.test.skip=true -DskipTests -Dspotless.skip=true -Dcheckstyle.skip=true -Pquick install > "$ART/build.log" 2>&1
+          cat >/tmp/consumer.xml <<'POM'
+          <project><modelVersion>4.0.0</modelVersion><groupId>probe</groupId><artifactId>sequence</artifactId><version>1</version><properties><rdf.version>6.1.0</rdf.version></properties><dependencies><dependency><groupId>org.eclipse.rdf4j</groupId><artifactId>rdf4j-repository-sail</artifactId><version>${rdf.version}</version></dependency><dependency><groupId>org.eclipse.rdf4j</groupId><artifactId>rdf4j-sail-lmdb</artifactId><version>${rdf.version}</version></dependency></dependencies></project>
+          POM
+          DEPS=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath
+          mvn -B -ntp -f /tmp/consumer.xml "$DEPS" -Dmdep.outputFile=/tmp/old.cp
+          mvn -B -ntp -f /tmp/consumer.xml "$DEPS" -Drdf.version=6.2.0-SNAPSHOT -Dmdep.outputFile=/tmp/main.cp
+          mkdir /tmp/seqclasses
+          javac -cp "$(cat /tmp/old.cp)" -d /tmp/seqclasses scripts/lmdb-200k-transaction/Sequence.java
+          run() {
+            local variant=$1 label=$2 warm=$3 runs=$4 kind=$5
+            local -a extra=() profile=()
+            if [[ $kind == tracking ]]; then extra=(-Dinfo.aduna.concurrent.locks.trackLocks); fi
+            if [[ $kind == profile ]]; then profile=("$ART/$label.jfr"); fi
+            java --enable-native-access=ALL-UNNAMED -Xms768m -Xmx768m -XX:+UseG1GC \
+              -XX:ActiveProcessorCount=4 "-Xlog:gc:file=$ART/$label-gc.log" "${extra[@]}" \
+              -cp "/tmp/seqclasses:$(cat "/tmp/$variant.cp")" Sequence "$warm" "$runs" "${profile[@]}" > "$ART/$label.log" 2>&1
+            test "$(grep -c '^RESULT,.*REOPEN_ORACLE_OK$' "$ART/$label.log")" -eq "$runs"
+            grep -E '^(CONFIG|RESULT),' "$ART/$label.log"
+          }
+          run old old-a 3 5 timing
+          run main main-a 3 5 timing
+          run main main-b 3 5 timing
+          run old old-b 3 5 timing
+          run old old-cpu 2 3 profile
+          run main main-cpu 2 3 profile
+          run main main-tracking 3 5 tracking
+          for recording in "$ART"/*.jfr; do
+            jfr summary "$recording" > "${recording%.jfr}-summary.txt"
+            grep -Eq 'jdk.CPUTimeSample[[:space:]]+[1-9][0-9]*' "${recording%.jfr}-summary.txt"
+            grep -Eq 'jdk.ObjectAllocationSample[[:space:]]+0[[:space:]]' "${recording%.jfr}-summary.txt"
+          done
+          DOCKER_SCRIPT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lmdb-200k-docker-evidence
+          path: docker-lmdb-evidence/
+          retention-days: 7
