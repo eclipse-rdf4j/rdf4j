@@ -149,6 +149,7 @@ final class LmdbNativeSelector {
 			}
 		}
 		boolean pricedStreamingAlternative = false;
+		boolean boundedGroup = physicalGroup && sliceRows > 0D;
 		for (int i = 0; i < n; i++) {
 			LmdbNativeCandidate<T> candidate = candidates.get(i);
 			if (ordinary && candidate.lastResort()) {
@@ -158,7 +159,8 @@ final class LmdbNativeSelector {
 						? "A complete physical work quote is available"
 						: "A bounded reduction is available without a complete physical work quote";
 			} else {
-				pricedStreamingAlternative |= !candidate.lastResort() && hasPrice[i] && reversible(candidate);
+				pricedStreamingAlternative |= !candidate.lastResort() && hasPrice[i]
+						&& reversible(candidate, boundedGroup);
 			}
 		}
 		for (int i = 0; i < n; i++) {
@@ -246,7 +248,7 @@ final class LmdbNativeSelector {
 			comparedIncompletePrices |= eliminatedBy[i] == null && !hasPrice[i];
 		}
 		if (comparedIncompletePrices) {
-			pruneForIncompletePrices(candidates, prior, eliminatedBy);
+			pruneForIncompletePrices(candidates, prior, nanos, eliminatedBy, boundedGroup);
 		}
 		boolean allPriced = true;
 		for (int i = 0; i < n; i++) {
@@ -283,22 +285,30 @@ final class LmdbNativeSelector {
 		return new Ranking(winner, nanos, expected, quotedExpected, eliminatedBy, reason, estimated);
 	}
 
-	private static boolean reversible(LmdbNativeCandidate<?> candidate) {
+	private static boolean reversible(LmdbNativeCandidate<?> candidate, boolean boundedGroup) {
 		LmdbNativeCostVector startup = candidate.quote().startup();
-		return candidate.completion().boundary() == LmdbNativeCandidate.Boundary.ROW
+		var boundary = candidate.completion().boundary();
+		return (boundary == LmdbNativeCandidate.Boundary.ROW
+				|| boundedGroup && boundary == LmdbNativeCandidate.Boundary.GROUP_PREFIX)
 				&& !LmdbNativeCandidate.isParallel(candidate.id())
 				&& startup.high(LmdbNativeCostVector.Feature.HASH_BUILD_ROW) == 0D
 				&& startup.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N) == 0D;
 	}
 
 	private static void pruneForIncompletePrices(List<? extends LmdbNativeCandidate<?>> candidates,
-			LmdbNativeStaticPrior prior, String[] eliminatedBy) {
+			LmdbNativeStaticPrior prior, LmdbNativeWork[] consumed, String[] eliminatedBy, boolean boundedGroup) {
 		var startup = new LmdbNativeWork[candidates.size()];
 		double minimumCeiling = Double.POSITIVE_INFINITY;
 		for (int i = 0; i < startup.length; i++) {
 			if (eliminatedBy[i] == null) {
-				startup[i] = prior.price(candidates.get(i).quote().startup());
-				minimumCeiling = Math.min(minimumCeiling, startup[i].high());
+				var candidate = candidates.get(i);
+				// A blocking producer reads the whole input before the first result, even when its quote
+				// records that work outside the setup phase.
+				startup[i] = boundedGroup
+						&& candidate.completion().boundary() == LmdbNativeCandidate.Boundary.FULL_INPUT
+								? consumed[i]
+								: prior.price(candidate.quote().startup());
+				minimumCeiling = Math.min(minimumCeiling, boundedGroup ? consumed[i].high() : startup[i].high());
 			}
 		}
 		boolean reversibleAlternative = false;
@@ -307,13 +317,13 @@ final class LmdbNativeSelector {
 				if (minimumCeiling < startup[i].low()) {
 					eliminatedBy[i] = "Incomplete prices: another candidate can start with less work";
 				} else {
-					reversibleAlternative |= reversible(candidates.get(i));
+					reversibleAlternative |= reversible(candidates.get(i), boundedGroup);
 				}
 			}
 		}
 		if (reversibleAlternative) {
 			for (int i = 0; i < startup.length; i++) {
-				if (eliminatedBy[i] == null && !reversible(candidates.get(i))) {
+				if (eliminatedBy[i] == null && !reversible(candidates.get(i), boundedGroup)) {
 					eliminatedBy[i] = "Incomplete prices: a reversible candidate can serve this demand";
 				}
 			}
