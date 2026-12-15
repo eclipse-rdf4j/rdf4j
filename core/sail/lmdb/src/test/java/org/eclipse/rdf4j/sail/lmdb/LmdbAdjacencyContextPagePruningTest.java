@@ -101,15 +101,26 @@ class LmdbAdjacencyContextPagePruningTest {
 				assertThat(source.count(-1, -1, -1, -1)).isOne();
 				assertThat(source.estimate(-1, -1, -1, absent)).isZero();
 				assertThat(source.planRootScanPartitions(-1, -1, -1, absent, 8)).isEmpty();
-				try (var probe = source.newProbe()) {
-					long subject = source.idOf(values.createIRI("urn:s"));
-					long predicate = source.idOf(values.createIRI("urn:p"));
-					for (long context : new long[] { -1, predicate, -1 }) {
-						try (var rows = probe.open(subject, predicate, -1, context)) {
-							if (context < 0) {
-								assertThat(rows.next()).isNotNull();
-							} else {
-								assertThat(rows).isSameAs(EmptyRecordIterator.INSTANCE);
+				long subject = source.idOf(values.createIRI("urn:s"));
+				long predicate = source.idOf(values.createIRI("urn:p"));
+				long object = source.idOf(values.createIRI("urn:o"));
+				long graph = source.idOf(values.createIRI("urn:g"));
+				assertThat(graph).isPositive();
+				try (var parallel = source.openParallelSources(1)[0]) {
+					for (var reader : List.of(source, parallel)) {
+						try (var probe = reader.newProbe()) {
+							for (long context : new long[] { -1, graph, absent, graph, 0, graph, -1 }) {
+								for (boolean outgoing : new boolean[] { true, false }) {
+									try (var rows = probe.open(outgoing ? subject : -1, predicate,
+											outgoing ? -1 : object, context)) {
+										if (context == absent) {
+											assertThat(rows).isSameAs(EmptyRecordIterator.INSTANCE);
+										} else if (context != 0) {
+											assertThat(rows.next()).isNotNull();
+										}
+										assertThat(rows.next()).isNull();
+									}
+								}
 							}
 						}
 					}

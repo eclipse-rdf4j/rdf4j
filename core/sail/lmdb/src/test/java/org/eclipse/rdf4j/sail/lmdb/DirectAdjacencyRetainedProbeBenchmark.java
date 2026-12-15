@@ -94,7 +94,12 @@ public class DirectAdjacencyRetainedProbeBenchmark {
 						+ direct.maintenanceState() + ", serving=" + published.servingState() + ", base="
 						+ (published.base() != null));
 			}
+			long deletedId = -1;
 			if ("DELETED".equals(graph)) {
+				// After clear the dictionary may return UNKNOWN_ID, which is a wildcard for probes.
+				try (var before = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					deletedId = ((NativeLmdbQuerySource) before).idOf(deleted);
+				}
 				try (var connection = repository.getConnection()) {
 					connection.clear(deleted);
 				}
@@ -110,9 +115,13 @@ public class DirectAdjacencyRetainedProbeBenchmark {
 			case "DEFAULT" -> 0;
 			case "ABSENT" -> predicate;
 			case "PRESENT" -> source.idOf(named);
-			case "DELETED" -> source.idOf(deleted);
-			default -> -1;
+			case "DELETED" -> deletedId;
+			case "ANY" -> -1;
+			default -> throw new IllegalArgumentException("Unknown graph selection " + graph);
 			};
+			if (context <= 0 && !"ANY".equals(graph) && !"DEFAULT".equals(graph)) {
+				throw new IllegalStateException("Missing named graph ID for " + graph);
+			}
 			probe = source.newProbe();
 			try (RecordIterator iterator = probe.open(subjects[0], predicate, -1, -1)) {
 				if (iterator.next() == null || !probe.adjacencyCacheBacked()) {

@@ -2258,29 +2258,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		LmdbAdjacencyOverlaySet overlays = state.overlays();
 		if (overlays != null) {
-			LatestRowNode latest = overlays.findLatest(rawKey, plane, rawPredicateId);
-			if (latest != null) {
-				LmdbAdjacencyDeltaGeneration generation = latest.generation();
-				if (generation.revision() <= snapshot) {
-					long found = generation.handleAt(latest.rowIndex());
-					return found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE
-							? ResolvedRow.EXACT_EMPTY
-							: new ResolvedRow(found, generation.catalog(), null, false);
-				}
-				// The newest version is in the future: preserve the older snapshot's generation search.
-				for (int i = overlays.generationCount() - 1; i >= 0; i--) {
-					generation = overlays.generation(i);
-					if (generation.revision() > snapshot) {
-						continue;
-					}
-					long found = generation.find(rawKey, plane, rawPredicateId);
-					if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
-						return ResolvedRow.EXACT_EMPTY;
-					}
-					if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
-						return new ResolvedRow(found, generation.catalog(), null, false);
-					}
-				}
+			ResolvedRow overlay = resolveOverlayRow(overlays, snapshot, rawKey, plane, rawPredicateId);
+			if (overlay != null) {
+				return overlay;
 			}
 		}
 		LmdbInMemoryAdjacencyIndex base = state.base();
@@ -2302,6 +2282,36 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND
 				? ResolvedRow.EXACT_EMPTY
 				: new ResolvedRow(handle, base.arenaCatalog(), null, false);
+	}
+
+	/** Returns null when the base still owns the row at this revision. */
+	private static ResolvedRow resolveOverlayRow(LmdbAdjacencyOverlaySet overlays, long snapshot, long rawKey,
+			int plane, long rawPredicateId) {
+		LatestRowNode latest = overlays.findLatest(rawKey, plane, rawPredicateId);
+		if (latest != null) {
+			LmdbAdjacencyDeltaGeneration generation = latest.generation();
+			if (generation.revision() <= snapshot) {
+				long found = generation.handleAt(latest.rowIndex());
+				return found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE
+						? ResolvedRow.EXACT_EMPTY
+						: new ResolvedRow(found, generation.catalog(), null, false);
+			}
+			// The newest version is in the future: preserve the older snapshot's generation search.
+			for (int i = overlays.generationCount() - 1; i >= 0; i--) {
+				generation = overlays.generation(i);
+				if (generation.revision() > snapshot) {
+					continue;
+				}
+				long found = generation.find(rawKey, plane, rawPredicateId);
+				if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
+					return ResolvedRow.EXACT_EMPTY;
+				}
+				if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
+					return new ResolvedRow(found, generation.catalog(), null, false);
+				}
+			}
+		}
+		return null;
 	}
 
 	// ------------------------------------------------------------------
@@ -2371,7 +2381,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	// The published catalog includes every overlay extension. It can retain deleted names and always
 	// includes the default graph, so only absence of a named ID proves that the result is empty.
 	boolean isContextEmpty(LmdbAdjacencyReadView view, long predicate, long context) {
-		return context > 0 && exactSnapshot(view, predicate) && view.missingContext(context);
+		// A catalog hit only declines the shortcut. Only a miss needs the snapshot and coverage proof.
+		return context > 0 && view != null && view.fullyApplied() && view.missingContext(context)
+				&& coversAppliedSnapshot(view, predicate);
 	}
 
 	boolean emptyContext(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
@@ -2846,13 +2858,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private boolean exactSnapshot(LmdbAdjacencyReadView view, long predicate) {
-		if (!mayOfferStatementAccess(view)) {
-			return false;
-		}
-		var state = view.state();
-		return view.snapshotRevision() <= state.appliedRevision()
-				&& (state.pending().length == 0 || state.pending()[0].revision() > view.snapshotRevision())
-				&& (state.base().coverage().isFull() || predicate > 0 && planeCovered(view, predicate));
+		return view != null && view.fullyApplied() && coversAppliedSnapshot(view, predicate);
+	}
+
+	private boolean coversAppliedSnapshot(LmdbAdjacencyReadView view, long predicate) {
+		return !closed && options.mode() == DirectAdjacencyMode.PREFER
+				&& !writeTransactionBlocksAdjacency()
+				&& (view.base().coverage().isFull() || predicate > 0 && planeCovered(view, predicate));
 	}
 
 	/** Opens one fixed-predicate slice after {@link #exactFullSnapshot} proved the parent sweep restart-free. */

@@ -28,6 +28,8 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 
 	private final long lifetimeId;
 	private final long snapshotRevision;
+	private final boolean servesSnapshot;
+	private final boolean fullyApplied;
 	// The view pins one immutable catalog. Cache the last named ID, negated for a miss, across repeated probes.
 	private volatile long lastContext;
 	private AdjacencyAcquisition<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> acquisition;
@@ -44,6 +46,13 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		this.snapshotRevision = snapshotRevision;
 		this.acquisition = acquisition;
 		this.state = state;
+		// The publication and its pending window are immutable for the lifetime of this lease.
+		this.servesSnapshot = state != null
+				&& state.servingState() == LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT
+				&& state.base() != null && snapshotRevision >= state.minSnapshotRevision()
+				&& snapshotRevision <= state.horizonRevision() && state.gapFromRevision() > snapshotRevision;
+		this.fullyApplied = servesSnapshot && snapshotRevision <= state.appliedRevision()
+				&& (state.pending().length == 0 || state.pending()[0].revision() > snapshotRevision);
 		this.fallbackReason = fallbackReason;
 		this.onFullyReleased = onFullyReleased;
 	}
@@ -97,6 +106,10 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		return state == null ? null : state.base();
 	}
 
+	boolean fullyApplied() {
+		return fullyApplied && state != null;
+	}
+
 	boolean missingContext(long id) {
 		assert id > 0;
 		long cached = lastContext;
@@ -109,12 +122,7 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 	}
 
 	boolean servesSnapshot() {
-		if (state == null || state.servingState() != LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT
-				|| state.base() == null) {
-			return false;
-		}
-		return snapshotRevision >= state.minSnapshotRevision() && snapshotRevision <= state.horizonRevision()
-				&& state.gapFromRevision() > snapshotRevision;
+		return servesSnapshot && state != null;
 	}
 
 	void retainLease() {

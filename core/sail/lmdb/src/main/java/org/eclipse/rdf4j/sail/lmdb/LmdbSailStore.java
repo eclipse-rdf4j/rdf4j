@@ -14283,6 +14283,24 @@ class LmdbSailStore implements SailStore {
 				traversal);
 	}
 
+	// A retained probe pins one transaction and index generation. For unordered one-sided graph probes,
+	// residual index fields depend only on direction. Reuse only the unconditional DIRECT decision,
+	// never a sampled or cost-based choice. The caller rechecks snapshot eligibility on each open.
+	private StatementAccess retainedStatementAccess(Txn txn, LmdbAdjacencyReadView view, boolean explicit,
+			long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+			CursorCancellation cancellation, LmdbAdjacencyLookupContext lookup) {
+		boolean graphProbe = context >= 0 && pred > 0 && (subj > 0 && obj < 0 || obj > 0 && subj < 0);
+		if (graphProbe && lookup.directGraphProbe(subj > 0)) {
+			return StatementAccess.DIRECT;
+		}
+		StatementAccess access = statementAccess(txn, view, explicit, null, null, false,
+				subj, pred, obj, context, observer, cancellation);
+		if (graphProbe && access == StatementAccess.DIRECT) {
+			lookup.rememberDirectGraphProbe(subj > 0);
+		}
+		return access;
+	}
+
 	private StatementAccess statementAccess(Txn txn, LmdbAdjacencyReadView view, boolean explicit,
 			StatementOrder order, LmdbKeyRange range, boolean existence, long subj, long pred, long obj, long context,
 			AdjacencyAccessObserver observer, CursorCancellation cancellation) {
@@ -14304,6 +14322,13 @@ class LmdbSailStore implements SailStore {
 			return StatementAccess.DIRECT;
 		}
 
+		return priceStatementAccess(view, explicit, order, range, existence, subj, pred, obj, context,
+				observer, cancellation, point, residuals);
+	}
+
+	private StatementAccess priceStatementAccess(LmdbAdjacencyReadView view, boolean explicit,
+			StatementOrder order, LmdbKeyRange range, boolean existence, long subj, long pred, long obj, long context,
+			AdjacencyAccessObserver observer, CursorCancellation cancellation, boolean point, int residuals) {
 		double rows = directAdjacency.estimateResultRows(view, subj, pred, obj, context, explicit, cancellation);
 		double adjacencyWork = range == null
 				? directAdjacency.estimateUniversalWork(view, order, subj, pred, obj, context, explicit, rows)
@@ -15259,8 +15284,8 @@ class LmdbSailStore implements SailStore {
 				private RecordIterator openArbitrated(LmdbAdjacencyReadView view, long subj, long pred, long obj,
 						long context,
 						AdjacencyAccessObserver observer) throws IOException {
-					StatementAccess access = statementAccess(txn, view, explicit, null, null, false,
-							subj, pred, obj, context, observer, cancellation);
+					StatementAccess access = retainedStatementAccess(txn, view, explicit,
+							subj, pred, obj, context, observer, cancellation, searchContext);
 					try {
 						if (access.adjacency()) {
 							disposeRetainedLmdb();
@@ -17220,8 +17245,8 @@ class LmdbSailStore implements SailStore {
 
 			private RecordIterator openArbitrated(long subj, long pred, long obj, long context,
 					AdjacencyAccessObserver observer) throws IOException {
-				StatementAccess access = statementAccess(txn, adjacencyView, explicit, null, null, false,
-						subj, pred, obj, context, observer, cancellation);
+				StatementAccess access = retainedStatementAccess(txn, adjacencyView, explicit,
+						subj, pred, obj, context, observer, cancellation, searchContext);
 				try {
 					if (access.adjacency()) {
 						disposeRetainedLmdb();

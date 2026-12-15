@@ -472,6 +472,26 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void retainedLookupRechecksTheGraphAndFollowsTheLastRowAcrossPages() {
+		try (var index = buildFragments(0, 0, List.of(
+				List.of(new Row(10L, new long[] { 1L }, new long[] { 100L }),
+						new Row(42L, new long[] { 2L }, new long[] { 100L })),
+				List.of(new Row(42L, new long[] { 3L }, new long[] { 200L }))),
+				new boolean[] { false, true });
+				var other = build(1, 0, 0, List.of(new Row(10L, new long[] { 1L }, new long[] { 200L })));
+				var cursor = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
+			assertThat(index.findLocalReference(0, 0, 10L, cursor, 200L)).isZero();
+			assertThat(index.findLocalReference(0, 0, 10L, cursor, 100L)).isNotZero();
+			assertThat(index.findLocalReference(0, 0, 10L, cursor, 0L)).isZero();
+			assertThat(index.findLocalReference(0, 0, 42L, cursor, 200L)).isNotZero();
+			assertThat(index.findLocalReference(0, 0, 42L, cursor, 300L)).isZero();
+			assertThat(index.findLocalReference(0, 0, 10L, cursor, -1L)).isNotZero();
+			assertThat(other.findLocalReference(0, 0, 10L, cursor, 200L)).isNotZero();
+			assertThat(other.findLocalReference(0, 0, 10L, cursor, 100L)).isZero();
+		}
+	}
+
+	@Test
 	void contextMetadataAndPageCountsKeepContinuationCoordinatesAndMixedPagesExact() {
 		try (ImmutablePagedQuadCsfIndex index = buildFragments(0, 0, List.of(
 				List.of(new Row(10L, new long[] { 5L }, new long[] { 0L }),
