@@ -7150,10 +7150,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private SpillPayloadKey spillPayloadKey(long id, ValueStoreRevision source) {
 		// A result may outlive several dictionary revisions. Do not retain its scope or share with a later
-		// association of the same ID. Triple terms share their individual leaves as those are decoded.
+		// association of the same ID. Share a triple's lazy children too: its semantic version covers
+		// descendant mutations, and expanding a separate tree for every retained row can exhaust the heap.
 		if (!(source instanceof ValueStoreRevision.Lazy lazy) || lazy.getValueStore() != this
 				|| !(lazy.unwrapped() instanceof ValueStoreRevision.Default) || !reusableAssociation(lazy)
-				|| ValueIds.isInlined(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
+				|| ValueIds.isInlined(id)) {
 			return null;
 		}
 		return new SpillPayloadKey(lazy.getRevisionId(), id, ValuePosition.cacheBank(lazy.getPositionMask()));

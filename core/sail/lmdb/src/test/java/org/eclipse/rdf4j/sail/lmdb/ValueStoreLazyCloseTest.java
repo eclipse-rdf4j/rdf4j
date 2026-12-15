@@ -21,12 +21,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.lang.ref.Reference;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.AbstractMemoryOverflowModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -46,6 +48,46 @@ class ValueStoreLazyCloseTest {
 	@Test
 	void retainedSpillResultsSurviveRollback(@TempDir Path root) throws Exception {
 		runInConstrainedHeap(RetainedResults.class, root);
+	}
+
+	@Test
+	void repeatedNestedSpillTermsSurviveRollback(@TempDir Path root) throws Exception {
+		runInConstrainedHeap(RetainedTripleTerms.class, root);
+	}
+
+	@Test
+	void mutatedSpillTermDoesNotChangeLaterReads(@TempDir Path root) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var owner = new LmdbStore(root.resolve("owner").toFile(), new LmdbStoreConfig("spoc"));
+		owner.init();
+		var s = vf.createIRI("urn:s");
+		var p = vf.createIRI("urn:p");
+		var original = vf.createTripleTerm(s, p, vf.createTripleTerm(s, p, vf.createLiteral("original")));
+		TripleTerm partial;
+		TripleTerm retained;
+		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown);
+				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false)) {
+			var values = spill.valueStore();
+			values.startTransaction(true);
+			long id = values.storeValue(original);
+			values.commit();
+			var first = (TripleTerm) values.getLazyValue(id);
+			var inner = (TripleTerm) first.getObject();
+			var second = (TripleTerm) values.getLazyValue(id);
+			assertSame(inner, second.getObject());
+			Reference.reachabilityFence(first);
+			assertFalse(((LmdbValue) inner).isInitialized());
+			var leaf = (LmdbLiteral) inner.getObject();
+			assertEquals("original", leaf.getLabel());
+			leaf.setLabel("changed");
+			partial = (TripleTerm) values.getLazyValue(id);
+			assertNotSame(inner, partial.getObject());
+			Reference.reachabilityFence(second);
+			assertEquals(original, values.getLazyValue(id));
+			retained = (TripleTerm) values.getLazyValue(id);
+		}
+		assertEquals(original, partial);
+		assertEquals(original, retained);
 	}
 
 	@Test
@@ -151,14 +193,32 @@ class ValueStoreLazyCloseTest {
 		assertEquals(label, last.stringValue());
 	}
 
+	private static final class RetainedTripleTerms {
+		static void main(String[] args) throws Exception {
+			var vf = SimpleValueFactory.getInstance();
+			Value[] objects = { vf.createLiteral("a"), vf.createLiteral("b") };
+			for (int depth = 0; depth < 12; depth++) {
+				for (int i = 0; i < objects.length; i++) {
+					objects[i] = vf.createTripleTerm(vf.createIRI("urn:x"), vf.createIRI("urn:p"), objects[i]);
+				}
+			}
+			// Two terms fit easily. Expanding a private tree of lazy children per row exhausts the heap on close.
+			RetainedResults.checkResults(Path.of(args[0]), objects, 18432);
+		}
+	}
+
 	private static final class RetainedResults {
 		static void main(String[] args) throws Exception {
-			Path directory = Path.of(args[0]);
 			var vf = SimpleValueFactory.getInstance();
-			var predicate = vf.createIRI("urn:p");
 			// Alternate objects so the statement iterator cannot reuse the previous row's object.
 			var objects = new Value[] { vf.createLiteral("a".repeat(64 * 1024)),
 					vf.createLiteral("b".repeat(64 * 1024)) };
+			checkResults(Path.of(args[0]), objects, 2048);
+		}
+
+		private static void checkResults(Path directory, Value[] objects, int count) throws Exception {
+			var vf = SimpleValueFactory.getInstance();
+			var predicate = vf.createIRI("urn:p");
 			var retained = new ArrayList<Value>();
 			var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc")) {
 				boolean spilled;
@@ -175,7 +235,7 @@ class ValueStoreLazyCloseTest {
 			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = Integer.MAX_VALUE;
 			try (var cleanup = LmdbTestUtil.onClose(store::shutDown); var connection = store.getConnection()) {
 				connection.begin(IsolationLevels.SNAPSHOT);
-				for (int i = 0; i < 2048; i++) {
+				for (int i = 0; i < count; i++) {
 					connection.addStatement(vf.createIRI("urn:s:" + i), predicate, objects[i % 2]);
 				}
 				assertTrue(store.spilled);
@@ -184,19 +244,19 @@ class ValueStoreLazyCloseTest {
 						retained.add(rows.next().getObject());
 					}
 				}
-				assertEquals(2048, retained.size());
+				assertEquals(count, retained.size());
 				connection.rollback();
 			}
 			// Force every result to remain usable after the spill and its backing store have closed.
 			int first = 0;
 			for (Value value : retained) {
-				if (objects[0].stringValue().equals(value.stringValue())) {
+				if (objects[0].equals(value)) {
 					first++;
 				} else {
-					assertEquals(objects[1].stringValue(), value.stringValue());
+					assertEquals(objects[1], value);
 				}
 			}
-			assertEquals(1024, first);
+			assertEquals(count / 2, first);
 		}
 	}
 }
