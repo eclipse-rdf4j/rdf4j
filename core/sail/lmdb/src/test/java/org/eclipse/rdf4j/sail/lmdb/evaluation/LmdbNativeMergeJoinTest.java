@@ -218,10 +218,12 @@ class LmdbNativeMergeJoinTest {
 		for (String condition : List.of("?v > 10", "?v IN (1, 11, 19)", "sameTerm(?o, ?v)")) {
 			String query = FILTERED_JOIN.formatted(condition);
 			List<String> generic = genericRows(query);
-			resetCounters();
 
 			assertThat(rows(query)).as(condition).isEqualTo(generic);
 			if ("?v > 10".equals(condition)) {
+				// AUTO can choose adaptive filter placement, so exercise the batch merge join separately.
+				resetCounters();
+				assertThat(rows(query, "batch")).as(condition).isEqualTo(generic);
 				assertThat(LmdbNativeMergeJoin.JOINS.get()).as(condition).isOne();
 				assertThat(LmdbNativeMergeJoin.BATCHES.get()).as(condition).isPositive();
 				assertThat(LmdbNativeHashJoin.BUILDS.get()).as(condition).isZero();
