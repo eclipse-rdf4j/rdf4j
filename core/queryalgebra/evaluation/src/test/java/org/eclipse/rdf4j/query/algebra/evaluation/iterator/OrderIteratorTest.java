@@ -22,8 +22,10 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -464,6 +466,33 @@ public class OrderIteratorTest {
 		} finally {
 			for (Path leakedFile : leakedFiles) {
 				Files.deleteIfExists(leakedFile);
+			}
+		}
+	}
+
+	@Test
+	public void spillFilesAreOnlyReadableByTheirOwner() throws Exception {
+		Assumptions.assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"),
+				"POSIX permissions are not available on this file system");
+		Comparator<BindingSet> byValue = Comparator.comparingInt(row -> ((Literal) row.getValue("value")).intValue());
+		List<BindingSet> input = new ArrayList<>();
+		for (int i = 2; i >= 0; i--) {
+			MapBindingSet row = new MapBindingSet();
+			row.addBinding("value", SimpleValueFactory.getInstance().createLiteral(i));
+			input.add(row);
+		}
+		Path temporaryDirectory = Path.of(System.getProperty("java.io.tmpdir"));
+		Set<Path> filesBefore = orderSpillFiles(temporaryDirectory);
+		try (OrderIterator spilling = new OrderIterator(new IterationStub(input.iterator()), byValue,
+				Long.MAX_VALUE, false, 1)) {
+			assertTrue(spilling.hasNext(), "the sort must report the rows it spilled");
+			Set<Path> spillFiles = orderSpillFiles(temporaryDirectory);
+			spillFiles.removeAll(filesBefore);
+			assertFalse(spillFiles.isEmpty(), "the sort must have written a spill run to disk");
+			for (Path spillFile : spillFiles) {
+				assertEquals(PosixFilePermissions.fromString("rw-------"),
+						Files.getPosixFilePermissions(spillFile),
+						"spilled query results must not be readable by other local users: " + spillFile);
 			}
 		}
 	}
