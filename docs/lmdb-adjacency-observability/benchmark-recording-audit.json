@@ -1,0 +1,3119 @@
+{
+  "aggregate": {
+    "adjacentClockOriginDifferenceNanos": {
+      "count": 646,
+      "maximum": 107652,
+      "median": 0.0,
+      "minimum": -107742
+    },
+    "ambiguousPressureKeys": 0,
+    "ambiguousPressureReferences": 0,
+    "cgroupMetricCellsByState": {
+      "UNAVAILABLE": 5994
+    },
+    "checks": 48106,
+    "countWindowsAcrossGaps": 0,
+    "counterResets": 0,
+    "exactReferenceJoins": 442,
+    "excludedSnapshotEvents": 0,
+    "jfrDataLossEvents": 0,
+    "missingPressureReferences": 0,
+    "modes": {
+      "all": {
+        "buildAndPlaneSamples": 241,
+        "pressureObservations": 332,
+        "recordings": 5,
+        "slowWorkSpans": 25
+      },
+      "control": {
+        "buildAndPlaneSamples": 0,
+        "pressureObservations": 0,
+        "recordings": 5,
+        "slowWorkSpans": 0
+      },
+      "pressure": {
+        "buildAndPlaneSamples": 0,
+        "pressureObservations": 334,
+        "recordings": 5,
+        "slowWorkSpans": 0
+      },
+      "sample": {
+        "buildAndPlaneSamples": 243,
+        "pressureObservations": 0,
+        "recordings": 5,
+        "slowWorkSpans": 0
+      }
+    },
+    "outOfOrderCountObservations": 0,
+    "planeEndSourceVisits": {
+      "0": [
+        65624960
+      ],
+      "1": [
+        65624960
+      ],
+      "2": [
+        9375040
+      ],
+      "3": [
+        9375040
+      ]
+    },
+    "pressureAcquisitionDurationNanos": {
+      "CGROUP_V2": {
+        "count": 333,
+        "maximum": 3467935,
+        "median": 348425,
+        "minimum": 171137
+      },
+      "PROCESS": {
+        "count": 333,
+        "maximum": 24724232,
+        "median": 393302,
+        "minimum": 231899
+      }
+    },
+    "pressureIntervalNanos": {
+      "CGROUP_V2": {
+        "count": 323,
+        "maximum": 1039680618,
+        "median": 1001283765,
+        "minimum": 1000745479
+      },
+      "PROCESS": {
+        "count": 323,
+        "maximum": 1044425410,
+        "median": 1001279817,
+        "minimum": 1000727242
+      }
+    },
+    "pressureRows": 666,
+    "pressureWindowEndMinusBuildObservationNanos": {
+      "count": 442,
+      "maximum": 952282249,
+      "median": -38545.5,
+      "minimum": -996889068
+    },
+    "processReadBytesDelta": {
+      "count": 323,
+      "maximum": 438272,
+      "median": 0,
+      "minimum": 0
+    },
+    "processReadBytesMetricStates": {
+      "BASELINE": 10,
+      "VALID": 323
+    },
+    "processReadBytesPositiveDeltaIntervals": 57,
+    "processReadBytesZeroDeltaIntervals": 266,
+    "recordedProcessReadBytesDeltaSum": 1093632,
+    "referenceStates": {
+      "cgroup/ABSENT": 263,
+      "cgroup/FOUND": 221,
+      "process/ABSENT": 263,
+      "process/FOUND": 221
+    },
+    "reusedPressureReferences": 110,
+    "sampleRows": 484,
+    "slowOperations": {
+      "BUILD_FINALIZE": 5,
+      "SCAN_BUILD": 20
+    },
+    "slowRows": 25,
+    "sourceStatuses": {
+      "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 333,
+      "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 333,
+      "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 333,
+      "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 333,
+      "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 333,
+      "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 333,
+      "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 333,
+      "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 333,
+      "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 333,
+      "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 333,
+      "PROCESS/ioPsiStatus/NOT_APPLICABLE": 333,
+      "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 333,
+      "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 333,
+      "PROCESS/memoryHighStatus/NOT_APPLICABLE": 333,
+      "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 333,
+      "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 333,
+      "PROCESS/memoryStatStatus/NOT_APPLICABLE": 333,
+      "PROCESS/processIoStatus/OK": 333
+    },
+    "staleCountWindows": 0,
+    "terminalOutcomes": {
+      "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE": 10
+    },
+    "unavailableCountObservations": 0,
+    "uniquePressureRowsReferenced": 332,
+    "unknownCountFreshnessWindows": 0
+  },
+  "allPassed": true,
+  "analysisScriptsSha256": {
+    "analyze-acceptance-recordings.py": "e383e58b654a6931d61ae1ede67463c95b9241dc07f742e02da9d27e6699741a",
+    "audit-acceptance-recordings.py": "b96c1a5435719b159fa595a6960d1f2f4c5911c0ea23ab66b8b8a9b5287c84e0"
+  },
+  "captureRevision": "5341f49df350df3e6dcd2150c7ec8b4c9a6b3fdf",
+  "decoderSourceSha256": "e8135a7ca9966f744813054c656b7845d03024d841edfc9f996dd2348262e841",
+  "jvmOptions": [
+    "-Xms16m",
+    "-Xmx128m",
+    "-XX:ActiveProcessorCount=1",
+    "-XX:-UsePerfData"
+  ],
+  "limitations": [
+    "All cgroup resolution observations are UNSUPPORTED. Cgroup memory, refaults, faults, reclaim, PSI, limits, and memory events are unavailable; no host or parent values were substituted.",
+    "The pressure/all overhead measurements exercise process I/O acquisition and unsuccessful cgroup resolution, not successful cgroup metric acquisition. Performance conclusions apply to this capability set.",
+    "Process read_bytes deltas describe shared process storage I/O over their sampled intervals. Their median is zero, but positive deltas occur; these observations neither attribute I/O to a build nor prove absent cache churn or memory pressure.",
+    "Resource observations have independent acquisition windows. Joins preserve those windows and can refer to observations later than a delayed plane-end count snapshot; no equality of count and pressure windows is assumed.",
+    "Every custom ID is interpreted inside its recording/runtime. Numeric identities are never merged across JVM captures.",
+    "The ten custom-sampled benchmark builds end at a private candidate, CANCELLED/BENCHMARK_PRIVATE_CANDIDATE. Actual store publication is covered by the separate store-publication fixture.",
+    "Slow spans are inclusive and can overlap. No sum of their durations is presented as CPU or exclusive worker time.",
+    "The four named environment/property/process/launch snapshot event types were checked by event counts only; no JFR payload dump was produced."
+  ],
+  "recordingCount": 20,
+  "runs": [
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 64,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 47,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 47,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 64,
+        "slowWorkSpans": 5,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 32,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 32,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 32,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 32,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 32,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 32,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 32,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 32,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 32,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 32,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 32,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 32,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 32,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 32,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 32,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 32,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 32,
+          "PROCESS/processIoStatus/OK": 32
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 64,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 47,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 64,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 47,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "failures": [],
+      "integrityChecks": 4930,
+      "jfrDataLossEvents": 0,
+      "mode": "all",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 32,
+            "maximum": 527644,
+            "median": 234979.0,
+            "minimum": 191418
+          },
+          "PROCESS": {
+            "count": 32,
+            "maximum": 588636,
+            "median": 353532.5,
+            "minimum": 252070
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 31,
+            "maximum": 1001729015,
+            "median": 1001044856,
+            "minimum": 1000867316
+          },
+          "PROCESS": {
+            "count": 31,
+            "maximum": 1001797979,
+            "median": 1001055863,
+            "minimum": 1000868281
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 32,
+            "UNAVAILABLE": 32
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 32,
+            "VALID": 31
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 31,
+          "maximum": 438272,
+          "median": 0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 479232,
+        "referenceStates": {
+          "cgroup/ABSENT": 4,
+          "cgroup/FOUND": 43,
+          "process/ABSENT": 4,
+          "process/FOUND": 43
+        },
+        "reusedPressureReferences": 22,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 32,
+          "PROCESS": 32
+        },
+        "uniquePressureRowsReferenced": 64
+      },
+      "recordingBytes": 296207,
+      "recordingFile": "round-01-all.jfr",
+      "recordingSha256": "563b68e726c94d332ced844d0bc59f77613c257fb9eba64bd7fa329930ea53d0",
+      "runId": "round-01-all",
+      "runJsonSha256": "789cb3f5f7a18f3ab75cc76275a5309afd233850f0ef70603f762fda820ba4e5"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 13,
+      "jfrDataLossEvents": 0,
+      "mode": "control",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 262903,
+      "recordingFile": "round-01-control.jfr",
+      "recordingSha256": "9a9c6e5d0661136766ba5b95b1b62ec629e43618f9226c00abf8464159ee530f",
+      "runId": "round-01-control",
+      "runJsonSha256": "b379990620a9584ab7576d73c27317aba8276a86f9e5ae77807dd31c01e1a784"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 68,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 34,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 34,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 34,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 34,
+          "PROCESS/processIoStatus/OK": 34
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 3924,
+      "jfrDataLossEvents": 0,
+      "mode": "pressure",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 34,
+            "maximum": 915588,
+            "median": 386211.0,
+            "minimum": 200953
+          },
+          "PROCESS": {
+            "count": 34,
+            "maximum": 1449832,
+            "median": 420723.0,
+            "minimum": 313772
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 1006359102,
+            "median": 1001315752,
+            "minimum": 1001004014
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 1005452937,
+            "median": 1001262772,
+            "minimum": 1000850598
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 34,
+            "VALID": 33
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 33,
+          "maximum": 8192,
+          "median": 0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 8192,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 34,
+          "PROCESS": 34
+        },
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 291208,
+      "recordingFile": "round-01-pressure.jfr",
+      "recordingSha256": "2b6cdc0b2a7265096837b7b793a873ace60527899d7a06c5305995fb659253d2",
+      "runId": "round-01-pressure",
+      "runJsonSha256": "57ee422daafa1ad6c3f53dff5912a52c5990441d2743d475bb33003d747865d4"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 48,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 645,
+      "jfrDataLossEvents": 0,
+      "mode": "sample",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {
+          "cgroup/ABSENT": 48,
+          "process/ABSENT": 48
+        },
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 278474,
+      "recordingFile": "round-01-sample.jfr",
+      "recordingSha256": "7b6db0a89db1631e543f1232c535726504ed7faa40b810f571d5486ada062d27",
+      "runId": "round-01-sample",
+      "runJsonSha256": "77a7a4346a3e6f5c073d4af178e2d4ba23fc1651dfdaef356ba68aad8acf2542"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 49,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 68,
+        "slowWorkSpans": 5,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 34,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 34,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 34,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 34,
+          "PROCESS/processIoStatus/OK": 34
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "failures": [],
+      "integrityChecks": 5214,
+      "jfrDataLossEvents": 0,
+      "mode": "all",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 34,
+            "maximum": 668888,
+            "median": 397112.5,
+            "minimum": 210838
+          },
+          "PROCESS": {
+            "count": 34,
+            "maximum": 1005854,
+            "median": 429336.5,
+            "minimum": 284438
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 1001952995,
+            "median": 1001305346,
+            "minimum": 1001051719
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 1002323043,
+            "median": 1001385845,
+            "minimum": 1000986355
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 34,
+            "VALID": 33
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 33,
+          "maximum": 151552,
+          "median": 0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 278528,
+        "referenceStates": {
+          "cgroup/ABSENT": 4,
+          "cgroup/FOUND": 45,
+          "process/ABSENT": 4,
+          "process/FOUND": 45
+        },
+        "reusedPressureReferences": 22,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 34,
+          "PROCESS": 34
+        },
+        "uniquePressureRowsReferenced": 68
+      },
+      "recordingBytes": 302289,
+      "recordingFile": "round-02-all.jfr",
+      "recordingSha256": "0997df36191c29f3f9c52827514fbb80413c5c63d9b4ac28b27c61f383a153fb",
+      "runId": "round-02-all",
+      "runJsonSha256": "db30da9b5018b0e3be201161cb59b684f8e01adec8ecdfc9cc5da2321ccbab75"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 13,
+      "jfrDataLossEvents": 0,
+      "mode": "control",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 260994,
+      "recordingFile": "round-02-control.jfr",
+      "recordingSha256": "54f02336e18593e08bfe4094f6296f53631e7238616cdc92aafb9b4b353d6f7e",
+      "runId": "round-02-control",
+      "runJsonSha256": "3aa8a2489084da442c2f3936907a98a5b5c9238557fdf010cd46089687977f9a"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 68,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 34,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 34,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 34,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 34,
+          "PROCESS/processIoStatus/OK": 34
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 3924,
+      "jfrDataLossEvents": 0,
+      "mode": "pressure",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 34,
+            "maximum": 955889,
+            "median": 268123.5,
+            "minimum": 189806
+          },
+          "PROCESS": {
+            "count": 34,
+            "maximum": 3032756,
+            "median": 354714.5,
+            "minimum": 255635
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 1006963275,
+            "median": 1001186127,
+            "minimum": 1000801831
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 1005448157,
+            "median": 1001216388,
+            "minimum": 1000819587
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 34,
+            "VALID": 33
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 33,
+          "maximum": 12288,
+          "median": 0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 57344,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 34,
+          "PROCESS": 34
+        },
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 287764,
+      "recordingFile": "round-02-pressure.jfr",
+      "recordingSha256": "9b97cbcb4e4622a2c7f6beb3b704432d7be241468fd8705729cf2397fee3b83b",
+      "runId": "round-02-pressure",
+      "runJsonSha256": "44e43e1b325911d87bfa4866cfd8a8ee25b8c85429d915f7ebbbb4081f1b4844"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 49,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 658,
+      "jfrDataLossEvents": 0,
+      "mode": "sample",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {
+          "cgroup/ABSENT": 49,
+          "process/ABSENT": 49
+        },
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 277669,
+      "recordingFile": "round-02-sample.jfr",
+      "recordingSha256": "097db5f86fbd395fcc66c03d362af0ac0ea6f7600b4c115154889181df16f96d",
+      "runId": "round-02-sample",
+      "runJsonSha256": "e730a1cdacf0dccbf73b32b915b6f57dda3998fbba04a46e74f90943d378f1d0"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 49,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 68,
+        "slowWorkSpans": 5,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 34,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 34,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 34,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 34,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 34,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 34,
+          "PROCESS/processIoStatus/OK": 34
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 68,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "failures": [],
+      "integrityChecks": 5214,
+      "jfrDataLossEvents": 0,
+      "mode": "all",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 34,
+            "maximum": 2929743,
+            "median": 274483.0,
+            "minimum": 177377
+          },
+          "PROCESS": {
+            "count": 34,
+            "maximum": 24724232,
+            "median": 412196.0,
+            "minimum": 237998
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 1039680618,
+            "median": 1001442819,
+            "minimum": 1000830654
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 1044425410,
+            "median": 1001456250,
+            "minimum": 1000819528
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 34,
+            "UNAVAILABLE": 34
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 34,
+            "VALID": 33
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 33,
+          "maximum": 16384,
+          "median": 0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 45056,
+        "referenceStates": {
+          "cgroup/ABSENT": 4,
+          "cgroup/FOUND": 45,
+          "process/ABSENT": 4,
+          "process/FOUND": 45
+        },
+        "reusedPressureReferences": 22,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 34,
+          "PROCESS": 34
+        },
+        "uniquePressureRowsReferenced": 68
+      },
+      "recordingBytes": 311179,
+      "recordingFile": "round-03-all.jfr",
+      "recordingSha256": "6f590661f604d2c7b0279ee278b4274a41c0031805d197c7754bbe470d098ad6",
+      "runId": "round-03-all",
+      "runJsonSha256": "62b84918b684c6f6896ead8c1a6b7333c90ad2ffd2ef151cd3a06132e0e3e76d"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 13,
+      "jfrDataLossEvents": 0,
+      "mode": "control",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 267296,
+      "recordingFile": "round-03-control.jfr",
+      "recordingSha256": "01040f127bde8cc307817be62a244758b510e76c4a532116086ec851fe0a6759",
+      "runId": "round-03-control",
+      "runJsonSha256": "1028770f6d7d5548f69e5ab2115256dcd8ef1c9af16c3da20a6e5fb410041cf1"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 66,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 33,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 33,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 33,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 33,
+          "PROCESS/processIoStatus/OK": 33
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 3809,
+      "jfrDataLossEvents": 0,
+      "mode": "pressure",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 3467935,
+            "median": 220002,
+            "minimum": 171137
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 21846434,
+            "median": 350177,
+            "minimum": 237297
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 32,
+            "maximum": 1037311534,
+            "median": 1001145272.5,
+            "minimum": 1000745479
+          },
+          "PROCESS": {
+            "count": 32,
+            "maximum": 1028096746,
+            "median": 1001103661.5,
+            "minimum": 1000727242
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 33,
+            "VALID": 32
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 32,
+          "maximum": 20480,
+          "median": 0.0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 73728,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 33,
+          "PROCESS": 33
+        },
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 297470,
+      "recordingFile": "round-03-pressure.jfr",
+      "recordingSha256": "bf15a772c2d3dcfa77fc7276ceb1a11eb2305ff9cbe61652c6fe99fbd04480c7",
+      "runId": "round-03-pressure",
+      "runJsonSha256": "2302a50c1aad3720d9f69a9152e5ea1805206372b8e17434150f669712155826"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 49,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 658,
+      "jfrDataLossEvents": 0,
+      "mode": "sample",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {
+          "cgroup/ABSENT": 49,
+          "process/ABSENT": 49
+        },
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 273291,
+      "recordingFile": "round-03-sample.jfr",
+      "recordingSha256": "daee2e011cd6e290bd46ee244c1d83ff6c34d55abe0dd9900b96c8fee9f34a1a",
+      "runId": "round-03-sample",
+      "runJsonSha256": "b97665831ed645befdb4c8d36a26f7a76cc13b98f23f547345a690b50cad57c4"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 48,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 66,
+        "slowWorkSpans": 5,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 33,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 33,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 33,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 33,
+          "PROCESS/processIoStatus/OK": 33
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "failures": [],
+      "integrityChecks": 5072,
+      "jfrDataLossEvents": 0,
+      "mode": "all",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 3211977,
+            "median": 408585,
+            "minimum": 312470
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 9494456,
+            "median": 426142,
+            "minimum": 282405
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 32,
+            "maximum": 1019255616,
+            "median": 1001495689.5,
+            "minimum": 1001154845
+          },
+          "PROCESS": {
+            "count": 32,
+            "maximum": 1016503679,
+            "median": 1001502713.5,
+            "minimum": 1001148616
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 33,
+            "VALID": 32
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 32,
+          "maximum": 4096,
+          "median": 0.0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 12288,
+        "referenceStates": {
+          "cgroup/ABSENT": 4,
+          "cgroup/FOUND": 44,
+          "process/ABSENT": 4,
+          "process/FOUND": 44
+        },
+        "reusedPressureReferences": 22,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 33,
+          "PROCESS": 33
+        },
+        "uniquePressureRowsReferenced": 66
+      },
+      "recordingBytes": 300722,
+      "recordingFile": "round-04-all.jfr",
+      "recordingSha256": "b07c3e012ff5801f61037453fbf5f36ddd6350e58d7457a08d9fc7a50c525265",
+      "runId": "round-04-all",
+      "runJsonSha256": "cfd50739ecccb1b9e6f60bde44e125ad2ad772e0322f3af6aeeb23beec76ce4d"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 13,
+      "jfrDataLossEvents": 0,
+      "mode": "control",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 260746,
+      "recordingFile": "round-04-control.jfr",
+      "recordingSha256": "21ba63666110efb99c3c43b43e56ca7312eb5e427d17b4356175cf589aa0164b",
+      "runId": "round-04-control",
+      "runJsonSha256": "1a7b2e8c9e2a864a4d3e30c4aa88b1dcf3ceca95061b4a4b944107da3d62f59c"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 66,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 33,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 33,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 33,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 33,
+          "PROCESS/processIoStatus/OK": 33
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 3809,
+      "jfrDataLossEvents": 0,
+      "mode": "pressure",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 532983,
+            "median": 391019,
+            "minimum": 202295
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 928469,
+            "median": 439712,
+            "minimum": 300713
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 32,
+            "maximum": 1005531123,
+            "median": 1001381842.0,
+            "minimum": 1001013708
+          },
+          "PROCESS": {
+            "count": 32,
+            "maximum": 1005191201,
+            "median": 1001384940.5,
+            "minimum": 1001024794
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 33,
+            "VALID": 32
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 32,
+          "maximum": 16384,
+          "median": 0.0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 69632,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 33,
+          "PROCESS": 33
+        },
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 293526,
+      "recordingFile": "round-04-pressure.jfr",
+      "recordingSha256": "01f7a2479492769faa379d5b1209cf97d04c165a2ed4889c4b814fa37afa0fe1",
+      "runId": "round-04-pressure",
+      "runJsonSha256": "e5ea947648b92a716b4d17326f734c7a55aa792ba49e057d341f0c95cc13740b"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 48,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 645,
+      "jfrDataLossEvents": 0,
+      "mode": "sample",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {
+          "cgroup/ABSENT": 48,
+          "process/ABSENT": 48
+        },
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 272102,
+      "recordingFile": "round-04-sample.jfr",
+      "recordingSha256": "f972d23b1129b7db9083415d9748f04ec4be4f1feb285ec180fea81d77c4f977",
+      "runId": "round-04-sample",
+      "runJsonSha256": "524ae1be861c49470c68280f74d976ab944f7d850ab7eb504f1f4092973b1052"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 48,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 66,
+        "slowWorkSpans": 5,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 33,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 33,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 33,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 33,
+          "PROCESS/processIoStatus/OK": 33
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 48,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 5
+      },
+      "failures": [],
+      "integrityChecks": 5072,
+      "jfrDataLossEvents": 0,
+      "mode": "all",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 2381867,
+            "median": 223807,
+            "minimum": 174503
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 14350640,
+            "median": 346092,
+            "minimum": 231899
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 32,
+            "maximum": 1022092467,
+            "median": 1001221957.5,
+            "minimum": 1000816536
+          },
+          "PROCESS": {
+            "count": 32,
+            "maximum": 1019852871,
+            "median": 1001273021.5,
+            "minimum": 1000793620
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 33,
+            "VALID": 32
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 32,
+          "maximum": 32768,
+          "median": 0.0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 61440,
+        "referenceStates": {
+          "cgroup/ABSENT": 4,
+          "cgroup/FOUND": 44,
+          "process/ABSENT": 4,
+          "process/FOUND": 44
+        },
+        "reusedPressureReferences": 22,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 33,
+          "PROCESS": 33
+        },
+        "uniquePressureRowsReferenced": 66
+      },
+      "recordingBytes": 305954,
+      "recordingFile": "round-05-all.jfr",
+      "recordingSha256": "bf1147973e6a09c73cb5c4c056d833722e40efa58bb57bfa42be7386b3450cf4",
+      "runId": "round-05-all",
+      "runJsonSha256": "ff783a8fffe76069c6a710b91d4ce17a7eeaf83a4bd71a3cc90e65612015ffe4"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 13,
+      "jfrDataLossEvents": 0,
+      "mode": "control",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 259864,
+      "recordingFile": "round-05-control.jfr",
+      "recordingSha256": "fd789db7b9db610be938e4dfbdc653d8593e4969690987303101ea2c795e8ece",
+      "runId": "round-05-control",
+      "runJsonSha256": "158d934d3df767e482b64d2902026bf5ad6fa7cbdd5bdf78ce5494aafb23c646"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {},
+        "terminalCount": 0,
+        "terminalOutcomes": []
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 0,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 66,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {
+          "CGROUP_V2/cgroupResolutionStatus/UNSUPPORTED": 33,
+          "CGROUP_V2/ioPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryHighStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/memoryStatStatus/NOT_APPLICABLE": 33,
+          "CGROUP_V2/processIoStatus/NOT_APPLICABLE": 33,
+          "PROCESS/cgroupResolutionStatus/NOT_APPLICABLE": 33,
+          "PROCESS/ioPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryCurrentStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryEventsStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryHighStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryMaxStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryPsiStatus/NOT_APPLICABLE": 33,
+          "PROCESS/memoryStatStatus/NOT_APPLICABLE": 33,
+          "PROCESS/processIoStatus/OK": 33
+        },
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 66,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 3809,
+      "jfrDataLossEvents": 0,
+      "mode": "pressure",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {
+          "CGROUP_V2": {
+            "count": 33,
+            "maximum": 2682199,
+            "median": 336216,
+            "minimum": 195715
+          },
+          "PROCESS": {
+            "count": 33,
+            "maximum": 15147390,
+            "median": 365010,
+            "minimum": 272401
+          }
+        },
+        "intervalNanos": {
+          "CGROUP_V2": {
+            "count": 32,
+            "maximum": 1030766154,
+            "median": 1001180358.5,
+            "minimum": 1000912645
+          },
+          "PROCESS": {
+            "count": 32,
+            "maximum": 1029270435,
+            "median": 1001236418.0,
+            "minimum": 1000869383
+          }
+        },
+        "metricStates": {
+          "cgroupAnonBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupFileRefaultPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupIoSomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryHighBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupLocalMemoryMaxBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMajorFaultsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryCurrentBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryFullMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryHighEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryMaxEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemoryOomKillEventsDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupMemorySomeMicrosDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimScannedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupReclaimedPagesDelta": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "cgroupShmemBytes": {
+            "NOT_APPLICABLE": 33,
+            "UNAVAILABLE": 33
+          },
+          "processReadBytesDelta": {
+            "BASELINE": 1,
+            "NOT_APPLICABLE": 33,
+            "VALID": 32
+          }
+        },
+        "processReadBytesDeltas": {
+          "count": 32,
+          "maximum": 4096,
+          "median": 0.0,
+          "minimum": 0
+        },
+        "recordedProcessReadBytesDeltaSum": 8192,
+        "referenceStates": {},
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 2,
+        "scopeObservationCounts": {
+          "CGROUP_V2": 33,
+          "PROCESS": 33
+        },
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 289544,
+      "recordingFile": "round-05-pressure.jfr",
+      "recordingSha256": "ccaee042b9fa78a18cc8df2766ef43101a8ac7f71ba7d317281ac128e47fc553",
+      "runId": "round-05-pressure",
+      "runJsonSha256": "6a462018c09e82ceac33fa298fa301ca5d124bbcac0d52d12989e9a1103a6c0f"
+    },
+    {
+      "actualCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "buildEvidence": {
+        "planeEndSourceVisits": {
+          "0": 65624960,
+          "1": 65624960,
+          "2": 9375040,
+          "3": 9375040
+        },
+        "terminalCount": 1,
+        "terminalOutcomes": [
+          "CANCELLED/BENCHMARK_PRIVATE_CANDIDATE"
+        ]
+      },
+      "coverage": {
+        "ambiguousPressureKeys": 0,
+        "ambiguousPressureReferences": 0,
+        "buildAndPlaneSamples": 49,
+        "countWindowsAcrossGaps": 0,
+        "counterResets": 0,
+        "formatVersion": 1,
+        "interpretation": [
+          "CSV rows preserve recording file order. Count windows use producer sequence within build/plane/epoch; sort by observation time for a chronological display.",
+          "Build and plane counts are alternative views, never additive.",
+          "Pressure rows are shared observations. Timeline references do not attribute their consumption to a build.",
+          "Pressure windows use acquisition starts; acquisition duration is separate sampling uncertainty.",
+          "Count rates use compatible cumulative endpoints and actual buildElapsedNanos. Gaps are labelled, not interpolated.",
+          "Stale or unknown-age count observations have no rate; baseline/reset/unlimited/unavailable metrics stay blank.",
+          "Slow spans are inclusive and may overlap. Worker residence, PSI and CPU are distinct measurements.",
+          "Local cgroup limits do not reveal effective ancestor headroom. Flat refaults do not exclude cache churn."
+        ],
+        "missingPressureReferences": 0,
+        "outOfOrderCountObservations": 0,
+        "sharedPressureObservations": 0,
+        "slowWorkSpans": 0,
+        "sourceStatuses": {},
+        "staleCountWindows": 0,
+        "unavailableCountObservations": 0,
+        "unknownCountFreshnessWindows": 0
+      },
+      "decodedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "excludedSnapshotEventCounts": {
+        "jdk.InitialEnvironmentVariable": 0,
+        "jdk.InitialSystemProperty": 0,
+        "jdk.JVMInformation": 0,
+        "jdk.SystemProcess": 0
+      },
+      "expectedCustomEventCounts": {
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildPressureSample": 0,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSample": 49,
+        "org.eclipse.rdf4j.lmdb.AdjacencyBuildSlowWork": 0
+      },
+      "failures": [],
+      "integrityChecks": 658,
+      "jfrDataLossEvents": 0,
+      "mode": "sample",
+      "passed": true,
+      "pressureAnalysis": {
+        "acquisitionDurationNanos": {},
+        "intervalNanos": {},
+        "metricStates": {},
+        "processReadBytesDeltas": null,
+        "recordedProcessReadBytesDeltaSum": 0,
+        "referenceStates": {
+          "cgroup/ABSENT": 49,
+          "process/ABSENT": 49
+        },
+        "reusedPressureReferences": 0,
+        "runtimeLocalScopeCount": 0,
+        "scopeObservationCounts": {},
+        "uniquePressureRowsReferenced": 0
+      },
+      "recordingBytes": 276686,
+      "recordingFile": "round-05-sample.jfr",
+      "recordingSha256": "d6d45a5148481079190e75f00d7d3543a7dd66352853b5e21c844776320f2d50",
+      "runId": "round-05-sample",
+      "runJsonSha256": "07b611d6250e7b114d0c7b516c809bec481009fa7bf55c76e9e491a1ab9bcec7"
+    }
+  ],
+  "schemaVersion": 1,
+  "sequentialJvmLimit": 1
+}

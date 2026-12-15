@@ -18,10 +18,14 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
 import ch.qos.logback.classic.Level;
@@ -326,11 +330,134 @@ class LmdbAdjacencyMemoryAccountTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void attachedBuildMilestonesFollowTheMemoryAccountLogger(boolean memoryInfo) {
+		long interval = 128L << 20;
+		Logger accountLogger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
+		Logger buildLogger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyBuildTelemetry.class);
+		Level previousAccountLevel = accountLogger.getLevel();
+		Level previousBuildLevel = buildLogger.getLevel();
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		accountLogger.setLevel(memoryInfo ? Level.INFO : Level.WARN);
+		buildLogger.setLevel(memoryInfo ? Level.WARN : Level.INFO);
+		accountLogger.addAppender(appender);
+		buildLogger.addAppender(appender);
+		try {
+			LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(interval * 2, "milestone-category");
+			LmdbAdjacencyBuildTelemetry build = LmdbAdjacencyBuildTelemetry.start(account.repositoryId(), 1);
+			try {
+				assertThat(build).isNotSameAs(LmdbAdjacencyBuildTelemetry.NONE);
+				account.observeBuild(build);
+				account.beginProgressLogging();
+				try (Charge charge = account.tryCharge(MemoryKind.BASE, interval)) {
+					assertThat(charge).isNotNull();
+					build.terminal("PUBLISHED", null);
+					awaitLogs();
+					var milestones = appender.list.stream()
+							.filter(event -> event.getFormattedMessage().contains("memory milestone"))
+							.toList();
+					if (memoryInfo) {
+						assertThat(milestones).singleElement().satisfies(event -> {
+							assertThat(event.getLoggerName()).isEqualTo(accountLogger.getName());
+							assertThat(event.getFormattedMessage()).contains("buildId=" + build.id());
+						});
+					} else {
+						assertThat(milestones).isEmpty();
+					}
+				}
+			} finally {
+				build.terminal("CANCELLED", "TEST_CLEANUP");
+				account.endBuildObservation(build);
+			}
+		} finally {
+			accountLogger.detachAppender(appender);
+			buildLogger.detachAppender(appender);
+			accountLogger.setLevel(previousAccountLevel);
+			buildLogger.setLevel(previousBuildLevel);
+			appender.stop();
+		}
+	}
+
+	private static void awaitLogs() {
+		try {
+			assertThat(LmdbAdjacencyBuildTelemetryCoordinator.shared().awaitLogDelivery(10, TimeUnit.SECONDS)).isTrue();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(e);
+		}
+	}
+
 	private static List<String> progressMessages(ListAppender<ILoggingEvent> appender) {
+		awaitLogs();
 		return appender.list.stream()
 				.map(ILoggingEvent::getFormattedMessage)
 				.filter(message -> message.contains("memory milestone"))
 				.toList();
+	}
+
+	@Test
+	void milestoneOutputDoesNotHoldEitherNestedAccountMonitor() {
+		long interval = 128L << 20;
+		LmdbAdjacencyMemoryAccount parent = new LmdbAdjacencyMemoryAccount(interval * 4);
+		LmdbAdjacencyMemoryAccount child = parent.childBudget(interval * 2);
+		AtomicBoolean observedLockedOutput = new AtomicBoolean();
+		Logger logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
+		ListAppender<ILoggingEvent> appender = new ListAppender<>() {
+			@Override
+			protected void append(ILoggingEvent event) {
+				observedLockedOutput.set(observedLockedOutput.get() || Thread.holdsLock(parent)
+						|| Thread.holdsLock(child));
+				super.append(event);
+			}
+		};
+		appender.start();
+		Level previous = logger.getLevel();
+		logger.setLevel(Level.INFO);
+		logger.addAppender(appender);
+		try {
+			assertThat(child.tryReserve(MemoryKind.BUILD_OUTPUT, interval)).isTrue();
+			assertThat(progressMessages(appender)).hasSize(2);
+			assertThat(observedLockedOutput).isFalse();
+			assertThat(parent.totalChargedBytes()).isEqualTo(interval);
+			assertThat(child.totalChargedBytes()).isEqualTo(interval);
+		} finally {
+			logger.detachAppender(appender);
+			logger.setLevel(previous);
+			appender.stop();
+			child.release(MemoryKind.BUILD_OUTPUT, interval);
+		}
+		assertThat(parent.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void brokenMilestoneSinkDoesNotUndoACompletedReservation() {
+		long interval = 128L << 20;
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(interval * 2);
+		Logger logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
+		ListAppender<ILoggingEvent> appender = new ListAppender<>() {
+			@Override
+			protected void append(ILoggingEvent event) {
+				throw new AssertionError("injected diagnostic failure");
+			}
+		};
+		appender.start();
+		Level previous = logger.getLevel();
+		logger.setLevel(Level.INFO);
+		logger.addAppender(appender);
+		try {
+			assertThat(account.tryReserve(MemoryKind.BASE, interval)).isTrue();
+			assertThat(account.totalChargedBytes()).isEqualTo(interval);
+			assertThat(account.chargedBytes(MemoryKind.BASE)).isEqualTo(interval);
+			awaitLogs();
+		} finally {
+			logger.detachAppender(appender);
+			logger.setLevel(previous);
+			appender.stop();
+			account.release(MemoryKind.BASE, interval);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

@@ -46,6 +46,7 @@ import java.util.function.LongSupplier;
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.LmdbException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.Transaction;
 import org.eclipse.rdf4j.sail.lmdb.util.MpmcRingBuffer;
 import org.lwjgl.PointerBuffer;
@@ -1091,10 +1092,23 @@ final class TxnManager {
 		}
 	}
 
-	private static IOException readerAdmissionTimeout() {
-		return new IOException("Timed out after "
+	private static ReaderCapacityException readerAdmissionTimeout() {
+		return new ReaderCapacityException("Timed out after "
 				+ TimeUnit.NANOSECONDS.toMillis(READER_ADMISSION_TIMEOUT_NANOS)
 				+ " ms waiting for a free read transaction (limit " + POOL_SIZE + ")");
+	}
+
+	static boolean isReaderCapacityFailure(Throwable failure) {
+		return failure instanceof ReaderCapacityException
+				|| failure instanceof LmdbException nativeFailure && nativeFailure.errorCode == MDB_READERS_FULL;
+	}
+
+	static final class ReaderCapacityException extends IOException {
+		private static final long serialVersionUID = 1L;
+
+		ReaderCapacityException(String message) {
+			super(message);
+		}
 	}
 
 	/** Returns a reader permit and wakes both admission waiters and readers-full waiters. */
