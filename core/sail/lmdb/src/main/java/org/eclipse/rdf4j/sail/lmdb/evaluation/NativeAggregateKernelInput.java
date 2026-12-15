@@ -367,9 +367,11 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 
 	private NativeAggregatePhysicalPlan.Work weightedPlanCount(RowState row, LmdbNativeKernelIr.PlanRows producer) {
 		MultiJoinPlan join = (MultiJoinPlan) lowered.bindings.planRequests[producer.plan].plan;
-		if (!LmdbNativePackedFtree.enabled() || !LmdbNativePackedFtree.borrowedFactorsEnabled()
-				|| row.encounterOrderRequired || (join.producedMask() & row.boundMask()) != 0L) {
+		if (row.encounterOrderRequired || (join.producedMask() & row.boundMask()) != 0L) {
 			return null;
+		}
+		if (!LmdbNativePackedFtree.enabled() || !LmdbNativePackedFtree.borrowedFactorsEnabled()) {
+			return groupedHashPlanCount(row, join);
 		}
 		var packedPlan = LmdbNativePackedFtree.Planner.plan(join, row, new int[0]);
 		if (packedPlan == null) {
@@ -402,16 +404,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				if (batch != null) {
 					fallback = fallback.plus(batch.costQuote().total());
 					if (batch.costQuote().total().high(HASH_BUILD_ROW) > 0D) {
-						// The grouped hash bridge can grow and rehash its build before declining to the chain.
-						// A sampled build estimate does not bound the number of keys it might insert.
-						double relationHigh = 0D;
-						for (SlotPlan child : join.children) {
-							relationHigh = LmdbNativeCostVector.upperAdd(relationHigh,
-									LmdbNativeCostVectors.rowBounds(child, row, row.boundMask()).high());
-						}
-						fallback = fallback.plus(LmdbNativeCostVector.bounds(HASH_BUILD_ROW, 0D, 0D,
-								LmdbNativeCostVector.upperMultiply(3D, relationHigh)))
-								.plus(LmdbNativeCostVector.bounds(HASH_PROBE, 0D, 0D, relationHigh));
+						fallback = fallback.plus(groupedHashGrowthCeiling(join, row));
 					}
 				}
 			}
@@ -431,6 +424,38 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		var description = new NativeAggregateCostQuotes.Input(updates, 0D, 0D, 0D, 0D, 0D, maximum,
 				inherited.build());
 		return work(row, description, 1, 0D, updates, maximum);
+	}
+
+	private NativeAggregatePhysicalPlan.Work groupedHashPlanCount(RowState row, MultiJoinPlan join) {
+		// The admitted count request has only fixed-predicate patterns and no filters, excluding wildcard
+		// transport. When packed projection is unavailable, MultiJoin.openFactors still offers merge first.
+		if (!LmdbNativeFactorRows.enabled() || LmdbNativeMergeJoin.hasBatchCandidate(join, row)) {
+			return null;
+		}
+		LmdbNativeCostQuote hash = LmdbNativeHashJoin.factorQuote(join, row, NativeBatch.configuredRows(), 0L);
+		if (hash == null || !Double.isFinite(hash.outputRows()) || hash.outputRows() < 0D) {
+			return null;
+		}
+		// The native factor cursor completes its private build, then transfers one weighted row per probe.
+		// A runtime build refusal can instead transfer every logical row through the ordinary scalar chain.
+		double maximum = Math.max(hash.outputRows(),
+				LmdbNativeCostVectors.rowBounds(join, row, row.boundMask()).high());
+		var description = new NativeAggregateCostQuotes.Input(hash.outputRows(), 0D, 0D, 0D, 0D, 0D, maximum,
+				hash.total().plus(groupedHashGrowthCeiling(join, row)));
+		return work(row, description, 1, 0D, hash.outputRows(), maximum);
+	}
+
+	private static LmdbNativeCostVector groupedHashGrowthCeiling(MultiJoinPlan join, RowState row) {
+		// The grouped hash bridge can grow and rehash its build before declining to the chain.
+		// A sampled build estimate does not bound the number of keys it might insert.
+		double relationHigh = 0D;
+		for (SlotPlan child : join.children) {
+			relationHigh = LmdbNativeCostVector.upperAdd(relationHigh,
+					LmdbNativeCostVectors.rowBounds(child, row, row.boundMask()).high());
+		}
+		return LmdbNativeCostVector.bounds(HASH_BUILD_ROW, 0D, 0D,
+				LmdbNativeCostVector.upperMultiply(3D, relationHigh))
+				.plus(LmdbNativeCostVector.bounds(HASH_PROBE, 0D, 0D, relationHigh));
 	}
 
 	private NativeAggregatePhysicalPlan.Work fixed(RowState row, EnumerateAdjKeys keys,

@@ -156,6 +156,29 @@ final class LmdbNativeHashJoin {
 		}
 	}
 
+	/** Pure quote of the grouped hash alternative; the caller retains earlier packed, wildcard and merge priority. */
+	static LmdbNativeCostQuote factorQuote(MultiJoinPlan plan, RowState row, int capacity, long scalarDemand) {
+		if (row == null || !LmdbNativeFactorRows.enabled() || row.encounterOrderRequired) {
+			return null;
+		}
+		for (MaskedFilter filter : plan.filters) {
+			if (filter.mask < 0L) {
+				return null;
+			}
+			scalarDemand |= filter.mask;
+		}
+		Candidate candidate = tryPlan(plan, row, true, scalarDemand, false);
+		if (candidate == null) {
+			return null;
+		}
+		long payload = candidate.build.producedMask() & ~HashJoinBatchCursor.maskOf(candidate.keySlots);
+		if ((payload & ~SlotPlan.assuredMask(candidate.build)) != 0L || (payload & row.boundMask()) != 0L) {
+			return null;
+		}
+		return costQuote(plan, plan.filters, candidate, row, row.boundMask(), row.boundMask(), capacity,
+				(scalarDemand & payload) == 0L);
+	}
+
 	/**
 	 * Bushy runtime build entry (three-tier parity ExecPlan, Milestone 6): serves a two-sided {@link JoinPlan} whose
 	 * pattern side batch-probes a table drained once from the sub-plan side. Null when the shape, the sweep
@@ -421,17 +444,22 @@ final class LmdbNativeHashJoin {
 	}
 
 	private static Candidate tryPlan(MultiJoinPlan plan, RowState row, boolean factors, long scalarDemand) {
+		return tryPlan(plan, row, factors, scalarDemand, true);
+	}
+
+	private static Candidate tryPlan(MultiJoinPlan plan, RowState row, boolean factors, long scalarDemand,
+			boolean recordDeclines) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
-			return reject(row, "disabled");
+			return reject(row, recordDeclines, "disabled");
 		}
 		if (plan.children.length != 2) {
-			return reject(row, "not-two-patterns");
+			return reject(row, recordDeclines, "not-two-patterns");
 		}
 		if (!(plan.children[0] instanceof PatternPlan) || !(plan.children[1] instanceof PatternPlan)) {
-			return reject(row, "non-pattern-child");
+			return reject(row, recordDeclines, "non-pattern-child");
 		}
 		if (row.source == null) {
-			return reject(row, "source-unavailable");
+			return reject(row, recordDeclines, "source-unavailable");
 		}
 		PatternPlan left = (PatternPlan) plan.children[0];
 		PatternPlan right = (PatternPlan) plan.children[1];
@@ -439,15 +467,15 @@ final class LmdbNativeHashJoin {
 			// correlated entry: this cursor is re-opened per outer row, so a build would sweep the store
 			// each time, and the static estimates below don't describe the bound-prefix scans anyway —
 			// the nested-loop chain is the strategy that exploits the entry binding
-			return reject(row, "correlated-entry");
+			return reject(row, recordDeclines, "correlated-entry");
 		}
 		long keyMask = left.producedMask() & right.producedMask() & ~row.boundMask();
 		int keyWidth = Long.bitCount(keyMask);
 		if (keyWidth == 0 || keyWidth > 4) {
-			return reject(row, "join-key-width");
+			return reject(row, recordDeclines, "join-key-width");
 		}
 		if (!safeContextKeys(left, right, keyMask)) {
-			return reject(row, "context-key");
+			return reject(row, recordDeclines, "context-key");
 		}
 		double leftRows = left.estimateForBoundMask(row.boundMask(), row.source);
 		double rightRows = right.estimateForBoundMask(row.boundMask(), row.source);
@@ -465,13 +493,13 @@ final class LmdbNativeHashJoin {
 		}
 		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
 		if (probeRows < minimumRows) {
-			return reject(row, "below-min-rows");
+			return reject(row, recordDeclines, "below-min-rows");
 		}
 		long payloadMask = build.producedMask() & ~keyMask;
 		boolean groupedOutput = factors && (scalarDemand & payloadMask) == 0L;
 		return cheaperCandidate(plan, plan.filters, probe, build, keyMask, Math.min(leftRows, rightRows), row,
 				row.boundMask(), row.boundMask(),
-				LmdbNativePlanExecutionProfile.profile(plan, row, row.boundMask(), Mode.SEQUENTIAL), true,
+				LmdbNativePlanExecutionProfile.profile(plan, row, row.boundMask(), Mode.SEQUENTIAL), recordDeclines,
 				groupedOutput);
 	}
 

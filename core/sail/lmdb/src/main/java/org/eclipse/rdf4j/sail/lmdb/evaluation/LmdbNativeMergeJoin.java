@@ -203,7 +203,16 @@ final class LmdbNativeMergeJoin {
 	}
 
 	private static Candidate tryPlan(MultiJoinPlan plan, RowState row) {
-		Admission admission = admit(plan, row, true);
+		return tryPlan(plan, row, true);
+	}
+
+	/** Nonopening priority check for a grouped producer that would otherwise try a later physical join. */
+	static boolean hasBatchCandidate(MultiJoinPlan plan, RowState row) {
+		return tryPlan(plan, row, false) != null;
+	}
+
+	private static Candidate tryPlan(MultiJoinPlan plan, RowState row, boolean recordDeclines) {
+		Admission admission = admit(plan, row, recordDeclines);
 		if (admission == null) {
 			return null;
 		}
@@ -229,7 +238,7 @@ final class LmdbNativeMergeJoin {
 			rightSide = candidateRight;
 		}
 		if (leftSide == null) {
-			return reject(row, "key-order-unavailable");
+			return recordDeclines ? reject(row, "key-order-unavailable") : null;
 		}
 		return candidate(admission, row, leftSide, rightSide);
 	}
