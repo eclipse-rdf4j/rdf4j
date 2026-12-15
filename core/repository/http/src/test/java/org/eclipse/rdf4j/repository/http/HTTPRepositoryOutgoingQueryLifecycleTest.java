@@ -25,8 +25,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -152,7 +152,7 @@ class HTTPRepositoryOutgoingQueryLifecycleTest {
 			} else {
 				when(fixture.delegate.next()).thenThrow(readFailure);
 			}
-			doThrow(closeFailure).when(fixture.delegate).close();
+			fixture.closeFailure = closeFailure;
 			QueryResult<?> result = fixture.evaluate();
 			fixture.assertRegistered();
 
@@ -212,6 +212,8 @@ class HTTPRepositoryOutgoingQueryLifecycleTest {
 		private QueryResult<?> result;
 		private String sentId;
 		private IOException sendFailure;
+		private QueryEvaluationException closeFailure;
+		private Runnable responseCleanup;
 
 		private Fixture(ResultKind kind) throws Exception {
 			this.kind = kind;
@@ -226,7 +228,10 @@ class HTTPRepositoryOutgoingQueryLifecycleTest {
 								.thenAnswer(invocation -> sendResult());
 				when(activeSession.sendTupleQueryWithResponseCleanup(any(), any(), any(), any(), anyBoolean(),
 						anyInt(), any(Runnable.class), any(Binding[].class)))
-								.thenAnswer(invocation -> sendResult());
+								.thenAnswer(invocation -> {
+									responseCleanup = invocation.getArgument(6);
+									return sendResult();
+								});
 			} else {
 				GraphQueryResult graphResult = mock(GraphQueryResult.class);
 				when(graphResult.getNamespaces()).thenReturn(Map.of("ex", "urn:"));
@@ -237,8 +242,20 @@ class HTTPRepositoryOutgoingQueryLifecycleTest {
 								.thenAnswer(invocation -> sendResult());
 				when(activeSession.sendGraphQueryWithResponseCleanup(any(), any(), any(), any(), anyBoolean(),
 						anyInt(), any(Runnable.class), any(Binding[].class)))
-								.thenAnswer(invocation -> sendResult());
+								.thenAnswer(invocation -> {
+									responseCleanup = invocation.getArgument(6);
+									return sendResult();
+								});
 			}
+			doAnswer(invocation -> {
+				if (responseCleanup != null) {
+					responseCleanup.run();
+				}
+				if (closeFailure != null) {
+					throw closeFailure;
+				}
+				return null;
+			}).when(delegate).close();
 			repository.init();
 		}
 

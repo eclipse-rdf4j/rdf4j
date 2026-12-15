@@ -25,24 +25,22 @@ import org.eclipse.rdf4j.query.GraphQueryResult;
 import org.eclipse.rdf4j.query.QueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 
-/** Owns a streaming request's cancellation registration independently of its caller's thread-local context. */
+/** Preserves the result interface and close semantics while the HTTP transport owns cancellation registration. */
 abstract class RegisteredQueryResult<E, R extends QueryResult<E>> extends AbstractCloseableIteration<E>
 		implements QueryResult<E>, CooperativeCancellation {
 
 	private final R delegate;
-	private final Runnable unregister;
 
-	private RegisteredQueryResult(R delegate, Runnable unregister) {
+	private RegisteredQueryResult(R delegate) {
 		this.delegate = Objects.requireNonNull(delegate);
-		this.unregister = unregister;
 	}
 
-	static TupleQueryResult wrap(TupleQueryResult result, Runnable unregister) {
-		return new TupleResult(result, unregister);
+	static TupleQueryResult wrap(TupleQueryResult result) {
+		return new TupleResult(result);
 	}
 
-	static GraphQueryResult wrap(GraphQueryResult result, Runnable unregister) {
-		return new GraphResult(result, unregister);
+	static GraphQueryResult wrap(GraphQueryResult result) {
+		return new GraphResult(result);
 	}
 
 	final R delegate() {
@@ -106,12 +104,9 @@ abstract class RegisteredQueryResult<E, R extends QueryResult<E>> extends Abstra
 
 	@Override
 	protected void handleClose() {
-		try {
-			// Keep the request cancellable while closing a delegate that may wait for its background parser.
-			delegate.close();
-		} finally {
-			unregister.run();
-		}
+		// A background result may return early from close on interruption. Only response cleanup can
+		// release its cancellation registration, since the remote worker can still be running.
+		delegate.close();
 	}
 
 	final void closeAfterFailure(Throwable failure) {
@@ -127,8 +122,8 @@ abstract class RegisteredQueryResult<E, R extends QueryResult<E>> extends Abstra
 	private static final class TupleResult extends RegisteredQueryResult<BindingSet, TupleQueryResult>
 			implements TupleQueryResult {
 
-		private TupleResult(TupleQueryResult result, Runnable unregister) {
-			super(result, unregister);
+		private TupleResult(TupleQueryResult result) {
+			super(result);
 		}
 
 		@Override
@@ -145,8 +140,8 @@ abstract class RegisteredQueryResult<E, R extends QueryResult<E>> extends Abstra
 	private static final class GraphResult extends RegisteredQueryResult<Statement, GraphQueryResult>
 			implements GraphQueryResult {
 
-		private GraphResult(GraphQueryResult result, Runnable unregister) {
-			super(result, unregister);
+		private GraphResult(GraphQueryResult result) {
+			super(result);
 		}
 
 		@Override

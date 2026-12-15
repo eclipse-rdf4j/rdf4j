@@ -367,8 +367,8 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 	 * example one per SERVICE clause); the endpoint rejects a request id that is already active, so the incoming id
 	 * cannot be reused for each of them.
 	 * <p>
-	 * The returned handle restores the calling thread's request context when closed. A streaming result must retain the
-	 * registration until it is closed, exhausted, or fails.
+	 * The returned handle restores the calling thread's request context when closed. A submitted streaming response
+	 * owns its registration until transport cleanup.
 	 */
 	OutgoingQuery beginOutgoingQuery(RDF4JProtocolSession session) {
 		Objects.requireNonNull(session, "Session was null");
@@ -406,7 +406,7 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 
 			@Override
 			public TupleQueryResult retain(TupleQueryResult result) {
-				TupleQueryResult registered = RegisteredQueryResult.wrap(result, unregister);
+				TupleQueryResult registered = RegisteredQueryResult.wrap(result);
 				session.transferTupleResponseAdmission(result, registered);
 				retained = true;
 				return registered;
@@ -414,7 +414,7 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 
 			@Override
 			public GraphQueryResult retain(GraphQueryResult result) {
-				GraphQueryResult registered = RegisteredQueryResult.wrap(result, unregister);
+				GraphQueryResult registered = RegisteredQueryResult.wrap(result);
 				retained = true;
 				return registered;
 			}
@@ -433,9 +433,9 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 	 * Handle for a query request that is being sent to the remote endpoint, returned by
 	 * {@link #beginOutgoingQuery(RDF4JProtocolSession)}.
 	 * <p>
-	 * Closing it restores the caller's request context and unregisters the request unless a streaming result has
-	 * retained the registration. The scope must be closed on its creating thread; the retained result may be closed on
-	 * another thread without changing that thread's request context.
+	 * Closing it restores the caller's request context and unregisters the request unless its streaming response owns
+	 * the registration. The scope must be closed on its creating thread; the returned result may be closed on another
+	 * thread without changing that thread's request context.
 	 */
 	interface OutgoingQuery extends AutoCloseable {
 		default Runnable responseCleanup() {
@@ -451,7 +451,7 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 		}
 
 		/**
-		 * Restores the previous query request id and releases any registration not retained by a result.
+		 * Restores the previous query request id and releases any registration not owned by a streaming response.
 		 */
 		@Override
 		void close();

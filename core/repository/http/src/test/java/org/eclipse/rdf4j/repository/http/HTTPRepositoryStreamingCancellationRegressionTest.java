@@ -145,6 +145,40 @@ class HTTPRepositoryStreamingCancellationRegressionTest {
 	}
 
 	@Test
+	void interruptedTupleCloseKeepsRemoteCancellationAvailable() throws Exception {
+		assertInterruptedCloseKeepsCancellation(ResultKind.TUPLE);
+	}
+
+	@Test
+	void interruptedGraphCloseKeepsRemoteCancellationAvailable() throws Exception {
+		assertInterruptedCloseKeepsCancellation(ResultKind.GRAPH);
+	}
+
+	private void assertInterruptedCloseKeepsCancellation(ResultKind kind) throws Exception {
+		try (StrictRemote remote = new StrictRemote(kind)) {
+			try (QueryRequestContext.Activation ignored = QueryRequestContext.activate(remote.parentId)) {
+				remote.result = kind == ResultKind.TUPLE
+						? remote.connection.prepareTupleQuery(kind.query).evaluate()
+						: remote.connection.prepareGraphQuery(kind.query).evaluate();
+			}
+			remote.awaitBlockedRemoteWorker();
+
+			assertTrue(remote.clientWorker.submit(() -> {
+				Thread.currentThread().interrupt();
+				try {
+					remote.result.close();
+					return Thread.currentThread().isInterrupted();
+				} finally {
+					Thread.interrupted();
+				}
+			}).get(10, TimeUnit.SECONDS), "the result close returns with its interrupt preserved");
+
+			remote.awaitBlockedRemoteWorker();
+			remote.assertParentCancellationReachesRemoteWorker();
+		}
+	}
+
+	@Test
 	void closingConnectionReleasesUnconsumedTupleRegistration() throws Exception {
 		assertUnderlyingCleanupReleasesRegistration(ResultKind.TUPLE, false);
 	}
