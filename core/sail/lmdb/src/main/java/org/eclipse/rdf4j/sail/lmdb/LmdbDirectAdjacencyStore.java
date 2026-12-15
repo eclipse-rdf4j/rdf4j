@@ -4281,11 +4281,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		boolean subjectBound = subject > 0;
 		boolean objectBound = object > 0;
-		var statistics = coveredStatistics(view, predicate);
-		if (statistics != null) {
+		var contextStats = coveredStatistics(view, predicate);
+		if (contextStats != null) {
 			if (!subjectBound && !objectBound && predicate <= 0) {
 				// Metadata answers do not open a row or visit an adjacency page.
-				long count = statistics.count(context, explicit);
+				long count = contextStats.count(context, explicit);
 				if (count == 0) {
 					metrics.recordExactMiss();
 				}
@@ -4356,7 +4356,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			metrics.recordHit();
 			return edges;
 		}
-		if (context > 0 && statistics == null && contexts.ordinalForRaw(context) < 0) {
+		if (context > 0 && contextStats == null && contexts.ordinalForRaw(context) < 0) {
 			metrics.recordExactMiss();
 			return 0;
 		}
