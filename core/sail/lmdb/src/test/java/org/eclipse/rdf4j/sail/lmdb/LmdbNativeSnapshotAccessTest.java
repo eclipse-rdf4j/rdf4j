@@ -144,6 +144,8 @@ class LmdbNativeSnapshotAccessTest {
 			repository.init();
 			try {
 				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var direct = store.getBackingStore().directAdjacencyStore();
+				direct.eagerFoldingForTest(false);
 				try (var dataset = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
 					var owner = (NativeLmdbQuerySource) dataset;
 					var metadata = owner.accessMetadata();
@@ -195,6 +197,22 @@ class LmdbNativeSnapshotAccessTest {
 									new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 1L),
 									new NativeLmdbQuerySource.KeyDegree(owner.idOf(b), 2L));
 						});
+					}
+					direct.consolidateNowForTest();
+					assertThat(direct.publishedStateForTest().overlays()).isNull();
+					assertThat(metadata.degreeSynopsis(outgoing)).hasValue(synopsis);
+					try (var compacted = store.getBackingStore()
+							.getExplicitSailSource()
+							.dataset(IsolationLevels.SNAPSHOT)) {
+						var next = ((NativeLmdbQuerySource) compacted).accessMetadata();
+						assertThat(next.degreeSynopsis(unaffected))
+								.as("the new base retains synopses of untouched directions")
+								.hasValueSatisfying(retained -> {
+									assertThat(retained.scope()).isSameAs(next.scope());
+									assertThat(retained.sample())
+											.containsExactly(new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 1L));
+								});
+						assertThat(next.degreeSynopsis(outgoing)).isEmpty();
 					}
 				}
 			} finally {

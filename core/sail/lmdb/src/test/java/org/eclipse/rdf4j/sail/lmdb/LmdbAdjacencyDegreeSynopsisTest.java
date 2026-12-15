@@ -36,6 +36,13 @@ class LmdbAdjacencyDegreeSynopsisTest {
 				assertThat(evidence.scope()).isSameAs(scope);
 				assertThat(evidence.rows()).isEqualTo(12L);
 				assertThat(evidence.heavy()).containsExactly(new KeyDegree(23L, 7L));
+				long charged = account.chargedBytes(MemoryKind.DEGREE_SYNOPSIS);
+				synopsis.retain();
+				try (var secondOwner = synopsis) {
+					assertThat(secondOwner.evidence(scope)).hasValue(evidence);
+					assertThat(account.chargedBytes(MemoryKind.DEGREE_SYNOPSIS)).isEqualTo(charged);
+				}
+				assertThat(account.chargedBytes(MemoryKind.DEGREE_SYNOPSIS)).isEqualTo(charged);
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();

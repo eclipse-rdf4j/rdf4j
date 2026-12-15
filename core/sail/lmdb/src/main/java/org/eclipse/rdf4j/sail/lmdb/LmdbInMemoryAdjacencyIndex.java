@@ -57,6 +57,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final long incidenceCount;
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
 	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();
+	private Charge retainedDegreeDirectory;
 	private Object[] labelSynopsisStates;
 	private Charge labelSynopsisRoutingCharge;
 	private static final Object LABEL_SYNOPSIS_REFUSED = new Object();
@@ -136,6 +137,44 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			degreeSynopses = Map.copyOf(built);
 		} catch (RuntimeException | Error failure) {
 			built.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
+			throw failure;
+		}
+	}
+
+	/** Consolidation preserves stable ordinals and can reuse a direction if the folded prefix never touched it. */
+	void retainDegreeSynopses(LmdbInMemoryAdjacencyIndex previous, LmdbAdjacencyOverlaySet folded,
+			LmdbAdjacencyMemoryAccount account) {
+		if (previous.degreeSynopses.isEmpty()) {
+			return;
+		}
+		Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> retained = new HashMap<>();
+		var reservation = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.DEGREE_SYNOPSIS,
+				64L + 64L * previous.degreeSynopses.size());
+		if (reservation == null) {
+			return;
+		}
+		try (reservation) {
+			for (var entry : previous.degreeSynopses.entrySet()) {
+				var direction = entry.getKey();
+				long predicate = previous.predicateCatalog.rawForOrdinal(direction.predicateOrdinal());
+				if (!folded.hasApplicableRows(baseRevision, direction.plane(), predicate)) {
+					var synopsis = entry.getValue();
+					synopsis.retain();
+					try {
+						retained.put(direction, synopsis);
+					} catch (RuntimeException | Error failure) {
+						synopsis.close();
+						throw failure;
+					}
+				}
+			}
+			if (!retained.isEmpty()) {
+				var directory = Map.copyOf(retained);
+				retainedDegreeDirectory = reservation.transfer();
+				degreeSynopses = directory;
+			}
+		} catch (RuntimeException | Error failure) {
+			retained.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
 			throw failure;
 		}
 	}
@@ -571,6 +610,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		} while (!refs.compareAndSet(current, current - 1));
 		if (current == 1) {
 			degreeSynopses.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
+			if (retainedDegreeDirectory != null) {
+				retainedDegreeDirectory.close();
+			}
 			if (nodeDomainPresenceStates != null) {
 				for (Object state : nodeDomainPresenceStates) {
 					if (state instanceof LmdbNodeDomainPresence presence) {

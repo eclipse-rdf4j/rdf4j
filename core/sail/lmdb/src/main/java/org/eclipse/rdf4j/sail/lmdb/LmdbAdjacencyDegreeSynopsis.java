@@ -35,10 +35,10 @@ final class LmdbAdjacencyDegreeSynopsis implements AutoCloseable {
 
 	private final Population evidence;
 	private final long[] histogram;
-	private final LmdbAdjacencyMemoryAccount.Charge charge;
+	private final LmdbAdjacencySharedCharge charge;
 
 	private LmdbAdjacencyDegreeSynopsis(Population evidence, long[] histogram,
-			LmdbAdjacencyMemoryAccount.Charge charge) {
+			LmdbAdjacencySharedCharge charge) {
 		this.evidence = evidence;
 		this.histogram = histogram;
 		this.charge = charge;
@@ -53,6 +53,10 @@ final class LmdbAdjacencyDegreeSynopsis implements AutoCloseable {
 
 	long countInBucket(int bucket) {
 		return histogram[bucket];
+	}
+
+	void retain() {
+		charge.retain();
 	}
 
 	@Override
@@ -142,7 +146,13 @@ final class LmdbAdjacencyDegreeSynopsis implements AutoCloseable {
 			sample.sort(Comparator.comparingLong(KeyDegree::key));
 			var evidence = complete ? new Population(seed, probability, keys, rows, longest, List.copyOf(sample), top)
 					: null;
-			return new LmdbAdjacencyDegreeSynopsis(evidence, histogram, charge.transfer());
+			var owned = charge.transfer();
+			try {
+				return new LmdbAdjacencyDegreeSynopsis(evidence, histogram, new LmdbAdjacencySharedCharge(owned));
+			} catch (RuntimeException | Error failure) {
+				owned.close();
+				throw failure;
+			}
 		}
 
 		@Override
