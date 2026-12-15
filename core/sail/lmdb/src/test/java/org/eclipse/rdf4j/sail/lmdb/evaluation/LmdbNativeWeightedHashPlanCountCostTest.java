@@ -300,6 +300,40 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 	}
 
 	@Test
+	void aRefusedMergeRowAdapterRetainsTheNativeScalarFallbackCeiling() throws Exception {
+		set(LmdbNativeMergeJoin.ENABLED_PROPERTY, "true");
+		set(LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, "0");
+		installStoreScans();
+		doReturn("spoc").when(row.source)
+				.indexName(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong());
+		var admission = LmdbNativeKernelExecution.aggregateAdmission(plan, row, new int[0],
+				new AggregateSpec[] { AggregateSpec.star("count") }, null, true, false, false, null);
+		try (var scope = LmdbFusedSipFactorizedRuntime.enter(43L, 1L)) {
+			try (var merge = LmdbNativeMergeJoin.tryOpen(plan, row, NativeBatch.configuredRows())) {
+				assertThat(merge).isInstanceOf(MergeJoinBatchCursor.class);
+			}
+			assertThat(plan.openFactors(row)).as("the selected merge cannot reserve its row adapter").isNull();
+			var consumed = consumeWeighted(admission);
+			assertThat(consumed.physical()).isEqualTo(10_000L);
+			assertThat(consumed.logical()).isEqualTo(10_000L);
+			assertThat(scope.session().memoryRefusals()).isPositive();
+		}
+		assertThat(storeBuildReads).hasValue(1_000);
+		assertThat(storeProbeReads).hasValue(10_000);
+		var physical = admission.physicalPlan(plan, row, false);
+		assertThat(physical).isNotNull();
+		var work = physical.producer().quote(row);
+		var fallback = LmdbNativePlanExecutionProfile.profile(plan, row, 0L,
+				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+		for (Feature feature : Feature.values()) {
+			assertThat(work.input().operations().low(feature)).as(feature + " refused merge row adapter floor")
+					.isLessThanOrEqualTo(fallback.low(feature));
+			assertThat(work.input().operations().high(feature)).as(feature + " refused merge row adapter")
+					.isGreaterThanOrEqualTo(fallback.high(feature));
+		}
+	}
+
+	@Test
 	void aRefusableGroupedBuildRetainsItsOrdinaryScalarFallbackCeiling() {
 		set(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
 		var admission = LmdbNativeKernelExecution.aggregateAdmission(plan, row, new int[0],

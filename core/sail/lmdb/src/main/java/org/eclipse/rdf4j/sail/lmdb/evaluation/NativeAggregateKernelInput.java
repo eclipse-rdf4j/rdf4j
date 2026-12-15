@@ -451,6 +451,17 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				: selected.total();
 		if (groupedHash) {
 			operations = operations.plus(groupedHashGrowthCeiling(join, row));
+		} else if (selected != null) {
+			// The merge-to-row bridge reserves its batch before either source is opened. A refusal closes
+			// the untouched merge and opens the native chain, so these are alternative complete executions.
+			LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
+					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+			LmdbNativeCostVector.Builder alternatives = LmdbNativeCostVector.builder();
+			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+				alternatives.add(feature, Math.min(operations.low(feature), fallback.low(feature)),
+						operations.expected(feature), Math.max(operations.high(feature), fallback.high(feature)));
+			}
+			operations = alternatives.build();
 		}
 		// A grouped build refusal can transfer every logical row. The blocking global aggregate owns the
 		// complete source/build work and all physical updates before emitting its single result.
