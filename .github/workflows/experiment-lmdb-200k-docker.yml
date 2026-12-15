@@ -30,13 +30,16 @@ jobs:
           ART=/repo/docker-lmdb-evidence
           export PATH="/opt/maven/bin:$PATH"
           java -version 2>&1 | tee "$ART/jdk.txt"
-          mvn -B -ntp -T 2 -pl core/sail/lmdb -am -DskipTests -Dspotless.skip=true -Dcheckstyle.skip=true -Pquick install > "$ART/build.log" 2>&1 || { tail -120 "$ART/build.log"; exit 1; }
+          cat >/tmp/maven-mirror.xml <<'SETTINGS'
+          <settings><mirrors><mirror><id>central-gcs</id><url>https://maven-central.storage-download.googleapis.com/maven2/</url><mirrorOf>central</mirrorOf></mirror></mirrors></settings>
+          SETTINGS
+          mvn -s /tmp/maven-mirror.xml -B -ntp -T 2 -pl core/sail/lmdb -am -DskipTests -Dspotless.skip=true -Dcheckstyle.skip=true -Pquick install > "$ART/build.log" 2>&1 || { tail -120 "$ART/build.log"; exit 1; }
           cat >/tmp/consumer.xml <<'POM'
           <project><modelVersion>4.0.0</modelVersion><groupId>probe</groupId><artifactId>sequence</artifactId><version>1</version><properties><rdf.version>6.1.0</rdf.version></properties><dependencies><dependency><groupId>org.eclipse.rdf4j</groupId><artifactId>rdf4j-repository-sail</artifactId><version>${rdf.version}</version></dependency><dependency><groupId>org.eclipse.rdf4j</groupId><artifactId>rdf4j-sail-lmdb</artifactId><version>${rdf.version}</version></dependency></dependencies></project>
           POM
           DEPS=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath
-          mvn -B -ntp -f /tmp/consumer.xml "$DEPS" -Dmdep.outputFile=/tmp/old.cp
-          mvn -B -ntp -f /tmp/consumer.xml "$DEPS" -Drdf.version=6.2.0-SNAPSHOT -Dmdep.outputFile=/tmp/main.cp
+          mvn -s /tmp/maven-mirror.xml -B -ntp -f /tmp/consumer.xml "$DEPS" -Dmdep.outputFile=/tmp/old.cp
+          mvn -s /tmp/maven-mirror.xml -B -ntp -f /tmp/consumer.xml "$DEPS" -Drdf.version=6.2.0-SNAPSHOT -Dmdep.outputFile=/tmp/main.cp
           mkdir /tmp/seqclasses
           javac -cp "$(cat /tmp/old.cp)" -d /tmp/seqclasses scripts/lmdb-200k-transaction/Sequence.java
           run() {
