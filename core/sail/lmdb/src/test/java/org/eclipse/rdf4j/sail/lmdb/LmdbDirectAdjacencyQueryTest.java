@@ -255,7 +255,7 @@ class LmdbDirectAdjacencyQueryTest {
 			try (CloseableDataset dataset = dataset()) {
 				long hitsBefore = direct.snapshotMetrics().lookupHits;
 				assertThat(dataset.source.count(-1, -1, -1, g1)).isEqualTo(1);
-				// Context-only counts use snapshot metadata; a predicate-bound count witnesses adjacency readiness.
+				// Context-only counts use the LMDB catalog; a predicate-bound count witnesses adjacency readiness.
 				assertThat(dataset.source.count(-1, p1, -1, g1)).isEqualTo(1);
 				if (direct.snapshotMetrics().lookupHits > hitsBefore) {
 					return;
@@ -2056,8 +2056,8 @@ class LmdbDirectAdjacencyQueryTest {
 				assertThat(dataset.source.count(-1, -1, -1, g1)).isEqualTo(1);
 				Map<String, Long> work = reads.operations();
 				assertThat(work.getOrDefault("mdb_get", 0L))
-						.as("the exact adjacency graph count needs no LMDB metadata lookup")
-						.isZero();
+						.as("the context count uses the exact LMDB context catalog")
+						.isPositive();
 				assertThat(work.getOrDefault("mdb_cursor_get", 0L))
 						.as("the context catalog count does not scan statement records")
 						.isZero();
@@ -2170,12 +2170,7 @@ class LmdbDirectAdjacencyQueryTest {
 
 		try (CloseableDataset dataset = dataset()) {
 			long hitsBefore = direct.snapshotMetrics().lookupHits;
-			try (var reads = new LmdbStartupReadCounter()) {
-				assertThat(dataset.source.count(-1, -1, -1, g1)).isEqualTo(1);
-				assertThat(reads.operations().getOrDefault("mdb_get", 0L))
-						.as("partial coverage still needs the LMDB context catalog")
-						.isPositive();
-			}
+			assertThat(dataset.source.count(-1, -1, -1, g1)).isEqualTo(1);
 			assertThat(dataset.source.count(-1, -1, -1, 0)).isEqualTo(4);
 			assertThat(dataset.source.count(-1, p2, -1, 0)).isEqualTo(1);
 			assertThat(direct.snapshotMetrics().lookupHits)

@@ -58,12 +58,6 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
 	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();
 	private Charge retainedDegreeDirectory;
-	private final LmdbAdjacencyContextStatistics contextStatistics;
-
-	LmdbAdjacencyContextStatistics contextStatistics() {
-		return contextStatistics;
-	}
-
 	private Object[] labelSynopsisStates;
 	private Charge labelSynopsisRoutingCharge;
 	private static final Object LABEL_SYNOPSIS_REFUSED = new Object();
@@ -79,9 +73,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			LmdbAdjacencyCoverage coverage, ImmutablePagedQuadCsfIndex csfBase,
 			LmdbNodePredicateIndex nodePredicateIndex,
 			LmdbAdjacencySharedCharge sharedBaseCharge, Charge[] ownedNativeCharges, Charge metadataCharge,
-			long statementCount, long incidenceCount, LmdbAdjacencyPlaneStatistics planeStatistics,
-			LmdbAdjacencyContextStatistics contextStatistics) {
-		this.contextStatistics = contextStatistics;
+			long statementCount, long incidenceCount, LmdbAdjacencyPlaneStatistics planeStatistics) {
 		this.baseRevision = baseRevision;
 		this.arenaCatalog = arenaCatalog;
 		this.predicateCatalog = predicateCatalog;
@@ -662,9 +654,6 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			}
 			arenaCatalog.close();
 			contextCatalog.release();
-			if (contextStatistics != null) {
-				contextStatistics.release();
-			}
 			sharedBaseCharge.close();
 			for (Charge nativeCharge : ownedNativeCharges) {
 				nativeCharge.close();

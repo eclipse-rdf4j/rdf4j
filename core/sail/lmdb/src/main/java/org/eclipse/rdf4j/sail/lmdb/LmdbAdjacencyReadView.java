@@ -28,10 +28,8 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 
 	private final long lifetimeId;
 	private final long snapshotRevision;
-	private LmdbAdjacencyContextStatistics contextStatistics;
-	// A retained view has exactly one immutable statistics root. A racing reader can only evict a hint.
-	private volatile long lastExplicitGraph;
-	private volatile long lastInferredGraph;
+	// The view pins one immutable catalog. Cache the last named ID, negated for a miss, across repeated probes.
+	private volatile long lastContext;
 	private AdjacencyAcquisition<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> acquisition;
 	private LmdbAdjacencyPublishedState state; // detached with the final lease
 	private final LmdbAdjacencyMetrics.FallbackReason fallbackReason; // null for an exact view
@@ -46,10 +44,6 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		this.snapshotRevision = snapshotRevision;
 		this.acquisition = acquisition;
 		this.state = state;
-		if (servesSnapshot() && snapshotRevision <= state.appliedRevision()
-				&& (state.pending().length == 0 || state.pending()[0].revision() > snapshotRevision)) {
-			contextStatistics = state.contextStatistics(snapshotRevision);
-		}
 		this.fallbackReason = fallbackReason;
 		this.onFullyReleased = onFullyReleased;
 	}
@@ -103,26 +97,15 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		return state == null ? null : state.base();
 	}
 
-	LmdbAdjacencyContextStatistics contextStatistics() {
-		return contextStatistics;
-	}
-
-	boolean emptyInCoveredStatements(long context, boolean explicit) {
-		if (context <= 0) {
-			return contextStatistics.count(context, explicit) == 0;
+	boolean missingContext(long id) {
+		assert id > 0;
+		long cached = lastContext;
+		if (cached == id || cached == -id) {
+			return cached < 0;
 		}
-		if (context == (explicit ? lastExplicitGraph : lastInferredGraph)) {
-			return false;
-		}
-		if (contextStatistics.count(context, explicit) == 0) {
-			return true;
-		}
-		if (explicit) {
-			lastExplicitGraph = context;
-		} else {
-			lastInferredGraph = context;
-		}
-		return false;
+		boolean missing = state.contextCatalog().ordinalForRaw(id) < 0;
+		lastContext = missing ? -id : id;
+		return missing;
 	}
 
 	boolean servesSnapshot() {
@@ -162,7 +145,6 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 					var retained = acquisition;
 					Runnable released = onFullyReleased;
 					acquisition = null;
-					contextStatistics = null;
 					state = null;
 					onFullyReleased = null;
 					if (retained != null) {

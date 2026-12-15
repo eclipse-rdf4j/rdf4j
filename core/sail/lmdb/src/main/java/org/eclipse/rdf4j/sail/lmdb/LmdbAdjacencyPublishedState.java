@@ -119,29 +119,6 @@ final class LmdbAdjacencyPublishedState {
 		return servingState;
 	}
 
-	LmdbAdjacencyContextStatistics contextStatistics(long snapshot) {
-		return contextStatistics(base, overlays, snapshot);
-	}
-
-	static LmdbAdjacencyContextStatistics contextStatistics(LmdbInMemoryAdjacencyIndex base,
-			LmdbAdjacencyOverlaySet overlays, long snapshot) {
-		if (base == null || snapshot < base.baseRevision()) {
-			return null;
-		}
-		if (overlays != null) {
-			for (int i = overlays.generationCount() - 1; i >= 0; i--) {
-				var generation = overlays.generation(i);
-				if (generation.revision() <= snapshot) {
-					return generation.contextStatistics();
-				}
-				if (generation.firstRevision() <= snapshot) {
-					return null;
-				}
-			}
-		}
-		return base.contextStatistics();
-	}
-
 	LmdbAdjacencyPlaneStatistics planeStatistics() {
 		return planeStatistics;
 	}

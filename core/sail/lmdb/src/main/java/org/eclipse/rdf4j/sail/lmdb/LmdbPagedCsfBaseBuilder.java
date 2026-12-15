@@ -156,9 +156,8 @@ final class LmdbPagedCsfBaseBuilder {
 		if (metrics != null) {
 			metrics.beginParallelBuild(requestedBuildThreads, effectiveBuildThreads, scanPlan.ranges.length);
 		}
-		try (var counts = new LmdbAdjacencyContextStatistics.Changes(account);
-				Charge buildScratchCharge = requireCharge(account, MemoryKind.BUILD_COUNTERS, workspace.scratchBytes,
-						"build-workspace");
+		try (Charge buildScratchCharge = requireCharge(account, MemoryKind.BUILD_COUNTERS, workspace.scratchBytes,
+				"build-workspace");
 				Charge dictionaryCharge = requireCharge(account, MemoryKind.BASE, dictionaryPlan.capacityBytes(),
 						"dictionary");
 				Charge wrapperMetadataCharge = requireCharge(account, MemoryKind.JAVA_METADATA, wrapperMetadataBytes,
@@ -176,7 +175,6 @@ final class LmdbPagedCsfBaseBuilder {
 			LmdbAdjacencySharedCharge sharedDictionaryCharge = null;
 			Charge persistentWrapperMetadata = null;
 			boolean success = false;
-			LmdbAdjacencyContextStatistics statistics = null;
 			try {
 				dictionaryArena = new LmdbAdjacencyArena(dictionaryPlan);
 				LmdbAdjacencyPredicateCatalog predicateCatalog = LmdbAdjacencyPredicateCatalog.base(dictionaryArena,
@@ -191,7 +189,7 @@ final class LmdbPagedCsfBaseBuilder {
 				try {
 					StagingPool stages = new StagingPool(account, workspace, metrics);
 					streaming = streamRanges(sourceFamily, scanPlan, predicateOrdinals, sortedPredicates.length,
-							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup, account, counts);
+							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup);
 					emittedTotals = streaming.totals;
 					fragments = streaming.fragments;
 					buildScratchCharge.adjustTo(workspace.sharedScratchBytes);
@@ -236,17 +234,11 @@ final class LmdbPagedCsfBaseBuilder {
 				persistentWrapperMetadata = wrapperMetadataCharge.transfer();
 				long statements = Math.addExact(emittedTotals.pairs[0], emittedTotals.pairs[2]);
 				long incidences = emittedTotals.totalPairs();
-				statistics = counts.base(sortedContexts);
-				if (statistics.count(-1, true) != csf.totalQuadCount(LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT)
-						|| statistics.count(-1, false) != csf
-								.totalQuadCount(LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED)) {
-					throw new IllegalStateException("Graph counts disagree with adjacency totals");
-				}
 				LmdbInMemoryAdjacencyIndex index = new LmdbInMemoryAdjacencyIndex(baseRevision, catalog,
 						predicateCatalog, contextCatalog, coverage, csf, nodePredicateIndex, sharedDictionaryCharge,
 						new Charge[0],
 						persistentWrapperMetadata, statements, incidences,
-						LmdbAdjacencyPlaneStatistics.fromCsf(sortedPredicates, csf), statistics);
+						LmdbAdjacencyPlaneStatistics.fromCsf(sortedPredicates, csf));
 				catalog = null;
 				nodePredicateIndex = null;
 				sharedDictionaryCharge = null;
@@ -275,9 +267,6 @@ final class LmdbPagedCsfBaseBuilder {
 				return index;
 			} finally {
 				if (!success) {
-					if (statistics != null) {
-						statistics.release();
-					}
 					if (nodePredicateIndex != null) {
 						nodePredicateIndex.close();
 					}
@@ -304,8 +293,7 @@ final class LmdbPagedCsfBaseBuilder {
 	private static StreamingPass streamRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
 			PredicateOrdinalMap predicateOrdinals, int predicateCount, int workerCount,
 			ImmutablePagedQuadCsfIndex.MemoryBudget budget, StagingPool stages,
-			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup, LmdbAdjacencyMemoryAccount account,
-			LmdbAdjacencyContextStatistics.Changes counts) throws IOException {
+			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup) throws IOException {
 		ScanRange[] ranges = scanPlan.ranges;
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[ranges.length];
 		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
@@ -313,16 +301,12 @@ final class LmdbPagedCsfBaseBuilder {
 			RangeExecution execution = runRangeTasks(sourceFamily, workerCount, ranges,
 					(range, scanner, cancelled) -> {
 						log.debug("Streaming adjacency range {} in plane {}", range.ordinal, range.plane);
-						try (var local = new LmdbAdjacencyContextStatistics.Changes(account);
-								ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex
-										.streamingBuilder(predicateCount, budget, PRECHARGED_STAGING_BUDGET,
-												MIN_STAGING_BYTES, literalDatatypeLookup, stages,
-												streamingRange(ranges, range, predicateOrdinals))) {
+						try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex
+								.streamingBuilder(predicateCount, budget, PRECHARGED_STAGING_BUDGET,
+										MIN_STAGING_BYTES, literalDatatypeLookup, stages,
+										streamingRange(ranges, range, predicateOrdinals))) {
 							rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
-									range.sourceRange, predicateOrdinals, builder, cancelled, local);
-							synchronized (counts) {
-								counts.absorb(local);
-							}
+									range.sourceRange, predicateOrdinals, builder, cancelled);
 							fragments[range.ordinal] = builder.finishIndex();
 						}
 					});
@@ -363,8 +347,7 @@ final class LmdbPagedCsfBaseBuilder {
 	private static ScanTotals scanPlane(AdjacencySourceScanner scanner, int expectedPlane,
 			LmdbAdjacencyCoverage coverage, AdjacencySourceScanner.ScanRange sourceRange,
 			PredicateOrdinalMap predicateOrdinals,
-			ImmutablePagedQuadCsfIndex.Builder target, AtomicBoolean cancelled,
-			LmdbAdjacencyContextStatistics.Changes counts) throws IOException {
+			ImmutablePagedQuadCsfIndex.Builder target, AtomicBoolean cancelled) throws IOException {
 		ScanTotals totals = new ScanTotals();
 		int constrainedOrdinal = sourceRange != null && sourceRange.predicateConstrained()
 				? predicateOrdinals.get(sourceRange.constrainedPredicate())
@@ -418,9 +401,6 @@ final class LmdbPagedCsfBaseBuilder {
 				}
 				if (accepted) {
 					target.pair(neighbor, context);
-					if (LmdbAdjacencyPlane.isOutgoing(expectedPlane)) {
-						counts.add(context, LmdbAdjacencyPlane.isExplicit(expectedPlane), 1);
-					}
 					totals.pairs[expectedPlane] = Math.incrementExact(totals.pairs[expectedPlane]);
 				}
 			}

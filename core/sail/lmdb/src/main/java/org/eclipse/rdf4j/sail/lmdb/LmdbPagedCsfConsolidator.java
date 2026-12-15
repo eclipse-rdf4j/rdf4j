@@ -173,14 +173,12 @@ final class LmdbPagedCsfConsolidator {
 				for (int plane = 0; plane < ImmutablePagedQuadCsfIndex.PLANE_COUNT; plane++) {
 					incidences = Math.addExact(incidences, newCsf.totalQuadCount(plane));
 				}
-				var statistics = state.contextStatistics(state.appliedRevision());
 				LmdbInMemoryAdjacencyIndex replacement = new LmdbInMemoryAdjacencyIndex(state.appliedRevision(),
 						catalog,
 						predicates, contexts, coverage, newCsf, newNodePredicates, sharedDictionaryCharge,
 						new Charge[0],
 						persistentMetadata,
-						statements, incidences, state.planeStatistics().flattened(),
-						statistics == null ? null : statistics.retain());
+						statements, incidences, state.planeStatistics().flattened());
 				catalog = null;
 				contexts = null;
 				persistentMetadata = null;

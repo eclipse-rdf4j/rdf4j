@@ -271,15 +271,15 @@ public final class LmdbPrefixRunPlan {
 		return acceptedContexts != null && acceptedContexts.length == 0;
 	}
 
-	boolean excludesAll(LmdbAdjacencyContextStatistics statistics, boolean explicit, CursorCancellation cancellation) {
+	boolean excludesAll(ContextCatalog catalog, CursorCancellation cancellation) {
 		if (acceptedContexts == null) {
-			return namedContextsOnly ? statistics.namedCount(explicit) == 0 : statistics.count(-1, explicit) == 0;
+			return namedContextsOnly && catalog.size() == 1;
 		}
 		for (long context : acceptedContexts) {
 			if (cancellation != null) {
 				cancellation.checkpoint();
 			}
-			if ((!namedContextsOnly || context != 0) && statistics.count(context, explicit) != 0) {
+			if ((!namedContextsOnly || context != 0) && catalog.ordinalForRaw(context) >= 0) {
 				return false;
 			}
 		}

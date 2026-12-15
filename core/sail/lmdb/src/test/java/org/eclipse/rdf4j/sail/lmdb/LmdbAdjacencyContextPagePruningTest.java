@@ -17,7 +17,6 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -48,93 +47,32 @@ class LmdbAdjacencyContextPagePruningTest {
 	private static final long G2 = uri(302);
 
 	@Test
-	void contextCountsFollowCommitsWithoutChangingPinnedReaders(@TempDir File dataDir) throws Exception {
+	void catalogMissIsScopedToThePinnedSnapshot(@TempDir File dataDir) throws Exception {
 		try (Fixture fixture = new Fixture(dataDir)) {
 			fixture.seed();
+			long graph = uri(900);
 			try (var original = fixture.adjacency.acquire(fixture.triples.getDataRevision())) {
-				var random = new Random(87239);
-				for (int round = 0; round < 12; round++) {
-					fixture.triples.startTransaction();
-					for (int i = 0; i < 64; i++) {
-						long graph = random.nextInt(7);
-						long context = graph == 0 ? 0 : uri(300 + graph);
-						long object = uri(201 + random.nextInt(5));
-						boolean explicit = random.nextBoolean();
-						if (random.nextBoolean()) {
-							fixture.triples.storeTriple(S, P, object, context, explicit);
-						} else {
-							fixture.triples.removeTriplesByContext(S, P, object, context, explicit, ignored -> {
-							});
-						}
-					}
-					fixture.commit();
-					fixture.adjacency.awaitCommitCleanupForTest();
-					fixture.adjacency.awaitCompactionForTest();
-					try (var latest = fixture.adjacency.acquire(fixture.triples.getDataRevision());
-							var txn = fixture.triples.getTxnManager().createReadTxn()) {
-						for (boolean explicit : new boolean[] { true, false }) {
-							for (int graph = -1; graph <= 7; graph++) {
-								long context = graph <= 0 ? graph : uri(300 + graph);
-								long expected = rows(fixture.triples.getTriples(txn, -1, -1, -1, context, explicit),
-										false).size();
-								assertThat(latest.contextStatistics().count(context, explicit)).isEqualTo(expected);
-								assertThat(fixture.adjacency.tryCount(latest, -1, -1, -1, context, explicit))
-										.isEqualTo(expected);
-							}
-						}
-					}
-					assertThat(original.contextStatistics().count(0, true)).isZero();
-					assertThat(original.contextStatistics().count(G1, true)).isOne();
-				}
-			}
-		}
-	}
-
-	@Test
-	void lastDeletionAndReinsertionChangeOnlyTheAffectedPlane(@TempDir File dataDir) throws Exception {
-		try (Fixture fixture = new Fixture(dataDir)) {
-			fixture.seed();
-			fixture.triples.startTransaction();
-			fixture.triples.removeTriplesByContext(S, P, O, G1, true, ignored -> {
-			});
-			fixture.triples.storeTriple(S, P, O, 0, true);
-			fixture.commit();
-			fixture.adjacency.awaitCommitCleanupForTest();
-			fixture.adjacency.awaitCompactionForTest();
-			try (var empty = fixture.adjacency.acquire(fixture.triples.getDataRevision())) {
 				var plan = LmdbPrefixRunPlan.adjacencyOutgoing(new int[] { TripleIndex.SUBJ_IDX })
-						.withContextFilter(new long[] { 0, G1, G1, uri(900) }, true);
-				assertThat(fixture.adjacency.tryPrefixRuns(empty, plan, -1, P, -1, -1, true, true))
+						.withContextFilter(new long[] { 0, graph, graph }, true);
+				assertThat(fixture.adjacency.tryPrefixRuns(original, plan, -1, P, -1, -1, true, true))
 						.isSameAs(LmdbPrefixRunCursor.EMPTY);
-				assertThat(fixture.adjacency.tryCount(empty, -1, -1, -1, G1, false)).isOne();
-				assertThat(fixture.adjacency.tryCount(empty, -1, -1, -1, 0, true)).isOne();
-				for (int mask = 0; mask < 8; mask++) {
-					long s = (mask & 1) == 0 ? -1 : S;
-					long p = (mask & 2) == 0 ? -1 : P;
-					long o = (mask & 4) == 0 ? -1 : O;
-					for (var order : StatementOrder.values()) {
-						try (var result = fixture.adjacency.tryOpenOrdered(empty, null, order, s, p, o, G1, true)) {
-							assertThat(result).isSameAs(EmptyRecordIterator.INSTANCE);
-						}
-					}
-					assertThat(fixture.adjacency.tryHas(empty, s, p, o, G1, true)).isZero();
-					assertThat(fixture.adjacency.tryCount(empty, s, p, o, G1, true)).isZero();
-				}
 				fixture.triples.startTransaction();
-				fixture.triples.storeTriple(S, P, O, G1, true);
+				fixture.triples.storeTriple(S, P, O, graph, true);
 				fixture.commit();
 				fixture.adjacency.awaitCommitCleanupForTest();
-				fixture.adjacency.awaitCompactionForTest();
 				try (var latest = fixture.adjacency.acquire(fixture.triples.getDataRevision())) {
-					assertThat(latest.contextStatistics().count(G1, true)).isOne();
-					assertThat(empty.contextStatistics().count(G1, true)).isZero();
+					assertThat(fixture.adjacency.tryHas(latest, S, P, O, graph, true)).isOne();
+					assertThat(fixture.adjacency.tryOpen(original, null, S, P, O, graph, true))
+							.isSameAs(EmptyRecordIterator.INSTANCE);
+					assertThat(fixture.adjacency.tryCount(original, -1, -1, -1, graph, true)).isZero();
+					assertThat(fixture.adjacency.tryHas(original, S, P, O, graph, true)).isZero();
 				}
 			}
 		}
 	}
 
 	@Test
-	void emptyDefaultGraphSkipsArbitration(@TempDir File dataDir) throws Exception {
+	void absentNamedGraphSkipsArbitration(@TempDir File dataDir) throws Exception {
 		var values = SimpleValueFactory.getInstance();
 		var sail = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
 				.setDirectAdjacencyEnabled(true)
@@ -155,16 +93,18 @@ class LmdbAdjacencyContextPagePruningTest {
 			assertThat(direct.buildNowForTest()).isTrue();
 			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
 				var source = (NativeLmdbQuerySource) dataset;
-				try (var rows = source.statements(-1, -1, -1, 0)) {
+				long absent = source.idOf(values.createIRI("urn:p"));
+				assertThat(absent).isPositive();
+				try (var rows = source.statements(-1, -1, -1, absent)) {
 					assertThat(rows).isSameAs(EmptyRecordIterator.INSTANCE);
 				}
 				assertThat(source.count(-1, -1, -1, -1)).isOne();
-				assertThat(source.estimate(-1, -1, -1, 0)).isZero();
-				assertThat(source.planRootScanPartitions(-1, -1, -1, 0, 8)).isEmpty();
+				assertThat(source.estimate(-1, -1, -1, absent)).isZero();
+				assertThat(source.planRootScanPartitions(-1, -1, -1, absent, 8)).isEmpty();
 				try (var probe = source.newProbe()) {
 					long subject = source.idOf(values.createIRI("urn:s"));
 					long predicate = source.idOf(values.createIRI("urn:p"));
-					for (long context : new long[] { -1, 0, predicate, -1 }) {
+					for (long context : new long[] { -1, predicate, -1 }) {
 						try (var rows = probe.open(subject, predicate, -1, context)) {
 							if (context < 0) {
 								assertThat(rows.next()).isNotNull();

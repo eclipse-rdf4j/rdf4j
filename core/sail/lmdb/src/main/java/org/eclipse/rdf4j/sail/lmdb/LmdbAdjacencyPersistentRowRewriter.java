@@ -229,7 +229,6 @@ final class LmdbAdjacencyPersistentRowRewriter {
 					neighbors[output] = oldNeighbors[oldAt];
 					rawContexts[output++] = oldContexts[oldAt];
 				} else {
-					mutations.changed(mutation);
 					changed = true;
 				}
 				oldAt++;
@@ -238,7 +237,6 @@ final class LmdbAdjacencyPersistentRowRewriter {
 				if (mutations.addAt(mutation)) {
 					neighbors[output] = mutationNeighbor;
 					rawContexts[output++] = mutationContext;
-					mutations.changed(mutation);
 					changed = true;
 				}
 				mutation++;

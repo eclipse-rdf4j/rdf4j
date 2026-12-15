@@ -405,6 +405,7 @@ class LmdbDirectGraphOpenCancellationTest {
 				when(generation.revision()).thenReturn(2L);
 				when(generation.find(SHORT_ROOT, 0, PREDICATE)).thenReturn(overlayVersion);
 				overlays = mock(LmdbAdjacencyOverlaySet.class);
+				when(overlays.contextCatalog()).thenReturn(contexts);
 				when(overlays.generationCount()).thenReturn(1);
 				when(overlays.generation(0)).thenReturn(generation);
 			}
@@ -503,6 +504,17 @@ class LmdbDirectGraphOpenCancellationTest {
 		}
 	}
 
+	@Test
+	void missingCatalogEntrySkipsEveryStatementOrder() throws Exception {
+		withFullSource(index, source -> {
+			for (StatementOrder order : StatementOrder.values()) {
+				try (var rows = source.statements(order, ROOT, PREDICATE, -1, UNKNOWN)) {
+					assertSame(EmptyRecordIterator.INSTANCE, rows, order.name());
+				}
+			}
+		});
+	}
+
 	private static void withFullSource(ImmutablePagedQuadCsfIndex lookup, SourceRead operation) throws Exception {
 		try (var arena = new LmdbAdjacencyArena(1L << 16);
 				var catalog = LmdbAdjacencyArenaCatalog.of(arena, index);
@@ -543,7 +555,7 @@ class LmdbDirectGraphOpenCancellationTest {
 		var base = new LmdbInMemoryAdjacencyIndex(revision, catalog, predicates, contexts, LmdbAdjacencyCoverage.full(),
 				lookup, nodePredicates, null, new LmdbAdjacencyMemoryAccount.Charge[0], null,
 				FRAGMENTS + 3L, FRAGMENTS + 3L,
-				LmdbAdjacencyPlaneStatistics.fromCsf(new long[] { PREDICATE }, index), null);
+				LmdbAdjacencyPlaneStatistics.fromCsf(new long[] { PREDICATE }, index));
 		return new LmdbAdjacencyPublishedState(1L, base, appliedRevision, Long.MAX_VALUE,
 				LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT);
 	}
