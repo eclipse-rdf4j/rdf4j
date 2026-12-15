@@ -37,3 +37,5 @@ samples need separate treatment. The requested CPU-time interval is 1 ms; inspec
 the actual distribution before inferring fine-grained timing. The harness does
 not request allocation events. For exploratory runs, override SIZES (comma-separated),
 WARM, RUNS, SMALL, MEDIUM or use CONTROLS=no. Use a new output directory per run.
+
+The report separates the legacy “each leg less than 15% slower than 6.1.0” threshold from the stricter “each leg faster” goal. The summed cycle cannot hide a slow leg. Cohort coverage and the class fingerprints within each arm are checked before reporting either.

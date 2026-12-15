@@ -26,6 +26,9 @@ public final class Doubling {
         System.out.printf("MATRIX,%s,%d,%d,%d,%d,%b,%d,%d,%d,%d%n", System.getProperty("java.runtime.version"),
                 Sequence.TRIPLE_MIB, Sequence.VALUE_MIB, Runtime.getRuntime().maxMemory(),
                 Runtime.getRuntime().availableProcessors(), Properties.lockTrackingEnabled(), warm, runs, medium, small);
+        System.out.print("COHORTS");
+        for (int size : sizes) System.out.print("," + size);
+        System.out.println();
         Sequence.provenance(LmdbStore.class);
         Sequence.provenance(SailRepository.class);
         for (String name : new String[]{"model.impl.DynamicModel", "sail.base.Changeset",
