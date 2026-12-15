@@ -213,6 +213,9 @@ test('"Copy state from…" in the repository switcher replaces the state of the 
 	await waitForRoute(page, 'query');
 	await expect.poll(() => editorText(page)).toBe(OTHER_QUERY);
 	await expect(bar).toHaveCount(0);
+	// The source has no graph, so the graph that was replaced is gone, as the question said.
+	expect(await storedGraph(page, OTHER_ID)).toBe(false);
+	expect(await storedGraph(page, NEW_ID)).toBe(false);
 
 	// The source keeps its own, and the page stays as copied when it is loaded again.
 	await page.reload({ waitUntil: 'domcontentloaded' });

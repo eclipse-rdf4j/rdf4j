@@ -433,8 +433,10 @@ namespace workbench {
         }
 
         /**
-         * Copy the Graph page's stored graph of one repository to another, and the graphs saved for it (which are
-         * kept per repository, not per user, and stay when the repository is deleted). Resolves once copied.
+         * Copy the Graph page's stored graph of one repository to another, in place of the graph that one has: where
+         * the source has none, the target is left with none, and a graph of the target that could not be read goes as
+         * well. Copied too are the graphs saved for the source (which are kept per repository, not per user, and stay
+         * when the repository is deleted). Resolves once copied.
          */
         export function copyStoredGraphs(from: Scope, to: Scope): Promise<void> {
             if (!from || !to || sameScope(from, to)) {
@@ -443,12 +445,29 @@ namespace workbench {
             const source = (archivedRepository(from.repositoryId) || from).repositoryId;
             return inGraphDatabase(['workspaces', 'snapshotMetadata', 'snapshots'], function(transaction, has) {
                 if (has('workspaces')) {
-                    eachStoredGraph(transaction, from.digest, from.repositoryId, from.user, function(at, scope) {
-                        const target = graphScopeFor(scope, to.repositoryId);
-                        if (target) {
-                            at.source.put(at.value, 'workspace:' + target);
+                    // One pass: a graph of the source is written under the target's key, and a graph of the target
+                    // is deleted unless it is one just written (the cursor meets what is written ahead of it).
+                    const written: { [key: string]: boolean } = {};
+                    const cursor = transaction.objectStore('workspaces').openCursor();
+                    cursor.onsuccess = function() {
+                        const at = cursor.result;
+                        if (!at) {
+                            return;
                         }
-                    });
+                        const key = String(at.key);
+                        const scope = key.indexOf('workspace:') === 0 ? key.substring('workspace:'.length) : null;
+                        if (scope !== null && graphScopeMatches(scope, from.digest, from.repositoryId, from.user)) {
+                            const target = graphScopeFor(scope, to.repositoryId);
+                            if (target) {
+                                at.source.put(at.value, 'workspace:' + target);
+                                written['workspace:' + target] = true;
+                            }
+                        } else if (scope !== null && !written[key]
+                                && graphScopeMatches(scope, to.digest, to.repositoryId, to.user)) {
+                            at.delete();
+                        }
+                        at.continue();
+                    };
                 }
                 if (!has('snapshotMetadata') || !has('snapshots') || source === to.repositoryId) {
                     return;
@@ -781,10 +800,8 @@ namespace workbench {
             const localStorage = local || browserStorage('localStorage');
             const sessionStorage = session || browserStorage('sessionStorage');
             const source = (archivedRepository(from.repositoryId) || from).repositoryId;
-            const tabs = queryTabsState(from, localStorage, sessionStorage);
-            if (queriesOf(tabs).length) {
-                replaceQueryTabs(to, tabs, localStorage, sessionStorage);
-            }
+            // In place of the target's own, also where the source has no query: the target is left one empty tab.
+            replaceQueryTabs(to, queryTabsState(from, localStorage, sessionStorage), localStorage, sessionStorage);
             const left = readWorkspace(from, localStorage);
             if (left) {
                 const was = '/repositories/' + encodeURIComponent(source) + '/';

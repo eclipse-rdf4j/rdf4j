@@ -315,6 +315,29 @@ test('copying state brings the queries, the pages with their addresses, the choi
     assert.equal(local.getItem(profiles('other')), '{"people":true}');
 });
 
+test('copying from a repository without queries leaves the target one empty tab in place of its own', () => {
+    const { workspace: shared, discarded } = sandboxed();
+    const tabs = (repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
+    const pages = (repository) => shared.WORKSPACE_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
+    // The source was only looked at: it has a page that was left, and no query.
+    const local = mapStorage({
+        [pages('seen')]: JSON.stringify({ lastView: 'graph', at: 1, pages: {
+            graph: { url: '/wb/repositories/seen/graph', scrollY: 0, form: [], extra: null, at: 1 } } }),
+        [tabs('new')]: tabsState('ASK { ?old ?p ?o }', 'rows-7')
+    });
+    const session = mapStorage();
+
+    shared.copyRepositoryState({ digest: SERVER, user: 'ada', repositoryId: 'seen' },
+        { digest: SERVER, user: 'ada', repositoryId: 'new' }, local, session);
+
+    const copied = JSON.parse(local.getItem(tabs('new')));
+    assert.deepEqual(copied.tabs.map((tab) => [tab.query, tab.lastRun]), [['', null]]);
+    assert.deepEqual(JSON.parse(session.getItem(tabs('new'))), copied);
+    assert.deepEqual(discarded, ['rows-7'], 'the saved results of the tabs replaced are given up');
+    assert.equal(shared.readWorkspace({ digest: SERVER, user: 'ada', repositoryId: 'new' }, local).pages.graph.url,
+        '/wb/repositories/new/graph');
+});
+
 test('what was added to a repository\'s graph before goes with the rest: set aside, copied, and not left behind', () => {
     const { workspace: shared } = sandboxed();
     const tabs = (repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
