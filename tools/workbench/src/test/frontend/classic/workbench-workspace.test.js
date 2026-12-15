@@ -363,6 +363,26 @@ test('a repository opened for the first time is offered a deleted repository\'s 
         source.deletedAt]), [['new', 2000], ['other', 1000], ['used', null]]);
 });
 
+test('the repository list is asked for an offer only when it could show a repository with state to be gone', () => {
+    const { workspace: shared } = sandboxed();
+    const tabs = (repository, user) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, user || '', repository]);
+    const scope = (repository) => ({ digest: SERVER, user: '', repositoryId: repository });
+    const session = mapStorage();
+    assert.equal(shared.listMayOffer(scope('new'), mapStorage(), session), false, 'this browser keeps nothing');
+    assert.equal(shared.listMayOffer(scope('new'), mapStorage({ [tabs('other', 'ada')]: tabsState('ASK {}') }),
+        session), false, 'another user\'s state is not offered');
+
+    const local = mapStorage({ [tabs('other')]: tabsState('ASK {}') });
+    assert.equal(shared.listMayOffer(scope('new'), local, session), true, 'the other repository may be gone');
+    assert.equal(shared.listMayOffer(scope('other'), local, session), false, 'a repository with state is not new');
+    shared.answerOffer(scope('new'), local);
+    assert.equal(shared.listMayOffer(scope('new'), local, session), false, 'an answered offer is not made again');
+
+    // What is already set aside is offered without the list (copyOffer).
+    shared.retireRepository(SERVER, 'other', undefined, local, session, 1000);
+    assert.equal(shared.listMayOffer(scope('later'), local, session), false, 'no other repository is left to check');
+});
+
 test('a page of a repository is remembered with what was typed, short values only, and read back', () => {
     const { workspace: shared } = sandboxed();
     const local = mapStorage();

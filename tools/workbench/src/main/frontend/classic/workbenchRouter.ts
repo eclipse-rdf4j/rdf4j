@@ -620,10 +620,10 @@ namespace workbench {
                 return;
             }
             let sources: any[] = [];
-            let fresh = false;
+            let ask = false;
             try {
                 sources = shared.copyOffer(scope);
-                fresh = !sources.length && !shared.hasState(scope);
+                ask = !sources.length && shared.listMayOffer(scope);
             } catch (error) {
                 // Without browser storage there is nothing to offer.
             }
@@ -632,10 +632,11 @@ namespace workbench {
                 return;
             }
             // A repository this browser keeps nothing for may replace one that was deleted elsewhere: the repository
-            // list says so, asked once per repository and page load.
+            // list says so, asked once per repository and page load, and only when this browser keeps the state of
+            // a repository that could be the deleted one.
             const key = shared.scopeKey('', scope);
             const check = views().checkRepositories;
-            if (fresh && !listChecked[key] && typeof check === 'function') {
+            if (ask && !listChecked[key] && typeof check === 'function') {
                 listChecked[key] = true;
                 const route = currentRoute;
                 Promise.resolve(check((window as any).document)).then(() => {

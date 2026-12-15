@@ -120,6 +120,23 @@ test.afterAll(async ({ request }) => {
 	}
 });
 
+test('a browser that keeps no state of another repository does not ask for the repository list', async ({ browser }) => {
+	// The list could only say that a repository this browser keeps state for is gone: there is none.
+	const context = await browser.newContext();
+	const fresh = await context.newPage();
+	const asked = [];
+	fresh.on('request', (request) => {
+		if (new URL(request.url()).pathname.endsWith('/repositories/NONE/repositories')) {
+			asked.push(request.url());
+		}
+	});
+	await fresh.goto(repositoryPageUrl(LATER_ID, 'summary'), { waitUntil: 'domcontentloaded' });
+	await waitForRoute(fresh, 'summary');
+	await fresh.waitForLoadState('networkidle');
+	expect(asked).toEqual([]);
+	await context.close();
+});
+
 test('a repository opened for the first time is offered the state of a deleted one, and Copy brings it', async ({
 	request
 }) => {

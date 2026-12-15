@@ -851,6 +851,20 @@ namespace workbench {
             return deleted ? sources : [];
         }
 
+        /**
+         * Whether the repository list could bring an offer (copyOffer) for a repository that has none: this browser
+         * keeps nothing for it, its offer is not answered, and it keeps state for another repository that the list
+         * may show to be gone (retireMissingRepositories). Without such a repository the list changes nothing.
+         */
+        export function listMayOffer(scope: Scope, local?: Storage, session?: Storage): boolean {
+            if (!scope || archivedRepository(scope.repositoryId) || hasState(scope, local, session)
+                    || text(local || browserStorage('localStorage'), scopeKey(OFFER_PREFIX, scope)) === 'done') {
+                return false;
+            }
+            return stateSources(scope.digest, scope.user, scope.repositoryId, local, session)
+                .some(function(source) { return source.deletedAt === null; });
+        }
+
         /** The offer to copy state into a repository was taken or dismissed: it is not made again. */
         export function answerOffer(scope: Scope, local?: Storage): void {
             if (scope) {
