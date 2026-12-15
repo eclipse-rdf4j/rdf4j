@@ -625,17 +625,18 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			int globalPage = Math.addExact(shardFirstPageIds[floor], localPage);
 			long address = shard.validatedPageAddress(localPage);
-			if (rawContext >= 0 && !rowMayContainContext(globalPage, address, rawRowId, rawContext, cancellationPoll,
-					cursor)) {
-				return 0;
-			}
 			if (cursor.owner != this || cursor.globalPage != globalPage) {
+				// Retain the page header even on a graph miss so the next probe can reuse its row bounds.
 				cursor.pageChanged(this, partition, globalPage, address);
 			}
-		} else if (rawContext >= 0
-				&& !rowMayContainContext(cursor.globalPage, pageAddress(cursor.globalPage), rawRowId, rawContext,
-						cancellationPoll, cursor)) {
-			return 0;
+		}
+		if (rawContext >= 0 && cursor.commonContext >= 0 && cursor.commonContext != rawContext) {
+			// Only the last row can continue onto a page with a different graph.
+			if (rawRowId != cursor.pageLastRow && !cursor.trackSinglePageContextMiss
+					|| !rowMayContainContext(cursor.globalPage, pageAddress(cursor.globalPage), rawRowId, rawContext,
+							cancellationPoll, cursor)) {
+				return 0;
+			}
 		}
 		int localRow = cursor.findRowCached(rawRowId);
 		if (localRow < 0 || !cursor.reusablePage) {
@@ -3957,6 +3958,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private long rowRadixAddress;
 		private long pageFirstRow;
 		private long pageLastRow;
+		private long commonContext;
 		private int partition = -1;
 		/** Global page id; replaces separate shard/local-page fields on the hot cursor. */
 		private int globalPage = -1;
@@ -3997,6 +3999,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.rowRadixAddress = rowRadixBits == 0 ? 0
 					: pageAddress + UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
 			int flags = UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT);
+			this.commonContext = (flags & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0 ? -1L
+					: UnsafeAccess.getLongLE(pageAddress + CompactCsfPageFormat.COMMON_CONTEXT_AT);
 			this.reusablePage = (flags & CompactCsfPageFormat.FLAG_CONTINUATION) == 0;
 			this.pageLookups = 0;
 			PackedLongVector.NativeSearchState state = searchState;

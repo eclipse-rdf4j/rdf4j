@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -33,7 +34,9 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -86,6 +89,33 @@ class LmdbFreshValueSessionLifetimeTest {
 		assertStored(union(first, second));
 		reopen();
 		assertStored(union(first, second));
+	}
+
+	@Test
+	void rollbackInvalidatesLazyCoreLiteralFromContinuedFreshSession() throws Exception {
+		open();
+		ValueStore values = store.getBackingStore().valueStore();
+		Value literal = F.createLiteral("uncommitted long literal must not inline");
+		try (var connection = store.getConnection()) {
+			connection.begin(IsolationLevels.NONE);
+			for (int i = 0; i < 8; i++) {
+				connection.addStatement(F.createIRI("urn:first:" + i), P, F.createIRI("urn:object"));
+			}
+			connection.commit();
+			assertThat(store.getBackingStore().hasActiveFreshValueSession()).isTrue();
+
+			connection.begin(IsolationLevels.NONE);
+			for (int i = 0; i < LmdbStoreConfig.BULK_OPERATION_SIZE; i++) {
+				connection.addStatement(F.createIRI("urn:second:" + i), P, literal);
+			}
+			long id = values.getId(literal);
+			assertThat(ValueIds.isCoreLiteralReference(id)).isTrue();
+			LmdbValue lazy = values.getLazyValue(id);
+			connection.rollback();
+
+			assertThat(values.getId(literal)).isEqualTo(LmdbValue.UNKNOWN_ID);
+			assertThatThrownBy(lazy::init).isInstanceOf(SailException.class);
+		}
 	}
 
 	@Test
