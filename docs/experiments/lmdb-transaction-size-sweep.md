@@ -95,3 +95,39 @@ The [second matched Docker sweep](https://github.com/HASMAC-AS/rdf4j/actions/run
 No primary size was faster in all three legs. Only 200,000 met the less-than-15%-slower ceiling in every leg. At 200,000, the total improved 956.11 → 697.04 ms but the two rollback legs were +3.92% and +0.64%. At 16, the total was 1.149 ms versus 0.247 ms on the matched 6.1.0 arm. These are separate hosted runs from f2e50ca1; differences in absolute wall time between their assigned runners are not causal.
 
 The upper-size benchmark did **not** finish an ABBA pair. On the 6.1.0 arm, a warm-up at 1,048,576 and a scored 524,288 cycle completed. The first scored 1,048,576 cycle hit **Java heap space** during the add stage of the commit leg at 768 MiB, while upgrading its spill buffer to a LinkedHashModel. The candidate upper arm was not reached. This is a heap/sizing failure in the legacy control under this workload, not a result mismatch or a measured 1M speedup. Keep the main matrix at 768 MiB and run any upper-size matched comparison as a separately labelled heap cohort.
+
+## Split Docker rerun: 768 MiB primary and matched 2 GiB upper
+
+[Run 49666379047 at 10cc0c90](https://github.com/HASMAC-AS/rdf4j/actions/runs/49666379047) finished both jobs. Reprocessing the checksum-verified artifacts reproduced the published medians, with 2,080 scored primary cycles and 16 scored upper cycles, all exact after reopen. Primary and upper are independent runners and heap cohorts. The engine revision is unchanged from 46a9e24e.
+
+**2 GiB upper, four scored cycles per arm and size:**
+
+| Statements | Cycles/arm | First rollback leg | Commit leg | Final rollback leg | Whole cycle |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 524,288 | 4 | -10.05% | -33.81% | -12.10% | -28.00% |
+| 1,048,576 | 4 | -20.63% | -37.59% | -28.05% | -34.99% |
+
+At 1,048,576 statements, the cycle was 4.892 → 3.180 s (−34.99%). This is an improvement at a matched 2 GiB heap and not a solution to the 6.1.0 768 MiB OOM, nor a claim about tail latency from four scored cycles.
+
+**768 MiB primary:**
+
+| Statements | Cycles/arm | First rollback leg | Commit leg | Final rollback leg | Whole cycle |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 122 | +754.42% | +224.14% | +1059.71% | +363.08% |
+| 32 | 122 | +671.38% | +178.20% | +820.08% | +284.11% |
+| 64 | 122 | +593.99% | +103.63% | +651.56% | +183.73% |
+| 128 | 122 | +512.89% | +46.85% | +449.97% | +108.22% |
+| 256 | 122 | +448.01% | +61.50% | +292.37% | +105.75% |
+| 512 | 122 | +334.48% | +77.72% | +215.01% | +100.77% |
+| 1,024 | 122 | +294.99% | +11.34% | +127.45% | +35.44% |
+| 2,048 | 34 | +192.78% | -3.72% | +115.01% | +12.87% |
+| 4,096 | 34 | +131.59% | -10.80% | +88.22% | +0.45% |
+| 8,192 | 34 | +98.62% | -17.77% | +68.94% | -8.81% |
+| 16,384 | 34 | +57.39% | -26.05% | +52.54% | -16.64% |
+| 32,768 | 10 | +44.88% | -40.14% | +38.91% | -31.64% |
+| 65,536 | 10 | +32.40% | -21.62% | +29.79% | -7.84% |
+| 131,072 | 10 | +18.33% | -40.32% | +16.87% | -34.90% |
+| 200,000 | 10 | +2.28% | -30.04% | +5.16% | -26.52% |
+| 262,144 | 10 | +10.79% | -33.14% | +13.47% | -28.11% |
+
+No primary size was faster on all three legs; 200,000 and 262,144 were below the older per-leg +15% ceiling. The 16-statement cycle remained 1.174 versus 0.253 ms. The separate CPU-only profiles contained 29,148 release and 19,318 candidate samples with zero allocation events. The range-wide target remains open.
