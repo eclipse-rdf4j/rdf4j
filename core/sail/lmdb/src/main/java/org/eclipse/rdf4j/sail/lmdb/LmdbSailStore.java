@@ -7114,6 +7114,9 @@ class LmdbSailStore implements SailStore {
 							duringValueOverlayWarmupScanForTest, format, true)
 					: valueStoreFactory.create(new File(dataDir, "values"), properties, config);
 			this.valueStore = valueStore;
+			if (temporaryOverflow) {
+				valueStore.enableSpillPayloadSharing();
+			}
 			if (afterValueStoreOpenForTest != null) {
 				afterValueStoreOpenForTest.accept(valueStore);
 			}

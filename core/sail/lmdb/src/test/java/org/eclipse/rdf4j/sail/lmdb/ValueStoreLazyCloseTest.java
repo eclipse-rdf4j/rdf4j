@@ -14,15 +14,25 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.Closeable;
+import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.AbstractMemoryOverflowModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -30,16 +40,86 @@ import org.junit.jupiter.api.io.TempDir;
 class ValueStoreLazyCloseTest {
 	@Test
 	void closingDoesNotPinDiscardedLazyResults(@TempDir Path root) throws Exception {
+		runInConstrainedHeap(ValueStoreLazyCloseTest.class, root);
+	}
+
+	@Test
+	void retainedSpillResultsSurviveRollback(@TempDir Path root) throws Exception {
+		runInConstrainedHeap(RetainedResults.class, root);
+	}
+
+	@Test
+	void spillSharesOnlyUnchangedPayloadsFromTheSameRevision(@TempDir Path root) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var owner = new LmdbStore(root.resolve("owner").toFile(), new LmdbStoreConfig("spoc"));
+		owner.init();
+		LmdbValue retained;
+		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown);
+				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false)) {
+			var values = spill.valueStore();
+			values.startTransaction(true);
+			long id = values.storeValue(vf.createLiteral("original"));
+			values.commit();
+			var first = (LmdbLiteral) values.getLazyValue(id);
+			var second = (LmdbLiteral) values.getLazyValue(id);
+			retained = values.getLazyValue(id);
+			assertNotSame(first, second);
+			assertSame(first.getLabel(), second.getLabel());
+			first.setLabel("changed");
+			second.setLabel("also changed");
+			assertEquals("original", values.getLazyValue(id).stringValue());
+
+			values.startTransaction(true);
+			long aborted = values.storeValue(vf.createLiteral("aborted"));
+			assertTrue(ValueIds.isCoreLiteralReference(aborted));
+			var pending = values.getLazyValue(aborted);
+			values.rollback();
+			values.startTransaction(true);
+			long replacement = values.storeValue(vf.createLiteral("replacement"));
+			values.commit();
+			assertEquals("replacement", values.getLazyValue(replacement).stringValue());
+			assertThrows(SailException.class, pending::init);
+			assertFalse(retained.isInitialized());
+		}
+		assertEquals("original", retained.stringValue());
+	}
+
+	@Test
+	void earlierTaggedLiteralSurvivesRollbackOfLaterAppends(@TempDir Path root) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var owner = new LmdbStore(root.resolve("owner").toFile(), new LmdbStoreConfig("spoc"));
+		owner.init();
+		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown);
+				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false)) {
+			var values = spill.valueStore();
+			values.startTransaction(true);
+			long committed = values.storeValue(vf.createLiteral("committed"));
+			values.commit();
+			assertTrue(ValueIds.isCoreLiteralReference(committed));
+
+			// The later writer spans the tagged payload, but the original ordinal predates it.
+			values.startTransaction(true);
+			for (long i = 0; i < ValueIds.getValue(committed); i++) {
+				values.storeValue(vf.createBNode("new-" + i));
+			}
+			var earlier = values.getLazyValue(committed);
+			values.rollback();
+			assertEquals("committed", earlier.stringValue());
+		}
+	}
+
+	static void runInConstrainedHeap(Class<?> probe, Path root) throws Exception {
 		Path log = root.resolve("child.log");
 		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
 		Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-				"-Xms64m", "-Xmx64m", "-ea", "--enable-native-access=ALL-UNNAMED", "-cp", classpath,
-				ValueStoreLazyCloseTest.class.getName(), root.resolve("values").toString())
+				"-Xms64m", "-Xmx64m", "-XX:+ExitOnOutOfMemoryError", "-Djava.io.tmpdir=" + root, "-ea",
+				"--enable-native-access=ALL-UNNAMED", "-cp", classpath,
+				probe.getName(), root.resolve("values").toString())
 						.redirectErrorStream(true)
 						.redirectOutput(log.toFile())
 						.start();
 		try {
-			assertTrue(child.waitFor(60, TimeUnit.SECONDS), "close did not finish");
+			assertTrue(child.waitFor(60, TimeUnit.SECONDS), () -> probe.getName() + " did not finish");
 			assertEquals(0, child.exitValue(), Files.readString(log));
 		} finally {
 			if (child.isAlive()) {
@@ -69,5 +149,54 @@ class ValueStoreLazyCloseTest {
 		}
 		assertEquals(label, first.stringValue());
 		assertEquals(label, last.stringValue());
+	}
+
+	private static final class RetainedResults {
+		static void main(String[] args) throws Exception {
+			Path directory = Path.of(args[0]);
+			var vf = SimpleValueFactory.getInstance();
+			var predicate = vf.createIRI("urn:p");
+			// Alternate objects so the statement iterator cannot reuse the previous row's object.
+			var objects = new Value[] { vf.createLiteral("a".repeat(64 * 1024)),
+					vf.createLiteral("b".repeat(64 * 1024)) };
+			var retained = new ArrayList<Value>();
+			var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc")) {
+				boolean spilled;
+
+				@Override
+				LmdbSailStore createOverflowStore(File directory, boolean useSketchBasedJoinEstimator)
+						throws IOException {
+					spilled = true;
+					return super.createOverflowStore(directory, useSketchBasedJoinEstimator);
+				}
+			};
+			store.init();
+			// This child JVM owns the process-wide spill reserve.
+			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = Integer.MAX_VALUE;
+			try (var cleanup = LmdbTestUtil.onClose(store::shutDown); var connection = store.getConnection()) {
+				connection.begin(IsolationLevels.SNAPSHOT);
+				for (int i = 0; i < 2048; i++) {
+					connection.addStatement(vf.createIRI("urn:s:" + i), predicate, objects[i % 2]);
+				}
+				assertTrue(store.spilled);
+				try (var rows = connection.getStatements(null, predicate, null, false)) {
+					while (rows.hasNext()) {
+						retained.add(rows.next().getObject());
+					}
+				}
+				assertEquals(2048, retained.size());
+				connection.rollback();
+			}
+			// Force every result to remain usable after the spill and its backing store have closed.
+			int first = 0;
+			for (Value value : retained) {
+				if (objects[0].stringValue().equals(value.stringValue())) {
+					first++;
+				} else {
+					assertEquals(objects[1].stringValue(), value.stringValue());
+				}
+			}
+			assertEquals(1024, first);
+		}
 	}
 }

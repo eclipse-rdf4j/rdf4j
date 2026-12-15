@@ -67,6 +67,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
@@ -936,6 +937,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private final int valueHashCacheMask;
 
 	private volatile ValueCacheEpoch valueCaches;
+	private BoundedConcurrentCache<SpillPayloadKey, SpillPayload> spillPayloads;
 	private final int snapshotLookupCacheCapacity;
 	/**
 	 * Committed statement-index identities of recently resolved lookup constants, shared by the snapshots of one
@@ -4994,8 +4996,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private boolean isWriterAssigned(long id) {
-		return id != LmdbValue.UNKNOWN_ID && !ValueIds.isInlined(id) && (writerReusedIds.contains(id)
-				|| ValueIds.getValue(id) >= writerFirstAppendedId && ValueIds.getValue(id) < nextId);
+		if (id == LmdbValue.UNKNOWN_ID || ValueIds.isInlined(id)) {
+			return false;
+		}
+		// The append range counts allocations. A stored core literal also packs a datatype tag into its ID.
+		long ordinal = ValueIds.referenceOrdinal(id);
+		return writerReusedIds.contains(id) || ordinal >= writerFirstAppendedId && ordinal < nextId;
 	}
 
 	/** Called only by the owning writer, before reclaiming records or exposing an unresolved writer-assigned ID. */
@@ -7116,8 +7122,61 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		cacheValue(id, decoded, sourceRevision);
 	}
 
+	/**
+	 * A spill has no strong value cache. Share decoded fields between live shells, including those initialized by
+	 * shutdown, without making a scan retain its discarded results. Called before the spill store is published.
+	 */
+	void enableSpillPayloadSharing() {
+		spillPayloads = new BoundedConcurrentCache<>(MIN_DEFAULT_VALUE_CACHE_SIZE);
+	}
+
+	private record SpillPayloadKey(long revisionId, long id, int bank) {
+	}
+
+	private static final class SpillPayload extends WeakReference<LmdbValue> {
+		private final long semanticVersion;
+
+		private SpillPayload(LmdbValue value) {
+			super(value);
+			semanticVersion = value.getSemanticVersion();
+		}
+
+		private LmdbValue current() {
+			LmdbValue value = get();
+			return value != null && semanticVersion != LmdbValue.UNKNOWN_ID
+					&& semanticVersion == value.getSemanticVersion() ? value : null;
+		}
+	}
+
+	private SpillPayloadKey spillPayloadKey(long id, ValueStoreRevision source) {
+		// A result may outlive several dictionary revisions. Do not retain its scope or share with a later
+		// association of the same ID. Triple terms share their individual leaves as those are decoded.
+		if (!(source instanceof ValueStoreRevision.Lazy lazy) || lazy.getValueStore() != this
+				|| !(lazy.unwrapped() instanceof ValueStoreRevision.Default) || !reusableAssociation(lazy)
+				|| ValueIds.isInlined(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
+			return null;
+		}
+		return new SpillPayloadKey(lazy.getRevisionId(), id, ValuePosition.cacheBank(lazy.getPositionMask()));
+	}
+
+	private LmdbValue cachedPayload(long id, ValueStoreRevision source) {
+		if (spillPayloads == null) {
+			return cachedValue(id, source);
+		}
+		SpillPayloadKey key = spillPayloadKey(id, source);
+		SpillPayload entry = key == null ? null : spillPayloads.get(key);
+		return entry == null ? null : entry.current();
+	}
+
 	void cacheValue(long id, LmdbValue value, ValueStoreRevision sourceRevision) {
 		if (value == null || !value.isInitialized() || value instanceof PreparedLmdbValue.Prepared) {
+			return;
+		}
+		if (spillPayloads != null) {
+			SpillPayloadKey key = spillPayloadKey(id, sourceRevision);
+			if (key != null && value.getInternalID() == id) {
+				spillPayloads.put(key, new SpillPayload(value));
+			}
 			return;
 		}
 		ValueCacheEpoch caches = valueCaches;
@@ -7864,7 +7923,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		ensureAssociationReadable(valueRevision);
 		// Try to get from cache
-		LmdbValue cached = cachedValue(id, valueRevision);
+		LmdbValue cached = cachedPayload(id, valueRevision);
 		if (cached != null) {
 			value.setFromInitializedValue(cached);
 			return true;
@@ -8082,7 +8141,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		ensureAssociationReadable(valueRevision);
-		LmdbValue cached = cachedValue(id, valueRevision);
+		LmdbValue cached = cachedPayload(id, valueRevision);
 		if (cached != null && sameRevision(cached.getValueStoreRevision(), expectedRevision)) {
 			value.setFromInitializedValue(cached);
 			finishBatchDecode(value, id, valueRevision, resolvedRevision != null);
@@ -16788,6 +16847,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				} finally {
 					try {
 						sharedLazyValues.finishMaterialization();
+						if (spillPayloads != null) {
+							spillPayloads.clear();
+						}
 					} catch (Throwable closeFailure) {
 						failure = appendFailure(failure, closeFailure);
 					}
