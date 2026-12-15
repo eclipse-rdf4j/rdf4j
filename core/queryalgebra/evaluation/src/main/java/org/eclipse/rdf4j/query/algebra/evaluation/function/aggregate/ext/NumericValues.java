@@ -19,10 +19,10 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs.NumericKind;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * A growable collection of numeric literals with a parallel array of {@code double} sort keys, supporting exact order
@@ -45,12 +45,7 @@ final class NumericValues {
 			keys = Arrays.copyOf(keys, size * 2);
 		}
 		NumericKind kind = FunctionArgs.numericKind(literal);
-		double key;
-		try {
-			key = literal.doubleValue();
-		} catch (NumberFormatException e) {
-			throw new ValueExprEvaluationException("not a valid number: " + value);
-		}
+		double key = doubleValue(literal);
 		if (Double.isNaN(key)) {
 			throw new ValueExprEvaluationException("NaN is not supported in order statistics");
 		}
@@ -62,11 +57,11 @@ final class NumericValues {
 		size++;
 	}
 
-	static Literal asNumeric(Value value) {
+	private static Literal asNumeric(Value value) {
 		if (value instanceof Literal literal) {
-			CoreDatatype datatype = literal.getCoreDatatype();
-			if (datatype.isXSDDatatype() && ((CoreDatatype.XSD) datatype).isNumericDatatype()) {
-				if (!XMLDatatypeUtil.isValidValue(literal.getLabel(), datatype)) {
+			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
+			if (datatype != null && datatype.isNumericDatatype()) {
+				if (QueryOperands.validatedNumericOperand(literal, datatype) == null) {
 					throw new ValueExprEvaluationException("not a valid number: " + value);
 				}
 				return literal;
@@ -76,12 +71,33 @@ final class NumericValues {
 	}
 
 	static double asDouble(Value value) {
-		Literal literal = asNumeric(value);
+		return doubleValue(asNumeric(value));
+	}
+
+	private static double doubleValue(Literal literal) {
 		try {
-			return literal.doubleValue();
+			return literal.getCoreDatatype() == CoreDatatype.XSD.FLOAT ? QueryOperands.floatValue(literal)
+					: QueryOperands.doubleValue(literal);
 		} catch (NumberFormatException e) {
-			throw new ValueExprEvaluationException("not a valid number: " + value, e);
+			throw new ValueExprEvaluationException("not a valid number: " + literal, e);
 		}
+	}
+
+	static BigDecimal fraction(Value value) {
+		Literal literal = asNumeric(value);
+		BigDecimal fraction;
+		try {
+			fraction = switch (FunctionArgs.numericKind(literal)) {
+			case INTEGER, DECIMAL -> exact(literal);
+			case FLOAT, DOUBLE -> BigDecimal.valueOf(doubleValue(literal));
+			};
+		} catch (NumberFormatException e) {
+			throw new ValueExprEvaluationException("quantile fraction is not a valid number: " + value, e);
+		}
+		if (fraction.signum() < 0 || fraction.compareTo(BigDecimal.ONE) > 0) {
+			throw new ValueExprEvaluationException("quantile fraction must be between 0 and 1: " + value);
+		}
+		return fraction;
 	}
 
 	int size() {
@@ -101,17 +117,35 @@ final class NumericValues {
 	}
 
 	BigDecimal exact(int position) {
-		return FunctionArgs.numericKind(literals[position]) == NumericKind.INTEGER
-				? new BigDecimal(literals[position].integerValue())
-				: literals[position].decimalValue();
+		return exact(literals[position]);
+	}
+
+	private static BigDecimal exact(Literal literal) {
+		try {
+			return FunctionArgs.numericKind(literal) == NumericKind.INTEGER
+					? new BigDecimal(QueryOperands.integerValue(literal))
+					: QueryOperands.decimalValue(literal);
+		} catch (NumberFormatException e) {
+			throw new ValueExprEvaluationException("not a valid number: " + literal, e);
+		}
 	}
 
 	private int compare(int i, int j) {
-		int c = Double.compare(keys[i], keys[j]);
-		if (c != 0 || !allExact) {
-			return c;
+		if (keys[i] != keys[j]) {
+			return Double.compare(keys[i], keys[j]);
 		}
-		return exact(i).compareTo(exact(j));
+		boolean floatingI = literals[i].getCoreDatatype().asXSDDatatypeOrNull().isFloatingPointDatatype();
+		boolean floatingJ = literals[j].getCoreDatatype().asXSDDatatypeOrNull().isFloatingPointDatatype();
+		if (floatingI && floatingJ) {
+			return 0;
+		}
+		// Keep ties transitive even when a floating key collides with two distinct exact values.
+		if (Double.isInfinite(keys[i]) && floatingI != floatingJ) {
+			return floatingI == (keys[i] > 0) ? 1 : -1;
+		}
+		BigDecimal left = floatingI ? new BigDecimal(keys[i]) : exact(i);
+		BigDecimal right = floatingJ ? new BigDecimal(keys[j]) : exact(j);
+		return left.compareTo(right);
 	}
 
 	/**

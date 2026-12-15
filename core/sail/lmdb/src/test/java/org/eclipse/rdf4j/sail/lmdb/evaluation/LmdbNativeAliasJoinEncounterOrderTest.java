@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -479,8 +480,11 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 						new QueryEvaluationContext.Minimal((Dataset) null), strategy,
 						(NativeLmdbQuerySource) dataset);
 				assertThat(outcome.isSupported()).as("the correlated custom aggregate compiles natively").isTrue();
-				assertThat(outcome.step()).isInstanceOf(NativeGroupStep.class);
-				NativeGroupStep compiled = (NativeGroupStep) outcome.step();
+				assertThat(outcome.step()).isInstanceOf(NativeBindingAssignmentGuardStep.class);
+				QueryEvaluationStep nativeStep = ((NativeBindingAssignmentGuardStep) outcome.step())
+						.compiledNativeStep();
+				assertThat(nativeStep).isInstanceOf(NativeGroupStep.class);
+				NativeGroupStep compiled = (NativeGroupStep) nativeStep;
 				assertThat(compiled.arg).as("the compiler retains the outer repeatable equality filter")
 						.isInstanceOf(FilterPlan.class);
 				FilterPlan outerFilter = (FilterPlan) compiled.arg;
@@ -544,8 +548,10 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(group,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, (NativeLmdbQuerySource) dataset);
 			assertThat(outcome.isSupported()).as("the DISTINCT alias query compiles natively").isTrue();
-			assertThat(outcome.step()).isInstanceOf(NativeGroupStep.class);
-			NativeGroupStep compiled = (NativeGroupStep) outcome.step();
+			assertThat(outcome.step()).isInstanceOf(NativeBindingAssignmentGuardStep.class);
+			QueryEvaluationStep nativeStep = ((NativeBindingAssignmentGuardStep) outcome.step()).compiledNativeStep();
+			assertThat(nativeStep).isInstanceOf(NativeGroupStep.class);
+			NativeGroupStep compiled = (NativeGroupStep) nativeStep;
 			assertThat(compiled.arg).as("the compiled join retains its alias alternative")
 					.isInstanceOf(NativeAliasJoinPlan.class);
 			if (!(compiled.arg instanceof NativeAliasJoinPlan sourceAlias)) {
@@ -867,8 +873,11 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 				LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(group,
 						new QueryEvaluationContext.Minimal((Dataset) null), strategy, (NativeLmdbQuerySource) dataset);
 				assertThat(outcome.isSupported()).as("the exact aggregate query compiles natively").isTrue();
-				assertThat(outcome.step()).isInstanceOf(NativeGroupStep.class);
-				NativeGroupStep compiled = (NativeGroupStep) outcome.step();
+				assertThat(outcome.step()).isInstanceOf(NativeBindingAssignmentGuardStep.class);
+				QueryEvaluationStep nativeStep = ((NativeBindingAssignmentGuardStep) outcome.step())
+						.compiledNativeStep();
+				assertThat(nativeStep).isInstanceOf(NativeGroupStep.class);
+				NativeGroupStep compiled = (NativeGroupStep) nativeStep;
 				assertThat(compiled.arg).isInstanceOf(NativeAliasJoinPlan.class);
 				NativeAliasJoinPlan alias = (NativeAliasJoinPlan) compiled.arg;
 				DirectTableResult optimized = evaluatePhysicalTable(dataset, compiled, alias, group);

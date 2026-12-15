@@ -871,7 +871,11 @@ final class LmdbNativeParallelPipelines {
 				try {
 					worker.activate(replayContext);
 					observeWorkerFilterCloseFailures(ownedPlan);
-					task.run();
+					try (var dictionaryReader = SlotPlan.mayReadDictionary(ownedPlan)
+							? ownedSource.openWorkerDictionaryReader()
+							: null) {
+						task.run();
+					}
 				} catch (Throwable problem) {
 					recordTaskFailure(problem, replayContext);
 				}
@@ -891,7 +895,11 @@ final class LmdbNativeParallelPipelines {
 							NativeScalarPlan.WorkerContext.forSource(ownedSource, workerEvaluationContext));
 					workerPlans[workerIndex] = ownedPlan;
 					observeWorkerFilterCloseFailures(ownedPlan);
-					runWorker(workerIndex, ownedPlan);
+					try (var dictionaryReader = SlotPlan.mayReadDictionary(ownedPlan)
+							? ownedSource.openWorkerDictionaryReader()
+							: null) {
+						runWorker(workerIndex, ownedPlan);
+					}
 				} catch (Throwable problem) {
 					recordTaskFailure(problem, replayContext);
 				}

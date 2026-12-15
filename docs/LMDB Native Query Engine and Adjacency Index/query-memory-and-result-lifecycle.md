@@ -26,6 +26,52 @@ Native plan objects describe execution shape. Per-open bind state, scanners, adj
 
 Close must cascade through the result wrapper to its input cursor, close native scanner/probe/adjacency leases, cancel or drain worker tasks where that execution family requires it, and release memory reservations. Snapshot/generation leases are separate: storage code owns their retention and release, and a query cannot hold an adjacency cursor past the source's snapshot contract. Inspect operator-specific close paths before adding another buffer or asynchronous continuation.
 
+### Aggregate scan windows
+
+The interpreted and generated parallel aggregate kernels claim disjoint ranges from a shared ordinal counter. A worker reuses a pair of endpoints. The full range count and the quotient and remainder of the division suffice to reconstruct every half-open interval. Increasing the range count retains no extra descriptors. A page that continues an earlier run still belongs to exactly one interval.
+
+Large, ungrouped incoming scans can subdivide each ordinary window by up to the admitted worker count. This applies to independent lexical filters, numeric reductions of pure key-derived expressions and object extrema. The planner checks the inputs of every operation and can follow direct aliases. A worker can then help with an expensive part of the dictionary after finishing its first interval. The scheduler caps the count by physical units and the existing minimum number of independent keys per scan range. Repeated statements increase a run's weight without increasing this key count. Grouped, distinct, ordered and composed scans keep their ordinary boundaries. Metadata-only counts also keep the ordinary split. This decision does not change worker admission or the serial prefix-run strategy.
+
+### Native operator state and join buffers
+
+A worker reads pure scalar operands from a register view. Its decoded-input memo checks the actual argument ID, codec and authority. Nested evaluation can still use the ordinary scratch row. No current solution or dictionary reference is held by the generated class cache.
+
+A count-only path site can retain completed endpoint counts for repeated starts. Each kernel activation owns a separate table for its fixed adjacency and path operator. Each key includes the start and every context operand. The table uses at most 2,048 longs, with at most 256 slots and half occupancy. A refused reservation or full table leaves exact traversal available. One discovered set tracks reachable nodes during traversal. For `p+`, the start becomes an endpoint only if an accepted edge returns to it. Cancellation and partial coverage never publish an entry. The aggregate memory owner releases the reservation on close.
+
+A native execution context publishes operator state in a concurrent map. A hit reads the map and checks for terminal close. A miss rechecks under the admission lock before starting a factory or waiting for another initializer. The execution scope or attempt still governs the lifetime of the returned value. For `EXISTS`, each worker's filter has its own state key. Reusing a prepared plan in another evaluation cannot reuse that state.
+
+A packed join worker reuses one set of windows across ordered intersections. Its widest intersection determines the neighbor capacity, with up to 256 IDs per simultaneous run. The maximum number of context-sensitive runs determines the separate context capacity. The worker reserves the arrays against the query budget before allocating them. On refusal it reads individual IDs for the rest of that runtime. Changing parents invalidates both the previous window and the previous context span. Closing the runtime releases the reservation, including after a partial read.
+
+### String expression state
+
+A composed predicate with repeated pure inputs has a fixed number of temporary slots per invocation. The slots distinguish pending work, errors and valid results. Mutable results never live on a prepared plan. The UTF-8 matcher keeps an immutable encoded needle and, for substring search, a prefix table in the query execution context. It reserves their memory before allocating them. A refused reservation uses the decoded expression. Workers can share the read-only pattern. The scan position belongs to one label, and compressed reads copy bounded ranges into scratch storage. No borrowed record or native address escapes a callback. Projecting a matching label may still require materializing it.
+
+### Numeric and calendar operands
+
+The existing bounded decode cache can hold a validated exact number from an inline ID or dictionary record, or a complete decoded term in a position slot. Parallel readers publish the ID and value together as one immutable entry. A later lexical consumer can reconstruct a canonical inline spelling. For a dictionary number it reads the original record, preserving signs, whitespace, scale and leading zeros. Either operation upgrades the slot to a full decoded term. A collision only requires another decode. A zero-capacity bank still permits direct evaluation without retaining the result.
+
+A numeric dictionary callback borrows the raw address or the compressed record only for its synchronous call. The per-thread reader can retain a 4 KiB overlay buffer and a 4,096-character buffer for exact decimal parsing. Both are allocated on demand. Validity tests scan longer labels in chunks. Arithmetic on longer labels uses ordinary decoding. Nested reads use an independent reader. The callback clears the borrowed address and record on every exit. A number alone never supplies the spelling of a dictionary term.
+
+A lexical calendar constant carries a detached literal so the existing thread-local parser cache can reuse it while resident. A cached comparison keeps a packed constant in its original representation until the first fallback. Each worker can then reuse one detached operand without retaining the dictionary or a reader.
+
+### Aggregate values
+
+The shared IR hooks store a fitting integer or scaled decimal subtotal in the same group slot that tracks the retained size of a promoted literal. A state byte identifies the representation, decimal scale and any type error. Only averages need a separate count array. The hooks reserve replacement capacity before growth and charge promoted values through the existing numeric memory account. Worker binding supplies the store and any Boolean-to-integer IDs so a reusable kernel retains neither.
+
+The in-memory group reducer reuses the counter slot of each eligible SUM or AVG for its coefficient and the subtotal slot for its scale. Memory accounting inspects retained values without formatting a subtotal. Promoted or spilled values keep their existing accounting.
+
+Each worker can retain one short plain-string incumbent by store ID and position. The query ledger must admit that storage. A refusal leaves the ordinary decoded-value cache in use. The raw comparator borrows the current record. The overlay comparator reads lexical bytes from its scoped token cursor and can reject a loser without requesting its length. Only an owned decoded value may survive a visit. Closing the worker releases the incumbent and its reservation.
+
+### Dictionary reads during evaluation
+
+A source with a certified paired statement and dictionary snapshot can lend the executing thread a dictionary reader. Other sources can decline. The reader opens its native transaction on demand. It rotates after 1,024 payload lookups, yields under reader pressure and can retry a miss through ordinary fresh access. A composite source needs a single active owner. The scope restores the previous reader when closed.
+
+A retained dictionary reader reuses an exact-seek cursor and its key and value descriptors for the current lease. A payload read passes the key and callbacks directly through the borrowed transaction scope. The raw path keeps its arguments on the stack. A worker visiting compressed records can reuse a private callback adapter. It clears the function and result in a finally block, including on a miss or exception. A covered null is a hit. Nested reads use the borrowed transaction with an independent adapter. Each record still expires when its own callback returns. Cursor state and any read-ahead window are discarded on rotation, pressure, snapshot change or close. Overlay hits do not advance the raw cursor.
+
+When successive payloads reach adjacent physical pages, the reader can ask the operating system for four pages ahead. The window grows with the observed run up to 256 KiB and resets on a jump. A second key address from the same read-only transaction bounds the request. If its page lies behind the scan, no forward hint is possible. This uses the existing memory mapping and creates no application-side payload cache. Hints are optional on 64-bit macOS and Linux with native access enabled. The existing `noReadahead` setting suppresses them. An unavailable hint leaves exact lookups in place.
+
+Parallel workers close the scope before releasing their source. Serial input batches, buffered row and aggregate kernel fills, bounded top-k evaluation and filtered prefix runs close it before returning control to the caller, including on cancellation and failure. Type-matrix execution checks predicates on the coordinator and closes its reader before handing the selected edges to a kernel. No native transaction or thread-local stack follows a result iterator across pulls. A projected value retains its own resolution authority, so accessing it later can still require a separate read.
+
 ## Cancellation and first-result boundary
 
 [`NativeCancellationToken`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeCancellationToken.java) observes explicit cancellation, interruption of the evaluation-creating thread, interruption of a worker, and an optional parent token. Parallel pipelines may create a child token so a failed/trial pipeline can stop its workers without cancelling a separate fallback or the enclosing evaluation. Generated kernels poll through `KernelCancellation`; interpreters/cursors poll at their own operator boundaries. Cancellation responsiveness is therefore determined by that route's poll points, not guaranteed between every two low-level index records.

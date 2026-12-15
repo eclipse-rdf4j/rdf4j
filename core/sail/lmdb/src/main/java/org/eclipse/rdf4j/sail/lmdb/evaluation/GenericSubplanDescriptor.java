@@ -62,8 +62,7 @@ final class GenericSubplanDescriptor {
 	}
 
 	/**
-	 * Snapshots the subtree: clone, then pin function implementations on the clone (never on the caller's tree —
-	 * {@code pinPreparedFunctions} rewrites {@code FunctionCall} nodes in place).
+	 * Snapshots the subtree and pins function implementations on the owned copy.
 	 */
 	static GenericSubplanDescriptor create(QueryModelNode expr) {
 		return create(expr, null);
@@ -75,9 +74,18 @@ final class GenericSubplanDescriptor {
 	}
 
 	static GenericSubplanDescriptor create(QueryModelNode expr, LmdbNativeEvaluationStrategy strategy) {
-		QueryModelNode pinned = QueryEvaluationUtility.pinPreparedFunctions(expr.clone());
+		QueryModelNode pinned = LmdbPreparedFunctions.pin(expr.clone());
 		NativeGraphFusion.preserveLexicalScopes(expr, pinned);
+		if (strategy != null) {
+			strategy.recordGenericLabelBridge(pinned);
+		}
 		NativeValuePositionAnalysis positions = strategy == null ? null : strategy.copyValuePositions(expr, pinned);
+		return fromSnapshot(pinned, strategy, positions);
+	}
+
+	/** Classify an owned, already pinned snapshot with its original lexical environment. */
+	static GenericSubplanDescriptor fromSnapshot(QueryModelNode pinned, LmdbNativeEvaluationStrategy strategy,
+			NativeValuePositionAnalysis positions) {
 		if (pinned instanceof TupleExpr) {
 			NativeTupleFacts facts = NativeTupleFacts.of((TupleExpr) pinned);
 			return new GenericSubplanDescriptor(pinned, facts.shareableAcrossEvaluations(), facts.repeatable(),

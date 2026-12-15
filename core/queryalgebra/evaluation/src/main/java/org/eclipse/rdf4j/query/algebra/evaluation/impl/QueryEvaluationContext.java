@@ -109,6 +109,19 @@ public interface QueryEvaluationContext {
 	class Minimal implements QueryEvaluationContext {
 
 		private static final VarHandle NOW;
+		// A subclass may supply its own clock. As for binding reads below, inspect public dispatch
+		// only for subclasses and never invoke a callback to discover its behavior.
+		private static final ClassValue<Boolean> INHERITS_CLOCK = new ClassValue<>() {
+			@Override
+			protected Boolean computeValue(Class<?> type) {
+				try {
+					return type.getMethod("getNow").getDeclaringClass() == Minimal.class;
+				} catch (NoSuchMethodException e) {
+					throw new IllegalStateException("Missing query context clock", e);
+				}
+			}
+		};
+
 		// Subclasses that specialize the dataset, clock or value capture still inherit direct binding reads.
 		// Inspect public SPI dispatch once per subclass, without invoking user callbacks to test their behavior.
 		private static final ClassValue<Boolean> INHERITS_DIRECT_READS = new ClassValue<>() {
@@ -143,7 +156,9 @@ public interface QueryEvaluationContext {
 		// this field is volatile, as a precaution in case we call it directly.
 		private volatile Literal now;
 		private final Dataset dataset;
-		private final ValueFactory valueFactory;
+		// Only automatically generated NOW values need a factory. Keep it after the first read so
+		// subsequent executions can distinguish a cached timestamp from a caller-supplied literal.
+		private final ValueFactory nowFactory;
 		private final Comparator<Value> comparator;
 		private final BlankNodeAllocationScope blankNodes = BlankNodeAllocationScope.currentOrNew();
 		private final Map<Function<Value, Value>, Map<Value, Value>> constantValues = new IdentityHashMap<>();
@@ -159,7 +174,7 @@ public interface QueryEvaluationContext {
 			super();
 			this.now = now;
 			this.dataset = dataset;
-			this.valueFactory = SimpleValueFactory.getInstance();
+			this.nowFactory = now == null ? SimpleValueFactory.getInstance() : null;
 			this.comparator = comparator;
 		}
 
@@ -196,7 +211,7 @@ public interface QueryEvaluationContext {
 		 */
 		public Minimal(Dataset dataset, ValueFactory valueFactory, Comparator<Value> comparator) {
 			this.dataset = dataset;
-			this.valueFactory = valueFactory;
+			this.nowFactory = valueFactory;
 			this.comparator = comparator;
 		}
 
@@ -231,7 +246,7 @@ public interface QueryEvaluationContext {
 			// creating a new date is expensive because it uses the XMLGregorianCalendar implementation which is very
 			// complex.
 			if (now == null) {
-				now = valueFactory.createLiteral(new Date());
+				now = nowFactory.createLiteral(new Date());
 				boolean success = NOW.compareAndSet(this, null, now);
 				if (!success) {
 					now = (Literal) NOW.getAcquire(this);
@@ -270,6 +285,19 @@ public interface QueryEvaluationContext {
 	 * @return the shared now;
 	 */
 	Literal getNow();
+
+	/** Reads the caller's clock for a new execution. The execution must cache this result on first demand. */
+	@InternalUseOnly
+	static Literal getNowForNewExecution(QueryEvaluationContext context) {
+		if (context.getExecutionIdentity() instanceof Minimal owner) {
+			if (owner.nowFactory != null
+					&& (owner.getClass() == Minimal.class || Minimal.INHERITS_CLOCK.get(owner.getClass()))) {
+				return owner.nowFactory.createLiteral(new Date());
+			}
+			return owner.getNow();
+		}
+		return context.getNow();
+	}
 
 	/**
 	 * Captures a demanded constant result for this query. Contexts owning shared scalar state reuse captures by value

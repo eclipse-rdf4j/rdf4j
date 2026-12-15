@@ -46,10 +46,12 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 
 	private final QueryEvaluationContext structural;
 	private final QueryScope queryScope;
+	private final boolean enclosingProjection;
 
 	/** Mutable query state is shared independently of each subtree's immutable structural context. */
 	private static final class QueryScope {
 		final QueryEvaluationContext values;
+		final QueryEvaluationContext clock;
 		LmdbNativeQueryMemoryScope memory;
 		Consumer<Value> registrar;
 		Function<Value, Value> capturer;
@@ -57,29 +59,39 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 		boolean nowRegistered;
 
 		QueryScope(QueryEvaluationContext structural, Function<Value, Value> capturer) {
+			clock = structural;
 			// Every outer evaluation owns fresh allocation state; only nested structural views share it.
 			try (var ignored = structural.getBlankNodeAllocationScope().newEvaluationScope().activate()) {
-				values = new QueryEvaluationContext.Minimal((Dataset) null);
+				values = new QueryEvaluationContext.Minimal(null);
 			}
 			this.capturer = capturer;
 		}
 	}
 
 	EvaluationScopedQueryEvaluationContext(QueryEvaluationContext structural) {
-		this(structural, new QueryScope(structural, null));
+		this(structural, new QueryScope(structural, null), false);
 	}
 
 	EvaluationScopedQueryEvaluationContext(QueryEvaluationContext structural, Function<Value, Value> valueCapturer) {
-		this(structural, new QueryScope(structural, valueCapturer));
+		this(structural, new QueryScope(structural, valueCapturer), false);
 	}
 
-	private EvaluationScopedQueryEvaluationContext(QueryEvaluationContext structural, QueryScope queryScope) {
+	private EvaluationScopedQueryEvaluationContext(QueryEvaluationContext structural, QueryScope queryScope,
+			boolean enclosingProjection) {
 		this.structural = structural;
 		this.queryScope = queryScope;
+		this.enclosingProjection = enclosingProjection;
 	}
 
 	EvaluationScopedQueryEvaluationContext withStructuralContext(QueryEvaluationContext context) {
-		return context == structural ? this : new EvaluationScopedQueryEvaluationContext(context, queryScope);
+		return context == structural ? this : new EvaluationScopedQueryEvaluationContext(context, queryScope, false);
+	}
+
+	/** Keep the detached subtree's ancestry local to its view, even when siblings share the structural context. */
+	EvaluationScopedQueryEvaluationContext withEnclosingProjection(boolean enclosed) {
+		return enclosed && !hasEnclosingProjection()
+				? new EvaluationScopedQueryEvaluationContext(structural, queryScope, true)
+				: this;
 	}
 
 	static QueryEvaluationContext create(QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy) {
@@ -104,7 +116,7 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	public Literal getNow() {
 		synchronized (queryScope) {
 			if (queryScope.now == null) {
-				queryScope.now = queryScope.values.getNow();
+				queryScope.now = QueryEvaluationContext.getNowForNewExecution(queryScope.clock);
 				if (queryScope.capturer != null) {
 					queryScope.now = (Literal) queryScope.values.captureConstant(queryScope.now, queryScope.capturer);
 				}
@@ -158,7 +170,7 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 
 	@Override
 	public Object getExecutionIdentity() {
-		return queryScope;
+		return queryScope.values.getExecutionIdentity();
 	}
 
 	@Override
@@ -200,7 +212,7 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 
 	@Override
 	public boolean hasEnclosingProjection() {
-		return structural.hasEnclosingProjection();
+		return enclosingProjection || structural.hasEnclosingProjection();
 	}
 
 	@Override

@@ -45,6 +45,7 @@ public final class KernelTermKindProof {
 	public static final int ALL_TERM_KINDS = LmdbNativePageProof.ALL_TERM_KINDS;
 
 	private static final String JAVA_TYPE = KernelTermKindProof.class.getName();
+	private static final KernelTermKindProof UNKNOWN = new KernelTermKindProof(UnknownNode.INSTANCE);
 
 	private final Node node;
 
@@ -54,7 +55,7 @@ public final class KernelTermKindProof {
 
 	/** Returns a proof which makes no claim about its expression's result. */
 	public static KernelTermKindProof unknown() {
-		return new KernelTermKindProof(UnknownNode.INSTANCE);
+		return UNKNOWN;
 	}
 
 	/**
@@ -86,13 +87,17 @@ public final class KernelTermKindProof {
 
 	/** Returns the SPARQL three-valued negation of a proof. */
 	public static KernelTermKindProof not(KernelTermKindProof input) {
-		return new KernelTermKindProof(new NotNode(Objects.requireNonNull(input, "input").node));
+		Objects.requireNonNull(input, "input");
+		return input == UNKNOWN ? UNKNOWN : new KernelTermKindProof(new NotNode(input.node));
 	}
 
 	private static KernelTermKindProof combine(KernelTermKindProof left, KernelTermKindProof right,
 			boolean conjunction) {
 		Objects.requireNonNull(left, "left");
 		Objects.requireNonNull(right, "right");
+		if (left == UNKNOWN && right == UNKNOWN) {
+			return UNKNOWN;
+		}
 		return new KernelTermKindProof(new BinaryNode(left.node, right.node, conjunction));
 	}
 
