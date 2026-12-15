@@ -65,6 +65,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private LmdbNativeParallelPipelines.TaskReservation parallelReservation;
 	private int mappedWorkers;
 	private LmdbNativeCostQuote costQuote;
+	private boolean globalAggregateOutput;
 	private boolean unpricedSupplement;
 	private boolean workerStartupInWork;
 	AccessAssignment accesses = AccessAssignment.EMPTY;
@@ -94,6 +95,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.coldAnchor = coldAnchor;
 		result.planningWork = planningWork;
 		result.costQuote = costQuote;
+		result.globalAggregateOutput = globalAggregateOutput;
 		result.unpricedSupplement = unpricedSupplement;
 		result.workerStartupInWork = workerStartupInWork;
 		result.accesses = accesses;
@@ -124,6 +126,11 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	void withPartialCostQuote(LmdbNativeCostQuote quote) {
 		physicalQuote = null;
 		costQuote = quote;
+	}
+
+	/** An unguarded global aggregate always publishes one result, including on empty input. */
+	void markGlobalAggregateOutput() {
+		globalAggregateOutput = true;
 	}
 
 	/** A required part of the executable has no estimate even when the rest is deliberately modeled. */
@@ -491,7 +498,17 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 				? LmdbNativeCandidate.PhysicalEvidence.COMPLETE
 				: proposal.coldAnchor != null ? LmdbNativeCandidate.PhysicalEvidence.BOUNDED
 						: LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
-		return new Ranking(price(proposal, physical), evidence);
+		LmdbNativeCostQuote quote = price(proposal, physical);
+		// Operator-only quotes can omit the final adapter. Charge it once after worker scaling, including
+		// when the execution model knows the full work but cannot split it into startup and streaming.
+		if (proposal.globalAggregateOutput && !quote.outputProvenEmpty()
+				&& quote.total().high(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION) == 0D) {
+			var output = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 1D);
+			quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(output), 1D, quote.ordered(),
+					quote.distinct(), quote.chunked(), quote.inputSpread(), false,
+					quote.fullDrain() == null ? null : quote.fullDrain().plus(output));
+		}
+		return new Ranking(quote, evidence);
 	}
 
 	/** This proposal as the selector prices it. */

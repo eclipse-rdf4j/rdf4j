@@ -357,9 +357,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 						new LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan>(() -> bound,
 								input.estimateWork(row, row.boundMask()), bound.tag(), () -> {
 								}).withAggregatePhysicalPlan(physical));
-				if (demand.bounded()) {
-					proposal.withCompletion(bound.completion(groupSlots, row));
-				}
+				proposal.withCompletion(bound.completion(groupSlots, row, demand));
 				NativePhysicalWorkQuote quote = proposal.typedQuote();
 				if (quote == null) {
 					quote = proposal.directTimingQuote();
@@ -1577,9 +1575,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		 * Price the structural matrix once while the source is open. The same quote is used by the matrix fallback and
 		 * the IR variants; recomputing it from a terminal fallback after a deadline can observe a closed source.
 		 */
-		final LmdbNativeWork typeMatrixWork = typeMatrix != null && (base.isEmpty() || typeMatrixIr)
+		final LmdbNativeTypeMatrix.WorkEstimate typeMatrixWork = typeMatrix != null && (base.isEmpty() || typeMatrixIr)
 				? typeMatrix.estimateWork()
-				: LmdbNativeWork.UNKNOWN;
+				: LmdbNativeTypeMatrix.WorkEstimate.UNKNOWN;
+		final LmdbNativeWork typeMatrixPlanning = LmdbNativeWork.exact(typeMatrixWork.expected());
 		if (typeMatrixOwned) {
 			directMultiJoin = null;
 		}
@@ -1615,12 +1614,23 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					metrics.deferStrategy(explainTarget, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
 					return List.of(toBindingSet(null, state, count > 0L));
 				}, LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT, indexedCountWork);
-				// an exact index cardinality answers the count without producing a row, so every row-producing
-				// count is dominated by construction (measured fastest at 3000 and 15000 people, 2026-11-02)
+				// A residual count can still beat row-at-a-time reduction by construction when both
+				// walk the same index. Other sources, wildcard kernels and parallel scans can do different work.
+				if (preparedCount == null && !indexedCount.hasCoveringPrefix(row)) {
+					proposal.withOptionalCostQuote(indexedCount.scanQuote(row));
+					if (indexedCount.sharesSerialScan()) {
+						proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+								LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+								LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED));
+					}
+					return proposal;
+				}
 				proposal = proposal.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
 						LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
 						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
 						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
+						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED,
 						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
 						LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
 						LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION));
@@ -1692,7 +1702,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		if (typeMatrix != null && base.isEmpty()) {
 			arbiter.offer(() -> estimatedProposal(this::evaluateTypeMatrixFallback,
-					LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX, typeMatrixWork));
+					LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX, typeMatrixWork.bounds())
+							.withPlanningWork(typeMatrixPlanning));
 		}
 		if (existsIntersection != null) {
 			arbiter.offer(() -> estimatedProposal(() -> {
@@ -1902,16 +1913,15 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (highestIrTag != null) {
 			LmdbNativeWork inputWork = arg.estimateWork(row, row.boundMask());
 			LmdbNativeWork candidateWork = inputWork;
+			LmdbNativeWork candidatePlanning = null;
 			if (nodeDomainIntersectionIr) {
 				LmdbNativeWork intersectionWork = existsIntersection.nodeDomainIrWork(source, row);
 				if (intersectionWork.known()) {
 					candidateWork = intersectionWork;
 				}
-			} else if (typeMatrixIr && typeMatrix != null) {
-				LmdbNativeWork physicalTypeMatrixWork = typeMatrixWork;
-				if (physicalTypeMatrixWork.known()) {
-					candidateWork = physicalTypeMatrixWork;
-				}
+			} else if (typeMatrixIr && typeMatrixWork.bounds().known()) {
+				candidateWork = typeMatrixWork.bounds();
+				candidatePlanning = typeMatrixPlanning;
 			} else if (wildcardIr) {
 				LmdbNativeWork physicalWildcardWork = LmdbWildcardPredicateBatch
 						.estimateWeightedAggregateWork(arg, row, groupSlots, aggregates);
@@ -1924,10 +1934,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			final LmdbNativeWork irAggregateWork = candidateWork;
 			// A finite input ceiling leaves the estimate for scanning and evaluating its operators independent.
 			// Specialized producers use a different grain, so an ordinary input estimate cannot price them.
-			final LmdbNativeWork irAggregatePlanning = irAggregateWork == inputWork
-					&& !Double.isFinite(irAggregateWork.point())
-							? LmdbNativeWork.planning(arg, row, row.boundMask())
-							: irAggregateWork;
+			if (candidatePlanning == null) {
+				candidatePlanning = irAggregateWork == inputWork && !Double.isFinite(irAggregateWork.point())
+						? LmdbNativeWork.planning(arg, row, row.boundMask())
+						: irAggregateWork;
+			}
+			final LmdbNativeWork irAggregatePlanning = candidatePlanning;
 			if (compiledParallel != null) {
 				arbiter.offer(() -> parallelKernelProposal(row, compiledParallel, compiledParallelTag, false,
 						allowFixedContexts, irAggregateWork, irAggregatePlanning));
@@ -2006,7 +2018,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			 * source.
 			 */
 			arbiter.terminalFallback(() -> estimatedProposal(this::evaluateTypeMatrixFallback,
-					LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX, typeMatrixWork));
+					LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX, typeMatrixWork.bounds())
+							.withPlanningWork(typeMatrixPlanning));
 		}
 
 	}

@@ -279,10 +279,14 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			this(input, channels, streaming, tag, lengthFold, null);
 		}
 
-		LmdbNativeCandidate.Completion completion(int[] groups, RowState row) {
+		LmdbNativeCandidate.Completion completion(int[] groups, RowState row, NativeRowDemand demand) {
 			long varying = NativeSlotOrder.mask(groups) & input.producedMask() & ~row.boundMask();
 			if (varying == 0L || !streaming && prefixSlots == null) {
 				return LmdbNativeCandidate.Completion.FULL_INPUT;
+			}
+			// Only a bounded consumer needs the population and lookahead of a streaming group prefix.
+			if (!demand.bounded()) {
+				return LmdbNativeCandidate.Completion.ROWS;
 			}
 			double inputRows = LmdbNativeWork.rowsOut(input, row, row.boundMask());
 			double groupsOut = keyPopulation(input, varying, row, inputRows);
@@ -709,13 +713,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				plan.tag(), () -> {
 				});
 		quotes.attach(proposal.withAggregatePhysicalPlan(physical));
-		if (demand.bounded()) {
-			LmdbNativeCandidate.Completion completion = plan.completion(iteration.groupSlots, row);
-			proposal.withCompletion(completion);
-			if (trial != null) {
-				trial.expectedGroups = plan.groupPopulationForTrial(iteration.groupSlots, row, completion.outputs());
-				trial.expectedLogicalInputs = LmdbNativeWork.rowsOut(iteration.arg, row, row.boundMask());
-			}
+		LmdbNativeCandidate.Completion completion = plan.completion(iteration.groupSlots, row, demand);
+		proposal.withCompletion(completion);
+		if (trial != null) {
+			trial.expectedGroups = plan.groupPopulationForTrial(iteration.groupSlots, row, completion.outputs());
+			trial.expectedLogicalInputs = LmdbNativeWork.rowsOut(iteration.arg, row, row.boundMask());
 		}
 		if (proposal.coldAnchor() == null && physical.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING) {
 			NativeAggregatePhysicalPlan.ColdAnchor child = NativeLogicalResultTransferPlan
@@ -824,7 +826,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	}
 
 	static boolean allowsReorderedGrouping(NativeGroupIteration iteration) {
-		for (AggregateSpec aggregate : iteration.aggregates) {
+		return allowsReorderedGrouping(iteration.aggregates);
+	}
+
+	static boolean allowsReorderedGrouping(AggregateSpec[] aggregates) {
+		for (AggregateSpec aggregate : aggregates) {
 			if (!aggregate.reducer.canReorderInput()) {
 				return false;
 			}

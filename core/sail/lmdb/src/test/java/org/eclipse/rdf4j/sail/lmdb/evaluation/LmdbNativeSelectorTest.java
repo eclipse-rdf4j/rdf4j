@@ -90,6 +90,22 @@ class LmdbNativeSelectorTest {
 	}
 
 	@Test
+	void unboundedBlockingGroupsCannotStartBeforeReadingTheirInput() {
+		var unknown = LmdbNativeCostVector.bounds(Feature.INTERPRETED_ROW, 0D, Double.NaN,
+				Double.POSITIVE_INFINITY);
+		var compact = LmdbNativeCandidate.of("compact",
+				new LmdbNativeCostQuote(LmdbNativeCostVector.point(Feature.OPEN, 1D), unknown, 1D, false, false),
+				() -> "summary").withCompletion(LmdbNativeCandidate.Completion.FULL_INPUT);
+		var replay = LmdbNativeCandidate.of("replay",
+				LmdbNativeCostQuote.streaming(unknown.plus(LmdbNativeCostVector.point(Feature.SCANNED_ROW, 1_000D)),
+						1D),
+				() -> "full").withCompletion(LmdbNativeCandidate.Completion.FULL_INPUT);
+		var ranking = LmdbNativeSelector.rankPhysicalGroup(List.of(compact, replay), PRIOR, -1D, false, null);
+		assertThat(ranking.eliminatedBy()).as("neither full-input price proves a cheaper startup").containsOnlyNulls();
+		assertThat(ranking.winner()).isZero();
+	}
+
+	@Test
 	void structuralDominanceBeatsPrice() {
 		LmdbNativeCandidate<String> specialist = candidate("indexedCount", 500, 600, 700)
 				.dominating(Set.of("nestedLoop"));

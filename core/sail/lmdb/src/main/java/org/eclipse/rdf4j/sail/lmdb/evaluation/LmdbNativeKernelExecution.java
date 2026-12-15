@@ -445,10 +445,12 @@ final class LmdbNativeKernelExecution {
 	static AggregateAdmission aggregateAdmission(SlotPlan arg, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, ValueExpr havingCondition, boolean interpreted, boolean strictCompare,
 			boolean allowFixedContexts, TupleExpr explainTarget) {
-		// Compressed standalone enumeration and hash builders own their own physical grain. Only direct
-		// keyed programs enter this contract, without opening views or preparing input domains.
+		// Compressed standalone enumeration and hash builders own their own physical grain.
+		// Substituting an index scan for adjacency can also change encounter order even when the
+		// join order is unchanged. Keep the original access path if any reducer can observe that.
 		var accesses = arg instanceof MultiJoinPlan multi && multi.filters.length != 0
 				|| arg instanceof PatternPlan pattern && !pattern.keyedProbe(row.boundMask(), row.boundMask())
+				|| !NativeGroupResultCursor.allowsReorderedGrouping(aggregates)
 						? AccessAssignment.EMPTY
 						: AccessAssignment.certifiedSerial(arg, row, Set.of());
 		var selected = aggregateAdmission(arg, row, groupSlots, aggregates, havingCondition, interpreted,

@@ -134,47 +134,56 @@ final class NativeAggregateCostQuotes {
 	}
 
 	<T> LmdbNativeStrategyProposal<T> attach(LmdbNativeStrategyProposal<T> proposal, String displayTag) {
+		if (unconditionalGlobalGroup()) {
+			proposal.markGlobalAggregateOutput();
+		}
 		if (fullConcat) {
 			proposal.markUnpricedSupplement();
 		}
 		NativePhysicalWorkQuote inferred = proposal.typedQuote();
 		NativePhysicalWorkQuote legacy = inferred == null ? proposal.directTimingQuote() : inferred;
+		NativeAggregatePhysicalPlan actual = proposal.aggregatePhysicalPlan();
+		if (proposal.costQuote() == null && actual != null && actual.retention() == null
+				&& actual.producer() instanceof NativeAggregateAlternative.Prepared
+				&& Double.isFinite(proposal.work.point())) {
+			// A prepared recipe's weighted traversal estimate is neither a minimum number of
+			// interpreted rows nor a ceiling on its storage work. Keep the known open separately.
+			var modeled = LmdbNativeCostVector.bounds(INTERPRETED_ROW, 0D, proposal.work.point(),
+					Double.POSITIVE_INFINITY);
+			proposal.withCostQuote(new LmdbNativeCostQuote(legacy.startup(), modeled, proposal.estRows, false, false));
+		}
 		// A producer can decline to certify the physical vector. In that case the proposal's existing
 		// execution-profile quote is still the fallback; the inferred row interval is only a last estimate.
 		if (proposal.costQuote() != null) {
 			legacy = new NativePhysicalWorkQuote(proposal.costQuote(), legacy.workEvidence());
 		}
-		NativeAggregatePhysicalPlan actual = proposal.aggregatePhysicalPlan();
 		proposal.observeAggregateOpening(NativeAggregateExecutionEvent.describe(owner, displayTag, actual));
 		// The placeholder's missing proof is supplied by the complete physical quote here. An existing
 		// missing proof such as an unquoted mapped origin still belongs to the recipe.
 		PhysicalQuote quoted = physicalQuote(proposal.tag, legacy, actual, inferred == null);
 		NativePhysicalWorkQuote physical = quoted == null ? null : quoted.estimate();
-		LmdbNativeCostQuote partial = quoted == null ? null : quoted.partial();
+		NativePhysicalWorkQuote partial = quoted == null ? null : quoted.partial();
 		if (partial != null) {
-			proposal.withPartialCostQuote(partial);
+			proposal.withPartialCostQuote(partial.quote());
 		}
 		if (quoted != null && quoted.coldAnchor() != null) {
 			proposal.withColdAnchor(quoted.coldAnchor());
 		}
-		NativePhysicalWorkQuote estimate = physical != null ? physical
-				: inferred != null || proposal.costQuote() != null ? legacy : null;
-		if (partial != null) {
-			estimate = new NativePhysicalWorkQuote(partial,
-					NativePhysicalWorkEvidence.incomplete("the selected work has missing expected quantities"));
-		}
+		NativePhysicalWorkQuote estimate = partial != null ? partial
+				: physical != null ? physical
+						: inferred != null || proposal.costQuote() != null ? legacy : null;
 		String representation = physicalRepresentation(actual);
-		if (representation != null) {
-			if (estimate == null) {
-				estimate = proposal.directTimingQuote();
-			}
+		if (representation != null && estimate == null) {
+			estimate = proposal.directTimingQuote();
 		}
 		if (partial == null && (physical != null || representation != null)) {
-			if (estimate.workEvidence().isComplete()) {
-				proposal.withPhysicalQuote(estimate);
-			} else {
-				proposal.withIncompletePhysicalWork(estimate, estimate.workEvidence().missingProof());
+			if (!estimate.workEvidence().isComplete() && proposal.costQuote() != null
+					&& proposal.costQuote().hasExpectedWork()) {
+				// The aggregate extends the executable's profile with reduction and output work. This
+				// remains a model even when the input grain cannot certify a physical ceiling.
+				proposal.withCostQuote(estimate.quote());
 			}
+			proposal.withPhysicalQuote(estimate);
 		}
 		if (telemetry != null || snapshotRows != null) {
 			if (snapshotRows != null) {
@@ -188,6 +197,10 @@ final class NativeAggregateCostQuotes {
 			}
 		}
 		return proposal;
+	}
+
+	private boolean unconditionalGlobalGroup() {
+		return owner.groupSlots.length == 0 && owner.havingCondition == null;
 	}
 
 	private static void appendQuote(StringBuilder json, String strategy, NativePhysicalWorkQuote physical,
@@ -260,9 +273,13 @@ final class NativeAggregateCostQuotes {
 	}
 
 	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor,
-			LmdbNativeCostQuote partial) {
+			NativePhysicalWorkQuote partial) {
 		PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor) {
 			this(estimate, coldAnchor, null);
+		}
+
+		static PhysicalQuote partial(LmdbNativeCostQuote quote, NativePhysicalWorkEvidence evidence) {
+			return new PhysicalQuote(null, null, new NativePhysicalWorkQuote(quote, evidence));
 		}
 	}
 
@@ -433,7 +450,7 @@ final class NativeAggregateCostQuotes {
 		double outputHigh = owner.groupSlots.length == 0 ? 1D : description.highRows;
 		double outputExpected = LmdbNativeStaticPrior.ParallelShape.groupRows(owner.arg, row, row.boundMask(),
 				owner.groupSlots, Math.min(rows, outputHigh));
-		double outputLow = owner.groupSlots.length == 0 && owner.havingCondition == null ? 1D : 0D;
+		double outputLow = unconditionalGlobalGroup() ? 1D : 0D;
 		reducer.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, outputHigh);
 		if (partitionedEvents) {
 			LmdbNativeCostVector coordinator = reducer.build();
@@ -471,7 +488,8 @@ final class NativeAggregateCostQuotes {
 		NativePhysicalWorkQuote estimate = work.finiteQuote();
 		if (estimate == null) {
 			LmdbNativeCostQuote partial = work.planningQuote();
-			return new PhysicalQuote(null, null, outputHigh == 0D ? partial.withProvenEmptyOutput() : partial);
+			return PhysicalQuote.partial(outputHigh == 0D ? partial.withProvenEmptyOutput() : partial,
+					evidence.withMissingProof("the selected work has missing expected quantities"));
 		}
 		if (outputHigh == 0D) {
 			// A grouped reducer cannot emit a key when its input is proved empty. Unlike an estimated zero,

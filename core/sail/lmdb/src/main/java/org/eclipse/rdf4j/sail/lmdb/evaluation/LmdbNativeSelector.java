@@ -345,10 +345,9 @@ final class LmdbNativeSelector {
 				var candidate = candidates.get(i);
 				// A blocking producer reads the whole input before the first result, even when its quote
 				// records that work outside the setup phase.
-				startup[i] = boundedGroup
-						&& candidate.completion().boundary() == LmdbNativeCandidate.Boundary.FULL_INPUT
-								? consumed[i]
-								: prior.price(candidate.quote().startup());
+				startup[i] = candidate.completion().boundary() == LmdbNativeCandidate.Boundary.FULL_INPUT
+						? consumed[i]
+						: prior.price(candidate.quote().startup());
 				minimumCeiling = Math.min(minimumCeiling, boundedGroup ? consumed[i].high() : startup[i].high());
 			}
 		}
