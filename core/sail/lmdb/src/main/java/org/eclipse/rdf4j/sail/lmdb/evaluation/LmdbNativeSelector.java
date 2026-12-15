@@ -112,10 +112,16 @@ final class LmdbNativeSelector {
 		boolean[] hasPrice = new boolean[n];
 		boolean[] hasBounds = new boolean[n];
 		boolean ordinary = false;
+		boolean sharedPublication = n > 1 && inferMaterialization && sliceRows < 0D && !distinctConsumer
+				&& sharedUnknownPublication(candidates);
 		LmdbNativeCandidate.PhysicalEvidence bestEvidence = LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
 		for (int i = 0; i < n; i++) {
 			LmdbNativeCandidate<T> candidate = candidates.get(i);
 			LmdbNativeCostVector vector = candidate.consumed(sliceRows, distinctConsumer, inferMaterialization);
+			// Leave the unknown adapter work in the physical quote. For a full drain, every candidate owes the
+			// same result materialization, so it cancels in the comparison if none bundles its own adapter.
+			LmdbNativeCostVector comparable = sharedPublication ? candidate.consumed(sliceRows, false, false)
+					: vector;
 			double quotedWorkers = candidate.quote().startup().expected(LmdbNativeCostVector.Feature.WORKER_START);
 			candidateWorkers[i] = quotedWorkers > 0D ? Math.max(1, (int) Math.ceil(quotedWorkers))
 					: LmdbNativeCandidate.isParallel(candidate.id()) ? parallelWorkers : 0;
@@ -127,14 +133,14 @@ final class LmdbNativeSelector {
 							: LmdbNativeStaticPrior.fixedNanos(candidate.id());
 			LmdbNativeWork priced = prior.price(vector);
 			nanos[i] = LmdbNativeWork.between(priced.low() + fixed, priced.high() + fixed);
-			expected[i] = prior.expected(vector) + fixed;
-			quotedExpected[i] = expected[i];
+			expected[i] = prior.expected(comparable) + fixed;
+			quotedExpected[i] = sharedPublication ? prior.expected(vector) + fixed : expected[i];
 			// A group-physical comparison consumes operator work. It charges the output work its recipe
 			// owns, without inferring a separate materialization count from the logical result size.
 			hasBounds[i] = priced.low() > 0D || priced.known();
 			hasPrice[i] = Double.isFinite(expected[i])
-					&& (executionBounded(vector) || nanos[i].known() || expected[i] > nanos[i].low());
-			if (advice != null && hasPrice[i]) {
+					&& (executionBounded(comparable) || nanos[i].known() || expected[i] > nanos[i].low());
+			if (advice != null && hasPrice[i] && !sharedPublication) {
 				LmdbNativeAdvisoryLearner.Narrowed narrowed = advice.narrow(candidate.id(), candidate.quote(), nanos[i],
 						expected[i]);
 				nanos[i] = narrowed.nanos();
@@ -149,6 +155,7 @@ final class LmdbNativeSelector {
 			}
 		}
 		boolean pricedStreamingAlternative = false;
+		double pricedStreamingSetup = Double.POSITIVE_INFINITY;
 		boolean boundedGroup = physicalGroup && sliceRows > 0D;
 		for (int i = 0; i < n; i++) {
 			LmdbNativeCandidate<T> candidate = candidates.get(i);
@@ -158,14 +165,23 @@ final class LmdbNativeSelector {
 				eliminatedBy[i] = bestEvidence == LmdbNativeCandidate.PhysicalEvidence.COMPLETE
 						? "A complete physical work quote is available"
 						: "A bounded reduction is available without a complete physical work quote";
-			} else {
-				pricedStreamingAlternative |= !candidate.lastResort() && hasPrice[i]
-						&& reversible(candidate, boundedGroup);
+			} else if (!candidate.lastResort() && hasPrice[i] && reversible(candidate, boundedGroup)) {
+				pricedStreamingAlternative = true;
+				if (sharedPublication) {
+					pricedStreamingSetup = Math.min(pricedStreamingSetup,
+							prior.price(candidate.quote().startup()).high());
+				}
 			}
 		}
 		for (int i = 0; i < n; i++) {
-			if (eliminatedBy[i] == null && pricedStreamingAlternative && !hasPrice[i] && !hasBounds[i]) {
-				eliminatedBy[i] = "Unpriced: no demonstrated work while a priced streaming candidate exists";
+			if (eliminatedBy[i] == null && pricedStreamingAlternative && !hasPrice[i]) {
+				var candidate = candidates.get(i);
+				if (!hasBounds[i]) {
+					eliminatedBy[i] = "Unpriced: no demonstrated work while a priced streaming candidate exists";
+				} else if (sharedPublication && reversible(candidate, boundedGroup)
+						&& pricedStreamingSetup <= prior.price(candidate.quote().startup()).low()) {
+					eliminatedBy[i] = "Unpriced: a modeled streaming candidate needs no more startup work";
+				}
 			}
 		}
 		// Structural edges are evaluated simultaneously. A dominated admitted strategy still establishes its own
@@ -278,11 +294,26 @@ final class LmdbNativeSelector {
 			reason = "Incomplete expected prices; compared startup and execution requirements";
 		} else if (eligible == 1) {
 			reason = "Only candidate left after elimination";
+		} else if (sharedPublication) {
+			reason = String.format("Lowest expected producer price (%.0f ns) excluding shared result materialization",
+					expected[winner]);
 		} else {
 			reason = String.format("Lowest expected price (%.0f ns) among %d eligible candidates",
 					expected[winner], eligible);
 		}
 		return new Ranking(winner, nanos, expected, quotedExpected, eliminatedBy, reason, estimated);
+	}
+
+	private static boolean sharedUnknownPublication(List<? extends LmdbNativeCandidate<?>> candidates) {
+		for (var candidate : candidates) {
+			var quote = candidate.quote();
+			if (candidate.completion().boundary() != LmdbNativeCandidate.Boundary.ROW
+					|| LmdbNativeCandidate.isParallel(candidate.id()) || Double.isFinite(quote.outputRows())
+					|| quote.total().high(Feature.OUTPUT_MATERIALIZATION) > 0D) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private static boolean reversible(LmdbNativeCandidate<?> candidate, boolean boundedGroup) {

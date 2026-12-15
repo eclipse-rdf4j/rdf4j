@@ -43,7 +43,7 @@ record LmdbNativeDecisionRecord(LmdbNativeDecisionPoint point, String mode, List
 	 * @param admitted            whether the strategy produced a candidate
 	 * @param declineReason       the strategy's own reason when not admitted
 	 * @param nanos               the proven interval of the candidate, or null when declined
-	 * @param expectedNanos       the expected price, or NaN
+	 * @param expectedNanos       the expected comparison price, which may exclude shared result materialization
 	 * @param eliminatedBy        what removed the candidate from the frontier, or null when it stayed eligible
 	 * @param features            the priced feature vector (after slice proration), or null when declined
 	 * @param quotedExpectedNanos the expected price as quoted, before learned advice, or NaN
@@ -62,10 +62,17 @@ record LmdbNativeDecisionRecord(LmdbNativeDecisionPoint point, String mode, List
 			if (!admitted) {
 				return null;
 			}
+			if (producerOnlyPrice()) {
+				return "producer-only";
+			}
 			return !Double.isFinite(expectedNanos) ? "partial"
 					: expectedNanos == quotedExpectedNanos
 							? "quoted"
 							: "advised";
+		}
+
+		private boolean producerOnlyPrice() {
+			return Double.isFinite(expectedNanos) && !Double.isFinite(quotedExpectedNanos);
 		}
 	}
 
@@ -158,9 +165,10 @@ record LmdbNativeDecisionRecord(LmdbNativeDecisionPoint point, String mode, List
 			return "unpriced";
 		}
 		LmdbNativeWork interval = entry.estimated() == null ? entry.nanos() : entry.estimated();
-		String rendered = String.format("%.0f..%s ns (expected %s)", interval.low(),
+		String rendered = String.format("%.0f..%s ns (expected %s%s)", interval.low(),
 				interval.known() ? String.format("%.0f", interval.high()) : "unbounded",
-				Double.isFinite(entry.expectedNanos()) ? String.format("%.0f", entry.expectedNanos()) : "unknown");
+				Double.isFinite(entry.expectedNanos()) ? String.format("%.0f", entry.expectedNanos()) : "unknown",
+				entry.producerOnlyPrice() ? " for the producer, excluding shared result materialization" : "");
 		if (!Double.isFinite(entry.expectedNanos()) && entry.features() != null) {
 			StringBuilder missing = new StringBuilder();
 			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
