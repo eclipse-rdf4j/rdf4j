@@ -21,7 +21,7 @@ To see it working: the new test `TripleStoreMergedUpdateTest` replaces the objec
 - [x] (2026-12-15 07:34Z) Research and design (this document).
 - [x] (2026-12-15 07:42Z) Milestone 0: baseline on 4c97d2e7a1. Update 36.19, 37.01 and 43.92 µs; per update 1.90 `ChunkRemover` loads and writes, 1.78 `ChunkUpdater` loads and 1.81 writes; chunk loads and writes together are 31% of the instrumented update time. Evidence in `fewer-chunk-rewrites-evidence.txt` (untracked, repository root).
 - [x] (2026-12-15 08:08Z) Milestone 1: `ChunkUpdater.remove`, `REMOVAL_DEFERRED` and `removedRows()`; `ChunkUpdaterRemovalTest` (8 tests) failed to compile first, then passed. A probe that skipped deleting the old key failed 3 of them. The selection of chunk and `TripleStore` tests (369 tests) passes. Evidence appended to `fewer-chunk-rewrites-evidence.txt`.
-- [ ] Milestone 2: `TripleStore` merged entry point with journaling and map-full recovery.
+- [x] (2026-12-15 08:35Z) Milestone 2: `TripleStore.storeTriplesAlignedWithRemovals`. `TripleStoreMergedUpdateTest` (5 tests) failed to compile first, then passed; with the entry point forced to remove first and add afterwards, the chunk-count test fails (the remover decodes the 200 `spoc` chunks too). A selection of 66 test classes (1,266 tests: `TripleStore`, chunk, growth, replay, prepared-batch, store and connection tests) passes. Evidence appended to `fewer-chunk-rewrites-evidence.txt`.
 - [ ] Milestone 3: the LMDB sink hands the last removal round to the first add batch.
 - [ ] Milestone 4: end-to-end measurement and module run.
 
@@ -51,6 +51,9 @@ To see it working: the new test `TripleStoreMergedUpdateTest` replaces the objec
 - Observation (Milestone 1): inside one pass, a range that receives an addition can never end empty. Every removal in it precedes an addition that lands in it, and an addition is only rejected as a duplicate of a row that is not removed. Emptying happens only when an automatic flush (the 4096-pending or 64-range limit) writes a range between a removal and its addition. `flush` handles that case by deleting the record, and `anAutomaticFlushBetweenARemovalAndItsAdditionDeletesAnEmptiedChunk` covers it with a pending limit of 1.
 - Observation (Milestone 1): when the removed tuple is itself a chunk's anchor, the `MDB_SET_RANGE` search lands on that chunk instead of after it. `locateStored` then reads the successor with `MDB_NEXT` for the upper bound and searches again to reposition. `loadAnchor` keeps its own behaviour: for an addition, an equal anchor means a duplicate.
 
+- Observation (Milestone 2): a removal that the updater defers still costs one cursor search to find its chunk's bounds, and `ChunkRemover` searches again when it applies it. In the test, about 1,550 `posc` removals fall into chunks that get no addition, so each pays that extra search. If Milestone 4 shows this matters, remember the bounds of the last deferred chunk in `ChunkUpdater` and defer later removals in the same bounds without searching.
+- Observation (Milestone 2): removals in a merged batch are journaled ahead of the batch's stores. Replay therefore reports store results at an offset; `writeLogicalAlignedBatch` sizes the replay result array as removals plus additions and copies the additions' part back. Removal statistics are never captured during replay, because `removeQuadDirect` records none. So the merged path records them directly after the native work, ahead of the additions' captured events, in the same order as removing first and adding afterwards.
+
 ## Decision Log
 
 - Decision: extend `ChunkUpdater` with removals instead of writing a new `ChunkMerger`.
@@ -64,6 +67,12 @@ To see it working: the new test `TripleStoreMergedUpdateTest` replaces the objec
   Date/Author: 2026-12-15 / Claude.
 - Decision (Milestone 1): `anchorLoads()` keeps counting every `loadAnchor` call as before (including calls that find the tuple already stored as an anchor) and also counts each chunk that `remove` decodes. A removal that is deferred or not found decodes nothing and is not counted.
   Rationale: existing tests and the `TripleStore` test hook `chunkAnchorLoads()` rely on the old count for additions. "Loads" in the merged path means decoded chunks.
+  Date/Author: 2026-12-15 / Claude.
+- Decision (Milestone 2): the merged path is used only when the store keeps a replay journal (`usesReplayJournal()`, true whenever the map may grow). Otherwise, as with partial-index maintenance or a batch without additions, `storeTriplesAlignedWithRemovals` calls `removeQuads` and then the aligned add path.
+  Rationale: map-full recovery of the merged pass relies on replaying the batch's journal records, removals first. Without a journal, the existing paths already define the behaviour, and those stores are rare.
+  Date/Author: 2026-12-15 / Claude.
+- Decision (Milestone 2): secondary indexes are fed only the removals the main index actually removed, in each index's order, through the same feed (`MergedRemovalFeed`). Context decrements run after the batch's increments.
+  Rationale: this is what `removeQuadsBatched` does for removals. Decrementing after incrementing means a context that loses and gains statements in one batch never reaches zero, so its count record is never deleted and written again.
   Date/Author: 2026-12-15 / Claude.
 - Decision: when a removal and an addition carry the same tuple, the removal is applied first, so the tuple ends up stored.
   Rationale: the journal replays removals before additions (Milestone 2), so the merged pass must give the same result. A `Changeset` keeps its removed and added sets disjoint, so this is not expected; the rule only makes the outcome well defined.
