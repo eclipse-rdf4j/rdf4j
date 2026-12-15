@@ -220,7 +220,9 @@ final class LmdbNativeAccessFacts {
 		double seek = LmdbNativeWork.SEEK * profile.sources() * scans;
 		double visit = quote.residualFields() > 0 || pattern.range != null ? 1D + LmdbNativeWork.SEEK : 1D;
 		double high = Math.max(quote.lmdb().high(), seek + quote.sourceRowsHigh() * visit);
-		double low = Math.min(seek, quote.lmdb().low());
+		// With no bound field or range to restrict the walk, a complete source open visits every entry.
+		double low = quote.physicalMask() == 0 && pattern.range == null ? seek + quote.sourceRowsHigh()
+				: Math.min(seek, quote.lmdb().low());
 		if (quote.adjacency() != null) {
 			low = 0D;
 			high = Math.max(high, quote.sourceRowsHigh() + quote.adjacencyDirectoryHigh());

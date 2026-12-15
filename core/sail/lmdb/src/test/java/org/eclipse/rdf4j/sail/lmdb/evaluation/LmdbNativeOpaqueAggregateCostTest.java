@@ -18,11 +18,11 @@ import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
@@ -65,12 +65,23 @@ class LmdbNativeOpaqueAggregateCostTest {
 			}
 			NativeGroupIteration group = new NativeGroupIteration(source, input, layout, new int[0], aggregates,
 					false, EmptyBindingSet.getInstance(), null, null, false, null);
-			Method method = NativeGroupIteration.class.getDeclaredMethod("kernelQuote", SlotPlan.class,
-					RowState.class, String.class, int.class, LmdbNativeKernelExecution.AggregateAdmission.class,
-					LmdbNativeStaticPrior.ParallelShape.class);
-			method.setAccessible(true);
-			LmdbNativeCostQuote quote = (LmdbNativeCostQuote) method.invoke(group, input, row, admission.route(), 0,
-					admission, LmdbNativeStaticPrior.ParallelShape.aggregate(input, row, 0L, new int[0]));
+			LmdbNativeCostQuote quote;
+			try (group) {
+				var offers = new LmdbNativeOffers<List<BindingSet>>(LmdbNativeDecisionPoint.GROUP);
+				group.offerCandidates(row, LmdbNativeAttemptMetrics.direct(), input, offers);
+				quote = null;
+				for (var strategy : offers.strategies()) {
+					for (var candidate : strategy.admit(null).candidates()) {
+						try {
+							if (candidate.id().equals(admission.route())) {
+								quote = candidate.quote();
+							}
+						} finally {
+							candidate.release().run();
+						}
+					}
+				}
+			}
 			assertThat(quote).as("the admitted PlanRows producer needs its physical body cost").isNotNull();
 			if (kind.equals("lateralValuesCompiled")) {
 				assertThat(quote.total().expected(Feature.INTERPRETED_ROW)).isGreaterThan(0D);
