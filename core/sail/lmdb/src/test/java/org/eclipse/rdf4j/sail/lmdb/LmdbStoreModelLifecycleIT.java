@@ -16,7 +16,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -48,6 +50,7 @@ class LmdbStoreModelLifecycleIT {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI COMMITTED_PREDICATE = VF.createIRI("urn:committed");
 	private static final IRI ROLLED_BACK_PREDICATE = VF.createIRI("urn:rolled-back");
+	private static final IRI NAMED_GRAPH = VF.createIRI("urn:lifecycle:graph");
 	private static final int PRELOADED_STATEMENTS = 16;
 	private static final int REMOVED_PRELOADED_STATEMENTS = 4;
 	// Import a full batch, append another batch on disk and leave a partial batch for commit or rollback.
@@ -144,7 +147,7 @@ class LmdbStoreModelLifecycleIT {
 				LmdbSailStore before = store.lastSpill;
 				for (int i = 0; i < COMMITTED_OVERFLOW_STATEMENTS; i++) {
 					connection.addStatement(subject("committed", round, i), COMMITTED_PREDICATE,
-							VF.createLiteral("committed-" + round + "-" + i));
+							VF.createLiteral("committed-" + round + "-" + i), context(i));
 				}
 				store.assertNewSpill(before);
 				connection.commit();
@@ -176,7 +179,7 @@ class LmdbStoreModelLifecycleIT {
 			LmdbSailStore before = store.lastSpill;
 			for (int i = 0; i < ROLLED_BACK_OVERFLOW_STATEMENTS; i++) {
 				connection.addStatement(subject("rolled-back", round, i), ROLLED_BACK_PREDICATE,
-						VF.createLiteral("rolled-back-" + round + "-" + i));
+						VF.createLiteral("rolled-back-" + round + "-" + i), context(i));
 			}
 			store.assertNewSpill(before);
 			connection.rollback();
@@ -189,30 +192,33 @@ class LmdbStoreModelLifecycleIT {
 
 		try (SailConnection connection = reopenedStore.getConnection()) {
 			connection.begin(IsolationLevels.NONE);
-			assertThat(connection.size())
-					.isEqualTo(PRELOADED_STATEMENTS - REMOVED_PRELOADED_STATEMENTS + COMMITTED_OVERFLOW_STATEMENTS);
-			assertThat(countStatements(connection, RDFS.LABEL))
-					.isEqualTo(PRELOADED_STATEMENTS - REMOVED_PRELOADED_STATEMENTS);
-			assertThat(countStatements(connection, COMMITTED_PREDICATE)).isEqualTo(COMMITTED_OVERFLOW_STATEMENTS);
-			assertThat(countStatements(connection, ROLLED_BACK_PREDICATE)).isZero();
-			assertThat(connection.hasStatement(subject("rolled-back", round, 0), ROLLED_BACK_PREDICATE, null, false))
-					.isFalse();
+			Set<Statement> remaining = new HashSet<>();
+			for (int i = REMOVED_PRELOADED_STATEMENTS; i < PRELOADED_STATEMENTS; i++) {
+				remaining.add(VF.createStatement(subject("preloaded", round, i), RDFS.LABEL,
+						VF.createLiteral("preloaded-" + i)));
+			}
+			for (int i = 0; i < COMMITTED_OVERFLOW_STATEMENTS; i++) {
+				remaining.add(VF.createStatement(subject("committed", round, i), COMMITTED_PREDICATE,
+						VF.createLiteral("committed-" + round + "-" + i), context(i)));
+			}
+			assertThat(connection.size()).isEqualTo(remaining.size());
+			try (CloseableIteration<? extends Statement> statements = connection.getStatements(null, null, null,
+					false)) {
+				while (statements.hasNext()) {
+					Statement actual = statements.next();
+					assertThat(remaining.remove(actual)).as("unexpected or duplicate persisted quad: %s", actual)
+							.isTrue();
+				}
+			}
+			assertThat(remaining).as("missing persisted quads").isEmpty();
 			connection.commit();
 		} finally {
 			reopenedStore.shutDown();
 		}
 	}
 
-	private long countStatements(SailConnection connection, IRI predicate) throws Exception {
-		try (CloseableIteration<? extends Statement> statements = connection.getStatements(null, predicate, null,
-				false)) {
-			long count = 0;
-			while (statements.hasNext()) {
-				statements.next();
-				count++;
-			}
-			return count;
-		}
+	private static IRI context(int index) {
+		return index % 2 == 0 ? null : NAMED_GRAPH;
 	}
 
 	private static IRI subject(String prefix, int round, int index) {
