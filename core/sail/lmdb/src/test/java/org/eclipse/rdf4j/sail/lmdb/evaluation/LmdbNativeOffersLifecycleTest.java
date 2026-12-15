@@ -66,7 +66,7 @@ class LmdbNativeOffersLifecycleTest {
 		IllegalStateException failure = new IllegalStateException("physical quote failed");
 		AtomicInteger releases = new AtomicInteger();
 		LmdbNativeStrategyProposal<String> proposal = spy(proposal(releases::incrementAndGet));
-		doThrow(failure).when(proposal).typedQuote();
+		doThrow(failure).when(proposal).costQuote();
 		LmdbNativeOffers<String> bridge = new LmdbNativeOffers<>(LmdbNativeDecisionPoint.ROW);
 		bridge.offer(() -> proposal);
 

@@ -201,6 +201,17 @@ final class LmdbNativeCostVector {
 		return false;
 	}
 
+	/** Widens the proof without adding new expected work to the model. */
+	LmdbNativeCostVector withUnboundedUpper(Feature feature) {
+		int index = feature.ordinal();
+		if (Double.isInfinite(high[index])) {
+			return this;
+		}
+		double[] widened = high.clone();
+		widened[index] = Double.POSITIVE_INFINITY;
+		return new LmdbNativeCostVector(low, expected, widened, false);
+	}
+
 	double[] expectedArray() {
 		return expected.clone();
 	}

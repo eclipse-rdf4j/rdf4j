@@ -134,6 +134,9 @@ final class NativeAggregateCostQuotes {
 	}
 
 	<T> LmdbNativeStrategyProposal<T> attach(LmdbNativeStrategyProposal<T> proposal, String displayTag) {
+		if (fullConcat) {
+			proposal.markUnpricedSupplement();
+		}
 		NativePhysicalWorkQuote inferred = proposal.typedQuote();
 		NativePhysicalWorkQuote legacy = inferred == null ? proposal.directTimingQuote() : inferred;
 		// A producer can decline to certify the physical vector. In that case the proposal's existing

@@ -65,6 +65,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private LmdbNativeParallelPipelines.TaskReservation parallelReservation;
 	private int mappedWorkers;
 	private LmdbNativeCostQuote costQuote;
+	private boolean unpricedSupplement;
 	AccessAssignment accesses = AccessAssignment.EMPTY;
 	LmdbNativeKernelIr.Having outputGuard;
 	private LmdbNativeCandidate.Completion completion = LmdbNativeCandidate.Completion.ROWS;
@@ -92,6 +93,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.coldAnchor = coldAnchor;
 		result.planningWork = planningWork;
 		result.costQuote = costQuote;
+		result.unpricedSupplement = unpricedSupplement;
 		result.accesses = accesses;
 		result.outputGuard = outputGuard;
 		result.completion = completion;
@@ -120,6 +122,11 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	void withPartialCostQuote(LmdbNativeCostQuote quote) {
 		physicalQuote = null;
 		costQuote = quote;
+	}
+
+	/** A required part of the executable has no estimate even when the rest is deliberately modeled. */
+	void markUnpricedSupplement() {
+		unpricedSupplement = true;
 	}
 
 	/** {@link #withCostQuote} when {@code quote} is not null; otherwise the proposal keeps its current quote. */
@@ -276,7 +283,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 
 	/** Partial evidence for an executable without a complete physical quote. */
 	NativePhysicalWorkQuote directTimingQuote() {
-		var partial = LmdbNativeCostQuote.ofWork(startupWork, subtract(work, startupWork), estRows);
+		var partial = executionWorkQuote();
 		return new NativePhysicalWorkQuote(partial,
 				NativePhysicalWorkEvidence.incomplete("the selected executable has no complete physical work quote"));
 	}
@@ -290,27 +297,27 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		if (physicalQuote != null) {
 			return physicalQuote;
 		}
-		LmdbNativeCostQuote modeled = modeledExecutionQuote();
-		return modeled == null || !Double.isFinite(estRows) || estRows < 0D ? null
-				: NativePhysicalWorkQuote.of(modeled.startup(), modeled.total(), estRows);
+		if (!hasModeledExecutionWork() || !Double.isFinite(estRows) || estRows < 0D) {
+			return null;
+		}
+		LmdbNativeCostQuote modeled = executionWorkQuote();
+		return NativePhysicalWorkQuote.of(modeled.startup(), modeled.total(), estRows);
 	}
 
 	boolean hasModeledExecutionWork() {
 		return (planningWork != null || Double.isFinite(work.point())) && Double.isFinite(startupWork.point());
 	}
 
-	/** A scalar planning price for execution, independent of materializing the logical result. */
-	private LmdbNativeCostQuote modeledExecutionQuote() {
-		if (!hasModeledExecutionWork()) {
-			return null;
-		}
+	/** Scalar bounds and estimates describe the same execution units, independently of result materialization. */
+	private LmdbNativeCostQuote executionWorkQuote() {
 		LmdbNativeWork effective = planningWork != null ? planningWork : work;
 		String family = baseTag(tag);
 		LmdbNativeCostVector.Feature rowFeature = rowFeature(family);
 		double startupLow = Math.min(startupWork.low(), work.low());
 		double startupHigh = Math.min(startupWork.high(), work.high());
 		double totalExpected = Math.max(work.low(), Math.min(work.high(), effective.point()));
-		double startupExpected = Math.min(startupWork.point(), totalExpected);
+		double startupExpected = Math.min(startupWork.point(),
+				Double.isFinite(totalExpected) ? totalExpected : startupHigh);
 
 		LmdbNativeCostVector.Builder startup = LmdbNativeCostVector.builder()
 				.add(LmdbNativeCostVector.Feature.OPEN, 1D);
@@ -480,63 +487,56 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		if (physical == null && proposal.costQuote() != null) {
 			return finishQuote(proposal, proposal.costQuote(), null);
 		}
-		LmdbNativeCostQuote execution = physical == null ? proposal.modeledExecutionQuote() : physical.quote();
-		if (execution != null) {
-			LmdbNativeCostVector streaming = execution.streaming();
-			LmdbNativeCostVector startup = execution.startup();
-			double workerStarts = startup.expected(LmdbNativeCostVector.Feature.WORKER_START);
-			int grantedWorkers = proposal.parallelWorkers();
-			NativeAggregatePhysicalPlan aggregatePlan = proposal.aggregatePhysicalPlan();
-			if (physical != null && grantedWorkers > 1 && proposal.parallelShape != null && aggregatePlan != null
-					&& aggregatePlan.producer() instanceof NativeAggregateKernelInput input
-					&& (input.quotesPartitionedResidentWork()
-							|| input.quotesPartitionedEventWork() && input.certifiedWork() != null
-									&& input.certifiedWork().coordinator() != null)
-					&& proposal.parallelShape.partitionable()) {
-				// Keep the physical count across all partitions. Estimate elapsed time from the workers'
-				// critical path and charge the serial setup, result and merge separately.
-				double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, grantedWorkers);
-				startup = startup.plus(LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.WORKER_START,
-						streaming.low(LmdbNativeCostVector.Feature.WORKER_START),
-						streaming.expected(LmdbNativeCostVector.Feature.WORKER_START),
-						streaming.high(LmdbNativeCostVector.Feature.WORKER_START)));
-				if (input.certifiedWork() == null || input.certifiedWork().coordinator() == null) {
-					startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, grantedWorkers));
-				}
-				streaming = partitionedResidentWallWork(streaming, grantedWorkers, speedup,
-						input.quotesPartitionedResidentWork() && input.certifiedWork() != null
-								&& input.certifiedWork().coordinator() != null);
-			} else if (workerStarts > 0D && workerStarts < 2D) {
-				// the typed estimate books one worker start and divides the streaming work by the worker count; a
-				// parallel strategy starts one worker per task and speeds up by what was measured, not by the count
-				int workers = proposal.parallelWorkers() > 0 ? proposal.parallelWorkers()
-						: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());
-				startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START,
-						workers - workerStarts));
-				// the speed-up by the shape of the work when the proposal declares it (root rows, partitionable
-				// root, the partial tables an aggregate merges), else the flat measured rule
-				double speedup = proposal.parallelShape != null
-						? LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, workers)
-						: LmdbNativeStaticPrior.measuredParallelSpeedup(proposal.tag, workers);
-				// Legacy construction divided every count by the worker width. Restore its total before
-				// estimating the worker critical path; throughput is not a proof against partition skew.
-				streaming = LmdbNativeCostVectors.partitionedWorkerWork(streaming.scale(workers), workers, speedup);
-				if (proposal.parallelShape != null) {
-					startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, workers));
-				}
+		LmdbNativeCostQuote execution = physical == null ? proposal.executionWorkQuote() : physical.quote();
+		LmdbNativeCostVector streaming = execution.streaming();
+		LmdbNativeCostVector startup = execution.startup();
+		double workerStarts = startup.expected(LmdbNativeCostVector.Feature.WORKER_START);
+		int grantedWorkers = proposal.parallelWorkers();
+		NativeAggregatePhysicalPlan aggregatePlan = proposal.aggregatePhysicalPlan();
+		if (physical != null && grantedWorkers > 1 && proposal.parallelShape != null && aggregatePlan != null
+				&& aggregatePlan.producer() instanceof NativeAggregateKernelInput input
+				&& (input.quotesPartitionedResidentWork()
+						|| input.quotesPartitionedEventWork() && input.certifiedWork() != null
+								&& input.certifiedWork().coordinator() != null)
+				&& proposal.parallelShape.partitionable()) {
+			// Keep the physical count across all partitions. Estimate elapsed time from the workers'
+			// critical path and charge the serial setup, result and merge separately.
+			double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, grantedWorkers);
+			startup = startup.plus(LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.WORKER_START,
+					streaming.low(LmdbNativeCostVector.Feature.WORKER_START),
+					streaming.expected(LmdbNativeCostVector.Feature.WORKER_START),
+					streaming.high(LmdbNativeCostVector.Feature.WORKER_START)));
+			if (input.certifiedWork() == null || input.certifiedWork().coordinator() == null) {
+				startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, grantedWorkers));
 			}
-			if (startup != execution.startup() || streaming != execution.streaming()) {
-				execution = new LmdbNativeCostQuote(startup, streaming, execution.outputRows(), execution.ordered(),
-						execution.distinct(), execution.chunked(), execution.inputSpread(),
-						execution.outputProvenEmpty());
+			streaming = partitionedResidentWallWork(streaming, grantedWorkers, speedup,
+					input.quotesPartitionedResidentWork() && input.certifiedWork() != null
+							&& input.certifiedWork().coordinator() != null);
+		} else if (workerStarts > 0D && workerStarts < 2D) {
+			// the typed estimate books one worker start and divides the streaming work by the worker count; a
+			// parallel strategy starts one worker per task and speeds up by what was measured, not by the count
+			int workers = proposal.parallelWorkers() > 0 ? proposal.parallelWorkers()
+					: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());
+			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START,
+					workers - workerStarts));
+			// the speed-up by the shape of the work when the proposal declares it (root rows, partitionable
+			// root, the partial tables an aggregate merges), else the flat measured rule
+			double speedup = proposal.parallelShape != null
+					? LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, workers)
+					: LmdbNativeStaticPrior.measuredParallelSpeedup(proposal.tag, workers);
+			// Legacy construction divided every count by the worker width. Restore its total before
+			// estimating the worker critical path; throughput is not a proof against partition skew.
+			streaming = LmdbNativeCostVectors.partitionedWorkerWork(streaming.scale(workers), workers, speedup);
+			if (proposal.parallelShape != null) {
+				startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, workers));
 			}
-			return finishQuote(proposal, execution, physical);
 		}
-		LmdbNativeWork startup = proposal.startupWork == null ? LmdbNativeWork.ZERO : proposal.startupWork;
-		LmdbNativeWork proof = subtract(proposal.work, startup);
-		double expected = proposal.planningWork == null ? Double.NaN : proposal.planningWork.point() - startup.point();
-		LmdbNativeCostQuote quote = LmdbNativeCostQuote.ofWork(startup, proof, expected, proposal.estRows);
-		return finishQuote(proposal, quote, null);
+		if (startup != execution.startup() || streaming != execution.streaming()) {
+			execution = new LmdbNativeCostQuote(startup, streaming, execution.outputRows(), execution.ordered(),
+					execution.distinct(), execution.chunked(), execution.inputSpread(),
+					execution.outputProvenEmpty());
+		}
+		return finishQuote(proposal, execution, physical);
 	}
 
 	private static LmdbNativeCostVector partitionedResidentWallWork(LmdbNativeCostVector total, int workers,
@@ -589,11 +589,17 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			}
 			if (!evidence.isComplete()) {
 				LmdbNativeCostVector.Feature scan = LmdbNativeCostVector.Feature.SCANNED_ROW;
-				LmdbNativeCostVector unknown = LmdbNativeCostVector.bounds(scan, 0D, Double.NaN,
-						LmdbNativeCostQuote.UNBOUNDED_COUNT);
-				quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(unknown), quote.outputRows(),
-						quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(),
-						quote.outputProvenEmpty());
+				LmdbNativeCostVector streaming = quote.streaming();
+				if (!proposal.unpricedSupplement && proposal.costQuote() == physical.quote()
+						&& physical.quote().hasExpectedWork()) {
+					// The executable supplied the cost model. Its missing physical proof widens the bound only.
+					streaming = streaming.withUnboundedUpper(scan);
+				} else {
+					streaming = streaming.plus(LmdbNativeCostVector.bounds(scan, 0D, Double.NaN,
+							LmdbNativeCostQuote.UNBOUNDED_COUNT));
+				}
+				quote = new LmdbNativeCostQuote(quote.startup(), streaming, quote.outputRows(), quote.ordered(),
+						quote.distinct(), quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
 			}
 		}
 		return withQuotedParallelStartup(proposal, withCompilerFallback(proposal, quote));
@@ -661,17 +667,5 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			}
 		}
 		return result.build();
-	}
-
-	/** {@code total} minus {@code startup}, bound by bound, never below zero, keeping an unknown ceiling unknown. */
-	private static LmdbNativeWork subtract(LmdbNativeWork total, LmdbNativeWork startup) {
-		if (startup.equals(LmdbNativeWork.ZERO)) {
-			return total;
-		}
-		double low = Math.max(0D, total.low() - Math.min(startup.low(), total.low()));
-		double high = total.known()
-				? Math.max(low, total.high() - (startup.known() ? Math.min(startup.high(), total.high()) : 0D))
-				: Double.POSITIVE_INFINITY;
-		return LmdbNativeWork.between(low, high);
 	}
 }
