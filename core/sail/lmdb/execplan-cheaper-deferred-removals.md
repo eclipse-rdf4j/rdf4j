@@ -24,7 +24,7 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
 - [x] (2026-12-15 19:15Z) Milestone 0: baseline at f243c6f05f. Per update: 1.68 `locateStored` searches, 1.99 `ChunkUpdater.remove` calls, 1.78 chunk decodes, 2.69 chunk writes, 0.88 `ChunkRemover` loads and writes. Times not usable (machine loaded). Evidence in `cheaper-deferred-removals-evidence.txt` (untracked, repository root).
 - [x] (2026-12-15 19:35Z) Milestone 1: adaptive deferral in `ChunkUpdater.remove`. Four new tests (two red before the change: 1,000 searches against a limit of 95, and 993 against 248); 77 neighbouring tests and `QueryBenchmarkTest` (15) pass. Timed harness run, per update: `locateStored` 1.68 to 0.82, `ChunkRemover` loads 0.88 to 0.92, chunk writes 2.69 to 2.73, decodes unchanged at 1.78.
 - [x] (2026-12-15 20:20Z) Milestone 2: spike on the slower `ChunkUpdater.writeChunk`. Cause, most likely: the per-call increase is LMDB's page copying on first write in a transaction, which moved from `ChunkRemover` to `ChunkUpdater` when the merged pass reversed their order. No production change. See `Surprises & Discoveries`.
-- [ ] Milestone 3: end-to-end measurement and module run.
+- [x] (2026-12-15 22:40Z) Milestone 3: end-to-end measurement and module run. Seven alternating harness pairs (three with the old code first, four with the new code first) and one timed run per side; the module run (15,285 tests) fails only in known tests.
 
 
 ## Surprises & Discoveries
@@ -36,6 +36,7 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
 - Observation (Milestone 1): skipping searches costs a little: about 13,000 removals (0.04 per update) that the old rule merged are now deferred: removals skipped while locating was off whose chunk did get an addition. So `ChunkRemover` loads and chunk writes rise by 0.04 per update while searches fall by 0.86.
 - Observation (Milestone 2): the slower `ChunkUpdater.writeChunk` is not caused by the write path or by `deleteChunk`. Instrumented copies of the old (02d38d08c2) and current `ChunkUpdater` split each write into encoding and `mdb_cursor_put` and sorted it by path, in two alternating harness pairs plus an insert-only run per side. In the update phase both sides write about 542,800 chunks of 22.8 tuples. Encoding takes the same time (0.92 to 1.08 µs per write, within run-to-run noise), but the put takes 0.61 to 0.64 µs instead of 0.39 to 0.41 µs. The increase also appears in balanced writes of ranges without removals (0.57 µs), and `deleteChunk` adds only 0.017 µs per write. Meanwhile `ChunkRemover.put` became cheaper by almost the same amount in the previous plan's measurement (1.86 to 1.47 µs per call). Likely explanation (consistent with these numbers, not measured directly): LMDB copies a page the first time a write transaction changes it. Before the merged pass, `ChunkRemover` ran first and paid those copies; now `ChunkUpdater` touches the pages first. The total is unchanged, so there is nothing to fix here.
   Evidence: `cheaper-deferred-removals-evidence.txt`, section "Milestone 2".
+- Observation (Milestone 3): the harness favours whichever side runs second by about 2 µs per update, in the insert and remove phases as well as the update phase. With the old code first, the new code was faster by 3.0 µs on average; with the new code first, slower by 0.95 µs (one old run at 37.6 µs, slow in its remove phase too, left out). Earlier A/B comparisons in this branch ran the old code first throughout, so their gains are likely overstated by a similar amount.
 
 ## Decision Log
 
@@ -44,6 +45,9 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
   Date/Author: 2026-12-15 / Claude.
 - Decision: do not hand the located chunk position to `ChunkRemover` (the alternative considered first).
   Rationale: deferred removals are applied after the updater's flush, and `ChunkRemover` itself rewrites keys while it works (it moves the survivors of an under-full chunk into its predecessor, absorbs successors, and re-keys a chunk whose anchor it removes). A remembered key can be stale by the time it is used and would need checking, which is again a search. Saving one B-tree descent per deferred removal is also less than skipping the locate entirely.
+  Date/Author: 2026-12-15 / Claude.
+- Decision: keep the starting thresholds: a warm-up of 32 located removals per pass, locating stays on while at least 1 in 8 of the last 64 located removals were merged, and 1 in 16 skipped removals is located as a sample.
+  Rationale: with them, searches per update fall from 1.68 to 0.82 while `ChunkRemover` loads rise only from 0.88 to 0.92; the remaining searches are mostly in `spoc`, where removals share chunks. Tuning them further is not worth it at a gain of about 1 µs per update.
   Date/Author: 2026-12-15 / Claude.
 - Decision: no `TripleStore.chunkUpdaterRemovalLocates()` hook (deviation from `Interfaces and Dependencies`). The `ChunkUpdater` tests cover the rule directly and the harness counts searches with method timing, so nothing would call it.
   Date/Author: 2026-12-15 / Claude.
@@ -56,7 +60,13 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
 
 ## Outcomes & Retrospective
 
-(To be written at the end of Milestone 3.)
+Removals that do not share a chunk with an addition no longer pay a cursor search in `ChunkUpdater.remove`. In the update harness (200,000 statements, 300,000 single-object replacements in transactions of 1,000, indexes `spoc,posc`) searches per update fell from 1.68 to 0.82, meeting the target of 1.0 or fewer, and `ChunkUpdater.remove` takes 1.82 instead of 2.38 µs per call under method timing. The price is small: about 0.04 removals per update that the old rule merged are now deferred, so `ChunkRemover` loads and puts rise from 0.88 to 0.92 and chunk writes from 2.69 to 2.73 per update. That is slightly above the purpose's "about 2.7 or fewer", which was accepted.
+
+Update time improves by about 1 µs per update (about 3.5%), estimated from seven alternating pairs after correcting for a run-order effect of about 2 µs; that is small against this machine's noise. Insert and remove times are unchanged. The module run (15,285 tests) fails only in `LmdbReflexivePathTest`, the untracked `ScratchFlatVocabLayoutTest` and the known-flaky `LmdbOverlayDatatypeSummaryMemoryTest`.
+
+Milestone 2 found that the slower `ChunkUpdater.writeChunk` was not a regression: the extra time is in `mdb_cursor_put`, for every kind of write, and the previous plan's measurement shows `ChunkRemover`'s puts got cheaper by about the same amount. The likely reason is LMDB's copy of a page on its first change in a transaction, which the merged pass moved from `ChunkRemover` to `ChunkUpdater`.
+
+Lessons: an A/B measurement on this machine must alternate the order of the sides, because the second run is consistently faster; and the counts from method timing, which are deterministic, are the reliable result. Where the remaining update time (about 27 µs) goes was not profiled in this plan; the chunk methods timed here (`ChunkUpdater.remove` and `writeChunk`, `ChunkRemover.load` and `put`) add up to about 8.5 µs per update under method timing, so a further gain needs a profile of the whole update first.
 
 
 ## Context and Orientation
