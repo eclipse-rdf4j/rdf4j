@@ -142,7 +142,7 @@ import type { WorkspacePayload, WorkspaceViewState } from "./workspace";
 import { useWorkspaceLibrary } from "./use-workspace-library.tsx";
 import { snapshotSourceOrNull } from "./workspace-snapshots.ts";
 import type { WorkspaceSnapshotMetadata } from "./workspace-snapshot-store.ts";
-import { repositoryScope, sessionRepositoryScope } from "./repository-identity.ts";
+import { repositoryScope, sessionRepositoryScope, userScope } from "./repository-identity.ts";
 import { copyToClipboard } from "./clipboard.ts";
 
 export type GraphExplorerProps = {
@@ -1315,7 +1315,7 @@ export function GraphExplorerApp({
   const endpoint = useMemo(() => graphEndpoint(basePath, repositoryId), [basePath, repositoryId]);
   // Label rules (label-rules.ts): the user's, then the deployment's profiles that are on for this repository. They are
   // read with the page's prefixes; the explorer takes them only when what they say changes, not whenever namespaces arrive.
-  const labelRules = useLabelRules(basePath, repositoryId, workspaceScope);
+  const labelRules = useLabelRules(basePath, repositoryId, workspaceScope, userScope(basePath, serverIdentity, serverUser));
   const compiledLabelRules = useMemo(
     () => compileLabelRules(labelRules.active.map((entry) => entry.rule), resolvePrefix, addPrefixes),
     [labelRules.active, resolvePrefix, addPrefixes]);
@@ -2823,7 +2823,14 @@ export function GraphExplorerApp({
   const execute = useCallback(
     /** Resolves to false when something the user started meanwhile superseded the query. */
     async (queryToRun = query, replace = true, endpointToRun = endpoint, rowLimit?: number,
-      onResult?: (before: Graph, after: Graph) => void): Promise<boolean> => {
+      onResult?: (before: Graph, after: Graph) => void,
+      /**
+       * The query is one the explorer wrote to read statements of the repository (a label search, the rest of a
+       * list): what it answers, the repository has. A query somebody else wrote can answer statements the repository
+       * does not have (VALUES, BIND, a CONSTRUCT template), so its rows do not take over statements that are shown
+       * as not in the repository.
+       */
+      readsRepository = false): Promise<boolean> => {
       if (!endpointToRun) {
         setStatus("No repository is selected.");
         return true;
@@ -2892,13 +2899,14 @@ export function GraphExplorerApp({
           setNamedGroups([]);
           setPathHighlight(null);
         }
-        setProvenanceBatches((current) =>
-          replace ? [batch] : [...current, batch],
-        );
         const currentGraph = graphRef.current;
         const merged = explorer.apply(
-          mergeStatementLinks(mergeTriples(currentGraph, triples, replace, batch.id, localRef.current.batches), links, batch.id),
+          mergeStatementLinks(
+            mergeTriples(currentGraph, triples, replace, batch.id, readsRepository ? localRef.current.batches : undefined),
+            links, batch.id),
         );
+        // A load all of whose statements this one took over is no load of statements the repository lacks any more.
+        setProvenanceBatches((current) => (replace ? [batch] : settledBatches([...current, batch], merged)));
         if (replace || !currentGraph.nodes.length) {
           layoutIntentRef.current = {
             mode: "replace",
@@ -2941,7 +2949,7 @@ export function GraphExplorerApp({
     const looksLikeResource = resource !== undefined;
     const nextQuery = looksLikeResource ? seedQuery([resource!],graphScope) : entitySearchQuery(term,[...explorer.properties],explorer.languages,graphScope);
     setQuery(nextQuery);
-    return await execute(nextQuery, !graphRef.current.nodes.length, undefined, undefined, onResult);
+    return await execute(nextQuery, !graphRef.current.nodes.length, undefined, undefined, onResult, true);
   }, [execute, explorer, graphScope]);
 
   const openContextMenu = useCallback(
@@ -3226,7 +3234,7 @@ export function GraphExplorerApp({
           added = outcome.added;
           if (outcome.changed) {
             pushHistory();
-            setProvenanceBatches((current) => [...current, batch]);
+            setProvenanceBatches((current) => settledBatches([...current, batch], outcome.merged));
             // Values the relation brought would stay hidden with Values off. The user asked for them, so Values turns
             // on, and they (with the values Values off was hiding) are placed beside their cards, as the Values button
             // places them.
@@ -3286,8 +3294,11 @@ export function GraphExplorerApp({
   );
 
   const expandNodes = useCallback(
-    /** Resolves to false when something the user started meanwhile superseded the expansion. */
-    async (nodeIds: string[], anchorId: string): Promise<boolean> => {
+    /**
+     * Resolves to false when something the user started meanwhile superseded the expansion, and to "failed" when the
+     * repository did not answer it: the status says why, and nothing was added.
+     */
+    async (nodeIds: string[], anchorId: string): Promise<boolean | "failed"> => {
       const expandable = nodeIds.filter((nodeId) =>
         graphRef.current.nodes.some((node) => node.id === nodeId && isQueryableResource(node.id)),
       );
@@ -3363,7 +3374,7 @@ export function GraphExplorerApp({
         const intent = drawnExpansionIntent(currentGraph, seeded, showValuesRef.current, showValuesRef.current, expandable, anchorId);
         const revealed = revealExpansion(seeded, intent, showValuesRef.current);
         pushHistory();
-        setProvenanceBatches((current) => [...current, batch]);
+        setProvenanceBatches((current) => settledBatches([...current, batch], merged));
         setGraph(revealed);
         const drawnBefore = drawCollections(currentGraph, showValuesRef.current).nodes.length;
         const drawnAfter = drawCollections(seeded, showValuesRef.current).nodes.length;
@@ -3376,7 +3387,7 @@ export function GraphExplorerApp({
       } catch (error) {
         if (!routeMountedRef.current || queryRunRef.current !== expansionRequestId) return false;
         setStatus(error instanceof Error ? `Expanding failed: ${error.message}` : "Expanding failed.");
-        return true;
+        return "failed";
       } finally {
         if (graphRequestAbortRef.current?.controller === controller) graphRequestAbortRef.current = null;
         if (queryRunRef.current === expansionRequestId) setExpandingNodeIds(new Set());
@@ -3401,7 +3412,9 @@ export function GraphExplorerApp({
       };
       const drawnIds = new Set(graphRef.current.nodes.map((node) => node.id));
       if (resourceIds.length && !statements.length && resourceIds.every((id) => drawnIds.has(id))) {
-        return (await expandNodes(resourceIds, resourceIds[0])) ? { ok: true, message: statusRef.current } : false;
+        // Resources that are all drawn already are expanded. An expansion that failed has said why: nothing was added.
+        const expanded = await expandNodes(resourceIds, resourceIds[0]);
+        return expanded ? { ok: expanded !== "failed", message: statusRef.current } : false;
       } else if (resourceIds.length || statements.length) {
         invalidateAsyncRequests();
         const runId = queryRunRef.current;
@@ -4262,7 +4275,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
         if (after.edges.length > before.edges.length || (after.statementLinks?.length ?? 0) > (before.statementLinks?.length ?? 0)) return;
         setBlockedContinuations((current) => new Map(current).set(headId, { edges: after.edges, scope: graphScope }));
         setStatus("No new list statements were returned. The continuation is still unknown; expand its owning resource or load a broader query to continue.");
-      });
+      }, true);
   };
 
   /**

@@ -320,3 +320,31 @@ test('a label profile of the deployment names resources without any setting, unt
 	await expect(nodeNamed(graph, 'ada1815')).toHaveCount(1);
 	await expect(nodeNamed(graph, 'Lovelace, Ada')).toHaveCount(0);
 });
+
+test('a rule is kept for the server and the user it was written for; rules kept for the whole browser are not used', async ({ page }) => {
+	// Rules from before they were kept per user are nobody's: a query among them would be asked as whoever is signed in.
+	await page.addInitScript((foaf) => {
+		window.localStorage.setItem('graph-field-label-rules-v1', JSON.stringify([
+			{ type: `${foaf}Person`, format: 'Somebody else wrote {foaf:familyName}', prefixes: { foaf } }]));
+	}, FOAF);
+	const { graph, panel } = await openGraphWithAda(page);
+	await expect(panel.getByRole('list', { name: 'Label rules' })).toHaveCount(0);
+	await expect(nodeNamed(graph, 'Somebody else wrote Lovelace')).toHaveCount(0);
+
+	await panel.getByLabel('Class the rule names', { exact: true }).fill('foaf:Person');
+	await panel.getByLabel('Label format', { exact: true }).fill('{foaf:givenName} {foaf:familyName}');
+	await panel.getByRole('button', { name: 'Add rule', exact: true }).click();
+	await expect(nodeNamed(graph, 'Ada Lovelace')).toHaveCount(1);
+	// Where it is kept names the Workbench, the server and the user (nobody is signed in here), and no repository.
+	const kept = await page.evaluate(() => {
+		const app = document.getElementById('workbench-app');
+		const owner = JSON.stringify(['user-v1', (app?.getAttribute('data-workbench-base-path') || '').replace(/\/+$/, ''),
+			(app?.getAttribute('data-workbench-server-identity') || '').split(':').slice(0, 2).join(':'),
+			app?.getAttribute('data-workbench-server-user') || '']);
+		return {
+			expected: `graph-field-label-rules-v2:${owner}`,
+			keys: Object.keys(window.localStorage).filter((key) => key.startsWith('graph-field-label-rules-v2'))
+		};
+	});
+	expect(kept.keys).toEqual([kept.expected]);
+});

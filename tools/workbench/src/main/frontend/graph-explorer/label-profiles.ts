@@ -12,8 +12,10 @@
 import { parseLabelRules, type LabelRule } from "./label-rules.ts";
 
 /**
- * Where label rules (label-rules.ts) come from. The user's own rules are kept in the browser and apply to every
- * repository, like the other label preferences. A label profile is a named set of rules that the deployment provides
+ * Where label rules (label-rules.ts) come from. The user's own rules are kept in the browser, for the server and the
+ * user they were written for (repository-identity.ts, userScope), and apply to every repository of that server. They
+ * are not shared with another user of the same browser: a query rule is SPARQL the page asks by itself, with the
+ * credentials of whoever is signed in. A label profile is a named set of rules that the deployment provides
  * in workbench.properties (WorkbenchLabelProfiles.java, served at /label-profiles): it is on for the repositories the
  * deployment names, and the user can switch it on or off for the repository they are looking at.
  */
@@ -30,7 +32,10 @@ export type ProfileChoices = Record<string, boolean>;
 export type LabelRuleSource = { kind: "user"; index: number } | { kind: "profile"; id: string; index: number };
 
 type RuleStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
-export const LABEL_RULES_STORAGE_KEY = "graph-field-label-rules-v1";
+/** Where a user's own rules are kept: `owner` is the user's scope (repository-identity.ts, userScope). */
+export function labelRulesStorageKey(owner: string) {
+  return `graph-field-label-rules-v2:${owner}`;
+}
 export function labelProfilesStorageKey(scope: string) {
   return `graph-field-label-profiles-v1:${scope}`;
 }
@@ -140,16 +145,17 @@ export function parseStoredLabelRules(raw: string | null): LabelRule[] {
     return [];
   }
 }
-export function readLabelRules(storage: RuleStorage | undefined): LabelRule[] {
+/** The rules `owner` keeps (a user's scope); none when there are none or they cannot be read. */
+export function readLabelRules(storage: RuleStorage | undefined, owner: string): LabelRule[] {
   try {
-    return parseStoredLabelRules(storage?.getItem(LABEL_RULES_STORAGE_KEY) ?? null);
+    return parseStoredLabelRules(storage?.getItem(labelRulesStorageKey(owner)) ?? null);
   } catch {
     return [];
   }
 }
-export function saveLabelRules(storage: RuleStorage | undefined, rules: readonly LabelRule[]) {
+export function saveLabelRules(storage: RuleStorage | undefined, owner: string, rules: readonly LabelRule[]) {
   try {
-    if (rules.length) storage?.setItem(LABEL_RULES_STORAGE_KEY, JSON.stringify(rules));
-    else storage?.removeItem(LABEL_RULES_STORAGE_KEY);
+    if (rules.length) storage?.setItem(labelRulesStorageKey(owner), JSON.stringify(rules));
+    else storage?.removeItem(labelRulesStorageKey(owner));
   } catch {}
 }

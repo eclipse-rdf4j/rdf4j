@@ -793,6 +793,108 @@ test('an upload writes the statements the repository lacks, not the ones it has 
 	}
 });
 
+/** One statement the repository has and one it does not: shown, the second is dashed. */
+const GRACE_ADMIRES = 'ex:grace ex:built ex:compiler .\nex:grace ex:admires ex:ada .';
+
+/** Shows GRACE_ADMIRES on an empty graph: the statement the repository does not have is drawn dashed. */
+async function showGraceAdmires(page, graph) {
+	await page.keyboard.press('a');
+	const field = fieldOf(page);
+	await field.fill(GRACE_ADMIRES);
+	await field.press('ControlOrMeta+Enter');
+	await choicesOf(page).getByRole('checkbox', { name: 'Show it on the graph too' }).check();
+	await choicesOf(page).getByRole('button', { name: 'Show it' }).click();
+	await expect(dialogOf(page)).toBeHidden();
+	await expect(dashedLinks(graph)).toHaveCount(1);
+}
+
+/** The Load history panel, opened from Tools if it is not open. */
+async function loadHistoryOf(graph) {
+	const history = graph.getByRole('complementary', { name: 'Load history' });
+	if (!await history.isVisible()) {
+		await graph.getByLabel('Open workspace tools').click();
+		await graph.locator('.toolbar-menu-popover').getByRole('button', { name: /^Load history/ }).click();
+	}
+	await expect(history).toBeVisible();
+	return history;
+}
+
+test('a resource on the graph that cannot be loaded again stays in the dialog, with the reason', async ({ page }) => {
+	const graph = await openGraph(page);
+	await page.keyboard.press('a');
+	const field = fieldOf(page);
+	await field.fill('ex:grace');
+	await field.press('ControlOrMeta+Enter');
+	await expect(dialogOf(page)).toBeHidden();
+	await expect(node(graph, 'Grace Hopper')).toBeVisible();
+
+	// The repository stops answering. Grace is on the graph already, so adding her again loads more of her links.
+	const queries = /\/graph(\?|$)/;
+	await page.route(queries, (route) => route.request().method() === 'POST'
+		? route.fulfill({ status: 500, contentType: 'text/plain', body: 'The repository is away.' })
+		: route.continue());
+	await page.keyboard.press('a');
+	await field.fill('ex:grace');
+	await field.press('ControlOrMeta+Enter');
+	// Nothing was added: the dialog says why and keeps what was typed, for another try.
+	await expect(dialogOf(page).getByRole('alert')).toContainText('Expanding failed');
+	await expect(dialogOf(page)).toBeVisible();
+	await expect(field).toHaveValue('ex:grace');
+
+	// The repository answers again, and the same text is added.
+	await page.unroute(queries);
+	await field.press('ControlOrMeta+Enter');
+	await expect(dialogOf(page)).toBeHidden();
+});
+
+test('a load whose statements a later load finds in the repository leaves the Load history', async ({ page, request }) => {
+	const admires = `${REPOSITORY_URL}/statements?subj=${encodeURIComponent('<http://example.org/grace>')}`
+		+ `&pred=${encodeURIComponent('<http://example.org/admires>')}`;
+	try {
+		const graph = await openGraph(page);
+		await showGraceAdmires(page, graph);
+		await expect((await loadHistoryOf(graph)).getByText(/not in the repository/)).toHaveCount(1);
+
+		// The repository gets the statement from elsewhere, and a search for Grace reads it there: the link is the
+		// repository's now, and no load is left of statements that are not in it.
+		const loaded = await request.post(`${REPOSITORY_URL}/statements`, {
+			headers: { 'Content-Type': 'text/turtle' },
+			data: '<http://example.org/grace> <http://example.org/admires> <http://example.org/ada> .'
+		});
+		expect([200, 204]).toContain(loaded.status());
+		await page.keyboard.press('a');
+		await fieldOf(page).fill('Grace Hopper');
+		await fieldOf(page).press('ControlOrMeta+Enter');
+		await expect(dialogOf(page)).toBeHidden();
+		await expect(dashedLinks(graph)).toHaveCount(0);
+		await expect(node(graph, 'Grace Hopper')).toBeVisible();
+		await expect((await loadHistoryOf(graph)).getByText(/not in the repository/)).toHaveCount(0);
+	} finally {
+		// The other tests' repository is as it was.
+		await request.delete(admires);
+	}
+});
+
+test('a query that only names statements does not make them the repository\'s', async ({ page }) => {
+	const graph = await openGraph(page);
+	await showGraceAdmires(page, graph);
+	// Load history shows the load as a query that answers its statements again. It reads nothing from the repository.
+	const history = await loadHistoryOf(graph);
+	const replay = await history.locator('details').filter({ hasText: 'not in the repository' }).locator('pre').textContent();
+	expect(replay).toContain('VALUES (?source ?predicate ?target)');
+	expect(replay).toContain('<http://example.org/admires>');
+
+	// Added, its row is drawn already, and does not say the repository has the statement: it stays dashed.
+	await page.keyboard.press('a');
+	await fieldOf(page).fill(replay ?? '');
+	await expect(readingOf(page)).toHaveText('Runs this SELECT query and adds the statements it returns.');
+	await fieldOf(page).press('ControlOrMeta+Enter');
+	await expect(dialogOf(page)).toBeHidden();
+	await expect(graph.locator('.status-text')).toContainText('Loaded 1 statement');
+	await expect(dashedLinks(graph)).toHaveCount(1);
+	await expect((await loadHistoryOf(graph)).getByText(/not in the repository/)).toHaveCount(1);
+});
+
 test('closing the dialog while it adds stops the addition', async ({ page }) => {
 	const graph = await openGraph(page);
 	// The Workbench takes its time to read the text: its answer is held back until the test lets it go.

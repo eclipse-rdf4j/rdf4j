@@ -311,7 +311,9 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   all three to starting from their resources. The first rule that yields a label wins over the usual label. A rule
   one of whose requests failed says so in the panel; where the failure may pass (a timeout, a dropped connection) its
   nodes are asked about again a few times, and where the repository refused the pattern they are not. The user's rules are kept in
-  `localStorage` for every repository (`label-profiles.ts`, edited in `label-rules-panel.tsx`). The panel's form adds a
+  `localStorage` for the Workbench, server and user they were written for (`userScope` in `repository-identity.ts`),
+  and apply to every repository of that server (`label-profiles.ts`, edited in `label-rules-panel.tsx`): a query rule
+  is asked with the credentials of whoever is signed in, so one user's rules are not another's. The panel's form adds a
   rule or changes one (`label-rule-form.ts`: a rule is read into the form as it was written and saved in its place),
   and suggests what can be typed (`rule-suggestions.ts`, `suggest-input.tsx`): classes (`classesQuery`, a bounded
   read of the repository's `rdf:type` statements, asked for once and kept, with the classes of the resources on the

@@ -12,7 +12,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  LABEL_RULES_STORAGE_KEY,
   activeLabelRules,
   labelProfilesStorageKey,
   parseLabelProfiles,
@@ -23,6 +22,7 @@ import {
   saveProfileChoices,
 } from "../../../main/frontend/graph-explorer/label-profiles.ts";
 import * as labelProfiles from "../../../main/frontend/graph-explorer/label-profiles.ts";
+import * as identity from "../../../main/frontend/graph-explorer/repository-identity.ts";
 
 // Label profiles are sets of label rules the deployment provides; the user's own rules are kept in the browser. A
 // profile is on where the deployment says, until the user switches it for the repository they are looking at.
@@ -100,16 +100,44 @@ test("the user's rules are tried first, then the profiles that are on, in the de
 
 test("the user's rules are kept for every repository; what is stored is checked when it is read", () => {
   const storage = memory();
-  assert.deepEqual(readLabelRules(storage), []);
-  saveLabelRules(storage, [person, account]);
-  assert.deepEqual(readLabelRules(storage), [person, account]);
-  storage.setItem(LABEL_RULES_STORAGE_KEY, JSON.stringify([person, { format: 7 }, "x"]));
-  assert.deepEqual(readLabelRules(storage), [person]);
-  storage.setItem(LABEL_RULES_STORAGE_KEY, "{not json");
-  assert.deepEqual(readLabelRules(storage), []);
-  saveLabelRules(storage, []);
-  assert.equal(storage.getItem(LABEL_RULES_STORAGE_KEY), null);
-  assert.deepEqual(readLabelRules(undefined), []);
+  // The user's scope names no repository (repository-identity.ts, userScope).
+  const owner = identity.userScope("/wb", "sha-256:0123abcd:session", "");
+  const key = labelProfiles.labelRulesStorageKey(owner);
+  assert.deepEqual(readLabelRules(storage, owner), []);
+  saveLabelRules(storage, owner, [person, account]);
+  assert.deepEqual(readLabelRules(storage, owner), [person, account]);
+  storage.setItem(key, JSON.stringify([person, { format: 7 }, "x"]));
+  assert.deepEqual(readLabelRules(storage, owner), [person]);
+  storage.setItem(key, "{not json");
+  assert.deepEqual(readLabelRules(storage, owner), []);
+  saveLabelRules(storage, owner, []);
+  assert.equal(storage.getItem(key), null);
+  assert.deepEqual(readLabelRules(undefined, owner), []);
+});
+
+test("the user's rules are kept for the server and the user they were written for, not for whoever uses the browser next", () => {
+  // A query rule is SPARQL the page asks by itself, as whoever is signed in: one user's rule is not another's.
+  const storage = memory();
+  const server = "sha-256:0123abcd";
+  const ada = identity.userScope("/wb", `${server}:session`, "ada");
+  const grace = identity.userScope("/wb", `${server}:session`, "grace");
+  labelProfiles.saveLabelRules(storage, ada, [account]);
+  assert.deepEqual(labelProfiles.readLabelRules(storage, ada), [account]);
+  assert.deepEqual(labelProfiles.readLabelRules(storage, grace), []);
+  assert.deepEqual(labelProfiles.readLabelRules(storage, identity.userScope("/wb", `${server}:session`, "")), []);
+  assert.deepEqual(labelProfiles.readLabelRules(storage, identity.userScope("/wb", "sha-256:ffff:session", "ada")), []);
+  // They are the user's for every repository of that server, and in every session with it.
+  assert.equal(identity.userScope("/wb/", `${server}:another-session`, "ada"), ada);
+  assert.throws(() => identity.userScope("/wb", "", "ada"), /identity is unavailable/);
+  // Rules that were kept for the whole browser belong to nobody: they are not read for anyone.
+  storage.setItem("graph-field-label-rules-v1", JSON.stringify([person]));
+  assert.deepEqual(labelProfiles.readLabelRules(storage, grace), []);
+  assert.deepEqual(labelProfiles.readLabelRules(storage, ada), [account]);
+  // One user's change leaves the other's rules alone.
+  labelProfiles.saveLabelRules(storage, grace, [person]);
+  labelProfiles.saveLabelRules(storage, ada, []);
+  assert.deepEqual(labelProfiles.readLabelRules(storage, grace), [person]);
+  assert.equal(storage.getItem(labelProfiles.labelRulesStorageKey(ada)), null);
 });
 
 test("a profile's switch is kept for the repository it was made in", () => {
