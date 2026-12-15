@@ -11080,13 +11080,13 @@ class LmdbSailStore implements SailStore {
 								|| storeTransactionThread != Thread.currentThread()) {
 							return Optional.empty();
 						}
-						long s = valueStore.getId(subject);
+						long s = valueStore.getIdForSpillProbe(subject);
 						if (s == LmdbValue.UNKNOWN_ID) {
 							return Optional.of(false);
 						}
-						long p = valueStore.getId(predicate);
-						long o = valueStore.getId(object);
-						long c = context == null ? 0L : valueStore.getId(context);
+						long p = valueStore.getIdForSpillProbe(predicate);
+						long o = valueStore.getIdForSpillProbe(object);
+						long c = context == null ? 0L : valueStore.getIdForSpillProbe(context);
 						if (p == LmdbValue.UNKNOWN_ID || o == LmdbValue.UNKNOWN_ID || c == LmdbValue.UNKNOWN_ID) {
 							return Optional.of(false);
 						}

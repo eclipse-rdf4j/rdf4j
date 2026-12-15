@@ -13406,6 +13406,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
+	 * A stream of duplicate spill rows can probe an open writer indefinitely without advancing its byte budget. Resolve
+	 * the complete term against that writer without admitting it or its components to the transaction caches.
+	 */
+	long getIdForSpillProbe(Value value) throws IOException {
+		SnapshotValueLookup lookup = captureSnapshotLookup(null, value);
+		return readTransaction(env, (stack, txn) -> {
+			if (txn != writeTxn || !isWriteTransactionOwner()) {
+				throw new IllegalStateException("Spill probes require the active dictionary writer");
+			}
+			return getId(null, txn, lookup);
+		});
+	}
+
+	/**
 	 * Identity of this store's committed dictionary payloads for an already-owned value ID. The token retains no store
 	 * resources. Writers and explicit borrowed transactions do not participate. Capture it before a payload read and
 	 * retain the result only if the same non-null token is visible afterward. A worker-retained dictionary reader has
