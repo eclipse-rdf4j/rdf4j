@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Eclipse RDF4J contributors.
  * SPDX-License-Identifier: BSD-3-Clause
  *******************************************************************************/
+import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -29,6 +30,7 @@ public final class Sequence {
     static final long VALUE_MIB = Long.getLong("valueMiB", 125615L);
     static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
     static final IRI P = VF.createIRI("urn:r:trial");
+    static final boolean GC_MARKERS = Boolean.getBoolean("gcMarkers");
 
     IRI[] terms(String prefix) {
         IRI[] result = new IRI[n];
@@ -85,6 +87,8 @@ public final class Sequence {
         int batch = 3 * round + step;
         IRI[] ss = terms(prefix("s", batch));
         IRI[] oo = terms(prefix("o", batch));
+        // Optional diagnostics only. Bean reads and formatting stay outside every measured phase.
+        GcMark before = GC_MARKERS ? GcMark.capture() : null;
         long a = System.nanoTime();
         stage(c, ss, oo);
         long b = System.nanoTime();
@@ -98,8 +102,35 @@ public final class Sequence {
             rollback(c);
         }
         long e = System.nanoTime();
+        GcMark after = GC_MARKERS ? GcMark.capture() : null;
         System.out.printf("TX,%d,%d,%d,%d,%d,%d%n", round, step, b-a, d-b, e-d, e-a);
+        if (before != null) {
+            long originNs = before.midpointNs();
+            System.out.printf("CLOCK,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d%n", round, step,
+                    before.uptimeMs(), before.uncertaintyNs(), a-originNs, b-originNs, d-originNs, e-originNs,
+                    after.count()-before.count(), after.millis()-before.millis());
+        }
         return e - a;
+    }
+
+    private record GcMark(long uptimeMs, long midpointNs, long uncertaintyNs, long count, long millis) {
+        private static final class Beans {
+            static final java.lang.management.RuntimeMXBean runtime = ManagementFactory.getRuntimeMXBean();
+            static final java.util.List<java.lang.management.GarbageCollectorMXBean> collectors = ManagementFactory.getGarbageCollectorMXBeans();
+        }
+
+        static GcMark capture() {
+            long count = 0, millis = 0;
+            for (var collector : Beans.collectors) {
+                count += Math.max(0, collector.getCollectionCount());
+                millis += Math.max(0, collector.getCollectionTime());
+            }
+            // JDK uptime has millisecond precision. The bracketing span bounds the cost of the query itself.
+            long a = System.nanoTime();
+            long uptime = Beans.runtime.getUptime();
+            long b = System.nanoTime();
+            return new GcMark(uptime, a + (b-a)/2, 1_000_000 + (b-a)/2, count, millis);
+        }
     }
 
     void sequence(Path dir, int round, boolean warm) {
