@@ -56,6 +56,15 @@ public final class ChunkUpdater {
 	 * return code.
 	 */
 	static final int REMOVAL_DEFERRED = Integer.MIN_VALUE;
+	/**
+	 * Removals {@link #remove} locates in each pass before it may stop locating; whether a removal shares its chunk
+	 * with an addition depends on the index and the workload, so each pass learns it anew.
+	 */
+	private static final int LOCATE_WARM_UP = 32;
+	/** Locating stays on while at least one in this many recently located removals was merged. */
+	private static final int LOCATE_MERGE_SHARE = 8;
+	/** While locating is off, one in this many removals is still located, so that the decision can change back. */
+	private static final int LOCATE_SAMPLE_INTERVAL = 16;
 	static final int DEFAULT_MAX_PENDING_TUPLES = 4096;
 	/** Keeps tuple offsets (+1) and the hash table size (2^29) within int range. */
 	static final int MAX_PENDING_LIMIT = 1 << 28;
@@ -105,6 +114,16 @@ public final class ChunkUpdater {
 	private long anchorLoads;
 	/** Number of stored rows marked removed so far, for tests. */
 	private long removedRows;
+	/** Number of cursor searches made by {@link #remove} so far, for tests. */
+	private long removalLocates;
+	/** One bit per recently located removal of this pass, set when it was merged; the latest is bit 0. */
+	private long locateHistory;
+	/** Number of located removals in {@link #locateHistory}, at most 64. */
+	private int locateHistorySize;
+	/** Removals of this pass that could have been located while locating was off. */
+	private int skippedLocates;
+	/** Whether {@link #remove} locates removals whose chunk is not cached; see {@link #LOCATE_WARM_UP}. */
+	private boolean locating = true;
 	/**
 	 * Rows marked removed in cached ranges since the last flush; such ranges must be written even without additions.
 	 */
@@ -152,6 +171,11 @@ public final class ChunkUpdater {
 	/** Number of stored rows this updater has marked removed since it was created. */
 	long removedRows() {
 		return removedRows;
+	}
+
+	/** Number of cursor searches {@link #remove} has made since this updater was created. */
+	long removalLocates() {
+		return removalLocates;
 	}
 
 	/**
@@ -347,6 +371,11 @@ public final class ChunkUpdater {
 	 * {@link #REMOVAL_DEFERRED} unless {@code nextAddition} falls into the same chunk; the caller then removes it with
 	 * {@link ChunkRemover} after the flush, which keeps that writer's rules for under-full chunks.
 	 * </p>
+	 * <p>
+	 * Deferring never changes the result, only the cost, except for a removal equal to {@code nextAddition}, which must
+	 * be applied here. So a removal is deferred without locating when there is no next addition, and also once most
+	 * removals of this pass turned out not to share their chunk with an addition; a sample of them is still located.
+	 * </p>
 	 *
 	 * @return {@code MDB_SUCCESS} if the tuple was stored and is now marked removed, {@code MDB_NOTFOUND} if it is not
 	 *         stored, or {@link #REMOVAL_DEFERRED}
@@ -356,15 +385,26 @@ public final class ChunkUpdater {
 		assert pendingTable[pendingSlot(tuple)] == 0 : "a removal must precede the addition of an equal tuple";
 		AnchorState anchor = findAnchor(tuple);
 		if (anchor == null) {
+			if (nextAddition == null) {
+				return REMOVAL_DEFERRED;
+			}
+			if (!locating && compare(nextAddition, 0, tuple, 0) != 0
+					&& ++skippedLocates % LOCATE_SAMPLE_INTERVAL != 0) {
+				return REMOVAL_DEFERRED;
+			}
 			if (anchorCount == maxAnchors) {
 				flush(cursor, keyVal, dataVal);
 			}
+			removalLocates++;
 			if (!locateStored(cursor, keyVal, dataVal, tuple)) {
+				recordLocate(false);
 				return MDB_NOTFOUND;
 			}
-			if (nextAddition == null || !locatedRangeContains(nextAddition)) {
+			if (!locatedRangeContains(nextAddition)) {
+				recordLocate(false);
 				return REMOVAL_DEFERRED;
 			}
+			recordLocate(true);
 			anchorLoads++;
 			anchor = cacheAnchor(keyVal, dataVal, true, locatedHasUpper);
 		}
@@ -377,6 +417,17 @@ public final class ChunkUpdater {
 		markedRemovals++;
 		lastAnchor = anchor;
 		return MDB_SUCCESS;
+	}
+
+	/** Records whether a located removal was merged and decides whether the next ones are located. */
+	private void recordLocate(boolean merged) {
+		locateHistory = locateHistory << 1 | (merged ? 1 : 0);
+		if (locateHistorySize < Long.SIZE) {
+			locateHistorySize++;
+		}
+		if (locateHistorySize >= LOCATE_WARM_UP) {
+			locating = Long.bitCount(locateHistory) * LOCATE_MERGE_SHARE >= locateHistorySize;
+		}
 	}
 
 	/**
@@ -522,7 +573,7 @@ public final class ChunkUpdater {
 	 */
 	public void flush(long cursor, MDBVal keyVal, MDBVal dataVal) throws IOException {
 		if (pendingCount == 0 && markedRemovals == 0) {
-			reset(tupleLength, splitPoint);
+			clearBuffers();
 			return;
 		}
 		if (output == null) {
@@ -575,7 +626,7 @@ public final class ChunkUpdater {
 			}
 			writeChunk(cursor, keyVal, dataVal);
 		}
-		reset(tupleLength, splitPoint);
+		clearBuffers();
 	}
 
 	/** Size of the next output chunk of the current range, given the {@link #rangeRemaining} tuples still to write. */
@@ -629,9 +680,18 @@ public final class ChunkUpdater {
 		if (tupleLength < 1 || tupleLength > TUPLE_STRIDE || splitPoint < 0 || splitPoint > tupleLength) {
 			throw new IllegalArgumentException("Invalid tuple layout: length=" + tupleLength + ", split=" + splitPoint);
 		}
-		clearPendingTable();
+		clearBuffers();
 		this.tupleLength = tupleLength;
 		this.splitPoint = splitPoint;
+		locateHistory = 0;
+		locateHistorySize = 0;
+		skippedLocates = 0;
+		locating = true;
+	}
+
+	/** Discards all buffered updates; a flush within a pass keeps what {@link #remove} learned about locating. */
+	private void clearBuffers() {
+		clearPendingTable();
 		for (int i = 0; i < anchorCount; i++) {
 			anchors[i].pendingIndexes.clear();
 		}

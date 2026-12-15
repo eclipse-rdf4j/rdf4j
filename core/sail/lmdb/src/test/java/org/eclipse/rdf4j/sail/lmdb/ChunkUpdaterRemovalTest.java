@@ -252,6 +252,112 @@ class ChunkUpdaterRemovalTest {
 	}
 
 	@Test
+	void removalsThatNeverShareChunksStopBeingLocated() throws Exception {
+		for (int splitPoint : new int[] { 0, 1 }) {
+			useUpdater(new ChunkUpdater(), splitPoint);
+			clear();
+			TreeSet<long[]> model = fillChunks(64, 32);
+			assertThat(chunkSizes()).as("split %d", splitPoint).hasSize(64).allMatch(size -> size == 32);
+			// every other row of the first 63 chunks; all additions go to the last chunk
+			TreeSet<long[]> removals = new TreeSet<>(Chunks::compareTuples);
+			for (long[] tuple : model) {
+				if (removals.size() < 1000 && tuple[0] < 64 && (tuple[2] - 10) % 4 == 2) {
+					removals.add(tuple.clone());
+				}
+			}
+			TreeSet<long[]> additions = new TreeSet<>(Chunks::compareTuples);
+			for (int i = 0; i < 1000; i++) {
+				additions.add(new long[] { 64, 9, i, 0 });
+			}
+			long locates = updater.removalLocates();
+			deferredRemovals = 0;
+
+			applyMerged(removals, additions, model, splitPoint, 0);
+
+			assertThat(removals).hasSize(1000);
+			assertThat(deferredRemovals).as("split %d", splitPoint).isEqualTo(1000);
+			// the warm-up of 32 searches, then one sample in 16
+			assertThat(updater.removalLocates() - locates).as("split %d", splitPoint)
+					.isLessThanOrEqualTo(32 + 1000 / 16 + 1);
+			assertThat(stored()).as("split %d", splitPoint).containsExactlyElementsOf(new ArrayList<>(model));
+		}
+	}
+
+	@Test
+	void removalsThatShareChunksKeepBeingMerged() throws Exception {
+		useUpdater(new ChunkUpdater(), 1);
+		TreeSet<long[]> model = fillChunks(64, 32);
+		TreeSet<long[]> removals = new TreeSet<>(Chunks::compareTuples);
+		TreeSet<long[]> additions = new TreeSet<>(Chunks::compareTuples);
+		for (long subject = 1; subject <= 64; subject++) {
+			for (int k = 0; k < 16; k++) {
+				// objects 12, 16, ..., each followed by the addition of the next odd object in the same chunk
+				removals.add(new long[] { subject, 7, 12 + 4 * k, 0 });
+				additions.add(new long[] { subject, 7, 13 + 4 * k, 0 });
+			}
+		}
+		long removed = updater.removedRows();
+		deferredRemovals = 0;
+
+		applyMerged(removals, additions, model, 1, 0);
+
+		assertThat(deferredRemovals).isZero();
+		assertThat(updater.removedRows() - removed).isEqualTo(removals.size());
+		assertThat(stored()).containsExactlyElementsOf(new ArrayList<>(model));
+	}
+
+	@Test
+	void aRemovalEqualToTheNextAdditionIsNeverDeferred() throws Exception {
+		useUpdater(new ChunkUpdater(), 1);
+		TreeSet<long[]> model = fillChunks(64, 32);
+		TreeSet<long[]> removals = new TreeSet<>(Chunks::compareTuples);
+		for (long[] tuple : model) {
+			if (tuple[0] < 63 && (tuple[2] - 10) % 4 == 2) {
+				removals.add(tuple.clone());
+			}
+		}
+		long[] replaced = { 63, 7, 20, 0 };
+		removals.add(replaced.clone());
+		TreeSet<long[]> additions = new TreeSet<>(Chunks::compareTuples);
+		additions.add(replaced.clone());
+		for (int i = 0; i < 100; i++) {
+			additions.add(new long[] { 64, 9, i, 0 });
+		}
+		long locates = updater.removalLocates();
+
+		// applyMerged checks that the removal of the replaced tuple is applied and that its addition is new
+		applyMerged(removals, additions, model, 1, 0);
+
+		// locating was off by the time the replaced tuple came
+		assertThat(updater.removalLocates() - locates).isLessThan(removals.size() / 4);
+		assertThat(stored()).contains(replaced).containsExactlyElementsOf(new ArrayList<>(model));
+	}
+
+	@Test
+	void locatingResumesWhenRemovalsShareChunksAgain() throws Exception {
+		useUpdater(new ChunkUpdater(), 1);
+		TreeSet<long[]> model = fillChunks(400, 4);
+		TreeSet<long[]> removals = new TreeSet<>(Chunks::compareTuples);
+		TreeSet<long[]> additions = new TreeSet<>(Chunks::compareTuples);
+		for (long subject = 1; subject <= 400; subject++) {
+			removals.add(new long[] { subject, 7, 12, 0 });
+			// the first 100 chunks get no addition, the other 300 get one each
+			if (subject > 100) {
+				additions.add(new long[] { subject, 7, 13, 0 });
+			}
+		}
+		long removed = updater.removedRows();
+		deferredRemovals = 0;
+
+		applyMerged(removals, additions, model, 1, 0);
+
+		// all 100 of the first phase are deferred; most of the 300 later ones are merged again
+		assertThat(updater.removedRows() - removed).isGreaterThanOrEqualTo(150);
+		assertThat(deferredRemovals).isLessThanOrEqualTo(250);
+		assertThat(stored()).containsExactlyElementsOf(new ArrayList<>(model));
+	}
+
+	@Test
 	void randomMixedBatchesMatchASortedSet() throws Exception {
 		for (int splitPoint : new int[] { 0, 1 }) {
 			useUpdater(new ChunkUpdater(), splitPoint);
@@ -377,6 +483,15 @@ class ChunkUpdaterRemovalTest {
 		}
 		flush();
 		return tuples;
+	}
+
+	/** Stores subjects 1 to {@code chunks} with {@code rows} tuples each, one chunk per subject, and returns them. */
+	private TreeSet<long[]> fillChunks(int chunks, int rows) throws Exception {
+		TreeSet<long[]> model = new TreeSet<>(Chunks::compareTuples);
+		for (long subject = 1; subject <= chunks; subject++) {
+			model.addAll(fill(subject, rows, 2));
+		}
+		return model;
 	}
 
 	@SafeVarargs

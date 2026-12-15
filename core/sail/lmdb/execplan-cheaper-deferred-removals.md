@@ -22,7 +22,7 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
 
 - [x] (2026-12-15 13:05Z) Research and design (this document).
 - [x] (2026-12-15 19:15Z) Milestone 0: baseline at f243c6f05f. Per update: 1.68 `locateStored` searches, 1.99 `ChunkUpdater.remove` calls, 1.78 chunk decodes, 2.69 chunk writes, 0.88 `ChunkRemover` loads and writes. Times not usable (machine loaded). Evidence in `cheaper-deferred-removals-evidence.txt` (untracked, repository root).
-- [ ] Milestone 1: adaptive deferral in `ChunkUpdater.remove`.
+- [x] (2026-12-15 19:35Z) Milestone 1: adaptive deferral in `ChunkUpdater.remove`. Four new tests (two red before the change: 1,000 searches against a limit of 95, and 993 against 248); 77 neighbouring tests and `QueryBenchmarkTest` (15) pass. Timed harness run, per update: `locateStored` 1.68 to 0.82, `ChunkRemover` loads 0.88 to 0.92, chunk writes 2.69 to 2.73, decodes unchanged at 1.78.
 - [ ] Milestone 2: spike on the slower `ChunkUpdater.writeChunk`.
 - [ ] Milestone 3: end-to-end measurement and module run.
 
@@ -32,6 +32,8 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
 - Observation (from the previous plan's Milestone 4): per update in the harness, `ChunkUpdater.remove` runs 1.99 times at 3.3 µs on average under method timing; `cacheAnchor` (chunk decodes) runs 1.78 times, of which about 0.76 come from `remove`; `ChunkRemover.load` runs 0.88 times. So about 0.76 + 0.88 = 1.64 removals per update pay a `locateStored` search, and about 0.35 find their chunk already cached. `ChunkUpdater.writeChunk` takes 2.29 µs per call against 1.86 µs before the merged pass, for the same number of calls (1.81 per update); Milestone 2 looks into that.
 
 - Observation (Milestone 0): the counts at f243c6f05f equal those of the previous plan's Milestone 4 run exactly (the harness is deterministic), and `locateStored` runs 503,601 times, 1.68 per update. At least 263,958 of those searches (0.88 per update, the `ChunkRemover` loads) end in a deferral that `ChunkRemover` locates again. Under the load during this run (load average 3.7), method-timing averages were about 1.7 times those of the previous plan's run and plain update times varied from 36.8 to 52.6 µs, so Milestone 3 must judge time only from alternating pairs and use the counts as the primary result.
+- Observation (Milestone 1): `ChunkUpdater.flush` ended with `reset(tupleLength, splitPoint)`, and the updater flushes on its own at 64 cached ranges or 4,096 pending tuples. Keeping the locate decision in `reset` would have restarted the warm-up at every automatic flush, so buffer clearing moved to a private `clearBuffers()` that `flush` uses, and `reset` alone starts a pass.
+- Observation (Milestone 1): skipping searches costs a little: about 13,000 removals (0.04 per update) that the old rule merged are now deferred: removals skipped while locating was off whose chunk did get an addition. So `ChunkRemover` loads and chunk writes rise by 0.04 per update while searches fall by 0.86.
 
 ## Decision Log
 
@@ -40,6 +42,10 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
   Date/Author: 2026-12-15 / Claude.
 - Decision: do not hand the located chunk position to `ChunkRemover` (the alternative considered first).
   Rationale: deferred removals are applied after the updater's flush, and `ChunkRemover` itself rewrites keys while it works (it moves the survivors of an under-full chunk into its predecessor, absorbs successors, and re-keys a chunk whose anchor it removes). A remembered key can be stale by the time it is used and would need checking, which is again a search. Saving one B-tree descent per deferred removal is also less than skipping the locate entirely.
+  Date/Author: 2026-12-15 / Claude.
+- Decision: no `TripleStore.chunkUpdaterRemovalLocates()` hook (deviation from `Interfaces and Dependencies`). The `ChunkUpdater` tests cover the rule directly and the harness counts searches with method timing, so nothing would call it.
+  Date/Author: 2026-12-15 / Claude.
+- Decision: added a fourth test, `locatingResumesWhenRemovalsShareChunksAgain` (100 removals without additions, then 300 removals that share chunks), so that an implementation which never turns locating back on fails.
   Date/Author: 2026-12-15 / Claude.
 - Decision: a removal with no further addition in the pass (`nextAddition == null`) is deferred without searching.
   Rationale: no addition can land in its chunk, so the search can only confirm the deferral. Today it searches first.
@@ -167,4 +173,4 @@ Previous plan, Milestone 4, timed run, per update (300,000 updates), new code:
 
 ## Interfaces and Dependencies
 
-No new dependencies. New package-private members only: in `ChunkUpdater`, the counters and `long removalLocates()`, plus private constants for the thresholds; in `TripleStore`, `long chunkUpdaterRemovalLocates()` for tests. The signature of `ChunkUpdater.remove` and of `TripleStore.storeTriplesAlignedWithRemovals` does not change.
+No new dependencies. New package-private members only: in `ChunkUpdater`, `long removalLocates()` for tests, plus private state, private constants for the thresholds and the private `clearBuffers()`. (The planned `TripleStore.chunkUpdaterRemovalLocates()` was not added; see the `Decision Log`.) The signature of `ChunkUpdater.remove` and of `TripleStore.storeTriplesAlignedWithRemovals` does not change.
