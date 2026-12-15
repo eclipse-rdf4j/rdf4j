@@ -1561,6 +1561,34 @@ public abstract class Changeset implements SailSink, ModelFactory {
 		}
 
 		@Override
+		public int frozenAdditionCount() {
+			try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+				SailModelCleanup.beginLock();
+				state.readWriteLock.readLock();
+				try {
+					synchronized (this) {
+						if (inputClosed || state.frozenOwners.get() == 0
+								|| state.revision != generations.getFirst().revision()
+								|| state.deprecated != null || state.hasUnestimatedWriteIntent) {
+							return -1;
+						}
+						if (state.compactApproved != null) {
+							return state.compactApproved.size();
+						}
+						// Add-only spill models maintain a count; an arbitrary size() can open a cursor.
+						if (state.approved instanceof AbstractMemoryOverflowModel) {
+							int size = state.approved.size();
+							return size == Integer.MAX_VALUE ? -1 : size;
+						}
+						return -1;
+					}
+				} finally {
+					state.unlockReader();
+				}
+			}
+		}
+
+		@Override
 		public boolean isCurrent() {
 			try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 				SailModelCleanup.beginLock();

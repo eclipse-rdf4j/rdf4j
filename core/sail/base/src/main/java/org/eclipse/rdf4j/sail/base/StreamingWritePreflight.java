@@ -937,6 +937,12 @@ public final class StreamingWritePreflight implements SailClosable {
 		}
 
 		@Override
+		public int frozenAdditionCount() {
+			// Never sample across unrelated generations or branches.
+			return inputs.size() == 1 ? inputs.getFirst().frozenAdditionCount() : -1;
+		}
+
+		@Override
 		public boolean isCurrent() {
 			for (StatementInput input : inputs) {
 				if (!input.isCurrent()) {

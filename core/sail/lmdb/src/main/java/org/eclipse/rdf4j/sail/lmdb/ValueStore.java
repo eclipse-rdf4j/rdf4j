@@ -9020,7 +9020,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/**
 	 * Conservative dictionary demand of buffered statements whose values were never inspected: every position is
-	 * assumed to be a new record of bounded size. The exact preflight at prepare sizes the actual values.
+	 * assumed to be a new record of bounded size. Under pressure the full preflight at prepare sizes the actual values.
 	 */
 	long estimateAdvisoryWriteBytes(long statementCount) {
 		return saturatedEstimateMultiply(statementCount, DictionaryByteEstimate.UNINSPECTED_STATEMENT_BYTES);
@@ -9114,6 +9114,46 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	long estimateWriteBytes(SailSource.WritePreflight preflight) {
 		return saturatedEstimateAdd(estimateWriteBytes(preflight.statements()), estimateWriteMetadataBytes(preflight));
+	}
+
+	/**
+	 * Bounded forecast for large, add-only writes with ample dictionary headroom. Use the regular traversal whenever
+	 * even twice the forecast would approach the growth watermark. A skewed suffix can still exceed the sample;
+	 * native per-batch reservations and the capacity/replay checks remain authoritative.
+	 *
+	 * @return a numeric forecast or -1 to use the full traversal
+	 */
+	long sampleWriteBytes(StatementInput input, int count, boolean fresh) throws IOException {
+		// A prefix can miss a switch from short identifiers to large literals. Require spare room even if
+		// every row costs as much as a large dictionary record. This is a gate, not a projection to register.
+		long guard = saturatedEstimateMultiply(count, DictionaryByteEstimate.LARGE_RECORD_BYTES);
+		if (!autoGrow || requiresResizeForEstimatedWrite(saturatedEstimateMultiply(guard, 2L))) {
+			return -1L;
+		}
+		PreparedWriteProjection projection = fresh ? new PreparedWriteProjection() : null;
+		// Count repeated records conservatively. A distinct-count sketch is not worth building on this short prefix.
+		DictionaryByteEstimate dictionary = new DictionaryByteEstimate(false, this::storedValueId);
+		final int sample = 256;
+		try (CloseableIteration<Statement> rows = input.openCursor()) {
+			for (int i = 0; i < sample; i++) {
+				if (!rows.hasNext()) {
+					return -1L;
+				}
+				Statement row = rows.next();
+				dictionary.add(row.getSubject());
+				dictionary.add(row.getPredicate());
+				dictionary.add(row.getObject());
+				dictionary.add(row.getContext());
+				if (projection != null) {
+					projection.accept(row);
+				}
+			}
+		}
+		input.validate();
+		long bytes = Math.max(dictionary.bytes(), projection == null ? 0L : projection.bytes());
+		long estimate = Math.max(estimateAdvisoryWriteBytes(count),
+				saturatedEstimateMultiply(bytes, (count + sample - 1L) / sample));
+		return requiresResizeForEstimatedWrite(saturatedEstimateMultiply(estimate, 2L)) ? -1L : estimate;
 	}
 
 	/** One pass over the input: the observer sees every statement, so callers can count without a second cursor. */

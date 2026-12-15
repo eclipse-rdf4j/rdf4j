@@ -32,6 +32,14 @@ public interface StatementInput extends SailClosable {
 
 	boolean hasStatements();
 
+	/**
+	 * Cardinality of a frozen add-only input without a statement traversal. A negative result means unknown;
+	 * callers must not infer a cardinality from the number of attempted writes (e.g. duplicates).
+	 */
+	default int frozenAdditionCount() {
+		return -1;
+	}
+
 	boolean isCurrent();
 
 	default void validate() {

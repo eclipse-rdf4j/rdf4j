@@ -17,11 +17,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -30,6 +33,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.base.LegacyPreflightSailStore;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
+import org.eclipse.rdf4j.sail.base.StatementInput;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -153,7 +157,58 @@ class LmdbPreflightGrowthTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void frozenAdditionsOnlySampleWithRoomAndKeepTheEntireSuffix(boolean roomy, @TempDir File dataDir) {
+		long valueMap = roomy ? 2L << 30 : 1L << 20;
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(64L << 20)
+				.setValueDBSize(valueMap)
+				.setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		SailRepository repository = new SailRepository(store);
+		IRI predicate = VF.createIRI("urn:sample:predicate");
+		IRI graph = VF.createIRI("urn:sample:graph");
+		Set<Statement> expected = new HashSet<>();
+		int count = ValueStore.EXACT_PREFIX_STATEMENTS;
+		repository.init();
+		store.firstNativeValueMap.set(0L);
+		try (SailRepositoryConnection writer = repository.getConnection()) {
+			writer.begin(IsolationLevels.SERIALIZABLE);
+			for (int row = 0; row < count; row++) {
+				// The last, large literal is deliberately outside the prefix.
+				String label = row == count - 1 ? "雪".repeat(128 * 1024) : "row:" + row;
+				Statement statement = VF.createStatement(VF.createIRI("urn:sample:" + row), predicate,
+						VF.createLiteral(label), row % 2 == 0 ? null : graph);
+				writer.add(statement);
+				expected.add(statement);
+			}
+			writer.add(expected.iterator().next());
+			writer.prepare();
+			assertEquals(count, store.sampleCandidates.get(), "size is deduplicated, not the number of calls");
+			assertEquals(roomy, store.sampleForecast.get() >= 0L, "pressure requires the complete forecast");
+			writer.commit();
+			assertEquals(0L, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+			assertEquals(!roomy, store.firstNativeValueMap.get() > valueMap);
+		} finally {
+			repository.shutDown();
+		}
+
+		SailRepository reopened = new SailRepository(new LmdbStore(dataDir, config));
+		reopened.init();
+		try (SailRepositoryConnection reader = reopened.getConnection();
+				var statements = reader.getStatements(null, null, null, false)) {
+			while (statements.hasNext()) {
+				assertTrue(expected.remove(statements.next()), "extra, changed or repeated quad");
+			}
+			assertTrue(expected.isEmpty(), "missing committed quads");
+		} finally {
+			reopened.shutDown();
+		}
+	}
+
 	private static final class ProbeStore extends LmdbStore {
+		private final AtomicInteger sampleCandidates = new AtomicInteger();
+		private final AtomicLong sampleForecast = new AtomicLong(-1L);
 		private final AtomicInteger preparedReservations = new AtomicInteger();
 		private final AtomicLong firstNativeValueMap = new AtomicLong();
 		private final AtomicInteger legacyEstimates = new AtomicInteger();
@@ -179,6 +234,14 @@ class LmdbPreflightGrowthTest {
 				boolean sketchEnabled) throws IOException {
 			return new LmdbSailStore(directory, properties, config, sketchEnabled,
 					(dir, props, cfg) -> new ValueStore(dir, props, cfg) {
+						@Override
+						long sampleWriteBytes(StatementInput input, int count, boolean fresh) throws IOException {
+							sampleCandidates.set(count);
+							long forecast = super.sampleWriteBytes(input, count, fresh);
+							sampleForecast.set(forecast);
+							return forecast;
+						}
+
 						@Override
 						long estimateWriteBytes(SailSource.WritePreflight estimate) {
 							legacyEstimates.incrementAndGet();

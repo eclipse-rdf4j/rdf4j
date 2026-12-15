@@ -10538,8 +10538,25 @@ class LmdbSailStore implements SailStore {
 				return SailSource.NumericWriteEstimate.EMPTY;
 			}
 			SailSource.WritePreflight metadata = input.metadata();
+			boolean fresh = shouldProjectPreparedImport(statementContributors);
+			// Never replace the native reservation or replay journal. Only the value-map forecast is sampled,
+			// for one frozen connection input. Triple-map demand uses the complete deduplicated count.
+			int additions = autoGrow && !storeTxnStarted.get() && currentWriterOwner() instanceof LmdbStoreConnection
+					&& !metadata.hasChanges() ? input.frozenAdditionCount() : -1;
+			if (additions >= ValueStore.EXACT_PREFIX_STATEMENTS) {
+				try {
+					long sampled = valueStore.sampleWriteBytes(input, additions, fresh);
+					if (sampled >= 0L) {
+						long triples = tripleStore.estimateWriteBytes(additions, metadata);
+						input.validate();
+						return new LmdbNumericWriteEstimate(triples, sampled, 0L, false, false);
+					}
+				} catch (IOException failure) {
+					throw new SailException("Unable to sample buffered LMDB dictionary capacity", failure);
+				}
+			}
 			long[] statementCount = new long[1];
-			ValueStore.PreparedWriteProjection preparedProjection = shouldProjectPreparedImport(statementContributors)
+			ValueStore.PreparedWriteProjection preparedProjection = fresh
 					? valueStore.new PreparedWriteProjection()
 					: null;
 			long valueDelta = valueStore.estimateWriteBytes(input, statement -> {
