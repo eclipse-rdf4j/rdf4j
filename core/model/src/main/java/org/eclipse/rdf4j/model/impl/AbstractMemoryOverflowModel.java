@@ -160,6 +160,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 				Arrays.fill(GC_LOAD, 0);
 				highGcLoad = false;
 				lastGcNanos = now;
+				rearmAfterRecovery(available);
 				return;
 			}
 			long bucket = Math.floorDiv(now, GC_WINDOW_NANOS / GC_LOAD.length);
@@ -189,6 +190,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 				highGcLoad = true;
 			}
 			lastGcNanos = now;
+			rearmAfterRecovery(available);
 		}
 	}
 
@@ -516,6 +518,16 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		return 2 * reserve < MAX_HEAP_BYTES ? 2 * reserve : reserve;
 	}
 
+	// A GC can be the only observation of recovery between two bursts of writes. Serialize the live sample
+	// with each writer's claim, without making the notification thread wait for a probe or System.gc().
+	private static void rearmAfterRecovery(long available) {
+		assert Thread.holdsLock(GC_LOAD);
+		if (reclamation != Reclamation.READY && available >= probeThreshold(minimumReserve())
+				&& !sustainedGcPressure(available)) {
+			reclamation = Reclamation.READY;
+		}
+	}
+
 	private boolean underMemoryPressure(boolean fullBatch) {
 		if (retrySpill) {
 			return true;
@@ -530,15 +542,9 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		if (available < probeThreshold(reserve)) {
 			return fullBatch && reclamation == Reclamation.READY && recentGc();
 		}
-		// Rearm only after headroom has recovered beyond the early probe threshold. Recheck under the
-		// lock so a stale sample cannot rearm another writer's in-flight collection.
-		if (reclamation != Reclamation.READY && PROBE_LOCK.tryLock()) {
-			try {
-				if (availableHeapBytes() >= probeThreshold(reserve)) {
-					reclamation = Reclamation.READY;
-				}
-			} finally {
-				PROBE_LOCK.unlock();
+		if (reclamation != Reclamation.READY) {
+			synchronized (GC_LOAD) {
+				rearmAfterRecovery(availableHeapBytes());
 			}
 		}
 		return false;
@@ -552,17 +558,31 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		// Only one writer probes for the JVM. Other writers recheck the result before starting a disk store.
 		PROBE_LOCK.lockInterruptibly();
 		try {
-			long available = availableHeapBytes();
-			if (reclamation == Reclamation.READY && available < probeThreshold(reserve)
-					&& !sustainedGcPressure(available)) {
-				reclamation = Reclamation.PROBED;
+			long available;
+			boolean probe;
+			synchronized (GC_LOAD) {
+				available = availableHeapBytes();
+				probe = reclamation == Reclamation.READY && available < probeThreshold(reserve)
+						&& !sustainedGcPressure(available);
+				if (probe) {
+					reclamation = Reclamation.PROBED;
+				}
+			}
+			if (probe) {
 				probeForRecovery(available, reserve);
 			}
 			// An early probe may have finished while we were still above the reserve. Allow one last
 			// attempt across all models if we subsequently cross it. The JVM can ignore the request.
-			available = availableHeapBytes();
-			if (available < reserve && reclamation != Reclamation.GC_REQUESTED && !sustainedGcPressure(available)) {
-				reclamation = Reclamation.GC_REQUESTED;
+			boolean requestGc;
+			synchronized (GC_LOAD) {
+				available = availableHeapBytes();
+				requestGc = available < reserve && reclamation != Reclamation.GC_REQUESTED
+						&& !sustainedGcPressure(available);
+				if (requestGc) {
+					reclamation = Reclamation.GC_REQUESTED;
+				}
+			}
+			if (requestGc) {
 				System.gc();
 			}
 			return underMemoryPressure(false);

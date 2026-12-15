@@ -28,11 +28,13 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import javax.management.NotificationEmitter;
 import javax.management.NotificationListener;
+import javax.management.openmbean.CompositeData;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Model;
@@ -45,6 +47,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
+
+import com.sun.management.GarbageCollectionNotificationInfo;
 
 public class AbstractMemoryOverflowModelTest {
 
@@ -79,6 +83,13 @@ public class AbstractMemoryOverflowModelTest {
 	@Test
 	void failedSpillIsRetriedOnlyByItsOwner() throws Exception {
 		runInConstrainedHeap("spill-owner");
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 128, 384 })
+	void idleGcRecoveryRearmsTheNextPressureEpisode(int heapMiB) throws Exception {
+		runInConstrainedHeap(heapMiB, "idle-recovery", "-Xms" + heapMiB + "m", "-Xmn8m", "-XX:+UseSerialGC",
+				"-XX:-DisableExplicitGC");
 	}
 
 	@Test
@@ -259,6 +270,9 @@ public class AbstractMemoryOverflowModelTest {
 			return;
 		}
 		switch (args[0]) {
+		case "idle-recovery":
+			test.idleRecoveryProbe();
+			break;
 		case "recovered-headroom":
 			test.recoveredHeadroomProbe();
 			break;
@@ -337,6 +351,10 @@ public class AbstractMemoryOverflowModelTest {
 	}
 
 	private static void runInConstrainedHeap(String probe, String... heapOptions) throws Exception {
+		runInConstrainedHeap(128, probe, heapOptions);
+	}
+
+	private static void runInConstrainedHeap(int heapMiB, String probe, String... heapOptions) throws Exception {
 		String classpath = System.getProperty("surefire.test.class.path");
 		if (classpath == null || classpath.isBlank()) {
 			classpath = System.getProperty("java.class.path");
@@ -344,7 +362,7 @@ public class AbstractMemoryOverflowModelTest {
 		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
 		String mockitoAgent = Path.of(Mockito.class.getProtectionDomain().getCodeSource().getLocation().toURI())
 				.toString();
-		List<String> command = new ArrayList<>(List.of(java, "-Xmx128m"));
+		List<String> command = new ArrayList<>(List.of(java, "-Xmx" + heapMiB + "m"));
 		command.addAll(List.of(heapOptions));
 		command.addAll(List.of("-javaagent:" + mockitoAgent, "-cp", classpath,
 				AbstractMemoryOverflowModelTest.class.getName(), probe));
@@ -360,7 +378,7 @@ public class AbstractMemoryOverflowModelTest {
 				.findFirst()
 				.orElseThrow(() -> new AssertionError(output));
 		long maxMemory = Long.parseLong(maxMemoryLine.substring("RUNTIME_MAX_MEMORY_BYTES=".length()));
-		assertThat(maxMemory).isLessThanOrEqualTo(128L * 1024 * 1024);
+		assertThat(maxMemory).isLessThanOrEqualTo(heapMiB * 1024L * 1024);
 	}
 
 	private static volatile byte[] garbage;
@@ -410,6 +428,62 @@ public class AbstractMemoryOverflowModelTest {
 			assertThat(model.spillCount).as("a young collection can restore the reserve").isZero();
 			assertThat(availableHeapBytes()).isGreaterThan(free);
 			assertThat(model).hasSize(AbstractMemoryOverflowModel.BATCH_SIZE);
+		}
+	}
+
+	private void idleRecoveryProbe() throws Exception {
+		try (RecordingOverflowModel first = new RecordingOverflowModel();
+				RecordingOverflowModel second = new RecordingOverflowModel()) {
+			fillBatch(first);
+			fillBatch(second);
+			GarbageCollectorMXBean old = ManagementFactory.getGarbageCollectorMXBeans()
+					.stream()
+					.filter(bean -> List.of(bean.getMemoryPoolNames()).contains("Tenured Gen"))
+					.findFirst()
+					.orElseThrow();
+			int mib = 1024 * 1024;
+			// Larger than Eden and Serial GC's allowed old-generation dead space on both heaps.
+			int payloadBytes = 32 * mib;
+			garbage = new byte[payloadBytes];
+			System.gc();
+			int reserve = Math.toIntExact(availableHeapBytes() / mib + 8);
+			setPressureThresholds(Integer.MAX_VALUE, Integer.MAX_VALUE, -1, reserve);
+			long before = old.getCollectionCount();
+			first.spillToDiskIfNeeded();
+			assertThat(first.spillCount).isOne();
+			assertThat(old.getCollectionCount()).isEqualTo(before + 1);
+
+			// Only the GC listener observes the restored headroom. Ignore delayed events from the first episode.
+			CountDownLatch recovered = new CountDownLatch(1);
+			long previous = old.getCollectionCount();
+			NotificationListener listener = (notification, handback) -> {
+				if (GarbageCollectionNotificationInfo.from((CompositeData) notification.getUserData())
+						.getGcInfo()
+						.getId() > previous) {
+					recovered.countDown();
+				}
+			};
+			NotificationEmitter emitter = (NotificationEmitter) old;
+			emitter.addNotificationListener(listener, null, null);
+			try {
+				garbage = null;
+				System.gc();
+				assertThat(recovered.await(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(availableHeapBytes()).isGreaterThan(reserve * (long) mib);
+			} finally {
+				emitter.removeNotificationListener(listener);
+			}
+
+			garbage = new byte[payloadBytes];
+			garbage = null;
+			assertThat(availableHeapBytes()).isLessThan(reserve * (long) mib);
+			before = old.getCollectionCount();
+			second.spillToDiskIfNeeded();
+			assertThat(second.spillCount).as("reclaimable second episode").isZero();
+			assertThat(old.getCollectionCount()).isEqualTo(before + 1);
+			assertThat(second).containsExactlyInAnyOrderElementsOf(first);
+		} finally {
+			garbage = null;
 		}
 	}
 
