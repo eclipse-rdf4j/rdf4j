@@ -127,67 +127,21 @@ public class DynamicModelTest {
 		assertThat(third.getObject()).isSameAs(equalObject);
 	}
 
-//	@Test
-//	void largeLinkedHashStatementSetCanBeReusedAcrossUpgrades() {
-//		int originalMinSize = DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE;
-//		int originalMaxSize = DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE;
-//		try {
-//			DynamicModel.clearLargeStatementSetPool();
-//			DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE = 1;
-//			DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE = 4;
-//
-//			LinkedHashMap<Statement, Statement> pooled = new LinkedHashMap<>();
-//			DynamicModel.recycleLargeStatementSet(pooled);
-//
-//			DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
-//			ValueFactory valueFactory = SimpleValueFactory.getInstance();
-//			model.add(valueFactory.createIRI("urn:subject"), valueFactory.createIRI("urn:predicate"),
-//					valueFactory.createLiteral("object"));
-//			model.filter(null, null, null);
-//
-//			assertThat(((LinkedHashModel) model.getUpgradedModel()).statements).isSameAs(pooled);
-//		} finally {
-//			DynamicModel.clearLargeStatementSetPool();
-//			DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE = originalMinSize;
-//			DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE = originalMaxSize;
-//		}
-//	}
+	@Test
+	void legacyPoolConstructorKeepsModelsIndependentAcrossUpgrades() {
+		ModelFactory factory = new LinkedHashModelFactory();
+		DynamicModel first = new DynamicModel(factory, true);
+		DynamicModel second = new DynamicModel(factory, false);
+		ValueFactory values = SimpleValueFactory.getInstance();
+		Statement statement = values.createStatement(values.createIRI("urn:s"), values.createIRI("urn:p"),
+				values.createLiteral("value"));
 
-//	@Test
-//	void recyclerOnlyPoolsLinkedHashModelSetsAboveConfiguredLimit() {
-//		int originalMinSize = DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE;
-//		int originalMaxSize = DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE;
-//		try {
-//			DynamicModel.clearLargeStatementSetPool();
-//			DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE = 2;
-//			DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE = 4;
-//
-//			LinkedHashModel small = new LinkedHashModel();
-//			small.add(SimpleValueFactory.getInstance()
-//					.createStatement(SimpleValueFactory.getInstance().createIRI("urn:s"),
-//							SimpleValueFactory.getInstance().createIRI("urn:p"),
-//							SimpleValueFactory.getInstance().createLiteral("o")));
-//
-//			assertThat(DynamicModel.createLargeStatementSetRecycler(small)).isNull();
-//
-//			LinkedHashModel large = new LinkedHashModel();
-//			ValueFactory valueFactory = SimpleValueFactory.getInstance();
-//			large.add(valueFactory.createIRI("urn:s:1"), valueFactory.createIRI("urn:p"),
-//					valueFactory.createLiteral("o"));
-//			large.add(valueFactory.createIRI("urn:s:2"), valueFactory.createIRI("urn:p"),
-//					valueFactory.createLiteral("o"));
-//
-//			Runnable recycler = DynamicModel.createLargeStatementSetRecycler(large);
-//
-//			assertThat(recycler).isNotNull();
-//			recycler.run();
-//			assertThat(DynamicModel.largeStatementSetPoolSize()).isEqualTo(1);
-//		} finally {
-//			DynamicModel.clearLargeStatementSetPool();
-//			DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE = originalMinSize;
-//			DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE = originalMaxSize;
-//		}
-//	}
+		first.add(statement);
+		assertThat(second).isEmpty();
+		second.add(statement);
+		first.clear();
+		assertThat(second.filter(null, null, null)).containsExactly(statement);
+	}
 
 	@Test
 	public void testRemoveNamespace() {

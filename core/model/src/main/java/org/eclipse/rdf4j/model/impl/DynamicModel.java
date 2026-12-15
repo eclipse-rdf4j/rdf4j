@@ -14,15 +14,11 @@ package org.eclipse.rdf4j.model.impl;
 
 import java.io.IOException;
 import java.io.ObjectInputStream;
-import java.lang.ref.Cleaner;
-import java.lang.ref.SoftReference;
 import java.util.AbstractSet;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
-import java.util.Deque;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -66,16 +62,6 @@ public class DynamicModel extends AbstractSet<Statement> implements Model {
 
 	private static final Resource[] NULL_CTX = new Resource[] { null };
 
-	@SuppressWarnings("StaticNonFinalField")
-	static int LARGE_STATEMENT_SET_MIN_SIZE = 65536;
-
-	@SuppressWarnings("StaticNonFinalField")
-	static int LARGE_STATEMENT_SET_POOL_MAX_SIZE = 32;
-
-	private static final Deque<SoftReference<LinkedHashMap<Statement, Statement>>> LARGE_STATEMENT_SET_POOL = new ArrayDeque<>();
-
-	private static final StripedCleaner cleaner = new StripedCleaner();
-
 	private Map<Statement, Statement> statements;
 	private Set<Resource> addedContexts = null;
 	private Set<Namespace> namespaces = null;
@@ -83,7 +69,6 @@ public class DynamicModel extends AbstractSet<Statement> implements Model {
 	private transient long retainedTermVersion;
 
 	volatile private Model model = null;
-	private transient boolean largeStatementSetRegistered;
 
 	private final ModelFactory modelFactory;
 
@@ -92,14 +77,13 @@ public class DynamicModel extends AbstractSet<Statement> implements Model {
 		statements = new LinkedHashMap<>();
 	}
 
+	/**
+	 * @param modelFactory factory for model upgrades
+	 * @param pool         retained for compatibility and ignored. Pooling via a cleaner kept discarded statements alive
+	 *                     for an extra collection.
+	 */
 	public DynamicModel(ModelFactory modelFactory, boolean pool) {
-		this.modelFactory = modelFactory;
-		if (pool) {
-			statements = borrowLargeStatementSet();
-		} else {
-			statements = new LinkedHashMap<>();
-		}
-
+		this(modelFactory);
 	}
 
 	Model getUpgradedModel() {
@@ -813,108 +797,6 @@ public class DynamicModel extends AbstractSet<Statement> implements Model {
 				namespaces.forEach(tempModel::setNamespace);
 			}
 			model = tempModel;
-		}
-	}
-
-	static LinkedHashMap<Statement, Statement> borrowLargeStatementSet() {
-		synchronized (LARGE_STATEMENT_SET_POOL) {
-			while (!LARGE_STATEMENT_SET_POOL.isEmpty()) {
-				SoftReference<LinkedHashMap<Statement, Statement>> reference = LARGE_STATEMENT_SET_POOL.removeFirst();
-				LinkedHashMap<Statement, Statement> pooled = reference.get();
-				if (pooled != null) {
-					return pooled;
-				}
-			}
-		}
-
-		return new LinkedHashMap<>();
-	}
-
-	static void recycleLargeStatementSet(LinkedHashMap<Statement, Statement> statementSet) {
-		if (statementSet == null) {
-			return;
-		}
-
-		synchronized (LARGE_STATEMENT_SET_POOL) {
-			int maxSize = Math.max(LARGE_STATEMENT_SET_POOL_MAX_SIZE, 0);
-			if (LARGE_STATEMENT_SET_POOL.size() >= maxSize) {
-				return;
-			}
-			statementSet.clear();
-			LARGE_STATEMENT_SET_POOL.addFirst(new SoftReference<>(statementSet));
-		}
-	}
-
-	static Runnable createLargeStatementSetRecycler(DynamicModel model) {
-		Map<Statement, Statement> statements = model.statements;
-		if (statements.size() >= LARGE_STATEMENT_SET_MIN_SIZE && statements instanceof LinkedHashMap) {
-			return new LargeStatementSetRecycler(((LinkedHashMap<Statement, Statement>) statements));
-		}
-		return null;
-	}
-
-	void maybeRegisterLargeStatementSetForReuse(DynamicModel candidate) {
-		if (largeStatementSetRegistered) {
-			return;
-		}
-
-		Runnable recycler = createLargeStatementSetRecycler(candidate);
-		if (recycler != null) {
-			cleaner.register(candidate, recycler);
-			largeStatementSetRegistered = true;
-		}
-	}
-
-	private static final class LargeStatementSetRecycler implements Runnable {
-		private final LinkedHashMap<Statement, Statement> statementSet;
-
-		private LargeStatementSetRecycler(LinkedHashMap<Statement, Statement> statementSet) {
-			this.statementSet = statementSet;
-		}
-
-		@Override
-		public void run() {
-			recycleLargeStatementSet(statementSet);
-		}
-	}
-
-	private static final class StripedCleaner {
-		private static final int MAX = 128;
-		private static final Cleaner[] cleaners;
-		private static final int mask;
-
-		static {
-			int concurrency = powerOfTwoSize(Runtime.getRuntime().availableProcessors() * 2);
-			mask = concurrency - 1;
-			cleaners = new Cleaner[concurrency];
-		}
-
-		private Cleaner.Cleanable register(Object obj, Runnable action) {
-			int index = getIndex(Thread.currentThread());
-			Cleaner cleaner = cleaners[index];
-			if (cleaner == null) {
-				cleaner = instantiateCleaner(index);
-			}
-			return cleaner.register(obj, action);
-		}
-
-		private static int powerOfTwoSize(int initialSize) {
-			int n = -1 >>> Integer.numberOfLeadingZeros(initialSize - 1);
-			return (n < 0) ? 1 : (n >= MAX) ? MAX : n + 1;
-		}
-
-		private static int getIndex(Thread key) {
-			if (key == null) {
-				return 0;
-			}
-			return mask & ((int) key.getId());
-		}
-
-		private static synchronized Cleaner instantiateCleaner(int index) {
-			if (cleaners[index] == null) {
-				cleaners[index] = Cleaner.create();
-			}
-			return cleaners[index];
 		}
 	}
 

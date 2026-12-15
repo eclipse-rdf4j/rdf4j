@@ -89,9 +89,12 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	@SuppressWarnings("StaticNonFinalField")
 	public static int MEMORY_THRESHOLD_LOW = 100;
 
-	// Probe only when an otherwise spillable model is near the reserve. A small, short-lived array can
-	// cross an Eden allocation boundary. It cannot guarantee a collection, so require actual recovery.
+	// The budget covers short-lived array payloads. Only a live heap sample can confirm recovery.
 	private static final int PROBE_BYTES = 64 * 1024;
+	private static final int PROBE_CHECKPOINT_BYTES = 8 * 1024 * 1024;
+	private static final int MAX_PROBE_BYTES = 96 * 1024 * 1024;
+	private static final long MIN_PROBE_HEADROOM = 24 * BYTES_PER_MIB;
+	private static final int PROBE_ALLOCATION_SLACK = 4 * 1024;
 	private static final ReentrantLock PROBE_LOCK = new ReentrantLock();
 	private static final long MAX_RECLAIM_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
 	private static final long GC_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(1);
@@ -217,11 +220,11 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	private volatile boolean closed;
 
 	public AbstractMemoryOverflowModel() {
-		memory = new DynamicModel(new LinkedHashModelFactory(), true);
+		memory = new DynamicModel(new LinkedHashModelFactory());
 	}
 
 	public AbstractMemoryOverflowModel(Set<Namespace> namespaces) {
-		memory = new DynamicModel(new LinkedHashModelFactory(), true);
+		this();
 		namespaces.forEach(memory::setNamespace);
 	}
 
@@ -264,12 +267,8 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	public synchronized boolean add(Resource subj, IRI pred, Value obj, Resource... contexts) {
 		checkMemoryOverflow(false);
 		Model delegate = getDelegate();
-		boolean added = spillPayload == null ? delegate.add(subj, pred, obj, contexts)
+		return spillPayload == null ? delegate.add(subj, pred, obj, contexts)
 				: spillPayload.trackGrowth(delegate, () -> delegate.add(subj, pred, obj, contexts));
-		if (added && delegate instanceof DynamicModel dynamicModel) {
-			dynamicModel.maybeRegisterLargeStatementSetForReuse(dynamicModel);
-		}
-		return added;
 	}
 
 	long count = 0;
@@ -284,12 +283,8 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 			delegate = getDelegate();
 		}
 		Model appendTarget = delegate;
-		boolean add = spillPayload == null ? appendTarget.add(st)
+		return spillPayload == null ? appendTarget.add(st)
 				: spillPayload.trackGrowth(appendTarget, () -> appendTarget.add(st));
-		if (add && delegate instanceof DynamicModel dynamicModel) {
-			dynamicModel.maybeRegisterLargeStatementSetForReuse(dynamicModel);
-		}
-		return add;
 	}
 
 	@Override
@@ -324,9 +319,6 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 				addsSinceHeapSample += buffer.size();
 			}
 			changed |= addBatch(buffer);
-		}
-		if (changed && memory instanceof DynamicModel dynamicModel) {
-			dynamicModel.maybeRegisterLargeStatementSetForReuse(dynamicModel);
 		}
 		return changed;
 	}
@@ -602,22 +594,38 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		}
 	}
 
-	private static long probeForRecovery(long available, long reserve) {
-		// An early probe must not consume the reserve. If we are already below it, protect at least
-		// half the normal small-heap reserve for migration, even for a lower configured limit.
+	private static long probeForRecovery(long available, long reserve) throws InterruptedException {
+		// Preserve the reserve during an early probe and at least half of it during an imminent spill.
+		// Keep an extra MiB for coarse heap accounting, including G1 region boundaries.
 		boolean early = available >= reserve;
 		long target = early ? probeThreshold(reserve) : reserve;
-		long floor = Math.max(emergencyFloor(reserve), early ? reserve : 0);
-		// Never allocate into the emergency margin. Do not keep even the last array alive.
-		for (long bytes = 0; bytes < BYTES_PER_MIB && available >= floor + BYTES_PER_MIB; bytes += PROBE_BYTES) {
-			allocationProbe = new byte[PROBE_BYTES];
-			allocationProbe = null;
-			available = availableHeapBytes();
-			if (available >= target || sustainedGcPressure(available)) {
-				break;
+		long floor = Math.max(MIN_PROBE_HEADROOM, (early ? reserve : reserve / 2) + BYTES_PER_MIB);
+		try {
+			for (int issued = 0; issued < MAX_PROBE_BYTES; issued += PROBE_CHECKPOINT_BYTES) {
+				// Budget for array overhead and alignment before starting the next checkpoint.
+				long safeArrays = (available - floor) / (PROBE_BYTES + PROBE_ALLOCATION_SLACK);
+				int arrays = (int) Math.min(safeArrays, PROBE_CHECKPOINT_BYTES / PROBE_BYTES);
+				if (arrays <= 0) {
+					break;
+				}
+				for (int i = 0; i < arrays; i++) {
+					if (Thread.interrupted()) {
+						throw new InterruptedException();
+					}
+					// Publish only the latest array. Replacing it releases the previous one.
+					byte[] probe = new byte[PROBE_BYTES];
+					allocationProbe = probe;
+				}
+				available = availableHeapBytes();
+				if (available >= target || sustainedGcPressure(available) || reclamation != Reclamation.PROBED
+						|| arrays < PROBE_CHECKPOINT_BYTES / PROBE_BYTES) {
+					break;
+				}
 			}
+			return available;
+		} finally {
+			allocationProbe = null;
 		}
-		return available;
 	}
 
 	private static long emergencyFloor(long reserve) {
