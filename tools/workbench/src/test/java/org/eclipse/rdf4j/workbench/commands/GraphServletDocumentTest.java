@@ -15,12 +15,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.Mockito.mock;
 
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.ServiceLoader;
 
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -36,6 +38,8 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletContext;
 
+import jakarta.json.spi.JsonProvider;
+import jakarta.json.stream.JsonParser;
 import jakarta.servlet.http.Cookie;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -327,6 +331,26 @@ class GraphServletDocumentTest {
 
 		assertThat(response.getStatus()).isEqualTo(413);
 		assertThat(response.getContentAsString()).contains("40");
+	}
+
+	/**
+	 * JSON-LD is read with the JSON provider that is found first, and a servlet container finds the Workbench's jars in
+	 * the order its disk lists them: every provider the Workbench is packaged with has to read JSON, not only the one
+	 * that comes first here.
+	 */
+	@Test
+	void everyPackagedJsonProviderReadsJson() {
+		List<String> providers = new ArrayList<>();
+		for (JsonProvider provider : ServiceLoader.load(JsonProvider.class)) {
+			String name = provider.getClass().getName();
+			providers.add(name);
+			try (JsonParser parser = provider
+					.createParser(new StringReader("{\"@id\":\"ex:engine\",\"label\":{\"@value\":\"Engine\"}}"))) {
+				parser.next();
+				assertThat(parser.getValue().asJsonObject().getString("@id")).as(name).isEqualTo("ex:engine");
+			}
+		}
+		assertThat(providers).isNotEmpty();
 	}
 
 	@Test
