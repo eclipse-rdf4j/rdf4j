@@ -1814,10 +1814,10 @@
       }
     },
     {
-      "id": "maven:jakarta.json:jakarta.json-api:2.0.2",
+      "id": "maven:jakarta.json:jakarta.json-api:2.1.3",
       "name": "jakarta.json:jakarta.json-api",
-      "version": "2.0.2",
-      "source": "jakarta.json-api-2.0.2.jar",
+      "version": "2.1.3",
+      "source": "jakarta.json-api-2.1.3.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices",
       "declaredLicenses": [
         "Eclipse Public License 2.0",
@@ -1831,8 +1831,8 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "jakarta.json-api-2.0.2.jar",
-            "sha256": "e8ac478444710906cb168955e3c927519ea3fb3c06bec63ef4d6a150a7d3c2a1"
+            "source": "jakarta.json-api-2.1.3.jar",
+            "sha256": "bc934142805ea1d794f1440563965a3861a2a9fb7414ecd3fe44f26500734414"
           }
         ],
         "installations": [],
@@ -1850,12 +1850,12 @@
         "existingDocuments": [
           {
             "sha256": "6e1f002892b81cbe0647019b150c8a056efc1add565671a4f8af629b6cd2cc7b",
-            "source": "jakarta.json-api-2.0.2.jar!/META-INF/LICENSE.md",
+            "source": "jakarta.json-api-2.1.3.jar!/META-INF/LICENSE.md",
             "kind": "license"
           },
           {
             "sha256": "b21a471dbc5fa314854461caf574b4003088ca5f1614ec2941f4f95901c73113",
-            "source": "jakarta.json-api-2.0.2.jar!/META-INF/NOTICE.md",
+            "source": "jakarta.json-api-2.1.3.jar!/META-INF/NOTICE.md",
             "kind": "notice"
           }
         ]
@@ -3139,11 +3139,11 @@
       ]
     },
     {
-      "component": "maven:jakarta.json:jakarta.json-api:2.0.2",
-      "version": "2.0.2",
+      "component": "maven:jakarta.json:jakarta.json-api:2.1.3",
+      "version": "2.1.3",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "ca13b6dbb6cb4dab25559de0ce5256eba0875fa702ae606a0943db5cbb443a1f",
+      "evidenceSha256": "ba1ec7374aa5728a8928eca55e93acffcc166698a83e15ae623a2e4cb05cab24",
       "reviewer": "",
       "date": "",
       "reason": "",
