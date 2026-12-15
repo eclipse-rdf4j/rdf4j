@@ -107,7 +107,8 @@ class LmdbNativeIrAggregateParallelTest {
 			"rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.parallel.startupWork",
 			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY,
-			LmdbNativeParallelKernelRows.ENABLED_PROPERTY };
+			LmdbNativeParallelKernelRows.ENABLED_PROPERTY,
+			LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS };
 
 	private static final String GROUPED_QUERY = "SELECT ?s (COUNT(?v) AS ?c) (SUM(?v) AS ?sum) (MIN(?v) AS ?mn) "
 			+ "(MAX(?v) AS ?mx) (AVG(?v) AS ?av) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
@@ -182,6 +183,23 @@ class LmdbNativeIrAggregateParallelTest {
 
 	private SailRepository repository;
 	private Map<String, String> previousProperties;
+
+	@Test
+	void experimentalKeyWindowsMergeCountPartialsAcrossTiers() {
+		String query = "SELECT ?v (COUNT(?s) AS ?count) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
+				+ "q> ?v } GROUP BY ?v";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rows(query);
+		assertThat(expected).isNotEmpty();
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS, "8");
+		for (String tier : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+			long groups = LmdbNativeParallelKernelAggregate.DONATION_GROUPS.get();
+			assertThat(rowBag(rows(query, tier))).containsExactlyInAnyOrderEntriesOf(rowBag(expected));
+			assertThat(LmdbNativeParallelKernelAggregate.DONATION_GROUPS.get()).isEqualTo(groups + 1L);
+		}
+	}
 
 	@Test
 	void fusedParallelWorkersAttributeScanAndExpressionsToTheirQuery(@TempDir Path directory) throws Exception {

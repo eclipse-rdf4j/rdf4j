@@ -65,7 +65,10 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Having;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelPartitions.OrdinalWindows;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindowCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindows;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
@@ -2278,6 +2281,32 @@ final class LmdbNativeParallelKernelAggregate {
 		return new OrdinalWindows(units, (int) Math.min(Integer.MAX_VALUE, count), directory);
 	}
 
+	static final AtomicLong DONATION_GROUPS = new AtomicLong();
+
+	private static KeyWindows aggregateDonation(LmdbNativeKernelLowering.Lowered lowered, RowState row,
+			OrdinalWindows ranges, int workers) {
+		int keys = Integer.getInteger(LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS, 0);
+		if (keys <= 0 || row.encounterOrderRequired || row.remainingDemand().bounded()
+				|| lowered.bindings.kernelResiduals.length != 0
+				|| !(lowered.kernel.terminal instanceof Aggregate aggregate)
+				|| !plainCounts(aggregate) || aggregate.having != null || aggregate.mods.orderKeys != null
+				|| aggregate.mods.limit >= 0 || aggregate.mods.offset != 0
+				|| !lowered.kernel.pipeline.stream()
+						.allMatch(node -> node instanceof EnumerateAdjKeys
+								|| node instanceof Probe)) {
+			return null;
+		}
+		var snapshot = row.source.accessMetadata().scope();
+		if (snapshot == null) {
+			return null;
+		}
+		var initial = new ArrayList<long[]>(ranges.count());
+		for (long[] window = new long[2]; ranges.claim(window); window = new long[2]) {
+			initial.add(window);
+		}
+		return KeyWindows.create(initial, snapshot, workers, keys);
+	}
+
 	private static List<BindingSet> execute(LmdbNativeKernelLowering.Lowered lowered,
 			LmdbNativeKernelIr.Kernel workerKernel, OrderedInput orderedInput, boolean completeRanges,
 			int rootAdjacency, int rootDomain, int rootWildcard, int rootNodeDomainIntersection, int rootScan,
@@ -2312,13 +2341,21 @@ final class LmdbNativeParallelKernelAggregate {
 			}
 		}
 		int partitionCount = rootTasks ? taskQueue.size() : ranges.count();
+		var donation = !rootTasks && rootAdjacency >= 0 && !completeRanges && !splitDictionary && orderedInput == null
+				&& (partitionPlan == null || !partitionPlan.usesPages())
+						? aggregateDonation(lowered, row, ranges,
+								threads)
+						: null;
+		if (donation != null) {
+			DONATION_GROUPS.incrementAndGet();
+		}
 		long totalPartitionUnits = rootTasks ? partitionCount : units;
 		long[][] initialRanges = new long[threads][];
 		RootTask[] initialTasks = new RootTask[threads];
 		for (int worker = 0; worker < threads; worker++) {
 			if (rootTasks) {
 				initialTasks[worker] = taskQueue.poll();
-			} else {
+			} else if (donation == null) {
 				long[] range = new long[2];
 				initialRanges[worker] = ranges.claim(range) ? range : null;
 			}
@@ -2402,7 +2439,7 @@ final class LmdbNativeParallelKernelAggregate {
 										ranges, taskQueue, kernelFactory, morselFactory, failure, peerStop, worker,
 										telemetry,
 										row.memoryScope, memory, workerKernel.stride(), collector, exchange,
-										workerCompletion);
+										workerCompletion, donation);
 								return null;
 							});
 							if (failure.get() == null && !peerStop.get()) {
@@ -2993,12 +3030,14 @@ final class LmdbNativeParallelKernelAggregate {
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			AtomicReference<Throwable> failure, AtomicBoolean peerStop, int worker, ParallelTelemetry telemetry,
 			LmdbNativeQueryMemoryScope memoryScope, PartialMemory memory, int stride, OrderedCollector collector,
-			PartialExchange exchange, CompletedRanges completion) throws IOException, InterruptedException {
+			PartialExchange exchange, CompletedRanges completion, KeyWindows donation)
+			throws IOException, InterruptedException {
 		var physical = lowered.trace == null ? null : lowered.trace.worker(worker);
 		boolean completeRanges = completion != null;
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		KernelGroupLayout layout = bindings.groupLayout;
 		boolean countOnly = plainCounts(aggregate);
+		var keyWindows = donation == null ? null : new KeyWindowCursor(donation, source);
 		boolean workerNeedsHooks = false;
 		for (LmdbNativeKernelIr.AggregateOutput output : aggregate.outputs) {
 			if (output.hookDistinct) {
@@ -3077,6 +3116,11 @@ final class LmdbNativeParallelKernelAggregate {
 				if (taskQueue != null) {
 					task = initial ? initialTask : taskQueue.poll();
 					if (task == null) {
+						break;
+					}
+				} else if (keyWindows != null) {
+					range = keyWindows.next();
+					if (range == null) {
 						break;
 					}
 				} else {
@@ -3258,6 +3302,10 @@ final class LmdbNativeParallelKernelAggregate {
 						}
 					}
 				}
+				if (keyWindows != null) {
+					cancellationPoll.run();
+					keyWindows.completed();
+				}
 			}
 			if (accumulator != null && !peerStop.get()) {
 				accumulator.flush(collector::acceptPartials);
@@ -3271,6 +3319,16 @@ final class LmdbNativeParallelKernelAggregate {
 			throw problem;
 		} finally {
 			Throwable closeFailure = null;
+			try {
+				if (keyWindows != null) {
+					if (peerStop.get()) {
+						donation.claims().cancel();
+					}
+					keyWindows.close();
+				}
+			} catch (RuntimeException | Error problem) {
+				closeFailure = problem;
+			}
 			try {
 				if (scanner != null) {
 					scanner.close();

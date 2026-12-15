@@ -39,9 +39,13 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindowCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindows;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -418,7 +422,7 @@ final class LmdbNativeParallelKernelRows {
 			if (scanPartitions == null || scanPartitions.length < 2) {
 				return debugDecline(explainTarget, "root-scan-not-splittable");
 			}
-			desiredWorkers = NativeParallelSchedule.forRanges(scanPartitions, desiredWorkers).workers();
+			desiredWorkers = Math.min(scanPartitions.length, desiredWorkers);
 		} else if (!composedRoot) {
 			rootKeys = rootAdjacency >= 0 ? queryViews[rootAdjacency].keyCount()
 					: rootDomain >= 0 ? domains.length(rootDomain)
@@ -558,6 +562,28 @@ final class LmdbNativeParallelKernelRows {
 		}
 	}
 
+	// Experimental until paired timing demonstrates that the saved tail covers each extra kernel bind.
+	static final String DONATION_WINDOW_KEYS = "rdf4j.lmdb.nativeParallel.donationWindowKeys";
+	static final AtomicLong DONATION_GROUPS = new AtomicLong();
+
+	private static KeyWindows rowDonation(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency,
+			Queue<long[]> windows, RowState row, Emit emit, int workers, NativeParallelRank ranking) {
+		int keys = Integer.getInteger(DONATION_WINDOW_KEYS, 0);
+		if (keys <= 0 || rootAdjacency < 0 || windows == null || ranking != null
+				|| emit.distinct || emit.mods.orderKeys != null || emit.mods.offset != 0L || emit.mods.limit >= 0L
+				|| row.encounterOrderRequired || row.remainingDemand().bounded() || lowered.bindings.needsHooks()
+				|| !lowered.kernel.pipeline.stream()
+						.allMatch(node -> node instanceof EnumerateAdjKeys
+								|| node instanceof Probe)) {
+			return null;
+		}
+		var snapshot = row.source.accessMetadata().scope();
+		if (snapshot == null) {
+			return null;
+		}
+		return KeyWindows.create(windows, snapshot, workers, keys);
+	}
+
 	/**
 	 * Submits the workers and waits for the first output page (or a clean end, or a failure) before handing the cursor
 	 * to the caller: a pre-handoff failure cancels the group, releases every resource, and declines to the sequential
@@ -575,6 +601,11 @@ final class LmdbNativeParallelKernelRows {
 			Reservation workerMemory, NativeParallelRank rank) {
 		// One work queue either way: key-ordinal windows over an adjacency or domain root, or planned scan ranges.
 		Queue<Morsel> composedQueue = composedWork == null ? null : new ConcurrentLinkedQueue<>(composedWork);
+		var donation = composedQueue == null ? rowDonation(lowered, rootAdjacency, ranges, row, emit, threads, rank)
+				: null;
+		if (donation != null) {
+			DONATION_GROUPS.incrementAndGet();
+		}
 		ConcurrentLinkedQueue<LmdbRootScanPartition> scanQueue = rootScan >= 0
 				? new ConcurrentLinkedQueue<>(java.util.Arrays.asList(scanPartitions))
 				: null;
@@ -642,7 +673,7 @@ final class LmdbNativeParallelKernelRows {
 										cancelled,
 										composedQueue, firstArm, morselFactory,
 										startup,
-										startupReported, replayContext, ranking, workerIndex);
+										startupReported, replayContext, ranking, workerIndex, donation);
 								if (failure.get() == null && !cancelled.get()) {
 									inputPhases.complete();
 								}
@@ -933,8 +964,8 @@ final class LmdbNativeParallelKernelRows {
 			Queue<Morsel> composedQueue, Morsel firstArm,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			CountDownLatch startup, AtomicBoolean startupReported,
-			NativeExecutionContext.WorkerContext replayContext, NativeParallelRank.Worker ranking, int workerIndex)
-			throws IOException, InterruptedException {
+			NativeExecutionContext.WorkerContext replayContext, NativeParallelRank.Worker ranking, int workerIndex,
+			KeyWindows donation) throws IOException, InterruptedException {
 		var physical = lowered.trace == null ? null : lowered.trace.worker(workerIndex);
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		RowState workerRow = new RowState(source, consumerRow.layout, consumerRow.base,
@@ -955,6 +986,7 @@ final class LmdbNativeParallelKernelRows {
 		JaninoKernel prefetchedKernel = null;
 		LmdbNativeKernelHooks hooks = null;
 		RowState residualRow = null;
+		var keyWindows = donation == null ? null : new KeyWindowCursor(donation, source);
 		Throwable primaryFailure = null;
 		try {
 			if (!NativeRowSeeder.seed(workerRow.slots, consumerRow.layout, consumerRow.base, source)) {
@@ -1043,6 +1075,11 @@ final class LmdbNativeParallelKernelRows {
 					if (scanPartition == null) {
 						break;
 					}
+				} else if (keyWindows != null) {
+					range = keyWindows.next();
+					if (range == null) {
+						break;
+					}
 				} else {
 					range = ranges.poll();
 					if (range == null) {
@@ -1109,6 +1146,10 @@ final class LmdbNativeParallelKernelRows {
 				} finally {
 					kernel.close();
 				}
+				if (keyWindows != null) {
+					// The whole key window has completed, including its continuation and output handoff.
+					keyWindows.completed();
+				}
 			}
 			if (workerRow.cancellation.isCancellationRequested()) {
 				workerRow.cancellation.check();
@@ -1145,6 +1186,16 @@ final class LmdbNativeParallelKernelRows {
 				startup.countDown();
 			}
 			Throwable closeFailure = null;
+			try {
+				if (keyWindows != null) {
+					if (cancelled.get()) {
+						donation.claims().cancel();
+					}
+					keyWindows.close();
+				}
+			} catch (RuntimeException | Error problem) {
+				closeFailure = problem;
+			}
 			try {
 				if (prefetchedKernel != null) {
 					prefetchedKernel.close();

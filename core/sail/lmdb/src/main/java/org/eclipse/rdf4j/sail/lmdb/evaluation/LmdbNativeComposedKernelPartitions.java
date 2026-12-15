@@ -883,8 +883,8 @@ final class LmdbNativeComposedKernelPartitions {
 			var schedule = NativeParallelSchedule.forWork(work, workers);
 			var distribution = schedule.distribution();
 			return distribution != null && distribution.total() >= minimumVisits(workers)
-					&& distribution.forecast() * LmdbNativeStaticPrior.parallelSpeedup(shape, workers)
-							<= distribution.total();
+					&& distribution.forecast() * LmdbNativeStaticPrior.parallelSpeedup(shape, workers) <= distribution
+							.total();
 		}
 	}
 
