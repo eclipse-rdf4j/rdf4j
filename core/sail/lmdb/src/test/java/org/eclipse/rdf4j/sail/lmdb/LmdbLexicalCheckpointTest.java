@@ -39,7 +39,6 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -81,10 +80,12 @@ class LmdbLexicalCheckpointTest {
 		REMOVE_BEFORE_FINAL_DICTIONARY
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(ints = { 1024, ROWS })
 	@SetSystemProperty(key = PROPERTY, value = "false")
-	void disabledControlNeedsRealStatementReplay(@TempDir File dir) throws Exception {
-		exercise(dir, Cut.COMMIT, false);
+	void disabledControlNeedsRealStatementReplay(int count, @TempDir File dir) throws Exception {
+		// Keep the same late oversized suffix after a cheap prefix, including at the sampling boundary.
+		exercise(dir, Cut.COMMIT, false, null, ROWS - count);
 	}
 
 	@ParameterizedTest
@@ -119,6 +120,10 @@ class LmdbLexicalCheckpointTest {
 	}
 
 	private static void exercise(File dir, Cut cut, boolean enabled, Boolean cleanup) throws Exception {
+		exercise(dir, cut, enabled, cleanup, 0);
+	}
+
+	private static void exercise(File dir, Cut cut, boolean enabled, Boolean cleanup, int firstRow) throws Exception {
 		boolean lateTerm = cut == Cut.LATE_TERM_BEFORE_FINAL_DICTIONARY;
 		var settings = lateTerm ? config().setBulkOperationSize(LATE_TERM_BATCH) : config();
 		if (cleanup != null) {
@@ -157,7 +162,7 @@ class LmdbLexicalCheckpointTest {
 				if (term) {
 					writer.add(VF.createIRI("urn:new:owner"), P, NEW_TERM, GRAPH);
 				}
-				for (int i = 0; i < ROWS; i++) {
+				for (int i = firstRow; i < ROWS; i++) {
 					writer.add(row(i));
 				}
 				if (cleanup != null) {
@@ -231,7 +236,7 @@ class LmdbLexicalCheckpointTest {
 					}
 				}
 				if (cleanup != null) {
-					assertTrue(values.getId(row(0).getSubject()) > 0);
+					assertTrue(values.getId(row(firstRow).getSubject()) > 0);
 					assertTrue(values.getId(row(FIRST_LARGE).getObject()) > 0);
 				}
 				Set<Statement> remaining = new HashSet<>(SEED);
@@ -246,7 +251,7 @@ class LmdbLexicalCheckpointTest {
 				assertEquals(LmdbSailStore.MapResizeKind.VALUE_STORE, conflict.kind());
 			}
 			if (publish) {
-				for (int i = 0; i < ROWS; i++) {
+				for (int i = firstRow; i < ROWS; i++) {
 					committed.add(row(i));
 				}
 			}
@@ -261,7 +266,7 @@ class LmdbLexicalCheckpointTest {
 		try {
 			if (cleanup != null) {
 				var values = recovery.getBackingStore().valueStore();
-				var subject = row(0).getSubject();
+				var subject = row(firstRow).getSubject();
 				var literal = row(FIRST_LARGE).getObject();
 				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
 				while (values.hasCheckpointRanges() && System.nanoTime() < deadline) {
@@ -275,7 +280,7 @@ class LmdbLexicalCheckpointTest {
 			verify(reopened, committed);
 			if (!publish) {
 				// Reuse values on both sides of the checkpoint and allocate new IDs after abort.
-				Set<Statement> retry = Set.of(row(0), row(FIRST_LARGE), row(ROWS - 1),
+				Set<Statement> retry = Set.of(row(firstRow), row(FIRST_LARGE), row(ROWS - 1),
 						VF.createStatement(VF.createIRI("urn:new:recovery"), P, VF.createLiteral("recovery"), GRAPH));
 				try (var writer = reopened.getConnection()) {
 					writer.begin(IsolationLevels.SERIALIZABLE);
