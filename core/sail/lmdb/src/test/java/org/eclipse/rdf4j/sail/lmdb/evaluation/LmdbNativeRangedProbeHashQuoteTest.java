@@ -74,9 +74,10 @@ class LmdbNativeRangedProbeHashQuoteTest {
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 	private static final String NS = "urn:ranged-probe-hash:";
-	private static final int ROWS = 1024;
+	// This real producer fits one page; the complete build and probe remain visible even at LIMIT 1.
+	private static final int ROWS = 128;
 	private static final int FIRST = ROWS / 2;
-	private static final int BUILD_ROWS = ROWS / 4;
+	private static final int BUILD_ROWS = ROWS / 2 - 8;
 	private static final int PROBE_ROWS = ROWS - FIRST;
 	private static final IRI YES = SimpleValueFactory.getInstance().createIRI(NS + "yes");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "smallBuild");
@@ -198,7 +199,7 @@ class LmdbNativeRangedProbeHashQuoteTest {
 			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false));
 			doReturn(ROUTE).when(strategy).forcedExecutionStrategyName();
-			TupleExpr parsed = optimized.expression();
+			TupleExpr parsed = NativeHashQuoteTestFixture.probeFirst(optimized.expression(), PROBE);
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")
@@ -283,7 +284,7 @@ class LmdbNativeRangedProbeHashQuoteTest {
 			assertThat(counted.probeOpens).isEqualTo(1);
 			assertThat(counted.probeCloses).isEqualTo(counted.probeOpens);
 			long produced = LmdbNativeKernelExecution.KERNEL_ROWS.get() - producedBefore;
-			assertThat(produced).as("the first bridge page retains the complete 256-key hash result")
+			assertThat(produced).as("the first bridge page retains the complete hash result")
 					.isEqualTo(BUILD_ROWS);
 			assertThat(counted.probeReturned).isBetween((long) BUILD_ROWS, (long) PROBE_ROWS);
 			assertThat(counted.probeScanned).as("the actual ranged RecordIterator exposes scan telemetry")

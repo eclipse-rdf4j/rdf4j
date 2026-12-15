@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
@@ -2756,15 +2757,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				boolean bySubject = direction == LmdbDirectAdjacencyIterator.BY_SUBJECT;
 				// Whole-run lengths give the same upper bound as the catalog sweep, including context multiplicity.
 				// Enumerate only predicates present on this node; resolve visible overlay versions through the cursor.
-				try (LmdbDirectNodeIterator iterator = new LmdbDirectNodeIterator(view, plane(bySubject, explicit),
-						bySubject ? subject : object, context, direction, -1L, this::onNodePredicateInconsistency,
-						graphCancellation)) {
-					long count = iterator.countCandidateStatements();
-					if (graphCancellation != null) {
-						graphCancellation.checkpointNow();
-					}
-					return count;
+				long count = LmdbDirectNodeIterator.countCandidateStatements(view, plane(bySubject, explicit),
+						bySubject ? subject : object, context, direction, this::onNodePredicateInconsistency,
+						graphCancellation);
+				if (graphCancellation != null) {
+					graphCancellation.checkpointNow();
 				}
+				return count;
 			}
 			boolean bySubject = subject > 0;
 			long key = bySubject ? subject : object;
@@ -3978,20 +3977,36 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	@Override
 	public OptionalLong exactDegree(LmdbAdjacencyReadView view, long predicate, long key, boolean bySubject,
 			boolean explicit) {
+		return exactDegree(view, predicate, key, bySubject, explicit, true);
+	}
+
+	OptionalLong planningDegree(LmdbAdjacencyReadView view, long predicate, long key, boolean bySubject,
+			boolean explicit) {
+		return exactDegree(view, predicate, key, bySubject, explicit, false);
+	}
+
+	private OptionalLong exactDegree(LmdbAdjacencyReadView view, long predicate, long key, boolean bySubject,
+			boolean explicit, boolean recordAccess) {
 		if (view == null || !view.servesSnapshot() || closed || options.mode() != DirectAdjacencyMode.PREFER
 				|| writeTransactionBlocksAdjacency() || predicate <= 0 || key <= 0) {
 			return OptionalLong.empty();
 		}
 		ResolvedRow row = resolveRow(view, key, plane(bySubject, explicit), predicate);
 		if (row.handle == LmdbInMemoryAdjacencyIndex.NOT_COVERED) {
-			metrics.recordFallback(row.reason);
+			if (recordAccess) {
+				metrics.recordFallback(row.reason);
+			}
 			return OptionalLong.empty();
 		}
 		if (row.handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND) {
-			metrics.recordExactMiss();
+			if (recordAccess) {
+				metrics.recordExactMiss();
+			}
 			return OptionalLong.of(0);
 		}
-		metrics.recordHit();
+		if (recordAccess) {
+			metrics.recordHit();
+		}
 		return OptionalLong.of(LmdbAdjacencyRunCodec.edgeCount(row.catalog, row.handle));
 	}
 
@@ -4014,12 +4029,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	@Override
 	public OptionalDouble meanFanOut(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
 			boolean explicit) {
-		if (!plannerStatsEnabled() || view == null || !view.servesSnapshot() || closed
-				|| options.mode() != DirectAdjacencyMode.PREFER || writeTransactionBlocksAdjacency() || predicate <= 0
-				|| view.snapshotRevision() != view.state().appliedRevision() || !planeCovered(view, predicate)) {
+		LmdbAdjacencyPlaneStatistics statistics = plannerStatsEnabled() ? predicateStatistics(view, predicate) : null;
+		if (statistics == null) {
 			return OptionalDouble.empty();
 		}
-		LmdbAdjacencyPlaneStatistics statistics = view.state().planeStatistics();
 		int plane = plane(bySubject, explicit);
 		long quads = statistics.quadCount(predicate, plane);
 		if (quads == 0) {
@@ -4037,12 +4050,50 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	OptionalLong keyDomainCardinality(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
 			boolean explicit) {
-		if (view == null || !view.servesSnapshot() || closed || options.mode() != DirectAdjacencyMode.PREFER
-				|| writeTransactionBlocksAdjacency() || predicate <= 0
-				|| view.snapshotRevision() != view.state().appliedRevision() || !planeCovered(view, predicate)) {
-			return OptionalLong.empty();
+		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate);
+		return statistics == null ? OptionalLong.empty()
+				: OptionalLong.of(statistics.keyCount(predicate, plane(bySubject, explicit)));
+	}
+
+	/** The published counters cover exactly the revision visible to this reader. */
+	private LmdbAdjacencyPlaneStatistics predicateStatistics(LmdbAdjacencyReadView view, long predicate) {
+		return predicate > 0L && view != null && view.servesSnapshot() && !closed
+				&& options.mode() == DirectAdjacencyMode.PREFER && !writeTransactionBlocksAdjacency()
+				&& view.snapshotRevision() == view.state().appliedRevision() && planeCovered(view, predicate)
+						? view.state().planeStatistics()
+						: null;
+	}
+
+	NativeLmdbQuerySource.AccessStatistics planningStatistics(LmdbAdjacencyReadView view, long predicate,
+			boolean bySubject, boolean explicit) {
+		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate);
+		if (statistics == null) {
+			return null;
 		}
-		return OptionalLong.of(view.state().planeStatistics().keyCount(predicate, plane(bySubject, explicit)));
+		int plane = plane(bySubject, explicit);
+		long rows = statistics.quadCount(predicate, plane);
+		long keys = statistics.keyCount(predicate, plane);
+		boolean validDomain = rows == 0L ? keys == 0L : keys > 0L && keys <= rows;
+		return new NativeLmdbQuerySource.AccessStatistics(OptionalLong.of(rows),
+				validDomain ? OptionalLong.of(keys) : OptionalLong.empty(),
+				validDomain && keys > 0L ? OptionalDouble.of((double) rows / keys) : OptionalDouble.empty(),
+				OptionalDouble.empty(), NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
+	}
+
+	Optional<NativeLmdbQuerySource.DegreeSynopsis> planningDegreeSynopsis(LmdbAdjacencyReadView view,
+			long predicate, boolean bySubject, boolean explicit, NativeLmdbQuerySource.SnapshotScope scope) {
+		if (scope == null || predicateStatistics(view, predicate) == null) {
+			return Optional.empty();
+		}
+		int plane = plane(bySubject, explicit);
+		// An overlay can move degree between keys without changing either marginal.
+		return hasApplicableRows(view, plane, predicate) ? Optional.empty()
+				: view.state().base().degreeSynopsis(predicate, plane, scope);
+	}
+
+	boolean offersCompleteProbe(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {
+		return completeBasePredicateOrdinal(view, predicate, false,
+				pinnedSnapshot) != LmdbInMemoryAdjacencyIndex.NOT_COVERED;
 	}
 
 	/**
@@ -4152,10 +4203,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	boolean canExactPredicateCount(LmdbAdjacencyReadView view, long predicate) {
-		return predicate > 0L && view != null && view.servesSnapshot() && !closed
-				&& options.mode() == DirectAdjacencyMode.PREFER && !writeTransactionBlocksAdjacency()
-				&& scanAggregatesEnabled() && view.snapshotRevision() == view.state().appliedRevision()
-				&& planeCovered(view, predicate);
+		return scanAggregatesEnabled() && predicateStatistics(view, predicate) != null;
 	}
 
 	private long tryCountInternal(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
@@ -4180,11 +4228,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					existenceOnly, cancellation);
 		}
 		if (!subjectBound && !objectBound) {
-			if (!scanAggregatesEnabled() || view.snapshotRevision() != view.state().appliedRevision()
-					|| !planeCovered(view, predicate)) {
+			LmdbAdjacencyPlaneStatistics statistics = scanAggregatesEnabled() ? predicateStatistics(view, predicate)
+					: null;
+			if (statistics == null) {
 				return -1;
 			}
-			long count = view.state().planeStatistics().quadCount(predicate, plane(true, explicit));
+			long count = statistics.quadCount(predicate, plane(true, explicit));
 			metrics.recordHit();
 			return count;
 		}

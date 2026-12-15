@@ -578,6 +578,9 @@ class ImmutablePagedQuadCsfIndexTest {
 						ImmutablePagedQuadCsfIndex.KeyDomain domain = index.keyDomain(predicate, plane);
 						long ordinal = predecessor ? 1 : 0;
 						assertThat(domain.keyAt(ordinal)).isEqualTo(row);
+						assertThat(domain.quadsBeforeKey(ordinal)).isEqualTo(ordinal);
+						assertThat(domain.quadsBeforeKey(ordinal + 1)).isEqualTo(ordinal + 5);
+						assertThat(domain.quadsBeforeKey(ordinal + 2)).isEqualTo(ordinal + 6);
 						ImmutablePagedQuadCsfIndex.KeyCursor keys = domain.cursor(ordinal, ordinal + 1);
 						assertThat(keys.advance()).isTrue();
 						assertThat(keys.edgeCount()).isEqualTo(5);

@@ -45,9 +45,9 @@ import org.junit.jupiter.api.parallel.Isolated;
 /**
  * Measures the selector against reality. For every fixture query and store configuration it previews the decision, then
  * forces each admitted strategy in turn and measures warmed median wall time. The output TSV lists, per decision, every
- * strategy's measured time, the selector's choice and the measured fastest, and every admitted candidate's priced
- * feature vector, so that (1) the regret of each choice is a number, not an argument, and (2) the static prior's
- * coefficients can be fitted from measurements with {@code scripts/lmdb-fit-prior.py}.
+ * strategy's measured time, the selector's choice, unavailable alternatives and the untimed serving audits. Only stable
+ * serving routes with comparable answers carry training features for {@code scripts/lmdb-fit-prior.py}. The fixture is
+ * immutable during measurement. The opaque state key is scoped to one query measurement block.
  *
  * Enabled with {@code -Drdf4j.lmdb.regret.enabled=true}. Knobs: {@code rdf4j.lmdb.regret.people} (default 3000),
  * {@code rdf4j.lmdb.regret.measurements} (default 7), {@code rdf4j.lmdb.regret.output} (default
@@ -276,6 +276,8 @@ class LmdbNativeStrategyRegretHarnessTest {
 		lines.add("# fixture=foaf people=" + PEOPLE + " seed=" + SEED + " indexes=" + String.join(";", INDEX_SETS)
 				+ " adjacency=" + String.join(",", ADJACENCY_MODES.stream().sorted().toList())
 				+ " queries=" + String.join(",", queries.keySet()));
+		lines.add("# traceVersion=1 audit=Telemetry state=immutable-query-block demand=drain"
+				+ " alternatives=production-strategies innerChoices=observed-only");
 		lines.add("# protocol=" + protocol.name() + " measurements=" + measurements
 				+ " warmupRuns=" + (protocol.interleaved() ? 0 : WARMUPS)
 				+ " sharedWarmMillis=" + protocol.warmMillis() + " timeoutSeconds=" + protocol.timeoutSeconds()

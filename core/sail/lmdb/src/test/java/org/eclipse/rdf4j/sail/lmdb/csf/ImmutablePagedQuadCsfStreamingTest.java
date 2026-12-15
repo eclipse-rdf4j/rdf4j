@@ -95,6 +95,9 @@ class ImmutablePagedQuadCsfStreamingTest {
 				assertThat(index.rowCount(0, 0)).isEqualTo(2);
 				assertThat(index.keyDomain(0, 0).keyAt(0)).isEqualTo(ROW);
 				assertThat(index.keyDomain(0, 0).keyAt(1)).isEqualTo(ROW + 128);
+				assertThat(index.keyDomain(0, 0).quadsBeforeKey(0)).isZero();
+				assertThat(index.keyDomain(0, 0).quadsBeforeKey(1)).isEqualTo(PAIRS);
+				assertThat(index.keyDomain(0, 0).quadsBeforeKey(2)).isEqualTo(PAIRS + 1L);
 				ImmutablePagedQuadCsfIndex.RowCursor cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
 				index.resolve(index.findLocalReference(0, 0, ROW), cursor);
 				assertThat(cursor.edgeCount()).isEqualTo(PAIRS);

@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
@@ -60,7 +61,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
  * going cold with every compiled plan or evaluation.
  */
 @Experimental
-class SyntheticValueSource implements NativeLmdbQuerySource {
+class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySource.AccessMetadata {
 	private static final ThreadLocal<SyntheticValueSource> ACTIVE_EVALUATION = new ThreadLocal<>();
 	static final RecordIterator EMPTY = EmptyRecordIterator.INSTANCE;
 
@@ -1001,6 +1002,47 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	@Override
 	public OptionalLong exactPredicateCount(long predicate) {
 		return synthetic(predicate) ? OptionalLong.empty() : delegate.exactPredicateCount(predicate);
+	}
+
+	@Override
+	public AccessMetadata accessMetadata() {
+		return this;
+	}
+
+	@Override
+	public SnapshotScope scope() {
+		return backingAccessMetadata().scope();
+	}
+
+	@Override
+	public AccessStatistics statistics(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().statistics(request) : AccessStatistics.UNKNOWN;
+	}
+
+	@Override
+	public AccessCapabilities capabilities(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().capabilities(request)
+				: AccessCapabilities.UNKNOWN;
+	}
+
+	@Override
+	public DegreeFact degree(StorageRequest request, long key) {
+		return requestUsesBackingIds(request) && !synthetic(key) ? backingAccessMetadata().degree(request, key)
+				: DegreeFact.UNKNOWN;
+	}
+
+	@Override
+	public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().degreeSynopsis(request) : Optional.empty();
+	}
+
+	private AccessMetadata backingAccessMetadata() {
+		AccessMetadata metadata = delegate.accessMetadata();
+		return metadata == null ? AccessMetadata.UNAVAILABLE : metadata;
+	}
+
+	private boolean requestUsesBackingIds(StorageRequest request) {
+		return !anySynthetic(request.subject(), request.predicate(), request.object(), request.context());
 	}
 
 	@Override

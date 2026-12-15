@@ -213,6 +213,11 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	}
 
 	@Override
+	public long estimatedWorkBeforeKey(long ordinal) {
+		return keys.quadsBeforeKey(ordinal);
+	}
+
+	@Override
 	public long keyAt(long keyOrdinal) {
 		return keys.keyAt(keyOrdinal);
 	}

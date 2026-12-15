@@ -75,7 +75,8 @@ class LmdbNativeIrKernelParallelTest {
 			"rdf4j.lmdb.parallel.maxTasks",
 			"rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.parallel.startupWork",
-			LmdbNativeParallelKernelRows.ENABLED_PROPERTY };
+			LmdbNativeParallelKernelRows.ENABLED_PROPERTY,
+			LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS };
 
 	/**
 	 * LeftJoin chain: routes through the IR rung via {@code openKernelInput} handing the root to {@code tryOpenRows}.
@@ -743,6 +744,22 @@ class LmdbNativeIrKernelParallelTest {
 
 		assertParallelKernelMatchesGeneric(EXISTS_QUERY, expected);
 		assertThat(KernelExecutionTestAccess.rowExistsLowerings()).isGreaterThan(0);
+	}
+
+	@Test
+	void experimentalKeyWindowsPreserveTheBagAcrossTiers() {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rows(HASH_JOIN_QUERY);
+		assertThat(expected).hasSize(1_200);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS, "8");
+
+		for (String tier : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED)) {
+			long groups = LmdbNativeParallelKernelRows.DONATION_GROUPS.get();
+			assertParallelKernelMatchesGeneric(HASH_JOIN_QUERY, expected, tier);
+			assertThat(LmdbNativeParallelKernelRows.DONATION_GROUPS.get()).isEqualTo(groups + 1L);
+		}
 	}
 
 	@Test

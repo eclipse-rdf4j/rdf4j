@@ -17,12 +17,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -47,7 +49,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess.Captured;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess.CapturedDecision;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess.Selected;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeForceableStrategies;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.select.ExplainPath;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
  * The measurement loop shared by the regret harnesses: preview a query's decisions with every admitted candidate's
@@ -65,7 +72,68 @@ final class LmdbNativeRegretHarness {
 	/** One strategy's measurement at one decision of one query on one store. */
 	record Timing(String query, String indexes, String adjacency, String point, String id, boolean chosen,
 			boolean admitted, double medianNanos, double minNanos, long rows, double expectedNanos, double lowNanos,
-			double highNanos, double[] features, String note) {
+			double highNanos, double[] features, String note, Receipt receipt) {
+		/** Legacy rows have no receipt and must never be compared to a versioned measurement. */
+		Timing(String query, String indexes, String adjacency, String point, String id, boolean chosen,
+				boolean admitted, double medianNanos, double minNanos, long rows, double expectedNanos, double lowNanos,
+				double highNanos, double[] features, String note) {
+			this(query, indexes, adjacency, point, id, chosen, admitted, medianNanos, minNanos, rows, expectedNanos,
+					lowNanos, highNanos, features, note, null);
+		}
+	}
+
+	/** An opaque comparison key valid only within one read-only fixture measurement block. */
+	record Comparison(String demand, String state, String result, long rows) {
+		static Comparison of(String query, ResultReference reference) {
+			ResultBag bag = reference.bag();
+			String result = "";
+			if (bag != null) {
+				MessageDigest digest = sha256();
+				bag.names().forEach(name -> digestString(digest, name));
+				for (long word : new long[] { bag.rows(), bag.first(), bag.second(), bag.third(), bag.fourth() }) {
+					digestString(digest, Long.toString(word));
+				}
+				result = HexFormat.of().formatHex(digest.digest());
+			}
+			// Every sample drains its query, including any LIMIT/OFFSET. Never pool separate fixture runs.
+			String demand = HexFormat.of().formatHex(sha256().digest(query.getBytes(StandardCharsets.UTF_8)));
+			return new Comparison(demand, UUID.randomUUID().toString(), result, bag == null ? -1L : bag.rows());
+		}
+	}
+
+	record Receipt(String scope, String requested, String serving, String terminal, Comparison comparison,
+			boolean complete) {
+		boolean comparable() {
+			return complete && requested.equals(serving)
+					&& ("EXHAUSTED".equals(terminal) || "DEMAND_SATISFIED".equals(terminal));
+		}
+	}
+
+	/**
+	 * Production proposal decisions supply the exact forceable variants (including tier). Order, build side and access
+	 * are observed properties until production can admit and bind them separately. Never manufacture an inner
+	 * alternative by relabelling an outer timing.
+	 */
+	record Alternative(String id, String unavailable) {
+	}
+
+	static List<Alternative> alternatives(CapturedDecision decision, String winner) {
+		Map<String, Alternative> alternatives = new LinkedHashMap<>();
+		for (Captured candidate : decision.candidates()) {
+			String id = candidate.id();
+			String unavailable = null;
+			if (!candidate.admitted()) {
+				unavailable = candidate.declineReason() == null ? "not admitted" : candidate.declineReason();
+			} else if (!LmdbNativeForceableStrategies.isForceable(id)) {
+				unavailable = "not independently forceable";
+			}
+			alternatives.merge(id, new Alternative(id, unavailable),
+					(first, next) -> first.unavailable() == null ? first : next);
+		}
+		if (winner != null) {
+			alternatives.put(winner, new Alternative(winner, null));
+		}
+		return List.copyOf(alternatives.values());
 	}
 
 	record Measurement(double medianNanos, double minNanos, long rows, String note, Audit audit) {
@@ -244,7 +312,11 @@ final class LmdbNativeRegretHarness {
 	}
 
 	/** Completed, untimed execution evidence. Candidate IDs come from successful openers, not preview winners. */
-	private record Audit(List<Selected> selections, Set<String> paths, String failure) {
+	private record Audit(List<Selected> selections, Set<String> paths, Route route, String failure) {
+		Audit failed(String reason) {
+			return new Audit(selections, paths, route, reason);
+		}
+
 		List<Selected> at(String point) {
 			return selections.stream().filter(selected -> selected.point().equals(point)).toList();
 		}
@@ -258,12 +330,79 @@ final class LmdbNativeRegretHarness {
 			List<String> signature = new ArrayList<>();
 			selections.forEach(selected -> signature.add(selected.point() + ":" + selected.id()));
 			paths.forEach(path -> signature.add("path:" + baseId(path)));
+			signature.add(route.toString());
 			signature.sort(String::compareTo);
 			return signature;
 		}
 
 		String describe() {
 			return selections.stream().map(Selected::id).toList() + "; paths=" + paths;
+		}
+	}
+
+	/** Only structural fields enter the signature. Decision IDs and elapsed times vary between identical runs. */
+	record Route(String requested, String serving, String terminal, String operators, boolean truncated,
+			boolean censored, boolean retried) {
+		private static final ObjectMapper JSON = new ObjectMapper();
+		private static final List<String> PROPERTIES = List.of("tier", "access", "direction", "algorithm", "buildSide",
+				"order", "prefix", "requirements");
+		static final Route UNOBSERVED = new Route("", "", "UNOBSERVED", "", false, true, false);
+
+		static Route read(String json, String point, String selected) throws JsonProcessingException {
+			if (json == null) {
+				return UNOBSERVED;
+			}
+			JsonNode trace = JSON.readTree(json);
+			JsonNode attempts = trace.path("attempts");
+			if (trace.path("traceVersion").asInt() != 1 || !attempts.isArray() || attempts.isEmpty()) {
+				return UNOBSERVED;
+			}
+			JsonNode attempt = null;
+			for (JsonNode candidate : attempts) {
+				if (point.equals(candidate.path("point").asText())
+						&& selected.equals(candidate.path("serving").asText())) {
+					if (attempt != null) {
+						return UNOBSERVED; // Multiple matching successful opens cannot be attributed by strategy ID.
+					}
+					attempt = candidate;
+				}
+			}
+			if (attempt == null) {
+				return UNOBSERVED;
+			}
+			List<String> operators = new ArrayList<>();
+			for (JsonNode operator : attempt.path("operators")) {
+				StringBuilder signature = new StringBuilder();
+				for (String name : List.of("path", "replica", "worker", "logical")) {
+					append(signature, operator, name);
+				}
+				for (String phase : List.of("predicted", "bound")) {
+					signature.append(phase).append('(');
+					for (String name : PROPERTIES) {
+						append(signature, operator.path(phase), name);
+					}
+					signature.append(')');
+				}
+				operators.add(signature.toString());
+			}
+			operators.sort(String::compareTo);
+			return new Route(attempt.path("requested").asText(""), attempt.path("serving").asText(""),
+					attempt.path("terminal").asText("UNOBSERVED"), String.join("|", operators),
+					trace.path("truncated").asBoolean(true), attempt.path("censored").asBoolean(true),
+					attempts.size() > 1);
+		}
+
+		Receipt receipt(String id, Comparison comparison, boolean validated) {
+			boolean complete = validated && !truncated && !operators.isEmpty()
+					&& (!censored || terminal.equals("DEMAND_SATISFIED"))
+					&& id.equals(requested) && id.equals(serving) && !comparison.result().isEmpty();
+			return new Receipt("outer", id, serving, terminal, comparison, complete);
+		}
+
+		private static void append(StringBuilder signature, JsonNode object, String name) {
+			if (object.hasNonNull(name)) {
+				signature.append(name).append('=').append(object.get(name)).append(',');
+			}
 		}
 	}
 
@@ -300,20 +439,22 @@ final class LmdbNativeRegretHarness {
 		Map<String, CapturedDecision> byPoint = previewDecisions(repository, query);
 		List<Timing> timings = new ArrayList<>();
 		ResultReference reference = resultReference(repository, query, 0);
+		Comparison comparison = Comparison.of(query, reference);
 		Measurement unforced = measureMedian(repository, query, null, warmups, measurements, 0, reference);
 		for (Map.Entry<String, CapturedDecision> point : byPoint.entrySet()) {
 			CapturedDecision decision = point.getValue();
-			Set<String> admitted = admitted(decision.candidates());
 			String winner = chosenId(decision, unforced.audit(), byPoint);
-			if (winner != null) {
-				admitted.add(winner);
-			}
-			for (String id : admitted) {
+			for (Alternative alternative : alternatives(decision, winner)) {
+				if (alternative.unavailable() != null) {
+					timings.add(declined(queryId, indexes, adjacency, point.getKey(), alternative, comparison));
+					continue;
+				}
+				String id = alternative.id();
 				boolean chosen = id.equals(winner);
 				Measurement measurement = chosen ? unforced
 						: measureMedian(repository, query, id, warmups, measurements, 0, reference);
 				timings.add(timing(queryId, indexes, adjacency, point.getKey(), id, chosen, decision, byPoint,
-						measurement));
+						measurement, comparison));
 			}
 		}
 		return timings;
@@ -335,6 +476,7 @@ final class LmdbNativeRegretHarness {
 			return timings;
 		}
 		ResultReference reference = resultReference(repository, query, timeoutSeconds);
+		Comparison comparison = Comparison.of(query, reference);
 		Audit unforced = audit(repository, query, null, timeoutSeconds);
 		Map.Entry<String, CapturedDecision> point = byPoint.entrySet()
 				.stream()
@@ -342,17 +484,18 @@ final class LmdbNativeRegretHarness {
 				.findFirst()
 				.orElse(byPoint.entrySet().iterator().next());
 		CapturedDecision decision = point.getValue();
-		List<String> admitted = new ArrayList<>(admitted(decision.candidates()));
 		String winner = chosenId(decision, unforced, byPoint);
-		if (winner != null && !admitted.contains(winner)) {
-			admitted.add(winner);
-		}
+		List<Alternative> alternatives = alternatives(decision, winner);
+		List<String> admitted = alternatives.stream()
+				.filter(candidate -> candidate.unavailable() == null)
+				.map(Alternative::id)
+				.toList();
 		Map<String, Audit> before = new LinkedHashMap<>();
 		for (String id : admitted) {
 			Audit probe = id.equals(winner) ? unforced : audit(repository, query, id, timeoutSeconds);
 			String mismatch = resultMismatch(repository, query, id.equals(winner) ? null : id, timeoutSeconds,
 					reference);
-			before.put(id, mismatch == null ? probe : new Audit(probe.selections(), probe.paths(), mismatch));
+			before.put(id, mismatch == null ? probe : probe.failed(mismatch));
 		}
 		Map<String, String> notes = new LinkedHashMap<>();
 		long warmStart = System.nanoTime();
@@ -388,8 +531,13 @@ final class LmdbNativeRegretHarness {
 				}
 				try {
 					long[] counted = new long[1];
-					times[run] = execute(repository, query, id.equals(winner) ? null : id, timeoutSeconds,
-							counted);
+					double elapsed = execute(repository, query, id.equals(winner) ? null : id, timeoutSeconds, counted);
+					if (reference.bag() != null && counted[0] != reference.bag().rows()) {
+						failedSamples.merge(id, 1, Integer::sum);
+						notes.put(id, "result mismatch: timed row count");
+						continue;
+					}
+					times[run] = elapsed;
 					rows.put(id, counted[0]);
 				} catch (QueryEvaluationException e) {
 					failedSamples.merge(id, 1, Integer::sum);
@@ -397,7 +545,12 @@ final class LmdbNativeRegretHarness {
 				}
 			}
 		}
-		for (String id : admitted) {
+		for (Alternative alternative : alternatives) {
+			if (alternative.unavailable() != null) {
+				timings.add(declined(queryId, indexes, adjacency, point.getKey(), alternative, comparison));
+				continue;
+			}
+			String id = alternative.id();
 			double[] times = samples.get(id);
 			double[] ordered = Arrays.stream(times).filter(Double::isFinite).sorted().toArray();
 			double minimum = ordered.length == 0 ? Double.NaN : ordered[0];
@@ -408,11 +561,11 @@ final class LmdbNativeRegretHarness {
 					? audit(repository, query, id.equals(winner) ? null : id, timeoutSeconds)
 					: before.get(id);
 			// A fast surviving sample must not turn an unreliable policy into the measured winner.
-			double completedMedian = ordered.length == rounds ? median(ordered) : Double.NaN;
+			double completedMedian = ordered.length == rounds && !notes.containsKey(id) ? median(ordered) : Double.NaN;
 			Measurement measured = checkedMeasurement(completedMedian, minimum, rows.getOrDefault(id, -1L), note,
 					before.get(id), after);
 			timings.add(timing(queryId, indexes, adjacency, point.getKey(), id, id.equals(winner), decision,
-					byPoint, measured));
+					byPoint, measured, comparison));
 		}
 		return timings;
 	}
@@ -456,9 +609,17 @@ final class LmdbNativeRegretHarness {
 		return direct.size() == 1 ? direct.get(0) : null;
 	}
 
+	private static Timing declined(String queryId, String indexes, String adjacency, String point,
+			Alternative alternative, Comparison comparison) {
+		return new Timing(queryId, indexes, adjacency, point, alternative.id(), false, false, Double.NaN,
+				Double.NaN, -1L, Double.NaN, Double.NaN, Double.NaN, null,
+				"declined: " + firstLine(alternative.unavailable()),
+				new Receipt("outer", alternative.id(), "", "UNOBSERVED", comparison, false));
+	}
+
 	private static Timing timing(String queryId, String indexes, String adjacency, String point, String id,
 			boolean chosen, CapturedDecision decision, Map<String, CapturedDecision> decisions,
-			Measurement measurement) {
+			Measurement measurement, Comparison comparison) {
 		Captured quote = decision.candidates()
 				.stream()
 				.filter(entry -> entry.admitted() && entry.id().equals(id))
@@ -487,10 +648,18 @@ final class LmdbNativeRegretHarness {
 		if (!Double.isFinite(measurement.medianNanos())) {
 			note = measurement.note();
 		}
+		Route route = audit.route();
+		Receipt receipt = route.receipt(id, comparison, Double.isFinite(measurement.medianNanos()) && fit
+				&& comparison.rows() == measurement.rows());
+		// Failed open work belongs to the end-to-end measurement, never to the serving candidate's quote.
+		boolean train = receipt.comparable() && !route.retried() && !route.censored();
+		if (!route.operators().isEmpty() || route.truncated() || !id.equals(route.requested())) {
+			note += "; audit=" + route;
+		}
 		return new Timing(queryId, indexes, adjacency, point, id, chosen, true, measurement.medianNanos(),
 				measurement.minNanos(), measurement.rows(), quote == null ? Double.NaN : quote.expectedNanos(),
 				quote == null ? Double.NaN : quote.lowNanos(), quote == null ? Double.NaN : quote.highNanos(),
-				quote == null || !fit ? null : quote.expectedFeatures(), note);
+				quote == null || !train ? null : quote.expectedFeatures(), note, receipt);
 	}
 
 	/** The warmed median, with successful candidate probes outside the timed region. */
@@ -525,6 +694,9 @@ final class LmdbNativeRegretHarness {
 				double elapsed = execute(repository, query, forced, timeoutSeconds, counted);
 				rows = counted[0];
 				if (i >= warmups) {
+					if (reference.bag() != null && rows != reference.bag().rows()) {
+						return failed("result mismatch: timed row count; " + sampleSummary(samples, 1), before);
+					}
 					samples[i - warmups] = elapsed;
 				}
 			}
@@ -575,18 +747,23 @@ final class LmdbNativeRegretHarness {
 			if (forced != null) {
 				prepared.setForcedLmdbExecutionStrategy(forced);
 			}
-			GenericPlanNode root = prepared.explain(Explanation.Level.Executed).toGenericPlanNode();
-			Audit audit = new Audit(List.copyOf(selected), ExplainPath.executionPaths(root), null);
+			GenericPlanNode root = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			Route route = Route.UNOBSERVED;
+			if (selected.size() == 1 && selected.get(0).target() != null) {
+				Selected selection = selected.getFirst();
+				route = Route.read(selection.target().getStringMetricActual("lmdbNativePhysicalAccessTrace"),
+						selection.point(), selection.id());
+			}
+			Audit audit = new Audit(List.copyOf(selected), ExplainPath.executionPaths(root), route, null);
 			if (timedOut(root)) {
-				return new Audit(audit.selections(), audit.paths(), "failed: execution audit timed out");
+				return audit.failed("failed: execution audit timed out");
 			}
 			if (forced != null && !audit.observed(forced)) {
-				return new Audit(audit.selections(), audit.paths(),
-						"not executed: " + forced + "; " + audit.describe());
+				return audit.failed("not executed: " + forced + "; " + audit.describe());
 			}
 			return audit;
 		} catch (Exception e) {
-			return new Audit(List.copyOf(selected), Set.of(), "failed: " + firstLine(e.getMessage()));
+			return new Audit(List.copyOf(selected), Set.of(), Route.UNOBSERVED, "failed: " + firstLine(e.getMessage()));
 		}
 	}
 
@@ -708,13 +885,16 @@ final class LmdbNativeRegretHarness {
 		}
 	}
 
-	private static ResultBag resultBag(SailRepository repository, String query, String forced, int timeoutSeconds) {
-		MessageDigest digest;
+	private static MessageDigest sha256() {
 		try {
-			digest = MessageDigest.getInstance("SHA-256");
+			return MessageDigest.getInstance("SHA-256");
 		} catch (NoSuchAlgorithmException e) {
 			throw new IllegalStateException("The JVM must provide SHA-256", e);
 		}
+	}
+
+	private static ResultBag resultBag(SailRepository repository, String query, String forced, int timeoutSeconds) {
+		MessageDigest digest = sha256();
 		long[] sum = new long[4];
 		long rows = 0L;
 		List<String> names;
@@ -825,8 +1005,12 @@ final class LmdbNativeRegretHarness {
 		lines.add("# query\tindexes\tadjacency\tpoint\tstrategy\tchosen\tmedianNanos\tminNanos\trows\texpectedNanos"
 				+ "\tlowNanos\thighNanos\tnote\tfeatures("
 				+ String.join(",", LmdbNativeDecisionTestAccess.featureNames())
-				+ ")");
+				+ ")\ttraceVersion\tscope\trequested\tserving\tterminal\tdemand\tstate\tresult\tcomplete");
 		for (Timing timing : timings) {
+			Receipt receipt = timing.receipt;
+			if (receipt == null) {
+				receipt = new Receipt("outer", timing.id, "", "UNOBSERVED", new Comparison("", "", "", -1), false);
+			}
 			StringBuilder features = new StringBuilder();
 			if (timing.features != null) {
 				for (int i = 0; i < timing.features.length; i++) {
@@ -839,7 +1023,10 @@ final class LmdbNativeRegretHarness {
 			lines.add(String.join("\t", timing.query, timing.indexes, timing.adjacency, timing.point, timing.id,
 					timing.chosen ? "chosen" : "-", number(timing.medianNanos), number(timing.minNanos),
 					Long.toString(timing.rows), number(timing.expectedNanos), number(timing.lowNanos),
-					number(timing.highNanos), timing.note, features.toString()));
+					number(timing.highNanos), firstLine(timing.note), features.toString(), "1", receipt.scope,
+					receipt.requested, receipt.serving, receipt.terminal, receipt.comparison.demand,
+					receipt.comparison.state, receipt.comparable() ? receipt.comparison.result : "",
+					Boolean.toString(receipt.comparable())));
 		}
 		return lines;
 	}
@@ -896,29 +1083,40 @@ final class LmdbNativeRegretHarness {
 	static List<Regret> regrets(List<Timing> timings) {
 		Map<String, List<Timing>> decisions = new LinkedHashMap<>();
 		for (Timing timing : timings) {
+			Receipt receipt = timing.receipt();
+			String scope = receipt == null ? ""
+					: "\t" + receipt.scope() + "\t" + receipt.comparison().state()
+							+ (receipt.scope().equals("inner") ? "\t" + timing.id() : "");
 			decisions.computeIfAbsent(timing.query + "\t" + timing.indexes + "\t" + timing.adjacency + "\t"
-					+ timing.point, key -> new ArrayList<>()).add(timing);
+					+ timing.point + scope, key -> new ArrayList<>()).add(timing);
 		}
 		List<Regret> regrets = new ArrayList<>();
 		for (Map.Entry<String, List<Timing>> decision : decisions.entrySet()) {
-			Timing chosen = null;
+			Timing chosen = decision.getValue().stream().filter(Timing::chosen).findFirst().orElse(null);
+			if (chosen == null) {
+				continue;
+			}
+			if (chosen.receipt != null && !chosen.receipt.comparable()) {
+				// Keep policy failures visible at the acceptance gate without attributing a rival's speed to them.
+				if (!Double.isFinite(chosen.medianNanos)) {
+					regrets.add(new Regret(decision.getKey(), chosen, chosen, Double.POSITIVE_INFINITY));
+				}
+				continue;
+			}
 			Timing fastest = null;
 			for (Timing timing : decision.getValue()) {
-				if (timing.chosen) {
-					chosen = timing;
-				}
-				if (!Double.isFinite(timing.medianNanos)) {
+				if (!Double.isFinite(timing.medianNanos) || timing.receipt != null && (!timing.receipt.comparable()
+						|| !timing.receipt.comparison.equals(chosen.receipt.comparison)
+						|| timing.rows != chosen.rows)) {
 					continue;
 				}
 				if (fastest == null || timing.medianNanos < fastest.medianNanos) {
 					fastest = timing;
 				}
 			}
-			if (chosen != null) {
-				double ratio = !Double.isFinite(chosen.medianNanos) || fastest == null ? Double.POSITIVE_INFINITY
-						: chosen.medianNanos / fastest.medianNanos;
-				regrets.add(new Regret(decision.getKey(), chosen, fastest == null ? chosen : fastest, ratio));
-			}
+			double ratio = !Double.isFinite(chosen.medianNanos) || fastest == null ? Double.POSITIVE_INFINITY
+					: chosen.medianNanos / fastest.medianNanos;
+			regrets.add(new Regret(decision.getKey(), chosen, fastest == null ? chosen : fastest, ratio));
 		}
 		return regrets;
 	}

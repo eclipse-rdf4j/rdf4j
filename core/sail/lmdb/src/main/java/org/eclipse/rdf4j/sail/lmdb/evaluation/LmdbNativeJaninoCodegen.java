@@ -181,16 +181,31 @@ final class LmdbNativeJaninoCodegen {
 					CACHE_HITS.incrementAndGet();
 				}
 			}
+			var trace = LmdbNativeDispatchLoop.physicalAttempt();
 			if (created) {
 				PENDING_COMPILES.incrementAndGet();
 				if (synchronous()) {
-					compile(entry, shapeKey, className, sourceSupplier);
+					long start = trace == null ? 0L : System.nanoTime();
+					try {
+						compile(entry, shapeKey, className, sourceSupplier);
+					} finally {
+						if (trace != null) {
+							trace.compilation(System.nanoTime() - start);
+						}
+					}
 				} else {
 					schedule(entry, shapeKey, className, sourceSupplier);
 				}
 			}
 			if (synchronous()) {
-				awaitReady(entry.ready);
+				long start = trace == null ? 0L : System.nanoTime();
+				try {
+					awaitReady(entry.ready);
+				} finally {
+					if (trace != null) {
+						trace.compileWait(System.nanoTime() - start);
+					}
+				}
 			}
 			return instantiateAttempt(entry, route, strict);
 		} finally {

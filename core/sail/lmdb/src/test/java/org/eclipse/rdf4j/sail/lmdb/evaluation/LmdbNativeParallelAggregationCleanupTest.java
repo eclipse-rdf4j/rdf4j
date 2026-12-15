@@ -890,6 +890,51 @@ class LmdbNativeParallelAggregationCleanupTest {
 	}
 
 	@Test
+	void inlineProducerFeedsAvailableSlotsBeforeWaitingForAResultPage() throws Exception {
+		CloseTrackingSource worker = new CloseTrackingSource(null);
+		CloseTrackingSource producer = new CloseTrackingSource(null) {
+			@Override
+			public RecordIterator statements(long subj, long pred, long obj, long context) {
+				return new RecordIterator() {
+					int remaining = 2 * LmdbNativeExchange.MORSEL_ROWS + 1;
+
+					@Override
+					public long[] next() {
+						return remaining-- > 0 ? new long[] { remaining + 1L, 7, 8, 0 } : null;
+					}
+
+					@Override
+					public void close() {
+					}
+				};
+			}
+		};
+		NativeRowsStep step = twoPatternStep(worker);
+		MultiJoinPlan plan = (MultiJoinPlan) step.arg;
+		RowState row = new RowState(worker, step.layout, EmptyBindingSet.getInstance());
+		// Drive the real pump with a stationary consumer. No thread timing or timeout is part of the assertion.
+		try (var cursor = new LmdbNativeParallelPipelines.ParallelRowCursor(step, row,
+				(PatternPlan) plan.children[0], new MultiJoinPlan[] { plan },
+				new NativeLmdbQuerySource.ParallelSource[] { worker, producer },
+				new LmdbNativeParallelPipelines.TaskReservation(0), false)) {
+			cursor.pumpProducer();
+			assertThat(cursor.input).extracting(batch -> batch.rows)
+					.containsExactly(LmdbNativeExchange.MORSEL_ROWS, LmdbNativeExchange.MORSEL_ROWS);
+			assertThat(cursor.producerClosed).isFalse();
+			cursor.input.remove();
+			cursor.input.remove();
+			cursor.pumpProducer();
+			assertThat(cursor.input.remove().rows).isOne();
+			assertThat(cursor.input.remove()).isSameAs(LmdbNativeExchange.Morsel.POISON);
+			assertThat(cursor.producerClosed).isTrue();
+		} finally {
+			row.memoryScope.close();
+		}
+		assertThat(worker.closeCalls).isOne();
+		assertThat(producer.closeCalls).isOne();
+	}
+
+	@Test
 	void ownerCancellationUnblocksConsumerAlreadyWaitingForWorkerOutput() throws Exception {
 		CountDownLatch workerProbeEntered = new CountDownLatch(1);
 		CountDownLatch releaseWorkerProbe = new CountDownLatch(1);

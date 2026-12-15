@@ -330,13 +330,14 @@ final class LmdbNativePackedFtree {
 		// Packed morsels partition the additive left spine, including UNION, rather than the ordinary kernel root.
 		shape = new LmdbNativeStaticPrior.ParallelShape(true, capacity.roots(), groups != null, shape.groups(),
 				shape.rowsOut());
-		double factor = 1D / LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
+		double speedup = Math.min(capacity.speedupLimit(), LmdbNativeStaticPrior.parallelSpeedup(shape, workers));
 		LmdbNativeCostVector startup = serial.startup()
 				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		if (!sharedAggregateStore) {
 			startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(shape, workers));
 		}
-		LmdbNativeCostVector streaming = serial.streaming().scale(factor);
+		LmdbNativeCostVector streaming = LmdbNativeCostVectors.partitionedWorkerWork(serial.streaming(), workers,
+				speedup);
 		if (sharedAggregateStore) {
 			// The shared reducer owns each group update while workers produce weighted deltas or ordered inputs.
 			LmdbNativeCostVector.Builder phases = LmdbNativeCostVector.builder();
@@ -354,7 +355,7 @@ final class LmdbNativePackedFtree {
 			// slicing, rather than dividing a single serial chunk by the entire worker group's speed-up.
 			int wave = (int) Math.min(Integer.MAX_VALUE,
 					Math.min(chunked.batchSize(), LmdbNativePackedMorsels.morselRows()) * (long) workers);
-			chunked = chunked.scaled(factor, wave);
+			chunked = chunked.partitioned(workers, speedup, wave);
 		}
 		return new LmdbNativeCostQuote(startup, streaming, serial.outputRows(),
 				serial.ordered(), serial.distinct(), chunked);
@@ -3796,10 +3797,8 @@ final class LmdbNativePackedFtree {
 				for (int i = 1; i < target; i++) {
 					long cut = Math.max(cuts[at] + 1, step * i);
 					if (run.ordered) {
-						while (cut < total && run.adjacency.neighborAt(run.handle, cut) == run.adjacency
-								.neighborAt(run.handle, cut - 1)) {
-							cut++;
-						}
+						cut = LmdbNativeMorselRange.afterDuplicates(
+								position -> run.adjacency.neighborAt(run.handle, position), cut, total);
 					}
 					if (cut > cuts[at] && cut < total) {
 						cuts[++at] = cut;
@@ -5070,8 +5069,12 @@ final class LmdbNativePackedFtree {
 		}
 
 		Claim claimWithOrdinal(Runtime worker) throws IOException {
+			return claimWithOrdinal(worker, 2, false);
+		}
+
+		Claim claimWithOrdinal(Runtime worker, int workers, boolean additiveCounts) throws IOException {
 			java.util.function.LongUnaryOperator boundary = null;
-			if (ordered) {
+			if (ordered && !additiveCounts) {
 				NativeLmdbQuerySource.NativeAdjacency a = worker.adjacency(domain.seed.pattern.p.constant,
 						domain.seed.bySubjectForConstantKey);
 				if (a == null)
@@ -5082,7 +5085,10 @@ final class LmdbNativePackedFtree {
 				boundary = cut -> LmdbNativeMorselRange.afterDuplicates(
 						position -> a.neighborAt(handle, position), cut, domain.expectedTotal);
 			}
-			LmdbNativeMorselRange.Range range = ranges.claim(boundary);
+			// A generic key cursor advances from ordinal zero for each range. Rebalance its cuts, but avoid
+			// additional cursor opens. Array and run positions can be accessed directly.
+			LmdbNativeMorselRange.Range range = ranges.claim(boundary,
+					domain.kind == RootPartition.KEY_RANGE ? 1 : workers);
 			return range == null ? null
 					: new Claim(range.from(), new RootPartition(domain.kind, domain.seed, range.from(), range.to(),
 							domain.expectedTotal, domain.values, domain.multiplicities, domain.coveredPattern)

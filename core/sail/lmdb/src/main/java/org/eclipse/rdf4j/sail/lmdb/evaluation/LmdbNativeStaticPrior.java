@@ -34,6 +34,8 @@ final class LmdbNativeStaticPrior {
 		result[LmdbNativeCostVector.Feature.WORKER_START.ordinal()] = 500_000D;
 		// per-feature values below marked "measured" come from the regret harness fits on 3000- and 15000-person
 		// FOAF stores (2026-11-02, scripts/lmdb-fit-prior.py); the rest are the original hand prior
+		// Bound IR view, find plus run size. Shuffled warm singleton probes measured 63–70 ns in both directions.
+		result[LmdbNativeCostVector.Feature.ADJACENCY_PROBE.ordinal()] = 65D;
 		result[LmdbNativeCostVector.Feature.INDEX_SEEK.ordinal()] = 200D; // measured 130 to 230
 		result[LmdbNativeCostVector.Feature.BRANCH_OPEN.ordinal()] = 100D;
 		result[LmdbNativeCostVector.Feature.SCANNED_ROW.ordinal()] = 1D; // measured 0.3 to 0.5
@@ -126,14 +128,23 @@ final class LmdbNativeStaticPrior {
 		 */
 		static ParallelShape aggregate(SlotPlan plan, RowState row, long boundMask, int[] groupSlots) {
 			double rowsOut = LmdbNativeWork.rowsOut(plan, row, boundMask);
-			double groups = groupSlots.length == 0 ? 1D : rowsOut;
-			if (groupSlots.length > 0 && row != null && row.source != null) {
-				double domain = groupDomain(plan, row.source, boundMask, groupSlots);
-				if (!Double.isNaN(domain)) {
-					groups = Double.isNaN(rowsOut) ? domain : Math.min(rowsOut, domain);
-				}
+			return new ParallelShape(partitionable(plan), rootRows(plan, row, boundMask), true,
+					groupRows(plan, row, boundMask, groupSlots, rowsOut), rowsOut);
+		}
+
+		/** Expected groups for reducer merge and output work; sampled domains do not establish an upper bound. */
+		static double groupRows(SlotPlan plan, RowState row, long boundMask, int[] groupSlots, double rows) {
+			if (groupSlots.length == 0) {
+				return 1D;
 			}
-			return new ParallelShape(partitionable(plan), rootRows(plan, row, boundMask), true, groups, rowsOut);
+			if (rows == 0D) {
+				return 0D;
+			}
+			if (row == null || row.source == null) {
+				return rows;
+			}
+			double domain = groupDomain(plan, row.source, boundMask, groupSlots);
+			return Double.isNaN(domain) ? rows : Double.isNaN(rows) ? domain : Math.min(rows, domain);
 		}
 
 		/**
@@ -146,26 +157,46 @@ final class LmdbNativeStaticPrior {
 			List<PatternPlan> patterns = new ArrayList<>();
 			collectPatterns(plan, patterns);
 			double product = 1D;
+			long accounted = boundMask;
 			for (int slot : groupSlots) {
+				// A bound component or one already used by the group key adds no new dimension
+				// to a (group, distinct argument) membership table.
+				if ((accounted & 1L << slot) != 0L) {
+					continue;
+				}
+				accounted |= 1L << slot;
 				double domain = Double.NaN;
 				for (PatternPlan pattern : patterns) {
 					if ((pattern.producedMask() & ~boundMask & 1L << slot) == 0L) {
 						continue;
 					}
-					if (!pattern.p.isConstant() && pattern.p.slot == slot) {
+					double candidate = Double.NaN;
+					if (constantSlot(pattern.s, slot) || constantSlot(pattern.p, slot)
+							|| constantSlot(pattern.o, slot) || constantSlot(pattern.c, slot)) {
+						candidate = 1D;
+					} else if (!pattern.p.isConstant() && pattern.p.slot == slot) {
 						OptionalLong predicates = source.predicateDomainCardinality();
-						domain = predicates.isPresent() ? predicates.getAsLong() : Double.NaN;
+						candidate = predicates.isPresent() ? predicates.getAsLong() : Double.NaN;
 					} else if (pattern.p.isConstant() && (pattern.s.slot == slot || pattern.o.slot == slot)) {
-						domain = LmdbNativeFanOutFacts.keyDomain(source, pattern.p.constant, pattern.s.slot == slot);
+						candidate = LmdbNativeFanOutFacts.keyDomain(source, pattern.p.constant,
+								pattern.s.slot == slot);
 					}
-					break;
+					// Every collected pattern is mandatory for this row. A later conjunct can supply a missing
+					// domain or narrow one already known; an invalid statistic supplies no cardinality fact.
+					if (Double.isFinite(candidate) && candidate >= 0D) {
+						domain = Double.isNaN(domain) ? candidate : Math.min(domain, candidate);
+					}
 				}
 				if (Double.isNaN(domain)) {
 					return Double.NaN;
 				}
-				product *= domain;
+				product = Math.min(Double.MAX_VALUE, product * domain);
 			}
 			return product;
+		}
+
+		private static boolean constantSlot(Term term, int slot) {
+			return term.slot == slot && term.isConstant();
 		}
 
 		/** The first statement pattern of {@code plan} in execution order, or null when it has none. */

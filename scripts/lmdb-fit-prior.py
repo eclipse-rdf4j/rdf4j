@@ -7,8 +7,9 @@ median nanoseconds and the priced expected feature vector). Output: non-negative
 coefficient the selector relies on is a measured number.
 
 Usage: lmdb-fit-prior.py core/sail/lmdb/target/strategy-regret.tsv [more.tsv ...] [--pin FEATURE=ns,...]
-       [--strategies tag,tag] [--exclude tag,tag]
+       [--strategies tag,tag] [--exclude tag,tag] [--scope outer|inner]
 
+--scope selects one level per fit (default outer). Inner rows retain their parent strategy family.
 --pin holds the named coefficients at the given nanoseconds (their contribution is subtracted from every target
 before the fit), so the remaining coefficients are fitted around prices that are already measured elsewhere.
 --strategies / --exclude restrict the rows to (or drop) the named strategy families.
@@ -16,60 +17,53 @@ before the fit), so the remaining coefficients are fitted around prices that are
 import math
 import sys
 
-# the static prior as LmdbNativeStaticPrior.defaultCoefficients sets it (2026-11-03); keep in step with that method
+try:
+    from lmdb_regret import read_samples
+except ModuleNotFoundError:  # Tests also load these scripts by path from the repository root.
+    from scripts.lmdb_regret import read_samples
+
+
+# the static prior as LmdbNativeStaticPrior.defaultCoefficients sets it (2026-12-15); keep in step with that method
 HAND_PRIOR = {
     "OPEN": 5000.0, "WORKER_START": 500000.0, "INDEX_SEEK": 200.0, "BRANCH_OPEN": 100.0, "SCANNED_ROW": 1.0,
     "DECODED_ROW": 2.0, "INTERPRETED_ROW": 120.0, "BATCH_ROW": 150.0, "GENERATED_ROW": 110.0, "MEMBERSHIP_TEST": 14.0,
     "HASH_BUILD_ROW": 45.0, "HASH_PROBE": 40.0, "GROUP_UPDATE": 150.0, "DISTINCT_UPDATE": 35.0, "SORT_N_LOG2_N": 22.0,
     "OUTPUT_MATERIALIZATION": 250.0, "GENERATED_SOURCE_BYTE_CACHE_MISS": 1.5,
+    "REPLAY_PUBLICATION_ROW": 250.0, "ADJACENCY_PROBE": 65.0,
 }
 
 
-def load(paths):
+def load(paths, scope="outer"):
     names, rows = None, []
     for path in paths:
-        file_names = None
-        with open(path, encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, 1):
-                line = line.rstrip("\n")
-                if not line:
-                    continue
-                if line.startswith("#"):
-                    header = line.split("\t")[-1]
-                    if not header.startswith("features("):
-                        continue
-                    if not header.endswith(")"):
-                        raise ValueError(f"Feature header is malformed at {path}:{line_number}")
-                    file_names = header[len("features("):-1].split(",")
-                    if (any(not name or name != name.strip() for name in file_names)
-                            or len(set(file_names)) != len(file_names)):
-                        raise ValueError(f"Feature names must be nonempty and unique at {path}:{line_number}")
-                    if names is None:
-                        names = file_names
-                    elif file_names != names:
-                        raise ValueError(f"Feature schema mismatch at {path}:{line_number}: "
-                                         f"expected {names}, found {file_names}")
-                    continue
-                if file_names is None:
-                    raise ValueError(f"Feature header is required before measurements at {path}:{line_number}")
-                cells = line.split("\t")
-                median, features = cells[6], cells[13] if len(cells) > 13 else ""
-                if not features:
-                    continue
-                elapsed = float(median)
-                if not math.isfinite(elapsed):
-                    continue  # Censored/failed runs are not exact targets for least-squares fitting.
-                if elapsed < 0.0:
-                    raise ValueError(f"Elapsed nanoseconds must be nonnegative at {path}:{line_number}")
-                if not math.isfinite(float(cells[11])) and not float(cells[9]) > float(cells[10]):
-                    continue  # A floor with neither a ceiling nor an estimate above it prices nothing.
-                vector = [float(value) for value in features.split(",")]
-                if len(vector) != len(names):
-                    raise ValueError(f"Feature count mismatch at {path}:{line_number}: "
-                                     f"expected {len(names)}, found {len(vector)}")
-                if any(not math.isfinite(value) or value < 0.0 for value in vector):
-                    raise ValueError(f"Feature counts must be finite and nonnegative at {path}:{line_number}")
-                rows.append((vector, elapsed, cells))
+        file_names, samples = read_samples(path, require_features=True)
+        if names is None:
+            names = file_names
+        elif file_names is not None and file_names != names:
+            raise ValueError(f"Feature schema mismatch in {path}: expected {names}, found {file_names}")
+        for sample, exclusion in samples:
+            cells, location = sample
+            if exclusion or sample.scope != scope or len(cells) < 14:
+                continue
+            if sample.context is not None and cells[18] != "EXHAUSTED":
+                continue  # Time to demand is not a full-drain measurement.
+            values = cells[13].split(",")
+            if not cells[6] or not all(values) or not all(cells[9:12]):
+                continue  # Missing work cannot be imputed as zero.
+            elapsed = float(cells[6])
+            if not math.isfinite(elapsed):
+                continue
+            if elapsed < 0.0:
+                raise ValueError(f"Elapsed nanoseconds must be nonnegative at {location}")
+            expected, low, high = map(float, cells[9:12])
+            if not math.isfinite(expected) or not math.isfinite(low) or (not math.isfinite(high) and expected <= low):
+                continue
+            vector = list(map(float, values))
+            if len(vector) != len(names):
+                raise ValueError(f"Feature count mismatch at {location}: expected {len(names)}, found {len(vector)}")
+            if any(not math.isfinite(value) or value < 0.0 for value in vector):
+                raise ValueError(f"Feature counts must be finite and nonnegative at {location}")
+            rows.append((vector, elapsed, cells))
     return names, rows
 
 
@@ -115,6 +109,7 @@ def base_id(tag):
 
 def parse(argv):
     paths, pins, keep, drop = [], {}, None, set()
+    scope = "outer"
     i = 0
     while i < len(argv):
         if argv[i] == "--pin":
@@ -125,6 +120,11 @@ def parse(argv):
                     raise ValueError(f"Pinned coefficient must be named, finite and nonnegative: {item}")
                 pins[name.strip()] = coefficient
             i += 2
+        elif argv[i] == "--scope":
+            scope = argv[i + 1]
+            if scope not in ("outer", "inner"):
+                raise ValueError(f"Unknown regret scope: {scope}")
+            i += 2
         elif argv[i] == "--strategies":
             keep = set(argv[i + 1].split(","))
             i += 2
@@ -134,12 +134,12 @@ def parse(argv):
         else:
             paths.append(argv[i])
             i += 1
-    return paths, pins, keep, drop
+    return paths, pins, keep, drop, scope
 
 
 def main(argv):
-    paths, pins, keep, drop = parse(argv)
-    names, rows = load(paths)
+    paths, pins, keep, drop, scope = parse(argv)
+    names, rows = load(paths, scope)
     rows = [row for row in rows if (keep is None or base_id(row[2][4]) in keep) and base_id(row[2][4]) not in drop]
     if not rows:
         print("no priced measurements found", file=sys.stderr)
