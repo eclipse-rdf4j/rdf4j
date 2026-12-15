@@ -51,6 +51,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 
 @Experimental
 abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePlannerBase {
@@ -461,14 +464,14 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (s == null || p == null || o == null || c == null) {
 			return null;
 		}
-		PatternPlan.Population population = population(s, p, o);
-		if (population.empty()) {
+		PatternPlan.Population pruning = pruningPopulation(s, p, o);
+		if (pruning.empty()) {
 			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
 		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				staticEstimate(s, p, o, c, contexts), accessProfile(), population);
+				staticEstimate(s, p, o, c, contexts), accessProfile(), costingPopulation(s, p, o, pruning));
 	}
 
 	SlotPlan compileMultiValueStatementPattern(StatementPattern pattern, String variable, long[] ids,
@@ -649,14 +652,14 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (s == null || p == null || o == null || c == null) {
 			return null;
 		}
-		PatternPlan.Population population = population(s, p, o);
-		if (population.empty()) {
+		PatternPlan.Population pruning = pruningPopulation(s, p, o);
+		if (pruning.empty()) {
 			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
 		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				algebraEstimate(sp), accessProfile(), population);
+				algebraEstimate(sp), accessProfile(), costingPopulation(s, p, o, pruning));
 	}
 
 	/** A parser-level {@code GRAPH rdf4j:nil} denotes the default graph despite its named-context algebra scope. */
@@ -665,9 +668,8 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				&& !(contextTerm.isConstant() && contextTerm.constant == NULL_CONTEXT_ID);
 	}
 
-	/** Retain the evidence already consulted for empty-pattern pruning for subsequent physical costing. */
-	private PatternPlan.Population population(Term s, Term p, Term o) {
-		if (!exactEmptyPruningEnabled() || !p.isConstant() || p.constant <= 0L) {
+	private PatternPlan.Population pruningPopulation(Term s, Term p, Term o) {
+		if (!p.isConstant() || p.constant <= 0L || !exactEmptyPruningEnabled()) {
 			return PatternPlan.Population.UNKNOWN;
 		}
 		long rows = source.exactPredicateCount(p.constant).orElse(-1L);
@@ -678,6 +680,33 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				? source.exactDegree(p.constant, o.constant, false).orElse(-1L)
 				: -1L;
 		return new PatternPlan.Population(rows, outgoing, incoming);
+	}
+
+	/** All-graph work ceilings remain available when the execution shortcut is disabled. */
+	private PatternPlan.Population costingPopulation(Term s, Term p, Term o, PatternPlan.Population pruning) {
+		if (!p.isConstant() || p.constant <= 0L) {
+			return pruning;
+		}
+		var metadata = source.accessMetadata();
+		if (metadata == null || metadata == AccessMetadata.UNAVAILABLE) {
+			return pruning;
+		}
+		var outgoing = new StorageRequest(UNKNOWN, p.constant, UNKNOWN, UNKNOWN, true, GraphScope.QUADS, null, null);
+		long rows = pruning.predicateRows();
+		if (rows < 0L) {
+			rows = metadata.statistics(outgoing).rows().orElse(-1L);
+		}
+		long fromSubject = pruning.subjectDegree();
+		if (fromSubject < 0L && rows != 0L && s.isConstant() && s.constant > 0L) {
+			fromSubject = metadata.degree(outgoing, s.constant).exact().orElse(-1L);
+		}
+		long fromObject = pruning.objectDegree();
+		if (fromObject < 0L && rows != 0L && fromSubject != 0L && o.isConstant() && o.constant > 0L) {
+			var incoming = new StorageRequest(UNKNOWN, p.constant, UNKNOWN, UNKNOWN, false, GraphScope.QUADS, null,
+					null);
+			fromObject = metadata.degree(incoming, o.constant).exact().orElse(-1L);
+		}
+		return new PatternPlan.Population(rows, fromSubject, fromObject);
 	}
 
 	private String indexName(Term s, Term p, Term o, Term c) {

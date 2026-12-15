@@ -1183,6 +1183,10 @@ final class JoinPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
+		var exact = LmdbNativeKeyedSelectivity.estimate(left, right, row, boundMask);
+		if (exact != null) {
+			return exact.innerRows();
+		}
 		double leftRows = LmdbNativeWork.rowsOut(left, row, boundMask);
 		if (Double.isNaN(leftRows)) {
 			return Double.NaN;

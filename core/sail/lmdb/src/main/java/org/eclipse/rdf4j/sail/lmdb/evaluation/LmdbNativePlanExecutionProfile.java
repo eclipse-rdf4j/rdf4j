@@ -55,6 +55,7 @@ final class LmdbNativePlanExecutionProfile {
 	// Set only during the ordinary serial row proposal's producer walk. The cursor, aggregate, DISTINCT,
 	// parallel, admission and fallback profiles never participate in this kernel's private table selection.
 	private SlotPlan serialRoot;
+	private AccessAssignment accesses = AccessAssignment.EMPTY;
 	private double serialOutputRows;
 	private LmdbNativeCostVector serialBuild;
 
@@ -141,7 +142,13 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	static Phases serialRowPhases(SlotPlan plan, RowState row, Feature rowFeature, double outputRows) {
+		return serialRowPhases(plan, row, rowFeature, outputRows, AccessAssignment.EMPTY);
+	}
+
+	static Phases serialRowPhases(SlotPlan plan, RowState row, Feature rowFeature, double outputRows,
+			AccessAssignment accesses) {
 		var profile = new LmdbNativePlanExecutionProfile(row, Mode.KERNEL);
+		profile.accesses = accesses;
 		if (LmdbNativeKernelLowering.hashJoinKernelEnabled() && !SlotPlan.requiresPhysicalCells(plan)) {
 			profile.serialRoot = plan;
 			profile.serialOutputRows = outputRows;
@@ -187,14 +194,23 @@ final class LmdbNativePlanExecutionProfile {
 		var streaming = LmdbNativeCostVector.builder();
 		for (Feature feature : Feature.values()) {
 			double expected = Math.min(total.expected(feature), required.expected(feature));
-			double low = Math.min(expected, Math.min(total.low(feature), required.low(feature)));
-			double high = Math.max(expected, Math.min(total.high(feature), required.high(feature)));
+			double low = Math.min(total.low(feature), required.low(feature));
+			double high = Math.min(total.high(feature), required.high(feature));
+			if (Double.isFinite(expected)) {
+				low = Math.min(expected, low);
+				high = Math.max(expected, high);
+			}
 			startup.add(feature, low, expected, high);
 			double remaining = Math.max(0D, total.expected(feature) - expected);
 			// These intervals share uncertain counts. Subtract opposite bounds, not matching axes, so moving
 			// an expected first build into startup never manufactures a tighter residual-work guarantee.
-			streaming.add(feature, Math.min(remaining, Math.max(0D, total.low(feature) - high)), remaining,
-					Math.max(remaining, total.high(feature) - low));
+			double remainingLow = Math.max(0D, total.low(feature) - high);
+			double remainingHigh = total.high(feature) - low;
+			if (Double.isFinite(remaining)) {
+				remainingLow = Math.min(remaining, remainingLow);
+				remainingHigh = Math.max(remaining, remainingHigh);
+			}
+			streaming.add(feature, remainingLow, remaining, remainingHigh);
 		}
 		return new Phases(startup.build(), streaming.build());
 	}
@@ -453,9 +469,14 @@ final class LmdbNativePlanExecutionProfile {
 
 	static LmdbNativeCostVector kernelVector(SlotPlan plan, RowState row, long boundMask, Feature rowFeature,
 			LmdbNativeKernelBindings bindings) {
-		LmdbNativeCostVector kernel = new LmdbNativePlanExecutionProfile(row, Mode.KERNEL,
-				NativeScalarCosts.execution(bindings)).price(plan, boundMask, boundMask);
-		return kernelRowFeature(kernel, rowFeature);
+		return kernelVector(plan, row, boundMask, rowFeature, bindings, AccessAssignment.EMPTY);
+	}
+
+	static LmdbNativeCostVector kernelVector(SlotPlan plan, RowState row, long boundMask, Feature rowFeature,
+			LmdbNativeKernelBindings bindings, AccessAssignment accesses) {
+		var profile = new LmdbNativePlanExecutionProfile(row, Mode.KERNEL, NativeScalarCosts.execution(bindings));
+		profile.accesses = accesses;
+		return kernelRowFeature(profile.price(plan, boundMask, boundMask), rowFeature);
 	}
 
 	private static LmdbNativeCostVector kernelRowFeature(LmdbNativeCostVector kernel, Feature rowFeature) {
@@ -701,7 +722,7 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			if (serialRoot != null) {
 				var hash = LmdbNativeKernelHashCostQuote.serialJoin(multiJoin, row, mask,
-						serialRoot == multiJoin ? serialOutputRows : rows(multiJoin, mask));
+						serialRoot == multiJoin ? serialOutputRows : rows(multiJoin, mask), accesses);
 				if (hash != null) {
 					serialBuild = hash.startup();
 					serialRoot = null;
@@ -878,10 +899,14 @@ final class LmdbNativePlanExecutionProfile {
 		LmdbNativeCostVector.Builder perOpen = LmdbNativeCostVector.builder();
 		for (Feature feature : Feature.values()) {
 			double expected = Math.max(0D, head.expected(feature) - cache.retained().expected(feature));
-			double low = Math.min(expected, Math.max(0D, head.low(feature) - cache.retained().high(feature)));
+			double low = Math.max(0D, head.low(feature) - cache.retained().high(feature));
 			// The full uncached cursor is an independent ceiling for its prefix. Do not leave an already paid
 			// build in every prefix ceiling merely because phase subtraction retained overlapping uncertainty.
-			double high = Math.max(expected, Math.min(head.high(feature), cache.completePerOpen().high(feature)));
+			double high = Math.max(low, Math.min(head.high(feature), cache.completePerOpen().high(feature)));
+			if (Double.isFinite(expected)) {
+				low = Math.min(expected, low);
+				high = Math.max(expected, high);
+			}
 			perOpen.add(feature, low, expected, high);
 		}
 		return perOpen.build();
@@ -1162,29 +1187,66 @@ final class LmdbNativePlanExecutionProfile {
 	}
 
 	/**
-	 * IR binds the adjacency view once, outside the row loop. A missed lookup still pays find, but produces no rows.
-	 * Keep the alternate scan in the bounds because bind time can decline a view. Store-wide capability alone does not
-	 * establish coverage of this predicate.
+	 * IR binds the adjacency view once, outside the row loop. A missed lookup still pays find, but produces no rows. A
+	 * certified proposal prices its own bound route. A legacy preview can still cover the alternate scan.
 	 */
 	private LmdbNativeCostVector patternPrice(PatternPlan pattern, long mask, long assuredMask, double hit) {
-		if (mode == Mode.KERNEL && row != null && !row.directLmdbSweep && pattern.accessProfile != null
-				&& pattern.accessProfile.sources() == 1 && pattern.accessProfile.adjacencyPossible()
-				&& pattern.keyedProbe(mask, assuredMask) && !pattern.knownEmpty(row, mask)) {
-			var access = LmdbNativeAccessFacts.forRow(pattern, row).quote(pattern.physicalMask(mask));
-			if (access.adjacency() != null) {
-				var fallback = access.withoutAdjacency().vector(1, 1);
+		if (mode == Mode.KERNEL && !accesses.plans().isEmpty()
+				&& (PhysicalAccessPlanner.enumeration(pattern, mask) || PhysicalAccessPlanner.domain(pattern, mask))) {
+			var selected = accesses.find(pattern, mask, assuredMask);
+			if (selected != null) {
 				var bounds = LmdbNativeCostVectors.rowBounds(pattern, row, mask);
 				double matched = rows(pattern, mask) * hit;
-				var direct = LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, 1D)
-						.plus(LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, matched, bounds));
-				var selected = pattern.population.predicateRows() >= 0
-						? withFallbackBounds(direct, fallback)
-						: withFallbackBounds(fallback, direct);
-				return selected.plus(LmdbNativeCostVectors.boundedRows(rowFeature(), matched, bounds));
+				var work = selected.kind() == PhysicalAccessPlan.Kind.LMDB_AUTO
+						? selected.scan().vector(1, 1)
+						: LmdbNativeCostVector.point(Feature.OPEN, 1D)
+								.plus(LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, matched, bounds));
+				if (selected.kind() == PhysicalAccessPlan.Kind.ADJACENCY_DOMAIN) {
+					work = work.plus(LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, 1D));
+				}
+				return work.plus(LmdbNativeCostVectors.boundedRows(rowFeature(), matched, bounds));
+			}
+		}
+		if (mode == Mode.KERNEL && row != null && pattern.accessProfile != null
+				&& pattern.accessProfile.sources() == 1 && pattern.keyedProbe(mask, assuredMask)
+				&& !pattern.knownEmpty(row, mask)) {
+			var selected = accesses.find(pattern, mask, assuredMask);
+			boolean assigned = selected != null;
+			if (selected == null) {
+				selected = PhysicalAccessPlanner.select(new PhysicalAccessPlanner.AccessRequest(0, pattern,
+						row, mask, assuredMask));
+			}
+			if (selected != null) {
+				var scan = selected.scan().vector(1, 1);
+				boolean probe = selected.kind() == PhysicalAccessPlan.Kind.ADJACENCY_PROBE;
+				return keyedPrice(pattern, mask, hit, scan, probe, probe, !assigned);
+			}
+			// Legacy sources offer no snapshot contract. Retain the existing speculative preview and both
+			// bounds, without turning a predicate population into an assignment for the binder.
+			var access = LmdbNativeAccessFacts.forRow(pattern, row).quote(pattern.physicalMask(mask));
+			if (!row.directLmdbSweep && pattern.accessProfile.adjacencyPossible() && access.adjacency() != null) {
+				return keyedPrice(pattern, mask, hit, access.withoutAdjacency().vector(1, 1),
+						pattern.population.predicateRows() >= 0, true, true);
 			}
 		}
 		return LmdbNativeCostVectors.pattern(pattern, row, mask, assuredMask)
 				.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, pattern, row, mask));
+	}
+
+	private LmdbNativeCostVector keyedPrice(PatternPlan pattern, long mask, double hit, LmdbNativeCostVector scan,
+			boolean preferProbe, boolean probeAvailable, boolean sharedBounds) {
+		var bounds = LmdbNativeCostVectors.rowBounds(pattern, row, mask);
+		double matched = !preferProbe || pattern.hasDirectEstimateForBoundMask(mask, row.source)
+				? rows(pattern, mask) * hit
+				: Double.NaN;
+		var access = scan;
+		if (probeAvailable) {
+			var direct = LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, 1D)
+					.plus(LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, matched, bounds));
+			access = !sharedBounds ? direct
+					: preferProbe ? withFallbackBounds(direct, scan) : withFallbackBounds(scan, direct);
+		}
+		return access.plus(LmdbNativeCostVectors.boundedRows(rowFeature(), matched, bounds));
 	}
 
 	private LmdbNativeCostVector multiJoin(MultiJoinPlan multiJoin, long boundMask, long assuredMask) {

@@ -24,8 +24,12 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -36,12 +40,17 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeHashJoin.KernelHashPlan;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -149,6 +158,123 @@ class LmdbNativeHashJoinBoundChainAdmissionTest {
 				row.memoryScope.close();
 			}
 		}
+	}
+
+	@Test
+	void largerButCheaperBuildWinsWhenBothOrientationsAreLegal() {
+		// The value guard can run on each left probe, or once per match if the left becomes the payload.
+		var expression = new FunctionCall(FN.STRING_LENGTH.stringValue(), new Str(new Var("value")));
+		NativeScalarPlan scalar = NativeScalarPlan.value(expression, name -> 1, false, 0L, false, false);
+		var guard = new LmdbNativeCompiledBoolean(2L, ignored -> LmdbNativeTruth.TRUE, scalar);
+		var row = pricingRow(true);
+		try {
+			var left = pattern(1, Term.slot(1), 5000);
+			var right = pattern(2, Term.slot(2), 5500);
+			var join = new MultiJoinPlan(new SlotPlan[] { left, right },
+					new MaskedFilter[] { new MaskedFilter(guard, 2L) });
+			var smaller = candidate(right, left);
+			var larger = candidate(left, right);
+			assertThat(LmdbNativeKernelLowering.filterReusable(guard, row)).isTrue();
+			assertThat(hashCost(join, larger, row)).isLessThan(hashCost(join, smaller, row));
+			assertThat(hashCost(join, larger, row)).isLessThan(chainCost(join, row));
+			assertChosenBuild(join, row, right);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void onlyLargerKeyOnlyBuildFitsTheLedger() {
+		var previousAuthority = LmdbNativeHashJoin.queryMemoryOverride;
+		var memory = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 18);
+		var row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(1_000_000L)
+				.predicate(1L, 1D, 5000L)
+				.predicate(2L, 1D, 5500L));
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try {
+			var left = pattern(1, Term.slot(1), 5000);
+			var right = pattern(2, Term.constant(3L), 5500);
+			var join = new MultiJoinPlan(new SlotPlan[] { left, right }, new MaskedFilter[0]);
+			assertThat(LmdbNativeHashJoin.estimateBuildBytes(5000, 1, 1)).isGreaterThan(memory.perQueryMaxBytes());
+			assertThat(LmdbNativeHashJoin.estimateBuildBytes(5500, 1, 0)).isLessThan(memory.perQueryMaxBytes());
+			assertThat(hashCost(join, candidate(left, right), row)).isLessThan(chainCost(join, row));
+			assertChosenBuild(join, row, right);
+			assertThat(memory.peakUsedBytes()).as("planning never reserves").isZero();
+		} finally {
+			row.memoryScope.close();
+			LmdbNativeHashJoin.queryMemoryOverride = previousAuthority;
+		}
+	}
+
+	@Test
+	void unknownRegularPointAndLooseScanCeilingDoNotAuthorizeHash() {
+		var row = pricingRow(false);
+		try {
+			var left = pattern(1, Term.slot(1), 5000);
+			var right = pattern(2, Term.slot(2), 5500);
+			var join = new MultiJoinPlan(new SlotPlan[] { left, right }, new MaskedFilter[0]);
+			assertThat(right.hasDirectEstimateForBoundMask(left.producedMask(), row.source)).isFalse();
+			assertThat(LmdbNativeHashJoin.tryPlanKernel(join, left, right, row)).isNull();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void hashBeatsBothResidualScanOrders() {
+		var row = pricingRow(true);
+		try {
+			var left = pattern(1, Term.slot(1), 5000);
+			var right = pattern(2, Term.slot(2), 5500);
+			for (SlotPlan[] order : List.of(new SlotPlan[] { left, right }, new SlotPlan[] { right, left })) {
+				var join = new MultiJoinPlan(order, new MaskedFilter[0]);
+				assertThat(hashCost(join, candidate(right, left), row)).isLessThan(chainCost(join, row));
+				assertChosenBuild(join, row, left);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private static RowState pricingRow(boolean sampled) {
+		var source = new StatsSource(1_000_000L);
+		if (sampled) {
+			source.predicate(1L, 10D, 500L).predicate(2L, 10D, 550L);
+		}
+		return LmdbNativeFactorizedQuoteTest.row(source);
+	}
+
+	private static PatternPlan pattern(long predicate, Term object, double rows) {
+		// Only CSPO is installed. With C free, subject-bound links repeatedly scan the whole store.
+		var profile = LmdbNativeHashAdmissionCostTest.orderedProfile(8, 1, 2, 4);
+		return new PatternPlan(Term.slot(0), Term.constant(predicate), object, Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "cspo", null, rows, profile);
+	}
+
+	private static KernelHashPlan candidate(PatternPlan probe, PatternPlan build) {
+		return new KernelHashPlan(probe, build, new int[] { 0 }, LmdbNativeHashJoin.DEFAULT_MAX_BUILD_ROWS,
+				build.staticEstimate);
+	}
+
+	private static double chainCost(MultiJoinPlan join, RowState row) {
+		return LmdbNativeStaticPrior.DEFAULT.expected(
+				LmdbNativePlanExecutionProfile.kernelVector(join, row, 0L, Feature.GENERATED_ROW));
+	}
+
+	private static double hashCost(MultiJoinPlan join, KernelHashPlan candidate, RowState row) {
+		return LmdbNativeStaticPrior.DEFAULT.expected(LmdbNativeKernelHashCostQuote.admissionVector(join,
+				candidate, row, 1D));
+	}
+
+	private static void assertChosenBuild(MultiJoinPlan join, RowState row, PatternPlan build) {
+		var chosen = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
+		assertThat(chosen).isNotNull();
+		assertThat(chosen.build).isSameAs(build);
+		var phases = LmdbNativePlanExecutionProfile.serialRowPhases(join, row, Feature.GENERATED_ROW,
+				LmdbNativeWork.rowsOut(join, row, 0L));
+		assertThat(phases.kernelHash()).isTrue();
+		assertThat(LmdbNativeStaticPrior.DEFAULT.expected(phases.startup().plus(phases.streaming())))
+				.isEqualTo(hashCost(join, chosen, row));
 	}
 
 	private void load() {

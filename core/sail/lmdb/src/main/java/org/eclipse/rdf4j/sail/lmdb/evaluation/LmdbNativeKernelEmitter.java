@@ -506,6 +506,13 @@ final class LmdbNativeKernelEmitter {
 							.append(";\n");
 				}
 				terminal.append("%I%    lgrep").append(groupId).append(".record(lgrow").append(groupId).append(");\n");
+				if (telemetryEnabled()) {
+					terminal.append("%I%    if (armWork")
+							.append(groupId)
+							.append(" != null) armWork")
+							.append(groupId)
+							.append(".matched(false);\n");
+				}
 				if (rerunnable) {
 					terminal.append("%I%    lgd").append(groupId).append(" = true;\n");
 				}
@@ -546,6 +553,17 @@ final class LmdbNativeKernelEmitter {
 					.append(groupId)
 					.append(");\n");
 			if (telemetryEnabled()) {
+				String key = plan.inputs().length == 1 ? "v" + plan.inputs()[0] : "0L";
+				body.append(indent)
+						.append("    if (armWork")
+						.append(groupId)
+						.append(" != null) armWork")
+						.append(groupId)
+						.append(".opened(")
+						.append(key)
+						.append(", lgrr")
+						.append(groupId)
+						.append(" != null);\n");
 				body.append(indent)
 						.append("    if (lgrr")
 						.append(groupId)
@@ -564,6 +582,19 @@ final class LmdbNativeKernelEmitter {
 				body.append(" else workCounters.recordOptionalArmOpen();");
 			}
 			body.append('\n');
+		}
+
+		/** Count on offset advancement so resuming a suspended continuation never counts a row twice. */
+		private void emitReplayAdvance(StringBuilder body, String indent, int groupId, String position, int cells) {
+			body.append(indent).append(position).append(" += ").append(cells).append(";\n");
+			if (telemetryEnabled()) {
+				body.append(indent)
+						.append("if (armWork")
+						.append(groupId)
+						.append(" != null) armWork")
+						.append(groupId)
+						.append(".matched(true);\n");
+			}
 		}
 
 		/** Polls cancellation and copies the next cached row of the site into the output columns. */
@@ -1298,6 +1329,9 @@ final class LmdbNativeKernelEmitter {
 			for (int i = 0; i < nextLeftGroupId; i++) {
 				source.append("    private boolean lg").append(i).append(";\n");
 				if (leftGroupReplayPlans.get(i) != null) {
+					if (telemetryEnabled()) {
+						source.append("    private KernelWorkCounters.Arm armWork").append(i).append(";\n");
+					}
 					source.append("    private KernelOptionalReplay lgrep")
 							.append(i)
 							.append(";\n")
@@ -1739,6 +1773,15 @@ final class LmdbNativeKernelEmitter {
 								.append("        lgd")
 								.append(i)
 								.append(" = false;\n");
+						if (telemetryEnabled()) {
+							source.append("        armWork")
+									.append(i)
+									.append(" = lgrep")
+									.append(i)
+									.append(" == null ? null : workCounters.arm(")
+									.append(plan.ordinal())
+									.append(");\n");
+						}
 					}
 				}
 			}
@@ -1863,6 +1906,20 @@ final class LmdbNativeKernelEmitter {
 							.append(" = a")
 							.append(boundRunAdjacency(probe))
 							.append(".openBoundRunCursor();\n");
+				}
+			}
+			if (telemetryEnabled()) {
+				for (int i = 0; i < boundRunCursorNodes.size(); i++) {
+					int adjacency = boundRunAdjacency(boundRunCursorNodes.get(i));
+					source.append("        if (ar")
+							.append(i)
+							.append(" != null) ar")
+							.append(i)
+							.append(" = workCounters.observeProbe(")
+							.append(adjacency)
+							.append(", ar")
+							.append(i)
+							.append(");\n");
 				}
 			}
 			for (int i = 0; i < kernel.requirements.nodePredicateViews; i++) {
@@ -4675,6 +4732,14 @@ final class LmdbNativeKernelEmitter {
 						.append(".size(")
 						.append(handle)
 						.append(") : 0L;\n");
+				if (telemetryEnabled() && !dynamic) {
+					body.append(indent)
+							.append("        workCounters.recordLookup(")
+							.append(adjacency)
+							.append(", key, ")
+							.append(size)
+							.append(");\n");
+				}
 				body.append(indent).append("    }\n");
 				body.append(indent).append("    long rh = ").append(handle).append(";\n");
 				body.append(indent).append("    if (rh > 0L) {\n");
@@ -4734,6 +4799,9 @@ final class LmdbNativeKernelEmitter {
 				}
 			}
 			emitVectorRead(body, producer, loop, a, keyRunCursor, runState, !vectorized.isEmpty());
+			if (telemetryEnabled() && !dynamic && keyToken != null) {
+				body.append(loop).append("workCounters.recordDecoded(").append(adjacency).append(", rn);\n");
+			}
 			body.append(loop).append("cnt = rn;\n");
 			boolean selected = false;
 			for (Node filter : vectorized) {
@@ -4942,6 +5010,12 @@ final class LmdbNativeKernelEmitter {
 							.append("        throw new IllegalStateException(\"dynamic adjacency refused a runtime predicate after kernel bind\");\n");
 					body.append(indent).append("    }\n");
 				}
+				if (telemetryEnabled() && !dynamic) {
+					body.append(indent)
+							.append("    if (rh <= 0L) workCounters.recordLookup(")
+							.append(adjacency)
+							.append(", key, 0L);\n");
+				}
 				body.append(indent).append("    if (rh > 0L) {\n");
 				open = indent + "        ";
 				runSizeExpression = a + ".size(rh)";
@@ -4963,6 +5037,9 @@ final class LmdbNativeKernelEmitter {
 			}
 
 			body.append(open).append("long rend = ").append(runSizeExpression).append(";\n");
+			if (telemetryEnabled() && !dynamic && keyToken != null) {
+				body.append(open).append("workCounters.recordLookup(").append(adjacency).append(", key, rend);\n");
+			}
 			body.append(open).append("long rpos = 0L;\n");
 			if (leftProbe) {
 				// A non-empty run suppresses the null arm regardless of what the trailing filters later reject,
@@ -4991,6 +5068,9 @@ final class LmdbNativeKernelEmitter {
 			// cursor open, and a correlated open happens per outer row, so allocating a full vector up front would
 			// cost 24KB per outer row on exactly the path that must stay allocation-free. Short runs now cost bytes.
 			emitVectorRead(body, producer, loop, a, keyRunCursor, "rpos", !vectorized.isEmpty());
+			if (telemetryEnabled() && !dynamic && keyToken != null) {
+				body.append(loop).append("workCounters.recordDecoded(").append(adjacency).append(", rn);\n");
+			}
 			body.append(loop).append("int cnt = rn;\n");
 			boolean selected = false;
 			for (Node filter : vectorized) {
@@ -5811,6 +5891,8 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(decodedCursor)
 					.append(".bindSize(sipKey);\n")
+					.append(telemetryEnabled() ? "workCounters.recordLookup(" + probe.probeAdjacency
+							+ ", sipKey, " + laneState + ");\n" : "")
 					.append(indent)
 					.append("            ")
 					.append(runState)
@@ -5855,6 +5937,7 @@ final class LmdbNativeKernelEmitter {
 					.append(".neighborAtInt((int) ")
 					.append(runState)
 					.append(");\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, decodedInner));
 			closeCtxEntry(body, indent + "                ", probe);
 			emitPause(body, indent + "                ", runState, tailmost);
@@ -5897,6 +5980,14 @@ final class LmdbNativeKernelEmitter {
 					.append(site)
 					.append(", 0);\n");
 			if (telemetryEnabled()) {
+				body.append(indent)
+						.append("workCounters.recordBatch(")
+						.append(probe.probeAdjacency)
+						.append(", ")
+						.append("sipDomain, sipDomainOffset + (int) " + batchState + ", sipCount")
+						.append(", sipH")
+						.append(site)
+						.append(");\n");
 				body.append(indent)
 						.append("            sipBatchTests")
 						.append(site)
@@ -5960,6 +6051,7 @@ final class LmdbNativeKernelEmitter {
 					.append(ctxActive(probe) ? ".neighborInContextSpan(rh, " : ".neighborAt(rh, ")
 					.append(runState)
 					.append(");\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, genericInner));
 			closeCtxEntry(body, indent + "                    ", probe);
 			emitPause(body, indent + "                    ", runState, tailmost);
@@ -6086,6 +6178,14 @@ final class LmdbNativeKernelEmitter {
 					.append(", 0);\n");
 			if (telemetryEnabled()) {
 				body.append(indent)
+						.append("workCounters.recordBatch(")
+						.append(probe.probeAdjacency)
+						.append(", ")
+						.append("sipK" + site + ", 0, (int) " + countState)
+						.append(", sipH")
+						.append(site)
+						.append(");\n");
+				body.append(indent)
 						.append("            sipBatchTests")
 						.append(site)
 						.append(" += ")
@@ -6133,6 +6233,8 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(decodedCursor)
 					.append(".bindSize(sipKey);\n")
+					.append(telemetryEnabled() ? "workCounters.recordLookup(" + probe.probeAdjacency
+							+ ", sipKey, " + endState + ");\n" : "")
 					.append(indent)
 					.append("                ")
 					.append(runState)
@@ -6178,6 +6280,7 @@ final class LmdbNativeKernelEmitter {
 					.append(".neighborAtInt((int) ")
 					.append(runState)
 					.append(");\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, decodedInner));
 			closeCtxEntry(body, indent + "                    ", probe);
 			emitPause(body, indent + "                    ", runState, tailmost);
@@ -6225,6 +6328,7 @@ final class LmdbNativeKernelEmitter {
 					.append(ctxActive(probe) ? ".neighborInContextSpan(rh, " : ".neighborAt(rh, ")
 					.append(runState)
 					.append(");\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, genericInner));
 			closeCtxEntry(body, indent + "                    ", probe);
 			emitPause(body, indent + "                    ", runState, tailmost);
@@ -7315,24 +7419,14 @@ final class LmdbNativeKernelEmitter {
 					emitReplayRow(body, indent + "            ", groupId);
 					body.append(indent).append("            ").append(matched).append(" = true;\n");
 					if (tailmost) {
-						body.append(indent)
-								.append("            ")
-								.append(position)
-								.append(" += ")
-								.append(cells)
-								.append(";\n");
+						emitReplayAdvance(body, indent + "            ", groupId, position, cells);
 					}
 					body.append(next(nextTemplate, indent + "            "));
 					body.append(indent).append("            if (full) {\n");
 					body.append(indent).append("                return;\n");
 					body.append(indent).append("            }\n");
 					if (!tailmost) {
-						body.append(indent)
-								.append("            ")
-								.append(position)
-								.append(" += ")
-								.append(cells)
-								.append(";\n");
+						emitReplayAdvance(body, indent + "            ", groupId, position, cells);
 					}
 					body.append(indent).append("        }\n");
 					body.append(indent).append("    } else {\n");
@@ -8243,6 +8337,8 @@ final class LmdbNativeKernelEmitter {
 					.append("        int end = ")
 					.append(decodedCursor)
 					.append(".bindSize(sipKey);\n")
+					.append(telemetryEnabled() ? "workCounters.recordLookup(" + probe.probeAdjacency
+							+ ", sipKey, " + "end" + ");\n" : "")
 					.append(indent)
 					.append("        if (end < 0) {\n");
 			if (telemetryEnabled()) {
@@ -8263,6 +8359,7 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(decodedCursor)
 					.append(".neighborAtInt(i);\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, decodedInner));
 			closeCtxEntry(body, indent + "                ", probe);
 			body.append(indent)
@@ -8292,6 +8389,14 @@ final class LmdbNativeKernelEmitter {
 					.append(site)
 					.append(", 0);\n");
 			if (telemetryEnabled()) {
+				body.append(indent)
+						.append("workCounters.recordBatch(")
+						.append(probe.probeAdjacency)
+						.append(", ")
+						.append("sipDomain, sipDomainOffset + sipBase, sipCount")
+						.append(", sipH")
+						.append(site)
+						.append(");\n");
 				body.append(indent)
 						.append("        sipBatchTests")
 						.append(site)
@@ -8327,6 +8432,7 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(adjacency)
 					.append(ctxActive(probe) ? ".neighborInContextSpan(rh, i);\n" : ".neighborAt(rh, i);\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, genericInner));
 			closeCtxEntry(body, indent + "                    ", probe);
 			body.append(indent)
@@ -8387,6 +8493,8 @@ final class LmdbNativeKernelEmitter {
 					.append("                int end = ")
 					.append(decodedCursor)
 					.append(".bindSize(sipKey);\n")
+					.append(telemetryEnabled() ? "workCounters.recordLookup(" + probe.probeAdjacency
+							+ ", sipKey, " + "end" + ");\n" : "")
 					.append(indent)
 					.append("                if (end < 0) {\n");
 			if (telemetryEnabled()) {
@@ -8408,6 +8516,7 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(decodedCursor)
 					.append(".neighborAtInt(i);\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, decodedInner));
 			closeCtxEntry(body, indent + "                        ", probe);
 			body.append(indent)
@@ -8427,6 +8536,14 @@ final class LmdbNativeKernelEmitter {
 					.append(site)
 					.append(", 0);\n");
 			if (telemetryEnabled()) {
+				body.append(indent)
+						.append("workCounters.recordBatch(")
+						.append(probe.probeAdjacency)
+						.append(", ")
+						.append("sipK" + site + ", 0, sipCount")
+						.append(", sipH")
+						.append(site)
+						.append(");\n");
 				body.append(indent)
 						.append("            sipBatchTests")
 						.append(site)
@@ -8464,6 +8581,7 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(adjacency)
 					.append(ctxActive(probe) ? ".neighborInContextSpan(rh, i);\n" : ".neighborAt(rh, i);\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, genericInner));
 			closeCtxEntry(body, indent + "                        ", probe);
 			body.append(indent)
@@ -10326,12 +10444,7 @@ final class LmdbNativeKernelEmitter {
 							.append(".length()) {\n");
 					emitReplayRow(body, indent + "        ", groupId);
 					body.append(indent).append("        ").append(flag).append(" = true;\n");
-					body.append(indent)
-							.append("        ")
-							.append(position)
-							.append(" += ")
-							.append(replayPlan.outputs().length)
-							.append(";\n");
+					emitReplayAdvance(body, indent + "        ", groupId, position, replayPlan.outputs().length);
 					body.append(next(nextTemplate, indent + "        "));
 					body.append(indent).append("    }\n");
 					body.append(indent).append("} else {\n");
@@ -10575,8 +10688,16 @@ final class LmdbNativeKernelEmitter {
 						.append(", context.hashBuildMemory);\n")
 						.append(indent)
 						.append(first)
-						.append("();\n")
-						.append(next(nextTemplate, indent));
+						.append("();\n");
+				if (telemetryEnabled()) {
+					body.append(indent)
+							.append("workCounters.recordBuild(")
+							.append(kernel.operatorOrdinal(build))
+							.append(", t")
+							.append(build.tableId)
+							.append(");\n");
+				}
+				body.append(next(nextTemplate, indent));
 			} else if (node instanceof HashProbe) {
 				HashProbe probe = (HashProbe) node;
 				for (int i = 0; i < probe.keys.length; i++) {

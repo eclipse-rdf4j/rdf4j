@@ -574,38 +574,58 @@ final class LmdbNativeHashJoin {
 		}
 		double leftRows = left.estimateForBoundMask(row.boundMask(), row.source);
 		double rightRows = right.estimateForBoundMask(row.boundMask(), row.source);
-		PatternPlan build;
-		PatternPlan probe;
-		double probeRows;
-		if (leftRows < rightRows) {
-			build = left;
-			probe = right;
-			probeRows = rightRows;
-		} else {
-			build = right;
-			probe = left;
-			probeRows = leftRows;
-		}
-		if (probeRows < Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS)) {
+		if (!(Math.max(leftRows, rightRows) >= Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS))) {
 			return null;
 		}
 		long boundMask = row.boundMask();
 		if (!Double.isFinite(directChainExpectedWork(multiJoin, row, boundMask))) {
 			return null;
 		}
-		KernelHashPlan candidate = new KernelHashPlan(probe, build, slotsOf(keyMask),
-				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), Math.min(leftRows, rightRows));
-		if (candidate.buildRowsEstimate > Math.max(1, candidate.maxBuildRows)) {
-			return null; // The expected build already refuses before the ordinary chain can run.
-		}
-		double chainExpected = LmdbNativeStaticPrior.DEFAULT.expected(
+		double bestPrice = LmdbNativeStaticPrior.DEFAULT.expected(
 				LmdbNativePlanExecutionProfile.kernelVector(multiJoin, row, boundMask, Feature.GENERATED_ROW));
-		LmdbNativeCostVector hash = LmdbNativeKernelHashCostQuote.admissionVector(multiJoin, candidate, row,
-				schedule.expectedBuilds(probe, row));
-		double hashExpected = hash == null ? Double.NaN : LmdbNativeStaticPrior.DEFAULT.expected(hash);
-		return Double.isFinite(chainExpected) && Double.isFinite(hashExpected) && hashExpected < chainExpected
-				? candidate
-				: null;
+		if (!Double.isFinite(bestPrice)) {
+			return null;
+		}
+		int[] keys = slotsOf(keyMask);
+		int maxBuildRows = Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS);
+		boolean serial = schedule.workers() == 1;
+		KernelHashPlan leftBuild = new KernelHashPlan(right, left, keys, maxBuildRows, leftRows);
+		KernelHashPlan rightBuild = new KernelHashPlan(left, right, keys, maxBuildRows, rightRows);
+		KernelHashPlan smaller = leftRows < rightRows ? leftBuild : rightBuild;
+		KernelHashPlan larger = smaller == leftBuild ? rightBuild : leftBuild;
+		KernelHashPlan winner = null;
+		double smallerPrice = kernelOrientationPrice(multiJoin, row, schedule, keyMask, smaller, serial);
+		if (Double.isFinite(smallerPrice) && smallerPrice < bestPrice) {
+			winner = smaller;
+			bestPrice = smallerPrice;
+		}
+		if (serial && !row.encounterOrderRequired) {
+			double largerPrice = kernelOrientationPrice(multiJoin, row, schedule, keyMask, larger, true);
+			if (Double.isFinite(largerPrice) && largerPrice < bestPrice) {
+				winner = larger;
+			}
+		}
+		return winner;
+	}
+
+	private static double kernelOrientationPrice(MultiJoinPlan join, RowState row, KernelSchedule schedule,
+			long keyMask, KernelHashPlan candidate, boolean checkMemory) {
+		double rows = candidate.buildRowsEstimate;
+		if (!Double.isFinite(rows) || rows < 0D || rows > Math.max(1, candidate.maxBuildRows)
+				|| candidate.build.range != null
+						&& !LmdbNativeKernelLowering.kernelHashRangeCompatible(candidate.build)) {
+			return Double.NaN;
+		}
+		if (checkMemory) {
+			int payloadWidth = Long.bitCount(candidate.build.producedMask() & ~keyMask);
+			long bytes = estimateBuildBytes((long) Math.ceil(rows), candidate.keySlots.length, payloadWidth);
+			if (bytes > row.memoryScope.regularRemainingBytes()) {
+				return Double.NaN;
+			}
+		}
+		var vector = LmdbNativeKernelHashCostQuote.admissionVector(join, candidate, row,
+				schedule.expectedBuilds(candidate.probe, row));
+		return vector == null ? Double.NaN : LmdbNativeStaticPrior.DEFAULT.expected(vector);
 	}
 
 	/**

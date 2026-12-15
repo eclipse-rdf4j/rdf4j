@@ -15,18 +15,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessCapabilities;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyRepresentation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescriptor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -135,6 +145,163 @@ class LmdbNativeKeyedAccessPricingTest {
 		} finally {
 			row.memoryScope.close();
 		}
+	}
+
+	@Test
+	void exactCountWithoutACompleteViewPricesOnlyExecutableRoutes() {
+		var source = source();
+		withCompleteProbe(source, false);
+		PatternPlan plan = compile(source, Var.of("s"), Var.of("o"), null);
+		RowState row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			var vector = LmdbNativePlanExecutionProfile.kernelVector(plan, row, 1L, Feature.GENERATED_ROW);
+			assertThat(vector.expected(Feature.ADJACENCY_PROBE)).isZero();
+			assertThat(vector.expected(Feature.SCANNED_ROW)).isEqualTo(PREDICATE_ROWS);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void completeViewWithoutPredicateCountStillPricesAProbe() {
+		var source = source();
+		when(source.exactPredicateCount(P)).thenReturn(OptionalLong.empty());
+		withCompleteProbe(source, true);
+		PatternPlan plan = compile(source, Var.of("s"), Var.of("o"), null);
+		RowState row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			var vector = LmdbNativePlanExecutionProfile.kernelVector(plan, row, 1L, Feature.GENERATED_ROW);
+			assertThat(vector.expected(Feature.ADJACENCY_PROBE)).isOne();
+			assertThat(vector.expected(Feature.INDEX_SEEK)).isZero();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void probeRemainsPricedWhenTheRunLengthIsUnknown(boolean forward) {
+		var source = source();
+		withCompleteProbe(source, true);
+		when(source.exactPredicateCount(P)).thenReturn(OptionalLong.empty());
+		when(source.meanFanOut(P, forward)).thenReturn(OptionalDouble.empty());
+		var pattern = compile(source, Var.of("s"), Var.of("o"), null);
+		long mask = 1L << (forward ? pattern.s.slot : pattern.o.slot);
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			var vector = LmdbNativePlanExecutionProfile.kernelVector(pattern, row, mask, Feature.GENERATED_ROW);
+			assertThat(vector.expected(Feature.ADJACENCY_PROBE)).isOne();
+			assertThat(vector.expected(Feature.DECODED_ROW)).isNaN();
+			assertThat(vector.expected(Feature.GENERATED_ROW)).isNaN();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void serialAssignmentSurvivesPricingAndLoweringInBothDirections(boolean forward) {
+		var source = source();
+		var pattern = compile(source, Var.of("s"), Var.of("o"), null);
+		int key = forward ? pattern.s.slot : pattern.o.slot;
+		var root = new PatternPlan(Term.constant(K), Term.constant(23L), Term.slot(key), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 4D, source.indexAccessProfile());
+		var join = new JoinPlan(root, pattern);
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			for (boolean complete : new boolean[] { false, true }) {
+				withCompleteProbe(source, complete);
+				var assignment = AccessAssignment.serial(join, row);
+				assertThat(assignment.plans()).hasSize(2);
+				var selected = assignment.plans().get(1);
+				assertThat(selected.occurrence()).isOne();
+				assertThat(selected.bySubject()).isEqualTo(forward);
+				assertThat(selected.kind()).isEqualTo(complete ? PhysicalAccessPlan.Kind.ADJACENCY_PROBE
+						: PhysicalAccessPlan.Kind.LMDB_AUTO);
+				var phases = LmdbNativePlanExecutionProfile.serialRowPhases(join, row, Feature.GENERATED_ROW, 8D,
+						assignment);
+				assertThat(phases.startup().plus(phases.streaming()).expected(Feature.ADJACENCY_PROBE))
+						.isEqualTo(complete ? 5D : 0D);
+				var lowered = LmdbNativeKernelLowering.lowerRows(join, row, null, false, null, false, false,
+						LmdbNativeHashJoin.KernelSchedule.SERIAL, assignment);
+				assertThat(lowered).isNotNull();
+				if (complete) {
+					assertThat(lowered.bindings.adjacencies).hasSize(1);
+					assertThat(lowered.bindings.adjacencies[0].bySubject).isEqualTo(forward);
+				} else {
+					assertThat(lowered.bindings.adjacencies).isEmpty();
+					assertThat(lowered.bindings.scanSites).hasSize(2);
+					assertThat(lowered.bindings.scanSites).allMatch(LmdbNativeKernelBindings.ScanSite::forceLmdb);
+				}
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void aCompleteViewCannotOverrideNullableOrConstrainedInputs() {
+		var source = source();
+		withCompleteProbe(source, true);
+		var plain = compile(source, Var.of("s"), Var.of("o"), null);
+		var ranged = new PatternPlan(plain.s, plain.p, plain.o, plain.c, plain.contexts, false, null, "spoc",
+				new LmdbKeyRange(new byte[] { 1 }, new byte[] { 2 }, "spoc"), 1D, source.indexAccessProfile());
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			long mask = 1L << plain.s.slot;
+			assertThat(PhysicalAccessPlanner.select(new PhysicalAccessPlanner.AccessRequest(0, plain, row, mask, 0L)))
+					.isNull();
+			for (var constrained : new PatternPlan[] { plain.withOrder(StatementOrder.S, "spoc"), ranged,
+					compile(source, Var.of("s"), Var.of("s"), null),
+					compile(source, Var.of("s"), Var.of("o"), Var.of("g")) }) {
+				var request = new PhysicalAccessPlanner.AccessRequest(0, constrained, row, mask, mask);
+				assertThat(PhysicalAccessPlanner.select(request)).isNull();
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void serialAggregateAdmissionUsesThePinnedProbeContractWithoutOpeningViews(boolean forward) {
+		var source = source();
+		withCompleteProbe(source, false);
+		var pattern = compile(source, Var.of("s"), Var.of("o"), null);
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			row.slots[forward ? pattern.s.slot : pattern.o.slot] = K;
+			row.recomputeBoundMask();
+			var outputs = new AggregateSpec[] { AggregateSpec.slot("count", forward ? pattern.o.slot : pattern.s.slot,
+					false, AggKind.COUNT) };
+			var admission = LmdbNativeKernelExecution.aggregateAdmission(pattern, row, new int[0], outputs, null,
+					true, false, false, null);
+			assertThat(admission).isNotNull();
+			assertThat(admission.lowered().bindings.adjacencies).isEmpty();
+			assertThat(admission.lowered().bindings.scanSites).hasSize(1);
+			assertThat(admission.lowered().bindings.scanSites[0].forceLmdb()).isTrue();
+			verify(source, never()).newProbe();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private static void withCompleteProbe(NativeLmdbQuerySource source, boolean complete) {
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			private final SnapshotScope scope = new SnapshotScope();
+
+			@Override
+			public SnapshotScope scope() {
+				return scope;
+			}
+
+			@Override
+			public AccessCapabilities capabilities(StorageRequest request) {
+				return new AccessCapabilities(complete, complete, false, false, false, false,
+						complete ? AdjacencyRepresentation.PACKED_OR_DECODED : AdjacencyRepresentation.NONE,
+						new IndexDescriptor("posc", 2, null, false));
+			}
+		});
 	}
 
 	@Test

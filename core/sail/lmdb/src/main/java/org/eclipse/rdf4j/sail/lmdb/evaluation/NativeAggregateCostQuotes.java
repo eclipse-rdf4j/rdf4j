@@ -56,7 +56,7 @@ final class NativeAggregateCostQuotes {
 	}
 
 	private record SnapshotRow(String strategy, NativePhysicalWorkQuote physical, NativePhysicalWorkQuote estimate,
-			String representation) {
+			String representation, boolean modeledWork) {
 	}
 
 	/** Already-computed quote data only; it retains no row, producer callback, source or ranking machinery. */
@@ -68,7 +68,8 @@ final class NativeAggregateCostQuotes {
 		void publish(TupleExpr target) {
 			StringBuilder json = new StringBuilder("[");
 			for (SnapshotRow row : rows) {
-				appendQuote(json, row.strategy(), row.physical(), row.estimate(), row.representation());
+				appendQuote(json, row.strategy(), row.physical(), row.estimate(), row.representation(),
+						row.modeledWork());
 			}
 			LmdbNativeExplain.setRuntimeMetric(target, METRIC, json.append(']').toString());
 		}
@@ -146,18 +147,26 @@ final class NativeAggregateCostQuotes {
 		// missing proof such as an unquoted mapped origin still belongs to the recipe.
 		PhysicalQuote quoted = physicalQuote(proposal.tag, legacy, actual, inferred == null);
 		NativePhysicalWorkQuote physical = quoted == null ? null : quoted.estimate();
+		LmdbNativeCostQuote partial = quoted == null ? null : quoted.partial();
+		if (partial != null) {
+			proposal.withPartialCostQuote(partial);
+		}
 		if (quoted != null && quoted.coldAnchor() != null) {
 			proposal.withColdAnchor(quoted.coldAnchor());
 		}
 		NativePhysicalWorkQuote estimate = physical != null ? physical
 				: inferred != null || proposal.costQuote() != null ? legacy : null;
+		if (partial != null) {
+			estimate = new NativePhysicalWorkQuote(partial,
+					NativePhysicalWorkEvidence.incomplete("the selected work has missing expected quantities"));
+		}
 		String representation = physicalRepresentation(actual);
 		if (representation != null) {
 			if (estimate == null) {
 				estimate = proposal.directTimingQuote();
 			}
 		}
-		if (physical != null || representation != null) {
+		if (partial == null && (physical != null || representation != null)) {
 			if (estimate.workEvidence().isComplete()) {
 				proposal.withPhysicalQuote(estimate);
 			} else {
@@ -166,10 +175,12 @@ final class NativeAggregateCostQuotes {
 		}
 		if (telemetry != null || snapshotRows != null) {
 			if (snapshotRows != null) {
-				snapshotRows.add(new SnapshotRow(displayTag, physical, estimate, representation));
+				snapshotRows.add(new SnapshotRow(displayTag, physical, estimate, representation,
+						proposal.hasModeledExecutionWork()));
 			}
 			if (telemetry != null) {
-				appendQuote(telemetry, displayTag, physical, estimate, representation);
+				appendQuote(telemetry, displayTag, physical, estimate, representation,
+						proposal.hasModeledExecutionWork());
 				LmdbNativeExplain.setRuntimeMetric(target, METRIC, telemetry.toString() + ']');
 			}
 		}
@@ -177,7 +188,7 @@ final class NativeAggregateCostQuotes {
 	}
 
 	private static void appendQuote(StringBuilder json, String strategy, NativePhysicalWorkQuote physical,
-			NativePhysicalWorkQuote estimate, String representation) {
+			NativePhysicalWorkQuote estimate, String representation, boolean modeledWork) {
 		if (json.length() > 1) {
 			json.append(',');
 		}
@@ -197,7 +208,7 @@ final class NativeAggregateCostQuotes {
 			vector(json, total);
 		}
 		json.append(",\"workEvidenceComplete\":")
-				.append(estimate != null && estimate.workEvidence().isComplete());
+				.append(estimate == null ? modeledWork : estimate.workEvidence().isComplete());
 		json.append(",\"partialEstimate\":");
 		if (estimate == null || estimate.workEvidence().isComplete()) {
 			json.append("null");
@@ -245,7 +256,11 @@ final class NativeAggregateCostQuotes {
 		return quote == null ? null : quote.estimate();
 	}
 
-	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor) {
+	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor,
+			LmdbNativeCostQuote partial) {
+		PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor) {
+			this(estimate, coldAnchor, null);
+		}
 	}
 
 	private PhysicalQuote physicalQuote(String strategy, NativePhysicalWorkQuote legacy,
@@ -448,9 +463,13 @@ final class NativeAggregateCostQuotes {
 			evidence = evidence
 					.withMissingProof("FULL GROUP_CONCAT additional text materialization/copy work is unproved");
 		}
-		NativePhysicalWorkQuote estimate = NativePhysicalWorkQuote.of(
-				startup.build(),
-				operations, outputExpected, evidence);
+		CardinalityEstimate cardinality = CardinalityEstimate.modeled(outputLow, outputExpected, outputHigh);
+		PhysicalWorkEstimate work = new PhysicalWorkEstimate(startup.build(), operations, cardinality, evidence);
+		NativePhysicalWorkQuote estimate = work.finiteQuote();
+		if (estimate == null) {
+			LmdbNativeCostQuote partial = work.planningQuote();
+			return new PhysicalQuote(null, null, outputHigh == 0D ? partial.withProvenEmptyOutput() : partial);
+		}
 		if (outputHigh == 0D) {
 			// A grouped reducer cannot emit a key when its input is proved empty. Unlike an estimated zero,
 			// this is a physical output proof that survives the conversion into the selector quote.
@@ -755,10 +774,11 @@ final class NativeAggregateCostQuotes {
 				out.append(',');
 			}
 			string(out, feature.name());
+			double expected = vector.expected(feature);
 			out.append(":{\"low\":")
 					.append(vector.low(feature))
 					.append(",\"expected\":")
-					.append(vector.expected(feature))
+					.append(Double.isFinite(expected) ? Double.toString(expected) : "null")
 					.append(",\"high\":")
 					.append(Double.isFinite(vector.high(feature)) ? Double.toString(vector.high(feature)) : "null")
 					.append('}');

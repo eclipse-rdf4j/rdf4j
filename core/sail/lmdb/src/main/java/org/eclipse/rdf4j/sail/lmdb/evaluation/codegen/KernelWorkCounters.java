@@ -16,6 +16,7 @@ import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor;
 
 /**
  * Worker-confined counters for physical kernel work and expression evaluation.
@@ -41,6 +42,75 @@ public final class KernelWorkCounters {
 	private long scanOpens;
 	private long planRowsOpens;
 	private long aggregateInputRows;
+	private Physical physical;
+
+	/** Bind-time bridge from the generated kernel's package to its evaluation-owned worker counters. */
+	@InternalUseOnly
+	public interface Physical {
+		BoundRunCursor probe(int site, BoundRunCursor cursor);
+
+		void lookup(int site, long key, long size);
+
+		void decoded(int site, int count);
+
+		void build(int site, long rows, long bytes);
+
+		Arm arm(int site);
+	}
+
+	/** The OPTIONAL memo is the operator that can distinguish replays from physical opens. */
+	@InternalUseOnly
+	public interface Arm {
+		void opened(long key, boolean replay);
+
+		void matched(boolean replay);
+	}
+
+	public Arm arm(int site) {
+		return physical == null ? null : physical.arm(site);
+	}
+
+	public void observePhysical(Physical physical) {
+		this.physical = physical;
+	}
+
+	/** Worker capture for specializations that read runs in bulk instead of opening a bound cursor. */
+	public Physical physical() {
+		return physical;
+	}
+
+	/** Wrap only once per operator, never per lookup. */
+	public BoundRunCursor observeProbe(int site, BoundRunCursor cursor) {
+		return physical == null ? cursor : physical.probe(site, cursor);
+	}
+
+	/** Bulk readers use a handle instead of a BoundRunCursor. Count once per lookup and once per copied block. */
+	public void recordLookup(int site, long key, long size) {
+		if (physical != null) {
+			physical.lookup(site, key, size);
+		}
+	}
+
+	public void recordBatch(int site, long[] keys, int offset, int count, long[] handles) {
+		if (physical != null) {
+			for (int i = 0; i < count; i++) {
+				physical.lookup(site, keys[offset + i], handles[i]);
+			}
+		}
+	}
+
+	public void recordDecoded(int site, int count) {
+		if (physical != null) {
+			physical.decoded(site, count);
+		}
+	}
+
+	/** Each build is identified by its instruction, including sibling regions reusing one table slot. */
+	public void recordBuild(int site, KernelRuntime.LongRowMap table) {
+		if (physical != null) {
+			physical.build(site, table.observedRows(), table.observedBytes());
+		}
+	}
 
 	public void recordBind() {
 		bindEvaluations = increment(bindEvaluations);

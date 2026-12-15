@@ -78,7 +78,7 @@ abstract class LmdbNativeDirectKernelRows {
 			}
 			bound.set(probe.valueCol);
 		}
-		return new Expansion(context, emit, kernel, domain, cursors, registers);
+		return new Expansion(context, emit, kernel, domain, cursors, registers, counters);
 	}
 
 	abstract int fill(long[] target, int maximum);
@@ -111,6 +111,9 @@ abstract class LmdbNativeDirectKernelRows {
 				Exists exists = (Exists) nodes.get(i + 1);
 				Probe probe = (Probe) exists.pipeline.getFirst();
 				BoundRunCursor cursor = context.adjacencies[probe.adjacency].openBoundRunCursor();
+				if (counters != null) {
+					cursor = counters.observeProbe(probe.adjacency, cursor);
+				}
 				cursors.add(cursor);
 				guards[i] = new Test(cursor, offsets[probe.key.index], exists.negated, new KernelRuntime.RunPresence());
 			}
@@ -214,6 +217,7 @@ abstract class LmdbNativeDirectKernelRows {
 		private final int[] outputs;
 		private int depth;
 		private final NativeAdjacency tail;
+		private final LmdbNativePhysicalAccessTrace.Counters tailCounters;
 		private long[] batch;
 		private long handle;
 		private long offset;
@@ -223,7 +227,7 @@ abstract class LmdbNativeDirectKernelRows {
 		private int ticks;
 
 		Expansion(KernelContext context, Emit emit, Kernel kernel, EnumerateDomain input,
-				List<BoundRunCursor> cursors, long[] registers) {
+				List<BoundRunCursor> cursors, long[] registers, KernelWorkCounters counters) {
 			super(context, emit, emit.cols);
 			domain = context.keyDomains[input.domain];
 			root = context.keyDomainOffsets[input.domain];
@@ -242,10 +246,18 @@ abstract class LmdbNativeDirectKernelRows {
 				outputs[i] = probe.valueCol;
 				if (i < last) {
 					probes[i] = context.adjacencies[probe.adjacency].openBoundRunCursor();
+					if (counters != null) {
+						probes[i] = counters.observeProbe(probe.adjacency, probes[i]);
+					}
 					cursors.add(probes[i]);
 				}
 			}
-			tail = context.adjacencies[((Probe) kernel.pipeline.getLast()).adjacency];
+			int index = ((Probe) kernel.pipeline.getLast()).adjacency;
+			tail = context.adjacencies[index];
+			tailCounters = counters != null
+					&& counters.physical() instanceof LmdbNativePhysicalAccessTrace.Worker worker
+							? worker.counters("ADJACENCY", index)
+							: null;
 		}
 
 		private boolean nextRun() {
@@ -272,8 +284,14 @@ abstract class LmdbNativeDirectKernelRows {
 				}
 				if (depth == probes.length) {
 					handle = KernelRuntime.requireCovered(tail.find(key));
+					if (tailCounters != null && handle <= 0L) {
+						tailCounters.probe(key, 0L);
+					}
 					if (handle > 0L) {
 						end = tail.size(handle);
+						if (tailCounters != null) {
+							tailCounters.probe(key, end);
+						}
 						offset = 0L;
 						if (end > 0L) {
 							return true;
@@ -304,6 +322,9 @@ abstract class LmdbNativeDirectKernelRows {
 					count = tail.copyNeighbors(handle, offset, requested, batch, 0);
 					if (count <= 0 || count > requested) {
 						throw new IllegalStateException("invalid neighbor count from native adjacency");
+					}
+					if (tailCounters != null) {
+						tailCounters.decoded(count);
 					}
 					offset += count;
 					lane = 0;

@@ -91,11 +91,12 @@ final class LmdbNativeKernelHashCostQuote {
 	 * position. Admission and fallback use ordinary, hash-free profiles to avoid recursively pricing the gate.
 	 */
 	static LmdbNativePlanExecutionProfile.Phases serialJoin(MultiJoinPlan join, RowState row, long occupied,
-			double matches) {
+			double matches, AccessAssignment accesses) {
 		if ((join.producedMask() & occupied) != 0L) {
 			return null;
 		}
-		var plan = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
+		var plan = accesses.rowJoin() == join ? accesses.rowHash()
+				: LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
 		if (plan == null) {
 			return null;
 		}
@@ -129,7 +130,7 @@ final class LmdbNativeKernelHashCostQuote {
 		LmdbNativeCostVector producer = phases.streaming();
 		if (!(outputRows > 0D) || !Double.isFinite(outputRows)) {
 			// No exact-empty proof. Keep the complete inputs and the unknown consumer ceiling.
-			producer = producer.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, 0D,
+			producer = producer.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, Double.NaN,
 					LmdbNativeCostQuote.UNBOUNDED_COUNT));
 			return new LmdbNativeCostQuote(startup, producer, Double.NaN, false, false);
 		}

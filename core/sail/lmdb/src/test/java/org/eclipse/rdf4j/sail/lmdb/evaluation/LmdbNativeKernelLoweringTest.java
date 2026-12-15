@@ -20,10 +20,12 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -70,6 +72,13 @@ import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessCapabilities;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyRepresentation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescriptor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
@@ -2013,6 +2022,106 @@ class LmdbNativeKernelLoweringTest {
 		} finally {
 			restoreProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY, previousBridge);
 		}
+	}
+
+	@Test
+	void samePredicateOppositeDirectionSurvivesEnumerationDecline() throws IOException {
+		var profile = prefixAccessProfile(100L);
+		PatternPlan enumeration = patternWithProfile(Term.slot(0), Term.constant(PRED), Term.slot(1), 10D, profile);
+		PatternPlan reverseProbe = patternWithProfile(Term.slot(2), Term.constant(PRED), Term.slot(1), 10D, profile);
+		SlotPlan input = new JoinPlan(enumeration, reverseProbe);
+		var row = physicalRow();
+		var selected = AccessAssignment.certifiedSerial(input, row, Set.of());
+		assertEquals(2, selected.requirements().size());
+		var original = lowerAssigned(input, row, selected);
+		assertNotNull(original);
+		assertTrue(java.util.Arrays.stream(original.bindings.adjacencies)
+				.anyMatch(request -> request.predicate == PRED && request.bySubject && request.needsKeyEnum),
+				original.kernel.shapeKey());
+		assertTrue(java.util.Arrays.stream(original.bindings.adjacencies)
+				.anyMatch(request -> request.predicate == PRED && !request.bySubject && !request.needsKeyEnum),
+				original.kernel.shapeKey());
+
+		var probe = mock(NativeProbe.class);
+		var denied = mock(NativeAdjacency.class);
+		when(probe.adjacency(PRED, true)).thenReturn(denied);
+		var refusal = assertThrows(NativeAccessRequirement.Refused.class,
+				() -> original.bindings.preflightAdjacencies(probe, row, selected, null));
+		assertEquals(NativeAccessRequirement.Capability.KEY_ENUMERATION, refusal.requirement().capability());
+		assertTrue(refusal.requirement().bySubject());
+		verify(denied).close();
+		verify(probe, never()).adjacency(PRED, false);
+		var revised = AccessAssignment.certifiedSerial(input, row, Set.of(refusal.requirement()));
+		var replacement = lowerAssigned(input, row, revised);
+
+		assertNotNull(replacement);
+		assertEquals(1, replacement.kernel.requirements.scans, replacement.kernel.shapeKey());
+		assertEquals(1, replacement.bindings.adjacencies.length, replacement.kernel.shapeKey());
+		assertFalse(replacement.bindings.adjacencies[0].bySubject);
+		assertTrue(replacement.bindings.scanSites[0].forceLmdb());
+		var incoming = mock(NativeAdjacency.class);
+		when(probe.adjacency(PRED, false)).thenReturn(incoming);
+		var retained = replacement.bindings.preflightAdjacencies(probe, row, revised, null);
+		assertSame(incoming, retained[0]);
+		assertNull(LmdbNativeKernelBindings.closeAdjacencies(retained, null));
+		verify(incoming).close();
+		row.memoryScope.close();
+	}
+
+	@Test
+	void preflightReleasesEarlierViewsOnFailureAndRejectsAChangedScope() throws IOException {
+		var profile = prefixAccessProfile(100L);
+		var input = new JoinPlan(
+				patternWithProfile(Term.slot(0), Term.constant(PRED), Term.slot(1), 10D, profile),
+				patternWithProfile(Term.slot(1), Term.constant(PRED), Term.slot(2), 10D, profile));
+		var row = physicalRow();
+		var sibling = physicalRow();
+		try {
+			var selected = AccessAssignment.certifiedSerial(input, row, Set.of());
+			var lowered = lowerAssigned(input, row, selected);
+			var probe = mock(NativeProbe.class);
+			assertThrows(IOException.class,
+					() -> lowered.bindings.preflightAdjacencies(probe, sibling, selected, null));
+			verify(probe, never()).adjacency(PRED, true);
+			var first = mock(NativeAdjacency.class);
+			when(first.supportsKeyEnumeration()).thenReturn(true);
+			var failure = new IOException("second slot failed");
+			when(probe.adjacency(PRED, true)).thenReturn(first).thenThrow(failure);
+			assertSame(failure, assertThrows(IOException.class,
+					() -> lowered.bindings.preflightAdjacencies(probe, row, selected, null)));
+			verify(first).close();
+		} finally {
+			sibling.memoryScope.close();
+			row.memoryScope.close();
+		}
+	}
+
+	private static LmdbNativeKernelLowering.Lowered lowerAssigned(SlotPlan input, RowState row,
+			AccessAssignment assignment) {
+		var lowered = LmdbNativeKernelLowering.lowerRows(input, row, null, false, null, false, false,
+				LmdbNativeHashJoin.KernelSchedule.SERIAL, assignment);
+		assertNotNull(lowered);
+		assertTrue(lowered.bindings.canPreflight(assignment), lowered.kernel.shapeKey());
+		return lowered;
+	}
+
+	private static RowState physicalRow() {
+		var source = spy(new StubSource());
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			private final SnapshotScope scope = new SnapshotScope();
+
+			@Override
+			public SnapshotScope scope() {
+				return scope;
+			}
+
+			@Override
+			public AccessCapabilities capabilities(StorageRequest request) {
+				return new AccessCapabilities(true, true, true, true, false, false,
+						AdjacencyRepresentation.PACKED_OR_DECODED, new IndexDescriptor("posc", 2, null, false));
+			}
+		});
+		return freshRow(source);
 	}
 
 	/**

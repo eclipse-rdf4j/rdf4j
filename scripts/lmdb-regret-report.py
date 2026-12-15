@@ -12,29 +12,28 @@ import math
 import sys
 from collections import defaultdict
 
+try:
+    from lmdb_regret import read_samples
+except ModuleNotFoundError:  # Tests also load these scripts by path from the repository root.
+    from scripts.lmdb_regret import read_samples
+
 
 def load(path):
     rows = []
-    with open(path, encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            if line.startswith("#"):
-                if "fitEligible=false" in line or "\tcomparable\t" in line:
-                    raise ValueError(f"A control sidecar is not an ordinary regret schema at {path}:{line_number}")
-                continue
-            c = line.split("\t")
-            if len(c) not in (12, 13, 14) or c[5] not in ("chosen", "-"):
-                raise ValueError(f"Expected the ordinary regret schema at {path}:{line_number}")
-            rows.append({
-                "query": c[0], "indexes": c[1], "adjacency": c[2], "point": c[3], "strategy": c[4],
-                "chosen": c[5] == "chosen",
-                "median": None if c[6] == "NaN" else float(c[6]),
-                "rows": int(c[8]),
-                "expected": None if c[9] == "NaN" else float(c[9]),
-                "note": c[12] if len(c) > 12 else "",
-            })
+    _, samples = read_samples(path)
+    for sample, exclusion in samples:
+        c = sample.cells
+        note = c[12] if len(c) > 12 else ""
+        rows.append({
+            "query": c[0], "indexes": c[1], "adjacency": c[2], "point": c[3],
+            "strategy": c[16] if sample.scope == "inner" else c[4],
+            "chosen": c[5] == "chosen", "scope": sample.scope, "parent": sample.decision[-1],
+            "context": sample.context,
+            "median": None if exclusion or not c[6] else float(c[6]),
+            "rows": int(c[8]) if c[8] else -1,
+            "expected": None if not c[9] or c[9] == "NaN" else float(c[9]),
+            "note": " ".join(filter(None, (note, exclusion))),
+        })
     return rows
 
 
@@ -42,9 +41,21 @@ def main(argv):
     path = argv[0]
     threshold = float(argv[argv.index("--threshold") + 1]) if "--threshold" in argv else 1.5
     rows = load(path)
+    for scope in ("outer", "inner"):
+        selected = [row for row in rows if row["scope"] == scope]
+        if selected:
+            print("=== outer strategy regret ===" if scope == "outer" else "=== inner access regret ===")
+            summarize(selected, threshold)
+    return 0
+
+
+def summarize(rows, threshold):
     decisions = defaultdict(list)
     for row in rows:
-        decisions[(row["query"], row["indexes"], row["adjacency"], row["point"])].append(row)
+        point = row["point"]
+        if row["parent"]:
+            point += f" [strategy={row['parent']}]"
+        decisions[(row["query"], row["indexes"], row["adjacency"], point, row["context"] or ())].append(row)
     fastest_count = defaultdict(int)
     chosen_count = defaultdict(int)
     ratios = defaultdict(list)
@@ -58,7 +69,8 @@ def main(argv):
         chosen = next((e for e in entries if e["chosen"]), None)
         if fastest is not None:
             fastest_count[fastest["strategy"]] += 1
-        print(f"\n{key[0]} [{key[1]} {key[2]}] {key[3]}")
+        context = f" demand={key[4][0]} state={key[4][1]} result={key[4][2]}" if key[4] else ""
+        print(f"\n{key[0]} [{key[1]} {key[2]}] {key[3]}{context}")
         for e in sorted(measured, key=lambda e: e["median"]):
             flag = "<= chosen" if e["chosen"] else ""
             exp = "" if e["expected"] is None else f"quoted {e['expected'] / 1e6:9.3f} ms"
@@ -87,6 +99,8 @@ def main(argv):
         chosen_count[chosen["strategy"]] += 1
         if not completed(chosen):
             chosen_failed += 1
+            if chosen["context"] is not None:
+                continue  # Failed receipts cannot establish a comparable result.
             regret = math.inf
         elif fastest["median"] == 0:
             regret = 1.0 if chosen["median"] == 0 else math.inf
@@ -106,13 +120,12 @@ def main(argv):
     for regret, key, chosen, fastest in sorted(bad, reverse=True):
         print(f"  {regret:6.2f}x  {key[0]} [{key[1]} {key[2]}] {key[3]}: chose {chosen}, fastest {fastest}")
     ratio_table(ratios)
-    return 0
 
 
 
 def completed(entry):
     """Only finite timings are completed measurements; failures retain their original note."""
-    return entry["median"] is not None and math.isfinite(entry["median"])
+    return entry["median"] is not None and math.isfinite(entry["median"]) and entry["median"] >= 0
 
 
 def ratio_table(entries_by_strategy):

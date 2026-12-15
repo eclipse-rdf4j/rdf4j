@@ -583,7 +583,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		StringBuilder telemetry = new StringBuilder("[");
 		NativeAggregateCostQuotes quotes = new NativeAggregateCostQuotes(iteration, row, telemetry);
 		LmdbNativeOffers<NativeResultCursor> offers = new LmdbNativeOffers<NativeResultCursor>(
-				LmdbNativeDecisionPoint.GROUP_PHYSICAL).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
+				LmdbNativeDecisionPoint.GROUP_PHYSICAL)
 						.inputSpread(LmdbNativeCostVectors.rowSpread(iteration.arg, row, row.boundMask()));
 		// A streaming producer must never be drained merely to choose its representation.
 		GroupingPlan table = tablePlan(iteration);
@@ -614,6 +614,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		LmdbNativeDispatchLoop<Void, NativeResultCursor> loop = new LmdbNativeDispatchLoop<>(
 				LmdbNativeDecisionPoint.GROUP_PHYSICAL, offers.strategies(), iteration.explainTarget)
 						.label(iteration.decisionPoint())
+						.trace(iteration.arg, row)
 						.demand(demand, false)
 						.sharedRow(retryGroupMemory ? fullAttempt.row : null)
 						.parallelGroupMemoryRefusals(retryGroupMemory)
@@ -1294,6 +1295,13 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				LmdbNativeCandidateOffers<List<BindingSet>> offer(
 						LmdbNativeCandidateOffers.Proposer<List<BindingSet>> proposer) throws IOException {
 					arbiter.offer(() -> map(proposer.propose(), quotes, trial));
+					return this;
+				}
+
+				@Override
+				LmdbNativeCandidateOffers<List<BindingSet>> offerScoped(String id,
+						LmdbNativeCandidateOffers.ScopedProposer<List<BindingSet>> proposer) {
+					arbiter.offerScoped(id, exclusions -> map(proposer.propose(exclusions), quotes, trial));
 					return this;
 				}
 

@@ -309,6 +309,10 @@ class TripleStore implements Closeable {
 		return previous != null && txn.nativeTransactionId() < indexCutoverTransactionId ? previous : current;
 	}
 
+	boolean sharesIndexGeneration(Txn first, Txn second) {
+		return generation(first) == generation(second);
+	}
+
 	@FunctionalInterface
 	private interface IndexRead<T> {
 		T run(IndexGeneration generation) throws IOException;
@@ -3735,6 +3739,30 @@ class TripleStore implements Closeable {
 		return selectGeneration(txn, generation -> orderedIndexName(generation, order, subj, pred, obj, context));
 	}
 
+	NativeLmdbQuerySource.IndexDescriptor statementIndexDescriptor(Txn txn,
+			NativeLmdbQuerySource.StorageRequest request, boolean applyRange) {
+		return selectGeneration(txn, generation -> {
+			long subject = request.subject();
+			long predicate = request.predicate();
+			long object = request.object();
+			long context = request.context();
+			StatementOrder order = request.order();
+			int mask = boundMask(subject, predicate, object, context);
+			TripleIndex index;
+			if (applyRange) {
+				index = indexNamed(generation, request.range().indexFieldSeq());
+			} else if (order == null) {
+				index = generation.best[mask];
+			} else {
+				index = TripleIndex.getBestCompatibleOrderedIndex(generation.indexes, order, subject, predicate,
+						object, context);
+			}
+			return index == null ? null
+					: new NativeLmdbQuerySource.IndexDescriptor(index.toString(), index.boundPrefixMask(mask),
+							order, applyRange);
+		});
+	}
+
 	/**
 	 * Price a pinned reader's scan from immutable Java metadata only. No native handle is accessed here. The physical
 	 * open still validates the transaction under its normal locks. A negative result means that no physical index
@@ -4779,13 +4807,7 @@ class TripleStore implements Closeable {
 	RecordIterator getTriplesRangeUsingIndex(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
 			LmdbKeyRange range, CursorCancellation cancellation) throws IOException {
 		return withGeneration(txn, selectedGeneration -> {
-			TripleIndex selected = null;
-			for (TripleIndex index : selectedGeneration.indexes) {
-				if (index.toString().equals(range.indexFieldSeq())) {
-					selected = index;
-					break;
-				}
-			}
+			TripleIndex selected = indexNamed(selectedGeneration, range.indexFieldSeq());
 			if (selected == null) {
 				throw new IllegalStateException("Key range names an unconfigured index: " + range.indexFieldSeq());
 			}
@@ -4794,6 +4816,15 @@ class TripleStore implements Closeable {
 					txn.recordCursors, false, range, null, cancellation);
 
 		});
+	}
+
+	private static TripleIndex indexNamed(IndexGeneration generation, String name) {
+		for (TripleIndex index : generation.indexes) {
+			if (index.toString().equals(name)) {
+				return index;
+			}
+		}
+		return null;
 	}
 
 	/**

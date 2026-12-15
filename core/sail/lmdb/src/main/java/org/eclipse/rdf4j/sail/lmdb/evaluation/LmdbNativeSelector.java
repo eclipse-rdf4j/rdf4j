@@ -79,18 +79,25 @@ final class LmdbNativeSelector {
 
 	static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, int parallelWorkers, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
-		return rank(candidates, prior, sliceRows, parallelWorkers, distinctConsumer, advice, false);
+		return rank(candidates, prior, sliceRows, parallelWorkers, distinctConsumer, advice, false, true);
 	}
 
 	static <T> Ranking rankPhysicalGroup(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
 		return rank(candidates, prior, sliceRows, Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers()),
-				distinctConsumer, advice, true);
+				distinctConsumer, advice, true, false);
+	}
+
+	/** An eager GROUP compares producers of the same finalized answer, each with its own explicit output work. */
+	static <T> Ranking rankEagerGroup(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+			double sliceRows, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
+		return rank(candidates, prior, sliceRows, Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers()),
+				distinctConsumer, advice, false, false);
 	}
 
 	private static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, int parallelWorkers, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice,
-			boolean physicalGroup) {
+			boolean physicalGroup, boolean inferMaterialization) {
 		int n = candidates.size();
 		LmdbNativeWork[] nanos = new LmdbNativeWork[n];
 		double[] expected = new double[n];
@@ -103,11 +110,12 @@ final class LmdbNativeSelector {
 					"No strategy was admitted at this decision point", estimated);
 		}
 		boolean[] hasPrice = new boolean[n];
+		boolean[] hasBounds = new boolean[n];
 		boolean ordinary = false;
 		LmdbNativeCandidate.PhysicalEvidence bestEvidence = LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
 		for (int i = 0; i < n; i++) {
 			LmdbNativeCandidate<T> candidate = candidates.get(i);
-			LmdbNativeCostVector vector = candidate.consumed(sliceRows, distinctConsumer);
+			LmdbNativeCostVector vector = candidate.consumed(sliceRows, distinctConsumer, inferMaterialization);
 			double quotedWorkers = candidate.quote().startup().expected(LmdbNativeCostVector.Feature.WORKER_START);
 			candidateWorkers[i] = quotedWorkers > 0D ? Math.max(1, (int) Math.ceil(quotedWorkers))
 					: LmdbNativeCandidate.isParallel(candidate.id()) ? parallelWorkers : 0;
@@ -121,11 +129,12 @@ final class LmdbNativeSelector {
 			nanos[i] = LmdbNativeWork.between(priced.low() + fixed, priced.high() + fixed);
 			expected[i] = prior.expected(vector) + fixed;
 			quotedExpected[i] = expected[i];
-			// Unknown output cardinality must not erase a known execution-work quote. Materialization still
-			// keeps the total ceiling unbounded, so that quote cannot establish interval dominance.
-			// Otherwise an expectation above the floor is an estimate; a floor alone is not a price.
-			hasPrice[i] = executionBounded(vector) || nanos[i].known() || expected[i] > nanos[i].low();
-			if (advice != null) {
+			// A group-physical comparison consumes operator work. It charges the output work its recipe
+			// owns, without inferring a separate materialization count from the logical result size.
+			hasBounds[i] = priced.low() > 0D || priced.known();
+			hasPrice[i] = Double.isFinite(expected[i])
+					&& (executionBounded(vector) || nanos[i].known() || expected[i] > nanos[i].low());
+			if (advice != null && hasPrice[i]) {
 				LmdbNativeAdvisoryLearner.Narrowed narrowed = advice.narrow(candidate.id(), candidate.quote(), nanos[i],
 						expected[i]);
 				nanos[i] = narrowed.nanos();
@@ -139,7 +148,7 @@ final class LmdbNativeSelector {
 				bestEvidence = candidate.physical();
 			}
 		}
-		boolean anyPriced = false;
+		boolean pricedStreamingAlternative = false;
 		for (int i = 0; i < n; i++) {
 			LmdbNativeCandidate<T> candidate = candidates.get(i);
 			if (ordinary && candidate.lastResort()) {
@@ -149,14 +158,12 @@ final class LmdbNativeSelector {
 						? "A complete physical work quote is available"
 						: "A bounded reduction is available without a complete physical work quote";
 			} else {
-				anyPriced |= !candidate.lastResort() && hasPrice[i];
+				pricedStreamingAlternative |= !candidate.lastResort() && hasPrice[i] && reversible(candidate);
 			}
 		}
 		for (int i = 0; i < n; i++) {
-			if (eliminatedBy[i] == null && anyPriced && !hasPrice[i]) {
-				// A quote with neither a ceiling nor an estimate has only its floor, and a floor is not a price. It
-				// competes only when no candidate could price itself at all.
-				eliminatedBy[i] = "Unpriced: quotes neither a ceiling nor an estimate while priced candidates exist";
+			if (eliminatedBy[i] == null && pricedStreamingAlternative && !hasPrice[i] && !hasBounds[i]) {
+				eliminatedBy[i] = "Unpriced: no demonstrated work while a priced streaming candidate exists";
 			}
 		}
 		// Structural edges are evaluated simultaneously. A dominated admitted strategy still establishes its own
@@ -221,15 +228,41 @@ final class LmdbNativeSelector {
 				}
 			}
 		}
+		if (!inferMaterialization && sliceRows < 0D) {
+			boolean pricedGroup = false;
+			for (int i = 0; i < n; i++) {
+				pricedGroup |= eliminatedBy[i] == null && hasPrice[i];
+			}
+			if (pricedGroup) {
+				for (int i = 0; i < n; i++) {
+					if (eliminatedBy[i] == null && !hasPrice[i]) {
+						eliminatedBy[i] = "Unpriced: an admitted route can quote the complete grouped workload";
+					}
+				}
+			}
+		}
+		boolean comparedIncompletePrices = false;
+		for (int i = 0; i < n; i++) {
+			comparedIncompletePrices |= eliminatedBy[i] == null && !hasPrice[i];
+		}
+		if (comparedIncompletePrices) {
+			pruneForIncompletePrices(candidates, prior, eliminatedBy);
+		}
+		boolean allPriced = true;
+		for (int i = 0; i < n; i++) {
+			if (eliminatedBy[i] == null && !hasPrice[i]) {
+				allPriced = false;
+				break;
+			}
+		}
 		int winner = -1;
 		int eligible = 0;
 		for (int i = 0; i < n; i++) {
-			if (eliminatedBy[i] != null) {
-				continue;
-			}
-			eligible++;
-			if (winner < 0 || expected[i] < expected[winner]) {
-				winner = i;
+			if (eliminatedBy[i] == null) {
+				eligible++;
+				if (winner < 0 || allPriced && expected[i] < expected[winner]) {
+					winner = i;
+				}
 			}
 		}
 		String reason;
@@ -239,6 +272,8 @@ final class LmdbNativeSelector {
 			reason = "A bounded reduction is available without a complete physical work quote";
 		} else if (eligible == 1 && n == 1) {
 			reason = "Only admitted candidate";
+		} else if (comparedIncompletePrices) {
+			reason = "Incomplete expected prices; compared startup and execution requirements";
 		} else if (eligible == 1) {
 			reason = "Only candidate left after elimination";
 		} else {
@@ -246,6 +281,43 @@ final class LmdbNativeSelector {
 					expected[winner], eligible);
 		}
 		return new Ranking(winner, nanos, expected, quotedExpected, eliminatedBy, reason, estimated);
+	}
+
+	private static boolean reversible(LmdbNativeCandidate<?> candidate) {
+		LmdbNativeCostVector startup = candidate.quote().startup();
+		return candidate.completion().boundary() == LmdbNativeCandidate.Boundary.ROW
+				&& !LmdbNativeCandidate.isParallel(candidate.id())
+				&& startup.high(LmdbNativeCostVector.Feature.HASH_BUILD_ROW) == 0D
+				&& startup.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N) == 0D;
+	}
+
+	private static void pruneForIncompletePrices(List<? extends LmdbNativeCandidate<?>> candidates,
+			LmdbNativeStaticPrior prior, String[] eliminatedBy) {
+		var startup = new LmdbNativeWork[candidates.size()];
+		double minimumCeiling = Double.POSITIVE_INFINITY;
+		for (int i = 0; i < startup.length; i++) {
+			if (eliminatedBy[i] == null) {
+				startup[i] = prior.price(candidates.get(i).quote().startup());
+				minimumCeiling = Math.min(minimumCeiling, startup[i].high());
+			}
+		}
+		boolean reversibleAlternative = false;
+		for (int i = 0; i < startup.length; i++) {
+			if (startup[i] != null) {
+				if (minimumCeiling < startup[i].low()) {
+					eliminatedBy[i] = "Incomplete prices: another candidate can start with less work";
+				} else {
+					reversibleAlternative |= reversible(candidates.get(i));
+				}
+			}
+		}
+		if (reversibleAlternative) {
+			for (int i = 0; i < startup.length; i++) {
+				if (eliminatedBy[i] == null && !reversible(candidates.get(i))) {
+					eliminatedBy[i] = "Incomplete prices: a reversible candidate can serve this demand";
+				}
+			}
+		}
 	}
 
 	/** Output uncertainty does not remove the price supplied by bounded producer work. */
@@ -267,7 +339,7 @@ final class LmdbNativeSelector {
 	 */
 	private static LmdbNativeWork estimatedInterval(double expected, LmdbNativeWork proven,
 			LmdbNativeRowSpread spread) {
-		if (!spread.known()) {
+		if (!Double.isFinite(expected) || !spread.known()) {
 			return proven;
 		}
 		double high = expected * spread.up() * LmdbNativeStaticPrior.MODEL_SPREAD_UP;

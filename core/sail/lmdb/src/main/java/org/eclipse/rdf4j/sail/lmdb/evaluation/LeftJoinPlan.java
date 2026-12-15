@@ -124,6 +124,12 @@ final class LeftJoinPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
+		if (lexicalSharedSlots == null && lexicalProblemSlots == null) {
+			var exact = LmdbNativeKeyedSelectivity.estimate(left, right, row, boundMask);
+			if (exact != null) {
+				return exact.leftRows();
+			}
+		}
 		double leftRows = LmdbNativeWork.rowsOut(left, row, leftBoundMask(row, boundMask));
 		if (Double.isNaN(leftRows)) {
 			return Double.NaN;

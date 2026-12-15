@@ -2769,7 +2769,7 @@ public interface NativeLmdbQuerySource {
 		return OptionalDouble.empty();
 	}
 
-	/** Sampled distinct probe-key estimate for a predicate side — the cardinality behind {@link #meanFanOut}. */
+	/** Distinct probe-key evidence for a predicate side, from exact metadata or samples. */
 	default OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 		return OptionalDouble.empty();
 	}
@@ -2855,6 +2855,98 @@ public interface NativeLmdbQuerySource {
 	/** Exact statement count across all contexts, available only from bounded, snapshot-valid predicate metadata. */
 	default OptionalLong exactPredicateCount(long predicate) {
 		return OptionalLong.empty();
+	}
+
+	/** Planning evidence from the same read state that will serve the access. */
+	@InternalUseOnly
+	default AccessMetadata accessMetadata() {
+		return AccessMetadata.UNAVAILABLE;
+	}
+
+	@InternalUseOnly
+	interface AccessMetadata {
+		AccessMetadata UNAVAILABLE = new AccessMetadata() {
+		};
+
+		/** Shared by verified reader forks. Null means the reader cannot certify reuse. */
+		default SnapshotScope scope() {
+			return null;
+		}
+
+		default AccessStatistics statistics(StorageRequest request) {
+			return AccessStatistics.UNKNOWN;
+		}
+
+		default AccessCapabilities capabilities(StorageRequest request) {
+			return AccessCapabilities.UNKNOWN;
+		}
+
+		default DegreeFact degree(StorageRequest request, long key) {
+			return DegreeFact.UNKNOWN;
+		}
+	}
+
+	/** Identity of a pinned read state, with no reference to its resources. */
+	@InternalUseOnly
+	final class SnapshotScope {
+	}
+
+	/** Quad requests preserve graph multiplicity. Dataset requests may restrict or merge the graphs. */
+	@InternalUseOnly
+	enum GraphScope {
+		QUADS,
+		NAMED,
+		DATASET
+	}
+
+	/** Storage constraints shared by quote and bind. An unbound field uses {@link #UNKNOWN_ID}. */
+	@InternalUseOnly
+	record StorageRequest(long subject, long predicate, long object, long context, boolean bySubject,
+			GraphScope graphScope, StatementOrder order, LmdbKeyRange range) {
+		public StorageRequest {
+			Objects.requireNonNull(graphScope, "graph scope");
+		}
+	}
+
+	@InternalUseOnly
+	enum AccessEvidence {
+		SNAPSHOT_EXACT,
+		SAMPLED,
+		UNKNOWN
+	}
+
+	/** Row and distinct counts are exact when present. Sampled quantities retain their own provenance. */
+	@InternalUseOnly
+	record AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
+			OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
+		static final AccessStatistics UNKNOWN = new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(),
+				OptionalDouble.empty(), OptionalDouble.empty(), AccessEvidence.UNKNOWN);
+	}
+
+	/** Absence of a degree differs from an exact, covered miss with degree zero. */
+	@InternalUseOnly
+	record DegreeFact(OptionalLong exact, OptionalDouble estimated, AccessEvidence evidence) {
+		static final DegreeFact UNKNOWN = new DegreeFact(OptionalLong.empty(), OptionalDouble.empty(),
+				AccessEvidence.UNKNOWN);
+	}
+
+	@InternalUseOnly
+	enum AdjacencyRepresentation {
+		NONE,
+		PACKED_OR_DECODED
+	}
+
+	/** The pinned index chooser supplies one scan descriptor for this request. */
+	@InternalUseOnly
+	record IndexDescriptor(String name, int prefixMask, StatementOrder order, boolean appliesRange) {
+	}
+
+	/** Each capability is independent of the availability of population evidence. */
+	@InternalUseOnly
+	record AccessCapabilities(boolean knownKey, boolean allKeys, boolean enumerateKeys, boolean nonemptyKeys,
+			boolean windows, boolean aggregateCount, AdjacencyRepresentation representation, IndexDescriptor index) {
+		static final AccessCapabilities UNKNOWN = new AccessCapabilities(false, false, false, false, false, false,
+				AdjacencyRepresentation.NONE, null);
 	}
 
 	/**

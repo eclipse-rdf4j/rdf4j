@@ -1254,11 +1254,23 @@ public final class KernelRuntime {
 			next = newNext;
 		}
 
+		int observedRows() {
+			return payloadCount;
+		}
+
+		long observedBytes() {
+			return bytes(entries.length, next.length);
+		}
+
+		private long bytes(int buckets, int payloadRows) {
+			long bucketBytes = Math.multiplyExact((long) buckets, 8L * keyWidth + 8L + 1L + 4L);
+			long payloadBytes = Math.multiplyExact((long) payloadRows, 8L * payloadWidth + 4L);
+			return Math.addExact(bucketBytes, payloadBytes);
+		}
+
 		private void cover(int buckets, int payloadRows) {
 			if (memory != null) {
-				long bucketBytes = Math.multiplyExact((long) buckets, 8L * keyWidth + 8L + 1L + 4L);
-				long payloadBytes = Math.multiplyExact((long) payloadRows, 8L * payloadWidth + 4L);
-				memory.cover(Math.addExact(bucketBytes, payloadBytes));
+				memory.cover(bytes(buckets, payloadRows));
 			}
 		}
 	}

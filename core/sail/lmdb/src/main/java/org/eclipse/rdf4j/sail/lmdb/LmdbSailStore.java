@@ -154,9 +154,19 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostModelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeIdDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessCapabilities;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessStatistics;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyRepresentation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeFact;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescriptor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.slf4j.Logger;
@@ -13936,6 +13946,91 @@ class LmdbSailStore implements SailStore {
 		return tripleStore.meanFanOut(predicate, bySubject, explicit);
 	}
 
+	private OptionalDouble fanOutDistinct(long predicate, boolean bySubject, boolean explicit,
+			LmdbAdjacencyReadView adjacencyView) {
+		if (adjacencyView != null && LmdbDirectAdjacencyStore.plannerStatsEnabled()) {
+			OptionalLong exact = directAdjacency.keyDomainCardinality(adjacencyView, predicate, bySubject, explicit);
+			if (exact.isPresent()) {
+				return OptionalDouble.of(exact.getAsLong());
+			}
+		}
+		return tripleStore.distinctFanOutKeys(predicate, bySubject, explicit);
+	}
+
+	private static boolean unrestrictedQuads(StorageRequest request) {
+		return request.graphScope() == GraphScope.QUADS && request.context() < 0 && request.range() == null;
+	}
+
+	private AccessStatistics accessStatistics(ReadView readView, LmdbAdjacencyReadView adjacencyView,
+			boolean explicit, boolean hasStatements, StorageRequest request) {
+		NativeLmdbQuerySource.checkpointCancellation();
+		if (!hasStatements) {
+			return new AccessStatistics(OptionalLong.of(0L), OptionalLong.of(0L), OptionalDouble.empty(),
+					OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
+		}
+		long predicate = request.predicate();
+		if (!unrestrictedQuads(request) || predicate <= 0 || request.subject() >= 0 || request.object() >= 0) {
+			return AccessMetadata.UNAVAILABLE.statistics(request);
+		}
+		boolean bySubject = request.bySubject();
+		if (adjacencyView != null) {
+			AccessStatistics exact = directAdjacency.planningStatistics(adjacencyView, predicate, bySubject, explicit);
+			if (exact != null) {
+				return exact;
+			}
+		}
+		if (!readView.isCurrentForStatistics()) {
+			return AccessMetadata.UNAVAILABLE.statistics(request);
+		}
+		OptionalDouble mean = tripleStore.meanFanOut(predicate, bySubject, explicit);
+		OptionalDouble distinct = tripleStore.distinctFanOutKeys(predicate, bySubject, explicit);
+		if (!readView.isCurrentForStatistics()) {
+			return AccessMetadata.UNAVAILABLE.statistics(request);
+		}
+		if (distinct.isPresent() && distinct.getAsDouble() == 0D) {
+			mean = OptionalDouble.empty();
+		}
+		return mean.isEmpty() && distinct.isEmpty() ? AccessMetadata.UNAVAILABLE.statistics(request)
+				: new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(), mean, distinct,
+						AccessEvidence.SAMPLED);
+	}
+
+	private AccessCapabilities accessCapabilities(Txn txn, LmdbAdjacencyReadView view, boolean explicit,
+			boolean pinnedWorker, boolean allowRowPath, StorageRequest request) {
+		NativeLmdbQuerySource.checkpointCancellation();
+		boolean wholePlane = unrestrictedQuads(request) && request.order() == null;
+		boolean complete = wholePlane && view != null
+				&& directAdjacency.offersCompleteProbe(view, request.predicate(), pinnedWorker);
+		long key = request.bySubject() ? request.subject() : request.object();
+		long neighbor = request.bySubject() ? request.object() : request.subject();
+		boolean knownKey = complete || allowRowPath && view != null && unrestrictedQuads(request)
+				&& request.predicate() > 0 && key > 0 && neighbor < 0
+				&& directAdjacency.definiteDirectIndexName(view, request.order(), request.subject(),
+						request.predicate(), request.object(), request.context(), explicit) != null;
+		boolean aggregate = allowRowPath && wholePlane && view != null && request.subject() < 0
+				&& request.object() < 0 && directAdjacency.canExactPredicateCount(view, request.predicate());
+		boolean applyRange = request.order() == null && request.range() != null
+				&& rangeApplies(request.range(), request.subject(), request.predicate(), request.object(),
+						request.context());
+		IndexDescriptor descriptor = tripleStore.statementIndexDescriptor(txn, request, applyRange);
+		return new AccessCapabilities(knownKey, complete, complete, complete, complete, aggregate,
+				knownKey ? AdjacencyRepresentation.PACKED_OR_DECODED : AdjacencyRepresentation.NONE, descriptor);
+	}
+
+	private DegreeFact accessDegree(LmdbAdjacencyReadView view, boolean explicit, StorageRequest request, long key) {
+		NativeLmdbQuerySource.checkpointCancellation();
+		long requestedKey = request.bySubject() ? request.subject() : request.object();
+		long neighbor = request.bySubject() ? request.object() : request.subject();
+		if (view == null || key <= 0 || request.predicate() <= 0 || !unrestrictedQuads(request) || neighbor >= 0
+				|| requestedKey >= 0 && requestedKey != key) {
+			return AccessMetadata.UNAVAILABLE.degree(request, key);
+		}
+		OptionalLong degree = directAdjacency.planningDegree(view, request.predicate(), key, request.bySubject(),
+				explicit);
+		return degree.isEmpty() ? AccessMetadata.UNAVAILABLE.degree(request, key)
+				: new DegreeFact(degree, OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
+	}
+
 	private boolean rangeApplies(LmdbKeyRange range, long subj, long pred, long obj, long context) {
 		if (!isPhysicalIndexFieldSequence(range.indexFieldSeq())) {
 			return false;
@@ -14311,22 +14406,25 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	private final class ParallelSnapshotSource implements NativeLmdbQuerySource.ParallelSource {
+	private final class ParallelSnapshotSource implements NativeLmdbQuerySource.ParallelSource, AccessMetadata {
 
 		private final Txn txn;
 		private final boolean explicit;
 		private final long snapshotId;
 		private final ParallelSnapshotLease lease;
 		private final long pinnedTxnVersion;
+		private final SnapshotScope snapshotScope;
 		private final boolean directRowPathEnabled;
 		private final AtomicBoolean closed = new AtomicBoolean();
 
-		ParallelSnapshotSource(Txn txn, boolean explicit, long snapshotId, ParallelSnapshotLease lease) {
+		ParallelSnapshotSource(Txn txn, boolean explicit, long snapshotId, ParallelSnapshotLease lease,
+				SnapshotScope snapshotScope) {
 			this.txn = txn;
 			this.explicit = explicit;
 			this.snapshotId = snapshotId;
 			this.lease = lease;
 			this.pinnedTxnVersion = txn.version();
+			this.snapshotScope = snapshotScope;
 			this.directRowPathEnabled = parallelRowPathEnabled();
 			lease.retain();
 		}
@@ -14397,6 +14495,36 @@ class LmdbSailStore implements SailStore {
 			if (closed.get()) {
 				throw new QueryInterruptedException("Parallel source has been closed");
 			}
+		}
+
+		@Override
+		public AccessMetadata accessMetadata() {
+			return snapshotScope == null ? AccessMetadata.UNAVAILABLE : this;
+		}
+
+		@Override
+		public SnapshotScope scope() {
+			checkOpen();
+			return txn.version() == pinnedTxnVersion ? snapshotScope : null;
+		}
+
+		@Override
+		public AccessStatistics statistics(StorageRequest request) {
+			return scope() == null ? AccessMetadata.UNAVAILABLE.statistics(request)
+					: accessStatistics(lease.readView, exactAdjacencyView(false), explicit, hasStatementsInSource(),
+							request);
+		}
+
+		@Override
+		public AccessCapabilities capabilities(StorageRequest request) {
+			return scope() == null ? AccessMetadata.UNAVAILABLE.capabilities(request)
+					: accessCapabilities(txn, exactAdjacencyView(false), explicit, true, directRowPathEnabled, request);
+		}
+
+		@Override
+		public DegreeFact degree(StorageRequest request, long key) {
+			return scope() == null ? AccessMetadata.UNAVAILABLE.degree(request, key)
+					: accessDegree(exactAdjacencyView(false), explicit, request, key);
 		}
 
 		@Override
@@ -15296,7 +15424,7 @@ class LmdbSailStore implements SailStore {
 		public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
 			checkOpen();
 			return hasStatementsInSource()
-					? fanOutMean(predicate, bySubject, explicit, null)
+					? fanOutMean(predicate, bySubject, explicit, exactAdjacencyView(false))
 					: OptionalDouble.empty();
 		}
 
@@ -15304,7 +15432,7 @@ class LmdbSailStore implements SailStore {
 		public OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 			checkOpen();
 			return hasStatementsInSource()
-					? tripleStore.distinctFanOutKeys(predicate, bySubject, explicit)
+					? fanOutDistinct(predicate, bySubject, explicit, exactAdjacencyView(false))
 					: OptionalDouble.empty();
 		}
 
@@ -15319,7 +15447,7 @@ class LmdbSailStore implements SailStore {
 			if (!hasStatementsInSource()) {
 				return OptionalLong.empty();
 			}
-			LmdbAdjacencyReadView view = exactAdjacencyView(true);
+			LmdbAdjacencyReadView view = exactAdjacencyView(false);
 			return view == null
 					? OptionalLong.empty()
 					: directAdjacency.keyDomainCardinality(view, predicate, bySubject, explicit);
@@ -15463,7 +15591,7 @@ class LmdbSailStore implements SailStore {
 	}
 
 	final class LmdbSailDataset
-			implements SailDataset, NativeLmdbQuerySource, StableStatementSailDataset, BNodeIdResolver {
+			implements SailDataset, NativeLmdbQuerySource, StableStatementSailDataset, BNodeIdResolver, AccessMetadata {
 
 		private static final EmptyIteration<Boolean> NO_STATEMENT_MATCHES = new EmptyIteration<>();
 		private static final ExactStatementMatch DIRECT_STATEMENT_HIT = new ExactStatementMatch("direct", true);
@@ -15491,6 +15619,7 @@ class LmdbSailStore implements SailStore {
 		private final long snapshotRevision;
 		/** The pinned txn's version at creation; a change means a map resize invalidated the snapshot. */
 		private final long pinnedTxnVersion;
+		private final SnapshotScope snapshotScope;
 		/** Direct-adjacency view acquired after the transaction is registered, or {@code null} (plan 27). */
 		private final LmdbAdjacencyReadView adjacencyView;
 		/**
@@ -15533,6 +15662,7 @@ class LmdbSailStore implements SailStore {
 			this.txn = readView.tripleTxn();
 			this.snapshotRevision = txn.snapshotRevision();
 			this.pinnedTxnVersion = txn.version();
+			this.snapshotScope = txn.isReadOnly() && snapshotRevision >= 0L ? new SnapshotScope() : null;
 			this.adjacencyEligible = level == null || !level.isCompatibleWith(IsolationLevels.SERIALIZABLE);
 			LmdbAdjacencyReadView acquiredView = null;
 			try {
@@ -17306,9 +17436,37 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public AccessMetadata accessMetadata() {
+			return snapshotScope == null ? AccessMetadata.UNAVAILABLE : this;
+		}
+
+		@Override
+		public SnapshotScope scope() {
+			return withNativeSourceRead(() -> snapshotScope);
+		}
+
+		@Override
+		public AccessStatistics statistics(StorageRequest request) {
+			return withNativeSourceRead(() -> accessStatistics(readView, directEligible() ? adjacencyView : null,
+					explicit, hasStatementsInSource(), request));
+		}
+
+		@Override
+		public AccessCapabilities capabilities(StorageRequest request) {
+			return withNativeSourceRead(() -> accessCapabilities(txn, directEligible() ? adjacencyView : null,
+					explicit, false, true, request));
+		}
+
+		@Override
+		public DegreeFact degree(StorageRequest request, long key) {
+			return withNativeSourceRead(() -> accessDegree(directEligible() ? adjacencyView : null, explicit, request,
+					key));
+		}
+
+		@Override
 		public OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 			return withNativeSourceRead(() -> hasStatementsInSource()
-					? tripleStore.distinctFanOutKeys(predicate, bySubject, explicit)
+					? fanOutDistinct(predicate, bySubject, explicit, directEligible() ? adjacencyView : null)
 					: OptionalDouble.empty());
 		}
 
@@ -17530,7 +17688,10 @@ class LmdbSailStore implements SailStore {
 								// same LMDB snapshot id as the source ⇒ same data revision: siblings of a pinned
 								// SNAPSHOT dataset inherit its revision for generation-aware CSR lookups
 								siblingTxn.setSnapshotRevision(txn.snapshotRevision());
-								pending[i] = new ParallelSnapshotSource(siblingTxn, explicit, siblingSnapshotId, lease);
+								SnapshotScope siblingScope = snapshotScope != null
+										&& tripleStore.sharesIndexGeneration(txn, siblingTxn) ? snapshotScope : null;
+								pending[i] = new ParallelSnapshotSource(siblingTxn, explicit, siblingSnapshotId,
+										lease, siblingScope);
 								transferred = true;
 								admitted[i] = null;
 							} finally {

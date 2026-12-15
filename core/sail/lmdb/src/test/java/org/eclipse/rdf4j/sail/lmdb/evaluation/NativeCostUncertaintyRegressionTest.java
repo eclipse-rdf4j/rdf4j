@@ -83,30 +83,30 @@ class NativeCostUncertaintyRegressionTest {
 	}
 
 	@Test
-	void anIncompletePlaceholderRetainsUnknownWorkAndFallbackExpectation() {
+	void anIncompletePlaceholderKeepsItsWorkUnknown() {
 		LmdbNativeCostVector zero = LmdbNativeCostVector.zero();
 		LmdbNativeStrategyProposal<String> proposal = new LmdbNativeStrategyProposal<>(() -> "x",
 				LmdbNativeWork.UNKNOWN, "termDomain", () -> {
 				});
 		proposal.withIncompletePhysicalWork(NativePhysicalWorkQuote.of(zero, zero, 0D), "unpriced input");
-		LmdbNativeCostVector quoted = LmdbNativeStrategyProposal.quote(proposal, LmdbNativeWork.between(0D, 2_000D))
-				.forSlice(-1D);
+		LmdbNativeCostVector quoted = LmdbNativeStrategyProposal.quote(proposal).forSlice(-1D);
 		assertThat(quoted.high(Feature.SCANNED_ROW)).isInfinite();
-		assertThat(quoted.expected(Feature.SCANNED_ROW)).isPositive();
+		assertThat(quoted.expected(Feature.SCANNED_ROW)).isNaN();
 	}
 
 	@Test
 	void incompletePartialWorkRetainsItsProvedFloorAndUsefulEstimate() {
 		LmdbNativeCostVector zero = LmdbNativeCostVector.zero();
-		LmdbNativeCostVector partial = LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 5D, 30D, 50D);
+		LmdbNativeCostVector partial = LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 5D, 30D, 50D)
+				.plus(LmdbNativeCostVector.point(Feature.DECODED_ROW, 8D));
 		LmdbNativeStrategyProposal<String> proposal = new LmdbNativeStrategyProposal<>(() -> "x",
 				LmdbNativeWork.UNKNOWN, "partial", () -> {
 				});
 		proposal.withIncompletePhysicalWork(NativePhysicalWorkQuote.of(zero, partial, 0D), "unpriced input");
-		LmdbNativeCostVector quoted = LmdbNativeStrategyProposal.quote(proposal, LmdbNativeWork.between(0D, 2_000D))
-				.forSlice(-1D);
+		LmdbNativeCostVector quoted = LmdbNativeStrategyProposal.quote(proposal).forSlice(-1D);
 		assertThat(quoted.low(Feature.SCANNED_ROW)).isEqualTo(5D);
-		assertThat(quoted.expected(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(30D);
+		assertThat(quoted.expected(Feature.SCANNED_ROW)).isNaN();
+		assertThat(quoted.expected(Feature.DECODED_ROW)).isEqualTo(8D);
 		assertThat(quoted.high(Feature.SCANNED_ROW)).isInfinite();
 	}
 

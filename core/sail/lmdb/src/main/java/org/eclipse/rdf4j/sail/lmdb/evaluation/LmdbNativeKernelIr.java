@@ -2584,6 +2584,11 @@ final class LmdbNativeKernelIr {
 	 * binds leaks into the main loop's column state.
 	 */
 	static final class HashBuild extends Node {
+		enum Side {
+			LEFT,
+			RIGHT
+		}
+
 		final int tableId;
 		final int[] keyCols;
 		final int[] payloadCols;
@@ -2595,6 +2600,8 @@ final class LmdbNativeKernelIr {
 		 * shape key: the generated source never depends on it, so differing estimates share one compiled class.
 		 */
 		final long estimatedRows;
+		final int sourceOrdinal;
+		final Side side;
 
 		HashBuild(int tableId, int[] keyCols, int[] payloadCols, List<Node> pipeline, int maxRows) {
 			this(tableId, keyCols, payloadCols, pipeline, maxRows, 1L);
@@ -2602,6 +2609,11 @@ final class LmdbNativeKernelIr {
 
 		HashBuild(int tableId, int[] keyCols, int[] payloadCols, List<Node> pipeline, int maxRows,
 				long estimatedRows) {
+			this(tableId, keyCols, payloadCols, pipeline, maxRows, estimatedRows, -1, null);
+		}
+
+		HashBuild(int tableId, int[] keyCols, int[] payloadCols, List<Node> pipeline, int maxRows,
+				long estimatedRows, int sourceOrdinal, Side side) {
 			if (pipeline.isEmpty()) {
 				throw new IllegalArgumentException("hash build sub-pipeline must not be empty");
 			}
@@ -2614,6 +2626,12 @@ final class LmdbNativeKernelIr {
 			this.pipeline = List.copyOf(pipeline);
 			this.maxRows = maxRows;
 			this.estimatedRows = estimatedRows;
+			this.sourceOrdinal = sourceOrdinal;
+			this.side = side;
+		}
+
+		HashBuild withPipeline(List<Node> revised) {
+			return new HashBuild(tableId, keyCols, payloadCols, revised, maxRows, estimatedRows, sourceOrdinal, side);
 		}
 
 		@Override
@@ -2781,6 +2799,8 @@ final class LmdbNativeKernelIr {
 	 */
 	static final class LeftGroup extends Node {
 		final List<Node> arm;
+		/** Query-local structural occurrence, independent of the generated control flow. */
+		final int sourceOrdinal;
 		private final int[] resetColumns;
 		private final int[] restoreColumns;
 
@@ -2789,6 +2809,11 @@ final class LmdbNativeKernelIr {
 		}
 
 		LeftGroup(List<Node> arm, int[] resetColumns, int[] restoreColumns) {
+			this(arm, resetColumns, restoreColumns, -1);
+		}
+
+		private LeftGroup(List<Node> arm, int[] resetColumns, int[] restoreColumns, int sourceOrdinal) {
+			this.sourceOrdinal = sourceOrdinal;
 			if (arm.isEmpty()) {
 				throw new IllegalArgumentException("left group arm must not be empty");
 			}
@@ -2821,8 +2846,11 @@ final class LmdbNativeKernelIr {
 		}
 
 		LeftGroup withArm(List<Node> replacement) {
-			return resetColumns == null ? new LeftGroup(replacement)
-					: new LeftGroup(replacement, resetColumns, restoreColumns);
+			return new LeftGroup(replacement, resetColumns, restoreColumns, sourceOrdinal);
+		}
+
+		LeftGroup withSourceOrdinal(int ordinal) {
+			return new LeftGroup(arm, resetColumns, restoreColumns, ordinal);
 		}
 
 		@Override
@@ -4122,6 +4150,20 @@ final class LmdbNativeKernelIr {
 			}
 			this.terminal.key(key);
 			this.shapeKey = key.toString();
+		}
+
+		/** Number like instructions across nested regions, including sibling builds reusing one table slot. */
+		int operatorOrdinal(Node wanted) {
+			int[] state = { 0, -1 };
+			visitNodes(pipeline, node -> {
+				if (node.getClass() == wanted.getClass()) {
+					if (node == wanted) {
+						state[1] = state[0];
+					}
+					state[0]++;
+				}
+			});
+			return state[1];
 		}
 
 		Kernel withTelemetry(TelemetryMode mode) {

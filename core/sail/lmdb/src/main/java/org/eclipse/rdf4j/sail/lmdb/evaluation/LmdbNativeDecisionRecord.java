@@ -31,6 +31,11 @@ import org.eclipse.rdf4j.query.explanation.StrategyDecision;
 record LmdbNativeDecisionRecord(LmdbNativeDecisionPoint point, String mode, List<Entry> entries, int winner,
 		String reason) {
 
+	/** The source tree and price snapshot contain no values, cursors, owner objects or deferred suppliers. */
+	record Proposal(LmdbNativeAttemptMetrics.Prediction prediction,
+			List<LmdbNativePhysicalAccessTrace.Operator> operators, boolean truncated) {
+	}
+
 	/**
 	 * One strategy or candidate in the decision.
 	 *
@@ -45,15 +50,22 @@ record LmdbNativeDecisionRecord(LmdbNativeDecisionPoint point, String mode, List
 	 * @param estimated           the interval a run is estimated to land in, or null when declined
 	 */
 	record Entry(String id, boolean admitted, String declineReason, LmdbNativeWork nanos, double expectedNanos,
-			String eliminatedBy, LmdbNativeCostVector features, double quotedExpectedNanos, LmdbNativeWork estimated) {
+			String eliminatedBy, LmdbNativeCostVector features, double quotedExpectedNanos, LmdbNativeWork estimated,
+			Proposal proposal) {
 
 		static Entry declined(String id, String reason) {
-			return new Entry(id, false, reason, null, Double.NaN, null, null, Double.NaN, null);
+			return new Entry(id, false, reason, null, Double.NaN, null, null, Double.NaN, null, null);
 		}
 
-		/** Where the price came from: the quote alone, or the quote narrowed by learned advice; null when declined. */
+		/** Where the point came from, or whether the available price consists only of bounds. */
 		String provenance() {
-			return !admitted ? null : expectedNanos == quotedExpectedNanos ? "quoted" : "advised";
+			if (!admitted) {
+				return null;
+			}
+			return !Double.isFinite(expectedNanos) ? "partial"
+					: expectedNanos == quotedExpectedNanos
+							? "quoted"
+							: "advised";
 		}
 	}
 
@@ -146,9 +158,20 @@ record LmdbNativeDecisionRecord(LmdbNativeDecisionPoint point, String mode, List
 			return "unpriced";
 		}
 		LmdbNativeWork interval = entry.estimated() == null ? entry.nanos() : entry.estimated();
-		String rendered = String.format("%.0f..%s ns (expected %.0f)", interval.low(),
+		String rendered = String.format("%.0f..%s ns (expected %s)", interval.low(),
 				interval.known() ? String.format("%.0f", interval.high()) : "unbounded",
-				entry.expectedNanos());
+				Double.isFinite(entry.expectedNanos()) ? String.format("%.0f", entry.expectedNanos()) : "unknown");
+		if (!Double.isFinite(entry.expectedNanos()) && entry.features() != null) {
+			StringBuilder missing = new StringBuilder();
+			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+				if (Double.isNaN(entry.features().expected(feature))) {
+					missing.append(missing.isEmpty() ? " [no estimate for " : ", ").append(feature);
+				}
+			}
+			if (!missing.isEmpty()) {
+				rendered += missing.append(']');
+			}
+		}
 		if (!interval.known() && entry.features() != null) {
 			// name the feature counts that have no ceiling, so an unbounded quote can be traced to its source
 			StringBuilder unbounded = new StringBuilder();

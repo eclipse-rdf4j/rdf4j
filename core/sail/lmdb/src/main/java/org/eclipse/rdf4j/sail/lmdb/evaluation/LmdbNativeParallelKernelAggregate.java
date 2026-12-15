@@ -1054,6 +1054,7 @@ final class LmdbNativeParallelKernelAggregate {
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
 			AtomicBoolean peerStop, ParallelTelemetry telemetry, LmdbNativeQueryMemoryScope memoryScope,
 			PartialMemory memory, PartialExchange exchange) throws IOException, InterruptedException {
+		var physical = lowered.trace == null ? null : lowered.trace.worker(worker);
 		RowState workerRow = new RowState(source, emitter.layout, emitter.base, emitter.explainTarget,
 				emitter.cancellation);
 		workerRow.memoryScope = memoryScope;
@@ -1110,6 +1111,9 @@ final class LmdbNativeParallelKernelAggregate {
 					telemetry.morsel(worker, task.to - task.from, stolen);
 					TypeMatrixContext matrix = new TypeMatrixContext(sourceTypes, targetTypes, targetTypeLabels, edges,
 							predicateIds, task.from, task.to);
+					if (physical != null) {
+						physical.bind(kernel.workCounters(), null);
+					}
 					LmdbNativeJaninoCodegen.bind(kernel,
 							lowered.bindings.aggregateContext(new NativeLmdbQuerySource.NativeAdjacency[0], domains,
 									workerRow, null, null, LmdbNativeKernelBindings.VariablePredicateViews.NONE,
@@ -1167,6 +1171,9 @@ final class LmdbNativeParallelKernelAggregate {
 				workerRow.closeDecodedInputs();
 			} catch (RuntimeException | Error problem) {
 				closeFailure = addCloseFailure(closeFailure, problem);
+			}
+			if (physical != null) {
+				physical.done();
 			}
 			Throwable retainedFailure = addCloseFailure(primaryFailure, closeFailure);
 			if (primaryFailure == null || retainedFailure != primaryFailure) {
@@ -2987,6 +2994,7 @@ final class LmdbNativeParallelKernelAggregate {
 			AtomicReference<Throwable> failure, AtomicBoolean peerStop, int worker, ParallelTelemetry telemetry,
 			LmdbNativeQueryMemoryScope memoryScope, PartialMemory memory, int stride, OrderedCollector collector,
 			PartialExchange exchange, CompletedRanges completion) throws IOException, InterruptedException {
+		var physical = lowered.trace == null ? null : lowered.trace.worker(worker);
 		boolean completeRanges = completion != null;
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		KernelGroupLayout layout = bindings.groupLayout;
@@ -3175,6 +3183,9 @@ final class LmdbNativeParallelKernelAggregate {
 						if (arm != null) {
 							arm.restrictPlan(context, bindings, workerRow);
 						}
+						if (physical != null) {
+							physical.bind(kernel.workCounters(), scanner);
+						}
 						LmdbNativeJaninoCodegen.bind(kernel, context, "irAggregateParallel");
 						int filled;
 						long localOrdinal = 0L;
@@ -3291,6 +3302,9 @@ final class LmdbNativeParallelKernelAggregate {
 				workerPlans.close();
 			} catch (RuntimeException | Error problem) {
 				closeFailure = addCloseFailure(closeFailure, problem);
+			}
+			if (physical != null) {
+				physical.done();
 			}
 			Throwable retainedFailure = addCloseFailure(primaryFailure, closeFailure);
 			if (primaryFailure == null || retainedFailure != primaryFailure) {

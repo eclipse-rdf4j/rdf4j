@@ -55,14 +55,15 @@ final class LmdbNativeCostVectors {
 		LmdbNativeCostVector.Builder elapsed = LmdbNativeCostVector.builder();
 		for (Feature feature : Feature.values()) {
 			double expected = Math.min(Double.MAX_VALUE, total.expected(feature) / speedup);
-			elapsed.add(feature, total.low(feature) / workers, expected, Math.max(total.high(feature), expected));
+			elapsed.add(feature, total.low(feature) / workers, expected,
+					Double.isNaN(expected) ? total.high(feature) : Math.max(total.high(feature), expected));
 		}
 		return elapsed.build();
 	}
 
 	/** A vector whose ceiling is unknown: it takes part in no comparison. */
 	static LmdbNativeCostVector unbounded() {
-		return LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, 0D, LmdbNativeCostQuote.UNBOUNDED_COUNT);
+		return perRow(Feature.SCANNED_ROW, Double.NaN);
 	}
 
 	/** The store's statement count from the row's source profile, or NaN when no profile is available. */
@@ -72,29 +73,16 @@ final class LmdbNativeCostVectors {
 		return profile != null && profile.entries() >= 0L ? profile.entries() : Double.NaN;
 	}
 
-	/**
-	 * What an unpriceable plan is expected to cost: half a sweep of the store's smallest index with one
-	 * {@code rowFeature} per statement. The statement count is an estimate and not a ceiling, so the quote stays
-	 * unbounded: a join or a path emits rows, and it can emit more of them than the store holds statements. No price at
-	 * all when the source cannot say how many statements it holds.
-	 */
+	/** A fallback plan whose scan and row processing counts are unknown. */
 	static LmdbNativeCostVector sweep(RowState row, Feature rowFeature) {
 		LmdbNativeCostVector scan = perRow(Feature.SCANNED_ROW, Double.NaN, row);
 		return rowFeature == null || rowFeature == Feature.SCANNED_ROW ? scan
 				: scan.plus(perRow(rowFeature, Double.NaN, row));
 	}
 
-	/**
-	 * {@code count} occurrences of {@code feature}. An unknown count is expected to be half the store's statement count
-	 * when the row's source can say it, and it has no ceiling either way.
-	 */
+	/** {@code count} occurrences of {@code feature}, independent of the store's unfiltered population. */
 	static LmdbNativeCostVector perRow(Feature feature, double count, RowState row) {
-		if (!Double.isNaN(count)) {
-			return perRow(feature, count);
-		}
-		double entries = statementCount(row);
-		return Double.isNaN(entries) ? unbounded()
-				: LmdbNativeCostVector.bounds(feature, 0D, entries / 2D, LmdbNativeCostQuote.UNBOUNDED_COUNT);
+		return perRow(feature, count);
 	}
 
 	/**
@@ -124,16 +112,13 @@ final class LmdbNativeCostVectors {
 
 	/** Keep a finite product's saturated nominal count separate from an overflowed physical ceiling. */
 	static LmdbNativeCostVector perRowProduct(Feature feature, double rows, double repetitions, RowState row) {
+		if (rows == 0D || repetitions == 0D) {
+			return LmdbNativeCostVector.zero();
+		}
 		if (!Double.isFinite(rows) || !Double.isFinite(repetitions)) {
-			return perRow(feature, multiply(rows, repetitions), row);
+			return perRow(feature, Double.NaN);
 		}
 		return perRow(feature, rows, row).scale(repetitions);
-	}
-
-	/** The same estimate as a work interval whose middle is the expectation, for proposals that quote intervals. */
-	static LmdbNativeWork sweepWork(RowState row) {
-		double entries = statementCount(row);
-		return Double.isNaN(entries) ? LmdbNativeWork.UNKNOWN : LmdbNativeWork.between(0D, 2D * entries);
 	}
 
 	/** Rows a plan emits under a bound mask for planning purposes, or NaN when unknown. */
@@ -431,19 +416,24 @@ final class LmdbNativeCostVectors {
 
 	/** One row feature with a sampled expectation and a separately established output population. */
 	static LmdbNativeCostVector boundedRows(Feature feature, double expected, LmdbNativeWork.RowBounds bounds) {
-		double nominal = Double.isFinite(expected) && expected >= 0D ? expected : 0D;
+		double nominal = Double.isFinite(expected) && expected >= 0D ? expected : Double.NaN;
 		double high = Double.isFinite(bounds.high()) && bounds.high() >= 0D
 				? bounds.high()
 				: LmdbNativeCostQuote.UNBOUNDED_COUNT;
-		return LmdbNativeCostVector.bounds(feature, Math.min(nominal, bounds.low()), nominal, Math.max(nominal, high));
+		double low = Math.min(Double.MAX_VALUE, bounds.low());
+		return Double.isNaN(nominal) ? LmdbNativeCostVector.bounds(feature, low, nominal, high)
+				: LmdbNativeCostVector.bounds(feature, Math.min(nominal, low), nominal, Math.max(nominal, high));
 	}
 
 	/** Repeat physical work by proven input bounds, using the point count only in the expected channel. */
 	static LmdbNativeCostVector repeated(LmdbNativeCostVector vector, double expected,
 			LmdbNativeWork.RowBounds repetitions) {
-		double low = Math.min(expected, repetitions.low());
-		double high = Math.max(expected, Double.isFinite(repetitions.high()) ? repetitions.high()
-				: LmdbNativeCostQuote.UNBOUNDED_COUNT);
+		double low = Math.min(Double.MAX_VALUE, repetitions.low());
+		double high = repetitions.high();
+		if (Double.isFinite(expected)) {
+			low = Math.min(expected, low);
+			high = Math.max(expected, high);
+		}
 		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
 		for (Feature feature : Feature.values()) {
 			double ceiling = LmdbNativeCostVector.upperMultiply(vector.high(feature), high);
@@ -458,8 +448,8 @@ final class LmdbNativeCostVectors {
 			LmdbNativeWork.RowBounds inputBounds) {
 		LmdbNativeWork.RowBounds opens = new LmdbNativeWork.RowBounds(Math.min(1D, inputBounds.low()),
 				Math.min(1D, inputBounds.high()));
-		double nominal = opens.high() == 0D ? 0D
-				: Double.isFinite(expected) ? Math.min(1D, Math.max(0D, expected)) : 1D;
+		double nominal = opens.low() == opens.high() ? opens.low()
+				: Double.isFinite(expected) ? Math.min(1D, Math.max(0D, expected)) : Double.NaN;
 		return repeated(vector, nominal, opens);
 	}
 
@@ -1305,7 +1295,7 @@ final class LmdbNativeCostVectors {
 				Math.max(probe.high(Feature.SCANNED_ROW), rowHigh(depth.child(), row, depth.maskBefore())));
 		return scaled(probe, Feature.INDEX_SEEK, keys, prefixHigh)
 				.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, firstScanned,
-						Math.max(firstScanned, scannedHigh)));
+						Double.isFinite(firstScanned) ? Math.max(firstScanned, scannedHigh) : scannedHigh));
 	}
 
 	private static LmdbNativeCostVector tailBranchFilters(LmdbNativeFanOutFacts.Depth depth, TailBranch branch,
@@ -1340,14 +1330,14 @@ final class LmdbNativeCostVectors {
 		return builder.build();
 	}
 
-	/** One feature of {@code vector} scaled by {@code expectedScale} (low and expected) and {@code highScale}. */
+	/** One feature scaled by a key estimate and a separately justified ceiling. */
 	private static LmdbNativeCostVector scaled(LmdbNativeCostVector vector, Feature feature, double expectedScale,
 			double highScale) {
-		double low = multiply(vector.low(feature), expectedScale);
-		double expected = Math.max(low, multiply(vector.expected(feature), expectedScale));
-		double high = Math.max(expected,
-				LmdbNativeCostVector.upperMultiply(vector.high(feature), Math.max(expectedScale, highScale)));
-		return high > 0D ? LmdbNativeCostVector.bounds(feature, low, expected, high) : LmdbNativeCostVector.zero();
+		double high = LmdbNativeCostVector.upperMultiply(vector.high(feature), highScale);
+		double expected = multiply(vector.expected(feature), expectedScale);
+		return high > 0D
+				? LmdbNativeCostVector.bounds(feature, 0D, expected <= high ? expected : Double.NaN, high)
+				: LmdbNativeCostVector.zero();
 	}
 
 	static LmdbNativeCostVector factorized(SlotPlan[] order, int prefixLength, RowState row, long boundMask,
@@ -1460,7 +1450,7 @@ final class LmdbNativeCostVectors {
 	/** {@code count} occurrences of {@code feature}; an unknown count makes the vector unbounded. */
 	static LmdbNativeCostVector perRow(Feature feature, double count) {
 		if (!Double.isFinite(count)) {
-			return unbounded();
+			return LmdbNativeCostVector.bounds(feature, 0D, Double.NaN, LmdbNativeCostQuote.UNBOUNDED_COUNT);
 		}
 		return count <= 0D ? LmdbNativeCostVector.zero() : LmdbNativeCostVector.point(feature, count);
 	}

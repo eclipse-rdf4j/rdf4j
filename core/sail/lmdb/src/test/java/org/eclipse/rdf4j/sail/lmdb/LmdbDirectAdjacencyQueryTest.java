@@ -65,7 +65,10 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.JoinDispatchTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -2913,6 +2916,75 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void predicateStatisticsSurviveDisabledScanAggregates() throws IOException {
+		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "false");
+		System.setProperty(LmdbDirectAdjacencyStore.PLANNER_STATS_PROPERTY, "true");
+		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
+		openPreferStore();
+		try (RepositoryConnection connection = repo.getConnection()) {
+			connection.begin();
+			connection.remove((Resource) null, P1, null);
+			connection.add(S1, P1, O1, G1);
+			connection.add(S1, P1, O2, G1);
+			connection.add(S2, P1, O2, G1);
+			connection.commit();
+		}
+		awaitDirectAdjacencyReady();
+
+		var allQuads = new StorageRequest(-1, p1, -1, -1, true, GraphScope.QUADS, null, null);
+		try (CloseableDataset dataset = dataset();
+				LmdbAdjacencyReadView view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+			assertThat(direct.canExactPredicateCount(view, p1)).isFalse();
+			assertThat(dataset.source.exactPredicateCount(p1)).isEmpty();
+			assertThat(dataset.source.adjacencyKeyDomainCardinality(p1, true)).hasValue(2L);
+			assertThat(dataset.source.adjacencyKeyDomainCardinality(p1, false)).hasValue(2L);
+			assertThat(dataset.source.meanFanOut(p1, true)).hasValue(1.5D);
+			assertThat(dataset.source.meanFanOut(p1, false)).hasValue(1.5D);
+			assertThat(dataset.source.exactDegree(p1, s1, true)).hasValue(2L);
+			assertThat(dataset.source.exactDegree(p1, o2, false)).hasValue(2L);
+			var metadata = dataset.source.accessMetadata();
+			var statistics = metadata.statistics(allQuads);
+			assertThat(statistics.evidence()).isEqualTo(AccessEvidence.SNAPSHOT_EXACT);
+			assertThat(statistics.rows()).hasValue(3L);
+			assertThat(statistics.distinctKeys()).hasValue(2L);
+			assertThat(statistics.conditionalMean()).hasValue(1.5D);
+			var capabilities = metadata.capabilities(allQuads);
+			assertThat(capabilities.allKeys()).isTrue();
+			assertThat(capabilities.enumerateKeys()).isTrue();
+			assertThat(capabilities.aggregateCount()).isFalse();
+			assertThat(capabilities.index().prefixMask()).isEqualTo(2);
+		}
+
+		try (RepositoryConnection connection = repo.getConnection()) {
+			connection.add(S1, P1, O1, G2);
+		}
+		awaitDirectAdjacencyReady();
+
+		try (CloseableDataset dataset = dataset()) {
+			assertThat(dataset.rows(-1, p1, -1, -1)).hasSize(4);
+			assertThat(dataset.rows(-1, p1, -1, g1)).hasSize(3);
+			assertThat(dataset.source.exactPredicateCount(p1)).isEmpty();
+			assertThat(dataset.source.meanFanOut(p1, true)).hasValue(2D);
+			assertThat(dataset.source.meanFanOut(p1, false)).hasValue(2D);
+			var metadata = dataset.source.accessMetadata();
+			assertThat(metadata.statistics(allQuads).rows()).hasValue(4L);
+			var graph = new StorageRequest(-1, p1, -1, g1, true, GraphScope.NAMED, null, null);
+			assertThat(metadata.statistics(graph).rows()).isEmpty();
+			assertThat(metadata.capabilities(graph).allKeys()).isFalse();
+			assertThat(metadata.capabilities(graph).index()).isNotNull();
+			var mergedDataset = new StorageRequest(-1, p1, -1, -1, true, GraphScope.DATASET, null, null);
+			assertThat(metadata.statistics(mergedDataset).rows()).isEmpty();
+		}
+		String datasetPattern = " FROM <" + G1 + "> FROM <" + G2 + "> WHERE { ?s <" + P1 + "> ?o }";
+		String ax = S1.stringValue() + "=" + O1.stringValue();
+		String ay = S1.stringValue() + "=" + O2.stringValue();
+		String by = S2.stringValue() + "=" + O2.stringValue();
+		assertThat(queryRows("SELECT ?s ?o" + datasetPattern, "s", "o")).containsExactlyInAnyOrder(ax, ax, ay, by);
+		assertThat(queryRows("SELECT DISTINCT ?s ?o" + datasetPattern, "s", "o"))
+				.containsExactlyInAnyOrder(ax, ay, by);
+	}
+
+	@Test
 	void predicateExactCountKeepsOldSnapshotsAndAdmitsLaterCommittedInsertions() throws IOException {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
@@ -3255,6 +3327,13 @@ class LmdbDirectAdjacencyQueryTest {
 				assertThat(backing.getTripleStore().getIndexName(s1, p1, -1, -1)).isEqualTo("spco");
 				assertThat(dataset.source.indexName(s1, p1, -1, -1)).isEqualTo("direct-spoc");
 				assertThat(dataset.source.indexName(StatementOrder.O, s1, p1, -1, -1)).isEqualTo("direct-o");
+				var request = new StorageRequest(s1, p1, -1, -1, true, GraphScope.QUADS, null, null);
+				var metadata = dataset.source.accessMetadata();
+				var capabilities = metadata.capabilities(request);
+				assertThat(capabilities.knownKey()).isTrue();
+				assertThat(capabilities.allKeys()).isFalse();
+				assertThat(capabilities.enumerateKeys()).isFalse();
+				assertThat(metadata.degree(request, s1).exact()).hasValue(2L);
 				long hitsBefore = direct.snapshotMetrics().lookupHits;
 				assertThat(CloseableDataset.collect(dataset.source.statements(s1, p1, -1, -1))).hasSize(2);
 				assertThat(direct.snapshotMetrics().lookupHits).isGreaterThan(hitsBefore);

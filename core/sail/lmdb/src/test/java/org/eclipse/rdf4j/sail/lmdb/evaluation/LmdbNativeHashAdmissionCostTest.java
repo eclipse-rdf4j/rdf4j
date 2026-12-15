@@ -182,7 +182,7 @@ class LmdbNativeHashAdmissionCostTest {
 				.isGreaterThan(LmdbNativeCostVectors.pattern(right, row, 0L).expected(Feature.SCANNED_ROW));
 	}
 
-	private static NativeLmdbQuerySource.IndexAccessProfile orderedProfile(int... order) {
+	static NativeLmdbQuerySource.IndexAccessProfile orderedProfile(int... order) {
 		int[][] prefixes = new int[StatementOrder.values().length + 1][16];
 		for (int[] choices : prefixes) {
 			for (int mask = 0; mask < 16; mask++) {

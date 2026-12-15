@@ -70,27 +70,43 @@ class LmdbNativeFilteredKernelHashCostTest {
 	@CsvSource({ "false, false", "false, true", "true, false", "true, true" })
 	void anActuallyLoweredFilteredHashKeepsBuildProbeAndPlacedCallbackWork(boolean parallel, boolean payload) {
 		parallel(parallel);
-		MultiJoinPlan input = plan(new MaskedFilter(pureFilter(payload ? 1 : 2), payload ? 2L : 4L));
-		LmdbNativeKernelLowering.Lowered lowered = admitted(input);
+		long reads = payload ? 2L : 4L;
+		MultiJoinPlan input = plan(new MaskedFilter(pureFilter(payload ? 1 : 2), reads));
+		var schedule = parallel ? new LmdbNativeHashJoin.KernelSchedule(2, false)
+				: LmdbNativeHashJoin.KernelSchedule.SERIAL;
+		var chosen = LmdbNativeKernelLowering.preferredRowHashPlan(input, row, schedule);
+		assertThat(chosen).isNotNull();
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(input, row, null, false,
+				null, false, false, schedule);
+		assertThat(lowered).isNotNull();
 		int hash = indexOf(lowered.kernel.pipeline, LmdbNativeKernelIr.HashProbe.class);
 		int filter = indexOf(lowered.kernel.pipeline, LmdbNativeKernelIr.FilterValue.class);
+		boolean needsBuildPayload = (reads & chosen.build.producedMask()) != 0L;
 		assertThat(filter).as("the retained callback has a real physical placement").isNotNegative();
-		assertThat(payload ? filter > hash : filter < hash)
+		assertThat(needsBuildPayload ? filter > hash : filter < hash)
 				.as("only probe-only callbacks can run before HashProbe supplies the build payload")
 				.isTrue();
 		LmdbNativeCostQuote quote = quote(input, parallel);
-		LmdbNativeCostQuote plain = quote(new MultiJoinPlan(input.children, new MaskedFilter[0]), parallel);
+		var plainInput = new MultiJoinPlan(input.children, new MaskedFilter[0]);
+		double plainRows = LmdbNativeWork.rowsOut(plainInput, row, 0L);
+		LmdbNativeCostQuote plain = parallel ? quote(plainInput, true)
+				: LmdbNativeKernelHashCostQuote.quote(plainInput, row,
+						LmdbNativePlanExecutionProfile.serialRowPhases(plainInput, row, Feature.GENERATED_ROW,
+								plainRows, new AccessAssignment(List.of(), plainInput, chosen)),
+						plainRows, 32);
 		double speedup = speedup(input, parallel);
-		assertThat(quote.total().expected(Feature.HASH_BUILD_ROW)).isGreaterThanOrEqualTo(100D / speedup);
-		assertThat(quote.total().expected(Feature.HASH_PROBE)).isEqualTo(10_000D / speedup);
-		double population = payload ? LmdbNativeWork.rowsOut(input, row, 0L) : 10_000D;
+		double probeRows = LmdbNativeWork.rowsOut(chosen.probe, row, 0L);
+		assertThat(quote.total().expected(Feature.HASH_BUILD_ROW))
+				.isGreaterThanOrEqualTo(chosen.buildRowsEstimate / speedup);
+		assertThat(quote.total().expected(Feature.HASH_PROBE)).isEqualTo(probeRows / speedup);
+		double population = needsBuildPayload ? LmdbNativeWork.rowsOut(input, row, 0L) : probeRows;
 		assertThat(quote.total().expected(Feature.INTERPRETED_ROW)
 				- plain.total().expected(Feature.INTERPRETED_ROW))
 						.as("the quote charges the retained filter at the population its emitted IR really visits")
 						.isCloseTo(population / speedup, org.assertj.core.data.Offset.offset(1e-9));
 		assertThat(quote.forSlice(1D).expected(Feature.HASH_BUILD_ROW))
 				.as("a positive filtered result demand cannot truncate the private build")
-				.isGreaterThanOrEqualTo(100D / speedup);
+				.isGreaterThanOrEqualTo(chosen.buildRowsEstimate / speedup);
 	}
 
 	@ParameterizedTest

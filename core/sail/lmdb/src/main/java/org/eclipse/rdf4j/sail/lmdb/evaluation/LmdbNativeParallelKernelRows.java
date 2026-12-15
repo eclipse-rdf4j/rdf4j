@@ -642,7 +642,7 @@ final class LmdbNativeParallelKernelRows {
 										cancelled,
 										composedQueue, firstArm, morselFactory,
 										startup,
-										startupReported, replayContext, ranking);
+										startupReported, replayContext, ranking, workerIndex);
 								if (failure.get() == null && !cancelled.get()) {
 									inputPhases.complete();
 								}
@@ -933,8 +933,9 @@ final class LmdbNativeParallelKernelRows {
 			Queue<Morsel> composedQueue, Morsel firstArm,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			CountDownLatch startup, AtomicBoolean startupReported,
-			NativeExecutionContext.WorkerContext replayContext, NativeParallelRank.Worker ranking)
+			NativeExecutionContext.WorkerContext replayContext, NativeParallelRank.Worker ranking, int workerIndex)
 			throws IOException, InterruptedException {
+		var physical = lowered.trace == null ? null : lowered.trace.worker(workerIndex);
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		RowState workerRow = new RowState(source, consumerRow.layout, consumerRow.base,
 				consumerRow.telemetryTarget, consumerRow.exactValuesMetrics, workerCancellation);
@@ -1087,6 +1088,9 @@ final class LmdbNativeParallelKernelRows {
 					if (arm != null) {
 						arm.restrictPlan(context, bindings, workerRow);
 					}
+					if (physical != null) {
+						physical.bind(kernel.workCounters(), scanner);
+					}
 					LmdbNativeJaninoCodegen.bind(kernel, context, "irKernelParallel");
 					int filled;
 					while ((filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, FILL_ROWS,
@@ -1200,6 +1204,9 @@ final class LmdbNativeParallelKernelRows {
 				}
 			} catch (RuntimeException | Error problem) {
 				closeFailure = addCloseFailure(closeFailure, problem);
+			}
+			if (physical != null) {
+				physical.done();
 			}
 			Throwable retainedFailure = closeFailure == null ? primaryFailure
 					: addCloseFailure(primaryFailure, closeFailure);

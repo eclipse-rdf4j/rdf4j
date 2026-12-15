@@ -34,11 +34,7 @@ import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
 
-/**
- * A plan the cost vectors cannot price is expected to cost the fallback it degrades to, half a sweep of the store's
- * smallest index with one row feature per statement. That is an estimate rather than a ceiling, so the quote stays
- * unbounded: rows are not statements, and a join or a path can emit more of them than the store holds.
- */
+/** Cost vectors retain proven work across operators whose expected work is missing. */
 class LmdbNativeCostVectorsTest {
 
 	/** A plan kind nobody has costed: its work and row estimates are unknown. */
@@ -61,18 +57,17 @@ class LmdbNativeCostVectorsTest {
 	}
 
 	@Test
-	void anUnpriceablePlanIsExpectedToCostHalfASweepOfTheStore() {
+	void storeSizeAloneCannotPriceAnUnknownPlan() {
 		LmdbNativeCostVector vector = LmdbNativeCostVectors.plan(UNPRICED, row(1_000L), 0L,
 				Feature.INTERPRETED_ROW);
-		assertThat(vector.expected(Feature.SCANNED_ROW)).isEqualTo(500D);
-		assertThat(vector.expected(Feature.INTERPRETED_ROW)).isEqualTo(500D);
+		assertThat(vector.expected(Feature.SCANNED_ROW)).isNaN();
+		assertThat(vector.expected(Feature.INTERPRETED_ROW)).isNaN();
 		assertThat(vector.low(Feature.SCANNED_ROW)).isZero();
 		assertThat(vector.high(Feature.SCANNED_ROW)).isEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
 	}
 
 	@Test
-	void aChainWithAnUnknownChildIsExpectedToSweepPerPrefixRow() {
-		// the prefix is a known plan of 10 rows; the remainder cannot be priced and degrades to one sweep per row
+	void anUnknownChildLeavesItsChainPointUnknownAndRetainsPrefixWork() {
 		ValuesRow[] rows = new ValuesRow[10];
 		for (int i = 0; i < rows.length; i++) {
 			rows[i] = new ValuesRow(new int[] { 0 }, new long[] { i + 1 });
@@ -80,8 +75,9 @@ class LmdbNativeCostVectorsTest {
 		SlotPlan[] chain = { new ValuesPlan(rows), UNPRICED };
 		LmdbNativeCostVector vector = LmdbNativeCostVectors.chain(chain, 2, row(1_000L), 0L,
 				Feature.INTERPRETED_ROW);
-		assertThat(vector.expected(Feature.SCANNED_ROW)).isEqualTo(5_000D);
-		assertThat(vector.expected(Feature.INTERPRETED_ROW)).isEqualTo(5_010D);
+		assertThat(vector.expected(Feature.SCANNED_ROW)).isNaN();
+		assertThat(vector.expected(Feature.INTERPRETED_ROW)).isNaN();
+		assertThat(vector.low(Feature.INTERPRETED_ROW)).isGreaterThanOrEqualTo(10D);
 		assertThat(vector.high(Feature.SCANNED_ROW)).isEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
 	}
 
@@ -132,17 +128,15 @@ class LmdbNativeCostVectorsTest {
 	}
 
 	@Test
-	void theBridgePricesAnUnknownIntervalAtTheSiteSweepEstimate() {
+	void theBridgeKeepsThePointAbsentWhenOnlyBoundsAreKnown() {
 		LmdbNativeStrategyProposal<String> proposal = new LmdbNativeStrategyProposal<>(() -> "x",
-				LmdbNativeWork.UNKNOWN, LmdbNativeWork.ZERO, Double.NaN, "unpriced", () -> {
+				LmdbNativeWork.between(5D, 2_000D), LmdbNativeWork.ZERO, Double.NaN, "unpriced", () -> {
 				});
-		LmdbNativeCostQuote quote = LmdbNativeStrategyProposal.candidate(proposal, LmdbNativeWork.between(0D, 2_000D))
-				.quote();
-		assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(1_000D);
-		assertThat(quote.total().high(Feature.SCANNED_ROW)).isEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
-		LmdbNativeCostQuote unbounded = LmdbNativeStrategyProposal.candidate(proposal, null).quote();
-		assertThat(unbounded.total().high(Feature.SCANNED_ROW))
-				.isGreaterThanOrEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
+		var candidate = LmdbNativeStrategyProposal.candidate(proposal);
+		assertThat(candidate.price()).isInstanceOf(LmdbNativeCandidate.Partial.class);
+		assertThat(candidate.quote().total().low(Feature.SCANNED_ROW)).isEqualTo(5D);
+		assertThat(candidate.quote().total().expected(Feature.SCANNED_ROW)).isNaN();
+		assertThat(candidate.quote().total().high(Feature.SCANNED_ROW)).isEqualTo(2_000D);
 	}
 
 	/** A source that knows only how many statements it holds. */

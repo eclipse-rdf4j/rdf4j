@@ -207,7 +207,13 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 		assertThat(quote.forSlice(1D).expected(Feature.HASH_BUILD_ROW)).isGreaterThanOrEqualTo(BUILD_ROWS);
 		assertThat(quote.forSlice(1D).expected(Feature.HASH_PROBE)).isGreaterThanOrEqualTo(PROBE_ROWS);
 		for (Feature feature : Feature.values()) {
-			assertThat(quote.forSlice(1D).expected(feature)).isEqualTo(quote.forSlice(-1D).expected(feature));
+			double whole = quote.forSlice(-1D).expected(feature);
+			double prefix = quote.forSlice(1D).expected(feature);
+			if (Double.isNaN(whole)) {
+				assertThat(prefix).isNaN();
+			} else {
+				assertThat(prefix).isEqualTo(whole);
+			}
 			assertThat(quote.forSlice(1D).high(feature)).isEqualTo(quote.forSlice(-1D).high(feature));
 		}
 	}

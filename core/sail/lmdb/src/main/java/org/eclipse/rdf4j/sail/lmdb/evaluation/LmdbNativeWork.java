@@ -84,6 +84,10 @@ record LmdbNativeWork(double low, double high) {
 		return Double.isFinite(high);
 	}
 
+	double point() {
+		return known() && low == high ? low : Double.NaN;
+	}
+
 	LmdbNativeWork plus(LmdbNativeWork other) {
 		return new LmdbNativeWork(low + other.low, high + other.high);
 	}
@@ -387,10 +391,7 @@ record LmdbNativeWork(double low, double high) {
 		}
 		double rows = rowsOut(plan, row, boundMask);
 		LmdbNativeWork quote = plan.estimateWork(row, boundMask);
-		if (quote.known()) {
-			return new ExpectedEstimate(rows, midpoint(quote));
-		}
-		return new ExpectedEstimate(rows, Double.NaN);
+		return new ExpectedEstimate(rows, quote.point());
 	}
 
 	private static ExpectedEstimate expectedPatternEstimate(PatternPlan pattern, RowState row, long boundMask) {
@@ -410,10 +411,10 @@ record LmdbNativeWork(double low, double high) {
 			// Physical bounds retain the whole pinned source. Planning still uses the selected access's
 			// sampled prefix/fanout expectation rather than the midpoint of that complete-open ceiling.
 			work = facts.expectedWork(physicalMask);
-		} else if (quote.known()) {
-			work = midpoint(quote);
 		} else {
-			work = Double.isFinite(rows) && rows >= 0D ? addExpected(SEEK, rows) : Double.NaN;
+			// With no physical profile, estimate the logical statements API's seek and matching rows.
+			// An unknown match population leaves the work unknown as well.
+			work = addExpected(SEEK, rows);
 		}
 		return new ExpectedEstimate(rows, work);
 	}
@@ -480,6 +481,12 @@ record LmdbNativeWork(double low, double high) {
 		ExpectedEstimate rightEstimate = expectedEstimate(right, rightRow, rightBoundMask);
 		double rightMultiplier = leftJoin ? Math.max(1D, rightEstimate.rows()) : rightEstimate.rows();
 		double rows = multiplyRows(leftEstimate.rows(), rightMultiplier);
+		if (rightRow == row && rightBoundMask == (boundMask | left.producedMask())) {
+			var exact = LmdbNativeKeyedSelectivity.estimate(left, right, row, boundMask);
+			if (exact != null) {
+				rows = leftJoin ? exact.leftRows() : exact.innerRows();
+			}
+		}
 		double rightWork = rightRow == row
 				? expectedRepeatedWork(right, row, rightBoundMask, leftEstimate.rows())
 				: multiplyExpected(leftEstimate.rows(), rightEstimate.work());
@@ -508,10 +515,6 @@ record LmdbNativeWork(double low, double high) {
 		}
 		return addExpected(expectedRepeatedWork(input, row, mask, opens),
 				multiplyExpected(opens, multiplyExpected(rowsOut(input, row, mask), perRow)));
-	}
-
-	private static double midpoint(LmdbNativeWork work) {
-		return work.low * 0.5D + work.high * 0.5D;
 	}
 
 	private static double addExpected(double left, double right) {

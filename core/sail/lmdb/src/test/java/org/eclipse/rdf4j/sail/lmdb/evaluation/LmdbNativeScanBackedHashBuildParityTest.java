@@ -69,6 +69,8 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import tools.jackson.databind.json.JsonMapper;
+
 /** End-to-end parity checks for row-kernel hash builds that use direct LMDB scans. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeScanBackedHashBuildParityTest {
@@ -930,7 +932,34 @@ class LmdbNativeScanBackedHashBuildParityTest {
 				row.memoryScope.close();
 			}
 
+			step.originalExpr.setRuntimeTelemetryEnabled(true);
 			Map<List<Value>, Integer> actual = evaluate(step, route, "probe", "build", "key");
+			String trace = step.originalExpr.getStringMetricActual(LmdbNativeExplain.PHYSICAL_ACCESS_TRACE);
+			assertThat(trace).isNotNull();
+			var attempts = JsonMapper.builder().build().readTree(trace).path("attempts");
+			int firstBuild = 0;
+			if ("BIND_DECLINED".equals(attempts.get(0).path("terminal").asString())) {
+				assertThat(attempts.get(0).path("reason").asString()).isEqualTo("ADJACENCY_UNAVAILABLE");
+				firstBuild++;
+			}
+			assertThat(attempts.size()).as(trace).isEqualTo(firstBuild + (oneBeyondCap ? 2 : 1));
+			var initial = attempts.get(firstBuild);
+			assertThat(initial.path("terminal").asString()).isEqualTo(oneBeyondCap ? "BUILD_REFUSED" : "EXHAUSTED");
+			assertThat(initial.path("operators").get(0).path("bound").path("reservedBytes").asLong()).isPositive();
+			if (oneBeyondCap) {
+				assertThat(initial.path("censored").asBoolean()).isTrue();
+				assertThat(attempts.get(firstBuild + 1).path("terminal").asString()).isEqualTo("EXHAUSTED");
+			} else {
+				var hash = initial.path("operators")
+						.valueStream()
+						.filter(operator -> "HASH".equals(operator.path("bound").path("access").asString("")))
+						.findFirst()
+						.orElseThrow();
+				assertThat(hash.path("bound").path("buildSide").asString()).isIn("LEFT", "RIGHT");
+				assertThat(hash.path("observed").path("hashRows").asLong()).isEqualTo(BOUNDARY_CAP);
+				assertThat(hash.path("observed").path("hashBytes").asLong()).isPositive();
+				assertThat(hash.path("observed").path("builds").asLong()).isOne();
+			}
 			assertThat(actual).as(oneBeyondCap ? "cap+1 refusal retains duplicate-key bag" : "exact-cap build succeeds")
 					.isEqualTo(expected);
 			assertThat(counted.scanCloses).as("exact-cap and refused-cap paths close every scan")

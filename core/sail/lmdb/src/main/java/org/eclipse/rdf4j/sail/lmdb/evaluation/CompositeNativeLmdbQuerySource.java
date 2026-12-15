@@ -812,6 +812,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public AccessMetadata accessMetadata() {
+		NativeLmdbQuerySource active = onlyActiveSource();
+		// Several planes can share keys, and independent views can have different visibility.
+		return active == null ? AccessMetadata.UNAVAILABLE : active.accessMetadata();
+	}
+
+	@Override
 	public PreparedPredicateCount prepareExactPredicateCount(long predicate) {
 		List<PreparedPredicateCount> plans = new ArrayList<>(activeSources.size());
 		double workUnits = 0D;
@@ -1761,6 +1768,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public OptionalLong exactPredicateCount(long predicate) {
 			return delegate.exactPredicateCount(predicate);
+		}
+
+		@Override
+		public AccessMetadata accessMetadata() {
+			return delegate.accessMetadata();
 		}
 
 		@Override
