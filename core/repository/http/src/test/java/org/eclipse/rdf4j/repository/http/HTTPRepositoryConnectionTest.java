@@ -30,7 +30,6 @@ import static org.mockserver.model.HttpRequest.request;
 import static org.mockserver.model.HttpResponse.response;
 
 import java.io.InputStream;
-import java.lang.ref.WeakReference;
 import java.net.URL;
 import java.util.List;
 import java.util.Map;
@@ -263,8 +262,8 @@ public class HTTPRepositoryConnectionTest {
 		ExecutorService executor = Executors.newSingleThreadExecutor();
 
 		repository.init();
-		when(activeSession.sendTupleQuery(any(), any(), any(), any(), anyBoolean(), anyInt(),
-				(WeakReference<?>) isNull(), any(Binding[].class)))
+		when(activeSession.sendTupleQueryWithResponseCleanup(any(), any(), any(), any(), anyBoolean(),
+				anyInt(), any(Runnable.class), any(Binding[].class)))
 						.thenAnswer(invocation -> {
 							queryStarted.countDown();
 							assertThat(allowQueryToFinish.await(5, TimeUnit.SECONDS)).isTrue();
@@ -310,8 +309,8 @@ public class HTTPRepositoryConnectionTest {
 		ExecutorService executor = Executors.newSingleThreadExecutor();
 
 		repository.init();
-		when(activeSession.sendGraphQuery(any(), any(), any(), any(), anyBoolean(), anyInt(),
-				(WeakReference<?>) isNull(), any(Binding[].class)))
+		when(activeSession.sendGraphQueryWithResponseCleanup(any(), any(), any(), any(), anyBoolean(),
+				anyInt(), any(Runnable.class), any(Binding[].class)))
 						.thenAnswer(invocation -> {
 							queryStarted.countDown();
 							assertThat(allowQueryToFinish.await(5, TimeUnit.SECONDS)).isTrue();

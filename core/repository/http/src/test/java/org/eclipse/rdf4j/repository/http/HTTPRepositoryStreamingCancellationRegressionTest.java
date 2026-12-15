@@ -25,6 +25,8 @@ import static org.mockito.Mockito.mock;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.ref.Cleaner;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.util.HashMap;
@@ -39,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.http.client.CancellableOperationCoordinator;
 import org.eclipse.rdf4j.http.client.QueryRequestContext;
 import org.eclipse.rdf4j.query.TupleQueryResult;
@@ -139,6 +142,74 @@ class HTTPRepositoryStreamingCancellationRegressionTest {
 			assertSame(first, repeated, "repeated blank-node labels share one response identity");
 			assertFalse(rows.hasNext());
 		}
+	}
+
+	@Test
+	void closingConnectionReleasesUnconsumedTupleRegistration() throws Exception {
+		assertUnderlyingCleanupReleasesRegistration(ResultKind.TUPLE, false);
+	}
+
+	@Test
+	void closingConnectionReleasesUnconsumedGraphRegistration() throws Exception {
+		assertUnderlyingCleanupReleasesRegistration(ResultKind.GRAPH, false);
+	}
+
+	@Test
+	void cleanerReleasesAbandonedTupleRegistration() throws Exception {
+		assertUnderlyingCleanupReleasesRegistration(ResultKind.TUPLE, true);
+	}
+
+	@Test
+	void cleanerReleasesAbandonedGraphRegistration() throws Exception {
+		assertUnderlyingCleanupReleasesRegistration(ResultKind.GRAPH, true);
+	}
+
+	private void assertUnderlyingCleanupReleasesRegistration(ResultKind kind, boolean useCleaner) throws Exception {
+		try (StrictRemote remote = new StrictRemote(kind)) {
+			try (QueryRequestContext.Activation ignored = QueryRequestContext.activate(remote.parentId)) {
+				remote.result = kind == ResultKind.TUPLE
+						? remote.connection.prepareTupleQuery(kind.query).evaluate()
+						: remote.connection.prepareGraphQuery(kind.query).evaluate();
+			}
+			remote.awaitBlockedRemoteWorker();
+
+			var wrapper = (RegisteredQueryResult<?, ?>) remote.result;
+			Object cleanerResult = wrapper.delegate();
+			var raw = (AbstractCloseableIteration<?>) field(cleanerResult, "delegate");
+			Cleaner.Cleanable cleanable = useCleaner
+					? (Cleaner.Cleanable) field(cleanerResult, "cleanable")
+					: null;
+			Future<?> cleanup = remote.clientWorker.submit(() -> {
+				if (useCleaner) {
+					cleanable.clean();
+				} else {
+					remote.connection.close();
+				}
+			});
+
+			try {
+				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+				while (!raw.isClosed() && !cleanup.isDone() && System.nanoTime() < deadline) {
+					Thread.sleep(5);
+				}
+				assertTrue(raw.isClosed(), "cleanup closes the underlying result while the response is still live");
+				assertFalse(wrapper.isClosed(), "cleanup bypasses the outer result");
+			} finally {
+				remote.finishNormally.countDown();
+			}
+			cleanup.get(10, TimeUnit.SECONDS);
+			assertTrue(remote.workerStopped.await(10, TimeUnit.SECONDS));
+			assertNull(remote.serverFailure.get());
+			assertThrows(RepositoryException.class, () -> remote.repository.cancelQuery(remote.parentId));
+			assertEquals(remote.parentId, remote.cancelledId.get(),
+					"the released registration must not translate the parent to the closed child");
+		}
+	}
+
+	private static Object field(Object target, String name) throws ReflectiveOperationException {
+		Field field = target.getClass().getDeclaredField(name);
+		field.setAccessible(true);
+		return field.get(target);
 	}
 
 	private void assertReturnedResultRemainsCancellable(ResultKind kind) throws Exception {

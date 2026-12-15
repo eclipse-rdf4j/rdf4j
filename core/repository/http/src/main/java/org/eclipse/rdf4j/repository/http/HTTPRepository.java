@@ -22,6 +22,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -386,12 +387,22 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 			return sessions;
 		});
 		QueryRequestContext.Activation activation = QueryRequestContext.activate(outgoingId);
-		Runnable unregister = () -> activeQuerySessions.computeIfPresent(incomingId, (k, sessions) -> {
-			sessions.remove(outgoingId, session);
-			return sessions.isEmpty() ? null : sessions;
-		});
+		AtomicBoolean released = new AtomicBoolean();
+		Runnable unregister = () -> {
+			if (released.compareAndSet(false, true)) {
+				activeQuerySessions.computeIfPresent(incomingId, (k, sessions) -> {
+					sessions.remove(outgoingId, session);
+					return sessions.isEmpty() ? null : sessions;
+				});
+			}
+		};
 		return new OutgoingQuery() {
 			private boolean retained;
+
+			@Override
+			public Runnable responseCleanup() {
+				return unregister;
+			}
 
 			@Override
 			public TupleQueryResult retain(TupleQueryResult result) {
@@ -427,6 +438,10 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 	 * another thread without changing that thread's request context.
 	 */
 	interface OutgoingQuery extends AutoCloseable {
+		default Runnable responseCleanup() {
+			return null;
+		}
+
 		default TupleQueryResult retain(TupleQueryResult result) {
 			return result;
 		}

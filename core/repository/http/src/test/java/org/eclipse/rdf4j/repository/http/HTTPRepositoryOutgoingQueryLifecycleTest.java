@@ -224,6 +224,9 @@ class HTTPRepositoryOutgoingQueryLifecycleTest {
 				when(activeSession.sendTupleQuery(any(), any(), any(), any(), anyBoolean(), anyInt(),
 						(WeakReference<?>) isNull(), any(Binding[].class)))
 								.thenAnswer(invocation -> sendResult());
+				when(activeSession.sendTupleQueryWithResponseCleanup(any(), any(), any(), any(), anyBoolean(),
+						anyInt(), any(Runnable.class), any(Binding[].class)))
+								.thenAnswer(invocation -> sendResult());
 			} else {
 				GraphQueryResult graphResult = mock(GraphQueryResult.class);
 				when(graphResult.getNamespaces()).thenReturn(Map.of("ex", "urn:"));
@@ -231,6 +234,9 @@ class HTTPRepositoryOutgoingQueryLifecycleTest {
 				value = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"), vf.createIRI("urn:o"));
 				when(activeSession.sendGraphQuery(any(), any(), any(), any(), anyBoolean(), anyInt(),
 						(WeakReference<?>) isNull(), any(Binding[].class)))
+								.thenAnswer(invocation -> sendResult());
+				when(activeSession.sendGraphQueryWithResponseCleanup(any(), any(), any(), any(), anyBoolean(),
+						anyInt(), any(Runnable.class), any(Binding[].class)))
 								.thenAnswer(invocation -> sendResult());
 			}
 			repository.init();

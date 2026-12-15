@@ -53,9 +53,13 @@ public class HTTPTupleQuery extends AbstractHTTPQuery implements TupleQuery {
 			applyLmdbQueryHints();
 			conn.flushTransactionState(Protocol.Action.QUERY);
 
-			return outgoing
-					.retain(client.sendTupleQuery(queryLanguage, queryString, baseURI, dataset, getIncludeInferred(),
-							getMaxExecutionTime(), ((WeakReference<?>) null), getBindingsArray()));
+			Runnable responseCleanup = outgoing.responseCleanup();
+			if (responseCleanup == null) {
+				return client.sendTupleQuery(queryLanguage, queryString, baseURI, dataset, getIncludeInferred(),
+						getMaxExecutionTime(), ((WeakReference<?>) null), getBindingsArray());
+			}
+			return outgoing.retain(client.sendTupleQueryWithResponseCleanup(queryLanguage, queryString, baseURI,
+					dataset, getIncludeInferred(), getMaxExecutionTime(), responseCleanup, getBindingsArray()));
 		} catch (IOException | RepositoryException | MalformedQueryException e) {
 			throw new HTTPQueryEvaluationException(e.getMessage(), e);
 		}
