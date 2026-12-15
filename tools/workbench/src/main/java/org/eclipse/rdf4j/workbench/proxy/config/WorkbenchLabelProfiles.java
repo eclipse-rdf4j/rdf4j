@@ -42,8 +42,9 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * graph.label-profile.people.rule.2.query = ?resource foaf:accountName ?label
  * </pre>
  *
- * {@code repositories} names the repositories a profile is on for until a user switches it: {@code *} for every
- * repository, or repository ids; without it the profile is offered and off. Rules are tried in the order of their
+ * {@code repositories} names the repositories a profile is on for until a user switches it: repository ids, or
+ * patterns in which {@code *} stands for any characters ({@code sales-*}; {@code *} alone is every repository), which
+ * the page matches (label-profiles.ts); without it the profile is offered and off. Rules are tried in the order of their
  * numbers. The page reads the formats and asks the queries (label-rules.ts); what can be checked without a repository
  * is checked here, so that a mistake stops the Workbench from starting rather than leaving resources unnamed.
  */

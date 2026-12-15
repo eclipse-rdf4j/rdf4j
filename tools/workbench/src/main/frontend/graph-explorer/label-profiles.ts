@@ -21,7 +21,7 @@ export type LabelProfile = {
   id: string;
   title: string;
   description?: string;
-  /** The repositories the profile is on for until the user says otherwise; "*" is every repository. */
+  /** The repositories the profile is on for until the user says otherwise: ids, or patterns such as "sales-*"; "*" is every repository. */
   repositories: string[];
   rules: LabelRule[];
 };
@@ -59,7 +59,13 @@ export function parseLabelProfiles(value: unknown): LabelProfile[] {
 /** Whether a profile is on for a repository: the user's choice for it, else the deployment's. */
 export function profileIsOn(profile: LabelProfile, repositoryId: string, choices: ProfileChoices): boolean {
   if (Object.hasOwn(choices, profile.id)) return choices[profile.id];
-  return profile.repositories.includes("*") || profile.repositories.includes(repositoryId);
+  return profile.repositories.some((named) => namesRepository(named, repositoryId));
+}
+/** Whether what a profile names is this repository: its id, or a pattern in which * stands for any characters. */
+function namesRepository(named: string, repositoryId: string): boolean {
+  if (!named.includes("*")) return named === repositoryId;
+  const pattern = named.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+  return new RegExp(`^${pattern}$`, "s").test(repositoryId);
 }
 
 /** The rules to name a repository's resources by, in the order they are tried: the user's, then each profile that is on. */

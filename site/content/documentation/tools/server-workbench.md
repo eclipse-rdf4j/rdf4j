@@ -353,7 +353,7 @@ of two kinds:
 graph.label-profiles=people
 graph.label-profile.people.title=People by name
 graph.label-profile.people.description=Names people by their given and family names.
-# The repositories the profile is on for: * for every repository, or repository IDs.
+# The repositories the profile is on for: repository IDs or patterns such as REPO000*; * alone is every repository.
 graph.label-profile.people.repositories=*
 graph.label-profile.people.prefix.foaf=http://xmlns.com/foaf/0.1/
 graph.label-profile.people.rule.1.type=foaf:Person
@@ -363,8 +363,10 @@ graph.label-profile.people.rule.2.query=?resource foaf:accountName ?name . BIND(
 ```
 
 - `graph.label-profiles`: the IDs of the profiles, in the order they are offered and tried.
-- `graph.label-profile.<id>.repositories`: where the profile is on until a user switches it. Without this key the
-  profile is offered and off. Users switch a profile on or off for the repository they are looking at, under
+- `graph.label-profile.<id>.repositories`: where the profile is on until a user switches it: repository IDs or
+  patterns, separated by commas or spaces. In a pattern `*` stands for any characters, so `REPO000*` is every
+  repository whose ID starts with `REPO000`, and `*` alone is every repository. IDs are matched with their case.
+  Without this key the profile is offered and off. Users switch a profile on or off for the repository they are looking at, under
   **Labels, languages and graphs** on the Graph page; the choice is kept in their browser.
 - `graph.label-profile.<id>.prefix.<prefix>`: a prefix the profile's rules use. A class (`type`) may also use the
   prefixes of `namespaces` and of the fallback list; formats and queries may use the repository's prefixes too.

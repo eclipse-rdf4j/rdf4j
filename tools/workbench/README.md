@@ -318,7 +318,8 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   graph) and the predicates of a class's instances (`classPredicatesQuery`, a
   bounded read, once per class). A deployment provides
   rules as label profiles in `workbench.properties` (`graph.label-profiles`, `WorkbenchLabelProfiles.java`, served
-  at `/label-profiles`): on for the repositories it names, and switched per repository in the same panel. The Spring
+  at `/label-profiles`): on for the repositories it names (ids, or patterns such as `sales-*`, matched by
+  `profileIsOn`), and switched per repository in the same panel. The Spring
   Boot runner registers that servlet itself (`Rdf4jServerWorkbenchApplication`), as it does every servlet of `web.xml`.
 - `link-counts.ts` and `linkCountQuery` give the "+N" badges (links in the repository minus loaded ones); Expand
   passes the loaded statements to `expandQuery`, which leaves them out with `MINUS { VALUES … }`.

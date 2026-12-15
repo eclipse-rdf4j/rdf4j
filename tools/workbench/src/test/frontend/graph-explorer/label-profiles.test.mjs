@@ -65,6 +65,26 @@ test("a profile is on where the deployment says, until the user switches it for 
   assert.equal(profileIsOn(offered, "any", { offered: true }), true);
 });
 
+test("a profile names repositories by id or by a pattern in which * stands for any characters", () => {
+  const on = (repositories, repositoryId) =>
+    profileIsOn(parseLabelProfiles([{ id: "p", repositories, rules: [person] }])[0], repositoryId, {});
+  assert.equal(on(["REPO000*"], "REPO0001"), true);
+  assert.equal(on(["REPO000*"], "REPO000"), true);
+  assert.equal(on(["REPO000*"], "REPO0010"), false);
+  assert.equal(on(["REPO000*"], "XREPO0001"), false);
+  assert.equal(on(["REPO000*"], "repo0001"), false);
+  assert.equal(on(["*-prod"], "sales-prod"), true);
+  assert.equal(on(["*-prod"], "sales-prod-2"), false);
+  assert.equal(on(["sales-*-eu", "hr"], "sales-2026-eu"), true);
+  assert.equal(on(["sales-*-eu", "hr"], "hr"), true);
+  assert.equal(on(["sales-*-eu", "hr"], "hr2"), false);
+  // Only * is special: what a regular expression would read otherwise is taken as written.
+  assert.equal(on(["a.c*"], "abcd"), false);
+  assert.equal(on(["a.c*"], "a.cd"), true);
+  assert.equal(on(["(x)+*"], "(x)+1"), true);
+  assert.equal(on(["**"], "any"), true);
+});
+
 test("the user's rules are tried first, then the profiles that are on, in the deployment's order", () => {
   const profiles = parseLabelProfiles(served);
   const own = { format: "{foaf:nick}", prefixes: { foaf: FOAF } };
