@@ -46,13 +46,11 @@ public class Sign extends MathFunction {
 		int signum;
 		switch (FunctionArgs.numericKind(literal)) {
 		case INTEGER:
-			signum = literal.integerValue().signum();
-			break;
 		case DECIMAL:
-			signum = literal.decimalValue().signum();
+			signum = FunctionArgs.toDecimal(this, literal).signum();
 			break;
 		default:
-			double d = literal.doubleValue();
+			double d = FunctionArgs.toDouble(this, literal);
 			if (Double.isNaN(d)) {
 				throw new ValueExprEvaluationException("sign of NaN is undefined");
 			}

@@ -354,29 +354,41 @@ public final class JsonSupport {
 			throw error("Unterminated string");
 		}
 
-		private Object readNumber() {
+		private boolean consume(char c) {
+			if (pos < s.length() && s.charAt(pos) == c) {
+				pos++;
+				return true;
+			}
+			return false;
+		}
+
+		private void readDigits() {
 			int start = pos;
-			boolean fraction = false;
-			boolean exponent = false;
-			if (s.charAt(pos) == '-') {
+			while (pos < s.length() && s.charAt(pos) >= '0' && s.charAt(pos) <= '9') {
 				pos++;
 			}
-			while (pos < s.length()) {
-				char c = s.charAt(pos);
-				if (c >= '0' && c <= '9') {
-					pos++;
-				} else if (c == '.' && !fraction && !exponent) {
-					fraction = true;
-					pos++;
-				} else if ((c == 'e' || c == 'E') && !exponent) {
-					exponent = true;
-					pos++;
-					if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) {
-						pos++;
-					}
-				} else {
-					break;
+			if (start == pos) {
+				throw error("Expected digit in number");
+			}
+		}
+
+		private Object readNumber() {
+			int start = pos;
+			consume('-');
+			// A leading zero completes the integer part. Any further digit is unexpected trailing content.
+			if (!consume('0')) {
+				readDigits();
+			}
+			boolean fraction = consume('.');
+			if (fraction) {
+				readDigits();
+			}
+			boolean exponent = consume('e') || consume('E');
+			if (exponent) {
+				if (!consume('+')) {
+					consume('-');
 				}
+				readDigits();
 			}
 			String text = s.substring(start, pos);
 			try {
