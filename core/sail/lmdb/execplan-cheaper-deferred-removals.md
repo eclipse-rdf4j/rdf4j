@@ -21,7 +21,7 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
 ## Progress
 
 - [x] (2026-12-15 13:05Z) Research and design (this document).
-- [ ] Milestone 0: baseline counts at the last commit of the previous plan.
+- [x] (2026-12-15 19:15Z) Milestone 0: baseline at f243c6f05f. Per update: 1.68 `locateStored` searches, 1.99 `ChunkUpdater.remove` calls, 1.78 chunk decodes, 2.69 chunk writes, 0.88 `ChunkRemover` loads and writes. Times not usable (machine loaded). Evidence in `cheaper-deferred-removals-evidence.txt` (untracked, repository root).
 - [ ] Milestone 1: adaptive deferral in `ChunkUpdater.remove`.
 - [ ] Milestone 2: spike on the slower `ChunkUpdater.writeChunk`.
 - [ ] Milestone 3: end-to-end measurement and module run.
@@ -31,6 +31,7 @@ To see it working: a new test in `ChunkUpdaterRemovalTest` feeds a batch whose r
 
 - Observation (from the previous plan's Milestone 4): per update in the harness, `ChunkUpdater.remove` runs 1.99 times at 3.3 µs on average under method timing; `cacheAnchor` (chunk decodes) runs 1.78 times, of which about 0.76 come from `remove`; `ChunkRemover.load` runs 0.88 times. So about 0.76 + 0.88 = 1.64 removals per update pay a `locateStored` search, and about 0.35 find their chunk already cached. `ChunkUpdater.writeChunk` takes 2.29 µs per call against 1.86 µs before the merged pass, for the same number of calls (1.81 per update); Milestone 2 looks into that.
 
+- Observation (Milestone 0): the counts at f243c6f05f equal those of the previous plan's Milestone 4 run exactly (the harness is deterministic), and `locateStored` runs 503,601 times, 1.68 per update. At least 263,958 of those searches (0.88 per update, the `ChunkRemover` loads) end in a deferral that `ChunkRemover` locates again. Under the load during this run (load average 3.7), method-timing averages were about 1.7 times those of the previous plan's run and plain update times varied from 36.8 to 52.6 µs, so Milestone 3 must judge time only from alternating pairs and use the counts as the primary result.
 
 ## Decision Log
 
