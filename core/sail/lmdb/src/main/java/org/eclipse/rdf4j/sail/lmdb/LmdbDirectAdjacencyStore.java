@@ -2258,29 +2258,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		LmdbAdjacencyOverlaySet overlays = state.overlays();
 		if (overlays != null) {
-			LatestRowNode latest = overlays.findLatest(rawKey, plane, rawPredicateId);
-			if (latest != null) {
-				LmdbAdjacencyDeltaGeneration generation = latest.generation();
-				if (generation.revision() <= snapshot) {
-					long found = generation.handleAt(latest.rowIndex());
-					return found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE
-							? ResolvedRow.EXACT_EMPTY
-							: new ResolvedRow(found, generation.catalog(), null, false);
-				}
-				// The newest version is in the future: preserve the older snapshot's generation search.
-				for (int i = overlays.generationCount() - 1; i >= 0; i--) {
-					generation = overlays.generation(i);
-					if (generation.revision() > snapshot) {
-						continue;
-					}
-					long found = generation.find(rawKey, plane, rawPredicateId);
-					if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
-						return ResolvedRow.EXACT_EMPTY;
-					}
-					if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
-						return new ResolvedRow(found, generation.catalog(), null, false);
-					}
-				}
+			ResolvedRow overlay = resolveOverlayRow(overlays, snapshot, rawKey, plane, rawPredicateId);
+			if (overlay != null) {
+				return overlay;
 			}
 		}
 		LmdbInMemoryAdjacencyIndex base = state.base();
@@ -2302,6 +2282,36 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND
 				? ResolvedRow.EXACT_EMPTY
 				: new ResolvedRow(handle, base.arenaCatalog(), null, false);
+	}
+
+	/** Returns null when the base still owns the row at this revision. */
+	private static ResolvedRow resolveOverlayRow(LmdbAdjacencyOverlaySet overlays, long snapshot, long rawKey,
+			int plane, long rawPredicateId) {
+		LatestRowNode latest = overlays.findLatest(rawKey, plane, rawPredicateId);
+		if (latest != null) {
+			LmdbAdjacencyDeltaGeneration generation = latest.generation();
+			if (generation.revision() <= snapshot) {
+				long found = generation.handleAt(latest.rowIndex());
+				return found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE
+						? ResolvedRow.EXACT_EMPTY
+						: new ResolvedRow(found, generation.catalog(), null, false);
+			}
+			// The newest version is in the future: preserve the older snapshot's generation search.
+			for (int i = overlays.generationCount() - 1; i >= 0; i--) {
+				generation = overlays.generation(i);
+				if (generation.revision() > snapshot) {
+					continue;
+				}
+				long found = generation.find(rawKey, plane, rawPredicateId);
+				if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
+					return ResolvedRow.EXACT_EMPTY;
+				}
+				if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
+					return new ResolvedRow(found, generation.catalog(), null, false);
+				}
+			}
+		}
+		return null;
 	}
 
 	// ------------------------------------------------------------------
@@ -2368,6 +2378,27 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				cancellation);
 	}
 
+	// The published catalog includes every overlay extension. It can retain deleted names and always
+	// includes the default graph, so only absence of a named ID proves that the result is empty.
+	boolean isContextEmpty(LmdbAdjacencyReadView view, long predicate, long context) {
+		// A catalog hit only declines the shortcut. Only a miss needs the snapshot and coverage proof.
+		return context > 0 && view != null && view.fullyApplied() && view.missingContext(context)
+				&& coversAppliedSnapshot(view, predicate);
+	}
+
+	boolean emptyContext(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
+			StatementOrder order, AdjacencyAccessObserver observer, CursorCancellation cancellation) {
+		if (!isContextEmpty(view, predicate, context)) {
+			return false;
+		}
+		if (cancellation != null) {
+			cancellation.forWorker().checkpointNow();
+		}
+		metrics.recordExactMiss();
+		observe(observer, true, "EXACT_EMPTY", order, subject, predicate, object, context);
+		return true;
+	}
+
 	private RecordIterator open(LmdbAdjacencyReadView view, Txn txn, StatementOrder order, long subject,
 			long predicate, long object, long context, boolean explicit,
 			LmdbAdjacencyLookupContext searchContext, LmdbDirectAdjacencyIterator reusableIterator,
@@ -2387,6 +2418,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			observe(observer, false, FallbackReason.READ_YOUR_WRITES.name(), order, subject, predicate, object,
 					context);
 			return null;
+		}
+		if (emptyContext(view, subject, predicate, object, context, order, observer, cancellation)) {
+			return EmptyRecordIterator.INSTANCE;
 		}
 		boolean subjectBound = subject > 0;
 		boolean objectBound = object > 0;
@@ -2634,6 +2668,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (!exactFullSnapshot(view)) {
 			return null;
 		}
+		if (emptyContext(view, subject, predicate, object, context, order, null, cancellation)) {
+			return EmptyRecordIterator.INSTANCE;
+		}
 		RecordIterator result;
 		if (order == null || order == StatementOrder.P) {
 			int direction = predicate <= 0 ? nodePredicateDirection(view, subject, object, explicit) : -1;
@@ -2670,6 +2707,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		if (!exactFullSnapshot(view)) {
 			return null;
+		}
+		if (emptyContext(view, subject, predicate, object, context, null, null, cancellation)) {
+			return EmptyRecordIterator.INSTANCE;
 		}
 		RecordIterator broad = predicate > 0
 				? openCompletePredicateSlice(view, subject, predicate, object, context, explicit, null, cancellation)
@@ -2747,6 +2787,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (graphCancellation != null) {
 			graphCancellation.checkpointNow();
 		}
+		if (context > 0 && view.missingContext(context)) {
+			return 0;
+		}
 		Runnable poll = graphContinuationPoll(context, graphCancellation);
 		double rows = 0D;
 		if (predicate > 0) {
@@ -2811,21 +2854,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private boolean exactFullSnapshot(LmdbAdjacencyReadView view) {
-		if (view == null || !view.servesSnapshot() || closed || options.mode() != DirectAdjacencyMode.PREFER
-				|| writeTransactionBlocksAdjacency()) {
-			return false;
-		}
-		LmdbAdjacencyPublishedState state = view.state();
-		if (state.base() == null || !state.base().coverage().isFull()
-				|| view.snapshotRevision() > state.appliedRevision()) {
-			return false;
-		}
-		for (PendingTable pending : state.pending()) {
-			if (pending.revision() <= view.snapshotRevision()) {
-				return false;
-			}
-		}
-		return true;
+		return exactSnapshot(view, -1);
+	}
+
+	private boolean exactSnapshot(LmdbAdjacencyReadView view, long predicate) {
+		return view != null && view.fullyApplied() && coversAppliedSnapshot(view, predicate);
+	}
+
+	private boolean coversAppliedSnapshot(LmdbAdjacencyReadView view, long predicate) {
+		return !closed && options.mode() == DirectAdjacencyMode.PREFER
+				&& !writeTransactionBlocksAdjacency()
+				&& (view.base().coverage().isFull() || predicate > 0 && planeCovered(view, predicate));
 	}
 
 	/** Opens one fixed-predicate slice after {@link #exactFullSnapshot} proved the parent sweep restart-free. */
@@ -2923,15 +2962,6 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			observe(observer, false, completeAdjacencyDeclineReason(view, predicate), order, subject, predicate,
 					object, context);
 			return null;
-		}
-		if (context > 0L && view.state().contextCatalog().ordinalForRaw(context) < 0) {
-			// The published catalog contains the base plus every overlay extension. Once the complete-adjacency bind
-			// above has proved all revisions through this snapshot applied, absence from that catalog proves no row can
-			// match even when the snapshot is served by overlay generations.
-			adjacency.close();
-			metrics.recordExactMiss();
-			observe(observer, true, "EXACT_EMPTY", order, subject, predicate, object, context);
-			return EmptyRecordIterator.INSTANCE;
 		}
 		metrics.recordHit();
 		observeOpened(adjacency, observer, "ROOT_SCAN", order, subject, predicate, object, context);
@@ -3790,6 +3820,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (plan.rejectsEveryContext()) {
 			return LmdbPrefixRunCursor.EMPTY;
 		}
+		if (plan.hasContextFilter() && exactSnapshot(view, predicate)
+				&& plan.excludesAll(view.state().contextCatalog(), cancellation)) {
+			metrics.recordExactMiss();
+			return LmdbPrefixRunCursor.EMPTY;
+		}
 		if (plan.adjacencyKind() == LmdbPrefixRunPlan.AdjacencyKind.PREDICATE) {
 			if (predicate <= 0 && !exactCurrentFullCoverage(view)
 					|| predicate > 0 && (view.snapshotRevision() != view.state().appliedRevision()
@@ -4214,6 +4249,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		boolean subjectBound = subject > 0;
 		boolean objectBound = object > 0;
+		if (isContextEmpty(view, predicate, context)) {
+			metrics.recordExactMiss();
+			return 0;
+		}
 		if (!subjectBound && !objectBound && context >= 0) {
 			// A graph-bound count uses physical page proofs. When an LMDB index leads with every bound
 			// field its range walk visits only the matching entries and wins; otherwise count the exact view's
@@ -4273,10 +4312,6 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (boundNeighbor < 0 && context < 0) {
 			metrics.recordHit();
 			return edges;
-		}
-		if (context > 0 && contexts.ordinalForRaw(context) < 0) {
-			metrics.recordExactMiss();
-			return 0;
 		}
 		long from = 0;
 		if (boundNeighbor > 0) {
