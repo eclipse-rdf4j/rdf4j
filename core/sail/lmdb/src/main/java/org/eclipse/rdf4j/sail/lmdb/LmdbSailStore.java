@@ -108,6 +108,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.InternedIRI;
+import org.eclipse.rdf4j.model.impl.AbstractMemoryOverflowModel;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.model.impl.DecimalLiteral;
 import org.eclipse.rdf4j.model.impl.GenericStatement;
@@ -165,7 +166,44 @@ import org.slf4j.event.Level;
  */
 class LmdbSailStore implements SailStore {
 	/** Private disk models need checkpoint recovery, not an input-sized in-heap fresh-value dictionary. */
-	static final class PrivateModelWriterOwner {
+	final class PrivateModelWriterOwner implements AutoCloseable {
+		private static final long SPILL_CHUNK_BYTES = 1L << 20;
+		// Allow for a PendingTriple, two map entries and the small context map for a distinct triple.
+		private static final long LOOKUP_BYTES_PER_ROW = 384;
+		private boolean importing;
+
+		boolean isOverflow() {
+			return temporaryOverflow;
+		}
+
+		void setImporting(boolean importing) {
+			this.importing = importing;
+		}
+
+		void checkTransaction() {
+			checkWriterTransaction(this);
+		}
+
+		Statement capture(Resource subject, IRI predicate, Value object, Resource context) {
+			return captureMutationStatement(SimpleValueFactory.getInstance()
+					.createStatement(subject, predicate,
+							object, context));
+		}
+
+		/** An empty result requires the ordinary committed read, including its publication barrier. */
+		Optional<Boolean> contains(SailSink sink, Resource subject, IRI predicate, Value object, Resource context) {
+			if (!temporaryOverflow || !(sink instanceof LmdbSailSink writer) || writer.fixedWriterOwner != this
+					|| !writer.nativeCheckpoints || !writer.explicit || !writer.ownsNoneState()
+					|| valueStore.getFormat().isLegacy() && LegacySemanticScope.containsLanguage(object)) {
+				return Optional.empty();
+			}
+			return writer.containsInOverflow(subject, predicate, object, context);
+		}
+
+		@Override
+		public void close() {
+			completeWriterRollback(this);
+		}
 	}
 
 	private static final class ReplayRetirementExecutor {
@@ -2892,6 +2930,7 @@ class LmdbSailStore implements SailStore {
 	private volatile CommitListener commitListener;
 	private PostCommitBackupPublisher postCommitBackupPublisher;
 	private final boolean backupPublicationEnabled;
+	private final boolean temporaryOverflow;
 
 	private final boolean backupBoundaryTrackingEnabled;
 
@@ -3458,14 +3497,18 @@ class LmdbSailStore implements SailStore {
 					.putIfAbsent(statement.getContext(), statement);
 		}
 
-		List<Statement> pendingMatches(Resource subject, IRI predicate, Value object, Resource[] contexts) {
+		private Map<Resource, Statement> pendingContexts(Resource subject, IRI predicate, Value object) {
 			if (pendingLookup == null) {
 				pendingLookup = new HashMap<>();
 				for (int i = 0; i < size; i++) {
 					indexPendingStatement(statements[i]);
 				}
 			}
-			Map<Resource, Statement> matching = pendingLookup.get(new PendingTriple(subject, predicate, object));
+			return pendingLookup.get(new PendingTriple(subject, predicate, object));
+		}
+
+		List<Statement> pendingMatches(Resource subject, IRI predicate, Value object, Resource[] contexts) {
+			Map<Resource, Statement> matching = pendingContexts(subject, predicate, object);
 			if (matching == null) {
 				return List.of();
 			}
@@ -7037,6 +7080,7 @@ class LmdbSailStore implements SailStore {
 			ValueStoreFactory valueStoreFactory, TripleStoreFactory tripleStoreFactory,
 			PersistentSetFactoryFactory setFactoryFactory, FilterSelectivityStatsFactory statsFactory,
 			int asyncQueueCapacity, boolean temporaryOverflow) throws IOException, SailException {
+		this.temporaryOverflow = temporaryOverflow;
 		LmdbStoreConfig config = temporaryOverflow ? storeConfig.forTemporaryOverflow() : storeConfig;
 		this.opQueue = new CircularBuffer<>(asyncQueueCapacity);
 		this.backupBoundaryTrackingEnabled = !temporaryOverflow;
@@ -11010,6 +11054,59 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		/** Only the private spill writer can answer a duplicate probe without publishing the current chunk. */
+		private Optional<Boolean> containsInOverflow(Resource subject, IRI predicate, Value object, Resource context) {
+			acquireMutationStoreAccess();
+			try (SailWriteContinuation.Scope continuation = beginNativeContinuation()) {
+				NoneWriteState state = noneState();
+				if (state.pending != null) {
+					Map<Resource, Statement> matches = state.pending.pendingContexts(subject, predicate, object);
+					if (matches != null && matches.containsKey(context)) {
+						return Optional.of(true);
+					}
+				}
+				if (state.pending == null && state.rows == 0) {
+					return Optional.empty();
+				}
+				while (true) {
+					try {
+						if (!storeTxnStarted.get()) {
+							startTransaction(false);
+						}
+						if (!ownsActiveBackingTransaction() || multiThreadingActive
+								|| storeTransactionThread != Thread.currentThread()) {
+							return Optional.empty();
+						}
+						long s = valueStore.getId(subject);
+						if (s == LmdbValue.UNKNOWN_ID) {
+							return Optional.of(false);
+						}
+						long p = valueStore.getId(predicate);
+						long o = valueStore.getId(object);
+						long c = context == null ? 0L : valueStore.getId(context);
+						if (p == LmdbValue.UNKNOWN_ID || o == LmdbValue.UNKNOWN_ID || c == LmdbValue.UNKNOWN_ID) {
+							return Optional.of(false);
+						}
+						try (RecordIterator records = matchingWriterRecords(s, p, o, c, true, object)) {
+							return Optional.of(records.next() != null);
+						}
+					} catch (IOException | RuntimeException failure) {
+						if (!recoverNoneCapacity(failure)) {
+							throw failure;
+						}
+					}
+				}
+			} catch (IOException failure) {
+				rollbackAfterMutationFailure(failure);
+				throw new SailException(failure);
+			} catch (RuntimeException | Error failure) {
+				rollbackAfterMutationFailure(failure);
+				throw failure;
+			} finally {
+				sinkStoreAccessLock.unlock();
+			}
+		}
+
 		private synchronized void releaseMutationLease() {
 			WriterLease lease = writerLease;
 			writerLease = null;
@@ -11980,13 +12077,19 @@ class LmdbSailStore implements SailStore {
 			state.publicationRequested = false;
 			state.controller = this;
 			long retainedBytes = ValueStore.estimatedRetainedBytes(statement);
+			boolean spill = temporaryOverflow && fixedWriterOwner instanceof PrivateModelWriterOwner model
+					&& !model.importing;
+			long chunkBytes = spill ? PrivateModelWriterOwner.SPILL_CHUNK_BYTES : NoneWriteState.MAX_CHUNK_BYTES;
+			if (spill) {
+				retainedBytes = LmdbUtil.saturatedAdd(retainedBytes, PrivateModelWriterOwner.LOOKUP_BYTES_PER_ROW);
+			}
 			long addedStorage = state.pending == null || state.pending.explicit != explicit
 					? PendingNoneBatch.initialStorageBytes()
 					: state.pending.estimatedStorageBytes(state.pending.size + 1)
 							- state.pending.estimatedStorageBytes(state.pending.size);
 			if (LmdbUtil.saturatedAdd(state.retainedBytes,
 					LmdbUtil.saturatedAdd(state.pendingBytes,
-							LmdbUtil.saturatedAdd(retainedBytes, addedStorage))) > NoneWriteState.MAX_CHUNK_BYTES
+							LmdbUtil.saturatedAdd(retainedBytes, addedStorage))) > chunkBytes
 					&& (state.rows > 0 || state.pending != null)) {
 				if (state.pending != null) {
 					state.pendingSink.flushNoneBatch();
@@ -12013,8 +12116,15 @@ class LmdbSailStore implements SailStore {
 			state.pendingBytes = LmdbUtil.saturatedAdd(state.pendingBytes,
 					LmdbUtil.saturatedAdd(retainedBytes, storageGrowth));
 			recordNoneRetention(state);
-			if (batch.size == batch.limit || state.pendingBytes >= NoneWriteState.MAX_CHUNK_BYTES) {
+			// Encoding a full pending batch still retains its replay work. Bound the entire private
+			// publication, including already encoded rows, before accepting more low-heap writes.
+			boolean publish = spill && (state.rows + batch.size >= Math.max(1, AbstractMemoryOverflowModel.BATCH_SIZE)
+					|| LmdbUtil.saturatedAdd(state.retainedBytes, state.pendingBytes) >= chunkBytes);
+			if (batch.size == batch.limit || state.pendingBytes >= NoneWriteState.MAX_CHUNK_BYTES || publish) {
 				flushNoneBatch();
+				if (publish && storeTxnStarted.get()) {
+					checkpointNoneChunk();
+				}
 			}
 		}
 
