@@ -1,0 +1,41 @@
+# LMDB transaction-size sweep against RDF4J 6.1.0
+
+## What is being measured
+
+Each fresh store gets three SERIALIZABLE transactions: add N and prepare/rollback; add a different N and commit; then add another distinct N and prepare/rollback. The same Java code executes on both versions. The oracle checks that the committed quads, and only those quads, survive reopening. Repository startup, term creation, and verification are not timed. Each leg includes the additions; the published result does not substitute commit-only or a sum for the three legs.
+
+Java 25, G1, 768 MiB heap, four visible processors, spoc/posc, both LMDB maps initially 10 MiB, forceSync=false, and lexical checkpoints off. Primary timing has lock tracking off. Separate lock-on and CPU-only JFR runs are diagnostics; they are not timing samples. CPU sampling requests 1 ms and may run at a coarser effective period. This is one short-IRI workload, not a durability, multiwriter, long-literal, or steady-state import throughput claim.
+
+## Baseline Docker sweep
+
+[Run 49658522463](https://github.com/HASMAC-AS/rdf4j/actions/runs/49658522463) is the pre-fix experiment engine at 82080b9a6 plus a benchmark-only change. Two interleaved forks per arm gave **2,080 exact reopened scored cycles** across 16 sizes. Positive deltas are slower than 6.1.0. Cycle medians are computed independently, not calculated by summing leg medians.
+
+| Statements | Cycles per arm | First rollback leg | Commit leg | Final rollback leg | Whole cycle |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 122 | +1409.2% | +246.7% | +873.5% | +430.3% |
+| 32 | 122 | +1347.3% | +194.7% | +863.6% | +346.7% |
+| 64 | 122 | +1266.3% | +103.4% | +745.6% | +231.2% |
+| 128 | 122 | +1176.4% | +46.6% | +612.3% | +135.8% |
+| 256 | 122 | +997.6% | +65.5% | +456.0% | +128.0% |
+| 512 | 122 | +807.0% | +78.1% | +352.8% | +123.4% |
+| 1,024 | 122 | +790.0% | +25.5% | +303.5% | +74.3% |
+| 2,048 | 34 | +566.9% | +5.8% | +280.0% | +39.9% |
+| 4,096 | 34 | +522.5% | +2.6% | +225.8% | +33.0% |
+| 8,192 | 34 | +95.8% | -17.1% | +61.6% | -7.3% |
+| 16,384 | 34 | +43.5% | -27.1% | +37.1% | -21.0% |
+| 32,768 | 10 | +26.3% | -46.9% | +21.1% | -42.4% |
+| 65,536 | 10 | +27.5% | -24.7% | +18.7% | -14.5% |
+| 131,072 | 10 | +13.0% | -38.5% | +18.8% | -34.7% |
+| 200,000 | 10 | -5.5% | -32.1% | -11.7% | -30.2% |
+| 262,144 | 10 | +3.1% | -35.2% | +0.4% | -32.0% |
+
+Only 200,000 was faster on all three legs in this Docker baseline. 200,000 and 262,144 were both within the earlier 15% ceiling for all three. At 16 statements the full cycle was 1.414 ms versus 0.267 ms in 6.1.0. The native comparison also found a large tiny-transaction gap. The native lock-on control did not remove it. A separate reused-repository diagnostic likewise found a gap after JIT warmup, so fresh store creation was not the only explanation.
+
+## Follow-up changes
+
+* [Small frozen additions](https://github.com/HASMAC-AS/rdf4j/commit/5588c8513ce661c0636424be8087e1c5beca06d0): below the prepared-batch minimum, skip unused fresh-import projection and estimate all retained values without a distinct sketch when no extra growth is predicted. Fall back for large payloads and larger estimates. Preserve the complete triple count.
+* [Ordinary SERIALIZABLE batches](https://github.com/HASMAC-AS/rdf4j/commit/495f8f142ec11ab9d2c042aa377add1c9eeec758): sample advisory value demand from the batch threshold and budget a first native batch on an empty map. In the fresh short-IRI diagnostic, 8,192 went from one actual replay to zero; the 4,096-row value map grew to about 65 MiB rather than 258 MiB. Reservation and replay guarantees are unchanged.
+* [Replay regression test](https://github.com/HASMAC-AS/rdf4j/commit/abae77afdbe43041bccb5fcfc8fa705a719de248): exercise a late oversized suffix at the new sampling boundary, verify the pinned snapshot and exact data after reopening.
+* [Advisory warnings](https://github.com/HASMAC-AS/rdf4j/commit/96db535e72706abbb4c3c9a3ceff25867ddf7866): a live warning already represents the buffered writer. Skip rescanning branch counters and querying maps repeatedly while that warning is active, preserving expiration and final preflight. At 65,536 statements and the default small maps, the number of advisory capacity checks measured during adds fell from 256 to 9. A staging-only diagnostic improved at 65,536 and was mixed at 32,768. This is not a three-leg speedup claim.
+
+The [second matched Docker sweep](https://github.com/HASMAC-AS/rdf4j/actions/runs/49660043351) includes the first two write-path changes. Its exact engine head does **not** include the later warning change. Use the individual legs and both verdicts in the artifact, and keep results for different commits distinct. The stricter target across sizes remains open.
