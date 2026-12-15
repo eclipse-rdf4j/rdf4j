@@ -4345,6 +4345,9 @@ class LmdbSailStore implements SailStore {
 	private volatile long publicationSequence;
 	/** Pairs a reader may lose to publications before it excludes them with the publication gate. */
 	private static final int OPTIMISTIC_PAIRING_ATTEMPTS = 3;
+	// Experimental: an aborted publication may leave unreferenced lexical rows, as after dictionary commit
+	// but before triple commit. Do not enable by default without a durable cleanup policy.
+	private final boolean lexicalCheckpoints = Boolean.getBoolean("rdf4j.lmdb.experimental.lexicalCheckpoints");
 	private volatile long pendingDictionaryCheckpointGeneration;
 	private volatile Thread pendingDictionaryCheckpointThread;
 	// Per-transaction thread locals are cleared with set(null), not remove(): remove() drops the thread's map entry,
@@ -5872,6 +5875,9 @@ class LmdbSailStore implements SailStore {
 				sinkStoreAccessLock.unlock();
 			}
 			if (retained.eligible) {
+				if (lexicalCheckpoints && owner instanceof LmdbStoreConnection) {
+					retained.frozenAdditions = coverage.frozenAdditionCount();
+				}
 				coverage.releaseAttemptCleanup();
 			}
 			return retained;
@@ -5891,6 +5897,7 @@ class LmdbSailStore implements SailStore {
 		private final SailSource.FlushBatch batch;
 		private final long commitGeneration = tripleStore.getNativeCommitGeneration();
 		private FrozenReplayCoverage coverage;
+		private int frozenAdditions;
 		private boolean eligible;
 		private boolean committed;
 		private boolean closed;
@@ -11628,6 +11635,12 @@ class LmdbSailStore implements SailStore {
 				if (prepared == null) {
 					invalidateFreshValueSession();
 				}
+				boolean lexicalPrefix = lexicalCheckpoints && explicit && !storeTxnStarted.get()
+						&& remainingHint >= ValueStore.EXACT_PREFIX_STATEMENTS && overrideContexts.length == 0
+						&& prepared == null && pendingPreparedApprovals == null && pendingBulkAdd == null
+						&& pendingFreshValueBatches.isEmpty() && namespaceTransactionOwner == null
+						&& frozenReplayPublication(writerOwner())
+						&& publicationContext.get().retainedFlush.frozenAdditions == remainingHint;
 				startTransaction(remainingHint > bulkOperationSize);
 				flushPendingBulkAdd();
 				if (prepared != null) {
@@ -11640,6 +11653,9 @@ class LmdbSailStore implements SailStore {
 				// Predicate and context ids resolved by earlier batches of this approval stay valid for the whole
 				// native lineage: an in-place resize commits them and every abort unwinds out of this method.
 				BatchValueCache resolved = new BatchValueCache();
+				if (lexicalPrefix && freshValueSession == null) {
+					resolved.lexicalWriter = storeNativeTransaction;
+				}
 
 				for (Iterator<? extends Statement> statements = approved.iterator(); statements.hasNext();) {
 					Statement statement = statements.next();
@@ -12179,6 +12195,7 @@ class LmdbSailStore implements SailStore {
 
 		/** Dictionary ids already resolved earlier within one bulk approval's native lineage. */
 		private static final class BatchValueCache {
+			private WriterTransaction lexicalWriter;
 			private final HashMap<IRI, Long> predicates = new HashMap<>();
 			private final HashMap<Resource, Long> contexts = new HashMap<>();
 		}
@@ -12254,7 +12271,19 @@ class LmdbSailStore implements SailStore {
 					}
 				}
 			}
-			if (!storeFreshNoneValues(values, ids, valueCount)) {
+			if (resolved.lexicalWriter != null) {
+				// Triple terms have independently readable dictionary indexes. No part of a batch containing
+				// such a term, nor any subsequent batch in this lineage, may be checkpointed early.
+				for (int i = 0; i < valueCount; i++) {
+					if (values[i].isTripleTerm()) {
+						resolved.lexicalWriter = null;
+						break;
+					}
+				}
+			}
+			if (resolved.lexicalWriter != null) {
+				valueStore.storeLexicalPrefix(values, ids, valueCount, resolved.lexicalWriter);
+			} else if (!storeFreshNoneValues(values, ids, valueCount)) {
 				valueStore.storeValues(values, ids, valueCount);
 			}
 			for (int i = 0; i < batch.size; i++) {

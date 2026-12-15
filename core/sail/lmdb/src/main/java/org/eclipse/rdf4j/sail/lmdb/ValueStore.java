@@ -1159,6 +1159,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private long namespaceCandidateEnvironment;
 		private volatile Thread consumer;
 		private volatile boolean failedCleanup;
+		// Writer-thread only. Neither a different input nor a replacement writer inherits this permission.
+		private Value[] lexicalBatch;
+		private boolean reservingLexicalBatch;
+		private boolean wroteTripleTerm;
 
 		private WriterPublication(Thread owner, WriterTransaction transaction) {
 			this.owner = owner;
@@ -8088,6 +8092,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return Boolean.TRUE.equals(safeRetirementReservationResize.get());
 	}
 
+	private boolean checkpointableLexicalPrefix(WriterPublication publication) {
+		return publication != null && publication == writerPublication && publication.owner == Thread.currentThread()
+				&& publication.consumer == null && publication.transaction.replayDecision == replayDecision
+				&& publication.reservingLexicalBatch && isSafeAllocationResize() && !publication.wroteTripleTerm
+				&& activeFreshValueSession == null && !invalidateRevisionOnCommit && writerReusedIds.isEmpty()
+				&& pendingValueAssociation == null && reclaimedRevisionIds.isEmpty() && droppedTermIndexDbis.isEmpty()
+				&& !retiredIdStore.hasTransactionChanges();
+	}
+
 	private boolean isFrozenReplay() {
 		TxnReplayPolicy.Decision decision = replayDecision;
 		return autoGrow && decision != null && decision.frozenReplay;
@@ -8255,7 +8268,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			boolean capacityRequired = growthPolicy.hardCapacityRequired(mapSize, occupied, requiredSize);
 			// Soft pressure schedules the ordinary writer drain; a complete frozen input needs abort/replay
 			// only when allocation would violate hard capacity. Other writing snapshots remain pinned meanwhile.
-			if (decision != null && decision.frozenReplay && capacityRequired) {
+			// Only a pre-write reservation can checkpoint a clean lexical prefix. An actual MDB_MAP_FULL
+			// may have invalidated the native transaction and still requires certified frozen replay.
+			boolean lexicalCheckpoint = capacityRequired && decision != null && decision.frozenReplay
+					&& checkpointableLexicalPrefix(publication);
+			if (capacityRequired && decision != null && decision.frozenReplay && !lexicalCheckpoint) {
 				throw frozenCapacity(null);
 			}
 			if (activeWriteTxn && growthRecommended && mapGrowthRequestListener != null) {
@@ -8270,7 +8287,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (decision != null && decision.checkpoint) {
 					throw new LmdbNativeChunkFullException(LmdbSailStore.MapResizeKind.VALUE_STORE, null);
 				}
-				if (decision != null && !decision.track) {
+				if (decision != null && !decision.track && !lexicalCheckpoint) {
 					growForTransactionRetry(requiredSize, null, decision, transaction);
 				}
 				LmdbSailStore.MapGrowthAttempt growthAttempt;
@@ -8278,6 +8295,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					// Only this supplied native writer may suspend or project the application's continuation.
 					// An independent reservation waits for its own map-growth admission below.
 					growthAttempt = activeWriteTxn ? beginMapGrowthAttempt() : null;
+					if (lexicalCheckpoint && growthAttempt == null) {
+						throw frozenCapacity(null);
+					}
 				} catch (LmdbTransactionRetryException unsafeContinuation) {
 					growForTransactionRetry(requiredSize, unsafeContinuation, decision, transaction);
 					throw unsafeContinuation;
@@ -8320,7 +8340,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						}
 
 						try {
-							transaction.invoke(() -> endTransaction(true, true));
+							long generation = nativeCommitGeneration;
+							try {
+								transaction.invoke(() -> endTransaction(true, true));
+							} catch (LmdbUtil.MapFullException mapFull) {
+								// A failed commit consumes its native pointer and can clear replayDecision.
+								if (lexicalCheckpoint && nativeCommitGeneration == generation) {
+									throw frozenCapacity(mapFull, decision);
+								}
+								throw mapFull;
+							}
 							detachStableReadSnapshots(growthAttempt);
 							txnManager.deactivate();
 
@@ -10219,8 +10248,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return mdb_cursor_get(cursor, key, value, operation);
 	}
 
-	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int count)
-			throws IOException {
+	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int count,
+			WriterPublication lexicalWriter) throws IOException {
 		int[] order = count > 1 ? sortedStoreOrder(data, count) : null;
 		if (writeTxn == 0) {
 			// Complete preflight before opening the standalone utility writer. The reservation may resize the map, so
@@ -10234,10 +10263,29 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return;
 		}
 		readTransaction(env, (stack, txn) -> {
-			reserveBatchValueCapacity(stack, txn, data, count);
+			if (lexicalWriter == null) {
+				reserveBatchValueCapacity(stack, txn, data, count);
+			} else {
+				// All inputs have been copied and all dependency IDs are resolved. No batch cursor is open.
+				lexicalWriter.reservingLexicalBatch = true;
+				try {
+					reserveBatchValueCapacity(stack, txn, data, count);
+				} finally {
+					lexicalWriter.reservingLexicalBatch = false;
+				}
+			}
 			// The reservation can checkpoint and replace the owned writer. Never retain the callback's old native
 			// handle.
-			findIds(data, coreDatatypes, indexes, ids, count, order, stack, currentWriteTxn(txn));
+			try {
+				findIds(data, coreDatatypes, indexes, ids, count, order, stack, currentWriteTxn(txn));
+			} catch (LmdbUtil.MapFullException mapFull) {
+				// This batch operates in the owned read callback, outside the usual writeTransaction catch.
+				if (lexicalWriter != null && currentWriterTransaction() == lexicalWriter.transaction
+						&& isFrozenReplay()) {
+					throw frozenCapacity(mapFull);
+				}
+				throw mapFull;
+			}
 			return null;
 		});
 	}
@@ -10742,6 +10790,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				incrementRefCount(stack2, writeTxn, pred);
 				incrementRefCount(stack2, writeTxn, obj);
 
+				WriterPublication publication = writerPublication;
+				if (publication != null) {
+					publication.wroteTripleTerm = true;
+				}
 				long id = nextId(TRIPLE_VALUE);
 				MDBVal keyVal = MDBVal.malloc(stack2);
 				MDBVal dataVal = MDBVal.calloc(stack2);
@@ -14783,6 +14835,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	void storeLexicalPrefix(Value[] values, long[] ids, int count, WriterTransaction writer) throws IOException {
+		WriterPublication publication = writerPublication;
+		if (publication == null || publication.transaction != writer || publication.owner != Thread.currentThread()
+				|| publication.lexicalBatch != null) {
+			throw new IOException("Lexical value batch lost its native writer");
+		}
+		publication.lexicalBatch = values;
+		try {
+			storeValues(values, ids, count);
+		} finally {
+			publication.lexicalBatch = null;
+		}
+	}
+
 	void storeValues(Value[] values, long[] ids, int count) throws IOException {
 		if (count == 0) {
 			return;
@@ -14844,7 +14910,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 
 			if (unresolvedCount > 0) {
-				findIds(unresolvedData, unresolvedCoreDatatypes, unresolvedIndexes, ids, unresolvedCount);
+				WriterPublication publication = writerPublication;
+				findIds(unresolvedData, unresolvedCoreDatatypes, unresolvedIndexes, ids, unresolvedCount,
+						publication != null && publication.lexicalBatch == values ? publication : null);
 			}
 
 			for (int i = 0; i < count; i++) {
@@ -15680,7 +15748,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void endTransaction(WriterPublication publication, boolean commit, boolean autoGrow) throws IOException {
-		if (commit && autoGrow && isFrozenReplay()) {
+		if (commit && autoGrow && isFrozenReplay() && !checkpointableLexicalPrefix(publication)) {
 			throw new IOException("ValueStore checkpoints are disabled during frozen statement replay");
 		}
 		if (commit) {

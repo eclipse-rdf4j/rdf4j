@@ -79,6 +79,19 @@ public final class FrozenReplayCoverage {
 		return statementWork;
 	}
 
+	/** Prove that exactly one terminal has exactly one non-empty, add-only frozen generation. */
+	public int frozenAdditionCount() {
+		int additions = 0;
+		for (FrozenFlush.Batch terminal : context.replayTerminals()) {
+			int count = terminal.frozenAdditionCount();
+			if (count < 0 || count > 0 && additions != 0) {
+				return -1;
+			}
+			additions += count;
+		}
+		return additions;
+	}
+
 	public boolean acceptsOwner(Object owner) {
 		return context.acceptsReplayOwner(owner);
 	}

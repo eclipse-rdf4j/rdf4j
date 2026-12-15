@@ -55,6 +55,11 @@ interface FrozenFlush {
 			return false;
 		}
 
+		/** Zero for no writes, a positive frozen addition count, or negative without an exact proof. */
+		default int frozenAdditionCount() {
+			return -1;
+		}
+
 		default boolean acceptsReplayOwner(Object owner) {
 			return true;
 		}

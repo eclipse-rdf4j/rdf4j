@@ -2640,6 +2640,28 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		}
 
 		@Override
+		public int frozenAdditionCount() {
+			int additions = 0;
+			for (Changeset change : captured) {
+				if (change.hasUnestimatedWriteIntent()) {
+					return -1;
+				}
+				if (change.hasWriteChanges()) {
+					if (additions != 0) {
+						return -1;
+					}
+					try (StatementInput input = change.statementInput()) {
+						additions = input.frozenAdditionCount();
+						if (additions <= 0 || input.metadata().hasChanges()) {
+							return -1;
+						}
+					}
+				}
+			}
+			return additions;
+		}
+
+		@Override
 		public boolean acceptsReplayOwner(Object owner) {
 			if (writePreflightOwner != null && writePreflightOwner != owner) {
 				return false;
