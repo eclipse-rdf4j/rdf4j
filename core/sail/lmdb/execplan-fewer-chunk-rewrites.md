@@ -19,7 +19,7 @@ To see it working: the new test `TripleStoreMergedUpdateTest` replaces the objec
 ## Progress
 
 - [x] (2026-12-15 07:34Z) Research and design (this document).
-- [ ] Milestone 0: baseline counts and times on the current HEAD.
+- [x] (2026-12-15 07:42Z) Milestone 0: baseline on 4c97d2e7a1. Update 36.19, 37.01 and 43.92 µs; per update 1.90 `ChunkRemover` loads and writes, 1.78 `ChunkUpdater` loads and 1.81 writes; chunk loads and writes together are 31% of the instrumented update time. Evidence in `fewer-chunk-rewrites-evidence.txt` (untracked, repository root).
 - [ ] Milestone 1: `ChunkUpdater` applies removals for chunks that also receive additions.
 - [ ] Milestone 2: `TripleStore` merged entry point with journaling and map-full recovery.
 - [ ] Milestone 3: the LMDB sink hands the last removal round to the first add batch.
@@ -32,6 +32,21 @@ To see it working: the new test `TripleStoreMergedUpdateTest` replaces the objec
   Evidence: `chunk-encoder-analysis.txt` (untracked, repository root).
 - Observation (design, from the paused plan): only chunks touched by both a removal and an addition can be saved. In `posc` the old and new object sort to different places, so those chunks are touched once anyway. In `spoc` they share the chunk. The saving is therefore about one of the 3.7 rewrites per update.
 
+
+- Observation (Milestone 0): baseline on 4c97d2e7a1, three plain harness runs (200,000 statements, 300,000 updates, transactions of 1000):
+
+      insert 20.30, 20.18, 21.63 µs/stmt   update 37.01, 36.19, 43.92 µs/update   remove 15.90, 15.17, 15.27 µs/stmt
+
+  A fourth run with JFR method timing (update 52.92 µs, inflated by the instrumentation) counted:
+
+      ChunkRemover.load        570,422 calls  2.45 µs avg   (1.90 per update)
+      ChunkRemover.put         570,151 calls  2.11 µs avg   (1.90 per update)
+      ChunkUpdater.loadAnchor  535,198 calls  2.24 µs avg   (1.78 per update)
+      ChunkUpdater.writeChunk  542,752 calls  2.09 µs avg   (1.81 per update)
+      ChunkOutput.write      1,112,903 calls  1.44 µs avg
+
+  Loads and writes take 4.93 s of the 15.9 s update phase (31%). A merged pass would save about one `ChunkRemover` load and write per update (the `spoc` removal), about 4.4 µs of the instrumented 52.9 µs, so about 8%, which matches the 5 to 8% expected in `Purpose / Big Picture`.
+- Observation (Milestone 0): the method-timing filter must separate methods with `;`. A comma-separated filter matches nothing and the recording silently contains no `jdk.MethodTiming` events; the first attempt lost its counts this way. `Concrete Steps` now uses `;`.
 
 ## Decision Log
 
@@ -114,7 +129,7 @@ It prints lines such as:
 
     SCRATCH txn=1000 update: 300000 updates in 9695.4 ms (32.32 us/update)
 
-`-Dscratch.update.jfr=<file>` records the update phase with JFR. `-Dscratch.methodTiming=<filter>` also enables the JDK 25 event `jdk.MethodTiming` for the methods in the filter, a comma-separated list such as `org.eclipse.rdf4j.sail.lmdb.ChunkUpdater::writeChunk`. If the harness is missing, recreate it as described in Milestone 0 of `execplan-single-merge-pass.md`.
+`-Dscratch.update.jfr=<file>` records the update phase with JFR. `-Dscratch.methodTiming=<filter>` also enables the JDK 25 event `jdk.MethodTiming` for the methods in the filter, a semicolon-separated list (commas silently match nothing) such as `org.eclipse.rdf4j.sail.lmdb.ChunkUpdater::writeChunk`. If the harness is missing, recreate it as described in Milestone 0 of `execplan-single-merge-pass.md`.
 
 The environment: JDK 25 (`export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 PATH=$JAVA_HOME/bin:$PATH`). Every Maven command uses `-o -Dmaven.repo.local=.m2_repo`. Never pass `-am` or `-q` to a test run, and never delete untracked files.
 
@@ -241,7 +256,7 @@ Harness (Milestones 0 and 4); the `grep` keeps the result lines:
     mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -DskipITs \
         -Dtest=ScratchChunkFillTest#batchedTransactions -Dscratch.statements=200000 -Dscratch.updates=300000 \
         -Dscratch.txn=1000 -Dscratch.update.jfr=<scratch dir>/update.jfr \
-        '-Dscratch.methodTiming=org.eclipse.rdf4j.sail.lmdb.ChunkUpdater::writeChunk,org.eclipse.rdf4j.sail.lmdb.ChunkUpdater::loadAnchor,org.eclipse.rdf4j.sail.lmdb.ChunkRemover::put,org.eclipse.rdf4j.sail.lmdb.ChunkRemover::load,org.eclipse.rdf4j.sail.lmdb.util.ChunkOutput::write' \
+        '-Dscratch.methodTiming=org.eclipse.rdf4j.sail.lmdb.ChunkUpdater::writeChunk;org.eclipse.rdf4j.sail.lmdb.ChunkUpdater::loadAnchor;org.eclipse.rdf4j.sail.lmdb.ChunkRemover::put;org.eclipse.rdf4j.sail.lmdb.ChunkRemover::load;org.eclipse.rdf4j.sail.lmdb.util.ChunkOutput::write' \
         verify | grep SCRATCH
     jfr print --events jdk.MethodTiming <scratch dir>/update.jfr | grep -E "method|invocations"
 
