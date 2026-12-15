@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
@@ -4077,6 +4078,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				validDomain ? OptionalLong.of(keys) : OptionalLong.empty(),
 				validDomain && keys > 0L ? OptionalDouble.of((double) rows / keys) : OptionalDouble.empty(),
 				OptionalDouble.empty(), NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
+	}
+
+	Optional<NativeLmdbQuerySource.DegreeSynopsis> planningDegreeSynopsis(LmdbAdjacencyReadView view,
+			long predicate, boolean bySubject, boolean explicit, NativeLmdbQuerySource.SnapshotScope scope) {
+		if (scope == null || predicateStatistics(view, predicate) == null) {
+			return Optional.empty();
+		}
+		int plane = plane(bySubject, explicit);
+		// An overlay can move degree between keys without changing either marginal.
+		return hasApplicableRows(view, plane, predicate) ? Optional.empty()
+				: view.state().base().degreeSynopsis(predicate, plane, scope);
 	}
 
 	boolean offersCompleteProbe(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {

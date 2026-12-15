@@ -1187,6 +1187,10 @@ final class JoinPlan implements SlotPlan {
 		if (exact != null) {
 			return exact.innerRows();
 		}
+		double correlated = LmdbNativeAdjacencyOverlap.exactPair(left, right, row, boundMask);
+		if (Double.isFinite(correlated)) {
+			return correlated;
+		}
 		double leftRows = LmdbNativeWork.rowsOut(left, row, boundMask);
 		if (Double.isNaN(leftRows)) {
 			return Double.NaN;

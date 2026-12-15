@@ -162,6 +162,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAcc
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyRepresentation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeFact;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescriptor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
@@ -2682,6 +2683,8 @@ class LmdbSailStore implements SailStore {
 	private final ThreadLocal<Runnable> replayRetirementOwner = new ThreadLocal<>();
 
 	private final TripleStore tripleStore;
+	private final boolean degreeSynopsesEnabled = Integer
+			.getInteger(LmdbPagedCsfBaseBuilder.DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY, 0) > 0;
 
 	/** Results of tuple queries whose caller asked for caching, valid until the next committed write. */
 	private final LmdbQueryResultCache queryResultCache = new LmdbQueryResultCache();
@@ -14031,6 +14034,14 @@ class LmdbSailStore implements SailStore {
 				: new DegreeFact(degree, OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
 	}
 
+	private Optional<DegreeSynopsis> accessDegreeSynopsis(LmdbAdjacencyReadView view, boolean explicit,
+			StorageRequest request, SnapshotScope scope) {
+		if (view == null || !unrestrictedQuads(request) || request.subject() >= 0L || request.object() >= 0L) {
+			return Optional.empty();
+		}
+		return directAdjacency.planningDegreeSynopsis(view, request.predicate(), request.bySubject(), explicit, scope);
+	}
+
 	private boolean rangeApplies(LmdbKeyRange range, long subj, long pred, long obj, long context) {
 		if (!isPhysicalIndexFieldSequence(range.indexFieldSeq())) {
 			return false;
@@ -14525,6 +14536,16 @@ class LmdbSailStore implements SailStore {
 		public DegreeFact degree(StorageRequest request, long key) {
 			return scope() == null ? AccessMetadata.UNAVAILABLE.degree(request, key)
 					: accessDegree(exactAdjacencyView(false), explicit, request, key);
+		}
+
+		@Override
+		public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+			if (!degreeSynopsesEnabled) {
+				return Optional.empty();
+			}
+			var scope = scope();
+			return scope == null ? Optional.empty()
+					: accessDegreeSynopsis(exactAdjacencyView(false), explicit, request, scope);
 		}
 
 		@Override
@@ -17461,6 +17482,13 @@ class LmdbSailStore implements SailStore {
 		public DegreeFact degree(StorageRequest request, long key) {
 			return withNativeSourceRead(() -> accessDegree(directEligible() ? adjacencyView : null, explicit, request,
 					key));
+		}
+
+		@Override
+		public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+			return !degreeSynopsesEnabled ? Optional.empty()
+					: withNativeSourceRead(() -> accessDegreeSynopsis(directEligible() ? adjacencyView : null, explicit,
+							request, snapshotScope));
 		}
 
 		@Override

@@ -14,7 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
@@ -2884,6 +2886,10 @@ public interface NativeLmdbQuerySource {
 		default DegreeFact degree(StorageRequest request, long key) {
 			return DegreeFact.UNKNOWN;
 		}
+
+		default Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+			return Optional.empty();
+		}
 	}
 
 	/** Identity of a pinned read state, with no reference to its resources. */
@@ -2921,6 +2927,36 @@ public interface NativeLmdbQuerySource {
 			OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
 		static final AccessStatistics UNKNOWN = new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(),
 				OptionalDouble.empty(), OptionalDouble.empty(), AccessEvidence.UNKNOWN);
+	}
+
+	@InternalUseOnly
+	record KeyDegree(long key, long degree) {
+	}
+
+	/** A complete Bernoulli sample from the positive degrees covered by one read scope. */
+	@InternalUseOnly
+	record DegreeSynopsis(SnapshotScope scope, long seed, int hashVersion, double probability, long keys, long rows,
+			long largest, List<KeyDegree> sample, List<KeyDegree> heavy) {
+		public static final int HASH_VERSION = 1;
+
+		public DegreeSynopsis {
+			Objects.requireNonNull(scope, "scope");
+			if (!(probability > 0D && probability <= 1D) || keys < 0L || rows < keys || largest < 0L
+					|| probability == 1D && sample.size() != keys) {
+				throw new IllegalArgumentException("invalid degree synopsis population");
+			}
+			sample = List.copyOf(sample);
+			heavy = List.copyOf(heavy);
+		}
+
+		/** Stable sampling coordinate derived from a dictionary-local key. */
+		public static double inclusion(long seed, long key) {
+			long value = key ^ seed;
+			value = (value ^ value >>> 30) * 0xbf58476d1ce4e5b9L;
+			value = (value ^ value >>> 27) * 0x94d049bb133111ebL;
+			value ^= value >>> 31;
+			return (value >>> 11) * 0x1.0p-53;
+		}
 	}
 
 	/** Absence of a degree differs from an exact, covered miss with degree zero. */

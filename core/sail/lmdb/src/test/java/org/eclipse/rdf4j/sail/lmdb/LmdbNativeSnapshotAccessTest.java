@@ -110,6 +110,106 @@ class LmdbNativeSnapshotAccessTest {
 	}
 
 	@Test
+	void directionalSynopsisStaysWithItsPublishedReadView() throws Exception {
+		String property = LmdbPagedCsfBaseBuilder.DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY;
+		String previous = System.setProperty(property, "16");
+		var values = SimpleValueFactory.getInstance();
+		IRI a = values.createIRI("urn:degree:a");
+		IRI b = values.createIRI("urn:degree:b");
+		IRI p = values.createIRI("urn:degree:predicate");
+		IRI other = values.createIRI("urn:degree:unaffected");
+		IRI x = values.createIRI("urn:degree:x");
+		IRI y = values.createIRI("urn:degree:y");
+		try {
+			var original = new SailRepository(new LmdbStore(dataDir,
+					new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(false)));
+			original.init();
+			try (var connection = original.getConnection()) {
+				connection.begin();
+				connection.add(a, p, x);
+				connection.add(a, p, y);
+				connection.add(b, p, y);
+				connection.add(a, other, x);
+				connection.commit();
+			} finally {
+				original.shutDown();
+			}
+
+			var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
+					.setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(true)
+					.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+					.setDirectAdjacencyMaxBytes(1L << 30));
+			var repository = new SailRepository(store);
+			repository.init();
+			try {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				try (var dataset = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					var owner = (NativeLmdbQuerySource) dataset;
+					var metadata = owner.accessMetadata();
+					long predicate = owner.idOf(p);
+					var outgoing = new StorageRequest(-1L, predicate, -1L, -1L, true, GraphScope.QUADS, null, null);
+					var synopsis = metadata.degreeSynopsis(outgoing).orElseThrow();
+					var unaffected = new StorageRequest(-1L, owner.idOf(other), -1L, -1L, true,
+							GraphScope.QUADS, null, null);
+					assertThat(metadata.degreeSynopsis(unaffected))
+							.as("the original publication covers %s (%s)", unaffected, metadata.statistics(unaffected))
+							.isPresent();
+					assertThat(synopsis.scope()).isSameAs(metadata.scope());
+					assertThat(synopsis.rows()).isEqualTo(3L);
+					assertThat(synopsis.probability()).isEqualTo(1D);
+					assertThat(synopsis.sample()).containsExactlyInAnyOrder(
+							new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 2L),
+							new NativeLmdbQuerySource.KeyDegree(owner.idOf(b), 1L));
+					var readers = owner.openParallelSources(1);
+					assertThat(readers).hasSize(1);
+					try (var reader = readers[0]) {
+						assertThat(reader.accessMetadata().degreeSynopsis(outgoing)).hasValue(synopsis);
+					}
+
+					// Preserve both marginals while changing their key alignment.
+					try (var connection = repository.getConnection()) {
+						connection.begin();
+						connection.remove(a, p, x);
+						connection.add(b, p, x);
+						connection.commit();
+					}
+					assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+					assertThat(metadata.degreeSynopsis(outgoing)).hasValue(synopsis);
+					try (var newer = store.getBackingStore()
+							.getExplicitSailSource()
+							.dataset(IsolationLevels.SNAPSHOT)) {
+						var next = ((NativeLmdbQuerySource) newer).accessMetadata();
+						assertThat(next.statistics(outgoing).rows()).hasValue(3L);
+						assertThat(next.degree(outgoing, owner.idOf(a)).exact()).hasValue(1L);
+						var retained = next.degreeSynopsis(unaffected)
+								.orElseThrow(() -> new AssertionError(
+										"Untouched direction " + unaffected + " in new snapshot "
+												+ next.statistics(unaffected)));
+						assertThat(retained.scope()).isSameAs(next.scope());
+						assertThat(retained.sample())
+								.containsExactly(new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 1L));
+						next.degreeSynopsis(outgoing).ifPresent(updated -> {
+							assertThat(updated.scope()).isSameAs(next.scope()).isNotSameAs(synopsis.scope());
+							assertThat(updated.sample()).containsExactlyInAnyOrder(
+									new NativeLmdbQuerySource.KeyDegree(owner.idOf(a), 1L),
+									new NativeLmdbQuerySource.KeyDegree(owner.idOf(b), 2L));
+						});
+					}
+				}
+			} finally {
+				repository.shutDown();
+			}
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	@Test
 	void ownerAndWorkerShareExactDirectionalEvidence() throws Exception {
 		String rowPathProperty = LmdbDirectAdjacencyStore.PARALLEL_ROW_PATH_PROPERTY;
 		String original = System.setProperty(rowPathProperty, "false");

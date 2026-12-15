@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
@@ -1028,6 +1029,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	public DegreeFact degree(StorageRequest request, long key) {
 		return requestUsesBackingIds(request) && !synthetic(key) ? backingAccessMetadata().degree(request, key)
 				: DegreeFact.UNKNOWN;
+	}
+
+	@Override
+	public Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().degreeSynopsis(request) : Optional.empty();
 	}
 
 	private AccessMetadata backingAccessMetadata() {
