@@ -52,6 +52,13 @@ test("without rules the section is a heading and the form to add one", () => {
   assert.doesNotMatch(html, /aria-label="Label rules"|Label profiles/);
 });
 
+test("the section says where the user's rules apply: on the Graph page of every repository, not only this one", () => {
+  // A rule is added while one repository is looked at, and names the resources of all the others too.
+  const line = /<h3>Label rules<\/h3>[\s\S]*<p>Your rules apply to the Graph page of every repository on this server\.<\/p>[\s\S]*aria-label="Class the rule names"/;
+  assert.match(render(), line);
+  assert.match(render({ rules: [person, account] }), line);
+});
+
 test("the user's rules are listed in the order they are tried, each with its controls", () => {
   const html = render({ rules: [person, account] });
   assert.match(html, /<ol aria-label="Label rules"/);

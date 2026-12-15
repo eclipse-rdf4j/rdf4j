@@ -330,6 +330,8 @@ test('a rule is kept for the server and the user it was written for; rules kept 
 	const { graph, panel } = await openGraphWithAda(page);
 	await expect(panel.getByRole('list', { name: 'Label rules' })).toHaveCount(0);
 	await expect(nodeNamed(graph, 'Somebody else wrote Lovelace')).toHaveCount(0);
+	// The section says so where a rule is written: it is for every repository, not only the one looked at.
+	await expect(panel.getByText('Your rules apply to the Graph page of every repository on this server.')).toBeVisible();
 
 	await panel.getByLabel('Class the rule names', { exact: true }).fill('foaf:Person');
 	await panel.getByLabel('Label format', { exact: true }).fill('{foaf:givenName} {foaf:familyName}');

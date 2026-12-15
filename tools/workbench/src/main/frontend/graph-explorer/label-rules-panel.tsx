@@ -154,6 +154,8 @@ export function LabelRules({
         </p>
       </HelpTip>
     </div>
+    {/* A rule is written while one repository is looked at; it is the user's on all of them (label-profiles.ts). */}
+    <p>Your rules apply to the Graph page of every repository on this server.</p>
     {rules.length > 0 && <ol aria-label="Label rules" className="preference-order label-rules">
       {rules.map((rule, index) => {
         const said = describeLabelRule(rule, compact), problem = problems.user.get(index);
