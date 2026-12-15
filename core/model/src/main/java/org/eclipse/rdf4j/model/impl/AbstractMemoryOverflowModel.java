@@ -569,7 +569,12 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 				}
 			}
 			if (probe) {
-				probeForRecovery(available, reserve);
+				available = probeForRecovery(available, reserve);
+			}
+			// A recent GC may already be finished. Only wait if a spill is imminent, even if an
+			// earlier write did the allocation probe. The fallback claim below covers all writers.
+			if (available < reserve && reclamation == Reclamation.PROBED) {
+				awaitRecovery(available, reserve);
 			}
 			// An early probe may have finished while we were still above the reserve. Allow one last
 			// attempt across all models if we subsequently cross it. The JVM can ignore the request.
@@ -591,12 +596,12 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		}
 	}
 
-	private static void probeForRecovery(long available, long reserve) throws InterruptedException {
+	private static long probeForRecovery(long available, long reserve) {
 		// An early probe must not consume the reserve. If we are already below it, protect at least
 		// half the normal small-heap reserve for migration, even for a lower configured limit.
 		boolean early = available >= reserve;
 		long target = early ? probeThreshold(reserve) : reserve;
-		long floor = Math.max(16 * BYTES_PER_MIB, early ? reserve : reserve / 2);
+		long floor = Math.max(emergencyFloor(reserve), early ? reserve : 0);
 		// Never allocate into the emergency margin. Do not keep even the last array alive.
 		for (long bytes = 0; bytes < BYTES_PER_MIB && available >= floor + BYTES_PER_MIB; bytes += PROBE_BYTES) {
 			allocationProbe = new byte[PROBE_BYTES];
@@ -606,10 +611,19 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 				break;
 			}
 		}
+		return available;
+	}
+
+	private static long emergencyFloor(long reserve) {
+		return Math.max(16 * BYTES_PER_MIB, reserve / 2);
+	}
+
+	private static void awaitRecovery(long available, long reserve) throws InterruptedException {
 		// Concurrent collectors can return regions between notifications. A spill itself allocates a
 		// store. Stop allocating while a collection can make room, even when it is too late to probe.
+		long floor = emergencyFloor(reserve);
 		long start = System.nanoTime();
-		while (available < target && recentGc() && !sustainedGcPressure(available)
+		while (available < reserve && recentGc() && !sustainedGcPressure(available)
 				&& System.nanoTime() - start < MAX_RECLAIM_WAIT_NANOS) {
 			LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
 			if (Thread.interrupted()) {

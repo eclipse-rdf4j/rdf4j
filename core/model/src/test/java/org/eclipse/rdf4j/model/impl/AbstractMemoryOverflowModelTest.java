@@ -73,6 +73,11 @@ public class AbstractMemoryOverflowModelTest {
 				"-XX:+DisableExplicitGC");
 	}
 
+	@Test
+	void earlyProbeDoesNotPollAfterCompletedGc() throws Exception {
+		runInConstrainedHeap("early-probe", "-Xms128m", "-Xmn32m", "-XX:+UseSerialGC", "-XX:-DisableExplicitGC");
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "reclaimable", "retained", "disabled" })
 	void fullGcFallbackRechecksReserveBeforeSpill(String scenario) throws Exception {
@@ -279,6 +284,9 @@ public class AbstractMemoryOverflowModelTest {
 		case "young-garbage":
 			test.youngGarbageProbe();
 			break;
+		case "early-probe":
+			test.earlyProbeAfterCompletedGc();
+			break;
 		case "spill-owner":
 			test.spillOwnerProbe();
 			break;
@@ -428,6 +436,33 @@ public class AbstractMemoryOverflowModelTest {
 			assertThat(model.spillCount).as("a young collection can restore the reserve").isZero();
 			assertThat(availableHeapBytes()).isGreaterThan(free);
 			assertThat(model).hasSize(AbstractMemoryOverflowModel.BATCH_SIZE);
+		}
+	}
+
+	private void earlyProbeAfterCompletedGc() throws Exception {
+		try (RecordingOverflowModel model = new RecordingOverflowModel();
+				GcNotifications notifications = new GcNotifications()) {
+			fillBatch(model);
+			ValueFactory values = SimpleValueFactory.getInstance();
+			Statement next = values.createStatement(values.createIRI("urn:subject"), values.createIRI("urn:predicate"),
+					values.createLiteral(AbstractMemoryOverflowModel.BATCH_SIZE));
+			// Keep free space inside the early probe band even after a completed, stop-the-world collection.
+			int mib = 1024 * 1024;
+			setPressureThresholds(Integer.MAX_VALUE, Integer.MAX_VALUE, -1, 32);
+			garbage = new byte[64 * mib];
+			notifications.requestGcAndAwait();
+			long free = availableHeapBytes();
+			long before = AbstractMemoryOverflowModel.heapSamples;
+			boolean added = model.add(next);
+			long samples = AbstractMemoryOverflowModel.heapSamples - before;
+
+			assertThat(free).isBetween(34L * mib, 64L * mib - 1);
+			assertThat(added).isTrue();
+			assertThat(model.spillCount).isZero();
+			// At most sixteen 64 KiB probe allocations plus the pressure, claim, fallback and final checks.
+			assertThat(samples).as("heap samples above the spill reserve").isLessThanOrEqualTo(20);
+		} finally {
+			garbage = null;
 		}
 	}
 
