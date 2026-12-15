@@ -152,6 +152,9 @@ final class LmdbNativeParallelAggregation {
 			return reject(it, "task-budget");
 		}
 		int threads = reservation.grantedWorkers();
+		if (!morselMode && threads != schedule.workers()) {
+			schedule = NativeParallelSchedule.forRanges(partitions, threads);
+		}
 		int sourceCount = threads + (morselMode ? 1 : 0);
 		double estCost = LmdbNativeWork.parallelCost(totalWork, threads);
 		AggregateCandidate candidate = new AggregateCandidate(it, plan, parentMetrics, derived, root,

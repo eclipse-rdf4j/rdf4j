@@ -259,6 +259,9 @@ final class LmdbNativeParallelPipelines {
 			return reject(step, "task-budget");
 		}
 		int workers = reservation.grantedWorkers();
+		if (!morselMode && workers != schedule.workers()) {
+			schedule = NativeParallelSchedule.forRanges(partitions, workers);
+		}
 		int sourceCount = workers + (morselMode ? 1 : 0);
 		double startupCost = LmdbNativeWork.parallelStartupCost();
 		double estCost = LmdbNativeWork.parallelCost(totalWork, workers, startupCost);

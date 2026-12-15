@@ -880,10 +880,11 @@ final class LmdbNativeComposedKernelPartitions {
 					work[window] += visits;
 				}
 			}
-			double total = Arrays.stream(work).sum();
-			return total >= minimumVisits(workers)
-					&& Arrays.stream(work).max().orElseThrow()
-							* LmdbNativeStaticPrior.parallelSpeedup(shape, workers) <= total;
+			var schedule = NativeParallelSchedule.forWork(work, workers);
+			var distribution = schedule.distribution();
+			return distribution != null && distribution.total() >= minimumVisits(workers)
+					&& distribution.forecast() * LmdbNativeStaticPrior.parallelSpeedup(shape, workers)
+							<= distribution.total();
 		}
 	}
 
