@@ -68,6 +68,8 @@ final class LmdbNativeLeapfrogJoin {
 	static final String STREAMING_FRONTIERS_PROPERTY = "rdf4j.lmdb.wcoj.streamingFrontiers.enabled";
 	/** Cyclic cores larger than this are left to the ordinary strategies (recognition cost sanity bound). */
 	private static final int MAX_CORE_PATTERNS = 16;
+	/** All contributing factors are positive. A later intersection or filter may still reject the binding. */
+	private static final long MULTIPLICITY_OVERFLOW = -1L;
 
 	/** Times a cyclic sub-bag was recognized and replaced by a leapfrog plan. Test hook. */
 	static final AtomicLong PLANNED = new AtomicLong();
@@ -85,6 +87,30 @@ final class LmdbNativeLeapfrogJoin {
 	static final AtomicLong FRONTIERS_STREAMED = new AtomicLong();
 
 	private LmdbNativeLeapfrogJoin() {
+	}
+
+	private static long partialProduct(long left, long right) {
+		if (left == 1L) {
+			return right;
+		}
+		if (right == 1L) {
+			return left;
+		}
+		if (left == MULTIPLICITY_OVERFLOW || right == MULTIPLICITY_OVERFLOW) {
+			return MULTIPLICITY_OVERFLOW;
+		}
+		try {
+			return Math.multiplyExact(left, right);
+		} catch (ArithmeticException overflow) {
+			return MULTIPLICITY_OVERFLOW;
+		}
+	}
+
+	private static long acceptedMultiplicity(long multiplicity) {
+		if (multiplicity == MULTIPLICITY_OVERFLOW) {
+			throw FactorizedTail.countOverflow();
+		}
+		return multiplicity;
 	}
 
 	static boolean enabled() {
@@ -859,8 +885,7 @@ final class LmdbNativeLeapfrogJoin {
 							exhausted = true;
 							return false;
 						}
-						parallelPrefixWeight = FactorizedTail.multiplyCounts(parallelPrefixWeight,
-								prefix.currentMultiplicity());
+						parallelPrefixWeight = partialProduct(parallelPrefixWeight, prefix.currentMultiplicity());
 						if (!enterLevel(++depth)) {
 							releasePrefix();
 							exhausted = true;
@@ -877,7 +902,7 @@ final class LmdbNativeLeapfrogJoin {
 					exhausted = true;
 					return false;
 				}
-				pendingMultiplicity = FactorizedTail.multiplyCounts(parallelPrefixWeight, parallel.weight) - 1;
+				pendingMultiplicity = acceptedMultiplicity(partialProduct(parallelPrefixWeight, parallel.weight)) - 1;
 				return true;
 			}
 			while (depth >= 0) {
@@ -889,12 +914,9 @@ final class LmdbNativeLeapfrogJoin {
 				if (depth == levels.length - 1) {
 					long multiplicity = 1;
 					for (int d = 0; d < levels.length; d++) {
-						multiplicity = FactorizedTail.multiplyCounts(multiplicity, levels[d].currentMultiplicity());
+						multiplicity = partialProduct(multiplicity, levels[d].currentMultiplicity());
 					}
-					if (multiplicity <= 0) {
-						continue;
-					}
-					pendingMultiplicity = multiplicity - 1;
+					pendingMultiplicity = acceptedMultiplicity(multiplicity) - 1;
 					return true;
 				}
 				depth++;
@@ -1064,10 +1086,10 @@ final class LmdbNativeLeapfrogJoin {
 					return 0;
 				}
 				if (!plan.isExistential(i)) {
-					multiplicity = FactorizedTail.multiplyCounts(multiplicity, count);
+					multiplicity = partialProduct(multiplicity, count);
 				}
 			}
-			return multiplicity;
+			return acceptedMultiplicity(multiplicity);
 		}
 
 		private boolean enterLevel(int d) throws IOException {
@@ -1245,7 +1267,7 @@ final class LmdbNativeLeapfrogJoin {
 								merged[out] = intersection[i];
 								long left = mult == null ? 1 : mult[i];
 								long right = otherCounts == null ? 1 : otherCounts[j];
-								mergedMult[out] = FactorizedTail.multiplyCounts(left, right);
+								mergedMult[out] = partialProduct(left, right);
 								out++;
 								i++;
 								j++;
@@ -1262,7 +1284,7 @@ final class LmdbNativeLeapfrogJoin {
 							if (cmp == 0) {
 								merged[out] = intersection[i];
 								long left = mult == null ? 1 : mult[i];
-								mergedMult[out] = FactorizedTail.multiplyCounts(left, other.count());
+								mergedMult[out] = partialProduct(left, other.count());
 								out++;
 								i++;
 								other.next();
@@ -2184,7 +2206,7 @@ final class LmdbNativeLeapfrogJoin {
 										for (int s = 0; s < freeSlots.length; s++) {
 											page[base + s] = workerRow.slots[freeSlots[s]];
 										}
-										page[base + freeSlots.length] = FactorizedTail.multiplyCounts(prefixWeight,
+										page[base + freeSlots.length] = partialProduct(prefixWeight,
 												cursor.multiplicity());
 										rows++;
 										if (1 + rows * width == page.length) {
