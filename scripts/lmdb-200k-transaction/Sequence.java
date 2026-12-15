@@ -20,15 +20,19 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 
 /** One fresh LMDB store per sequence. All times in nanoseconds. */
 public final class Sequence {
-    static final int N = Integer.getInteger("n", 200_000);
+    final int n;
+    Sequence(int n) {
+        require(n > 0, "empty cohort");
+        this.n = n;
+    }
     static final long TRIPLE_MIB = Long.getLong("tripleMiB", 5120L);
     static final long VALUE_MIB = Long.getLong("valueMiB", 125615L);
     static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
     static final IRI P = VF.createIRI("urn:r:trial");
 
-    static IRI[] terms(String prefix) {
-        IRI[] result = new IRI[N];
-        for (int i = 0; i < N; i++) result[i] = VF.createIRI(prefix + i);
+    IRI[] terms(String prefix) {
+        IRI[] result = new IRI[n];
+        for (int i = 0; i < n; i++) result[i] = VF.createIRI(prefix + i);
         return result;
     }
 
@@ -48,8 +52,8 @@ public final class Sequence {
         return "urn:r:fresh-" + role + "-" + batch + ":";
     }
 
-    static void verify(RepositoryConnection c, int committedBatch) {
-        var seen = new BitSet(N);
+    void verify(RepositoryConnection c, int committedBatch) {
+        var seen = new BitSet(n);
         String s = prefix("s", committedBatch);
         String o = prefix("o", committedBatch);
         try (var rows = c.getStatements(null, null, null, false)) {
@@ -58,26 +62,26 @@ public final class Sequence {
                 String subject = st.getSubject().stringValue();
                 require(st.getSubject() instanceof IRI && subject.startsWith(s), "unexpected subject");
                 int i = Integer.parseInt(subject, s.length(), subject.length(), 10);
-                require(i >= 0 && i < N && !seen.get(i) && subject.equals(s + i)
+                require(i >= 0 && i < n && !seen.get(i) && subject.equals(s + i)
                         && st.getPredicate().equals(P) && st.getObject() instanceof IRI
                         && st.getObject().stringValue().equals(o + i) && st.getContext() == null,
                         "wrong or duplicate quad");
                 seen.set(i);
             }
         }
-        require(seen.cardinality() == N, "missing committed statement");
+        require(seen.cardinality() == n, "missing committed statement");
     }
 
-    static void stage(RepositoryConnection c, IRI[] ss, IRI[] oo) {
+    void stage(RepositoryConnection c, IRI[] ss, IRI[] oo) {
         c.begin(IsolationLevels.SERIALIZABLE);
-        for (int i = 0; i < N; i++) c.add(ss[i], P, oo[i]);
+        for (int i = 0; i < n; i++) c.add(ss[i], P, oo[i]);
     }
 
     static void prepare(RepositoryConnection c) { c.prepare(); }
     static void rollback(RepositoryConnection c) { c.rollback(); }
     static void commit(RepositoryConnection c) { c.commit(); }
 
-    static long transaction(RepositoryConnection c, int round, int step) {
+    long transaction(RepositoryConnection c, int round, int step) {
         int batch = 3 * round + step;
         IRI[] ss = terms(prefix("s", batch));
         IRI[] oo = terms(prefix("o", batch));
@@ -98,14 +102,14 @@ public final class Sequence {
         return e - a;
     }
 
-    static void sequence(Path dir, int round, boolean warm) {
+    void sequence(Path dir, int round, boolean warm) {
         long total;
         var repo = open(dir);
         try (var c = repo.getConnection()) {
             total = transaction(c, round, 0);
             require(c.size() == 0, "first rollback visible");
             total += transaction(c, round, 1);
-            require(c.size() == N, "wrong size after commit");
+            require(c.size() == n, "wrong size after commit");
             total += transaction(c, round, 2);
             verify(c, 3 * round + 1);
         } finally {
@@ -128,12 +132,24 @@ public final class Sequence {
         }
     }
 
+    void run(int round, boolean warm) throws Exception {
+        Path dir = Files.createTempDirectory("rdf4j-seq-");
+        try {
+            sequence(dir, round, warm);
+        } finally {
+            try (var files = Files.walk(dir)) {
+                for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        int n = Integer.getInteger("n", 200_000);
         int warm = Integer.parseInt(args[0]);
         int runs = Integer.parseInt(args[1]);
-        require(warm >= 0 && runs > 0 && N > 0, "invalid arguments");
+        require(warm >= 0 && runs > 0 && n > 0, "invalid arguments");
         System.out.printf("CONFIG,%s,%d,%d,%d,%d,%d,%b%n", System.getProperty("java.runtime.version"),
-                N, TRIPLE_MIB, VALUE_MIB, Runtime.getRuntime().maxMemory(),
+                n, TRIPLE_MIB, VALUE_MIB, Runtime.getRuntime().maxMemory(),
                 Runtime.getRuntime().availableProcessors(), Properties.lockTrackingEnabled());
         provenance(LmdbStore.class);
         provenance(SailRepository.class);
@@ -147,14 +163,7 @@ public final class Sequence {
                     recording.enable("jdk.CPUTimeSample").with("throttle", "1ms").withStackTrace();
                     recording.start();
                 }
-                Path dir = Files.createTempDirectory("rdf4j-seq-");
-                try {
-                    sequence(dir, round, round < warm);
-                } finally {
-                    try (var files = Files.walk(dir)) {
-                        for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
-                    }
-                }
+                new Sequence(n).run(round, round < warm);
             }
             if (recording != null) {
                 recording.stop();

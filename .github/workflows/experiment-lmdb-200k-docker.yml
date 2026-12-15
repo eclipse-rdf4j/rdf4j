@@ -1,4 +1,4 @@
-name: LMDB 200k default-map lexical checkpoint profile
+name: LMDB transaction size sweep and CPU profiles
 on:
   push:
     branches: [experiment/lmdb-200k-transaction-overhead]
@@ -10,7 +10,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,39 +40,14 @@ jobs:
           DEPS=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath
           mvn -s /tmp/maven-mirror.xml -B -ntp -f /tmp/consumer.xml "$DEPS" -Dmdep.outputFile=/tmp/old.cp
           mvn -s /tmp/maven-mirror.xml -B -ntp -f /tmp/consumer.xml "$DEPS" -Drdf.version=6.2.0-SNAPSHOT -Dmdep.outputFile=/tmp/main.cp
-          mkdir /tmp/seqclasses
-          javac -cp "$(cat /tmp/old.cp)" -d /tmp/seqclasses scripts/lmdb-200k-transaction/Sequence.java
-          run() {
-            local variant=$1 label=$2 warm=$3 runs=$4 kind=$5
-            local -a extra=() profile=()
-            if [[ $variant == main && $kind != disabled ]]; then
-              extra+=(-Drdf4j.lmdb.experimental.lexicalCheckpoints=true)
-            fi
-            if [[ $kind == tracking ]]; then extra+=(-Dinfo.aduna.concurrent.locks.trackLocks); fi
-            if [[ $kind == profile ]]; then profile=("$ART/$label.jfr"); fi
-            java --enable-native-access=ALL-UNNAMED -DtripleMiB=10 -DvalueMiB=10 -Xms768m -Xmx768m -XX:+UseG1GC \
-              -XX:ActiveProcessorCount=4 "-Xlog:gc:file=$ART/$label-gc.log" "${extra[@]}" \
-              -cp "/tmp/seqclasses:$(cat "/tmp/$variant.cp")" Sequence "$warm" "$runs" "${profile[@]}" > "$ART/$label.log" 2>&1
-            test "$(grep -c '^RESULT,.*REOPEN_ORACLE_OK$' "$ART/$label.log")" -eq "$runs"
-            grep -E '^(CONFIG|RESULT),' "$ART/$label.log"
-          }
-          run old old-a 3 5 timing
-          run main main-a 3 5 timing
-          run main main-b 3 5 timing
-          run old old-b 3 5 timing
-          run old old-cpu 2 3 profile
-          run main main-cpu 2 3 profile
-          run main main-disabled 3 5 disabled
-          run main main-tracking 3 5 tracking
-          for recording in "$ART"/*.jfr; do
-            jfr summary "$recording" > "${recording%.jfr}-summary.txt"
-            grep -Eq 'jdk.CPUTimeSample[[:space:]]+[1-9][0-9]*' "${recording%.jfr}-summary.txt"
-            grep -Eq 'jdk.ObjectAllocationSample[[:space:]]+0[[:space:]]' "${recording%.jfr}-summary.txt"
-          done
+          bash scripts/lmdb-200k-transaction/matrix.sh /tmp/old.cp /tmp/main.cp "$ART"
           DOCKER_SCRIPT
+          python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence | tee docker-lmdb-evidence/medians.csv
+          python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence tracking | tee docker-lmdb-evidence/tracking.csv
+          python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence cpu > docker-lmdb-evidence/profile-control.csv
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lmdb-200k-default-map-lexical-evidence
+          name: lmdb-transaction-sweep-evidence
           path: docker-lmdb-evidence/
           retention-days: 7
