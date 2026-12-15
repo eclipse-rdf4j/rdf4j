@@ -51,6 +51,48 @@ class LmdbPreflightGrowthTest {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
 	@ParameterizedTest
+	@CsvSource({ "16, false", "1023, false", "16, true" })
+	void smallFrozenWritesNeedNoDistinctSketchUnlessRecordsAreLarge(int count, boolean oversized,
+			@TempDir File dataDir) {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		SailRepository repository = new SailRepository(store);
+		IRI predicate = VF.createIRI("urn:small:p");
+		IRI graph = VF.createIRI("urn:small:g");
+		Value value = VF.createLiteral(oversized ? "雪".repeat(16 * 1024) : "repeat");
+		Set<Statement> expected = new HashSet<>();
+		repository.init();
+		try (SailRepositoryConnection writer = repository.getConnection()) {
+			writer.begin(IsolationLevels.SERIALIZABLE);
+			for (int i = 0; i < count; i++) {
+				Statement row = VF.createStatement(VF.createIRI("urn:small:" + i), predicate, value,
+						i % 2 == 0 ? null : graph);
+				writer.add(row);
+				expected.add(row);
+			}
+			writer.add(expected.iterator().next());
+			writer.prepare();
+			assertEquals(count, store.estimatedTripleRows.get(), "count the frozen rows, not the add calls");
+			assertEquals(oversized, store.streamedValueEstimates.get() > 0, "reserve sketches for outliers");
+			writer.commit();
+		} finally {
+			repository.shutDown();
+		}
+
+		SailRepository reopened = new SailRepository(new LmdbStore(dataDir, config));
+		reopened.init();
+		try (SailRepositoryConnection reader = reopened.getConnection();
+				var rows = reader.getStatements(null, null, null, false)) {
+			while (rows.hasNext()) {
+				assertTrue(expected.remove(rows.next()), "extra, changed or repeated quad");
+			}
+			assertTrue(expected.isEmpty(), "missing committed quads");
+		} finally {
+			reopened.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void legacyAndStreamingUnionSharePreparedNativeForecast(boolean legacy, @TempDir File dataDir) {
 		long initialMap = 1024L * 1024L;

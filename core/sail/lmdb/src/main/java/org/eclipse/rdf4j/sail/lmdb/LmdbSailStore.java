@@ -10567,11 +10567,26 @@ class LmdbSailStore implements SailStore {
 				return SailSource.NumericWriteEstimate.EMPTY;
 			}
 			SailSource.WritePreflight metadata = input.metadata();
-			boolean fresh = shouldProjectPreparedImport(statementContributors);
 			// Never replace the native reservation or replay journal. Only the value-map forecast is sampled,
 			// for one frozen connection input. Triple-map demand uses the complete deduplicated count.
 			int additions = autoGrow && !storeTxnStarted.get() && currentWriterOwner() instanceof LmdbStoreConnection
 					&& !metadata.hasChanges() ? input.frozenAdditionCount() : -1;
+			// The prepared route cannot run below its batch minimum. Avoid opening fresh-store readers and
+			// building a structural projection whose result would be discarded even for an empty repository.
+			boolean small = additions > 0 && additions < PREPARED_BATCH_MIN_STATEMENTS;
+			if (small) {
+				try {
+					long bytes = valueStore.estimateSmallWriteBytes(input, additions);
+					if (bytes >= 0L) {
+						long triples = tripleStore.estimateWriteBytes(additions, metadata);
+						input.validate();
+						return new LmdbNumericWriteEstimate(triples, bytes, 0L, false, false);
+					}
+				} catch (IOException failure) {
+					throw new SailException("Unable to estimate small LMDB dictionary write", failure);
+				}
+			}
+			boolean fresh = !small && shouldProjectPreparedImport(statementContributors);
 			if (additions >= ValueStore.EXACT_PREFIX_STATEMENTS) {
 				try {
 					LmdbStoreConnection owner = (LmdbStoreConnection) currentWriterOwner();

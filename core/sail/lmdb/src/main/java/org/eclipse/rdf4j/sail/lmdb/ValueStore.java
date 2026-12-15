@@ -9159,6 +9159,31 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
+	 * Size every field of a small frozen add-only write without allocating distinct sketches or hashing lexical
+	 * values. Counting repeated values is conservative. If that sum could force map growth, or any row is large,
+	 * return -1 so the ordinary distinct-aware traversal decides instead.
+	 */
+	long estimateSmallWriteBytes(StatementInput input, int count) throws IOException {
+		DictionaryByteEstimate dictionary = new DictionaryByteEstimate(false, this::storedValueId);
+		try (CloseableIteration<Statement> rows = input.openCursor()) {
+			while (rows.hasNext()) {
+				Statement row = rows.next();
+				long before = dictionary.bytes();
+				dictionary.add(row.getSubject());
+				dictionary.add(row.getPredicate());
+				dictionary.add(row.getObject());
+				dictionary.add(row.getContext());
+				if (--count < 0 || dictionary.bytes() - before >= DictionaryByteEstimate.LARGE_RECORD_BYTES) {
+					return -1L;
+				}
+			}
+		}
+		input.validate();
+		long bytes = saturatedEstimateAdd(128L, dictionary.bytes());
+		return count == 0 && !requiresResizeForEstimatedWrite(bytes) ? bytes : -1L;
+	}
+
+	/**
 	 * Bounded forecast for a large, frozen add-only write. A forecast may request early dictionary growth even when it
 	 * does not fit in the current map. Native reservations and certified replay are authoritative.
 	 *
