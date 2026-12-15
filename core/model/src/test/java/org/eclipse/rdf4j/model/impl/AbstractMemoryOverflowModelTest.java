@@ -168,7 +168,7 @@ public class AbstractMemoryOverflowModelTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "canonical", "indexed", "nested" })
+	@ValueSource(strings = { "unindexed", "indexed", "nested" })
 	void separatelyAllocatedEqualLiteralsCountAccordingToRetainedStatements(String source) throws Exception {
 		runInConstrainedHeap("retained-source-statement-payload-" + source);
 	}
@@ -1071,7 +1071,7 @@ public class AbstractMemoryOverflowModelTest {
 		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
 			AbstractMemoryOverflowModel.BATCH_SIZE = 1024;
 			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = minimumAboveMaxHeapMiB();
-			if (!List.of("canonical", "indexed", "nested").contains(source)) {
+			if (!List.of("unindexed", "indexed", "nested").contains(source)) {
 				throw new IllegalArgumentException("Unknown source statement probe: " + source);
 			}
 			ValueFactory values = SimpleValueFactory.getInstance();
@@ -1090,7 +1090,7 @@ public class AbstractMemoryOverflowModelTest {
 				sourceModel = new LinkedHashModel();
 				sourceModel.addAll(statements);
 			}
-			if (!source.equals("canonical")) {
+			if (!source.equals("unindexed")) {
 				// A wildcard filter upgrades the delegate before its first statement is added.
 				assertThat(model.filter(null, null, null).size()).isZero();
 			}
@@ -1103,13 +1103,9 @@ public class AbstractMemoryOverflowModelTest {
 			model.spillToDiskIfNeeded();
 
 			assertThat(model.spillCount)
-					.as("indexed statements retain distinct original literal labels; the canonical map does not")
-					.isEqualTo(source.equals("canonical") ? 0 : 1);
-			if (!source.equals("canonical")) {
-				assertThat(model.spilledStatements).containsExactlyElementsOf(statements);
-			} else {
-				assertThat(model).containsExactlyElementsOf(statements);
-			}
+					.as("the two distinct 70 KiB labels exceed the partial batch budget")
+					.isOne();
+			assertThat(model.spilledStatements).containsExactlyElementsOf(statements);
 		} finally {
 			AbstractMemoryOverflowModel.BATCH_SIZE = oldBatchSize;
 			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = oldMinimum;
