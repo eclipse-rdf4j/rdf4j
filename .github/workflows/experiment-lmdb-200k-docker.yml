@@ -41,10 +41,13 @@ jobs:
           mvn -s /tmp/maven-mirror.xml -B -ntp -f /tmp/consumer.xml "$DEPS" -Dmdep.outputFile=/tmp/old.cp
           mvn -s /tmp/maven-mirror.xml -B -ntp -f /tmp/consumer.xml "$DEPS" -Drdf.version=6.2.0-SNAPSHOT -Dmdep.outputFile=/tmp/main.cp
           bash scripts/lmdb-200k-transaction/matrix.sh /tmp/old.cp /tmp/main.cp "$ART"
+          SIZES=524288,1048576 WARM=1 RUNS=2 MEDIUM=2 SMALL=2 CONTROLS=no \
+            bash scripts/lmdb-200k-transaction/matrix.sh /tmp/old.cp /tmp/main.cp "$ART/upper"
           DOCKER_SCRIPT
           python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence | tee docker-lmdb-evidence/medians.csv
           python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence tracking | tee docker-lmdb-evidence/tracking.csv
           python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence cpu > docker-lmdb-evidence/profile-control.csv
+          python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence/upper | tee docker-lmdb-evidence/upper-medians.csv
       - uses: actions/upload-artifact@v4
         if: always()
         with:

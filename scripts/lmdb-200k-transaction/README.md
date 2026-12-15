@@ -39,3 +39,5 @@ not request allocation events. For exploratory runs, override SIZES (comma-separ
 WARM, RUNS, SMALL, MEDIUM or use CONTROLS=no. Use a new output directory per run.
 
 The report separates the legacy “each leg less than 15% slower than 6.1.0” threshold from the stricter “each leg faster” goal. The summed cycle cannot hide a slow leg. Cohort coverage and the class fingerprints within each arm are checked before reporting either.
+
+The Docker workflow follows the primary matrix with a separate low-sample feasibility check at 524,288 and 1,048,576 statements under the same heap and map settings. These are separate ABBA forks (four scored cycles per arm and size), not a replacement for the primary matrix or its CPU and lock controls.
