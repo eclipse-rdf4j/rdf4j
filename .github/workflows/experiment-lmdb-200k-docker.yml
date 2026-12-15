@@ -11,12 +11,22 @@ jobs:
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cohort: primary
+            artifact: lmdb-transaction-sweep-evidence
+          - cohort: upper
+            artifact: lmdb-upper-transaction-sweep-evidence
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Run matched Java 25 benchmarks and CPU-time JFR in Docker
         shell: bash
+        env:
+          COHORT: ${{ matrix.cohort }}
         run: |
           set -euo pipefail
           mkdir -p docker-lmdb-evidence
@@ -24,7 +34,7 @@ jobs:
           test -x "$MAVEN_HOME/bin/mvn"
           docker pull amazoncorretto@sha256:48056ca83c62b9b209dd854d76ed0f588753b1faa5304771e3c50c8c974a1eb7
           docker image inspect amazoncorretto@sha256:48056ca83c62b9b209dd854d76ed0f588753b1faa5304771e3c50c8c974a1eb7 --format '{{json .RepoDigests}}' > docker-lmdb-evidence/image-digest.json
-          docker run --rm -i --cpus=4 --memory=5g --tmpfs /tmp:rw,exec,size=2g \
+          docker run --rm -i --env COHORT --cpus=4 --memory=5g --tmpfs /tmp:rw,exec,size=2g \
             -v "$PWD:/repo" -v "$MAVEN_HOME:/opt/maven:ro" -w /repo amazoncorretto@sha256:48056ca83c62b9b209dd854d76ed0f588753b1faa5304771e3c50c8c974a1eb7 bash -se <<'DOCKER_SCRIPT'
           set -euo pipefail
           ART=/repo/docker-lmdb-evidence
@@ -40,17 +50,25 @@ jobs:
           DEPS=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath
           mvn -s /tmp/maven-mirror.xml -B -ntp -f /tmp/consumer.xml "$DEPS" -Dmdep.outputFile=/tmp/old.cp
           mvn -s /tmp/maven-mirror.xml -B -ntp -f /tmp/consumer.xml "$DEPS" -Drdf.version=6.2.0-SNAPSHOT -Dmdep.outputFile=/tmp/main.cp
-          bash scripts/lmdb-200k-transaction/matrix.sh /tmp/old.cp /tmp/main.cp "$ART"
-          SIZES=524288,1048576 WARM=1 RUNS=2 MEDIUM=2 SMALL=2 CONTROLS=no \
-            bash scripts/lmdb-200k-transaction/matrix.sh /tmp/old.cp /tmp/main.cp "$ART/upper"
+          case "$COHORT" in
+            primary)
+              bash scripts/lmdb-200k-transaction/matrix.sh /tmp/old.cp /tmp/main.cp "$ART"
+              ;;
+            upper)
+              HEAP=2g SIZES=524288,1048576 WARM=1 RUNS=2 MEDIUM=2 SMALL=2 CONTROLS=no \
+                bash scripts/lmdb-200k-transaction/matrix.sh /tmp/old.cp /tmp/main.cp "$ART"
+              ;;
+            *) echo "Unknown benchmark cohort: $COHORT"; exit 2 ;;
+          esac
           DOCKER_SCRIPT
           python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence | tee docker-lmdb-evidence/medians.csv
-          python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence tracking | tee docker-lmdb-evidence/tracking.csv
-          python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence cpu > docker-lmdb-evidence/profile-control.csv
-          python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence/upper | tee docker-lmdb-evidence/upper-medians.csv
+          if [[ $COHORT == primary ]]; then
+            python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence tracking | tee docker-lmdb-evidence/tracking.csv
+            python3 scripts/lmdb-200k-transaction/matrix.py docker-lmdb-evidence cpu > docker-lmdb-evidence/profile-control.csv
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lmdb-transaction-sweep-evidence
+          name: ${{ matrix.artifact }}
           path: docker-lmdb-evidence/
           retention-days: 7

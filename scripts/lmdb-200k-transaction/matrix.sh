@@ -4,6 +4,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$3
+heap=${HEAP:-768m}
 mkdir -p "$out"
 classes=$(mktemp -d)
 trap 'rm -rf "$classes"' EXIT
@@ -14,7 +15,7 @@ run() {
   if [[ -n ${SIZES:-} ]]; then flags+=("-Dsizes=$SIZES"); fi
   if [[ $mode == tracking ]]; then flags+=(-Dinfo.aduna.concurrent.locks.trackLocks); fi
   if [[ $mode == profile ]]; then recording+=("$out/$label.jfr"); fi
-  java --enable-native-access=ALL-UNNAMED -Xms768m -Xmx768m -XX:+UseG1GC -XX:ActiveProcessorCount=4 \
+  java --enable-native-access=ALL-UNNAMED "-Xms$heap" "-Xmx$heap" -XX:+UseG1GC -XX:ActiveProcessorCount=4 \
     -DtripleMiB=10 -DvalueMiB=10 "-DsmallRuns=$small" "-DmediumRuns=$medium" \
     "-Xlog:gc:file=$out/$label.gc" "${flags[@]}" -cp "$classes:$(cat "$cp_file")" \
     Doubling "$warm" "$runs" "${recording[@]}" > "$out/$label.log" 2>&1 || { tail -50 "$out/$label.log"; return 1; }

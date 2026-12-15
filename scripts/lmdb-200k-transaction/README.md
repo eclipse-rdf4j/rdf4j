@@ -40,4 +40,16 @@ WARM, RUNS, SMALL, MEDIUM or use CONTROLS=no. Use a new output directory per run
 
 The report separates the legacy “each leg less than 15% slower than 6.1.0” threshold from the stricter “each leg faster” goal. The summed cycle cannot hide a slow leg. Cohort coverage and the class fingerprints within each arm are checked before reporting either.
 
-The Docker workflow follows the primary matrix with a separate low-sample feasibility check at 524,288 and 1,048,576 statements under the same heap and map settings. These are separate ABBA forks (four scored cycles per arm and size), not a replacement for the primary matrix or its CPU and lock controls.
+The Docker workflow also runs an independent feasibility job at 524,288 and
+1,048,576 statements per leg. Both upper-cohort arms use a separate fixed 2 GiB
+G1 heap with the same 10 MiB starting maps. They run ABBA with one warmup and
+two scored cycles per size per fork, with the same exact live and reopen oracle.
+The larger heap gives baseline staging additional headroom. At 768 MiB,
+6.1.0 ran out of Java heap during spill migration at 1,048,576 rows.
+Do not compare upper timings directly to the 768 MiB primary cohort. The
+primary timings and CPU/lock controls remain unchanged and are published even
+if the upper job fails. To reproduce the upper run using the same classpaths:
+
+    HEAP=2g SIZES=524288,1048576 WARM=1 RUNS=2 MEDIUM=2 SMALL=2 CONTROLS=no \
+      bash scripts/lmdb-200k-transaction/matrix.sh release.cp candidate.cp upper-evidence
+    python3 scripts/lmdb-200k-transaction/matrix.py upper-evidence
