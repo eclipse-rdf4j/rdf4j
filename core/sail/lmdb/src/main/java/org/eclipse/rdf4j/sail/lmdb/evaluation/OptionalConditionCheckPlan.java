@@ -35,7 +35,12 @@ final class OptionalConditionCheckPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
-		return left.estimateRows(row, boundMask);
+		return LmdbNativeWork.rowsOut(left, row, boundMask);
+	}
+
+	@Override
+	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
+		return LmdbNativeOptionalConditionCosts.work(this, row, boundMask);
 	}
 
 	@Override

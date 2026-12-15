@@ -52,6 +52,11 @@ final class LmdbNativeQueryMemoryScope {
 		return ledger;
 	}
 
+	synchronized long regularRemainingBytes() {
+		var current = LmdbNativeHashJoin.queryMemory();
+		return authority == current && ledger != null ? ledger.regularRemainingBytes() : current.perQueryMaxBytes();
+	}
+
 	/** Generic restriction inputs under this native query share its regular byte allowance. */
 	RestrictionReplayMemory openRestrictionReplayMemory() {
 		var reservation = ledger(LmdbNativeHashJoin.queryMemory()).reserve(0L, null);

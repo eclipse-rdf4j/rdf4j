@@ -153,6 +153,25 @@ class LmdbDirectGraphOpenCancellationTest {
 		});
 	}
 
+	@Test
+	void wildcardEstimateBorrowsThePinButReturnedCursorOwnsItsLease() throws IOException {
+		try (var arena = new LmdbAdjacencyArena(1L << 16);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena, index);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[] { COMMON, LAST, ABSENT });
+				var view = LmdbAdjacencyReadView.exact(1L, exactState(arena, catalog, contexts, index, 1L), null)) {
+			var pinned = mock(LmdbAdjacencyReadView.class, delegatesTo(view));
+			assertEquals(FRAGMENTS, direct.estimateResultRows(pinned, ROOT, -1L, -1L, -1L, true));
+			verify(pinned, never()).retainLease();
+			verify(pinned, never()).releaseLease();
+			try (var cursor = Route.VARIABLE_PREDICATE.open(pinned, ROOT, COMMON, null)) {
+				assertEquals("direct-node", cursor.getIndexName());
+				verify(pinned).retainLease();
+				assertNotNull(cursor.next());
+			}
+			verify(pinned).releaseLease();
+		}
+	}
+
 	@ParameterizedTest
 	@MethodSource("arbitrationCases")
 	void fullArbitrationStopsInEstimateBeforeChoosingAccess(ArbitratedRoute route, Signal signal, Timing timing)

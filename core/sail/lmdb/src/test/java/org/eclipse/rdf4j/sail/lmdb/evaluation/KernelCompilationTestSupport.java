@@ -12,16 +12,27 @@
 
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.tools.ToolProvider;
 
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 
 /**
@@ -67,6 +78,63 @@ public final class KernelCompilationTestSupport {
 
 	public static JaninoKernel compile(LmdbNativeKernelIr.Kernel ir) throws Exception {
 		return compile(ir.className(), LmdbNativeKernelEmitter.emit(ir));
+	}
+
+	/** Exercises a particular legal hash recipe independently of the cost of its streaming alternative. */
+	static LmdbNativeKernelLowering.Lowered lowerHashRows(MultiJoinPlan join, RowState row, TupleExpr expression,
+			PatternPlan build) {
+		assertEquals(2, join.children.length);
+		var probe = (PatternPlan) (join.children[0] == build ? join.children[1] : join.children[0]);
+		int[] keys = LmdbNativeAggregateCompiler.slotsOf(build.producedMask() & probe.producedMask());
+		var hash = new LmdbNativeHashJoin.KernelHashPlan(probe, build, keys, LmdbNativeHashJoin.DEFAULT_MAX_BUILD_ROWS,
+				build.estimateForBoundMask(row.boundMask(), row.source));
+		return LmdbNativeKernelLowering.lowerRows(join, row, expression, false, Set.of(), false, false,
+				LmdbNativeHashJoin.KernelSchedule.SERIAL, new AccessAssignment(List.of(), join, hash));
+	}
+
+	static List<BindingSet> runRows(LmdbNativeKernelLowering.Lowered lowered, RowState row, boolean interpreted,
+			String... names) throws Exception {
+		var bindings = lowered.bindings;
+		try (var probe = row.source.newProbe(); var scanner = new LmdbNativeKernelScanner(row, bindings.scanSites)) {
+			var views = bindings.requestAdjacencies(probe);
+			assertNotNull(views, "the selected recipe must have all its adjacency views");
+			try {
+				var variableViews = LmdbNativeKernelBindings.requestVariablePredicateViews(bindings, probe);
+				assertNotNull(variableViews);
+				var domains = bindings.bindDomains(probe, row, "explicit-hash-parity");
+				JaninoKernel kernel = interpreted ? LmdbNativeKernelInterpreter.forRows(lowered.kernel)
+						: compile(lowered.kernel);
+				assertNotNull(kernel);
+				var hooks = new LmdbNativeKernelHooks(row, bindings);
+				try {
+					kernel.bind(bindings.context(views, domains, row, hooks, scanner, variableViews));
+					List<Integer> emittedSlots = Arrays.stream(bindings.columnEngineSlots).boxed().toList();
+					int[] columns = new int[names.length];
+					for (int i = 0; i < names.length; i++) {
+						columns[i] = emittedSlots.indexOf(row.layout.slot(names[i]));
+						assertTrue(columns[i] >= 0, "missing emitted binding " + names[i]);
+					}
+					var rows = new ArrayList<BindingSet>();
+					long[] buffer = new long[lowered.kernel.stride()];
+					while (kernel.fill(buffer, 1) != 0) {
+						var result = new MapBindingSet(names.length);
+						for (int i = 0; i < names.length; i++) {
+							result.addBinding(names[i], row.source.lazyValue(buffer[columns[i]]));
+						}
+						rows.add(result);
+					}
+					return rows;
+				} finally {
+					try {
+						kernel.close();
+					} finally {
+						hooks.closeFilters();
+					}
+				}
+			} finally {
+				LmdbNativeKernelBindings.closeAdjacencies(views, null);
+			}
+		}
 	}
 
 	public static synchronized JaninoKernel compile(String name, String source) throws Exception {

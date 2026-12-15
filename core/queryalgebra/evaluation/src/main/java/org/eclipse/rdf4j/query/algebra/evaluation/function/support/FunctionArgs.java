@@ -22,11 +22,11 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
-import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * Argument extraction helpers shared by the RDF4J extension functions. Every helper raises a
@@ -107,9 +107,9 @@ public final class FunctionArgs {
 
 	public static Literal numericLiteral(Function function, Value arg) {
 		if (arg instanceof Literal literal) {
-			CoreDatatype datatype = literal.getCoreDatatype();
-			if (datatype.isXSDDatatype() && ((CoreDatatype.XSD) datatype).isNumericDatatype()) {
-				if (!XMLDatatypeUtil.isValidValue(literal.getLabel(), datatype)) {
+			CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
+			if (datatype != null && datatype.isNumericDatatype()) {
+				if (QueryOperands.validatedNumericOperand(literal, datatype) == null) {
 					throw typeError(function, arg, "a well-formed numeric literal");
 				}
 				return literal;
@@ -135,7 +135,8 @@ public final class FunctionArgs {
 	public static double toDouble(Function function, Value arg) {
 		Literal literal = numericLiteral(function, arg);
 		try {
-			return literal.doubleValue();
+			return numericKind(literal) == NumericKind.FLOAT ? QueryOperands.floatValue(literal)
+					: QueryOperands.doubleValue(literal);
 		} catch (NumberFormatException e) {
 			throw typeError(function, arg, "a valid numeric literal");
 		}
@@ -144,8 +145,12 @@ public final class FunctionArgs {
 	public static BigDecimal toDecimal(Function function, Value arg) {
 		Literal literal = numericLiteral(function, arg);
 		try {
-			return numericKind(literal) == NumericKind.INTEGER ? new BigDecimal(literal.integerValue())
-					: literal.decimalValue();
+			return switch (numericKind(literal)) {
+			case INTEGER -> new BigDecimal(QueryOperands.integerValue(literal));
+			case DECIMAL -> QueryOperands.decimalValue(literal);
+			case FLOAT -> new BigDecimal(Float.toString(QueryOperands.floatValue(literal)));
+			case DOUBLE -> BigDecimal.valueOf(QueryOperands.doubleValue(literal));
+			};
 		} catch (NumberFormatException | ArithmeticException e) {
 			throw typeError(function, arg, "a finite numeric literal");
 		}
@@ -162,7 +167,7 @@ public final class FunctionArgs {
 	public static BigInteger toBigInteger(Function function, Value arg) {
 		if (isIntegerLiteral(arg)) {
 			try {
-				return numericLiteral(function, arg).integerValue();
+				return QueryOperands.integerValue(numericLiteral(function, arg));
 			} catch (NumberFormatException e) {
 				throw typeError(function, arg, "a valid integer literal");
 			}

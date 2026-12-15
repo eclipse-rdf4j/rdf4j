@@ -176,6 +176,23 @@ class LmdbNativeFactorizedQuoteTest {
 	}
 
 	@Test
+	void coveredTailPricesDirectoryProbesAndKeepsTheCursorFallbackCeiling() {
+		StatsSource source = stats().adjacencyServed(true);
+		PatternPlan branch = star(P2, B, 9_000D);
+		for (BranchRole role : new BranchRole[] { BranchRole.COUNT, BranchRole.EXISTS }) {
+			LmdbNativeCostVector quote = tailQuote(source, branch, tail(role, role == BranchRole.COUNT ? S : -1, 0, 0),
+					1);
+			assertThat(quote.expected(Feature.BRANCH_OPEN)).isZero();
+			assertThat(quote.expected(Feature.SCANNED_ROW)).isEqualTo(prefix().expected(Feature.SCANNED_ROW));
+			assertThat(quote.expected(Feature.INDEX_SEEK)).isEqualTo(prefix().expected(Feature.INDEX_SEEK));
+			assertThat(quote.expected(Feature.HASH_PROBE)).isEqualTo(9_000D);
+			assertThat(quote.high(Feature.BRANCH_OPEN)).isGreaterThanOrEqualTo(9_000D);
+		}
+		assertThat(tailQuote(source, branch, tail(BranchRole.ENUM, -1, 0, 1), 0)
+				.expected(Feature.BRANCH_OPEN)).isPositive();
+	}
+
+	@Test
 	void groupedPairsCannotMemoizeDistinctValuesFromAnotherBranchSlot() {
 		RowState row = row(stats());
 		PatternPlan graphEdge = new PatternPlan(Term.slot(S), Term.constant(P2), Term.slot(B), Term.slot(3),

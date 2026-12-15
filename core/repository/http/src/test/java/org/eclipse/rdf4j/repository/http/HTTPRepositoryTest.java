@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.repository.http;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -20,6 +21,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.List;
 
+import org.eclipse.rdf4j.http.client.QueryRequestContext;
 import org.eclipse.rdf4j.http.client.RDF4JProtocolSession;
 import org.eclipse.rdf4j.http.protocol.LmdbForceableStrategy;
 import org.junit.jupiter.api.Test;
@@ -80,10 +82,13 @@ public class HTTPRepositoryTest {
 		RDF4JProtocolSession fallbackSession = mock(RDF4JProtocolSession.class);
 		TestHTTPRepository repository = new TestHTTPRepository(fallbackSession);
 
-		repository.registerActiveQuerySession("query-789", activeSession);
-		repository.cancelQuery("query-789");
+		try (QueryRequestContext.Activation ignored = QueryRequestContext.activate("query-789");
+				HTTPRepository.OutgoingQuery outgoing = repository.beginOutgoingQuery(activeSession)) {
+			repository.cancelQuery("query-789");
+		}
 
-		verify(activeSession).cancelQuery("query-789");
+		// the remote endpoint knows the request under the id that was sent to it, not the incoming one
+		verify(activeSession).cancelQuery(startsWith("query-789~"));
 		verify(fallbackSession, never()).cancelQuery(anyString());
 		verify(fallbackSession, never()).close();
 	}

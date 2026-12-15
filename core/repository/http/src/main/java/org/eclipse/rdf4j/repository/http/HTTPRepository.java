@@ -19,8 +19,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -29,6 +31,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.exception.RDF4JException;
 import org.eclipse.rdf4j.http.client.HttpClientDependent;
 import org.eclipse.rdf4j.http.client.HttpClientSessionManager;
+import org.eclipse.rdf4j.http.client.QueryRequestContext;
 import org.eclipse.rdf4j.http.client.RDF4JProtocolSession;
 import org.eclipse.rdf4j.http.client.SPARQLProtocolSession;
 import org.eclipse.rdf4j.http.client.SessionManagerDependent;
@@ -42,6 +45,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.GraphQueryResult;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
@@ -120,7 +124,11 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 
 	private final ConcurrentMap<String, RDF4JProtocolSession> activeExplainSessions = new ConcurrentHashMap<>();
 
-	private final ConcurrentMap<String, RDF4JProtocolSession> activeQuerySessions = new ConcurrentHashMap<>();
+	/**
+	 * Outgoing requests with an active evaluation or streaming result, by the id of the (incoming) query they belong
+	 * to, then by the id that was actually sent to the remote endpoint.
+	 */
+	private final ConcurrentMap<String, ConcurrentMap<String, RDF4JProtocolSession>> activeQuerySessions = new ConcurrentHashMap<>();
 
 	private HTTPRepository() {
 		super();
@@ -322,16 +330,22 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 		if (normalizedQueryRequestId.isEmpty()) {
 			throw new IllegalArgumentException("Query request id was blank");
 		}
-		RDF4JProtocolSession activeSession = activeQuerySessions.get(normalizedQueryRequestId);
-		if (activeSession != null) {
-			try {
-				activeSession.cancelQuery(normalizedQueryRequestId);
-				return;
-			} catch (RepositoryException e) {
-				throw e;
-			} catch (RDF4JException | IOException e) {
-				throw new RepositoryException(e);
+		Map<String, RDF4JProtocolSession> activeSessions = activeQuerySessions.get(normalizedQueryRequestId);
+		if (activeSessions != null && !activeSessions.isEmpty()) {
+			RepositoryException failure = null;
+			for (Map.Entry<String, RDF4JProtocolSession> active : activeSessions.entrySet()) {
+				try {
+					active.getValue().cancelQuery(active.getKey());
+				} catch (RepositoryException e) {
+					failure = failure == null ? e : failure;
+				} catch (RDF4JException | IOException e) {
+					failure = failure == null ? new RepositoryException(e) : failure;
+				}
 			}
+			if (failure != null) {
+				throw failure;
+			}
+			return;
 		}
 		if (!isInitialized()) {
 			init();
@@ -345,20 +359,102 @@ public class HTTPRepository extends AbstractRepository implements HttpClientDepe
 		}
 	}
 
-	void registerActiveQuerySession(String queryRequestId, RDF4JProtocolSession session) {
-		String normalizedQueryRequestId = Objects.requireNonNull(queryRequestId, "Query request id was null").trim();
-		if (normalizedQueryRequestId.isEmpty()) {
-			throw new IllegalArgumentException("Query request id was blank");
+	/**
+	 * Prepares the sending of a non-transactional query on the supplied session. If a query request id is active on the
+	 * current thread (see {@link QueryRequestContext}), the request is registered under it so that
+	 * {@link #cancelQuery(String)} can find it, and it is sent to the remote endpoint with an id derived from it that
+	 * is unique to this request. A single incoming query can open several concurrent requests to the same endpoint (for
+	 * example one per SERVICE clause); the endpoint rejects a request id that is already active, so the incoming id
+	 * cannot be reused for each of them.
+	 * <p>
+	 * The returned handle restores the calling thread's request context when closed. A submitted streaming response
+	 * owns its registration until transport cleanup.
+	 */
+	OutgoingQuery beginOutgoingQuery(RDF4JProtocolSession session) {
+		Objects.requireNonNull(session, "Session was null");
+		String incomingId = QueryRequestContext.getQueryRequestId();
+		if (incomingId == null) {
+			return () -> {
+			};
 		}
-		activeQuerySessions.put(normalizedQueryRequestId, Objects.requireNonNull(session, "Session was null"));
+		String outgoingId = incomingId + "~" + UUID.randomUUID();
+		activeQuerySessions.compute(incomingId, (k, sessions) -> {
+			if (sessions == null) {
+				sessions = new ConcurrentHashMap<>();
+			}
+			// Insertion and removal of the parent mapping must hold the same per-key map lock.
+			sessions.put(outgoingId, session);
+			return sessions;
+		});
+		QueryRequestContext.Activation activation = QueryRequestContext.activate(outgoingId);
+		AtomicBoolean released = new AtomicBoolean();
+		Runnable unregister = () -> {
+			if (released.compareAndSet(false, true)) {
+				activeQuerySessions.computeIfPresent(incomingId, (k, sessions) -> {
+					sessions.remove(outgoingId, session);
+					return sessions.isEmpty() ? null : sessions;
+				});
+			}
+		};
+		return new OutgoingQuery() {
+			private boolean retained;
+
+			@Override
+			public Runnable responseCleanup() {
+				return unregister;
+			}
+
+			@Override
+			public TupleQueryResult retain(TupleQueryResult result) {
+				TupleQueryResult registered = RegisteredQueryResult.wrap(result);
+				session.transferTupleResponseAdmission(result, registered);
+				retained = true;
+				return registered;
+			}
+
+			@Override
+			public GraphQueryResult retain(GraphQueryResult result) {
+				GraphQueryResult registered = RegisteredQueryResult.wrap(result);
+				retained = true;
+				return registered;
+			}
+
+			@Override
+			public void close() {
+				activation.close();
+				if (!retained) {
+					unregister.run();
+				}
+			}
+		};
 	}
 
-	void unregisterActiveQuerySession(String queryRequestId, RDF4JProtocolSession session) {
-		String normalizedQueryRequestId = Objects.requireNonNull(queryRequestId, "Query request id was null").trim();
-		if (normalizedQueryRequestId.isEmpty()) {
-			throw new IllegalArgumentException("Query request id was blank");
+	/**
+	 * Handle for a query request that is being sent to the remote endpoint, returned by
+	 * {@link #beginOutgoingQuery(RDF4JProtocolSession)}.
+	 * <p>
+	 * Closing it restores the caller's request context and unregisters the request unless its streaming response owns
+	 * the registration. The scope must be closed on its creating thread; the returned result may be closed on another
+	 * thread without changing that thread's request context.
+	 */
+	interface OutgoingQuery extends AutoCloseable {
+		default Runnable responseCleanup() {
+			return null;
 		}
-		activeQuerySessions.remove(normalizedQueryRequestId, Objects.requireNonNull(session, "Session was null"));
+
+		default TupleQueryResult retain(TupleQueryResult result) {
+			return result;
+		}
+
+		default GraphQueryResult retain(GraphQueryResult result) {
+			return result;
+		}
+
+		/**
+		 * Restores the previous query request id and releases any registration not owned by a streaming response.
+		 */
+		@Override
+		void close();
 	}
 
 	void registerActiveQueryExplanationSession(String explainRequestId, RDF4JProtocolSession session) {

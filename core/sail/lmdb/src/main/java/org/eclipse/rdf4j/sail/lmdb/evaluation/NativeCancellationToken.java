@@ -44,6 +44,27 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 	private final long evaluationId;
 	private final long ownerThreadId;
 	private boolean cancellationAcknowledged;
+	private LmdbNativePhysicalAccessTrace physicalTrace;
+	private PlanningBudget planningBudget;
+
+	PlanningBudget planningBudget(LmdbNativeQueryMemoryScope scope) {
+		synchronized (evaluationOwner) {
+			if (evaluationOwner.planningBudget == null) {
+				evaluationOwner.planningBudget = PlanningBudget.forEvaluation(scope.regularRemainingBytes());
+			}
+			return evaluationOwner.planningBudget;
+		}
+	}
+
+	/** All sibling and nested evaluations share one bounded trace when telemetry was requested. */
+	LmdbNativePhysicalAccessTrace physicalTrace() {
+		synchronized (evaluationOwner) {
+			if (evaluationOwner.physicalTrace == null) {
+				evaluationOwner.physicalTrace = new LmdbNativePhysicalAccessTrace();
+			}
+			return evaluationOwner.physicalTrace;
+		}
+	}
 
 	NativeCancellationToken() {
 		this(null);
@@ -55,7 +76,13 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 	}
 
 	NativeCancellationToken(NativeCancellationToken parent, LmdbNativeQueryMemoryScope memoryScope) {
+		this(parent, memoryScope, null);
+	}
+
+	NativeCancellationToken(NativeCancellationToken parent, LmdbNativeQueryMemoryScope memoryScope,
+			PlanningBudget planningBudget) {
 		this.memoryScope = memoryScope;
+		this.planningBudget = planningBudget;
 		this.parent = parent;
 		this.evaluationThread = parent == null ? Thread.currentThread() : parent.evaluationThread;
 		this.evaluationOwner = parent == null ? this : parent.evaluationOwner;

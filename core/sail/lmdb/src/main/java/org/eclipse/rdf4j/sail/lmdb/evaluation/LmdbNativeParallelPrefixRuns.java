@@ -112,6 +112,7 @@ final class LmdbNativeParallelPrefixRuns {
 			if (splits == null || splits.length == 0) {
 				return null;
 			}
+			workers = reservation.limitTo(splits.length + 1);
 			NativeLmdbQuerySource.ParallelSource[] sources = it.source.openParallelSources(workers);
 			if (sources == null || sources.length < workers) {
 				closeAll(sources);
@@ -127,27 +128,33 @@ final class LmdbNativeParallelPrefixRuns {
 				List<Future<?>> futures = new ArrayList<>(workers);
 				AtomicReference<Throwable> failure = new AtomicReference<>();
 				var cursorOwner = row.cursorCancellation();
-				for (int w = 0; w < workers; w++) {
-					NativeLmdbQuerySource workerSource = sources[w];
-					var replayContext = NativeExecutionContext.captureWorkerContext();
-					futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
-						try (var replayScope = replayContext.activate()) {
-							var cancellation = cursorOwner.forWorker();
-							Integer range;
-							// abort check: once any worker failed (or the query thread was interrupted while
-							// draining), remaining ranges are abandoned instead of scanned to completion
-							while (failure.get() == null && (range = queue.poll()) != null) {
-								long[] lo = range == 0 ? null : splits[range - 1];
-								long[] hi = range == splits.length ? null : splits[range];
-								rangeResults[range] = collectRange(it, workerSource, subj, pred, obj, context, lo,
-										hi, row.runtimePlan, cancellation);
+				try {
+					for (int w = 0; w < workers; w++) {
+						NativeLmdbQuerySource workerSource = sources[w];
+						var replayContext = NativeExecutionContext.captureWorkerContext();
+						futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
+							try (var replayScope = replayContext.activate()) {
+								var cancellation = cursorOwner.forWorker();
+								Integer range;
+								// abort check: once any worker failed (or the query thread was interrupted while
+								// draining), remaining ranges are abandoned instead of scanned to completion
+								while (failure.get() == null && (range = queue.poll()) != null) {
+									long[] lo = range == 0 ? null : splits[range - 1];
+									long[] hi = range == splits.length ? null : splits[range];
+									rangeResults[range] = collectRange(it, workerSource, subj, pred, obj, context, lo,
+											hi, row.runtimePlan, cancellation);
+								}
+								return null;
+							} catch (Throwable t) {
+								failure.compareAndSet(null, t);
+								throw t;
 							}
-							return null;
-						} catch (Throwable t) {
-							failure.compareAndSet(null, t);
-							throw t;
-						}
-					}));
+						}));
+					}
+				} catch (Throwable submissionFailure) {
+					failure.compareAndSet(null, submissionFailure);
+					awaitWorkersBeforeClose(futures, failure);
+					throw submissionFailure;
 				}
 				// Every future must be terminal before the finally below closes the shared worker sources
 				// (gap-analysis S1): a worker still iterating a cursor while its LMDB read transaction is

@@ -14,11 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.Arrays;
-import java.util.Queue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
@@ -31,8 +32,8 @@ import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
  * and drive their private plan chains. Both parallel frameworks — SELECT row pipelines
  * ({@link LmdbNativeParallelPipelines}) and aggregation ({@link LmdbNativeParallelAggregation}) — are sink drivers over
  * this machinery. Failure propagation via a shared {@code AtomicReference}; optional cooperative cancellation via an
- * {@code AtomicBoolean} (consumers without cancellation pass a never-set flag). Range-partitioned, producer-less scans
- * are the planned successor and would land here without touching the sinks.
+ * {@code AtomicBoolean} (consumers without cancellation pass a never-set flag). Range workers share unbound suffixes
+ * after the final raw claim.
  */
 @Experimental
 final class LmdbNativeExchange {
@@ -200,6 +201,51 @@ final class LmdbNativeExchange {
 	}
 
 	/**
+	 * Unopened ranges have priority. Once those run out, each reader can donate the unbound suffix of its current fill.
+	 * A claim transfers only immutable quad IDs, keeping cursors, transactions, filters and reducers local. Readers can
+	 * finish independently without a final barrier.
+	 */
+	static final class PartitionClaims {
+		private final LmdbRootScanPartition[] ranges;
+		private final AtomicInteger next = new AtomicInteger();
+		private final AtomicInteger registrations = new AtomicInteger();
+		private final AtomicReferenceArray<Suffix> suffixes;
+
+		PartitionClaims(LmdbRootScanPartition[] ranges, int workers) {
+			this.ranges = ranges;
+			suffixes = new AtomicReferenceArray<>(workers);
+		}
+
+		private LmdbRootScanPartition poll() {
+			int index = next.getAndIncrement();
+			return index < ranges.length ? ranges[index] : null;
+		}
+
+		private Suffix steal(int worker) {
+			for (int offset = 1; offset < suffixes.length(); offset++) {
+				int peer = (worker + offset) % suffixes.length();
+				if (suffixes.get(peer) != null) {
+					Suffix claimed = suffixes.getAndSet(peer, null);
+					if (claimed != null) {
+						return claimed;
+					}
+				}
+			}
+			return null;
+		}
+
+		void clear() {
+			next.set(ranges.length);
+			for (int i = 0; i < suffixes.length(); i++) {
+				suffixes.set(i, null);
+			}
+		}
+	}
+
+	private record Suffix(long[] quads, int from, int to) {
+	}
+
+	/**
 	 * Worker-side root cursor over dynamically claimed key-range partitions: the drop-in, producer-less alternative to
 	 * {@link MorselCursor}. Each worker owns one of these; all of them poll the same pre-seeded partition queue, so
 	 * load balances itself without a producer thread or an input queue crossing. The root pattern's ids are resolved
@@ -207,7 +253,9 @@ final class LmdbNativeExchange {
 	 * entries are refused and worker seeding asserts equality with the query thread.
 	 */
 	static final class PartitionCursor implements RowCursor {
-		final Queue<LmdbRootScanPartition> partitions;
+		final PartitionClaims partitions;
+		private final int worker;
+		private boolean offered;
 		final PatternPlan root;
 		final RowState row;
 		final AtomicReference<Throwable> failure;
@@ -216,7 +264,7 @@ final class LmdbNativeExchange {
 		final long pred;
 		final long obj;
 		final long context;
-		final long[] quads = new long[4 * MORSEL_ROWS];
+		long[] quads = new long[4 * MORSEL_ROWS];
 		RecordIterator scan;
 		boolean currentPartitionMatched;
 		int rows;
@@ -224,9 +272,10 @@ final class LmdbNativeExchange {
 		int mark = -1;
 		boolean done;
 
-		PartitionCursor(Queue<LmdbRootScanPartition> partitions, PatternPlan root, RowState row,
+		PartitionCursor(PartitionClaims partitions, PatternPlan root, RowState row,
 				AtomicReference<Throwable> failure, AtomicBoolean cancelled) {
 			this.partitions = partitions;
+			worker = partitions.registrations.getAndIncrement();
 			this.root = root;
 			this.row = row;
 			this.failure = failure;
@@ -272,11 +321,32 @@ final class LmdbNativeExchange {
 					return false;
 				}
 				throwIfAborted(failure, cancelled);
+				if (offered) {
+					offered = false;
+					Suffix own = partitions.suffixes.getAndSet(worker, null);
+					if (own != null) {
+						pos = own.from;
+						rows = own.to;
+						return true;
+					}
+					// A helper may still be binding these quads when this reader reaches its next fill.
+					if (scan != null) {
+						quads = new long[4 * MORSEL_ROWS];
+					}
+				}
 				if (scan == null) {
 					LmdbRootScanPartition partition = partitions.poll();
 					if (partition == null) {
-						done = true;
-						return false;
+						Suffix stolen = partitions.steal(worker);
+						if (stolen == null) {
+							done = true;
+							return false;
+						}
+						quads = stolen.quads;
+						pos = stolen.from;
+						rows = stolen.to;
+						offerSuffix();
+						return true;
 					}
 					scan = row.source.partitionStatements(subj, pred, obj, context, partition,
 							row.cursorCancellation());
@@ -286,6 +356,9 @@ final class LmdbNativeExchange {
 				pos = 0;
 				if (rows > 0) {
 					currentPartitionMatched = true;
+					// Advertise now. The last queued range can be claimed and exhausted by a peer
+					// while our continuation is still processing this batch.
+					offerSuffix();
 					return true;
 				}
 				scan.close();
@@ -296,8 +369,25 @@ final class LmdbNativeExchange {
 			}
 		}
 
+		boolean atOfferedBoundary() {
+			return offered && pos >= rows;
+		}
+
+		private void offerSuffix() {
+			if (partitions.suffixes.length() > 1 && rows - pos > 1) {
+				int middle = pos + ((rows - pos) >>> 1);
+				partitions.suffixes.set(worker, new Suffix(quads, middle, rows));
+				offered = true;
+				rows = middle;
+			}
+		}
+
 		@Override
 		public void close() {
+			if (offered) {
+				partitions.suffixes.set(worker, null);
+				offered = false;
+			}
 			if (mark >= 0) {
 				row.rollback(mark);
 				mark = -1;
@@ -313,6 +403,7 @@ final class LmdbNativeExchange {
 	/** Worker-side root cursor backed by raw quad morsels. */
 	static final class MorselCursor implements RowCursor {
 		final ArrayBlockingQueue<Morsel> queue;
+		private final Runnable onTake;
 		final PatternPlan root;
 		final RowState row;
 		final AtomicReference<Throwable> failure;
@@ -330,7 +421,13 @@ final class LmdbNativeExchange {
 
 		MorselCursor(ArrayBlockingQueue<Morsel> queue, PatternPlan root, RowState row,
 				AtomicReference<Throwable> failure, AtomicBoolean cancelled) {
+			this(queue, root, row, failure, cancelled, null);
+		}
+
+		MorselCursor(ArrayBlockingQueue<Morsel> queue, PatternPlan root, RowState row,
+				AtomicReference<Throwable> failure, AtomicBoolean cancelled, Runnable onTake) {
 			this.queue = queue;
+			this.onTake = onTake;
 			this.root = root;
 			this.row = row;
 			this.failure = failure;
@@ -377,6 +474,9 @@ final class LmdbNativeExchange {
 					}
 					Morsel morsel = queue.poll(50, TimeUnit.MILLISECONDS);
 					if (morsel != null) {
+						if (onTake != null) {
+							onTake.run();
+						}
 						return morsel;
 					}
 					throwIfAborted(failure, cancelled);

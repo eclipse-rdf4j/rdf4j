@@ -31,6 +31,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
@@ -88,7 +90,9 @@ class LmdbNativeNodeDomainIntersectionQuoteTest {
 			assertThat(fixture.nativeMemberships.get()).isZero();
 			assertThat(fixture.statementScans.get()).isZero();
 			LmdbNativeCostVector features = selected.getFirst().features();
+			assertThat(features.low(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(1D);
 			assertThat(features.expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(1D);
+			assertThat(features.high(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(1D);
 			assertThat(features.expected(Feature.WORKER_START)).isZero();
 			assertThat(features.expected(Feature.MEMBERSHIP_TEST))
 					.as("the specialized bulk count never calls the leased per-statement EXISTS hook")
@@ -97,6 +101,39 @@ class LmdbNativeNodeDomainIntersectionQuoteTest {
 			assertThat(features.expected(Feature.INTERPRETED_ROW) + features.expected(Feature.GENERATED_ROW))
 					.as("physical set work is independent of the thousand logical statements")
 					.isLessThanOrEqualTo(DOMAIN_WORK + 1D);
+		}
+	}
+
+	@Test
+	void onlyAnUnconditionalGlobalCountProvesOneOutputForTheMappedProposal() throws Exception {
+		try (Fixture fixture = new Fixture(true)) {
+			LmdbNativeCostQuote global = mappedQuote(fixture, new int[0], null);
+			assertThat(global.total().expected(Feature.OUTPUT_MATERIALIZATION)).isOne();
+			assertThat(global.streaming().expected(Feature.OUTPUT_MATERIALIZATION)).isOne();
+			assertThat(global.total().expected(Feature.INTERPRETED_ROW)).isEqualTo(DOMAIN_WORK);
+			assertThat(global.startup().expected(Feature.INTERPRETED_ROW)).isNaN();
+			assertThat(mappedQuote(fixture, new int[] { 0 }, null).total().low(Feature.OUTPUT_MATERIALIZATION))
+					.isZero();
+			assertThat(mappedQuote(fixture, new int[0], Var.of("n")).total().low(Feature.OUTPUT_MATERIALIZATION))
+					.isZero();
+		}
+	}
+
+	private static LmdbNativeCostQuote mappedQuote(Fixture fixture, int[] groups, ValueExpr having) {
+		NativeGroupIteration owner = new NativeGroupIteration(fixture.source, fixture.input, fixture.row.layout,
+				groups, new AggregateSpec[] { AggregateSpec.star("n") }, false, fixture.row.base, null, null, false,
+				false, null, 0L, null, null, having, null);
+		// One estimated result and a known drain cost, with an unresolved startup split.
+		try (owner;
+				var proposal = new LmdbNativeStrategyProposal<>(() -> List.of(), LmdbNativeWork.exact(DOMAIN_WORK),
+						LmdbNativeWork.between(0D, DOMAIN_WORK), 1D, "count", () -> {
+						})) {
+			new NativeAggregateCostQuotes(owner, fixture.row).attach(proposal);
+			try (var mapped = proposal.map(List::iterator, "mappedCount")) {
+				return LmdbNativeStrategyProposal.quote(mapped);
+			}
+		} finally {
+			owner.aggContext.close();
 		}
 	}
 

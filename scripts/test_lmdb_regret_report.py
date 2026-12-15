@@ -14,6 +14,54 @@ SPEC.loader.exec_module(REPORT)
 
 
 class LmdbRegretReportTest(unittest.TestCase):
+    HEADER = ("# query\tindexes\tadjacency\tpoint\tstrategy\tchosen\tmedianNanos\tminNanos\trows"
+              "\texpectedNanos\tlowNanos\thighNanos\tnote\tfeatures(OPEN)"
+              "\ttraceVersion\tscope\trequested\tserving\tterminal\tdemand\tstate\tresult\tcomplete")
+
+    def receipt(self, strategy, chosen, median, access=None, serving=None, terminal="EXHAUSTED",
+                demand="all", state="warm", result="bag1", complete="true"):
+        tag = access or strategy
+        return "\t".join((self.row(strategy, chosen, median), "1", "inner" if access else "outer",
+                          tag, serving if serving is not None else tag, terminal, demand, state, result, complete))
+
+    def test_outer_and_inner_regret_have_independent_winners(self):
+        result = self.report([self.HEADER, self.receipt("kernel", True, 300),
+                              self.receipt("loop", False, 100), self.receipt("kernel", True, 200, "hash"),
+                              self.receipt("kernel", False, 50, "probe")])
+        self.assertIn("3.00x", result)
+        self.assertIn("chose kernel, fastest loop", result)
+        self.assertIn("4.00x", result)
+        self.assertIn("chose hash, fastest probe", result)
+        self.assertEqual(result.count("decisions=1"), 2)
+
+    def test_mismatched_receipts_cannot_win_or_contribute_to_rank(self):
+        for invalid in (dict(terminal="CANCELLED"), dict(demand="1"), dict(state="cold"),
+                        dict(result="bag2"), dict(complete="false"), dict(serving="fallback"), dict(result="")):
+            with self.subTest(invalid=invalid):
+                result = self.report([self.HEADER, self.receipt("kernel", False, 1, **invalid),
+                                      self.receipt("loop", True, 200)])
+                self.assertNotIn("fastest kernel", result)
+                self.assertIn("kernel", result)
+                self.assertIn("chosenWithin5pctOfFastest=1", result)
+
+    def test_truncated_versioned_rows_cannot_be_read_as_legacy(self):
+        with self.assertRaisesRegex(ValueError, "schema"):
+            self.report([self.HEADER, self.row("loop", True, 10)])
+
+    def test_declined_chosen_receipt_stays_visible_without_a_regret_ratio(self):
+        result = self.report([self.HEADER, self.receipt("kernel", True, "NaN", terminal="BIND_DECLINED",
+                                                       serving="", complete="false", result=""),
+                              self.receipt("loop", False, 200)])
+        self.assertIn("BIND_DECLINED", result)
+        self.assertIn("chosenFailed=1", result)
+        self.assertNotIn("infx", result)
+
+    def test_matching_time_to_demand_is_comparable(self):
+        result = self.report([self.HEADER] + [
+            self.receipt(tag, chosen, elapsed, terminal="DEMAND_SATISFIED", demand="1")
+            for tag, chosen, elapsed in (("loop", True, 200), ("kernel", False, 100))])
+        self.assertIn("chose loop, fastest kernel", result)
+
     def report(self, rows):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "regret.tsv"

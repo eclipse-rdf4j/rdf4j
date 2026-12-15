@@ -91,6 +91,21 @@ class LmdbNativeParallelRowPrefetchQuoteTest {
 	}
 
 	@Test
+	void aCertifiedTwoRangeCeilingLimitsOptionalKernelStartup() {
+		try (Fixture settings = new Fixture()) {
+			configureQuoteWorkers(settings);
+			NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+			RowState row = row(source);
+			SlotPlan optional = new LeftJoinPlan(edge(0, 1L, 0, 40_000D), edge(0, 2L, 2, 40_000D));
+			when(source.rootScanPartitionCountUpperBound(-1L, 1L, -1L, -1L, 32))
+					.thenReturn(OptionalLong.of(2L));
+			LmdbNativeDecisionRecord decision = quoteOptional(optional, row);
+			assertThat(features(decision, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED)
+					.expected(Feature.WORKER_START)).isEqualTo(2D);
+		}
+	}
+
+	@Test
 	void orderedOptionalRootScanKeepsSerialProducerCost() {
 		try (Fixture settings = new Fixture()) {
 			configureQuoteWorkers(settings);

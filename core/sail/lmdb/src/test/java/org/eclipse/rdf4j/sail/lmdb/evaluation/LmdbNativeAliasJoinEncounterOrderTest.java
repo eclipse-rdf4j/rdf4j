@@ -858,6 +858,29 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 	}
 
 	@Test
+	void serialKernelsKeepEncounterOrderForConcatBesideCount() throws Exception {
+		String query = PREFIX + "SELECT (COUNT(*) AS ?count) (GROUP_CONCAT(?value; SEPARATOR=\",\") AS ?sequence) "
+				+ "WHERE { ?source ex:input ?value . ?source ex:facet ?facetValue }";
+		SoftAssertions softly = new SoftAssertions();
+		for (boolean adjacency : List.of(false, true)) {
+			SailRepository repository = openRepository("concat-count-adjacency-" + adjacency, adjacency);
+			List<String> order = adjacency ? SOURCE_ORDER : ORIGINAL_JOIN_NO_ADJACENCY_ORDER;
+			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED)) {
+				Observed observed = withSynchronousJanino(() -> evaluate(repository, query, true, route));
+				softly.assertThat(observed.telemetry()).contains("nativeExecutionPath=" + route);
+				softly.assertThat(observed.rows()).singleElement().satisfies(result -> {
+					assertThat(result.getValue("count").stringValue()).isEqualTo("4");
+					assertThat(result.getValue("sequence").stringValue())
+							.as("encounter order for %s, adjacency=%s", route, adjacency)
+							.isEqualTo(String.join(",", order));
+				});
+			}
+		}
+		softly.assertAll();
+	}
+
+	@Test
 	void physicalTableCandidateComparesAliasAndItsExactOriginalJoin() throws Exception {
 		String query = physicalAggregateQuery(true);
 		for (boolean adjacency : List.of(false, true)) {

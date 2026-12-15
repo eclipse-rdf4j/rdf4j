@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIOException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.io.IOException;
@@ -24,6 +25,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -51,11 +54,13 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -833,6 +838,136 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	@Test
+	void missingPathKeysStillPollTheCapturedOwner() throws Exception {
+		NativeCancellationToken owner = new NativeCancellationToken();
+		AtomicInteger visits = new AtomicInteger();
+		var source = missingPathSource(() -> {
+			visits.incrementAndGet();
+			owner.requestCancellation();
+		});
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String maxTasks = System.setProperty(PARALLEL_MAX_TASKS, "2");
+		try {
+			var parallel = PathParallelExpansion.tryOpen(pathPlan(source), source, false, 2, null,
+					NativeLmdbQuerySource.captureCursorCancellation(owner));
+			assertThat(parallel).isNotNull();
+			long[] keys = new long[2 * PathPlan.BATCH_ROWS];
+			Arrays.setAll(keys, i -> i + 1L);
+			assertThatThrownBy(() -> {
+				try (parallel) {
+					parallel.expand(keys, new PathDiscoveredRuns(),
+							List.of(new PathParallelExpansion.Slice(0, 0, keys.length, 0, Long.MAX_VALUE)));
+				}
+			}).isInstanceOfSatisfying(KernelQueryCancelledException.class,
+					cancelled -> assertThat(cancelled.origin()).isSameAs(owner));
+			assertThat(visits.get()).isBetween(1, PathPlan.BATCH_ROWS);
+			assertThat(source.parallelSourceCloses).hasValue(2);
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PARALLEL_MAX_TASKS, maxTasks);
+		}
+	}
+
+	@Test
+	void interruptedFrontierDispatchStillClosesEveryReader() throws Exception {
+		CountDownLatch release = new CountDownLatch(1);
+		var source = missingPathSource(() -> {
+			try {
+				release.await();
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new AssertionError(interrupted);
+			}
+		});
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String maxTasks = System.setProperty(PARALLEL_MAX_TASKS, "2");
+		try {
+			try (var expansion = PathParallelExpansion.tryOpen(pathPlan(source), source, false, 2, null,
+					NativeLmdbQuerySource.captureCursorCancellation(new NativeCancellationToken()))) {
+				assertThat(expansion).isNotNull();
+				// Separate the interrupted coordinator from the query token's owning thread. The workers
+				// stay live, so cleanup must wake every reader, including one with a queued level.
+				FutureTask<Boolean> dispatch = new FutureTask<>(() -> {
+					Thread.currentThread().interrupt();
+					assertThatIOException().isThrownBy(() -> expansion.expand(new long[] { 1L, 2L },
+							new PathDiscoveredRuns(), List.of(
+									new PathParallelExpansion.Slice(0, 0, 1, 0, Long.MAX_VALUE),
+									new PathParallelExpansion.Slice(0, 1, 2, 0, Long.MAX_VALUE))))
+							.withCauseInstanceOf(InterruptedException.class);
+					return Thread.interrupted();
+				});
+				Thread.ofPlatform().start(dispatch);
+				try {
+					assertThat(dispatch.get()).isTrue();
+				} finally {
+					release.countDown();
+				}
+			}
+			assertThat(source.parallelSourceCloses).hasValue(2);
+			assertThat(LmdbNativeParallelPipelines.quoteTasks(true, 2)).isNotNull();
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PARALLEL_MAX_TASKS, maxTasks);
+		}
+	}
+
+	@Test
+	void frontierWeightsRespectQueryMemory() throws Exception {
+		LmdbQueryMemoryManager previous = LmdbNativeHashJoin.queryMemoryOverride;
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String maxTasks = System.setProperty(PARALLEL_MAX_TASKS, "2");
+		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "2");
+		try {
+			var limited = LmdbQueryMemoryManager.createForTesting(1, 1);
+			LmdbNativeHashJoin.queryMemoryOverride = limited;
+			var source = widePathSource(new AtomicInteger());
+			assertThat(pathRows(source)).containsExactly(20L, 30L);
+			assertThat(source.parallelSourceOpens).as("declined prefix scratch keeps this level serial").hasValue(0);
+			assertThat(limited.usedBytes()).isZero();
+			var admitted = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			LmdbNativeHashJoin.queryMemoryOverride = admitted;
+			assertThat(pathRows(source)).containsExactly(20L, 30L);
+			assertThat(admitted.peakUsedBytes()).isGreaterThanOrEqualTo(2L * Long.BYTES);
+			assertThat(admitted.usedBytes()).isZero();
+			assertThat(source.parallelSourceCloses).hasValue(2);
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PARALLEL_MAX_TASKS, maxTasks);
+			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, minimum);
+		}
+	}
+
+	@Test
+	void largeSingleRunIsSharedBeforeTheNextBreadthLevel() throws Exception {
+		var workerRows = new AtomicInteger();
+		int degree = 16 * PathPlan.BATCH_ROWS;
+		var source = widePathSource(workerRows);
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "3");
+		String maxTasks = System.setProperty(PARALLEL_MAX_TASKS, "3");
+		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "512");
+		try {
+			assertThat(pathRows(source)).containsExactly(20L, 30L);
+			assertThat(workerRows).as("one wide run can be expanded by worker-local adjacency slices")
+					.hasValue(degree);
+			assertThat(source.parallelSourceOpens).hasValue(3);
+			assertThat(source.parallelSourceCloses).hasValue(3);
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PARALLEL_MAX_TASKS, maxTasks);
+			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, minimum);
+		}
+	}
+
+	@Test
 	public void parallelFrontierPreservesDeterministicSetSemantics() throws Exception {
 		long[][] edges = {
 				{ 10L, 20L }, { 10L, 30L }, { 10L, 40L }, { 10L, 50L },
@@ -879,6 +1014,68 @@ public class LmdbNativePropertyPathTest {
 				.hasValue(3);
 	}
 
+	private static PathGraphSource missingPathSource(Runnable onLookup) {
+		return new PathGraphSource(new long[0][], new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				onLookup.run();
+				return NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				throw new AssertionError();
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				throw new AssertionError();
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				throw new AssertionError();
+			}
+		});
+	}
+
+	private static PathGraphSource widePathSource(AtomicInteger workerRows) {
+		var caller = Thread.currentThread();
+		int degree = 16 * PathPlan.BATCH_ROWS;
+		return new PathGraphSource(new long[][] { { 10, 20 }, { 10, 30 } },
+				new NativeLmdbQuerySource.NativeAdjacency() {
+					@Override
+					public long find(long key) {
+						return key == 10L ? 1 : NOT_FOUND;
+					}
+
+					@Override
+					public long size(long handle) {
+						return degree;
+					}
+
+					@Override
+					public long neighborAt(long handle, long offset) {
+						if (Thread.currentThread() != caller) {
+							workerRows.incrementAndGet();
+						}
+						return offset < degree / 2 ? 20 : 30;
+					}
+
+					@Override
+					public long contextAt(long handle, long offset) {
+						return offset;
+					}
+				});
+	}
+
+	private static PathPlan pathPlan(PathGraphSource source) {
+		PatternPlan step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, source.edges.length);
+		return new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
+				NativeLmdbQuerySource.UNKNOWN_ID, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, false);
+	}
+
 	private static List<Long> pathRows(PathGraphSource source) throws IOException {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
 		layout.freeze(List.of("start", "target"));
@@ -886,10 +1083,7 @@ public class LmdbNativePropertyPathTest {
 		Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
 		row.slots[0] = 10L;
 		row.recomputeBoundMask();
-		PatternPlan step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
-				Term.unbound(), ContextConstraint.UNRESTRICTED, false, source.edges.length);
-		PathPlan path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
-				NativeLmdbQuerySource.UNKNOWN_ID, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, false);
+		PathPlan path = pathPlan(source);
 		List<Long> rows = new ArrayList<>();
 		try (RowCursor cursor = path.open(row)) {
 			while (cursor.next()) {
@@ -1959,6 +2153,11 @@ public class LmdbNativePropertyPathTest {
 		@Override
 		public Object idSpace() {
 			return delegate.idSpace();
+		}
+
+		@Override
+		public NativeProbe newProbe() {
+			return delegate.newProbe();
 		}
 
 		@Override

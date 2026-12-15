@@ -20,6 +20,7 @@ import java.util.BitSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
@@ -60,7 +61,9 @@ final class LmdbNativeComposedKernelPartitions {
 		if (plan < 0 || ((PlanRows) kernel.pipeline.getFirst()).inputs.length != 0
 				|| !(bindings.planRequests[plan].plan instanceof NativeSubqueryPlan subquery)
 				|| !subquery.independentJoinOperand() || subquery.requiresPhysicalResults()
-				|| subquery.outputRowLimit() < 2) {
+				|| subquery.outputRowLimit() < 1 || subquery.outputRowLimit() > Integer.MAX_VALUE
+						/ Math.max(1, subquery.outSlots().length)
+				|| containsHashBuild(kernel.pipeline)) {
 			return -1;
 		}
 		return plan;
@@ -96,9 +99,16 @@ final class LmdbNativeComposedKernelPartitions {
 	}
 
 	record Morsel(Kernel kernel, Kind kind, int index, long from, long to, LmdbRootScanPartition partition,
-			NativeGraphPlan.CatalogPartition graphPartition, SubqueryRows subqueryRows, UnionWindow groupWindow) {
+			NativeGraphPlan.CatalogPartition graphPartition, SubqueryRows subqueryRows, UnionWindow groupWindow,
+			RunWindow runWindow) {
 		private Morsel(Kernel kernel, Kind kind, int index, long from, long to, LmdbRootScanPartition partition) {
-			this(kernel, kind, index, from, to, partition, null, null, null);
+			this(kernel, kind, index, from, to, partition, null, null, null, null);
+		}
+
+		private Morsel(Kernel kernel, Kind kind, int index, long from, long to, LmdbRootScanPartition partition,
+				NativeGraphPlan.CatalogPartition graphPartition, SubqueryRows subqueryRows,
+				UnionWindow groupWindow) {
+			this(kernel, kind, index, from, to, partition, graphPartition, subqueryRows, groupWindow, null);
 		}
 
 		String operator() {
@@ -109,11 +119,32 @@ final class LmdbNativeComposedKernelPartitions {
 			};
 		}
 
+		/**
+		 * Position of this morsel's first unit in the serial order. Subquery morsels are queued heaviest first, so the
+		 * queue index no longer orders them; their first subquery row does.
+		 */
+		long ordinal(int queueIndex) {
+			if (subqueryRows == null) {
+				return queueIndex;
+			}
+			// The windows of one heavy row share its row index, so the window index orders them within the row.
+			return ((long) subqueryRows.from() << Integer.SIZE) | (runWindow == null ? 0 : runWindow.index());
+		}
+
 		int completedProducer() {
 			return kind == Kind.SUBQUERY ? index : -1;
 		}
 
 		NativeLmdbQuerySource.NativeAdjacency[] views(NativeLmdbQuerySource.NativeAdjacency[] views) {
+			if (runWindow != null) {
+				if (views[runWindow.adjacency()] == null) {
+					throw new LmdbNativeKernelPartitions.ParallelKernelDecline("run-window-view-unavailable");
+				}
+				var window = views.clone();
+				window[runWindow.adjacency()] = new LmdbNativeKernelPartitions.RunWindowView(
+						views[runWindow.adjacency()], runWindow.key(), runWindow.lo(), runWindow.hi());
+				return window;
+			}
 			if (groupWindow != null) {
 				return groupWindow.restrict(views);
 			}
@@ -185,9 +216,377 @@ final class LmdbNativeComposedKernelPartitions {
 		}
 	}
 
+	private static final int SUBQUERY_MORSELS_PER_WORKER = 16;
+
+	/** Most windows one heavy subquery row is cut into, per worker. Bounds the per-window kernel setup cost. */
+	private static final int HEAVY_ROW_WINDOWS_PER_WORKER = 4;
+
+	/**
+	 * One window {@code [lo, hi)} of the run that adjacency {@code adjacency} holds for {@code key}, the
+	 * {@code index}th window of its row.
+	 */
+	record RunWindow(int adjacency, long key, long lo, long hi, int index) {
+	}
+
+	/** The run to weigh, the input value column providing its key and whether windowing is private. */
+	private record SubqueryDriver(int adjacency, int valueIndex, boolean splittable, double fanout) {
+	}
+
+	/**
+	 * Cuts a run of {@code runSize} entries into at most {@code maxWindows} contiguous windows of about {@code target}
+	 * entries. The returned {@code [lo, hi)} pairs cover {@code [0, runSize)} exactly, in order, without gaps or
+	 * overlap. A run no longer than {@code target}, or a budget below two windows, stays one window.
+	 */
+	static List<long[]> runWindows(long runSize, long target, int maxWindows) {
+		if (runSize < 0L || target < 1L) {
+			throw new IllegalArgumentException("invalid run window request: size=" + runSize + ", target=" + target);
+		}
+		long wanted = Math.min(maxWindows, Math.ceilDiv(runSize, target));
+		int count = (int) Math.max(1L, wanted);
+		var windows = new ArrayList<long[]>(count);
+		long lo = 0L;
+		for (int i = 1; i <= count; i++) {
+			long hi = i == count ? runSize
+					: (runSize / count) * i + (runSize % count) * i / count;
+			windows.add(new long[] { lo, hi });
+			lo = hi;
+		}
+		return windows;
+	}
+
+	/**
+	 * Moves each inner cut of {@code windows} forward past entries whose neighbor equals the previous entry's, so no
+	 * group of equal neighbors straddles two windows, and drops windows that become empty. Equal neighbors are adjacent
+	 * in neighbor-ordered runs; kernels that fold such a group (aligned or distinct emission) then still see it whole.
+	 * The result covers the same {@code [0, runSize)} exactly.
+	 */
+	static List<long[]> alignRunWindows(List<long[]> windows, long runSize,
+			LongUnaryOperator neighborAt) {
+		var aligned = new ArrayList<long[]>(windows.size());
+		long lo = 0L;
+		for (int i = 0; i < windows.size(); i++) {
+			long hi = i + 1 == windows.size() ? runSize : Math.max(lo, windows.get(i)[1]);
+			if (i + 1 < windows.size()) {
+				while (hi < runSize && hi > 0L && neighborAt.applyAsLong(hi) == neighborAt.applyAsLong(hi - 1L)) {
+					hi++;
+				}
+			}
+			if (hi > lo) {
+				aligned.add(new long[] { lo, hi });
+				lo = hi;
+			}
+		}
+		return aligned;
+	}
+
+	/**
+	 * One contiguous window {@code [from, to)} of subquery rows and the summed weight of those rows. {@code heavy}
+	 * marks a window that holds a single row heavier than a whole worker's fair share ({@code total / workers}).
+	 */
+	record SubqueryMorselGroup(int from, int to, long weight, boolean heavy) {
+	}
+
+	/**
+	 * Packs subquery rows into contiguous morsels of at most {@code total / (workers * perWorker)} weight, gives every
+	 * row heavier than that its own morsel, and orders the morsels heaviest first (longest-processing-time first).
+	 * Contiguity is kept because the partial-result ordinal of a subquery morsel is its first row, which preserves the
+	 * serial group order in the canonical reduction. Equal weights pack like equal windows.
+	 */
+	static List<SubqueryMorselGroup> planSubqueryMorsels(long[] weights, int workers, int perWorker) {
+		int count = weights.length;
+		long total = 0L;
+		for (long weight : weights) {
+			total = Math.addExact(total, weight);
+		}
+		long target = Math.max(1L, total / ((long) workers * perWorker));
+		var groups = new ArrayList<SubqueryMorselGroup>();
+		int from = 0;
+		long packed = 0L;
+		for (int i = 0; i < count; i++) {
+			long weight = weights[i];
+			if (weight > target) {
+				if (i > from) {
+					groups.add(new SubqueryMorselGroup(from, i, packed, false));
+				}
+				groups.add(new SubqueryMorselGroup(i, i + 1, weight, weight > total / workers));
+				from = i + 1;
+				packed = 0L;
+				continue;
+			}
+			if (i > from && packed + weight > target) {
+				groups.add(new SubqueryMorselGroup(from, i, packed, false));
+				from = i;
+				packed = 0L;
+			}
+			packed += weight;
+		}
+		if (count > from) {
+			groups.add(new SubqueryMorselGroup(from, count, packed, false));
+		}
+		groups.sort((left, right) -> Long.compare(right.weight(), left.weight()));
+		return groups;
+	}
+
+	/**
+	 * Only the continuation after the lexical slice scales with outer workers. Move its producer out of the ordinary
+	 * kernel profile before pricing the snapshot copy, degree lookups and fresh kernel instances.
+	 */
+	record SubqueryWork(NativeSubqueryPlan producer, NativeSubqueryPlan selected, int workers,
+			LmdbNativeStaticPrior.ParallelShape shape,
+			LmdbNativeCostVector setup, LmdbNativeCostVector producerWork, SubqueryDriver driver) {
+		LmdbNativePlanExecutionProfile.Phases phases(LmdbNativeCostVector streaming, RowState row,
+				LmdbNativeCostVector.Feature tier) {
+			var lexical = LmdbNativePlanExecutionProfile.kernelVector(producer, row, row.boundMask(), tier);
+			var phases = LmdbNativePlanExecutionProfile.separateStartup(streaming, lexical);
+			return new LmdbNativePlanExecutionProfile.Phases(producerWork.plus(setup), phases.streaming());
+		}
+	}
+
+	/** Use metadata only here. Actual run coverage and the useful worker width are checked on the bound views. */
+	static SubqueryWork subqueryWork(LmdbNativeKernelLowering.Lowered lowered, SlotPlan input, RowState row,
+			int workers, int[] groupSlots) {
+		Kernel kernel = lowered.kernel;
+		int site = boundedSubqueryRoot(kernel, lowered.bindings);
+		if (site < 0 || row.source == null || row.encounterOrderRequired || row.remainingDemand().bounded()
+				|| !SlotPlan.encounterOrderReplaySafe(input) || kernel.countPlan.requiresRowOrder()) {
+			return null;
+		}
+		if (kernel.terminal instanceof Emit emit && (emit.distinct || emit.mods.orderKeys != null
+				|| emit.mods.limit >= 0L || emit.mods.offset != 0L || !kernel.resumable)) {
+			return null;
+		}
+		if (kernel.terminal instanceof Aggregate aggregate) {
+			for (int index = 0; index < aggregate.outputs.length; index++) {
+				if (aggregate.outputs[index].kind == LmdbNativeKernelIr.AGG_ROW_STATE
+						&& lowered.bindings.groupLayout.outs[index].spec.reducer.mergeLaw != NativeReducerCapabilities.MergeLaw.ELIGIBLE_SAMPLE) {
+					return null;
+				}
+			}
+		}
+		var producer = (NativeSubqueryPlan) lowered.bindings.planRequests[site].plan;
+		var driver = subqueryDriver(kernel, lowered.bindings, site, producer, row.source);
+		if (driver == null) {
+			return null;
+		}
+		double count = LmdbNativeCostVectors.rows(producer, row, row.boundMask());
+		double visits = count * driver.fanout();
+		if (!Double.isFinite(visits) || !(visits > 0D)) {
+			return null;
+		}
+		workers = Math.min(workers, (int) (visits / LmdbNativeStaticPrior.PARALLEL_ROWS_PER_WORKER_FLOOR));
+		if (!driver.splittable()) {
+			workers = Math.min(workers, (int) count);
+		}
+		if (workers < 2) {
+			return null;
+		}
+		var selected = producer.withPhysicalPlan(row, true);
+		if (selected == null || selected.physicalInput() == null
+				|| selected.outputEvidence() == null || !selected.outputEvidence().supportsSinglePass()
+				|| !selected.outputEvidence().validFor(row.source)) {
+			return null;
+		}
+		var receipt = selected.physicalInput();
+		if (!Double.isFinite(receipt.rows()) || !(receipt.rows() > 0D)) {
+			return null;
+		}
+		// A finite expectation remains useful when e.g. DISTINCT may spill, or LIMIT can stop a
+		// producer early. Such a receipt cannot establish either a positive floor or a ceiling.
+		var producerWork = receipt.operations();
+		if (!(producerWork.structuralWork(feature -> 1D) > 0D)) {
+			return null;
+		}
+		if (!receipt.workEvidence().isComplete()) {
+			var uncertain = LmdbNativeCostVector.builder();
+			for (var feature : LmdbNativeCostVector.Feature.values()) {
+				if (producerWork.high(feature) > 0D) {
+					uncertain.add(feature, 0D, producerWork.expected(feature), Double.POSITIVE_INFINITY);
+				}
+			}
+			producerWork = uncertain.build();
+		}
+		double rows = LmdbNativeCostVectors.rows(input, row, row.boundMask());
+		double groups = groupSlots == null ? 1D : subqueryGroups(input, row, producer, count, groupSlots, rows);
+		var shape = new LmdbNativeStaticPrior.ParallelShape(true, visits, groupSlots != null, groups, rows);
+		long limit = producer.outputRowLimit();
+		double windows = Math.min(count, (double) workers * SUBQUERY_MORSELS_PER_WORKER);
+		if (driver.splittable() && count < workers) {
+			windows *= HEAVY_ROW_WINDOWS_PER_WORKER * (double) workers;
+		}
+		// Heavy rows cost one extra find and each physical partition opens one fresh kernel. A run can
+		// straddle all worker shares, so the number of output rows is not an upper bound on window count.
+		double heavy = Math.min(limit, workers - 1L);
+		double maxWindows = limit + heavy * workers * HEAVY_ROW_WINDOWS_PER_WORKER;
+		var setup = LmdbNativeCostVector.builder()
+				// Weigh each row on the bound view. Alignment and additional windows may repeat find.
+				.add(LmdbNativeCostVector.Feature.ADJACENCY_PROBE, 0D, count, maxWindows + heavy)
+				.add(LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW, 0D, count, limit)
+				.add(LmdbNativeCostVector.Feature.OPEN, 0D, Math.min(windows, maxWindows), maxWindows)
+				.build();
+		return new SubqueryWork(producer, selected, workers, shape, setup, producerWork, driver);
+	}
+
+	/**
+	 * A lookup keyed only by the lexical root contributes its fan-out once per root to the group domain. Intervening
+	 * expansions whose columns neither group nor parameterize the lookup add copies, not new keys.
+	 */
+	private static double subqueryGroups(SlotPlan input, RowState row, NativeSubqueryPlan root, double count,
+			int[] slots, double rows) {
+		if (slots.length == 0) {
+			return 1D;
+		}
+		long grouped = 0L;
+		for (int slot : slots) {
+			grouped |= 1L << slot;
+		}
+		long fixed = row.boundMask() | root.assuredMask();
+		grouped &= ~fixed;
+		double groups = count;
+		SlotPlan current = input;
+		while (grouped != 0L && current instanceof LeftJoinPlan join && join.right instanceof PatternPlan pattern
+				&& join.lexicalSharedSlots == null && join.lexicalProblemSlots == null) {
+			long shared = pattern.producedMask() & join.left.producedMask();
+			if ((shared & ~fixed) != 0L) {
+				break;
+			}
+			if ((grouped & pattern.producedMask()) != 0L) {
+				groups *= Math.max(1D, LmdbNativeCostVectors.rows(pattern, row, fixed));
+				grouped &= ~pattern.producedMask();
+			}
+			current = join.left;
+		}
+		return grouped == 0L && Double.isFinite(groups) ? Math.min(groups, rows)
+				: LmdbNativeStaticPrior.ParallelShape.groupRows(input, row, row.boundMask(), slots, rows);
+	}
+
+	/**
+	 * A mandatory probe on an assured producer column is a partition of every surviving solution. A nested OPTIONAL,
+	 * witness or UNION probe is not. Another reader of the same view must always see its complete run. The caller has
+	 * already proved replay safety for the entire input. Rank independent mandatory probes by directional run size,
+	 * keeping pipeline order on ties or when the source has no statistics.
+	 */
+	private static SubqueryDriver subqueryDriver(Kernel template, LmdbNativeKernelBindings bindings, int site,
+			NativeSubqueryPlan subquery, NativeLmdbQuerySource source) {
+		PlanRows producer = (PlanRows) template.pipeline.getFirst();
+		int[] outputSlots = bindings.planRequests[site].outputSlots;
+		if (producer.outCols.length != outputSlots.length) {
+			return null;
+		}
+		int[] slots = subquery.outSlots();
+		SubqueryDriver best = null;
+		for (int index = 1; index < template.pipeline.size(); index++) {
+			Node node = template.pipeline.get(index);
+			if (!(node instanceof Probe probe) || probe.key.kind != Operand.COL) {
+				continue;
+			}
+			for (int j = 0; j < producer.outCols.length; j++) {
+				if ((subquery.assuredMask() & (1L << outputSlots[j])) == 0L
+						|| !LmdbNativeKernelPartitions.preservedKeyColumns(template.pipeline.subList(0, index),
+								producer, producer.outCols[j]).get(probe.key.index)) {
+					continue;
+				}
+				for (int i = 0; i < slots.length; i++) {
+					if (slots[i] == outputSlots[j]) {
+						var request = bindings.adjacencies[probe.adjacency];
+						double fanout = meanFanOut(source, request.predicate, request.bySubject);
+						if (best == null || Double.isFinite(fanout)
+								&& (!Double.isFinite(best.fanout()) || fanout > best.fanout())) {
+							boolean privateRun = adjacencyUsers(template, probe.adjacency) == 1;
+							best = new SubqueryDriver(probe.adjacency, i, privateRun, fanout);
+						}
+						break;
+					}
+				}
+				break;
+			}
+		}
+		return best;
+	}
+
+	private static double meanFanOut(NativeLmdbQuerySource source, long predicate, boolean bySubject) {
+		double mean = source.meanFanOut(predicate, bySubject).orElse(Double.NaN);
+		if (Double.isFinite(mean) && mean >= 0D) {
+			return mean;
+		}
+		long keys = source.adjacencyKeyDomainCardinality(predicate, bySubject).orElse(0L);
+		long rows = keys > 0L ? source.exactPredicateCount(predicate).orElse(-1L) : -1L;
+		return rows < 0L ? Double.NaN : (double) rows / keys;
+	}
+
+	private static long[] subqueryWeights(NativeAdjacency view, RowState row, int column, long[] values,
+			int width, int count) {
+		long[] weights = new long[count];
+		long total = 0L;
+		for (int i = 0; i < count; i++) {
+			row.cancellation.check();
+			long key = values[i * width + column];
+			long run = key == UNKNOWN ? NativeAdjacency.NOT_COVERED : view.find(key);
+			if (run == NativeAdjacency.NOT_COVERED) {
+				return null;
+			}
+			long weight = run <= 0L ? 1L : Math.max(1L, view.size(run));
+			if (weight > Long.MAX_VALUE - total) {
+				return null;
+			}
+			weights[i] = weight;
+			total += weight;
+		}
+		return weights;
+	}
+
+	/** How many nodes of the kernel (terminal included) read adjacency {@code index}. */
+	private static int adjacencyUsers(Kernel template, int index) {
+		int[] users = { 0 };
+		var counter = new LmdbNativeKernelIr.Requirements() {
+			@Override
+			void adjacency(int used) {
+				if (used == index) {
+					users[0]++;
+				}
+			}
+		};
+		LmdbNativeKernelIr.visitNodes(template.pipeline, node -> node.requirements(counter));
+		template.terminal.requirements(counter);
+		return users[0];
+	}
+
+	/** Align cuts before publishing any work. Only ordered runs can prove equal neighbors stay together. */
+	private static List<Morsel> heavyRowWindows(Kernel template, NativeAdjacency view, RowState row,
+			int subquerySite, SubqueryRows rows, int adjacency, long runSize, long key, long total, int workers) {
+		if (!view.runsNeighborOrdered()) {
+			return null;
+		}
+		long handle = view.find(key);
+		if (handle <= 0L || view.size(handle) != runSize) {
+			return null;
+		}
+		long target = Math.max(1L, total / ((long) workers * SUBQUERY_MORSELS_PER_WORKER));
+		int budget = (int) Math.min(workers * (long) HEAVY_ROW_WINDOWS_PER_WORKER, Integer.MAX_VALUE);
+		List<long[]> windows = alignRunWindows(runWindows(runSize, target, budget), runSize, offset -> {
+			row.cancellation.check();
+			return view.neighborAt(handle, offset);
+		});
+		if (windows.size() < 2) {
+			return null;
+		}
+		var morsels = new ArrayList<Morsel>(windows.size());
+		for (int i = 0; i < windows.size(); i++) {
+			var window = new RunWindow(adjacency, key, windows.get(i)[0], windows.get(i)[1], i);
+			morsels.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null, window));
+		}
+		return morsels;
+	}
+
+	static boolean balancedSubquery(LmdbNativeStaticPrior.ParallelShape shape, int workers, int tasks, long largest,
+			long total) {
+		return tasks >= workers && largest * LmdbNativeStaticPrior.parallelSpeedup(shape, workers) <= total;
+	}
+
 	static PreparedSubquery prepareSubquery(Kernel template, LmdbNativeKernelBindings bindings, RowState row,
 			int subquerySite, int workers, Function<Kernel, JaninoKernel> kernelFactory,
-			LmdbNativeParallelPipelines.TaskReservation outerReservation) throws IOException {
+			LmdbNativeParallelPipelines.TaskReservation outerReservation, NativeAdjacency[] views,
+			boolean splitHeavyRows, SubqueryWork automatic)
+			throws IOException {
 		var subquery = (NativeSubqueryPlan) bindings.planRequests[subquerySite].plan;
 		int[] slots = subquery.outSlots();
 		int width = Math.max(1, slots.length);
@@ -211,7 +610,8 @@ final class LmdbNativeComposedKernelPartitions {
 			}
 			// The child can partition its input before ranking. Finish that stage before reserving workers
 			// for the outer kernel and copy only the globally selected visible rows into the ordinal windows.
-			try (RowCursor input = subquery.openSinglePassRowsWithParallelInput(scratch)) {
+			try (RowCursor input = automatic == null ? subquery.openSinglePassRowsWithParallelInput(scratch)
+					: automatic.selected().openSinglePassRows(scratch)) {
 				while (input.next()) {
 					if (count >= limit) {
 						return null;
@@ -226,14 +626,77 @@ final class LmdbNativeComposedKernelPartitions {
 					count++;
 				}
 			}
-			if (count < 2 || outerReservation != null && !outerReservation.admit()) {
+			if (count == 0) {
 				return null;
 			}
 			var work = new ArrayList<Morsel>();
-			for (long[] range : LmdbNativeKernelPartitions.ranges(count, workers, 1)) {
-				var rows = new SubqueryRows(slots, values, width, (int) range[0], (int) range[1],
-						subquery.producedMask());
-				work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));
+			boolean reorder = splitHeavyRows && !row.encounterOrderRequired && !row.remainingDemand().bounded();
+			SubqueryDriver driver = automatic != null ? automatic.driver()
+					: reorder ? subqueryDriver(template, bindings, subquerySite, subquery, row.source) : null;
+			NativeAdjacency view = driver == null ? null : views[driver.adjacency()];
+			// The query already owns these views. Sampling them here opens no additional snapshot or cursor.
+			long scratchBytes = 16L + 8L * count;
+			boolean weighed = false;
+			if (view != null && memory.tryGrowIfAvailable(scratchBytes)) {
+				try {
+					long[] weights = subqueryWeights(view, row, driver.valueIndex(), values, width, count);
+					if (weights != null) {
+						long total = Arrays.stream(weights).sum();
+						if (automatic != null
+								&& total < workers * LmdbNativeStaticPrior.PARALLEL_ROWS_PER_WORKER_FLOOR) {
+							return null;
+						}
+						long largest = 0L;
+						for (var group : planSubqueryMorsels(weights, workers, SUBQUERY_MORSELS_PER_WORKER)) {
+							row.cancellation.check();
+							var rows = new SubqueryRows(slots, values, width, group.from(), group.to(),
+									subquery.producedMask());
+							if (splitHeavyRows && driver.splittable() && group.heavy()) {
+								List<Morsel> windows = heavyRowWindows(template, view, row, subquerySite, rows,
+										driver.adjacency(), group.weight(),
+										values[group.from() * width + driver.valueIndex()],
+										total, workers);
+								if (windows != null) {
+									for (Morsel window : windows) {
+										largest = Math.max(largest, window.runWindow.hi - window.runWindow.lo);
+									}
+									work.addAll(windows);
+									continue;
+								}
+							}
+							largest = Math.max(largest, group.weight());
+							work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));
+						}
+						// Coverage and neighbor alignment may leave a large run indivisible. Decline before
+						// publication when the longest remaining task precludes the quoted speedup.
+						if (automatic != null
+								&& !balancedSubquery(automatic.shape(), workers, work.size(), largest, total)) {
+							return null;
+						}
+						weighed = true;
+					}
+				} finally {
+					memory.release(scratchBytes);
+				}
+			}
+			if (automatic != null && !weighed) {
+				return null;
+			}
+			if (!weighed) {
+				for (long[] range : LmdbNativeKernelPartitions.ranges(count, workers, SUBQUERY_MORSELS_PER_WORKER)) {
+					var rows = new SubqueryRows(slots, values, width, (int) range[0], (int) range[1],
+							subquery.producedMask());
+					work.add(new Morsel(template, Kind.SUBQUERY, subquerySite, 0, 0, null, null, rows, null));
+				}
+			}
+			if (work.size() < 2) {
+				return null;
+			}
+			if (outerReservation != null) {
+				outerReservation.limitTo(work.size());
+				if (!outerReservation.admit()) {
+					return null;
+				}
 			}
 			var prepared = new PreparedSubquery(work, memory);
 			retained = true;
@@ -417,10 +880,11 @@ final class LmdbNativeComposedKernelPartitions {
 					work[window] += visits;
 				}
 			}
-			double total = Arrays.stream(work).sum();
-			return total >= minimumVisits(workers)
-					&& Arrays.stream(work).max().orElseThrow()
-							* LmdbNativeStaticPrior.parallelSpeedup(shape, workers) <= total;
+			var schedule = NativeParallelSchedule.forWork(work, workers);
+			var distribution = schedule.distribution();
+			return distribution != null && distribution.total() >= minimumVisits(workers)
+					&& distribution.forecast() * LmdbNativeStaticPrior.parallelSpeedup(shape, workers) <= distribution
+							.total();
 		}
 	}
 

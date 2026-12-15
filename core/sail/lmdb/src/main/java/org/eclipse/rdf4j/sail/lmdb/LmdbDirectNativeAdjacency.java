@@ -127,6 +127,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private long[] domainChangeRuns;
 	/** Prefix sum of logical-domain cardinality changes for {@link #domainChangeKeys}. */
 	private int[] domainCountDeltaPrefix;
+	/** Lazily populated for partition planning only. Bound scratch to one long window per view. */
+	private long[] domainWorkDeltaPrefix;
 	private long domainKeyCount;
 	private long enumeratedOrdinal = -1;
 	private long enumerationBaseOrdinal;
@@ -391,6 +393,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		domainChangeKeys = null;
 		domainChangeRuns = null;
 		domainCountDeltaPrefix = null;
+		domainWorkDeltaPrefix = null;
 		domainKeyCount = 0L;
 		enumeratedOrdinal = -1L;
 		enumerationBaseOrdinal = 0L;
@@ -774,10 +777,75 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	RootScanCursor rootScanCursor(long fromOrdinal, long toOrdinal, Runnable cancellationPoll) {
 		prepareKeyDomain(cancellationPoll);
 		boolean merged = domainChangeKeys.length != 0;
-		long baseCount = baseKeys == null ? 0 : baseKeys.keyCount();
+		int changeIndex = merged ? changesBeforeOrdinal(fromOrdinal) : 0;
+		long baseOrdinal = fromOrdinal - domainCountDeltaPrefix[changeIndex];
 		ImmutablePagedQuadCsfIndex.KeyCursor baseCursor = baseKeys == null ? null
-				: baseKeys.cursor(merged ? 0 : fromOrdinal, merged ? baseCount : toOrdinal);
-		return new RootScanCursor(baseCursor, fromOrdinal, toOrdinal, merged, -1L, cancellationPoll);
+				: baseKeys.cursor(baseOrdinal, merged ? baseKeys.keyCount() : toOrdinal);
+		return new RootScanCursor(baseCursor, fromOrdinal, toOrdinal, merged, -1L, fromOrdinal, changeIndex,
+				cancellationPoll);
+	}
+
+	/**
+	 * A changed key ends at its base insertion rank plus the previous net membership delta, plus one if visible. These
+	 * exclusive ends are monotone, including equal ends for consecutive tombstones. Test rank <= limit by inspecting
+	 * the base key at limit directly instead of nesting two lower-bound searches.
+	 */
+	private int changesBeforeOrdinal(long ordinal) {
+		long baseCount = baseKeys == null ? 0 : baseKeys.keyCount();
+		int low = 0;
+		int high = domainChangeKeys.length;
+		while (low < high) {
+			int middle = (low + high) >>> 1;
+			long limit = ordinal - domainCountDeltaPrefix[middle] - (domainChangeRuns[middle] > 0 ? 1L : 0L);
+			if (limit >= baseCount || (limit >= 0
+					&& Long.compareUnsigned(baseKeys.keyAt(limit), domainChangeKeys[middle]) >= 0)) {
+				low = middle + 1;
+			} else {
+				high = middle;
+			}
+		}
+		return low;
+	}
+
+	@Override
+	public long estimatedWorkBeforeKey(long ordinal) {
+		long count = keyCount();
+		if (ordinal < 0 || ordinal > count) {
+			throw new IllegalArgumentException("invalid work ordinal: " + ordinal + " of " + count);
+		}
+		if (domainChangeKeys.length == 0) {
+			return baseKeys == null ? 0L : baseKeys.quadsBeforeKey(ordinal);
+		}
+		if (domainChangeKeys.length >= MATERIALIZE_WINDOW_EDGES) {
+			return -1L;
+		}
+		if (domainWorkDeltaPrefix == null) {
+			long[] deltas = new long[domainChangeKeys.length + 1];
+			LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor();
+			for (int i = 0; i < domainChangeKeys.length; i++) {
+				long run = domainChangeRuns[i];
+				long added = 0;
+				if (run > 0) {
+					LmdbAdjacencyRunCodec.resolve(catalogOf(run), localOf(run), cursor);
+					added = cursor.edgeCount();
+				}
+				long removed = 0;
+				if (baseKeys != null) {
+					long previous = base.findRunByOrdinal(domainChangeKeys[i], plane, basePredicateOrdinal,
+							searchContext);
+					if (previous > 0) {
+						LmdbAdjacencyRunCodec.resolve(base.arenaCatalog(), previous, cursor);
+						removed = cursor.edgeCount();
+					}
+				}
+				deltas[i + 1] = Math.addExact(deltas[i], added - removed);
+			}
+			domainWorkDeltaPrefix = deltas;
+		}
+		int changeIndex = changesBeforeOrdinal(ordinal);
+		long baseOrdinal = ordinal - domainCountDeltaPrefix[changeIndex];
+		long baseWork = baseKeys == null ? 0L : baseKeys.quadsBeforeKey(baseOrdinal);
+		return Math.addExact(baseWork, domainWorkDeltaPrefix[changeIndex]);
 	}
 
 	/** Starts both merge inputs at a key bound without replaying the preceding logical domain. */
@@ -1404,9 +1472,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			return baseKeys.keyAt(keyOrdinal);
 		}
 		if (keyOrdinal != enumeratedOrdinal + 1) {
-			enumeratedOrdinal = -1;
-			enumerationBaseOrdinal = 0;
-			enumerationChangeIndex = 0;
+			enumeratedOrdinal = keyOrdinal - 1;
+			enumerationChangeIndex = changesBeforeOrdinal(keyOrdinal);
+			enumerationBaseOrdinal = keyOrdinal - domainCountDeltaPrefix[enumerationChangeIndex];
 		}
 		while (enumeratedOrdinal < keyOrdinal) {
 			advanceKeyEnumeration();

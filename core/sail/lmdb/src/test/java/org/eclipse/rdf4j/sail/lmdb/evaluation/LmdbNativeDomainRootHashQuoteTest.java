@@ -73,7 +73,9 @@ class LmdbNativeDomainRootHashQuoteTest {
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED;
 	private static final String NS = "urn:domain-root-hash:";
 	private static final int BUILD_ROWS = 512;
-	private static final int PROBE_ROWS = 1024;
+	// A bound probe saves about 27 ns after hash lookup. At 512 build rows, this domain repays
+	// eight private windows on two workers, but not thirty-two windows on eight workers.
+	private static final int PROBE_ROWS = 32_768;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
@@ -171,12 +173,13 @@ class LmdbNativeDomainRootHashQuoteTest {
 	@ValueSource(ints = { 1, -1 })
 	void parallelQuoteIncludesThePrivateBuildsActuallyRequiredByItsDemand(int limit) throws Exception {
 		Measured measured = measure(limit);
-		// The domain's actual size is observed only at binding, not invented as cost-only exact metadata.
-		double required = limit < 0 ? 2D * 2D * BUILD_ROWS : BUILD_ROWS;
+		// The snapshot certifies the length of the single bound run before the workers open.
+		double required = limit < 0 ? measured.buildRows() : BUILD_ROWS;
 		assertThat(measured.features().expected(Feature.OUTPUT_MATERIALIZATION))
-				.isEqualTo(limit < 0 ? BUILD_ROWS : limit);
+				.as("the probe-first membership point expects one match per probe; the actual bag is checked separately")
+				.isEqualTo(limit < 0 ? PROBE_ROWS : limit);
 		assertThat(measured.features().expected(Feature.HASH_BUILD_ROW))
-				.as("a domain-root parallel run retains its minimum preferred full schedule and first-output build")
+				.as("a domain-root parallel run prices its actual private windows and first-output build")
 				.isGreaterThanOrEqualTo(required / measured.speedup());
 		assertThat(measured.features().high(Feature.HASH_BUILD_ROW))
 				.as("the ceiling covers observed private build work, not only the query-thread startup")
@@ -199,7 +202,11 @@ class LmdbNativeDomainRootHashQuoteTest {
 			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false));
 			doReturn(ROUTE).when(strategy).forcedExecutionStrategyName();
-			TupleExpr parsed = optimized.expression();
+			QueryEvaluationStep optimizedCompiled = LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
+			assertThat(optimizedCompiled).isInstanceOf(NativeRowsStep.class);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) optimizedCompiled);
+			TupleExpr parsed = NativeHashQuoteTestFixture.probeFirst(optimized.expression(), PROBE);
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")
@@ -214,6 +221,14 @@ class LmdbNativeDomainRootHashQuoteTest {
 				MultiJoinPlan join = (MultiJoinPlan) step.arg;
 				assertThat(join.children).hasSize(2);
 				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row)).isNotNull();
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row,
+						new LmdbNativeHashJoin.KernelSchedule(2, false)))
+								.as("the actual two-worker schedule repays its private builds")
+								.isNotNull();
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row,
+						new LmdbNativeHashJoin.KernelSchedule(8, false)))
+								.as("additional private builds become more expensive than keyed lookups")
+								.isNull();
 				speedup = LmdbNativeStaticPrior.parallelSpeedup(
 						LmdbNativeStaticPrior.ParallelShape.rows(join, row, row.boundMask()), 2);
 				LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, parsed,
@@ -257,6 +272,9 @@ class LmdbNativeDomainRootHashQuoteTest {
 					rootKeys = lowered.bindings.bindDomains(proof, row, ROUTE).length(domain.domain);
 				}
 				assertThat(rootKeys).isEqualTo(PROBE_ROWS);
+				assertThat(row.source.exactDegree(request.predicate, request.key, request.bySubject))
+						.as("the bound run retains every array ordinal")
+						.hasValue(rootKeys);
 				windows = LmdbNativeParallelKernelRows.rootWindowCount(rootKeys, 2);
 				assertThat(windows).isGreaterThan(2L);
 				assertThat(lowered.kernel.resumable).isTrue();

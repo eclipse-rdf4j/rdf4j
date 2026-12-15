@@ -171,15 +171,15 @@ final class GeneralPathPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
+		boolean subjBound = subjConst != UNKNOWN || (subjSlot >= 0 && (boundMask & (1L << subjSlot)) != 0L);
+		boolean objBound = objConst != UNKNOWN || (objSlot >= 0 && (boundMask & (1L << objSlot)) != 0L);
+		if (subjBound && objBound) {
+			return 1D;
+		}
 		try {
 			double statements = row.source.estimate(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN);
 			if (!Double.isFinite(statements)) {
 				return Double.POSITIVE_INFINITY;
-			}
-			boolean subjBound = subjSlot < 0 || (boundMask & (1L << subjSlot)) != 0L;
-			boolean objBound = objSlot < 0 || (boundMask & (1L << objSlot)) != 0L;
-			if (subjBound && objBound) {
-				return 1D;
 			}
 			if (subjBound || objBound) {
 				return Math.max(1D, statements);
@@ -192,7 +192,8 @@ final class GeneralPathPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		return LmdbNativeWork.exact(estimateRows(row, boundMask));
+		// Emitting one endpoint pair can require a complete traversal of an arbitrary step plan.
+		return LmdbNativeWork.UNKNOWN;
 	}
 
 	@Override

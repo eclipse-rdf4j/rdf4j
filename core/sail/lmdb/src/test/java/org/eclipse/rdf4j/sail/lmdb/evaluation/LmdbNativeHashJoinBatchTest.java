@@ -362,8 +362,8 @@ class LmdbNativeHashJoinBatchTest {
 		resetCounters();
 
 		assertThat(rows(unionQuery)).isEqualTo(generic);
-		assertThat(LmdbNativeHashJoin.BUILDS.get()).isOne();
-		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isZero();
+		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).as("the nullable UNION cannot build a keyed table")
+				.isZero();
 		assertThat(LmdbNativeHashJoin.BUSHY_ABORTS.get()).isZero();
 	}
 

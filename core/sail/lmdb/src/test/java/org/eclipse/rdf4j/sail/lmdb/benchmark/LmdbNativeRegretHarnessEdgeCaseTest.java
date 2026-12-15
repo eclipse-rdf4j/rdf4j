@@ -15,11 +15,75 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.benchmark.LmdbNativeRegretHarness.Comparison;
+import org.eclipse.rdf4j.sail.lmdb.benchmark.LmdbNativeRegretHarness.Receipt;
 import org.eclipse.rdf4j.sail.lmdb.benchmark.LmdbNativeRegretHarness.Regret;
+import org.eclipse.rdf4j.sail.lmdb.benchmark.LmdbNativeRegretHarness.Route;
 import org.eclipse.rdf4j.sail.lmdb.benchmark.LmdbNativeRegretHarness.Timing;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess.Captured;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess.CapturedDecision;
 import org.junit.jupiter.api.Test;
 
 class LmdbNativeRegretHarnessEdgeCaseTest {
+
+	private static final Comparison CONTROL = new Comparison("drain", "fixture", "bag", 12);
+
+	@Test
+	void onlyAdmittedForceableAlternativesCanBeRequested() {
+		Captured compiled = new Captured("row", "irKernel", true, true, null, 1, 2, 1, null);
+		Captured interpreted = new Captured("row", "irKernelInterpreted", true, false, null, 1, 2, 1, null);
+		Captured internal = new Captured("row", "hashJoin", true, false, null, 1, 2, 1, null);
+		Captured declined = new Captured("row", "batch", false, false, null, 1, 2, 1, null, null, null,
+				"insufficient memory");
+		var decision = new CapturedDecision("ROW", "row", List.of(compiled, interpreted, internal, declined));
+		var alternatives = LmdbNativeRegretHarness.alternatives(decision, "irKernel");
+		assertThat(alternatives).extracting(item -> item.id())
+				.containsExactly("irKernel", "irKernelInterpreted", "hashJoin", "batch");
+		assertThat(alternatives).extracting(item -> item.unavailable())
+				.containsExactly(null, null, "not independently forceable", "insufficient memory");
+	}
+
+	@Test
+	void structuralAuditMatchesTheSelectedDecisionAndDetectsBindingChanges() throws Exception {
+		String trace = """
+				{"traceVersion":1,"truncated":false,"attempts":[
+				 {"point":"ROW","requested":"irKernel","serving":"irKernel","terminal":"EXHAUSTED",
+				  "censored":false,"operators":[{"path":"0.1","replica":0,"worker":-1,
+				    "predicted":{"access":"SCAN","order":"SPOC"},
+				    "bound":{"access":"SCAN","tier":"COMPILED","buildSide":"LEFT"},
+				    "observed":{"elapsed":11}}]},
+				 {"point":"GROUP","requested":"nestedLoop","serving":"nestedLoop","terminal":"FAILED"}]}
+				""";
+		Route route = Route.read(trace, "ROW", "irKernel");
+		assertThat(route.receipt("irKernel", CONTROL, true).comparable()).isTrue();
+		assertThat(route.retried()).isTrue();
+		assertThat(Route.read(trace.replace("11", "22"), "ROW", "irKernel")).isEqualTo(route);
+		assertThat(Route.read(trace.replace("LEFT", "RIGHT"), "ROW", "irKernel")).isNotEqualTo(route);
+		assertThat(Route.read(trace.replace("SCAN", "ADJACENCY"), "ROW", "irKernel")).isNotEqualTo(route);
+		assertThat(Route.read(trace.replace("SPOC", "POSC"), "ROW", "irKernel")).isNotEqualTo(route);
+		assertThat(Route.read(trace.replace("false", "true"), "ROW", "irKernel")
+				.receipt("irKernel", CONTROL, true)
+				.comparable()).isFalse();
+		assertThat(Route.read(trace, "ROW", "nestedLoop")).isEqualTo(Route.UNOBSERVED);
+		assertThat(Route.read(null, "ROW", "irKernel")).isEqualTo(Route.UNOBSERVED);
+	}
+
+	@Test
+	void localRegretRejectsMismatchedDemandStateAnswerAndServingEvidence() {
+		Timing chosen = measured("nestedLoop", true, "nestedLoop", CONTROL, true);
+		List<Regret> regrets = LmdbNativeRegretHarness.regrets(List.of(chosen,
+				measured("irKernel", false, "irKernelInterpreted", CONTROL, true),
+				measured("batch", false, "batch", CONTROL, false),
+				measured("a", false, "a", new Comparison("slice", "fixture", "bag", 12), true),
+				measured("b", false, "b", new Comparison("drain", "other", "bag", 12), true),
+				measured("c", false, "c", new Comparison("drain", "fixture", "wrong", 12), true)));
+		assertThat(regrets).singleElement().satisfies(regret -> assertThat(regret.fastest()).isEqualTo(chosen));
+	}
+
+	private static Timing measured(String id, boolean chosen, String serving, Comparison comparison, boolean complete) {
+		return new Timing("query", "spoc,posc", "lmdbOnly", "row", id, chosen, true, chosen ? 10 : 1,
+				1, 12, 10, 5, 15, null, "", new Receipt("outer", id, serving, "EXHAUSTED", comparison, complete));
+	}
 
 	@Test
 	void timedOutChosenStrategyMustNotDisappearWhenARivalCompletes() {

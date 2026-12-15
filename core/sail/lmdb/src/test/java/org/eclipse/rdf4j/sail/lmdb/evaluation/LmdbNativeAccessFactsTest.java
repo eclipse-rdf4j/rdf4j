@@ -16,10 +16,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -47,6 +50,47 @@ class LmdbNativeAccessFactsTest {
 
 	@TempDir
 	Path directory;
+
+	@Test
+	void wildcardCountWithResidualFilteringKeepsRowAlternatives() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("residual-count"), "spoc", false)) {
+			NativeLmdbQuerySource source = fixture.source;
+			long object = source.idOf(fixture.repository.getValueFactory().createIRI(NS + "o0"));
+			var profile = source.indexAccessProfile();
+			assertThat(profile.prefixMask(null, LmdbNativeAccessFacts.OBJECT)).isZero();
+			PatternPlan pattern = new PatternPlan(Term.slot(0), Term.slot(1), Term.constant(object), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, "", null, SUBJECTS / OBJECTS, profile);
+			NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "p", 1), null);
+			layout.freeze(List.of("s", "p"));
+			RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			try (NativeGroupIteration owner = new NativeGroupIteration(source, pattern, layout, new int[0],
+					new AggregateSpec[] { AggregateSpec.star("count") }, false, row.base, null, null, false, null)) {
+				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, layout)).isTrue();
+				var offers = new LmdbNativeOffers<List<BindingSet>>(LmdbNativeDecisionPoint.GROUP);
+				owner.offerCandidates(row, LmdbNativeAttemptMetrics.direct(), pattern, offers);
+				boolean offered = false;
+				for (var strategy : offers.strategies()) {
+					for (var candidate : strategy.admit(null).candidates()) {
+						try {
+							if (LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT.equals(candidate.id())) {
+								offered = true;
+								assertThat(candidate.quote().total().expected(LmdbNativeCostVector.Feature.SCANNED_ROW))
+										.as("the direct count pays for the same sweep as its competitors")
+										.isEqualTo(profile.entries());
+								assertThat(candidate.dominates()).as("counting can require a full index scan")
+										.isEmpty();
+							}
+						} finally {
+							candidate.release().run();
+						}
+					}
+				}
+				assertThat(offered).as("a scan-backed count is still legal").isTrue();
+			} finally {
+				row.memoryScope.close();
+			}
+		}
+	}
 
 	/**
 	 * Pattern {@code ?s
