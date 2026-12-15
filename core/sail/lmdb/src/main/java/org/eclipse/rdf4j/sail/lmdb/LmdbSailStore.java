@@ -170,14 +170,9 @@ class LmdbSailStore implements SailStore {
 		private static final long SPILL_CHUNK_BYTES = 1L << 20;
 		// Allow for a PendingTriple, two map entries and the small context map for a distinct triple.
 		private static final long LOOKUP_BYTES_PER_ROW = 384;
-		private boolean importing;
 
 		boolean isOverflow() {
 			return temporaryOverflow;
-		}
-
-		void setImporting(boolean importing) {
-			this.importing = importing;
 		}
 
 		void checkTransaction() {
@@ -12080,8 +12075,9 @@ class LmdbSailStore implements SailStore {
 			state.publicationRequested = false;
 			state.controller = this;
 			long retainedBytes = ValueStore.estimatedRetainedBytes(statement);
-			boolean spill = temporaryOverflow && fixedWriterOwner instanceof PrivateModelWriterOwner model
-					&& !model.importing;
+			// The initial migration still owns the entire in-memory model until the copy succeeds.
+			// Bound its replay data by the same byte budget as subsequent spill writes.
+			boolean spill = temporaryOverflow && fixedWriterOwner instanceof PrivateModelWriterOwner;
 			long chunkBytes = spill ? PrivateModelWriterOwner.SPILL_CHUNK_BYTES : NoneWriteState.MAX_CHUNK_BYTES;
 			if (spill) {
 				retainedBytes = LmdbUtil.saturatedAdd(retainedBytes, PrivateModelWriterOwner.LOOKUP_BYTES_PER_ROW);

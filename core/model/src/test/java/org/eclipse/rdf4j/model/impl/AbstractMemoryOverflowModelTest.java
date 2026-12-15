@@ -31,6 +31,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import javax.management.NotificationEmitter;
 import javax.management.NotificationListener;
@@ -143,6 +144,13 @@ public class AbstractMemoryOverflowModelTest {
 				"-XX:+UseEpsilonGC");
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "statement", "collection", "multiple-batches" })
+	void recoveredFullBatchStillChecksHeadroomDuringTheNextBatch(String path) throws Exception {
+		runInConstrainedHeap("next-batch-" + path, "-Xms128m", "-Xmn16m", "-XX:+UseSerialGC",
+				"-XX:-DisableExplicitGC", "-XX:+ExitOnOutOfMemoryError");
+	}
+
 	@Test
 	void distinctPayloadAddedUnderSustainedPressureTriggersEarlySpill() throws Exception {
 		runInConstrainedHeap("sustained-pressure");
@@ -245,6 +253,34 @@ public class AbstractMemoryOverflowModelTest {
 		}
 	}
 
+	@Test
+	void bulkChecksCountDuplicateInputsAndPreserveInsertionOrder() {
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:subject");
+		var predicate = vf.createIRI("urn:predicate");
+		int batch = AbstractMemoryOverflowModel.BATCH_SIZE;
+		var statements = IntStream.range(0, batch)
+				.mapToObj(i -> vf.createStatement(subject, predicate, vf.createLiteral(i)))
+				.toList();
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			assertThat(model.addAll(statements)).isTrue();
+			var duplicates = new ArrayList<Statement>();
+			for (int i = 0; i < 2 * batch; i++) {
+				duplicates.add(statements.getFirst());
+			}
+			long before = AbstractMemoryOverflowModel.heapSamples;
+			assertThat(model.addAll(duplicates)).isFalse();
+			long samples = AbstractMemoryOverflowModel.heapSamples - before;
+			assertThat(samples).isGreaterThan(1).isLessThan(duplicates.size() / 8);
+			var tail = vf.createStatement(subject, predicate, vf.createLiteral("tail"));
+			duplicates.add(tail);
+			assertThat(model.addAll(duplicates)).isTrue();
+			var expected = new ArrayList<>(statements);
+			expected.add(tail);
+			assertThat(model).containsExactlyElementsOf(expected);
+		}
+	}
+
 	public static void main(String[] args) throws Exception {
 		if (args.length != 1) {
 			throw new IllegalArgumentException("Expected one pressure probe name");
@@ -257,6 +293,10 @@ public class AbstractMemoryOverflowModelTest {
 			AbstractMemoryOverflowModel.BATCH_SIZE = 1;
 		}
 		AbstractMemoryOverflowModelTest test = new AbstractMemoryOverflowModelTest();
+		if (args[0].startsWith("next-batch-")) {
+			test.nextBatchProbe(args[0].substring("next-batch-".length()));
+			return;
+		}
 		if (args[0].startsWith("fallback-")) {
 			test.fullGcFallbackProbe(args[0].substring("fallback-".length()));
 			return;
@@ -832,6 +872,58 @@ public class AbstractMemoryOverflowModelTest {
 			assertThat(model).hasSize(initial + 2 + sampleInterval).contains(large);
 		} finally {
 			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = oldMinimum;
+		}
+	}
+
+	private void nextBatchProbe(String path) {
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			var vf = SimpleValueFactory.getInstance();
+			var subject = vf.createIRI("urn:subject");
+			var predicate = vf.createIRI("urn:predicate");
+			String prefix = "x".repeat(64 * 1024);
+			int batch = AbstractMemoryOverflowModel.BATCH_SIZE;
+			for (int i = 0; i < batch; i++) {
+				model.add(vf.createStatement(subject, predicate, vf.createLiteral(prefix + i)));
+			}
+
+			// The full batch just fits. Collecting an old-generation array restores the reserve, but
+			// there is room for only another 16 MiB of live results before we cross it a second time.
+			int mib = 1024 * 1024;
+			System.gc();
+			int reserve = Math.toIntExact(availableHeapBytes() / mib - 16);
+			setPressureThresholds(Integer.MAX_VALUE, Integer.MAX_VALUE, -1, reserve);
+			garbage = new byte[28 * mib];
+			assertThat(availableHeapBytes()).isLessThan(reserve * (long) mib);
+			garbage = null;
+			model.add(vf.createStatement(subject, predicate, vf.createLiteral("boundary")));
+			assertThat(model.spillCount).as("the first pressure episode was reclaimable").isZero();
+			assertThat(availableHeapBytes()).isGreaterThan(reserve * (long) mib);
+
+			// Generate on demand. A complete second batch would exhaust this heap before the next
+			// batch-size check. Stop growing the payload after 24 MiB so the failure is an assertion.
+			int rows = path.equals("multiple-batches") ? batch + 1 : 384;
+			Collection<Statement> additions = new AbstractCollection<>() {
+				@Override
+				public Iterator<Statement> iterator() {
+					return IntStream.range(0, rows)
+							.mapToObj(i -> vf.createStatement(subject, predicate,
+									vf.createLiteral(i < 384 ? prefix + (batch + i) : "tail" + i)))
+							.iterator();
+				}
+
+				@Override
+				public int size() {
+					return rows;
+				}
+			};
+			if (path.equals("statement")) {
+				additions.forEach(model::add);
+			} else {
+				model.addAll(additions);
+			}
+			assertThat(model.spillCount).as("new live data consumed the recovered headroom").isOne();
+			assertThat(model.sizeAtSpill).as("spill before the next full batch").isLessThan(2 * batch);
+			assertThat(model).hasSize(batch + 1 + rows);
 		}
 	}
 
@@ -1849,11 +1941,13 @@ public class AbstractMemoryOverflowModelTest {
 		private static final long serialVersionUID = 4119844228099208171L;
 
 		private int spillCount;
+		private int sizeAtSpill;
 		private LinkedHashModel spilledStatements;
 
 		@Override
 		protected void overflowToDiskInner(Model memory) {
 			spillCount++;
+			sizeAtSpill = memory.size();
 			spilledStatements = new LinkedHashModel(memory);
 			memory.getNamespaces().forEach(spilledStatements::setNamespace);
 			disk = spilledStatements;

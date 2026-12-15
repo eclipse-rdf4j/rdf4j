@@ -52,13 +52,7 @@ class SailSourceModel extends AbstractModel implements AutoCloseable {
 
 	public SailSourceModel(SailStore store, Model bulk) {
 		this(store);
-		if (writerOwner != null) {
-			writerOwner.setImporting(true);
-		}
 		importBulk(bulk);
-		if (writerOwner != null) {
-			writerOwner.setImporting(false);
-		}
 	}
 
 	private void importBulk(Model bulk) {

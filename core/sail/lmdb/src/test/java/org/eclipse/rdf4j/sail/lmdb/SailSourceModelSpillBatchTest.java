@@ -115,6 +115,21 @@ class SailSourceModelSpillBatchTest {
 	}
 
 	@Test
+	void initialMigrationBoundsLargeValuesBeforeFillingARowBatch() throws Exception {
+		var seed = new LinkedHashModel();
+		var prefix = "x".repeat(64 * 1024);
+		for (int i = 0; i < 64; i++) {
+			seed.add(VF.createIRI("urn:s"), P, VF.createLiteral(prefix + i));
+		}
+		withSpill(seed, new LmdbStoreConfig("spoc"), (store, model) -> {
+			var metrics = store.noneIngestionMetrics();
+			assertTrue(metrics.peakRetainedBytes() <= 1024 * 1024, metrics::toString);
+			assertTrue(metrics.checkpoints() > 1 && metrics.checkpoints() < seed.size());
+			assertRows(model, seed);
+		});
+	}
+
+	@Test
 	void largeValuesCheckpointBeforeFillingARowBatch() throws Exception {
 		withSpill(new LinkedHashModel(), new LmdbStoreConfig("spoc,posc"), (store, model) -> {
 			var expected = new LinkedHashModel();

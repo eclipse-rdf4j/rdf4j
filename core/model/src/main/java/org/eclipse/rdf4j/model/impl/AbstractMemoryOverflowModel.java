@@ -18,10 +18,10 @@ import java.io.ObjectOutputStream;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.Set;
@@ -62,7 +62,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	// Use the same per-statement and triple-term estimates as LMDB's buffered-write admission budget.
 	private static final int ESTIMATED_BYTES_PER_STATEMENT = 128;
 	private static final int ESTIMATED_BYTES_PER_TRIPLE_TERM = 64;
-	// Reading the heap takes a JVM-wide lock, so between its other triggers a partial batch samples it this rarely.
+	// Reading the heap takes a JVM-wide lock, so between its other triggers an in-memory model samples it this rarely.
 	private static final int HEAP_SAMPLE_INTERVAL = 16;
 
 	/**
@@ -278,9 +278,9 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	public synchronized boolean add(Statement st) {
 		Model delegate = getDelegate();
 		boolean batchBoundary = count++ % BATCH_SIZE == 0;
-		boolean partialBatchDue = delegate instanceof DynamicModel && partialBatchCheckDue(delegate.size());
-		if (batchBoundary || partialBatchDue) {
-			checkMemoryOverflow(partialBatchDue);
+		boolean sampleDue = delegate instanceof DynamicModel && memoryCheckDue(delegate.size());
+		if (batchBoundary || sampleDue) {
+			checkMemoryOverflow(sampleDue);
 			delegate = getDelegate();
 		}
 		Model appendTarget = delegate;
@@ -295,32 +295,40 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	@Override
 	public synchronized boolean addAll(Collection<? extends Statement> c) {
 		checkMemoryOverflow(false);
-		if (disk != null || c.size() <= BATCH_SIZE) {
+		if (disk != null) {
 			return addBatch(c);
-		} else {
-			boolean ret = false;
-			HashSet<Statement> buffer = new HashSet<>();
-			for (Statement st : c) {
-				buffer.add(st);
-				if (buffer.size() >= BATCH_SIZE) {
-					ret |= addBatch(buffer);
-					buffer.clear();
-					checkMemoryOverflow(false);
+		}
+		int interval = Math.min(HEAP_SAMPLE_INTERVAL, BATCH_SIZE);
+		int size = c.size();
+		if (size <= interval) {
+			// The entry check already counted one addition.
+			addsSinceHeapSample += Math.max(0, size - 1);
+			return addBatch(c);
+		}
+		// A lazy collection may allocate its payload as it advances. Bound the buffer by inputs, including
+		// duplicates, and preserve insertion order even if we spill partway through this collection.
+		boolean changed = false;
+		var buffer = new ArrayList<Statement>(interval);
+		for (Statement statement : c) {
+			buffer.add(statement);
+			if (buffer.size() >= interval) {
+				changed |= addBatch(buffer);
+				buffer.clear();
+				if (disk == null) {
+					checkMemoryOverflow(true);
 				}
 			}
-			if (!buffer.isEmpty()) {
-				ret |= addBatch(buffer);
-				buffer.clear();
-			}
-
-			if (ret && memory instanceof DynamicModel) {
-				((DynamicModel) memory).maybeRegisterLargeStatementSetForReuse((DynamicModel) memory);
-			}
-
-			return ret;
-
 		}
-
+		if (!buffer.isEmpty()) {
+			if (disk == null) {
+				addsSinceHeapSample += buffer.size();
+			}
+			changed |= addBatch(buffer);
+		}
+		if (changed && memory instanceof DynamicModel dynamicModel) {
+			dynamicModel.maybeRegisterLargeStatementSetForReuse(dynamicModel);
+		}
+		return changed;
 	}
 
 	private boolean addBatch(Collection<? extends Statement> statements) {
@@ -488,12 +496,10 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		}
 	}
 
-	private boolean partialBatchCheckDue(int size) {
-		if (size >= BATCH_SIZE) {
-			return nextPartialBatchCheckSize != Integer.MAX_VALUE;
-		}
+	private boolean memoryCheckDue(int size) {
+		boolean fullBatch = size >= BATCH_SIZE;
 		// Size is authoritative even when a live model view or iterator removed statements.
-		if (size < lastMemoryCheckSize || nextPartialBatchCheckSize == Integer.MAX_VALUE
+		if (size < lastMemoryCheckSize || fullBatch != (nextPartialBatchCheckSize == Integer.MAX_VALUE)
 				|| size >= nextPartialBatchCheckSize
 				|| MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING != lastMinimumAvailableMemory) {
 			return true;
@@ -501,12 +507,12 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 		if (spillPayload != null ? spillPayload.atLimit() : retrySpill || highGcLoad && recentGc()) {
 			return true;
 		}
-		// The triggers above cost nothing to test. A change in heap headroom alone is looked for at a sparse interval.
+		// Even after the first full batch, a collection may restore less space than the next batch needs.
 		if (++addsSinceHeapSample < HEAP_SAMPLE_INTERVAL) {
 			return false;
 		}
 		addsSinceHeapSample = 0;
-		return (spillPayload != null) != underMemoryPressure(false);
+		return (spillPayload != null) != underMemoryPressure(fullBatch);
 	}
 
 	private static boolean sustainedGcPressure(long available) {
@@ -638,7 +644,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	}
 
 	/**
-	 * @param due whether the caller asked for the check or already found a partial batch due for one
+	 * @param due whether the caller asked for the check or already found a sample due
 	 */
 	private synchronized void checkMemoryOverflow(boolean due) {
 		try {
@@ -655,7 +661,7 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 					spillPayload = null;
 					return;
 				}
-				if (!due && size < BATCH_SIZE && !partialBatchCheckDue(size)) {
+				if (!due && size < BATCH_SIZE && !memoryCheckDue(size)) {
 					return;
 				}
 				// Sample at growing checkpoints, when a pressure signal changes, when additions cross the payload
