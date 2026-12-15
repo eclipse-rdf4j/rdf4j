@@ -53,19 +53,19 @@ public class DecimalFormat extends MathFunction {
 		Object value;
 		switch (FunctionArgs.numericKind(number)) {
 		case INTEGER:
-			value = number.integerValue();
+			value = FunctionArgs.toBigInteger(this, number);
 			break;
 		case DECIMAL:
-			value = number.decimalValue();
+			value = FunctionArgs.toDecimal(this, number);
 			break;
 		case FLOAT: {
 			// format the shortest decimal representation (like round/trunc), not the binary expansion
-			float f = number.floatValue();
+			float f = (float) FunctionArgs.toDouble(this, number);
 			value = Float.isFinite(f) ? new BigDecimal(Float.toString(f)) : (double) f;
 			break;
 		}
 		default:
-			double d = number.doubleValue();
+			double d = FunctionArgs.toDouble(this, number);
 			value = Double.isFinite(d) ? BigDecimal.valueOf(d) : d;
 		}
 		return valueFactory.createLiteral(format.format(value), CoreDatatype.XSD.STRING);
