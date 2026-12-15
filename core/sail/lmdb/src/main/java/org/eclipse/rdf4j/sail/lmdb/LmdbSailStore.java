@@ -340,6 +340,8 @@ class LmdbSailStore implements SailStore {
 		private volatile boolean closed;
 		/** Set once under the coordinator lock; read lock-free by the per-statement fast path. */
 		private volatile boolean writing;
+		/** A connection retains its producer until this logical transaction requests completion. */
+		private volatile boolean cleanupProducerAdmitted;
 		/** Only NONE may yield physical writers after publishing a complete paired chunk. */
 		private boolean nativeCheckpointParked;
 		private volatile boolean completed;
@@ -373,6 +375,10 @@ class LmdbSailStore implements SailStore {
 
 		void markWriteIntent() {
 			mapGrowthCoordinator.markWriteIntent(this);
+		}
+
+		boolean cleanupProducerAdmitted() {
+			return cleanupProducerAdmitted;
 		}
 
 		void completeTransaction() {
@@ -9150,8 +9156,13 @@ class LmdbSailStore implements SailStore {
 
 	void admitValueCleanupProducer(Object owner, boolean mayWait) {
 		if (asyncValueCleanup && asyncValueCleanupCoordinator != null) {
-			asyncValueCleanupCoordinator.admit(owner, mayWait,
-					owner instanceof LmdbStoreConnection connection ? connection.valueCleanupGeneration() : null);
+			ReadAttemptLease generation = owner instanceof LmdbStoreConnection connection
+					? connection.valueCleanupGeneration()
+					: null;
+			asyncValueCleanupCoordinator.admit(owner, mayWait, generation);
+			if (generation != null && !generation.cleanupProducerAdmitted) {
+				generation.cleanupProducerAdmitted = true;
+			}
 		}
 	}
 
