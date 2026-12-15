@@ -287,14 +287,19 @@ final class LmdbNativeHashJoin {
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
-		// The surrounding dispatch compares this quote with the other row producers. A private comparison
-		// against nested loop would hide an executable option from both arbitration and explicit forcing.
-		Candidate candidate = eligiblePatternJoin(plan, row, true);
+		return propose(plan, row, capacity, false);
+	}
+
+	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity,
+			boolean forced) {
+		// Forced dispatch still needs an executable candidate even when ordinary admission prefers the row chain.
+		Candidate candidate = forced ? eligiblePatternJoin(plan, row, true) : tryPlan(plan, row);
 		if (candidate == null) {
 			return null;
 		}
 		LmdbNativeCostQuote quote = costQuote(plan, plan.filters, candidate, row, capacity);
-		return new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row, capacity), operationWork(quote.total()),
+		double work = forced ? operationWork(quote.total()) : candidate.estCost;
+		return new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row, capacity), work,
 				LmdbNativeAttemptMetrics.PATH_BATCH)
 						.withCostQuote(quote);
 	}

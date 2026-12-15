@@ -151,7 +151,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 			int expectedCapacity = demand < 0D ? CAPACITY : Math.max(1, (int) Math.min(CAPACITY, demand));
 			LmdbNativeCostVector producerFeatures;
 			try (LmdbNativeStrategyProposal<BatchCursor> producer = fixture.join.proposeBatch(fixture.row,
-					expectedCapacity)) {
+					expectedCapacity, true)) {
 				assertThat(producer).isNotNull();
 				LmdbNativeCostQuote quote = producer.costQuote();
 				assertThat(quote.outputRows()).isEqualTo(expectedRows);

@@ -2241,7 +2241,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 		boolean ordinaryBatch = proposal == null;
 		if (proposal == null) {
-			proposal = multiJoin.proposeBatch(row, capacity);
+			proposal = multiJoin.proposeBatch(row, capacity,
+					forcedIncludes(forcedExecutionStrategyName(), LmdbNativeAttemptMetrics.PATH_BATCH));
 		}
 		if (proposal == null) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_BATCH,

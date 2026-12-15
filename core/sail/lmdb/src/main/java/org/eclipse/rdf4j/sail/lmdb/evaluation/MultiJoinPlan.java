@@ -144,8 +144,12 @@ final class MultiJoinPlan implements SlotPlan {
 
 	/** Preserves merge-before-hash dominance while deferring construction of the selected batch cursor. */
 	LmdbNativeStrategyProposal<BatchCursor> proposeBatch(RowState row, int capacity) {
+		return proposeBatch(row, capacity, false);
+	}
+
+	LmdbNativeStrategyProposal<BatchCursor> proposeBatch(RowState row, int capacity, boolean forced) {
 		LmdbNativeStrategyProposal<BatchCursor> mergeJoin = LmdbNativeMergeJoin.propose(this, row, capacity);
-		return mergeJoin != null ? mergeJoin : LmdbNativeHashJoin.propose(this, row, capacity);
+		return mergeJoin != null ? mergeJoin : LmdbNativeHashJoin.propose(this, row, capacity, forced);
 	}
 
 	/** The ordered physical children and filter placement for the given entry row, memoized per bound-slot mask. */
