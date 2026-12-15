@@ -162,11 +162,11 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	/**
-	 * Read-only pricing view at a correlated lexical boundary. All data, observations, and resource ownership remain
-	 * shared; only the lexical frame changes. This constructor performs no initialization, source reads, reservations,
+	 * Read-only pricing view of an execution frame. All data, observations, and resource ownership remain
+	 * shared; only the declared frame changes. This constructor performs no initialization, source reads, reservations,
 	 * or array copies. The view is used only by estimators and must never open a cursor or close the shared scope.
 	 */
-	private RowState(RowState original, long inputMask) {
+	private RowState(RowState original, long inputMask, int lexicalDepth, boolean encounterOrder) {
 		this.source = original.source;
 		this.cursorCancellation = original.cursorCancellation;
 		this.layout = original.layout;
@@ -188,14 +188,14 @@ final class RowState implements LmdbNativeSlotReader {
 		this.probeWorkObserver = original.probeWorkObserver;
 		this.directLmdbSweep = original.directLmdbSweep;
 		this.pathEstimateMemos = original.pathEstimateMemos;
-		this.encounterOrderRequired = original.encounterOrderRequired;
+		this.encounterOrderRequired = encounterOrder;
 		this.demand = original.demand;
 		this.demandRowsConsumed = original.demandRowsConsumed;
 		this.terminalKernelOutput = original.terminalKernelOutput;
 		this.trailSize = original.trailSize;
 		this.boundMask = original.boundMask;
 		this.lexicalInputMask = inputMask;
-		this.lexicalScopeDepth = original.lexicalScopeDepth + 1;
+		this.lexicalScopeDepth = lexicalDepth;
 		this.lateralOccurrence = original.lateralOccurrence;
 		this.logicalSolutionIdentity = original.logicalSolutionIdentity;
 		this.memoryScope = original.memoryScope;
@@ -214,7 +214,12 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	RowState forCostingLexicalScope(long inputMask) {
-		return new RowState(this, inputMask);
+		return new RowState(this, inputMask, lexicalScopeDepth + 1, encounterOrderRequired);
+	}
+
+	/** Match openOrdered without creating a new lexical occurrence or mutating the executing row. */
+	RowState forCostingEncounterOrder() {
+		return encounterOrderRequired ? this : new RowState(this, lexicalInputMask, lexicalScopeDepth, true);
 	}
 
 	NativeLmdbQuerySource.CursorCancellation cursorCancellation() {

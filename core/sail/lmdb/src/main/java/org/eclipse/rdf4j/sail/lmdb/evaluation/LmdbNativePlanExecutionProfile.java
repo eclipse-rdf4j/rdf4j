@@ -86,6 +86,48 @@ final class LmdbNativePlanExecutionProfile {
 		return mode == Mode.SEQUENTIAL ? scaleInterpreted(priced, GENERIC_ROW_PREMIUM) : priced;
 	}
 
+	/** Keep an admitted batch producer's independent clocks through wrappers that preserve its cursor. */
+	static LmdbNativeCostQuote selectedBatchQuote(SlotPlan plan, RowState row, long mask, long assuredMask,
+			int capacity) {
+		if (plan instanceof JoinPlan join) {
+			var bushy = LmdbNativeHashJoin.bushyQuote(join, row, mask, assuredMask, capacity);
+			return bushy != null && bushy.selected() ? bushy.quote() : null;
+		}
+		SlotPlan input;
+		if (plan instanceof FilterPlan filter && filter.groupedReadMask() >= 0L) {
+			input = filter.arg;
+		} else if (plan instanceof ExtensionPlan extension && extension.copiesReplaySafe()) {
+			input = extension.arg;
+		} else if (plan instanceof RowDistinctPlan distinct) {
+			input = distinct.arg;
+		} else {
+			return null;
+		}
+		LmdbNativeCostQuote child = selectedBatchQuote(input, row, mask, assuredMask, capacity);
+		if (child == null) {
+			return null;
+		}
+		var profile = new LmdbNativePlanExecutionProfile(row, Mode.BATCH);
+		LmdbNativeCostVector wrapper = plan instanceof FilterPlan filter
+				? profile.filterWork(filter, mask, assuredMask)
+				: plan instanceof ExtensionPlan extension ? profile.extensionWork(extension, mask)
+						: LmdbNativeCostVectors.perInputRow(Feature.MEMBERSHIP_TEST, 1D, input, row, mask);
+		double inputRows = LmdbNativeWork.rowsOut(input, row, mask);
+		LmdbNativeCostVector streaming = child.streaming();
+		LmdbNativeCostQuote.ChunkedWork chunks = child.chunked();
+		if (Double.isFinite(inputRows) && inputRows >= 0D) {
+			// Selection visits the complete child batch; row adapters fill a complete output page before a
+			// consumer can stop. Their callbacks keep their own physical input population beside the hash clocks.
+			var callbacks = new LmdbNativeCostQuote.ChunkedWork(wrapper, inputRows, Math.max(1, capacity));
+			chunks = chunks == null ? callbacks : chunks.withIndependentPhase(callbacks);
+		} else {
+			streaming = streaming.plus(wrapper);
+		}
+		return new LmdbNativeCostQuote(child.startup(), streaming, LmdbNativeWork.rowsOut(plan, row, mask),
+				child.ordered(), child.distinct() || plan instanceof RowDistinctPlan, chunks, child.inputSpread(),
+				child.outputProvenEmpty());
+	}
+
 	record Phases(LmdbNativeCostVector startup, LmdbNativeCostVector streaming) {
 	}
 
@@ -190,9 +232,15 @@ final class LmdbNativePlanExecutionProfile {
 			return quotedChild(LmdbNativePathCosts.generalBody(path, row, mask, assuredMask));
 		}
 		if (plan instanceof FilterPlan filter) {
+			if (mode == Mode.BATCH && filter.groupedReadMask() < 0L) {
+				return nativeWrapperStartup(plan, mask, assuredMask, openOnly);
+			}
 			return beforeFirstOutput(filter.arg, mask, assuredMask, openOnly);
 		}
 		if (plan instanceof ExtensionPlan extension) {
+			if (mode == Mode.BATCH && !extension.copiesReplaySafe()) {
+				return nativeWrapperStartup(plan, mask, assuredMask, openOnly);
+			}
 			return beforeFirstOutput(extension.arg, mask, assuredMask, openOnly);
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
@@ -311,6 +359,14 @@ final class LmdbNativePlanExecutionProfile {
 			return mode == Mode.BATCH ? left.plus(beforeFirstOutput(union.right, mask, assuredMask, true)) : left;
 		}
 		return LmdbNativeCostVector.zero();
+	}
+
+	private LmdbNativeCostVector nativeWrapperStartup(SlotPlan plan, long mask, long assuredMask,
+			boolean openOnly) {
+		RowState ordered = row == null ? null : row.forCostingEncounterOrder();
+		var nativeProfile = new LmdbNativePlanExecutionProfile(ordered, Mode.SEQUENTIAL, Execution.ALL, true);
+		return quotedChild(scaleInterpreted(nativeProfile.beforeFirstOutput(plan, mask, assuredMask, openOnly),
+				GENERIC_ROW_PREMIUM));
 	}
 
 	private LmdbNativeCostVector firstChildStartup(SlotPlan left, SlotPlan right, long mask, long rightMask,
@@ -537,6 +593,9 @@ final class LmdbNativePlanExecutionProfile {
 					: work.plus(LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, guard, row, mask));
 		}
 		if (plan instanceof FilterPlan filter) {
+			if (mode == Mode.BATCH && filter.groupedReadMask() < 0L) {
+				return nativeWrapper(plan, mask, assuredMask);
+			}
 			return price(filter.arg, mask, assuredMask).plus(filterWork(filter, mask, assuredMask));
 		}
 		if (plan instanceof MinusPlan minus) {
@@ -615,6 +674,9 @@ final class LmdbNativePlanExecutionProfile {
 			return price(union.left, mask, assuredMask).plus(price(union.right, mask, assuredMask));
 		}
 		if (plan instanceof ExtensionPlan extension) {
+			if (mode == Mode.BATCH && !extension.copiesReplaySafe()) {
+				return nativeWrapper(plan, mask, assuredMask);
+			}
 			return price(extension.arg, mask, assuredMask).plus(extensionWork(extension, mask));
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
@@ -651,6 +713,14 @@ final class LmdbNativePlanExecutionProfile {
 			return island(plan, mask);
 		}
 		return LmdbNativeCostVectors.plan(plan, row, mask, rowFeature());
+	}
+
+	private LmdbNativeCostVector nativeWrapper(SlotPlan plan, long mask, long assuredMask) {
+		// Pinned predicates and effectful assignments explicitly open an ordered native producer. The only
+		// batch work in that route is the outer RowBatchCursor, not an optional batch shortcut inside the child.
+		RowState ordered = row == null ? null : row.forCostingEncounterOrder();
+		return quotedChild(profile(plan, ordered, mask, assuredMask, Mode.SEQUENTIAL))
+				.plus(LmdbNativeCostVectors.perInputRow(Feature.BATCH_ROW, 1D, plan, row, mask));
 	}
 
 	private LmdbNativeCostVector optionalConditions(OptionalConditionCheckPlan check, long mask, long assuredMask) {

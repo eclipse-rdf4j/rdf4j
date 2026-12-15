@@ -2232,8 +2232,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			boolean directPatternBatch = arg instanceof PatternPlan pattern && pattern.p.isConstant();
 			LmdbNativeStrategyProposal<NativeUnorderedInput> direct = planProposal(
 					() -> openDirectBatch(row, capacity), LmdbNativeAttemptMetrics.PATH_BATCH, arg,
-					row, LmdbNativeCostVector.Feature.BATCH_ROW,
-					directPatternBatch || arg instanceof JoinPlan ? capacity : 1);
+					row, LmdbNativeCostVector.Feature.BATCH_ROW, capacity);
 			// Composed wildcard batches can be exposed as scalar cursors. Only this plain fixed-predicate
 			// pattern proves that the consumer filters a complete selected batch before returning its first key.
 			return directPatternBatch ? withOrdinaryRootDistinctTracker(direct, row, capacity) : direct;
@@ -2606,19 +2605,20 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		LmdbNativeCostVector materialization = LmdbNativeCostVectors.boundedRows(
 				LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows,
 				LmdbNativeCostVectors.rowBounds(plan, row, boundMask));
-		if (mode == LmdbNativePlanExecutionProfile.Mode.BATCH && plan instanceof JoinPlan join) {
-			var bushy = LmdbNativeHashJoin.bushyQuote(join, row, boundMask, boundMask, producerBatchSize);
-			if (bushy != null && bushy.selected()) {
-				// The hash cursor fills probe pages before publishing output pages. Flattening those independent
-				// clocks into one output-row fraction loses paid probe hashing when the join expands its input.
-				LmdbNativeCostQuote hash = bushy.quote();
-				return proposal.withCostQuote(new LmdbNativeCostQuote(hash.startup(),
-						hash.streaming().plus(materialization), hash.outputRows(), hash.ordered(), hash.distinct(),
-						hash.chunked(), hash.inputSpread(), hash.outputProvenEmpty()));
+		if (mode == LmdbNativePlanExecutionProfile.Mode.BATCH) {
+			LmdbNativeCostQuote selected = LmdbNativePlanExecutionProfile.selectedBatchQuote(plan, row, boundMask,
+					boundMask, producerBatchSize);
+			if (selected != null) {
+				// Keep the admitted producer's independent source/output clocks and any batch-preserving wrapper
+				// callbacks. Consumer BindingSets still follow requested demand rather than the producer page size.
+				return proposal.withCostQuote(new LmdbNativeCostQuote(selected.startup(),
+						selected.streaming().plus(materialization), selected.outputRows(), selected.ordered(),
+						selected.distinct(), selected.chunked(), selected.inputSpread(), selected.outputProvenEmpty()));
 			}
-			// A composed wildcard or native continuation has its own cursor contract; this branch proves no
-			// complete output buffer beyond the selected hash route above.
-			producerBatchSize = 1;
+			if (!(plan instanceof PatternPlan pattern && pattern.p.isConstant())) {
+				// Composed wildcard and native continuations do not prove this complete output-buffer contract.
+				producerBatchSize = 1;
+			}
 		}
 		var phases = LmdbNativePlanExecutionProfile.phases(plan, row, boundMask, mode, rowFeature);
 		LmdbNativeCostVector producer = phases.streaming();

@@ -435,7 +435,7 @@ final class ExtensionPlan implements SlotPlan {
 		return rows == null ? null : new RowBatchCursor(new ExtensionCursor(rows, copies, row), row);
 	}
 
-	private boolean copiesReplaySafe() {
+	boolean copiesReplaySafe() {
 		for (CopyBinding copy : copies) {
 			if (!copy.encounterOrderReplaySafe) {
 				return false;
