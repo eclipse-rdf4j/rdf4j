@@ -18,7 +18,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -146,8 +145,9 @@ final class LmdbNativeParallelAggregation {
 			LmdbNativeParallelPipelines.rejectRangePartitioning("flag-off");
 		}
 		boolean morselMode = partitions == null;
+		NativeParallelSchedule schedule = NativeParallelSchedule.forRanges(partitions, desiredWorkers);
 		LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
-				.quoteTasks(morselMode, desiredWorkers);
+				.quoteTasks(morselMode, schedule.workers());
 		if (reservation == null) {
 			return reject(it, "task-budget");
 		}
@@ -164,22 +164,55 @@ final class LmdbNativeParallelAggregation {
 		long boundMask = row.boundMask();
 		LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(plan, row,
 				boundMask, it.groupSlots);
-		LmdbNativeCostVector work = orderSelection.tail != null
-				? orderSelection.tailWork(plan.filters, row, it.groupSlots.length > 0, shape.rowsOut(), threads)
-				: LmdbNativePlanExecutionProfile.batchJoin(plan, derived, row, boundMask)
-						.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
-								shape.rowsOut(), row));
-		LmdbNativeCostVector streaming = LmdbNativeCostVectors.partitionedWorkerWork(work, threads,
-				LmdbNativeStaticPrior.parallelSpeedup(shape, threads));
+		// In queue mode one producer owns the scan. Workers still bind and filter every input row.
+		LmdbNativeCostVector scan = morselMode ? LmdbNativeCostVectors.pattern(root, row, boundMask)
+				: LmdbNativeCostVector.zero();
+		LmdbNativeCostVector work;
+		if (orderSelection.tail != null) {
+			work = orderSelection.tailWork(plan.filters, row, it.groupSlots.length > 0, shape.rowsOut(), threads,
+					morselMode);
+		} else {
+			work = morselMode ? LmdbNativePlanExecutionProfile.batchJoinFromExternalRoot(plan, derived, row, boundMask)
+					: LmdbNativePlanExecutionProfile.batchJoin(plan, derived, row, boundMask);
+			int channels = it.hashDistinctChannels.slots.length;
+			work = work.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
+					shape.rowsOut(), row))
+					.plus(LmdbNativeCostVectors.membershipWork(
+							shape.rowsOut(), channels, channels, row));
+		}
+		LmdbNativeCostVector streaming = scan.plus(LmdbNativeCostVectors.partitionedWorkerWork(work, threads,
+				schedule.limitSpeedup(LmdbNativeStaticPrior.parallelSpeedup(shape, threads))));
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D)
 				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, threads))
-				.plus(LmdbNativeStaticPrior.parallelMerge(shape, threads));
+				.plus(LmdbNativeStaticPrior.parallelMerge(shape, threads))
+				.plus(membershipUnion(it, plan, row, shape, threads));
 		return new LmdbNativeStrategyProposal<>(candidate::open, LmdbNativeWork.exact(estCost),
 				LmdbNativeWork.exact(LmdbNativeWork.parallelStartupCost()), Double.NaN,
 				LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION, reservation::close)
 						.withCostQuote(new LmdbNativeCostQuote(startup, streaming,
 								it.groupSlots.length == 0 && it.havingCondition == null ? 1D : Double.NaN, false,
 								false));
+	}
+
+	/** The first worker table is the destination. Each remaining table sends each retained key once. */
+	private static LmdbNativeCostVector membershipUnion(NativeGroupIteration it, MultiJoinPlan plan, RowState row,
+			LmdbNativeStaticPrior.ParallelShape shape, int workers) {
+		if (workers < 2 || it.hashDistinctChannels.slots.length == 0) {
+			return LmdbNativeCostVector.zero();
+		}
+		LmdbNativeCostVector result = LmdbNativeCostVector.zero();
+		double rows = shape.rowsOut();
+		for (int slot : it.hashDistinctChannels.slots) {
+			int[] keys = it.groupSlots;
+			if (slot >= 0 && Arrays.stream(keys).noneMatch(group -> group == slot)) {
+				keys = Arrays.copyOf(keys, keys.length + 1);
+				keys[keys.length - 1] = slot;
+			}
+			double perTable = LmdbNativeStaticPrior.ParallelShape.groupRows(plan, row, row.boundMask(), keys, rows);
+			double transfers = Math.min(rows, perTable * (workers - 1));
+			result = result.plus(LmdbNativeCostVectors.membershipWork(transfers, 1, 1, row));
+		}
+		return result;
 	}
 
 	private static List<BindingSet> open(AggregateCandidate candidate) {
@@ -677,8 +710,8 @@ final class LmdbNativeParallelAggregation {
 			throw new IllegalArgumentException("parallel worker plans and sources must match the admitted task count");
 		}
 		ArrayBlockingQueue<LmdbNativeExchange.Morsel> queue = new ArrayBlockingQueue<>(threads * 2);
-		ConcurrentLinkedQueue<LmdbRootScanPartition> partitions = plannedPartitions != null
-				? new ConcurrentLinkedQueue<>(Arrays.asList(plannedPartitions))
+		LmdbNativeExchange.PartitionClaims partitions = plannedPartitions != null
+				? new LmdbNativeExchange.PartitionClaims(plannedPartitions, threads)
 				: null;
 		AtomicReference<Throwable> failure = new AtomicReference<>();
 		ArrayList<Future<NativeGroupTable>> futures = new ArrayList<>(threads);
@@ -863,7 +896,7 @@ final class LmdbNativeParallelAggregation {
 
 	static NativeGroupTable runWorker(NativeGroupIteration it, MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived,
 			PatternPlan root, NativeLmdbQuerySource source, ArrayBlockingQueue<LmdbNativeExchange.Morsel> queue,
-			ConcurrentLinkedQueue<LmdbRootScanPartition> partitions, AtomicReference<Throwable> failure,
+			LmdbNativeExchange.PartitionClaims partitions, AtomicReference<Throwable> failure,
 			LmdbNativeAttemptMetrics metrics) throws IOException {
 		RowState row = new RowState(source, it.layout, it.base, it.explainTarget, it.cancellation);
 		if (!NativeRowSeeder.seed(row.slots, it.layout, it.base, source)) {
@@ -951,7 +984,7 @@ final class LmdbNativeParallelAggregation {
 
 	private static NativeGroupTable runWorkerOwned(NativeGroupIteration it, MultiJoinPlan plan, PatternPlan root,
 			NativeLmdbQuerySource source, ArrayBlockingQueue<LmdbNativeExchange.Morsel> queue,
-			ConcurrentLinkedQueue<LmdbRootScanPartition> partitions, AtomicReference<Throwable> failure,
+			LmdbNativeExchange.PartitionClaims partitions, AtomicReference<Throwable> failure,
 			LmdbNativeAttemptMetrics metrics) throws IOException {
 		NativeGroupTable result = null;
 		Throwable failureOutcome = null;

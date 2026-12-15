@@ -172,13 +172,13 @@ class LmdbNativeDomainRootHashQuoteTest {
 	@ValueSource(ints = { 1, -1 })
 	void parallelQuoteIncludesThePrivateBuildsActuallyRequiredByItsDemand(int limit) throws Exception {
 		Measured measured = measure(limit);
-		// The domain's actual size is observed only at binding, not invented as cost-only exact metadata.
-		double required = limit < 0 ? 2D * 2D * BUILD_ROWS : BUILD_ROWS;
+		// The snapshot certifies the length of the single bound run before the workers open.
+		double required = limit < 0 ? measured.buildRows() : BUILD_ROWS;
 		assertThat(measured.features().expected(Feature.OUTPUT_MATERIALIZATION))
 				.as("the probe-first membership point expects one match per probe; the actual bag is checked separately")
 				.isEqualTo(limit < 0 ? PROBE_ROWS : limit);
 		assertThat(measured.features().expected(Feature.HASH_BUILD_ROW))
-				.as("a domain-root parallel run retains its minimum preferred full schedule and first-output build")
+				.as("a domain-root parallel run prices its actual private windows and first-output build")
 				.isGreaterThanOrEqualTo(required / measured.speedup());
 		assertThat(measured.features().high(Feature.HASH_BUILD_ROW))
 				.as("the ceiling covers observed private build work, not only the query-thread startup")
@@ -263,6 +263,9 @@ class LmdbNativeDomainRootHashQuoteTest {
 					rootKeys = lowered.bindings.bindDomains(proof, row, ROUTE).length(domain.domain);
 				}
 				assertThat(rootKeys).isEqualTo(PROBE_ROWS);
+				assertThat(row.source.exactDegree(request.predicate, request.key, request.bySubject))
+						.as("the bound run retains every array ordinal")
+						.hasValue(rootKeys);
 				windows = LmdbNativeParallelKernelRows.rootWindowCount(rootKeys, 2);
 				assertThat(windows).isGreaterThan(2L);
 				assertThat(lowered.kernel.resumable).isTrue();

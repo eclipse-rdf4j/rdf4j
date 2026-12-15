@@ -409,6 +409,26 @@ class CompactCsfPageReader {
 		return rowFiberOffset(rowIndex + 1) - rowFiberOffset(rowIndex);
 	}
 
+	/** Most pages store the cumulative quad rank directly as the first fiber of a row. */
+	int quadsBeforeRow(int rowIndex) {
+		if (flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)) {
+			return rowFiberStart(rowIndex);
+		}
+		// Multi-context pages encode counts, not offsets. Sum the shorter end of this one bounded page.
+		if (rowIndex <= rowCount / 2) {
+			int quads = 0;
+			for (int row = 0; row < rowIndex; row++) {
+				quads += rowQuadCount(row);
+			}
+			return quads;
+		}
+		int quads = quadCount();
+		for (int row = rowIndex; row < rowCount; row++) {
+			quads -= rowQuadCount(row);
+		}
+		return quads;
+	}
+
 	int rowQuadCount(int rowIndex) {
 		checkRow(rowIndex);
 		return flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)

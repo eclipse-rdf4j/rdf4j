@@ -427,6 +427,10 @@ final class LmdbNativeParallelKernelAggregate {
 			if (scanPartitions == null || scanPartitions.length < 2) {
 				return debugDecline(explainTarget, "root-scan-not-splittable");
 			}
+			desiredWorkers = Math.min(desiredWorkers, scanPartitions.length);
+			if (quotedReservation != null) {
+				quotedReservation.limitTo(desiredWorkers);
+			}
 		} else if (!composedRoot) {
 			try {
 				if (rootAdjacency >= 0) {
@@ -613,7 +617,8 @@ final class LmdbNativeParallelKernelAggregate {
 					reservation -> evaluateWorkers(lowered, workerKernelFinal, orderedInput, completeRanges,
 							rootAdjacency,
 							rootDomain,
-							wildcardIndex, rootNodeDomainIntersection, rootScan, plannedPartitions, domains,
+							wildcardIndex, rootNodeDomainIntersection, rootScan, plannedPartitions,
+							rootAdjacency < 0 ? null : queryViews[rootAdjacency], domains,
 							partitionKeys,
 							plannedScans, plannedMorsels, row, emitter, explainTarget, workerFactory, kernelFactory,
 							workerExecutor, reservation));
@@ -709,7 +714,7 @@ final class LmdbNativeParallelKernelAggregate {
 	private static List<BindingSet> evaluateWorkers(LmdbNativeKernelLowering.Lowered lowered,
 			LmdbNativeKernelIr.Kernel workerKernel, OrderedInput orderedInput, boolean completeRanges,
 			int rootAdjacency, int rootDomain, int rootWildcard, int rootNodeDomainIntersection, int rootScan,
-			LmdbNativeKernelPartitions.PartitionPlan partitionPlan,
+			LmdbNativeKernelPartitions.PartitionPlan partitionPlan, NativeLmdbQuerySource.NativeAdjacency directory,
 			LmdbNativeKernelBindings.BoundDomains domains, long rootKeys, LmdbRootScanPartition[] scanPartitions,
 			List<Morsel> composedWork, RowState row, NativeGroupIteration emitter, TupleExpr explainTarget,
 			Supplier<JaninoKernel> workerFactory, Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
@@ -734,7 +739,7 @@ final class LmdbNativeParallelKernelAggregate {
 			}
 			return retainedResults = execute(lowered, workerKernel, orderedInput, completeRanges, rootAdjacency,
 					rootDomain,
-					rootWildcard, rootNodeDomainIntersection, rootScan, partitionPlan, domains, rootKeys,
+					rootWildcard, rootNodeDomainIntersection, rootScan, partitionPlan, directory, domains, rootKeys,
 					scanPartitions, composedWork, sources, threads, row, emitter, workerFactory, morselFactory,
 					workerExecutor);
 		} catch (RuntimeException | Error problem) {
@@ -2245,6 +2250,11 @@ final class LmdbNativeParallelKernelAggregate {
 
 	/** Let every admitted worker help with one cold baseline window. Cap by independent keys, not run weights. */
 	static OrdinalWindows aggregateWindows(long units, int workers, long dictionaryKeys) {
+		return aggregateWindows(units, workers, dictionaryKeys, null);
+	}
+
+	static OrdinalWindows aggregateWindows(long units, int workers, long dictionaryKeys,
+			NativeLmdbQuerySource.NativeAdjacency directory) {
 		long count = LmdbNativeKernelPartitions.rangeCount(units, workers, RANGES_PER_WORKER);
 		long byWork = dictionaryKeys / LmdbNativeParallelPipelines.MIN_PARTITION_ROWS;
 		if (byWork > count) {
@@ -2252,13 +2262,13 @@ final class LmdbNativeParallelKernelAggregate {
 			long split = Math.min(count, Integer.MAX_VALUE) * workers;
 			count = Math.min(units, Math.min(byWork, split));
 		}
-		return new OrdinalWindows(units, (int) Math.min(Integer.MAX_VALUE, count));
+		return new OrdinalWindows(units, (int) Math.min(Integer.MAX_VALUE, count), directory);
 	}
 
 	private static List<BindingSet> execute(LmdbNativeKernelLowering.Lowered lowered,
 			LmdbNativeKernelIr.Kernel workerKernel, OrderedInput orderedInput, boolean completeRanges,
 			int rootAdjacency, int rootDomain, int rootWildcard, int rootNodeDomainIntersection, int rootScan,
-			LmdbNativeKernelPartitions.PartitionPlan partitionPlan,
+			LmdbNativeKernelPartitions.PartitionPlan partitionPlan, NativeLmdbQuerySource.NativeAdjacency directory,
 			LmdbNativeKernelBindings.BoundDomains domains, long rootKeys, LmdbRootScanPartition[] scanPartitions,
 			List<Morsel> composedWork, NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			NativeGroupIteration emitter, Supplier<JaninoKernel> kernelFactory,
@@ -2272,7 +2282,12 @@ final class LmdbNativeParallelKernelAggregate {
 		boolean splitDictionary = !rootTasks && rootAdjacency >= 0 && !completeRanges && orderedInput == null
 				&& dictionaryRangeSplitWorthwhile(rootKeys, threads)
 				&& dictionaryReduction(lowered, (Aggregate) lowered.kernel.terminal);
-		OrdinalWindows ranges = rootTasks ? null : aggregateWindows(units, threads, splitDictionary ? rootKeys : 0L);
+		// Page, dictionary and externally ordered partitions have their own unit or ordinal contracts.
+		boolean weightRoots = !splitDictionary && orderedInput == null && partitionPlan != null
+				&& !partitionPlan.usesPages() && rootAdjacency >= 0;
+		OrdinalWindows ranges = rootTasks ? null
+				: aggregateWindows(units, threads, splitDictionary ? rootKeys : 0L,
+						weightRoots ? directory : null);
 		ConcurrentLinkedQueue<RootTask> taskQueue = rootTasks ? new ConcurrentLinkedQueue<>() : null;
 		if (composedWork != null) {
 			for (int index = 0; index < composedWork.size(); index++) {

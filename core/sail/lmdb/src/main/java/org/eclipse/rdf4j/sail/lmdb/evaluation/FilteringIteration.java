@@ -1876,7 +1876,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			boolean interpreted, boolean wildcard) {
 		// Only a resumable Emit can serve this bridge. Its retained ORDER keys are therefore empty; source
 		// accesses, private builds and execution tier are the ordinary row kernel's physical work.
-		LmdbNativeCostQuote input = cursorQuote(tag, row, 1, true);
+		LmdbNativeCostQuote input = cursorQuote(tag, row, null, true);
 		double consumed = limit < 0L ? Double.POSITIVE_INFINITY
 				: NativeSliceMath.limitPlusOffset(limit, Math.max(0L, offset));
 		LmdbNativeCostVector work = input.forSlice(consumed);
@@ -1965,7 +1965,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			// set-at-a-time form stays the ceiling when a frontier size is unknown
 			LmdbNativeLeapfrogQuote.Quote quote = LmdbNativeLeapfrogQuote.quote(leapfrog, row, row.boundMask());
 			LmdbNativeCostQuote costQuote = quote != null
-					? LmdbNativeCostQuote.streaming(quote.vector(), estimatedRows(row))
+					? quote.cost(estimatedRows(row), LmdbNativeCostVector.zero())
 					: LmdbNativeCostQuote.streaming(LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
 							LmdbNativeCostVector.Feature.INTERPRETED_ROW), estimatedRows(row));
 			arbiter.offer(() -> inputProposal(
@@ -2527,7 +2527,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}, proposal.work, proposal.startupWork, proposal.estRows, proposal.tag, proposal::close)
 				.withOptionalPlanningWork(proposal.planningWork())
 				.withCostQuote(proposal.costQuote() != null ? proposal.costQuote()
-						: cursorQuote(proposal.tag, row, proposal.parallelWorkers()))
+						: cursorQuote(proposal.tag, row, proposal, orderSlots.length == 0))
 				.withDominates(proposal.dominates()),
 				row);
 	}
@@ -2638,11 +2638,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	 * interpreted tiers an interpreted row, pipelines a batch row; parallel variants divide the streaming part by the
 	 * worker count and pay one worker start per worker; DISTINCT-sinking variants pay a distinct update per row.
 	 */
-	private LmdbNativeCostQuote cursorQuote(String tag, RowState row, int quotedWorkers) {
-		return cursorQuote(tag, row, quotedWorkers, orderSlots.length == 0);
-	}
-
-	private LmdbNativeCostQuote cursorQuote(String tag, RowState row, int quotedWorkers, boolean resumableRows) {
+	private LmdbNativeCostQuote cursorQuote(String tag, RowState row, LmdbNativeStrategyProposal<RowCursor> proposal,
+			boolean resumableRows) {
+		int quotedWorkers = proposal == null ? 1 : proposal.parallelWorkers();
 		long boundMask = row.boundMask();
 		boolean pipelines = LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES.equals(tag);
 		LmdbNativeCostVector.Feature rowFeature = pipelines ? LmdbNativeCostVector.Feature.BATCH_ROW
@@ -2688,18 +2686,25 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (ordinaryParallel && !shape.partitionable()) {
 				var quote = LmdbNativeParallelKernelRows.composedRootQuote(arg, row, shape.rootRows(), workers,
 						rowFeature == LmdbNativeCostVector.Feature.INTERPRETED_ROW);
+				if (quote.workerLimit() < workers) {
+					proposal.limitParallelWorkers(quote.workerLimit());
+					workers = proposal.parallelWorkers();
+				}
 				speedup = quote.speedup();
 				startup = startup.plus(quote.admission());
 			} else {
 				speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
 			}
 			if (ordinaryParallel) {
-				// Arrays.copyOf publishes packed IDs, without running a batch operator on each copied row.
-				streaming = streaming.plus(
-						LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.SCANNED_ROW, rows, bounds)
-								.scale(columns));
+				streaming = streaming.plus(LmdbNativeParallelKernelRows.pageCopyWork(columns, rows, bounds));
 			}
 			streaming = LmdbNativeCostVectors.partitionedWorkerWork(streaming, workers, speedup);
+			if (tag.contains("Distinct")) {
+				// The specialized quote counts keys per window. Without that proof the query thread
+				// can see every input again, even after worker-private deduplication.
+				streaming = streaming.plus(
+						LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.DISTINCT_UPDATE, rows, bounds));
+			}
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		}
 		// Consumer output is not worker-private and does not inherit producer-page rounding. A sampled output
@@ -2707,11 +2712,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		LmdbNativeCostVector materialization = LmdbNativeCostVectors.boundedRows(
 				LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows, bounds);
 		if (ordinaryParallel) {
-			// The coordinator checks owner cancellation on entry and before advancing the page. It then
-			// checks and binds each emitted column. This work stays serial and grows with OPTIONAL fanout.
-			materialization = materialization
-					.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.MEMBERSHIP_TEST, rows, bounds)
-							.scale(columns + 2));
+			materialization = materialization.plus(LmdbNativeParallelKernelRows.pageReadWork(columns, rows, bounds));
 		}
 		// Both serial families use the same buffered KernelRowCursor. A wildcard-view family is not permission
 		// to quote fractional producer work before that buffer has been filled.

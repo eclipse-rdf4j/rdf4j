@@ -1482,9 +1482,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		LmdbNativeLeapfrogQuote.Quote quote = LmdbNativeLeapfrogQuote
 				.quote(LmdbNativeLeapfrogJoin.shape(arg, row.boundMask()), row, row.boundMask());
 		if (quote != null) {
-			return LmdbNativeCostQuote.streaming(quote.vector()
-					.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE, quote.rows())),
-					groups);
+			return quote.cost(groups,
+					LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE, quote.rows()));
 		}
 		return LmdbNativeCostQuote.streaming(
 				LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
@@ -2175,7 +2174,24 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			return null;
 		}
 		int workers = reservation.grantedWorkers();
-		boolean union = LmdbNativeComposedKernelPartitions.isLeadingUnion(admission.lowered().kernel.pipeline);
+		var lowered = admission.lowered();
+		if (LmdbNativeKernelPartitions.partitionableRootScan(lowered.kernel.pipeline) >= 0) {
+			// Match the bound pattern and target used when the winning proposal opens its ranges.
+			long[] quad = LmdbNativeKernelPartitions.rootScanQuad(
+					LmdbNativeKernelPartitions.rootScanNode(lowered.kernel.pipeline), lowered.bindings, row);
+			int target = LmdbNativeParallelPipelines.rangePartitionTarget(workers, arg.estimate(row));
+			long ceiling = row.source.rootScanPartitionCountUpperBound(quad[0], quad[1], quad[2], quad[3], target)
+					.orElse(workers);
+			if (ceiling >= 0L && ceiling < workers) {
+				if (ceiling < 2L) {
+					reservation.close();
+					LmdbNativeAttemptMetrics.captureDecline(tag, "root-scan-not-splittable");
+					return null;
+				}
+				workers = reservation.limitTo((int) ceiling);
+			}
+		}
+		boolean union = LmdbNativeComposedKernelPartitions.isLeadingUnion(lowered.kernel.pipeline);
 		var unionWork = union ? LmdbNativeComposedKernelPartitions.unionWork(admission.lowered(), arg, row, workers)
 				: null;
 		if (union && unionWork == null && forcedExecutionStrategy == null) {

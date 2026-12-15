@@ -902,22 +902,62 @@ final class LmdbNativeKernelPartitions {
 	}
 
 	/**
-	 * Same quotient/remainder split as {@link #ranges}, with one reusable pair of endpoints per admitted worker. Owning
-	 * the next ordinal is enough to reconstruct a window, even for a domain ending at Long.MAX_VALUE.
+	 * Root windows may use immutable prefix estimates, computed on the coordinator before any worker opens a cursor.
+	 * Other domains need only quotient and remainder, even at Long.MAX_VALUE.
 	 */
 	static final class OrdinalWindows {
 		private final int count;
 		private final long width;
 		private final long remainder;
+		private final long[] cuts;
 		private final AtomicInteger next = new AtomicInteger();
 
 		OrdinalWindows(long units, int count) {
+			this(units, count, null);
+		}
+
+		OrdinalWindows(long units, int count, NativeLmdbQuerySource.NativeAdjacency directory) {
 			if (count < 0 || count > units || (count == 0 && units != 0L)) {
 				throw new IllegalArgumentException("invalid number of windows for traversal domain");
 			}
 			this.count = count;
 			width = count == 0 ? 0L : units / count;
 			remainder = count == 0 ? 0L : units % count;
+			cuts = weightedCuts(directory, units, count);
+		}
+
+		private static long[] weightedCuts(NativeLmdbQuerySource.NativeAdjacency directory, long units, int count) {
+			if (directory == null || count < 2 || units == count || count == Integer.MAX_VALUE) {
+				return null;
+			}
+			long mass = directory.estimatedWorkBeforeKey(units);
+			// Every enumerated key has a row. A unit-weight directory needs no additional lookups.
+			if (mass <= units || directory.estimatedWorkBeforeKey(0) != 0L) {
+				return null;
+			}
+			long[] cuts = new long[count + 1];
+			cuts[count] = units;
+			for (int i = 1; i < count; i++) {
+				// Multiply only the remainder by the int-sized window number before division.
+				long target = (mass / count) * i + ((mass % count) * i) / count;
+				long low = cuts[i - 1] + 1;
+				long high = units - (count - i);
+				while (low < high) {
+					long middle = low + ((high - low) >>> 1);
+					long weight = directory.estimatedWorkBeforeKey(middle);
+					if (weight < 0 || weight > mass) {
+						return null;
+					}
+					if (weight < target) {
+						low = middle + 1;
+					} else {
+						high = middle;
+					}
+				}
+				// Estimates affect placement only. Leave a nonempty interval for every remaining worker claim.
+				cuts[i] = low;
+			}
+			return cuts;
 		}
 
 		int count() {
@@ -932,6 +972,11 @@ final class LmdbNativeKernelPartitions {
 					return false;
 				}
 			} while (!next.compareAndSet(ordinal, ordinal + 1));
+			if (cuts != null) {
+				target[0] = cuts[ordinal];
+				target[1] = cuts[ordinal + 1];
+				return true;
+			}
 			long from = width * ordinal + Math.min(remainder, ordinal);
 			target[0] = from;
 			target[1] = from + width + (ordinal < remainder ? 1L : 0L);
@@ -941,8 +986,22 @@ final class LmdbNativeKernelPartitions {
 
 	/** Contiguous ordinal windows {@code [from, to)} covering {@code [0, total)}, over-partitioned for stealing. */
 	static ConcurrentLinkedQueue<long[]> ranges(long total, int threads, int rangesPerWorker) {
+		return ranges(total, threads, rangesPerWorker, null);
+	}
+
+	static ConcurrentLinkedQueue<long[]> ranges(long total, int threads, int rangesPerWorker,
+			NativeLmdbQuerySource.NativeAdjacency directory) {
 		ConcurrentLinkedQueue<long[]> ranges = new ConcurrentLinkedQueue<>();
 		long chunkCount = rangeCount(total, threads, rangesPerWorker);
+		if (directory != null && chunkCount < Integer.MAX_VALUE) {
+			var windows = new OrdinalWindows(total, (int) chunkCount, directory);
+			for (int i = 0; i < windows.count(); i++) {
+				long[] pair = new long[2];
+				windows.claim(pair);
+				ranges.add(pair);
+			}
+			return ranges;
+		}
 		if (chunkCount == 0L) {
 			return ranges;
 		}

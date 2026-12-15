@@ -155,11 +155,14 @@ final class LmdbNativeStaticPrior {
 			List<PatternPlan> patterns = new ArrayList<>();
 			collectPatterns(plan, patterns);
 			double product = 1D;
+			long accounted = boundMask;
 			for (int slot : groupSlots) {
-				if ((boundMask & 1L << slot) != 0L) {
-					// Every input row sees the same incoming binding for this key component.
+				// A bound component or one already used by the group key adds no new dimension
+				// to a (group, distinct argument) membership table.
+				if ((accounted & 1L << slot) != 0L) {
 					continue;
 				}
+				accounted |= 1L << slot;
 				double domain = Double.NaN;
 				for (PatternPlan pattern : patterns) {
 					if ((pattern.producedMask() & ~boundMask & 1L << slot) == 0L) {

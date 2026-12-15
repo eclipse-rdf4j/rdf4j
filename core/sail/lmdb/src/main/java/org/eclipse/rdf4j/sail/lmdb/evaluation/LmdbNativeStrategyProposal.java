@@ -133,6 +133,14 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		return parallelReservation != null ? parallelReservation.grantedWorkers() : mappedWorkers;
 	}
 
+	/** Constrain an unopened quote to the producer width established during physical costing. */
+	void limitParallelWorkers(int limit) {
+		if (opened || closed || parallelReservation == null) {
+			throw new IllegalStateException("A worker limit requires an unopened parallel proposal");
+		}
+		parallelReservation.limitTo(limit);
+	}
+
 	LmdbNativeStrategyProposal<T> withParallelShape(LmdbNativeStaticPrior.ParallelShape shape) {
 		this.parallelShape = shape;
 		return this;
@@ -505,7 +513,9 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 				if (input.certifiedWork() == null || input.certifiedWork().coordinator() == null) {
 					startup = startup.plus(LmdbNativeStaticPrior.parallelMerge(proposal.parallelShape, grantedWorkers));
 				}
-				streaming = partitionedResidentWallWork(streaming, grantedWorkers, speedup);
+				streaming = partitionedResidentWallWork(streaming, grantedWorkers, speedup,
+						input.quotesPartitionedResidentWork() && input.certifiedWork() != null
+								&& input.certifiedWork().coordinator() != null);
 			} else if (workerStarts > 0D && workerStarts < 2D) {
 				// the typed estimate books one worker start and divides the streaming work by the worker count; a
 				// parallel strategy starts one worker per task and speeds up by what was measured, not by the count
@@ -544,17 +554,27 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	}
 
 	private static LmdbNativeCostVector partitionedResidentWallWork(LmdbNativeCostVector total, int workers,
-			double speedup) {
+			double speedup, boolean separatedUnion) {
 		LmdbNativeCostVector.Builder elapsed = LmdbNativeCostVector.builder();
 		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
 			switch (feature) {
 			case WORKER_START -> {
 				// Starts were moved to startup.
 			}
-			case OPEN, OUTPUT_MATERIALIZATION, HASH_BUILD_ROW, HASH_PROBE, DISTINCT_UPDATE, SORT_N_LOG2_N,
+			case HASH_BUILD_ROW, HASH_PROBE, DISTINCT_UPDATE -> {
+				// Certified worker and coordinator phases are disjoint. Older undivided quotes must
+				// retain all membership work at serial cost.
+				if (separatedUnion) {
+					double expected = Math.min(Double.MAX_VALUE, total.expected(feature) / speedup);
+					elapsed.add(feature, total.low(feature) / workers, expected,
+							Math.max(total.high(feature), expected));
+				} else {
+					elapsed.add(feature, total.low(feature), total.expected(feature), total.high(feature));
+				}
+			}
+			case OPEN, OUTPUT_MATERIALIZATION, SORT_N_LOG2_N,
 					GENERATED_SOURCE_BYTE_CACHE_MISS, REPLAY_PUBLICATION_ROW ->
-				// Hashing and membership include the coordinator union; compilation, output sorting and
-				// result publication are serial. Retain totals that do not isolate the worker share.
+				// Compilation, output sorting and result publication are serial.
 				elapsed.add(feature, total.low(feature), total.expected(feature), total.high(feature));
 			default -> {
 				// Perfect balance is a lower bound. Skew can leave one worker with all the work. A measured

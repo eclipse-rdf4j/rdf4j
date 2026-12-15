@@ -141,6 +141,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.CardinalityEstimate;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.IndexShape;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.RankedRange;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
@@ -284,7 +285,7 @@ class TripleStore implements Closeable {
 		final TripleIndex[] best = new TripleIndex[16];
 		final boolean[] range = new boolean[16];
 		/** Prefix masks per statement order and binding mask; a function of the indexes alone, computed once. */
-		private volatile int[][] accessPrefixes;
+		private final int[][] accessPrefixes;
 
 		IndexGeneration(List<TripleIndex> indexes) {
 			this.indexes = List.copyOf(indexes);
@@ -296,12 +297,16 @@ class TripleStore implements Closeable {
 				best[mask] = TripleIndex.getBestIndex(this.indexes, subj, pred, obj, context);
 				range[mask] = best[mask].getPatternScore(subj, pred, obj, context) > 0;
 			}
+			accessPrefixes = accessPrefixes(this);
 		}
 	}
 
 	private IndexGeneration generation(Txn txn) {
+		// Cutover publishes the old generation before the new one. Read in reverse order so a reader cannot
+		// miss the old generation and then observe the new one during the same selection.
+		IndexGeneration current = queryGeneration;
 		IndexGeneration previous = previousQueryGeneration;
-		return previous != null && txn.nativeTransactionId() < indexCutoverTransactionId ? previous : queryGeneration;
+		return previous != null && txn.nativeTransactionId() < indexCutoverTransactionId ? previous : current;
 	}
 
 	@FunctionalInterface
@@ -3730,19 +3735,24 @@ class TripleStore implements Closeable {
 		return selectGeneration(txn, generation -> orderedIndexName(generation, order, subj, pred, obj, context));
 	}
 
+	/**
+	 * Price a pinned reader's scan from immutable Java metadata only. No native handle is accessed here. The physical
+	 * open still validates the transaction under its normal locks. A negative result means that no physical index
+	 * supports the requested order.
+	 */
+	int statementAccessResiduals(Txn txn, StatementOrder order, long subj, long pred, long obj, long context) {
+		txn.ensureSnapshotValid();
+		int mask = boundMask(subj, pred, obj, context);
+		int prefix = generation(txn).accessPrefixes[order == null ? 0 : order.ordinal() + 1][mask];
+		return prefix < 0 ? -1 : Integer.bitCount(mask & ~prefix);
+	}
+
 	/** Snapshot-local index shapes and entry count, captured once during native plan compilation. */
 	NativeLmdbQuerySource.IndexAccessProfile indexAccessProfile(Txn txn, boolean explicit, boolean adjacencyPossible,
 			long adjacencyPredicateWork, long outgoingAdjacencyWork, long incomingAdjacencyWork) {
-		return selectGeneration(txn, generation -> {
-			int[][] prefixes = generation.accessPrefixes;
-			if (prefixes == null) {
-				// The profile copies the table, so every query shares this one.
-				prefixes = accessPrefixes(generation);
-				generation.accessPrefixes = prefixes;
-			}
-			return new NativeLmdbQuerySource.IndexAccessProfile(statTripleCount(txn, explicit), 1, prefixes,
-					adjacencyPossible, adjacencyPredicateWork, outgoingAdjacencyWork, incomingAdjacencyWork);
-		});
+		return selectGeneration(txn, generation -> new NativeLmdbQuerySource.IndexAccessProfile(
+				statTripleCount(txn, explicit), 1, generation.accessPrefixes, adjacencyPossible, adjacencyPredicateWork,
+				outgoingAdjacencyWork, incomingAdjacencyWork));
 	}
 
 	private static int[][] accessPrefixes(IndexGeneration generation) {
@@ -4818,38 +4828,53 @@ class TripleStore implements Closeable {
 		});
 	}
 
-	/**
-	 * Plans sorted, deduplicated raw split keys strictly inside the given pattern's key range on the pattern's best
-	 * index, for partitioning a root scan into disjoint {@link LmdbKeyRange} subranges. Split candidates are computed
-	 * by linear interpolation between the range's first and last existing keys ({@link #bucketStart}) and snapped to
-	 * the actual key found by {@code MDB_SET_RANGE}, so degenerate splits collapse and empty partitions are visible at
-	 * plan time. An empty result means the range cannot be partitioned (too small, too skewed, or empty).
-	 *
-	 * <p>
-	 * Cost: 2 + (targetPartitions - 1) cursor seeks on the caller's transaction. Correctness of the resulting tiling
-	 * does not depend on splits being existing keys — half-open byte ranges tile the key space regardless.
-	 */
-	List<byte[]> planRootSplitKeys(Txn txnRef, long subj, long pred, long obj, long context, boolean explicit,
-			int targetPartitions) throws IOException {
-		return withGeneration(txnRef, selectedGeneration -> {
-			TripleIndex index = selectedGeneration.best[boundMask(subj, pred, obj, context)];
-			return planSplitKeys(txnRef, index, subj, pred, obj, context, explicit, targetPartitions);
-
+	/** Keep index selection, physical bounds and weight estimates on the same snapshot generation. */
+	LmdbRootScanPartition[] planRootScanPartitions(Txn txnRef, long subj, long pred, long obj, long context,
+			boolean explicit, int targetPartitions) throws IOException {
+		return withGeneration(txnRef, generation -> {
+			TripleIndex index = generation.best[boundMask(subj, pred, obj, context)];
+			List<RankedRange> ranges = planScanRanges(txnRef, index, subj, pred, obj, context, explicit,
+					targetPartitions, 4);
+			LmdbRootScanPartition[] partitions = new LmdbRootScanPartition[ranges.size()];
+			byte[] low = null;
+			for (int i = 0; i < partitions.length; i++) {
+				byte[] high = i + 1 < partitions.length ? ranges.get(i + 1).firstKey() : null;
+				partitions[i] = new LmdbRootScanPartition(0, new LmdbKeyRange(low, high, index.toString()),
+						ranges.get(i).estimatedRows());
+				low = high;
+			}
+			return partitions;
 		});
 	}
 
-	/**
-	 * Plans ascending, deduplicated split tuples (values in the index's key order, {@code tupleLength} fields each) by
-	 * recursively bisecting the plan's own index between its first and last matching key. Recursive bisection — unlike
-	 * the one-shot interpolation of {@link #planRootSplitKeys} — subdivides inside a heavy leading value (the
-	 * interpolated midpoint of two keys sharing their leading field interpolates the next field), so skewed leading
-	 * fields still yield balanced partitions. With {@code tupleLength == plan.prefixLength()} the boundaries sit
-	 * between whole runs; with {@code tupleLength == 4} they are raw key positions (partition boundaries may fall
-	 * inside a run — callers must merge partial counts per group). Returns an empty array when the range holds too few
-	 * keys to split.
-	 */
+	List<byte[]> planRootSplitKeys(Txn txnRef, long subj, long pred, long obj, long context, boolean explicit,
+			int targetPartitions) throws IOException {
+		return Arrays.stream(planRootScanPartitions(txnRef, subj, pred, obj, context, explicit, targetPartitions))
+				.skip(1)
+				.map(partition -> partition.range().lowKey())
+				.toList();
+	}
+
+	/** Query consumers request a range count. Whole-run consumers cannot split inside the leading tuple. */
 	long[][] planPrefixRunSplitValues(Txn txnRef, LmdbPrefixRunPlan plan, long subj, long pred, long obj, long context,
 			boolean explicit, int targetPartitions, int tupleLength) throws IOException {
+		if (plan.usesAdjacency()) {
+			return null;
+		}
+		List<RankedRange> ranges = planScanRanges(txnRef, plan.index(), subj, pred, obj, context, explicit,
+				targetPartitions, tupleLength);
+		long[][] cuts = new long[ranges.size() - 1][];
+		long[] decoded = new long[4];
+		for (int i = 0; i < cuts.length; i++) {
+			Varint.readListUnsigned(ByteBuffer.wrap(ranges.get(i + 1).firstKey()), decoded);
+			cuts[i] = Arrays.copyOf(decoded, tupleLength);
+		}
+		return cuts;
+	}
+
+	/** Bootstrap requests a cut count and handles sparse coverage and split-row continuation separately. */
+	long[][] planBootstrapPrefixRunSplitValues(Txn txnRef, LmdbPrefixRunPlan plan, long subj, long pred, long obj,
+			long context, boolean explicit, int targetPartitions, int tupleLength) throws IOException {
 		if (plan.usesAdjacency()) {
 			return null;
 		}
@@ -5059,11 +5084,13 @@ class TripleStore implements Closeable {
 		}
 	}
 
-	private List<byte[]> planSplitKeys(Txn txnRef, TripleIndex index, long subj, long pred, long obj, long context,
-			boolean explicit, int targetPartitions) throws IOException {
-		List<byte[]> splits = new ArrayList<>();
+	private List<RankedRange> planScanRanges(Txn txnRef, TripleIndex index, long subj, long pred, long obj,
+			long context, boolean explicit, int targetPartitions, int tupleLength) throws IOException {
+		// At most 64 workers with 16 ranges per worker in the native schedulers. Bound hostile target sizes too.
+		targetPartitions = Math.min(targetPartitions, 64 * 16);
+		List<RankedRange> unsplit = List.of(new RankedRange(null, -1L));
 		if (targetPartitions < 2) {
-			return splits;
+			return unsplit;
 		}
 		StampedLongAdderLockManager lockManager = txnRef.lockManager();
 		long readStamp;
@@ -5096,11 +5123,10 @@ class TripleStore implements Closeable {
 				keyBuf.flip();
 				keyData.mv_data(keyBuf);
 				int rc = mdb_cursor_get(cursor, keyData, valueData, MDB_SET_RANGE);
-				if (rc != MDB_SUCCESS || mdb_cmp(txn, dbi, keyData, maxKey) > 0) {
-					return splits;
+				if (rc == MDB_NOTFOUND || rc == MDB_SUCCESS && mdb_cmp(txn, dbi, keyData, maxKey) > 0) {
+					return List.of(new RankedRange(null, 0L));
 				}
-				long[] firstValues = new long[4];
-				Varint.readListUnsigned(keyData.mv_data(), firstValues);
+				E(rc);
 				byte[] firstKey = copyKey(keyData);
 
 				// last existing key of the range
@@ -5112,14 +5138,31 @@ class TripleStore implements Closeable {
 					rc = mdb_cursor_get(cursor, keyData, valueData, MDB_PREV);
 				}
 				if (rc != MDB_SUCCESS) {
-					return splits;
+					return unsplit;
 				}
 				byte[] lastKey = copyKey(keyData);
-				if (Arrays.compareUnsigned(firstKey, lastKey) >= 0) {
-					return splits;
+				if (Arrays.equals(firstKey, lastKey)) {
+					return List.of(new RankedRange(firstKey, 1L));
 				}
+				if (exactIndexReader != null && txnRef.isReadOnly()) {
+					try (var view = exactReadView(txnRef)) {
+						if (view != null) {
+							List<RankedRange> ranked = view.partitionByRank(index.getName(explicit), firstKey, lastKey,
+									targetPartitions);
+							if (ranked != null) {
+								return alignRuns(ranked, tupleLength, cursor, keyBuf, keyData, valueData, lastKey);
+							}
+						}
+					}
+				}
+
+				// An old reader can outlive both LMDB meta pages. Seek only on its own pinned cursor.
+				List<RankedRange> splits = new ArrayList<>();
+				splits.add(new RankedRange(firstKey, -1L));
+				long[] firstValues = new long[4];
 				long[] lastValues = new long[4];
-				Varint.readListUnsigned(keyData.mv_data(), lastValues);
+				Varint.readListUnsigned(ByteBuffer.wrap(firstKey), firstValues);
+				Varint.readListUnsigned(ByteBuffer.wrap(lastKey), lastValues);
 
 				long[] splitValues = new long[4];
 				byte[] previous = firstKey;
@@ -5141,16 +5184,62 @@ class TripleStore implements Closeable {
 					if (Arrays.compareUnsigned(snapped, lastKey) > 0) {
 						break;
 					}
-					splits.add(snapped);
+					splits.add(new RankedRange(snapped, -1L));
 					previous = snapped;
 				}
-				return splits;
+				return alignRuns(splits, tupleLength, cursor, keyBuf, keyData, valueData, lastKey);
 			} finally {
 				mdb_cursor_close(cursor);
 			}
 		} finally {
 			lockManager.unlockRead(readStamp);
 		}
+	}
+
+	/** Round down to whole runs. On a repeated quantile within a heavy run, seek its immediate successor. */
+	private static List<RankedRange> alignRuns(List<RankedRange> ranges, int width, long cursor, ByteBuffer buffer,
+			MDBVal key, MDBVal value, byte[] last) throws IOException {
+		if (width == 4 || ranges.size() < 2) {
+			return ranges;
+		}
+		List<RankedRange> aligned = new ArrayList<>();
+		byte[] previous = null;
+		for (RankedRange range : ranges) {
+			byte[] raw = range.firstKey();
+			byte[] prefix = runPrefix(raw, width);
+			if (previous != null && Arrays.compareUnsigned(previous, prefix) > 0) {
+				continue;
+			}
+			if (Arrays.equals(previous, prefix)) {
+				byte[] successor = LmdbExactPrefixRunCursor.successor(prefix);
+				if (successor == null) {
+					break;
+				}
+				buffer.clear().put(successor).flip();
+				key.mv_data(buffer);
+				int rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
+				if (rc == MDB_NOTFOUND) {
+					break;
+				}
+				E(rc);
+				raw = copyKey(key);
+				if (Arrays.compareUnsigned(raw, last) > 0) {
+					break;
+				}
+				prefix = runPrefix(raw, width);
+			}
+			aligned.add(new RankedRange(raw, -1L));
+			previous = prefix;
+		}
+		return aligned;
+	}
+
+	private static byte[] runPrefix(byte[] raw, int width) {
+		int length = 0;
+		for (int i = 0; i < width; i++) {
+			length += Varint.firstToLength(raw[length]);
+		}
+		return Arrays.copyOf(raw, length);
 	}
 
 	private static byte[] copyKey(MDBVal keyData) {

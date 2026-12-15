@@ -107,6 +107,20 @@ public class LmdbExistsIntersectionQueryTest {
 	}
 
 	@Test
+	void disabledParallelismNeverForksAnIntersection() {
+		captureProperty("rdf4j.lmdb.parallel.enabled");
+		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+		System.setProperty(LmdbNativeExistsIntersection.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		openEmptyRepository("spoc,ospc,psoc,posc");
+		long expected = addRandomGraph();
+		buildAdjacencyNow();
+		long before = LmdbNativeExistsIntersection.PARALLEL_RUNS.get();
+		assertThat(count(SUBJECTS_ALSO_OBJECTS, LmdbNativeAttemptMetrics.PATH_EXISTS_INTERSECTION))
+				.isEqualTo(expected);
+		assertThat(LmdbNativeExistsIntersection.PARALLEL_RUNS.get()).isEqualTo(before);
+	}
+
+	@Test
 	public void subjectsAlsoObjectsUsesIntersection() {
 		openRepository("spoc,ospc,psoc,posc");
 

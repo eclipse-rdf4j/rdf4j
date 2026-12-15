@@ -381,7 +381,7 @@ final class PatternPlan implements SlotPlan {
 		}
 	}
 
-	private NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessObserver(RowState row) {
+	NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessObserver(RowState row) {
 		NativeLmdbQuerySource.AdjacencyAccessObserver telemetry = row.runtimePlan == null ? null
 				: row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(this, row.layout));
 		return combineAccessObservers(telemetry, row.probeWorkObserver);

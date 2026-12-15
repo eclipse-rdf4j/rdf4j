@@ -677,21 +677,30 @@ final class LmdbNativeHashJoin {
 		}
 
 		OptionalLong rootKeys(PatternPlan probe, RowState row) {
-			// A constant endpoint lowers to one run's domain; the whole predicate's key count cannot size it.
-			return probe.range == null && probe.s.hasSlot() && !probe.s.isConstant()
-					&& probe.o.hasSlot() && !probe.o.isConstant() && row.source != null
-							? row.source.adjacencyKeyDomainCardinality(probe.p.constant, true)
-							: OptionalLong.empty();
+			if (probe.range != null || row.source == null) {
+				return OptionalLong.empty();
+			}
+			// EnumerateDomain binds one complete run, including repeated neighbors in separate contexts.
+			// Its array length is the exact degree, never the predicate-wide number of distinct keys.
+			if (probe.s.isConstant() && !probe.s.hasSlot() && probe.o.hasSlot() && !probe.o.isConstant()) {
+				return row.source.exactDegree(probe.p.constant, probe.s.constant, true);
+			}
+			if (probe.o.isConstant() && !probe.o.hasSlot() && probe.s.hasSlot() && !probe.s.isConstant()) {
+				return row.source.exactDegree(probe.p.constant, probe.o.constant, false);
+			}
+			return probe.s.hasSlot() && !probe.s.isConstant() && probe.o.hasSlot() && !probe.o.isConstant()
+					? row.source.adjacencyKeyDomainCardinality(probe.p.constant, true)
+					: OptionalLong.empty();
 		}
 
 		long expectedBuilds(PatternPlan probe, RowState row) {
-			if (workers == 1) {
-				return 1L;
-			}
-			if (ranked) {
+			return workers == 1 || ranked ? workers : expectedBuilds(rootKeys(probe, row));
+		}
+
+		long expectedBuilds(OptionalLong keys) {
+			if (workers == 1 || ranked) {
 				return workers; // Rank assigns one complete consecutive interval to each worker.
 			}
-			OptionalLong keys = rootKeys(probe, row);
 			return keys.isPresent() && keys.getAsLong() >= 0L
 					? Math.max(1L, LmdbNativeParallelKernelRows.rootWindowCount(keys.getAsLong(), workers))
 					: 2L * workers; // The same metadata-free preferred schedule used by the physical quote.

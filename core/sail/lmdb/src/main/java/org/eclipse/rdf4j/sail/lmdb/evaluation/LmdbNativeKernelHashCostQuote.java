@@ -157,13 +157,13 @@ final class LmdbNativeKernelHashCostQuote {
 		}
 		// Fresh endpoints lower to by-subject EnumerateAdjKeys; HashProbe stops orientation reversal. Exactly
 		// one pure constant and one fresh slot instead lower to EnumerateDomain, bound from that single run.
-		// A whole-predicate key count says nothing about that run's array length, so keep its size unknown here.
+		// Only a snapshot-exact degree certifies that run's array length.
 		OptionalLong keys = schedule.rootKeys(plan.probe, row);
 		boolean exactDomain = keys.isPresent() && keys.getAsLong() >= 0L;
 		if (exactDomain && keys.getAsLong() < 2L * workers) {
 			return null; // The same exact domain is too small for the parallel opener's granted worker group.
 		}
-		long windows = schedule.expectedBuilds(plan.probe, row);
+		long windows = schedule.expectedBuilds(keys);
 		double speedup = LmdbNativeStaticPrior.parallelSpeedup(
 				LmdbNativeStaticPrior.ParallelShape.rows(input, row, 0L), workers);
 		int target = LmdbNativeParallelPipelines.rangePartitionTarget(workers, input.estimate(row));
@@ -176,12 +176,22 @@ final class LmdbNativeKernelHashCostQuote {
 		LmdbNativeCostVector producer = phases.probe().plus(filters.probe()).plus(filters.output());
 		build = LmdbNativeCostVectors.partitionedWorkerWork(replayBounds(build, windows, buildCeiling), workers,
 				speedup);
-		producer = LmdbNativeCostVectors.partitionedWorkerWork(withAlternativeBounds(producer,
-				replayBounds(fallbackVector(join, plan, row, rowFeature), 1D, fallbackCeiling)), workers, speedup);
+		producer = withAlternativeBounds(producer, replayBounds(fallbackVector(join, plan, row, rowFeature),
+				1D, fallbackCeiling));
+		LmdbNativeCostVector pageRead = LmdbNativeCostVector.zero();
+		if (!ranked) {
+			// Both hash and chain workers publish the same packed columns. Ranking bypasses the page queue.
+			int columns = Long.bitCount(input.producedMask());
+			var bounds = new LmdbNativeWork.RowBounds(0D, outputBounds(plan, row).high());
+			producer = producer.plus(LmdbNativeParallelKernelRows.pageCopyWork(columns, outputRows, bounds));
+			pageRead = LmdbNativeParallelKernelRows.pageReadWork(columns, outputRows, bounds);
+		}
+		producer = LmdbNativeCostVectors.partitionedWorkerWork(producer, workers, speedup);
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D)
 				.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers));
 		if (!(outputRows > 0D) || !Double.isFinite(outputRows)) {
 			return new LmdbNativeCostQuote(startup, build.plus(producer)
+					.plus(pageRead)
 					.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, 0D,
 							LmdbNativeCostQuote.UNBOUNDED_COUNT)),
 					Double.NaN, false, false);
@@ -204,8 +214,8 @@ final class LmdbNativeKernelHashCostQuote {
 		}
 		// Each window publishes its own final partial page. A nominal page must not imply a second build merely
 		// because ceil(output/windows) is slightly larger than the average output per window.
-		return new LmdbNativeCostQuote(startup, outputMaterialization(plan, row, outputRows), outputRows, false, false,
-				builds.withIndependentPhase(probes));
+		return new LmdbNativeCostQuote(startup, outputMaterialization(plan, row, outputRows).plus(pageRead),
+				outputRows, false, false, builds.withIndependentPhase(probes));
 	}
 
 	private record WindowWork(LmdbNativeCostVector build, LmdbNativeCostVector probe) {

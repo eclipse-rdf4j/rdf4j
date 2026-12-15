@@ -2597,6 +2597,14 @@ public interface NativeLmdbQuerySource {
 			return -1L;
 		}
 
+		/**
+		 * Monotone cumulative scan work for keys in [0, ordinal), in the same snapshot as {@link #keyCount()}. The end
+		 * ordinal is valid. Returns -1 when a cheap estimate is unavailable.
+		 */
+		default long estimatedWorkBeforeKey(long ordinal) {
+			return -1L;
+		}
+
 		/** The key at the given ordinal; only valid when {@link #supportsKeyEnumeration()} is true. */
 		default long keyAt(long keyOrdinal) {
 			throw new UnsupportedOperationException("key enumeration is not supported by this adjacency view");

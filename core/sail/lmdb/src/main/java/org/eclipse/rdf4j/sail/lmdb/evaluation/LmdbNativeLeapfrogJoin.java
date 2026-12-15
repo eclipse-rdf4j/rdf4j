@@ -16,6 +16,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -733,6 +734,7 @@ final class LmdbNativeLeapfrogJoin {
 		private Level[] levels;
 		private NativeBooleanFilter[] openCoveredFilters;
 		private ParallelLeapfrog parallel;
+		private long parallelPrefixWeight = 1L;
 		private int depth = -1;
 		private long pendingMultiplicity;
 		private boolean initialized;
@@ -847,11 +849,36 @@ final class LmdbNativeLeapfrogJoin {
 					return false;
 				}
 				if (allowParallel && levels.length >= 2) {
-					parallel = ParallelLeapfrog.tryStart(plan, row, levels, filters);
+					// A forced prefix can conceal the first splittable intersection. Consume only singletons
+					// here, keeping their bindings and weights on the coordinator. No sibling is left behind.
+					while (depth + 2 < levels.length && levels[depth].values.length == 1
+							&& minimumParallelCandidates() > 1) {
+						Level prefix = levels[depth];
+						if (!prefix.advance(row)) {
+							releasePrefix();
+							exhausted = true;
+							return false;
+						}
+						parallelPrefixWeight = FactorizedTail.multiplyCounts(parallelPrefixWeight,
+								prefix.currentMultiplicity());
+						if (!enterLevel(++depth)) {
+							releasePrefix();
+							exhausted = true;
+							return false;
+						}
+					}
+					parallel = ParallelLeapfrog.tryStart(plan, row,
+							depth == 0 ? levels : Arrays.copyOfRange(levels, depth, levels.length), filters);
 				}
 			}
 			if (parallel != null) {
-				return parallel.next();
+				if (!parallel.next()) {
+					releasePrefix();
+					exhausted = true;
+					return false;
+				}
+				pendingMultiplicity = FactorizedTail.multiplyCounts(parallelPrefixWeight, parallel.weight) - 1;
+				return true;
 			}
 			while (depth >= 0) {
 				Level level = levels[depth];
@@ -862,7 +889,7 @@ final class LmdbNativeLeapfrogJoin {
 				if (depth == levels.length - 1) {
 					long multiplicity = 1;
 					for (int d = 0; d < levels.length; d++) {
-						multiplicity *= levels[d].currentMultiplicity();
+						multiplicity = FactorizedTail.multiplyCounts(multiplicity, levels[d].currentMultiplicity());
 					}
 					if (multiplicity <= 0) {
 						continue;
@@ -878,6 +905,12 @@ final class LmdbNativeLeapfrogJoin {
 			}
 			exhausted = true;
 			return false;
+		}
+
+		private void releasePrefix() {
+			for (int d = depth - 1; d >= 0; d--) {
+				levels[d].release(row);
+			}
 		}
 
 		/** Chooses the variable order and builds level structures. False when no slot is left unbound. */
@@ -1031,7 +1064,7 @@ final class LmdbNativeLeapfrogJoin {
 					return 0;
 				}
 				if (!plan.isExistential(i)) {
-					multiplicity *= count;
+					multiplicity = FactorizedTail.multiplyCounts(multiplicity, count);
 				}
 			}
 			return multiplicity;
@@ -1111,6 +1144,7 @@ final class LmdbNativeLeapfrogJoin {
 		private long[] multiplicities;
 		private NativeBooleanFilter[] filters;
 		private int position;
+		private int limit = Integer.MAX_VALUE;
 		private int mark = -1;
 		/** Per-member last-key memo for prefix-dependent frontiers (depth-first search revisits the same key). */
 		private Frontier[] memoFrontier;
@@ -1211,7 +1245,7 @@ final class LmdbNativeLeapfrogJoin {
 								merged[out] = intersection[i];
 								long left = mult == null ? 1 : mult[i];
 								long right = otherCounts == null ? 1 : otherCounts[j];
-								mergedMult[out] = left * right;
+								mergedMult[out] = FactorizedTail.multiplyCounts(left, right);
 								out++;
 								i++;
 								j++;
@@ -1228,7 +1262,7 @@ final class LmdbNativeLeapfrogJoin {
 							if (cmp == 0) {
 								merged[out] = intersection[i];
 								long left = mult == null ? 1 : mult[i];
-								mergedMult[out] = left * other.count();
+								mergedMult[out] = FactorizedTail.multiplyCounts(left, other.count());
 								out++;
 								i++;
 								other.next();
@@ -1310,7 +1344,7 @@ final class LmdbNativeLeapfrogJoin {
 			}
 			while (true) {
 				position++;
-				if (position >= values.length) {
+				if (position >= limit || position >= values.length) {
 					return false;
 				}
 				mark = row.mark();
@@ -1809,11 +1843,25 @@ final class LmdbNativeLeapfrogJoin {
 		}
 	}
 
+	static int minimumParallelCandidates() {
+		return Math.max(1, Integer.getInteger(PARALLEL_MIN_CANDIDATES_PROPERTY,
+				ParallelLeapfrog.DEFAULT_PARALLEL_MIN_CANDIDATES));
+	}
+
+	static int parallelWorkers(RowState row, double candidates, int depth) {
+		if (depth < 2 || !(candidates >= minimumParallelCandidates()) || !LmdbNativeParallelPipelines.enabled()
+				|| row.parallelOwnership != RowState.ParallelOwnership.QUERY || row.encounterOrderRequired
+				|| row.cancellation.isCancellationRequested()) {
+			return 0;
+		}
+		return LmdbNativeParallelPipelines.configuredThreads();
+	}
+
 	/**
 	 * Parallel execution of one leapfrog run: the query thread's already-intersected first-level candidate array is
 	 * tiled into index ranges; each worker binds candidates from its ranges on its own snapshot-sibling source and row
 	 * state, runs the remaining levels with a worker-local serial leapfrog (own frontier cache and probes), and emits
-	 * solution rows — the values of every originally-free core slot, one row per solution occurrence — through a
+	 * solution rows — the values of every originally-free core slot, one row and its weight per binding — through a
 	 * bounded queue that the query thread binds back into the shared row. Unordered by design; downstream operators
 	 * that need order sort afterwards, exactly as with the other unordered strategies.
 	 */
@@ -1833,6 +1881,7 @@ final class LmdbNativeLeapfrogJoin {
 		private final NativeLmdbQuerySource.ParallelSource[] sources;
 		private final int workers;
 		private long[] activePage;
+		private long weight;
 		private int activeRows;
 		private int activeIndex;
 		private int consumerMark = -1;
@@ -1840,21 +1889,16 @@ final class LmdbNativeLeapfrogJoin {
 
 		/** A page is a flat row buffer; the first array element is the row count, rows follow densely. */
 		private static long[] newPage(int width) {
-			return new long[1 + width * PAGE_ROWS];
+			// Fit the extra multiplicity in the previous byte budget, including narrow projections.
+			int rows = PAGE_ROWS * (width - 1) / width;
+			return new long[1 + width * rows];
 		}
 
 		static ParallelLeapfrog tryStart(LeapfrogPlan plan, RowState row, Level[] levels, MaskedFilter[] filters)
 				throws IOException {
 			boolean debug = DEBUG;
 			int candidates = levels[0].values.length;
-			int minCandidates = Integer.getInteger(PARALLEL_MIN_CANDIDATES_PROPERTY, DEFAULT_PARALLEL_MIN_CANDIDATES);
-			if (candidates < Math.max(1, minCandidates)) {
-				if (debug) {
-					System.err.println("[wcoj] parallel declined: candidates=" + candidates);
-				}
-				return null;
-			}
-			int desiredWorkers = LmdbNativeParallelPipelines.configuredThreads();
+			int desiredWorkers = parallelWorkers(row, candidates, levels.length);
 			if (desiredWorkers < 2) {
 				if (debug) {
 					System.err.println("[wcoj] parallel declined: threads=" + desiredWorkers);
@@ -1874,6 +1918,11 @@ final class LmdbNativeLeapfrogJoin {
 				return null;
 			}
 			int workers = reservation.grantedWorkers();
+			// Entry filters ran once on the coordinator. The worker owning a prefix runs newly covered filters
+			// before publishing it. Filters on the frontier itself still run once per candidate in its own worker.
+			filters = Arrays.stream(filters)
+					.filter(filter -> (filter.mask & ~row.boundMask()) != 0L)
+					.toArray(MaskedFilter[]::new);
 			// worker-confined filter forks; any unforkable filter keeps the whole run serial
 			MaskedFilter[][] workerFilters = new MaskedFilter[workers][];
 			for (int w = 0; w < workers; w++) {
@@ -1962,15 +2011,7 @@ final class LmdbNativeLeapfrogJoin {
 			int firstSlot = levels[0].slot;
 			long[] entrySlots = Arrays.copyOf(row.slots, row.slots.length);
 
-			int rangeCount = Math.min(candidates.length, workers * RANGES_PER_WORKER);
-			java.util.concurrent.ConcurrentLinkedQueue<int[]> ranges = new java.util.concurrent.ConcurrentLinkedQueue<>();
-			for (int r = 0; r < rangeCount; r++) {
-				int from = (int) ((long) candidates.length * r / rangeCount);
-				int to = (int) ((long) candidates.length * (r + 1) / rangeCount);
-				if (from < to) {
-					ranges.add(new int[] { from, to });
-				}
-			}
+			Search ranges = new Search(candidates.length);
 			int submitted = 0;
 			try {
 				for (int w = 0; w < workers; w++) {
@@ -1998,9 +2039,95 @@ final class LmdbNativeLeapfrogJoin {
 			}
 		}
 
+		/** A suffix shares only completed, immutable intersections. Cursors, probes and filters stay local. */
+		private record Work(int from, int to, long[] values, long[] counts, int start, int end) {
+		}
+
+		private final class Search {
+			private final LmdbNativeMorselRange roots;
+			private final int minimum = minimumParallelCandidates();
+			private final ArrayDeque<Work> slices = new ArrayDeque<>();
+			private int owners;
+
+			Search(int size) {
+				roots = new LmdbNativeMorselRange(size, Math.ceilDiv(size, workers * RANGES_PER_WORKER));
+			}
+
+			// Synchronization is confined to handing off whole ranges. Do not retire idle workers while a root
+			// range can still discover a dominant prefix. The last owner wakes them even on cancellation or failure.
+			synchronized Work take() throws InterruptedException {
+				while (!cancelled.get()) {
+					Work slice = slices.pollFirst();
+					if (slice != null) {
+						return slice;
+					}
+					var range = roots.claim(null, workers);
+					if (range != null) {
+						owners++;
+						return new Work((int) range.from(), (int) range.to(), null, null, 0, 0);
+					}
+					if (owners == 0) {
+						return null;
+					}
+					wait();
+				}
+				return null;
+			}
+
+			synchronized void finishedRange() {
+				if (--owners == 0) {
+					notifyAll();
+				}
+			}
+
+			synchronized void share(int candidate, Level level) {
+				int size = level.values.length;
+				// A retained intersection can dwarf its descriptors. Do not queue a second intersection
+				// while helpers are still taking slices from the previous one.
+				if (!slices.isEmpty()) {
+					return;
+				}
+				int pieces = Math.min(size, workers * RANGES_PER_WORKER);
+				if (pieces < 2) {
+					return;
+				}
+				// The original owner retains the first interval and never revisits the donated suffix.
+				level.limit = size / pieces;
+				for (int i = 1; i < pieces; i++) {
+					int from = (int) ((long) size * i / pieces);
+					int to = (int) ((long) size * (i + 1) / pieces);
+					slices.addLast(new Work(candidate, candidate + 1, level.values, level.multiplicities, from, to));
+				}
+				notifyAll();
+			}
+		}
+
+		private boolean prepare(LeapfrogCursor cursor, Work work, int candidate, Search ranges) throws IOException {
+			cursor.initialized = true;
+			if (!cursor.initLevels()) {
+				throw new IllegalStateException("missing leapfrog suffix");
+			}
+			cursor.depth = 0;
+			Level level = cursor.levels[0];
+			if (work.values != null) {
+				level.values = work.values;
+				level.multiplicities = work.counts;
+				level.position = work.start - 1;
+				level.limit = work.end;
+			} else {
+				if (!LeapfrogCursor.acceptAll(cursor.openCoveredFilters, cursor.row) || !cursor.enterLevel(0)) {
+					return false;
+				}
+				if (level.values.length > 1 && (ranges.roots.exhausted() || level.values.length >= ranges.minimum)) {
+					ranges.share(candidate, level);
+				}
+			}
+			return true;
+		}
+
 		private void runWorker(LeapfrogPlan sharedPlan, NativeLmdbQuerySource.ParallelSource workerSource,
 				MaskedFilter[] ownFilters, long[] entrySlots, int firstSlot, long[] candidates, long[] candidateMults,
-				java.util.concurrent.ConcurrentLinkedQueue<int[]> ranges,
+				Search ranges,
 				NativeExecutionContext.WorkerContext replayContext) {
 			try (var worker = tasks.enter(() -> {
 				try {
@@ -2022,47 +2149,59 @@ final class LmdbNativeLeapfrogJoin {
 			})) {
 				try {
 					worker.activate(replayContext);
-					// the plan and its frontier cache are shared: cached frontiers are immutable, and worker scans
-					// happen against snapshot-sibling sources of the same store snapshot
-					LeapfrogPlan workerPlan = sharedPlan;
+					// Frontier-cache entries are immutable and workers use snapshot-sibling sources.
 					RowState workerRow = new RowState(workerSource, consumerRow.layout, consumerRow.base,
 							consumerRow.exactValuesMetrics, consumerRow.cancellation);
 					workerRow.memoryScope = consumerRow.memoryScope;
+					workerRow.parallelOwnership = RowState.ParallelOwnership.OUTER_PIPELINE;
+					workerRow.lexicalInputMask = consumerRow.lexicalInputMask;
+					workerRow.lexicalScopeDepth = consumerRow.lexicalScopeDepth;
+					workerRow.logicalSolutionIdentity = consumerRow.logicalSolutionIdentity;
 					for (int i = 0; i < entrySlots.length; i++) {
 						workerRow.slots[i] = entrySlots[i];
 					}
 					workerRow.recomputeBoundMask();
-					int width = freeSlots.length;
+					int width = freeSlots.length + 1;
 					long[] page = newPage(width);
 					int rows = 0;
-					int[] range;
-					while ((range = ranges.poll()) != null && !cancelled.get()) {
-						for (int i = range[0]; i < range[1] && !cancelled.get(); i++) {
-							long candidate = candidates[i];
-							long candidateMultiplicity = candidateMults == null ? 1 : candidateMults[i];
-							int mark = workerRow.mark();
-							if (!workerRow.bind(firstSlot, candidate)) {
-								workerRow.rollback(mark);
-								continue;
-							}
-							try (LeapfrogCursor cursor = new LeapfrogCursor(workerPlan, workerRow, false, ownFilters)) {
-								while (cursor.next()) {
-									for (long m = 0; m < candidateMultiplicity; m++) {
+					Work work;
+					while ((work = ranges.take()) != null) {
+						try {
+							for (int i = work.from; i < work.to && !cancelled.get(); i++) {
+								int mark = workerRow.mark();
+								if (!workerRow.bind(firstSlot, candidates[i])) {
+									workerRow.rollback(mark);
+									continue;
+								}
+								long prefixWeight = candidateMults == null ? 1 : candidateMults[i];
+								try (LeapfrogCursor cursor = new LeapfrogCursor(sharedPlan, workerRow, false,
+										ownFilters)) {
+									if (!prepare(cursor, work, i, ranges)) {
+										continue;
+									}
+									while (!cancelled.get() && cursor.next()) {
 										int base = 1 + rows * width;
-										for (int s = 0; s < width; s++) {
+										for (int s = 0; s < freeSlots.length; s++) {
 											page[base + s] = workerRow.slots[freeSlots[s]];
 										}
+										page[base + freeSlots.length] = FactorizedTail.multiplyCounts(prefixWeight,
+												cursor.multiplicity());
 										rows++;
-										if (rows == PAGE_ROWS) {
+										if (1 + rows * width == page.length) {
 											page[0] = rows;
 											publish(page);
 											page = newPage(width);
 											rows = 0;
 										}
 									}
+								} finally {
+									workerRow.rollback(mark);
 								}
 							}
-							workerRow.rollback(mark);
+						} finally {
+							if (work.values == null) {
+								ranges.finishedRange();
+							}
 						}
 					}
 					if (rows > 0 && !cancelled.get()) {
@@ -2093,12 +2232,12 @@ final class LmdbNativeLeapfrogJoin {
 			releaseRow();
 			while (true) {
 				if (activePage != null && activeIndex < activeRows) {
-					int width = freeSlots.length;
+					int width = freeSlots.length + 1;
 					int base = 1 + activeIndex * width;
 					activeIndex++;
 					consumerMark = consumerRow.mark();
 					boolean bound = true;
-					for (int s = 0; s < width; s++) {
+					for (int s = 0; s < freeSlots.length; s++) {
 						long value = page(base + s);
 						if (value != UNKNOWN && !consumerRow.bind(freeSlots[s], value)) {
 							bound = false;
@@ -2106,6 +2245,7 @@ final class LmdbNativeLeapfrogJoin {
 						}
 					}
 					if (bound) {
+						weight = page(base + freeSlots.length);
 						return true;
 					}
 					releaseRow();

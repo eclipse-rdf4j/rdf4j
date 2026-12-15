@@ -70,6 +70,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -354,11 +355,41 @@ class NativeAggregateMetadataCostTest {
 				assertNotNull(quote);
 				assertTrue(quote.path("physicalFeaturesKnown").asBoolean(),
 						() -> "each admitted adjacency lookup and its weighted tail has a physical quote: " + quote);
-				assertTrue(expected(quote, MEMBERSHIP_TEST) >= SUBJECTS, quote::toString);
-				assertEquals(SUBJECTS, expected(quote, GROUP_UPDATE),
-						"the final run contributes its exact count in one update per prefix mapping");
+				boolean byObject = body.contains("?other");
+				double runs = byObject ? OBJECT_COUNT : SUBJECTS;
+				assertEquals(runs * (byObject ? 1 : 2), expected(quote, MEMBERSHIP_TEST), quote::toString);
+				assertEquals(runs, expected(quote, SCANNED_ROW), quote::toString);
+				assertEquals(runs, expected(quote, GROUP_UPDATE),
+						"each independent payload contributes its run length to one weighted update per key");
 				assertEquals(1D, expected(quote, INDEX_SEEK));
 			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void adjacencyLoopVisitsStayAtProducerGrainWhenJoinsExpandBeforeAWitness(boolean readsPayload) {
+		// The packed producer uses a separate weighted PlanRows bridge. Exercise direct adjacency here.
+		property("rdf4j.lmdb.packedFtree.enabled", "false");
+		property("rdf4j.lmdb.parallel.threads", "2");
+		String query = "SELECT (COUNT(" + (readsPayload ? "DISTINCT ?s" : "*") + ") AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?value . ?other <" + EX + "p1> ?value . FILTER EXISTS { ?other <" + EX + "p2> ?w } }";
+		List<String> reference = genericRows(query);
+		// COUNT(*) keeps a run size. COUNT(DISTINCT ?s) reads each neighbor before testing the witness.
+		double matches = readsPayload ? SUBJECTS * SUBJECTS / OBJECT_COUNT : SUBJECTS;
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+			assertEquals(reference, rows(query, route));
+			JsonNode quote = candidate(quotes(explain(query, route)), route);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(SUBJECTS, expected(quote, route.contains("Interpreted") ? INTERPRETED_ROW
+					: LmdbNativeCostVector.Feature.GENERATED_ROW), route + " should enter the producer once per input");
+			assertEquals(SUBJECTS + matches, expected(quote, MEMBERSHIP_TEST), quote::toString);
+			assertEquals(SUBJECTS + (readsPayload ? matches : 0D), expected(quote, SCANNED_ROW), quote::toString);
+			assertTrue(expected(quote, GROUP_UPDATE) >= matches, quote::toString);
 		}
 	}
 
@@ -401,7 +432,7 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
-	void optionalCountPricesOneWeightedUpdatePerLeftMapping() {
+	void optionalCountPricesOneWeightedUpdatePerLeftRun() {
 		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o "
 				+ "OPTIONAL { ?other <" + EX + "p1> ?o } }";
 		for (String strategy : serialIrStrategies()) {
@@ -409,7 +440,9 @@ class NativeAggregateMetadataCostTest {
 			JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
 			assertNotNull(quote);
 			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
-			assertEquals(SUBJECTS, expected(quote, GROUP_UPDATE), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, MEMBERSHIP_TEST), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, SCANNED_ROW), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, GROUP_UPDATE), quote::toString);
 		}
 	}
 

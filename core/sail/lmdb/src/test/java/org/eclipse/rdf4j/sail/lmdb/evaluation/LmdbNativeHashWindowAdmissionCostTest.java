@@ -13,9 +13,11 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
@@ -92,6 +94,50 @@ class LmdbNativeHashWindowAdmissionCostTest {
 		assertThat(quote.total().expected(Feature.HASH_BUILD_ROW)).isEqualTo(6_000D / speedup);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void constantEndpointWindowsUseOnlyTheBoundRunsExactDegree(boolean bySubject) {
+		var source = mock(NativeLmdbQuerySource.class);
+		row = LmdbNativeFactorizedQuoteTest.row(source);
+		var schedule = new LmdbNativeHashJoin.KernelSchedule(2, false);
+		var root = new PatternPlan(bySubject ? Term.constant(71L) : Term.slot(0), Term.constant(1L),
+				bySubject ? Term.slot(0) : Term.constant(71L), Term.unbound(), ContextConstraint.UNRESTRICTED,
+				false, 10_000D);
+		when(source.adjacencyKeyDomainCardinality(1L, bySubject)).thenReturn(OptionalLong.of(10_000L));
+		assertThat(schedule.expectedBuilds(root, row)).as("the entire predicate cannot size one run").isEqualTo(4L);
+		when(source.exactDegree(1L, 71L, bySubject)).thenReturn(OptionalLong.of(6L));
+		assertThat(schedule.expectedBuilds(root, row)).as("the bound domain is sliced by neighbor ordinal")
+				.isEqualTo(LmdbNativeParallelKernelRows.rootWindowCount(6L, 2));
+		assertThat(new LmdbNativeHashJoin.KernelSchedule(2, true).expectedBuilds(root, row)).isEqualTo(2L);
+		assertThat(LmdbNativeHashJoin.KernelSchedule.SERIAL.expectedBuilds(root, row)).isEqualTo(1L);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void parallelHashRowsPayForTheirExchangeAtTheRightGrain(boolean interpreted) {
+		var input = plan(true);
+		var schedule = new LmdbNativeHashJoin.KernelSchedule(2, false);
+		var hash = LmdbNativeKernelLowering.preferredRowHashPlan(input, row, schedule);
+		assertThat(hash).isNotNull();
+		double rows = LmdbNativeWork.rowsOut(input, row, 0L);
+		var route = interpreted ? Feature.INTERPRETED_ROW : Feature.GENERATED_ROW;
+		var quote = LmdbNativeKernelHashCostQuote.parallelQuote(input, row, route, rows, schedule.workers());
+		assertThat(quote).isNotNull();
+		double speedup = LmdbNativeStaticPrior.parallelSpeedup(
+				LmdbNativeStaticPrior.ParallelShape.rows(input, row, 0L), schedule.workers());
+		var kernel = LmdbNativeKernelHashCostQuote.admissionVector(input, hash, row,
+				schedule.expectedBuilds(hash.probe, row));
+		int columns = Long.bitCount(input.producedMask());
+		assertThat(quote.total().expected(Feature.SCANNED_ROW)).as("workers copy each packed ID into a page")
+				.isEqualTo((kernel.expected(Feature.SCANNED_ROW) + rows * columns) / speedup);
+		assertThat(quote.total().expected(Feature.MEMBERSHIP_TEST))
+				.as("the coordinator checks and binds each emitted row")
+				.isEqualTo(kernel.expected(Feature.MEMBERSHIP_TEST) / speedup + rows * (columns + 2));
+		assertThat(quote.forSlice(1D).expected(Feature.MEMBERSHIP_TEST)).isEqualTo(columns + 2D);
+		assertThat(quote.forSlice(1D).expected(Feature.SCANNED_ROW))
+				.isGreaterThanOrEqualTo((double) columns * LmdbNativeParallelKernelRows.FILL_ROWS / speedup);
+	}
+
 	@Test
 	void aRankedParallelProposalOwnsOnePrivateBuildPerWorker() {
 		MultiJoinPlan plan = plan(false);
@@ -106,6 +152,12 @@ class LmdbNativeHashWindowAdmissionCostTest {
 					LmdbNativeStaticPrior.ParallelShape.rows(plan, row, 0L), proposal.parallelWorkers());
 			assertThat(proposal.costQuote().total().expected(Feature.HASH_BUILD_ROW))
 					.isEqualTo(3_000D / speedup);
+			var hash = LmdbNativeKernelLowering.preferredRowHashPlan(plan, row,
+					new LmdbNativeHashJoin.KernelSchedule(proposal.parallelWorkers(), true));
+			var direct = LmdbNativeKernelHashCostQuote.admissionVector(plan, hash, row, proposal.parallelWorkers());
+			assertThat(proposal.costQuote().total().expected(Feature.SCANNED_ROW))
+					.as("ranked workers add directly to ranking state without publishing row pages")
+					.isEqualTo(direct.expected(Feature.SCANNED_ROW) / speedup);
 		}
 	}
 

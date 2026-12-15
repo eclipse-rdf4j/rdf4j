@@ -35,9 +35,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeScalarCosts.Execution;
  * </ul>
  * {@link Mode#BATCH} charges a batch row per produced row and, where the batch cursor falls back to a row cursor
  * (MINUS, OPTIONAL, an unplannable filter), an interpreted row plus a batch row per converted row. {@link Mode#KERNEL}
- * prices EXISTS and MINUS bodies the lowering accepts as witnesses: one seek per pattern and one record per outer row,
- * with no cursor open, memo or membership structure; OPTIONAL as a correlated probe per left row; anything the lowering
- * hands to a native operator at the sequential charge.
+ * prices a direct EXISTS or MINUS witness with one seek per graph pattern and one record per outer row when storage
+ * participates. In-memory domains contribute bindings and comparisons. OPTIONAL uses a correlated probe per left row,
+ * and a delegated native operator keeps its sequential charge.
  */
 final class LmdbNativePlanExecutionProfile {
 
@@ -1108,8 +1108,19 @@ final class LmdbNativePlanExecutionProfile {
 		return multiJoin(multiJoin, multiJoin.derivedPlan(boundMask), boundMask, assuredMask);
 	}
 
+	/** The exchange has already paid for the first scan. Workers bind its raw rows and run every continuation. */
+	static LmdbNativeCostVector batchJoinFromExternalRoot(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan order,
+			RowState row, long boundMask) {
+		return new LmdbNativePlanExecutionProfile(row, Mode.BATCH).multiJoin(plan, order, boundMask, boundMask, true);
+	}
+
 	private LmdbNativeCostVector multiJoin(MultiJoinPlan multiJoin, MultiJoinPlan.OrderedPlan ordered,
 			long boundMask, long assuredMask) {
+		return multiJoin(multiJoin, ordered, boundMask, assuredMask, false);
+	}
+
+	private LmdbNativeCostVector multiJoin(MultiJoinPlan multiJoin, MultiJoinPlan.OrderedPlan ordered,
+			long boundMask, long assuredMask, boolean externalRoot) {
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		double prefixRows = 1D;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
@@ -1117,7 +1128,9 @@ final class LmdbNativePlanExecutionProfile {
 		long prefixProducedMask = 0L;
 		for (int i = 0; i < ordered.order.length; i++) {
 			SlotPlan child = ordered.order[i];
-			total = total.plus(child(child, mask, assuredMask, prefixProducedMask, prefixRows, prefixBounds));
+			total = total.plus(externalRoot && i == 0
+					? LmdbNativeCostVectors.perInputRow(rowFeature(), 1D, child, row, mask)
+					: child(child, mask, assuredMask, prefixProducedMask, prefixRows, prefixBounds));
 			double childRows = rows(child, mask);
 			if (Double.isNaN(childRows)) {
 				for (int j = i + 1; j < ordered.order.length; j++) {
@@ -1227,7 +1240,7 @@ final class LmdbNativePlanExecutionProfile {
 		if (filter instanceof ExistsFilter exists) {
 			SlotPlan subPlan = exists.subPlan;
 			if (directWitness) {
-				return kernelWitness(subPlan, rows, mask);
+				return kernelWitness(subPlan, rows, mask & retainedMask(exists));
 			}
 			if (subPlan instanceof PatternPlan pattern && PatternMembershipProbe.tryCreate(pattern) != null) {
 				return firstMatch(LmdbNativeCostVectors.pattern(pattern, row, mask)).scale(rows)
@@ -1411,13 +1424,24 @@ final class LmdbNativePlanExecutionProfile {
 		return true;
 	}
 
-	/** A kernel witness: one seek per pattern of the body and one record per outer row, no structure around it. */
+	/** A direct witness stops at the first match. Only a body with a graph producer reads a storage record. */
 	private LmdbNativeCostVector kernelWitness(SlotPlan body, double rows, long mask) {
-		int patterns = Math.max(1, patternCount(body));
-		return LmdbNativeCostVectors.perRowProduct(Feature.INDEX_SEEK, rows, patterns, row)
-				.plus(perRow(Feature.SCANNED_ROW, rows))
-				.plus(perRow(Feature.DECODED_ROW, rows))
-				.plus(kernelWitnessScalars(body).scale(rows));
+		WitnessAccess access = new WitnessAccess();
+		access.visit(body, mask);
+		LmdbNativeCostVector work = kernelWitnessScalars(body).scale(rows);
+		if (access.patterns > 0) {
+			work = work.plus(LmdbNativeCostVectors.perRowProduct(Feature.INDEX_SEEK, rows, access.patterns, row))
+					.plus(perRow(Feature.SCANNED_ROW, rows))
+					.plus(perRow(Feature.DECODED_ROW, rows));
+		}
+		if (access.comparisons > 0) {
+			work = work
+					.plus(LmdbNativeCostVectors.perRowProduct(Feature.MEMBERSHIP_TEST, rows, access.comparisons, row));
+		}
+		if (access.bindings > 0) {
+			work = work.plus(LmdbNativeCostVectors.perRowProduct(rowFeature(), rows, access.bindings, row));
+		}
+		return work;
 	}
 
 	/** The nominal first witness visits each retained predicate once; rejected rows remain an unbounded alternative. */
@@ -1469,6 +1493,83 @@ final class LmdbNativePlanExecutionProfile {
 				: LmdbNativeCostVector.zero();
 	}
 
+	/** Physical operations for the nominal first witness, before repetition over the outer rows. */
+	private static final class WitnessAccess {
+		private int patterns;
+		private int comparisons;
+		private int bindings;
+
+		private void domain(long slots, long available) {
+			// lowerWitnessValues compares already available IDs and binds fresh columns. A single column
+			// uses FilterInConstants or EnumerateDomain instead of the multi-column branch pipeline.
+			comparisons += Long.bitCount(slots & available);
+			bindings += Long.bitCount(slots & ~available);
+		}
+
+		private static boolean endpointAvailable(Term term, long mask) {
+			return term.hasSlot() ? (mask & 1L << term.slot) != 0L : term.isConstant();
+		}
+
+		private void visitJoin(MultiJoinPlan join, long available) {
+			// lowerWitnessJoin always admits a domain producer, but skips graph patterns until one endpoint
+			// is available. Before each domain, only preceding, reachable patterns can have bound its slots.
+			SlotPlan[] order = join.derivedPlan(0L).order;
+			for (int i = 0; i < order.length; i++) {
+				if (order[i] instanceof PatternPlan) {
+					patterns++;
+					continue;
+				}
+				long before;
+				do {
+					before = available;
+					for (int j = 0; j < i; j++) {
+						if (order[j] instanceof PatternPlan pattern
+								&& (endpointAvailable(pattern.s, available)
+										|| endpointAvailable(pattern.o, available))) {
+							available |= pattern.producedMask();
+						}
+					}
+				} while (before != available);
+				visit(order[i], available);
+				available |= order[i].producedMask();
+			}
+		}
+
+		private void visit(SlotPlan plan, long available) {
+			if (plan instanceof PatternPlan) {
+				patterns++;
+			} else if (plan instanceof MultiValuePatternPlan multi) {
+				// A folded IN domain still drives one graph pattern.
+				if (multi.constrainedSlot >= 0) {
+					domain(1L << multi.constrainedSlot, available);
+				}
+				patterns++;
+			} else if (plan instanceof ValuesPlan values) {
+				domain(values.producedMask(), available);
+			} else if (plan instanceof MultiJoinPlan multi) {
+				visitJoin(multi, available);
+			} else if (plan instanceof JoinPlan join) {
+				visit(join.left, available);
+				visit(join.right, available | join.left.producedMask());
+			} else if (plan instanceof FilterPlan filter) {
+				visit(filter.arg, available);
+			} else if (plan instanceof ExtensionPlan extension) {
+				visit(extension.arg, available);
+			} else if (plan instanceof UnionPlan union) {
+				visit(union.left, available);
+				visit(union.right, available);
+			} else if (plan instanceof LeftJoinPlan join) {
+				visit(join.left, available);
+				visit(join.right, available | join.left.producedMask());
+			} else if (plan instanceof MinusPlan minus) {
+				visit(minus.left, available);
+				visit(minus.right, available | minus.left.producedMask());
+			}
+			// Empty and singleton witnesses use an empty domain or EnumerateEntry without storage access.
+		}
+	}
+
+	/** The native cursor opens a branch even for an in-memory leaf such as VALUES. */
 	private static int patternCount(SlotPlan plan) {
 		if (plan instanceof PatternPlan) {
 			return 1;

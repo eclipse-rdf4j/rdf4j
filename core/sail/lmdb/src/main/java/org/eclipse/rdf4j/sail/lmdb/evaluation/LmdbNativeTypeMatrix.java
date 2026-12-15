@@ -711,7 +711,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 		acceptedOrdinals = Arrays.copyOf(acceptedOrdinals, acceptedCount);
 		try (LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
-				.tryReserveTasks(true, desiredWorkers)) {
+				.tryReserveTasks(true, Math.min(desiredWorkers, (int) taskCountLong))) {
 			if (reservation == null || reservation.grantedWorkers() < 2) {
 				return null;
 			}
@@ -1258,7 +1258,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 		tasks.sort((left, right) -> Long.compareUnsigned(left.firstRoot, right.firstRoot));
 		try (LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
-				.tryReserveTasks(true, desiredWorkers)) {
+				.tryReserveTasks(true, Math.min(desiredWorkers, tasks.size()))) {
 			if (reservation == null || reservation.grantedWorkers() < 2) {
 				return null;
 			}
@@ -1562,6 +1562,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			if (morselCount < 2L) {
 				return null;
 			}
+			workers = reservation.limitTo((int) Math.min(workers, morselCount));
 
 			NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(workers);
 			if (sources == null || sources.length < workers) {
@@ -4355,6 +4356,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			if (splits == null || splits.length == 0) {
 				return null;
 			}
+			workers = reservation.limitTo(splits.length + 1);
 			NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(workers);
 			if (sources == null || sources.length < workers) {
 				closeAll(sources);

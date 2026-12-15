@@ -705,6 +705,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			if (splits == null || splits.length == 0) {
 				return null;
 			}
+			workers = reservation.limitTo(splits.length + 1);
 			NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(workers);
 			if (sources == null || sources.length < workers) {
 				closeAll(sources);

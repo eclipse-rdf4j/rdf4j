@@ -91,6 +91,27 @@ class LmdbNativeAggregateParallelCostTest {
 	}
 
 	@Test
+	void certifiedMembershipUnionsChargeOnlyTransferredKeysToTheCoordinator() {
+		var worker = rawWork(1D);
+		var merge = LmdbNativeCostVector.builder()
+				.add(HASH_PROBE, 64D)
+				.add(HASH_BUILD_ROW, 8D)
+				.add(DISTINCT_UPDATE, 64D)
+				.build();
+		try (var proposal = proposal(new int[0], true, 1D,
+				NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, worker, merge)) {
+			var quote = LmdbNativeStrategyProposal.quote(proposal);
+			double speedup = LmdbNativeStaticPrior.parallelSpeedup(proposal.parallelShape, WORKERS);
+			for (var feature : List.of(HASH_BUILD_ROW, HASH_PROBE, DISTINCT_UPDATE)) {
+				assertThat(quote.startup().expected(feature)).isEqualTo(merge.expected(feature));
+				assertThat(quote.streaming().expected(feature)).as("worker-local %s", feature)
+						.isEqualTo(worker.expected(feature) / speedup);
+				assertThat(quote.streaming().high(feature)).isEqualTo(worker.high(feature));
+			}
+		}
+	}
+
+	@Test
 	void certifiedDeferredEventsPriceWorkerInputSeparatelyFromSerialReduction() {
 		var raw = LmdbNativeCostVector.builder()
 				.add(SCANNED_ROW, ROWS)

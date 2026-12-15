@@ -1096,6 +1096,17 @@ final class LmdbNativeCostVectors {
 	record TailBranch(BranchRole role, int scanOnceSlot, int valueSpecs, int distinctSpecs,
 			NativeBooleanFilter[] filters, int[] memoKeySlots, TailMemo memo) {
 
+		boolean expectsDirectRun(LmdbNativeFanOutFacts.Depth depth, RowState row) {
+			if (memo != TailMemo.BRANCH_RESULT || role == BranchRole.ENUM || filters.length != 0
+					|| row.directLmdbSweep || row.encounterOrderRequired
+					|| !(depth.child() instanceof PatternPlan pattern)) {
+				return false;
+			}
+			Term key = Branch.directRunKey(pattern, depth.maskBefore());
+			return key != null
+					&& row.source.adjacencyKeyDomainCardinality(pattern.p.constant, key == pattern.s).isPresent();
+		}
+
 		double probes(LmdbNativeFanOutFacts.Depth depth, RowState row, int workers) {
 			if (memo == TailMemo.NONE) {
 				return depth.prefixRows();
@@ -1139,6 +1150,12 @@ final class LmdbNativeCostVectors {
 	static LmdbNativeCostVector factorizedTail(MultiJoinPlan.OrderedPlan ordered, MaskedFilter[] filters,
 			NativeBooleanFilter[] gates, TailBranch[] branches, int rowSpecs, boolean grouped,
 			double rowsOut, RowState row, int workers) {
+		return factorizedTail(ordered, filters, gates, branches, rowSpecs, grouped, rowsOut, row, workers, false, null);
+	}
+
+	static LmdbNativeCostVector factorizedTail(MultiJoinPlan.OrderedPlan ordered, MaskedFilter[] filters,
+			NativeBooleanFilter[] gates, TailBranch[] branches, int rowSpecs, boolean grouped,
+			double rowsOut, RowState row, int workers, boolean externalRoot, FactorizedTail selected) {
 		SlotPlan[] order = ordered.order;
 		int prefixLength = order.length - branches.length;
 		if (prefixLength < 1 || branches.length == 0) {
@@ -1167,6 +1184,27 @@ final class LmdbNativeCostVectors {
 					facts.depth(prefixLength).maskBefore(), facts.prefixRowsAfterPrefix(), prefixBounds));
 			prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
 		}
+		// The tail can witness a match without enumerating it. Prefix DISTINCT arguments still enter
+		// the local membership table once per surviving prefix, regardless of the payload's fan-out.
+		if (selected != null && selected.hashDistinctChannels.slots.length != 0) {
+			boolean[] charged = new boolean[selected.hashDistinctChannels.slots.length];
+			int probes = 0;
+			int channels = 0;
+			for (int i = 0; i < selected.specBranch.length; i++) {
+				int channel = selected.hashDistinctChannels.specChannels[i];
+				if (channel >= 0 && selected.specBranch[i] < 0) {
+					probes++;
+					if (!charged[channel]) {
+						charged[channel] = true;
+						channels++;
+					}
+				}
+			}
+			if (probes > 0) {
+				double candidates = facts.priceable() ? facts.prefixRowsAfterPrefix() : rowsOut;
+				filterWork = filterWork.plus(membershipWork(candidates, probes, channels, row));
+			}
+		}
 		if (!facts.priceable()) {
 			for (int b = 0; b < branches.length; b++) {
 				LmdbNativeFanOutFacts.Depth depth = facts.depth(prefixLength + b);
@@ -1174,7 +1212,7 @@ final class LmdbNativeCostVectors {
 				double hitting = multiply(branch.probes(depth, row, workers), depth.hitProbability());
 				filterWork = filterWork.plus(tailBranchFilters(depth, branch, hitting, row, prefixBounds));
 			}
-			return factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW)
+			return factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW, externalRoot)
 					.plus(upperBound(Feature.BRANCH_OPEN, LmdbNativeCostQuote.UNBOUNDED_COUNT))
 					.plus(filterWork)
 					.plus(perRow(Feature.GROUP_UPDATE, rowsOut, row));
@@ -1182,8 +1220,8 @@ final class LmdbNativeCostVectors {
 		LmdbNativeCostVector total = filterWork;
 		for (int i = 0; i < prefixLength; i++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(i);
-			total = total
-					.plus(plan(order[i], row, depth.maskBefore(), Feature.BATCH_ROW).scale(depth.prefixRows()));
+			total = total.plus(prefixWork(order[i], row, depth.maskBefore(), Feature.BATCH_ROW,
+					externalRoot && i == 0).scale(depth.prefixRows()));
 		}
 		double prefixRows = facts.prefixRowsAfterPrefix();
 		for (int b = prefixLength; b < order.length; b++) {
@@ -1233,13 +1271,28 @@ final class LmdbNativeCostVectors {
 				// Actual per-worker distinct counts can cross the floor even when the estimate does not.
 				access = access.plus(upperBound(Feature.BRANCH_OPEN, workers));
 			}
+			if (consumer.expectsDirectRun(depth, row)) {
+				// One view per participating worker. The per-row lookup below probes its directory instead
+				// of the memo. A refused view or uncovered key retains the cursor and sweep ceiling.
+				LmdbNativeCostVector view = LmdbNativeCostVector.bounds(Feature.OPEN, 0D,
+						Math.min(prefixRows, workers), workers);
+				access = withCeilingOf(view, access).plus(upperBound(Feature.HASH_PROBE, prefixBounds.high()));
+			}
 			total = total.plus(access).plus(perRow(Feature.HASH_PROBE, prefixRows));
 			double replayed = prefixRows * depth.rowsPerKey();
 			total = total.plus(perRow(Feature.GROUP_UPDATE, replayed * consumer.valueSpecs()))
-					.plus(perRow(Feature.DISTINCT_UPDATE, replayed * consumer.distinctSpecs()));
+					.plus(membershipWork(replayed, consumer.distinctSpecs(), consumer.distinctSpecs(), row));
 		}
 		total = total.plus(perRow(Feature.GROUP_UPDATE, prefixRows * rowSpecs));
 		return grouped ? total.plus(perRow(Feature.HASH_PROBE, prefixRows)) : total;
+	}
+
+	static LmdbNativeCostVector membershipWork(double rows, int probes, int channels, RowState row) {
+		if (probes == 0) {
+			return LmdbNativeCostVector.zero();
+		}
+		return perRowProduct(Feature.HASH_PROBE, rows, probes, row)
+				.plus(perRowProduct(Feature.DISTINCT_UPDATE, rows, channels, row));
 	}
 
 	private static LmdbNativeCostVector filteredTailExistenceAccess(LmdbNativeCostVector probe,
@@ -1299,6 +1352,16 @@ final class LmdbNativeCostVectors {
 
 	static LmdbNativeCostVector factorized(SlotPlan[] order, int prefixLength, RowState row, long boundMask,
 			Feature rowFeature) {
+		return factorized(order, prefixLength, row, boundMask, rowFeature, false);
+	}
+
+	private static LmdbNativeCostVector prefixWork(SlotPlan input, RowState row, long mask, Feature rowFeature,
+			boolean externalRoot) {
+		return externalRoot ? perInputRow(rowFeature, 1D, input, row, mask) : plan(input, row, mask, rowFeature);
+	}
+
+	private static LmdbNativeCostVector factorized(SlotPlan[] order, int prefixLength, RowState row, long boundMask,
+			Feature rowFeature, boolean externalRoot) {
 		if (prefixLength < 0 || prefixLength > order.length) {
 			return unbounded();
 		}
@@ -1306,7 +1369,7 @@ final class LmdbNativeCostVectors {
 		double prefixRows = 1D;
 		long mask = boundMask;
 		for (int i = 0; i < prefixLength; i++) {
-			total = total.plus(plan(order[i], row, mask, rowFeature).scale(prefixRows));
+			total = total.plus(prefixWork(order[i], row, mask, rowFeature, externalRoot && i == 0).scale(prefixRows));
 			double childRows = rows(order[i], row, mask);
 			if (Double.isNaN(childRows)) {
 				for (int j = i + 1; j < order.length; j++) {

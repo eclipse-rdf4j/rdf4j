@@ -16,11 +16,18 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -46,7 +53,87 @@ class LmdbNativeAggregateProbeDomainCostTest {
 		assertThat(quote.input().highRows()).isZero();
 	}
 
+	@Test
+	void sparseRunsSeparateConditionalFanoutFromUnmatchedKeys() throws Exception {
+		// Of 64 distinct outer objects, 16 reach an inner run of three values.
+		var keys = OptionalLong.of(16L);
+		var observed = quote(keys, 48L, new Probe(1, Operand.col(1), 2), true);
+		assertThat(observed.input().rows()).isEqualTo(48D);
+		var optional = quote(keys, 48L, new LeftProbe(1, Operand.col(1), 2), true);
+		assertThat(optional.input().rows()).isEqualTo(96D);
+		assertThat(optional.input().lowRows()).isEqualTo(64D);
+		assertThat(quote(keys, 48L).input().rows()).isEqualTo(16D);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void pointWitnessesUseMatchesOrTheirComplement(boolean negated) throws Exception {
+		var witness = new Exists(negated, List.of(new Probe(1, Operand.col(1), 2)));
+		var sparse = quote(OptionalLong.of(16L), 48L, witness, false);
+		assertThat(sparse.input().rows()).isEqualTo(negated ? 48D : 16D);
+		assertThat(sparse.input().highRows()).isEqualTo(64D);
+		var empty = quote(OptionalLong.of(0L), 0L, witness, false);
+		assertThat(empty.input().rows()).isEqualTo(negated ? 64D : 0D);
+		assertThat(empty.input().highRows()).isEqualTo(negated ? 64D : 0D);
+	}
+
+	@Test
+	void optionalGroupsKeepUnmatchedLeftRowsThroughNestedFanout() throws Exception {
+		var required = new Probe(1, Operand.col(1), 2);
+		var nested = new LeftGroup(List.of(new Probe(2, Operand.col(2), 3)));
+		// Of 64 left keys, 16 produce three rows each. The nested arm is one-to-one.
+		var arm = new LeftGroup(List.of(required, nested));
+		var observed = quote(OptionalLong.of(16L), 48L, arm, true);
+		assertThat(observed.input().rows()).isEqualTo(48D + 48D);
+		assertThat(observed.input().lowRows()).isEqualTo(64D);
+		assertThat(observed.input().highRows()).isGreaterThanOrEqualTo(96D);
+		assertThat(quote(OptionalLong.of(16L), 48L, arm, false).input().rows()).isEqualTo(64D);
+	}
+
+	@Test
+	void requiredSparseFiltersCountLeftSurvivalSeparatelyFromFanout() throws Exception {
+		// The second required access narrows the original 16 surviving keys to eight.
+		var arm = new LeftGroup(List.of(new Probe(1, Operand.col(1), 2), new Probe(2, Operand.col(1), 3)));
+		var observed = quote(OptionalLong.of(16L), 48L, arm, true);
+		assertThat(observed.input().rows()).isEqualTo(8D * 3D + 56D);
+	}
+
+	@Test
+	void observedOptionalDoesNotExportItsArmWitnesses() throws Exception {
+		var arm = new LeftGroup(List.of(new Probe(1, Operand.col(1), 2)));
+		var absent = new Exists(true, List.of(new Probe(1, Operand.col(1), 3)));
+		var observed = quote(OptionalLong.of(16L), 48L, arm, true, absent);
+		assertThat(observed.input().operations().expected(LmdbNativeCostVector.Feature.MEMBERSHIP_TEST))
+				.isEqualTo(64D + 96D);
+		assertThat(observed.input().rows()).isPositive();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void repeatWitnessFiltersOnlyOnceAndContradictionsHaveNoSurvivors(boolean negated) throws Exception {
+		var first = new Exists(negated, List.of(new Probe(1, Operand.col(1), 2)));
+		var repeated = new Exists(negated, List.of(new Probe(1, Operand.col(1), 3)));
+		var opposite = new Exists(!negated, List.of(new Probe(1, Operand.col(1), 3)));
+		var keys = OptionalLong.of(16L);
+		var observed = quote(keys, 48L, first, false, repeated);
+		assertThat(observed.input().rows()).isEqualTo(negated ? 48D : 16D);
+		assertThat(observed.input().highRows()).isEqualTo(64D);
+		assertThat(quote(keys, 48L, first, false, opposite).input().rows()).isZero();
+	}
+
+	@Test
+	void witnessNarrowsTheDomainOfFollowingRequiredProbes() throws Exception {
+		var first = new Exists(false, List.of(new Probe(1, Operand.col(1), 3)));
+		var next = new Probe(2, Operand.col(1), 2);
+		assertThat(quote(OptionalLong.of(16L), 48L, first, true, next).input().rows()).isEqualTo(8D);
+	}
+
 	private static NativeAggregatePhysicalPlan.Work quote(OptionalLong innerKeys, long innerQuads) throws Exception {
+		return quote(innerKeys, innerQuads, new Probe(1, Operand.col(1), 2), false);
+	}
+
+	private static NativeAggregatePhysicalPlan.Work quote(OptionalLong innerKeys, long innerQuads, Node operation,
+			boolean grouped, Node... continuation) throws Exception {
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
 		NativeLmdbQuerySource.NativeProbe probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		NativeLmdbQuerySource.NativeAdjacency root = mock(NativeLmdbQuerySource.NativeAdjacency.class);
@@ -54,9 +141,15 @@ class LmdbNativeAggregateProbeDomainCostTest {
 		when(source.newProbe(any())).thenReturn(probe);
 		when(probe.adjacency(9L, true)).thenReturn(root);
 		when(probe.adjacency(10L, true)).thenReturn(inner);
+		var other = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+		when(probe.adjacency(11L, true)).thenReturn(other);
+		when(other.quadCount()).thenReturn(8L);
+		when(source.adjacencyKeyDomainCardinality(11L, true)).thenReturn(OptionalLong.of(8L));
+		when(source.adjacencyKeyDomainCardinality(10L, false)).thenReturn(OptionalLong.of(8L));
 		when(root.quadCount()).thenReturn(64L);
 		when(inner.quadCount()).thenReturn(innerQuads);
 		when(source.adjacencyKeyDomainCardinality(9L, true)).thenReturn(OptionalLong.of(64L));
+		when(source.adjacencyKeyDomainCardinality(9L, false)).thenReturn(OptionalLong.of(64L));
 		when(source.adjacencyKeyDomainCardinality(10L, true)).thenReturn(innerKeys);
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "o", 1, "x", 2), null);
 		layout.freeze(List.of("s", "o", "x"));
@@ -68,18 +161,21 @@ class LmdbNativeAggregateProbeDomainCostTest {
 					new PatternPlan(Term.slot(1), Term.constant(10L), Term.slot(2), Term.unbound(),
 							ContextConstraint.UNRESTRICTED, false, 64D)
 			}, new MaskedFilter[0]);
-			var terminal = new LmdbNativeKernelIr.Aggregate(new int[0],
+			var terminal = new LmdbNativeKernelIr.Aggregate(grouped ? new int[] { 2 } : new int[0],
 					new LmdbNativeKernelIr.AggregateOutput[] { LmdbNativeKernelIr.AggregateOutput.countStar() },
 					null, LmdbNativeKernelIr.OutputMods.none());
-			var kernel = new LmdbNativeKernelIr.Kernel(3, List.of(
-					new LmdbNativeKernelIr.EnumerateAdjKeys(0, 0, 1),
-					new LmdbNativeKernelIr.Probe(1, LmdbNativeKernelIr.Operand.col(1), 2)), terminal);
+			var pipeline = new ArrayList<Node>();
+			pipeline.add(new LmdbNativeKernelIr.EnumerateAdjKeys(0, 0, 1));
+			pipeline.add(operation);
+			pipeline.addAll(List.of(continuation));
+			var kernel = new LmdbNativeKernelIr.Kernel(4, pipeline, terminal);
 			var bindings = new LmdbNativeKernelBindings(
 					new LmdbNativeKernelBindings.AdjacencyRequest[] {
 							new LmdbNativeKernelBindings.AdjacencyRequest(9L, true, true),
-							new LmdbNativeKernelBindings.AdjacencyRequest(10L, true, true)
+							new LmdbNativeKernelBindings.AdjacencyRequest(10L, true, true),
+							new LmdbNativeKernelBindings.AdjacencyRequest(11L, true, true)
 					}, new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
-					new LmdbNativeKernelBindings.FilterHook[0], new int[] { 0, 1, 2 }, List.of());
+					new LmdbNativeKernelBindings.FilterHook[0], new int[] { 0, 1, 2, -1 }, List.of());
 			var lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
 			assertThat(NativeAggregateKernelInput.canQuoteAdjacencyCount(lowered, kernel.pipeline.getFirst(), false))
 					.isTrue();

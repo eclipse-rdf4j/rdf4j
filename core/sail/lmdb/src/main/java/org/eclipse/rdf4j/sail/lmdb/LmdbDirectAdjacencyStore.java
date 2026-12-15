@@ -2756,15 +2756,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				boolean bySubject = direction == LmdbDirectAdjacencyIterator.BY_SUBJECT;
 				// Whole-run lengths give the same upper bound as the catalog sweep, including context multiplicity.
 				// Enumerate only predicates present on this node; resolve visible overlay versions through the cursor.
-				try (LmdbDirectNodeIterator iterator = new LmdbDirectNodeIterator(view, plane(bySubject, explicit),
-						bySubject ? subject : object, context, direction, -1L, this::onNodePredicateInconsistency,
-						graphCancellation)) {
-					long count = iterator.countCandidateStatements();
-					if (graphCancellation != null) {
-						graphCancellation.checkpointNow();
-					}
-					return count;
+				long count = LmdbDirectNodeIterator.countCandidateStatements(view, plane(bySubject, explicit),
+						bySubject ? subject : object, context, direction, this::onNodePredicateInconsistency,
+						graphCancellation);
+				if (graphCancellation != null) {
+					graphCancellation.checkpointNow();
 				}
+				return count;
 			}
 			boolean bySubject = subject > 0;
 			long key = bySubject ? subject : object;

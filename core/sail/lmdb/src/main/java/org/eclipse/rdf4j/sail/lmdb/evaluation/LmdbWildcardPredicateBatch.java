@@ -3987,7 +3987,7 @@ final class LmdbWildcardPredicateBatch {
 			int roundWidth = parallel != null ? Math.min(tileWidth, parallel.tileWidth()) : tileWidth;
 			tilePredicates = Math.min(roundWidth, adjacency.predicateCount() - tileStart);
 			Arrays.fill(bitmap, 0, tilePredicates * wordsPerBatch, 0L);
-			if (parallel != null && tilePredicates >= parallel.workerCount()) {
+			if (parallel != null && tilePredicates > 0) {
 				parallel.findPresence(tileStart, tilePredicates, nodes, nodeCount, bitmap);
 				emitPredicate = 0;
 				emitLane = 0;
@@ -4036,7 +4036,7 @@ final class LmdbWildcardPredicateBatch {
 				parallel = null;
 				PARALLEL_RETRIES.incrementAndGet();
 			}
-			if (tileWidth < 2) {
+			if (tileWidth < 1) {
 				return;
 			}
 			double estimatedWork = (double) nodeCount * Math.min(tileWidth, adjacency.predicateCount());
@@ -4461,7 +4461,7 @@ final class LmdbWildcardPredicateBatch {
 					return false;
 				}
 				int predicates = Math.min(parallel.tileWidth(), predicateCount - predicateIndex);
-				if (predicates < parallel.workerCount()) {
+				if (predicates == 0) {
 					parallelTileStart = -1;
 					parallelTilePredicates = 0;
 					return false;
@@ -4504,7 +4504,7 @@ final class LmdbWildcardPredicateBatch {
 				parallel = null;
 				PARALLEL_RETRIES.incrementAndGet();
 			}
-			if (uniqueRootCount < 1 || predicateCount < 2) {
+			if (uniqueRootCount < 1 || predicateCount < 1) {
 				return;
 			}
 			int requestedWidth = Math.min(prefixBatch.capacity, predicateCount);
@@ -4718,12 +4718,12 @@ final class LmdbWildcardPredicateBatch {
 
 		private int fillParallel(NativeBatch target, int outputOffset, int availableRows) throws IOException {
 			admitParallel();
-			if (parallel == null || availableRows < parallel.workerCount()) {
+			if (parallel == null || availableRows == 0) {
 				return -1;
 			}
 			int predicates = Math.min(Math.min(parallel.tileWidth(), availableRows),
 					adjacency.predicateCount() - predicateOrdinal);
-			if (predicates < parallel.workerCount()) {
+			if (predicates == 0) {
 				return -1;
 			}
 			int matches = parallel.findAny(predicateOrdinal, predicates, nodes, nodeCount, matchedPredicates);
@@ -5304,7 +5304,7 @@ final class LmdbWildcardPredicateBatch {
 				parallel = null;
 				PARALLEL_RETRIES.incrementAndGet();
 			}
-			if (!allPredicates || uniqueRootCount < 1 || predicateCount < 2) {
+			if (!allPredicates || uniqueRootCount < 1 || predicateCount < 1) {
 				return;
 			}
 			int requestedWidth = Math.min(prefixBatch.capacity, predicateCount);
@@ -6562,9 +6562,9 @@ final class LmdbWildcardPredicateBatch {
 					? new long[Math.multiplyExact(tileWidth, capacity)]
 					: null;
 			this.coordinatorSlots = new long[parentRow.slots.length];
-			int localPredicates = (tileWidth + sources.length - 1) / sources.length;
+			int localPredicates = multiplicities || payloadPages ? 1 : tileWidth;
 			for (int i = 0; i < sources.length; i++) {
-				workers[i] = new PredicateTileWorker(i, sources[i], capacity, localPredicates, multiplicities,
+				workers[i] = new PredicateTileWorker(i, sources[i], capacity, localPredicates,
 						payloadPages);
 			}
 		}
@@ -6614,7 +6614,7 @@ final class LmdbWildcardPredicateBatch {
 				return null;
 			}
 			if (!LmdbNativeParallelPipelines.enabled() || predicateCount < 1 || nodeCount < (nodePartition ? 2 : 1)
-					|| !nodePartition && (requestedTileWidth < 2 || predicateCount < 2)) {
+					|| !nodePartition && (requestedTileWidth < 1 || nodeCount == 1 && predicateCount == 1)) {
 				recordParallelDecline(row, DECLINE_TOO_FEW_RANGES);
 				return null;
 			}
@@ -6633,9 +6633,9 @@ final class LmdbWildcardPredicateBatch {
 			}
 			LmdbFusedSipFactorizedRuntime.Session memory = LmdbFusedSipFactorizedRuntime.current();
 			boolean memoryRefused = false;
-			for (int candidateWidth = maximumTileWidth; candidateWidth >= 2; candidateWidth = candidateWidth == 2 ? 1
-					: Math.max(2, candidateWidth >>> 1)) {
-				int desiredWorkers = Math.min(configuredWorkers, nodePartition ? nodeCount : candidateWidth);
+			for (int candidateWidth = maximumTileWidth; candidateWidth >= 1; candidateWidth >>>= 1) {
+				long available = nodePartition ? nodeCount : (long) nodeCount * candidateWidth;
+				int desiredWorkers = (int) Math.min(configuredWorkers, available);
 				while (desiredWorkers >= 1) {
 					LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
 							.tryReserveTasks(false, desiredWorkers);
@@ -6777,19 +6777,19 @@ final class LmdbWildcardPredicateBatch {
 			return tileWidth;
 		}
 
-		int workerCount() {
-			return workers.length;
-		}
-
 		int findAny(int predicateFrom, int predicateCount, long[] nodes, int nodeCount,
 				long[] retiredPredicates) throws IOException {
 			try {
 				Round round = dispatch(Operation.ANY, nodes, nodeCount, predicateFrom, predicateCount,
 						retiredPredicates);
 				mergedMatchCount = 0;
-				for (WorkerResult result : round.results) {
-					System.arraycopy(result.matches, 0, mergedMatches, mergedMatchCount, result.matchCount);
-					mergedMatchCount += result.matchCount;
+				for (int p = 0; p < predicateCount; p++) {
+					for (WorkerResult result : round.results) {
+						if (result.matches[p] != 0) {
+							mergedMatches[mergedMatchCount++] = predicateFrom + p;
+							break;
+						}
+					}
 				}
 				recordRound(round);
 				recordParallelRound();
@@ -6810,11 +6810,6 @@ final class LmdbWildcardPredicateBatch {
 			}
 			try {
 				Round round = dispatch(Operation.MULTIPLICITY, nodes, nodeCount, predicateFrom, predicateCount, null);
-				for (WorkerResult result : round.results) {
-					int destination = (result.predicateFrom - predicateFrom) * capacity;
-					System.arraycopy(result.multiplicities, 0, mergedMultiplicities, destination,
-							result.predicateCount * capacity);
-				}
 				recordRound(round);
 				recordParallelRound();
 				PARALLEL_MULTIPLICITY_ROUNDS.incrementAndGet();
@@ -6832,11 +6827,6 @@ final class LmdbWildcardPredicateBatch {
 			try {
 				Round round = dispatch(Operation.CONSTRAINED_MULTIPLICITY, uniqueNodes, uniqueNodeCount, predicateFrom,
 						predicateCount, null, groupOffsets, inputRows, physicalNodeCount, constraintBatch);
-				for (WorkerResult result : round.results) {
-					int destination = (result.predicateFrom - predicateFrom) * capacity;
-					System.arraycopy(result.multiplicities, 0, mergedMultiplicities, destination,
-							result.predicateCount * capacity);
-				}
 				recordRound(round);
 				recordParallelRound();
 				PARALLEL_MULTIPLICITY_ROUNDS.incrementAndGet();
@@ -6906,15 +6896,11 @@ final class LmdbWildcardPredicateBatch {
 		int findNodes(long[] nodes, int nodeCount, int predicateCount, long[] resolved) throws IOException {
 			try {
 				Round round = dispatch(Operation.NODE_ANY, nodes, nodeCount, 0, predicateCount, null);
+				long[] matches = mergedNodeMatches(round);
 				int resolvedCount = 0;
-				for (int worker = 0; worker < workers.length; worker++) {
-					int from = (int) ((long) nodeCount * worker / workers.length);
-					int to = (int) ((long) nodeCount * (worker + 1) / workers.length);
-					long[] matches = round.results[worker].bitmap;
-					for (int lane = 0; lane < to - from; lane++) {
-						if ((matches[lane >>> 6] & 1L << (lane & 63)) != 0L) {
-							resolved[resolvedCount++] = nodes[from + lane];
-						}
+				for (int lane = 0; lane < nodeCount; lane++) {
+					if (bitSet(matches, lane)) {
+						resolved[resolvedCount++] = nodes[lane];
 					}
 				}
 				recordRound(round);
@@ -6930,18 +6916,11 @@ final class LmdbWildcardPredicateBatch {
 			try {
 				Round round = dispatch(Operation.NODE_ANY, nodes, nodeCount, 0, predicateCount, null);
 				Arrays.fill(matched, 0L);
+				long[] matches = mergedNodeMatches(round);
 				int matchedCount = 0;
-				for (int worker = 0; worker < workers.length; worker++) {
-					int from = (int) ((long) nodeCount * worker / workers.length);
-					int to = (int) ((long) nodeCount * (worker + 1) / workers.length);
-					long[] workerMatches = round.results[worker].bitmap;
-					for (int lane = 0; lane < to - from; lane++) {
-						if ((workerMatches[lane >>> 6] & 1L << (lane & 63)) != 0L) {
-							int globalLane = from + lane;
-							matched[globalLane >>> 6] |= 1L << (globalLane & 63);
-							matchedCount++;
-						}
-					}
+				for (int word = 0; word < words(nodeCount); word++) {
+					matched[word] = matches[word];
+					matchedCount += Long.bitCount(matches[word]);
 				}
 				recordRound(round);
 				NODE_LANES_PRUNED.addAndGet(matchedCount);
@@ -6952,14 +6931,25 @@ final class LmdbWildcardPredicateBatch {
 			}
 		}
 
+		private long[] mergedNodeMatches(Round round) {
+			long[] merged = round.results[0].bitmap;
+			for (int worker = 1; worker < workers.length; worker++) {
+				long[] local = round.results[worker].bitmap;
+				for (int word = 0; word < words(round.nodeCount); word++) {
+					merged[word] |= local[word];
+				}
+			}
+			return merged;
+		}
+
 		void findPresence(int predicateFrom, int predicateCount, long[] nodes, int nodeCount, long[] bitmap)
 				throws IOException {
 			try {
 				Round round = dispatch(Operation.PRESENCE, nodes, nodeCount, predicateFrom, predicateCount, null);
 				for (WorkerResult result : round.results) {
-					int destination = (result.predicateFrom - predicateFrom) * wordsPerBatch;
-					System.arraycopy(result.bitmap, 0, bitmap, destination,
-							result.predicateCount * wordsPerBatch);
+					for (int word = 0; word < predicateCount * wordsPerBatch; word++) {
+						bitmap[word] |= result.bitmap[word];
+					}
 				}
 				recordRound(round);
 				recordParallelRound();
@@ -7007,6 +6997,18 @@ final class LmdbWildcardPredicateBatch {
 					coordinatorSlots, parentRow.lexicalInputMask, parentRow.lexicalScopeDepth,
 					parentRow.logicalSolutionIdentity, parentRow.encounterOrderRequired, groupOffsets, inputRows,
 					physicalNodeCount, constraintBatch, payloadGeneration, workers.length);
+			if (operation == Operation.PAYLOAD && payloadRound != null
+					&& payloadRound.payloadGeneration == payloadGeneration) {
+				// A full output page suspends its current run on the same worker. Only unclaimed windows
+				// remain eligible on the next round for this batch.
+				round.windows = payloadRound.windows;
+			} else {
+				round.windows = new Windows(operation == Operation.NODE_ANY ? 1 : predicateCount, nodeCount,
+						workers.length);
+			}
+			if (mergedMultiplicities != null) {
+				Arrays.fill(mergedMultiplicities, 0, predicateCount * capacity, 0L);
+			}
 			for (PredicateTileWorker worker : workers) {
 				worker.input.add(round);
 			}
@@ -7198,7 +7200,6 @@ final class LmdbWildcardPredicateBatch {
 			final long[] handles;
 			final long[] bitmap;
 			final int[] matches;
-			final long[] multiplicities;
 			final long[] unresolvedRoots;
 			final int[] unresolvedLanes;
 			final long[] copyNeighbors;
@@ -7214,7 +7215,7 @@ final class LmdbWildcardPredicateBatch {
 			long decodedRows;
 			long payloadGeneration = Long.MIN_VALUE;
 			int payloadPredicateOrdinal;
-			int payloadPredicateTo;
+			int payloadRootEnd;
 			int payloadRootLane;
 			int payloadRootOrdinal;
 			long payloadRunOffset;
@@ -7222,15 +7223,12 @@ final class LmdbWildcardPredicateBatch {
 			boolean payloadPredicateMatched;
 
 			PredicateTileWorker(int index, NativeLmdbQuerySource.ParallelSource source, int capacity,
-					int localPredicates, boolean retainMultiplicities, boolean retainPayloadPages) {
+					int localPredicates, boolean retainPayloadPages) {
 				this.index = index;
 				this.source = source;
 				this.handles = new long[capacity];
 				this.bitmap = new long[Math.multiplyExact(wordsPerBatch, localPredicates)];
 				this.matches = new int[localPredicates];
-				this.multiplicities = retainMultiplicities
-						? new long[Math.multiplyExact(capacity, localPredicates)]
-						: null;
 				this.unresolvedRoots = new long[capacity];
 				this.unresolvedLanes = new int[capacity];
 				this.copyNeighbors = retainPayloadPages ? new long[capacity] : null;
@@ -7343,21 +7341,22 @@ final class LmdbWildcardPredicateBatch {
 				if (round.operation == Operation.PAYLOAD) {
 					return processPayload(round);
 				}
-				int from = round.predicateFrom + (int) ((long) round.predicateCount * index / workers.length);
-				int to = round.predicateFrom + (int) ((long) round.predicateCount * (index + 1) / workers.length);
-				int localPredicateCount = to - from;
-				Arrays.fill(bitmap, 0, localPredicateCount * wordsPerBatch, 0L);
-				int matchCount = 0;
+				int from = round.predicateFrom;
+				if (round.operation == Operation.PRESENCE) {
+					Arrays.fill(bitmap, 0, round.predicateCount * wordsPerBatch, 0L);
+				} else if (round.operation == Operation.ANY) {
+					Arrays.fill(matches, 0, round.predicateCount, 0);
+				}
 				long tested = 0L;
 				long matched = 0L;
 				long exhausted = 0L;
 				long payloadRows = 0L;
 				decodedRows = 0L;
-				if (round.operation == Operation.MULTIPLICITY
-						|| round.operation == Operation.CONSTRAINED_MULTIPLICITY) {
-					Arrays.fill(multiplicities, 0, localPredicateCount * handles.length, 0L);
-				}
-				for (int predicateOrdinal = from; predicateOrdinal < to; predicateOrdinal++) {
+				Window window;
+				while ((window = round.windows.claim()) != null) {
+					int predicateOrdinal = from + window.predicate;
+					int start = window.from;
+					int end = window.to;
 					if (workerRow.cancellation.isCancellationRequested()) {
 						break;
 					}
@@ -7367,16 +7366,16 @@ final class LmdbWildcardPredicateBatch {
 					adjacency.bind(predicateOrdinal);
 					tested++;
 					if (adjacency.keyCount() == 0L
-							|| Long.compareUnsigned(adjacency.maximumKey(), round.nodes[0]) < 0) {
+							|| Long.compareUnsigned(adjacency.maximumKey(), round.nodes[start]) < 0) {
 						exhausted++;
 						continue;
 					}
 					long predicate = adjacency.predicateAt(predicateOrdinal);
 					if (round.operation == Operation.CONSTRAINED_MULTIPLICITY) {
-						adjacency.findBatch(round.nodes, 0, round.nodeCount, handles, 0);
+						adjacency.findBatch(round.nodes, start, end - start, handles, start);
 						boolean predicateMatched = false;
 						int offset = (predicateOrdinal - from) * handles.length;
-						for (int unique = 0; unique < round.nodeCount; unique++) {
+						for (int unique = start; unique < end; unique++) {
 							long handle = handles[unique];
 							if (handle <= 0L) {
 								continue;
@@ -7389,7 +7388,7 @@ final class LmdbWildcardPredicateBatch {
 								}
 								long count = workerQualifyingMultiplicity(round.nodes[unique], predicate, handle,
 										round.constraintBatch, physical);
-								multiplicities[offset + lane] = count;
+								mergedMultiplicities[offset + lane] = count;
 								predicateMatched |= count != 0L;
 							}
 						}
@@ -7400,13 +7399,13 @@ final class LmdbWildcardPredicateBatch {
 						continue;
 					}
 					if (round.operation == Operation.MULTIPLICITY) {
-						adjacency.findBatch(round.nodes, 0, round.nodeCount, handles, 0);
+						adjacency.findBatch(round.nodes, start, end - start, handles, start);
 						boolean predicateMatched = false;
 						int offset = (predicateOrdinal - from) * handles.length;
-						for (int lane = 0; lane < round.nodeCount; lane++) {
+						for (int lane = start; lane < end; lane++) {
 							long handle = handles[lane];
 							if (handle > 0L) {
-								multiplicities[offset + lane] = adjacency.size(handle);
+								mergedMultiplicities[offset + lane] = adjacency.size(handle);
 								predicateMatched = true;
 							}
 						}
@@ -7418,11 +7417,11 @@ final class LmdbWildcardPredicateBatch {
 					if (round.operation == Operation.ANY) {
 						boolean present;
 						if (!requiresRunInspection(shape.wildcard, workerRow)) {
-							present = adjacency.anyBatch(round.nodes, 0, round.nodeCount, handles, 0) >= 0;
+							present = adjacency.anyBatch(round.nodes, start, end - start, handles, start) >= 0;
 						} else {
-							adjacency.findBatch(round.nodes, 0, round.nodeCount, handles, 0);
+							adjacency.findBatch(round.nodes, start, end - start, handles, start);
 							present = false;
-							for (int lane = 0; lane < round.nodeCount && !present; lane++) {
+							for (int lane = start; lane < end && !present; lane++) {
 								long handle = handles[lane];
 								if (handle > 0L) {
 									long encoded = workerQualifies(round.nodes[lane], predicate, handle);
@@ -7432,15 +7431,15 @@ final class LmdbWildcardPredicateBatch {
 							}
 						}
 						if (present) {
-							matches[matchCount++] = predicateOrdinal;
+							matches[window.predicate] = 1;
 							matched++;
 						}
 						continue;
 					}
-					adjacency.findBatch(round.nodes, 0, round.nodeCount, handles, 0);
+					adjacency.findBatch(round.nodes, start, end - start, handles, start);
 					boolean predicateMatched = false;
 					int localPredicate = predicateOrdinal - from;
-					for (int lane = 0; lane < round.nodeCount; lane++) {
+					for (int lane = start; lane < end; lane++) {
 						long handle = handles[lane];
 						if (handle <= 0L) {
 							continue;
@@ -7457,51 +7456,45 @@ final class LmdbWildcardPredicateBatch {
 						matched++;
 					}
 				}
-				return new WorkerResult(from, localPredicateCount, bitmap, matches, multiplicities, matchCount, tested,
+				return new WorkerResult(bitmap, matches, tested,
 						matched, exhausted, payloadRows, null, null, null, null, 0, true);
 			}
 
 			private WorkerResult processPayload(Round round) {
-				int from = round.predicateFrom + (int) ((long) round.predicateCount * index / workers.length);
-				int to = round.predicateFrom + (int) ((long) round.predicateCount * (index + 1) / workers.length);
 				if (payloadGeneration != round.payloadGeneration) {
 					payloadGeneration = round.payloadGeneration;
-					payloadPredicateOrdinal = from;
-					payloadPredicateTo = to;
-					payloadRootLane = 0;
-					payloadRootOrdinal = 0;
-					payloadRunOffset = 0L;
 					payloadPlaneReady = false;
-					payloadPredicateMatched = false;
-				} else if (payloadPredicateTo != to || payloadPredicateOrdinal < from) {
-					throw new IllegalStateException("wildcard payload generation changed its predicate tile");
 				}
 				int output = 0;
 				long tested = 0L;
 				long matched = 0L;
 				long exhausted = 0L;
 				long decoded = 0L;
-				while (output < capacity && payloadPredicateOrdinal < payloadPredicateTo
+				while (output < capacity
 						&& !workerRow.cancellation.isCancellationRequested()) {
 					if (!payloadPlaneReady) {
+						Window window = round.windows.claim();
+						if (window == null) {
+							break;
+						}
+						payloadPredicateOrdinal = round.predicateFrom + window.predicate;
 						adjacency.bind(payloadPredicateOrdinal);
 						tested++;
 						if (adjacency.keyCount() == 0L
-								|| Long.compareUnsigned(adjacency.maximumKey(), round.nodes[0]) < 0) {
+								|| Long.compareUnsigned(adjacency.maximumKey(), round.nodes[window.from]) < 0) {
 							exhausted++;
-							payloadPredicateOrdinal++;
 							continue;
 						}
-						adjacency.findBatch(round.nodes, 0, round.nodeCount, handles, 0);
-						expandRunHandlesInPlace(handles, round.nodeCount, round.groupOffsets);
-						payloadRootLane = 0;
-						payloadRootOrdinal = 0;
+						adjacency.findBatch(round.nodes, window.from, window.to - window.from, handles, window.from);
+						payloadRootLane = round.groupOffsets[window.from];
+						payloadRootEnd = round.groupOffsets[window.to];
+						payloadRootOrdinal = window.from;
 						payloadRunOffset = 0L;
 						payloadPlaneReady = true;
 						payloadPredicateMatched = false;
 					}
 					long predicate = adjacency.predicateAt(payloadPredicateOrdinal);
-					while (payloadRootLane < round.physicalNodeCount && output < capacity
+					while (payloadRootLane < payloadRootEnd && output < capacity
 							&& !workerRow.cancellation.isCancellationRequested()) {
 						while (payloadRootOrdinal + 1 < round.nodeCount
 								&& payloadRootLane >= round.groupOffsets[payloadRootOrdinal + 1]) {
@@ -7509,7 +7502,7 @@ final class LmdbWildcardPredicateBatch {
 						}
 						int physicalInput = round.inputRows[payloadRootLane];
 						long inputPredicate = value(shape.wildcard.p, round.constraintBatch, physicalInput);
-						long handle = handles[payloadRootLane];
+						long handle = handles[payloadRootOrdinal];
 						if (handle <= 0L || inputPredicate != UNKNOWN && inputPredicate != predicate) {
 							payloadRootLane++;
 							payloadRunOffset = 0L;
@@ -7551,11 +7544,10 @@ final class LmdbWildcardPredicateBatch {
 							payloadRunOffset = 0L;
 						}
 					}
-					if (payloadRootLane == round.physicalNodeCount) {
+					if (payloadRootLane == payloadRootEnd) {
 						if (payloadPredicateMatched) {
 							matched++;
 						}
-						payloadPredicateOrdinal++;
 						payloadRootLane = 0;
 						payloadRootOrdinal = 0;
 						payloadRunOffset = 0L;
@@ -7563,67 +7555,68 @@ final class LmdbWildcardPredicateBatch {
 						payloadPredicateMatched = false;
 					}
 				}
-				return new WorkerResult(from, to - from, null, null, null, 0, tested, matched, exhausted, decoded,
+				return new WorkerResult(null, null, tested, matched, exhausted, decoded,
 						payloadInputRows, payloadNeighbors, payloadPredicates, payloadContexts, output,
-						payloadPredicateOrdinal == payloadPredicateTo);
+						!payloadPlaneReady && round.windows.exhausted());
 			}
 
 			private WorkerResult processNodeAny(Round round) {
-				int nodeFrom = (int) ((long) round.nodeCount * index / workers.length);
-				int nodeTo = (int) ((long) round.nodeCount * (index + 1) / workers.length);
-				int unresolvedCount = nodeTo - nodeFrom;
-				System.arraycopy(round.nodes, nodeFrom, unresolvedRoots, 0, unresolvedCount);
-				for (int lane = 0; lane < unresolvedCount; lane++) {
-					unresolvedLanes[lane] = lane;
-				}
-				Arrays.fill(bitmap, 0, words(unresolvedCount), 0L);
+				Arrays.fill(bitmap, 0, words(round.nodeCount), 0L);
 				long tested = 0L;
 				long matched = 0L;
 				long exhausted = 0L;
 				long payloadRows = 0L;
-				for (int predicateOrdinal = 0; predicateOrdinal < round.predicateCount
-						&& unresolvedCount > 0; predicateOrdinal++) {
-					if (workerRow.cancellation.isCancellationRequested()) {
-						break;
-					}
-					adjacency.bind(predicateOrdinal);
-					tested++;
-					if (adjacency.keyCount() == 0L
-							|| Long.compareUnsigned(adjacency.maximumKey(), unresolvedRoots[0]) < 0) {
-						exhausted++;
-						continue;
-					}
-					adjacency.findBatch(unresolvedRoots, 0, unresolvedCount, handles, 0);
-					long predicate = adjacency.predicateAt(predicateOrdinal);
-					int retained = 0;
-					boolean predicateMatched = false;
+				Window window;
+				while (!workerRow.cancellation.isCancellationRequested() && (window = round.windows.claim()) != null) {
+					int unresolvedCount = window.to - window.from;
+					System.arraycopy(round.nodes, window.from, unresolvedRoots, 0, unresolvedCount);
 					for (int lane = 0; lane < unresolvedCount; lane++) {
-						long handle = handles[lane];
-						boolean present = false;
-						if (handle > 0L) {
-							if (storageOnlyNodeAny) {
-								present = true;
+						unresolvedLanes[lane] = window.from + lane;
+					}
+					for (int predicateOrdinal = 0; predicateOrdinal < round.predicateCount
+							&& unresolvedCount > 0; predicateOrdinal++) {
+						if (workerRow.cancellation.isCancellationRequested()) {
+							break;
+						}
+						adjacency.bind(predicateOrdinal);
+						tested++;
+						if (adjacency.keyCount() == 0L
+								|| Long.compareUnsigned(adjacency.maximumKey(), unresolvedRoots[0]) < 0) {
+							exhausted++;
+							continue;
+						}
+						adjacency.findBatch(unresolvedRoots, 0, unresolvedCount, handles, 0);
+						long predicate = adjacency.predicateAt(predicateOrdinal);
+						int retained = 0;
+						boolean predicateMatched = false;
+						for (int lane = 0; lane < unresolvedCount; lane++) {
+							long handle = handles[lane];
+							boolean present = false;
+							if (handle > 0L) {
+								if (storageOnlyNodeAny) {
+									present = true;
+								} else {
+									long encoded = workerQualifies(unresolvedRoots[lane], predicate, handle);
+									payloadRows += encoded >>> 1;
+									present = (encoded & 1L) != 0L;
+								}
+							}
+							if (present) {
+								int originalLane = unresolvedLanes[lane];
+								bitmap[originalLane >>> 6] |= 1L << (originalLane & 63);
+								predicateMatched = true;
 							} else {
-								long encoded = workerQualifies(unresolvedRoots[lane], predicate, handle);
-								payloadRows += encoded >>> 1;
-								present = (encoded & 1L) != 0L;
+								unresolvedRoots[retained] = unresolvedRoots[lane];
+								unresolvedLanes[retained++] = unresolvedLanes[lane];
 							}
 						}
-						if (present) {
-							int originalLane = unresolvedLanes[lane];
-							bitmap[originalLane >>> 6] |= 1L << (originalLane & 63);
-							predicateMatched = true;
-						} else {
-							unresolvedRoots[retained] = unresolvedRoots[lane];
-							unresolvedLanes[retained++] = unresolvedLanes[lane];
+						unresolvedCount = retained;
+						if (predicateMatched) {
+							matched++;
 						}
 					}
-					unresolvedCount = retained;
-					if (predicateMatched) {
-						matched++;
-					}
 				}
-				return new WorkerResult(0, 0, bitmap, matches, null, 0, tested, matched, exhausted, payloadRows,
+				return new WorkerResult(bitmap, matches, tested, matched, exhausted, payloadRows,
 						null, null, null, null, 0, true);
 			}
 
@@ -7713,7 +7706,43 @@ final class LmdbWildcardPredicateBatch {
 
 		}
 
+		private record Window(int predicate, int from, int to) {
+		}
+
+		/**
+		 * Disjoint windows in the sorted, unique root domain. A window always owns every physical lane of each root.
+		 * Generate them lazily to avoid a predicate-by-node work queue.
+		 */
+		private static final class Windows {
+			private final AtomicLong next = new AtomicLong();
+			private final int pieces;
+			private final int nodes;
+			private final long size;
+
+			Windows(int predicates, int nodes, int workers) {
+				this.nodes = nodes;
+				int target = workers * LmdbNativeParallelPipelines.rangePartitionFactor();
+				pieces = Math.min(nodes, Math.ceilDiv(target, predicates));
+				size = (long) predicates * pieces;
+			}
+
+			Window claim() {
+				long ordinal = next.getAndIncrement();
+				if (ordinal >= size) {
+					return null;
+				}
+				long part = ordinal % pieces;
+				return new Window((int) (ordinal / pieces), (int) (part * nodes / pieces),
+						(int) ((part + 1) * nodes / pieces));
+			}
+
+			boolean exhausted() {
+				return next.get() >= size;
+			}
+		}
+
 		private static final class Round {
+			Windows windows;
 			final Operation operation;
 			final long[] nodes;
 			final int nodeCount;
@@ -7770,12 +7799,8 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private static final class WorkerResult {
-			final int predicateFrom;
-			final int predicateCount;
 			final long[] bitmap;
 			final int[] matches;
-			final long[] multiplicities;
-			final int matchCount;
 			final long predicatesTested;
 			final long predicatesMatched;
 			final long predicatesExhausted;
@@ -7787,16 +7812,12 @@ final class LmdbWildcardPredicateBatch {
 			final int payloadRowCount;
 			final boolean payloadComplete;
 
-			WorkerResult(int predicateFrom, int predicateCount, long[] bitmap, int[] matches, long[] multiplicities,
-					int matchCount, long predicatesTested, long predicatesMatched, long predicatesExhausted,
+			WorkerResult(long[] bitmap, int[] matches, long predicatesTested, long predicatesMatched,
+					long predicatesExhausted,
 					long payloadRowsDecoded, int[] payloadInputRows, long[] payloadNeighbors, long[] payloadPredicates,
 					long[] payloadContexts, int payloadRowCount, boolean payloadComplete) {
-				this.predicateFrom = predicateFrom;
-				this.predicateCount = predicateCount;
 				this.bitmap = bitmap;
 				this.matches = matches;
-				this.multiplicities = multiplicities;
-				this.matchCount = matchCount;
 				this.predicatesTested = predicatesTested;
 				this.predicatesMatched = predicatesMatched;
 				this.predicatesExhausted = predicatesExhausted;
@@ -8462,18 +8483,16 @@ final class LmdbWildcardPredicateBatch {
 	private static long parallelPredicateScratchBytes(int slots, int capacity, int wordsPerBatch, int tileWidth,
 			int workers, boolean multiplicities, boolean payloadPages) {
 		try {
-			int localPredicates = Math.addExact(tileWidth, workers - 1) / workers;
+			int localPredicates = multiplicities || payloadPages ? 1 : tileWidth;
 			long handles = Math.multiplyExact((long) workers, arrayBytes(capacity, Long.BYTES));
 			long localBitmaps = Math.multiplyExact((long) workers,
 					arrayBytes(Math.multiplyExact(wordsPerBatch, localPredicates), Long.BYTES));
 			long localMatches = Math.multiplyExact((long) workers, arrayBytes(localPredicates, Integer.BYTES));
 			long unresolvedRoots = Math.multiplyExact((long) workers, arrayBytes(capacity, Long.BYTES));
 			long unresolvedLanes = Math.multiplyExact((long) workers, arrayBytes(capacity, Integer.BYTES));
+			// Multiplicity windows have exclusive cells, so workers write directly to the coordinator matrix.
 			long multiplicityMatrices = multiplicities
-					? Math.addExact(
-							Math.multiplyExact((long) workers,
-									arrayBytes(Math.multiplyExact(capacity, localPredicates), Long.BYTES)),
-							arrayBytes(Math.multiplyExact(capacity, tileWidth), Long.BYTES))
+					? arrayBytes(Math.multiplyExact(capacity, tileWidth), Long.BYTES)
 					: 0L;
 			long payloadPageArrays = payloadPages
 					? Math.multiplyExact((long) workers,

@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.GROUP_UPDATE;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.HASH_BUILD_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.HASH_PROBE;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -67,24 +69,77 @@ class LmdbNativeAggregatePartialReductionCostTest {
 		assertThat(work.coordinator().high(GROUP_UPDATE)).isPositive();
 	}
 
+	@Test
+	void workersProbeEmittedGroupsAndInsertOnlyNewBatchKeys() throws Exception {
+		var work = quote(new int[] { 1 }, false, 0L);
+		// Four groups per kernel window, retained in two small worker maps until each publishes.
+		assertThat(work.extra().expected(HASH_PROBE)).isEqualTo(8D * 4D);
+		assertThat(work.extra().expected(HASH_BUILD_ROW)).isEqualTo(8D * 4D + 2D * 4D);
+		assertThat(work.coordinator().expected(HASH_PROBE)).isEqualTo(2D * 4D);
+		assertThat(work.extra().high(HASH_PROBE)).isEqualTo(64D);
+		assertThat(work.extra().high(HASH_BUILD_ROW)).isEqualTo(6D * 64D);
+	}
+
+	@Test
+	void duplicateHeavyDistinctMergesOnlyRetainedMembershipsPerWindow() throws Exception {
+		var work = quote(new int[0], true, 0L, 1_000_000L, 1_000_000L, 8L);
+		double retained = 8D * work.extra().expected(GROUP_UPDATE);
+		assertThat(work.input().rows()).isEqualTo(1_000_000D);
+		assertThat(retained).isPositive().isLessThan(work.input().rows());
+		assertThat(work.extra().expected(HASH_PROBE)).isEqualTo(retained);
+		// Every member enters the kernel's own set and is then copied to a fresh worker batch.
+		assertThat(work.extra().expected(HASH_BUILD_ROW)).isEqualTo(2D * retained);
+		assertThat(work.coordinator().expected(HASH_PROBE)).isEqualTo(retained);
+		assertThat(work.extra().high(HASH_PROBE)).isEqualTo(work.input().highRows());
+	}
+
+	@Test
+	void completeRangesBuildOnlyDistinctKernelGroupKeys() throws Exception {
+		var work = quote(new int[] { 0, 1 }, false, 0L, 64L, 512L, 4L);
+		assertThat(work.extra().expected(HASH_BUILD_ROW)).isEqualTo(64D * 4D);
+		assertThat(work.extra().high(HASH_BUILD_ROW)).isEqualTo(3D * 512D);
+		assertThat(work.extra().high(HASH_PROBE)).isZero();
+		assertThat(work.coordinator().high(HASH_BUILD_ROW)).isZero();
+	}
+
+	@Test
+	void completedStreamingGroupsWithOrderedDistinctUseNoHashTables() throws Exception {
+		var work = quote(new int[] { 0 }, true, 0L);
+		assertThat(work.extra().high(HASH_BUILD_ROW)).isZero();
+		assertThat(work.extra().high(HASH_PROBE)).isZero();
+	}
+
+	@Test
+	void splitRootGroupsWithDistinctKeepBothHashChannels() throws Exception {
+		var work = quote(new int[] { 0, 1 }, true, 8L);
+		assertThat(work.extra().expected(HASH_PROBE)).isEqualTo(2D * 64D);
+		assertThat(work.extra().expected(HASH_BUILD_ROW)).isEqualTo(4D * 64D);
+		assertThat(work.coordinator().expected(HASH_PROBE)).isEqualTo(2D * 64D);
+	}
+
 	private static NativeAggregatePhysicalPlan.Work quote(int[] groups, boolean distinct, long pages) throws Exception {
+		return quote(groups, distinct, pages, 64L, 64L, 4L);
+	}
+
+	private static NativeAggregatePhysicalPlan.Work quote(int[] groups, boolean distinct, long pages, long roots,
+			long quads, long values) throws Exception {
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
 		NativeLmdbQuerySource.NativeProbe probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		NativeLmdbQuerySource.NativeAdjacency adjacency = mock(NativeLmdbQuerySource.NativeAdjacency.class);
 		when(source.newProbe(any())).thenReturn(probe);
 		when(source.hasCanonicalIds()).thenReturn(true);
 		when(probe.adjacency(9L, true)).thenReturn(adjacency);
-		when(adjacency.keyCount()).thenReturn(64L);
-		when(adjacency.quadCount()).thenReturn(64L);
+		when(adjacency.keyCount()).thenReturn(roots);
+		when(adjacency.quadCount()).thenReturn(quads);
 		when(adjacency.pageCount()).thenReturn(pages);
-		when(source.adjacencyKeyDomainCardinality(9L, true)).thenReturn(OptionalLong.of(64L));
-		when(source.adjacencyKeyDomainCardinality(9L, false)).thenReturn(OptionalLong.of(4L));
+		when(source.adjacencyKeyDomainCardinality(9L, true)).thenReturn(OptionalLong.of(roots));
+		when(source.adjacencyKeyDomainCardinality(9L, false)).thenReturn(OptionalLong.of(values));
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
 		layout.freeze(List.of("s", "o"));
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		try {
 			var input = new PatternPlan(Term.slot(0), Term.constant(9L), Term.slot(1), Term.unbound(),
-					ContextConstraint.UNRESTRICTED, false, 64D);
+					ContextConstraint.UNRESTRICTED, false, quads);
 			var output = distinct ? LmdbNativeKernelIr.AggregateOutput.countDistinct(1)
 					: LmdbNativeKernelIr.AggregateOutput.countStar();
 			var terminal = new LmdbNativeKernelIr.Aggregate(groups,

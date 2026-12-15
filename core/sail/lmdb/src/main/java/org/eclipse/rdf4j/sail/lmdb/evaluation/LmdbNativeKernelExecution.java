@@ -392,7 +392,8 @@ final class LmdbNativeKernelExecution {
 					|| storage == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS)) {
 				// A retained COUNT/DISTINCT sink can sort multiple event streams and spill under the shared
 				// ledger. A root event count alone does not certify that storage work.
-				if (storage == NativeAggregatePhysicalPlan.Retention.RETAINED_GROUPS) {
+				if (storage == NativeAggregatePhysicalPlan.Retention.RETAINED_GROUPS
+						&& !NativeAggregateKernelInput.canQuoteAdjacencyCount(lowered, producer, parallel)) {
 					return null;
 				}
 				// Keep the legacy proposal and its ranking when this optional physical proof is unavailable.
