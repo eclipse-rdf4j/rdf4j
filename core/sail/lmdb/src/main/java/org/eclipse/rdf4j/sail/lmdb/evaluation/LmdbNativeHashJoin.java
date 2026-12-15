@@ -287,13 +287,16 @@ final class LmdbNativeHashJoin {
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
-		Candidate candidate = tryPlan(plan, row);
+		// The surrounding dispatch compares this quote with the other row producers. A private comparison
+		// against nested loop would hide an executable option from both arbitration and explicit forcing.
+		Candidate candidate = eligiblePatternJoin(plan, row, true);
 		if (candidate == null) {
 			return null;
 		}
-		return new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row, capacity), candidate.estCost,
+		LmdbNativeCostQuote quote = costQuote(plan, plan.filters, candidate, row, capacity);
+		return new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row, capacity), operationWork(quote.total()),
 				LmdbNativeAttemptMetrics.PATH_BATCH)
-						.withCostQuote(costQuote(plan, plan.filters, candidate, row, capacity));
+						.withCostQuote(quote);
 	}
 
 	/** The raw build completes first; probe hashing and filtered output are produced in complete pages. */
@@ -449,6 +452,18 @@ final class LmdbNativeHashJoin {
 
 	private static Candidate tryPlan(MultiJoinPlan plan, RowState row, boolean factors, long scalarDemand,
 			boolean recordDeclines) {
+		Candidate candidate = eligiblePatternJoin(plan, row, recordDeclines);
+		if (candidate == null) {
+			return null;
+		}
+		long payloadMask = candidate.build.producedMask() & ~HashJoinBatchCursor.maskOf(candidate.keySlots);
+		boolean groupedOutput = factors && (scalarDemand & payloadMask) == 0L;
+		long mask = row.boundMask();
+		return cheaperCandidate(plan, plan.filters, candidate, row, mask, mask,
+				LmdbNativePlanExecutionProfile.profile(plan, row, mask, Mode.SEQUENTIAL), recordDeclines, groupedOutput);
+	}
+
+	private static Candidate eligiblePatternJoin(MultiJoinPlan plan, RowState row, boolean recordDeclines) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
 			return reject(row, recordDeclines, "disabled");
 		}
@@ -495,27 +510,25 @@ final class LmdbNativeHashJoin {
 		if (probeRows < minimumRows) {
 			return reject(row, recordDeclines, "below-min-rows");
 		}
-		long payloadMask = build.producedMask() & ~keyMask;
-		boolean groupedOutput = factors && (scalarDemand & payloadMask) == 0L;
-		return cheaperCandidate(plan, plan.filters, probe, build, keyMask, Math.min(leftRows, rightRows), row,
-				row.boundMask(), row.boundMask(),
-				LmdbNativePlanExecutionProfile.profile(plan, row, row.boundMask(), Mode.SEQUENTIAL), recordDeclines,
-				groupedOutput);
+		return hashCandidate(probe, build, keyMask, Math.min(leftRows, rightRows));
 	}
 
 	/** Compare expected feature prices, independently of the physical floors and ceilings retained in each quote. */
 	private static Candidate cheaperCandidate(SlotPlan plan, MaskedFilter[] filters, PatternPlan probe, SlotPlan build,
 			long keyMask, double buildRows, RowState row, long mask, long assuredMask, LmdbNativeCostVector fallback,
 			boolean recordDeclines) {
-		return cheaperCandidate(plan, filters, probe, build, keyMask, buildRows, row, mask, assuredMask, fallback,
+		return cheaperCandidate(plan, filters, hashCandidate(probe, build, keyMask, buildRows), row, mask, assuredMask, fallback,
 				recordDeclines, false);
 	}
 
-	private static Candidate cheaperCandidate(SlotPlan plan, MaskedFilter[] filters, PatternPlan probe, SlotPlan build,
-			long keyMask, double buildRows, RowState row, long mask, long assuredMask, LmdbNativeCostVector fallback,
-			boolean recordDeclines, boolean groupedOutput) {
-		Candidate candidate = new Candidate(probe, build, slotsOf(keyMask),
+	private static Candidate hashCandidate(PatternPlan probe, SlotPlan build, long keyMask, double buildRows) {
+		return new Candidate(probe, build, slotsOf(keyMask),
 				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), 0D, buildRows);
+	}
+
+	private static Candidate cheaperCandidate(SlotPlan plan, MaskedFilter[] filters, Candidate candidate,
+			RowState row, long mask, long assuredMask, LmdbNativeCostVector fallback,
+			boolean recordDeclines, boolean groupedOutput) {
 		LmdbNativeCostVector hash = costQuote(plan, filters, candidate, row, mask, assuredMask,
 				NativeBatch.DEFAULT_ROWS, groupedOutput).total();
 		double hashPrice = LmdbNativeStaticPrior.DEFAULT.expected(hash);
@@ -523,13 +536,18 @@ final class LmdbNativeHashJoin {
 		if (!Double.isFinite(hashPrice) || !Double.isFinite(fallbackPrice) || !(hashPrice < fallbackPrice)) {
 			return reject(row, recordDeclines, "higher-cost");
 		}
+		return new Candidate(candidate.probe, candidate.build, candidate.keySlots, candidate.maxBuildRows,
+				operationWork(hash), candidate.buildRowsEstimate);
+	}
+
+	private static double operationWork(LmdbNativeCostVector hash) {
 		// The legacy channel remains in operation units; the selector receives the same complete typed quote.
 		double work = 0D;
 		for (Feature feature : Feature.values()) {
 			double coefficient = feature == Feature.INDEX_SEEK ? LmdbNativeWork.SEEK : 1D;
 			work = Math.min(Double.MAX_VALUE, work + hash.expected(feature) * coefficient);
 		}
-		return new Candidate(probe, build, candidate.keySlots, candidate.maxBuildRows, work, buildRows);
+		return work;
 	}
 
 	/**

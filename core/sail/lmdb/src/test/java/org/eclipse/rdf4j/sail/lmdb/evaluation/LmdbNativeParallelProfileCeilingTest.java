@@ -16,14 +16,21 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTe
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
 import static org.mockito.Mockito.mock;
 
-import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeParallelProfileCeilingTest {
 
 	@ParameterizedTest
@@ -32,28 +39,49 @@ class LmdbNativeParallelProfileCeilingTest {
 		int rows = 40_000;
 		int keys = 10_000;
 		RowState row = row(new StatsSource(rows).predicate(1L, (double) rows / keys, keys));
+		var properties = new LinkedHashMap<String, String>();
 		try {
-			SlotPlan plan = new PatternPlan(Term.slot(0), Term.constant(1L), Term.slot(1), Term.unbound(),
+			Map.of("rdf4j.lmdb.parallel.enabled", "true", "rdf4j.lmdb.parallel.threads", "4",
+					LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY, "0",
+					LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true",
+					LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true")
+					.forEach((name, value) -> properties.put(name, System.setProperty(name, value)));
+			SlotPlan root = new PatternPlan(Term.slot(0), Term.constant(1L), Term.slot(1), Term.unbound(),
 					ContextConstraint.UNRESTRICTED, false, null, "", null, rows, coveringProfile(rows));
-			var shape = LmdbNativeStaticPrior.ParallelShape.rows(plan, row, 0L);
+			SlotPlan witness = new PatternPlan(Term.constant(10L), Term.constant(2L), Term.constant(20L),
+					Term.unbound(), ContextConstraint.UNRESTRICTED, false, null, "", null, 1D, coveringProfile(rows));
+			var plan = new MultiJoinPlan(new SlotPlan[] { root, witness }, new MaskedFilter[0]);
+			var shape = LmdbNativeStaticPrior.ParallelShape.rows(root, row, 0L);
 			assertThat(LmdbNativeStaticPrior.parallelSpeedup(shape, 4)).isGreaterThan(1D);
 			NativeRowsStep step = new NativeRowsStep(row.source, plan, row.layout, new int[] { 0, 1 },
 					new String[] { "s", "o" }, false, new int[0], new boolean[0], 0L, -1L, false,
 					mock(LmdbNativeEvaluationStrategy.class), null, null, Set.of(), null, null);
-			Method method = NativeRowsStep.class.getDeclaredMethod("cursorQuote", String.class, RowState.class,
-					int.class);
-			method.setAccessible(true);
-			LmdbNativeCostQuote quote = (LmdbNativeCostQuote) method.invoke(step, tag, row, 4);
+			var decisions = new ArrayList<LmdbNativeDecisionRecord>();
+			LmdbNativeDispatchLoop.observeDecisions((record, label) -> decisions.add(record));
+			try (var context = QueryExplanationContext.enter(Explanation.Level.Optimized)) {
+				step.explainStrategies();
+			} finally {
+				LmdbNativeDispatchLoop.observeDecisions(null);
+			}
+			var quote = decisions.stream().flatMap(decision -> decision.entries().stream())
+					.filter(entry -> entry.admitted() && entry.id().equals(tag)).findFirst().orElseThrow().features();
 			// The source totals permit 9,999 singleton keys and one 30,001-row key. Root partitioning keeps
 			// the complete hot run on one worker. Ordinary parallel kernels also copy both emitted ID columns.
 			int copies = tag.equals(LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES) ? 0 : 2;
 			double hotRootWork = (rows - keys + 1D) * (1 + copies);
-			assertThat(quote.total().high(Feature.SCANNED_ROW)).as("all work of one permitted hot key")
+			assertThat(quote.high(Feature.SCANNED_ROW)).as("all work of one permitted hot key")
 					.isGreaterThanOrEqualTo(hotRootWork);
-			assertThat(quote.startup().expected(Feature.WORKER_START)).isEqualTo(4D);
-			assertThat(quote.total().expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(rows);
+			assertThat(quote.expected(Feature.WORKER_START)).isEqualTo(4D);
+			assertThat(quote.expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(rows);
 		} finally {
 			row.memoryScope.close();
+			properties.forEach((name, value) -> {
+				if (value == null) {
+					System.clearProperty(name);
+				} else {
+					System.setProperty(name, value);
+				}
+			});
 		}
 	}
 }
