@@ -206,6 +206,38 @@ class TripleStoreMergedUpdateTest {
 	}
 
 	@Test
+	void removalsAreWrittenWhenEveryAdditionIsAlreadyStored() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			seed(store);
+			// remove objects 50 to 53 of every subject and "add" objects 54 to 57, which are stored already
+			List<long[]> removals = new ArrayList<>();
+			List<long[]> additions = new ArrayList<>();
+			for (long[] quad : replacedQuads(50)) {
+				(quad[2] < 54 ? removals : additions).add(quad);
+			}
+			List<long[]> reported = new ArrayList<>();
+			List<Integer> added = new ArrayList<>();
+
+			merged(store, removals, additions, reported::add, added::add);
+
+			assertThat(added).as("additions reported").isEmpty();
+			assertThat(asStrings(reported)).containsExactlyInAnyOrderElementsOf(asStrings(removals));
+			assertThat(rows(store, -1, REPLACED, -1, -1)).as("posc")
+					.containsExactlyInAnyOrderElementsOf(
+							asStrings(additions));
+			for (long subject = 1; subject <= SUBJECTS; subject++) {
+				assertThat(rows(store, subject, -1, -1, -1)).as("spoc, subject %d", subject).hasSize(28);
+			}
+			for (long object = 50; object < 54; object++) {
+				assertThat(rows(store, -1, -1, object, -1)).as("posc, object %d", object).isEmpty();
+			}
+			try (Txn txn = store.getTxnManager().createReadTxn()) {
+				assertThat(store.countTriples(txn, -1, -1, -1, -1, true)).isEqualTo(SUBJECTS * 28L);
+			}
+		}
+	}
+
+	@Test
 	void aTransactionWithoutReplayJournalUsesTheMergedPassToo() throws Exception {
 		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
 			seed(store);

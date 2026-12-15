@@ -181,6 +181,22 @@ class ChunkUpdaterRemovalTest {
 	}
 
 	@Test
+	void aRemovalWhoseChunkOnlyGetsStoredAdditionsIsWritten() throws Exception {
+		List<long[]> first = fill(1, 20, 2);
+		long[] removed = first.get(4);
+		long[] stored = first.get(6);
+
+		// the next addition shares the chunk, so the removal is applied there, but it is already stored
+		assertThat(remove(removed, stored)).isEqualTo(MDB_SUCCESS);
+		assertThat(add(stored)).isEqualTo(MDB_KEYEXIST);
+		flush();
+
+		List<long[]> expected = new ArrayList<>(first);
+		expected.remove(4);
+		assertThat(stored()).containsExactlyElementsOf(new ArrayList<>(model(expected)));
+	}
+
+	@Test
 	void additionsOverflowingAChunkWithRemovalsSplitItEvenly() throws Exception {
 		for (int splitPoint : new int[] { 0, 1 }) {
 			useUpdater(new ChunkUpdater(), splitPoint);
@@ -262,7 +278,18 @@ class ChunkUpdaterRemovalTest {
 					removals.add(random.nextInt(4) == 0 ? randomTuple(random)
 							: existing.get(random.nextInt(existing.size())));
 				}
-				while (additions.size() < size) {
+				if (batch % 5 == 4) {
+					// only tuples that are stored and not removed: every addition is a duplicate, so the updater
+					// has removals to write but no new tuples
+					for (long[] removal : removals) {
+						// the next stored tuple usually shares the removal's chunk
+						long[] neighbour = model.higher(removal);
+						if (neighbour != null && !removals.contains(neighbour)) {
+							additions.add(neighbour.clone());
+						}
+					}
+				}
+				while (additions.size() < size && batch % 5 != 4) {
 					// mostly near a removal, so chunks get both kinds of edit; sometimes the removed tuple itself
 					long[] near = removals.toArray(new long[0][])[random.nextInt(removals.size())];
 					additions.add(random.nextInt(10) == 0 ? near.clone()

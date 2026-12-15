@@ -105,6 +105,10 @@ public final class ChunkUpdater {
 	private long anchorLoads;
 	/** Number of stored rows marked removed so far, for tests. */
 	private long removedRows;
+	/**
+	 * Rows marked removed in cached ranges since the last flush; such ranges must be written even without additions.
+	 */
+	private int markedRemovals;
 
 	ChunkUpdater() {
 		this(DEFAULT_MAX_ANCHORS, DEFAULT_MAX_PENDING_TUPLES);
@@ -370,6 +374,7 @@ public final class ChunkUpdater {
 		}
 		anchor.removedBits |= 1L << row;
 		removedRows++;
+		markedRemovals++;
 		lastAnchor = anchor;
 		return MDB_SUCCESS;
 	}
@@ -516,7 +521,7 @@ public final class ChunkUpdater {
 	 * @throws IOException if writing an updated chunk fails
 	 */
 	public void flush(long cursor, MDBVal keyVal, MDBVal dataVal) throws IOException {
-		if (pendingCount == 0) {
+		if (pendingCount == 0 && markedRemovals == 0) {
 			reset(tupleLength, splitPoint);
 			return;
 		}
@@ -632,6 +637,7 @@ public final class ChunkUpdater {
 		}
 		anchorCount = 0;
 		pendingCount = 0;
+		markedRemovals = 0;
 		lastAnchor = null;
 	}
 
