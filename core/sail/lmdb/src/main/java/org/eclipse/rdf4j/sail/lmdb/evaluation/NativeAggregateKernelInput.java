@@ -615,8 +615,9 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		// Each segment binds a fresh kernel and independently positions its root cursor. The serial input
 		// already prices one positioning per plane; only additional windows belong to this parallel setup.
 		// Descendant directory probes and the wildcard predicate catalog remain in their original features.
-		LmdbNativeCostVector extra = work.extra().plus(LmdbNativeCostVector.bounds(INDEX_SEEK, 0D,
-				Math.max(0D, windows.expected() - pricedPlanes), Math.max(0D, windows.high() - pricedPlanes)));
+		LmdbNativeCostVector extra = work.extra()
+				.plus(LmdbNativeCostVector.bounds(INDEX_SEEK, 0D,
+						Math.max(0D, windows.expected() - pricedPlanes), Math.max(0D, windows.high() - pricedPlanes)));
 		if (quotesPartitionedEventWork()) {
 			// Emitted row events enter one synchronized store. The aggregate quote adds that complete serial
 			// phase, so there are no resident worker/group partials to merge here.
@@ -645,7 +646,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		LmdbNativeCostVector.Builder extra = LmdbNativeCostVector.builder();
 		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
 			if (feature != HASH_BUILD_ROW && feature != HASH_PROBE) {
-				extra.add(feature, work.extra().low(feature), work.extra().expected(feature), work.extra().high(feature));
+				extra.add(feature, work.extra().low(feature), work.extra().expected(feature),
+						work.extra().high(feature));
 			}
 		}
 		extra.add(HASH_BUILD_ROW, 0D, multiply(work.input().rows(), channels),

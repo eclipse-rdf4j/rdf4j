@@ -289,8 +289,9 @@ final class LmdbNativePlanExecutionProfile {
 					fallback = fallback.plus(scaleInterpreted(nativeProfile.firstChildStartup(join.left, join.right,
 							mask, mask | join.left.producedMask(), assuredMask), GENERIC_ROW_PREMIUM));
 				}
-				return bushy == null ? fallback : withFallbackBounds(fallback,
-						openOnly ? LmdbNativeCostVector.zero() : bushy.quote().startup());
+				return bushy == null ? fallback
+						: withFallbackBounds(fallback,
+								openOnly ? LmdbNativeCostVector.zero() : bushy.quote().startup());
 			}
 			LmdbNativeCostVector left = beforeFirstOutput(join.left, mask, assuredMask, openOnly);
 			return openOnly ? left
@@ -749,7 +750,8 @@ final class LmdbNativePlanExecutionProfile {
 		}
 		LmdbNativeCostVector retained = cache == null ? LmdbNativeCostVector.zero()
 				: LmdbNativeCostVectors.firstOpen(cache.retained(), leftRows, bounds);
-		return left.plus(retained).plus(LmdbNativeCostVectors.repeated(probe, leftRows, bounds))
+		return left.plus(retained)
+				.plus(LmdbNativeCostVectors.repeated(probe, leftRows, bounds))
 				.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, check.left, row, mask));
 	}
 
@@ -769,31 +771,37 @@ final class LmdbNativePlanExecutionProfile {
 		}
 		if (plan instanceof FilterPlan filter) {
 			FirstWitnessCache child = optionalWitnessCache(filter.arg, mask, assuredMask);
-			return child == null ? null : new FirstWitnessCache(child.retained(),
-					child.completePerOpen().plus(filterWork(filter, mask, assuredMask)));
+			return child == null ? null
+					: new FirstWitnessCache(child.retained(),
+							child.completePerOpen().plus(filterWork(filter, mask, assuredMask)));
 		}
 		if (plan instanceof ExtensionPlan extension) {
 			FirstWitnessCache child = optionalWitnessCache(extension.arg, mask, assuredMask);
-			return child == null ? null : new FirstWitnessCache(child.retained(),
-					child.completePerOpen().plus(extensionWork(extension, mask)));
+			return child == null ? null
+					: new FirstWitnessCache(child.retained(),
+							child.completePerOpen().plus(extensionWork(extension, mask)));
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
 			FirstWitnessCache child = optionalWitnessCache(distinct.arg, mask, assuredMask);
-			return child == null ? null : new FirstWitnessCache(child.retained(), child.completePerOpen()
-					.plus(LmdbNativeCostVectors.perInputRow(Feature.MEMBERSHIP_TEST, 1D, distinct.arg, row, mask)));
+			return child == null ? null
+					: new FirstWitnessCache(child.retained(), child.completePerOpen()
+							.plus(LmdbNativeCostVectors.perInputRow(Feature.MEMBERSHIP_TEST, 1D, distinct.arg, row,
+									mask)));
 		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			long inputMask = mask & ~entry.restoredMask;
 			FirstWitnessCache child = optionalWitnessCache(entry.arg, inputMask, assuredMask & inputMask);
-			return child == null ? null : new FirstWitnessCache(child.retained(), child.completePerOpen()
-					.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 2D * entry.slots.length,
-							entry.arg, row, inputMask)));
+			return child == null ? null
+					: new FirstWitnessCache(child.retained(), child.completePerOpen()
+							.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 2D * entry.slots.length,
+									entry.arg, row, inputMask)));
 		}
 		if (plan instanceof DrainGuardPlan guard) {
 			FirstWitnessCache delegate = optionalWitnessCache(guard.delegate, mask, assuredMask);
 			var drain = guard.drainCost(row, mask);
 			long drainAssured = guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
-					? assuredMask | SlotPlan.assuredMask(guard.delegate) : assuredMask;
+					? assuredMask | SlotPlan.assuredMask(guard.delegate)
+					: assuredMask;
 			FirstWitnessCache effect = optionalWitnessCache(guard.drained, drain.mask(), drainAssured);
 			if (delegate == null && effect == null) {
 				return null;
@@ -830,8 +838,10 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof DrainGuardPlan guard) {
 			var drain = guard.drainCost(row, mask);
 			return optionalFirstWitness(guard.delegate, mask, assuredMask)
-					.plus(drain.apply(price(guard.drained, drain.mask(), guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
-							? assuredMask | SlotPlan.assuredMask(guard.delegate) : assuredMask)));
+					.plus(drain.apply(price(guard.drained, drain.mask(),
+							guard.trigger == DrainGuardPlan.Trigger.AFTER_FIRST_ROW
+									? assuredMask | SlotPlan.assuredMask(guard.delegate)
+									: assuredMask)));
 		}
 		if (plan instanceof FilterPlan filter) {
 			LmdbNativeCostVector predicate = filter(filter.filter, 1D, mask | filter.arg.producedMask(),

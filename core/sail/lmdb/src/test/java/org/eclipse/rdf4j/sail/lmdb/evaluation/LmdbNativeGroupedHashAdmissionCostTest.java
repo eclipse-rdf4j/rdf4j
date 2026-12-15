@@ -50,7 +50,8 @@ class LmdbNativeGroupedHashAdmissionCostTest {
 		set(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "false");
 		set("rdf4j.lmdb.factor.transport.enabled", "true");
 		row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100_000L)
-				.predicate(1L, 2D, 500L).predicate(2L, 10D, 500L));
+				.predicate(1L, 2D, 500L)
+				.predicate(2L, 10D, 500L));
 		build = spy(LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 1_000D));
 		probe = spy(LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 5_000D));
 		plan = new MultiJoinPlan(new SlotPlan[] { build, probe }, new MaskedFilter[0]);
@@ -140,7 +141,8 @@ class LmdbNativeGroupedHashAdmissionCostTest {
 			assertThat(rows).isEqualTo(10_000L);
 		}
 		try (var grouped = LmdbNativeHashJoin.tryOpenFactors(plan, row, 32, 2L)) {
-			assertThat(grouped).as("a payload consumer forces the same flat work as the declined batch cursor").isNull();
+			assertThat(grouped).as("a payload consumer forces the same flat work as the declined batch cursor")
+					.isNull();
 		}
 	}
 

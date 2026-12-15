@@ -44,7 +44,8 @@ class LmdbNativeHashExecutionRouteCostTest {
 		set("rdf4j.lmdb.parallel.maxTasks", "2");
 		set(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100_000L)
-				.predicate(1L, 1D, 10_000L).predicate(2L, 1D, 4_000L));
+				.predicate(1L, 1D, 10_000L)
+				.predicate(2L, 1D, 4_000L));
 		plan = new MultiJoinPlan(new SlotPlan[] {
 				LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 10_000D),
 				LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 4_000D)
@@ -87,7 +88,8 @@ class LmdbNativeHashExecutionRouteCostTest {
 	void theParallelQuoteStillPaysEveryPrivateBuildAndDeclinesWhenTheyLose() {
 		set("rdf4j.lmdb.parallel.enabled", "false");
 		assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(plan, row))
-				.as("one private build beats this declared-order chain").isNotNull();
+				.as("one private build beats this declared-order chain")
+				.isNotNull();
 		set("rdf4j.lmdb.parallel.enabled", "true");
 		assertThat(LmdbNativeParallelKernelRows.expectedBuildReplays()).isEqualTo(8D);
 		assertThat(LmdbNativeKernelHashCostQuote.parallelQuote(plan, row, Feature.GENERATED_ROW,

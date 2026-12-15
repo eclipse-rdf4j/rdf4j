@@ -55,7 +55,8 @@ class LmdbNativeOrderedKernelAdmissionCostTest {
 			assertThat(lowered).as("the fixture has an actual composed ORDER lowering").isNotNull();
 			assertThat(lowered.kernel.resumable).isEqualTo(resumable);
 			assertThat(LmdbNativeKernelExecution.orderedRowsMayStream(input, row.boundMask(), new int[] { orderSlot }))
-					.as("the candidate gate agrees with the terminal the opener will bind").isEqualTo(resumable);
+					.as("the candidate gate agrees with the terminal the opener will bind")
+					.isEqualTo(resumable);
 		} finally {
 			row.memoryScope.close();
 			previous.forEach((key, value) -> {

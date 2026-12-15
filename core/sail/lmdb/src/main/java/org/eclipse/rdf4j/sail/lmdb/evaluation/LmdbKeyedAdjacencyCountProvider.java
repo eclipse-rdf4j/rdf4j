@@ -188,7 +188,8 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 
 	/** Whether this row's source can serve the planes: canonical ids and an adjacency plan at both grains. */
 	boolean servesFromAdjacency(RowState row) {
-		if (!enabled() || row == null || !(row.source instanceof SyntheticValueSource synthetic) || synthetic.authority() == null
+		if (!enabled() || row == null || !(row.source instanceof SyntheticValueSource synthetic)
+				|| synthetic.authority() == null
 				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return false;
 		}

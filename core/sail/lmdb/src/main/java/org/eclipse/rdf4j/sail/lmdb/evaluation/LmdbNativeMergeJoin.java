@@ -101,8 +101,10 @@ final class LmdbNativeMergeJoin {
 		LmdbNativeCostVector leftWork = LmdbNativeCostVectors.plan(left, row, mask, Feature.BATCH_ROW);
 		LmdbNativeCostVector rightWork = LmdbNativeCostVectors.plan(right, row, mask, Feature.BATCH_ROW);
 		// Position both cursors before any result. Residual and catch-up seeks remain in the consumed phases.
-		LmdbNativeCostVector leftOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK, leftWork.low(Feature.INDEX_SEEK));
-		LmdbNativeCostVector rightOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK, rightWork.low(Feature.INDEX_SEEK));
+		LmdbNativeCostVector leftOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
+				leftWork.low(Feature.INDEX_SEEK));
+		LmdbNativeCostVector rightOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
+				rightWork.low(Feature.INDEX_SEEK));
 		LmdbNativeCostVector startup = leftOpen.plus(rightOpen);
 		// Either stream can stop when the other ends, so a complete-open scan floor is not mandatory here.
 		leftWork = LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(),
@@ -114,7 +116,8 @@ final class LmdbNativeMergeJoin {
 		double rightRun = LmdbNativeCostVectors.rows(right, row, mask | candidate.keyMask);
 		int limit = Math.max(1, candidate.maxRunRows);
 		LmdbNativeCostVector output = LmdbNativeCostVectors.perInputRow(Feature.BATCH_ROW, 1D, plan, row, mask)
-				.plus(rescanWork(candidate, row, mask, leftRows, outputRows, leftRun, rightRun, leftBounds, rightBounds));
+				.plus(rescanWork(candidate, row, mask, leftRows, outputRows, leftRun, rightRun, leftBounds,
+						rightBounds));
 		// FilterBatchCursor wraps the joined batches. Even a predicate that only reads one side runs on every
 		// emitted combination, not at its nested-loop placement depth.
 		long available = mask | plan.producedMask();
@@ -136,8 +139,9 @@ final class LmdbNativeMergeJoin {
 			int leftBuffer = rightRun > limit ? bufferRows(leftRun, limit) : 1;
 			ChunkedWork leftPhase = new ChunkedWork(leftInput.remaining(), leftInput.rows(), leftBuffer)
 					.withBufferedConsumer(outputRows, capacity);
-			ChunkedWork rightPhase = new ChunkedWork(rightInput.remaining(), rightInput.rows(), bufferRows(rightRun, limit))
-					.withBufferedConsumer(outputRows, capacity);
+			ChunkedWork rightPhase = new ChunkedWork(rightInput.remaining(), rightInput.rows(),
+					bufferRows(rightRun, limit))
+							.withBufferedConsumer(outputRows, capacity);
 			ChunkedWork outputPhase = new ChunkedWork(output.plus(catchUp), outputRows, capacity);
 			quote = new LmdbNativeCostQuote(startup, LmdbNativeCostVector.zero(), outputRows, false, false,
 					leftPhase.withIndependentPhase(rightPhase).withIndependentPhase(outputPhase));
@@ -155,9 +159,9 @@ final class LmdbNativeMergeJoin {
 	}
 
 	/**
-	 * A fitting run also reads the next key's pending record. Peel the initial pending record from the population,
-	 * then round the remainder by the run width: the lookahead overlaps the next run rather than enlarging every run.
-	 * The two expectations still add to exactly one input drain; neither part claims a mandatory prefix or tail.
+	 * A fitting run also reads the next key's pending record. Peel the initial pending record from the population, then
+	 * round the remainder by the run width: the lookahead overlaps the next run rather than enlarging every run. The
+	 * two expectations still add to exactly one input drain; neither part claims a mandatory prefix or tail.
 	 */
 	private static PendingInput pendingInput(LmdbNativeCostVector work, double rows) {
 		if (rows <= 0D) {
@@ -171,7 +175,8 @@ final class LmdbNativeMergeJoin {
 			double high = work.high(feature);
 			// One matching record is copied/decoded, but reaching it may walk any part of a residual range.
 			double firstHigh = feature == Feature.BATCH_ROW || feature == Feature.DECODED_ROW
-					? Math.min(1D, high) : high;
+					? Math.min(1D, high)
+					: high;
 			pending.add(feature, 0D, first, Math.max(first, firstHigh));
 			remaining.add(feature, 0D, Math.max(0D, work.expected(feature) - first), high);
 		}

@@ -39,7 +39,8 @@ class LmdbNativeCompilerFallbackCostTest {
 		assertEnvelope(original.startup(), quote.startup());
 		assertEnvelope(original.streaming(), quote.streaming());
 		assertThat(quote.total().expected(GENERATED_SOURCE_BYTE_CACHE_MISS))
-				.as("asynchronous compilation is not charged as blocking work").isZero();
+				.as("asynchronous compilation is not charged as blocking work")
+				.isZero();
 		assertThat(quote.total().expected(WORKER_START)).isEqualTo(4D);
 	}
 

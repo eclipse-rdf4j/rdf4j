@@ -180,13 +180,17 @@ class LmdbNativeOrderedPatternAdmissionTest {
 		Captured compiledQuote = candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
 		Captured interpretedQuote = candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED);
 		assertThat(compiledQuote.expectedFeatures()[LmdbNativeCostVector.Feature.GENERATED_ROW.ordinal()])
-				.as("the ordered compiled producer has its own generated execution work").isPositive();
+				.as("the ordered compiled producer has its own generated execution work")
+				.isPositive();
 		assertThat(interpretedQuote.expectedFeatures()[LmdbNativeCostVector.Feature.INTERPRETED_ROW.ordinal()])
-				.as("the interpreted peer prices its actual tier").isPositive();
+				.as("the interpreted peer prices its actual tier")
+				.isPositive();
 		assertThat(compiledQuote.expectedFeatures()[LmdbNativeCostVector.Feature.INDEX_SEEK.ordinal()])
-				.as("both tiers keep the native source accesses").isPositive();
+				.as("both tiers keep the native source accesses")
+				.isPositive();
 		assertThat(compiledQuote.expectedFeatures()[LmdbNativeCostVector.Feature.SORT_N_LOG2_N.ordinal()])
-				.as("an unbound ORDER key disappears from the lowered terminal").isZero();
+				.as("an unbound ORDER key disappears from the lowered terminal")
+				.isZero();
 		assertThat(candidate(ordered.getFirst(), LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED).admitted())
 				.isTrue();
 		assertThat(selected.stream().filter(selection -> selection.point().equals("ORDER")))
@@ -210,9 +214,11 @@ class LmdbNativeOrderedPatternAdmissionTest {
 			Captured quote = candidate(ordered, id);
 			assertThat(quote.admitted()).isTrue();
 			assertThat(quote.expectedFeatures()[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()])
-					.as("OFFSET rows never reach the BindingSet adapter").isEqualTo(5D);
+					.as("OFFSET rows never reach the BindingSet adapter")
+					.isEqualTo(5D);
 			assertThat(quote.highFeatures()[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()])
-					.as("the sunk LIMIT bounds adapter allocations").isEqualTo(5D);
+					.as("the sunk LIMIT bounds adapter allocations")
+					.isEqualTo(5D);
 		}
 	}
 
@@ -231,7 +237,8 @@ class LmdbNativeOrderedPatternAdmissionTest {
 			Captured quote = candidate(ordered, id);
 			assertThat(quote.admitted()).isTrue();
 			assertThat(quote.highFeatures()[LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION.ordinal()])
-					.as("the exact OFFSET consumes every physically possible row before publication").isZero();
+					.as("the exact OFFSET consumes every physically possible row before publication")
+					.isZero();
 		}
 	}
 

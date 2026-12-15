@@ -162,9 +162,9 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	/**
-	 * Read-only pricing view of an execution frame. All data, observations, and resource ownership remain
-	 * shared; only the declared frame changes. This constructor performs no initialization, source reads, reservations,
-	 * or array copies. The view is used only by estimators and must never open a cursor or close the shared scope.
+	 * Read-only pricing view of an execution frame. All data, observations, and resource ownership remain shared; only
+	 * the declared frame changes. This constructor performs no initialization, source reads, reservations, or array
+	 * copies. The view is used only by estimators and must never open a cursor or close the shared scope.
 	 */
 	private RowState(RowState original, long inputMask, int lexicalDepth, boolean encounterOrder) {
 		this.source = original.source;

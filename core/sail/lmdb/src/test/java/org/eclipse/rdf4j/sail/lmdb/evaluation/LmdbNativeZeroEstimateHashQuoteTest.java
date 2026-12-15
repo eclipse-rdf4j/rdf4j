@@ -289,7 +289,8 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 						.as("the quote may inspect metadata but cannot open either input cursor")
 						.isEqualTo(cursorsBeforeQuote);
 				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row))
-						.as("the explicit larger-probe-first chain justifies the real complete hash work").isNotNull();
+						.as("the explicit larger-probe-first chain justifies the real complete hash work")
+						.isNotNull();
 				LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, parsed,
 						false);
 				assertThat(lowered).isNotNull();

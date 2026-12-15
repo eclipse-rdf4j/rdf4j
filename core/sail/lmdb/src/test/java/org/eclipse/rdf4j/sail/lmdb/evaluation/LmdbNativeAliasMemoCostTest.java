@@ -29,10 +29,11 @@ import org.junit.jupiter.params.provider.MethodSource;
 class LmdbNativeAliasMemoCostTest {
 
 	static Stream<Arguments> memoFeatures() {
-		return Stream.of(Mode.values()).flatMap(mode -> Stream.of(
-				Arguments.of(mode, Feature.HASH_PROBE, 4D),
-				Arguments.of(mode, Feature.REPLAY_PUBLICATION_ROW, 100D),
-				Arguments.of(mode, Feature.DECODED_ROW, 300D)));
+		return Stream.of(Mode.values())
+				.flatMap(mode -> Stream.of(
+						Arguments.of(mode, Feature.HASH_PROBE, 4D),
+						Arguments.of(mode, Feature.REPLAY_PUBLICATION_ROW, 100D),
+						Arguments.of(mode, Feature.DECODED_ROW, 300D)));
 	}
 
 	@ParameterizedTest

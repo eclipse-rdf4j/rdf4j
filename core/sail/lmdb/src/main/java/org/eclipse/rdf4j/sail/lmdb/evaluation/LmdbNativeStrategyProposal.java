@@ -630,7 +630,8 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
 			double low = feature == LmdbNativeCostVector.Feature.GENERATED_ROW ? 0D : work.low(feature);
 			double high = feature == LmdbNativeCostVector.Feature.INTERPRETED_ROW
-					? LmdbNativeCostVector.upperAdd(work.high(feature), generatedHigh) : work.high(feature);
+					? LmdbNativeCostVector.upperAdd(work.high(feature), generatedHigh)
+					: work.high(feature);
 			result.add(feature, low, work.expected(feature), high);
 		}
 		return result.build();

@@ -164,7 +164,8 @@ class LmdbNativeDistinctWitnessQuoteTest {
 				assertThat(proposal).isNotNull();
 				assertThat(proposal.costQuote()).isNotNull();
 				assertThat(proposal.costQuote().total().expected(Feature.GENERATED_ROW))
-						.as("this is a generated producer quote, not a generic legacy work placeholder").isPositive();
+						.as("this is a generated producer quote, not a generic legacy work placeholder")
+						.isPositive();
 				var candidate = LmdbNativeStrategyProposal.candidate(proposal);
 				var strategy = LmdbNativeStrategy.<Void, RowCursor>of(LmdbNativeDecisionPoint.ROW, requested,
 						ignored -> LmdbNativeAdmission.of(candidate));
@@ -188,8 +189,13 @@ class LmdbNativeDistinctWitnessQuoteTest {
 				assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get() - interpretedBefore).isEqualTo(1L);
 				long interpretedRows = LmdbNativeKernelExecution.KERNEL_ROWS.get() - emittedBefore;
 				assertThat(interpretedRows).isEqualTo(ROOTS);
-				var quoted = selected.record().entries().stream().filter(entry -> entry.id().equals(requested))
-						.findFirst().orElseThrow().features();
+				var quoted = selected.record()
+						.entries()
+						.stream()
+						.filter(entry -> entry.id().equals(requested))
+						.findFirst()
+						.orElseThrow()
+						.features();
 				assertThat(quoted.low(Feature.GENERATED_ROW)).isZero();
 				assertThat(quoted.high(Feature.INTERPRETED_ROW))
 						.as("the requested producer keeps a ceiling for its actual interpreted serving tier")

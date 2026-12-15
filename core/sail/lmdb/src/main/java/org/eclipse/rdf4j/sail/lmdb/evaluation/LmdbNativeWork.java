@@ -369,7 +369,8 @@ record LmdbNativeWork(double low, double high) {
 			}
 			if (minus.sharedMask == 0L) {
 				// A disjoint RHS is drained once after the first left row, then its verdict is reused.
-				ExpectedEstimate right = expectedEstimate(minus.right, row, MinusPlan.independentBoundMask(row, boundMask));
+				ExpectedEstimate right = expectedEstimate(minus.right, row,
+						MinusPlan.independentBoundMask(row, boundMask));
 				return new ExpectedEstimate(left.rows(), addExpected(left.work(), right.work()));
 			}
 			ExpectedEstimate right = expectedEstimate(minus.right, row,

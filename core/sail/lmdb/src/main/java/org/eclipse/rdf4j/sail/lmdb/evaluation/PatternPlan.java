@@ -584,7 +584,8 @@ final class PatternPlan implements SlotPlan {
 		}
 		long context = c.isConstant() ? c.constant
 				: row != null && c.hasSlot() && (boundMask & row.boundMask() & (1L << c.slot)) != 0L
-						? row.slots[c.slot] : UNKNOWN;
+						? row.slots[c.slot]
+						: UNKNOWN;
 		return context != UNKNOWN && (namedContextScope && context == NULL_CONTEXT_ID
 				|| contexts.isFixed() && !contexts.contains(context));
 	}

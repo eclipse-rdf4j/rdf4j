@@ -112,7 +112,8 @@ class LmdbNativeHashAdmissionCostTest {
 		MultiJoinPlan plan = filteredPlan();
 		assertThat(LmdbNativeHashJoin.tryPlanKernel(plan, (PatternPlan) plan.children[0],
 				(PatternPlan) plan.children[1], row))
-				.as("a filter reading build payload cannot move ahead of HashProbe in the kernel").isNull();
+						.as("a filter reading build payload cannot move ahead of HashProbe in the kernel")
+						.isNull();
 	}
 
 	@Test

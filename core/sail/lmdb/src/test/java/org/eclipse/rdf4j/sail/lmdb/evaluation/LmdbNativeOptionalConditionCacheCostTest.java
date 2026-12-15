@@ -40,7 +40,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeOptionalConditionCacheCostTest {
 	private enum WitnessWrapper {
-		DIRECT, FILTER, EXTENSION, DISTINCT, ENTRY, DRAIN_DELEGATE, DRAIN_EFFECT
+		DIRECT,
+		FILTER,
+		EXTENSION,
+		DISTINCT,
+		ENTRY,
+		DRAIN_DELEGATE,
+		DRAIN_EFFECT
 	}
 
 	@ParameterizedTest
@@ -62,7 +68,8 @@ class LmdbNativeOptionalConditionCacheCostTest {
 		verify(Mode.SEQUENTIAL, probePresent ? 0 : 3, probePresent, WitnessWrapper.DIRECT);
 	}
 
-	private static void verify(Mode mode, int driverRows, boolean probePresent, WitnessWrapper wrapper) throws IOException {
+	private static void verify(Mode mode, int driverRows, boolean probePresent, WitnessWrapper wrapper)
+			throws IOException {
 		var values = SimpleValueFactory.getInstance();
 		NativeLmdbQuerySource store = mock(NativeLmdbQuerySource.class);
 		when(store.idOf(any(Value.class), anyInt())).thenReturn(NativeLmdbQuerySource.UNKNOWN_ID);

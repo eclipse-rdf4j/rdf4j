@@ -44,7 +44,8 @@ class LmdbNativeBushyHashSliceCostTest {
 		set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "1048576");
 		set(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "false");
 		row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100_000L)
-				.predicate(1L, 1D, 10_000L).predicate(2L, 10D, 10L));
+				.predicate(1L, 1D, 10_000L)
+				.predicate(2L, 10D, 10L));
 	}
 
 	@AfterEach

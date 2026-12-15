@@ -131,7 +131,8 @@ final class LmdbNativeAccessFacts {
 			LmdbNativeCostVector alternate = vector(alternateSource, sources, scans);
 			LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
 			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
-				result.add(feature, Math.min(preferred.low(feature), alternate.low(feature)), preferred.expected(feature),
+				result.add(feature, Math.min(preferred.low(feature), alternate.low(feature)),
+						preferred.expected(feature),
 						Math.max(preferred.high(feature), alternate.high(feature)));
 			}
 			return result.build();
@@ -178,7 +179,8 @@ final class LmdbNativeAccessFacts {
 	/** Facts for {@code pattern}; the pattern's compiled access profile is used, or {@code null} when it has none. */
 	static LmdbNativeAccessFacts forPattern(PatternPlan pattern, NativeLmdbQuerySource source) {
 		Objects.requireNonNull(pattern, "pattern");
-		return pattern.accessProfile == null ? null : new LmdbNativeAccessFacts(pattern, source, pattern.accessProfile, false);
+		return pattern.accessProfile == null ? null
+				: new LmdbNativeAccessFacts(pattern, source, pattern.accessProfile, false);
 	}
 
 	/** Access facts for the row cursor's selected source contract, including explicit persistent-index scans. */
