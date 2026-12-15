@@ -158,6 +158,21 @@ test("statements are a document for the Workbench to read, whatever their syntax
   }
 });
 
+test("a comma or a semicolon inside the angle brackets of an IRI is part of the IRI", () => {
+  assert.deepEqual(iris(interpret("<https://example.org/a,b:c>")), ["https://example.org/a,b:c"]);
+  assert.deepEqual(iris(interpret("<urn:a;x:y>,<urn:b>;ex:c")), ["urn:a;x:y", "urn:b", "http://example.org/c"]);
+  assert.deepEqual(
+    mentionedResources("see <https://example.org/a,b:c>, and ex:d", resolve).map((term) => term.value),
+    ["https://example.org/a,b:c", "http://example.org/d"],
+  );
+});
+
+test("a label is looked up with the spaces it was typed with; a line break in it is one space", () => {
+  assert.deepEqual(interpret("Ada  Lovelace"), { kind: "search", term: "Ada  Lovelace", unknownPrefixes: [] });
+  assert.deepEqual(interpret('"Ada  Lovelace"'), { kind: "search", term: "Ada  Lovelace", unknownPrefixes: [] });
+  assert.deepEqual(interpret("Ada \r\n  Lovelace"), { kind: "search", term: "Ada Lovelace", unknownPrefixes: [] });
+});
+
 test("plain words search the repository's labels", () => {
   assert.deepEqual(interpret("Albert Einstein"), { kind: "search", term: "Albert Einstein", unknownPrefixes: [] });
   assert.deepEqual(interpret("  ada\n lovelace "), { kind: "search", term: "ada lovelace", unknownPrefixes: [] });

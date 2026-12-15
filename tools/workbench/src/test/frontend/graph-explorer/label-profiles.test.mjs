@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   activeLabelRules,
+  chooseProfile,
   labelProfilesStorageKey,
   parseLabelProfiles,
   profileIsOn,
@@ -38,6 +39,19 @@ function memory() {
   const values = new Map();
   return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key), values };
 }
+
+test("a choice is added to the ones shown, also where the browser cannot keep them", () => {
+  const scope = "scope";
+  const kept = memory();
+  const first = chooseProfile(kept, scope, {}, "people", false);
+  assert.deepEqual(first, { people: false });
+  assert.deepEqual(readProfileChoices(kept, scope), { people: false });
+  // Storage that is blocked or full keeps nothing: the choices shown are still the ones the next choice adds to.
+  const blocked = { getItem: () => null, setItem: () => { throw new Error("blocked"); }, removeItem: () => {} };
+  const second = chooseProfile(blocked, scope, chooseProfile(blocked, scope, {}, "people", false), "accounts", false);
+  assert.deepEqual(second, { people: false, accounts: false });
+  assert.deepEqual(chooseProfile(undefined, scope, second, "people", true), { people: true, accounts: false });
+});
 
 test("served profiles are checked: an id, rules that can be kept, and the repositories they are on for", () => {
   assert.deepEqual(parseLabelProfiles(served), [

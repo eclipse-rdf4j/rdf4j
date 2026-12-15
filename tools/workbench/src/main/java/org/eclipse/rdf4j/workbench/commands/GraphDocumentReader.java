@@ -38,8 +38,9 @@ import org.eclipse.rdf4j.rio.helpers.BasicParserSettings;
  * of a larger document is read as kindly as its syntax allows: prefixes it does not declare are the caller's (the
  * repository's and the well-known ones), and a Turtle snippet may lack its final full stop.
  * <p>
- * Nothing is fetched or resolved while reading: the text has no base IRI, and the parsers keep their secure defaults
- * (no XML entities, only well-known JSON-LD contexts).
+ * Nothing is resolved while reading: the text has no base IRI. The parsers keep their secure defaults: XML entities are
+ * not expanded, and the only thing fetched is a remote JSON-LD context that is one of the well-known ones
+ * ({@code JSONLDSettings.WHITELIST}, such as schema.org's), which a host without network access cannot read.
  */
 final class GraphDocumentReader {
 
@@ -117,6 +118,10 @@ final class GraphDocumentReader {
 		List<RDFFormat> candidates = new ArrayList<>();
 		char first = document.charAt(0);
 		if (first == '{' || first == '[') {
+			if (hasARecordPerLine(document)) {
+				// Before JSON-LD, which reads the first record and says nothing of the others.
+				candidates.add(RDFFormat.NDJSONLD);
+			}
 			// Read as RDF/JSON instead when it has that strict shape (readAs).
 			candidates.add(RDFFormat.JSONLD);
 		} else if (looksLikeXml(document)) {
@@ -127,6 +132,25 @@ final class GraphDocumentReader {
 		// A deployment may leave a syntax's parser out.
 		candidates.removeIf(format -> !RDFParserRegistry.getInstance().has(format));
 		return candidates;
+	}
+
+	/**
+	 * Whether the text is NDJSON-LD with more than one record: every line that is not empty is a JSON object of its
+	 * own. One JSON-LD document that is written over several lines has lines that are no objects.
+	 */
+	private static boolean hasARecordPerLine(String document) {
+		int records = 0;
+		for (String line : document.split("\\R")) {
+			String record = line.strip();
+			if (record.isEmpty()) {
+				continue;
+			}
+			if (!record.startsWith("{") || !record.endsWith("}")) {
+				return false;
+			}
+			records++;
+		}
+		return records > 1;
 	}
 
 	/**

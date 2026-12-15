@@ -53,6 +53,11 @@ test("what the form says is the rule, with the prefixes it uses", () => {
   assert.throws(() => labelRuleOf({ type: "", text: "no predicate", asQuery: false }, prefixes.known, prefixes.resolve), /at least one \{predicate\}/);
   assert.throws(() => labelRuleOf({ type: "v:Person", text: "{foaf:name}", asQuery: false }, prefixes.known, prefixes.resolve), /No prefix v: is defined/);
   assert.throws(() => labelRuleOf({ type: "", text: "?resource foaf:name ?name", asQuery: true }, prefixes.known, prefixes.resolve), /must bind \?label/);
+  // A text longer than a rule can keep is refused here: kept, it would be dropped when the rules are saved.
+  const fits = `{foaf:name}${"x".repeat(4000 - "{foaf:name}".length)}`;
+  assert.equal(labelRuleOf({ type: "", text: fits, asQuery: false }, prefixes.known, prefixes.resolve).format.length, 4000);
+  assert.throws(() => labelRuleOf({ type: "", text: `${fits}x`, asQuery: false }, prefixes.known, prefixes.resolve), /at most 4,000 characters/);
+  assert.throws(() => labelRuleOf({ type: "", text: `?resource foaf:name ?label FILTER(?label != "${"x".repeat(4000)}")`, asQuery: true }, prefixes.known, prefixes.resolve), /at most 4,000 characters/);
 });
 
 test("a rule keeps reading its own prefixes while it is changed, where the page says otherwise or nothing", () => {

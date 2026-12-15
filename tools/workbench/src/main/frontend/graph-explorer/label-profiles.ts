@@ -136,6 +136,17 @@ export function saveProfileChoices(storage: RuleStorage | undefined, scope: stri
     else storage?.removeItem(labelProfilesStorageKey(scope));
   } catch {}
 }
+/**
+ * The choices once a profile is switched on or off: the ones `shown` with this one, which are saved. They are added
+ * to what the page shows and not to what the storage holds, which is older where the browser could not write it.
+ */
+export function chooseProfile(
+  storage: RuleStorage | undefined, scope: string, shown: ProfileChoices, id: string, on: boolean,
+): ProfileChoices {
+  const next: ProfileChoices = { ...shown, [id]: on };
+  saveProfileChoices(storage, scope, next);
+  return next;
+}
 
 export function parseStoredLabelRules(raw: string | null): LabelRule[] {
   if (!raw) return [];

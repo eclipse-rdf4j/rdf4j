@@ -258,6 +258,10 @@ export function labelRuleOf(
 ): LabelRule {
   const resolve = ownFirst(own, resolvePrefix);
   const body = draft.text.trim();
+  // A longer one is no rule that can be kept (isLabelRule): refused here, the draft stays to be shortened.
+  if (body.length > TEXT_LIMIT) {
+    throw new Error(`A ${draft.asQuery ? "pattern" : "format"} has at most ${TEXT_LIMIT.toLocaleString("en-US")} characters; this one has ${body.length.toLocaleString("en-US")}.`);
+  }
   const rule: LabelRule = draft.type.trim() ? { type: resolveTerm(draft.type, resolve) } : {};
   if (draft.asQuery) {
     checkLabelPattern(body);

@@ -94,7 +94,25 @@ function cleanToken(raw: string) {
 }
 
 /** A comma or semicolon separates two terms when a term starts right after it; inside an IRI it does not. */
-const TERM_SEPARATOR = /[,;](?=<|["'`]|[A-Za-z][A-Za-z0-9_.+-]*:|:)/;
+const TERM_SEPARATOR = /[,;](?=<|["'`]|[A-Za-z][A-Za-z0-9_.+-]*:|:)/g;
+
+/**
+ * A piece of text without white space, split at its term separators. One between the angle brackets of an IRI is part
+ * of the IRI, also where what follows it looks like the start of a name (`<https://example.org/a,b:c>`).
+ */
+function splitTerms(piece: string): string[] {
+  if (!/[,;]/.test(piece)) return [piece];
+  const iris = [...piece.matchAll(/<[^<>]*>/g)].map((iri) => [iri.index, iri.index + iri[0].length - 1] as const);
+  const parts: string[] = [];
+  let start = 0;
+  for (const separator of piece.matchAll(TERM_SEPARATOR)) {
+    if (iris.some(([from, to]) => separator.index > from && separator.index < to)) continue;
+    parts.push(piece.slice(start, separator.index));
+    start = separator.index + 1;
+  }
+  parts.push(piece.slice(start));
+  return parts;
+}
 
 /** The text as the tokens of a list: split at whitespace and separators, without wrapping and bullets. */
 function listTokens(text: string): string[] {
@@ -110,7 +128,7 @@ function listTokens(text: string): string[] {
   }
   return text
     .split(/\s+/)
-    .flatMap((piece) => piece.split(TERM_SEPARATOR))
+    .flatMap(splitTerms)
     .map(cleanToken)
     .filter((token) => token && !/^[-*•·–—]+$/.test(token));
 }
@@ -191,9 +209,10 @@ export function interpretAddInput(input: string, resolvePrefix: PrefixResolver):
   const operation = sparqlOperation(text);
   if (operation) return operation;
 
-  // A phrase in quotes is the phrase.
+  // A phrase in quotes is the phrase. A label is looked up exactly (entitySearchQuery), so it keeps the spaces it was
+  // typed with; a line break, which is how a pasted label wraps, is one space.
   const quoted = /^(["'])([^"']*)\1$/.exec(text);
-  const words = (quoted ? quoted[2] : text).replace(/\s+/g, " ").trim();
+  const words = (quoted ? quoted[2] : text).replace(/\s*[\r\n]\s*/g, " ").trim();
   if (words && !terms.length && !RDF_SYNTAX.test(words) && words.length <= SEARCH_LENGTH_LIMIT) {
     return { kind: "search", term: words, unknownPrefixes: allNames ? unknownPrefixes : [] };
   }
@@ -242,7 +261,7 @@ export function mentionedResources(text: string, resolvePrefix: PrefixResolver):
   const terms = text
     .trim()
     .split(/\s+/)
-    .flatMap((piece) => piece.split(TERM_SEPARATOR))
+    .flatMap(splitTerms)
     .flatMap((piece) => {
       const token = cleanToken(piece);
       // Also without the punctuation of the sentence it stands in.

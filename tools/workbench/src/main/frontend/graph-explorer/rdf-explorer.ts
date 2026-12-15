@@ -613,7 +613,11 @@ export class RdfExplorer {
         if (rule.format) {
           formatted.add(entry.id);
           rule.predicates.forEach((predicate) => predicates.add(predicate));
-        } else if (rule.query) asked.set(rule, [...(asked.get(rule) ?? []), entry.id]);
+        } else if (rule.query) {
+          const ids = asked.get(rule);
+          if (ids) ids.push(entry.id);
+          else asked.set(rule, [entry.id]);
+        }
       }
     }
     const chunks = (ids: string[]) => Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) => ids.slice(index * 100, index * 100 + 100));

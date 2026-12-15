@@ -221,6 +221,20 @@ class GraphServletDocumentTest {
 	}
 
 	@Test
+	void ndjsonLdWithSeveralRecordsIsReadWhole() throws Exception {
+		JsonNode json = parsed(
+				"""
+						{"@context": {"name": "http://xmlns.com/foaf/0.1/name"}, "@id": "urn:a", "name": "Ada"}
+						{"@context": {"name": "http://xmlns.com/foaf/0.1/name"}, "@id": "urn:b", "name": "Grace"}
+						""");
+
+		assertThat(json.path("rdf4j:format").asText()).isEqualTo("NDJSON-LD");
+		assertThat(statements(json)).containsExactlyInAnyOrder(
+				"urn:a http://xmlns.com/foaf/0.1/name Ada",
+				"urn:b http://xmlns.com/foaf/0.1/name Grace");
+	}
+
+	@Test
 	void rdfXmlIsRead() throws Exception {
 		JsonNode json = parsed(
 				"""
