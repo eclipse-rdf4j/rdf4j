@@ -49,11 +49,16 @@ public class HTTPGraphQuery extends AbstractHTTPQuery implements GraphQuery {
 	@Override
 	public GraphQueryResult evaluate() throws QueryEvaluationException {
 		RDF4JProtocolSession client = conn.getSesameSession();
-		try (HTTPRepository.OutgoingQuery ignored = conn.getRepository().beginOutgoingQuery(client)) {
+		try (HTTPRepository.OutgoingQuery outgoing = conn.getRepository().beginOutgoingQuery(client)) {
 			applyLmdbQueryHints();
 			conn.flushTransactionState(Protocol.Action.QUERY);
-			return client.sendGraphQuery(queryLanguage, queryString, baseURI, dataset, getIncludeInferred(),
-					getMaxExecutionTime(), ((WeakReference<?>) null), getBindingsArray());
+			Runnable responseCleanup = outgoing.responseCleanup();
+			if (responseCleanup == null) {
+				return client.sendGraphQuery(queryLanguage, queryString, baseURI, dataset, getIncludeInferred(),
+						getMaxExecutionTime(), ((WeakReference<?>) null), getBindingsArray());
+			}
+			return outgoing.retain(client.sendGraphQueryWithResponseCleanup(queryLanguage, queryString, baseURI,
+					dataset, getIncludeInferred(), getMaxExecutionTime(), responseCleanup, getBindingsArray()));
 		} catch (IOException | RepositoryException | MalformedQueryException e) {
 			throw new HTTPQueryEvaluationException(e.getMessage(), e);
 		}
