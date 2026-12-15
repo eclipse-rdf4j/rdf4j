@@ -92,9 +92,11 @@ class LmdbDatasetStatementCursorReuseTest {
 			}
 			assertEquals(1, fixture.cursors.size(),
 					"Successive completed path hops must share one allocated record cursor");
-			verify(fixture.triples, times(1)).getTriplesRetained(any(TxnManager.Txn.class), anyLong(), anyLong(),
+			verify(fixture.triples, times(1)).getStatementTriplesRetained(any(TxnManager.Txn.class), anyLong(),
+					anyLong(),
 					anyLong(), anyLong(), anyBoolean(), isNull());
-			verify(fixture.triples, times(EDGES)).resetTriples(eq(fixture.cursors.getFirst()), anyLong(), anyLong(),
+			verify(fixture.triples, times(EDGES)).resetStatementTriples(eq(fixture.cursors.getFirst()), anyLong(),
+					anyLong(),
 					anyLong(), anyLong(), anyBoolean());
 		}
 	}
@@ -124,7 +126,7 @@ class LmdbDatasetStatementCursorReuseTest {
 			// No later, independent lookup may write into a raw iterator's buffer.
 			assertArrayEquals(afterRawClose, retainedRow);
 			assertEquals(1, fixture.cursors.size());
-			verify(fixture.triples, times(1)).resetTriples(any(LmdbRecordIterator.class), anyLong(), anyLong(),
+			verify(fixture.triples, times(1)).resetStatementTriples(any(LmdbRecordIterator.class), anyLong(), anyLong(),
 					anyLong(), anyLong(), anyBoolean());
 		}
 	}
@@ -149,7 +151,7 @@ class LmdbDatasetStatementCursorReuseTest {
 					"Re-aiming a completed inner probe must not move the still-open outer cursor");
 			assertEquals(2, fixture.cursors.size(),
 					"Two overlapping scans need two cursors, and sequential inner scans must reuse theirs");
-			verify(fixture.triples, times(1)).resetTriples(any(LmdbRecordIterator.class), anyLong(), anyLong(),
+			verify(fixture.triples, times(1)).resetStatementTriples(any(LmdbRecordIterator.class), anyLong(), anyLong(),
 					anyLong(), anyLong(), anyBoolean());
 		}
 	}
@@ -350,7 +352,7 @@ class LmdbDatasetStatementCursorReuseTest {
 					}
 				});
 				assertTrue(failure.getMessage().contains("SNAPSHOT"));
-				verify(fixture.triples, times(0)).resetTriples(eq(cursor), anyLong(), anyLong(), anyLong(),
+				verify(fixture.triples, times(0)).resetStatementTriples(eq(cursor), anyLong(), anyLong(), anyLong(),
 						anyLong(), anyBoolean());
 
 				try (SailDataset fresh = fixture.dataset();
@@ -505,14 +507,14 @@ class LmdbDatasetStatementCursorReuseTest {
 			// doAnswer()/when(): a concurrent background call could otherwise consume unfinished stubbing.
 			return mock(TripleStore.class, withSettings().spiedInstance(real).defaultAnswer(invocation -> {
 				String method = invocation.getMethod().getName();
-				if (method.equals("resetTriples")) {
+				if (method.equals("resetStatementTriples")) {
 					RuntimeException failure = resetFailure.get();
 					if (failure != null) {
 						throw failure;
 					}
 				}
 				Object result = invocation.callRealMethod();
-				if (method.equals("getTriplesRetained") && invocation.getArguments().length == 7) {
+				if (method.equals("getStatementTriplesRetained") && invocation.getArguments().length == 7) {
 					LmdbRecordIterator cursor = mock(LmdbRecordIterator.class,
 							withSettings().spiedInstance(result).defaultAnswer(cursorInvocation -> {
 								if (cursorInvocation.getMethod().getName().equals("reset")
