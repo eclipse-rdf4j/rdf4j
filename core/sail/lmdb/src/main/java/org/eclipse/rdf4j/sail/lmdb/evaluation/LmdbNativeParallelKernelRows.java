@@ -173,6 +173,11 @@ final class LmdbNativeParallelKernelRows {
 			return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(graphShape, workers),
 					LmdbNativeStaticPrior.parallelAdmission(graphShape), workers);
 		}
+		var subquery = LmdbNativeComposedKernelPartitions.subqueryWork(lowered, arg, row, workers, null);
+		if (subquery != null) {
+			return new RootQuote(LmdbNativeStaticPrior.parallelSpeedup(subquery.shape(), subquery.workers()),
+					subquery.setup(), subquery.workers(), subquery);
+		}
 		double rootRows = estimatedRootRows;
 		if (root.adjacency >= 0) {
 			var adjacency = bindings.adjacencies[root.adjacency];
@@ -223,7 +228,12 @@ final class LmdbNativeParallelKernelRows {
 		};
 	}
 
-	record RootQuote(double speedup, LmdbNativeCostVector admission, int workerLimit) {
+	record RootQuote(double speedup, LmdbNativeCostVector admission, int workerLimit,
+			LmdbNativeComposedKernelPartitions.SubqueryWork subquery) {
+		private RootQuote(double speedup, LmdbNativeCostVector admission, int workerLimit) {
+			this(speedup, admission, workerLimit, null);
+		}
+
 		private static final RootQuote SERIAL = new RootQuote(1D, LmdbNativeCostVector.zero(), Integer.MAX_VALUE);
 	}
 
@@ -369,7 +379,11 @@ final class LmdbNativeParallelKernelRows {
 		int graphSite = composedForced || automaticGraph
 				? LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings)
 				: -1;
-		int subquerySite = composedForced && graphSite < 0 && !unionRoot
+		var automaticSubquery = !composedForced && quotedReservation != null && rank == null
+				? LmdbNativeComposedKernelPartitions.subqueryWork(lowered, arg, row, quotedReservation.grantedWorkers(),
+						null)
+				: null;
+		int subquerySite = (composedForced || automaticSubquery != null) && graphSite < 0 && !unionRoot
 				? LmdbNativeComposedKernelPartitions.boundedSubqueryRoot(lowered.kernel, bindings)
 				: -1;
 		boolean composedRoot = unionRoot || graphSite >= 0 || subquerySite >= 0;
@@ -446,7 +460,10 @@ final class LmdbNativeParallelKernelRows {
 		if (subquerySite >= 0) {
 			try {
 				subquery = LmdbNativeComposedKernelPartitions.prepareSubquery(workerKernel, bindings, row, subquerySite,
-						desiredWorkers, kernelFactory, quotedReservation);
+						desiredWorkers, kernelFactory, quotedReservation, queryViews,
+						!emit.distinct && mods.orderKeys == null
+								&& mods.limit < 0L && mods.offset == 0L && rank == null,
+						automaticSubquery);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}

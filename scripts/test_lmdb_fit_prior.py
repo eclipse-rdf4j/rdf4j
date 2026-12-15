@@ -18,6 +18,11 @@ SPEC.loader.exec_module(FIT)
 
 class LmdbFitPriorTest(unittest.TestCase):
 
+    def test_physical_probe_and_replay_prices_match_the_selector(self):
+        self.assertEqual(FIT.HAND_PRIOR.get("ADJACENCY_PROBE"), 65.0)
+        self.assertEqual(FIT.HAND_PRIOR.get("REPLAY_PUBLICATION_ROW"), FIT.HAND_PRIOR["OUTPUT_MATERIALIZATION"])
+
+
     def test_constant_single_feature_converges_without_oscillation(self):
         rows = [([1.0], 10.0, None), ([1.0], 10.0, None)]
         self.assertAlmostEqual(FIT.nnls(rows, 1)[0], 10.0, places=6)

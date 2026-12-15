@@ -116,6 +116,7 @@ final class LmdbNativeParallelKernelAggregate {
 	private static final String NON_ZERO_WORKERS_METRIC = "nativeIrParallelWorkersWithNonZeroWorkActual";
 	private static final String MORSELS_PER_WORKER_METRIC = "nativeIrParallelMorselsPerWorkerActual";
 	private static final String ROWS_PER_WORKER_METRIC = "nativeIrParallelRowsPerWorkerActual";
+	private static final String PHYSICAL_WORK_PER_WORKER_METRIC = "nativeIrParallelPhysicalWorkPerWorkerActual";
 	private static final String STEALS_METRIC = "nativeIrParallelStealsActual";
 	private static final String WORKER_OVERLAP_NANOS_METRIC = "nativeIrParallelWorkerOverlapNanosActual";
 	private static final String MERGE_NANOS_METRIC = "nativeIrParallelMergeNanosActual";
@@ -126,6 +127,7 @@ final class LmdbNativeParallelKernelAggregate {
 	private static final String CONTEXT_VALUES_COPIED_METRIC = "nativeIrParallelContextValuesCopiedActual";
 	private static final String BIND_EVALUATIONS_METRIC = "nativeIrParallelBindEvaluationsActual";
 	private static final String VALUE_FILTER_EVALUATIONS_METRIC = "nativeIrParallelValueFilterEvaluationsActual";
+	private static final String PLAN_ROWS_OPENS_METRIC = "nativeIrParallelPlanRowsOpensActual";
 	private static final String WORKER_COUNTERS_METRIC = "nativeIrParallelWorkerCountersActual";
 	private static final String DECLINE_REASON_METRIC = "nativeIrParallelDeclineReasonActual";
 	static final String REDUCTION_METRIC = "nativeIrParallelReductionActual";
@@ -366,7 +368,11 @@ final class LmdbNativeParallelKernelAggregate {
 		int graphSite = composedForced || automaticGraph
 				? LmdbNativeComposedKernelPartitions.graphRoot(lowered.kernel, bindings)
 				: -1;
-		int subquerySite = composedForced && graphSite < 0 && !unionRoot
+		var automaticSubquery = !orderedReplay && !composedForced && quotedReservation != null
+				? LmdbNativeComposedKernelPartitions.subqueryWork(lowered, arg, row, quotedReservation.grantedWorkers(),
+						layout.groupEngineSlots)
+				: null;
+		int subquerySite = (composedForced || automaticSubquery != null) && graphSite < 0 && !unionRoot
 				? LmdbNativeComposedKernelPartitions.boundedSubqueryRoot(lowered.kernel, bindings)
 				: -1;
 		boolean composedRoot = unionRoot || graphSite >= 0 || subquerySite >= 0;
@@ -568,7 +574,7 @@ final class LmdbNativeParallelKernelAggregate {
 		if (subquerySite >= 0) {
 			try {
 				subquery = LmdbNativeComposedKernelPartitions.prepareSubquery(workerKernel, bindings, row, subquerySite,
-						desiredWorkers, kernelFactory, quotedReservation);
+						desiredWorkers, kernelFactory, quotedReservation, queryViews, true, automaticSubquery);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
@@ -2291,7 +2297,7 @@ final class LmdbNativeParallelKernelAggregate {
 		ConcurrentLinkedQueue<RootTask> taskQueue = rootTasks ? new ConcurrentLinkedQueue<>() : null;
 		if (composedWork != null) {
 			for (int index = 0; index < composedWork.size(); index++) {
-				taskQueue.add(new RootTask(null, composedWork.get(index), index));
+				taskQueue.add(new RootTask(null, composedWork.get(index), composedWork.get(index).ordinal(index)));
 			}
 		} else if (taskQueue != null) {
 			for (int index = 0; index < scanPartitions.length; index++) {
@@ -4282,6 +4288,7 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeExplain.setRuntimeMetric(target, NON_ZERO_WORKERS_METRIC, nonZeroWorkers);
 			LmdbNativeExplain.setRuntimeMetric(target, MORSELS_PER_WORKER_METRIC, render(morsels));
 			LmdbNativeExplain.setRuntimeMetric(target, ROWS_PER_WORKER_METRIC, render(rows));
+			LmdbNativeExplain.setRuntimeMetric(target, PHYSICAL_WORK_PER_WORKER_METRIC, renderAggregateInput());
 			LmdbNativeExplain.setRuntimeMetric(target, STEALS_METRIC, steals.get());
 			KernelWorkCounters total = new KernelWorkCounters();
 			for (KernelWorkCounters counters : workerCounters) {
@@ -4298,6 +4305,7 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeExplain.setRuntimeMetric(target, BIND_EVALUATIONS_METRIC, total.bindEvaluations());
 			LmdbNativeExplain.setRuntimeMetric(target, VALUE_FILTER_EVALUATIONS_METRIC,
 					total.valueFilterEvaluations());
+			LmdbNativeExplain.setRuntimeMetric(target, PLAN_ROWS_OPENS_METRIC, total.planRowsOpens());
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_COUNTERS_METRIC, render(workerCounters));
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_OVERLAP_NANOS_METRIC, workerOverlapNanos());
 			long mergeNanos = mergeStartNanos == 0L ? 0L : Math.max(0L, System.nanoTime() - mergeStartNanos);
@@ -4334,6 +4342,16 @@ final class LmdbNativeParallelKernelAggregate {
 				return Long.MAX_VALUE;
 			}
 			return left + right;
+		}
+
+		/** Joined rows folded into the aggregate by each worker in either execution tier. */
+		private String renderAggregateInput() {
+			long[] input = new long[workerCounters.length];
+			for (int worker = 0; worker < input.length; worker++) {
+				KernelWorkCounters counters = workerCounters[worker];
+				input[worker] = counters == null ? 0L : counters.aggregateInputRows();
+			}
+			return render(input);
 		}
 
 		private static String render(long[] values) {

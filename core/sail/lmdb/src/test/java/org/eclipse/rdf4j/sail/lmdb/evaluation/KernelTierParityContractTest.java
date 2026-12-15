@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.*;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -258,6 +259,7 @@ public class KernelTierParityContractTest {
 				kernel.bind(context(sample(), plan, null));
 				eq(rows(new long[] { 10 }, new long[] { 20 }), drain(kernel, ir, 1));
 				eq(2, plan.opens);
+				eq(2L, kernel.workCounters().planRowsOpens());
 				eq(0, plan.active);
 				eq(2, plan.closes);
 				eq(20L, plan.inputs[0]);
@@ -280,6 +282,7 @@ public class KernelTierParityContractTest {
 					kernel.bind(context(sample(), plan, null));
 					eq(List.of(), drain(kernel, ir, 1));
 					eq(2, plan.opens);
+					eq(2L, kernel.workCounters().planRowsOpens());
 					eq(0, plan.active);
 					eq(2, plan.closes);
 				}
@@ -399,10 +402,33 @@ public class KernelTierParityContractTest {
 				eq("[1, 2]", Arrays.toString(page));
 				eq(2, plan.consumed);
 				eq(1, plan.fills);
+				eq(1L, kernel.workCounters().planRowsOpens());
 				eq(1, kernel.fill(page, 2));
 				eq(3L, page[0]);
+				eq(1L, kernel.workCounters().planRowsOpens());
+				eq(0L, kernel.workCounters().aggregateInputRows());
 			}
 			eq(1, plan.closes);
+		}
+	}
+
+	@Test
+	void blockingPlanCountsJoinedRowsAndPhysicalOpensInBothTiers() throws Exception {
+		var count = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+				OutputMods.none());
+		Kernel ir = new Kernel(2, List.of(new EnumerateDomain(0, 1), new PlanRows(0, new int[] { 0 })), count,
+				Kernel.TelemetryMode.FULL);
+		for (boolean compiled : new boolean[] { false, true }) {
+			var plan = new Plan(new long[] { 1 }, new long[] { 2 }, new long[] { 3 });
+			JaninoKernel kernel = compiled ? KernelCompilationTestSupport.compile(ir) : interpreted(ir);
+			try (AutoCloseable ignored = kernel::close) {
+				kernel.bind(context(null, plan, null));
+				eq(rows(new long[] { 6 }), drain(kernel, ir, 1));
+				eq(2, plan.opens);
+				assertAll(compiled ? "compiled" : "interpreted",
+						() -> eq(2L, kernel.workCounters().planRowsOpens()),
+						() -> eq(6L, kernel.workCounters().aggregateInputRows()));
+			}
 		}
 	}
 

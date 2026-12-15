@@ -3115,10 +3115,22 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 								recipeLateralFrames, recipeDeclaredInputs));
 			};
 		}
+		long assured = 0L;
+		// Only a binding emitted by every lexical row may drive a keyed probe. In particular SERVICE
+		// SILENT may pass through an empty input on failure, even if its body always binds the key.
+		var analysis = lexicalBindingAnalysis != null ? lexicalBindingAnalysis
+				: QueryAlgebraBindingAnalysis.withGuaranteedInputNames(expr, Set.of());
+		var outputs = analysis.outputFacts(expr);
+		Set<String> assuredNames = outputs.guaranteedOutputsKnown() ? outputs.guaranteedOutputs() : Set.of();
+		for (int i = 0; i < outNames.length; i++) {
+			if (assuredNames.contains(outNames[i])) {
+				assured |= 1L << outSlots[i];
+			}
+		}
 		return new NativeSubqueryPlan(prepared.step(), outSlots, outNames, frameInputSlots, sourceNames, parameterNames,
 				privateParameters.toArray(String[]::new), boundary, prepared.context(), workerFactory,
 				prepared.lateralStepFactory(), canDiscardWithoutEvaluation(expr),
-				LmdbNativeCostVectors.algebraRowLimit(expr));
+				LmdbNativeCostVectors.algebraRowLimit(expr), assured);
 	}
 
 	/** One lexical preparation recipe, bound independently to the coordinator or an actual worker authority. */

@@ -160,6 +160,7 @@ class LmdbNativeRunCountTest {
 			assertThat(out).containsExactly(14L);
 			assertThat(kernel.fill(out, 1)).isZero();
 			assertThat(kernel.workCounters().optionalArmOpens()).isEqualTo(2);
+			assertThat(kernel.workCounters().aggregateInputRows()).isEqualTo(14L);
 		} finally {
 			kernel.close();
 		}

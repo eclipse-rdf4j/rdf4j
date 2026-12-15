@@ -1317,6 +1317,135 @@ final class LmdbNativeKernelPartitions {
 		}
 	}
 
+	/**
+	 * Exposes only the window {@code [lo, hi)} of the run of one key; every other key reads through unchanged. Used to
+	 * split one heavy run across parallel workers. The run handle of the windowed key is remembered when
+	 * {@link #find(long)} resolves it, because handles are stable per key and opaque. A view instance belongs to one
+	 * worker and is not thread safe. Borrowed-slice, factor-source, key-enumeration and page capabilities are left at
+	 * their unsupported defaults so that callers read the run through the offset-based methods below.
+	 */
+	static final class RunWindowView implements NativeLmdbQuerySource.NativeAdjacency {
+		private final NativeLmdbQuerySource.NativeAdjacency delegate;
+		private final long key;
+		private final long lo;
+		private final long hi;
+		private long windowHandle = Long.MIN_VALUE;
+
+		RunWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long key, long lo, long hi) {
+			this.delegate = Objects.requireNonNull(delegate, "delegate");
+			if (lo < 0L || hi < lo) {
+				throw new IllegalArgumentException("invalid run window: [" + lo + ", " + hi + ")");
+			}
+			this.key = key;
+			this.lo = lo;
+			this.hi = hi;
+		}
+
+		@Override
+		public long find(long probe) {
+			long handle = delegate.find(probe);
+			if (probe == key && handle > 0L) {
+				windowHandle = handle;
+			}
+			return handle;
+		}
+
+		@Override
+		public int findBatch(long[] keys, int keyOffset, int count, long[] runHandles, int runOffset) {
+			int found = delegate.findBatch(keys, keyOffset, count, runHandles, runOffset);
+			for (int i = 0; i < count; i++) {
+				if (keys[keyOffset + i] == key && runHandles[runOffset + i] > 0L) {
+					windowHandle = runHandles[runOffset + i];
+				}
+			}
+			return found;
+		}
+
+		@Override
+		public boolean runsNeighborOrdered() {
+			return delegate.runsNeighborOrdered();
+		}
+
+		@Override
+		public long size(long runHandle) {
+			long size = delegate.size(runHandle);
+			if (runHandle != windowHandle) {
+				return size;
+			}
+			return Math.max(0L, Math.min(hi, size) - lo);
+		}
+
+		@Override
+		public long neighborAt(long runHandle, long runOffset) {
+			return delegate.neighborAt(runHandle, shift(runHandle, runOffset));
+		}
+
+		@Override
+		public long contextAt(long runHandle, long runOffset) {
+			return delegate.contextAt(runHandle, shift(runHandle, runOffset));
+		}
+
+		@Override
+		public int copyNeighbors(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			return delegate.copyNeighbors(runHandle, shift(runHandle, runOffset), clamp(runHandle, runOffset, length),
+					target, targetOffset);
+		}
+
+		@Override
+		public int copyContexts(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			return delegate.copyContexts(runHandle, shift(runHandle, runOffset), clamp(runHandle, runOffset, length),
+					target, targetOffset);
+		}
+
+		@Override
+		public long lowerBound(long runHandle, long fromOffset, long neighbor, long context) {
+			long found = delegate.lowerBound(runHandle, shift(runHandle, fromOffset), neighbor, context);
+			if (found < 0L || runHandle != windowHandle) {
+				return found;
+			}
+			return Math.min(Math.max(0L, found - lo), size(runHandle));
+		}
+
+		@Override
+		public void contextSpan(long runHandle, long fromOffset, ContextSpan target) {
+			delegate.contextSpan(runHandle, shift(runHandle, fromOffset), target);
+			if (runHandle == windowHandle) {
+				target.set(Math.min(target.end(), Math.min(hi, delegate.size(runHandle))) - lo,
+						target.hasCommonContext() ? target.commonContext() : -1L);
+			}
+		}
+
+		@Override
+		public long neighborInContextSpan(long runHandle, long offset) {
+			return delegate.neighborInContextSpan(runHandle, shift(runHandle, offset));
+		}
+
+		@Override
+		public long contextInContextSpan(long runHandle, long offset) {
+			return delegate.contextInContextSpan(runHandle, shift(runHandle, offset));
+		}
+
+		@Override
+		public int copyContextSpan(long runHandle, long fromOffset, int length, long[] neighbors, int neighborOffset,
+				long[] contexts, int contextOffset) {
+			return delegate.copyContextSpan(runHandle, shift(runHandle, fromOffset),
+					clamp(runHandle, fromOffset, length),
+					neighbors, neighborOffset, contexts, contextOffset);
+		}
+
+		private long shift(long runHandle, long offset) {
+			return runHandle == windowHandle ? offset + lo : offset;
+		}
+
+		/** Keeps a bulk read inside the window; a read of a foreign run is not limited. */
+		private int clamp(long runHandle, long offset, int length) {
+			if (runHandle != windowHandle) {
+				return length;
+			}
+			return (int) Math.max(0L, Math.min(length, size(runHandle) - offset));
+		}
+	}
+
 	/** Exact physical-page window over one predicate of a worker-owned wildcard view. */
 	static final class WildcardPageWindow implements NativeLmdbQuerySource.WildcardAdjacency {
 		private final NativeLmdbQuerySource.WildcardAdjacency delegate;

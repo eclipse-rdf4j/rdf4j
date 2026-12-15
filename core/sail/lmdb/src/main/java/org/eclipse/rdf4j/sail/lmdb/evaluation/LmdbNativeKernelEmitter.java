@@ -974,6 +974,7 @@ final class LmdbNativeKernelEmitter {
 					.append(cursor)
 					.append(" = null;\n")
 					.append("        }\n")
+					.append("        workCounters.recordAggregateInput(matchedRoots);\n")
 					.append("        flatCount = matchedRoots;\n")
 					.append("    }\n\n");
 			return body.toString();
@@ -2830,7 +2831,9 @@ final class LmdbNativeKernelEmitter {
 			for (boolean e : exact) {
 				body.append(e).append(',');
 			}
-			body.append("}, cancel);\n        Throwable failure = null;\n        try {\n");
+			body.append("}, cancel);\n")
+					.append("        workCounters.recordPlanRowsOpen();\n")
+					.append("        Throwable failure = null;\n        try {\n");
 			boolean countPartitions = LmdbNativeKernelIr.permitsPrefixPartitions(aggregate);
 			if (countPartitions) {
 				body.append("            m.permitPrefixPartitions();\n");
@@ -3019,6 +3022,9 @@ final class LmdbNativeKernelEmitter {
 			StringBuilder source = new StringBuilder("    private void updateMarginal" + request + "(long n) {\n"
 					+ "        updateMarginal" + request + "(n, -1);\n    }\n\n"
 					+ "    private void updateMarginal" + request + "(long n, int g) {\n");
+			if (aggregate.accountsForInput(channels)) {
+				source.append("        workCounters.recordAggregateInput(n);\n");
+			}
 			if (kernel.boundedGroups) {
 				source.append("        if (groupSink != null) {\n");
 				for (int i = 0; i < aggregate.groupCols.length; i++) {
@@ -3170,7 +3176,7 @@ final class LmdbNativeKernelEmitter {
 					.append("        releaseAggregateBytes(oldBytes);\n")
 					.append("    }\n\n");
 
-			source.append("    private void update() {\n");
+			emitAggregateUpdateStart(source, false);
 			emitBoundedCountUpdate(source, aggregate, "1L");
 			if (aggregate.groupCols.length == 0) {
 				source.append("        int g = 0;\n");
@@ -3512,16 +3518,29 @@ final class LmdbNativeKernelEmitter {
 					.append("    }\n\n");
 		}
 
+		private void emitAggregateUpdateStart(StringBuilder source, boolean weighted) {
+			if (weighted) {
+				source.append("    private void updateBy(long n) {\n")
+						.append("        if (n <= 0L) return;\n");
+				if (weightedPipeline != null) {
+					source.append("        n = countWeights.accepted(n);\n");
+				}
+				source.append("        workCounters.recordAggregateInput(n);\n");
+			} else {
+				source.append("    private void update() {\n")
+						.append("        workCounters.recordAggregateInput(1L);\n");
+			}
+		}
+
 		private void emitStreamingAggregateSupport(StringBuilder source, Aggregate aggregate) {
-			source.append("    private void update() {\n")
-					.append("        beginGroup();\n");
+			emitAggregateUpdateStart(source, false);
+			source.append("        beginGroup();\n");
 			emitStreamingAggregateUpdates(source, aggregate, false);
 			source.append("    }\n\n");
 
 			if (needsBulkCountUpdate()) {
-				source.append("    private void updateBy(long n) {\n")
-						.append("        if (n <= 0L) return;\n")
-						.append("        beginGroup();\n");
+				emitAggregateUpdateStart(source, true);
+				source.append("        beginGroup();\n");
 				emitStreamingAggregateUpdates(source, aggregate, true);
 				source.append("    }\n\n");
 			}
@@ -5347,11 +5366,7 @@ final class LmdbNativeKernelEmitter {
 		 * as {@code update()} does and then folds {@code n} accepted rows into the counting accumulators at once.
 		 */
 		private void emitBulkCountUpdate(StringBuilder source, Aggregate aggregate) {
-			source.append("    private void updateBy(long n) {\n")
-					.append("        if (n <= 0L) return;\n");
-			if (weightedPipeline != null) {
-				source.append("        n = countWeights.accepted(n);\n");
-			}
+			emitAggregateUpdateStart(source, true);
 			emitBoundedCountUpdate(source, aggregate, "n");
 			if (aggregate.groupCols.length == 0) {
 				source.append("        int g = 0;\n");
@@ -7545,8 +7560,7 @@ final class LmdbNativeKernelEmitter {
 				String cursor = "pc" + plan.plan;
 				String buffer = "pb" + plan.plan;
 				body.append(indent).append("if (").append(cursor).append(" == null) {\n");
-				emitPlanInputs(body, indent + "    ", plan);
-				body.append(indent).append("    ").append(cursor).append(" = p").append(plan.plan).append(".open();\n");
+				emitPlanRowsOpen(body, indent + "    ", plan, cursor);
 				body.append(indent).append("    ").append(a).append(" = 0;\n");
 				body.append(indent).append("    ").append(b).append(" = 0;\n");
 				body.append(indent).append("}\n");
@@ -8019,6 +8033,12 @@ final class LmdbNativeKernelEmitter {
 						.append(plan.inputs[i].token())
 						.append(");\n");
 			}
+		}
+
+		private void emitPlanRowsOpen(StringBuilder body, String indent, PlanRows plan, String cursor) {
+			emitPlanInputs(body, indent, plan);
+			body.append(indent).append(cursor).append(" = p").append(plan.plan).append(".open();\n");
+			body.append(indent).append("workCounters.recordPlanRowsOpen();\n");
 		}
 
 		private static void emitPlanRestore(StringBuilder body, String indent, PlanRows plan) {
@@ -9409,6 +9429,7 @@ final class LmdbNativeKernelEmitter {
 				body.append(plan.scalarOutputs[i]);
 			}
 			body.append("}, cancel);\n");
+			body.append(indent).append("workCounters.recordPlanRowsOpen();\n");
 			body.append(indent).append("try {\n");
 			body.append(indent).append("    if (").append(cursor).append(".grouped()) {\n");
 			body.append(indent).append("        long[] fv = ").append(cursor).append(".values();\n");
@@ -9632,8 +9653,7 @@ final class LmdbNativeKernelEmitter {
 							.append(bagWeights)
 							.append(" = new long[KernelRuntime.SCAN_BATCH_ROWS];\n");
 				}
-				emitPlanInputs(body, indent, plan);
-				body.append(indent).append(cursor).append(" = p").append(plan.plan).append(".open();\n");
+				emitPlanRowsOpen(body, indent, plan, cursor);
 				beginCursorScope(body, indent);
 				emitPlanBuffer(body, indent, buffer, plan.outCols.length);
 				body.append(indent)

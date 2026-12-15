@@ -13,9 +13,12 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
 import org.junit.jupiter.api.AfterEach;
@@ -23,6 +26,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /** Independently lowered serial and parallel candidates must not borrow each other's private-build population. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -43,9 +48,14 @@ class LmdbNativeHashExecutionRouteCostTest {
 		set("rdf4j.lmdb.parallel.threads", "2");
 		set("rdf4j.lmdb.parallel.maxTasks", "2");
 		set(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
-		row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100_000L)
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "a", 1, "b", 2, "c", 3), null);
+		layout.freeze(List.of("s", "a", "b", "c"));
+		row = new RowState(new StatsSource(100_000L)
 				.predicate(1L, 1D, 10_000L)
-				.predicate(2L, 1D, 4_000L));
+				.predicate(2L, 1D, 4_000L)
+				.predicate(3L, 4D, 1_000L), layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.recomputeBoundMask();
 		plan = new MultiJoinPlan(new SlotPlan[] {
 				LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 10_000D),
 				LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 4_000D)
@@ -94,6 +104,81 @@ class LmdbNativeHashExecutionRouteCostTest {
 		assertThat(LmdbNativeParallelKernelRows.expectedBuildReplays()).isEqualTo(8D);
 		assertThat(LmdbNativeKernelHashCostQuote.parallelQuote(plan, row, Feature.GENERATED_ROW,
 				10_000D, 2)).as("eight builds cost more than this chain even though one build wins").isNull();
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = Feature.class, names = { "GENERATED_ROW", "INTERPRETED_ROW" })
+	void optionalFanOutChangesTheOutputBufferButNotTheHashInputs(Feature tier) {
+		var arm = LmdbNativeFactorizedQuoteTest.edge(0, 3L, 3, 4_000D);
+		var nested = new LeftJoinPlan(plan, arm);
+		var lowered = LmdbNativeKernelLowering.lowerRows(nested, row, null);
+		assertThat(lowered.kernel.pipeline).anyMatch(LmdbNativeKernelIr.HashBuild.class::isInstance);
+		double rows = LmdbNativeWork.rowsOut(nested, row, 0L);
+		assertThat(rows).isEqualTo(40_000D);
+		var quote = LmdbNativeKernelHashCostQuote.quote(nested, row, tier, rows, 32);
+		assertThat(quote).isNotNull();
+		assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(4_000D);
+		assertThat(quote.total().expected(Feature.HASH_PROBE)).isEqualTo(10_000D);
+		assertThat(quote.total().expected(Feature.INDEX_SEEK)).isEqualTo(10_002D);
+		assertThat(quote.total().expected(tier)).isEqualTo(4_000D + 10_000D + 10_000D + 40_000D);
+		assertThat(quote.total().expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(rows);
+		assertThat(quote.forSlice(1D).expected(Feature.HASH_BUILD_ROW)).isEqualTo(4_000D);
+		assertThat(quote.forSlice(1D).expected(Feature.HASH_PROBE)).isEqualTo(8D);
+		assertThat(quote.forSlice(1D).expected(Feature.OUTPUT_MATERIALIZATION)).isOne();
+		assertThat(quote.forSlice(1D).high(Feature.INDEX_SEEK)).isGreaterThanOrEqualTo(20_001D);
+	}
+
+	@Test
+	void filtersUnionsAndAntiJoinsShareOnePrivateBuild() {
+		var filtered = new FilterPlan(plan, ignored -> true, 2L);
+		var minus = new MinusPlan(filtered, plan.children[0], 3L);
+		for (SlotPlan input : List.of(filtered, minus, new UnionPlan(plan, plan),
+				new UnionPlan(plan.children[0], filtered), new JoinPlan(SingletonPlan.INSTANCE, filtered),
+				new ExtensionPlan(filtered, new CopyBinding[] { new CopyBinding(3, 1, -1L) }))) {
+			var lowered = LmdbNativeKernelLowering.lowerRows(input, row, null);
+			assertThat(lowered).as(input.getClass().getSimpleName()).isNotNull();
+			assertThat(lowered.kernel.pipeline.stream().filter(LmdbNativeKernelIr.HashBuild.class::isInstance))
+					.hasSize(1);
+			var quote = serial(input);
+			assertThat(quote).as(input.getClass().getSimpleName()).isNotNull();
+			assertThat(quote.total().expected(Feature.HASH_BUILD_ROW)).isEqualTo(4_000D);
+			assertThat(quote.total().expected(Feature.HASH_PROBE)).isEqualTo(10_000D);
+		}
+	}
+
+	@Test
+	void independentInnerJoinReusesTheBuildButRepeatsProbes() {
+		var prefix = new ValuesPlan(new ValuesRow[] { new ValuesRow(new int[] { 3 }, new long[] { 11L }),
+				new ValuesRow(new int[] { 3 }, new long[] { 12L }) });
+		for (SlotPlan input : List.of(new LeftJoinPlan(prefix, plan), new JoinPlan(prefix, plan))) {
+			var lowered = LmdbNativeKernelLowering.lowerRows(input, row, null);
+			assertThat(lowered.kernel.pipeline).anyMatch(LmdbNativeKernelIr.HashBuild.class::isInstance);
+			var quote = serial(input);
+			assertThat(quote).isNotNull();
+			assertThat(quote.total().expected(Feature.HASH_BUILD_ROW)).isEqualTo(4_000D);
+			assertThat(quote.total().expected(Feature.HASH_PROBE)).isEqualTo(20_000D);
+		}
+	}
+
+	@Test
+	void correlatedOrDelegatedInputsDoNotAdmitAnIndependentHash() {
+		var prefix = LmdbNativeFactorizedQuoteTest.edge(0, 3L, 3, 4_000D);
+		for (SlotPlan input : List.of(new LeftJoinPlan(prefix, plan), new JoinPlan(prefix, plan),
+				new LeftJoinPlan(plan, prefix, new int[] { 0 }), new RowDistinctPlan(plan, new int[] { 0 }),
+				new MinusPlan(new ValuesPlan(new ValuesRow[] { new ValuesRow(new int[] { 3 }, new long[] { 11L }) }),
+						plan, 0L))) {
+			var lowered = LmdbNativeKernelLowering.lowerRows(input, row, null);
+			assertThat(lowered).as(input.getClass().getSimpleName()).isNotNull();
+			assertThat(lowered.kernel.pipeline).noneMatch(LmdbNativeKernelIr.HashBuild.class::isInstance);
+			assertThat(serial(input)).as(input.getClass().getSimpleName()).isNull();
+		}
+		set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "100");
+		assertThat(serial(new LeftJoinPlan(plan, prefix))).isNull();
+	}
+
+	private LmdbNativeCostQuote serial(SlotPlan input) {
+		return LmdbNativeKernelHashCostQuote.quote(input, row, Feature.GENERATED_ROW,
+				LmdbNativeWork.rowsOut(input, row, row.boundMask()), 32);
 	}
 
 	private void set(String key, String value) {

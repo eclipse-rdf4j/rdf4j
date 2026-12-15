@@ -2200,6 +2200,16 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			return null;
 		}
 		var shape = unionWork != null ? unionWork.shape() : admission.parallelShape(arg, row, groupSlots);
+		var subquery = LmdbNativeComposedKernelPartitions.subqueryWork(lowered, arg, row, workers, groupSlots);
+		if (subquery != null) {
+			workers = reservation.limitTo(subquery.workers());
+			shape = subquery.shape();
+		} else if (forcedExecutionStrategy == null
+				&& LmdbNativeComposedKernelPartitions.boundedSubqueryRoot(lowered.kernel, lowered.bindings) >= 0) {
+			reservation.close();
+			LmdbNativeAttemptMetrics.captureDecline(tag, "subquery-work-unproven");
+			return null;
+		}
 		if (arg instanceof NativeGraphPlan graph && LmdbNativeComposedKernelPartitions
 				.graphRoot(admission.lowered().kernel, admission.lowered().bindings) >= 0) {
 			var graphShape = graph.parallelShape(row, workers, groupSlots);
@@ -2221,6 +2231,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.withPlanningWork(LmdbNativeKernelExecution.parallelProposalWork(serialPlanning, workers))
 						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(arg, row, true, workers));
 		proposal.withParallelShape(shape);
+		if (subquery != null) {
+			if (lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate) {
+				proposal.outputGuard = aggregate.having;
+			}
+			return proposal.withCostQuote(kernelQuote(arg, row, tag, workers, admission, shape, subquery));
+		}
 		return withKernelQuote(proposal, arg, row, tag, workers, admission);
 	}
 
@@ -2353,7 +2369,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (admission.lowered().kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate) {
 			proposal.outputGuard = aggregate.having;
 		}
-		LmdbNativeCostQuote quote = kernelQuote(input, row, tag, workers, admission, proposal.parallelShape);
+		LmdbNativeCostQuote quote = kernelQuote(input, row, tag, workers, admission, proposal.parallelShape, null);
 		if (quote == null) {
 			// Keep the existing physical access algorithm and its quote. Legacy work already charges one
 			// assignment per copy, but does not describe the nested expression evaluated by a BIND hook.
@@ -2374,7 +2390,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	private LmdbNativeCostQuote kernelQuote(SlotPlan input, RowState row, String tag, int quotedWorkers,
-			LmdbNativeKernelExecution.AggregateAdmission admission, LmdbNativeStaticPrior.ParallelShape shape) {
+			LmdbNativeKernelExecution.AggregateAdmission admission, LmdbNativeStaticPrior.ParallelShape shape,
+			LmdbNativeComposedKernelPartitions.SubqueryWork subquery) {
 		LmdbNativeKernelIr.Kernel kernel = admission.lowered().kernel;
 		if (kernel.pipeline.size() == 1
 				&& kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateNodeDomainIntersection
@@ -2385,7 +2402,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			// statement, so keep the domain-work estimate rather than replacing it with that logical profile.
 			return null;
 		}
-		if (!LmdbNativePlanExecutionProfile.hasCorrelatedBody(input)) {
+		if (subquery == null && !LmdbNativePlanExecutionProfile.hasCorrelatedBody(input)) {
 			// plain joins keep the physical quote: pricing them from the kernel profile's probe chain made the
 			// 3000-person harness worse (run l, 2026-11-03: interestJoin with adjacency chose nestedLoop at 2.6 to
 			// 3.3x), because the kernel's adjacency runs cost far less per row than a probe chain, even though the
@@ -2394,12 +2411,17 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		long boundMask = row.boundMask();
 		double rows = LmdbNativeWork.rowsOut(input, row, boundMask);
+		var tier = tag.contains("Interpreted") ? LmdbNativeCostVector.Feature.INTERPRETED_ROW
+				: LmdbNativeCostVector.Feature.GENERATED_ROW;
 		LmdbNativeCostVector streaming = LmdbNativePlanExecutionProfile.kernelVector(input, row, boundMask,
-				tag.contains("Interpreted") ? LmdbNativeCostVector.Feature.INTERPRETED_ROW
-						: LmdbNativeCostVector.Feature.GENERATED_ROW,
-				admission.lowered().bindings)
+				tier, admission.lowered().bindings)
 				.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE, rows, row));
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D);
+		if (subquery != null) {
+			var split = subquery.phases(streaming, row, tier);
+			startup = startup.plus(split.startup());
+			streaming = split.streaming();
+		}
 		if (tag.contains("Parallel")) {
 			int workers = quotedWorkers > 0 ? quotedWorkers
 					: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());

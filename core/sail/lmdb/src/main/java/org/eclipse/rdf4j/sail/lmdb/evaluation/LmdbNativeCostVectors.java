@@ -1170,7 +1170,7 @@ final class LmdbNativeCostVectors {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(i);
 			prefixBounds = productBounds(prefixBounds, rowBounds(order[i], row, depth.maskBefore()));
 			long available = depth.maskBefore() | order[i].producedMask();
-			double candidates = multiply(depth.prefixRows(), depth.rowsPerKey());
+			double candidates = multiply(depth.prefixRows(), depth.expectedRowsPerKey());
 			for (int f = 0; f < filters.length; f++) {
 				if (ordered.filterDepth[f] == i) {
 					filterWork = filterWork.plus(LmdbNativePlanExecutionProfile.nativeFilter(
@@ -1279,7 +1279,7 @@ final class LmdbNativeCostVectors {
 				access = withCeilingOf(view, access).plus(upperBound(Feature.HASH_PROBE, prefixBounds.high()));
 			}
 			total = total.plus(access).plus(perRow(Feature.HASH_PROBE, prefixRows));
-			double replayed = prefixRows * depth.rowsPerKey();
+			double replayed = prefixRows * depth.expectedRowsPerKey();
 			total = total.plus(perRow(Feature.GROUP_UPDATE, replayed * consumer.valueSpecs()))
 					.plus(membershipWork(replayed, consumer.distinctSpecs(), consumer.distinctSpecs(), row));
 		}

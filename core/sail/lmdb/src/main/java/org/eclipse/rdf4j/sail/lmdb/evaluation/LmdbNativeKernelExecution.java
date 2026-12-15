@@ -114,6 +114,8 @@ final class LmdbNativeKernelExecution {
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrOptionalCacheBypassesActual",
 				counters.optionalCacheBypasses());
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrScanOpensActual", counters.scanOpens());
+		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrPlanRowsOpensActual", counters.planRowsOpens());
+		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrAggregateInputRowsActual", counters.aggregateInputRows());
 	}
 
 	static void resetMetrics() {

@@ -279,7 +279,7 @@ final class LmdbNativeAccessFacts {
 				// the prefix range is walked and filtered; its size is statistical when a fan-out is known, else
 				// bounded
 				// by the whole source
-				scanned = Math.max(rows, prefixRangeRows(prefix, entries));
+				scanned = Math.max(rows, prefixRangeRows(prefix, entries, scans));
 				lmdbLow = seek;
 				lmdbHigh = seek + scanned * residualVisit;
 			}
@@ -305,20 +305,28 @@ final class LmdbNativeAccessFacts {
 		return (outputFields & ~mask) != 0 || !singleContext;
 	}
 
-	/**
-	 * Rows in the index range selected by {@code prefix}: the predicate fan-out when the prefix fixes the predicate and
-	 * exactly one of subject or object, otherwise the whole source as an upper bound.
-	 */
-	private double prefixRangeRows(int prefix, double entries) {
+	/** Only fields in the physical prefix restrict the walk. A residual key can filter it only afterwards. */
+	private double prefixRangeRows(int prefix, double entries, int scans) {
+		if ((prefix & PREDICATE) == 0 || !pattern.p.isConstant()) {
+			return entries;
+		}
+		long count = pattern.population.predicateRows();
+		double rows = count < 0 ? entries : Math.min(entries, (double) count * scans);
 		boolean subject = (prefix & SUBJECT) != 0;
 		boolean object = (prefix & OBJECT) != 0;
-		if ((prefix & PREDICATE) != 0 && pattern.p.isConstant() && subject != object && source != null) {
-			OptionalDouble fanOut = source.meanFanOut(pattern.p.constant, subject);
-			if (fanOut.isPresent() && Double.isFinite(fanOut.getAsDouble()) && fanOut.getAsDouble() >= 0D) {
-				return Math.min(entries, fanOut.getAsDouble());
+		if (subject != object) {
+			long degree = subject ? pattern.population.subjectDegree() : pattern.population.objectDegree();
+			if (degree >= 0) {
+				return Math.min(rows, (double) degree * scans);
+			}
+			if (source != null) {
+				OptionalDouble fanOut = source.meanFanOut(pattern.p.constant, subject);
+				if (fanOut.isPresent() && Double.isFinite(fanOut.getAsDouble()) && fanOut.getAsDouble() >= 0D) {
+					return Math.min(rows, fanOut.getAsDouble());
+				}
 			}
 		}
-		return entries;
+		return rows;
 	}
 
 	/**

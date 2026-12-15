@@ -3414,6 +3414,7 @@ final class LmdbNativeKernelIr {
 		final int[] groupCols;
 		final AggregateOutput[] outputs;
 		final Having having; // nullable
+		private final int inputChannel;
 
 		Aggregate(int[] groupCols, AggregateOutput[] outputs, Having having, OutputMods mods) {
 			super(mods);
@@ -3443,6 +3444,26 @@ final class LmdbNativeKernelIr {
 			this.groupCols = groupCols;
 			this.outputs = outputs;
 			this.having = having;
+			int channel = 0;
+			for (int i = 0; i < outputs.length; i++) {
+				int kind = outputs[i].kind;
+				if (kind == AGG_COUNT_STAR) {
+					channel = i;
+					break;
+				}
+				if (kind == AGG_COUNT || kind == AGG_SUM || kind == AGG_AVG) {
+					channel = i;
+				}
+			}
+			inputChannel = channel;
+		}
+
+		/**
+		 * Projection schedules partition output ordinals into sorted channel sets. Charge input to one set only. Prefer
+		 * COUNT(*) or a weighted argument. A support-only projection must not force hidden multiplicities.
+		 */
+		boolean accountsForInput(int[] channels) {
+			return Arrays.binarySearch(channels, inputChannel) >= 0;
 		}
 
 		Aggregate having(int outputIndex, int op, long threshold) {

@@ -39,6 +39,8 @@ public final class KernelWorkCounters {
 	private long optionalArmReplays;
 	private long optionalCacheBypasses;
 	private long scanOpens;
+	private long planRowsOpens;
+	private long aggregateInputRows;
 
 	public void recordBind() {
 		bindEvaluations = increment(bindEvaluations);
@@ -66,6 +68,21 @@ public final class KernelWorkCounters {
 		scanOpens = increment(scanOpens);
 	}
 
+	/** A kernel opened one engine-owned plan producer ({@code PlanRows}), independent of its batch count. */
+	public void recordPlanRowsOpen() {
+		planRowsOpens = increment(planRowsOpens);
+	}
+
+	/** Joined rows folded into groups, including the multiplicity consumed by weighted updates. */
+	public void recordAggregateInput(long rows) {
+		if (rows < 0L) {
+			throw new IllegalArgumentException("work counter delta must be non-negative: " + rows);
+		}
+		// Separate groups can each have a valid count even when their combined input exceeds a long.
+		long total = aggregateInputRows + rows;
+		aggregateInputRows = total < 0L ? Long.MAX_VALUE : total;
+	}
+
 	/** Adds counters observed by a producer projection cursor after that cursor has been closed. */
 	public void addProjection(KernelProjectionCursor projection) {
 		Objects.requireNonNull(projection, "projection");
@@ -91,6 +108,8 @@ public final class KernelWorkCounters {
 			optionalArmReplays = add(optionalArmReplays, optionalArmReplays);
 			optionalCacheBypasses = add(optionalCacheBypasses, optionalCacheBypasses);
 			scanOpens = add(scanOpens, scanOpens);
+			planRowsOpens = add(planRowsOpens, planRowsOpens);
+			recordAggregateInput(aggregateInputRows);
 			return;
 		}
 		pagesVisited = add(pagesVisited, other.pagesVisited);
@@ -104,6 +123,8 @@ public final class KernelWorkCounters {
 		optionalArmReplays = add(optionalArmReplays, other.optionalArmReplays);
 		optionalCacheBypasses = add(optionalCacheBypasses, other.optionalCacheBypasses);
 		scanOpens = add(scanOpens, other.scanOpens);
+		planRowsOpens = add(planRowsOpens, other.planRowsOpens);
+		recordAggregateInput(other.aggregateInputRows);
 	}
 
 	public long pagesVisited() {
@@ -148,6 +169,14 @@ public final class KernelWorkCounters {
 
 	public long scanOpens() {
 		return scanOpens;
+	}
+
+	public long planRowsOpens() {
+		return planRowsOpens;
+	}
+
+	public long aggregateInputRows() {
+		return aggregateInputRows;
 	}
 
 	private static long increment(long value) {

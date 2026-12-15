@@ -1644,6 +1644,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					for (int i = 0; i < plan.inputs.length; i++)
 						owner.setInput(i, read(plan.inputs[i]));
 					cursor = owner.open();
+					workCounters.recordPlanRowsOpen();
 					position = size = 0;
 				}
 
@@ -4997,6 +4998,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelMarginalCursor input = org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelMarginalCursor
 					.open(bound, plan.outCols.length,
 							columns, exact, cancel);
+			workCounters.recordPlanRowsOpen();
 			Throwable failure = null;
 			try {
 				boolean countPartitions = LmdbNativeKernelIr.permitsPrefixPartitions(aggregate);
@@ -5126,6 +5128,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	}
 
 	private void updateMarginal(int[] channels, long weight, int group) {
+		if (aggregate.accountsForInput(channels)) {
+			workCounters.recordAggregateInput(weight);
+		}
 		if (groupSink != null) {
 			for (int i = 0; i < aggregate.groupCols.length; i++)
 				boundedGroupInput[i] = v[aggregate.groupCols[i]];
@@ -5208,6 +5213,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			for (int i = 0; i < plan.inputs.length; i++)
 				bound.setInput(i, read(plan.inputs[i]));
 			KernelFactorCursor cursor = KernelFactorCursor.open(bound, plan.outCols.length, plan.scalarOutputs, cancel);
+			workCounters.recordPlanRowsOpen();
 			factorCursor = cursor;
 			long[] values = cursor.values();
 			try {
@@ -5300,6 +5306,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				bound.setInput(i, read(plan.inputs[i]));
 			}
 			KernelPlan.Cursor cursor = bound.open();
+			workCounters.recordPlanRowsOpen();
 			planCursors[plan.plan] = cursor;
 			long[] buffer = planBuffers[plan.plan];
 			if (buffer == null) {
@@ -6083,6 +6090,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (countWeights != null) {
 			multiplicity = countWeights.accepted(multiplicity);
 		}
+		workCounters.recordAggregateInput(multiplicity);
 		if (groupSink != null) {
 			updateBoundedCounts(multiplicity);
 		} else if (globalCountStar) {

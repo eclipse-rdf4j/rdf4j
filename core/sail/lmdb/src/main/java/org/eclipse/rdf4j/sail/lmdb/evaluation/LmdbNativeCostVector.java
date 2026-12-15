@@ -41,7 +41,8 @@ final class LmdbNativeCostVector {
 		SORT_N_LOG2_N,
 		OUTPUT_MATERIALIZATION,
 		GENERATED_SOURCE_BYTE_CACHE_MISS,
-		REPLAY_PUBLICATION_ROW
+		REPLAY_PUBLICATION_ROW,
+		ADJACENCY_PROBE
 	}
 
 	private static final Feature[] FEATURES = Feature.values();

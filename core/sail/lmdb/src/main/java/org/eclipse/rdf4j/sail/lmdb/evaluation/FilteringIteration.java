@@ -2653,20 +2653,23 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_WILDCARD_INTERPRETED.equals(tag);
 		boolean ordinaryParallel = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL.equals(tag)
 				|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED.equals(tag);
-		if ((ordinarySerial || ordinaryParallel) && resumableRows) {
-			LmdbNativeCostQuote hash = ordinarySerial
-					? LmdbNativeKernelHashCostQuote.quote(arg, row, rowFeature, rows,
-							LmdbNativeKernelExecution.rowFillSize(replaySafe))
-					: LmdbNativeKernelHashCostQuote.parallelQuote(arg, row, rowFeature, rows, quotedWorkers);
+		if (ordinaryParallel && resumableRows) {
+			var hash = LmdbNativeKernelHashCostQuote.parallelQuote(arg, row, rowFeature, rows, quotedWorkers);
 			if (hash != null) {
 				return hash;
 			}
 		}
-		// a kernel lowers EXISTS and MINUS bodies to witnesses and OPTIONAL to correlated probes; a pipeline runs
-		// the batch cursors; the interpreted tier walks the same IR as the compiled one
-		var phases = LmdbNativePlanExecutionProfile.phases(arg, row, boundMask,
-				pipelines ? LmdbNativePlanExecutionProfile.Mode.BATCH : LmdbNativePlanExecutionProfile.Mode.KERNEL,
-				rowFeature);
+		// Only ordinary serial row lowering owns a single private build across the complete producer tree.
+		var phases = ordinarySerial && resumableRows
+				? LmdbNativePlanExecutionProfile.serialRowPhases(arg, row, rowFeature, rows)
+				: LmdbNativePlanExecutionProfile.phases(arg, row, boundMask,
+						pipelines ? LmdbNativePlanExecutionProfile.Mode.BATCH
+								: LmdbNativePlanExecutionProfile.Mode.KERNEL,
+						rowFeature);
+		if (phases.kernelHash()) {
+			return LmdbNativeKernelHashCostQuote.quote(arg, row, phases, rows,
+					LmdbNativeKernelExecution.rowFillSize(replaySafe));
+		}
 		LmdbNativeCostVector streaming = phases.streaming();
 		if (tag.contains("Distinct")) {
 			streaming = streaming
@@ -2691,7 +2694,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					workers = proposal.parallelWorkers();
 				}
 				speedup = quote.speedup();
-				startup = startup.plus(quote.admission());
+				if (quote.subquery() != null) {
+					var split = quote.subquery().phases(streaming, row, rowFeature);
+					startup = startup.plus(split.startup());
+					streaming = split.streaming();
+				} else {
+					startup = startup.plus(quote.admission());
+				}
 			} else {
 				speedup = LmdbNativeStaticPrior.parallelSpeedup(shape, workers);
 			}

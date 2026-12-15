@@ -16,12 +16,13 @@ before the fit), so the remaining coefficients are fitted around prices that are
 import math
 import sys
 
-# the static prior as LmdbNativeStaticPrior.defaultCoefficients sets it (2026-11-03); keep in step with that method
+# the static prior as LmdbNativeStaticPrior.defaultCoefficients sets it (2026-12-15); keep in step with that method
 HAND_PRIOR = {
     "OPEN": 5000.0, "WORKER_START": 500000.0, "INDEX_SEEK": 200.0, "BRANCH_OPEN": 100.0, "SCANNED_ROW": 1.0,
     "DECODED_ROW": 2.0, "INTERPRETED_ROW": 120.0, "BATCH_ROW": 150.0, "GENERATED_ROW": 110.0, "MEMBERSHIP_TEST": 14.0,
     "HASH_BUILD_ROW": 45.0, "HASH_PROBE": 40.0, "GROUP_UPDATE": 150.0, "DISTINCT_UPDATE": 35.0, "SORT_N_LOG2_N": 22.0,
     "OUTPUT_MATERIALIZATION": 250.0, "GENERATED_SOURCE_BYTE_CACHE_MISS": 1.5,
+    "REPLAY_PUBLICATION_ROW": 250.0, "ADJACENCY_PROBE": 65.0,
 }
 
 

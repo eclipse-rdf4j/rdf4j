@@ -23,7 +23,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -174,7 +173,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		double estimate = rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
 				filter.operator, filter.constant);
 		return new PatternPlan(base.s, base.p, base.o, base.c, base.contexts, base.namedContextScope,
-				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile);
+				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile, base.population);
 	}
 
 	/**
@@ -462,12 +461,14 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (s == null || p == null || o == null || c == null) {
 			return null;
 		}
-		if (provablyEmptyByAdjacency(s, p, o)) {
+		PatternPlan.Population population = population(s, p, o);
+		if (population.empty()) {
+			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
 		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				staticEstimate(s, p, o, c, contexts), accessProfile());
+				staticEstimate(s, p, o, c, contexts), accessProfile(), population);
 	}
 
 	SlotPlan compileMultiValueStatementPattern(StatementPattern pattern, String variable, long[] ids,
@@ -648,12 +649,14 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (s == null || p == null || o == null || c == null) {
 			return null;
 		}
-		if (provablyEmptyByAdjacency(s, p, o)) {
+		PatternPlan.Population population = population(s, p, o);
+		if (population.empty()) {
+			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
 		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				algebraEstimate(sp), accessProfile());
+				algebraEstimate(sp), accessProfile(), population);
 	}
 
 	/** A parser-level {@code GRAPH rdf4j:nil} denotes the default graph despite its named-context algebra scope. */
@@ -662,39 +665,19 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				&& !(contextTerm.isConstant() && contextTerm.constant == NULL_CONTEXT_ID);
 	}
 
-	/**
-	 * Exact-empty pruning: an empty predicate plane or a constant endpoint's exact NOT_FOUND proof compiles to the
-	 * empty plan, letting existing empty-plan folding kill the enclosing subtree before execution. Both proofs cover
-	 * all contexts, so no context constraint or named-graph scope can resurrect a row. Unknown proofs leave the pattern
-	 * unchanged.
-	 */
-	private boolean provablyEmptyByAdjacency(Term s, Term p, Term o) {
+	/** Retain the evidence already consulted for empty-pattern pruning for subsequent physical costing. */
+	private PatternPlan.Population population(Term s, Term p, Term o) {
 		if (!exactEmptyPruningEnabled() || !p.isConstant() || p.constant <= 0L) {
-			return false;
+			return PatternPlan.Population.UNKNOWN;
 		}
-		OptionalLong predicateCount = source.exactPredicateCount(p.constant);
-		if (predicateCount.isPresent() && predicateCount.getAsLong() == 0L) {
-			EXACT_EMPTY_PRUNES.incrementAndGet();
-			return true;
-		}
-		if (s.isConstant() && s.constant > 0L) {
-			OptionalLong degree = source.exactDegree(p.constant, s.constant, true);
-			if (degree.isPresent()) {
-				if (degree.getAsLong() == 0L) {
-					EXACT_EMPTY_PRUNES.incrementAndGet();
-					return true;
-				}
-				return false;
-			}
-		}
-		if (o.isConstant() && o.constant > 0L) {
-			OptionalLong degree = source.exactDegree(p.constant, o.constant, false);
-			if (degree.isPresent() && degree.getAsLong() == 0L) {
-				EXACT_EMPTY_PRUNES.incrementAndGet();
-				return true;
-			}
-		}
-		return false;
+		long rows = source.exactPredicateCount(p.constant).orElse(-1L);
+		long outgoing = rows != 0 && s.isConstant() && s.constant > 0L
+				? source.exactDegree(p.constant, s.constant, true).orElse(-1L)
+				: -1L;
+		long incoming = rows != 0 && outgoing != 0 && o.isConstant() && o.constant > 0L
+				? source.exactDegree(p.constant, o.constant, false).orElse(-1L)
+				: -1L;
+		return new PatternPlan.Population(rows, outgoing, incoming);
 	}
 
 	private String indexName(Term s, Term p, Term o, Term c) {

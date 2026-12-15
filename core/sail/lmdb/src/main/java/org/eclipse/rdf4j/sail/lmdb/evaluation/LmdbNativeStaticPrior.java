@@ -34,6 +34,8 @@ final class LmdbNativeStaticPrior {
 		result[LmdbNativeCostVector.Feature.WORKER_START.ordinal()] = 500_000D;
 		// per-feature values below marked "measured" come from the regret harness fits on 3000- and 15000-person
 		// FOAF stores (2026-11-02, scripts/lmdb-fit-prior.py); the rest are the original hand prior
+		// Bound IR view, find plus run size. Shuffled warm singleton probes measured 63–70 ns in both directions.
+		result[LmdbNativeCostVector.Feature.ADJACENCY_PROBE.ordinal()] = 65D;
 		result[LmdbNativeCostVector.Feature.INDEX_SEEK.ordinal()] = 200D; // measured 130 to 230
 		result[LmdbNativeCostVector.Feature.BRANCH_OPEN.ordinal()] = 100D;
 		result[LmdbNativeCostVector.Feature.SCANNED_ROW.ordinal()] = 1D; // measured 0.3 to 0.5

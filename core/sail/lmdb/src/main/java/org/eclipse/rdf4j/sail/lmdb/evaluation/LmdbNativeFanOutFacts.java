@@ -25,16 +25,17 @@ final class LmdbNativeFanOutFacts {
 	/**
 	 * One depth of the order.
 	 *
-	 * @param child          the plan at this depth
-	 * @param maskBefore     the slots bound when the depth is entered
-	 * @param prefixRows     rows reaching the depth (the product of the earlier fan-outs)
-	 * @param keySlots       slots of the child that the prefix binds
-	 * @param distinctKeys   distinct values of those slots among the prefix rows (1 when nothing is bound)
-	 * @param hitProbability share of those keys with at least one row
-	 * @param rowsPerKey     rows one key fans out to
+	 * @param child              the plan at this depth
+	 * @param maskBefore         the slots bound when the depth is entered
+	 * @param prefixRows         rows reaching the depth (the product of the earlier fan-outs)
+	 * @param keySlots           slots of the child that the prefix binds
+	 * @param distinctKeys       distinct values of those slots among the prefix rows (1 when nothing is bound)
+	 * @param hitProbability     share of those keys with at least one row
+	 * @param rowsPerKey         rows one matching key fans out to
+	 * @param expectedRowsPerKey emitted rows per input key, including misses when the producer domain is known
 	 */
 	record Depth(SlotPlan child, long maskBefore, double prefixRows, int keySlots, double distinctKeys,
-			double hitProbability, double rowsPerKey) {
+			double hitProbability, double rowsPerKey, double expectedRowsPerKey) {
 
 		/** Distinct keys that have at least one row: what a memoised branch decodes rows for. */
 		double hittingKeys() {
@@ -80,11 +81,13 @@ final class LmdbNativeFanOutFacts {
 			int keySlots = Long.bitCount(keyMask);
 			double distinctKeys = keySlots == 0 ? 1D : prefixRows;
 			double hitProbability = 1D;
+			double expectedRowsPerKey = rowsPerKey;
 			if (keySlots == 1 && child instanceof PatternPlan pattern && pattern.p.isConstant()
 					&& row != null && row.source != null) {
 				int keySlot = Long.numberOfTrailingZeros(keyMask);
 				// the keys reaching this depth are bounded by the domain of whichever earlier pattern bound the slot
-				double producerDomain = producerDomain(order, i, keySlot, boundMask, row.source);
+				int prefix = Math.min(i, prefixLength);
+				double producerDomain = producerDomain(order, prefix, keySlot, boundMask, row.source, false);
 				if (Double.isFinite(producerDomain)) {
 					distinctKeys = Math.min(prefixRows, producerDomain);
 				}
@@ -94,15 +97,17 @@ final class LmdbNativeFanOutFacts {
 					hitProbability = row.source.matchProbability(pattern.p.constant, bySubject, distinctKeys)
 							.orElse(1D);
 					hitProbability = Math.max(0D, Math.min(1D, hitProbability));
+					expectedRowsPerKey *= chainHitProbability(order, prefix, child, row, boundMask, mask);
 				}
 			}
-			depths[i] = new Depth(child, mask, prefixRows, keySlots, distinctKeys, hitProbability, rowsPerKey);
+			depths[i] = new Depth(child, mask, prefixRows, keySlots, distinctKeys, hitProbability, rowsPerKey,
+					expectedRowsPerKey);
 			if (Double.isNaN(rowsPerKey)) {
 				priceable = false;
 			}
 			if (i < prefixLength) {
 				prefixRows = Double.isNaN(rowsPerKey) ? Double.NaN
-						: Math.min(Double.MAX_VALUE, prefixRows * rowsPerKey);
+						: Math.min(Double.MAX_VALUE, prefixRows * expectedRowsPerKey);
 				mask |= child.producedMask();
 			}
 		}
@@ -115,29 +120,61 @@ final class LmdbNativeFanOutFacts {
 	}
 
 	/**
-	 * The distinct values the earlier pattern that bound {@code slot} can emit for it: its key domain on the side the
-	 * slot sits on (exact from the adjacency index, else the sampled distinct keys), NaN when no earlier pattern with a
-	 * constant predicate bound the slot or no statistic exists.
+	 * The first producer bounds the key domain. Each later mandatory match can shrink it again. The surviving keys of a
+	 * repeated predicate already belong to its domain, even if the previous probe multiplied rows. Only the prefix
+	 * participates, never a sibling branch of a factorized plan.
 	 */
 	private static double producerDomain(SlotPlan[] order, int depth, int slot, long entryMask,
-			NativeLmdbQuerySource source) {
-		if ((entryMask & 1L << slot) != 0L) {
-			return Double.NaN; // bound before the order started: nothing here bounds it
+			NativeLmdbQuerySource source, boolean requireEnumeration) {
+		long key = 1L << slot;
+		if ((entryMask & key) != 0L) {
+			return Double.NaN;
 		}
 		long mask = entryMask;
+		double domain = Double.POSITIVE_INFINITY;
 		for (int j = 0; j < depth; j++) {
 			SlotPlan producer = order[j];
-			if ((producer.producedMask() & ~mask & 1L << slot) != 0L) {
-				if (producer instanceof PatternPlan pattern && pattern.p.isConstant()) {
-					Boolean bySubject = pattern.s.slot == slot ? Boolean.TRUE
-							: pattern.o.slot == slot ? Boolean.FALSE : null;
-					return bySubject == null ? Double.NaN : keyDomain(source, pattern.p.constant, bySubject);
+			if ((producer.producedMask() & key) != 0L) {
+				if (!(producer instanceof PatternPlan pattern) || !pattern.p.isConstant()
+						|| (pattern.s.slot != slot && pattern.o.slot != slot)) {
+					return Double.NaN;
 				}
-				return Double.NaN;
+				if (requireEnumeration && (!pattern.plainPredicate() || !pattern.s.hasSlot() || !pattern.o.hasSlot()
+						|| (pattern.producedMask & mask & ~key) != 0L)) {
+					return Double.NaN;
+				}
+				boolean bySubject = pattern.s.slot == slot;
+				double keys = requireEnumeration
+						? source.adjacencyKeyDomainCardinality(pattern.p.constant, bySubject).orElse(-1L)
+						: keyDomain(source, pattern.p.constant, bySubject);
+				if (!(keys >= 0D)) {
+					return Double.NaN;
+				}
+				domain = Math.min(domain, keys);
 			}
 			mask |= producer.producedMask();
 		}
-		return Double.NaN;
+		return Double.isFinite(domain) ? domain : Double.NaN;
+	}
+
+	/**
+	 * Mean fan-out is conditional on a hit. Use the domain of an unconstrained producer to estimate overlap. This
+	 * changes expected rows only. Neither a sample nor the domain sizes prove the join empty.
+	 */
+	static double chainHitProbability(SlotPlan[] order, int depth, SlotPlan child, RowState row, long entryMask,
+			long mask) {
+		if (depth == 0 || row == null || row.source == null || !(child instanceof PatternPlan probe)
+				|| probe.population.predicateRows() <= 0 || !probe.keyedProbe(mask, mask)
+				|| !probe.hasDirectEstimateForBoundMask(mask, row.source)) {
+			return 1D;
+		}
+		int slot = Long.numberOfTrailingZeros(probe.producedMask & mask);
+		double domain = producerDomain(order, depth, slot, entryMask, row.source, true);
+		if (!(domain > 0D)) {
+			return 1D;
+		}
+		double hit = row.source.matchProbability(probe.p.constant, probe.s.slot == slot, domain).orElse(1D);
+		return Double.isFinite(hit) && hit > 0D && hit < 1D ? hit : 1D;
 	}
 
 	/** Distinct keys of a predicate on one side: exact from the adjacency index, else the sampled statistic. */
@@ -164,7 +201,7 @@ final class LmdbNativeFanOutFacts {
 	double enumeratedRows() {
 		double rows = 1D;
 		for (Depth depth : depths) {
-			rows *= depth.rowsPerKey();
+			rows *= depth.expectedRowsPerKey();
 		}
 		return rows;
 	}

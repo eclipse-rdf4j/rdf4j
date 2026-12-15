@@ -73,8 +73,9 @@ class LmdbNativeDomainRootHashQuoteTest {
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED;
 	private static final String NS = "urn:domain-root-hash:";
 	private static final int BUILD_ROWS = 512;
-	// A full feature-priced private build needs enough avoided probes to repay every root window.
-	private static final int PROBE_ROWS = 8192;
+	// A bound probe saves about 27 ns after hash lookup. At 512 build rows, this domain repays
+	// eight private windows on two workers, but not thirty-two windows on eight workers.
+	private static final int PROBE_ROWS = 32_768;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
@@ -220,6 +221,14 @@ class LmdbNativeDomainRootHashQuoteTest {
 				MultiJoinPlan join = (MultiJoinPlan) step.arg;
 				assertThat(join.children).hasSize(2);
 				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row)).isNotNull();
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row,
+						new LmdbNativeHashJoin.KernelSchedule(2, false)))
+								.as("the actual two-worker schedule repays its private builds")
+								.isNotNull();
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row,
+						new LmdbNativeHashJoin.KernelSchedule(8, false)))
+								.as("additional private builds become more expensive than keyed lookups")
+								.isNull();
 				speedup = LmdbNativeStaticPrior.parallelSpeedup(
 						LmdbNativeStaticPrior.ParallelShape.rows(join, row, row.boundMask()), 2);
 				LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, parsed,

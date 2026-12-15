@@ -584,7 +584,8 @@ record LmdbNativeWork(double low, double high) {
 		double rows = 1D;
 		long mask = boundMask;
 		for (int i = 0; i < length; i++) {
-			double childRows = rowsOut(children[i], row, mask);
+			double childRows = rowsOut(children[i], row, mask)
+					* LmdbNativeFanOutFacts.chainHitProbability(children, i, children[i], row, boundMask, mask);
 			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
 			mask |= children[i].producedMask();
 		}
@@ -600,7 +601,8 @@ record LmdbNativeWork(double low, double high) {
 		for (int i = 0; i < length; i++) {
 			SlotPlan child = children[i];
 			ExpectedEstimate estimate = expectedEstimate(child, row, mask);
-			double childRows = estimate.rows();
+			double childRows = estimate.rows()
+					* LmdbNativeFanOutFacts.chainHitProbability(children, i, children[i], row, boundMask, mask);
 			double expectedChild = expectedRepeatedWork(child, row, mask, estimatedRows);
 			estimatedWork = addExpected(estimatedWork, expectedChild);
 			estimatedRows = multiplyExpected(estimatedRows, childRows);
