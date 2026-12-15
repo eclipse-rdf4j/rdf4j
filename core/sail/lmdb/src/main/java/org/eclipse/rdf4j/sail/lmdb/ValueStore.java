@@ -16868,12 +16868,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			try {
 				Throwable failure = null;
 				while (true) {
-					List<LmdbValue> liveValues = sharedLazyValues.drainLiveValues();
-					if (liveValues.isEmpty()) {
+					var pending = sharedLazyValues.drainReferences();
+					if (pending.length == 0) {
 						rethrowFailure(failure);
 						return null;
 					}
-					for (LmdbValue value : liveValues) {
+					for (var reference : pending) {
+						if (reference == null || !(reference.get() instanceof LmdbValue value)) {
+							continue;
+						}
 						try {
 							materializeSharedLazyValue(value);
 						} catch (Throwable materializationFailure) {
