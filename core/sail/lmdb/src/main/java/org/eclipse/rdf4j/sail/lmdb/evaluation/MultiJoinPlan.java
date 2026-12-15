@@ -175,67 +175,113 @@ final class MultiJoinPlan implements SlotPlan {
 	OrderedPlan derivedPlanForLowering(RowState row, long guaranteedMask) {
 		long initialBoundMask = row.boundMask() | guaranteedMask;
 		long loweringOnlyMask = guaranteedMask & ~row.boundMask();
-		if (loweringOnlyMask == 0L || children.length < 2) {
-			return derive(initialBoundMask, false);
+		OrderedPlan incumbent = derive(initialBoundMask, false);
+		if (loweringOnlyMask == 0L || children.length < 2 || !canReorderForLowering(row, initialBoundMask)) {
+			return incumbent;
 		}
-		SlotPlan[] order = costedLoweringOrder(row, initialBoundMask);
-		return placeFilters(order, initialBoundMask, 0);
+		return costedLoweringOrder(row, initialBoundMask, incumbent);
+	}
+
+	private boolean canReorderForLowering(RowState row, long initialBoundMask) {
+		if (row.encounterOrderRequired) {
+			return false;
+		}
+		for (SlotPlan child : children) {
+			SlotPlan patternInput = child;
+			while (patternInput instanceof FilterPlan filter) {
+				long reads = filter.groupedReadMask();
+				if (!filter.filter.capabilities().replaySafe() || reads < 0L
+						|| (reads & ~(initialBoundMask | filter.arg.producedMask())) != 0L) {
+					return false;
+				}
+				patternInput = filter.arg;
+			}
+			if (!(patternInput instanceof PatternPlan pattern) || pattern.statementOrder != null) {
+				return false;
+			}
+		}
+		for (MaskedFilter filter : filters) {
+			var capabilities = filter.filter.capabilities();
+			long reads = capabilities.groupedReadMask(filter.mask);
+			if (!capabilities.replaySafe() || filter.mask < 0L || (reads & ~(filter.mask | initialBoundMask)) != 0L) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
-	 * Improves the compiler order with a bounded local search over the separate expected-work estimates. These
-	 * estimates guide planning only; {@link LmdbNativeWork.Chain#work()} remains the conservative quote used for
-	 * arbitration. Filter placement is checked before a swap is accepted; a candidate that delays any filter is
-	 * discarded. Missing expected prices keep the compiler order, and the finite pass bound prevents planning cost from
-	 * growing exponentially.
+	 * Compares all orders for up to four patterns (at most 24 estimates), then uses bounded adjacent moves for larger
+	 * regions. Work is conditional on the prefix, so losing an adjacent comparison cannot rule out every larger
+	 * permutation. An unpriced incumbent and exact ties retain the compiler order.
 	 */
-	private SlotPlan[] costedLoweringOrder(RowState row, long initialBoundMask) {
-		OrderedPlan incumbent = derive(initialBoundMask, false);
+	private OrderedPlan costedLoweringOrder(RowState row, long initialBoundMask, OrderedPlan incumbent) {
+		double expected = LmdbNativeWork.expectedOrderedJoinWork(incumbent, row, initialBoundMask);
+		if (!Double.isFinite(expected)) {
+			return incumbent;
+		}
+		var best = new CostedOrder(incumbent, expected);
 		SlotPlan[] order = incumbent.order.clone();
-		LmdbNativeWork.Chain current = LmdbNativeWork.chain(order, order.length, row, initialBoundMask);
-		if (!current.estimatedPriceable()) {
-			return order;
+		if (order.length <= 4) {
+			return bestPermutation(order, 0, row, initialBoundMask, incumbent.filterDepth, best).plan();
 		}
 
 		for (int pass = 0; pass < order.length; pass++) {
 			boolean improved = false;
 			for (int index = 0; index + 1 < order.length; index++) {
-				SlotPlan[] candidate = order.clone();
-				SlotPlan child = candidate[index];
-				candidate[index] = candidate[index + 1];
-				candidate[index + 1] = child;
-				if (!preservesFilterPlacement(candidate, initialBoundMask, incumbent.filterDepth)) {
-					continue;
-				}
-				LmdbNativeWork.Chain candidatePrice = LmdbNativeWork.chain(candidate, candidate.length, row,
-						initialBoundMask);
-				if (candidatePrice.estimatedPriceable()
-						&& candidatePrice.estimatedWork() < current.estimatedWork()) {
-					order = candidate;
-					current = candidatePrice;
+				swap(order, index, index + 1);
+				var next = cheaperLoweringOrder(order, row, initialBoundMask, incumbent.filterDepth, best);
+				if (next != best) {
+					best = next;
 					improved = true;
+				} else {
+					swap(order, index, index + 1);
 				}
 			}
 			if (!improved) {
 				break;
 			}
 		}
-		return order;
+		return best.plan();
 	}
 
-	private boolean preservesFilterPlacement(SlotPlan[] candidate, long initialBoundMask,
-			int[] incumbentFilterDepth) {
-		if (filters.length == 0) {
-			return true;
+	private CostedOrder bestPermutation(SlotPlan[] order, int depth, RowState row, long initialBoundMask,
+			int[] incumbentFilterDepth, CostedOrder best) {
+		if (depth == order.length) {
+			return cheaperLoweringOrder(order, row, initialBoundMask, incumbentFilterDepth, best);
 		}
-		int[] candidateFilterDepth = new MultiJoinPlan(candidate, filters)
-				.derive(initialBoundMask, false).filterDepth;
+		for (int next = depth; next < order.length; next++) {
+			swap(order, depth, next);
+			best = bestPermutation(order, depth + 1, row, initialBoundMask, incumbentFilterDepth, best);
+			swap(order, depth, next);
+		}
+		return best;
+	}
+
+	private CostedOrder cheaperLoweringOrder(SlotPlan[] order, RowState row, long initialBoundMask,
+			int[] incumbentFilterDepth, CostedOrder best) {
+		if (Arrays.equals(order, best.plan().order)) {
+			return best;
+		}
+		OrderedPlan candidate = placeFilters(order, initialBoundMask, 0);
 		for (int i = 0; i < incumbentFilterDepth.length; i++) {
-			if (candidateFilterDepth[i] > incumbentFilterDepth[i]) {
-				return false;
+			if (candidate.filterDepth[i] > incumbentFilterDepth[i]) {
+				return best;
 			}
 		}
-		return true;
+		double expected = LmdbNativeWork.expectedOrderedJoinWork(candidate, row, initialBoundMask);
+		return expected < best.expected()
+				? new CostedOrder(new OrderedPlan(order.clone(), candidate.filterDepth, candidate.placement), expected)
+				: best;
+	}
+
+	private static void swap(SlotPlan[] order, int left, int right) {
+		SlotPlan child = order[left];
+		order[left] = order[right];
+		order[right] = child;
+	}
+
+	private record CostedOrder(OrderedPlan plan, double expected) {
 	}
 
 	/**

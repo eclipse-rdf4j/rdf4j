@@ -1063,7 +1063,12 @@ class LmdbNativeKernelLoweringTest {
 				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 1_000_000D);
 		PatternPlan patientEncounter = new PatternPlan(Term.slot(0), Term.constant(PRED + 4), Term.slot(1),
 				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 10D);
-		SlotPlan filteredPatientEncounter = new FilterPlan(patientEncounter, ignored -> true, 1L << 0);
+		var patientBound = new Bound(new Var("patient"));
+		var recipe = NativeScalarPlan.create(patientBound, name -> 0, NativeScalarPlan.ResultKind.BOOLEAN,
+				false, 1L, false, false);
+		var patientFilter = new LmdbNativeCompiledBoolean(1L, ignored -> LmdbNativeTruth.TRUE, recipe);
+		assertTrue(patientFilter.capabilities().replaySafe());
+		SlotPlan filteredPatientEncounter = new FilterPlan(patientEncounter, patientFilter, 1L);
 		SlotPlan plan = new LeftJoinPlan(core,
 				new MultiJoinPlan(new SlotPlan[] { unboundEncounter, filteredPatientEncounter }, new MaskedFilter[0]));
 		String previousBridge = System.getProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY);
@@ -1132,6 +1137,75 @@ class LmdbNativeKernelLoweringTest {
 
 		assertSame(selectiveConstant, ordered.order[0],
 				"a selective constant must beat a high-fanout bound variable by measured chain work");
+	}
+
+	@Test
+	void nestedMultiJoinMatchesAllSmallStreamingOrders() {
+		double[] scanRows = { 20D, 30D, 10D, 40D };
+		SlotPlan[] chain = new SlotPlan[scanRows.length];
+		for (int i = 0; i < chain.length; i++) {
+			chain[i] = new PatternPlan(Term.slot(i), Term.constant(PRED + i), Term.slot(i + 1),
+					Term.unbound(), ContextConstraint.UNRESTRICTED, false, scanRows[i]);
+		}
+		RowState row = freshFiveSlotRow(new StubSource() {
+			@Override
+			public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
+				return OptionalDouble.of(1D);
+			}
+		});
+		long entry = 1L;
+		for (SlotPlan[] compilerOrder : new SlotPlan[][] {
+				{ chain[1], chain[0] },
+				{ chain[0], chain[2], chain[1] },
+				{ chain[0], chain[2], chain[3], chain[1] }
+		}) {
+			MultiJoinPlan plan = new MultiJoinPlan(compilerOrder, new MaskedFilter[0]);
+			SlotPlan[] chosen = plan.derivedPlanForLowering(row, entry).order;
+			assertEquals(leastStreamingWork(compilerOrder, 0, row, entry),
+					LmdbNativeWork.chain(chosen, chosen.length, row, entry).estimatedWork(),
+					"minimum expected work among all " + chosen.length + "-pattern orders");
+		}
+	}
+
+	private static double leastStreamingWork(SlotPlan[] order, int prefix, RowState row, long entry) {
+		if (prefix == order.length) {
+			return LmdbNativeWork.chain(order, order.length, row, entry).estimatedWork();
+		}
+		double minimum = Double.POSITIVE_INFINITY;
+		for (int i = prefix; i < order.length; i++) {
+			SlotPlan[] next = order.clone();
+			next[prefix] = order[i];
+			next[i] = order[prefix];
+			minimum = Math.min(minimum, leastStreamingWork(next, prefix + 1, row, entry));
+		}
+		return minimum;
+	}
+
+	@Test
+	void nestedMultiJoinKeepsOrdersThatCanBeObserved() {
+		PatternPlan sweep = new PatternPlan(Term.slot(2), Term.constant(PRED + 2), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 100D);
+		PatternPlan keyed = new PatternPlan(Term.slot(0), Term.constant(PRED + 4), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 10D);
+		RowState row = freshFiveSlotRow(new FanOutStubSource(PRED + 4, true, 1D));
+		long outerBinding = 1L;
+		MultiJoinPlan reorderable = new MultiJoinPlan(new SlotPlan[] { sweep, keyed }, new MaskedFilter[0]);
+		assertSame(keyed, reorderable.derivedPlanForLowering(row, outerBinding).order[0]);
+
+		assertSame(sweep, reorderable.derivedPlanForLowering(row.forCostingEncounterOrder(), outerBinding).order[0]);
+
+		MaskedFilter callback = new MaskedFilter(ignored -> true, 1L);
+		MultiJoinPlan withCallback = new MultiJoinPlan(new SlotPlan[] { sweep, keyed },
+				new MaskedFilter[] { callback });
+		assertSame(sweep, withCallback.derivedPlanForLowering(row, outerBinding).order[0]);
+		SlotPlan wrappedCallback = new FilterPlan(keyed, callback.filter, callback.mask);
+		MultiJoinPlan withWrappedCallback = new MultiJoinPlan(new SlotPlan[] { sweep, wrappedCallback },
+				new MaskedFilter[0]);
+		assertSame(sweep, withWrappedCallback.derivedPlanForLowering(row, outerBinding).order[0]);
+
+		PatternPlan ordered = sweep.withOrder(StatementOrder.S, "spoc");
+		MultiJoinPlan withIndexOrder = new MultiJoinPlan(new SlotPlan[] { ordered, keyed }, new MaskedFilter[0]);
+		assertSame(ordered, withIndexOrder.derivedPlanForLowering(row, outerBinding).order[0]);
 	}
 
 	@Test

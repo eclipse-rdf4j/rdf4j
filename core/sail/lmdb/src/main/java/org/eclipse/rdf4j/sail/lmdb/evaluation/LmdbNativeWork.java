@@ -451,11 +451,20 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedMultiJoinEstimate(MultiJoinPlan plan, RowState row, long boundMask) {
-		MultiJoinPlan.OrderedPlan ordered = plan.derivedPlan(boundMask);
+		return expectedOrderedJoin(plan.derivedPlan(boundMask), row, boundMask);
+	}
+
+	static double expectedOrderedJoinWork(MultiJoinPlan.OrderedPlan ordered, RowState row, long boundMask) {
+		ExpectedEstimate estimate = expectedOrderedJoin(ordered, row, boundMask);
+		return Double.isFinite(estimate.rows()) ? estimate.work() : Double.NaN;
+	}
+
+	private static ExpectedEstimate expectedOrderedJoin(MultiJoinPlan.OrderedPlan ordered, RowState row,
+			long boundMask) {
 		ExpectedChain chain = expectedChain(ordered.order, ordered.order.length, row, boundMask);
 		double expected = chain.estimatedWork();
-		for (int filter = 0; filter < plan.filters.length; filter++) {
-			int prefixLength = Math.max(0, Math.min(ordered.order.length, ordered.filterDepth[filter] + 1));
+		for (int depth : ordered.filterDepth) {
+			int prefixLength = Math.max(0, Math.min(ordered.order.length, depth + 1));
 			double rowsAtFilter = prefixLength == 0 ? 1D : chain.rowsAtDepth()[prefixLength - 1];
 			expected = addExpected(expected, rowsAtFilter);
 		}
