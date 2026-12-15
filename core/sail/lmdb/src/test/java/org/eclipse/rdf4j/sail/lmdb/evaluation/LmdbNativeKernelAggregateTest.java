@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -35,11 +36,18 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -192,11 +200,9 @@ public class LmdbNativeKernelAggregateTest {
 	// two-key runtime fixture below proves the actual hash seam engages end to end.
 	private static final String HASH_JOIN_QUERY = "PREFIX ex: <" + EX + ">\n"
 			+ "SELECT ?a ?b ?l WHERE { ?a ex:knows ?b . ?b ex:label ?l }";
-	// Both variables are shared, so the kernel hash join runs with a two-column key and an EMPTY payload — the
-	// probe's multiplicity comes solely from the duplicate chain. The fixture has no mutual edges, so parity means
-	// both tiers agree on emptiness (and the shape still engages the seam).
+	// Both variables are shared, so the kernel hash join has a two-column key and no payload.
 	private static final String HASH_JOIN_TWO_KEY_QUERY = "PREFIX ex: <" + EX + ">\n"
-			+ "SELECT ?a ?b WHERE { ?a ex:knows ?b . ?b ex:knows ?a }";
+			+ "SELECT ?a ?b WHERE { ?a ex:peer ?b . ?b ex:peer ?a }";
 
 	// M10 row-rung EXISTS: the sticky EXISTS filter on a plain row shape must run as an in-kernel witness
 	// (ROW_EXISTS_LOWERINGS witness) instead of an engine-side residual, and match the generic evaluator.
@@ -311,6 +317,10 @@ public class LmdbNativeKernelAggregateTest {
 			for (int[] edge : edges) {
 				connection.add(vf.createIRI(EX + "p" + edge[0]), knows, vf.createIRI(EX + "p" + edge[1]));
 			}
+			IRI peer = vf.createIRI(EX + "peer");
+			connection.add(vf.createIRI(EX + "p0"), peer, vf.createIRI(EX + "p1"));
+			connection.add(vf.createIRI(EX + "p1"), peer, vf.createIRI(EX + "p0"));
+			connection.add(vf.createIRI(EX + "p1"), peer, vf.createIRI(EX + "p2"));
 			connection.add(vf.createIRI(EX + "p0"), dislikes, vf.createIRI(EX + "p9"));
 			connection.add(vf.createIRI(EX + "p6"), dislikes, vf.createIRI(EX + "p9"));
 			IRI label = vf.createIRI(EX + "label");
@@ -875,7 +885,7 @@ public class LmdbNativeKernelAggregateTest {
 	}
 
 	@Test
-	public void twoKeyZeroPayloadHashJoinMatchesGeneric() {
+	public void twoKeyZeroPayloadHashJoinMatchesGeneric() throws Exception {
 		String hashRows = System.setProperty("rdf4j.lmdb.nativeHashJoin.minRows", "0");
 		String hashEnabled = System.setProperty(LmdbNativeHashJoin.ENABLED_PROPERTY, "true");
 		String factorized = System.setProperty("rdf4j.lmdb.factorizedRows.enabled", "false");
@@ -888,13 +898,56 @@ public class LmdbNativeKernelAggregateTest {
 		String synchronous = System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
 		try {
 			List<String> expected = genericRows(HASH_JOIN_TWO_KEY_QUERY);
-			warmRowSeeds();
-			for (int round = 0; round < 300 && KernelExecutionTestAccess.hashJoinLowerings() == 0L; round++) {
-				rows(HASH_JOIN_TWO_KEY_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
+			assertEquals(2, expected.size());
+			var store = (LmdbStore) repository.getSail();
+			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
+			List<TupleExpr> optimized = new ArrayList<>();
+			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+				if (record.point() == LmdbNativeDecisionPoint.ROW) {
+					assertEquals(LmdbNativeAttemptMetrics.PATH_IR_KERNEL, id);
+					optimized.add(target.clone());
+				}
+			});
+			try {
+				assertEquals(expected, rows(HASH_JOIN_TWO_KEY_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL));
+			} finally {
+				LmdbNativeDispatchLoop.observeSelections(null);
 			}
-			assertTrue(KernelExecutionTestAccess.hashJoinLowerings() > 0L,
-					"the two-key join was not lowered through HashBuild/HashProbe");
-			assertEquals(expected, rows(HASH_JOIN_TWO_KEY_QUERY));
+			assertEquals(1, optimized.size());
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				var triples = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
+				var strategy = new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
+						new EvaluationStatistics(), false);
+				var expression = optimized.getFirst();
+				var step = (NativeRowsStep) LmdbNativeAggregateCompiler.tryCompile(expression,
+						new QueryEvaluationContext.Minimal(null), strategy, source);
+				assertNotNull(step);
+				var join = (MultiJoinPlan) step.arg;
+				var row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
+				try {
+					assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout));
+					var lowered = KernelCompilationTestSupport.lowerHashRows(join, row, expression,
+							(PatternPlan) join.children[0]);
+					assertNotNull(lowered);
+					List<LmdbNativeKernelIr.HashBuild> builds = new ArrayList<>();
+					LmdbNativeKernelIr.visitNodes(lowered.kernel.pipeline, node -> {
+						if (node instanceof LmdbNativeKernelIr.HashBuild build) {
+							builds.add(build);
+						}
+					});
+					assertEquals(1, builds.size());
+					assertEquals(2, builds.getFirst().keyCols.length);
+					assertEquals(0, builds.getFirst().payloadCols.length);
+					assertEquals(expected, KernelCompilationTestSupport.runRows(lowered, row, false, "a", "b")
+							.stream()
+							.map(result -> "a=" + result.getValue("a") + "|b=" + result.getValue("b"))
+							.sorted()
+							.toList());
+				} finally {
+					row.memoryScope.close();
+				}
+			}
 		} finally {
 			restoreProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, synchronous);
 			restoreProperty("rdf4j.lmdb.nativeHashJoin.minRows", hashRows);

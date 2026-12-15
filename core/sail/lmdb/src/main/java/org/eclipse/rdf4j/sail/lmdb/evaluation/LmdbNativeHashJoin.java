@@ -460,7 +460,8 @@ final class LmdbNativeHashJoin {
 		boolean groupedOutput = factors && (scalarDemand & payloadMask) == 0L;
 		long mask = row.boundMask();
 		return cheaperCandidate(plan, plan.filters, candidate, row, mask, mask,
-				LmdbNativePlanExecutionProfile.profile(plan, row, mask, Mode.SEQUENTIAL), recordDeclines, groupedOutput);
+				LmdbNativePlanExecutionProfile.profile(plan, row, mask, Mode.SEQUENTIAL), recordDeclines,
+				groupedOutput);
 	}
 
 	private static Candidate eligiblePatternJoin(MultiJoinPlan plan, RowState row, boolean recordDeclines) {
@@ -517,7 +518,8 @@ final class LmdbNativeHashJoin {
 	private static Candidate cheaperCandidate(SlotPlan plan, MaskedFilter[] filters, PatternPlan probe, SlotPlan build,
 			long keyMask, double buildRows, RowState row, long mask, long assuredMask, LmdbNativeCostVector fallback,
 			boolean recordDeclines) {
-		return cheaperCandidate(plan, filters, hashCandidate(probe, build, keyMask, buildRows), row, mask, assuredMask, fallback,
+		return cheaperCandidate(plan, filters, hashCandidate(probe, build, keyMask, buildRows), row, mask, assuredMask,
+				fallback,
 				recordDeclines, false);
 	}
 

@@ -63,8 +63,12 @@ class LmdbNativeParallelProfileCeilingTest {
 			} finally {
 				LmdbNativeDispatchLoop.observeDecisions(null);
 			}
-			var quote = decisions.stream().flatMap(decision -> decision.entries().stream())
-					.filter(entry -> entry.admitted() && entry.id().equals(tag)).findFirst().orElseThrow().features();
+			var quote = decisions.stream()
+					.flatMap(decision -> decision.entries().stream())
+					.filter(entry -> entry.admitted() && entry.id().equals(tag))
+					.findFirst()
+					.orElseThrow()
+					.features();
 			// The source totals permit 9,999 singleton keys and one 30,001-row key. Root partitioning keeps
 			// the complete hot run on one worker. Ordinary parallel kernels also copy both emitted ID columns.
 			int copies = tag.equals(LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES) ? 0 : 2;

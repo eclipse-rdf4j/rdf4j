@@ -126,7 +126,8 @@ class LmdbNativeDistinctWitnessQuoteTest {
 	void alignedDuplicateRetainedKeysAreAlsoSeparateFromThePrunedTerminalInput() throws Exception {
 		Measured duplicateKeys = execute(100, true, false, false, true);
 		assertThat(duplicateKeys.outputRows()).isEqualTo(ROOTS);
-		assertThat(duplicateKeys.witnessProbes()).as("both terminal rows per root reuse its witness key").isEqualTo(ROOTS);
+		assertThat(duplicateKeys.witnessProbes()).as("both terminal rows per root reuse its witness key")
+				.isEqualTo(ROOTS);
 		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(ROOTS);
 		assertThat(duplicateKeys.quote().expected(Feature.DISTINCT_UPDATE)).isEqualTo(2D * ROOTS);
 		assertThat(duplicateKeys.quote().expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(ROOTS);
