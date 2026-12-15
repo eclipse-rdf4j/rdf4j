@@ -978,6 +978,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private final ReverseIdCache<NamespaceKey, Object> namespaceIDCache;
 	/** Committed namespace mappings available only to an admitted dictionary writer. */
 	private final ReverseIdCache<NamespaceKey, Object> writerNamespaceIDCache;
+	// A large write can contain almost entirely new dictionary keys. Do not fill and probe a heap-sized map
+	// indefinitely when it cannot pay for itself. Measure one full window again after each sampled interval.
+	private static final int VALUE_MEMO_WINDOW = 4096;
+	private static final int VALUE_MEMO_SAMPLE_SHIFT = 4;
+	private int transactionValueProbes;
+	private int transactionValueHits;
+	private int transactionValueSampleRemaining;
 	private final ObjectLongHashMap<RdfTermKey> transactionValueIds = new ObjectLongHashMap<>();
 	private final ObjectLongHashMap<String> transactionNamespaceIds = new ObjectLongHashMap<>();
 	private FreshValueSession activeFreshValueSession;
@@ -17649,20 +17656,48 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		});
 	}
 
+	/** Skip only an optional writer-local memo. Every miss still uses the normal dictionary resolution path. */
+	private boolean skipTransactionValue(Value value) {
+		// Sample by spelling, not position: later occurrences in a batch or a nested term select the same keys.
+		return transactionValueSampleRemaining > 0
+				&& (RdfTermKey.spellingHash(value) * 0x9e3779b9 >>> (Integer.SIZE - VALUE_MEMO_SAMPLE_SHIFT)) != 0;
+	}
+
 	private long getTransactionValueId(Value value) {
 		if (!isWriteTransactionOwner()) {
 			return LmdbValue.UNKNOWN_ID;
 		}
-		return transactionValueIds.getIfAbsent(RdfTermKey.of(value), LmdbValue.UNKNOWN_ID);
+		if (transactionValueSampleRemaining > 0) {
+			boolean skip = skipTransactionValue(value);
+			transactionValueSampleRemaining--;
+			return skip ? LmdbValue.UNKNOWN_ID
+					: transactionValueIds.getIfAbsent(RdfTermKey.of(value), LmdbValue.UNKNOWN_ID);
+		}
+		long id = transactionValueIds.getIfAbsent(RdfTermKey.of(value), LmdbValue.UNKNOWN_ID);
+		if (id != LmdbValue.UNKNOWN_ID) {
+			transactionValueHits++;
+		}
+		if (++transactionValueProbes == VALUE_MEMO_WINDOW) {
+			if (transactionValueHits < (VALUE_MEMO_WINDOW >>> VALUE_MEMO_SAMPLE_SHIFT)) {
+				transactionValueSampleRemaining = 8 * VALUE_MEMO_WINDOW;
+			}
+			transactionValueProbes = 0;
+			transactionValueHits = 0;
+		}
+		return id;
 	}
 
 	private void cacheTransactionValueId(Value value, long id) {
-		if (isWriteTransactionOwner() && transactionValueIds.size() < transactionValueCacheLimit) {
+		if (isWriteTransactionOwner() && transactionValueIds.size() < transactionValueCacheLimit
+				&& !skipTransactionValue(value)) {
 			transactionValueIds.put(RdfTermKey.of(value), id);
 		}
 	}
 
 	private void clearTransactionValueCaches() {
+		transactionValueProbes = 0;
+		transactionValueHits = 0;
+		transactionValueSampleRemaining = 0;
 		transactionValueIds.clear();
 		transactionNamespaceIds.clear();
 	}
