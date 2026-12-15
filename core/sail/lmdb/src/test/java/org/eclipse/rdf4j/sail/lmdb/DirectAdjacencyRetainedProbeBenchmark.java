@@ -32,6 +32,7 @@ import org.openjdk.jmh.annotations.Fork;
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Measurement;
 import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OperationsPerInvocation;
 import org.openjdk.jmh.annotations.OutputTimeUnit;
 import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
@@ -39,10 +40,11 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.infra.BenchmarkParams;
 import org.openjdk.jmh.infra.Blackhole;
+import org.openjdk.jmh.infra.ThreadParams;
 
 /** End-to-end benchmark for the dataset-owned retained native probe. */
-@State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
@@ -52,118 +54,260 @@ public class DirectAdjacencyRetainedProbeBenchmark {
 
 	private static final int KEY_COUNT = 16;
 
-	private File dataDir;
-	private SailRepository repository;
-	private SailDataset dataset;
-	private NativeLmdbQuerySource.NativeProbe probe;
-	private long predicate;
-	@Param({ "ANY", "DEFAULT", "ABSENT", "PRESENT", "DELETED" })
-	public String graph = "ANY";
-	private long context;
-	private final long[] subjects = new long[KEY_COUNT];
+	public abstract static class Fixture {
+		private File dataDir;
+		private SailRepository repository;
+		private SailDataset dataset;
+		NativeLmdbQuerySource.NativeProbe probe;
+		private NativeLmdbQuerySource.ParallelSource[] siblings;
+		NativeLmdbQuerySource.NativeProbe[] workers;
+		final long[] subjects = new long[KEY_COUNT];
+		long other;
+		long predicate;
+		long context;
 
-	@Setup(Level.Trial)
-	public void setUp() throws IOException {
-		try {
-			dataDir = Files.createTempDirectory("rdf4j-retained-direct-probe-jmh-").toFile();
-			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
-					.setDirectAdjacencyEnabled(true)
-					.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-					.setDirectAdjacencyMaxBytes(1L << 30);
-			LmdbStore sail = new LmdbStore(dataDir, config);
-			repository = new SailRepository(sail);
-			repository.init();
-			SimpleValueFactory values = SimpleValueFactory.getInstance();
-			IRI predicateValue = values.createIRI("urn:jmh:predicate");
-			IRI named = values.createIRI("urn:jmh:graph");
-			IRI deleted = values.createIRI("urn:jmh:deleted");
-			try (RepositoryConnection connection = repository.getConnection()) {
-				for (int i = 0; i < KEY_COUNT; i++) {
-					connection.add(values.createIRI("urn:jmh:subject:" + i), predicateValue,
-							values.createIRI("urn:jmh:object:" + i), named);
-				}
-				if ("DELETED".equals(graph)) {
-					connection.add(named, predicateValue, deleted, deleted);
-				}
-			}
-			LmdbSailStore backing = sail.getBackingStore();
-			LmdbDirectAdjacencyStore direct = backing.directAdjacencyStore();
-			if (!direct.buildNowForTest()) {
-				LmdbAdjacencyPublishedState published = direct.publishedStateForTest();
-				throw new IllegalStateException("direct adjacency build was refused: maintenance="
-						+ direct.maintenanceState() + ", serving=" + published.servingState() + ", base="
-						+ (published.base() != null));
-			}
-			long deletedId = -1;
-			if ("DELETED".equals(graph)) {
-				// After clear the dictionary may return UNKNOWN_ID, which is a wildcard for probes.
-				try (var before = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
-					deletedId = ((NativeLmdbQuerySource) before).idOf(deleted);
-				}
-				try (var connection = repository.getConnection()) {
-					connection.clear(deleted);
-				}
-				direct.awaitCommitCleanupForTest();
-			}
-			dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
-			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
-			predicate = source.idOf(predicateValue);
-			for (int i = 0; i < KEY_COUNT; i++) {
-				subjects[i] = source.idOf(values.createIRI("urn:jmh:subject:" + i));
-			}
-			context = switch (graph) {
-			case "DEFAULT" -> 0;
-			case "ABSENT" -> predicate;
-			case "PRESENT" -> source.idOf(named);
-			case "DELETED" -> deletedId;
-			case "ANY" -> -1;
-			default -> throw new IllegalArgumentException("Unknown graph selection " + graph);
-			};
-			if (context <= 0 && !"ANY".equals(graph) && !"DEFAULT".equals(graph)) {
-				throw new IllegalStateException("Missing named graph ID for " + graph);
-			}
-			probe = source.newProbe();
-			try (RecordIterator iterator = probe.open(subjects[0], predicate, -1, -1)) {
-				if (iterator.next() == null || !probe.adjacencyCacheBacked()) {
-					throw new IllegalStateException("retained-probe benchmark did not engage direct adjacency");
-				}
-			}
-
-		} catch (Exception | Error failure) {
+		void prepare(String graph, int threads) throws IOException {
 			try {
-				tearDown();
-			} catch (Exception | Error cleanupFailure) {
-				failure.addSuppressed(cleanupFailure);
+				dataDir = Files.createTempDirectory("rdf4j-retained-direct-probe-jmh-").toFile();
+				LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
+						.setDirectAdjacencyEnabled(true)
+						.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+						.setDirectAdjacencyMaxBytes(1L << 30);
+				LmdbStore sail = new LmdbStore(dataDir, config);
+				repository = new SailRepository(sail);
+				repository.init();
+				SimpleValueFactory values = SimpleValueFactory.getInstance();
+				IRI predicateValue = values.createIRI("urn:jmh:predicate");
+				IRI named = values.createIRI("urn:jmh:graph");
+				IRI second = values.createIRI("urn:jmh:second");
+				IRI deleted = values.createIRI("urn:jmh:deleted");
+				try (RepositoryConnection connection = repository.getConnection()) {
+					for (int i = 0; i < KEY_COUNT; i++) {
+						connection.add(values.createIRI("urn:jmh:subject:" + i), predicateValue,
+								values.createIRI("urn:jmh:object:" + i), named);
+						if (threads > 0) {
+							connection.add(values.createIRI("urn:jmh:subject:" + i), predicateValue,
+									values.createIRI("urn:jmh:object:" + i), second);
+						}
+					}
+					if ("DELETED".equals(graph)) {
+						connection.add(named, predicateValue, deleted, deleted);
+					}
+				}
+				LmdbSailStore backing = sail.getBackingStore();
+				LmdbDirectAdjacencyStore direct = backing.directAdjacencyStore();
+				if (!direct.buildNowForTest()) {
+					LmdbAdjacencyPublishedState published = direct.publishedStateForTest();
+					throw new IllegalStateException("direct adjacency build was refused: maintenance="
+							+ direct.maintenanceState() + ", serving=" + published.servingState() + ", base="
+							+ (published.base() != null));
+				}
+				long deletedId = -1;
+				if ("DELETED".equals(graph)) {
+					// After clear the dictionary may return UNKNOWN_ID, which is a wildcard for probes.
+					try (var before = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+						deletedId = ((NativeLmdbQuerySource) before).idOf(deleted);
+					}
+					try (var connection = repository.getConnection()) {
+						connection.clear(deleted);
+					}
+					direct.awaitCommitCleanupForTest();
+				}
+				direct.awaitCompactionForTest();
+				dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
+				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+				predicate = source.idOf(predicateValue);
+				for (int i = 0; i < KEY_COUNT; i++) {
+					subjects[i] = source.idOf(values.createIRI("urn:jmh:subject:" + i));
+				}
+				context = switch (graph) {
+				case "DEFAULT" -> 0;
+				case "ABSENT" -> predicate;
+				case "PRESENT" -> source.idOf(named);
+				case "DELETED" -> deletedId;
+				case "ANY" -> -1;
+				default -> throw new IllegalArgumentException("Unknown graph selection " + graph);
+				};
+				if (context <= 0 && !"ANY".equals(graph) && !"DEFAULT".equals(graph)) {
+					throw new IllegalStateException("Missing named graph ID for " + graph);
+				}
+				try (var view = direct.acquire(backing.dataRevision())) {
+					if (!view.servesSnapshot() || view.state().appliedRevision() < view.snapshotRevision()) {
+						throw new IllegalStateException("Expected a fully applied adjacency snapshot");
+					}
+					var catalog = view.state().contextCatalog();
+					boolean expectMember = !"ABSENT".equals(graph);
+					if (context > 0 && (catalog.ordinalForRaw(context) >= 0) != expectMember) {
+						throw new IllegalStateException("Unexpected catalog membership for " + graph);
+					}
+					if (threads > 0) {
+						other = source.idOf(second);
+						if (other <= 0 || other == context || catalog.ordinalForRaw(other) < 0
+								|| predicate <= 0 || catalog.ordinalForRaw(predicate) >= 0) {
+							throw new IllegalStateException("Expected two distinct graphs and an absent predicate ID");
+						}
+					}
+				}
+				if (threads > 0) {
+					siblings = source.openParallelSources(threads);
+					if (siblings == null) {
+						throw new IllegalStateException("Parallel sources unavailable");
+					}
+					workers = new NativeLmdbQuerySource.NativeProbe[threads];
+					for (int i = 0; i < threads; i++) {
+						workers[i] = siblings[i].newProbe();
+						verifyDirect(workers[i], context);
+						verifyDirect(workers[i], other);
+					}
+					return;
+				}
+				probe = source.newProbe();
+				verifyDirect(probe, -1);
+			} catch (Exception | Error failure) {
+				try {
+					tearDown();
+				} catch (Exception | Error cleanupFailure) {
+					failure.addSuppressed(cleanupFailure);
+				}
+				throw failure;
 			}
-			throw failure;
+		}
+
+		private void verifyDirect(NativeLmdbQuerySource.NativeProbe candidate, long graph) throws IOException {
+			try (RecordIterator iterator = candidate.open(subjects[0], predicate, -1, graph)) {
+				if (iterator.next() == null || !candidate.adjacencyCacheBacked()) {
+					throw new IllegalStateException("Retained probe did not engage direct adjacency");
+				}
+			}
+		}
+
+		@TearDown(Level.Trial)
+		public void tearDown() throws IOException {
+			try {
+				if (workers != null) {
+					for (var worker : workers) {
+						if (worker != null) {
+							worker.close();
+						}
+					}
+				}
+				if (siblings != null) {
+					for (var sibling : siblings) {
+						sibling.close();
+					}
+				}
+				if (probe != null) {
+					probe.close();
+				}
+			} finally {
+				try {
+					if (dataset != null) {
+						dataset.close();
+					}
+				} finally {
+					try {
+						if (repository != null) {
+							repository.shutDown();
+						}
+					} finally {
+						if (dataDir != null) {
+							FileUtil.deleteDir(dataDir);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@State(Scope.Thread)
+	public static class Wildcard extends Fixture {
+		@Setup(Level.Trial)
+		public void setUp() throws IOException {
+			prepare("ANY", 0);
+		}
+	}
+
+	@State(Scope.Thread)
+	public static class Context extends Fixture {
+		@Param({ "ANY", "DEFAULT", "ABSENT", "PRESENT", "DELETED" })
+		public String graph = "ANY";
+
+		@Setup(Level.Trial)
+		public void setUp() throws IOException {
+			prepare(graph, 0);
+		}
+	}
+
+	@State(Scope.Benchmark)
+	public static class Parallel extends Fixture {
+		@Param({ "FIXED", "ALTERNATING", "MIXED" })
+		public String pattern;
+
+		long alternate;
+		int mask;
+
+		@Setup(Level.Trial)
+		public void setUp(BenchmarkParams params) throws IOException {
+			setUpWorkers(params.getThreads());
+		}
+
+		void setUpWorkers(int threads) throws IOException {
+			prepare("PRESENT", threads);
+			mask = "FIXED".equals(pattern) ? 0 : 1;
+			alternate = "MIXED".equals(pattern) ? predicate : other;
 		}
 	}
 
 	@Benchmark
-	public void retainedDirectProbes(Blackhole blackhole) throws IOException {
-		blackhole.consume(probeAll());
+	@OperationsPerInvocation(256)
+	public int parallelContextProbes(Parallel state, ThreadParams worker) throws IOException {
+		return parallelBatch(state, worker.getThreadIndex());
+	}
+
+	static int parallelBatch(Parallel state, int worker) throws IOException {
+		var probe = state.workers[worker];
+		int hits = 0;
+		for (int i = 0; i < 256; i++) {
+			long graph = ((i + worker) & state.mask) == 0 ? state.context : state.alternate;
+			try (var rows = probe.open(state.subjects[(i >>> 1) & (KEY_COUNT - 1)], state.predicate, -1, graph)) {
+				if (rows.next() != null) {
+					hits++;
+				}
+			}
+		}
+		if (hits != ("MIXED".equals(state.pattern) ? 128 : 256)) {
+			throw new IllegalStateException("Unexpected parallel graph matches " + hits);
+		}
+		return hits;
 	}
 
 	@Benchmark
-	public int contextProbes() throws IOException {
+	public void retainedDirectProbes(Wildcard state, Blackhole blackhole) throws IOException {
+		blackhole.consume(probeAll(state));
+	}
+
+	@Benchmark
+	public int contextProbes(Context state) throws IOException {
 		int hits = 0;
 		for (int i = 0; i < 256; i++) {
-			try (var iterator = probe.open(subjects[i & (KEY_COUNT - 1)], predicate, -1, context)) {
+			try (var iterator = state.probe.open(state.subjects[i & (KEY_COUNT - 1)], state.predicate, -1,
+					state.context)) {
 				if (iterator.next() != null) {
 					hits++;
 				}
 			}
 		}
-		if (hits != (graph.equals("ANY") || graph.equals("PRESENT") ? 256 : 0)) {
+		if (hits != (state.graph.equals("ANY") || state.graph.equals("PRESENT") ? 256 : 0)) {
 			throw new IllegalStateException("Unexpected graph matches " + hits);
 		}
 		return hits;
 	}
 
-	long probeAll() throws IOException {
+	long probeAll(Wildcard state) throws IOException {
 		long digest = 0;
 		for (int i = 0; i < 256; i++) {
-			try (RecordIterator iterator = probe.open(subjects[i & (KEY_COUNT - 1)], predicate, -1, -1)) {
+			try (RecordIterator iterator = state.probe.open(state.subjects[i & (KEY_COUNT - 1)], state.predicate, -1,
+					-1)) {
 				long[] row = iterator.next();
 				if (row == null) {
 					throw new IllegalStateException("direct probe returned no row");
@@ -172,30 +316,5 @@ public class DirectAdjacencyRetainedProbeBenchmark {
 			}
 		}
 		return digest;
-	}
-
-	@TearDown(Level.Trial)
-	public void tearDown() throws IOException {
-		try {
-			if (probe != null) {
-				probe.close();
-			}
-		} finally {
-			try {
-				if (dataset != null) {
-					dataset.close();
-				}
-			} finally {
-				try {
-					if (repository != null) {
-						repository.shutDown();
-					}
-				} finally {
-					if (dataDir != null) {
-						FileUtil.deleteDir(dataDir);
-					}
-				}
-			}
-		}
 	}
 }

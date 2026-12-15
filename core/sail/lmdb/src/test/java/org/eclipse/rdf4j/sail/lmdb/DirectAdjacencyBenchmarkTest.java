@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.util.concurrent.Executors;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -31,10 +33,10 @@ class DirectAdjacencyBenchmarkTest {
 
 	@Test
 	void retainedProbeFixtureUsesPagedBase() throws Exception {
-		DirectAdjacencyRetainedProbeBenchmark benchmark = new DirectAdjacencyRetainedProbeBenchmark();
+		var benchmark = new DirectAdjacencyRetainedProbeBenchmark.Wildcard();
 		try {
 			benchmark.setUp();
-			benchmark.probeAll();
+			new DirectAdjacencyRetainedProbeBenchmark().probeAll(benchmark);
 		} finally {
 			benchmark.tearDown();
 		}
@@ -43,13 +45,29 @@ class DirectAdjacencyBenchmarkTest {
 	@ParameterizedTest
 	@CsvSource({ "DELETED,0", "ABSENT,0", "PRESENT,256", "DEFAULT,0", "ANY,256" })
 	void retainedProbeContexts(String graph, int expected) throws Exception {
-		var benchmark = new DirectAdjacencyRetainedProbeBenchmark();
+		var benchmark = new DirectAdjacencyRetainedProbeBenchmark.Context();
 		benchmark.graph = graph;
 		benchmark.setUp();
 		try {
-			assertEquals(expected, benchmark.contextProbes());
+			assertEquals(expected, new DirectAdjacencyRetainedProbeBenchmark().contextProbes(benchmark));
 		} finally {
 			benchmark.tearDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "FIXED,256", "ALTERNATING,256", "MIXED,128" })
+	void parallelGraphProbes(String pattern, int expected) throws Exception {
+		var state = new DirectAdjacencyRetainedProbeBenchmark.Parallel();
+		state.pattern = pattern;
+		state.setUpWorkers(2);
+		try (var executor = Executors.newFixedThreadPool(2)) {
+			var first = executor.submit(() -> DirectAdjacencyRetainedProbeBenchmark.parallelBatch(state, 0));
+			var second = executor.submit(() -> DirectAdjacencyRetainedProbeBenchmark.parallelBatch(state, 1));
+			assertEquals(expected, first.get());
+			assertEquals(expected, second.get());
+		} finally {
+			state.tearDown();
 		}
 	}
 
