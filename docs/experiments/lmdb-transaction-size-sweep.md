@@ -68,3 +68,30 @@ The [second matched Docker sweep](https://github.com/HASMAC-AS/rdf4j/actions/run
 * At 65,536, first rollback was 35.87 ms versus 9.91 ms in this run. An isolated native diagnostic also found excess stage CPU without a GC pause; GC overlap can amplify the observed wall-time tail but is not the entire explanation.
 * The paired CPU-only recordings contain 21,157 release and 14,889 candidate CPU samples, no sampled or per-TLAB allocation events. Exact logs and profiles are in the [artifact](https://github.com/HASMAC-AS/rdf4j/actions/runs/49660043351/artifacts).
 * The later [run at 46a9e24e](https://github.com/HASMAC-AS/rdf4j/actions/runs/49661079338) separately evaluates reduced preflight/frozen bookkeeping and active warning checks. It adds a 524,288 and 1,048,576 feasibility arm; do not apply these measurements to that different head.
+
+## Third Docker sweep: bookkeeping changes and the upper-size heap limit
+
+[Run 49661079338 at 46a9e24e](https://github.com/HASMAC-AS/rdf4j/actions/runs/49661079338) completed its entire primary 768 MiB matrix before the separate upper run failed. The [artifact](https://github.com/HASMAC-AS/rdf4j/actions/runs/49661079338/artifacts/16938340088) was checksum-verified and reprocessed: **2,080/2,080 scored outcomes were exact after reopening** in that primary matrix. The original 6.1.0 and candidate CPU forks contained 33,328 and 21,438 samples, respectively, with zero allocation events; those forks were not pooled into timing.
+
+| Statements | Cycles per arm | First rollback leg | Commit leg | Final rollback leg | Whole cycle |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 122 | +1103.6% | +238.8% | +785.7% | +365.7% |
+| 32 | 122 | +974.8% | +171.6% | +682.1% | +287.2% |
+| 64 | 122 | +830.5% | +79.6% | +562.4% | +165.0% |
+| 128 | 122 | +716.4% | +28.1% | +431.5% | +83.5% |
+| 256 | 122 | +555.4% | +42.4% | +325.0% | +78.0% |
+| 512 | 122 | +398.5% | +62.1% | +243.2% | +88.7% |
+| 1,024 | 122 | +363.4% | +4.1% | +146.6% | +26.2% |
+| 2,048 | 34 | +218.9% | -0.0% | +121.8% | +12.5% |
+| 4,096 | 34 | +157.5% | -7.6% | +88.9% | +4.0% |
+| 8,192 | 34 | +95.7% | -15.2% | +60.6% | -6.0% |
+| 16,384 | 34 | +52.1% | -27.0% | +47.2% | -19.3% |
+| 32,768 | 10 | +30.0% | -38.4% | +38.5% | -33.5% |
+| 65,536 | 10 | +40.1% | -23.8% | +26.1% | -12.9% |
+| 131,072 | 10 | +12.9% | -28.3% | +27.8% | -23.9% |
+| 200,000 | 10 | +3.9% | -30.0% | +0.6% | -27.1% |
+| 262,144 | 10 | +17.2% | -34.6% | -3.9% | -31.1% |
+
+No primary size was faster in all three legs. Only 200,000 met the less-than-15%-slower ceiling in every leg. At 200,000, the total improved 956.11 → 697.04 ms but the two rollback legs were +3.92% and +0.64%. At 16, the total was 1.149 ms versus 0.247 ms on the matched 6.1.0 arm. These are separate hosted runs from f2e50ca1; differences in absolute wall time between their assigned runners are not causal.
+
+The upper-size benchmark did **not** finish an ABBA pair. On the 6.1.0 arm, a warm-up at 1,048,576 and a scored 524,288 cycle completed. The first scored 1,048,576 cycle hit **Java heap space** during the add stage of the commit leg at 768 MiB, while upgrading its spill buffer to a LinkedHashModel. The candidate upper arm was not reached. This is a heap/sizing failure in the legacy control under this workload, not a result mismatch or a measured 1M speedup. Keep the main matrix at 768 MiB and run any upper-size matched comparison as a separately labelled heap cohort.
