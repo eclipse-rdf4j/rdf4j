@@ -30,7 +30,7 @@ jobs:
           ART=/repo/docker-lmdb-evidence
           export PATH="/opt/maven/bin:$PATH"
           java -version 2>&1 | tee "$ART/jdk.txt"
-          mvn -B -ntp -T 2 -pl core/sail/lmdb -am -Dmaven.test.skip=true -DskipTests -Dspotless.skip=true -Dcheckstyle.skip=true -Pquick install > "$ART/build.log" 2>&1
+          mvn -B -ntp -T 2 -pl core/sail/lmdb -am -DskipTests -Dspotless.skip=true -Dcheckstyle.skip=true -Pquick install > "$ART/build.log" 2>&1 || { tail -120 "$ART/build.log"; exit 1; }
           cat >/tmp/consumer.xml <<'POM'
           <project><modelVersion>4.0.0</modelVersion><groupId>probe</groupId><artifactId>sequence</artifactId><version>1</version><properties><rdf.version>6.1.0</rdf.version></properties><dependencies><dependency><groupId>org.eclipse.rdf4j</groupId><artifactId>rdf4j-repository-sail</artifactId><version>${rdf.version}</version></dependency><dependency><groupId>org.eclipse.rdf4j</groupId><artifactId>rdf4j-sail-lmdb</artifactId><version>${rdf.version}</version></dependency></dependencies></project>
           POM
