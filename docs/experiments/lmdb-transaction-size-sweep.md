@@ -39,3 +39,32 @@ Only 200,000 was faster on all three legs in this Docker baseline. 200,000 and 2
 * [Advisory warnings](https://github.com/HASMAC-AS/rdf4j/commit/96db535e72706abbb4c3c9a3ceff25867ddf7866): a live warning already represents the buffered writer. Skip rescanning branch counters and querying maps repeatedly while that warning is active, preserving expiration and final preflight. At 65,536 statements and the default small maps, the number of advisory capacity checks measured during adds fell from 256 to 9. A staging-only diagnostic improved at 65,536 and was mixed at 32,768. This is not a three-leg speedup claim.
 
 The [second matched Docker sweep](https://github.com/HASMAC-AS/rdf4j/actions/runs/49660043351) includes the first two write-path changes. Its exact engine head does **not** include the later warning change. Use the individual legs and both verdicts in the artifact, and keep results for different commits distinct. The stricter target across sizes remains open.
+
+## Docker sweep after the two preflight changes
+
+[f2e50ca1, run 49660043351](https://github.com/HASMAC-AS/rdf4j/actions/runs/49660043351), 2,080 scored exact reopen cycles. The release is remeasured on the same assigned runner as the candidate; absolute millisecond differences across hosted runs alone are not evidence of a code effect.
+
+| Statements | Cycles per arm | First rollback leg | Commit leg | Final rollback leg | Whole cycle |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 122 | +705.7% | +238.2% | +1137.2% | +350.5% |
+| 32 | 122 | +670.4% | +215.4% | +1008.1% | +320.8% |
+| 64 | 122 | +603.6% | +113.9% | +688.5% | +207.5% |
+| 128 | 122 | +533.1% | +57.7% | +479.8% | +127.0% |
+| 256 | 122 | +441.6% | +72.7% | +307.2% | +112.4% |
+| 512 | 122 | +318.9% | +92.4% | +205.7% | +112.8% |
+| 1,024 | 122 | +307.1% | +15.9% | +133.0% | +40.2% |
+| 2,048 | 34 | +228.8% | +3.5% | +128.9% | +23.8% |
+| 4,096 | 34 | +134.5% | -7.7% | +98.4% | +7.2% |
+| 8,192 | 34 | +90.5% | -16.1% | +64.8% | -8.0% |
+| 16,384 | 34 | +53.0% | -22.1% | +48.4% | -13.8% |
+| 32,768 | 10 | +37.9% | -31.1% | +11.5% | -26.8% |
+| 65,536 | 10 | +262.0% | -19.3% | +18.4% | -4.6% |
+| 131,072 | 10 | +13.3% | -33.1% | +7.8% | -28.8% |
+| 200,000 | 10 | -1.3% | -21.1% | -4.7% | -21.7% |
+| 262,144 | 10 | -3.7% | -29.3% | +7.8% | -26.1% |
+
+* Only **200,000** was faster on every leg. **131,072, 200,000, and 262,144** all met the earlier per-leg 15% ceiling in this run. Whole cycles were faster from 8,192 upward, but that hides slower rollback legs.
+* At 16 statements the cycle was **0.869 ms versus 0.193 ms**. The low-size gap remains after the estimates get cheaper. At 4,096, native phase timings separately showed the first prepare fall from about 1.81 ms to 0.45 ms across successive local sweeps.
+* At 65,536, first rollback was 35.87 ms versus 9.91 ms in this run. An isolated native diagnostic also found excess stage CPU without a GC pause; GC overlap can amplify the observed wall-time tail but is not the entire explanation.
+* The paired CPU-only recordings contain 21,157 release and 14,889 candidate CPU samples, no sampled or per-TLAB allocation events. Exact logs and profiles are in the [artifact](https://github.com/HASMAC-AS/rdf4j/actions/runs/49660043351/artifacts).
+* The later [run at 46a9e24e](https://github.com/HASMAC-AS/rdf4j/actions/runs/49661079338) separately evaluates reduced preflight/frozen bookkeeping and active warning checks. It adds a 524,288 and 1,048,576 feasibility arm; do not apply these measurements to that different head.
