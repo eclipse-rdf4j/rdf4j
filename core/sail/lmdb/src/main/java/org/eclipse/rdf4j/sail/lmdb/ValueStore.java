@@ -9189,7 +9189,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 *
 	 * @return a numeric forecast or -1 to use the full traversal
 	 */
-	long sampleWriteBytes(StatementInput input, int count, boolean fresh) throws IOException {
+	long sampleWriteBytes(StatementInput input, int count, boolean fresh, int initialBatch) throws IOException {
 		if (!autoGrow) {
 			return -1L;
 		}
@@ -9197,6 +9197,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Count repeated records conservatively. A distinct-count sketch is not worth building on this short prefix.
 		DictionaryByteEstimate dictionary = new DictionaryByteEstimate(false, this::storedValueId);
 		final int sample = 256;
+		int positions = 0;
+		IRI previousPredicate = null;
+		Resource previousContext = null;
 		try (CloseableIteration<Statement> rows = input.openCursor()) {
 			for (int i = 0; i < sample; i++) {
 				if (!rows.hasNext()) {
@@ -9204,10 +9207,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 				Statement row = rows.next();
 				long before = dictionary.bytes();
+				IRI predicate = row.getPredicate();
+				Resource context = row.getContext();
 				dictionary.add(row.getSubject());
-				dictionary.add(row.getPredicate());
+				dictionary.add(predicate);
 				dictionary.add(row.getObject());
-				dictionary.add(row.getContext());
+				dictionary.add(context);
+				if (initialBatch > 0) {
+					// Count both endpoints, but discount runs of identical predicate and graph objects
+					// which resolveBatchValues reuses. No hashing, value comparison or extra cursor.
+					positions += 2 + (predicate != previousPredicate ? 1 : 0)
+							+ (context != null && context != previousContext ? 1 : 0);
+					previousPredicate = predicate;
+					previousContext = context;
+				}
 				if (dictionary.bytes() - before > DictionaryByteEstimate.LARGE_RECORD_BYTES) {
 					// Avoid extrapolating one very large record across the entire transaction.
 					return -1L;
@@ -9222,6 +9235,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		long extrapolated = saturatedEstimateMultiply(bytes, (count + sample - 1L) / sample);
 		long estimate = Math.max(estimateAdvisoryWriteBytes(count),
 				fresh ? extrapolated : saturatedEstimateMultiply(extrapolated, 2L));
+		if (initialBatch > 0) {
+			// Structural floor for one ordinary batch: forward, reverse and reference puts, each
+			// reserving two pages in preparedDatabaseReservation. Native admission still checks every batch.
+			long values = Math.ceilDiv((long) initialBatch * positions, sample);
+			estimate = Math.max(estimate, saturatedEstimateMultiply(values, 3L * 2L * pageSize));
+		}
 		return estimate == Long.MAX_VALUE ? -1L : estimate;
 	}
 

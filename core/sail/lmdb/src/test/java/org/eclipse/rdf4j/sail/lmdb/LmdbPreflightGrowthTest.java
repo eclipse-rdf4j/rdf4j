@@ -202,6 +202,40 @@ class LmdbPreflightGrowthTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({ "1024, false", "4096, false", "8192, false", "8192, true", "16384, false" })
+	void ordinaryFrozenImportBudgetsOneNativeBatchBeforeTheFirstWrite(int count, boolean distinctQuads,
+			@TempDir File dataDir) {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		SailRepository repository = new SailRepository(store);
+		IRI predicate = VF.createIRI("urn:sample:predicate");
+		repository.init();
+		long initialReplays = store.getBackingStore().growthMetricsSnapshot().statementReplays();
+		try (SailRepositoryConnection writer = repository.getConnection()) {
+			writer.begin(IsolationLevels.SERIALIZABLE);
+			for (int row = 0; row < count; row++) {
+				IRI subject = VF.createIRI("urn:sample:s:" + row);
+				IRI object = VF.createIRI("urn:sample:o:" + row);
+				if (distinctQuads) {
+					writer.add(subject, VF.createIRI("urn:sample:p:" + row), object, VF.createIRI("urn:sample:g:" + row));
+				} else {
+					writer.add(subject, predicate, object);
+				}
+			}
+			writer.prepare();
+			assertEquals(count, store.estimatedTripleRows.get(), "the triple forecast must still cover all rows");
+			writer.commit();
+			assertEquals(0, store.preparedReservations.get(), "ordinary batches, not the fresh prepared route");
+			assertEquals(initialReplays, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+			assertEquals(count, store.sampleCandidates.get(), "the advisory value estimate should be bounded");
+			assertEquals(0, store.streamedValueEstimates.get());
+			assertEquals(count, writer.size());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@CsvSource({ "1, false", "10, false", "2048, false", "10, true" })
 	void frozenAdditionsSampleSmallMapsWithoutExtrapolatingOversizedRows(long valueMapMiB, boolean oversizedPrefix,
 			@TempDir File dataDir) {
@@ -293,9 +327,10 @@ class LmdbPreflightGrowthTest {
 			return new LmdbSailStore(directory, properties, config, sketchEnabled,
 					(dir, props, cfg) -> new ValueStore(dir, props, cfg) {
 						@Override
-						long sampleWriteBytes(StatementInput input, int count, boolean fresh) throws IOException {
+						long sampleWriteBytes(StatementInput input, int count, boolean fresh, int initialBatch)
+								throws IOException {
 							sampleCandidates.set(count);
-							long forecast = super.sampleWriteBytes(input, count, fresh);
+							long forecast = super.sampleWriteBytes(input, count, fresh, initialBatch);
 							sampleForecast.set(forecast);
 							return forecast;
 						}
