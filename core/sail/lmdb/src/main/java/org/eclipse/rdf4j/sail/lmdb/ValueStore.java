@@ -9117,17 +9117,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Bounded forecast for large, add-only writes with ample dictionary headroom. Use the regular traversal whenever
-	 * even twice the forecast would approach the growth watermark. A skewed suffix can still exceed the sample;
-	 * native per-batch reservations and the capacity/replay checks remain authoritative.
+	 * Bounded forecast for a large, frozen add-only write. A forecast may request early dictionary growth even
+	 * when it does not fit in the current map. Native reservations and certified replay are authoritative.
 	 *
 	 * @return a numeric forecast or -1 to use the full traversal
 	 */
 	long sampleWriteBytes(StatementInput input, int count, boolean fresh) throws IOException {
-		// A prefix can miss a switch from short identifiers to large literals. Require spare room even if
-		// every row costs as much as a large dictionary record. This is a gate, not a projection to register.
-		long guard = saturatedEstimateMultiply(count, DictionaryByteEstimate.LARGE_RECORD_BYTES);
-		if (!autoGrow || requiresResizeForEstimatedWrite(saturatedEstimateMultiply(guard, 2L))) {
+		if (!autoGrow) {
 			return -1L;
 		}
 		PreparedWriteProjection projection = fresh ? new PreparedWriteProjection() : null;
@@ -9140,10 +9136,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					return -1L;
 				}
 				Statement row = rows.next();
+				long before = dictionary.bytes();
 				dictionary.add(row.getSubject());
 				dictionary.add(row.getPredicate());
 				dictionary.add(row.getObject());
 				dictionary.add(row.getContext());
+				if (dictionary.bytes() - before > DictionaryByteEstimate.LARGE_RECORD_BYTES) {
+					// Avoid extrapolating one very large record across the entire transaction.
+					return -1L;
+				}
 				if (projection != null) {
 					projection.accept(row);
 				}
@@ -9151,9 +9152,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		input.validate();
 		long bytes = Math.max(dictionary.bytes(), projection == null ? 0L : projection.bytes());
+		long extrapolated = saturatedEstimateMultiply(bytes, (count + sample - 1L) / sample);
 		long estimate = Math.max(estimateAdvisoryWriteBytes(count),
-				saturatedEstimateMultiply(bytes, (count + sample - 1L) / sample));
-		return requiresResizeForEstimatedWrite(saturatedEstimateMultiply(estimate, 2L)) ? -1L : estimate;
+				fresh ? extrapolated : saturatedEstimateMultiply(extrapolated, 2L));
+		return estimate == Long.MAX_VALUE ? -1L : estimate;
 	}
 
 	/** One pass over the input: the observer sees every statement, so callers can count without a second cursor. */

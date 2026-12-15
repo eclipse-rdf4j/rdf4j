@@ -10545,7 +10545,13 @@ class LmdbSailStore implements SailStore {
 					&& !metadata.hasChanges() ? input.frozenAdditionCount() : -1;
 			if (additions >= ValueStore.EXACT_PREFIX_STATEMENTS) {
 				try {
-					long sampled = valueStore.sampleWriteBytes(input, additions, fresh);
+					LmdbStoreConnection owner = (LmdbStoreConnection) currentWriterOwner();
+					LmdbStoreConnection.WriteAttempt attempt = owner.writeAttempt();
+					// A checkpoint-free ordinary SERIALIZABLE flush still reserves and validates each native
+					// value batch. Do not extrapolate a separate fresh-import structural footprint here.
+					boolean projectsFreshImport = fresh && (attempt == null
+							|| !IsolationLevels.SERIALIZABLE.equals(attempt.isolation()));
+					long sampled = valueStore.sampleWriteBytes(input, additions, projectsFreshImport);
 					if (sampled >= 0L) {
 						long triples = tripleStore.estimateWriteBytes(additions, metadata);
 						input.validate();

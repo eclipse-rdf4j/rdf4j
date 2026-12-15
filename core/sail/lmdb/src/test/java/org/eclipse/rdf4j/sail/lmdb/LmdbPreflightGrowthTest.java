@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -38,6 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -158,9 +160,10 @@ class LmdbPreflightGrowthTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void frozenAdditionsOnlySampleWithRoomAndKeepTheEntireSuffix(boolean roomy, @TempDir File dataDir) {
-		long valueMap = roomy ? 2L << 30 : 1L << 20;
+	@CsvSource({ "1, false", "10, false", "2048, false", "10, true" })
+	void frozenAdditionsSampleSmallMapsWithoutExtrapolatingOversizedRows(long valueMapMiB, boolean oversizedPrefix,
+			@TempDir File dataDir) {
+		long valueMap = valueMapMiB << 20;
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(64L << 20)
 				.setValueDBSize(valueMap)
 				.setForceSync(false);
@@ -170,13 +173,17 @@ class LmdbPreflightGrowthTest {
 		IRI graph = VF.createIRI("urn:sample:graph");
 		Set<Statement> expected = new HashSet<>();
 		int count = ValueStore.EXACT_PREFIX_STATEMENTS;
+		int oversizedRow = oversizedPrefix ? 0 : count - 1;
 		repository.init();
+		TripleStore triples = store.getBackingStore().getTripleStore();
+		long initialTripleMap = triples.mapSizeBytes();
+		long initialReplays = store.getBackingStore().growthMetricsSnapshot().statementReplays();
 		store.firstNativeValueMap.set(0L);
+		store.tripleWriterStarts.set(0);
 		try (SailRepositoryConnection writer = repository.getConnection()) {
 			writer.begin(IsolationLevels.SERIALIZABLE);
 			for (int row = 0; row < count; row++) {
-				// The last, large literal is deliberately outside the prefix.
-				String label = row == count - 1 ? "雪".repeat(128 * 1024) : "row:" + row;
+				String label = row == oversizedRow ? "雪".repeat(128 * 1024) : "row:" + row;
 				Statement statement = VF.createStatement(VF.createIRI("urn:sample:" + row), predicate,
 						VF.createLiteral(label), row % 2 == 0 ? null : graph);
 				writer.add(statement);
@@ -185,10 +192,16 @@ class LmdbPreflightGrowthTest {
 			writer.add(expected.iterator().next());
 			writer.prepare();
 			assertEquals(count, store.sampleCandidates.get(), "size is deduplicated, not the number of calls");
-			assertEquals(roomy, store.sampleForecast.get() >= 0L, "pressure requires the complete forecast");
+			assertEquals(!oversizedPrefix, store.sampleForecast.get() >= 0L);
+			assertEquals(oversizedPrefix, store.streamedValueEstimates.get() > 0);
+			assertEquals(count, store.estimatedTripleRows.get(), "triple forecast remains based on every row");
+			assertEquals(0L, store.firstNativeValueMap.get(), "logical prepare does not open a native value writer");
+			assertEquals(0, store.tripleWriterStarts.get(), "logical prepare does not open a native triple writer");
 			writer.commit();
-			assertEquals(0L, store.getBackingStore().growthMetricsSnapshot().statementReplays());
-			assertEquals(!roomy, store.firstNativeValueMap.get() > valueMap);
+			assertEquals(initialReplays, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+			assertEquals(valueMapMiB < 2048, store.firstNativeValueMap.get() > valueMap);
+			assertTrue(store.tripleWriterStarts.get() > 0);
+			assertEquals(initialTripleMap, triples.mapSizeBytes(), "value growth must not resize an ample triple map");
 		} finally {
 			repository.shutDown();
 		}
@@ -208,6 +221,9 @@ class LmdbPreflightGrowthTest {
 
 	private static final class ProbeStore extends LmdbStore {
 		private final AtomicInteger sampleCandidates = new AtomicInteger();
+		private final AtomicInteger streamedValueEstimates = new AtomicInteger();
+		private final AtomicInteger tripleWriterStarts = new AtomicInteger();
+		private final AtomicLong estimatedTripleRows = new AtomicLong();
 		private final AtomicLong sampleForecast = new AtomicLong(-1L);
 		private final AtomicInteger preparedReservations = new AtomicInteger();
 		private final AtomicLong firstNativeValueMap = new AtomicLong();
@@ -243,6 +259,12 @@ class LmdbPreflightGrowthTest {
 						}
 
 						@Override
+						long estimateWriteBytes(StatementInput input, Consumer<Statement> observer) {
+							streamedValueEstimates.incrementAndGet();
+							return super.estimateWriteBytes(input, observer);
+						}
+
+						@Override
 						long estimateWriteBytes(SailSource.WritePreflight estimate) {
 							legacyEstimates.incrementAndGet();
 							return super.estimateWriteBytes(estimate);
@@ -262,7 +284,19 @@ class LmdbPreflightGrowthTest {
 							}
 							super.reservePreparedValueCapacity(session, batch);
 						}
-					}, TripleStore::new);
+					}, (dir, props, cfg, dictionary) -> new TripleStore(dir, props, cfg, dictionary) {
+						@Override
+						void startTransaction(TxnReplayPolicy.Decision decision) throws IOException {
+							super.startTransaction(decision);
+							tripleWriterStarts.incrementAndGet();
+						}
+
+						@Override
+						long estimateWriteBytes(long count, SailSource.WritePreflight metadata) {
+							estimatedTripleRows.set(count);
+							return super.estimateWriteBytes(count, metadata);
+						}
+					});
 		}
 	}
 
