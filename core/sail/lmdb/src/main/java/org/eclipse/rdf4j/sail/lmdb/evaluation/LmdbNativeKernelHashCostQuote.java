@@ -30,11 +30,14 @@ final class LmdbNativeKernelHashCostQuote {
 		if (!finite(plan.buildRowsEstimate) || !finite(probeRows) || !finite(outputRows)) {
 			return null;
 		}
-		LmdbNativeCostVector work = buildVector(plan, row, Feature.GENERATED_ROW)
-				.scale(buildReplays)
-				.plus(probeVector(plan, row, Feature.GENERATED_ROW, probeRows, outputRows));
+		WindowWork phases = windowWork(plan, row, Feature.GENERATED_ROW, probeRows, outputRows);
 		FilterWork filters = filterWork(join, plan, row, probeRows, outputRows);
-		return work.plus(filters.entry().scale(buildReplays)).plus(filters.probe()).plus(filters.output());
+		return phases.build()
+				.plus(filters.entry())
+				.scale(buildReplays)
+				.plus(phases.probe())
+				.plus(filters.probe())
+				.plus(filters.output());
 	}
 
 	record FilterWork(LmdbNativeCostVector entry, LmdbNativeCostVector probe, LmdbNativeCostVector output) {
@@ -168,22 +171,9 @@ final class LmdbNativeKernelHashCostQuote {
 		OptionalLong fallbackCeiling = replayCeiling(plan.probe, plan.build, row, workers, target);
 		FilterWork filters = filterWork(join, plan, row, probeRows, outputRows);
 		// Every work unit runs its entry guards before its private build, even for a small output slice.
-		LmdbNativeCostVector build = buildVector(plan, row, rowFeature).plus(filters.entry());
-		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows);
-		LmdbNativeAccessFacts probeFacts = LmdbNativeAccessFacts.forPattern(plan.probe, row.source);
-		if (adjacencyRoot && probeFacts != null
-				&& probeFacts.quote(plan.probe.physicalMask(0L))
-						.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY) {
-			// KeyWindowView positions a fresh probe cursor for every window. This adjacency feature is pure
-			// cursor setup, so it follows whole windows alongside their build instead of output-page fractions.
-			// LMDB INDEX_SEEK also includes residual visits; domain arrays have no per-window storage cursor.
-			build = build.plus(LmdbNativeCostVector.bounds(Feature.INDEX_SEEK, producer.low(Feature.INDEX_SEEK),
-					producer.expected(Feature.INDEX_SEEK), producer.high(Feature.INDEX_SEEK)));
-			producer = withoutIndexSeeks(producer);
-		}
-		// Predicate witnesses position their own cursors per probe or matching payload. Keep those seeks with
-		// their producer page; only the root probe's cursor setup repeats with every private build window.
-		producer = producer.plus(filters.probe()).plus(filters.output());
+		WindowWork phases = windowWork(plan, row, rowFeature, probeRows, outputRows);
+		LmdbNativeCostVector build = phases.build().plus(filters.entry());
+		LmdbNativeCostVector producer = phases.probe().plus(filters.probe()).plus(filters.output());
 		build = LmdbNativeCostVectors.partitionedWorkerWork(replayBounds(build, windows, buildCeiling), workers,
 				speedup);
 		producer = LmdbNativeCostVectors.partitionedWorkerWork(withAlternativeBounds(producer,
@@ -216,6 +206,28 @@ final class LmdbNativeKernelHashCostQuote {
 		// because ceil(output/windows) is slightly larger than the average output per window.
 		return new LmdbNativeCostQuote(startup, outputMaterialization(plan, row, outputRows), outputRows, false, false,
 				builds.withIndependentPhase(probes));
+	}
+
+	private record WindowWork(LmdbNativeCostVector build, LmdbNativeCostVector probe) {
+	}
+
+	/** Raw source phases shared by the admission point and the worker quote; filters retain their own populations. */
+	private static WindowWork windowWork(LmdbNativeHashJoin.KernelHashPlan plan, RowState row, Feature rowFeature,
+			double probeRows, double outputRows) {
+		LmdbNativeCostVector build = buildVector(plan, row, rowFeature);
+		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows);
+		boolean adjacencyRoot = plan.probe.range == null && plan.probe.s.hasSlot() && !plan.probe.s.isConstant()
+				&& plan.probe.o.hasSlot() && !plan.probe.o.isConstant();
+		LmdbNativeAccessFacts facts = adjacencyRoot ? LmdbNativeAccessFacts.forPattern(plan.probe, row.source) : null;
+		if (facts != null && facts.quote(plan.probe.physicalMask(0L))
+				.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY) {
+			// KeyWindowView positions a fresh cursor for every window. This raw adjacency feature is pure
+			// setup, so it follows the private build. Residual LMDB seeks and filter-owned witness seeks do not.
+			build = build.plus(LmdbNativeCostVector.bounds(Feature.INDEX_SEEK, producer.low(Feature.INDEX_SEEK),
+					producer.expected(Feature.INDEX_SEEK), producer.high(Feature.INDEX_SEEK)));
+			producer = withoutIndexSeeks(producer);
+		}
+		return new WindowWork(build, producer);
 	}
 
 	private static LmdbNativeCostVector withoutIndexSeeks(LmdbNativeCostVector vector) {
