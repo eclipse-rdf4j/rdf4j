@@ -39,6 +39,7 @@ import javax.management.NotificationListener;
 import javax.management.openmbean.CompositeData;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
@@ -53,6 +54,40 @@ import org.mockito.Mockito;
 import com.sun.management.GarbageCollectionNotificationInfo;
 
 public class AbstractMemoryOverflowModelTest {
+
+	@Test
+	void transactionBufferKeepsFirstRowsAndHandlesRemovalAcrossGrowth() throws Exception {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		var predicate = values.createIRI("urn:p");
+		var graph = values.createIRI("urn:g");
+		try (RecordingOverflowModel model = new RecordingOverflowModel()) {
+			List<Statement> expected = new ArrayList<>();
+			for (int i = 0; i < 8192; i++) {
+				var subject = values.createIRI("urn:s:" + i);
+				var row = values.createStatement(subject, predicate, values.createLiteral(i),
+						(i & 1) == 0 ? graph : null);
+				assertThat(model.add(row)).isTrue();
+				expected.add(row);
+			}
+			for (var row : expected) {
+				var duplicate = values.createStatement(row.getSubject(), predicate, row.getObject(), row.getContext());
+				assertThat(model.add(duplicate)).isFalse();
+				assertThat(model.contains(duplicate)).isTrue();
+			}
+			int index = 0;
+			for (var rows = model.iterator(); rows.hasNext();) {
+				assertThat(rows.next()).isSameAs(expected.get(index));
+				if ((index++ & 3) == 2) {
+					rows.remove();
+				}
+			}
+			expected.removeIf(row -> (((Literal) row.getObject()).intValue() & 3) == 2);
+			assertThat(model).containsExactlyElementsOf(expected);
+			assertThat(model.remove(expected.getFirst())).isTrue();
+			assertThat(model.add(expected.removeFirst())).isTrue();
+			assertThat(model.filter(null, null, null, graph)).hasSize(2048);
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(strings = { "statement", "components", "collection" })
