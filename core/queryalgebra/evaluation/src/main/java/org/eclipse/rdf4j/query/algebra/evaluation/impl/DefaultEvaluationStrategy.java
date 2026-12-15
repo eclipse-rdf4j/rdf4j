@@ -400,7 +400,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 								Var resultVar = resultVars.get(i);
 								Value varValue = resultVar.getValue();
 								String varName = resultVar.getName();
-								Value boundValue = bindings.getValue(varName);
+								// A previous result column may already have bound this variable.
+								Value boundValue = resultBindings.getValue(varName);
 								if (mapper != null) {
 									result = result == boundValue || result == varValue ? result
 											: mapper.mapPreservingInputs(result, originals);

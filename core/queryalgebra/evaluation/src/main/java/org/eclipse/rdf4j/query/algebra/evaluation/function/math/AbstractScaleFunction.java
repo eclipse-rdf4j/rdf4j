@@ -51,18 +51,18 @@ abstract class AbstractScaleFunction extends MathFunction {
 			if (scale >= 0) {
 				return literal;
 			}
-			return valueFactory.createLiteral(adjust(new BigDecimal(literal.integerValue()), scale).toBigInteger());
+			return valueFactory.createLiteral(adjust(FunctionArgs.toDecimal(this, literal), scale).toBigInteger());
 		case DECIMAL:
-			return valueFactory.createLiteral(adjust(literal.decimalValue(), scale));
+			return valueFactory.createLiteral(adjust(FunctionArgs.toDecimal(this, literal), scale));
 		case FLOAT: {
-			float f = literal.floatValue();
+			float f = (float) FunctionArgs.toDouble(this, literal);
 			if (Float.isNaN(f) || Float.isInfinite(f)) {
 				return literal;
 			}
 			return valueFactory.createLiteral(adjust(new BigDecimal(Float.toString(f)), scale).floatValue());
 		}
 		default: {
-			double d = literal.doubleValue();
+			double d = FunctionArgs.toDouble(this, literal);
 			if (Double.isNaN(d) || Double.isInfinite(d)) {
 				return literal;
 			}

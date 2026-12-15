@@ -52,6 +52,18 @@ class WindowFunctionRegressionTest {
 	}
 
 	@Test
+	void rejectsDistinctBeforeCustomAggregateDispatch() {
+		assertThatThrownBy(() -> query("SELECT (winf:sum(DISTINCT ?x) AS ?s) WHERE { VALUES ?x {1 2} }"))
+				.isInstanceOf(MalformedQueryException.class);
+	}
+
+	@Test
+	void rejectsWindowsInGroupConcatSeparator() {
+		assertThatThrownBy(() -> query("SELECT (GROUP_CONCAT(?x; SEPARATOR=winf:rowNumber()) AS ?s) "
+				+ "WHERE { VALUES ?x {1 2} }")).isInstanceOf(MalformedQueryException.class);
+	}
+
+	@Test
 	void countIncludesIllTypedNumericTerms() {
 		List<Executable> cases = new ArrayList<>();
 		for (String datatype : List.of("integer", "decimal", "float", "double")) {
