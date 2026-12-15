@@ -246,7 +246,7 @@ final class LmdbNativeSelector {
 				}
 			}
 		}
-		if (!inferMaterialization && sliceRows < 0D) {
+		if (!inferMaterialization && (sliceRows < 0D || fullInputOnly(candidates, eliminatedBy))) {
 			boolean pricedGroup = false;
 			for (int i = 0; i < n; i++) {
 				pricedGroup |= eliminatedBy[i] == null && hasPrice[i];
@@ -302,6 +302,16 @@ final class LmdbNativeSelector {
 					expected[winner], eligible);
 		}
 		return new Ranking(winner, nanos, expected, quotedExpected, eliminatedBy, reason, estimated);
+	}
+
+	private static boolean fullInputOnly(List<? extends LmdbNativeCandidate<?>> candidates, String[] eliminatedBy) {
+		for (int i = 0; i < candidates.size(); i++) {
+			if (eliminatedBy[i] == null
+					&& candidates.get(i).completion().boundary() != LmdbNativeCandidate.Boundary.FULL_INPUT) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private static boolean sharedUnknownPublication(List<? extends LmdbNativeCandidate<?>> candidates) {

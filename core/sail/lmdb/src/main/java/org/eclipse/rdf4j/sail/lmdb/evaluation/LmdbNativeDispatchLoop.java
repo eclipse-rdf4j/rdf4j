@@ -792,8 +792,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 						&& candidate.completion().boundary() == LmdbNativeCandidate.Boundary.FULL_INPUT)
 				.toList();
 		if (!full.isEmpty()) {
-			double orderedPrice = prior.expected(chosen.consumed(-1D, false));
-			groupPrefixTrial.price(prior, chosen.completion(), orderedPrice, () -> {
+			groupPrefixTrial.price(prior, chosen.completion(), chosen.consumed(-1D, false, false), () -> {
 				LmdbNativeSelector.Ranking alternatives = rank(full);
 				return alternatives.winner() < 0 ? Double.POSITIVE_INFINITY
 						: alternatives.expectedNanos()[alternatives.winner()];
