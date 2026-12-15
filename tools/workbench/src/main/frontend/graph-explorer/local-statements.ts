@@ -38,6 +38,14 @@ const of = (batches: ReadonlySet<string>) => (part: { batchId?: string }) =>
 export const isLocal = (part: { batchId?: string }, local: LocalStatements) => of(local.batches)(part);
 
 /**
+ * Whether a link is drawn as a statement the repository does not have. A numbered connection to a list item is no
+ * statement; one that stands for its owner's statement (`via`, the direct list style) is drawn as that statement, and
+ * is of its load (projectCollections).
+ */
+export const drawnLocal = (edge: Pick<GraphEdge, "batchId" | "collection">, local: LocalStatements) =>
+  !(edge.collection && !edge.collection.via) && isLocal(edge, local);
+
+/**
  * The local statements of `graph`, given its load batches. A node is theirs when every statement it is in is one of
  * them: a statement the repository has, about the same node, makes it a node of the repository.
  */

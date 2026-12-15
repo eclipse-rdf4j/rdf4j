@@ -19,6 +19,7 @@ import { createBatch } from "../../../main/frontend/graph-explorer/load-batches.
 import {
   NO_LOCAL_STATEMENTS,
   adoptedEdges,
+  drawnLocal,
   localStatements,
   settledBatches,
   withoutBatches,
@@ -186,6 +187,40 @@ test("merging the oldest loads of a long history leaves the local ones as they a
   assert.equal(trimmed.some((batch) => batch.id === "batch-201"), false);
   assert.equal(trimmed[2].id, "batch-202");
   assert.equal(trimmed.at(-1).id, "batch-1199");
+});
+
+test("local loads that do not fit a saved graph are merged into one that keeps the mark, and their statements", () => {
+  const count = WORKSPACE_LIMITS.loads + 2;
+  const loads = [load("repo"), ...Array.from({ length: count }, (_, index) => load(`pasted-${index}`, { local: true }))];
+  // The statements of the two oldest local loads, of the newest one, and of the repository.
+  const graph = graphOf([repository, "repo"], [[pasted[0]], "pasted-0"], [[pasted[1]], "pasted-1"], [[pasted[2]], `pasted-${count - 1}`]);
+  const prepared = prepareWorkspaceSave({
+    graph, transform: { x: 0, y: 0, k: 1 }, query: "", provenanceBatches: loads, namedGroups: [],
+    selectedNodeIds: [], focusedNodeId: null, scope: "default", savedAt: "2026-12-14T10:00:00.000Z",
+  });
+  const restored = parseWorkspacePayload(prepared.raw, { repositoryReferences: true });
+  assert.ok(restored, "the saved graph opens again");
+  assert.equal(restored.provenanceBatches.length, WORKSPACE_LIMITS.loads);
+  assert.deepEqual(restored.provenanceBatches.filter((batch) => !batch.local).map((batch) => batch.id), ["repo"]);
+  const before = localStatements(graph, loads), after = localStatements(restored.graph, restored.provenanceBatches);
+  const dashed = (of, local) => of.edges.filter((edge) => local.batches.has(edge.batchId)).map((edge) => edge.id).sort();
+  assert.deepEqual(dashed(restored.graph, after), dashed(graph, before), "every statement that was dashed still is");
+  assert.deepEqual([...after.nodes].sort(), [...before.nodes].sort());
+  const merged = restored.provenanceBatches.find((batch) => batch.mergedLoads);
+  assert.equal(merged.local, true);
+  assert.equal(merged.mergedLoads, 4, "the repository's load takes one place, the merged entry another");
+  assert.equal(restored.graph.edges.filter((edge) => edge.batchId === merged.id).length, 2, "it can be taken out as one");
+});
+
+test("a list item drawn as its owner's statement is dashed like that statement; a numbered connection is not", () => {
+  const local = { batches: new Set(["pasted"]), nodes: new Set() };
+  const membership = { headId: "cell0", positions: [1], cellIds: ["cell0"] };
+  const via = { ...membership, via: { edgeId: "urn:owner|urn:unionOf|cell0", predicate: "urn:unionOf", label: "union of" } };
+  assert.equal(drawnLocal({ batchId: "pasted" }, local), true);
+  assert.equal(drawnLocal({ batchId: "pasted", collection: via }, local), true);
+  assert.equal(drawnLocal({ batchId: "pasted", collection: membership }, local), false);
+  assert.equal(drawnLocal({ batchId: "repo", collection: via }, local), false);
+  assert.equal(drawnLocal({ collection: via }, local), false);
 });
 
 test("the statements a load took over are counted, also where it brought nothing new", () => {

@@ -53,7 +53,7 @@ import { NodeDetailsCard } from "./node-details-card.tsx";
 import { NodeMenu } from "./node-menu.tsx";
 import { LoadHistoryPanel, NavigatorPanel } from "./side-panels.tsx";
 import { StatusBar, type StatusAction } from "./status-bar.tsx";
-import { adoptedEdges, isLocal, localStatements, settledBatches, withoutBatches, withoutLocalStatements } from "./local-statements.ts";
+import { adoptedEdges, drawnLocal, localStatements, settledBatches, withoutBatches, withoutLocalStatements } from "./local-statements.ts";
 import { ExplorerToolbar } from "./explorer-toolbar.tsx";
 import { QueryDrawer } from "./query-drawer.tsx";
 import { exactSearchResource } from "./repository-search.ts";
@@ -6063,7 +6063,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                     (edgeSelected ? { point: curveMidpoint(curve), anchor: curveMidpoint(curve), progress: 0.5 } : undefined);
                   // SVG owns row arrows, including their direction, and optional dashed off-card connections. So it does
                   // the dashes of statements the repository does not have.
-                  const edgeLocal = !edge.collection && isLocal(edge, local);
+                  const edgeLocal = drawnLocal(edge, local);
                   if (useWebglRenderer && !edge.collection && !edge.sourceRow && !edge.targetRow && !edgeLocal && !touchesActive && !touchesSelection && !onPath && !labelPlacement && edge.source !== edge.target) return null;
                   return (
                     <EdgeView

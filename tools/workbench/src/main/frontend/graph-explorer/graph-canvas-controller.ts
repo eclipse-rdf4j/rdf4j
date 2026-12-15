@@ -13,7 +13,7 @@
 import {LAYOUT_SWITCH_DURATION, layoutEase, projectedLayoutProgress} from "./graph-layout-motion.ts";
 import { selectionModifier } from "./graph-selection.ts";
 import { GraphScene } from "./graph-scene.ts";
-import { isLocal, type LocalStatements } from "./local-statements.ts";
+import { drawnLocal, type LocalStatements } from "./local-statements.ts";
 import { nodeVisual } from "./graph-visuals.ts";
 import { IndexedGraphGl } from "./graph-indexed-gl.ts";
 import { GRAPH_WIDTH, GRAPH_HEIGHT } from "./graph-config.ts";
@@ -863,7 +863,7 @@ export class CanvasGraph {
     }
     for (const e of edgeDetails) {
       const drawn = this.scene.graph.edges[e], membership = Boolean(drawn.collection && !drawn.collection.via);
-      const local = !membership && props.local !== undefined && isLocal(drawn, props.local);
+      const local = props.local !== undefined && drawnLocal(drawn, props.local);
       const a = this.scene.edges[2 * e],
         b = this.scene.edges[2 * e + 1],
         ax = x(a),
