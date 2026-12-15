@@ -111,6 +111,9 @@ before and after.
   pending removals are drained before the batch instead.
   Date/Author: 2026-12-14, Claude Code.
 
+- Decision (2026-12-15): superseded by `core/sail/lmdb/execplan-fewer-chunk-rewrites.md`, which pursues the same goal by adding removals to `ChunkUpdater` instead of writing `ChunkMerger`, and keeps this plan's journal and sink design. Do not resume this plan.
+  Date/Author: 2026-12-15, Claude Code.
+
 ## Outcomes & Retrospective
 
 (2026-12-14, after Milestone 0) Paused. For the measured update workload, the single merge pass would save about
