@@ -22,6 +22,7 @@ import {
   saveLabelRules,
   saveProfileChoices,
 } from "../../../main/frontend/graph-explorer/label-profiles.ts";
+import * as labelProfiles from "../../../main/frontend/graph-explorer/label-profiles.ts";
 
 // Label profiles are sets of label rules the deployment provides; the user's own rules are kept in the browser. A
 // profile is on where the deployment says, until the user switches it for the repository they are looking at.
@@ -120,4 +121,19 @@ test("a profile's switch is kept for the repository it was made in", () => {
   assert.deepEqual(readProfileChoices(storage, "server|two"), { accounts: true });
   saveProfileChoices(storage, "server|one", {});
   assert.equal(storage.getItem(labelProfilesStorageKey("server|one")), null);
+});
+
+test("a rule that cannot be read says so, whatever the repository said of the rule that had its place", () => {
+  const [people] = parseLabelProfiles(served);
+  const unreadable = { format: "{ex:name}" };
+  const active = activeLabelRules([unreadable, account], [people], {}, "any");
+  // Where a rule is among the active ones is where the explorer says it failed (label-rules.ts, the rule's key).
+  const key = (index) => JSON.stringify([index, "", "", "?resource <urn:a> ?label"]);
+  const problems = labelProfiles.labelRuleProblems(active,
+    [{ index: 0, message: "No prefix ex: is defined." }],
+    new Map([[key(0), "Malformed query."], [key(1), "The Workbench returned HTTP 500."], [key(2), "Timed out."], ["no key", "x"]]));
+  assert.deepEqual([...problems.user], [[0, "No prefix ex: is defined."], [1, "The Workbench returned HTTP 500."]]);
+  assert.deepEqual([...problems.profiles], [["people", "Timed out."]]);
+  // No rule left where one failed: nothing is said.
+  assert.deepEqual([...labelProfiles.labelRuleProblems([], [], new Map([[key(0), "Malformed query."]])).user], []);
 });

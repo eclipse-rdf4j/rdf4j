@@ -217,3 +217,26 @@ test('an offer that is dismissed is not made again', async () => {
 	await waitForRoute(page, 'summary');
 	await expect(bar).toHaveCount(0);
 });
+
+test('a copy whose page cannot be opened again in place is still a whole copy', async () => {
+	// LATER has nothing of its own in this browser, which still keeps the query of OTHER.
+	await page.goto(repositoryPageUrl(LATER_ID, 'summary'), { waitUntil: 'domcontentloaded' });
+	await waitForRoute(page, 'summary');
+	await page.locator('#workbench-repository-switcher').click();
+	await page.getByRole('button', { name: 'Copy state from…' }).click();
+	const bar = page.locator('.workbench-statebar');
+	await bar.locator('select').selectOption(OTHER_ID);
+
+	// The Workbench cannot fetch the page to show it again in place, so the browser loads it instead.
+	let asked = 0;
+	const summary = (url) => url.pathname.endsWith(`/repositories/${encodeURIComponent(LATER_ID)}/summary`);
+	await page.route(summary, (route) => (asked++ ? route.continue() : route.abort()));
+	await bar.getByRole('button', { name: 'Copy', exact: true }).click();
+	await expect.poll(() => asked).toBeGreaterThan(1);
+	await waitForRoute(page, 'summary');
+	await page.unroute(summary);
+
+	// The queries came along with the graph: the copy is not left half done.
+	await openQueryPage(page, LATER_ID);
+	expect(await editorText(page)).toBe(OTHER_QUERY);
+});

@@ -14,10 +14,15 @@ package org.eclipse.rdf4j.workbench.proxy.config;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
 
@@ -161,5 +166,42 @@ class WorkbenchLabelProfilesTest {
 		assertThat(profiles("graph.label-profiles", "p",
 				"graph.label-profile.p.rule.1.format", "\\[{<urn:a>}\\] \\{x\\}").get(0).rules().get(0).format())
 						.isEqualTo("\\[{<urn:a>}\\] \\{x\\}");
+	}
+
+	@Test
+	void aClassMayUseThePrefixesTheGraphPageKnowsByItself() throws Exception {
+		// What the page shortens IRIs with and reads typed names with (graph-terms.ts, KNOWN_PREFIXES): a profile's
+		// class
+		// written as the page shows it is the same class here.
+		String source = Files.readString(Path.of("src/main/frontend/graph-explorer/graph-terms.ts"));
+		int start = source.indexOf("const KNOWN_PREFIXES");
+		Matcher entry = Pattern.compile("\\[\"([^\"]+)\", \"([^\":]+):\"\\]")
+				.matcher(source.substring(start, source.indexOf("];", start)));
+		Map<String, String> known = new LinkedHashMap<>();
+		while (entry.find()) {
+			known.put(entry.group(2), entry.group(1));
+		}
+		assertThat(known).containsKeys("wd", "wdt", "p", "schema");
+
+		known.forEach((prefix, namespace) -> assertThat(profiles("graph.label-profiles", "p",
+				"graph.label-profile.p.rule.1.type", prefix + ":Thing",
+				"graph.label-profile.p.rule.1.format", "{<urn:a>}").get(0).rules().get(0).type())
+						.as(prefix)
+						.isEqualTo(namespace + "Thing"));
+	}
+
+	@Test
+	void aFormatOrAQueryMayUseAPrefixThatOnlyARepositoryDefines() {
+		// Which prefixes a repository defines is not known when the Workbench starts: the page reads formats and
+		// queries
+		// with them, and says beside the profile where a rule cannot be read. Only a class is resolved here.
+		List<WorkbenchLabelProfiles.Rule> rules = profiles("graph.label-profiles", "p",
+				"graph.label-profile.p.rule.1.format", "{inventory:name}[ ({inventory:code})]",
+				"graph.label-profile.p.rule.2.query", "?resource inventory:code ?label").get(0).rules();
+
+		assertThat(rules).extracting(WorkbenchLabelProfiles.Rule::format)
+				.containsExactly("{inventory:name}[ ({inventory:code})]", null);
+		assertThat(rules).extracting(WorkbenchLabelProfiles.Rule::query)
+				.containsExactly(null, "?resource inventory:code ?label");
 	}
 }

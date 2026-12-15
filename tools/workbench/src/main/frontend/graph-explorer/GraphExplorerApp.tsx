@@ -88,7 +88,7 @@ import type { Binding, SparqlValue } from "./explorer-types.ts";
 import { LabelPreferences } from "./label-preferences.tsx";
 import { compileLabelRules } from "./label-rules.ts";
 import { LabelRules, type LabelRuleProblems } from "./label-rules-panel.tsx";
-import { profileIsOn } from "./label-profiles.ts";
+import { labelRuleProblems as problemsOfLabelRules, profileIsOn } from "./label-profiles.ts";
 import { RuleVocabulary } from "./rule-suggestions.ts";
 import { useLabelRules } from "./use-label-rules.ts";
 import { LabelGuidanceNotice } from "./label-guidance.tsx";
@@ -176,6 +176,8 @@ const EMPTY_LABEL_EVIDENCE: LabelEvidence = { properties: [], languages: [], com
 
 /** What adding says when the graph has all of it already. */
 const ALREADY_IN_GRAPH = "Already in the graph.";
+/** What is said of an addition whose dialog was closed while it was on its way. */
+const ADDING_STOPPED = "Adding was stopped.";
 const EMPTY_GRAPH: Graph = { nodes: [], edges: [], revision: 0 };
 const LIST_STYLE_STORAGE_KEY = "graph-field-list-style-v1";
 /** How lists are drawn, as last chosen in this browser. */
@@ -1384,13 +1386,18 @@ export function GraphExplorerApp({
   }, [explorer]);
   useEffect(() => {
     void labelRuleRetry;
+    const heard = () => {
+      const failures = explorer.ruleProblems();
+      setLabelRuleFailures((current) => current.size === failures.size && [...failures].every(([key, message]) => current.get(key) === message)
+        ? current : new Map(failures));
+    };
+    // What the repository said of other rules is not said of these: their explorer has heard nothing of them yet.
+    heard();
     if (!explorerLabelRules.length) return;
     const settle = (changed: boolean) => {
       if (ruleExplorerRef.current !== explorer) return;
       if (changed) setGraph((value) => explorer.apply(value));
-      const failures = explorer.ruleProblems();
-      setLabelRuleFailures((current) => current.size === failures.size && [...failures].every(([key, message]) => current.get(key) === message)
-        ? current : new Map(failures));
+      heard();
     };
     void explorer.resolveRules(metadataNodes).then((changed) => {
       labelRuleRetryRef.current.attempts = 0;
@@ -1406,19 +1413,9 @@ export function GraphExplorerApp({
     });
   }, [explorer, explorerLabelRules, metadataNodes, labelRuleRetry]);
   // Why rules are not used, by where they come from: a format that cannot be read, a query the repository refuses.
-  const labelRuleProblems = useMemo<LabelRuleProblems>(() => {
-    const user = new Map<number, string>(), profiles = new Map<string, string>();
-    const note = (index: number, message: string) => {
-      const source = labelRules.active[index]?.source;
-      if (source?.kind === "user") user.set(source.index, message);
-      else if (source && !profiles.has(source.id)) profiles.set(source.id, message);
-    };
-    compiledLabelRules.problems.forEach((problem) => note(problem.index, problem.message));
-    for (const [key, message] of labelRuleFailures) {
-      try { note((JSON.parse(key) as [number])[0], message); } catch {}
-    }
-    return { user, profiles };
-  }, [compiledLabelRules, labelRuleFailures, labelRules.active]);
+  const labelRuleProblems = useMemo<LabelRuleProblems>(
+    () => problemsOfLabelRules(labelRules.active, compiledLabelRules.problems, labelRuleFailures),
+    [compiledLabelRules, labelRuleFailures, labelRules.active]);
   const discoverableIriCount = useMemo(
     () =>
       metadataNodes.filter(
@@ -3530,8 +3527,8 @@ export function GraphExplorerApp({
    * and uploading off (showMissingStatements, uploadMissingStatements): the question offers what is left, and where
    * nothing is, there is no question and the rest is left out.
    */
-  const addFromInput = useCallback(
-    async (input: AddInput, decision?: AddDecision): Promise<AddOutcome> => {
+  const addInput = useCallback(
+    async (input: AddInput, decision?: AddDecision, signal?: AbortSignal): Promise<AddOutcome> => {
       const outcomeOf = (result: false | { ok: boolean; message: string }): AddOutcome =>
         result === false
           ? { ok: false, message: "Something else started before this was added. Add it again." }
@@ -3553,8 +3550,9 @@ export function GraphExplorerApp({
         if (!read) {
           setStatus("Reading the text as RDF…");
           try {
-            read = { text: input.text, document: await readRdfDocument(endpoint, input.text, undefined, serverIdentity), check: null };
+            read = { text: input.text, document: await readRdfDocument(endpoint, input.text, signal, serverIdentity), check: null };
           } catch (error) {
+            if (signal?.aborted) return { ok: false, message: ADDING_STOPPED };
             const message = error instanceof Error ? error.message : "The text could not be read as RDF.";
             setStatus("The text could not be read as RDF.");
             return { ok: false, message };
@@ -3569,11 +3567,14 @@ export function GraphExplorerApp({
           let reason: string | undefined;
           try {
             read.check = await checkStatements(rows, async (query, signal) =>
-              (await backgroundQuery(endpoint, query, signal)).results.bindings as Binding[], graphScope);
+              (await backgroundQuery(endpoint, query, signal)).results.bindings as Binding[], graphScope, signal,
+              limits?.maxQueryLength);
           } catch (error) {
             read.check = null;
             reason = error instanceof Error ? error.message : "the lookup failed.";
           }
+          // Nobody is there to be asked about the rest.
+          if (signal?.aborted) return { ok: false, message: ADDING_STOPPED };
           readDocumentRef.current = read;
           if (!read.check || read.check.missing.length) {
             // What the repository has is added at once; the question is about the rest.
@@ -3653,9 +3654,9 @@ export function GraphExplorerApp({
           setStatus(`Uploading to ${repositoryId}…`);
           try {
             // The statements the repository lacks, as the question counted them: what it has is not written again, into
-            // another graph than the one it is in. Where one graph is explored they go to that graph, the one that was
-            // asked about. Nor is the text written twice, where this answer is given again because the drawing failed
-            // after the upload.
+            // another graph than the one it is in. Where one graph is explored, each goes to the graph it was asked
+            // about: the one the text names for it, or the explored one. Nor is the text written twice, where this
+            // answer is given again because the drawing failed after the upload.
             const lacking = rowsToUpload(rows, read.check), exploredGraph = graphScope === "default" ? undefined : graphScope;
             if (await uploadOnce(read, () =>
               uploadRdf(addEndpoint(basePath, repositoryId), toNQuads(lacking, exploredGraph), undefined, serverIdentity))) {
@@ -3683,6 +3684,12 @@ export function GraphExplorerApp({
           if (result) renewed();
           return result ? { ok: false, message: uploaded + result.message } : outcomeOf(result);
         };
+        // The dialog was closed while it uploaded: what was written stays written and is said; it is not drawn.
+        if (uploaded && signal?.aborted) {
+          renewed();
+          setStatus(uploaded.trim());
+          return { ok: false, message: ADDING_STOPPED };
+        }
         // The statements the repository has could not be drawn when they were added: an answer that shows tries again.
         if (typeof read.added === "object" && known.length) {
           const drawn = newToGraph(statementIdsOf(known));
@@ -3728,7 +3735,27 @@ export function GraphExplorerApp({
       }
       return { ok: false, message: input.kind === "unsupported" ? input.reason : "There is nothing to add." };
     },
-    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, graphScope, refreshRepositoryFacets, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus, showMissingStatements, uploadMissingStatements],
+    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, graphScope, limits?.maxQueryLength, refreshRepositoryFacets, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus, showMissingStatements, uploadMissingStatements],
+  );
+  /**
+   * addInput for the dialog, which gives up `signal` when it is closed while this is on its way: what is being read or
+   * asked is given up with it, and what this has started to draw is dropped, as it is when something else starts.
+   */
+  const addFromInput = useCallback(
+    async (input: AddInput, decision?: AddDecision, signal?: AbortSignal): Promise<AddOutcome> => {
+      const run = queryRunRef.current;
+      const stop = () => {
+        if (queryRunRef.current !== run) invalidateAsyncRequests();
+        setStatus(ADDING_STOPPED);
+      };
+      signal?.addEventListener("abort", stop, { once: true });
+      try {
+        return await addInput(input, decision, signal);
+      } finally {
+        signal?.removeEventListener("abort", stop);
+      }
+    },
+    [addInput, invalidateAsyncRequests, setStatus],
   );
 
 

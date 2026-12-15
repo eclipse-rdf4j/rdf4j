@@ -31,6 +31,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.workbench.commands.AddServlet;
 import org.eclipse.rdf4j.workbench.commands.ClearServlet;
 import org.eclipse.rdf4j.workbench.commands.ConfigServlet;
@@ -49,6 +50,7 @@ import org.eclipse.rdf4j.workbench.commands.SavedQueriesServlet;
 import org.eclipse.rdf4j.workbench.commands.SummaryServlet;
 import org.eclipse.rdf4j.workbench.commands.TypesServlet;
 import org.eclipse.rdf4j.workbench.commands.UpdateServlet;
+import org.eclipse.rdf4j.workbench.util.WorkbenchDefaultNamespaces;
 
 /**
  * Immutable, validated Workbench menu, route, query-feature, graph-feature, and deployment-theme policy.
@@ -273,9 +275,9 @@ public final class WorkbenchPolicy {
 				NAMESPACES_KEY);
 		Map<String, String> fallbackNamespaces = fallback == null ? WorkbenchNamespaces.bundledFallback()
 				: WorkbenchNamespaces.parse(fallback, FALLBACK_NAMESPACES_KEY);
-		// A label profile's class may use the deployment's prefixes: its own, the configured ones, then the fallback.
-		Map<String, String> profileNamespaces = new LinkedHashMap<>(fallbackNamespaces);
-		profileNamespaces.putAll(configuredNamespaces);
+		// A label profile's class may use its own prefixes, then the ones a name typed on the Graph page may use.
+		Map<String, String> profileNamespaces = WorkbenchDefaultNamespaces.forGraphPage(fallbackNamespaces,
+				configuredNamespaces);
 		return new WorkbenchPolicy(visibleItems, visibleGroups, customRoutes, values, featureIds,
 				downloadDefaultLimit, themeDefault, defaultTimeout, parseCreateTemplateAllowlist(values),
 				configuredNamespaces, fallbackNamespaces, WorkbenchLabelProfiles.parse(values, profileNamespaces));
@@ -395,6 +397,7 @@ public final class WorkbenchPolicy {
 	 * @param featureId stable Graph feature ID
 	 * @return whether the capability is enabled
 	 */
+	@InternalUseOnly
 	public boolean isGraphFeatureEnabled(String featureId) {
 		if (!GRAPH_FEATURE_IDS.contains(featureId)) {
 			throw new IllegalArgumentException("Workbench graph feature is not built in: " + featureId);

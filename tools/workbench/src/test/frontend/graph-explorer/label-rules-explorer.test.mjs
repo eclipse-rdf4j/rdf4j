@@ -156,6 +156,28 @@ test("a bound answer that the server cut is asked again for fewer nodes", async 
   assert.deepEqual(queries, [[`<${EX}ada>`, `<${EX}grace>`], [`<${EX}ada>`], [`<${EX}grace>`]]);
 });
 
+test("a bound request that took too long is asked again for fewer nodes, and later ones start with as few", async () => {
+  const nodes = [node(EX + "ada", PERSON), node(EX + "grace", PERSON)];
+  const queries = [];
+  const explorer = new RdfExplorer(`urn:endpoint:label-rules-${endpoints++}`, ["en"], async (query, _signal, bindings) => {
+    if (!bindings) return { results: { bindings: [] } };
+    queries.push(bindings.resource);
+    // The pattern takes its time for each resource: two of them are more than one request gets.
+    if (bindings.resource.length > 1) throw new QueryFailure("Metadata query timed out.", 408);
+    const rows = [{ resource: iri(bindings.resource[0].slice(1, -1)), label: literal(`label of ${bindings.resource[0].slice(EX.length + 1, -1)}`) }];
+    return { results: { bindings: rows } };
+  }, "default", false, "label-rules", [], compile([{ type: PERSON, query: "?resource ex:alias ?label" }]));
+  assert.equal(await explorer.resolveRules(nodes), true);
+  assert.equal(explorer.label(EX + "ada"), "label of ada");
+  assert.equal(explorer.label(EX + "grace"), "label of grace");
+  assert.deepEqual(queries, [[`<${EX}ada>`, `<${EX}grace>`], [`<${EX}ada>`], [`<${EX}grace>`]]);
+  assert.equal(explorer.ruleProblems().size, 0, "a request that was answered in parts did not fail");
+  // What one request can hold is remembered for the rule: the nodes that come later are not asked about together.
+  queries.length = 0;
+  await explorer.resolveRules([...nodes, node(EX + "alan", PERSON), node(EX + "edsger", PERSON)]);
+  assert.deepEqual(queries, [[`<${EX}alan>`], [`<${EX}edsger>`]]);
+});
+
 test("a blank node cannot be bound by its reference: it is named in the query, as before", async () => {
   const blank = { id: "<_:address1>", label: "address1", kind: "blank", types: [{ id: EX + "Address", label: "Address" }] };
   const { explorer, queries, bound } = explorerWith([{ type: EX + "Address", query: "?resource ex:street ?label" }],

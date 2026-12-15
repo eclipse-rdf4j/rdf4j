@@ -76,41 +76,64 @@ export type StatementCheck = {
 };
 
 /**
+ * Where a statement is looked up: in every graph where every graph is explored. Where one graph is, in the graph an
+ * upload would write it to (toNQuads): the one the text first names for it, the explored one for a statement the text
+ * puts in no graph. Null for a graph that cannot be asked about.
+ */
+function lookupScope(row: Binding, scope: GraphScope): GraphScope | null {
+  if (scope === "default" || !row.graph) return scope;
+  const graph = sparqlNodeId(row.graph);
+  return row.graph.type === "uri" && isSafeSparqlIri(graph) ? graph : null;
+}
+
+/**
  * Asks the repository which of the statements it has: `ask` answers one statementCheckQuery with its rows. The
- * statements are asked about a hundred at a time, one query after the other; a failed query fails the check.
+ * statements are asked about a hundred at a time, one query after the other; a failed query fails the check. No
+ * query is longer than `maxQueryLength`, where the Workbench says how long a query may be.
  */
 export async function checkStatements(
   rows: readonly Binding[],
   ask: (query: string, signal?: AbortSignal) => Promise<readonly Binding[]>,
   scope: GraphScope,
   signal?: AbortSignal,
+  maxQueryLength?: number,
 ): Promise<StatementCheck> {
   const statements = new Map<string, { row: Binding; asked: StatementRow[] }>();
   for (const row of rows) {
     const key = identity(row);
     if (!statements.has(key)) statements.set(key, { row, asked: statementRows(row) });
   }
-  const batches: StatementRow[][] = [];
-  let length = 0;
-  for (const { asked } of statements.values()) {
+  const lookups = new Map<GraphScope, { batches: StatementRow[][]; length: number; most: number }>();
+  for (const { row, asked } of statements.values()) {
+    const graph = lookupScope(row, scope);
+    // A statement in a graph that cannot be asked about stays among the ones the repository is not known to have.
+    if (graph === null || !asked.length) continue;
+    let lookup = lookups.get(graph);
+    if (!lookup) {
+      // What the query has around its statements counts towards its length too.
+      const around = statementCheckQuery([["", "", ""]], graph).length;
+      lookups.set(graph, (lookup = { batches: [], length: 0, most: Math.min(QUERY_LENGTH, (maxQueryLength ?? Infinity) - around) }));
+    }
     for (const terms of asked) {
       const size = terms[0].length + terms[1].length + terms[2].length + 5;
-      // A statement too long to ask about stays among the ones the repository is not known to have.
-      if (size > QUERY_LENGTH) continue;
-      const batch = batches.at(-1);
-      if (!batch || batch.length >= STATEMENTS_PER_QUERY || length + size > QUERY_LENGTH) {
-        batches.push([terms]);
-        length = size;
+      // A statement too long to ask about is not known to be in the repository either.
+      if (size > lookup.most) continue;
+      const batch = lookup.batches.at(-1);
+      if (!batch || batch.length >= STATEMENTS_PER_QUERY || lookup.length + size > lookup.most) {
+        lookup.batches.push([terms]);
+        lookup.length = size;
       } else {
         batch.push(terms);
-        length += size;
+        lookup.length += size;
       }
     }
   }
   const found = new Set<string>();
-  for (const batch of batches) {
-    signal?.throwIfAborted();
-    for (const answer of await ask(statementCheckQuery(batch, scope), signal)) found.add(identity(answer));
+  for (const [graph, { batches }] of lookups) {
+    for (const batch of batches) {
+      signal?.throwIfAborted();
+      for (const answer of await ask(statementCheckQuery(batch, graph), signal)) found.add(identity(answer));
+    }
   }
   signal?.throwIfAborted();
   const check: StatementCheck = { total: statements.size, known: [], missing: [], blank: 0 };

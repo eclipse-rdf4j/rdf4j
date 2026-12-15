@@ -16,7 +16,6 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -347,22 +346,16 @@ public class GraphServlet extends TransformationServlet {
 	}
 
 	/**
-	 * The prefixes a pasted snippet may use without declaring them: the deployment's fallback list (well-known
-	 * vocabularies unless workbench.properties says otherwise), then rdf, rdfs, xsd and owl, the configured namespaces
-	 * and the repository's own, each overriding the ones before. A repository that cannot be asked contributes none.
+	 * The prefixes a pasted snippet may use without declaring them, which are the ones a name typed on the page may
+	 * use: the deployment's fallback list (well-known vocabularies unless workbench.properties says otherwise), then
+	 * the prefixes the page knows by itself, rdf, rdfs, xsd and owl, the configured namespaces and the repository's
+	 * own, each overriding the ones before. A repository that cannot be asked contributes none.
 	 */
 	private Set<Namespace> documentNamespaces() {
-		Map<String, String> byPrefix = new LinkedHashMap<>();
 		WorkbenchPolicy policy = getWorkbenchPolicy();
-		if (policy == null) {
-			WorkbenchDefaultNamespaces.fallback().forEach(ns -> byPrefix.put(ns.getPrefix(), ns.getName()));
-		} else {
-			byPrefix.putAll(policy.getFallbackNamespaces());
-		}
-		WorkbenchDefaultNamespaces.get().forEach(ns -> byPrefix.put(ns.getPrefix(), ns.getName()));
-		if (policy != null) {
-			byPrefix.putAll(policy.getConfiguredNamespaces());
-		}
+		Map<String, String> byPrefix = policy == null ? WorkbenchDefaultNamespaces.forGraphPage(null, Map.of())
+				: WorkbenchDefaultNamespaces.forGraphPage(policy.getFallbackNamespaces(),
+						policy.getConfiguredNamespaces());
 		try (RepositoryConnection connection = repository.getConnection();
 				RepositoryResult<Namespace> namespaces = connection.getNamespaces()) {
 			for (Namespace namespace : namespaces) {

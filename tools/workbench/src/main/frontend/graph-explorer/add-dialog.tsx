@@ -64,9 +64,10 @@ export type AddDialogProps = {
   compact: (iri: string) => string;
   /**
    * Adds the input to the graph; resolves once it is there, with the reason it is not, or with a question. The answer
-   * to a question comes back as `decision`, with the input it was asked about.
+   * to a question comes back as `decision`, with the input it was asked about. `signal` is given up when the dialog is
+   * closed: nothing is added after that.
    */
-  onAdd: (input: AddInput, decision?: AddDecision) => Promise<AddOutcome>;
+  onAdd: (input: AddInput, decision?: AddDecision, signal?: AbortSignal) => Promise<AddOutcome>;
   /** The text as it is typed, so that closing the dialog does not lose it. */
   onDraft: (text: string) => void;
   onClose: () => void;
@@ -147,6 +148,8 @@ export function AddDialog({
   const textRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
+  // Given up when the dialog closes, with what it was adding.
+  const closed = useRef<AbortController | null>(null);
   const pressedBeside = useRef(false);
   const readingId = useId();
   const listId = useId();
@@ -176,6 +179,7 @@ export function AddDialog({
 
   useEffect(() => {
     mounted.current = true;
+    const controller = (closed.current = new AbortController());
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
     const field = textRef.current;
@@ -183,6 +187,7 @@ export function AddDialog({
     field?.setSelectionRange(field.value.length, field.value.length);
     return () => {
       mounted.current = false;
+      controller.abort();
     };
   }, []);
 
@@ -347,7 +352,7 @@ export function AddDialog({
     setFailure(null);
     let outcome: AddOutcome;
     try {
-      outcome = await onAdd(what, decision);
+      outcome = await onAdd(what, decision, closed.current?.signal);
     } catch (error) {
       outcome = { ok: false, message: error instanceof Error ? error.message : "Adding failed." };
     }

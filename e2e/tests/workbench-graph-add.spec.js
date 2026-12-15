@@ -793,6 +793,38 @@ test('an upload writes the statements the repository lacks, not the ones it has 
 	}
 });
 
+test('closing the dialog while it adds stops the addition', async ({ page }) => {
+	const graph = await openGraph(page);
+	// The Workbench takes its time to read the text: its answer is held back until the test lets it go.
+	let release = () => {};
+	await page.route(/\/graph\?parse=document$/, (route) => new Promise((resolve) => {
+		release = () => route.continue().catch(() => {}).then(resolve);
+	}));
+	await page.keyboard.press('a');
+	const field = fieldOf(page);
+	await field.fill('ex:ada foaf:knows ex:charles .');
+	const stopped = page.waitForEvent('requestfailed', {
+		predicate: (request) => request.url().includes('parse=document'), timeout: 5000
+	});
+	await field.press('ControlOrMeta+Enter');
+	await expect(dialogOf(page).getByRole('button', { name: 'Adding…' })).toBeVisible();
+	await dialogOf(page).getByRole('button', { name: 'Cancel' }).click();
+	await expect(dialogOf(page)).toBeHidden();
+	try {
+		// Nobody waits for the text to be read any more: the request is given up, and the page says so.
+		await stopped;
+		await expect(graph.locator('.status-text')).toHaveText('Adding was stopped.');
+	} finally {
+		release();
+	}
+	// Nothing of the text reaches the graph, although the repository has the statement.
+	await expect(graph.getByRole('heading', { name: 'The graph is empty' })).toBeVisible();
+	await expect(graph.locator('.status-text')).toHaveText('Adding was stopped.');
+	// What was typed is still there for another try.
+	await page.keyboard.press('a');
+	await expect(fieldOf(page)).toHaveValue('ex:ada foaf:knows ex:charles .');
+});
+
 test('a dialog that the browser closed by itself opens again', async ({ page }) => {
 	const graph = await openGraph(page);
 	const add = graph.getByRole('button', { name: 'Add to graph' }).first();

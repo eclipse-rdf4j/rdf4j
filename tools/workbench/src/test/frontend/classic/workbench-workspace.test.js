@@ -315,6 +315,29 @@ test('copying state brings the queries, the pages with their addresses, the choi
     assert.equal(local.getItem(profiles('other')), '{"people":true}');
 });
 
+test('what was added to a repository\'s graph before goes with the rest: set aside, copied, and not left behind', () => {
+    const { workspace: shared } = sandboxed();
+    const tabs = (repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
+    // What "Add to graph" suggests as "Added before" (graph-explorer, add-suggestions.ts).
+    const history = (repository) => 'rdf4j-workbench-graph-add-history:' + graphScope('ada', repository);
+    const local = mapStorage({ [tabs('gone')]: tabsState('ASK {}'), [history('gone')]: '["ex:ada"]',
+        [history('kept')]: '["ex:grace"]' });
+    const session = mapStorage();
+
+    const archive = shared.retireRepository(SERVER, 'gone', 'ada', local, session, 1000);
+    assert.equal(local.getItem(history('gone')), null, 'a repository of that name starts without it');
+    assert.equal(local.getItem(history(archive)), '["ex:ada"]');
+    assert.equal(local.getItem(history('kept')), '["ex:grace"]');
+
+    shared.copyRepositoryState({ digest: SERVER, user: 'ada', repositoryId: archive },
+        { digest: SERVER, user: 'ada', repositoryId: 'new' }, local, session);
+    assert.equal(local.getItem(history('new')), '["ex:ada"]');
+
+    shared.forgetRepository(SERVER, archive, 'ada', local, session);
+    assert.equal(local.getItem(history(archive)), null, 'the archive takes it along when it goes');
+    assert.equal(local.getItem(history('new')), '["ex:ada"]');
+});
+
 test('a repository opened for the first time is offered a deleted repository\'s state until that is answered', () => {
     const { workspace: shared } = sandboxed();
     const tabs = (repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, '', repository]);

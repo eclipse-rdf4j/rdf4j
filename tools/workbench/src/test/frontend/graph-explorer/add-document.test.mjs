@@ -90,6 +90,42 @@ test("a long text is asked about a hundred statements at a time, in order", asyn
   assert.deepEqual([none.total, none.known.length, none.missing.length, none.blank], [1, 0, 1, 1]);
 });
 
+test("a lookup is no longer than the Workbench takes a query to be", async () => {
+  const rows = Array.from({ length: 40 }, (_, index) => row(ada, name, literal(`${"x".repeat(200)} ${index}`)));
+  const lengths = [];
+  const check = await checkStatements(rows, async (query) => {
+    lengths.push(query.length);
+    return [];
+  }, "default", undefined, 4000);
+  assert.ok(lengths.length > 1 && lengths.every((length) => length <= 4000), `lookups of ${lengths} characters`);
+  assert.equal(check.missing.length, 40, "every statement was asked about");
+});
+
+test("where one graph is explored, a statement is looked up in the graph it would be uploaded to", async () => {
+  const other = iri("http://example.org/other");
+  const rows = [row(ada, knows, charles), row(ada, name, literal("Ada"), other)];
+  const asked = [];
+  const check = await checkStatements(rows, async (query) => {
+    asked.push(query);
+    // The explored graph has neither statement; the graph the text names has the one the text puts in it.
+    return query.includes("GRAPH <http://example.org/other>") ? [row(ada, name, literal("Ada"))] : [];
+  }, "http://example.org/g");
+  assert.equal(asked.length, 2);
+  assert.match(asked[0], /GRAPH <http:\/\/example\.org\/g> \{ VALUES [^}]*knows/);
+  assert.doesNotMatch(asked[0], /name/);
+  assert.match(asked[1], /GRAPH <http:\/\/example\.org\/other> \{ VALUES [^}]*name/);
+  assert.deepEqual(check.known, [rows[1]]);
+  assert.deepEqual(check.missing, [rows[0]]);
+  // Where every graph is explored one lookup asks about them all: a statement in any graph is in the repository.
+  asked.length = 0;
+  await checkStatements(rows, async (query) => {
+    asked.push(query);
+    return [];
+  }, "default");
+  assert.equal(asked.length, 1);
+  assert.doesNotMatch(asked[0], /GRAPH/);
+});
+
 test("a lookup that fails, or that was stopped, fails the check", async () => {
   await assert.rejects(checkStatements([row(ada, knows, charles)], async () => { throw new Error("HTTP 500"); }, "default"),
     /HTTP 500/);

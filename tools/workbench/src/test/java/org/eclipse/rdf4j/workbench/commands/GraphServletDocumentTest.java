@@ -161,6 +161,17 @@ class GraphServletDocumentTest {
 	}
 
 	@Test
+	void aSnippetMayUseThePrefixesTheGraphPageWritesByItself() throws Exception {
+		// The page shortens IRIs with these whatever the repository defines, and takes a name typed with them
+		// (graph-terms.ts, KNOWN_PREFIXES): a snippet that is written as the graph shows it is read as well.
+		JsonNode json = parsed("wd:Q42 wdt:P31 wd:Q5 ; p:P106 wd:Q36180 .");
+
+		assertThat(statements(json)).containsExactlyInAnyOrder(
+				"http://www.wikidata.org/entity/Q42 http://www.wikidata.org/prop/direct/P31 http://www.wikidata.org/entity/Q5",
+				"http://www.wikidata.org/entity/Q42 http://www.wikidata.org/prop/P106 http://www.wikidata.org/entity/Q36180");
+	}
+
+	@Test
 	void aSnippetWithoutItsFinalFullStopIsStillRead() throws Exception {
 		assertThat(statements(parsed("<urn:a> <urn:p> <urn:b>"))).containsExactly("urn:a urn:p urn:b");
 		assertThat(statements(parsed("ex:ada foaf:knows ex:bob ;\n  foaf:name \"Ada\""))).hasSize(2);

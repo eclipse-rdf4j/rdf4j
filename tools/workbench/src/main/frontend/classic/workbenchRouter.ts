@@ -679,6 +679,7 @@ namespace workbench {
          * Copy the state of a repository (or of a deleted one) into the repository shown, in place of its own: asked
          * first when that would replace queries or a graph. The pages of the repository stop saving their state,
          * the stored graph is copied, and the page is opened again, the rest being copied once the page left is gone.
+         * Where the page is not opened again in place, the rest is copied all the same: a copy is not left half done.
          */
         function copyState(scope: workbench.workspace.Scope, source: any): Promise<void> {
             const shared = workspace();
@@ -688,6 +689,8 @@ namespace workbench {
                 && currentRoute.repositoryId === scope.repositoryId;
             const tabs = shared.queryTabsState(scope);
             const queries = tabs ? tabs.tabs.filter((tab: any) => tab && String(tab.query || '').trim()).length : 0;
+            /** Whether the pages of the repository were told to stop saving their state. */
+            let replacing = false;
             const copyRest = () => {
                 const parked = kept && scopeOfRoute(kept.route);
                 if (sameWorkspaceOwner(parked, scope) && parked.repositoryId === scope.repositoryId) {
@@ -728,20 +731,49 @@ namespace workbench {
                 const target: any = window;
                 target.dispatchEvent(new target.CustomEvent(STATE_REPLACING_EVENT, { detail: {
                     digest: scope.digest, user: scope.user, repositoryId: scope.repositoryId } }));
+                replacing = true;
                 return shared.copyStoredGraphs(from, scope).then(() => {
                     if (!shown()) {
                         // Another repository is shown by now: no page of this one is open.
                         copyRest();
                         return undefined;
                     }
+                    let copied = false;
+                    // The page was not opened again in place: the browser loads it instead, the answer was not this
+                    // repository's, or another page is on its way. A page of the repository that is still there is
+                    // left first, as opening it again would have left it (it saves its state as it goes), and loaded
+                    // by the browser once the rest is copied, unless it is being loaded already.
+                    const whole = (outcome?: Outcome): void => {
+                        if (copied) {
+                            return;
+                        }
+                        const stays = shown() && !uploading;
+                        if (stays) {
+                            rememberWorkspace();
+                            currentRoute.instance.dispose('navigate');
+                            currentRoute.instance = { dispose() {} };
+                        }
+                        copyRest();
+                        if (stays && outcome !== 'fallback' && !pendingRoute) {
+                            target.location.reload();
+                        }
+                    };
                     return navigate(currentRoute.url, { history: 'replace', prepare: (model, url) => {
                         if (matchesWorkspaceResponse(model, url, scope)) {
+                            copied = true;
                             copyRest();
                         }
-                    } }).then((): void => undefined);
+                    } }).then(whole, (error: any) => {
+                        whole();
+                        throw error;
+                    });
                 });
             }).then(null, (error: any) => {
                 console.error('The Workbench could not copy the state of ' + source.repositoryId + '.', error);
+                // A page that was told to stop saving its state is loaded again, and saves what there is now.
+                if (replacing && shown() && !uploading && !pendingRoute) {
+                    (window as any).location.reload();
+                }
             });
         }
 

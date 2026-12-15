@@ -82,6 +82,31 @@ export function activeLabelRules(
   ];
 }
 
+/**
+ * Why rules are not used, by where they come from: a rule that cannot be read here (`unreadable`, by its place among
+ * the active rules), or a query the repository refused (`failures`, by the key of the rule, which starts with its
+ * place). A rule that cannot be read was never asked for: what the repository said of the rule that had its place
+ * before is not said of it.
+ */
+export function labelRuleProblems(
+  active: ReadonlyArray<{ source: LabelRuleSource }>,
+  unreadable: ReadonlyArray<{ index: number; message: string }>,
+  failures: ReadonlyMap<string, string>,
+): { user: Map<number, string>; profiles: Map<string, string> } {
+  const user = new Map<number, string>(), profiles = new Map<string, string>();
+  const note = (index: unknown, message: string) => {
+    const source = typeof index === "number" ? active[index]?.source : undefined;
+    if (source?.kind === "user") {
+      if (!user.has(source.index)) user.set(source.index, message);
+    } else if (source && !profiles.has(source.id)) profiles.set(source.id, message);
+  };
+  unreadable.forEach((problem) => note(problem.index, problem.message));
+  for (const [key, message] of failures) {
+    try { note((JSON.parse(key) as unknown[])[0], message); } catch {}
+  }
+  return { user, profiles };
+}
+
 export function parseProfileChoices(raw: string | null): ProfileChoices {
   if (!raw) return {};
   try {

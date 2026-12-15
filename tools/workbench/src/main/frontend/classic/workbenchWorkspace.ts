@@ -259,6 +259,8 @@ namespace workbench {
         const DELETING_KEY = 'rdf4j.workbench.workspace.deleting';
         /** The label profiles switched on or off for a repository on the Graph page (label-profiles.ts). */
         const GRAPH_PROFILES_PREFIX = 'graph-field-label-profiles-v1:';
+        /** What was added to a repository's graph before, which "Add to graph" suggests (add-suggestions.ts). */
+        const GRAPH_ADD_HISTORY_PREFIX = 'rdf4j-workbench-graph-add-history:';
         /** Whether a repository opened for the first time was offered another one's state: 'open' until answered. */
         const OFFER_PREFIX = 'rdf4j.workbench.workspace.offer.v1:';
         const ARCHIVE_MARK = '\u0001deleted\u0001';
@@ -517,7 +519,8 @@ namespace workbench {
                         remove(storage, key);
                     });
                 });
-                [GRAPH_ADDITIONS_PREFIX, GRAPH_LEGACY_PREFIX, GRAPH_PROFILES_PREFIX].forEach(function(prefix) {
+                [GRAPH_ADDITIONS_PREFIX, GRAPH_LEGACY_PREFIX, GRAPH_PROFILES_PREFIX,
+                    GRAPH_ADD_HISTORY_PREFIX].forEach(function(prefix) {
                     keysWithPrefix(storage, prefix).forEach(function(key) {
                         if (graphScopeMatches(key.substring(prefix.length), digest, repositoryId, user)) {
                             remove(storage, key);
@@ -626,7 +629,7 @@ namespace workbench {
                             repositoryId: target }), value: value });
                     }
                 });
-                [GRAPH_PROFILES_PREFIX, GRAPH_LEGACY_PREFIX].forEach(function(prefix) {
+                [GRAPH_PROFILES_PREFIX, GRAPH_LEGACY_PREFIX, GRAPH_ADD_HISTORY_PREFIX].forEach(function(prefix) {
                     keysWithPrefix(localStorage, prefix).forEach(function(key) {
                         const scope = key.substring(prefix.length);
                         const moved = graphScopeMatches(scope, digest, id, user) ? graphScopeFor(scope, target) : null;
@@ -799,7 +802,7 @@ namespace workbench {
                 write(localStorage, scopeKey(WORKSPACE_PREFIX, to), { lastView: left.lastView, pages: pages,
                     at: Date.now() });
             }
-            [GRAPH_PROFILES_PREFIX, GRAPH_LEGACY_PREFIX].forEach(function(prefix) {
+            [GRAPH_PROFILES_PREFIX, GRAPH_LEGACY_PREFIX, GRAPH_ADD_HISTORY_PREFIX].forEach(function(prefix) {
                 keysWithPrefix(localStorage, prefix).forEach(function(key) {
                     const scope = key.substring(prefix.length);
                     const copied = graphScopeMatches(scope, from.digest, from.repositoryId, from.user)

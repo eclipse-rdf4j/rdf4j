@@ -369,7 +369,8 @@ graph.label-profile.people.rule.2.query=?resource foaf:accountName ?name . BIND(
   Without this key the profile is offered and off. Users switch a profile on or off for the repository they are looking at, under
   **Labels, languages and graphs** on the Graph page; the choice is kept in their browser.
 - `graph.label-profile.<id>.prefix.<prefix>`: a prefix the profile's rules use. A class (`type`) may also use the
-  prefixes of `namespaces` and of the fallback list; formats and queries may use the repository's prefixes too.
+  prefixes of `namespaces` and of the fallback list, `rdf`, `rdfs`, `xsd` and `owl`, and the ones the Graph page
+  shortens IRIs with by itself (`schema`, `wd`, `wdt`, `p`); formats and queries may use the repository's prefixes too.
 - `graph.label-profile.<id>.rule.<number>.type`, `.format`, `.query`: the rules, tried in the order of their numbers.
   A rule has a `format` or a `query`, not both. The first rule that gives a label wins, a user's own rules come before
   every profile, and a resource that no rule names keeps its usual label.

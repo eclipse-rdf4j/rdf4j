@@ -165,6 +165,8 @@ export class RdfExplorer {
   private ruleFailures = new Map<string, string>();
   /** How many times in a row a rule's requests failed for a passing reason, by the rule's key. */
   private ruleAttempts = new Map<string, number>();
+  /** How many resources one bound request of a rule was answered for in time, where fewer than usual, by its key. */
+  private ruleBatch = new Map<string, number>();
   constructor(
     endpoint: string,
     languages: string[],
@@ -666,9 +668,22 @@ export class RdfExplorer {
             // The queries are written before anything is asked: one that cannot be written is the rule's own fault.
             const pattern = boundLabelRuleQuery(rule.query!, rule.prefixes, this.scope);
             // The pattern is asked for each IRI on its own, with ?resource bound to it: so many of them in a request.
-            // An answer the server cut at its row limit is asked again for half of them.
+            // An answer the server cut at its row limit is asked again for half of them. So is a request that took too
+            // long, one half after the other: the server went on with the one given up, and later requests of the rule
+            // start with as few as were answered.
+            const most = this.ruleBatch.get(rule.key) ?? BOUND_RESOURCES;
             const bound = async (terms: string[]): Promise<void> => {
-              const reply = await this.query(pattern, signal, { resource: terms });
+              let reply: Awaited<ReturnType<RdfQuery>>;
+              try {
+                reply = await this.query(pattern, signal, { resource: terms });
+              } catch (error) {
+                if (terms.length < 2 || signal?.aborted || !(error instanceof QueryFailure) || error.status !== 408) throw error;
+                const half = Math.ceil(terms.length / 2);
+                await bound(terms.slice(0, half));
+                this.ruleBatch.set(rule.key, Math.min(half, this.ruleBatch.get(rule.key) ?? BOUND_RESOURCES));
+                await bound(terms.slice(half));
+                return;
+              }
               if (terms.length > 1 && reply["rdf4j:truncated"] === true) {
                 const half = Math.ceil(terms.length / 2);
                 await Promise.all([bound(terms.slice(0, half)), bound(terms.slice(half))]);
@@ -679,7 +694,7 @@ export class RdfExplorer {
             for (const id of ids) {
               if (!isSafeSparqlIri(id)) continue;
               const term = `<${id}>`, cost = encodeURIComponent(term).length + 12;
-              if (terms.length && (terms.length === BOUND_RESOURCES || length + cost > BOUND_ADDRESS_LENGTH)) {
+              if (terms.length && (terms.length >= most || length + cost > BOUND_ADDRESS_LENGTH)) {
                 request(terms);
                 terms = [];
                 length = 0;
