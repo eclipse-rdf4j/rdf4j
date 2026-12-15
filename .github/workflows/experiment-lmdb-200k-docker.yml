@@ -1,4 +1,4 @@
-name: LMDB 200k transaction Docker profile
+name: LMDB 200k default-map lexical checkpoint profile
 on:
   push:
     branches: [experiment/lmdb-200k-transaction-overhead]
@@ -45,9 +45,12 @@ jobs:
           run() {
             local variant=$1 label=$2 warm=$3 runs=$4 kind=$5
             local -a extra=() profile=()
-            if [[ $kind == tracking ]]; then extra=(-Dinfo.aduna.concurrent.locks.trackLocks); fi
+            if [[ $variant == main && $kind != disabled ]]; then
+              extra+=(-Drdf4j.lmdb.experimental.lexicalCheckpoints=true)
+            fi
+            if [[ $kind == tracking ]]; then extra+=(-Dinfo.aduna.concurrent.locks.trackLocks); fi
             if [[ $kind == profile ]]; then profile=("$ART/$label.jfr"); fi
-            java --enable-native-access=ALL-UNNAMED -Xms768m -Xmx768m -XX:+UseG1GC \
+            java --enable-native-access=ALL-UNNAMED -DtripleMiB=10 -DvalueMiB=10 -Xms768m -Xmx768m -XX:+UseG1GC \
               -XX:ActiveProcessorCount=4 "-Xlog:gc:file=$ART/$label-gc.log" "${extra[@]}" \
               -cp "/tmp/seqclasses:$(cat "/tmp/$variant.cp")" Sequence "$warm" "$runs" "${profile[@]}" > "$ART/$label.log" 2>&1
             test "$(grep -c '^RESULT,.*REOPEN_ORACLE_OK$' "$ART/$label.log")" -eq "$runs"
@@ -59,6 +62,7 @@ jobs:
           run old old-b 3 5 timing
           run old old-cpu 2 3 profile
           run main main-cpu 2 3 profile
+          run main main-disabled 3 5 disabled
           run main main-tracking 3 5 tracking
           for recording in "$ART"/*.jfr; do
             jfr summary "$recording" > "${recording%.jfr}-summary.txt"
@@ -69,6 +73,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lmdb-200k-docker-evidence
+          name: lmdb-200k-default-map-lexical-evidence
           path: docker-lmdb-evidence/
           retention-days: 7
