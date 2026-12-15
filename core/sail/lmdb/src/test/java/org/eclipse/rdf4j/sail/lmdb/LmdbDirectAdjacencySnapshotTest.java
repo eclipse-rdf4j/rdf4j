@@ -226,6 +226,11 @@ class LmdbDirectAdjacencySnapshotTest {
 		LmdbAdjacencyMetrics.Snapshot metrics = direct.snapshotMetrics();
 		assertThat(metrics.pass1SourceVisits).isZero();
 		assertThat(metrics.pass3SourceVisits).isZero();
+		try (var connection = repo.getConnection()) {
+			assertThat(connection.hasStatement(S1, P1, O1, false, (IRI) null)).isTrue();
+			assertThat(connection.size((IRI) null)).isEqualTo(2);
+			assertThat(connection.hasStatement(null, null, null, false, (IRI) null)).isTrue();
+		}
 	}
 
 	@Test

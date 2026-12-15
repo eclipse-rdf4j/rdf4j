@@ -85,6 +85,7 @@ final class LmdbAdjacencyDeltaApplier {
 	private final PreviousRows previousRows;
 	private final LongPredicate covered;
 	private final LmdbAdjacencyMemoryAccount account;
+	private final LmdbAdjacencyContextStatistics.Changes contextChanges;
 	private final long arenaRegionBytes;
 	private final long supernodeEdges;
 	private final long supernodeChunkEdges;
@@ -96,7 +97,9 @@ final class LmdbAdjacencyDeltaApplier {
 	private LmdbAdjacencyDeltaApplier(SealedDirectDelta sealed, LmdbInMemoryAdjacencyIndex base,
 			LmdbAdjacencyContextCatalog previousContexts, PreviousRows previousRows, LongPredicate covered,
 			LmdbAdjacencyMemoryAccount account, long arenaRegionBytes, long supernodeEdges, long supernodeChunkEdges,
-			long supernodeTargetBytes, MemoryKind nativeOutputKind, MemoryKind metadataOutputKind) {
+			long supernodeTargetBytes, MemoryKind nativeOutputKind, MemoryKind metadataOutputKind,
+			LmdbAdjacencyContextStatistics.Changes changes) {
+		this.contextChanges = changes;
 		this.sealed = sealed;
 		this.base = base;
 		this.previousContexts = previousContexts;
@@ -130,17 +133,17 @@ final class LmdbAdjacencyDeltaApplier {
 			long supernodeChunkEdges, long supernodeTargetBytes) {
 		return new LmdbAdjacencyDeltaApplier(sealed, base, previousContexts, previousRows, covered, account,
 				arenaRegionBytes, supernodeEdges, supernodeChunkEdges, supernodeTargetBytes, MemoryKind.DELTA,
-				MemoryKind.JAVA_METADATA).run(extraSelectedAfter);
+				MemoryKind.JAVA_METADATA, null).run(extraSelectedAfter);
 	}
 
 	static Result apply(SealedDirectDelta sealed, LmdbInMemoryAdjacencyIndex base,
 			LmdbAdjacencyContextCatalog previousContexts, PreviousRows previousRows, LongPredicate covered,
 			long[] extraSelectedAfter, LmdbAdjacencyMemoryAccount account, long arenaRegionBytes, long supernodeEdges,
 			long supernodeChunkEdges, long supernodeTargetBytes, MemoryKind nativeOutputKind,
-			MemoryKind metadataOutputKind) {
+			MemoryKind metadataOutputKind, LmdbAdjacencyContextStatistics.Changes changes) {
 		return new LmdbAdjacencyDeltaApplier(sealed, base, previousContexts, previousRows, covered, account,
 				arenaRegionBytes, supernodeEdges, supernodeChunkEdges, supernodeTargetBytes, nativeOutputKind,
-				metadataOutputKind).run(extraSelectedAfter);
+				metadataOutputKind, changes).run(extraSelectedAfter);
 	}
 
 	private Result run(long[] extraSelectedAfter) {
@@ -740,6 +743,10 @@ final class LmdbAdjacencyDeltaApplier {
 				next++;
 			}
 			mut = next;
+			if (contextChanges != null && outgoingDirection && emitState == null && !planningReplay
+					&& finalAdd != (cmp == 0)) {
+				contextChanges.add(mutContext, LmdbAdjacencyPlane.isExplicit(plane), finalAdd ? 1 : -1);
+			}
 			if (cmp == 0) {
 				if (finalAdd) {
 					encoder.accept(mutNeighbor, mutContext);
@@ -794,7 +801,7 @@ final class LmdbAdjacencyDeltaApplier {
 
 	private void planSupernodeRow(int[] order, int from, int end, long key, int plane, long predicate,
 			boolean outgoingDirection, OldRun old, ContextCatalog contexts, RowPlan plan) {
-		RowMutations mutations = new RowMutations(order, from, end, outgoingDirection);
+		RowMutations mutations = new RowMutations(order, from, end, outgoingDirection, plane);
 		LmdbAdjacencySupernodeRewriter.RewritePlan rewrite = LmdbAdjacencySupernodeRewriter.plan(old, mutations,
 				contexts, supernodeChunkEdges, supernodeTargetBytes, base.arenaCatalog().sourceRegistry());
 		if (!rewrite.changed()) {
@@ -819,7 +826,10 @@ final class LmdbAdjacencyDeltaApplier {
 		private final boolean[] adds;
 		private final int size;
 
-		RowMutations(int[] order, int from, int end, boolean outgoing) {
+		private final int plane;
+
+		RowMutations(int[] order, int from, int end, boolean outgoing, int plane) {
+			this.plane = plane;
 			neighbors = new long[end - from];
 			contexts = new long[end - from];
 			adds = new boolean[end - from];
@@ -852,6 +862,13 @@ final class LmdbAdjacencyDeltaApplier {
 
 		public long contextAt(int index) {
 			return contexts[index];
+		}
+
+		@Override
+		public void changed(int index) {
+			if (contextChanges != null && LmdbAdjacencyPlane.isOutgoing(plane)) {
+				contextChanges.add(contexts[index], LmdbAdjacencyPlane.isExplicit(plane), adds[index] ? 1 : -1);
+			}
 		}
 
 		public boolean addAt(int index) {

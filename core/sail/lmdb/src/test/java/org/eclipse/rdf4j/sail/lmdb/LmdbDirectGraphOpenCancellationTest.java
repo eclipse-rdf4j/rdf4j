@@ -543,7 +543,7 @@ class LmdbDirectGraphOpenCancellationTest {
 		var base = new LmdbInMemoryAdjacencyIndex(revision, catalog, predicates, contexts, LmdbAdjacencyCoverage.full(),
 				lookup, nodePredicates, null, new LmdbAdjacencyMemoryAccount.Charge[0], null,
 				FRAGMENTS + 3L, FRAGMENTS + 3L,
-				LmdbAdjacencyPlaneStatistics.fromCsf(new long[] { PREDICATE }, index));
+				LmdbAdjacencyPlaneStatistics.fromCsf(new long[] { PREDICATE }, index), null);
 		return new LmdbAdjacencyPublishedState(1L, base, appliedRevision, Long.MAX_VALUE,
 				LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT);
 	}

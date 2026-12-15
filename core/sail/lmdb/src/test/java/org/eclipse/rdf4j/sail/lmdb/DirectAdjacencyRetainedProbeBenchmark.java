@@ -57,6 +57,9 @@ public class DirectAdjacencyRetainedProbeBenchmark {
 	private SailDataset dataset;
 	private NativeLmdbQuerySource.NativeProbe probe;
 	private long predicate;
+	@Param({ "ANY", "DEFAULT", "ABSENT", "PRESENT", "DELETED" })
+	public String graph = "ANY";
+	private long context;
 	private final long[] subjects = new long[KEY_COUNT];
 
 	@Setup(Level.Trial)
@@ -72,10 +75,15 @@ public class DirectAdjacencyRetainedProbeBenchmark {
 			repository.init();
 			SimpleValueFactory values = SimpleValueFactory.getInstance();
 			IRI predicateValue = values.createIRI("urn:jmh:predicate");
+			IRI named = values.createIRI("urn:jmh:graph");
+			IRI deleted = values.createIRI("urn:jmh:deleted");
 			try (RepositoryConnection connection = repository.getConnection()) {
 				for (int i = 0; i < KEY_COUNT; i++) {
 					connection.add(values.createIRI("urn:jmh:subject:" + i), predicateValue,
-							values.createIRI("urn:jmh:object:" + i));
+							values.createIRI("urn:jmh:object:" + i), named);
+				}
+				if ("DELETED".equals(graph)) {
+					connection.add(named, predicateValue, deleted, deleted);
 				}
 			}
 			LmdbSailStore backing = sail.getBackingStore();
@@ -86,12 +94,25 @@ public class DirectAdjacencyRetainedProbeBenchmark {
 						+ direct.maintenanceState() + ", serving=" + published.servingState() + ", base="
 						+ (published.base() != null));
 			}
+			if ("DELETED".equals(graph)) {
+				try (var connection = repository.getConnection()) {
+					connection.clear(deleted);
+				}
+				direct.awaitCommitCleanupForTest();
+			}
 			dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
 			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
 			predicate = source.idOf(predicateValue);
 			for (int i = 0; i < KEY_COUNT; i++) {
 				subjects[i] = source.idOf(values.createIRI("urn:jmh:subject:" + i));
 			}
+			context = switch (graph) {
+			case "DEFAULT" -> 0;
+			case "ABSENT" -> predicate;
+			case "PRESENT" -> source.idOf(named);
+			case "DELETED" -> source.idOf(deleted);
+			default -> -1;
+			};
 			probe = source.newProbe();
 			try (RecordIterator iterator = probe.open(subjects[0], predicate, -1, -1)) {
 				if (iterator.next() == null || !probe.adjacencyCacheBacked()) {
@@ -112,6 +133,22 @@ public class DirectAdjacencyRetainedProbeBenchmark {
 	@Benchmark
 	public void retainedDirectProbes(Blackhole blackhole) throws IOException {
 		blackhole.consume(probeAll());
+	}
+
+	@Benchmark
+	public int contextProbes() throws IOException {
+		int hits = 0;
+		for (int i = 0; i < 256; i++) {
+			try (var iterator = probe.open(subjects[i & (KEY_COUNT - 1)], predicate, -1, context)) {
+				if (iterator.next() != null) {
+					hits++;
+				}
+			}
+		}
+		if (hits != (graph.equals("ANY") || graph.equals("PRESENT") ? 256 : 0)) {
+			throw new IllegalStateException("Unexpected graph matches " + hits);
+		}
+		return hits;
 	}
 
 	long probeAll() throws IOException {

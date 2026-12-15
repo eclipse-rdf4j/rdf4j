@@ -25,6 +25,10 @@ final class LmdbAdjacencySupernodeRewriter {
 		long contextAt(int index);
 
 		boolean addAt(int index);
+
+		default void changed(int index) {
+			// Only the statistics collector needs the effective mutations.
+		}
 	}
 
 	static final class RewritePlan {
@@ -455,6 +459,7 @@ final class LmdbAdjacencySupernodeRewriter {
 					output.accept(neighbors[old], contexts[old]);
 					outputPairs++;
 				} else {
+					mutations.changed(mutation);
 					changed = true;
 				}
 				old++;
@@ -463,6 +468,7 @@ final class LmdbAdjacencySupernodeRewriter {
 				if (mutations.addAt(mutation)) {
 					output.accept(mutationNeighbor, mutationContext);
 					outputPairs++;
+					mutations.changed(mutation);
 					changed = true;
 				}
 				mutation++;

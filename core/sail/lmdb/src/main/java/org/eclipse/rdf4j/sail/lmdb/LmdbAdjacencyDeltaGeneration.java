@@ -37,6 +37,20 @@ final class LmdbAdjacencyDeltaGeneration {
 	static final long ROW_TOMBSTONE = -4L;
 
 	private final long revision;
+	private LmdbAdjacencyContextStatistics contextStatistics;
+
+	LmdbAdjacencyContextStatistics contextStatistics() {
+		return contextStatistics;
+	}
+
+	/** Transfers ownership before publication, alongside the generation's revision bounds. */
+	void attachContextStatistics(LmdbAdjacencyContextStatistics statistics) {
+		if (contextStatistics != null) {
+			throw new IllegalStateException("Context statistics already attached");
+		}
+		contextStatistics = statistics;
+	}
+
 	private volatile long firstRevision;
 	private final LmdbAdjacencyArena arena;
 	private final LmdbAdjacencyDeltaArenaOwner arenaOwner;
@@ -491,6 +505,9 @@ final class LmdbAdjacencyDeltaGeneration {
 			throw new IllegalStateException("generation released more times than retained");
 		}
 		if (remaining == 0) {
+			if (contextStatistics != null) {
+				contextStatistics.release();
+			}
 			catalog.close();
 			arenaOwner.close();
 			metadataCharge.close();
