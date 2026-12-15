@@ -92,6 +92,10 @@ final class LeftJoinPlan implements SlotPlan {
 			return 0D;
 		}
 		double matches = LmdbNativeWork.rowsOut(right, row, rightBoundMask(boundMask));
+		return retryFraction(matches);
+	}
+
+	static double retryFraction(double matches) {
 		return Double.isFinite(matches) ? Math.max(0D, 1D - Math.min(1D, matches)) : 0D;
 	}
 
@@ -124,20 +128,31 @@ final class LeftJoinPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
+		double exact = exactRows(row, boundMask);
+		if (Double.isFinite(exact)) {
+			return exact;
+		}
+		double leftRows = LmdbNativeWork.rowsOut(left, row, leftBoundMask(row, boundMask));
+		return Double.isNaN(leftRows) ? Double.NaN
+				: expectedRows(leftRows, LmdbNativeWork.rowsOut(right, row, rightBoundMask(boundMask)));
+	}
+
+	double expectedRows(RowState row, long boundMask, double leftRows, double rightPerProbe) {
+		double exact = exactRows(row, boundMask);
+		return Double.isFinite(exact) ? exact : expectedRows(leftRows, rightPerProbe);
+	}
+
+	private double exactRows(RowState row, long boundMask) {
 		if (lexicalSharedSlots == null && lexicalProblemSlots == null) {
 			var exact = LmdbNativeKeyedSelectivity.estimate(left, right, row, boundMask);
 			if (exact != null) {
 				return exact.leftRows();
 			}
 		}
-		double leftRows = LmdbNativeWork.rowsOut(left, row, leftBoundMask(row, boundMask));
-		if (Double.isNaN(leftRows)) {
-			return Double.NaN;
-		}
-		double rightPerProbe = LmdbNativeWork.rowsOut(right, row, rightBoundMask(boundMask));
-		if (Double.isNaN(rightPerProbe)) {
-			return Double.NaN;
-		}
+		return Double.NaN;
+	}
+
+	private static double expectedRows(double leftRows, double rightPerProbe) {
 		// Unlike an inner join, a left row with no match still emits once, so the multiplier is never below one.
 		double rows = leftRows * Math.max(1D, rightPerProbe);
 		return Double.isFinite(rows) ? rows : Double.NaN;

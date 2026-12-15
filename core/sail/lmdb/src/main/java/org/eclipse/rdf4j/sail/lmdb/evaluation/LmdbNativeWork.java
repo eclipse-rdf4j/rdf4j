@@ -354,9 +354,9 @@ record LmdbNativeWork(double low, double high) {
 			double work = right.work();
 			if (leftJoin.hasIndependentRetry(row, boundMask)) {
 				ExpectedEstimate retry = expectedEstimate(leftJoin.right, row, leftJoin.retryBoundMask(row, boundMask));
-				work = addExpected(work, multiplyExpected(leftJoin.retryFraction(row, boundMask), retry.work()));
+				work = addExpected(work, multiplyExpected(LeftJoinPlan.retryFraction(right.rows()), retry.work()));
 			}
-			return new ExpectedEstimate(rowsOut(leftJoin, row, boundMask),
+			return new ExpectedEstimate(leftJoin.expectedRows(row, boundMask, left.rows(), right.rows()),
 					addExpected(left.work(), multiplyExpected(left.rows(), work)));
 		}
 		if (plan instanceof LateralPlan lateral) {
@@ -487,7 +487,9 @@ record LmdbNativeWork(double low, double high) {
 		if (leftEstimate.rows() == 0D) {
 			return new ExpectedEstimate(0D, leftEstimate.work());
 		}
-		ExpectedEstimate rightEstimate = expectedEstimate(right, rightRow, rightBoundMask);
+		ExpectedEstimate rightEstimate = rightRow == row
+				? expectedRepeatedEstimate(right, row, rightBoundMask, leftEstimate.rows())
+				: expectedEstimate(right, rightRow, rightBoundMask);
 		double rightMultiplier = leftJoin ? Math.max(1D, rightEstimate.rows()) : rightEstimate.rows();
 		double rows = multiplyRows(leftEstimate.rows(), rightMultiplier);
 		if (rightRow == row && rightBoundMask == (boundMask | left.producedMask())) {
@@ -496,17 +498,17 @@ record LmdbNativeWork(double low, double high) {
 				rows = leftJoin ? exact.leftRows() : exact.innerRows();
 			}
 		}
-		double rightWork = rightRow == row
-				? expectedRepeatedWork(right, row, rightBoundMask, leftEstimate.rows())
+		double rightWork = rightRow == row ? rightEstimate.work()
 				: multiplyExpected(leftEstimate.rows(), rightEstimate.work());
 		double work = addExpected(leftEstimate.work(), rightWork);
 		return new ExpectedEstimate(rows, work);
 	}
 
 	/** Transparent operators repeat their own work while the nested keyed provider retains its attempt cache. */
-	private static double expectedRepeatedWork(SlotPlan plan, RowState row, long mask, double opens) {
+	private static ExpectedEstimate expectedRepeatedEstimate(SlotPlan plan, RowState row, long mask, double opens) {
 		if (plan instanceof NativeKeyedSubqueryJoinPlan keyed) {
-			return LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, opens);
+			return new ExpectedEstimate(rowsOut(keyed, row, mask),
+					LmdbNativeKeyedSubqueryCosts.expectedRepeatedWork(keyed, row, mask, opens));
 		}
 		SlotPlan input;
 		double perRow;
@@ -520,10 +522,13 @@ record LmdbNativeWork(double low, double high) {
 			input = distinct.arg;
 			perRow = 1D;
 		} else {
-			return multiplyExpected(opens, expectedWork(plan, row, mask));
+			ExpectedEstimate estimate = expectedEstimate(plan, row, mask);
+			return new ExpectedEstimate(estimate.rows(), multiplyExpected(opens, estimate.work()));
 		}
-		return addExpected(expectedRepeatedWork(input, row, mask, opens),
-				multiplyExpected(opens, multiplyExpected(rowsOut(input, row, mask), perRow)));
+		ExpectedEstimate estimate = expectedRepeatedEstimate(input, row, mask, opens);
+		double rows = plan instanceof RowDistinctPlan ? rowsOut(plan, row, mask) : estimate.rows();
+		return new ExpectedEstimate(rows, addExpected(estimate.work(),
+				multiplyExpected(opens, multiplyExpected(estimate.rows(), perRow))));
 	}
 
 	private static double addExpected(double left, double right) {
@@ -612,11 +617,10 @@ record LmdbNativeWork(double low, double high) {
 		long mask = boundMask;
 		for (int i = 0; i < length; i++) {
 			SlotPlan child = children[i];
-			ExpectedEstimate estimate = expectedEstimate(child, row, mask);
+			ExpectedEstimate estimate = expectedRepeatedEstimate(child, row, mask, estimatedRows);
 			double childRows = estimate.rows()
 					* LmdbNativeFanOutFacts.chainHitProbability(children, i, children[i], row, boundMask, mask);
-			double expectedChild = expectedRepeatedWork(child, row, mask, estimatedRows);
-			estimatedWork = addExpected(estimatedWork, expectedChild);
+			estimatedWork = addExpected(estimatedWork, estimate.work());
 			estimatedRows = multiplyExpected(estimatedRows, childRows);
 			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
 			rowsAtDepth[i] = rows;
