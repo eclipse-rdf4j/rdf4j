@@ -96,7 +96,8 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	private static final long MIN_PROBE_HEADROOM = 24 * BYTES_PER_MIB;
 	private static final int PROBE_ALLOCATION_SLACK = 4 * 1024;
 	private static final ReentrantLock PROBE_LOCK = new ReentrantLock();
-	private static final long MAX_RECLAIM_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+	private static final long MAX_RECLAIM_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(25);
+	private static final long RECLAIM_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
 	private static final long GC_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(1);
 	private static volatile long lastGcNanos;
 	private static volatile byte[] allocationProbe;
@@ -633,13 +634,16 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 	}
 
 	private static void awaitRecovery(long available, long reserve) throws InterruptedException {
-		// Concurrent collectors can return regions between notifications. A spill itself allocates a
-		// store. Stop allocating while a collection can make room, even when it is too late to probe.
+		// A recent notification reports a completed collection. It only hints that a concurrent collector
+		// might return more space. Check live headroom without extending the deadline on new notifications.
 		long floor = emergencyFloor(reserve);
 		long start = System.nanoTime();
-		while (available < reserve && recentGc() && !sustainedGcPressure(available)
-				&& System.nanoTime() - start < MAX_RECLAIM_WAIT_NANOS) {
-			LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
+		while (available < reserve && recentGc() && !sustainedGcPressure(available)) {
+			long parkNanos = recoveryParkNanos(System.nanoTime() - start);
+			if (parkNanos == 0) {
+				break;
+			}
+			LockSupport.parkNanos(parkNanos);
 			if (Thread.interrupted()) {
 				throw new InterruptedException();
 			}
@@ -649,6 +653,11 @@ public abstract class AbstractMemoryOverflowModel<T extends AbstractModel> exten
 				break;
 			}
 		}
+	}
+
+	static long recoveryParkNanos(long elapsedNanos) {
+		long remaining = MAX_RECLAIM_WAIT_NANOS - elapsedNanos;
+		return Math.max(0, Math.min(RECLAIM_POLL_NANOS, remaining));
 	}
 
 	/**

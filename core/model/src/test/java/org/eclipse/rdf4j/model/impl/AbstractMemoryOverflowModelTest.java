@@ -106,6 +106,22 @@ public class AbstractMemoryOverflowModelTest {
 		runInConstrainedHeap("early-probe", "-Xms128m", "-Xmn32m", "-XX:+UseSerialGC", "-XX:-DisableExplicitGC");
 	}
 
+	@Test
+	void recoveryParksUseOnlyTheRemainingBudget() {
+		long ms = TimeUnit.MILLISECONDS.toNanos(1);
+		// Drive elapsed time directly. Real parks can return early and notifications take their own heap samples.
+		long elapsed = 0;
+		for (int i = 0; i < 12; i++) {
+			long park = AbstractMemoryOverflowModel.recoveryParkNanos(elapsed);
+			assertThat(park).isEqualTo(2 * ms);
+			elapsed += park;
+		}
+		assertThat(AbstractMemoryOverflowModel.recoveryParkNanos(elapsed)).isEqualTo(ms);
+		assertThat(AbstractMemoryOverflowModel.recoveryParkNanos(25 * ms - 1)).isOne();
+		assertThat(AbstractMemoryOverflowModel.recoveryParkNanos(25 * ms)).isZero();
+		assertThat(AbstractMemoryOverflowModel.recoveryParkNanos(26 * ms)).isZero();
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "reclaimable", "retained", "disabled" })
 	void fullGcFallbackRechecksReserveBeforeSpill(String scenario) throws Exception {
@@ -580,6 +596,10 @@ public class AbstractMemoryOverflowModelTest {
 			second.spillToDiskIfNeeded();
 			long secondSamples = AbstractMemoryOverflowModel.heapSamples - before;
 			long afterSecond = availableHeapBytes();
+			// Epsilon emits no GC signal. Only the pressure, claim, fallback and final heap checks can run
+			// in addition to the allocation checkpoints, even though both models are below the reserve.
+			assertThat(firstSamples).as("no recovery polling without recent GC activity")
+					.isEqualTo(4 + (limitedHeadroom ? 1 : 12));
 			// Epsilon never reclaims the arrays. Subtract the matching second migration to isolate the probe.
 			long allocated = (free - afterFirst) - (afterFirst - afterSecond);
 			if (limitedHeadroom) {
@@ -678,7 +698,7 @@ public class AbstractMemoryOverflowModelTest {
 		}
 	}
 
-	private void fullGcFallbackProbe(String scenario) {
+	private void fullGcFallbackProbe(String scenario) throws Exception {
 		try (RecordingOverflowModel first = new RecordingOverflowModel();
 				RecordingOverflowModel second = new RecordingOverflowModel()) {
 			fillBatch(first);
@@ -692,7 +712,12 @@ public class AbstractMemoryOverflowModelTest {
 			// an incidental young collection cannot restore the reserve.
 			int mib = 1024 * 1024;
 			garbage = new byte[16 * mib];
-			System.gc();
+			if (!scenario.equals("disabled")) {
+				// Enter the wait with a fresh notification even if delivery lags behind System.gc().
+				try (GcNotifications notifications = new GcNotifications()) {
+					notifications.requestGcAndAwait();
+				}
+			}
 			long free = availableHeapBytes();
 			AbstractMemoryOverflowModel.MIN_AVAILABLE_MEM_BEFORE_OVERFLOWING = Math.toIntExact(free / mib + 8);
 			if (scenario.equals("reclaimable")) {
