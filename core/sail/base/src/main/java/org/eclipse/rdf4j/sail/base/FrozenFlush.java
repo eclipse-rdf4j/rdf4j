@@ -27,7 +27,7 @@ interface FrozenFlush {
 	}
 
 	static void checkFreezeSupport(SailSource source) {
-		checkFreezeSupport(source, Collections.newSetFromMap(new IdentityHashMap<>()));
+		checkFreezeSupport(source, Collections.newSetFromMap(new IdentityHashMap<>(8)));
 	}
 
 	static void checkFreezeSupport(SailSource source, Set<FrozenFlush> visited) {
@@ -94,12 +94,12 @@ interface FrozenFlush {
 
 	/** One graph of retained branches, including shared ancestors, staged before any terminal application. */
 	final class Context {
-		private final Set<Batch> batches = new LinkedHashSet<>();
-		private final Set<Batch> terminals = new LinkedHashSet<>();
-		private final Set<SailSink> validationCarriers = Collections.newSetFromMap(new IdentityHashMap<>());
-		private final Map<SailSink, Set<PreparationOwner>> preparationOwners = new IdentityHashMap<>();
-		private final Set<FrozenFlush> discovered = Collections.newSetFromMap(new IdentityHashMap<>());
-		private final Map<Object, AttemptCleanup> attemptCleanups = new IdentityHashMap<>();
+		private final Set<Batch> batches = new LinkedHashSet<>(8);
+		private final Set<Batch> terminals = new LinkedHashSet<>(4);
+		private final Set<SailSink> validationCarriers = Collections.newSetFromMap(new IdentityHashMap<>(2));
+		private final Map<SailSink, Set<PreparationOwner>> preparationOwners = new IdentityHashMap<>(2);
+		private final Set<FrozenFlush> discovered = Collections.newSetFromMap(new IdentityHashMap<>(2));
+		private final Map<Object, AttemptCleanup> attemptCleanups = new IdentityHashMap<>(2);
 
 		private record AttemptCleanup(Batch batch, SailClosable cleanup) {
 		}
@@ -142,12 +142,18 @@ interface FrozenFlush {
 			if (requested == this) {
 				return;
 			}
-			Map<Object, AttemptCleanup> moving = new IdentityHashMap<>();
+			Map<Object, AttemptCleanup> moving;
 			synchronized (this) {
-				for (Map.Entry<Object, AttemptCleanup> entry : new IdentityHashMap<>(attemptCleanups).entrySet()) {
+				if (attemptCleanups.isEmpty()) {
+					return;
+				}
+				moving = new IdentityHashMap<>(2);
+				var entries = attemptCleanups.entrySet().iterator();
+				while (entries.hasNext()) {
+					Map.Entry<Object, AttemptCleanup> entry = entries.next();
 					if (entry.getValue().batch() == batch) {
 						moving.put(entry.getKey(), entry.getValue());
-						attemptCleanups.remove(entry.getKey());
+						entries.remove();
 					}
 				}
 			}
@@ -160,6 +166,9 @@ interface FrozenFlush {
 
 		private List<SailClosable> takeAttemptCleanups() {
 			synchronized (this) {
+				if (attemptCleanups.isEmpty()) {
+					return List.of();
+				}
 				List<SailClosable> cleanup = new ArrayList<>(attemptCleanups.size());
 				for (AttemptCleanup attempt : attemptCleanups.values()) {
 					cleanup.add(attempt.cleanup());
@@ -198,7 +207,7 @@ interface FrozenFlush {
 					validationCarriers.add(carrier);
 					if (preparationOwner != null) {
 						preparationOwners.computeIfAbsent(carrier,
-								ignored -> Collections.newSetFromMap(new IdentityHashMap<>())).add(preparationOwner);
+								ignored -> Collections.newSetFromMap(new IdentityHashMap<>(2))).add(preparationOwner);
 					}
 				}
 				carrier.beginFrozenFlush(owner);
@@ -392,7 +401,7 @@ interface FrozenFlush {
 					released = true;
 					reverse = new ArrayList<>(batches);
 					carriers = List.copyOf(validationCarriers);
-					owners = new IdentityHashMap<>(preparationOwners);
+					owners = carriers.isEmpty() ? Map.of() : new IdentityHashMap<>(preparationOwners);
 				}
 				Throwable failure = null;
 				// Include discovered ancestors whose staging failed before a batch could be registered for them.

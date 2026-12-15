@@ -64,23 +64,23 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	private final BiFunction<IsolationLevel, Boolean, SailDataset> snapshotAcquisition;
 	/** Signalled under {@code semaphore} when a suspended write continuation resumes. */
 	private final Condition writesResumed;
-	private final Map<Changeset, SailWriteContinuation.Scope> preparedContinuations = new IdentityHashMap<>();
+	private final Map<Changeset, SailWriteContinuation.Scope> preparedContinuations = new IdentityHashMap<>(2);
 	private int suspendedWrites;
 
 	/**
 	 * The difference between this {@link SailSource} and the backing {@link SailSource}.
 	 */
-	private final ArrayDeque<Changeset> changes = new ArrayDeque<>();
+	private final ArrayDeque<Changeset> changes = new ArrayDeque<>(2);
 	// Routing can observe frozen ownership without acquiring an unrelated transaction's branch guard.
 	private volatile BranchFlushBatch frozenBatch;
 	/** Leases transferred with shallow models; pending sinks retain their own leases until merge or close. */
-	private final ArrayDeque<WriteIntent> bufferedWriteIntents = new ArrayDeque<>();
+	private final ArrayDeque<WriteIntent> bufferedWriteIntents = new ArrayDeque<>(2);
 
 	/**
 	 * {@link SailSink} that have been created, but not yet {@link SailSink#flush()}ed to this {@link SailSource}.
 	 */
 	private final Set<Changeset> pending = Collections
-			.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+			.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>(2)));
 
 	/**
 	 * Set of open {@link SailDataset} for this {@link SailSource}.
@@ -115,7 +115,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	private volatile SailSource.WriteWarning writeWarning;
 	private final StreamingWritePreflight streamingPreflight = new StreamingWritePreflight(this);
 	/** Carrier identity and reservation ownership differ after an ordinary SERIALIZABLE flush. Guarded by semaphore. */
-	private final Map<SailSink, Preparation> preparations = new IdentityHashMap<>();
+	private final Map<SailSink, Preparation> preparations = new IdentityHashMap<>(2);
 
 	/**
 	 * Non-null when in {@link IsolationLevels#SNAPSHOT} (or higher) mode.
@@ -132,7 +132,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	 * Snapshot generations borrowed by open observers. Identity keys ensure each observer releases its generation once;
 	 * the map and all lease counts are guarded by {@code semaphore}.
 	 */
-	private final Map<SailDataset, SnapshotLease> observerSnapshots = new IdentityHashMap<>();
+	private final Map<SailDataset, SnapshotLease> observerSnapshots = new IdentityHashMap<>(2);
 
 	/**
 	 * Non-null when in {@link IsolationLevels#SERIALIZABLE} (or higher) mode.
@@ -233,7 +233,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			SailSink toClosePrepared;
 			SailClosable toClosePreflight;
 			List<WriteIntent> discardedPendingIntents = new ArrayList<>();
-			Set<Changeset> discardedChanges = Collections.newSetFromMap(new IdentityHashMap<>());
+			Set<Changeset> discardedChanges = Collections.newSetFromMap(new IdentityHashMap<>(2));
 			semaphore.lock();
 			try {
 				awaitWriteResumption();
@@ -1238,7 +1238,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		}
 		Set<Changeset> unpublished = null;
 		if (frozenBatch != null && !frozenBatch.staged.isEmpty()) {
-			unpublished = Collections.newSetFromMap(new IdentityHashMap<>());
+			unpublished = Collections.newSetFromMap(new IdentityHashMap<>(2));
 			unpublished.addAll(frozenBatch.staged);
 		}
 		List<Changeset> visible = new ArrayList<>(changes.size());
@@ -2063,7 +2063,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		Preparation ownership;
 		PublicationPreparation publication;
 		boolean newlyOwned;
-		Map<Changeset, Long> observations = new IdentityHashMap<>();
+		Map<Changeset, Long> observations = new IdentityHashMap<>(2);
 		lockStreamingSnapshot(nonblocking);
 		try {
 			// Explicit validation also prepares frozen transactions. Implicit preparation must not open a losing
@@ -2514,7 +2514,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	/** Transfers an ordered suffix once, retaining any older parent prefix in the physical replay batch. */
 	@Override
 	public void enlistValidationCarriers(FrozenFlush.Context context) {
-		Map<SailSink, Preparation> carriers = new IdentityHashMap<>();
+		Map<SailSink, Preparation> carriers = new IdentityHashMap<>(2);
 		semaphore.lock();
 		try {
 			if (closed || frozenBatch != null && !context.owns(frozenBatch)) {
@@ -2594,7 +2594,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		private final ArrayList<Changeset> captured;
 		private final ArrayList<Changeset> staged;
 		private final List<WriteIntent> intents;
-		private final ArrayList<SailClosable> models = new ArrayList<>();
+		private final ArrayList<SailClosable> models;
 		// A matching identity only claims ownership; streamingSnapshot rechecks it under the branch guard.
 		private volatile FrozenFlush.Context context;
 		private boolean stagedOnce;
@@ -2605,7 +2605,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			this.captured = new ArrayList<>(captured);
 			this.staged = new ArrayList<>(staged);
 			this.intents = intents;
-			models.ensureCapacity(captured.size());
+			models = new ArrayList<>(captured.size());
 			try {
 				for (Changeset change : captured) {
 					models.add(change.freezeModel());
@@ -2771,7 +2771,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 						}
 						if (carrier == prepared) {
 							if (preparedObservations == null) {
-								preparedObservations = new IdentityHashMap<>();
+								preparedObservations = new IdentityHashMap<>(2);
 							}
 							rememberPreparedObservations(suffix);
 						}

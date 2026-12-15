@@ -272,6 +272,10 @@ public final class StreamingWritePreflight implements SailClosable {
 	}
 
 	private List<SailClosable> detachRegistrations() {
+		if (registrations.isEmpty() && displacedOwners.isEmpty()) {
+			retirementRequested = false;
+			return List.of();
+		}
 		List<SailClosable> retired = new ArrayList<>(2 * registrations.size() + displacedOwners.size());
 		for (Registration registration : registrations.values()) {
 			retired.add(registration.scope);
