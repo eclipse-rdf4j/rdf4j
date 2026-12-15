@@ -20,17 +20,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p docker-lmdb-evidence
-          M="$RUNNER_TEMP/lmdb-maven.tar.gz"
-          URL=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.11/apache-maven-3.9.11-bin.tar.gz
-          curl -fsSL "$URL" -o "$M"
-          expected=$(curl -fsSL "$URL.sha512" | awk '{print $1}')
-          printf '%s  %s\n' "$expected" "$M" | sha512sum -c
-          tar xzf "$M" -C "$RUNNER_TEMP"
-
+          MAVEN_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v mvn)")")")
+          test -x "$MAVEN_HOME/bin/mvn"
           docker pull amazoncorretto@sha256:48056ca83c62b9b209dd854d76ed0f588753b1faa5304771e3c50c8c974a1eb7
           docker image inspect amazoncorretto@sha256:48056ca83c62b9b209dd854d76ed0f588753b1faa5304771e3c50c8c974a1eb7 --format '{{json .RepoDigests}}' > docker-lmdb-evidence/image-digest.json
           docker run --rm -i --cpus=4 --memory=5g --tmpfs /tmp:rw,exec,size=2g \
-            -v "$PWD:/repo" -v "$RUNNER_TEMP/apache-maven-3.9.11:/opt/maven:ro" -w /repo amazoncorretto@sha256:48056ca83c62b9b209dd854d76ed0f588753b1faa5304771e3c50c8c974a1eb7 bash -se <<'DOCKER_SCRIPT'
+            -v "$PWD:/repo" -v "$MAVEN_HOME:/opt/maven:ro" -w /repo amazoncorretto@sha256:48056ca83c62b9b209dd854d76ed0f588753b1faa5304771e3c50c8c974a1eb7 bash -se <<'DOCKER_SCRIPT'
           set -euo pipefail
           ART=/repo/docker-lmdb-evidence
           export PATH="/opt/maven/bin:$PATH"
