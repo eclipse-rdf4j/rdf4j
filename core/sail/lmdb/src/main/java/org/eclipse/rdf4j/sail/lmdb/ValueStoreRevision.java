@@ -14,10 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.io.Serializable;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -362,12 +360,14 @@ public interface ValueStoreRevision {
 				return;
 			}
 			while (true) {
-				List<LmdbValue> pending = values.drainLiveValues();
-				if (pending.isEmpty()) {
+				WeakReference<?>[] pending = values.drainReferences();
+				if (pending.length == 0) {
 					return;
 				}
-				for (LmdbValue value : pending) {
-					value.init();
+				for (WeakReference<?> reference : pending) {
+					if (reference != null && reference.get() instanceof LmdbValue value) {
+						value.init();
+					}
 				}
 			}
 		}
@@ -496,24 +496,22 @@ public interface ValueStoreRevision {
 				}
 			}
 
-			synchronized List<LmdbValue> drainLiveValues() {
+			/**
+			 * Detach registrations under the lock, keeping them weak until each individual decode. Promoting a whole
+			 * scan to strong references here pins every decoded payload until the last value is ready. Values
+			 * registered during decoding are handled by the next drain.
+			 */
+			synchronized WeakReference<?>[] drainReferences() {
 				removeCollectedValues();
-				List<LmdbValue> liveValues = new ArrayList<>(values.size() + onceSize);
-				for (ValueReference reference : values) {
-					LmdbValue value = reference.get();
-					if (value != null) {
-						liveValues.add(value);
-					}
-				}
-				values.clear();
-				for (int i = 0; i < onceSize; i++) {
-					LmdbValue value = (LmdbValue) once[i].get();
-					if (value != null) {
-						liveValues.add(value);
-					}
+				// The common addOnce-only path can hand off the existing array, including its unused null tail.
+				WeakReference<?>[] pending = once;
+				if (!values.isEmpty()) {
+					pending = values.toArray(new WeakReference<?>[values.size() + onceSize]);
+					System.arraycopy(once, 0, pending, values.size(), onceSize);
+					values.clear();
 				}
 				clearOnce();
-				return liveValues;
+				return pending;
 			}
 
 			synchronized void clear() {

@@ -90,7 +90,7 @@ public class DynamicModelTest {
 	}
 
 	@Test
-	void mapBackedModelCanonicalizesEqualTerms() {
+	void mapBackedModelKeepsSuppliedTerms() {
 		DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
 		ValueFactory valueFactory = SimpleValueFactory.getInstance();
 		Resource firstSubject = valueFactory.createIRI("urn:subject");
@@ -116,74 +116,32 @@ public class DynamicModelTest {
 		Statement first = iterator.next();
 		Statement second = iterator.next();
 		Statement third = iterator.next();
-		assertThat(second.getSubject()).isSameAs(first.getSubject());
-		assertThat(second.getPredicate()).isSameAs(first.getPredicate());
-		assertThat(second.getContext()).isSameAs(first.getContext());
-		assertThat(third.getPredicate()).isSameAs(first.getPredicate());
-		assertThat(third.getObject()).isSameAs(first.getObject());
+		assertThat(first.getSubject()).isSameAs(firstSubject);
+		assertThat(first.getPredicate()).isSameAs(firstPredicate);
+		assertThat(first.getContext()).isSameAs(firstContext);
+		assertThat(first.getObject()).isSameAs(firstObject);
+		assertThat(second.getSubject()).isSameAs(equalSubject);
+		assertThat(second.getPredicate()).isSameAs(equalPredicate);
+		assertThat(second.getContext()).isSameAs(equalContext);
+		assertThat(third.getPredicate()).isSameAs(equalPredicate);
+		assertThat(third.getObject()).isSameAs(equalObject);
 	}
 
-//	@Test
-//	void largeLinkedHashStatementSetCanBeReusedAcrossUpgrades() {
-//		int originalMinSize = DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE;
-//		int originalMaxSize = DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE;
-//		try {
-//			DynamicModel.clearLargeStatementSetPool();
-//			DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE = 1;
-//			DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE = 4;
-//
-//			LinkedHashMap<Statement, Statement> pooled = new LinkedHashMap<>();
-//			DynamicModel.recycleLargeStatementSet(pooled);
-//
-//			DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
-//			ValueFactory valueFactory = SimpleValueFactory.getInstance();
-//			model.add(valueFactory.createIRI("urn:subject"), valueFactory.createIRI("urn:predicate"),
-//					valueFactory.createLiteral("object"));
-//			model.filter(null, null, null);
-//
-//			assertThat(((LinkedHashModel) model.getUpgradedModel()).statements).isSameAs(pooled);
-//		} finally {
-//			DynamicModel.clearLargeStatementSetPool();
-//			DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE = originalMinSize;
-//			DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE = originalMaxSize;
-//		}
-//	}
+	@Test
+	void legacyPoolConstructorKeepsModelsIndependentAcrossUpgrades() {
+		ModelFactory factory = new LinkedHashModelFactory();
+		DynamicModel first = new DynamicModel(factory, true);
+		DynamicModel second = new DynamicModel(factory, false);
+		ValueFactory values = SimpleValueFactory.getInstance();
+		Statement statement = values.createStatement(values.createIRI("urn:s"), values.createIRI("urn:p"),
+				values.createLiteral("value"));
 
-//	@Test
-//	void recyclerOnlyPoolsLinkedHashModelSetsAboveConfiguredLimit() {
-//		int originalMinSize = DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE;
-//		int originalMaxSize = DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE;
-//		try {
-//			DynamicModel.clearLargeStatementSetPool();
-//			DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE = 2;
-//			DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE = 4;
-//
-//			LinkedHashModel small = new LinkedHashModel();
-//			small.add(SimpleValueFactory.getInstance()
-//					.createStatement(SimpleValueFactory.getInstance().createIRI("urn:s"),
-//							SimpleValueFactory.getInstance().createIRI("urn:p"),
-//							SimpleValueFactory.getInstance().createLiteral("o")));
-//
-//			assertThat(DynamicModel.createLargeStatementSetRecycler(small)).isNull();
-//
-//			LinkedHashModel large = new LinkedHashModel();
-//			ValueFactory valueFactory = SimpleValueFactory.getInstance();
-//			large.add(valueFactory.createIRI("urn:s:1"), valueFactory.createIRI("urn:p"),
-//					valueFactory.createLiteral("o"));
-//			large.add(valueFactory.createIRI("urn:s:2"), valueFactory.createIRI("urn:p"),
-//					valueFactory.createLiteral("o"));
-//
-//			Runnable recycler = DynamicModel.createLargeStatementSetRecycler(large);
-//
-//			assertThat(recycler).isNotNull();
-//			recycler.run();
-//			assertThat(DynamicModel.largeStatementSetPoolSize()).isEqualTo(1);
-//		} finally {
-//			DynamicModel.clearLargeStatementSetPool();
-//			DynamicModel.LARGE_STATEMENT_SET_MIN_SIZE = originalMinSize;
-//			DynamicModel.LARGE_STATEMENT_SET_POOL_MAX_SIZE = originalMaxSize;
-//		}
-//	}
+		first.add(statement);
+		assertThat(second).isEmpty();
+		second.add(statement);
+		first.clear();
+		assertThat(second.filter(null, null, null)).containsExactly(statement);
+	}
 
 	@Test
 	public void testRemoveNamespace() {
@@ -657,24 +615,43 @@ public class DynamicModelTest {
 	}
 
 	@Test
-	void removedCanonicalValuesDoNotAccumulate() {
+	void addKeepsSuppliedNestedTerms() {
 		DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
-		ValueFactory valueFactory = SimpleValueFactory.getInstance();
-		IRI predicate = valueFactory.createIRI("urn:predicate");
-		model.add(valueFactory.createIRI("urn:live"), predicate, valueFactory.createLiteral("live"));
+		ValueFactory values = SimpleValueFactory.getInstance();
+		IRI subject = values.createIRI("urn:subject");
+		IRI predicate = values.createIRI("urn:predicate");
+		model.add(subject, predicate, values.createLiteral("leaf"));
+		var term = values.createTripleTerm(values.createIRI("urn:subject"), values.createIRI("urn:predicate"),
+				values.createLiteral("leaf"));
+		Statement supplied = values.createStatement(subject, predicate, term);
 
-		for (int i = 0; i < 1_000; i++) {
-			Statement removed = valueFactory.createStatement(valueFactory.createIRI("urn:removed:" + i), predicate,
-					valueFactory.createLiteral("removed:" + i));
-			model.add(removed);
-			model.remove(removed);
-		}
-
-		assertThat(model.canonicalValueCacheSize()).isLessThanOrEqualTo(1_024);
+		assertThat(model.add(supplied)).isTrue();
+		Iterator<Statement> iterator = model.iterator();
+		iterator.next();
+		assertThat(iterator.next()).isSameAs(supplied);
+		assertThat(model.remove(values.createStatement(subject, predicate,
+				values.createTripleTerm(subject, predicate, values.createLiteral("leaf"))))).isTrue();
+		assertThat(model).hasSize(1);
 	}
 
 	@Test
-	void suppliedStandardStatementsKeepCanonicalTerms() {
+	void duplicateFactoryStatementKeepsOriginalTerms() {
+		DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
+		ValueFactory values = SimpleValueFactory.getInstance();
+		Statement first = values.createStatement(values.createIRI("urn:s"), values.createIRI("urn:p"),
+				values.createLiteral("value"));
+		Statement duplicate = values.createStatement(values.createIRI("urn:s"), values.createIRI("urn:p"),
+				values.createLiteral("value"));
+
+		assertThat(model.add(first)).isTrue();
+		assertThat(model.add(duplicate)).isFalse();
+		assertThat(model.iterator().next()).isSameAs(first);
+		assertThat(model.remove(duplicate)).isTrue();
+		assertThat(model).isEmpty();
+	}
+
+	@Test
+	void addAllKeepsSuppliedStatements() {
 		DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
 		ValueFactory values = SimpleValueFactory.getInstance();
 		Statement first = values.createStatement(values.createIRI("urn:standard:s"),
@@ -686,11 +663,8 @@ public class DynamicModelTest {
 		assertThat(second.getContext()).isNotSameAs(first.getContext());
 		assertThat(model.addAll(List.of(first, second))).isTrue();
 		Iterator<Statement> stored = model.iterator();
-		Statement canonicalFirst = stored.next();
-		Statement canonicalSecond = stored.next();
-		assertThat(canonicalSecond.getSubject()).isSameAs(canonicalFirst.getSubject());
-		assertThat(canonicalSecond.getPredicate()).isSameAs(canonicalFirst.getPredicate());
-		assertThat(canonicalSecond.getContext()).isSameAs(canonicalFirst.getContext());
+		assertThat(stored.next()).isSameAs(first);
+		assertThat(stored.next()).isSameAs(second);
 		assertThat(model.remove(first)).isTrue();
 		assertThat(model.remove(second)).isTrue();
 		assertThat(model).isEmpty();
@@ -760,7 +734,7 @@ public class DynamicModelTest {
 	}
 
 	@Test
-	void deepSharedTermCanonicalizationPreservesCustomStatementKeysAndRemoval() {
+	void deepSharedTermsPreserveCustomStatementKeysAndRemoval() {
 		for (boolean shared : new boolean[] { false, true }) {
 			DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
 			ValueFactory values = SimpleValueFactory.getInstance();
@@ -802,48 +776,12 @@ public class DynamicModelTest {
 			assertThat(model.remove(supplied)).isTrue();
 			assertThat(model).hasSize(1);
 			model.clear();
-			assertThat(model.canonicalValueCacheSize()).isZero();
+			assertThat(model).isEmpty();
 		}
 	}
 
 	@Test
-	void emptyModelAlwaysReleasesCanonicalValues() {
-		DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
-		ValueFactory valueFactory = SimpleValueFactory.getInstance();
-		Statement removed = valueFactory.createStatement(valueFactory.createIRI("urn:removed:empty"),
-				valueFactory.createIRI("urn:predicate"), valueFactory.createLiteral("removed"));
-
-		model.add(removed);
-		model.remove(removed);
-		model.clear();
-
-		assertThat(model.canonicalValueCacheSize()).isZero();
-	}
-
-	@Test
-	void nestedRemovedCanonicalValuesDoNotOutrunRemovalDebt() {
-		DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
-		ValueFactory valueFactory = SimpleValueFactory.getInstance();
-		IRI predicate = valueFactory.createIRI("urn:nested:predicate");
-		model.add(valueFactory.createIRI("urn:live"), predicate, valueFactory.createLiteral("live"));
-
-		for (int statement = 0; statement < 100; statement++) {
-			Value object = valueFactory.createLiteral("urn:nested:leaf:" + statement);
-			for (int depth = 0; depth < 32; depth++) {
-				object = valueFactory.createTripleTerm(
-						valueFactory.createIRI("urn:nested:subject:" + statement + ":" + depth), predicate, object);
-			}
-			Statement removed = valueFactory.createStatement(
-					valueFactory.createIRI("urn:nested:statement:" + statement), predicate, object);
-			model.add(removed);
-			model.remove(removed);
-		}
-
-		assertThat(model.canonicalValueCacheSize()).isLessThanOrEqualTo(1_024);
-	}
-
-	@Test
-	void deserializationRebuildsCanonicalValuesFromLiveStatements() throws Exception {
+	void deserializationPreservesOnlyLiveStatements() throws Exception {
 		DynamicModel model = new DynamicModel(new LinkedHashModelFactory());
 		ValueFactory valueFactory = SimpleValueFactory.getInstance();
 		IRI predicate = valueFactory.createIRI("urn:serialized:predicate");
@@ -856,7 +794,6 @@ public class DynamicModelTest {
 			model.add(removed);
 			model.remove(removed);
 		}
-		assertThat(model.canonicalValueCacheSize()).isGreaterThan(3);
 
 		byte[] serialized;
 		try (ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -870,7 +807,9 @@ public class DynamicModelTest {
 		}
 
 		assertThat(deserialized).containsExactly(live);
-		assertThat(deserialized.canonicalValueCacheSize()).isEqualTo(3);
+		assertThat(deserialized.add(live)).isFalse();
+		assertThat(deserialized.remove(live)).isTrue();
+		assertThat(deserialized).isEmpty();
 	}
 
 	@Test

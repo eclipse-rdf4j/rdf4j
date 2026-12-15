@@ -87,19 +87,10 @@ error and expression rules.
 
 ## Model-side memory behavior
 
-`DynamicModel` uses a canonical-value map in its map-backed phase. Statements
-added to that phase are rebuilt only when needed and repeated equal values share
-one canonical object, including recursively nested RDF-star triple terms.
-That trades one hash-map entry per retained distinct value plus its table
-overhead for avoiding duplicate equal term objects across statements. Deletion
-records weighted “removal debt”; when debt reaches the larger of 1,024 removed
-value units or half the current canonical-map size, the canonical map is
-rebuilt from remaining statements. Clearing the model drops the cache. When the
-model has promoted to its other backing implementation, it drops this cache;
-deserialization rebuilds it only for the map-backed form. This gives deleted
-terms a bounded cleanup path without scanning all surviving statements after
-every removal. It is an implementation trade-off; no allocation or throughput
-measurement is asserted.
+In its map-backed phase, `DynamicModel` retains the supplied RDF terms. Separate
+statements can share a term object when the caller reuses it. Equal terms created
+independently can occupy separate space, which matters when estimating the
+payload of a partial batch for a disk spill.
 
 `CoreDatatype.from(String)` adds a URI-string lookup for built-in RDF, GEO, and
 XSD datatypes. It returns `CoreDatatype.NONE` for `null` or an unrecognized
