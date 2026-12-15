@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -279,7 +280,7 @@ public class HTTPRepositoryConnectionTest {
 			allowQueryToFinish.countDown();
 			assertThat((Object) future.get(5, TimeUnit.SECONDS)).isSameAs(result);
 
-			verify(activeSession).cancelQuery("query-123");
+			verify(activeSession).cancelQuery(startsWith("query-123~"));
 			verify(fallbackSession, never()).cancelQuery(anyString());
 		} finally {
 			executor.shutdownNow();
@@ -322,7 +323,7 @@ public class HTTPRepositoryConnectionTest {
 			allowQueryToFinish.countDown();
 			assertThat((Object) future.get(5, TimeUnit.SECONDS)).isSameAs(result);
 
-			verify(activeSession).cancelQuery("query-124");
+			verify(activeSession).cancelQuery(startsWith("query-124~"));
 			verify(fallbackSession, never()).cancelQuery(anyString());
 		} finally {
 			executor.shutdownNow();
@@ -362,7 +363,7 @@ public class HTTPRepositoryConnectionTest {
 			allowQueryToFinish.countDown();
 			assertThat(future.get(5, TimeUnit.SECONDS)).isTrue();
 
-			verify(activeSession).cancelQuery("query-125");
+			verify(activeSession).cancelQuery(startsWith("query-125~"));
 			verify(fallbackSession, never()).cancelQuery(anyString());
 		} finally {
 			executor.shutdownNow();

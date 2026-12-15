@@ -16,7 +16,6 @@ import java.io.IOException;
 import java.lang.ref.WeakReference;
 
 import org.eclipse.rdf4j.http.client.QueryExplanationRequestContext;
-import org.eclipse.rdf4j.http.client.QueryRequestContext;
 import org.eclipse.rdf4j.http.client.RDF4JProtocolSession;
 import org.eclipse.rdf4j.http.client.query.AbstractHTTPQuery;
 import org.eclipse.rdf4j.http.protocol.Protocol;
@@ -50,8 +49,7 @@ public class HTTPTupleQuery extends AbstractHTTPQuery implements TupleQuery {
 	@Override
 	public TupleQueryResult evaluate() throws QueryEvaluationException {
 		RDF4JProtocolSession client = conn.getSesameSession();
-		String queryRequestId = registerActiveQuerySession(client);
-		try {
+		try (HTTPRepository.OutgoingQuery ignored = conn.getRepository().beginOutgoingQuery(client)) {
 			applyLmdbQueryHints();
 			conn.flushTransactionState(Protocol.Action.QUERY);
 
@@ -59,8 +57,6 @@ public class HTTPTupleQuery extends AbstractHTTPQuery implements TupleQuery {
 					getMaxExecutionTime(), ((WeakReference<?>) null), getBindingsArray());
 		} catch (IOException | RepositoryException | MalformedQueryException e) {
 			throw new HTTPQueryEvaluationException(e.getMessage(), e);
-		} finally {
-			unregisterActiveQuerySession(queryRequestId, client);
 		}
 	}
 
@@ -68,30 +64,13 @@ public class HTTPTupleQuery extends AbstractHTTPQuery implements TupleQuery {
 	public void evaluate(TupleQueryResultHandler handler)
 			throws QueryEvaluationException, TupleQueryResultHandlerException {
 		RDF4JProtocolSession client = conn.getSesameSession();
-		String queryRequestId = registerActiveQuerySession(client);
-		try {
+		try (HTTPRepository.OutgoingQuery ignored = conn.getRepository().beginOutgoingQuery(client)) {
 			applyLmdbQueryHints();
 			conn.flushTransactionState(Protocol.Action.QUERY);
 			client.sendTupleQuery(queryLanguage, queryString, baseURI, dataset, includeInferred, getMaxExecutionTime(),
 					handler, getBindingsArray());
 		} catch (IOException | RepositoryException | MalformedQueryException e) {
 			throw new HTTPQueryEvaluationException(e.getMessage(), e);
-		} finally {
-			unregisterActiveQuerySession(queryRequestId, client);
-		}
-	}
-
-	private String registerActiveQuerySession(RDF4JProtocolSession client) {
-		String queryRequestId = QueryRequestContext.getQueryRequestId();
-		if (queryRequestId != null) {
-			conn.getRepository().registerActiveQuerySession(queryRequestId, client);
-		}
-		return queryRequestId;
-	}
-
-	private void unregisterActiveQuerySession(String queryRequestId, RDF4JProtocolSession client) {
-		if (queryRequestId != null) {
-			conn.getRepository().unregisterActiveQuerySession(queryRequestId, client);
 		}
 	}
 
