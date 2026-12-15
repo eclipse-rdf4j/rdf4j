@@ -5231,16 +5231,12 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private int fillParallelPayload(NativeBatch target, int outputRows) throws IOException {
-			while (outputRows < target.capacity && rootCount > 0) {
+			while (outputRows < target.capacity) {
 				if (row.cancellation.isCancellationRequested()) {
 					return -1;
 				}
 				if (!parallelPageReady) {
 					if (parallelTileStart < 0) {
-						if (predicateIndex == predicateCount) {
-							finishPrefixBatch();
-							break;
-						}
 						parallelTileStart = predicateIndex;
 						parallelTilePredicates = Math.min(parallel.tileWidth(), predicateCount - predicateIndex);
 						parallelTileGeneration = ++parallelGeneration;
@@ -5284,9 +5280,15 @@ final class LmdbWildcardPredicateBatch {
 				if (parallelWorker == parallel.payloadWorkerCount()) {
 					parallelPageReady = false;
 					if (parallelPageComplete) {
+						// The final page closes its workers. Drain it before seeking a fresh reservation
+						// for the next tile, even when this tile produced no rows.
 						predicateIndex = parallelTileStart + parallelTilePredicates;
 						parallelTileStart = -1;
 						parallelTilePredicates = 0;
+						if (predicateIndex == predicateCount) {
+							finishPrefixBatch();
+						}
+						break;
 					}
 				}
 			}
@@ -5294,7 +5296,8 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private void admitParallel() throws IOException {
-			if (route != null) {
+			// A worker tile starts at the first root of a predicate. Finish any partial serial scan first.
+			if (route != null || rootLane != 0 || runOffset != 0L) {
 				return;
 			}
 			if (parallel != null) {
