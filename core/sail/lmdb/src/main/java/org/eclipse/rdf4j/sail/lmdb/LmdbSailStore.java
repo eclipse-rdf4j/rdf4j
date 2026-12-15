@@ -3488,6 +3488,11 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
+	/** Resolved quads to remove, with their callback, handed from the sink to the first add batch of a flush. */
+	private record MergedRemovalRound(long[] subj, long[] pred, long[] obj, long[] context, int size,
+			Consumer<long[]> handler) {
+	}
+
 	class BulkAddQuadsOperation implements Operation {
 		final long[] subjects;
 		final long[] predicates;
@@ -3503,6 +3508,8 @@ class LmdbSailStore implements SailStore {
 		Consumer<Statement> estimatorCallback;
 		Future<PreparedSecondaryIndexes> preparedSecondaryIndexes;
 		Consumer<Statement> backupCallback;
+		/** Removals applied together with this batch, so chunks touched by both are rewritten once; may be null. */
+		MergedRemovalRound mergedRemovals;
 		int size;
 
 		BulkAddQuadsOperation(boolean explicit, int capacity) {
@@ -3635,6 +3642,7 @@ class LmdbSailStore implements SailStore {
 				if (hasLegacySemanticBatch()) {
 					prepareLegacySemanticRows();
 					if (size == 0) {
+						applyMergedRemovalsAlone();
 						return;
 					}
 					if (size > 1) {
@@ -3651,6 +3659,7 @@ class LmdbSailStore implements SailStore {
 					}
 				}
 				if (!lexicalBatch && size == 1) {
+					applyMergedRemovalsAlone();
 					boolean added = tripleStore.storeTriple(subjects[0], predicates[0], objects[0], contexts[0],
 							explicit);
 					if (added) {
@@ -3673,7 +3682,30 @@ class LmdbSailStore implements SailStore {
 						backupCallback.accept(statements[statementIndex]);
 					}
 				};
-				if (preparedSecondaryIndexes != null) {
+				if (mergedRemovals != null) {
+					MergedRemovalRound removals = mergedRemovals;
+					mergedRemovals = null;
+					try {
+						tripleStore.storeTriplesAlignedWithRemovals(removals.subj(), removals.pred(), removals.obj(),
+								removals.context(), removals.size(), removals.handler(), subjects, predicates,
+								objects, contexts, size, explicit,
+								lexicalBatch || LmdbSailStore.this.mayHaveInferred, addedIndexConsumer, null,
+								preparedSecondaryIndexes == null ? null : this::awaitPreparedSecondaryIndexes);
+					} catch (UncheckedIOException e) {
+						throw e.getCause();
+					}
+					// As when removing first: the removal callback marked value IDs as possibly unused after this
+					// batch cleared its own IDs above, so clear them again.
+					Set<Long> retired = mutationUnusedIds();
+					if (!retired.isEmpty()) {
+						for (int i = 0; i < size; i++) {
+							retired.remove(subjects[i]);
+							retired.remove(predicates[i]);
+							retired.remove(objects[i]);
+							retired.remove(contexts[i]);
+						}
+					}
+				} else if (preparedSecondaryIndexes != null) {
 					tripleStore.storePreparedTriples(subjects, predicates, objects, contexts, size, explicit,
 							LmdbSailStore.this.mayHaveInferred, addedIndexConsumer, null,
 							this::awaitPreparedSecondaryIndexes);
@@ -3687,6 +3719,21 @@ class LmdbSailStore implements SailStore {
 				}
 			} finally {
 				releaseReservation();
+			}
+		}
+
+		/** Applies the merged removals on their own, for the paths that add without the aligned batch writer. */
+		private void applyMergedRemovalsAlone() throws IOException {
+			MergedRemovalRound removals = mergedRemovals;
+			if (removals == null) {
+				return;
+			}
+			mergedRemovals = null;
+			try {
+				tripleStore.removeQuads(removals.subj(), removals.pred(), removals.obj(), removals.context(),
+						removals.size(), explicit, removals.handler());
+			} catch (UncheckedIOException e) {
+				throw e.getCause();
 			}
 		}
 
@@ -11125,6 +11172,8 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public void close() {
+			// a rollback, or a close after flush; flush has already applied it
+			pendingRemovals = null;
 			if (nativeCheckpoints && ownsNoneState() && parkedNoneWriters != 0) {
 				checkNoneContinuationAdmission();
 			}
@@ -11195,6 +11244,7 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public void prepare() throws SailException {
 			checkWriteAttemptAdmission();
+			drainPendingRemovals();
 			if (nativeCheckpoints && ownsNoneState()) {
 				flushNonePending(writerOwner());
 			}
@@ -11226,6 +11276,7 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public void flush() throws SailException {
 			checkWriteAttemptAdmission();
+			drainPendingRemovals();
 			if (nativeCheckpoints) {
 				if (!ownsNoneState()) {
 					return;
@@ -11314,6 +11365,7 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public void setNamespace(String prefix, String name) throws SailException {
+			drainPendingRemovals();
 			acquireMutationStoreAccess();
 			try {
 				markNamespaceMutation();
@@ -11328,6 +11380,7 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public void removeNamespace(String prefix) throws SailException {
+			drainPendingRemovals();
 			acquireMutationStoreAccess();
 			try {
 				markNamespaceMutation();
@@ -11342,6 +11395,7 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public void clearNamespaces() throws SailException {
+			drainPendingRemovals();
 			acquireMutationStoreAccess();
 			try {
 				markNamespaceMutation();
@@ -11356,16 +11410,19 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public void observe(Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
+			drainPendingRemovals();
 			// serializable is not supported at this level
 		}
 
 		@Override
 		public void clear(Resource... contexts) throws SailException {
+			drainPendingRemovals();
 			removeStatements(null, null, null, explicit, contexts);
 		}
 
 		@Override
 		public void approve(Resource subj, IRI pred, Value obj, Resource ctx) throws SailException {
+			drainPendingRemovals();
 			if (nativeCheckpoints || !adaptiveBulkWrites) {
 				addStatement(subj, pred, obj, explicit, ctx);
 				return;
@@ -11427,7 +11484,6 @@ class LmdbSailStore implements SailStore {
 					reservePreparedImportCapacity(prepared);
 					return storePreparedStatements(prepared);
 				}
-
 				BulkAddQuadsOperation bulk = null;
 				boolean first = true;
 				// Predicate and context ids resolved by earlier batches of this approval stay valid for the whole
@@ -11449,6 +11505,8 @@ class LmdbSailStore implements SailStore {
 						if (first && contextCount == 1) {
 							first = false;
 							if (!statements.hasNext()) {
+								// a single row is stored on its own: the removals must precede it
+								applyPendingRemovals();
 								submitAddQuad(captured.getSubject(), captured.getPredicate(), captured.getObject(),
 										explicit,
 										captured.getContext());
@@ -11475,6 +11533,7 @@ class LmdbSailStore implements SailStore {
 						}
 						if (bulk.isFull()) {
 							resolveBatchValues(bulk, resolved);
+							attachPendingRemovals(bulk);
 							submitOperation(bulk);
 							bulk = null;
 						}
@@ -11483,6 +11542,7 @@ class LmdbSailStore implements SailStore {
 
 				if (bulk != null && !bulk.isEmpty()) {
 					resolveBatchValues(bulk, resolved);
+					attachPendingRemovals(bulk);
 					submitOperation(bulk);
 				}
 				return approvedCount;
@@ -11527,6 +11587,7 @@ class LmdbSailStore implements SailStore {
 				approveAllBulk(approved);
 				return;
 			}
+			drainPendingRemovals();
 			Statement last = null;
 
 			acquireMutationStoreAccess();
@@ -11618,6 +11679,7 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public void deprecate(Statement statement) throws SailException {
+			drainPendingRemovals();
 			removeStatements(statement.getSubject(), statement.getPredicate(), statement.getObject(), explicit,
 					statement.getContext());
 		}
@@ -12675,6 +12737,7 @@ class LmdbSailStore implements SailStore {
 		 */
 		@Override
 		public void deprecateAll(Set<Statement> deprecated) throws SailException {
+			drainPendingRemovals();
 			if (deprecated.isEmpty()) {
 				return;
 			}
@@ -12699,6 +12762,12 @@ class LmdbSailStore implements SailStore {
 				Map<Value, Long> ids = new HashMap<>();
 				for (Statement statement : deprecated) {
 					last = statement;
+					if (size == capacity) {
+						// a full round is applied only once another statement follows: the last round stays pending
+						removeRound(subj, pred, obj, context, size);
+						size = 0;
+						ids.clear();
+					}
 					long subjId = valueStore.getId(statement.getSubject());
 					long predId = cachedId(ids, statement.getPredicate());
 					long objId = valueStore.getId(statement.getObject());
@@ -12721,14 +12790,11 @@ class LmdbSailStore implements SailStore {
 					pred[size] = predId;
 					obj[size] = objId;
 					context[size] = contextId;
-					if (++size == capacity) {
-						removeRound(subj, pred, obj, context, size);
-						size = 0;
-						ids.clear();
-					}
+					size++;
 				}
 				if (size > 0) {
-					removeRound(subj, pred, obj, context, size);
+					// kept for the first add batch of this flush, which applies it in the same pass (see drain points)
+					pendingRemovals = new PendingRemovalRound(subj, pred, obj, context, size);
 				}
 			} catch (IOException e) {
 				rollbackAfterMutationFailure(e);
@@ -12751,6 +12817,58 @@ class LmdbSailStore implements SailStore {
 				ids.put(value, id);
 			}
 			return id;
+		}
+
+		/** Resolved quads of the last removal round of {@link #deprecateAll}, not yet applied. */
+		private record PendingRemovalRound(long[] subj, long[] pred, long[] obj, long[] context, int size) {
+		}
+
+		/**
+		 * The last removal round of {@link #deprecateAll}, held until the first add batch of the same flush takes it
+		 * over ({@link #attachPendingRemovals}). Every other sink method applies it first
+		 * ({@link #drainPendingRemovals}), so nothing reads or writes the store while it is pending; {@link #close}
+		 * drops it.
+		 */
+		private PendingRemovalRound pendingRemovals;
+
+		/** Applies the pending removal round; the caller holds the store access inside a started transaction. */
+		private void applyPendingRemovals() throws IOException {
+			PendingRemovalRound pending = pendingRemovals;
+			if (pending != null) {
+				pendingRemovals = null;
+				removeRound(pending.subj(), pending.pred(), pending.obj(), pending.context(), pending.size());
+			}
+		}
+
+		/** Applies the pending removal round as {@link #deprecateAll} would have, before any other sink work. */
+		private void drainPendingRemovals() throws SailException {
+			if (pendingRemovals == null) {
+				return;
+			}
+			acquireMutationStoreAccess();
+			try (SailWriteContinuation.Scope continuation = beginNativeContinuation()) {
+				startTransaction(false);
+				applyPendingRemovals();
+			} catch (IOException e) {
+				rollbackAfterMutationFailure(e);
+				throw new SailException(e);
+			} catch (RuntimeException | Error e) {
+				rollbackAfterMutationFailure(e);
+				throw e;
+			} finally {
+				sinkStoreAccessLock.unlock();
+			}
+		}
+
+		/** Hands the pending removal round to {@code operation}, which applies it together with its additions. */
+		private void attachPendingRemovals(BulkAddQuadsOperation operation) {
+			PendingRemovalRound pending = pendingRemovals;
+			assert operation.explicit == explicit : "an operation of another plane";
+			if (pending != null) {
+				pendingRemovals = null;
+				operation.mergedRemovals = new MergedRemovalRound(pending.subj(), pending.pred(), pending.obj(),
+						pending.context(), pending.size(), removedQuadHandler(explicit, new long[1]));
+			}
 		}
 
 		private void removeRound(long[] subj, long[] pred, long[] obj, long[] context, int size) throws IOException {
@@ -13027,6 +13145,7 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public boolean deprecateByQuery(Resource subj, IRI pred, Value obj, Resource[] contexts) {
+			drainPendingRemovals();
 			return removeStatements(subj, pred, obj, explicit, contexts) > 0;
 		}
 
@@ -13037,6 +13156,7 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public long approveAll(Iterable<? extends Statement> approved, Resource... contexts) {
+			drainPendingRemovals();
 			if (nativeCheckpoints) {
 				long prepared = approveAllPreparedNone(approved, contexts);
 				return prepared >= 0 ? prepared : SailSink.super.approveAll(approved, contexts);
@@ -13367,6 +13487,7 @@ class LmdbSailStore implements SailStore {
 		private long storePreparedStatements(PreparedStatementBatch prepared) throws IOException {
 			ValueStore.FreshValueSession session = freshValueSession();
 			if (session != null) {
+				applyPendingRemovals();
 				return storeFreshPreparedStatements(prepared, session);
 			}
 			Value[] values = prepared.values();
@@ -13425,6 +13546,7 @@ class LmdbSailStore implements SailStore {
 					sortForIndex(operation, mainIndexFieldSequence, statementOrder, scratchOrder, sortValues,
 							scratchValues, radixCounts, radixOffsets);
 					operation.prepareSecondaryIndexes();
+					attachPendingRemovals(operation);
 					submitOperation(operation);
 				} catch (IOException | RuntimeException e) {
 					operation.cancel();

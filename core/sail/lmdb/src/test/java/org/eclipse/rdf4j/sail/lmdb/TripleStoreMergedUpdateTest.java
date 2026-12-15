@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.util.lmdb.LMDB.MDB_MAP_FULL;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
@@ -202,6 +203,61 @@ class TripleStoreMergedUpdateTest {
 				assertThat(rows(reopened, -1, -1, object, -1)).isEmpty();
 			}
 		}
+	}
+
+	@Test
+	void aTransactionWithoutReplayJournalUsesTheMergedPassToo() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			seed(store);
+			long removedByUpdater = store.chunkUpdaterRemovedRows();
+			List<long[]> reported = new ArrayList<>();
+
+			store.startTransaction(untracked());
+			apply(store, replacedQuads(50), replacedQuads(60), reported::add, index -> {
+			});
+			store.commit();
+
+			assertThat(store.chunkUpdaterRemovedRows() - removedByUpdater).as("rows removed by the insert writer")
+					.isGreaterThan(0);
+			assertThat(asStrings(reported)).doesNotHaveDuplicates().hasSize(SUBJECTS * 8);
+			assertThat(rows(store, -1, REPLACED, -1, -1)).containsExactlyInAnyOrderElementsOf(
+					asStrings(replacedQuads(60)));
+		}
+	}
+
+	@Test
+	void mapFullWithoutReplayJournalFailsTheTransactionForRetryAndReportsNothing() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			seed(store);
+			List<long[]> reported = new ArrayList<>();
+			List<Integer> added = new ArrayList<>();
+			boolean[] armed = { false };
+
+			store.startTransaction(untracked());
+			try (MockedStatic<LMDB> lmdb = mockStatic(LMDB.class, invocation -> {
+				if (armed[0] && invocation.getMethod().getName().equals("mdb_cursor_put")) {
+					armed[0] = false;
+					return MDB_MAP_FULL;
+				}
+				return invocation.callRealMethod();
+			})) {
+				armed[0] = true;
+				assertThatThrownBy(
+						() -> apply(store, replacedQuads(50), replacedQuads(60), reported::add, added::add))
+								.isInstanceOf(LmdbTransactionRetryException.class);
+			}
+			store.rollback();
+
+			assertThat(reported).as("removals reported").isEmpty();
+			assertThat(added).as("additions reported").isEmpty();
+			assertThat(rows(store, -1, REPLACED, -1, -1)).containsExactlyInAnyOrderElementsOf(
+					asStrings(replacedQuads(50)));
+		}
+	}
+
+	/** A replay decision that keeps no journal: map-full makes the caller retry the whole transaction. */
+	private static TxnReplayPolicy.Decision untracked() {
+		return new TxnReplayPolicy.Decision(new TxnReplayPolicy(), false, false, 0, 0, 0);
 	}
 
 	/** The 8 REPLACED statements of every subject with objects {@code firstObject} to {@code firstObject + 7}. */

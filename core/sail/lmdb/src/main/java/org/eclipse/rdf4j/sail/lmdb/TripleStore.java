@@ -5592,6 +5592,11 @@ class TripleStore implements Closeable {
 		return updater.anchorLoads();
 	}
 
+	/** Number of stored rows the batched index writer removed in merged updates, for tests. */
+	long chunkUpdaterRemovedRows() {
+		return updater.removedRows();
+	}
+
 	private final ChunkRemover chunkRemover = new ChunkRemover();
 
 	/** Number of chunks the batched index remover has read from LMDB, for tests. */
@@ -6760,15 +6765,15 @@ class TripleStore implements Closeable {
 	 * addition is loaded and written once. The result equals {@link #removeQuads} followed by the aligned add path:
 	 * absent and repeated removals are ignored, a removal is applied before an addition of an equal quad,
 	 * {@code removedHandler} sees every stored removal once in input order, and {@code addedIndexConsumer} every added
-	 * row after that. Without a replay journal, with partial-index maintenance, or without additions it is exactly that
-	 * sequence.
+	 * row after that. With partial-index maintenance, or without additions, it is exactly that sequence. Without a
+	 * replay journal a full map fails the whole transaction for a retry, as on the add path, and nothing is reported.
 	 */
 	void storeTriplesAlignedWithRemovals(long[] removeSubj, long[] removePred, long[] removeObj,
 			long[] removeContext, int removeCount, Consumer<long[]> removedHandler, long[] subj, long[] pred,
 			long[] obj, long[] context, int count, boolean explicit, boolean mayHaveInferred,
 			IntConsumer addedIndexConsumer, SortedIndexEntries preparedMainIndex,
 			PreparedSecondaryIndexesSupplier preparedSecondaryIndexesSupplier) throws IOException {
-		if (removeCount > 0 && (count == 0 || hasPartialIndexMaintenance() || !usesReplayJournal())) {
+		if (removeCount > 0 && (count == 0 || hasPartialIndexMaintenance())) {
 			removeQuads(removeSubj, removePred, removeObj, removeContext, removeCount, explicit, removedHandler);
 			removeCount = 0;
 		}
