@@ -371,7 +371,7 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			return null;
 		}
 		if (!LmdbNativePackedFtree.enabled() || !LmdbNativePackedFtree.borrowedFactorsEnabled()) {
-			return groupedHashPlanCount(row, join);
+			return alternativePlanCount(row, join);
 		}
 		var packedPlan = LmdbNativePackedFtree.Planner.plan(join, row, new int[0]);
 		if (packedPlan == null) {
@@ -426,23 +426,38 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		return work(row, description, 1, 0D, updates, maximum);
 	}
 
-	private NativeAggregatePhysicalPlan.Work groupedHashPlanCount(RowState row, MultiJoinPlan join) {
+	private NativeAggregatePhysicalPlan.Work alternativePlanCount(RowState row, MultiJoinPlan join) {
 		// The admitted count request has only fixed-predicate patterns and no filters, excluding wildcard
 		// transport. When packed projection is unavailable, MultiJoin.openFactors still offers merge first.
-		if (!LmdbNativeFactorRows.enabled() || LmdbNativeMergeJoin.hasBatchCandidate(join, row)) {
+		LmdbNativeCostQuote selected = null;
+		boolean groupedHash = false;
+		if (LmdbNativeFactorRows.enabled()) {
+			int capacity = NativeBatch.configuredRows();
+			selected = LmdbNativeMergeJoin.batchQuote(join, row, capacity);
+			if (selected == null) {
+				selected = LmdbNativeHashJoin.factorQuote(join, row, capacity, 0L);
+				groupedHash = selected != null;
+			}
+		}
+		double rows = selected == null ? LmdbNativeWork.rowsOut(join, row, row.boundMask()) : selected.outputRows();
+		if (!Double.isFinite(rows) || rows < 0D) {
 			return null;
 		}
-		LmdbNativeCostQuote hash = LmdbNativeHashJoin.factorQuote(join, row, NativeBatch.configuredRows(), 0L);
-		if (hash == null || !Double.isFinite(hash.outputRows()) || hash.outputRows() < 0D) {
-			return null;
+		// BoundPlan.openRows opens the native chain when every projection/factor transport declines. Merge
+		// and scalar transport emit logical rows; grouped hash emits one weighted row per matching probe.
+		LmdbNativeCostVector operations = selected == null
+				? LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
+						LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)
+				: selected.total();
+		if (groupedHash) {
+			operations = operations.plus(groupedHashGrowthCeiling(join, row));
 		}
-		// The native factor cursor completes its private build, then transfers one weighted row per probe.
-		// A runtime build refusal can instead transfer every logical row through the ordinary scalar chain.
-		double maximum = Math.max(hash.outputRows(),
+		// A grouped build refusal can transfer every logical row. The blocking global aggregate owns the
+		// complete source/build work and all physical updates before emitting its single result.
+		double maximum = Math.max(rows,
 				LmdbNativeCostVectors.rowBounds(join, row, row.boundMask()).high());
-		var description = new NativeAggregateCostQuotes.Input(hash.outputRows(), 0D, 0D, 0D, 0D, 0D, maximum,
-				hash.total().plus(groupedHashGrowthCeiling(join, row)));
-		return work(row, description, 1, 0D, hash.outputRows(), maximum);
+		var description = new NativeAggregateCostQuotes.Input(rows, 0D, 0D, 0D, 0D, 0D, maximum, operations);
+		return work(row, description, 1, 0D, rows, maximum);
 	}
 
 	private static LmdbNativeCostVector groupedHashGrowthCeiling(MultiJoinPlan join, RowState row) {

@@ -206,9 +206,10 @@ final class LmdbNativeMergeJoin {
 		return tryPlan(plan, row, true);
 	}
 
-	/** Nonopening priority check for a grouped producer that would otherwise try a later physical join. */
-	static boolean hasBatchCandidate(MultiJoinPlan plan, RowState row) {
-		return tryPlan(plan, row, false) != null;
+	/** Pure quote of the same batch producer selected before grouped hash transport. */
+	static LmdbNativeCostQuote batchQuote(MultiJoinPlan plan, RowState row, int capacity) {
+		Candidate candidate = tryPlan(plan, row, false);
+		return candidate == null ? null : costQuote(plan, candidate, row, capacity);
 	}
 
 	private static Candidate tryPlan(MultiJoinPlan plan, RowState row, boolean recordDeclines) {

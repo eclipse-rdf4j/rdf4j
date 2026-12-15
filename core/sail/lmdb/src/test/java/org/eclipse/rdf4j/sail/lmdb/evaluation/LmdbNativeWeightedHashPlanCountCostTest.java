@@ -47,6 +47,8 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 	private final Map<String, String> previous = new LinkedHashMap<>();
 	private final AtomicInteger buildReads = new AtomicInteger();
 	private final AtomicInteger probeReads = new AtomicInteger();
+	private final AtomicInteger storeBuildReads = new AtomicInteger();
+	private final AtomicInteger storeProbeReads = new AtomicInteger();
 	private RowState row;
 	private MultiJoinPlan plan;
 
@@ -214,6 +216,7 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 	void anAdmittedMergeKeepsPrecedenceOverTheGroupedHashAlternative() throws Exception {
 		set(LmdbNativeMergeJoin.ENABLED_PROPERTY, "true");
 		set(LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, "0");
+		installStoreScans();
 		doReturn("spoc").when(row.source)
 				.indexName(any(StatementOrder.class), anyLong(), anyLong(), anyLong(),
 						anyLong());
@@ -224,12 +227,76 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 		}
 		var admission = LmdbNativeKernelExecution.aggregateAdmission(plan, row, new int[0],
 				new AggregateSpec[] { AggregateSpec.star("count") }, null, true, false, false, null);
-		var physical = admission.physicalPlan(plan, row, false);
-		if (physical != null) {
-			assertThat(physical.producer().quote(row).input().operations().expected(Feature.HASH_BUILD_ROW))
-					.as("a later hash alternative cannot replace the selected merge population")
-					.isZero();
+		try (var selected = plan.openFactors(row)) {
+			assertThat(selected).isNotNull().isNotInstanceOf(HashJoinFactorCursor.class);
+			assertThat(LmdbNativeFactorRows.expressionProducer(selected)).isNotNull();
 		}
+		var consumed = consumeWeighted(admission);
+		assertThat(consumed.physical()).isEqualTo(10_000L);
+		assertThat(consumed.logical()).isEqualTo(10_000L);
+		assertThat(storeBuildReads).hasValue(1_000);
+		assertThat(storeProbeReads).hasValue(5_000);
+		var physical = admission.physicalPlan(plan, row, false);
+		assertThat(physical).as("the earlier selected merge producer needs its own physical recipe").isNotNull();
+		var work = physical.producer().quote(row);
+		assertThat(work.input().rows()).isEqualTo(consumed.physical());
+		try (var expected = LmdbNativeMergeJoin.propose(plan, row, NativeBatch.configuredRows())) {
+			for (Feature feature : Feature.values()) {
+				assertThat(work.input().operations().expected(feature)).as(feature + " selected merge")
+						.isEqualTo(expected.costQuote().total().expected(feature));
+			}
+		}
+		assertThat(work.input().operations().expected(Feature.HASH_BUILD_ROW))
+				.as("a later hash alternative cannot replace the selected merge population")
+				.isZero();
+		assertThat(work.extra().expected(Feature.INTERPRETED_ROW)).isEqualTo(consumed.physical());
+		assertCompleteFirstResult(admission, physical, consumed.physical(), work.input().operations());
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aDeclinedFactorProducerRetainsTheNativeScalarPlanRowsRecipe(boolean factorTransport) throws Exception {
+		set("rdf4j.lmdb.factor.transport.enabled", Boolean.toString(factorTransport));
+		set(LmdbNativeHashJoin.ENABLED_PROPERTY, "false");
+		installStoreScans();
+		var admission = LmdbNativeKernelExecution.aggregateAdmission(plan, row, new int[0],
+				new AggregateSpec[] { AggregateSpec.star("count") }, null, true, false, false, null);
+		assertThat(admission).isNotNull();
+		assertThat(LmdbNativeKernelIr.weightedPlanCount(admission.lowered().kernel)).isTrue();
+		assertThat(plan.openFactors(row)).isNull();
+		assertThat(plan.openProjected(row, new int[0])).isNull();
+		try (var selected = plan.open(row)) {
+			assertThat(selected).isInstanceOf(JoinCursor.class);
+		}
+		var consumed = consumeWeighted(admission);
+		assertThat(consumed.physical()).isEqualTo(10_000L);
+		assertThat(consumed.logical()).isEqualTo(10_000L);
+		assertThat(storeBuildReads).hasValue(1_000);
+		assertThat(storeProbeReads).hasValue(10_000);
+		var physical = admission.physicalPlan(plan, row, false);
+		assertThat(physical).as("PlanRows executes the complete native chain after transport declines").isNotNull();
+		var work = physical.producer().quote(row);
+		var expected = LmdbNativePlanExecutionProfile.profile(plan, row, 0L,
+				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+		for (Feature feature : Feature.values()) {
+			assertThat(work.input().operations().expected(feature)).as(feature + " native PlanRows body")
+					.isEqualTo(expected.expected(feature));
+		}
+		assertThat(work.input().rows()).isEqualTo(consumed.physical());
+		assertThat(work.extra().expected(Feature.INTERPRETED_ROW)).isEqualTo(consumed.physical());
+		assertCompleteFirstResult(admission, physical, consumed.physical(), expected);
+	}
+
+	@Test
+	void unavailableAdjacencyKeepsThePackedProjectionInsteadOfFallingThroughToGroupedHash() throws Exception {
+		set("rdf4j.lmdb.factor.borrowed.enabled", "true");
+		installStoreScans();
+		try (var projected = plan.openProjected(row, new int[0])) {
+			assertThat(projected).isInstanceOf(LmdbNativePackedFtree.ProjectedRowCursor.class);
+		}
+		assertThat(buildReads).hasValue(0);
+		assertThat(probeReads).hasValue(0);
+		assertThat(storeBuildReads.get() + storeProbeReads.get()).isPositive();
 	}
 
 	@Test
@@ -256,5 +323,88 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 			previous.put(key, System.getProperty(key));
 		}
 		System.setProperty(key, value);
+	}
+
+	private record Consumed(long physical, long logical) {
+	}
+
+	private void assertCompleteFirstResult(LmdbNativeKernelExecution.AggregateAdmission admission,
+			NativeAggregatePhysicalPlan physical, double updates, LmdbNativeCostVector input) {
+		AggregateSpec[] aggregates = { AggregateSpec.star("count") };
+		NativeGroupIteration owner = new NativeGroupIteration(row.source, plan, row.layout, new int[0], aggregates,
+				false, EmptyBindingSet.getInstance(), null, null, false, null);
+		try (var proposal = new LmdbNativeStrategyProposal<List<BindingSet>>(() -> List.of(),
+				plan.estimateWork(row, 0L), admission.route(), () -> {
+				}).withPlanningWork(LmdbNativeWork.planning(plan, row, 0L)).withAggregatePhysicalPlan(physical)) {
+			new NativeAggregateCostQuotes(owner, row, null, false).attach(proposal);
+			var first = LmdbNativeStrategyProposal.quote(proposal).forSlice(1D);
+			for (Feature feature : new Feature[] { Feature.INDEX_SEEK, Feature.SCANNED_ROW,
+					Feature.HASH_BUILD_ROW, Feature.HASH_PROBE }) {
+				assertThat(first.expected(feature)).as(feature + " before the first aggregate result")
+						.isEqualTo(input.expected(feature));
+			}
+			assertThat(first.expected(Feature.GROUP_UPDATE)).isEqualTo(updates);
+			assertThat(first.expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(1D);
+		}
+	}
+
+	private Consumed consumeWeighted(LmdbNativeKernelExecution.AggregateAdmission admission) throws Exception {
+		var lowered = admission.lowered();
+		var producer = (LmdbNativeKernelIr.PlanRows) lowered.kernel.pipeline.getFirst();
+		var context = lowered.bindings.context(new NativeLmdbQuerySource.NativeAdjacency[0],
+				new LmdbNativeKernelBindings.BoundDomains(new long[0][], new int[0], new int[0]), row, null);
+		long physical = 0L;
+		long logical = 0L;
+		try (var cursor = context.plans[producer.plan].open()) {
+			long[] buffer = new long[128];
+			long[] weights = new long[128];
+			int count;
+			while ((count = cursor.fillWeighted(buffer, weights, weights.length)) > 0) {
+				physical += count;
+				for (int index = 0; index < count; index++) {
+					logical += weights[index];
+				}
+			}
+		}
+		return new Consumed(physical, logical);
+	}
+
+	private void installStoreScans() throws Exception {
+		doAnswer(call -> storeScan(call.getArgument(0), call.getArgument(1), call.getArgument(2), call.getArgument(3)))
+				.when(row.source)
+				.statements(anyLong(), anyLong(), anyLong(), anyLong());
+		doAnswer(call -> storeScan(call.getArgument(1), call.getArgument(2), call.getArgument(3), call.getArgument(4)))
+				.when(row.source)
+				.statements(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong());
+	}
+
+	private RecordIterator storeScan(long subject, long predicate, long object, long context) {
+		assertThat(predicate).isIn(1L, 2L);
+		int fanout = predicate == 1L ? 2 : 10;
+		int limit = predicate == 1L ? 1_000 : 5_000;
+		long objectBase = predicate == 1L ? 1_011L : 2_011L;
+		return new RecordIterator() {
+			private int next;
+
+			@Override
+			public long[] next() {
+				while (next < limit) {
+					int index = next++;
+					long actualSubject = 11L + index / fanout;
+					long actualObject = objectBase + index;
+					if (subject != UNKNOWN && subject != actualSubject || object != UNKNOWN && object != actualObject
+							|| context != UNKNOWN && context != 0L) {
+						continue;
+					}
+					(predicate == 1L ? storeBuildReads : storeProbeReads).incrementAndGet();
+					return new long[] { actualSubject, predicate, actualObject, 0L };
+				}
+				return null;
+			}
+
+			@Override
+			public void close() {
+			}
+		};
 	}
 }
