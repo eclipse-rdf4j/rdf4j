@@ -27,22 +27,33 @@ failure can therefore still cause a full statement replay in this candidate.
 
 ## Cleanup and crash boundary
 
-The experiment does **not** automatically enqueue every early-committed term for
-reclamation. A failed or rolled-back quad publication can leave unreachable
-scalar rows (including namespace/datatype dictionary entries). The reviewer
-verified this with an injected later failure in durable mode. Do not enable the
-route by default without durable candidate bookkeeping.
+With value eviction enabled, each nonempty early lexical commit writes one
+record in the dictionary environment's `gc_meta` database. Its key is byte
+`0x04` followed by the first allocated ordinal. Its payload holds the exclusive
+upper bound, the next reverse-key seek ID and a one-byte scan phase. Integers
+use eight bytes in big-endian order. The record and dictionary entries share a
+native transaction. A full map while recording it uses certified replay.
 
-A separate cleanup proof used the existing durable retirement queue: a new
-unreferenced literal and candidates were committed in one ValueStore
-transaction, the process halted without closing, and post-ready recovery
-reclaimed the orphan while retaining an already referenced literal, its
-datatype, and its exact quad. This proves the drain is reusable, not that
-checkpoint commits currently populate it. Candidate records must fit and be
-published atomically with the lexical batch. Don't call a resizing retirement
-reservation recursively while trying to free space. A bounded dictionary-only
-batch, independent from the TripleStore native writer, is the natural place to
-reserve and write that metadata.
+The range survives rollback, successful publication and restart, including
+reopening with lexical checkpoints disabled. The existing cleanup worker
+checks the range under publication exclusion after readers and lazy-value
+protections have cleared. In synchronous stores without an existing backlog
+the worker starts only after a checkpoint leaves work. Ordinary commits do
+not enqueue these candidates or drain the range inline.
+
+Each batch visits at most the worker's candidate limit of reverse keys. A
+second pass covers core literals whose ordinal includes a datatype tag in the
+encoded key. Only the indicated family and ordinal interval qualify. The
+worker checks current statements, active mappings and reference counts,
+including dependencies such as namespaces and datatypes. Uncertain IDs
+and newly unreferenced dependencies enter the durable retirement queue.
+The cursor update, forward deletions and retirement frontier commit together.
+A capacity failure rolls back this batch before growth and retry. Numeric
+recycling at or above the oldest outstanding range waits until the scan
+advances. Physical removal still follows the existing unused-ID protections.
+
+This covers early lexical prefixes. It does not attempt to discover rows left
+by older builds or by a failure after the separate final dictionary commit.
 
 The review also found a pre-existing restriction: a stock
 `ec079ec` transaction failed between final dictionary commit and triple
@@ -60,7 +71,9 @@ suffix, held statement reader, a consumed native checkpoint failure, two
 publication failure boundaries, and a late RDF-star term after a legal lexical checkpoint. It checks
 exact quads and RDF-star terms visible through the reader and after reopening. A
 checkpoint-commit failure must be consumed and replayed; it may not surface as
-an ordinary I/O failure.
+an ordinary I/O failure. The cleanup regression forces several prefixes,
+aborts statement publication and interrupts the first maintenance commit.
+It checks both cleanup modes, reopens the store and reinserts reclaimed values.
 
 For throughput/latency use the three-transaction `Sequence.java` harness with
 `-DtripleMiB=10 -DvalueMiB=10`. Warm the JVM before comparing medians. Report

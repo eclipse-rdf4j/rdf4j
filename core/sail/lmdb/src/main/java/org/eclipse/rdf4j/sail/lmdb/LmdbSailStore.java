@@ -2715,6 +2715,7 @@ class LmdbSailStore implements SailStore {
 	private final boolean asyncValueCleanup;
 	private ValueRetirementCoordinator retirementCoordinator;
 	private AsyncValueRetirementCoordinator asyncValueCleanupCoordinator;
+	private boolean startCleanupOnCheckpoint;
 	private final AtomicLong valueCleanupWriterWaitNanos = new AtomicLong();
 	private final AtomicLong valueCleanupMaintenanceCommits = new AtomicLong();
 	private final AtomicLong writerOwnerContentionWaitNanos = new AtomicLong();
@@ -6746,14 +6747,19 @@ class LmdbSailStore implements SailStore {
 		}
 		publicationGate.lock();
 		try {
-			if (pendingDictionaryCheckpointGeneration == transactionGeneration) {
-				publicationSequence++;
-				pendingDictionaryCheckpointGeneration = 0L;
-				pendingDictionaryCheckpointThread = null;
-				publicationCompleted.signalAll();
+			if (pendingDictionaryCheckpointGeneration != transactionGeneration) {
+				return;
 			}
+			publicationSequence++;
+			pendingDictionaryCheckpointGeneration = 0L;
+			pendingDictionaryCheckpointThread = null;
+			publicationCompleted.signalAll();
 		} finally {
 			publicationGate.unlock();
+		}
+		// Synchronous stores need no background worker until a real checkpoint has left durable work.
+		if (startCleanupOnCheckpoint && valueStore.hasCheckpointRanges()) {
+			asyncValueCleanupCoordinator.start();
 		}
 	}
 
@@ -7175,8 +7181,10 @@ class LmdbSailStore implements SailStore {
 			boolean disposableCleanup = asyncValueCleanup && temporaryOverflow;
 			retirementCoordinator = disposableCleanup ? new ValueRetirementCoordinator.Disposable()
 					: new ValueRetirementCoordinator.Durable(valueStore);
-			if (!disposableCleanup
-					&& (asyncValueCleanup || AsyncValueRetirementCoordinator.hasSpool(dataDir.toPath()))) {
+			boolean startCleanup = asyncValueCleanup || valueStore.hasCheckpointRanges()
+					|| AsyncValueRetirementCoordinator.hasSpool(dataDir.toPath());
+			startCleanupOnCheckpoint = !startCleanup && lexicalCheckpoints && !disposableCleanup;
+			if (!disposableCleanup && (startCleanup || startCleanupOnCheckpoint)) {
 				asyncValueCleanupCoordinator = new AsyncValueRetirementCoordinator(dataDir.toPath(), config, valueStore,
 						new AsyncValueRetirementCoordinator.Processor() {
 							@Override
@@ -7238,7 +7246,7 @@ class LmdbSailStore implements SailStore {
 			return;
 		}
 		postReadyStatus = "RUNNING";
-		if (asyncValueCleanupCoordinator != null) {
+		if (asyncValueCleanupCoordinator != null && !startCleanupOnCheckpoint) {
 			asyncValueCleanupCoordinator.start();
 		}
 		// Handed over only now: a pending scheduling tells a new store's committers that the housekeeping below will
@@ -8504,6 +8512,7 @@ class LmdbSailStore implements SailStore {
 				}
 				ownsCompletion = true;
 				int maximum = asyncValueCleanupCoordinator.batchSize();
+				boolean checkpoint = ids == null && valueStore.hasCheckpointRanges();
 				if (ids == null) {
 					if (valueStore.hasCleanupValueProtection()) {
 						// One escaped lazy value can retain every later dictionary epoch. Do not create an
@@ -8517,26 +8526,39 @@ class LmdbSailStore implements SailStore {
 					if (retired == RetirementDrain.PROGRESSED) {
 						return true;
 					}
-					int visited = valueStore.reclaimPersistedUnusedIdsBatch(maximum);
-					if (visited > 0) {
-						valueCleanupMaintenanceCommits.incrementAndGet();
+					if (!checkpoint) {
+						int visited = valueStore.reclaimPersistedUnusedIdsBatch(maximum);
+						if (visited > 0) {
+							valueCleanupMaintenanceCommits.incrementAndGet();
+						}
+						return valueStore.lastBoundedUnusedReclamationMadeProgress();
 					}
-					return valueStore.lastBoundedUnusedReclamationMadeProgress();
 				}
 				WriterTransaction transaction = new WriterTransaction();
 				try {
-					valueStore.startTransaction(true, transaction);
-					if (!identity.isCurrent()) {
+					if (checkpoint) {
+						valueStore.startCheckpointCleanup(transaction);
+					} else {
+						valueStore.startTransaction(true, transaction);
+					}
+					if (!checkpoint && !identity.isCurrent()) {
 						// Recheck under the owning Sail's publication coordination. An incarnation change
 						// before acquisition invalidates the whole old batch, even if it passed queue inspection.
 						valueStore.rollback(transaction);
 						return true;
 					}
 					Set<Long> roots = new HashSet<>();
-					for (int i = 0; i < size; i++) {
-						roots.add(ids[i]);
+					if (checkpoint) {
+						if (!valueStore.collectCheckpointCandidates(roots, maximum)) {
+							valueStore.rollback(transaction);
+							return false;
+						}
+					} else {
+						for (int i = 0; i < size; i++) {
+							roots.add(ids[i]);
+						}
 					}
-					if (asyncValueCleanup && !valueStore.hasCleanupValueProtection()) {
+					if (checkpoint || asyncValueCleanup && !valueStore.hasCleanupValueProtection()) {
 						// Clear any legacy intent for exactly these guarded IDs in this same transaction. An older
 						// durable intent must not survive a direct retirement and eventual numeric-ID recycling.
 						valueStore.removeAsyncRetiredIds(roots);

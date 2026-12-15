@@ -1162,6 +1162,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Writer-thread only. Neither a different input nor a replacement writer inherits this permission.
 		private Value[] lexicalBatch;
 		private boolean reservingLexicalBatch;
+		private boolean drainingCheckpointRange;
 		private boolean wroteTripleTerm;
 
 		private WriterPublication(Thread owner, WriterTransaction transaction) {
@@ -8284,6 +8285,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					mapGrowthRequestListener.request(LmdbSailStore.MapResizeKind.VALUE_STORE,
 							saturatedEstimateAdd(occupied, requiredSize), true);
 				}
+				if (activeWriteTxn && publication.drainingCheckpointRange) {
+					// The scan position, forward GC and dependency frontier must commit together. Let the
+					// maintenance owner roll back the batch and request growth outside publication.
+					throw new LmdbTransactionRetryException("ValueStore", null);
+				}
 				if (decision != null && decision.checkpoint) {
 					throw new LmdbNativeChunkFullException(LmdbSailStore.MapResizeKind.VALUE_STORE, null);
 				}
@@ -8342,6 +8348,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						try {
 							long generation = nativeCommitGeneration;
 							try {
+								if (lexicalCheckpoint && enableGC()) {
+									// Never resize recursively here. A full metadata page takes the same certified
+									// replay path as a failed native checkpoint commit.
+									try (MemoryStack stack = stackPush()) {
+										retiredIdStore.recordCheckpoint(stack, writeTxn, writerFirstAppendedId, nextId);
+									}
+								}
 								transaction.invoke(() -> endTransaction(true, true));
 							} catch (LmdbUtil.MapFullException mapFull) {
 								// A failed commit consumes its native pointer and can clear replayDecision.
@@ -9146,8 +9159,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Bounded forecast for a large, frozen add-only write. A forecast may request early dictionary growth even
-	 * when it does not fit in the current map. Native reservations and certified replay are authoritative.
+	 * Bounded forecast for a large, frozen add-only write. A forecast may request early dictionary growth even when it
+	 * does not fit in the current map. Native reservations and certified replay are authoritative.
 	 *
 	 * @return a numeric forecast or -1 to use the full traversal
 	 */
@@ -13232,6 +13245,65 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Returns candidates whose retirement watermark has passed; the caller must check TripleStore liveness. */
 
 	/** Removes a polled batch after the caller has applied the normal liveness and ValueStore GC checks. */
+
+	void startCheckpointCleanup(WriterTransaction transaction) throws IOException {
+		transaction.invoke(() -> startTransaction(false, DictionaryTransactionPurpose.BOUNDED_RECLAMATION));
+		writerPublication.drainingCheckpointRange = true;
+	}
+
+	boolean hasCheckpointRanges() {
+		return enableGC() && retiredIdStore.hasCheckpointRanges();
+	}
+
+	// Called only with exclusive publication and native writer ownership. Read and advance the range in
+	// the transaction that will revalidate the candidates and remove their forward mappings. No native
+	// cursor or page survives the return to GC, which can itself request a map resize.
+	boolean collectCheckpointCandidates(Set<Long> roots, int maximum) throws IOException {
+		return writeTransaction((stack, txn) -> {
+			var range = retiredIdStore.firstRange(stack, txn);
+			if (range == null) {
+				return false;
+			}
+			long resume = 0;
+			PointerBuffer handle = stack.mallocPointer(1);
+			E(mdb_cursor_open(txn, dbi, handle));
+			long cursor = handle.get(0);
+			try {
+				MDBVal key = MDBVal.calloc(stack).mv_data(id2data(idBuffer(stack), range.seek()).flip());
+				MDBVal data = MDBVal.calloc(stack);
+				int rc = mdb_cursor_get(cursor, key, data, MDB_SET_RANGE);
+				int visited = 0;
+				while (rc == MDB_SUCCESS && isIdKey(key.mv_data())) {
+					long id = data2id(key.mv_data().duplicate());
+					// Core literal IDs carry six additional low datatype bits in their payload. Scan that
+					// interval separately, bounding visited records even when other families interleave.
+					long ordinal = ValueIds.getValue(id);
+					if (range.core()) {
+						ordinal >>>= ValueIds.CORE_LITERAL_DATATYPE_BITS;
+					}
+					if (ordinal >= range.limit()) {
+						break;
+					}
+					if (ordinal >= range.first() && range.core() == ValueIds.isCoreLiteralReference(id)
+							&& ValueIds.getIdType(id) != ValueIds.T_TRIPLE) {
+						roots.add(id);
+					}
+					if (++visited == maximum) {
+						resume = id + 1;
+						break;
+					}
+					rc = mdb_cursor_get(cursor, key, data, MDB_NEXT);
+				}
+				if (rc != MDB_NOTFOUND && rc != MDB_SUCCESS) {
+					E(rc);
+				}
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+			retiredIdStore.advanceRange(stack, txn, range, resume);
+			return true;
+		});
+	}
 
 	boolean hasRetiredIds() {
 		return retiredIdStore.hasPending();
