@@ -51,6 +51,65 @@ class LmdbNativeWeightedPipelineTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void vectorProbeRetainsTheRunWhenTheCallerPausesAfterEveryNeighbor(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21, 22, 23 } });
+		var ir = new Kernel(2, List.of(new Probe(0, Operand.constant(0), 1)),
+				new Emit(new int[] { 1 }, false, OutputMods.none()));
+		assertThat(ir.vectorTailIndex).isZero();
+		var context = new KernelContext(new NativeAdjacency[] { links }, new long[] { 10 }, new long[0], null);
+		assertThat(KernelExpansionContractTest.execute(ir, context, compiled, 1))
+				.containsExactly("[20]", "[21]", "[22]", "[23]");
+		assertThat(links.finds).as("one lookup per run across all caller pauses").isOne();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void correlatedWitnessTestsOneRunPerConsecutiveKeyWithoutReadingItsPayload(boolean compiled) throws Exception {
+		var publications = new CountingAdjacency(10, new long[][] { { 100, 101, 102 }, { 201, 202 } });
+		var marker = new CountingAdjacency(10, new long[][] { { 41, 42 }, {} });
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var probe = new Probe(1, Operand.col(0), 2);
+		for (boolean negated : new boolean[] { false, true }) {
+			var witness = new Exists(negated, List.of(probe));
+			var rows = new Kernel(3, List.of(root, witness), new Emit(new int[] { 1 }, false, OutputMods.none()));
+			var context = KernelExpansionContractTest.context(publications, marker);
+			marker.finds = 0;
+			assertThat(KernelExpansionContractTest.execute(rows, context, compiled, 1))
+					.containsExactlyElementsOf(
+							negated ? List.of("[201]", "[202]") : List.of("[100]", "[101]", "[102]"));
+			assertThat(marker.finds).as("one hit and one miss across resumed rows").isEqualTo(2);
+			assertThat(marker.neighborReads).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void countWitnessRetainsInputMultiplicityWithoutReadingTheLastNeighbor(boolean compiled) throws Exception {
+		var roots = new CountingAdjacency(10, new long[][] { { 20, 21 }, { 22 } });
+		var links = new CountingAdjacency(10, new long[][] { { 30, 31 }, { 32 } });
+		var marker = new CountingAdjacency(30, new long[][] { {}, { 41, 42 }, {} });
+		var chain = new Exists(false, List.of(new Probe(1, Operand.col(0), 2), new Probe(2, Operand.col(2), 3)));
+		assertCount(compiled, 1, List.of(new EnumerateAdjKeys(0, 0, -1), chain), roots, links, marker);
+		assertCount(compiled, 2, List.of(new EnumerateAdjKeys(0, 0, 1), chain), roots, links, marker);
+		assertThat(links.neighborReads).isPositive();
+		assertThat(marker.neighborReads).as("only the final run's existence is needed").isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void witnessKeepsObservedNeighborsAndGraphConstraints(boolean compiled) throws Exception {
+		var roots = new CountingAdjacency(10, new long[][] { { 20, 21 }, { 22 } });
+		var links = new CountingAdjacency(10, new long[][] { { 30, 100 }, { 100 } },
+				new long[][] { { 0, 10 }, { 0 } });
+		var probe = new Probe(1, Operand.col(0), 2, -1, Operand.constant(1), true);
+		var witness = new Exists(false,
+				List.of(probe, new FilterCompareId(false, Operand.col(2), Operand.constant(0))));
+		assertCount(compiled, 2, List.of(new EnumerateAdjKeys(0, 0, 1), witness), roots, links);
+		assertThat(links.neighborReads).isPositive();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void weightedRunsPreserveLoopCarriedComparisons(boolean compiled) throws Exception {
 		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
 		var root = new EnumerateAdjKeys(0, 0, 1);

@@ -1231,8 +1231,9 @@ class LmdbNativeKernelIrEmitterTest {
 
 	@Test
 	void flatRootWitnessStopsAtTheFirstMatchingDecodedNeighbor() throws Exception {
-		Kernel ir = new Kernel(2, List.of(new EnumerateAdjKeys(0, 0, -1),
-				new Exists(false, List.of(new Probe(1, Operand.col(0), 1)))),
+		// The witness must read the first decoded neighbor to bind its dependent probe.
+		Kernel ir = new Kernel(3, List.of(new EnumerateAdjKeys(0, 0, -1),
+				new Exists(false, List.of(new Probe(1, Operand.col(0), 1), new Probe(2, Operand.col(1), 2)))),
 				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
 						OutputMods.none()));
 		checkDecodedAccess(ir, new long[][] { { 1 } });
@@ -1248,8 +1249,13 @@ class LmdbNativeKernelIrEmitterTest {
 			when(cursor.bindSize(4)).thenReturn(-1);
 			when(cursor.neighborAtInt(0)).thenReturn(7L);
 			when(cursor.neighborAtInt(1)).thenReturn(9L);
+			var dependency = mock(LmdbDecodedNativeAdjacency.class);
+			var witness = mock(LmdbDecodedNativeAdjacency.DecodedBoundRunCursor.class);
+			when(dependency.openDecodedBoundRunCursor()).thenReturn(witness);
+			when(dependency.openBoundRunCursor()).thenReturn(witness);
+			when(witness.bind(7L)).thenReturn(1L);
 			ContextBuilder bindings = context().adjacencies(new FixtureAdjacency(new long[][] { { 1, 3 }, { 4, 5 } }),
-					decoded).domains(new long[] { 1, 4 });
+					decoded, dependency).domains(new long[] { 1, 4 });
 			assertRows(interpreted ? runInterpreted(ir, bindings, 1) : drain(ir, bindings, 1), expected, ir.shapeKey());
 			verify(cursor).bindSize(1);
 			verify(cursor).bindSize(4);
@@ -1261,9 +1267,10 @@ class LmdbNativeKernelIrEmitterTest {
 
 	@Test
 	void flatRootExistsEmitsConcreteDecodedAndExactFallbackPaths() {
-		Kernel ir = new Kernel(2,
+		// The first neighbor is an input to the second probe. Only the last probe can elide the payload.
+		Kernel ir = new Kernel(3,
 				List.of(new EnumerateAdjKeys(0, 0, -1),
-						new Exists(false, List.of(new Probe(1, Operand.col(0), 1)))),
+						new Exists(false, List.of(new Probe(1, Operand.col(0), 1), new Probe(2, Operand.col(1), 2)))),
 				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
 						OutputMods.none()));
 

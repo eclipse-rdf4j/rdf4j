@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 
@@ -62,6 +63,101 @@ final class LmdbNativeKernelIr {
 		ROOT,
 		FIBER,
 		QUAD
+	}
+
+	/** A folded OPTIONAL may sum exact child degrees if its intermediate key is the only dependency. */
+	record CountedJoin(Probe first, Probe second) {
+	}
+
+	static CountedJoin countedJoin(Kernel kernel, LeftGroup group) {
+		var weights = kernel.countPlan.weights();
+		if (weights == null || !weights.run(group) || group.arm.size() != 2
+				|| !(group.arm.getFirst() instanceof Probe first) || first.ctxActive()
+				|| !(group.arm.getLast() instanceof Probe second) || !weights.run(second)
+				|| second.key.kind != Operand.COL || second.key.index != first.valueCol
+				|| first.key.kind == Operand.COL && first.key.index == first.valueCol) {
+			return null;
+		}
+		return new CountedJoin(first, second);
+	}
+
+	/** The existing vector proof ensures no group, aggregate, graph guard or later filter needs the payload. */
+	record FilteredCount(Probe probe, Operand target, boolean negated) {
+	}
+
+	static FilteredCount filteredCount(Kernel kernel) {
+		int column = LmdbNativeProducerSchedule.vectorCountColumn(kernel);
+		if (column < 0 || kernel.telemetryMode != Kernel.TelemetryMode.NONE
+				|| kernel.vectorTailIndex != kernel.pipeline.size() - 2
+				|| !(kernel.pipeline.get(kernel.vectorTailIndex) instanceof Probe probe)
+				|| !(kernel.pipeline.getLast() instanceof FilterCompareId filter)) {
+			return null;
+		}
+		Operand target = filter.left.kind == Operand.COL && filter.left.index == column ? filter.right : filter.left;
+		return new FilteredCount(probe, target, filter.negated);
+	}
+
+	/**
+	 * A mandatory run may consume its immediately dependent terminal count once per consecutive distinct key. Grouping
+	 * and telemetry observe the intermediate rows, and earlier readers may see the previous iteration's registers. Keep
+	 * all those cases on the ordinary continuation path.
+	 */
+	record JoinedCount(int index, EnumerateDomain domain, Probe outer, Probe inner, Probe degree,
+			FilteredCount filter) {
+		boolean comparesDomainKey() {
+			return domain != null && filter != null && filter.target.kind == Operand.COL
+					&& filter.target.index == domain.col;
+		}
+	}
+
+	private static JoinedCount joinedCount(Kernel kernel) {
+		List<Node> nodes = kernel.pipeline;
+		if (nodes.size() < 2 || !(kernel.terminal instanceof Aggregate aggregate)
+				|| !LmdbNativeWeightedPipeline.plainCounts(aggregate) || kernel.countPlan.requiresRowOrder()
+				|| kernel.telemetryMode != Kernel.TelemetryMode.NONE || kernel.aggregateProjections != null
+				|| factorPlan(kernel) != null) {
+			return null;
+		}
+		CountedJoin join = nodes.getLast() instanceof LeftGroup group ? countedJoin(kernel, group) : null;
+		FilteredCount filter = join == null ? filteredCount(kernel) : null;
+		if (join == null && filter == null) {
+			return null;
+		}
+		int index = join == null ? kernel.vectorTailIndex - 1 : nodes.size() - 2;
+		Probe inner = join == null ? filter.probe : join.first;
+		if (index < 0 || !(nodes.get(index) instanceof Probe outer) || outer.ctxActive()
+				|| inner.key.kind != Operand.COL || inner.key.index != outer.valueCol
+				|| kernel.producerSchedules.get(nodes, outer) != null) {
+			return null;
+		}
+		BitSet omitted = new BitSet();
+		outer.produced(omitted);
+		inner.produced(omitted);
+		if (join != null) {
+			join.second.produced(omitted);
+		} else if (Kernel.reads(filter.target, omitted)) {
+			return null;
+		}
+		for (int i = 0; i <= index; i++) {
+			if (Kernel.readsColumns(nodes.get(i), omitted)) {
+				return null;
+			}
+		}
+		// A domain driving the run is itself a bag. Earlier pipeline code must not observe its last register.
+		EnumerateDomain domain = null;
+		if (index > 0 && nodes.get(index - 1) instanceof EnumerateDomain keys
+				&& outer.key.kind == Operand.COL && keys.col == outer.key.index) {
+			omitted.set(keys.col);
+			boolean observed = false;
+			for (int i = 0; i < index - 1 && !observed; i++) {
+				observed = Kernel.readsColumns(nodes.get(i), omitted);
+			}
+			if (!observed) {
+				domain = keys;
+				index--;
+			}
+		}
+		return new JoinedCount(index, domain, outer, inner, join == null ? null : join.second, filter);
 	}
 
 	static final class FlatRootExists {
@@ -2435,6 +2531,29 @@ final class LmdbNativeKernelIr {
 			this.pipeline = List.copyOf(pipeline);
 		}
 
+		/**
+		 * A final unrestricted probe contributes just a boolean. Retain the payload if its scratch register can feed a
+		 * later activation, including a read by the probe itself. Eligibility belongs to this occurrence, since an
+		 * identical probe can also occur in a branch that observes the neighbor.
+		 */
+		Probe presenceTail() {
+			if (!(pipeline.getLast() instanceof Probe probe) || probe.ctxActive()) {
+				return null;
+			}
+			BitSet output = new BitSet();
+			output.set(probe.valueCol);
+			for (Node node : pipeline) {
+				if (Kernel.readsColumns(node, output)) {
+					return null;
+				}
+			}
+			return probe;
+		}
+
+		boolean simplePresence() {
+			return pipeline.size() == 1 && presenceTail() != null;
+		}
+
 		@Override
 		void key(StringBuilder key) {
 			key.append(negated ? "nx{" : "ex{");
@@ -3549,12 +3668,8 @@ final class LmdbNativeKernelIr {
 	 * to save and restore (the looping producers). Single-activation nodes have a saved completion flag so expressions
 	 * and SERVICE witnesses are not re-evaluated when a downstream producer resumes.
 	 * <p>
-	 * {@code ProbeClose} is admitted even though it produces no column, because its state is a single repetition
-	 * counter and its repetition count is recomputable from the adjacency view: it re-emits the continuation once per
-	 * matching neighbour (multiplicity) or at most once (semi), and both collapse to "emit {@code reps} times" with
-	 * {@code reps} derived from the key on every entry. Note that semi mode is the {@code EnumerateEntry} hazard in
-	 * disguise — at most one emission per key — and is only safe here because the counter distinguishes "not started"
-	 * from "already emitted".
+	 * {@code ProbeClose} retains both the match count and the current repetition across pauses. The same state
+	 * distinguishes a semi-join that has already emitted its one match from one that has not yet been tested.
 	 */
 	private static boolean isResumable(List<Node> pipeline, Terminal terminal) {
 		if (!(terminal instanceof Emit)) {
@@ -3669,6 +3784,7 @@ final class LmdbNativeKernelIr {
 		final AggregateProjections aggregateProjections;
 		final Node wildcardMultiplicityTail;
 		final LmdbNativeWeightedPipeline.Analysis countPlan;
+		final JoinedCount joinedCount;
 		final LmdbNativeProducerSchedule.Index producerSchedules;
 		/** Emission choice is captured once and participates in the compiler cache identity. */
 		final boolean countSpecialization;
@@ -3945,6 +4061,7 @@ final class LmdbNativeKernelIr {
 			this.vectorTailIndex = resumable && vectorTail >= 0 && this.pipeline.get(vectorTail) instanceof LeftProbe
 					? -1
 					: vectorTail;
+			this.joinedCount = joinedCount(this);
 			StringBuilder key = new StringBuilder("ir1:");
 			producerSchedules.key(key);
 			if (wildcardMultiplicityTail != null) {
@@ -4684,6 +4801,39 @@ final class LmdbNativeKernelIr {
 
 		String className() {
 			return "org.eclipse.rdf4j.sail.lmdb.gen.IrKernel_" + Long.toHexString(fnv(shapeKey));
+		}
+
+		/**
+		 * Maps registers to quad positions for a top-level projection with only membership guards. Such a pipeline
+		 * never needs a suspended inner frame, and at most one result can consume each input.
+		 */
+		int[] directScanOffsets() {
+			if (!resumable || !(terminal instanceof Emit emit) || emit.distinct || pipeline.isEmpty()
+					|| !(pipeline.getFirst() instanceof ScanQuad scan) || !producerSchedules.isEmpty()) {
+				return null;
+			}
+			int[] offsets = new int[columnCount];
+			Arrays.fill(offsets, -1);
+			for (int i = 0; i < scan.outCols.length; i++) {
+				if (scan.outCols[i] >= 0) {
+					offsets[scan.outCols[i]] = i;
+				}
+			}
+			for (int col : emit.cols) {
+				if (offsets[col] < 0) {
+					return null;
+				}
+			}
+			for (int i = 1; i < pipeline.size(); i++) {
+				if (!(pipeline.get(i) instanceof Exists exists) || !exists.simplePresence()) {
+					return null;
+				}
+				Operand key = ((Probe) exists.pipeline.getFirst()).key;
+				if (key.kind != Operand.COL || offsets[key.index] < 0) {
+					return null;
+				}
+			}
+			return offsets;
 		}
 
 		int stride() {

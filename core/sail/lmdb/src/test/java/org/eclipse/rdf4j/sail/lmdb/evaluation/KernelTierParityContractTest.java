@@ -104,7 +104,7 @@ public class KernelTierParityContractTest {
 
 	private static final class Scan implements KernelScanner {
 		final long[][] rows;
-		int opens, closes, active, fills;
+		int opens, closes, active, fills, requested;
 		RuntimeException fillFailure, closeFailure;
 		boolean infinite;
 		KernelCancellation cancelOnFill;
@@ -126,6 +126,7 @@ public class KernelTierParityContractTest {
 					if (closed)
 						throw new AssertionError("closed scan read");
 					fills++;
+					requested = maxRows;
 					if (fillFailure != null)
 						throw fillFailure;
 					if (cancelOnFill != null)
@@ -155,6 +156,8 @@ public class KernelTierParityContractTest {
 	private static final class Plan implements KernelPlan {
 		final long[][] rows;
 		final long[] inputs = new long[4];
+		int consumed;
+		int fills;
 		int opens, closes, active, ownerCloses;
 		RuntimeException fillFailure, closeFailure, ownerFailure;
 
@@ -185,6 +188,8 @@ public class KernelTierParityContractTest {
 					if (fillFailure != null)
 						throw fillFailure;
 					int n = Math.min(maxRows, rows.length - next);
+					consumed += n;
+					fills++;
 					for (int i = 0; i < n; i++)
 						System.arraycopy(rows[next++], 0, buffer, i * rows[0].length, rows[0].length);
 					return n;
@@ -355,6 +360,87 @@ public class KernelTierParityContractTest {
 	}
 
 	@Test
+	void streamingScanUsesTheRequestedBatchWithoutFetchingBeyondLimit() throws Exception {
+		for (boolean compiled : new boolean[] { false, true }) {
+			for (int limit : new int[] { -1, 1, 17 }) {
+				Kernel ir = new Kernel(2, List.of(quad(0)),
+						new Emit(new int[] { 0 }, false, new OutputMods(null, null, false, limit, 0)));
+				Scan scan = new Scan(new long[] { 7, 4, 8, 0 });
+				scan.infinite = true;
+				JaninoKernel kernel = compiled ? KernelCompilationTestSupport.compile(ir) : interpreted(ir);
+				try (AutoCloseable ignored = kernel::close) {
+					kernel.bind(context(scan, null, null));
+					long[] page = new long[16];
+					eq(limit == 1 ? 1 : 16, kernel.fill(page, 16));
+					eq(limit == 1 ? 1 : 16, scan.requested);
+					eq(1, scan.fills);
+					if (limit == 17) {
+						eq(1, kernel.fill(page, 16));
+						eq(1, scan.requested);
+						eq(0, kernel.fill(page, 16));
+						eq(2, scan.fills);
+					}
+				}
+				eq(1, scan.closes);
+			}
+		}
+	}
+
+	@Test
+	void terminalPlanTransfersOnlyTheDemandedRowsInOneBatch() throws Exception {
+		var ir = new Kernel(1, List.of(new PlanRows(0, new int[] { 0 })), emit(0));
+		for (boolean compiled : new boolean[] { false, true }) {
+			var plan = new Plan(new long[] { 1 }, new long[] { 2 }, new long[] { 3 });
+			JaninoKernel kernel = compiled ? KernelCompilationTestSupport.compile(ir) : interpreted(ir);
+			try (AutoCloseable ignored = kernel::close) {
+				kernel.bind(context(null, plan, null));
+				long[] page = new long[2];
+				eq(2, kernel.fill(page, 2));
+				eq("[1, 2]", Arrays.toString(page));
+				eq(2, plan.consumed);
+				eq(1, plan.fills);
+				eq(1, kernel.fill(page, 2));
+				eq(3L, page[0]);
+			}
+			eq(1, plan.closes);
+		}
+	}
+
+	@Test
+	void blockingScansReportEveryPhysicalOpenInBothTiers() throws Exception {
+		var count = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+				OutputMods.none());
+		Kernel ir = new Kernel(2, List.of(new EnumerateDomain(0, 1), quad(0)), count, Kernel.TelemetryMode.FULL);
+		for (boolean compiled : new boolean[] { false, true }) {
+			var scan = sample();
+			JaninoKernel kernel = compiled ? KernelCompilationTestSupport.compile(ir) : interpreted(ir);
+			try (AutoCloseable ignored = kernel::close) {
+				kernel.bind(context(scan, null, null));
+				eq(rows(new long[] { 4 }), drain(kernel, ir, 1));
+				eq(2, scan.opens);
+				eq(2L, kernel.workCounters().scanOpens());
+			}
+		}
+	}
+
+	@Test
+	void delegatedProducerCannotAdvancePastTheFirstExpandingInput() throws Exception {
+		var ir = new Kernel(2, List.of(new PlanRows(0, new int[] { 0 }), new EnumerateDomain(0, 1)), emit(0, 1));
+		for (boolean compiled : new boolean[] { false, true }) {
+			var plan = new Plan(new long[] { 1 }, new long[] { 2 }, new long[] { 3 });
+			JaninoKernel kernel = compiled ? KernelCompilationTestSupport.compile(ir) : interpreted(ir);
+			try (AutoCloseable ignored = kernel::close) {
+				kernel.bind(context(null, plan, null));
+				long[] page = new long[4];
+				eq(2, kernel.fill(page, 2));
+				eq("[1, 10, 1, 20]", Arrays.toString(page));
+				eq(1, plan.consumed);
+			}
+			eq(1, plan.closes);
+		}
+	}
+
+	@Test
 	public void streamingQuadScanClosesWhenConsumerStopsEarly() throws Exception {
 		Kernel ir = shape(quad(0));
 		if (!ir.resumable)
@@ -426,6 +512,26 @@ public class KernelTierParityContractTest {
 				kernel.bind(context(sample(), null, null));
 				eq(expected, drain(kernel, ir, 1));
 			}
+		}
+	}
+
+	@Test
+	void reciprocalHashJoinPreservesDuplicatesWithoutPayloadColumns() throws Exception {
+		// Exercise both implementations regardless of whether this data set would favor a hash join.
+		var reverse = new ScanQuad(0, new Operand[4], new int[] { 3, -1, 2, -1 });
+		var forward = new ScanQuad(1, new Operand[4], new int[] { 0, -1, 1, -1 });
+		var ir = new Kernel(4, List.of(new HashBuild(0, new int[] { 2, 3 }, new int[0], List.of(reverse), 100),
+				forward, new HashProbe(0, new Operand[] { Operand.col(0), Operand.col(1) }, new int[0])), emit(0, 1));
+		for (boolean compiled : new boolean[] { false, true }) {
+			var scan = new Scan(new long[] { 1, 4, 2, 5 }, new long[] { 1, 4, 2, 6 },
+					new long[] { 2, 4, 1, 5 }, new long[] { 3, 4, 1, 5 });
+			JaninoKernel kernel = compiled ? KernelCompilationTestSupport.compile(ir) : interpreted(ir);
+			try (AutoCloseable owner = kernel::close) {
+				kernel.bind(context(scan, null, null));
+				eq(rows(new long[] { 1, 2 }, new long[] { 1, 2 }, new long[] { 2, 1 }, new long[] { 2, 1 }),
+						drain(kernel, ir, 1));
+			}
+			eq(2, scan.closes);
 		}
 	}
 

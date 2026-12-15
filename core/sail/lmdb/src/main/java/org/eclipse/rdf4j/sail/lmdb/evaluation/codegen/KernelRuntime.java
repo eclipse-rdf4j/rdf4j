@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DynamicAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
@@ -106,7 +107,7 @@ public final class KernelRuntime {
 	@Experimental
 	@InternalUseOnly
 	public static final class CountWeights {
-		private static final long OVERFLOW = -1L;
+		static final long OVERFLOW = -1L;
 		private final long[] factors;
 		private int size;
 
@@ -164,6 +165,27 @@ public final class KernelRuntime {
 		return handle;
 	}
 
+	/**
+	 * One entry per existential probe site. The caller owns the cursor for this binding of the kernel. Repeating a
+	 * correlation key after fan-out or a fill boundary requires neither a new lookup nor a neighbor read.
+	 */
+	@InternalUseOnly
+	public static final class RunPresence {
+		private long previous = -1L;
+		private boolean present;
+
+		public boolean test(NativeAdjacency.BoundRunCursor cursor, long key) {
+			if (key == -1L) {
+				return false;
+			}
+			if (previous != key) {
+				present = requireCovered(cursor.bind(key)) > 0L;
+				previous = key;
+			}
+			return present;
+		}
+	}
+
 	/** Exact size of the visible bound run in a snapshot-owned kernel adjacency view. */
 	@InternalUseOnly
 	public static long completeRunCount(NativeAdjacency adjacency, long key) {
@@ -172,6 +194,57 @@ public final class KernelRuntime {
 		}
 		long handle = requireCovered(adjacency.find(key));
 		return handle > 0L ? adjacency.size(handle) : 0L;
+	}
+
+	/** A closed edge contributes one occurrence per matching graph, or just its first witness in presence mode. */
+	@InternalUseOnly
+	public static long closedRunCount(NativeAdjacency adjacency, long key, long target, boolean seek,
+			boolean multiplicity, KernelCancellation cancellation) {
+		if (key == -1L || target == -1L) {
+			return 0L;
+		}
+		return matchingNeighbors(adjacency, requireCovered(adjacency.find(key)), target, seek, multiplicity,
+				cancellation);
+	}
+
+	/** Same closed-edge semantics when the predicate comes from a binding. */
+	@InternalUseOnly
+	public static long closedRunCount(DynamicAdjacency adjacency, long key, long predicate, long target,
+			boolean seek, boolean multiplicity, KernelCancellation cancellation) {
+		if (key == -1L || predicate == -1L || target == -1L) {
+			return 0L;
+		}
+		long handle = adjacency.runFor(key, predicate);
+		if (handle == DynamicAdjacency.NOT_COVERED) {
+			throw new IllegalStateException("dynamic adjacency refused a runtime predicate after kernel bind");
+		}
+		return matchingNeighbors(adjacency, handle, target, seek, multiplicity, cancellation);
+	}
+
+	private static long matchingNeighbors(RunView view, long handle, long target, boolean seek,
+			boolean multiplicity, KernelCancellation cancellation) {
+		if (handle <= 0L) {
+			return 0L;
+		}
+		long end = view.size(handle);
+		long start = seek ? view.lowerBound(handle, 0L, target, 0L) : -1L;
+		long count = 0L;
+		// Only a successful seek proves all matches form a contiguous block starting at this offset.
+		long first = Math.max(0L, start);
+		for (long i = first; i < end; i++) {
+			if (((i - first) & 1023L) == 0L) {
+				checkCancelled(cancellation);
+			}
+			if (view.neighborAt(handle, i) == target) {
+				if (!multiplicity) {
+					return 1L;
+				}
+				count++;
+			} else if (start >= 0L) {
+				break;
+			}
+		}
+		return count;
 	}
 
 	/**
