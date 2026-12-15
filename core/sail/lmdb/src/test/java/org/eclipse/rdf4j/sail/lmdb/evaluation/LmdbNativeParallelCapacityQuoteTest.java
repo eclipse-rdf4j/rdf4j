@@ -513,8 +513,8 @@ class LmdbNativeParallelCapacityQuoteTest {
 						}).withParallelReservation(reservation)) {
 			assertThat(reservation.grantedWorkers()).isEqualTo(2);
 			LmdbNativeCostQuote quote = LmdbNativeStrategyProposal.quote(proposal);
-			assertThat(quote.startup().expected(Feature.SCANNED_ROW)).isEqualTo(7D);
-			assertThat(quote.streaming().high(Feature.SCANNED_ROW))
+			assertThat(quote.startup().expected(Feature.INTERPRETED_ROW)).isEqualTo(7D);
+			assertThat(quote.streaming().high(Feature.INTERPRETED_ROW))
 					.isGreaterThanOrEqualTo(LmdbNativeCostQuote.UNBOUNDED_COUNT);
 			assertThat(quote.startup().expected(Feature.WORKER_START)).isEqualTo(2D);
 			assertThat(quote.streaming().expected(Feature.WORKER_START)).isZero();

@@ -29,7 +29,7 @@ final class PhysicalAccessPlanner {
 
 	record AccessRequest(int occurrence, PatternPlan pattern, RowState row, long mask, long assuredMask) {
 		boolean eligible() {
-			return row != null && row.source != null && pattern.accessProfile != null
+			return row != null && !row.encounterOrderRequired && row.source != null && pattern.accessProfile != null
 					&& pattern.accessProfile.sources() == 1
 					&& (pattern.keyedProbe(mask, assuredMask) || enumeration(pattern, mask)
 							|| occurrence == 0 && domain(pattern, mask))
@@ -102,11 +102,26 @@ final class PhysicalAccessPlanner {
 			return null;
 		}
 		var choices = alternatives(request, request.row().source.accessMetadata());
+		PhysicalAccessPlan selected = null;
+		double best = Double.NaN;
 		for (var choice : choices) {
-			if (denied.isEmpty() || choice.kind() == Kind.LMDB_AUTO || !denied.contains(choice.requirement())) {
+			if (choice.kind() != Kind.LMDB_AUTO && denied.contains(choice.requirement())) {
+				continue;
+			}
+			if (choices.size() == 1) {
 				return choice;
 			}
+			double rows = choice.kind() != Kind.ADJACENCY_PROBE
+					|| request.pattern().hasDirectEstimateForBoundMask(request.mask(), request.row().source)
+							? choice.scan().outputRows()
+							: Double.NaN;
+			var bounds = LmdbNativeCostVectors.rowBounds(request.pattern(), request.row(), request.mask());
+			double price = LmdbNativeStaticPrior.DEFAULT.expected(choice.work(rows, bounds));
+			if (selected == null || Double.isFinite(best) && price < best) {
+				selected = choice;
+				best = price;
+			}
 		}
-		return null;
+		return selected;
 	}
 }

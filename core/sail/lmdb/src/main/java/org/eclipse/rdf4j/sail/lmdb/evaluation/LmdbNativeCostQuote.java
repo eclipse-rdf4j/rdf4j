@@ -35,10 +35,11 @@ import java.util.Objects;
  *                          estimated interval the selector reports and never the bounds of these vectors, which stay
  *                          what is proven.
  * @param outputProvenEmpty whether independent physical evidence proves that the producer emits no rows
+ * @param fullDrain         independently known full work when the split between startup and streaming is unknown
  */
 record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector streaming, double outputRows,
 		boolean ordered, boolean distinct, ChunkedWork chunked, LmdbNativeRowSpread inputSpread,
-		boolean outputProvenEmpty) {
+		boolean outputProvenEmpty, LmdbNativeCostVector fullDrain) {
 
 	/**
 	 * Explicit absent ceiling. Only the upper feature axis may carry it. An absent expected count uses NaN.
@@ -48,6 +49,12 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 	LmdbNativeCostQuote {
 		Objects.requireNonNull(startup, "startup");
 		Objects.requireNonNull(streaming, "streaming");
+	}
+
+	LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector streaming, double outputRows,
+			boolean ordered, boolean distinct, ChunkedWork chunked, LmdbNativeRowSpread inputSpread,
+			boolean outputProvenEmpty) {
+		this(startup, streaming, outputRows, ordered, distinct, chunked, inputSpread, outputProvenEmpty, null);
 	}
 
 	/** Existing strategies without chunked construction keep the same quote shape. */
@@ -278,27 +285,28 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 
 	LmdbNativeCostQuote ordered(boolean value) {
 		return new LmdbNativeCostQuote(startup, streaming, outputRows, value, distinct, chunked, inputSpread,
-				outputProvenEmpty);
+				outputProvenEmpty, fullDrain);
 	}
 
 	LmdbNativeCostQuote distinct(boolean value) {
 		return new LmdbNativeCostQuote(startup, streaming, outputRows, ordered, value, chunked, inputSpread,
-				outputProvenEmpty);
+				outputProvenEmpty, fullDrain);
 	}
 
 	LmdbNativeCostQuote withOutputRows(double rows) {
 		return new LmdbNativeCostQuote(startup, streaming, rows, ordered, distinct, chunked, inputSpread,
-				outputProvenEmpty && rows == 0D);
+				outputProvenEmpty && rows == 0D, fullDrain);
 	}
 
 	LmdbNativeCostQuote withInputSpread(LmdbNativeRowSpread spread) {
 		return new LmdbNativeCostQuote(startup, streaming, outputRows, ordered, distinct, chunked, spread,
-				outputProvenEmpty);
+				outputProvenEmpty, fullDrain);
 	}
 
 	/** A zero estimate is not sufficient; only an owned physical fact may establish an empty output. */
 	LmdbNativeCostQuote withProvenEmptyOutput() {
-		return new LmdbNativeCostQuote(startup, streaming, outputRows, ordered, distinct, chunked, inputSpread, true);
+		return new LmdbNativeCostQuote(startup, streaming, outputRows, ordered, distinct, chunked, inputSpread, true,
+				fullDrain);
 	}
 
 	/** {@code total} minus {@code startup} per feature and bound, retaining an unknown remainder ceiling. */
@@ -322,6 +330,9 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 
 	/** Every feature of a complete run. */
 	LmdbNativeCostVector total() {
+		if (fullDrain != null) {
+			return fullDrain;
+		}
 		LmdbNativeCostVector total = startup.plus(streaming);
 		return chunked == null ? total : total.plus(chunked.vector());
 	}

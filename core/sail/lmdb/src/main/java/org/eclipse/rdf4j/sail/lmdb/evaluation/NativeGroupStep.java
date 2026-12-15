@@ -1900,7 +1900,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		// Applicability and cost are independent: a structural alternative does not invalidate a legal IR tier.
 		if (highestIrTag != null) {
-			LmdbNativeWork candidateWork = arg.estimateWork(row, row.boundMask());
+			LmdbNativeWork inputWork = arg.estimateWork(row, row.boundMask());
+			LmdbNativeWork candidateWork = inputWork;
 			if (nodeDomainIntersectionIr) {
 				LmdbNativeWork intersectionWork = existsIntersection.nodeDomainIrWork(source, row);
 				if (intersectionWork.known()) {
@@ -1921,8 +1922,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				}
 			}
 			final LmdbNativeWork irAggregateWork = candidateWork;
-			final LmdbNativeWork irAggregatePlanning = irAggregateWork.known() ? irAggregateWork
-					: LmdbNativeWork.planning(arg, row, row.boundMask());
+			// A finite input ceiling leaves the estimate for scanning and evaluating its operators independent.
+			// Specialized producers use a different grain, so an ordinary input estimate cannot price them.
+			final LmdbNativeWork irAggregatePlanning = irAggregateWork == inputWork
+					&& !Double.isFinite(irAggregateWork.point())
+							? LmdbNativeWork.planning(arg, row, row.boundMask())
+							: irAggregateWork;
 			if (compiledParallel != null) {
 				arbiter.offer(() -> parallelKernelProposal(row, compiledParallel, compiledParallelTag, false,
 						allowFixedContexts, irAggregateWork, irAggregatePlanning));
@@ -2245,6 +2250,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						this, explainTarget, havingCondition, interpreted, allowFixedContexts, reservation),
 				tag, LmdbNativeKernelExecution.parallelProposalWork(serialWork, workers),
 				LmdbNativeKernelExecution.parallelStartupWork())
+						.withWorkerStartupInWork(true)
 						.withParallelReservation(reservation)
 						.withPlanningWork(LmdbNativeKernelExecution.parallelProposalWork(serialPlanning, workers))
 						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(arg, row, true, workers));

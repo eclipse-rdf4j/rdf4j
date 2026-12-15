@@ -2026,8 +2026,8 @@ class LmdbNativeKernelLoweringTest {
 
 	@Test
 	void samePredicateOppositeDirectionSurvivesEnumerationDecline() throws IOException {
-		var profile = prefixAccessProfile(100L);
-		PatternPlan enumeration = patternWithProfile(Term.slot(0), Term.constant(PRED), Term.slot(1), 10D, profile);
+		var profile = prefixAccessProfile(100_000L);
+		PatternPlan enumeration = patternWithProfile(Term.slot(0), Term.constant(PRED), Term.slot(1), 10_000D, profile);
 		PatternPlan reverseProbe = patternWithProfile(Term.slot(2), Term.constant(PRED), Term.slot(1), 10D, profile);
 		SlotPlan input = new JoinPlan(enumeration, reverseProbe);
 		var row = physicalRow();
@@ -2070,9 +2070,9 @@ class LmdbNativeKernelLoweringTest {
 
 	@Test
 	void preflightReleasesEarlierViewsOnFailureAndRejectsAChangedScope() throws IOException {
-		var profile = prefixAccessProfile(100L);
+		var profile = prefixAccessProfile(100_000L);
 		var input = new JoinPlan(
-				patternWithProfile(Term.slot(0), Term.constant(PRED), Term.slot(1), 10D, profile),
+				patternWithProfile(Term.slot(0), Term.constant(PRED), Term.slot(1), 10_000D, profile),
 				patternWithProfile(Term.slot(1), Term.constant(PRED), Term.slot(2), 10D, profile));
 		var row = physicalRow();
 		var sibling = physicalRow();

@@ -830,6 +830,7 @@ class LmdbPhysicalWorkPricingRegressionTest {
 		assertThat(partial.startup().expected(visits)).isNaN();
 		assertThat(partial.startup().high(visits)).isEqualTo(100D);
 		assertThat(partial.total().low(visits)).isEqualTo(100D);
+		assertThat(partial.total().expected(visits)).isEqualTo(100D);
 		assertThat(partial.total().high(visits)).isEqualTo(100D);
 	}
 

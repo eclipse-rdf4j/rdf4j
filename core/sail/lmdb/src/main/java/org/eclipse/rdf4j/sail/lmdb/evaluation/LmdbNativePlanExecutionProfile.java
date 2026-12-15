@@ -1197,13 +1197,7 @@ final class LmdbNativePlanExecutionProfile {
 			if (selected != null) {
 				var bounds = LmdbNativeCostVectors.rowBounds(pattern, row, mask);
 				double matched = rows(pattern, mask) * hit;
-				var work = selected.kind() == PhysicalAccessPlan.Kind.LMDB_AUTO
-						? selected.scan().vector(1, 1)
-						: LmdbNativeCostVector.point(Feature.OPEN, 1D)
-								.plus(LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, matched, bounds));
-				if (selected.kind() == PhysicalAccessPlan.Kind.ADJACENCY_DOMAIN) {
-					work = work.plus(LmdbNativeCostVector.point(Feature.ADJACENCY_PROBE, 1D));
-				}
+				var work = selected.work(matched, bounds);
 				return work.plus(LmdbNativeCostVectors.boundedRows(rowFeature(), matched, bounds));
 			}
 		}

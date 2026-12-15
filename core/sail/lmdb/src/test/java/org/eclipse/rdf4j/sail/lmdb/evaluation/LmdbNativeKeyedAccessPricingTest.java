@@ -240,6 +240,42 @@ class LmdbNativeKeyedAccessPricingTest {
 	}
 
 	@Test
+	void rootEnumerationPaysForTheAcquisitionBeforeComparingAContiguousScan() {
+		var source = source();
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			private final SnapshotScope snapshot = new SnapshotScope();
+
+			@Override
+			public SnapshotScope scope() {
+				return snapshot;
+			}
+
+			@Override
+			public AccessCapabilities capabilities(StorageRequest request) {
+				return new AccessCapabilities(true, true, true, true, true, false,
+						AdjacencyRepresentation.PACKED_OR_DECODED, new IndexDescriptor("posc", 2, null, false));
+			}
+		});
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			var profile = LmdbNativeFactorizedQuoteTest.coveringProfile(100_000L);
+			var small = new PatternPlan(Term.slot(0), Term.constant(P), Term.slot(1), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, "", null, 10D, profile);
+			var large = new PatternPlan(Term.slot(0), Term.constant(P), Term.slot(1), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, "", null, 100_000D, profile);
+			assertThat(PhysicalAccessPlanner.select(new PhysicalAccessPlanner.AccessRequest(0, small, row, 0L, 0L))
+					.kind()).isEqualTo(PhysicalAccessPlan.Kind.LMDB_AUTO);
+			assertThat(PhysicalAccessPlanner.select(new PhysicalAccessPlanner.AccessRequest(0, large, row, 0L, 0L))
+					.kind()).isEqualTo(PhysicalAccessPlan.Kind.ADJACENCY_ENUMERATION);
+			row.encounterOrderRequired = true;
+			assertThat(PhysicalAccessPlanner.select(new PhysicalAccessPlanner.AccessRequest(0, small, row, 0L, 0L)))
+					.isNull();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void aCompleteViewCannotOverrideNullableOrConstrainedInputs() {
 		var source = source();
 		withCompleteProbe(source, true);

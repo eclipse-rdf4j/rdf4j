@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -450,8 +451,24 @@ final class LmdbNativeKernelExecution {
 				|| arg instanceof PatternPlan pattern && !pattern.keyedProbe(row.boundMask(), row.boundMask())
 						? AccessAssignment.EMPTY
 						: AccessAssignment.certifiedSerial(arg, row, Set.of());
-		return aggregateAdmission(arg, row, groupSlots, aggregates, havingCondition, interpreted, strictCompare,
-				allowFixedContexts, explainTarget, accesses);
+		var selected = aggregateAdmission(arg, row, groupSlots, aggregates, havingCondition, interpreted,
+				strictCompare, allowFixedContexts, explainTarget, accesses);
+		if (selected != null && selected.accesses()
+				.plans()
+				.stream()
+				.anyMatch(plan -> plan.kind() == PhysicalAccessPlan.Kind.LMDB_AUTO)
+				&& Arrays.stream(aggregates).allMatch(spec -> spec.kind == AggKind.COUNT)) {
+			// The ordinary access comparison prices decoded rows. The original packed count can instead
+			// fold complete runs, and its specialized producer owns the quote for that different grain.
+			var packed = aggregateAdmission(arg, row, groupSlots, aggregates, havingCondition, interpreted,
+					strictCompare, allowFixedContexts, explainTarget, AccessAssignment.EMPTY);
+			if (packed != null && !packed.lowered().kernel.pipeline.isEmpty()
+					&& NativeAggregateKernelInput.canQuoteAdjacencyCount(packed.lowered(),
+							packed.lowered().kernel.pipeline.getFirst(), false)) {
+				return packed;
+			}
+		}
+		return selected;
 	}
 
 	static AggregateAdmission aggregateAdmission(SlotPlan arg, RowState row, int[] groupSlots,
@@ -1227,7 +1244,10 @@ final class LmdbNativeKernelExecution {
 						() -> tryOpenRows(arg, row, originalExpr, false, null, null, null, scanVariables,
 								parallelExecution, requestedTier, reservation, wildcardFamily, false, rank, accesses)),
 				work, startup, rows, tag, () -> {
-				}).withPlanningWork(planning).withParallelReservation(reservation).withAccesses(accesses);
+				}).withPlanningWork(planning)
+						.withWorkerStartupInWork(parallelExecution == ParallelExecution.REQUIRE)
+						.withParallelReservation(reservation)
+						.withAccesses(accesses);
 		if (rank != null && parallelExecution == ParallelExecution.REQUIRE) {
 			// The route tag cannot express rank's one consecutive interval per worker. Preserve that ownership
 			// before the outer cursor wrapper attaches its ordinary serial/parallel quote.
@@ -1352,6 +1372,7 @@ final class LmdbNativeKernelExecution {
 								requestedTier, reservation)),
 				work, startup, rows, tag, () -> {
 				}).withPlanningWork(planning)
+						.withWorkerStartupInWork(parallelExecution == ParallelExecution.REQUIRE)
 						.withParallelReservation(reservation)
 						.withOptionalCostQuote(pricing == null
 								? LmdbNativeDistinctRowCostQuote.quote(arg, row, distinctSlots, interpretedTier,

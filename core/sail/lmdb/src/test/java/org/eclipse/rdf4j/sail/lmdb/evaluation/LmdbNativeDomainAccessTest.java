@@ -43,8 +43,8 @@ class LmdbNativeDomainAccessTest {
 	void domainDeclineReranksBeforeAnyScanRead() throws IOException {
 		var source = source();
 		var input = new PatternPlan(Term.constant(KEY), Term.constant(PREDICATE), Term.slot(1), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, null, "", null, 10D,
-				LmdbNativeFactorizedQuoteTest.coveringProfile(100L));
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 10_000D,
+				LmdbNativeFactorizedQuoteTest.coveringProfile(100_000L));
 		var row = LmdbNativeFactorizedQuoteTest.row(source);
 		try {
 			var assignment = AccessAssignment.certifiedSerial(input, row, Set.of());
@@ -75,8 +75,8 @@ class LmdbNativeDomainAccessTest {
 	void coveredMissIsEmptyAndLossOfCoverageAfterAcquisitionIsTerminal() throws IOException {
 		var source = source();
 		var input = new PatternPlan(Term.slot(1), Term.constant(PREDICATE), Term.constant(KEY), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, null, "", null, 10D,
-				LmdbNativeFactorizedQuoteTest.coveringProfile(100L));
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 10_000D,
+				LmdbNativeFactorizedQuoteTest.coveringProfile(100_000L));
 		var row = LmdbNativeFactorizedQuoteTest.row(source);
 		try {
 			var assignment = AccessAssignment.certifiedSerial(input, row, Set.of());

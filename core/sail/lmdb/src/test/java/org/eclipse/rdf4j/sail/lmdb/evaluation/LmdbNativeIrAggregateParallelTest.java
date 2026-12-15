@@ -350,6 +350,29 @@ class LmdbNativeIrAggregateParallelTest {
 	}
 
 	@Test
+	void slotComparisonCountRetainsTheModeledInputWork() {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
+		for (String comparison : List.of(" = ", " != ")) {
+			String query = "SELECT (COUNT(?s) AS ?count) WHERE { ?s <" + EX
+					+ "p> ?m . FILTER(?s" + comparison + "?m) }";
+			var inventory = parseQuotes(explainPlan(query, null));
+			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+				var offered = candidate(inventory, route);
+				assertThat(offered).as("admitted %s for %s", route, query).isNotNull();
+				assertThat(offered.path("workEvidenceComplete").asBoolean())
+						.as("the scan and comparison are priced independently of matching results: %s", offered)
+						.isTrue();
+			}
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+			var expected = rows(query);
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+			assertThat(rows(query)).containsExactlyElementsOf(expected);
+		}
+	}
+
+	@Test
 	void multiPatternAggregateQuoteKeepsExpectedPriceSeparateFromHardWorkAndForcedIrRuns() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(GROUPED_QUERY);

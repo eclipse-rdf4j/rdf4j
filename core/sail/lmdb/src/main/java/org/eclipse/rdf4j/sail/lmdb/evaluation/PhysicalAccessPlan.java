@@ -23,6 +23,20 @@ record PhysicalAccessPlan(int occurrence, PatternPlan pattern, boolean bySubject
 		LMDB_AUTO
 	}
 
+	/** Features shared by the access comparison and the quote of the selected serial producer. */
+	LmdbNativeCostVector work(double decodedRows, LmdbNativeWork.RowBounds bounds) {
+		return switch (kind) {
+		case LMDB_AUTO -> scan.vector(1, 1);
+		case ADJACENCY_PROBE -> LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.ADJACENCY_PROBE, 1D)
+				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.DECODED_ROW, decodedRows, bounds));
+		case ADJACENCY_ENUMERATION -> LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D)
+				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.DECODED_ROW, decodedRows, bounds));
+		case ADJACENCY_DOMAIN -> LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D)
+				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.ADJACENCY_PROBE, 1D))
+				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.DECODED_ROW, decodedRows, bounds));
+		};
+	}
+
 	NativeAccessRequirement requirement() {
 		return switch (kind) {
 		case LMDB_AUTO -> null;

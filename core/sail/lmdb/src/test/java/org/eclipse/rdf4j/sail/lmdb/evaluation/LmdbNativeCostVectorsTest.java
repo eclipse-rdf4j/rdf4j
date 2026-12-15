@@ -134,9 +134,9 @@ class LmdbNativeCostVectorsTest {
 				});
 		var candidate = LmdbNativeStrategyProposal.candidate(proposal);
 		assertThat(candidate.price()).isInstanceOf(LmdbNativeCandidate.Partial.class);
-		assertThat(candidate.quote().total().low(Feature.SCANNED_ROW)).isEqualTo(5D);
-		assertThat(candidate.quote().total().expected(Feature.SCANNED_ROW)).isNaN();
-		assertThat(candidate.quote().total().high(Feature.SCANNED_ROW)).isEqualTo(2_000D);
+		assertThat(candidate.quote().total().low(Feature.INTERPRETED_ROW)).isEqualTo(5D);
+		assertThat(candidate.quote().total().expected(Feature.INTERPRETED_ROW)).isNaN();
+		assertThat(candidate.quote().total().high(Feature.INTERPRETED_ROW)).isEqualTo(2_000D);
 	}
 
 	/** A source that knows only how many statements it holds. */

@@ -66,6 +66,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private int mappedWorkers;
 	private LmdbNativeCostQuote costQuote;
 	private boolean unpricedSupplement;
+	private boolean workerStartupInWork;
 	AccessAssignment accesses = AccessAssignment.EMPTY;
 	LmdbNativeKernelIr.Having outputGuard;
 	private LmdbNativeCandidate.Completion completion = LmdbNativeCandidate.Completion.ROWS;
@@ -94,6 +95,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.planningWork = planningWork;
 		result.costQuote = costQuote;
 		result.unpricedSupplement = unpricedSupplement;
+		result.workerStartupInWork = workerStartupInWork;
 		result.accesses = accesses;
 		result.outputGuard = outputGuard;
 		result.completion = completion;
@@ -138,6 +140,12 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	 * The shape a parallel variant's speed-up and merge are priced from when its quote comes from the typed estimate.
 	 */
 	LmdbNativeStaticPrior.ParallelShape parallelShape;
+
+	/** The scalar proposal's legacy parallel work already includes the worker-start intercept. */
+	LmdbNativeStrategyProposal<T> withWorkerStartupInWork(boolean included) {
+		workerStartupInWork = included;
+		return this;
+	}
 
 	/** The quote owns this exact worker group; admission waits until its selected opener runs. */
 	LmdbNativeStrategyProposal<T> withParallelReservation(LmdbNativeParallelPipelines.TaskReservation reservation) {
@@ -313,9 +321,10 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		LmdbNativeWork effective = planningWork != null ? planningWork : work;
 		String family = baseTag(tag);
 		LmdbNativeCostVector.Feature rowFeature = rowFeature(family);
-		double startupLow = Math.min(startupWork.low(), work.low());
 		double startupHigh = Math.min(startupWork.high(), work.high());
-		double totalExpected = Math.max(work.low(), Math.min(work.high(), effective.point()));
+		double startupLow = Math.min(startupWork.low(), startupHigh);
+		double totalLow = Math.max(work.low(), startupLow);
+		double totalExpected = Math.max(totalLow, Math.min(work.high(), effective.point()));
 		double startupExpected = Math.min(startupWork.point(),
 				Double.isFinite(totalExpected) ? totalExpected : startupHigh);
 
@@ -330,7 +339,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		if (isParallel(family)) {
 			startup.add(LmdbNativeCostVector.Feature.WORKER_START, 1D);
 			total.add(LmdbNativeCostVector.Feature.WORKER_START, 1D);
-			workerStartIntercept = LmdbNativeWork.parallelStartupCost();
+			workerStartIntercept = workerStartupInWork ? LmdbNativeWork.parallelStartupCost() : 0D;
 		}
 		double startupRowLow = Math.max(0D, startupLow - workerStartIntercept);
 		double startupRowHigh = Math.max(0D, startupHigh - workerStartIntercept);
@@ -339,7 +348,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		if (startupRowHigh > 0D) {
 			startup.add(rowFeature, startupRowLow, startupRowExpected, startupRowHigh);
 		}
-		double totalRowLow = Math.max(0D, work.low() - workerStartIntercept);
+		double totalRowLow = Math.max(0D, totalLow - workerStartIntercept);
 		double totalRowHigh = Math.max(0D, work.high() - workerStartIntercept);
 		double totalRowExpected = Math.max(totalRowLow,
 				Math.min(totalRowHigh, totalExpected - workerStartIntercept));
@@ -350,8 +359,15 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		// estRows is a planning estimate, not an exact count of materialized bindings. The selector's consumer
 		// quote supplies its expectation and its independently proven slice ceiling.
 		LmdbNativeCostVector setup = startup.build();
-		return new LmdbNativeCostQuote(setup, LmdbNativeCostQuote.remainder(total.build(), setup), estRows, false,
-				false);
+		LmdbNativeCostVector full = total.build();
+		if (!setup.hasExpectedWork()) {
+			// The split is unresolved. Streaming can be zero if startup paid the entire known budget.
+			var remaining = LmdbNativeCostVector.bounds(rowFeature, Math.max(0D, totalRowLow - startupRowHigh),
+					Double.NaN, Math.max(0D, totalRowHigh - startupRowLow));
+			return new LmdbNativeCostQuote(setup, remaining, estRows, false, false, null,
+					LmdbNativeRowSpread.EXACT, false, full);
+		}
+		return new LmdbNativeCostQuote(setup, LmdbNativeCostQuote.remainder(full, setup), estRows, false, false);
 	}
 
 	private static String baseTag(String value) {
@@ -616,7 +632,8 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		// recoverable failures can instead execute interpreted rows; no generated work is then mandatory.
 		return new LmdbNativeCostQuote(withCompilerFallback(quote.startup()),
 				withCompilerFallback(quote.streaming()), quote.outputRows(), quote.ordered(), quote.distinct(),
-				withCompilerFallback(quote.chunked()), quote.inputSpread(), quote.outputProvenEmpty());
+				withCompilerFallback(quote.chunked()), quote.inputSpread(), quote.outputProvenEmpty(),
+				quote.fullDrain() == null ? null : withCompilerFallback(quote.fullDrain()));
 	}
 
 	private static LmdbNativeCostQuote.ChunkedWork withCompilerFallback(LmdbNativeCostQuote.ChunkedWork work) {
@@ -650,11 +667,12 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		if (workers == 0) {
 			return quote;
 		}
-		var startup = withWorkerStarts(quote.startup(), workers)
-				.plus(LmdbNativeStaticPrior.parallelAdmission(proposal.parallelShape));
+		var admission = LmdbNativeStaticPrior.parallelAdmission(proposal.parallelShape);
+		var startup = withWorkerStarts(quote.startup(), workers).plus(admission);
 		return new LmdbNativeCostQuote(startup,
 				withWorkerStarts(quote.streaming(), 0D), quote.outputRows(), quote.ordered(), quote.distinct(),
-				quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
+				quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty(),
+				quote.fullDrain() == null ? null : withWorkerStarts(quote.fullDrain(), workers).plus(admission));
 	}
 
 	private static LmdbNativeCostVector withWorkerStarts(LmdbNativeCostVector vector, double workers) {
