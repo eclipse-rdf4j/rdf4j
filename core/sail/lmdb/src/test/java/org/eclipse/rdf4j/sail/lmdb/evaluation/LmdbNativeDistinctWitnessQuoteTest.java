@@ -116,8 +116,8 @@ class LmdbNativeDistinctWitnessQuoteTest {
 	void unalignedDuplicateRetainedValuesHaveFewerKeysThanThePrunedTerminalInput() throws Exception {
 		Measured duplicateKeys = execute(100, true, false, true, false);
 		assertThat(duplicateKeys.outputRows()).isEqualTo(1);
-		assertThat(duplicateKeys.witnessProbes()).isEqualTo(ROOTS);
-		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(ROOTS);
+		assertThat(duplicateKeys.witnessProbes()).as("all terminal rows share the same witness key").isOne();
+		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(1);
 		assertThat(duplicateKeys.quote().expected(Feature.DISTINCT_UPDATE)).isEqualTo(ROOTS);
 		assertThat(duplicateKeys.quote().expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(1D);
 	}
@@ -126,8 +126,8 @@ class LmdbNativeDistinctWitnessQuoteTest {
 	void alignedDuplicateRetainedKeysAreAlsoSeparateFromThePrunedTerminalInput() throws Exception {
 		Measured duplicateKeys = execute(100, true, false, false, true);
 		assertThat(duplicateKeys.outputRows()).isEqualTo(ROOTS);
-		assertThat(duplicateKeys.witnessProbes()).isEqualTo(2 * ROOTS);
-		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(2 * ROOTS);
+		assertThat(duplicateKeys.witnessProbes()).as("both terminal rows per root reuse its witness key").isEqualTo(ROOTS);
+		assertThat(duplicateKeys.witnessValues()).isLessThanOrEqualTo(ROOTS);
 		assertThat(duplicateKeys.quote().expected(Feature.DISTINCT_UPDATE)).isEqualTo(2D * ROOTS);
 		assertThat(duplicateKeys.quote().expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(ROOTS);
 	}

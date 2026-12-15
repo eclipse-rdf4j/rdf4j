@@ -1812,7 +1812,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return false;
 		}
 		StatementPattern statement = (StatementPattern) expression;
-		PatternPlan pattern = compileStatementPattern(statement);
+		PatternPlan pattern = compilePathStatementPattern(statement);
 		if (pattern == null || !pattern.p.isConstant() || pattern.p.hasSlot() || pattern.c.hasSlot()) {
 			return false;
 		}

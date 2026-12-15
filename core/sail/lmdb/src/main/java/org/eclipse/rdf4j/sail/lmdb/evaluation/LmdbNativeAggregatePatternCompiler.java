@@ -641,6 +641,14 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	PatternPlan compileStatementPattern(StatementPattern sp) {
+		return compileStatementPattern(sp, false);
+	}
+
+	PatternPlan compilePathStatementPattern(StatementPattern sp) {
+		return compileStatementPattern(sp, true);
+	}
+
+	private PatternPlan compileStatementPattern(StatementPattern sp, boolean repeatedPathStep) {
 		ContextConstraint contexts = compileContextConstraint(sp, context.getDataset());
 		if (contexts == ContextConstraint.EMPTY) {
 			return null;
@@ -652,14 +660,17 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (s == null || p == null || o == null || c == null) {
 			return null;
 		}
-		PatternPlan.Population pruning = pruningPopulation(s, p, o);
+		// The endpoints select an entire path, not every edge in the step's repeated relation.
+		Term populationSubject = repeatedPathStep ? Term.unbound() : s;
+		Term populationObject = repeatedPathStep ? Term.unbound() : o;
+		PatternPlan.Population pruning = pruningPopulation(populationSubject, p, populationObject);
 		if (pruning.empty()) {
 			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
 		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				algebraEstimate(sp), accessProfile(), costingPopulation(s, p, o, pruning));
+				algebraEstimate(sp), accessProfile(), costingPopulation(populationSubject, p, populationObject, pruning));
 	}
 
 	/** A parser-level {@code GRAPH rdf4j:nil} denotes the default graph despite its named-context algebra scope. */

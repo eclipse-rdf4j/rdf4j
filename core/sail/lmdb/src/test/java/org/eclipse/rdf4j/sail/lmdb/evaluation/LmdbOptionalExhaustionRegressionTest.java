@@ -57,7 +57,9 @@ class LmdbOptionalExhaustionRegressionTest {
 			kernel.close();
 		}
 		assertThat(source.opens).isEqualTo(3);
-		assertThat(source.fills).isEqualTo(7); // Four matches and three terminal reads.
+		assertThat(source.filledRows).isEqualTo(4);
+		assertThat(source.terminalFills).isEqualTo(3);
+		assertThat(source.fills).isEqualTo(delegated ? 7 : 6);
 		assertThat(source.closes).isEqualTo(3);
 	}
 
@@ -162,6 +164,8 @@ class LmdbOptionalExhaustionRegressionTest {
 		private long input;
 		private int opens;
 		private int fills;
+		private int filledRows;
+		private int terminalFills;
 		private int closes;
 
 		JaninoKernel bind(boolean delegated, long[] roots, BooleanSupplier cancellation) {
@@ -207,13 +211,21 @@ class LmdbOptionalExhaustionRegressionTest {
 
 			@Override
 			public int fill(long[] row, int maxRows) {
-				assertThat(maxRows).isEqualTo(1);
+				assertThat(maxRows).isPositive();
+				if (!quad) {
+					assertThat(maxRows).isEqualTo(1);
+				}
 				fills++;
 				if (offset == fanout) {
+					terminalFills++;
 					return 0;
 				}
-				row[quad ? 2 : 0] = root * 10 + offset++;
-				return 1;
+				int count = Math.min(fanout - offset, maxRows);
+				for (int index = 0; index < count; index++) {
+					row[quad ? 4 * index + 2 : index] = root * 10 + offset++;
+				}
+				filledRows += count;
+				return count;
 			}
 
 			@Override
