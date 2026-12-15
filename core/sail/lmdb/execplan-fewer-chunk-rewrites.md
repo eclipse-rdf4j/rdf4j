@@ -20,7 +20,7 @@ To see it working: the new test `TripleStoreMergedUpdateTest` replaces the objec
 
 - [x] (2026-12-15 07:34Z) Research and design (this document).
 - [x] (2026-12-15 07:42Z) Milestone 0: baseline on 4c97d2e7a1. Update 36.19, 37.01 and 43.92 µs; per update 1.90 `ChunkRemover` loads and writes, 1.78 `ChunkUpdater` loads and 1.81 writes; chunk loads and writes together are 31% of the instrumented update time. Evidence in `fewer-chunk-rewrites-evidence.txt` (untracked, repository root).
-- [ ] Milestone 1: `ChunkUpdater` applies removals for chunks that also receive additions.
+- [x] (2026-12-15 08:08Z) Milestone 1: `ChunkUpdater.remove`, `REMOVAL_DEFERRED` and `removedRows()`; `ChunkUpdaterRemovalTest` (8 tests) failed to compile first, then passed. A probe that skipped deleting the old key failed 3 of them. The selection of chunk and `TripleStore` tests (369 tests) passes. Evidence appended to `fewer-chunk-rewrites-evidence.txt`.
 - [ ] Milestone 2: `TripleStore` merged entry point with journaling and map-full recovery.
 - [ ] Milestone 3: the LMDB sink hands the last removal round to the first add batch.
 - [ ] Milestone 4: end-to-end measurement and module run.
@@ -48,6 +48,9 @@ To see it working: the new test `TripleStoreMergedUpdateTest` replaces the objec
   Loads and writes take 4.93 s of the 15.9 s update phase (31%). A merged pass would save about one `ChunkRemover` load and write per update (the `spoc` removal), about 4.4 µs of the instrumented 52.9 µs, so about 8%, which matches the 5 to 8% expected in `Purpose / Big Picture`.
 - Observation (Milestone 0): the method-timing filter must separate methods with `;`. A comma-separated filter matches nothing and the recording silently contains no `jdk.MethodTiming` events; the first attempt lost its counts this way. `Concrete Steps` now uses `;`.
 
+- Observation (Milestone 1): inside one pass, a range that receives an addition can never end empty. Every removal in it precedes an addition that lands in it, and an addition is only rejected as a duplicate of a row that is not removed. Emptying happens only when an automatic flush (the 4096-pending or 64-range limit) writes a range between a removal and its addition. `flush` handles that case by deleting the record, and `anAutomaticFlushBetweenARemovalAndItsAdditionDeletesAnEmptiedChunk` covers it with a pending limit of 1.
+- Observation (Milestone 1): when the removed tuple is itself a chunk's anchor, the `MDB_SET_RANGE` search lands on that chunk instead of after it. `locateStored` then reads the successor with `MDB_NEXT` for the upper bound and searches again to reposition. `loadAnchor` keeps its own behaviour: for an addition, an equal anchor means a duplicate.
+
 ## Decision Log
 
 - Decision: extend `ChunkUpdater` with removals instead of writing a new `ChunkMerger`.
@@ -58,6 +61,9 @@ To see it working: the new test `TripleStoreMergedUpdateTest` replaces the objec
   Date/Author: 2026-12-15 / Claude.
 - Decision: keep the pending removals in the LMDB sink, not in `TripleStore`; only the last, partial removal round (at most `DEPRECATE_ROUND_SIZE`, 16384 statements) is kept pending; it is merged only into the first add batch that reaches `TripleStore.storeTriplesAligned`; every other sink entry point applies the pending removals first ("drains" them).
   Rationale (carried over from the paused plan, still valid): a removal that is not yet applied is invisible to anything that reads the native write transaction. In the sink the window between `deprecateAll` and `approveAll` is small and bounded by the sink's own methods. Inside `TripleStore`, every read (pattern selections, existence checks, counts, writer iterators) would have to drain first. That is many more places and easy to miss. A removal round can come from a changeset spilled to disk, so only the last partial round is held. All bulk add routes (prepared batches, `BulkAddQuadsOperation`, the buffered `pendingBulkAdd`) end in the private `storeTriplesAligned`, so one change there covers them.
+  Date/Author: 2026-12-15 / Claude.
+- Decision (Milestone 1): `anchorLoads()` keeps counting every `loadAnchor` call as before (including calls that find the tuple already stored as an anchor) and also counts each chunk that `remove` decodes. A removal that is deferred or not found decodes nothing and is not counted.
+  Rationale: existing tests and the `TripleStore` test hook `chunkAnchorLoads()` rely on the old count for additions. "Loads" in the merged path means decoded chunks.
   Date/Author: 2026-12-15 / Claude.
 - Decision: when a removal and an addition carry the same tuple, the removal is applied first, so the tuple ends up stored.
   Rationale: the journal replays removals before additions (Milestone 2), so the merged pass must give the same result. A `Changeset` keeps its removed and added sets disjoint, so this is not expected; the rule only makes the outcome well defined.
