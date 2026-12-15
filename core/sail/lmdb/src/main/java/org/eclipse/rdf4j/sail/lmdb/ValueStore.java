@@ -255,11 +255,28 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private final ArrayList<Long> provisionalFirstLargeHashes = new ArrayList<>();
 		private final LongLongHashMap provisionalReferenceDeltas = new LongLongHashMap();
 		private final long[] nextIdValueByType = new long[ValueIds.T_TRIPLE + 1];
+		private final long[] writerFirstIdByType = new long[nextIdValueByType.length];
 		private long nextPredicateIdValue = 1;
+		private long writerFirstPredicateId;
 		private boolean predicateIdWindowEnabled;
 
 		private FreshValueSession() {
 			Arrays.fill(nextIdValueByType, 1L);
+			startWriter();
+		}
+
+		// Each fresh sequence can still allocate below the dictionary's global high-water mark.
+		private void startWriter() {
+			System.arraycopy(nextIdValueByType, 0, writerFirstIdByType, 0, nextIdValueByType.length);
+			writerFirstPredicateId = nextPredicateIdValue;
+		}
+
+		private boolean isWriterAssigned(int family, long ordinal) {
+			if (family == ValueIds.T_URI && predicateIdWindowEnabled && ordinal <= RESERVED_PREDICATE_ID_COUNT) {
+				return ordinal >= writerFirstPredicateId && ordinal < nextPredicateIdValue;
+			}
+			return family >= 0 && family < nextIdValueByType.length
+					&& ordinal >= writerFirstIdByType[family] && ordinal < nextIdValueByType[family];
 		}
 	}
 
@@ -5001,7 +5018,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		// The append range counts allocations. A stored core literal also packs a datatype tag into its ID.
 		long ordinal = ValueIds.referenceOrdinal(id);
-		return writerReusedIds.contains(id) || ordinal >= writerFirstAppendedId && ordinal < nextId;
+		if (writerReusedIds.contains(id) || ordinal >= writerFirstAppendedId && ordinal < nextId) {
+			return true;
+		}
+		FreshValueSession session = activeFreshValueSession;
+		return session != null && session.isWriterAssigned(referenceFamily(ValueIds.getIdType(id)), ordinal);
 	}
 
 	/** Called only by the owning writer, before reclaiming records or exposing an unresolved writer-assigned ID. */
@@ -15539,6 +15560,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				replayDecision = transaction.replayDecision;
 				writerFirstAppendedId = nextId;
 				writerReusedIds.clear();
+				FreshValueSession session = activeFreshValueSession;
+				if (session != null) {
+					session.startWriter();
+				}
 			}
 			validateNativeWriterTransaction(writeTxn, startupInitializationInProgress
 					? startupExpectedLastTransactionId
