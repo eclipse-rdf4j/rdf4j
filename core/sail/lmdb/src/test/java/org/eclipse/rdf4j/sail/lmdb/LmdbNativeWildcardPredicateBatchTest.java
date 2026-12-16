@@ -1317,9 +1317,10 @@ class LmdbNativeWildcardPredicateBatchTest {
 					if (input.equals(reject)) {
 						assertThat(expected).isEmpty();
 						assertThat(plan).doesNotContain("nativeIrRowsPackedActual=", "nativeIrRowsEnqueuedActual=",
-								"nativeIrRowsConsumedActual=");
+								"nativeIrRowsConsumedActual=", "nativeIrRowsFromPagesActual=");
 					} else {
 						assertThat(plan).contains("nativeIrRowsConsumedActual=" + actual.size());
+						assertThat(plan).containsPattern("nativeIrRowsFromPagesActual=" + actual.size() + "(?![0-9])");
 						if (!parallel || !input.endsWith(" LIMIT 1")) {
 							assertThat(plan).contains("nativeIrRowsPackedActual=" + actual.size());
 							if (parallel) {

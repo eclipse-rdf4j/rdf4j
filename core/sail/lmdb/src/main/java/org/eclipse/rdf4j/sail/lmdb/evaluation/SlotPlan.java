@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 
 @Experimental
 interface SlotPlan {
@@ -681,12 +682,12 @@ interface RowCursor extends AutoCloseable {
 	}
 
 	/**
-	 * Transfers a single buffered row when the caller just checked this cursor's cancellation token and will check it
-	 * again before emission. The cursor still owns its probe and worker checks. Return false without advancing if the
-	 * token differs or the pull would require any producer work.
+	 * Offer a reusable view of complete terminal pages to the iteration checking this cursor's query token. Once
+	 * accepted, the caller consumes only through this view and closes the cursor as usual. The cursor retains ownership
+	 * of the arrays and of its probe and worker checks.
 	 */
-	default boolean tryAdvanceBuffered(NativeCancellationToken checked) throws IOException {
-		return false;
+	default TerminalPackedPage packedPage(NativeCancellationToken owner) {
+		return null;
 	}
 
 	/** Facts belong to this actual producer, not to a logical plan that another strategy may lower differently. */

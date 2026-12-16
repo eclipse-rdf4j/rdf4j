@@ -610,20 +610,24 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 			assertThat(pending).isPositive();
 			NativeCancellationToken nested = new NativeCancellationToken(row.cancellation);
 			nested.check();
-			assertThat(cursor.tryAdvanceBuffered(nested)).isFalse();
+			assertThat(cursor.packedPage(nested)).isNull();
 			assertThat(cursor.bufferedRows()).isEqualTo(pending);
-			for (int i = 0; i < pending; i++) {
-				row.cancellation.check();
-				assertThat(cursor.tryAdvanceBuffered(row.cancellation)).isTrue();
-				row.cancellation.check();
-				count++;
-				assertThat(cursor.bufferedRows()).isEqualTo(pending - i - 1);
-			}
-			row.cancellation.check();
-			assertThat(cursor.tryAdvanceBuffered(row.cancellation)).isFalse();
-			while (cursor.next()) {
-				count++;
-			}
+			var page = cursor.packedPage(row.cancellation);
+			assertThat(page).isNotNull();
+			assertThat(page.refill()).isTrue();
+			assertThat(page.count).isEqualTo(pending);
+			do {
+				assertThat(cursor.bufferedRows()).as("the page has one reader").isZero();
+				for (int i = 0; i < page.count; i++) {
+					row.cancellation.check();
+					page.copyToRow(i);
+					row.cancellation.check();
+					assertThat(row.boundMask()).isEqualTo(3L);
+					count++;
+				}
+			} while (page.refill());
+			assertThat(page.count).isZero();
+			assertThat(row.boundMask()).isZero();
 			assertThat(count).isEqualTo(ROOTS);
 		} finally {
 			scenario.emitter.close();

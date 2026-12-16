@@ -51,6 +51,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -302,6 +303,18 @@ public class LmdbNativeKernelScanPartitionTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void earlyCloseCountsOnlyTheConsumedPrefixOfABorrowedPage(String route) throws Exception {
+		var root = withKernelRows(ROWS_SCAN_JOIN, route, true, (rows, ready) -> {
+			assertNotNull(rows.next().getValue("s"));
+			assertTrue(ready.getAsInt() > 0);
+		});
+		assertTrue(root.getLongMetricActual("nativeIrRowsPackedActual") > 1L);
+		assertEquals(1L, root.getLongMetricActual("nativeIrRowsFromPagesActual"));
+		assertEquals(1L, root.getLongMetricActual("nativeIrRowsConsumedActual"));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
 	void bufferedTerminalTransferChecksCancellationAtEntryAndBeforeEmission(String route) throws Exception {
 		List<NativeCancellationToken> owners = new ArrayList<>();
 		AtomicReference<NativeCancellationToken> cancelOnNextCheck = new AtomicReference<>();
@@ -402,6 +415,11 @@ public class LmdbNativeKernelScanPartitionTest {
 
 	private void withKernelRows(String query, String route,
 			BiConsumer<CloseableIteration<BindingSet>, IntSupplier> check) throws Exception {
+		withKernelRows(query, route, false, check);
+	}
+
+	private TupleExpr withKernelRows(String query, String route, boolean telemetry,
+			BiConsumer<CloseableIteration<BindingSet>, IntSupplier> check) throws Exception {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.wildcardPredicates", "false");
@@ -415,6 +433,7 @@ public class LmdbNativeKernelScanPartitionTest {
 					new SailDatasetTripleTermSource(repository.getValueFactory(), dataset),
 					null, null, 0L, new EvaluationStatistics(), false);
 			var root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+			root.setRuntimeTelemetryEnabled(telemetry);
 			var compiled = LmdbNativeAggregateCompiler.compileRoot(root, new QueryEvaluationContext.Minimal(null),
 					strategy, (NativeLmdbQuerySource) dataset);
 			assertTrue(compiled.isSupported(), compiled.reason());
@@ -427,6 +446,7 @@ public class LmdbNativeKernelScanPartitionTest {
 				assertEquals(route.equals("irKernelParallel"),
 						LmdbNativeParallelKernelRows.PARALLEL_RUNS.get() > parallelBefore);
 			}
+			return root;
 		} finally {
 			SlowQueryContextHolder.restore(previous);
 		}

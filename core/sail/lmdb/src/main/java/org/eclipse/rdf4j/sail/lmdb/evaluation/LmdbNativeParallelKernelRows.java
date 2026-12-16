@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.RowWork;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedRow;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
@@ -1550,32 +1551,55 @@ final class LmdbNativeParallelKernelRows {
 		public int bufferedRows() {
 			// Workers have compacted residual-filter survivors. Only the active page is owned by this consumer.
 			Page page = active;
-			if (terminalRow == null || page == null || closed || distinct != null || skipRemaining > 0L
-					|| cancelled.get() || failure.get() != null || ownerCancellation.get() != null) {
-				return 0;
-			}
+			return canBorrow() && page != null && workersHealthy() ? availableRows(page) : 0;
+		}
+
+		private boolean canBorrow() {
+			return !closed && terminalRow != null && distinct == null && skipRemaining == 0L;
+		}
+
+		private boolean workersHealthy() {
+			return !cancelled.get() && failure.get() == null && ownerCancellation.get() == null;
+		}
+
+		private int availableRows(Page page) {
 			int available = page.count - activeIndex;
 			return remaining < 0L ? available : (int) Math.min(available, remaining);
 		}
 
 		@Override
-		public boolean tryAdvanceBuffered(NativeCancellationToken checked) throws IOException {
-			if (checked != row.cancellation || bufferedRows() <= 0) {
-				return false;
+		public TerminalPackedPage packedPage(NativeCancellationToken owner) {
+			if (owner != row.cancellation || !canBorrow()) {
+				return null;
 			}
-			checkCancellation(true);
-			transferTerminalRow(activeIndex++ * columnSlots.length);
-			return true;
-		}
+			return new TerminalPackedPage(terminalRow, work) {
+				@Override
+				void load() throws IOException {
+					checkCancellation();
+					if (closed || remaining == 0L) {
+						return;
+					}
+					if ((active == null || activeIndex == active.count) && !nextPage()) {
+						return;
+					}
+					int available = availableRows(active);
+					borrow(active.rows, activeIndex, available);
+					activeIndex += available;
+					if (remaining > 0L) {
+						remaining -= available;
+					}
+				}
 
-		private void transferTerminalRow(int base) {
-			if (remaining > 0L) {
-				remaining--;
-			}
-			terminalRow.replace(active.rows, base);
-			if (work != null) {
-				work.consumed++;
-			}
+				@Override
+				boolean available() {
+					return workersHealthy();
+				}
+
+				@Override
+				void checkTransfer() throws IOException {
+					checkCancellation(true);
+				}
+			};
 		}
 
 		@Override
@@ -1607,12 +1631,15 @@ final class LmdbNativeParallelKernelRows {
 						close();
 						return false;
 					}
-					if (terminalRow != null) {
-						transferTerminalRow(base);
-						return true;
-					}
 					if (remaining > 0L) {
 						remaining--;
+					}
+					if (terminalRow != null) {
+						terminalRow.replace(active.rows, base);
+						if (work != null) {
+							work.consumed++;
+						}
+						return true;
 					}
 					int mark = row.mark();
 					boolean ok = true;
@@ -1635,11 +1662,20 @@ final class LmdbNativeParallelKernelRows {
 					}
 					row.rollback(mark);
 				}
-				if (terminalRow != null) {
-					terminalRow.clear();
+				if (!nextPage()) {
+					return false;
 				}
-				active = null;
-				activeIndex = 0;
+			}
+		}
+
+		private boolean nextPage() throws IOException {
+			if (terminalRow != null) {
+				terminalRow.clear();
+			}
+			active = null;
+			activeIndex = 0;
+			while (true) {
+				checkCancellation();
 				Throwable problem = failure.get();
 				if (problem != null) {
 					Throwable retained = KernelRuntime.closeResource((AutoCloseable) () -> close(false),
@@ -1669,8 +1705,8 @@ final class LmdbNativeParallelKernelRows {
 					continue;
 				}
 				active = page;
-				activeIndex = 0;
 				LmdbNativeKernelExecution.KERNEL_ROWS.addAndGet(page.count);
+				return true;
 			}
 		}
 

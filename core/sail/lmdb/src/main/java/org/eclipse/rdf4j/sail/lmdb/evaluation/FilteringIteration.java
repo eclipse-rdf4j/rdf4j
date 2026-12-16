@@ -51,6 +51,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -3847,9 +3848,8 @@ final class NativeUnorderedInput implements AutoCloseable {
 		this.observation = observation;
 	}
 
-	boolean tryAdvanceBuffered(NativeCancellationToken checked) throws IOException {
-		// An observed pull must retain its timing, failure and emission accounting in advance().
-		return observation == null && cursor.tryAdvanceBuffered(checked);
+	LmdbNativeCostObservation observation() {
+		return observation;
 	}
 
 	boolean advance() throws IOException {
@@ -4081,6 +4081,7 @@ final class NativeRowsIteration
 	BatchCursor batchCursor;
 	NativeBatch batch;
 	int batchIndex;
+	private TerminalPackedPage packedPage;
 	BindingSet next;
 	BindingSet repeated;
 
@@ -4121,6 +4122,7 @@ final class NativeRowsIteration
 	 */
 	private int readyRows() {
 		NativeBatch current = batch;
+		TerminalPackedPage page = packedPage;
 		RowCursor producer = cursor;
 		if (closed || remainingOffset != 0) {
 			return 0;
@@ -4130,6 +4132,8 @@ final class NativeRowsIteration
 			buffered = Math.max(0, current.selectedCount - batchIndex);
 		} else if (producer == null || cancellation.cancellationPublished()) {
 			return 0;
+		} else if (page != null) {
+			buffered = page.available() ? Math.max(0, page.count - batchIndex) : 0;
 		} else if (distinctRows == null) {
 			buffered = producer.bufferedRows();
 		}
@@ -4245,23 +4249,16 @@ final class NativeRowsIteration
 			consumeLimitSlot();
 			return repeated;
 		}
-		// Only the first pull on an already open cursor can share the entry check. Initialization and skipped rows
-		// may run arbitrary producer work before the next attempt.
-		boolean buffered = cursor != null && unorderedInput.tryAdvanceBuffered(cancellation);
 		if (!initialized && !initialize()) {
 			return null;
 		}
-		if (batchCursor != null) {
+		if (batchCursor != null || packedPage != null) {
 			return getNextBatchElement();
 		}
 
 		while (!closed) {
-			boolean advanced = buffered;
-			buffered = false;
-			if (!advanced) {
-				cancellation.check();
-				advanced = unorderedInput.advance();
-			}
+			cancellation.check();
+			boolean advanced = unorderedInput.advance();
 			cancellation.check();
 			if (unorderedInput != null) {
 				unorderedInput.commitFactorizedAttemptIfEngaged();
@@ -4302,30 +4299,32 @@ final class NativeRowsIteration
 
 	private BindingSet getNextBatchElement() throws IOException {
 		while (!closed) {
-			cancellation.check();
-			if (batchIndex >= batch.selectedCount) {
-				int filled;
-				try (var dictionaryReader = step.dictionaryInput ? row.source.openWorkerDictionaryReader() : null) {
-					filled = unorderedInput.fill();
+			if (packedPage != null) {
+				LmdbNativeCostObservation observing = unorderedInput.observation();
+				long started = observing == null ? 0L : observing.beginPull();
+				boolean advanced = advancePackedRow();
+				if (observing != null) {
+					observing.endPull(started);
+					observing.emitted(advanced ? 1L : 0L);
 				}
-				batch = unorderedInput.batch;
-				cancellation.check();
-				if (filled == 0) {
-					cancellation.check();
+				if (!advanced || closed) {
 					return null;
 				}
-				row.recordExactValuesMatched(batch.selectedCount);
-				if (step.distinct && !distinctHandledByCursor) {
-					batch.selectedCount = distinctRows.selectBatch(batch, batch.selection, batch.selectedCount);
+				row.recordExactValuesMatched(1L);
+			} else {
+				cancellation.check();
+				if (batchIndex >= batch.selectedCount) {
+					if (!fillBatch()) {
+						return null;
+					}
+					if (batch.selectedCount == 0) {
+						continue;
+					}
 				}
-				batchIndex = 0;
-				if (batch.selectedCount == 0) {
-					continue;
-				}
+				int physicalRow = batch.selection[batchIndex++];
+				batch.copyToRow(physicalRow, row.slots);
+				row.recomputeBoundMask();
 			}
-			int physicalRow = batch.selection[batchIndex++];
-			batch.copyToRow(physicalRow, row.slots);
-			row.recomputeBoundMask();
 			if (remainingOffset > 0) {
 				remainingOffset--;
 				row.consumedDemandRow();
@@ -4335,6 +4334,41 @@ final class NativeRowsIteration
 			return step.emit(row.slots, values, base);
 		}
 		return null;
+	}
+
+	private boolean advancePackedRow() throws IOException {
+		// The iteration checked the query on entry. Refills can start new work and need their own checks.
+		if (batchIndex == packedPage.count) {
+			cancellation.check();
+			boolean filled = packedPage.refill();
+			cancellation.check();
+			if (!filled) {
+				return false;
+			}
+			batchIndex = 0;
+		}
+		packedPage.copyToRow(batchIndex++);
+		cancellation.check();
+		return true;
+	}
+
+	private boolean fillBatch() throws IOException {
+		int filled;
+		try (var dictionaryReader = step.dictionaryInput ? row.source.openWorkerDictionaryReader() : null) {
+			filled = unorderedInput.fill();
+		}
+		batch = unorderedInput.batch;
+		cancellation.check();
+		if (filled == 0) {
+			cancellation.check();
+			return false;
+		}
+		row.recordExactValuesMatched(batch.selectedCount);
+		if (step.distinct && !distinctHandledByCursor) {
+			batch.selectedCount = distinctRows.selectBatch(batch, batch.selection, batch.selectedCount);
+		}
+		batchIndex = 0;
+		return true;
 	}
 
 	private void consumeLimitSlot() {
@@ -4398,6 +4432,9 @@ final class NativeRowsIteration
 			distinctRows = new NativeOrderedDistinctTracker(selectedPlan, row.keyAuthority(), row.runtimePlan != null);
 		}
 		cursor = unorderedInput.cursor;
+		if (cursor != null && distinctRows == null) {
+			packedPage = cursor.packedPage(cancellation);
+		}
 		batchCursor = unorderedInput.batchCursor;
 		batch = unorderedInput.batch;
 		if (batchCursor instanceof FilterBatchCursor filter) {
@@ -4458,6 +4495,7 @@ final class NativeRowsIteration
 	private Throwable closeResources(boolean completed, Throwable primary) {
 		NativeUnorderedInput activeInput = unorderedInput;
 		unorderedInput = null;
+		packedPage = null;
 		RowCursor activeCursor = cursor;
 		cursor = null;
 		BatchCursor activeBatchCursor = batchCursor;

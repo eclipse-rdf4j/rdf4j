@@ -138,6 +138,7 @@ final class LmdbNativeKernelExecution {
 		long rejected;
 		long enqueued;
 		long consumed;
+		long fromPages;
 		long morsels;
 		private KernelWorkCounters physical;
 
@@ -174,6 +175,7 @@ final class LmdbNativeKernelExecution {
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsPackedActual", packed);
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrResidualRowsRejectedActual", rejected);
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsConsumedActual", consumed);
+			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsFromPagesActual", fromPages);
 		}
 	}
 
@@ -2616,12 +2618,12 @@ final class LmdbNativeKernelExecution {
 		}
 
 		@Override
-		public boolean tryAdvanceBuffered(NativeCancellationToken checked) throws IOException {
-			if (closed || !delegate.tryAdvanceBuffered(checked)) {
-				return false;
+		public TerminalPackedPage packedPage(NativeCancellationToken owner) {
+			TerminalPackedPage page = closed ? null : delegate.packedPage(owner);
+			if (page != null) {
+				page.fused = this;
 			}
-			emittedRows++;
-			return true;
+			return page;
 		}
 
 		@Override
@@ -2716,6 +2718,61 @@ final class LmdbNativeKernelExecution {
 		}
 	}
 
+	/**
+	 * A single borrow at a time, valid until refill or cursor close. The reader can stop partway through any page, so
+	 * only rows actually transferred count towards the materialization boundary and runtime work.
+	 */
+	abstract static class TerminalPackedPage {
+		private final TerminalPackedRow output;
+		private final RowWork work;
+		private FusedRuntimeRowCursor fused;
+		private long[] rows;
+		private int first;
+		int count;
+
+		TerminalPackedPage(TerminalPackedRow output, RowWork work) {
+			this.output = output;
+			this.work = work;
+		}
+
+		final void borrow(long[] rows, int first, int count) {
+			this.rows = rows;
+			this.first = first;
+			this.count = count;
+		}
+
+		abstract void load() throws IOException;
+
+		final boolean refill() throws IOException {
+			rows = null;
+			count = 0;
+			try (var ignored = fused == null ? null : LmdbFusedSipFactorizedRuntime.attach(fused.session)) {
+				load();
+			}
+			return count > 0;
+		}
+
+		boolean available() {
+			return true;
+		}
+
+		void checkTransfer() throws IOException {
+			LmdbNativeProbeDeadline.poll(0);
+		}
+
+		final void copyToRow(int index) throws IOException {
+			checkTransfer();
+			output.replace(rows, (first + index) * output.columnSlots.length);
+			if (fused != null) {
+				fused.emittedRows++;
+			}
+			if (work != null) {
+				work.consumed++;
+				work.fromPages++;
+			}
+		}
+	}
+
 	/** Translates packed kernel rows and applies residual filters (plan-owned semantics). */
 	private static final class KernelRowCursor implements RowCursor {
 		private final JaninoKernel kernel;
@@ -2798,20 +2855,44 @@ final class LmdbNativeKernelExecution {
 		}
 
 		@Override
-		public boolean tryAdvanceBuffered(NativeCancellationToken checked) {
-			if (checked != row.cancellation || bufferedRows() <= 0) {
-				return false;
+		public TerminalPackedPage packedPage(NativeCancellationToken owner) {
+			if (closed || owner != row.cancellation || terminalRow == null) {
+				return null;
 			}
-			LmdbNativeProbeDeadline.poll(0);
-			transferTerminalRow();
-			return true;
+			return new TerminalPackedPage(terminalRow, work) {
+				@Override
+				void load() throws IOException {
+					row.cancellation.check();
+					LmdbNativeProbeDeadline.poll(0);
+					if (!closed && ensureBuffer()) {
+						borrow(buffer, bufferPos, bufferRows - bufferPos);
+						bufferPos = bufferRows;
+					}
+				}
+			};
 		}
 
-		private void transferTerminalRow() {
-			terminalRow.replace(buffer, bufferPos++ * columnSlots.length);
-			if (work != null) {
-				work.consumed++;
+		private boolean ensureBuffer() throws IOException {
+			if (bufferPos < bufferRows) {
+				return true;
 			}
+			if (terminalRow != null) {
+				terminalRow.clear();
+			}
+			try (var dictionaryReader = dictionaryFills ? row.source.openWorkerDictionaryReader() : null) {
+				bufferRows = LmdbNativeJaninoCodegen.fill(kernel, buffer, fillRows, route);
+			} catch (LmdbNativeKernelBindings.PlanFailure problem) {
+				throw problem.ioCause();
+			}
+			bufferPos = 0;
+			if (bufferRows == 0) {
+				return false;
+			}
+			KERNEL_ROWS.addAndGet(bufferRows);
+			if (work != null) {
+				work.packed += bufferRows;
+			}
+			return true;
 		}
 
 		@Override
@@ -2825,33 +2906,18 @@ final class LmdbNativeKernelExecution {
 				row.rollback(activeMark);
 				activeMark = -1;
 			}
-			while (true) {
-				if (bufferPos == bufferRows) {
-					if (terminalRow != null) {
-						terminalRow.clear();
-					}
-					try (var dictionaryReader = dictionaryFills ? row.source.openWorkerDictionaryReader() : null) {
-						bufferRows = LmdbNativeJaninoCodegen.fill(kernel, buffer, fillRows, route);
-					} catch (LmdbNativeKernelBindings.PlanFailure problem) {
-						throw problem.ioCause();
-					}
-					bufferPos = 0;
-					if (bufferRows == 0) {
-						return false;
-					}
-					KERNEL_ROWS.addAndGet(bufferRows);
-					if (work != null) {
-						work.packed += bufferRows;
-					}
-				}
+			while (ensureBuffer()) {
 				while (bufferPos < bufferRows) {
 					row.cancellation.poll(bufferPos);
 					LmdbNativeProbeDeadline.poll(bufferPos);
+					int base = bufferPos++ * columnSlots.length;
 					if (terminalRow != null) {
-						transferTerminalRow();
+						terminalRow.replace(buffer, base);
+						if (work != null) {
+							work.consumed++;
+						}
 						return true;
 					}
-					int base = bufferPos++ * columnSlots.length;
 					int mark = row.mark();
 					boolean ok = true;
 					for (int i = 0; i < columnSlots.length; i++) {
@@ -2882,6 +2948,7 @@ final class LmdbNativeKernelExecution {
 					row.rollback(mark);
 				}
 			}
+			return false;
 		}
 
 		@Override
