@@ -151,6 +151,12 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 		neighbors = new long[bufferCapacity];
 	}
 
+	KernelProjectionCursor.WildcardPage wildcardPage(long predicate) {
+		return pages == null ? null
+				: new KernelProjectionCursor.WildcardPage(predicate, pages, roots, rootQuadCounts, neighbors,
+						multiplicities, contextNeighbors, contexts);
+	}
+
 	private static long reusableBatchBytes(int capacity, int lanes) {
 		return lanes * (ARRAY_HEADER_BYTES + (long) capacity * Long.BYTES);
 	}

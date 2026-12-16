@@ -23,13 +23,44 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.possibl
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.termKindFilterOutcomes;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import org.codehaus.janino.ExpressionEvaluator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.OutcomeMask;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.junit.jupiter.api.Test;
 
 class LmdbNativePageProofTest {
+
+	@Test
+	void generatedHeaderExpressionsAgreeWithTheInterpreter() throws Exception {
+		int literal = 1 << ValueIds.TERM_KIND_LITERAL;
+		int iri = 1 << ValueIds.TERM_KIND_IRI;
+		var filter = KernelTermKindProof.and(KernelTermKindProof.forKind(0, literal),
+				KernelTermKindProof.not(KernelTermKindProof.forDatatype(0, 1)));
+		for (var proof : new KernelTermKindProof[] { filter, KernelTermKindProof.forDatatype(0, 2),
+				KernelTermKindProof.or(filter, KernelTermKindProof.unknown()) }) {
+			for (int grain : new int[] { KernelProjectionCursor.ROOT, KernelProjectionCursor.FIBER,
+					KernelProjectionCursor.PLANE, KernelProjectionCursor.QUAD, KernelProjectionCursor.INPUT }) {
+				int[] layout = { grain };
+				var reader = proof.pageReader(layout);
+				var generated = new ExpressionEvaluator();
+				generated.setExpressionType(int.class);
+				generated.setParameters(new String[] { "predicate", "page" },
+						new Class<?>[] { long.class, AdjacencyPageCursor.class });
+				generated.cook(proof.pageExpression(layout, "predicate", "page"));
+				for (int mask : new int[] { literal, iri, literal | iri, ALL_TERM_KINDS }) {
+					var page = HeaderPageCursor.withMasks(1, 1, mask, literal);
+					for (int tag : new int[] { 0, 1, 2 }) {
+						page.tag = tag;
+						assertEquals(reader.evaluate(10L, page), generated.evaluate(new Object[] { 10L, page }));
+					}
+				}
+			}
+		}
+	}
 
 	@Test
 	void exactHeaderMasksCoverEveryRdfTermKindInBothOrientations() {
@@ -126,6 +157,12 @@ class LmdbNativePageProofTest {
 		private final Integer rowMask;
 		private final Integer neighborMask;
 		private int neighborPayloadCalls;
+		private int tag;
+
+		@Override
+		public int headerLiteralDatatypeTag(TermKindColumn column) {
+			return headerTermKindMask(column) == 1 << ValueIds.TERM_KIND_LITERAL ? tag : 0;
+		}
 
 		private HeaderPageCursor(int rows, int fibers) {
 			this(rows, fibers, null, null);

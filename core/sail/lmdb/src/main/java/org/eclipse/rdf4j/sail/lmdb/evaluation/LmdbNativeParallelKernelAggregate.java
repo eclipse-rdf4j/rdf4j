@@ -4379,6 +4379,7 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeExplain.setRuntimeMetric(target, VALUE_FILTER_EVALUATIONS_METRIC,
 					total.valueFilterEvaluations());
 			LmdbNativeExplain.setRuntimeMetric(target, PLAN_ROWS_OPENS_METRIC, total.planRowsOpens());
+			LmdbNativeKernelExecution.publishWildcardWork(target, total);
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_COUNTERS_METRIC, render(workerCounters));
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_OVERLAP_NANOS_METRIC, workerOverlapNanos());
 			long mergeNanos = mergeStartNanos == 0L ? 0L : Math.max(0L, System.nanoTime() - mergeStartNanos);

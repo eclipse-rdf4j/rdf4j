@@ -74,12 +74,25 @@ final class LmdbNativeProducerSchedule {
 	final boolean weightedNumeric;
 	final boolean contextObserved;
 	final int outputMask;
+	private final boolean projected;
+	private final WildcardScanProgram wildcard;
+
+	/**
+	 * A generated scan owns exactly the same grain programs and continuation boundary as its projection. Bare payload
+	 * scans have an empty program, without making the interpreter open a projection cursor. All state that changes
+	 * during execution (including capabilities and admission decisions) belongs to the bound kernel.
+	 */
+	record WildcardScanProgram(EnumerateWildcard producer, LmdbNativeProducerSchedule schedule) {
+		int nextIndex() {
+			return schedule.nextIndex;
+		}
+	}
 
 	private LmdbNativeProducerSchedule(List<Node> nodes, int pipelineOrdinal, int firstIndex, int nextIndex,
 			int[] instructionGrains,
 			Layout layout, List<List<Node>> programs,
 			int[][] savedColumns, int[][] channels, boolean aggregate, boolean weightedNumeric,
-			boolean contextObserved, int outputMask) {
+			boolean contextObserved, int outputMask, boolean projected, EnumerateWildcard wildcard) {
 		this.producer = nodes.get(firstIndex);
 		this.pipelineOrdinal = pipelineOrdinal;
 		this.firstIndex = firstIndex;
@@ -105,6 +118,8 @@ final class LmdbNativeProducerSchedule {
 		this.weightedNumeric = weightedNumeric;
 		this.contextObserved = contextObserved;
 		this.outputMask = outputMask;
+		this.projected = projected;
+		this.wildcard = wildcard == null ? null : new WildcardScanProgram(wildcard, this);
 	}
 
 	/** Use instruction order, before grouping by grain. The schedule ends before any loop-carried write. */
@@ -178,14 +193,24 @@ final class LmdbNativeProducerSchedule {
 			static final ScanProof NONE = new ScanProof(null, List.of());
 		}
 
-		LmdbNativeProducerSchedule get(List<Node> pipeline, Node producer) {
+		private LmdbNativeProducerSchedule lookup(List<Node> pipeline, Node producer) {
 			Map<Node, LmdbNativeProducerSchedule> sites = pipelines.get(pipeline);
 			return sites == null ? null : sites.get(producer);
 		}
 
+		LmdbNativeProducerSchedule get(List<Node> pipeline, Node producer) {
+			LmdbNativeProducerSchedule site = lookup(pipeline, producer);
+			return site != null && site.projected ? site : null;
+		}
+
+		WildcardScanProgram wildcard(List<Node> pipeline, int position) {
+			LmdbNativeProducerSchedule site = lookup(pipeline, pipeline.get(position));
+			return site == null ? null : site.wildcard;
+		}
+
 		LmdbNativeProducerSchedule forNode(Node producer) {
 			for (LmdbNativeProducerSchedule schedule : ordered) {
-				if (schedule.producer == producer) {
+				if (schedule.projected && schedule.producer == producer) {
 					return schedule;
 				}
 			}
@@ -193,7 +218,12 @@ final class LmdbNativeProducerSchedule {
 		}
 
 		boolean isEmpty() {
-			return ordered.isEmpty();
+			for (LmdbNativeProducerSchedule schedule : ordered) {
+				if (schedule.projected) {
+					return false;
+				}
+			}
+			return true;
 		}
 
 		/**
@@ -399,7 +429,9 @@ final class LmdbNativeProducerSchedule {
 				useful |= g < QUAD;
 			}
 		}
-		if (!useful) {
+		EnumerateWildcard wildcard = consumer instanceof Emit && nodes.get(position) instanceof EnumerateWildcard scan
+				&& scan.demand == LmdbWildcardPhysicalDemand.Demand.PAYLOAD ? scan : null;
+		if (!useful && wildcard == null) {
 			return null;
 		}
 		// Inputs can be clobbered by a downstream producer before a suspended continuation resumes.
@@ -453,7 +485,7 @@ final class LmdbNativeProducerSchedule {
 		return new LmdbNativeProducerSchedule(nodes, ordinal, position, end,
 				instructionGrains.stream().mapToInt(Integer::intValue).toArray(), layout, programs, savedColumns,
 				channels,
-				fold, weightedNumeric, contextObserved, outputMask);
+				fold, weightedNumeric, contextObserved, outputMask, useful, wildcard);
 	}
 
 	int programMask() {
@@ -780,7 +812,7 @@ final class LmdbNativeProducerSchedule {
 	private void key(StringBuilder key) {
 		// The ordinary pipeline already identifies every instruction. Record only their schedule here, so diagnostic
 		// readers see each producer/BIND once while the compiler key still distinguishes every placement decision.
-		key.append("schedule(")
+		key.append(wildcard == null ? "schedule(" : "wildcardScan(")
 				.append(pipelineOrdinal)
 				.append(':')
 				.append(firstIndex)

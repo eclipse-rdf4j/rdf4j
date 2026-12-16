@@ -1414,6 +1414,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 						layout.contextMatch() == null ? -1L : read(layout.contextMatch()), layout.excludeDefault(),
 						cancel, context.groupMemoryLedger(), schedule.retainedColumns());
 			}
+			if (telemetry && cursor != null && schedule.producer instanceof EnumerateWildcard) {
+				workCounters.recordInterpretedWildcardScan();
+			}
 			return cursor;
 		}
 
@@ -2449,6 +2452,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 			@Override
 			void reset() {
+				if (telemetry) {
+					workCounters.recordInterpretedWildcardScan();
+				}
 				predicateOrdinal = 0;
 				position = end = 0L;
 				cursor = null;
@@ -4112,6 +4118,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		boolean ctxActive = enumerate.ctxActive();
 		boolean foldMultiplicity = kernel.wildcardMultiplicityTail == enumerate;
 		return () -> {
+			if (telemetry) {
+				workCounters.recordInterpretedWildcardScan();
+			}
 			int predicateCount = wildcard.predicateCount();
 			for (int predicateOrdinal = 0; predicateOrdinal < predicateCount; predicateOrdinal++) {
 				poll();

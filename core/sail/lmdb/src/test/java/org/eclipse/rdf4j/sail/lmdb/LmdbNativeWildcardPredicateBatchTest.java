@@ -1139,6 +1139,33 @@ class LmdbNativeWildcardPredicateBatchTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void compiledWildcardFusesFilteredScanIntoPackedOutput(String strategy, @TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+		List<String> expected = allRows(FILTERED_WILDCARD_QUERY);
+		assertThat(expected).hasSize(57);
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY);
+			query.setForcedLmdbExecutionStrategy(strategy);
+			assertThat(QueryResults.asList(query.evaluate()))
+					.extracting(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+					.containsExactlyInAnyOrderElementsOf(expected);
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("strategy: " + strategy + "\n", "operation=KERNEL]");
+			assertThat(plan).containsPattern("nativeIrFusedWildcardScansActual=[1-9][0-9]*")
+					.containsPattern("nativeIrFusedWildcardRowsActual=57(?![0-9])")
+					.contains("nativeIrRowsPackedActual=57", "nativeIrRowsConsumedActual=57");
+		}
+	}
+
 	@Test
 	void parallelWildcardReportsPackedRowsBeforeResidualFiltering(@TempDir File dataDir) {
 		open(dataDir);

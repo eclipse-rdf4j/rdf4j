@@ -427,6 +427,29 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		return opened;
 	}
 
+	/**
+	 * Borrowed lanes of one admitted wildcard plane. Generated code may traverse the page cursor directly until it
+	 * advances the plane or closes the owning projection. The projection retains all resource ownership.
+	 */
+	@InternalUseOnly
+	public record WildcardPage(long predicate, AdjacencyPageCursor pages, long[] roots, long[] rootCounts,
+			long[] neighbors, long[] multiplicities, long[] contextNeighbors, long[] contexts) {
+	}
+
+	/** A run-only plane leaves this projection positioned for ordinary traversal, including its remaining suffix. */
+	@InternalUseOnly
+	public WildcardPage wildcardPage() {
+		return sourceDone ? null : cursor.wildcardPage(planePredicate);
+	}
+
+	/** Transfer the input program's state at a plane boundary so a later run-only plane cannot repeat it. */
+	@InternalUseOnly
+	public boolean nextWildcardPlane(boolean inputReady) {
+		initialized = inputReady;
+		nextPlane();
+		return !sourceDone;
+	}
+
 	/** Advances to an accepted quad, or an aggregate projection on exiting an accepted fiber/root. */
 	public boolean advance() {
 		if (closed) {

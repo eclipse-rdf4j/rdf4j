@@ -40,6 +40,10 @@ public final class KernelWorkCounters {
 	private long optionalArmReplays;
 	private long optionalCacheBypasses;
 	private long scanOpens;
+	private long fusedWildcardScans;
+	private long fusedWildcardRows;
+	private long genericWildcardScans;
+	private long interpretedWildcardScans;
 	private long planRowsOpens;
 	private long aggregateInputRows;
 	private Physical physical;
@@ -138,6 +142,32 @@ public final class KernelWorkCounters {
 		scanOpens = increment(scanOpens);
 	}
 
+	/** Count an admitted scan once, irrespective of how many fills resume it. */
+	public void recordFusedWildcardScan() {
+		fusedWildcardScans = increment(fusedWildcardScans);
+	}
+
+	/** One surviving mapping passed to the continuation or packed output. */
+	public void recordFusedWildcardRow() {
+		fusedWildcardRows = increment(fusedWildcardRows);
+	}
+
+	/** The compiled producer used its ordinary traversal or projection. */
+	public void recordGenericWildcardScan() {
+		genericWildcardScans = increment(genericWildcardScans);
+	}
+
+	public void recordInterpretedWildcardScan() {
+		interpretedWildcardScans = increment(interpretedWildcardScans);
+	}
+
+	/** Report actual reads, including visibility witnesses and partial pages. */
+	public void recordWildcardPayload(int roots, int neighbors, int contexts) {
+		rootsVisited = add(rootsVisited, roots);
+		neighborValuesCopied = add(neighborValuesCopied, neighbors);
+		contextValuesCopied = add(contextValuesCopied, contexts);
+	}
+
 	/** Actual header and payload work of an adjacency-backed statement scan. */
 	public void recordScanPage(boolean skipped) {
 		pagesVisited = increment(pagesVisited);
@@ -182,6 +212,10 @@ public final class KernelWorkCounters {
 	/** Adds a completed worker or kernel snapshot to this worker-confined accumulator. */
 	public void add(KernelWorkCounters other) {
 		Objects.requireNonNull(other, "other");
+		fusedWildcardScans = add(fusedWildcardScans, other.fusedWildcardScans);
+		fusedWildcardRows = add(fusedWildcardRows, other.fusedWildcardRows);
+		genericWildcardScans = add(genericWildcardScans, other.genericWildcardScans);
+		interpretedWildcardScans = add(interpretedWildcardScans, other.interpretedWildcardScans);
 		if (this == other) {
 			pagesVisited = add(pagesVisited, pagesVisited);
 			pagesSkipped = add(pagesSkipped, pagesSkipped);
@@ -255,6 +289,22 @@ public final class KernelWorkCounters {
 
 	public long scanOpens() {
 		return scanOpens;
+	}
+
+	public long fusedWildcardScans() {
+		return fusedWildcardScans;
+	}
+
+	public long fusedWildcardRows() {
+		return fusedWildcardRows;
+	}
+
+	public long genericWildcardScans() {
+		return genericWildcardScans;
+	}
+
+	public long interpretedWildcardScans() {
+		return interpretedWildcardScans;
 	}
 
 	public long planRowsOpens() {

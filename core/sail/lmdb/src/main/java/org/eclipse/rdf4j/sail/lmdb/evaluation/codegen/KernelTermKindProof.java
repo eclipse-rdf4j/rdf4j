@@ -124,6 +124,73 @@ public final class KernelTermKindProof {
 		return node.evaluate(Objects.requireNonNull(possibleKindsByArg, "possibleKindsByArg"), NO_TAG).bits();
 	}
 
+	/**
+	 * Emits a header-only outcome mask for Janino. The layout and proof tree are known at generation time, so the scan
+	 * needs neither an argument reader nor a runtime walk of the proof. Both variable names are supplied by the
+	 * emitter, never by a query.
+	 */
+	public String pageExpression(int[] grains, String predicate, String page) {
+		return new HeaderExpression(grains, predicate, page).emit(node) + ".bits()";
+	}
+
+	private record HeaderExpression(int[] grains, String predicate, String page) {
+		private static final String PROOF = LmdbNativePageProof.class.getCanonicalName() + ".";
+
+		private String emit(Node value) {
+			if (value instanceof BinaryNode binary) {
+				return PROOF + (binary.conjunction ? "and(" : "or(") + emit(binary.left) + ", "
+						+ emit(binary.right) + ")";
+			}
+			if (value instanceof NotNode negation) {
+				return PROOF + "not(" + emit(negation.input) + ")";
+			}
+			if (value instanceof KindNode kind) {
+				return PROOF + "termKindFilterOutcomes(" + kinds(grains[kind.argIndex]) + ", "
+						+ kind.acceptedKinds + ")";
+			}
+			if (value instanceof DatatypeNode datatype) {
+				int grain = grains[datatype.argument];
+				String column = column(grain);
+				String tag = column == null ? "0" : page + ".headerLiteralDatatypeTag(" + column + ")";
+				return JAVA_TYPE + ".datatypeOutcomes(" + kinds(grain) + ", " + tag + ", "
+						+ datatype.expectedTag + ")";
+			}
+			return PROOF + "OutcomeMask.ofBits(" + ALL_OUTCOMES + ")";
+		}
+
+		private static String column(int grain) {
+			return switch (grain) {
+			case KernelProjectionCursor.ROOT -> TermKindColumn.class.getCanonicalName() + ".ROW";
+			case KernelProjectionCursor.FIBER -> TermKindColumn.class.getCanonicalName() + ".NEIGHBOR";
+			default -> null;
+			};
+		}
+
+		private String kinds(int grain) {
+			return switch (grain) {
+			case KernelProjectionCursor.ROOT, KernelProjectionCursor.FIBER ->
+				PROOF + "possibleTermKinds(" + page + ", " + column(grain) + ")";
+			case KernelProjectionCursor.PLANE -> JAVA_TYPE + ".maskForId(" + predicate + ")";
+			case KernelProjectionCursor.QUAD -> "(" + page + ".hasCommonContext() ? " + JAVA_TYPE
+					+ ".maskForId(" + page + ".commonContext()) : " + ALL_TERM_KINDS + ")";
+			default -> Integer.toString(ALL_TERM_KINDS);
+			};
+		}
+	}
+
+	/** Shared by generated page guards and the exact proof interpreter. Zero means no uniform tag. */
+	public static OutcomeMask datatypeOutcomes(int kinds, int tag, int expectedTag) {
+		var literal = LmdbNativePageProof.termKindFilterOutcomes(kinds, 1 << ValueIds.TERM_KIND_LITERAL);
+		if (literal.bits() == FALSE_BIT) {
+			// DATATYPE on a resource is an error even under negation.
+			return OutcomeMask.ofBits(ERROR_BIT);
+		}
+		if (literal.bits() != TRUE_BIT) {
+			return OutcomeMask.ofBits(ALL_OUTCOMES);
+		}
+		return OutcomeMask.ofBits(tag <= 0 ? TRUE_BIT | FALSE_BIT : tag == expectedTag ? TRUE_BIT : FALSE_BIT);
+	}
+
 	/** Binds physical projection grains to the filter's arguments once per worker. */
 	public PageReader pageReader(int[] grains) {
 		return new PageReader(grains);
@@ -294,17 +361,8 @@ public final class KernelTermKindProof {
 	private record DatatypeNode(int argument, int expectedTag) implements Node {
 		@Override
 		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg) {
-			var literal = LmdbNativePageProof.termKindFilterOutcomes(possibleKindsByArg.applyAsInt(argument),
-					1 << ValueIds.TERM_KIND_LITERAL);
-			if (literal.bits() == FALSE_BIT) {
-				// DATATYPE on a resource is an error even under negation.
-				return OutcomeMask.ofBits(ERROR_BIT);
-			}
-			if (literal.bits() != TRUE_BIT) {
-				return OutcomeMask.ofBits(ALL_OUTCOMES);
-			}
-			int tag = datatypeByArg.applyAsInt(argument);
-			return OutcomeMask.ofBits(tag <= 0 ? TRUE_BIT | FALSE_BIT : tag == expectedTag ? TRUE_BIT : FALSE_BIT);
+			return datatypeOutcomes(possibleKindsByArg.applyAsInt(argument), datatypeByArg.applyAsInt(argument),
+					expectedTag);
 		}
 
 		@Override

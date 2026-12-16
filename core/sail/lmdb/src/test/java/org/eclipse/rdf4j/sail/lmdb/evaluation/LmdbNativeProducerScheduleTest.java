@@ -82,6 +82,18 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeProducerScheduleTest {
+	@Test
+	void generatedWildcardCompilesHeaderProofAtThePageBoundary() {
+		var proof = KernelTermKindProof.and(KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_LITERAL),
+				KernelTermKindProof.not(KernelTermKindProof.forDatatype(0, 1)));
+		Kernel ir = new Kernel(3, List.of(
+				new EnumerateWildcard(0, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 1, 0, 2, -1, null, false),
+				new FilterValue(0, new Operand[] { Operand.col(1) }, true, proof)), emit(0, 1, 2));
+		String source = LmdbNativeKernelEmitter.emit(ir);
+		assertTrue(source.contains("headerLiteralDatatypeTag("), "missing compiled header datatype test");
+		assertTrue(source.contains("possibleTermKinds("), "missing compiled header kind test");
+	}
+
 	@ParameterizedTest(name = "compiled={0}")
 	@ValueSource(booleans = { false, true })
 	void theFirstVisibleRowDoesNotForceLaterRootContextAccess(boolean compiled) throws Exception {

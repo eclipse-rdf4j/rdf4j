@@ -129,8 +129,27 @@ final class LmdbNativeKernelExecution {
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrOptionalCacheBypassesActual",
 				counters.optionalCacheBypasses());
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrScanOpensActual", counters.scanOpens());
+		publishWildcardWork(target, counters);
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrPlanRowsOpensActual", counters.planRowsOpens());
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrAggregateInputRowsActual", counters.aggregateInputRows());
+	}
+
+	static void publishWildcardWork(TupleExpr target, KernelWorkCounters counters) {
+		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrFusedWildcardScansActual", counters.fusedWildcardScans());
+		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrFusedWildcardRowsActual", counters.fusedWildcardRows());
+		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrGenericWildcardScansActual",
+				counters.genericWildcardScans());
+		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrInterpretedWildcardScansActual",
+				counters.interpretedWildcardScans());
+		if (counters.fusedWildcardScans() > 0L) {
+			LmdbNativeExplain.recordWildcardRoute(target, "fused");
+		}
+		if (counters.genericWildcardScans() > 0L) {
+			LmdbNativeExplain.recordWildcardRoute(target, "generic");
+		}
+		if (counters.interpretedWildcardScans() > 0L) {
+			LmdbNativeExplain.recordWildcardRoute(target, "interpreted");
+		}
 	}
 
 	/** Per-cursor, or per-worker until the coordinator joins. No counter object is created outside telemetry. */

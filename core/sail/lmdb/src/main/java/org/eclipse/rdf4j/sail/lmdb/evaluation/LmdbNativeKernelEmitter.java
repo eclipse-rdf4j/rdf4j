@@ -422,6 +422,8 @@ final class LmdbNativeKernelEmitter {
 			final LmdbNativeProducerSchedule schedule;
 			final List<String> programs;
 			final int boundCursorId;
+			LmdbNativeProducerSchedule.WildcardScanProgram wildcard;
+			boolean isolatedScan;
 
 			ProjectionSite(int id, LmdbNativeProducerSchedule schedule, int boundCursorId) {
 				this.id = id;
@@ -1375,7 +1377,13 @@ final class LmdbNativeKernelEmitter {
 					.append("    private KernelRuntime.AggregateMemory aggregateMemory;\n")
 					.append("    private long aggregateArrayBytes;\n")
 					.append("    private final KernelWorkCounters workCounters = new KernelWorkCounters();\n");
+			if (projectionSites.stream().anyMatch(site -> site.wildcard != null)) {
+				source.append(LmdbNativeWildcardScanEmitter.STATE);
+			}
 			for (ProjectionSite site : projectionSites) {
+				if (site.wildcard != null) {
+					source.append("    private WildcardState fw").append(site.id).append(";\n");
+				}
 				source.append("    private KernelProjectionCursor ppCursor")
 						.append(site.id)
 						.append(";\n")
@@ -3862,7 +3870,10 @@ final class LmdbNativeKernelEmitter {
 				} else {
 					next = terminalStatement;
 				}
-				LmdbNativeProducerSchedule schedule = kernel.producerSchedules.get(nodes, nodes.get(i));
+				var wildcard = kernel.producerSchedules.wildcard(nodes, i);
+				LmdbNativeProducerSchedule schedule = wildcard == null
+						? kernel.producerSchedules.get(nodes, nodes.get(i))
+						: wildcard.schedule();
 				if (schedule != null && schedule.nextIndex <= emitted && (weightedPipeline == null || booleanMode
 						|| !weightedPipeline.overlaps(nodes, i, schedule.nextIndex))) {
 					String scheduledNext;
@@ -3878,6 +3889,10 @@ final class LmdbNativeKernelEmitter {
 					int boundCursorId = schedule.producer instanceof Probe ? registerBoundRunCursor(schedule.producer)
 							: -1;
 					ProjectionSite site = new ProjectionSite(projectionSites.size(), schedule, boundCursorId);
+					site.wildcard = wildcard;
+					site.isolatedScan = wildcard != null && nodes == kernel.pipeline && i == 0
+							&& schedule.nextIndex == end && "emitRow();".equals(scheduledNext)
+							&& schedule.programs.stream().flatMap(List::stream).allMatch(LmdbNativeKernelIr::isFilter);
 					projectionSites.add(site);
 					// The fallback sees only the producer and its absorbed scalar suffix. Both paths must retain
 					// the same row while a downstream loop or an enclosing continuation is paused.
@@ -4008,6 +4023,15 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent).append("    }\n").append(indent).append("}\n");
 			}
 
+			if (site.wildcard != null) {
+				if (continuationMethod == null && (booleanMode || !"emitRow();".equals(continuation))) {
+					// A terminal can contain a conditional witness, or return from a paused enclosing OPTIONAL.
+					// Give it its own frame so the scan observes success or suspension before advancing.
+					continuationMethod = "fwContinue" + site.id;
+					methods.add(wrapMethod(continuationMethod, next(continuation, indent), booleanMode, false));
+				}
+				emitFusedWildcard(body, site, continuation, continuationMethod, booleanMode, retainOnPause);
+			}
 			if (schedule.aggregate) {
 				body.append(indent)
 						.append("while (ppCursor")
@@ -4133,6 +4157,42 @@ final class LmdbNativeKernelEmitter {
 			if (booleanMode) {
 				body.append(indent).append("return false;\n");
 			}
+		}
+
+		/**
+		 * The ordinary projection remains positioned at the first plane that lacks exact page access. A completed scan
+		 * or a paused consumer returns here without entering the generic cursor's per-row interpreter.
+		 */
+		private void emitFusedWildcard(StringBuilder body, ProjectionSite site, String continuation,
+				String continuationMethod, boolean booleanMode, boolean retainOnPause) {
+			String consumer = continuationMethod == null ? continuation : continuationMethod + "();";
+			int id = site.id;
+			var emitter = new LmdbNativeWildcardScanEmitter(id, site.wildcard, site.programs,
+					projectionProofs(site.schedule), telemetryEnabled(), site.isolatedScan,
+					kernel.resumable && !booleanMode, retainOnPause, booleanMode, consumer);
+			methods.add(emitter.render());
+			body.append("        if (fw").append(id).append(" != null) {\n");
+			boolean scoped = !booleanMode && materializedRowLimit() >= 0L;
+			if (scoped) {
+				beginCursorScope(body, "            ");
+			}
+			body.append("            int result = fwScan")
+					.append(id)
+					.append("();\n")
+					.append("            if (result >= 0) {\n");
+			if (kernel.resumable && !booleanMode) {
+				body.append("                if (result == 1) return;\n");
+			}
+			body.append("                closeProjection")
+					.append(id)
+					.append("();\n")
+					.append(booleanMode ? "                return result == 1;\n" : "                return;\n")
+					.append("            }\n");
+			if (scoped) {
+				endCursorScope(body, "            ",
+						"if (cursorFailure != null) closeProjection" + id + "(cursorFailure);");
+			}
+			body.append("        }\n");
 		}
 
 		/**
@@ -4378,8 +4438,30 @@ final class LmdbNativeKernelEmitter {
 					.append(schedule.layout.excludeDefault())
 					.append(reusable ? ", cancel);\n" : ", cancel, context.groupMemoryLedger(), ")
 					.append(reusable ? "" : Integer.toString(schedule.retainedColumns()))
-					.append(reusable ? "" : ");\n")
-					.append("        return ppCursor")
+					.append(reusable ? "" : ");\n");
+			if (site.wildcard != null) {
+				source.append("        if (ppCursor")
+						.append(id)
+						.append(" != null) {\n")
+						.append("            KernelProjectionCursor.WildcardPage page = ppCursor")
+						.append(id)
+						.append(".wildcardPage();\n")
+						.append("            if (page != null) {\n")
+						.append("                fw")
+						.append(id)
+						.append(" = new WildcardState(page, ")
+						.append(schedule.layout.contextMatch() == null ? "-1L" : schedule.layout.contextMatch().token())
+						.append(");\n")
+						.append(telemetryEnabled() ? "                workCounters.recordFusedWildcardScan();\n" : "")
+						.append("            }")
+						.append(telemetryEnabled() ? " else { workCounters.recordGenericWildcardScan(); }" : "")
+						.append("\n        }\n");
+			} else if (telemetryEnabled() && schedule.producer instanceof EnumerateWildcard) {
+				source.append("        if (ppCursor")
+						.append(id)
+						.append(" != null) workCounters.recordGenericWildcardScan();\n");
+			}
+			source.append("        return ppCursor")
 					.append(id)
 					.append(";\n    }\n\n");
 			methods.add(source.toString());
@@ -4397,6 +4479,7 @@ final class LmdbNativeKernelEmitter {
 				close.append('(');
 			}
 			close.append(") {\n")
+					.append(site.wildcard != null ? "        fw" + id + " = null;\n" : "")
 					.append("        KernelProjectionCursor owned = ppCursor")
 					.append(id)
 					.append(";\n")
@@ -7833,6 +7916,9 @@ final class LmdbNativeKernelEmitter {
 				// A suspended outer occurrence and its continuation can use the same IR node simultaneously.
 				String cursor = "ak" + nextKeyRunCursorId++;
 				body.append(indent).append("if (").append(a).append(" < 0) {\n");
+				if (telemetryEnabled()) {
+					body.append(indent).append("    workCounters.recordGenericWildcardScan();\n");
+				}
 				body.append(indent).append("    ").append(a).append(" = 0;\n");
 				body.append(indent).append("}\n");
 				body.append(indent)
@@ -8914,6 +9000,9 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitEnumerateWildcard(StringBuilder body, EnumerateWildcard enumerate, String nextTemplate) {
 			String indent = "        ";
+			if (telemetryEnabled()) {
+				body.append(indent).append("workCounters.recordGenericWildcardScan();\n");
+			}
 			String view = "wa" + enumerate.view;
 			// Blocking invocations own their cursor until the finally block, even when the continuation reuses the
 			// node.

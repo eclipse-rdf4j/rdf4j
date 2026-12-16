@@ -289,6 +289,19 @@ final class LmdbNativeExplain {
 		}
 	}
 
+	/** Distinct activations and worker partitions can take different routes for the same logical expression. */
+	static void recordWildcardRoute(TupleExpr expr, String route) {
+		expr = logicalOrigin(expr);
+		if (expr == null || !expr.isRuntimeTelemetryEnabled()) {
+			return;
+		}
+		synchronized (expr) {
+			String previous = expr.getStringMetricActual("nativeIrWildcardRouteActual");
+			setRuntimeMetric(expr, "nativeIrWildcardRouteActual",
+					previous == null || previous.equals(route) ? route : "mixed");
+		}
+	}
+
 	private static void setLongRuntimeMetricNode(TupleExpr expr, String metricName, long value) {
 		synchronized (expr) {
 			expr.setLongMetricActual(metricName, value);
