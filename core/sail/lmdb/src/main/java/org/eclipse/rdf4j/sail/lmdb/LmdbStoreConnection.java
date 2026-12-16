@@ -83,6 +83,7 @@ import org.eclipse.rdf4j.sail.helpers.SlowQuerySupport;
 import org.eclipse.rdf4j.sail.lmdb.RepositoryValueIteration.SourcePull;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet.PackedResults;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /**
@@ -1138,7 +1139,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				boolean first = firstAttempt.getAndSet(false);
 				CloseableIteration<? extends BindingSet> evaluation = openEvaluation(attemptExpression,
 						first ? queryDataset : copyDataset(queryDataset),
-						first ? queryBindings : copyBindings(queryBindings), queryIncludeInferred, valueScope);
+						first ? queryBindings : copyBindings(queryBindings), queryIncludeInferred, valueScope,
+						cacheKey == null);
 				if (explanationCapture != null) {
 					// The optimized model itself escapes through Explanation after its iteration is closed.
 					// Complete its values while this read attempt still owns its epoch and native capabilities.
@@ -1180,15 +1182,17 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	private CloseableIteration<? extends BindingSet> openEvaluation(TupleExpr expression, Dataset dataset,
-			BindingSet bindings, boolean includeInferred, ValueResolutionScope valueScope) throws SailException {
+			BindingSet bindings, boolean includeInferred, ValueResolutionScope valueScope, boolean allowPacked)
+			throws SailException {
 		return new QueryValueCaptureIteration(
-				super.evaluateInternal(expression, dataset, bindings, includeInferred), valueScope);
+				super.evaluateInternal(expression, dataset, bindings, includeInferred), valueScope, allowPacked);
 	}
 
 	private static final class QueryValueCaptureIteration extends IterationWrapper<BindingSet> {
 		private final LmdbRuntimeProperties properties = LmdbRuntimeProperties.current();
 		private final ValueResolutionScope valueScope;
 		private final IntSupplier bufferedRows;
+		private final PackedResults packed;
 		private final NativeProjectedBindingSet.CaptureScratch scratch = new NativeProjectedBindingSet.CaptureScratch();
 		private volatile boolean nativeProjection = true;
 		/**
@@ -1197,6 +1201,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		 */
 		private RepositoryValueIteration<?> directPull;
 		private ValueStore.Utf8Projection utf8;
+		private boolean packedProjection;
 
 		/**
 		 * While set, {@link #next()} hands out a native row as its producer made it, and the repository pull that set
@@ -1206,10 +1211,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private boolean deferCapture;
 
 		private QueryValueCaptureIteration(CloseableIteration<? extends BindingSet> source,
-				ValueResolutionScope valueScope) {
+				ValueResolutionScope valueScope, boolean allowPacked) {
 			super(source);
 			this.valueScope = valueScope;
 			bufferedRows = BufferedIteration.bufferedRowsSource(source);
+			// A cache recorder must see every row via next(). Assertion-only tuple-expression tracking
+			// transparently forwards both pulls, without consuming the results.
+			packed = allowPacked && bufferedRows instanceof PackedResults results ? results : null;
 		}
 
 		@Override
@@ -1234,12 +1242,22 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 
 		private BindingSet nextInQuery() {
+			packedProjection = false;
+			var owner = deferCapture ? null
+					: directPull != null ? directPull : RepositoryValueIteration.projectionOwner(this);
+			MapBindingSet prepared = packed != null && owner != null && !owner.isClosed() && !owner.utf8Results()
+					? packed.prepareCurrent(valueScope, scratch)
+					: null;
 			BindingSet row = super.next();
+			if (prepared != null && prepared == row) {
+				packedProjection = true;
+				owner.packedSnapshot(prepared, packed.preparation());
+				return row;
+			}
 			if (row instanceof NativeProjectedBindingSet nativeRow) {
 				if (deferCapture) {
 					return row;
 				}
-				var owner = directPull != null ? directPull : RepositoryValueIteration.projectionOwner(this);
 				if (owner != null && !owner.isClosed()) {
 					if (owner.utf8Results()) {
 						if (utf8 == null) {
@@ -4098,6 +4116,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	/** Rows belong to this result. Only its pull thread mutates the buffer. Close can drop it concurrently. */
 	private static final class ObservedScanBuffer<T> {
 		private final ArrayDeque<T> rows = new ArrayDeque<>(OBSERVED_SCAN_ROWS - 1);
+		private PackedResults packed;
 		private RuntimeException failure;
 		/**
 		 * The capture whose native rows were taken into this buffer ahead of their capture, or null when every row was
@@ -4108,11 +4127,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private int ready;
 
 		private boolean hasPending() {
-			return !rows.isEmpty() || failure != null;
+			return packed != null || !rows.isEmpty() || failure != null;
 		}
 
 		private void throwFailureIfDrained() {
-			if (rows.isEmpty() && failure != null) {
+			if (packed == null && rows.isEmpty() && failure != null) {
 				throw failure;
 			}
 		}
@@ -4462,6 +4481,37 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			buffered.ahead = null;
 			buffered.ready = 0;
 			CloseableIteration<? extends T> cursor = currentDelegate();
+			// The repository received the producer's exact head. No projection or result cache intervened.
+			if (capture.packedProjection) {
+				PackedResults packed = capture.packed;
+				try (var ignored = capture.properties.activateReadAhead()) {
+					read.throwIfThreadCancelled();
+					int accepted;
+					try {
+						accepted = packed.captureAhead(count, capture.valueScope, capture.scratch);
+					} catch (RuntimeException failure) {
+						read.validatePull();
+						read.throwIfThreadCancelled();
+						if (mustStopBufferedRead(failure)) {
+							throw failure;
+						}
+						buffered.failure = failure;
+						return;
+					}
+					if (accepted > 0) {
+						buffered.packed = packed;
+						buffered.ahead = capture;
+						buffered.ready = accepted;
+						buffered.failure = packed.deferredFailure();
+						read.throwIfThreadCancelled();
+						read.validatePull();
+						if (buffered.failure != null && mustStopBufferedRead(buffered.failure)) {
+							throw buffered.failure;
+						}
+						return;
+					}
+				}
+			}
 			boolean producerStopped = false;
 			// The whole read-ahead loop is one query activation, including every deferred hasNext/next pair.
 			capture.deferCapture = true;
@@ -4538,6 +4588,14 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		 */
 		private void captureBufferedHead(ObservedScanBuffer<T> buffered) {
 			QueryValueCaptureIteration capture = buffered.ahead;
+			if (buffered.packed != null) {
+				for (int i = 0; i < buffered.ready; i++) {
+					@SuppressWarnings("unchecked")
+					T row = (T) buffered.packed.restoreNext();
+					buffered.rows.addLast(row);
+				}
+				buffered.packed = null;
+			}
 			Object[] rows = buffered.rows.toArray();
 			if (buffered.ready > 0) {
 				capture.scratch.reattachCapturedAhead(rows, 0, buffered.ready);
@@ -4550,6 +4608,21 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private T takeBufferedRow(ObservedScanBuffer<T> buffered) {
 			if (buffered.ahead != null) {
 				buffered.ready--;
+			}
+			PackedResults packed = buffered.packed;
+			if (packed != null) {
+				MapBindingSet snapshot = packed.take();
+				WeakReference<RepositoryValueIteration<?>> owner = repositoryExposure;
+				RepositoryValueIteration<?> exposure = owner == null ? null : owner.get();
+				if (exposure != null) {
+					exposure.packedSnapshot(snapshot, packed.preparation());
+				}
+				if (buffered.ready == 0) {
+					buffered.packed = null;
+				}
+				@SuppressWarnings("unchecked")
+				T result = (T) snapshot;
+				return result;
 			}
 			return buffered.rows.removeFirst();
 		}
@@ -4615,6 +4688,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private T pullRowForExposure(SourcePull pull) {
 			CloseableIteration<? extends T> current = currentDelegate();
 			QueryValueCaptureIteration capture = queryCapture;
+			if (pull == null && capture != null && capture.packed != null && capture.packed.hasCurrent()) {
+				// The first row still goes through both full replay barriers. Name its exact repository owner
+				// only for this next(), without lending a read across the calls or allowing any read-ahead.
+				pull = RepositoryValueIteration.currentSourcePull(this);
+			}
 			if (pull == null || capture == null || !capture.nativeProjection) {
 				return current.next();
 			}

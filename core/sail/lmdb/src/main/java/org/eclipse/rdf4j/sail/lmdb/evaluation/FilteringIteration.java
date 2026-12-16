@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet.PackedResults;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -4082,7 +4083,9 @@ final class NativeRowsIteration
 	BatchCursor batchCursor;
 	NativeBatch batch;
 	int batchIndex;
-	private TerminalPackedPage packedPage;
+	TerminalPackedPage packedPage;
+	boolean packedReady;
+	private PackedResults packedResults;
 	BindingSet next;
 	BindingSet repeated;
 
@@ -4110,6 +4113,12 @@ final class NativeRowsIteration
 
 	@Override
 	public IntSupplier bufferedRowsSource() {
+		if (step != null && step.rootEvaluationScoped && !step.snapshotRows && step.projectionLayout.targets == null) {
+			if (packedResults == null) {
+				packedResults = new PackedResults(this);
+			}
+			return packedResults;
+		}
 		return this::readyRows;
 	}
 
@@ -4121,7 +4130,7 @@ final class NativeRowsIteration
 	 * The count is asked for by the thread that pulls this iteration, between its pulls. A concurrent close can only
 	 * make it too high, and the pull that follows then finds the iteration closed.
 	 */
-	private int readyRows() {
+	int readyRows() {
 		NativeBatch current = batch;
 		TerminalPackedPage page = packedPage;
 		RowCursor producer = cursor;
@@ -4139,7 +4148,7 @@ final class NativeRowsIteration
 			buffered = producer.bufferedRows();
 		}
 		long ready = Math.min(buffered, remainingLimit);
-		if (next != null) {
+		if (next != null || packedReady) {
 			ready++;
 		}
 		return (int) Math.min(ready, Integer.MAX_VALUE);
@@ -4150,7 +4159,7 @@ final class NativeRowsIteration
 		if (closed) {
 			return false;
 		}
-		if (next != null) {
+		if (next != null || packedReady) {
 			Throwable cancellation = cancellationFailure();
 			if (cancellation != null) {
 				failScalarFilterAttempt(cancellation);
@@ -4159,6 +4168,9 @@ final class NativeRowsIteration
 		}
 		try (NativeExecutionPhaseEvent.InputScope inputScope = inputPhases.enter()) {
 			next = getNextElement();
+			if (packedReady) {
+				return true;
+			}
 			if (next == null) {
 				// A satisfied LIMIT returns null without asking the producer for another row. Likewise, a cooperative
 				// cancellation may stop a cursor loop before it observes EOF. Neither case is producer exhaustion, so
@@ -4172,24 +4184,7 @@ final class NativeRowsIteration
 			}
 			return next != null;
 		} catch (KernelQueryCancelledException cancelled) {
-			boolean unownedCancellation = cancellation.unownedCancellation(cancelled);
-			boolean hasCleanupFailure = cancelled.getSuppressed().length != 0;
-			Throwable primary = cancellationShouldFail() || unownedCancellation || hasCleanupFailure ? cancelled : null;
-			if (primary != null && cancelled != KernelQueryCancelledException.INSTANCE && !unownedCancellation
-					&& !hasCleanupFailure) {
-				Throwable ownerCancellation = cancellationFailure();
-				if (ownerCancellation != null) {
-					primary = ownerCancellation;
-				}
-			}
-			if (primary != null) {
-				failScalarFilterAttempt(primary);
-			}
-			finish(false, primary);
-			if (cancellation.unownedCancellation(cancelled) || cancelled.getSuppressed().length != 0) {
-				KernelRuntime.rethrowCloseFailure(cancelled);
-			}
-			return false;
+			return finishCancelled(cancelled);
 		} catch (IOException e) {
 			failScalarFilterAttempt(e);
 			finish(false, e);
@@ -4199,6 +4194,27 @@ final class NativeRowsIteration
 			finish(false, e);
 			throw e;
 		}
+	}
+
+	private boolean finishCancelled(KernelQueryCancelledException cancelled) {
+		boolean unownedCancellation = cancellation.unownedCancellation(cancelled);
+		boolean hasCleanupFailure = cancelled.getSuppressed().length != 0;
+		Throwable primary = cancellationShouldFail() || unownedCancellation || hasCleanupFailure ? cancelled : null;
+		if (primary != null && cancelled != KernelQueryCancelledException.INSTANCE && !unownedCancellation
+				&& !hasCleanupFailure) {
+			Throwable ownerCancellation = cancellationFailure();
+			if (ownerCancellation != null) {
+				primary = ownerCancellation;
+			}
+		}
+		if (primary != null) {
+			failScalarFilterAttempt(primary);
+		}
+		finish(false, primary);
+		if (cancellation.unownedCancellation(cancelled) || cancelled.getSuppressed().length != 0) {
+			KernelRuntime.rethrowCloseFailure(cancelled);
+		}
+		return false;
 	}
 
 	private void failScalarFilterAttempt(Throwable failure) {
@@ -4332,6 +4348,11 @@ final class NativeRowsIteration
 				continue;
 			}
 			consumeLimitSlot();
+			if (packedPage != null && packedResults != null && values.lazyProjection) {
+				// The consuming next() determines whether this is a repository projection or an ordinary Sail row.
+				packedReady = true;
+				return null;
+			}
 			return step.emit(row.slots, values, base);
 		}
 		return null;
@@ -4348,9 +4369,50 @@ final class NativeRowsIteration
 			}
 			batchIndex = 0;
 		}
-		packedPage.copyToRow(batchIndex++);
+		if (packedResults != null && values.lazyProjection) {
+			packedPage.checkTransfer();
+			packedPage.transferred(1);
+			batchIndex++;
+		} else {
+			packedPage.copyToRow(batchIndex++);
+		}
 		cancellation.check();
 		return true;
+	}
+
+	/** Accept a certified range within the current page. This never refills or reads another worker page. */
+	boolean acceptPackedRows(int count) {
+		assert Thread.holdsLock(this) && count > 0 && count <= packedPage.count - batchIndex && count <= remainingLimit;
+		try (NativeExecutionPhaseEvent.InputScope inputScope = inputPhases.enter()) {
+			LmdbNativeCostObservation observing = unorderedInput.observation();
+			long started = observing == null ? 0L : observing.beginPull();
+			cancellation.check();
+			if (closed || !packedPage.available()) {
+				return false;
+			}
+			packedPage.checkTransfer();
+			cancellation.check();
+			packedPage.transferred(count);
+			batchIndex += count;
+			remainingLimit -= count;
+			row.consumedDemandRows(count);
+			row.recordExactValuesMatched(count);
+			if (observing != null) {
+				observing.endPull(started);
+				observing.emitted(count);
+			}
+			return true;
+		} catch (KernelQueryCancelledException cancelled) {
+			return finishCancelled(cancelled);
+		} catch (IOException failure) {
+			failScalarFilterAttempt(failure);
+			finish(false, failure);
+			throw new QueryEvaluationException(failure);
+		} catch (RuntimeException | Error failure) {
+			failScalarFilterAttempt(failure);
+			finish(false, failure);
+			throw failure;
+		}
 	}
 
 	private boolean fillBatch() throws IOException {
@@ -4449,6 +4511,11 @@ final class NativeRowsIteration
 		if (!hasNext()) {
 			throw new NoSuchElementException();
 		}
+		if (packedReady) {
+			packedReady = false;
+			packedPage.materialize(batchIndex - 1);
+			return step.emit(row.slots, values, base);
+		}
 		BindingSet result = next;
 		next = null;
 		return result;
@@ -4497,6 +4564,7 @@ final class NativeRowsIteration
 		NativeUnorderedInput activeInput = unorderedInput;
 		unorderedInput = null;
 		packedPage = null;
+		packedReady = false;
 		RowCursor activeCursor = cursor;
 		cursor = null;
 		BatchCursor activeBatchCursor = batchCursor;

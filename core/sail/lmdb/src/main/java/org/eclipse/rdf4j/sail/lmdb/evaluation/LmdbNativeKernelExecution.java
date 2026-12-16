@@ -2782,13 +2782,38 @@ final class LmdbNativeKernelExecution {
 
 		final void copyToRow(int index) throws IOException {
 			checkTransfer();
+			materialize(index);
+			transferred(1);
+		}
+
+		final void materialize(int index) {
 			output.replace(rows, (first + index) * output.columnSlots.length);
+		}
+
+		/** Resolve slot-to-page correspondence once. A slot outside the output keeps its entry value. */
+		final int[] projectionColumns(int[] slots) {
+			int[] columns = new int[slots.length];
+			for (int index = 0; index < slots.length; index++) {
+				int column = 0;
+				while (column < output.columnSlots.length && output.columnSlots[column] != slots[index]) {
+					column++;
+				}
+				columns[index] = column < output.columnSlots.length ? column : -1;
+			}
+			return columns;
+		}
+
+		final long id(int index, int column, int slot) {
+			return column < 0 ? output.row.slots[slot] : rows[(first + index) * output.columnSlots.length + column];
+		}
+
+		final void transferred(int count) {
 			if (fused != null) {
-				fused.emittedRows++;
+				fused.emittedRows += count;
 			}
 			if (work != null) {
-				work.consumed++;
-				work.fromPages++;
+				work.consumed += count;
+				work.fromPages += count;
 			}
 		}
 	}

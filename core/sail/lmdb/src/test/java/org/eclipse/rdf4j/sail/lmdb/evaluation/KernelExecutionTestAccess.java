@@ -41,6 +41,10 @@ public final class KernelExecutionTestAccess {
 		return LmdbNativeKernelExecution.KERNEL_ROWS.get();
 	}
 
+	public static long projectedRows() {
+		return NativeProjectedBindingSet.CREATED.get();
+	}
+
 	public static long declined() {
 		return LmdbNativeKernelExecution.DECLINED.get();
 	}

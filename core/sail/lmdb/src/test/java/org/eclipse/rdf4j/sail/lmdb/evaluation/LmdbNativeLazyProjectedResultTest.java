@@ -66,6 +66,8 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedRow;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -1058,9 +1060,100 @@ public class LmdbNativeLazyProjectedResultTest {
 		return rows;
 	}
 
+	@Test
+	void packedLookupFailureKeepsEarlierNullableRowsAndTheirOrder() {
+		var source = new DetachedStubSource();
+		var failure = new IllegalStateException("failed to read the next dictionary term");
+		source.lookup = id -> {
+			if (id == 9L) {
+				throw failure;
+			}
+			return SimpleValueFactory.getInstance().createLiteral("term " + id);
+		};
+		try (var producer = packedProducer(source, new long[] { 7, 42, -1, 42, 8, 42, 9, 42 })) {
+			var packed = (NativeProjectedBindingSet.PackedResults) producer.bufferedRowsSource();
+			var scratch = new NativeProjectedBindingSet.CaptureScratch();
+			assertThat(producer.hasNext()).isTrue();
+			MapBindingSet first = packed.prepareCurrent(null, scratch);
+			assertThat(producer.next()).isSameAs(first);
+			assertThat(first.getValue("s").stringValue()).isEqualTo("term 42");
+			assertThat(packed.captureAhead(3, null, scratch)).isEqualTo(2);
+			assertThat(packed.take().getBindingNames()).containsExactly("s");
+			MapBindingSet third = packed.take();
+			assertThat(third.getValue("leaf").stringValue()).isEqualTo("term 8");
+			assertThat(third.getValue("s")).isSameAs(first.getValue("s"));
+			assertThat(packed.deferredFailure()).isSameAs(failure);
+			assertThat(packed.getAsInt()).isOne();
+		}
+	}
+
+	@Test
+	void cancellationDuringPackedCaptureStopsTransferBeforeAccounting() {
+		var source = new DetachedStubSource();
+		try (var producer = packedProducer(source, new long[] { 7, 42, 8, 42 })) {
+			var packed = (NativeProjectedBindingSet.PackedResults) producer.bufferedRowsSource();
+			var scratch = new NativeProjectedBindingSet.CaptureScratch();
+			assertThat(producer.hasNext()).isTrue();
+			MapBindingSet first = packed.prepareCurrent(null, scratch);
+			assertThat(producer.next()).isSameAs(first);
+			source.lookup = id -> {
+				producer.requestCancellation();
+				return SimpleValueFactory.getInstance().createLiteral("term " + id);
+			};
+			assertThat(packed.captureAhead(1, null, scratch)).isZero();
+			assertThat(producer.hasNext()).isFalse();
+		}
+	}
+
+	private static NativeRowsIteration packedProducer(DetachedStubSource source, long[] rows) {
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "leaf", 1), null);
+		layout.freeze(List.of("s", "leaf"));
+		SlotPlan plan = new SlotPlan() {
+			@Override
+			public RowCursor open(RowState row) {
+				return new RowCursor() {
+					@Override
+					public boolean next() {
+						throw new AssertionError("the terminal cursor offers a complete page");
+					}
+
+					@Override
+					public TerminalPackedPage packedPage(NativeCancellationToken owner) {
+						return new TerminalPackedPage(TerminalPackedRow.prove(row, new int[] { 1, 0 }), null) {
+							private boolean loaded;
+
+							@Override
+							void load() {
+								if (!loaded) {
+									borrow(rows, 0, rows.length / 2);
+									loaded = true;
+								}
+							}
+						};
+					}
+
+					@Override
+					public void close() {
+					}
+				};
+			}
+
+			@Override
+			public long producedMask() {
+				return 3;
+			}
+		};
+		NativeRowsStep step = new NativeRowsStep(source, plan, layout, new int[] { 0, 1 },
+				new String[] { "s", "leaf" }, false, new int[0], new boolean[0], 0L, -1L, false,
+				null, null, null, Set.of(), null, null);
+		step.rootEvaluationScoped = true;
+		return new NativeRowsIteration(step, source, EmptyBindingSet.getInstance());
+	}
+
 	/** A source whose terms a repository pull can capture as detached values. */
 	private static final class DetachedStubSource implements NativeLmdbQuerySource {
 		private final Object snapshot = new Object();
+		private LongFunction<Value> lookup = id -> SimpleValueFactory.getInstance().createLiteral("term " + id);
 		private int detachedLookups;
 		private int accesses;
 		/** The projection epoch; a caller that rebinds a term advances it by two. */
@@ -1100,7 +1193,7 @@ public class LmdbNativeLazyProjectedResultTest {
 				@Override
 				public Value lookupDetached(long id, int positionMask, ValueResolutionScope valueScope) {
 					detachedLookups++;
-					return SimpleValueFactory.getInstance().createLiteral("term " + id);
+					return lookup.apply(id);
 				}
 			});
 		}

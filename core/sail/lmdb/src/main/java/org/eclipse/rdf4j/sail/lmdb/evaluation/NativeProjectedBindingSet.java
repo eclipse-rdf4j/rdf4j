@@ -29,6 +29,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntSupplier;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -46,6 +47,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
@@ -623,6 +625,218 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					masks[bucket] = oldMasks[i];
 					values[bucket] = value;
 				}
+			}
+		}
+	}
+
+	/**
+	 * A root kernel's buffered row count and its optional repository transfer. Only the exact consuming iteration may
+	 * request the latter. A pull takes a bounded range of the current page under the producer's monitor and dictionary
+	 * authority. The page stays put until the range drains, including if its terms need recapturing. Only independent,
+	 * final snapshot arrays leave the producer.
+	 */
+	@InternalUseOnly
+	public static final class PackedResults implements IntSupplier {
+		private final NativeRowsIteration producer;
+		private final ProjectionLayout layout;
+		private int[] columns;
+		private Value[][] rows = new Value[1][];
+		private int[] sizes = new int[1];
+		private boolean[] needsPreparation = new boolean[1];
+		private int first;
+		private int index;
+		private int count;
+		private Value[] preparation;
+		private RuntimeException deferredFailure;
+
+		PackedResults(NativeRowsIteration producer) {
+			this.producer = producer;
+			layout = producer.step.projectionLayout;
+		}
+
+		@Override
+		public int getAsInt() {
+			return producer.readyRows();
+		}
+
+		public boolean hasCurrent() {
+			return producer.packedReady;
+		}
+
+		/** Keep the ordinary next() chain, including its ownership, replay and cancellation checks. */
+		public MapBindingSet prepareCurrent(ValueResolutionScope scope, CaptureScratch scratch) {
+			synchronized (producer) {
+				if (!producer.packedReady || producer.closed || !scratch.batchCapture) {
+					return null;
+				}
+				if (columns == null) {
+					columns = producer.packedPage.projectionColumns(layout.sourceSlots);
+				}
+				if (!capture(producer.batchIndex - 1, 1, scope, scratch, false)) {
+					return null;
+				}
+				producer.packedReady = false;
+				MapBindingSet result = take();
+				producer.next = result;
+				return result;
+			}
+		}
+
+		/** Transfer only the prefix before any failing lookup. A declined access leaves the producer untouched. */
+		public int captureAhead(int requested, ValueResolutionScope scope, CaptureScratch scratch) {
+			synchronized (producer) {
+				deferredFailure = null;
+				if (producer.closed || producer.packedReady || producer.next != null || columns == null
+						|| requested <= 0 || requested > producer.readyRows()) {
+					return 0;
+				}
+				scratch.beginReadAhead();
+				if (!capture(producer.batchIndex, requested, scope, scratch, true)) {
+					return 0;
+				}
+				if (!producer.acceptPackedRows(count)) {
+					scratch.discardPrevious();
+					scratch.beginReadAhead();
+					Arrays.fill(rows, null);
+					return 0;
+				}
+				return count;
+			}
+		}
+
+		/** A later row's lookup failed. Its error belongs after the successfully captured prefix. */
+		public RuntimeException deferredFailure() {
+			return deferredFailure;
+		}
+
+		private boolean capture(int start, int length, ValueResolutionScope scope, CaptureScratch scratch,
+				boolean ahead) {
+			CaptureState state = scratch.acquire();
+			if (state == null) {
+				return false;
+			}
+			boolean captured = false;
+			try {
+				if (rows.length < length) {
+					rows = new Value[length][];
+					sizes = new int[length];
+					needsPreparation = new boolean[length];
+				}
+				NativeLmdbQuerySource source = producer.source;
+				captured = source.withProjectedValueAccess(scope, access -> {
+					Object snapshot = access.snapshot();
+					long epoch = access.detachedProjectionEpoch();
+					LongSupplier epochSource = ahead ? access.detachedProjectionEpochSource() : null;
+					if (snapshot == null || epoch < 0 || ahead && epochSource == null) {
+						return false;
+					}
+					DetachedProjection cache = state.detached;
+					if (cache == null || !cache.matches(source, snapshot, scope)) {
+						state.detached = cache = new DetachedProjection(source, snapshot, scope, epoch);
+					} else if (cache.epoch != epoch) {
+						cache.clear(epoch);
+					}
+					cache.previous = null;
+					for (count = 0; count < length; count++) {
+						try {
+							if (!project(producer.packedPage, start + count, count, cache, access, scope, state)) {
+								return false;
+							}
+						} catch (RuntimeException failure) {
+							if (!ahead || count == 0) {
+								throw failure;
+							}
+							deferredFailure = failure;
+							break;
+						}
+					}
+					if (epoch != access.detachedProjectionEpoch()) {
+						return false;
+					}
+					if (ahead) {
+						scratch.recordAhead(source, epochSource, epoch);
+					}
+					return true;
+				});
+				if (captured) {
+					first = start;
+					index = 0;
+				}
+				return captured;
+			} finally {
+				if (!captured) {
+					state.discardDetached();
+					Arrays.fill(rows, null);
+				}
+				state.flushLookups();
+				scratch.release(state);
+			}
+		}
+
+		private boolean project(TerminalPackedPage page, int row, int offset, DetachedProjection cache,
+				ProjectedValueAccess access, ValueResolutionScope scope, CaptureState state) {
+			Value[] values = new Value[columns.length];
+			int bound = 0;
+			boolean prepare = false;
+			for (int target = 0; target < columns.length; target++) {
+				long id = page.id(row, columns[target], layout.sourceSlots[target]);
+				if (!isBound(id)) {
+					continue;
+				}
+				int mask = layout.positionMasks[target];
+				Value value = cache.value(id, mask);
+				if (value == null) {
+					// A cache collision must not give two occurrences of a term different handles in the same row.
+					for (int prior = 0; prior < target; prior++) {
+						if (mask == layout.positionMasks[prior]
+								&& id == page.id(row, columns[prior], layout.sourceSlots[prior])) {
+							value = values[prior];
+							break;
+						}
+					}
+					if (value == null) {
+						value = access.lookupDetached(id, mask, scope);
+						if (value == null) {
+							return false;
+						}
+						state.lookups++;
+						prepare |= requiresPreparation(value);
+					}
+					cache.put(id, mask, value);
+				}
+				values[target] = value;
+				bound++;
+			}
+			rows[offset] = values;
+			sizes[offset] = bound;
+			needsPreparation[offset] = prepare;
+			return true;
+		}
+
+		/** The caller takes the snapshot before the next row can be pulled. */
+		public MapBindingSet take() {
+			int current = index++;
+			Value[] values = rows[current];
+			rows[current] = null;
+			preparation = needsPreparation[current] ? values : null;
+			return layout.snapshotLayout.snapshot(values, sizes[current]);
+		}
+
+		/** Roots for the repository's ordinary materialization pass, or null if all terms are already ready. */
+		public Value[] preparation() {
+			return preparation;
+		}
+
+		/** A caller changed a shared term. Reconstruct only the still-pending rows for ordinary recapture. */
+		public NativeProjectedBindingSet restoreNext() {
+			synchronized (producer) {
+				if (producer.closed) {
+					throw new NoSuchElementException();
+				}
+				assert index < count;
+				producer.packedPage.materialize(first + index);
+				rows[index++] = null;
+				return new NativeProjectedBindingSet(producer.source, layout, producer.row.slots);
 			}
 		}
 	}

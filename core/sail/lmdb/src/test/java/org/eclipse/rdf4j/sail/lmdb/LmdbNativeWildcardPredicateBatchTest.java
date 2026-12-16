@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -35,6 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIrTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPredicateBatchCancellationTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -1136,6 +1138,74 @@ class LmdbNativeWildcardPredicateBatchTest {
 					assertThat(expected).containsAll(actual);
 				}
 			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void repositoryConsumesPackedKernelPagesDirectly(String strategy, @TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+		List<String> expected = allRows(FILTERED_WILDCARD_QUERY);
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		List<BindingSet> retained;
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY);
+			query.setForcedLmdbExecutionStrategy(strategy);
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("strategy: " + strategy + "\n", "nativeIrRowsConsumedActual=57");
+			long before = KernelExecutionTestAccess.projectedRows();
+			retained = QueryResults.asList(query.evaluate());
+			assertThat(KernelExecutionTestAccess.projectedRows() - before)
+					.as("intermediate native projections, including the first row")
+					.isZero();
+		}
+		repository.shutDown();
+		assertThat(retained).allSatisfy(row -> assertThat(row).isExactlyInstanceOf(MapBindingSet.class))
+				.extracting(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+				.containsExactlyInAnyOrderElementsOf(expected);
+		((MapBindingSet) retained.getFirst()).clear();
+		assertThat(retained.get(1).getBindingNames()).containsExactly("s", "p", "o");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void packedRepositoryRowsRecaptureReboundTermsAcrossPages(String strategy, @TempDir File dataDir) throws Exception {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?o ?p ?s WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) } LIMIT 189 OFFSET 3");
+			query.setForcedLmdbExecutionStrategy(strategy);
+			ValueStore values = store.getBackingStore().valueStore();
+			long replacement = values.getId(connection.getValueFactory().createIRI(NS, "s0"), false);
+			long before = KernelExecutionTestAccess.projectedRows();
+			List<String> results = new ArrayList<>();
+			try (var rows = query.evaluate()) {
+				// The result declares the SELECT order. The redundant projection is removed from the mapping,
+				// which keeps the native pattern's encounter order.
+				assertThat(rows.getBindingNames()).containsExactly("o", "p", "s");
+				while (rows.hasNext()) {
+					BindingSet row = rows.next();
+					assertThat(row.getBindingNames()).containsExactly("s", "p", "o");
+					results.add(canonicalRow(row));
+					LmdbValue predicate = (LmdbValue) row.getValue("p");
+					assertThat(predicate.getInternalID()).isEqualTo(values.getId(
+							connection.getValueFactory().createIRI(predicate.stringValue()), false));
+					int count = results.size();
+					if (count == 2) {
+						assertThat(KernelExecutionTestAccess.projectedRows()).isEqualTo(before);
+					}
+					if (count == 2 || count == 3 || count % 37 == 0) {
+						predicate.setInternalID(replacement, predicate.getValueStoreRevision());
+					}
+				}
+			}
+			assertThat(results).hasSize(189).doesNotHaveDuplicates();
 		}
 	}
 

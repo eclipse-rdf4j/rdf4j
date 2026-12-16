@@ -113,6 +113,8 @@ final class RepositoryValueIteration<T>
 	private ValueResolutionScope flatScope;
 	private T row;
 	private boolean rowReady;
+	private MapBindingSet packedSnapshot;
+	private Value[] packedPreparation;
 
 	RepositoryValueIteration(CloseableIteration<? extends T> source, SailResultValueExtractor<T> extractor,
 			ValueStore store, ValueResolutionScope transactionScope, Consumer<RepositoryValueIteration<?>> onClose) {
@@ -224,6 +226,22 @@ final class RepositoryValueIteration<T>
 			close();
 			return false;
 		}
+		if (packedSnapshot != null) {
+			boolean owned = packedSnapshot == sourceRow;
+			Value[] roots = packedPreparation;
+			packedSnapshot = null;
+			packedPreparation = null;
+			if (owned) {
+				// This final projection already owns its array. Only newly captured handles may still be cold.
+				if (roots != null && !resolveFlat(roots)) {
+					resolveWaves(Arrays.asList(roots));
+				}
+				checkActive();
+				row = sourceRow;
+				rowReady = true;
+				return true;
+			}
+		}
 		NativeProjectedBindingSet projected = extractor == SailResultValueExtractor.BINDING_SETS
 				&& sourceRow instanceof NativeProjectedBindingSet nativeRow ? nativeRow : null;
 		if (utf8Results && projected != null && projected.utf8Terms() != null) {
@@ -300,6 +318,12 @@ final class RepositoryValueIteration<T>
 
 	boolean isClosed() {
 		return closed.get();
+	}
+
+	/** The corresponding pull must return this exact snapshot before it can use the preparation proof. */
+	void packedSnapshot(MapBindingSet snapshot, Value[] preparation) {
+		packedSnapshot = snapshot;
+		packedPreparation = preparation;
 	}
 
 	/** A repository pull already owns cold values until its complete current-row wave finishes. */
@@ -1062,6 +1086,8 @@ final class RepositoryValueIteration<T>
 			retired = List.copyOf(scopes.values());
 			scopes.clear();
 			arraySnapshotLayout = null;
+			packedSnapshot = null;
+			packedPreparation = null;
 			row = null;
 			rowReady = false;
 		}
