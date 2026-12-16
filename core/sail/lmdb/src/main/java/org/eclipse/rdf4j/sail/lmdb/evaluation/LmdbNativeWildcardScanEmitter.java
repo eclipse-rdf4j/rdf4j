@@ -19,6 +19,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeProducerSchedule.
 
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeProducerSchedule.WildcardScanProgram;
 
@@ -29,7 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeProducerSchedule.Wildcar
  */
 record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<String> programs,
 		List<FilterValue> proofs, boolean telemetry, boolean isolated, boolean resumable, boolean retainOnPause,
-		boolean booleanMode, String consumer) {
+		boolean booleanMode, String consumer, Emit output, String demand) {
 
 	static final String STATE = """
 			    private static final class WildcardState {
@@ -51,6 +52,11 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 	String render() {
 		StringBuilder out = new StringBuilder();
 		emitPageProof(out);
+		boolean dense = isolated && resumable && !output.distinct && !scan.producer().ctxActive()
+				&& scan.schedule().programs.get(FIBER).isEmpty() && scan.schedule().programs.get(QUAD).isEmpty();
+		if (dense) {
+			emitDenseSink(out);
+		}
 		line(out, 1, "private int fwScan" + id + "() {");
 		line(out, 2, "WildcardState s = fw" + id + ";");
 		line(out, 2, "KernelRuntime.checkCancelled(cancel);");
@@ -70,6 +76,15 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 		emitPage(out);
 		line(out, 4, "while (s.row < s.rows) {");
 		emitRoot(out);
+		if (dense) {
+			line(out, 5, "if (s.quads == s.fibers) {");
+			line(out, 6, "fwDense" + id + "(s, batch, page);");
+			line(out, 6, "if (full) return 1;");
+			line(out, 6, "s.rootReady = false;");
+			line(out, 6, "s.row++;");
+			line(out, 6, "continue;");
+			line(out, 5, "}");
+		}
 		emitFibers(out);
 		line(out, 5, "if (s.quad != s.quads) throw new IllegalStateException(\"incomplete page fiber coverage\");");
 		line(out, 5, "s.rootReady = false;");
@@ -145,7 +160,7 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 		line(out, 5, "if (!s.rootReady) {");
 		line(out, 6, "if (s.row == s.rootEnd) {");
 		line(out, 7, "KernelRuntime.checkCancelled(cancel);");
-		line(out, 7, "int n = Math.min(batch.roots().length, s.rows - s.row);");
+		line(out, 7, "int n = Math.min(" + demand + ", s.rows - s.row);");
 		line(out, 7, "int count = page.copyRootCounts(s.row, n, batch.roots(), 0, batch.rootCounts(), 0);");
 		line(out, 7, "if (count <= 0 || count > n) throw new IllegalStateException(\"invalid page root batch\");");
 		line(out, 7, "s.rootBase = s.row;");
@@ -194,7 +209,7 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 		line(out, 6, "if (s.quad == s.until) {");
 		line(out, 7, "if (s.fiber == s.fiberEnd) {");
 		line(out, 8, "KernelRuntime.checkCancelled(cancel);");
-		line(out, 8, "int n = Math.min(batch.neighbors().length, s.fibers - s.fiber);");
+		line(out, 8, "int n = Math.min(" + demand + ", s.fibers - s.fiber);");
 		line(out, 8,
 				"int count = page.copyRowFibers(s.row, s.fiber, n, batch.neighbors(), 0, batch.multiplicities(), 0);");
 		line(out, 8, "if (count <= 0 || count > n) throw new IllegalStateException(\"invalid page fiber batch\");");
@@ -242,7 +257,7 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 		line(out, 7, "if (graph < 0L) {");
 		line(out, 8, "if (s.quad == s.contextEnd) {");
 		line(out, 9, "KernelRuntime.checkCancelled(cancel);");
-		line(out, 9, "int n = (int)Math.min((long)batch.contexts().length, s.until - s.quad);");
+		line(out, 9, "int n = (int)Math.min((long)(" + demand + "), s.until - s.quad);");
 		line(out, 9, "int count = page.copyRowQuads(s.row, Math.toIntExact(s.quad), n, batch.contextNeighbors(),"
 				+ " batch.contexts());");
 		line(out, 9, "if (count != n) throw new UnsupportedOperationException(\"missing page contexts\");");
@@ -255,6 +270,52 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 				+ " throw new IllegalStateException(\"context crossed a neighbor boundary\");");
 		line(out, 8, "graph = batch.contexts()[index];");
 		line(out, 7, "}");
+	}
+
+	/**
+	 * Every fiber has positive weight. When there are as many fibers as quads, each lane contributes exactly one row.
+	 * The caller has already accepted the root and no scalar program or graph restriction remains. The copy bound
+	 * includes the remaining offset and ensures each batch fits entirely into the consumer's current fill.
+	 */
+	private void emitDenseSink(StringBuilder out) {
+		line(out, 1, "private void fwDense" + id + "(WildcardState s, KernelProjectionCursor.WildcardPage batch,"
+				+ " NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page) {");
+		line(out, 2, "long[] neighbors = batch.neighbors();");
+		line(out, 2, "long[] weights = batch.multiplicities();");
+		line(out, 2, "while (s.fiber < s.fibers) {");
+		line(out, 3, "KernelRuntime.checkCancelled(cancel);");
+		line(out, 3, "int n = Math.min(" + demand + ", s.fibers - s.fiber);");
+		line(out, 3, "int count = page.copyRowFibers(s.row, s.fiber, n, neighbors, 0, weights, 0);");
+		line(out, 3, "if (count <= 0 || count > n) throw new IllegalStateException(\"invalid page fiber batch\");");
+		line(out, 3, "workCounters.recordWildcardPayload(0, count, 0);");
+		if (output.mods.offset > 0) {
+			line(out, 3, "int skip = (int)Math.min((long)count, " + output.mods.offset + "L - streamSkipped);");
+			line(out, 3, "streamSkipped += skip;");
+		}
+		line(out, 3, "int pos = sinkRows * " + output.stride() + ";");
+		line(out, 3, "for (int lane = 0; lane < count; lane++) {");
+		line(out, 4, "if (weights[lane] != 1L) throw new IllegalStateException(\"invalid page multiplicity\");");
+		if (telemetry) {
+			line(out, 4, "workCounters.recordFusedWildcardRow();");
+		}
+		if (output.mods.offset > 0) {
+			line(out, 4, "if (lane < skip) continue;");
+		}
+		for (int column : output.cols) {
+			String value = column == scan.producer().valueCol ? "neighbors[lane]" : "v" + column;
+			line(out, 4, "sink[pos++] = " + value + ";");
+		}
+		line(out, 3, "}");
+		line(out, 3, "s.fiber += count;");
+		line(out, 3, "int written = " + (output.mods.offset > 0 ? "count - skip" : "count") + ";");
+		line(out, 3, "sinkRows += written;");
+		if (output.mods.limit >= 0) {
+			line(out, 3, "streamReturned += written;");
+			line(out, 3, "if (streamReturned >= " + output.mods.limit + "L) { done = full = true; return; }");
+		}
+		line(out, 3, "if (sinkRows >= cap) { full = true; return; }");
+		line(out, 2, "}");
+		line(out, 1, "}");
 	}
 
 	private boolean restricted() {

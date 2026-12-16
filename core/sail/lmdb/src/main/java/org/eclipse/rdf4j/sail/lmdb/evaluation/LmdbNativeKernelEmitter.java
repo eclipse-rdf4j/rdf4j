@@ -4169,7 +4169,9 @@ final class LmdbNativeKernelEmitter {
 			int id = site.id;
 			var emitter = new LmdbNativeWildcardScanEmitter(id, site.wildcard, site.programs,
 					projectionProofs(site.schedule), telemetryEnabled(), site.isolatedScan,
-					kernel.resumable && !booleanMode, retainOnPause, booleanMode, consumer);
+					kernel.resumable && !booleanMode, retainOnPause, booleanMode, consumer,
+					(Emit) kernel.terminal,
+					booleanMode ? "1" : kernel.resumable ? sourceDemand() : "KernelRuntime.SCAN_BATCH_ROWS");
 			methods.add(emitter.render());
 			body.append("        if (fw").append(id).append(" != null) {\n");
 			boolean scoped = !booleanMode && materializedRowLimit() >= 0L;

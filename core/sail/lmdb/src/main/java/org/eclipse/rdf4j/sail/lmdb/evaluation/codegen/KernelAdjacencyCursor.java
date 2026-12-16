@@ -41,7 +41,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.Cont
 @Experimental
 @InternalUseOnly
 public final class KernelAdjacencyCursor implements AutoCloseable {
-	private static final int BATCH_SIZE = 256;
+	private static final int BATCH_SIZE = KernelRuntime.SCAN_BATCH_ROWS;
 	private static final int ARRAY_HEADER_BYTES = 16;
 	static final long MIN_REUSABLE_BATCH_BYTES = reusableBatchBytes(1, 5);
 
