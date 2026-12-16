@@ -495,6 +495,46 @@ class LmdbNativePackedMorselsTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "optional", "filteredOptional" })
+	void optionalOverCompactRootQuotesPerGroupKey(String kind) {
+		long leftPredicate = 1L;
+		long rightPredicate = 2L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(leftPredicate, 1D, 1_000_000L)
+				.predicateByObject(leftPredicate, 200_000D, 5L)
+				.predicate(rightPredicate, 1D, 5L)
+				.adjacencyServed(true);
+		SlotPlan left = LmdbNativeFactorizedQuoteTest.edge(0, leftPredicate, 1, 1_000_000D);
+		if ("filteredOptional".equals(kind)) {
+			left = new FilterPlan(left, new NativeBooleanFilter() {
+				@Override
+				public boolean accept(RowState input) {
+					return true;
+				}
+
+				@Override
+				public long batchReadMask() {
+					return 1L << 1;
+				}
+			}, 1L << 1);
+		}
+		var optional = new LeftJoinPlan(left, LmdbNativeFactorizedQuoteTest.edge(1, rightPredicate, 2, 5D), null,
+				false, null);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("n", 0, false, AggKind.COUNT),
+				AggregateSpec.slot("label", 2, false, AggKind.SAMPLE) };
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		try {
+			var quote = LmdbNativeFactorAlgebra.aggregateQuote(optional, row, new int[] { 1 }, specs).streaming();
+			assertTrue(quote.expected(LmdbNativeCostVector.Feature.GROUP_UPDATE) <= 50D,
+					"one group update per class key, got " + quote.expected(LmdbNativeCostVector.Feature.GROUP_UPDATE));
+			assertTrue(quote.expected(LmdbNativeCostVector.Feature.INDEX_SEEK) <= 50D,
+					"one right probe per class key, got " + quote.expected(LmdbNativeCostVector.Feature.INDEX_SEEK));
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@Test
 	void weightedUnionArmsKeepTheirOwnCompactRoots() {
 		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:p ?value } UNION { ?s ex:q ?value } "
