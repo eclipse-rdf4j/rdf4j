@@ -10373,12 +10373,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			// writer opened below is always fresh.
 			reserveBatchValueCapacity(data, count);
 			writeTransaction((stack, txn) -> {
-				findIds(data, coreDatatypes, indexes, ids, count, order, stack, txn);
+				findIds(data, coreDatatypes, indexes, ids, 0, count, order, stack, txn);
 				return null;
 			});
 			return;
 		}
 		readTransaction(env, (stack, txn) -> {
+			if (lexicalWriter == null && count > 1 && txn == writeTxn && isFrozenReplay()) {
+				storeFrozenBatch(data, coreDatatypes, indexes, ids, order, 0, count, txn);
+				return null;
+			}
 			if (lexicalWriter == null) {
 				reserveBatchValueCapacity(stack, txn, data, count);
 			} else {
@@ -10393,7 +10397,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			// The reservation can checkpoint and replace the owned writer. Never retain the callback's old native
 			// handle.
 			try {
-				findIds(data, coreDatatypes, indexes, ids, count, order, stack, currentWriteTxn(txn));
+				findIds(data, coreDatatypes, indexes, ids, 0, count, order, stack, currentWriteTxn(txn));
 			} catch (LmdbUtil.MapFullException mapFull) {
 				// This batch operates in the owned read callback, outside the usual writeTransaction catch.
 				if (lexicalWriter != null && currentWriterTransaction() == lexicalWriter.transaction
@@ -10404,6 +10408,27 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			return null;
 		});
+	}
+
+	/**
+	 * A conservative split-page reservation for all distinct records can exceed a small map even when the data fits.
+	 * Reserve smaller consecutive runs in the same sorted order and native transaction. Only ordinary frozen writes may
+	 * do this: they cannot checkpoint or replace the writer between runs.
+	 */
+	private void storeFrozenBatch(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids,
+			int[] order, int from, int to, long txn) throws IOException {
+		try (MemoryStack stack = stackPush()) {
+			AllocationReservation reservation = batchValueReservation(stack, txn, data, order, from, to);
+			if (to - from == 1 || !growthPolicy.hardCapacityRequired(mapSize,
+					LmdbUtil.getNewSize(pageSize, txn, 0L), reservation.requiredBytes())) {
+				resizeForAllocation(txn, reservation, null);
+				findIds(data, coreDatatypes, indexes, ids, from, to, order, stack, txn);
+				return;
+			}
+		}
+		int middle = from + (to - from) / 2;
+		storeFrozenBatch(data, coreDatatypes, indexes, ids, order, from, middle, txn);
+		storeFrozenBatch(data, coreDatatypes, indexes, ids, order, middle, to, txn);
 	}
 
 	/**
@@ -10425,10 +10450,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (!autoGrow || count == 0) {
 			return;
 		}
+		resizeForAllocation(txn, batchValueReservation(stack, txn, data, null, 0, count), null);
+	}
 
+	private AllocationReservation batchValueReservation(MemoryStack stack, long txn, byte[][] data, int[] order,
+			int from, int to) throws IOException {
 		PreparedValueFootprint footprint = new PreparedValueFootprint();
-		for (int i = 0; i < count; i++) {
-			byte[] value = data[i];
+		for (int i = from; i < to; i++) {
+			byte[] value = data[order == null ? i : order[i]];
 			footprint.addStoredRecord(value.length, pageSize);
 			if (value.length > 0 && (value[0] == LITERAL_VALUE || value[0] == URI_VALUE)) {
 				footprint.addReference();
@@ -10442,13 +10471,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			footprint.addNamedDatabase("ref_counts");
 		}
 
-		resizeForAllocation(txn, allocationReservation(stack, txn, footprint), null);
+		return allocationReservation(stack, txn, footprint);
 	}
 
-	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int count,
+	private void findIds(byte[][] data, CoreDatatype[] coreDatatypes, int[] indexes, long[] ids, int from, int to,
 			int[] order, MemoryStack stack, long txn) throws IOException {
 		BatchIdStorer storer = new BatchIdStorer(stack, txn);
-		for (int i = 0; i < count; i++) {
+		for (int i = from; i < to; i++) {
 			int dataIndex = order == null ? i : order[i];
 			ids[indexes[dataIndex]] = storer.findId(data[dataIndex], coreDatatypes[dataIndex]);
 		}

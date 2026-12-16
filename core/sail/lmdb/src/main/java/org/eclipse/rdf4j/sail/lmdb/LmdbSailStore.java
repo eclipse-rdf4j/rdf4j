@@ -2626,6 +2626,7 @@ class LmdbSailStore implements SailStore {
 				if (episode == requestedEpisode && requestedEpisode.growthStarted
 						&& --requestedEpisode.attempts == 0) {
 					episode = null;
+					mapGrowthMetrics.transition(GrowthPhase.OPEN);
 					changed.signalAll();
 				}
 			} finally {
@@ -7824,28 +7825,43 @@ class LmdbSailStore implements SailStore {
 		return estimatorConfig;
 	}
 
+	private Throwable rollbackNativeStores() {
+		Throwable failure = null;
+		try {
+			valueStore.rollback(storeNativeTransaction);
+		} catch (Throwable cleanupFailure) {
+			failure = cleanupFailure;
+		}
+		try {
+			if (multiThreadingActive) {
+				rollbackAsyncTransaction();
+				if (asyncRollbackException != null) {
+					throw new SailException("Failed to abort the asynchronous TripleStore transaction",
+							asyncRollbackException);
+				}
+			} else {
+				tripleStore.rollback(storeNativeTransaction);
+			}
+		} catch (Throwable cleanupFailure) {
+			failure = retainRollbackFailure(failure, cleanupFailure);
+		}
+		return failure;
+	}
+
+	private static void throwRollbackFailure(Throwable failure) {
+		if (failure != null) {
+			logger.warn("Failed to rollback LMDB transaction", failure);
+			if (failure instanceof Error error) {
+				throw error;
+			}
+			throw failure instanceof SailException sailException ? sailException : new SailException(failure);
+		}
+	}
+
 	void rollback() throws SailException {
 		sinkStoreAccessLock.lock();
 		try {
-			Throwable failure = null;
-			try {
-				valueStore.rollback(storeNativeTransaction);
-			} catch (Throwable cleanupFailure) {
-				failure = cleanupFailure;
-			}
-			try {
-				if (multiThreadingActive) {
-					rollbackAsyncTransaction();
-					if (asyncRollbackException != null) {
-						throw new SailException("Failed to abort the asynchronous TripleStore transaction",
-								asyncRollbackException);
-					}
-				} else {
-					tripleStore.rollback(storeNativeTransaction);
-				}
-			} catch (Throwable cleanupFailure) {
-				failure = retainRollbackFailure(failure, cleanupFailure);
-			}
+			Throwable failure = rollbackNativeStores();
 			try {
 				restorePublishedNamespaces();
 			} catch (Throwable cleanupFailure) {
@@ -7860,13 +7876,7 @@ class LmdbSailStore implements SailStore {
 			} catch (Throwable cleanupFailure) {
 				failure = retainRollbackFailure(failure, cleanupFailure);
 			}
-			if (failure != null) {
-				logger.warn("Failed to rollback LMDB transaction", failure);
-				if (failure instanceof Error error) {
-					throw error;
-				}
-				throw failure instanceof SailException sailException ? sailException : new SailException(failure);
-			}
+			throwRollbackFailure(failure);
 		} finally {
 			if (dictionaryCommitSucceeded) {
 				valueStore.commitFreshValueTransaction(freshValueSession);
@@ -8003,6 +8013,9 @@ class LmdbSailStore implements SailStore {
 			if (owner instanceof LmdbStoreConnection && !storeTxnStarted.get() && storeTransactionOwner == null
 					&& namespaceTransactionOwner == null && storeReplayDecision == null
 					&& storeNativeTransaction == null && !multiThreadingActive) {
+				// Both stores still receive logical rollback with fresh cleanup tickets. Leave shared
+				// bookkeeping alone because another writer may already be preparing its attempt.
+				throwRollbackFailure(rollbackNativeStores());
 				return;
 			}
 			if ((storeTxnStarted.get() && storeTransactionOwner != owner)

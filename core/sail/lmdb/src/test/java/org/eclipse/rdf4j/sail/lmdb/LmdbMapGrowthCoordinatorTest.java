@@ -679,6 +679,26 @@ class LmdbMapGrowthCoordinatorTest {
 	}
 
 	@Test
+	void standaloneReplayReportsOpenAfterLastRelease(@TempDir Path dataDir) throws Exception {
+		LmdbStore store = newStore(dataDir, 100);
+		store.init();
+		try {
+			LmdbSailStore backing = store.getBackingStore();
+			Object owner = new Object();
+			try (var outer = backing.beginMapGrowthAttempt(owner)) {
+				try (var nested = backing.beginMapGrowthAttempt(owner)) {
+					nested.startStatementReplay(1L);
+				}
+				assertEquals(LmdbSailStore.GrowthPhase.EMERGENCY, backing.growthMetricsSnapshot().currentPhase());
+			}
+			assertFalse(backing.growthAdmissionClosed());
+			assertEquals(LmdbSailStore.GrowthPhase.OPEN, backing.growthMetricsSnapshot().currentPhase());
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
 	@Timeout(value = 5, unit = TimeUnit.SECONDS)
 	void distinctGrowthOwnersWaitForSeparateEpisodes(@TempDir Path dataDir) throws Exception {
 		LmdbStore store = newStore(dataDir, 100);
