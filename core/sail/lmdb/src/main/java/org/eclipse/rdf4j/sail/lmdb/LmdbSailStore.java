@@ -10710,32 +10710,22 @@ class LmdbSailStore implements SailStore {
 			// for one frozen connection input. Triple-map demand uses the complete deduplicated count.
 			int additions = autoGrow && !storeTxnStarted.get() && currentWriterOwner() instanceof LmdbStoreConnection
 					&& !metadata.hasChanges() ? input.frozenAdditionCount() : -1;
-			// The prepared route cannot run below its batch minimum. Avoid opening fresh-store readers and
-			// building a structural projection whose result would be discarded even for an empty repository.
-			boolean small = additions > 0 && additions < PREPARED_BATCH_MIN_STATEMENTS;
-			if (small) {
+			// A smaller input cannot be dispatched as a prepared import. Avoid opening the empty-store
+			// probes solely to discard their result after preflight.
+			boolean fresh = (additions < 0 || additions >= PREPARED_BATCH_MIN_STATEMENTS)
+					&& shouldProjectPreparedImport(statementContributors);
+			if (additions > 0) {
 				try {
-					long bytes = valueStore.estimateSmallWriteBytes(input, additions);
-					if (bytes >= 0L) {
-						long triples = tripleStore.estimateWriteBytes(additions, metadata);
-						input.validate();
-						return new LmdbNumericWriteEstimate(triples, bytes, 0L, false, false);
-					}
-				} catch (IOException failure) {
-					throw new SailException("Unable to estimate small LMDB dictionary write", failure);
-				}
-			}
-			boolean fresh = !small && shouldProjectPreparedImport(statementContributors);
-			LmdbStoreConnection.WriteAttempt attempt = additions >= PREPARED_BATCH_MIN_STATEMENTS
-					? ((LmdbStoreConnection) currentWriterOwner()).writeAttempt()
-					: null;
-			boolean ordinary = attempt != null && IsolationLevels.SERIALIZABLE.equals(attempt.isolation());
-			if (ordinary || additions >= ValueStore.EXACT_PREFIX_STATEMENTS) {
-				try {
-					// Ordinary SERIALIZABLE writes validate one batch at a time. On the empty map account for
-					// that batch, not the structural footprint of a fresh prepared import of the entire input.
-					int initialBatch = fresh && ordinary ? Math.min(additions, bulkOperationSize) : 0;
-					long sampled = valueStore.sampleWriteBytes(input, additions, fresh && !ordinary, initialBatch);
+					LmdbStoreConnection owner = (LmdbStoreConnection) currentWriterOwner();
+					LmdbStoreConnection.WriteAttempt attempt = owner.writeAttempt();
+					// A checkpoint-free ordinary SERIALIZABLE flush still reserves and validates each native
+					// value batch. Do not extrapolate a separate fresh-import structural footprint here.
+					boolean projectsFreshImport = fresh && (attempt == null
+							|| !IsolationLevels.SERIALIZABLE.equals(attempt.isolation()));
+					int ordinaryRows = additions < PREPARED_BATCH_MIN_STATEMENTS || fresh && !projectsFreshImport
+							? Math.min(additions, bulkOperationSize)
+							: 0;
+					long sampled = valueStore.sampleWriteBytes(input, additions, projectsFreshImport, ordinaryRows);
 					if (sampled >= 0L) {
 						long triples = tripleStore.estimateWriteBytes(additions, metadata);
 						input.validate();

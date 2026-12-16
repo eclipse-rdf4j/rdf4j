@@ -711,42 +711,79 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		lmdbStore.notifySailChanged(committedEvent);
 	}
 
-	private static final Runnable NO_CLEANUP = () -> {
+	@FunctionalInterface
+	private interface RollbackStep {
+		void run(LmdbStoreConnection connection, WriteAttempt attempt);
+	}
+
+	// Keep the cleanup order fixed without capturing the connection in a new array of callbacks on every abort.
+	private static final RollbackStep[] ROLLBACK_STEPS = {
+			(c, attempt) -> c.finishReadAttempt(),
+			(c, attempt) -> c.releaseFlushBatch(),
+			(c, attempt) -> {
+				if (needsNoneCleanup(attempt)) {
+					c.lmdbStore.getBackingStore().rollbackInitialRunImport(c);
+				}
+			},
+			(c, attempt) -> {
+				if (needsNoneCleanup(attempt)) {
+					c.lmdbStore.getBackingStore().discardNonePending(c);
+				}
+			},
+			(c, attempt) -> c.lmdbStore.getBackingStore().rollback(c),
+			(c, attempt) -> c.rollbackBranches(),
+			(c, attempt) -> c.lmdbStore.getBackingStore().completeWriterRollback(c),
+			(c, attempt) -> {
+				if (needsNoneCleanup(attempt)) {
+					c.lmdbStore.getBackingStore().finishInitialNoneImport(c, attempt);
+				}
+			},
+			(c, attempt) -> c.releaseTransactionReadView(),
+			(c, attempt) -> {
+				if (c.txnLock != null && c.txnLock.isActive()) {
+					c.txnLock.release();
+				}
+			},
+			(c, attempt) -> c.releaseAdjacencyWrite(),
+			(c, attempt) -> c.completeTransactionAdmission(),
+			(c, attempt) -> c.lmdbStore.getBackingStore().rebuildAfterInitialNoneImport(),
+			(c, attempt) -> c.notifyNoneCheckpointRollback()
 	};
+
+	// A failed commit can already have cleared its attempt. In that case keep every cleanup step.
+	private static boolean needsNoneCleanup(WriteAttempt attempt) {
+		return attempt == null || attempt.isolation() == IsolationLevels.NONE;
+	}
+
+	private void releaseFlushBatch() {
+		SailSource.FlushBatch batch = flushBatch;
+		flushBatch = null;
+		privateCommit = null;
+		frozenTransaction = null;
+		if (batch != null) {
+			batch.close();
+		}
+	}
+
+	private void rollbackBranches() {
+		super.rollbackInternal();
+	}
 
 	@Override
 	protected void rollbackInternal() throws SailException {
 		WriteAttempt rollbackAttempt = writeAttempt != null ? writeAttempt
 				: lmdbStore.getBackingStore().failedWriterAttempt(this);
-		// Only a logical NONE attempt can own checkpoint state, even when an internal sink uses NONE.
-		// A failed commit can already have cleared the attempt, so keep all cleanup when it is unknown.
-		boolean cleanupNone = rollbackAttempt == null || rollbackAttempt.isolation() == IsolationLevels.NONE;
 		try (SailClosable writerOwner = lmdbStore.getBackingStore().enterWriterOwner(this)) {
-			// Every cleanup step, including notification of an already committed NONE prefix, must run even
-			// when native abort or branch retirement fails. Preserve the first failure and suppress later ones.
-			closeResources(null, this::finishReadAttempt, () -> {
-				SailSource.FlushBatch batch = flushBatch;
-				flushBatch = null;
-				privateCommit = null;
-				frozenTransaction = null;
-				if (batch != null) {
-					batch.close();
+			// A failed abort must still release every resource and notify any committed NONE prefix.
+			Throwable failure = null;
+			for (RollbackStep step : ROLLBACK_STEPS) {
+				try {
+					step.run(this, rollbackAttempt);
+				} catch (RuntimeException | Error cleanup) {
+					failure = retainCleanupFailure(failure, cleanup);
 				}
-			},
-					cleanupNone ? () -> lmdbStore.getBackingStore().rollbackInitialRunImport(this) : NO_CLEANUP,
-					cleanupNone ? () -> lmdbStore.getBackingStore().discardNonePending(this) : NO_CLEANUP,
-					() -> lmdbStore.getBackingStore().rollback(this), super::rollbackInternal,
-					() -> lmdbStore.getBackingStore().completeWriterRollback(this),
-					cleanupNone ? () -> lmdbStore.getBackingStore().finishInitialNoneImport(this, rollbackAttempt)
-							: NO_CLEANUP,
-					this::releaseTransactionReadView,
-					() -> {
-						if (txnLock != null && txnLock.isActive()) {
-							txnLock.release();
-						}
-					}, this::releaseAdjacencyWrite, this::completeTransactionAdmission,
-					() -> lmdbStore.getBackingStore().rebuildAfterInitialNoneImport(),
-					this::notifyNoneCheckpointRollback);
+			}
+			throwCleanupFailure(failure);
 		}
 	}
 
@@ -3552,20 +3589,30 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			try {
 				resource.run();
 			} catch (RuntimeException | Error cleanup) {
-				if (failure == null) {
-					failure = cleanup;
-				} else if (failure != cleanup) {
-					failure.addSuppressed(cleanup);
-				}
+				failure = retainCleanupFailure(failure, cleanup);
 			}
 		}
 		if (primary == null) {
-			if (failure instanceof Error error) {
-				throw error;
-			}
-			if (failure != null) {
-				throw (RuntimeException) failure;
-			}
+			throwCleanupFailure(failure);
+		}
+	}
+
+	private static Throwable retainCleanupFailure(Throwable failure, Throwable cleanup) {
+		if (failure == null) {
+			return cleanup;
+		}
+		if (failure != cleanup) {
+			failure.addSuppressed(cleanup);
+		}
+		return failure;
+	}
+
+	private static void throwCleanupFailure(Throwable failure) {
+		if (failure instanceof Error error) {
+			throw error;
+		}
+		if (failure != null) {
+			throw (RuntimeException) failure;
 		}
 	}
 

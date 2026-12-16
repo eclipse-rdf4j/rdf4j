@@ -9198,47 +9198,23 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Size every field of a small frozen add-only write without allocating distinct sketches or hashing lexical values.
-	 * Counting repeated values is conservative. If that sum could force map growth, or any row is large, return -1 so
-	 * the ordinary distinct-aware traversal decides instead.
-	 */
-	long estimateSmallWriteBytes(StatementInput input, int count) throws IOException {
-		DictionaryByteEstimate dictionary = new DictionaryByteEstimate(false, this::storedValueId);
-		try (CloseableIteration<Statement> rows = input.openCursor()) {
-			while (rows.hasNext()) {
-				Statement row = rows.next();
-				long before = dictionary.bytes();
-				dictionary.add(row.getSubject());
-				dictionary.add(row.getPredicate());
-				dictionary.add(row.getObject());
-				dictionary.add(row.getContext());
-				if (--count < 0 || dictionary.bytes() - before >= DictionaryByteEstimate.LARGE_RECORD_BYTES) {
-					return -1L;
-				}
-			}
-		}
-		input.validate();
-		long bytes = saturatedEstimateAdd(128L, dictionary.bytes());
-		return count == 0 && !requiresResizeForEstimatedWrite(bytes) ? bytes : -1L;
-	}
-
-	/**
-	 * Bounded forecast for a large, frozen add-only write. A forecast may request early dictionary growth even when it
-	 * does not fit in the current map. Native reservations and certified replay are authoritative.
+	 * Bounded forecast for a frozen add-only write. A forecast may request early dictionary growth even when it does
+	 * not fit in the current map. Native reservations and certified replay are authoritative.
 	 *
 	 * @return a numeric forecast or -1 to use the full traversal
 	 */
-	long sampleWriteBytes(StatementInput input, int count, boolean fresh, int initialBatch) throws IOException {
-		if (!autoGrow) {
+	long sampleWriteBytes(StatementInput input, int count, boolean fresh, int ordinaryRows) throws IOException {
+		if (!autoGrow || count <= 0) {
 			return -1L;
 		}
 		PreparedWriteProjection projection = fresh ? new PreparedWriteProjection() : null;
 		// Count repeated records conservatively. A distinct-count sketch is not worth building on this short prefix.
 		DictionaryByteEstimate dictionary = new DictionaryByteEstimate(false, this::storedValueId);
-		final int sample = 256;
-		int positions = 0;
-		IRI previousPredicate = null;
-		Resource previousContext = null;
+		// About one row per 16 for larger batches, up to the original 256-row prefix. Inspect
+		// short inputs directly so a handful of repeated positions cannot dominate the projection.
+		int sample = Math.min(count, Math.clamp(Math.ceilDiv(count, 16), 32, 256));
+		Set<Value> batch = ordinaryRows > 0 ? HashSet.newHashSet(sample * 2) : null;
+		long puts = 0;
 		try (CloseableIteration<Statement> rows = input.openCursor()) {
 			for (int i = 0; i < sample; i++) {
 				if (!rows.hasNext()) {
@@ -9246,41 +9222,50 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 				Statement row = rows.next();
 				long before = dictionary.bytes();
-				IRI predicate = row.getPredicate();
-				Resource context = row.getContext();
 				dictionary.add(row.getSubject());
-				dictionary.add(predicate);
+				dictionary.add(row.getPredicate());
 				dictionary.add(row.getObject());
-				dictionary.add(context);
-				if (initialBatch > 0) {
-					// Count both endpoints, but discount runs of identical predicate and graph objects
-					// which resolveBatchValues reuses. No hashing, value comparison or extra cursor.
-					positions += 2 + (predicate != previousPredicate ? 1 : 0)
-							+ (context != null && context != previousContext ? 1 : 0);
-					previousPredicate = predicate;
-					previousContext = context;
-				}
+				dictionary.add(row.getContext());
 				if (dictionary.bytes() - before > DictionaryByteEstimate.LARGE_RECORD_BYTES) {
 					// Avoid extrapolating one very large record across the entire transaction.
 					return -1L;
 				}
-				if (projection != null) {
+				if (batch != null) {
+					if (row.getObject() instanceof TripleTerm) {
+						return -1L;
+					}
+					puts += sampledDictionaryPuts(row.getSubject(), batch);
+					puts += sampledDictionaryPuts(row.getPredicate(), batch);
+					puts += sampledDictionaryPuts(row.getObject(), batch);
+					puts += sampledDictionaryPuts(row.getContext(), batch);
+				} else if (projection != null) {
 					projection.accept(row);
 				}
 			}
 		}
 		input.validate();
+		if (batch != null) {
+			// Ordinary batches reserve two structural pages per native put. Budget both dictionary
+			// directions plus a reference count for each IRI or literal, excluding inline values.
+			// Scale only the new writes, never the existing database's branch and leaf pages.
+			long structural = saturatedEstimateMultiply(puts * 2L * pageSize, ordinaryRows) / sample;
+			long lexical = saturatedEstimateMultiply(dictionary.bytes(), count) / sample;
+			return Math.max(estimateAdvisoryWriteBytes(count), saturatedEstimateAdd(lexical, structural));
+		}
 		long bytes = Math.max(dictionary.bytes(), projection == null ? 0L : projection.bytes());
 		long extrapolated = saturatedEstimateMultiply(bytes, (count + sample - 1L) / sample);
 		long estimate = Math.max(estimateAdvisoryWriteBytes(count),
 				fresh ? extrapolated : saturatedEstimateMultiply(extrapolated, 2L));
-		if (initialBatch > 0) {
-			// Structural floor for one ordinary batch: forward, reverse and reference puts, each
-			// reserving two pages in preparedDatabaseReservation. Native admission still checks every batch.
-			long values = Math.ceilDiv((long) initialBatch * positions, sample);
-			estimate = Math.max(estimate, saturatedEstimateMultiply(values, 3L * 2L * pageSize));
-		}
 		return estimate == Long.MAX_VALUE ? -1L : estimate;
+	}
+
+	private int sampledDictionaryPuts(Value value, Set<Value> batch) {
+		// Hashing a stored lazy value can resolve it. Check its dictionary identity first.
+		if (value == null || storedValueId(value) != LmdbValue.UNKNOWN_ID
+				|| getInlineId(value) != LmdbValue.UNKNOWN_ID || !batch.add(value)) {
+			return 0;
+		}
+		return value.isBNode() ? 2 : 3;
 	}
 
 	/** One pass over the input: the observer sees every statement, so callers can count without a second cursor. */

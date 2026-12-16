@@ -2097,7 +2097,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	/** The caller retains semaphore only when shared publication state is part of the snapshot. */
 	private List<Changeset> streamingChanges(boolean publicationFrontier, Set<Changeset> preparing) {
 		if (publicationFrontier && frozenBatch != null) {
-			return List.copyOf(frozenBatch.captured);
+			return frozenBatch.capturedSnapshot();
 		}
 		List<Changeset> snapshot = publicationFrontier ? new ArrayList<>(changes) : new ArrayList<>();
 		synchronized (pending) {
@@ -2784,6 +2784,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 	private final class BranchFlushBatch implements FrozenFlush.Batch {
 		private final ArrayList<Changeset> captured;
+		private List<Changeset> snapshot;
 		private final ArrayList<Changeset> staged;
 		private final List<WriteIntent> intents;
 		private final ArrayList<SailClosable> models;
@@ -2798,6 +2799,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 		private BranchFlushBatch(List<Changeset> captured, List<Changeset> staged, List<WriteIntent> intents) {
 			this.captured = new ArrayList<>(captured);
+			this.snapshot = captured; // retainLocked supplied an immutable copy of the initial prefix.
 			this.staged = new ArrayList<>(staged);
 			this.intents = intents;
 			models = new ArrayList<>(captured.size());
@@ -2883,6 +2885,14 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			return true;
 		}
 
+		// Both validation and staging hold the branch semaphore.
+		private List<Changeset> capturedSnapshot() {
+			if (snapshot == null) {
+				snapshot = List.copyOf(captured);
+			}
+			return snapshot;
+		}
+
 		private void appendStaged(List<Changeset> additions) {
 			models.ensureCapacity(Math.addExact(models.size(), additions.size()));
 			captured.ensureCapacity(Math.addExact(captured.size(), additions.size()));
@@ -2902,6 +2912,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			}
 			membership = new Object();
 			models.addAll(acquired);
+			snapshot = null;
 			captured.addAll(additions);
 			staged.addAll(additions);
 		}
