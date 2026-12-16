@@ -468,23 +468,13 @@ services:
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
       - OTEL_SERVICE_NAME=rdf4j
       - RDF4J_OPTS=-Dorg.eclipse.rdf4j.opentelemetry.enabled=true -Dorg.eclipse.rdf4j.opentelemetry.captureQueryText=true
-      - OTEL_INSTRUMENTATION_SERVLET_ENABLED=false
-      - OTEL_INSTRUMENTATION_LOGBACK_APPENDER_ENABLED=false
-      - OTEL_INSTRUMENTATION_LOGBACK_MDC_ENABLED=false
-      - OTEL_LOGS_EXPORTER=none
 ```
 
-**Required for RDF4J Server/Workbench.** Any other OpenTelemetry Java agent behaviour (individual instrumentation modules, sampling, ...) is configured the standard OpenTelemetry way, via further `OTEL_*` environment variables that the agent reads directly - but the four settings below are not optional tuning, they work around two agent/instrumentation bugs that otherwise break RDF4J Server when the agent is attached. Set all four:
+Any other OpenTelemetry Java agent behaviour (individual instrumentation modules, sampling, exporters, ...) is configured the standard OpenTelemetry way, via further `OTEL_*` environment variables that the agent reads directly. None of them is required: RDF4J Server and Workbench work with the agent's defaults.
 
-```
-OTEL_INSTRUMENTATION_SERVLET_ENABLED=false
-OTEL_INSTRUMENTATION_LOGBACK_APPENDER_ENABLED=false
-OTEL_INSTRUMENTATION_LOGBACK_MDC_ENABLED=false
-OTEL_LOGS_EXPORTER=none
-```
+The agent has to support the Java version it runs on. The images run Java 25 and bundle an agent that supports it (the OpenTelemetry Java agent does from version 2.21.0). An agent that is older than the Java it runs on attaches without complaint and then breaks RDF4J Server and Workbench: requests fail with a `NoSuchFieldError` that names an `__opentelemetryVirtualField...` field, first seen while logging, and RDF4J Server returns binary query results with an empty body (e.g. on `GET /repositories`). Keep this in mind when you attach an agent of your own or change the Java version of the image.
 
-- `OTEL_INSTRUMENTATION_SERVLET_ENABLED=false` - **without this, RDF4J Server responses can come back empty/corrupted.** The generic Servlet auto-instrumentation interferes with RDF4J Server's manually-streamed, chunked binary query result responses - observed as an HTTP 200 response with the correct headers but a zero-byte body (e.g. on `GET /repositories`). Repository/query spans (the actual purpose of this module) are unaffected by disabling this, since those come from RDF4J's own instrumentation, not the generic Servlet instrumentation.
-- `OTEL_LOGS_EXPORTER=none`, `OTEL_INSTRUMENTATION_LOGBACK_APPENDER_ENABLED=false`, `OTEL_INSTRUMENTATION_LOGBACK_MDC_ENABLED=false` - **without these, RDF4J Server/Workbench can crash with a `NoSuchFieldError` while logging.** RDF4J Server and Workbench are deployed as two separate WARs, each bundling their own copy of `logback-classic`; the agent's logback instrumentation injects a virtual field onto the shared `LoggingEvent` class, which is not consistent across the two WARs' isolated classloaders and throws at runtime. RDF4J does not emit any OpenTelemetry log records, so disabling all three has no downside.
+Earlier versions of this page listed `OTEL_INSTRUMENTATION_SERVLET_ENABLED=false`, `OTEL_INSTRUMENTATION_LOGBACK_APPENDER_ENABLED=false`, `OTEL_INSTRUMENTATION_LOGBACK_MDC_ENABLED=false` and `OTEL_LOGS_EXPORTER=none` as required. They worked around these failures with the agent the images bundled then (2.14.0, which predates Java 25) and are no longer needed. They remain valid tuning: RDF4J emits no OpenTelemetry log records, and repository/query spans come from RDF4J's own instrumentation, not from the agent's Servlet instrumentation.
 
 ### Repository Configuration
 
