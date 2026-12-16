@@ -42,6 +42,13 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 	private final Binding nativeOnly = new Binding(this, false);
 	private final Binding admitted = new Binding(this, true);
 	private volatile Boolean tripleTerms;
+	// Only the single consumer of a buffered result publishes this hint. Worker and ordinary read
+	// activations never claim it. A match proves that the outer pull already installed this query.
+	private volatile Thread readAheadThread;
+	private final QueryExecutionContext.Activation finishReadAhead = () -> {
+		readAheadThread = null;
+		CURRENT.set(null);
+	};
 
 	LmdbRuntimeProperties() {
 	}
@@ -63,6 +70,15 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 	}
 
 	private static QueryExecutionContext.Activation install(Binding binding, Binding previous) {
+		if (previous != null && previous.query.readAheadThread == Thread.currentThread()) {
+			// A nested query temporarily owns this thread. Do not let a callback borrow the suspended pull.
+			previous.query.readAheadThread = null;
+			CURRENT.set(binding);
+			return () -> {
+				CURRENT.set(previous);
+				previous.query.readAheadThread = Thread.currentThread();
+			};
+		}
 		CURRENT.set(binding);
 		return previous == null ? CLEAR : () -> CURRENT.set(previous);
 	}
@@ -73,10 +89,23 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		return previous == admitted ? UNCHANGED : install(admitted, previous);
 	}
 
-	/** Native worker dispatch carries properties itself and does not require a generic admission per row. */
+	/** Only for the serial, callback-free group of rows covered by BufferedIteration. */
+	QueryExecutionContext.Activation activateReadAhead() {
+		if (CURRENT.get() != null) {
+			return activateSail();
+		}
+		CURRENT.set(admitted);
+		readAheadThread = Thread.currentThread();
+		return finishReadAhead;
+	}
+
+	/** Native dispatch carries its own settings. A pull covered by the same query needs no activation. */
 	public QueryExecutionContext.Activation activateNative() {
+		if (readAheadThread == Thread.currentThread()) {
+			return null;
+		}
 		Binding previous = CURRENT.get();
-		return previous != null && previous.query == this ? UNCHANGED : install(nativeOnly, previous);
+		return previous != null && previous.query == this ? null : install(nativeOnly, previous);
 	}
 
 	/**

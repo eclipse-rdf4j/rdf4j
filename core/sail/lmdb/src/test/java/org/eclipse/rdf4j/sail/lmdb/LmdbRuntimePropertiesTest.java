@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Method;
 import java.util.concurrent.Executors;
@@ -24,6 +25,74 @@ import org.junit.jupiter.api.parallel.Resources;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbRuntimePropertiesTest {
 	private static final String NODE_PREDICATE_KERNELS = "rdf4j.lmdb.janinoCodegen.nodePredicates";
+
+	@Test
+	void nativePullBorrowsOnlyItsOwnActiveSailScope() throws Exception {
+		checkNativePull(false);
+		checkNativePull(true);
+	}
+
+	private static void checkNativePull(boolean buffered) throws Exception {
+		var owner = new LmdbRuntimeProperties();
+		var nested = new LmdbRuntimeProperties();
+		try (var executor = Executors.newSingleThreadExecutor()) {
+			try (var sail = buffered ? owner.activateReadAhead() : owner.activateSail()) {
+				assertThat(owner.activateNative()).as("no second activation for a covered pull").isNull();
+				try (var other = nested.activate()) {
+					assertThat(LmdbRuntimeProperties.current()).isSameAs(nested);
+					try (var ownPull = owner.activateNative()) {
+						assertThat(ownPull).isNotNull();
+						assertThat(LmdbRuntimeProperties.current()).isSameAs(owner);
+					}
+					assertThat(LmdbRuntimeProperties.current()).isSameAs(nested);
+				}
+				assertThat(LmdbRuntimeProperties.current()).isSameAs(owner);
+				assertThat(owner.activateNative()).isNull();
+				executor.submit(() -> {
+					try (var worker = owner.activateNative()) {
+						assertThat(worker).isNotNull();
+						assertThat(LmdbRuntimeProperties.current()).isSameAs(owner);
+					}
+					try (var admission = owner.activateSail()) {
+						assertThat(owner.activateNative()).isNull();
+					}
+					assertThat(LmdbRuntimeProperties.current()).isNull();
+				}).get();
+				assertThat(owner.activateNative()).isNull();
+			}
+			assertThat(LmdbRuntimeProperties.current()).isNull();
+			try (var direct = owner.activateNative()) {
+				assertThat(direct).isNotNull();
+				assertThat(LmdbRuntimeProperties.current()).isSameAs(owner);
+			}
+			assertThat(LmdbRuntimeProperties.current()).isNull();
+		}
+	}
+
+	@Test
+	void failedReadAheadReleasesTheThreadAndRestoresOuterQueries() {
+		var owner = new LmdbRuntimeProperties();
+		var other = new LmdbRuntimeProperties();
+		var failure = new IllegalStateException("buffered transfer failed");
+		assertThatThrownBy(() -> {
+			try (var read = owner.activateReadAhead()) {
+				try (var nested = other.activateReadAhead()) {
+					assertThat(LmdbRuntimeProperties.current()).isSameAs(other);
+					try (var resumed = owner.activateNative()) {
+						assertThat(resumed).isNotNull();
+						assertThat(LmdbRuntimeProperties.current()).isSameAs(owner);
+						throw failure;
+					}
+				}
+			}
+		}).isSameAs(failure);
+		assertThat(LmdbRuntimeProperties.current()).isNull();
+		try (var standalone = owner.activateNative()) {
+			assertThat(standalone).isNotNull();
+			assertThat(LmdbRuntimeProperties.current()).isSameAs(owner);
+		}
+		assertThat(LmdbRuntimeProperties.current()).isNull();
+	}
 
 	@Test
 	void nestedAndCrossThreadReadsKeepAbsenceWithoutCachingTheFallback() throws Exception {

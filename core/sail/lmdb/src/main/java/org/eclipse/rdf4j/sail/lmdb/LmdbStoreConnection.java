@@ -4465,7 +4465,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			boolean producerStopped = false;
 			// The whole read-ahead loop is one query activation, including every deferred hasNext/next pair.
 			capture.deferCapture = true;
-			try (var ignored = capture.properties.activateSail()) {
+			try (var ignored = capture.properties.activateReadAhead()) {
 				for (int i = 0; i < count && read.canContinueOnThisThread(); i++) {
 					if (Thread.currentThread().isInterrupted()) {
 						break;
