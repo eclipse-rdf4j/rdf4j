@@ -1048,33 +1048,12 @@ public final class LmdbNativeExpressionCompiler {
 
 	private LmdbNativeCompiledTruth compileStoredStringPredicate(ValueExpr input, LmdbNativeCompiledString text,
 			Kind predicate, String needle, LmdbNativeCompiledTruth decoded) {
-		ValueExpr operand = input;
-		CaseMode caseMode = CaseMode.NONE;
-		if (operand instanceof FunctionCall transform) {
-			if (transform.getArgs().size() != 1 || LmdbNativeFunctionLibrary.entry(transform) == null) {
-				return decoded;
-			}
-			if (FN.LOWER_CASE.stringValue().equals(transform.getURI())) {
-				caseMode = CaseMode.LOWER;
-			} else if (FN.UPPER_CASE.stringValue().equals(transform.getURI())) {
-				caseMode = CaseMode.UPPER;
-			} else {
-				return decoded;
-			}
-			operand = transform.getArgs().getFirst();
-		}
-		boolean lexical = operand instanceof Str;
-		ValueExpr leaf = lexical ? ((Str) operand).getArg() : operand;
-		if (!(leaf instanceof Var variable) || variable.hasValue()) {
+		StoredString stored = storedString(input, slots, predicate, needle);
+		if (stored == null || stored.recipe() == null) {
 			return decoded;
 		}
-		int slot = slots.slot(variable.getName());
-		var store = slot == NO_SLOT ? null : codec.storeForSource(source);
+		var store = codec.storeForSource(source);
 		if (store == null || store.getFormat().isLegacy()) {
-			return decoded;
-		}
-		LmdbNativeStringMatcher.Recipe recipe = LmdbNativeStringMatcher.compile(needle, predicate, caseMode);
-		if (recipe == null) {
 			return decoded;
 		}
 		return truth(text.requiredMask, row -> {
@@ -1082,13 +1061,43 @@ public final class LmdbNativeExpressionCompiler {
 			if (text.invocationShared()) {
 				return decoded.evaluator.eval(row);
 			}
-			return switch (codec.matchStoredLiteral(row, slot, lexical, recipe)) {
+			return switch (codec.matchStoredLiteral(row, stored.slot(), stored.lexical(), stored.recipe())) {
 			case TRUE -> TRUE;
 			case FALSE -> FALSE;
 			case ERROR -> ERROR;
 			case DECLINE -> decoded.evaluator.eval(row);
 			};
 		});
+	}
+
+	/** Shared recognition for the ordinary evaluator and generated direct-ID filters. */
+	record StoredString(int slot, boolean lexical, LmdbNativeStringMatcher.Recipe recipe) {
+	}
+
+	static StoredString storedString(ValueExpr input, LmdbNativeSlotResolver slots, Kind predicate, String needle) {
+		ValueExpr operand = input;
+		CaseMode caseMode = CaseMode.NONE;
+		if (operand instanceof FunctionCall transform) {
+			if (transform.getArgs().size() != 1 || LmdbNativeFunctionLibrary.entry(transform) == null) {
+				return null;
+			}
+			if (FN.LOWER_CASE.stringValue().equals(transform.getURI())) {
+				caseMode = CaseMode.LOWER;
+			} else if (FN.UPPER_CASE.stringValue().equals(transform.getURI())) {
+				caseMode = CaseMode.UPPER;
+			} else {
+				return null;
+			}
+			operand = transform.getArgs().getFirst();
+		}
+		boolean lexical = operand instanceof Str;
+		ValueExpr leaf = lexical ? ((Str) operand).getArg() : operand;
+		if (!(leaf instanceof Var variable) || variable.hasValue()) {
+			return null;
+		}
+		int slot = slots.slot(variable.getName());
+		return slot < 0 ? null
+				: new StoredString(slot, lexical, LmdbNativeStringMatcher.compile(needle, predicate, caseMode));
 	}
 
 	private static LmdbNativeTruth testStringPredicate(Kind predicate, String value, String needle) {

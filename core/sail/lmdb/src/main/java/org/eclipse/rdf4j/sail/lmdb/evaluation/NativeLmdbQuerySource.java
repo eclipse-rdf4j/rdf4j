@@ -1664,6 +1664,12 @@ public interface NativeLmdbQuerySource {
 				return 0;
 			}
 
+			/** Header-only guarantee that all neighbors are valid, store-encoded ordered integers. */
+			@InternalUseOnly
+			default boolean headerOrderedIntegerNeighbors() {
+				return false;
+			}
+
 			/** Whether every quad on this page has the same context. */
 			default boolean hasCommonContext() {
 				return false;

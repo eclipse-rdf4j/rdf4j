@@ -19,7 +19,6 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -1327,7 +1326,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		final Op[] entry = new Op[LmdbNativeProducerSchedule.GRAINS];
 		final long[][] saved = new long[LmdbNativeProducerSchedule.GRAINS][];
 		final Map<FilterValue, KernelTermKindProof.PageReader> pageReaders = new IdentityHashMap<>();
-		final Map<FilterValue, IntUnaryOperator> idReaders = new IdentityHashMap<>();
+		final Map<FilterValue, KernelTermKindProof.IdReader> idReaders = new IdentityHashMap<>();
 		final Map<FilterValue, Integer> pageFacts = new IdentityHashMap<>();
 		KernelProjectionCursor cursor;
 		KernelProjectionCursor.Owner owner;
@@ -1348,7 +1347,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				}
 				for (Node node : schedule.programs.get(level)) {
 					if (node instanceof FilterValue filter && filter.pageProof != null) {
-						idReaders.put(filter, argument -> idArgumentMask(filter.args[argument]));
+						idReaders.put(filter, filter.pageProof.idReader(layout.pageGrains(filter),
+								argument -> read(filter.args[argument]),
+								hooks == null ? null : hooks.storedIdFormat()));
 					}
 				}
 			}
@@ -1564,22 +1565,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			return true;
 		}
 
-		private int idArgumentMask(Operand argument) {
-			// Only physical output columns have a proven store namespace. Bound constants, incoming mappings and
-			// computed values can carry synthetic ids whose bits happen to resemble a stored term kind.
-			if (argument.kind == Operand.COL) {
-				var layout = schedule.layout;
-				if (argument.index == layout.rootCol() || argument.index == layout.neighborCol()
-						|| argument.index == layout.predicateCol() || argument.index == layout.contextCol()) {
-					return KernelTermKindProof.maskForId(read(argument));
-				}
-			}
-			return KernelTermKindProof.ALL_TERM_KINDS;
-		}
-
 		boolean rejectsPhysicalPrefix() {
 			for (FilterValue filter : schedule.earlyPhysicalProofs) {
-				int outcomes = filter.pageProof.evaluate(idReaders.get(filter));
+				int outcomes = idReaders.get(filter).evaluate();
 				if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
 					return true;
 				}
@@ -5884,9 +5872,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			Integer pageFact = fallback == null ? projection.pageFacts.get(filter) : null;
 			int outcomes = pageFact == null ? KernelTermKindProof.ALL_OUTCOMES : pageFact;
 			if (outcomes != KernelTermKindProof.TRUE_BIT) {
-				IntUnaryOperator reader = projection.idReaders.get(filter);
+				KernelTermKindProof.IdReader reader = projection.idReaders.get(filter);
 				if (reader != null) {
-					outcomes = filter.pageProof.evaluate(reader);
+					outcomes = reader.evaluate();
 				}
 			}
 			if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {

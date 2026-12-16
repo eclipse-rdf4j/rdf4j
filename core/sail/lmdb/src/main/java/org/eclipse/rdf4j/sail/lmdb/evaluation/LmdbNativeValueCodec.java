@@ -604,7 +604,12 @@ final class LmdbNativeValueCodec {
 		if (row.summaryCell(slot) != null) {
 			return Decision.DECLINE;
 		}
-		long id = row.id(slot);
+		return matchStoredLiteral(row, slot, row.id(slot), strAccess, recipe, null, 0);
+	}
+
+	/** A generated filter supplies the current argument directly. Its scratch row holds only the binding context. */
+	Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, long id, boolean strAccess,
+			LmdbNativeStringMatcher.Recipe recipe, LmdbNativeStringMatcher[] prepared, int site) {
 		if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID) {
 			return Decision.ERROR;
 		}
@@ -625,7 +630,9 @@ final class LmdbNativeValueCodec {
 				|| (!strAccess && datatype != CoreDatatype.NONE && !stringDatatype(datatype))) {
 			return Decision.DECLINE;
 		}
-		if (row.hasDecodedValue(slot, this) || cachedDecodeExists(id, row.positionMask(slot))) {
+		boolean decoded = prepared != null && row instanceof RowState scratch ? scratch.hasDecodedValue(slot, id, this)
+				: row.hasDecodedValue(slot, this);
+		if (decoded || cachedDecodeExists(id, row.positionMask(slot))) {
 			return Decision.DECLINE;
 		}
 		// LCASE and UCASE consult the current default even when a prepared plan is reused.
@@ -637,7 +644,14 @@ final class LmdbNativeValueCodec {
 		if (execution == null || execution.isClosed()) {
 			return Decision.DECLINE;
 		}
-		LmdbNativeStringMatcher matcher = execution.stringMatcher(recipe);
+		// No matcher reservation for an entirely ineligible input or a short-circuited operand.
+		LmdbNativeStringMatcher matcher = prepared == null ? null : prepared[site];
+		if (matcher == null) {
+			matcher = execution.stringMatcher(recipe);
+			if (prepared != null) {
+				prepared[site] = matcher;
+			}
+		}
 		if (!matcher.admitted()) {
 			return Decision.DECLINE;
 		}

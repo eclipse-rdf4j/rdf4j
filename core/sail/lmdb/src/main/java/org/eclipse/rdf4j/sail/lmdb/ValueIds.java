@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 
 /**
@@ -274,6 +275,15 @@ public class ValueIds {
 			return CoreDatatype.NONE;
 		}
 		int tag = (int) (getValue(id) & CORE_LITERAL_DATATYPE_MASK);
+		return coreDatatypeForTag(tag);
+	}
+
+	/** Reverse the stable encoded datatype tag without assuming the tag is registered. */
+	@InternalUseOnly
+	public static CoreDatatype coreDatatypeForTag(int tag) {
+		if (tag <= 0 || tag >= CORE_DATATYPES_BY_TAG.length) {
+			return CoreDatatype.NONE;
+		}
 		CoreDatatype datatype = CORE_DATATYPES_BY_TAG[tag];
 		return datatype == null ? CoreDatatype.NONE : datatype;
 	}

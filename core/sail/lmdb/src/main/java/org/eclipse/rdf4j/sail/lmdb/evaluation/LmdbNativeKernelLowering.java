@@ -2477,7 +2477,40 @@ final class LmdbNativeKernelLowering {
 			return wildcardRequests.size() - 1;
 		}
 
-		private LmdbNativeKernelBindings withVariablePredicateRequests(LmdbNativeKernelBindings bindings) {
+		private void restrictPredicates(List<Node> nodes, LmdbNativeKernelBindings bindings, int[] references) {
+			for (int i = 0; i < nodes.size(); i++) {
+				Node node = nodes.get(i);
+				if (node instanceof LmdbNativeKernelIr.EnumerateWildcard scan && references[scan.view] == 1) {
+					restrictPredicates(nodes, i, scan.view, scan.predicateCol, bindings);
+				} else if (node instanceof LmdbNativeKernelIr.EnumeratePredicates scan && scan.wildcard
+						&& references[scan.view] == 1) {
+					restrictPredicates(nodes, i, scan.view, scan.predicateCol, bindings);
+				} else if (node instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan && scan.wildcard
+						&& scan.runtimePredicate.kind == Operand.COL && references[scan.adjacency] == 1) {
+					restrictPredicates(nodes, i, scan.adjacency, scan.runtimePredicate.index, bindings);
+				}
+				for (var child : childRegions(node)) {
+					restrictPredicates(child, bindings, references);
+				}
+			}
+		}
+
+		private void restrictPredicates(List<Node> nodes, int producer, int view, int column,
+				LmdbNativeKernelBindings bindings) {
+			var domain = LmdbNativePredicateDomain.leading(nodes, producer + 1, column, bindings, row.source);
+			if (domain != LmdbNativePredicateDomain.ALL) {
+				var request = wildcardRequests.get(view);
+				wildcardRequests.set(view, new LmdbNativeKernelBindings.WildcardRequest(request.bySubject(), domain));
+			}
+		}
+
+		private LmdbNativeKernelBindings withVariablePredicateRequests(LmdbNativeKernelBindings bindings,
+				Kernel kernel) {
+			if (!wildcardRequests.isEmpty()) {
+				int[] references = new int[wildcardRequests.size()];
+				countOrientationViews(kernel.pipeline, new int[adjacencies.size()], references);
+				restrictPredicates(kernel.pipeline, bindings, references);
+			}
 			return bindings.withVariablePredicateRequests(
 					nodePredicateRequests.toArray(new LmdbNativeKernelBindings.NodePredicateRequest[0]),
 					dynamicRequests.toArray(new LmdbNativeKernelBindings.DynamicRequest[0]),
@@ -6616,7 +6649,8 @@ final class LmdbNativeKernelLowering {
 					planRequests.toArray(new LmdbNativeKernelBindings.PlanRequest[0]),
 					new LmdbNativeKernelBindings.KernelGroupLayout(groupSlots.clone(), outs), hooksRequired,
 					distinctExpected, kernelResiduals.toArray(new MaskedFilter[0]));
-			return new Lowered(kernel, withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots())));
+			return new Lowered(kernel,
+					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel));
 		}
 
 		/** Follow exact aliases in the final program. Any other write must have its own producer proof. */
@@ -6885,7 +6919,8 @@ final class LmdbNativeKernelLowering {
 					scanSites.toArray(new LmdbNativeKernelBindings.ScanSite[0]),
 					planRequests.toArray(new LmdbNativeKernelBindings.PlanRequest[0]), null, false, 16,
 					kernelResiduals.toArray(new MaskedFilter[0]));
-			return new Lowered(kernel, withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots())));
+			return new Lowered(kernel,
+					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel));
 		}
 
 		private int[] emittedEngineSlots() {

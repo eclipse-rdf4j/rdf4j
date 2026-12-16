@@ -33,11 +33,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentBinding;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.LongPredicateFragment;
@@ -68,6 +70,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
 	private final KernelScalarInput scalarInput;
+	/** Lazy and worker-local. A query owns every matcher and its reservation. */
+	private LmdbNativeStringMatcher[][] storedMatchers;
 	private final KernelArithmetic.Operand[] arithmetic;
 	private final boolean orderedArithmetic;
 	private final KernelHooks keyHooks;
@@ -371,8 +375,50 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	@Override
+	public LmdbStoreFormat storedIdFormat() {
+		var store = codec == null ? null : codec.storeForSource(source);
+		return store == null ? null : store.getFormat();
+	}
+
+	@Override
 	public boolean supportsDirectScalarEvaluation() {
 		return true;
+	}
+
+	@Override
+	public int matchStoredString(int filterId, int site, long id) {
+		var scalar = filters[filterId].scalar;
+		if (scalar == null || scalar.tree() == null || codec == null) {
+			return KernelTermKindProof.ALL_OUTCOMES;
+		}
+		var strings = scalar.tree().strings();
+		var stored = strings.get(site);
+		if (scratch.summaryCell(stored.slot()) != null) {
+			return KernelTermKindProof.ALL_OUTCOMES;
+		}
+		if (storedMatchers == null) {
+			if (codec.storeForSource(source) == null || !memory.tryReserve(arrayBytes(filters.length, Long.BYTES))) {
+				return KernelTermKindProof.ALL_OUTCOMES;
+			}
+			storedMatchers = new LmdbNativeStringMatcher[filters.length][];
+		}
+		var row = storedMatchers[filterId];
+		if (row == null) {
+			if (!memory.tryReserve(arrayBytes(strings.size(), Long.BYTES))) {
+				return KernelTermKindProof.ALL_OUTCOMES;
+			}
+			row = storedMatchers[filterId] = new LmdbNativeStringMatcher[strings.size()];
+		}
+		NativeExpressionDomain.checkReader(scratch);
+		var decision = codec.matchStoredLiteral(scratch, stored.slot(), id, stored.lexical(), stored.recipe(), row,
+				site);
+		NativeExpressionDomain.checkReader(scratch);
+		return switch (decision) {
+		case TRUE -> KernelTermKindProof.TRUE_BIT;
+		case FALSE -> KernelTermKindProof.FALSE_BIT;
+		case ERROR -> KernelTermKindProof.ERROR_BIT;
+		case DECLINE -> KernelTermKindProof.ALL_OUTCOMES;
+		};
 	}
 
 	@Override

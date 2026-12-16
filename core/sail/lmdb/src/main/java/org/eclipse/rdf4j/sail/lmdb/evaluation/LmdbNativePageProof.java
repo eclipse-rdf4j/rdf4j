@@ -119,12 +119,12 @@ public final class LmdbNativePageProof {
 
 	/** SPARQL three-valued AND over abstract outcome sets. */
 	public static OutcomeMask and(OutcomeMask left, OutcomeMask right) {
-		return combine(left, right, true);
+		return AND[left.bits()][right.bits()];
 	}
 
 	/** SPARQL three-valued OR over abstract outcome sets. */
 	public static OutcomeMask or(OutcomeMask left, OutcomeMask right) {
-		return combine(left, right, false);
+		return OR[left.bits()][right.bits()];
 	}
 
 	/** SPARQL three-valued NOT over an abstract outcome set. */
@@ -143,9 +143,22 @@ public final class LmdbNativePageProof {
 		return OutcomeMask.ofBits(outcomes);
 	}
 
+	// Generated mixed filters consult these same three-valued tables for each surviving ID. Compute the
+	// cross-product once so no enum array or uncertain result needs to be allocated in the scan.
+	private static final OutcomeMask[][] AND = outcomes(true);
+	private static final OutcomeMask[][] OR = outcomes(false);
+
+	private static OutcomeMask[][] outcomes(boolean and) {
+		OutcomeMask[][] table = new OutcomeMask[ALL_OUTCOMES + 1][ALL_OUTCOMES + 1];
+		for (int a = 0; a <= ALL_OUTCOMES; a++) {
+			for (int b = 0; b <= ALL_OUTCOMES; b++) {
+				table[a][b] = combine(OutcomeMask.ofBits(a), OutcomeMask.ofBits(b), and);
+			}
+		}
+		return table;
+	}
+
 	private static OutcomeMask combine(OutcomeMask left, OutcomeMask right, boolean and) {
-		Objects.requireNonNull(left, "left");
-		Objects.requireNonNull(right, "right");
 		int outcomes = 0;
 		for (Outcome leftOutcome : Outcome.values()) {
 			if (!left.mayBe(leftOutcome)) {
@@ -198,6 +211,8 @@ public final class LmdbNativePageProof {
 		public static final OutcomeMask FALSE = new OutcomeMask(FALSE_BIT);
 		public static final OutcomeMask ERROR = new OutcomeMask(ERROR_BIT);
 		static final OutcomeMask ALL = new OutcomeMask(TRUE_BIT | FALSE_BIT | ERROR_BIT);
+		private static final OutcomeMask[] MASKS = { NONE, TRUE, FALSE, new OutcomeMask(TRUE_BIT | FALSE_BIT),
+				ERROR, new OutcomeMask(TRUE_BIT | ERROR_BIT), new OutcomeMask(FALSE_BIT | ERROR_BIT), ALL };
 
 		public OutcomeMask {
 			if ((bits & ~ALL_OUTCOMES) != 0) {
@@ -206,14 +221,10 @@ public final class LmdbNativePageProof {
 		}
 
 		public static OutcomeMask ofBits(int bits) {
-			return switch (bits) {
-			case 0 -> NONE;
-			case TRUE_BIT -> TRUE;
-			case FALSE_BIT -> FALSE;
-			case ERROR_BIT -> ERROR;
-			case TRUE_BIT | FALSE_BIT | ERROR_BIT -> ALL;
-			default -> new OutcomeMask(bits);
-			};
+			if ((bits & ~ALL_OUTCOMES) != 0) {
+				throw new IllegalArgumentException("unknown boolean outcome bits: " + bits);
+			}
+			return MASKS[bits];
 		}
 
 		public static OutcomeMask of(Outcome... outcomes) {

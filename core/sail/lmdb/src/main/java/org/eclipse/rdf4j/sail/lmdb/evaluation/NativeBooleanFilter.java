@@ -1879,6 +1879,11 @@ final class BooleanCombinationFilter implements NativeBooleanFilter {
 	}
 
 	@Override
+	public KernelScalar.Binding scalarBinding() {
+		return KernelFilterTree.bind(this);
+	}
+
+	@Override
 	public NativeScalarCosts.ScalarWork scalarWork() {
 		NativeScalarCosts.ScalarWork leftWork = left.scalarWork();
 		NativeScalarCosts.ScalarWork rightWork = right.scalarWork();

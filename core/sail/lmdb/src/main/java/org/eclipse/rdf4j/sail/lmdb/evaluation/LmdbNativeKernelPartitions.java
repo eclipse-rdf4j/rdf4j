@@ -1652,6 +1652,7 @@ final class LmdbNativeKernelPartitions {
 		private final NativeLmdbQuerySource.WildcardAdjacency delegate;
 		private final int from;
 		private final int to;
+		private final LmdbNativePredicateDomain.Selection selection;
 		private final boolean rootBounded;
 		private final long rootFrom;
 		private final long rootTo;
@@ -1663,6 +1664,17 @@ final class LmdbNativeKernelPartitions {
 		/** Creates a one-predicate view with an exact root-ordinal window inside that predicate. */
 		WildcardPredicateWindow(NativeLmdbQuerySource.WildcardAdjacency delegate, long from, long to,
 				long rootFrom, long rootTo) {
+			this(delegate, from, to, rootFrom, rootTo, null);
+		}
+
+		WildcardPredicateWindow(NativeLmdbQuerySource.WildcardAdjacency delegate,
+				LmdbNativePredicateDomain.Selection selection) {
+			this(delegate, 0L, selection.size(delegate.predicateCount()), -1L, -1L, selection);
+		}
+
+		private WildcardPredicateWindow(NativeLmdbQuerySource.WildcardAdjacency delegate, long from, long to,
+				long rootFrom, long rootTo, LmdbNativePredicateDomain.Selection selection) {
+			this.selection = selection;
 			this.delegate = Objects.requireNonNull(delegate, "delegate");
 			if (from < 0L || to < from || to > delegate.predicateCount() || to > Integer.MAX_VALUE) {
 				throw new IllegalArgumentException(
@@ -1705,7 +1717,7 @@ final class LmdbNativeKernelPartitions {
 			if (predicateOrdinal < 0 || predicateOrdinal >= predicateCount()) {
 				throw new IndexOutOfBoundsException("wildcard predicate ordinal " + predicateOrdinal);
 			}
-			return delegate.predicateAt(from + predicateOrdinal);
+			return delegate.predicateAt(physicalOrdinal(predicateOrdinal));
 		}
 
 		@Override
@@ -1713,12 +1725,19 @@ final class LmdbNativeKernelPartitions {
 			if (predicateOrdinal < 0 || predicateOrdinal >= predicateCount()) {
 				throw new IndexOutOfBoundsException("wildcard predicate ordinal " + predicateOrdinal);
 			}
-			delegate.bind(from + predicateOrdinal);
+			delegate.bind(physicalOrdinal(predicateOrdinal));
+		}
+
+		private int physicalOrdinal(int ordinal) {
+			return selection == null ? from + ordinal : selection.physical(ordinal);
 		}
 
 		@Override
 		public int boundPredicateOrdinal() {
 			int ordinal = delegate.boundPredicateOrdinal();
+			if (selection != null) {
+				return ordinal < 0 ? -1 : selection.local(ordinal);
+			}
 			return ordinal >= from && ordinal < to ? ordinal - from : -1;
 		}
 

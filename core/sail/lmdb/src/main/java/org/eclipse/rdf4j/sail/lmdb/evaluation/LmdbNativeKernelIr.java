@@ -2415,6 +2415,7 @@ final class LmdbNativeKernelIr {
 		final KernelTermKindProof pageProof;
 		final KernelScalar.Operation scalar;
 		final KernelScalar.Direct direct;
+		final KernelFilterTree tree;
 		final boolean observed;
 
 		FilterValue(int filterId, Operand[] args) {
@@ -2433,6 +2434,7 @@ final class LmdbNativeKernelIr {
 				KernelScalar.Binding binding) {
 			this.scalar = binding == null ? null : binding.operation();
 			this.direct = binding == null ? null : binding.direct();
+			this.tree = !reusable || binding == null || binding.tree() == null ? null : binding.tree().shape();
 			this.observed = binding != null && binding.outcome() != null;
 			if (args.length > 3) {
 				throw new IllegalArgumentException("value filters take at most 3 arguments");
@@ -2453,9 +2455,11 @@ final class LmdbNativeKernelIr {
 				key.append(",scalar=").append(scalar);
 				if (direct != null) {
 					key.append(",fragment=").append(direct.ir().shapeKey());
-					if (observed) {
-						key.append(",observed");
-					}
+				} else if (tree != null) {
+					tree.key(key);
+				}
+				if ((direct != null || tree != null) && observed) {
+					key.append(",observed");
 				}
 			}
 			if (pageProof != null) {

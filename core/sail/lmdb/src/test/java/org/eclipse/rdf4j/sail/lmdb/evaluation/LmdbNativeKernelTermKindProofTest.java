@@ -24,6 +24,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -44,7 +45,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
@@ -105,6 +109,44 @@ class LmdbNativeKernelTermKindProofTest {
 		assertEquals(0, run(generated, List.of(new EnumerateAdjKeys(0, 0, 1),
 				new FilterValue(0, args, true, proof)), source, mock(KernelHooks.class)));
 		verify(page).headerLiteralDatatypeTag(column);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void mixedDatatypeIdsBypassValueFilters(boolean generated) throws Exception {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		var store = mock(ValueStore.class);
+		when(store.getFormat()).thenReturn(format);
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.idSpace()).thenReturn(store);
+		when(source.nativeValueCodec()).thenReturn(new LmdbNativeValueCodec(store));
+		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
+		var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[0],
+				new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+				new LmdbNativeKernelBindings.FilterHook[0], new int[0], List.of());
+		var hooks = spy(new LmdbNativeKernelHooks(row, bindings));
+		long tagged = ValueIds.createCoreLiteralReferenceId(20L, CoreDatatype.RDF.LANGSTRING);
+		long inline = ValueIds.createId(ValueIds.T_SHORTSTRING, 1);
+		try {
+			var expression = new Compare(new ValueConstant(XSD.STRING), new Datatype(Var.of("o")),
+					Compare.CompareOp.NE);
+			var proof = NativeScalarPlan.create(expression, name -> 0, NativeScalarPlan.ResultKind.BOOLEAN, false,
+					0L, false, false).termKindProof(new int[] { 0 });
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, proof);
+			List<Node> nodes = List.of(new EnumerateAdjKeys(0, 0, 1), filter);
+			doReturn(true).when(hooks).testFilter(0, tagged, -1L, -1L);
+			doReturn(false).when(hooks).testFilter(0, inline, -1L, -1L);
+			doReturn(true).when(hooks).testFilter(0, LITERAL_BITS, -1L, -1L);
+			assertEquals(1, run(generated, nodes, adjacency(tagged), hooks));
+			assertEquals(0, run(generated, nodes, adjacency(inline), hooks));
+			assertEquals(1, run(generated, nodes, adjacency(LITERAL_BITS), hooks));
+			verify(hooks).testFilter(0, LITERAL_BITS, -1L, -1L);
+			verify(hooks, never()).testFilter(0, tagged, -1L, -1L);
+			verify(hooks, never()).testFilter(0, inline, -1L, -1L);
+		} finally {
+			hooks.closeFilters();
+			row.closeDecodedInputs();
+		}
 	}
 
 	@Test

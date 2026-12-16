@@ -234,9 +234,17 @@ public class LmdbWildcardLiteralFilterBenchmark {
 				|| "batch".equals(strategy) && payload == 0)) {
 			throw new IllegalStateException("Requested " + strategy + " but observed " + actual + " in " + plan);
 		}
-		// Subject IDs determine the order within each predicate plane. Check actual work, not just insertion order.
-		if (missesFirst && "batch".equals(actual) && payload < (long) SUBJECTS * (scale - 1) + expected) {
-			throw new IllegalStateException("Expected to decode all leading non-matches, got " + payload + " rows");
+		// Only subject-first traversal encounters the leading filler subjects. A warmed object-first plan can
+		// skip entire object runs, including those containing every filler.
+		if (missesFirst && "batch".equals(actual)) {
+			if (plan.contains("WILDCARD_ADJACENCY[direction=subject-to-object,")) {
+				if (payload < (long) SUBJECTS * (scale - 1) + expected) {
+					throw new IllegalStateException(
+							"Expected to decode all leading non-matches, got " + payload + " rows");
+				}
+			} else if (!plan.contains("WILDCARD_ADJACENCY[direction=object-to-subject,")) {
+				throw new IllegalStateException("Missing batch traversal direction in " + plan);
+			}
 		}
 		System.out.printf(
 				"# Literal filter scale=%d layout=%s limit=%s requested=%s actual=%s rows=%d compiledBinds=%d "

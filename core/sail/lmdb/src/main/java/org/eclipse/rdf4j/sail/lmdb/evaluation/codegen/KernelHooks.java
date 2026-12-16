@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 
 /**
  * Engine-side callbacks for the value tier of generated kernels. A kernel keeps loop control (which rows are visited,
@@ -89,10 +90,22 @@ public interface KernelHooks {
 	 */
 	boolean testFilter(int filterId, long a0, long a1, long a2);
 
+	/** Encoding authority for physical adjacency IDs, or null if this kernel cannot establish ownership. */
+	@InternalUseOnly
+	default LmdbStoreFormat storedIdFormat() {
+		return null;
+	}
+
 	/** Whether closed scalar fragments may replace this binding's filter callback. */
 	@InternalUseOnly
 	default boolean supportsDirectScalarEvaluation() {
 		return false;
+	}
+
+	/** Exact outcome of an eligible stored-literal test. Unknown requests the original scalar evaluator. */
+	@InternalUseOnly
+	default int matchStoredString(int filterId, int site, long id) {
+		return KernelTermKindProof.ALL_OUTCOMES;
 	}
 
 	/** Publishes an already evaluated fragment result when its wrapper tracks usage or selectivity. */

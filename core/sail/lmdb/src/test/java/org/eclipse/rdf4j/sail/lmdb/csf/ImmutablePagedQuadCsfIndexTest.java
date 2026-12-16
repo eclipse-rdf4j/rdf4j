@@ -57,6 +57,24 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void orderedNeighborHeaderIsIndependentOfSubtypeAndRootKind() {
+		long[] types = { id(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 1),
+				id(ValueIds.T_ORD_SHORT, ValueIds.ORDERED_BIAS + 2) };
+		for (boolean ordered : new boolean[] { true, false }) {
+			if (!ordered) {
+				types[1] = id(ValueIds.T_URI, ValueIds.ORDERED_BIAS + 2);
+			}
+			var rows = List.of(new Row(id(ValueIds.T_URI, 1), types, new long[] { 0, 0 }));
+			try (var index = build(1, 0, 0, rows)) {
+				var pages = index.keyDomain(0, 0).pageCursor();
+				assertThat(pages.advance()).isTrue();
+				assertThat(pages.neighborsAreOrderedIntegers()).isEqualTo(ordered);
+				assertThat(pages.advance()).isFalse();
+			}
+		}
+	}
+
+	@Test
 	void factorizesNeighbourAndContextFibres() {
 		long neighbour = id(1, 99);
 		List<Row> rows = List.of(new Row(id(1, 7),

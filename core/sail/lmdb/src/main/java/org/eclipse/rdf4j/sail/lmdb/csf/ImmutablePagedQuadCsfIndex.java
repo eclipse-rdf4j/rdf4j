@@ -5108,6 +5108,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return headerFlag(CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND);
 		}
 
+		@InternalUseOnly
+		public boolean neighborsAreOrderedIntegers() {
+			ensurePageReady();
+			return headerFlag(CompactCsfPageFormat.FLAG_ALL_ORDERED_INTEGER_NEIGHBORS);
+		}
+
 		public boolean neighborsHaveUniformLiteralDatatype() {
 			ensurePageReady();
 			return headerFlag(CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_LITERAL_DATATYPE);

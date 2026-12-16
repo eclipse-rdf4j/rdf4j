@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
+import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
@@ -326,7 +327,7 @@ final class NativeScalarPlan {
 		return termKindProof(expression, ownedSlots);
 	}
 
-	private KernelTermKindProof termKindProof(ValueExpr valueExpr, int[] argSlots) {
+	KernelTermKindProof termKindProof(ValueExpr valueExpr, int[] argSlots) {
 		if (valueExpr instanceof IsURI) {
 			return directTermKind(((IsURI) valueExpr).getArg(), argSlots, 1 << ValueIds.TERM_KIND_IRI);
 		}
@@ -340,14 +341,37 @@ final class NativeScalarPlan {
 		if (valueExpr instanceof IsBNode) {
 			return directTermKind(((IsBNode) valueExpr).getArg(), argSlots, 1 << ValueIds.TERM_KIND_BNODE);
 		}
+		if (valueExpr instanceof IsNumeric numeric) {
+			int argument = directArgument(numeric.getArg(), argSlots);
+			return argument < 0 ? KernelTermKindProof.unknown() : KernelTermKindProof.forNumeric(argument);
+		}
 		if (valueExpr instanceof IsTriple) {
 			return directTermKind(((IsTriple) valueExpr).getArg(), argSlots, 1 << ValueIds.TERM_KIND_TRIPLE);
 		}
+		if (valueExpr instanceof HasLang presence) {
+			return languageProof(presence.getArg(), argSlots, false, false);
+		}
+		if (valueExpr instanceof HasLangDir direction) {
+			return languageProof(direction.getArg(), argSlots, false, false);
+		}
+		if (valueExpr instanceof LangMatches matches && matches.getLeftArg() instanceof Lang language) {
+			String range = LmdbNativeScalarExpressionCompiler.simpleStringConstant(matches.getRightArg());
+			if (range != null) {
+				return languageProof(language.getArg(), argSlots, Literals.langMatches("", range), true);
+			}
+		}
 		if (valueExpr instanceof Compare compare && (compare.getOperator() == Compare.CompareOp.EQ
 				|| compare.getOperator() == Compare.CompareOp.NE)) {
-			boolean reversed = compare.getRightArg() instanceof Datatype;
+			boolean reversed = compare.getRightArg() instanceof Datatype || compare.getRightArg() instanceof Lang;
 			ValueExpr operand = reversed ? compare.getRightArg() : compare.getLeftArg();
 			ValueExpr constant = reversed ? compare.getLeftArg() : compare.getRightArg();
+			if (operand instanceof Lang language) {
+				String expected = LmdbNativeScalarExpressionCompiler.simpleStringConstant(constant);
+				if (expected != null) {
+					boolean whenEmpty = expected.isEmpty() == (compare.getOperator() == Compare.CompareOp.EQ);
+					return languageProof(language.getArg(), argSlots, whenEmpty, true);
+				}
+			}
 			if (operand instanceof Datatype datatype
 					&& LmdbNativeScalarExpressionCompiler.constantOperand(constant) instanceof IRI iri) {
 				int argument = directArgument(datatype.getArg(), argSlots);
@@ -372,6 +396,13 @@ final class NativeScalarPlan {
 			return KernelTermKindProof.not(termKindProof(((Not) valueExpr).getArg(), argSlots));
 		}
 		return KernelTermKindProof.unknown();
+	}
+
+	private KernelTermKindProof languageProof(ValueExpr operand, int[] argSlots, boolean whenEmpty,
+			boolean requireLiteral) {
+		int argument = directArgument(operand, argSlots);
+		return argument < 0 ? KernelTermKindProof.unknown()
+				: KernelTermKindProof.forLanguage(argument, whenEmpty, requireLiteral);
 	}
 
 	private KernelTermKindProof directTermKind(ValueExpr valueExpr, int[] argSlots, int acceptedKinds) {

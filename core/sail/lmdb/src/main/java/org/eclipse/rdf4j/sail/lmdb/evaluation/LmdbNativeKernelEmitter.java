@@ -704,6 +704,7 @@ final class LmdbNativeKernelEmitter {
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;\n")
+					.append("import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelFactorCursor;\n")
@@ -1373,6 +1374,7 @@ final class LmdbNativeKernelEmitter {
 				}
 			}
 			source.append("    private KernelHooks hooks;\n    private KernelHooks keyHooks;\n")
+					.append("    private LmdbStoreFormat ppIdFormat;\n")
 					.append("    private boolean directScalarEvaluation;\n")
 					.append("    private KernelContext context;\n")
 					.append("    private KernelRuntime.AggregateMemory aggregateMemory;\n")
@@ -1429,32 +1431,7 @@ final class LmdbNativeKernelEmitter {
 							.append(proof)
 							.append(" = ")
 							.append(proofs.get(proof).pageProof.javaExpression())
-							.append(";\n")
-							.append("    private final long[] ppIdArgs")
-							.append(site.id)
-							.append('_')
-							.append(proof)
-							.append(" = new long[3];\n")
-							.append("    private final java.util.function.IntUnaryOperator ppIdReader")
-							.append(site.id)
-							.append('_')
-							.append(proof)
-							.append(" = new java.util.function.IntUnaryOperator() {\n")
-							.append("        @Override public int applyAsInt(int argument) {\n")
-							.append("            switch (argument) {\n");
-					FilterValue filter = proofs.get(proof);
-					for (int argument = 0; argument < filter.args.length; argument++) {
-						source.append("            case ")
-								.append(argument)
-								.append(": return ")
-								.append(projectionIdArgumentMask(site.schedule, filter.args[argument], site.id, proof,
-										argument))
-								.append(";\n");
-					}
-					source.append("            default: return KernelTermKindProof.ALL_TERM_KINDS;\n")
-							.append("            }\n")
-							.append("        }\n")
-							.append("    };\n");
+							.append(";\n");
 				}
 			}
 			// Probe-deadline poll state: null cancellation (every normal run) makes each poll one masked increment
@@ -2049,6 +2026,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			source.append("        hooks = context.hooks;\n")
 					.append("        keyHooks = hooks == null ? null : hooks.keySemantics();\n")
+					.append("        ppIdFormat = hooks == null ? null : hooks.storedIdFormat();\n")
 					.append("        directScalarEvaluation = hooks == null || hooks.supportsDirectScalarEvaluation();\n");
 			if (kernel.requirements.scans > 0) {
 				source.append("        scanner = context.scanner;\n");
@@ -4639,11 +4617,9 @@ final class LmdbNativeKernelEmitter {
 				FilterValue filter = proofs.get(proof);
 				methods.add("    private int ppIdFact" + id + "_" + proof
 						+ "(long a0, long a1, long a2) {\n"
-						+ "        ppIdArgs" + id + '_' + proof + "[0] = a0;\n"
-						+ "        ppIdArgs" + id + '_' + proof + "[1] = a1;\n"
-						+ "        ppIdArgs" + id + '_' + proof + "[2] = a2;\n"
-						+ "        return ppIdProof" + id + '_' + proof + ".evaluate(ppIdReader" + id + '_' + proof
-						+ ");\n"
+						+ "        return "
+						+ filter.pageProof.idExpression(schedule.layout.pageGrains(filter), "ppIdFormat")
+						+ ";\n"
 						+ "    }\n\n");
 				methods.add("    private boolean ppFilter" + id + "_" + proof
 						+ "(long a0, long a1, long a2) {\n"
@@ -4654,7 +4630,7 @@ final class LmdbNativeKernelEmitter {
 						+ "        if ((idFact & KernelTermKindProof.TRUE_BIT) == 0) return false;\n"
 						+ "        if (idFact == KernelTermKindProof.TRUE_BIT) return true;\n"
 						+ "        workCounters.recordValueFilter();\n"
-						+ "        return " + scalarCondition(filter) + ";\n"
+						+ scalarBody(filter, "ppTree" + id + "_" + proof, schedule.layout.pageGrains(filter))
 						+ "    }\n\n");
 			}
 			emitEarlyPhysicalProofMethod(site);
@@ -4703,17 +4679,6 @@ final class LmdbNativeKernelEmitter {
 			}
 			throw new IllegalStateException("scheduled producer has no physical source: "
 					+ producer.getClass().getSimpleName());
-		}
-
-		private String projectionIdArgumentMask(LmdbNativeProducerSchedule schedule, Operand argument, int siteId,
-				int proof, int argumentPosition) {
-			LmdbNativeProducerSchedule.Layout layout = schedule.layout;
-			if (argument.kind != Operand.COL || (argument.index != layout.rootCol()
-					&& argument.index != layout.neighborCol() && argument.index != layout.predicateCol()
-					&& argument.index != layout.contextCol())) {
-				return "KernelTermKindProof.ALL_TERM_KINDS";
-			}
-			return "KernelTermKindProof.maskForId(ppIdArgs" + siteId + '_' + proof + '[' + argumentPosition + "])";
 		}
 
 		private void emitEarlyPhysicalProofMethod(ProjectionSite site) {
@@ -5522,6 +5487,23 @@ final class LmdbNativeKernelEmitter {
 			return id;
 		}
 
+		private String scalarBody(FilterValue filter, String name, int[] grains) {
+			String fallback = "        return " + scalarCondition(filter) + ";\n";
+			if (filter.tree == null) {
+				return fallback;
+			}
+			methods.add(filter.tree.method(name, filter.filterId, grains));
+			String accepted = "truth == KernelTermKindProof.TRUE_BIT";
+			if (filter.observed) {
+				accepted = "hooks.recordScalarOutcome(" + filter.filterId + ", " + accepted + ")";
+			}
+			return "        if (hooks == null) throw new IllegalStateException(\"Missing FILTER binding\");\n"
+					+ "        if (directScalarEvaluation) {\n"
+					+ "            int truth = " + name + "(a0, a1, a2);\n"
+					+ "            if (truth != KernelTermKindProof.ALL_OUTCOMES) return " + accepted + ";\n"
+					+ "        }\n" + fallback;
+		}
+
 		private static String scalarCondition(FilterValue filter) {
 			String args = "(" + filter.filterId + ", a0, a1, a2)";
 			if (filter.direct != null) {
@@ -5541,7 +5523,7 @@ final class LmdbNativeKernelEmitter {
 				methods.add("    private boolean vf" + i
 						+ "(long a0, long a1, long a2) {\n"
 						+ "        workCounters.recordValueFilter();\n"
-						+ "        return " + scalarCondition(filter) + ";\n"
+						+ scalarBody(filter, "vfTree" + i, new int[filter.args.length])
 						+ "    }\n\n");
 			}
 		}

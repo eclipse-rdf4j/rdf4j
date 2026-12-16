@@ -939,6 +939,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 
 		@Override
+		public boolean headerOrderedIntegerNeighbors() {
+			return format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION
+					&& format.inlinesLiterals() && format.usesOrderedNumericIds()
+					&& delegate.neighborsAreOrderedIntegers();
+		}
+
+		@Override
 		public int headerLiteralDatatypeTag(TermKindColumn column) {
 			if (format == null || headerTermKindMask(column) != 1 << ValueIds.TERM_KIND_LITERAL) {
 				return 0;

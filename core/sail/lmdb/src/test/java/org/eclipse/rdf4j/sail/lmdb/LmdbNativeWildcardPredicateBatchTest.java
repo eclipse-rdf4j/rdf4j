@@ -25,10 +25,12 @@ import java.util.Map;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.DCAT;
 import org.eclipse.rdf4j.model.vocabulary.DCTERMS;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
@@ -1650,6 +1652,89 @@ class LmdbNativeWildcardPredicateBatchTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void encodedProofsRejectStringPagesWithoutVisitingRoots(String strategy, @TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (var connection = repository.getConnection()) {
+			for (String filter : List.of("isNumeric(?o)", "langMatches(lang(?o), 'en')", "lang(?o) != ''")) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(
+						"SELECT * WHERE { ?s ?p ?o . FILTER(" + filter + ") }");
+				query.setForcedLmdbExecutionStrategy(strategy);
+				var plan = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(QueryResults.asList(query.evaluate())).isEmpty();
+				assertThat(plan).as(filter)
+						.contains("strategy: " + strategy + "\n", "nativeIrPagesSkippedActual=2")
+						.doesNotContain("nativeIrRootsVisitedActual=", "nativeIrNeighborValuesCopiedActual=",
+								"nativeIrValueFilterEvaluationsActual=", "nativeIrRowsPackedActual=");
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void encodedProofsAvoidCallbacksOnMixedPages(String strategy, @TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (String predicate : List.of("p", "q")) {
+				connection.add(vf.createIRI(NS, "number"), vf.createIRI(NS, predicate), vf.createLiteral(123));
+				connection.add(vf.createIRI(NS, "lang"), vf.createIRI(NS, predicate), vf.createLiteral("Hello", "en"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY);
+			query.setForcedLmdbExecutionStrategy(strategy);
+			var plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(QueryResults.asList(query.evaluate())).hasSize(4);
+			assertThat(plan).contains("strategy: " + strategy + "\n", "nativeIrPagesVisitedActual=")
+					.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void encodedProofsPreserveMixedTermsAndErrors(String strategy, @TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var values = List.of(vf.createLiteral("invalid", XSD.INTEGER), vf.createLiteral("128", XSD.BYTE),
+					vf.createLiteral("0", XSD.POSITIVE_INTEGER), vf.createLiteral("-1", XSD.UNSIGNED_INT),
+					vf.createLiteral("256", XSD.UNSIGNED_BYTE), vf.createLiteral("255", XSD.UNSIGNED_BYTE),
+					vf.createLiteral("NaN", XSD.DOUBLE), vf.createLiteral("INF", XSD.FLOAT),
+					vf.createLiteral("-INF", XSD.DOUBLE), vf.createLiteral(-4), vf.createLiteral("123", XSD.INT),
+					vf.createLiteral("string"), vf.createLiteral("Hello", "EN"), vf.createLiteral("Hi", "en-GB"),
+					vf.createLiteral("Text", "en", Literal.BaseDirection.RTL), vf.createLiteral("Hei", "no"),
+					vf.createLiteral("custom", vf.createIRI(NS, "type")), vf.createIRI(NS, "iri"), vf.createBNode());
+			connection.begin();
+			for (int i = 0; i < values.size(); i++) {
+				for (String predicate : List.of("p", "q")) {
+					connection.add(vf.createIRI(NS, "mixed" + i), vf.createIRI(NS, predicate), values.get(i));
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String filter : List.of("isNumeric(?o)", "!isNumeric(?o)", "!(xsd:string = datatype(?o))",
+					"langMatches(lang(?o), 'EN')", "langMatches(lang(?o), '*')", "langMatches(lang(?o), '')",
+					"!(lang(?o) = 'en')", "('' = lang(?o)) || isIRI(?o)",
+					"!(!isLiteral(?o) || (BOUND(?o) && CONTAINS(?o, 'string')))", "STRSTARTS(?o, '')",
+					"STRENDS(LCASE(STR(?o)), 'iri')", "CONTAINS(?o, 'H'@en) || isIRI(?o)",
+					"!(STRSTARTS(?o, 'a') && isNumeric(?o))")) {
+				String text = "SELECT * WHERE { ?s ?p ?o . FILTER(" + filter + ") }";
+				System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+				var expected = QueryResults.asList(connection.prepareTupleQuery(text).evaluate());
+				System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+				var query = (SailTupleQuery) connection.prepareTupleQuery(text);
+				query.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(query.explain(Explanation.Level.Telemetry).toString()).as(filter)
+						.contains("strategy: " + strategy + "\n");
+				assertThat(QueryResults.asList(query.evaluate())).as(filter)
+						.containsExactlyInAnyOrderElementsOf(expected);
+			}
+		}
+	}
+
 	private void openStringPlanes(File dataDir) {
 		openEmpty(dataDir, false);
 		System.setProperty(JANINO_PROPERTY, "true");
@@ -2501,6 +2586,62 @@ class LmdbNativeWildcardPredicateBatchTest {
 		assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded())
 				.as("GROUP BY predicate with COUNT(*) should use exact right-arm run multiplicity")
 				.isEqualTo(payloadBefore);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void restrictedPredicatePlanesPreserveScopeAndMultiplicity(String strategy, @TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		System.setProperty(PARALLEL_MAX_TASKS_PROPERTY, "2");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			for (String graph : List.of("g", "h")) {
+				connection.add(vf.createIRI(NS, "s0"), vf.createIRI(NS, "link"), vf.createIRI(NS, "s1"),
+						vf.createIRI(NS, graph));
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String excluded = "?s ?p ?o FILTER(?p != ex:common && ?p != ex:link && isLiteral(?o))";
+			String membership = "?s ?p ?o FILTER(?p IN (ex:even,ex:ignored,ex:missing,ex:even))";
+			String disjunction = "?s ?p ?o FILTER(sameTerm(ex:even,?p) || ?p = ex:ignored)";
+			for (String body : List.of(excluded, membership, disjunction,
+					"?s ?p ?o FILTER(?p = ex:even || isIRI(?o))",
+					"?s ?p ?o FILTER(?p = ex:missing)",
+					"?s ?p ?o FILTER(?p != ex:even && ?p = ex:even)",
+					"VALUES ?p { ex:even ex:even UNDEF } ?s ?p ?o FILTER(?p != ex:common)",
+					"GRAPH ?g { ?s ?p ?o FILTER(?p IN (ex:link, ex:missing)) }",
+					"VALUES ?s { ex:s0 ex:s1 } OPTIONAL { ?s ?p ?o FILTER(?p = ex:even) }",
+					"{ ?s ?p ?o FILTER(?p = ex:even) } UNION { ?s ?p ?o FILTER(?p = ex:link) }",
+					"{ SELECT ?p ?s WHERE { ?s ?p ?o FILTER(?p != ex:common) } } ?s ?q ?x FILTER(?q = ex:even)")) {
+				String sparql = "PREFIX ex: <" + NS + "> SELECT * WHERE { " + body + " }";
+				System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+				List<String> expected = allRows(sparql);
+				System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+				SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(sparql);
+				if (body.equals(excluded)) {
+					query.setForcedLmdbExecutionStrategy(strategy);
+					assertThat(query.explain(Explanation.Level.Telemetry).toString())
+							.contains("strategy: " + strategy + "\n", "operation=KERNEL]",
+									"nativeIrPagesVisitedActual=4");
+				} else if (body.equals(membership)) {
+					// The optimizer removes repeated and absent constants before IR selection.
+					assertThat(query.explain(Explanation.Level.Telemetry).toString())
+							.contains("ExactDomainDrive(slot=?p", "arity=2");
+				} else if (body.equals(disjunction)) {
+					assertThat(query.explain(Explanation.Level.Telemetry).toString())
+							.contains("Union(left=Pattern(", "right=Pattern(", "p=?p#1=const(");
+				}
+				assertThat(QueryResults.asList(query.evaluate())
+						.stream()
+						.map(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+						.toList())
+								.as(sparql)
+								.containsExactlyInAnyOrderElementsOf(expected);
+			}
+		}
 	}
 
 	private void open(File dataDir) {
