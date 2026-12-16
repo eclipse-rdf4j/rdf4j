@@ -670,6 +670,14 @@ interface SlotPlan {
 interface RowCursor extends AutoCloseable {
 	boolean next() throws IOException;
 
+	/**
+	 * A lower bound on successful pulls from the current buffer without a refill, exhaustion check or callback.
+	 * Inspecting it must not advance the cursor. Each pull still performs its normal cancellation and failure checks.
+	 */
+	default int bufferedRows() {
+		return 0;
+	}
+
 	/** Facts belong to this actual producer, not to a logical plan that another strategy may lower differently. */
 	default NativeExpressionDomainPolicy.Input expressionInput() {
 		return null;

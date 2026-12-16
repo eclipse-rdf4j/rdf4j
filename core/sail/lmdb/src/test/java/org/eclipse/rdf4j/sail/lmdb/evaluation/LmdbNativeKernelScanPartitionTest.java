@@ -26,15 +26,29 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.IntSupplier;
 
+import org.eclipse.rdf4j.common.iteration.BufferedIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.Query;
+import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
@@ -51,6 +65,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The partitioning contract for scan-rooted kernels (plan:
@@ -244,6 +260,82 @@ public class LmdbNativeKernelScanPartitionTest {
 		// This index-only fixture disables wildcard views. A variable predicate remains an ordinary scan,
 		// not an eligible wildcard-view rival; the forced parallel execution above proves partitioning.
 		assertFalse(telemetry.contains("irKernelWildcardInterpreted="), telemetry);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void terminalKernelReportsOnlyRowsInItsCurrentBuffer(String route) throws Exception {
+		long before = LmdbNativeKernelExecution.KERNEL_ROWS.get();
+		withKernelRows(ROWS_SCAN_JOIN, route, (rows, ready) -> {
+			assertTrue(rows.hasNext());
+			int buffered = ready.getAsInt();
+			assertTrue(buffered > 1, route + " reported " + buffered + " rows after filling its first page");
+			assertTrue(buffered <= (route.equals("irKernelParallel") ? LmdbNativeParallelKernelRows.FILL_ROWS
+					: LmdbNativeKernelExecution.rowFillSize(true)));
+			assertEquals(LmdbNativeKernelExecution.KERNEL_ROWS.get() - before, buffered);
+			for (int left = buffered; left > 0; left--) {
+				assertEquals(left, ready.getAsInt());
+				assertNotNull(rows.next().getValue("s"));
+			}
+			assertEquals(0, ready.getAsInt());
+			assertEquals(buffered, LmdbNativeKernelExecution.KERNEL_ROWS.get() - before);
+			assertTrue(rows.hasNext());
+			assertTrue(ready.getAsInt() > 0);
+			assertTrue(CooperativeCancellation.forward(rows));
+			assertEquals(0, ready.getAsInt());
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void bufferedKernelCountsRespectSliceAndPendingDistinct(String route) throws Exception {
+		withKernelRows(ROWS_SCAN_JOIN + " OFFSET 3 LIMIT 2", route, (rows, ready) -> {
+			assertTrue(rows.hasNext());
+			assertEquals(2, ready.getAsInt());
+			rows.next();
+			assertEquals(1, ready.getAsInt());
+			rows.next();
+			assertEquals(0, ready.getAsInt());
+			assertFalse(rows.hasNext());
+		});
+		withKernelRows("SELECT DISTINCT ?s WHERE { ?s ?p ?o . ?s <" + EX + "q> ?t }", route, (rows, ready) -> {
+			assertTrue(rows.hasNext());
+			rows.next();
+			assertEquals(0, ready.getAsInt(), "the consumer must still reject duplicate subjects");
+			assertTrue(rows.hasNext());
+		});
+	}
+
+	private void withKernelRows(String query, String route,
+			BiConsumer<CloseableIteration<BindingSet>, IntSupplier> check) throws Exception {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.wildcardPredicates", "false");
+		System.setProperty("rdf4j.lmdb.parallel.threads", "4");
+		System.setProperty("rdf4j.lmdb.parallel.minWorkEstimate", "1");
+		System.setProperty("rdf4j.lmdb.parallel.startupWork", "0");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		var previous = SlowQueryContextHolder.set(query, Query.QueryType.TUPLE, route);
+		try (SailDataset dataset = openDataset()) {
+			var strategy = new LmdbNativeEvaluationStrategy(
+					new SailDatasetTripleTermSource(repository.getValueFactory(), dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+			var compiled = LmdbNativeAggregateCompiler.compileRoot(root, new QueryEvaluationContext.Minimal(null),
+					strategy, (NativeLmdbQuerySource) dataset);
+			assertTrue(compiled.isSupported(), compiled.reason());
+			long parallelBefore = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+			try (var rows = compiled.step().evaluate(EmptyBindingSet.getInstance())) {
+				var ready = BufferedIteration.bufferedRowsSource(rows);
+				assertNotNull(ready);
+				assertEquals(0, ready.getAsInt());
+				check.accept(rows, ready);
+				assertEquals(route.equals("irKernelParallel"),
+						LmdbNativeParallelKernelRows.PARALLEL_RUNS.get() > parallelBefore);
+			}
+		} finally {
+			SlowQueryContextHolder.restore(previous);
+		}
 	}
 
 	private static List<String> sorted(List<String> rows) {

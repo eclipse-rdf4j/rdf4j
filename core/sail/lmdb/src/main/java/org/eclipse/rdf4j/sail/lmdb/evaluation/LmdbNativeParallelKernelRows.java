@@ -1496,6 +1496,7 @@ final class LmdbNativeParallelKernelRows {
 		private final NativeExecutionContext.WorkerTasks tasks;
 		private final int threads;
 		private final DistinctRows distinct;
+		private final boolean terminalOutput;
 		private long skipRemaining;
 		private long remaining;
 		private Page active;
@@ -1534,11 +1535,24 @@ final class LmdbNativeParallelKernelRows {
 			this.active = first;
 			this.endedWorkers = endedWorkers;
 			this.distinct = emit.distinct ? new DistinctRows(distinctAuthority) : null;
+			this.terminalOutput = LmdbNativeKernelExecution.canBindTerminalOutput(row, columnSlots);
 			this.skipRemaining = emit.mods.offset;
 			this.remaining = emit.mods.limit;
 			if (first != null) {
 				LmdbNativeKernelExecution.KERNEL_ROWS.addAndGet(first.count);
 			}
+		}
+
+		@Override
+		public int bufferedRows() {
+			// Workers have compacted residual-filter survivors. Only the active page is owned by this consumer.
+			Page page = active;
+			if (!terminalOutput || page == null || closed || distinct != null || skipRemaining > 0L
+					|| cancelled.get() || failure.get() != null || ownerCancellation.get() != null) {
+				return 0;
+			}
+			int available = page.count - activeIndex;
+			return remaining < 0L ? available : (int) Math.min(available, remaining);
 		}
 
 		@Override

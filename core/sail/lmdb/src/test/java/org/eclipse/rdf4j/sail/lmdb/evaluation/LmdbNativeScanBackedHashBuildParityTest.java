@@ -475,9 +475,12 @@ class LmdbNativeScanBackedHashBuildParityTest {
 						.lowerRows(filtered, row, optimized.expression(), true);
 				assertThat(scan).isNotNull();
 				assertThat(scan.bindings.residualFilters).hasSize(1);
+				row.terminalKernelOutput = true;
 				try (RowCursor cursor = LmdbNativeKernelExecution.tryOpenRows(filtered, row, optimized.expression())) {
 					assertThat(cursor).isNotNull();
 					assertThat(cursor.next()).isTrue();
+					assertThat(cursor.bufferedRows()).as("the residual callback is still pending").isZero();
+					assertThat(calls).hasValue(1);
 					assertThat(cursor.next()).isTrue();
 					assertThat(calls).hasValue(2);
 					assertThat(LmdbFusedSipFactorizedRuntime.currentOrNull()).isNull();
@@ -513,6 +516,7 @@ class LmdbNativeScanBackedHashBuildParityTest {
 				try (RowCursor cursor = LmdbNativeKernelExecution.tryOpenRows(step.arg, row, optimized.expression())) {
 					assertThat(cursor).isNotNull();
 					assertThat(row.bind(slot, bound)).isTrue();
+					assertThat(cursor.bufferedRows()).as("a nonterminal consumer may change entry bindings").isZero();
 					int actual = 0;
 					while (cursor.next()) {
 						assertThat(row.slots[slot]).isEqualTo(bound);

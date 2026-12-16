@@ -4107,20 +4107,28 @@ final class NativeRowsIteration
 	}
 
 	/**
-	 * Rows this iteration hands out without asking its producer for more: the row already taken and the selected rows
-	 * left in the current batch. A pending offset skips rows and can therefore reach the producer, so no batch row is
-	 * promised while one remains. A row cursor holds one row at a time; the repeats of a row with duplicate solutions
-	 * are too few to be worth reading ahead, so it promises none.
+	 * A batch has already passed DISTINCT selection. A row cursor can promise buffered results only when this iteration
+	 * has no further deduplication or offset to apply. A row held by hasNext() has already consumed its limit slot, so
+	 * count it separately.
 	 * <p>
 	 * The count is asked for by the thread that pulls this iteration, between its pulls. A concurrent close can only
 	 * make it too high, and the pull that follows then finds the iteration closed.
 	 */
 	private int readyRows() {
 		NativeBatch current = batch;
-		if (closed || batchCursor == null || current == null || remainingOffset != 0) {
+		RowCursor producer = cursor;
+		if (closed || remainingOffset != 0) {
 			return 0;
 		}
-		long ready = Math.min(Math.max(0, current.selectedCount - batchIndex), remainingLimit);
+		int buffered = 0;
+		if (current != null) {
+			buffered = Math.max(0, current.selectedCount - batchIndex);
+		} else if (producer == null || cancellation.cancellationPublished()) {
+			return 0;
+		} else if (distinctRows == null) {
+			buffered = producer.bufferedRows();
+		}
+		long ready = Math.min(buffered, remainingLimit);
 		if (next != null) {
 			ready++;
 		}

@@ -2611,6 +2611,11 @@ final class LmdbNativeKernelExecution {
 		}
 
 		@Override
+		public int bufferedRows() {
+			return closed ? 0 : delegate.bufferedRows();
+		}
+
+		@Override
 		public boolean next() throws IOException {
 			boolean hasNext;
 			if (delegate instanceof KernelRowCursor kernel && kernel.hasBufferedTerminalRow()) {
@@ -2647,6 +2652,23 @@ final class LmdbNativeKernelExecution {
 		}
 	}
 
+	/** Binding a packed row cannot reject it when its terminal output slots are unique and initially empty. */
+	static boolean canBindTerminalOutput(RowState row, int[] columnSlots) {
+		if (!row.terminalKernelOutput) {
+			return false;
+		}
+		long written = row.boundMask();
+		for (int slot : columnSlots) {
+			if (slot < 0 || slot >= row.slots.length || slot >= Long.SIZE
+					|| (written & 1L << slot) != 0L || row.slots[slot] != UNKNOWN
+					|| row.summaryCell(slot) != null) {
+				return false;
+			}
+			written |= 1L << slot;
+		}
+		return true;
+	}
+
 	/** Direct transfer for a unique, initially empty set of terminal output slots. */
 	private static final class TerminalPackedRow {
 		private final RowState row;
@@ -2658,22 +2680,6 @@ final class LmdbNativeKernelExecution {
 			this.row = row;
 			this.columnSlots = columnSlots;
 			this.entryMask = row.boundMask();
-		}
-
-		static TerminalPackedRow prove(RowState row, int[] columnSlots) {
-			if (!row.terminalKernelOutput) {
-				return null;
-			}
-			long written = row.boundMask();
-			for (int slot : columnSlots) {
-				if (slot < 0 || slot >= row.slots.length || slot >= Long.SIZE
-						|| (written & 1L << slot) != 0L || row.slots[slot] != UNKNOWN
-						|| row.summaryCell(slot) != null) {
-					return null;
-				}
-				written |= 1L << slot;
-			}
-			return new TerminalPackedRow(row, columnSlots);
 		}
 
 		void replace(long[] buffer, int offset) {
@@ -2743,7 +2749,9 @@ final class LmdbNativeKernelExecution {
 			this.row = row;
 			this.columnSlots = columnSlots;
 			this.residualFilters = residualFilters;
-			this.terminalRow = residualFilters.isEmpty() ? TerminalPackedRow.prove(row, columnSlots) : null;
+			this.terminalRow = residualFilters.isEmpty() && canBindTerminalOutput(row, columnSlots)
+					? new TerminalPackedRow(row, columnSlots)
+					: null;
 			this.hashReservation = hashReservation;
 			this.fillRows = fillRows;
 			this.dictionaryFills = dictionaryFills;
@@ -2780,6 +2788,11 @@ final class LmdbNativeKernelExecution {
 
 		private boolean hasBufferedTerminalRow() {
 			return terminalRow != null && bufferPos < bufferRows;
+		}
+
+		@Override
+		public int bufferedRows() {
+			return !closed && hasBufferedTerminalRow() ? bufferRows - bufferPos : 0;
 		}
 
 		@Override
