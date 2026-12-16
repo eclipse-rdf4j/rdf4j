@@ -6180,9 +6180,14 @@ class TripleStore implements Closeable {
 						}
 
 						@Override
-						public void remove(long subj, long pred, long obj, long context, boolean explicit)
-								throws IOException {
-							removeQuadDirect(subj, pred, obj, context, explicit);
+						public boolean remove(long subj, long pred, long obj, long context, boolean explicit,
+								long record) throws IOException {
+							boolean removed = removeQuadDirect(subj, pred, obj, context, explicit);
+							if (replayResults != null && record >= captureStart
+									&& record - captureStart < replayResults.length) {
+								replayResults[(int) (record - captureStart)] = removed;
+							}
+							return removed;
 						}
 
 						@Override
@@ -8180,9 +8185,14 @@ class TripleStore implements Closeable {
 				}
 
 				@Override
-				public void remove(long subj, long pred, long obj, long context, boolean removedExplicit)
-						throws IOException {
-					removeTriplesByContext(subj, pred, obj, context, removedExplicit, handler);
+				public boolean remove(long subj, long pred, long obj, long context, boolean removedExplicit,
+						long record) throws IOException {
+					boolean[] removed = { false };
+					removeTriplesByContext(subj, pred, obj, context, removedExplicit, quad -> {
+						removed[0] = true;
+						handler.accept(quad);
+					});
+					return removed[0];
 				}
 
 				@Override

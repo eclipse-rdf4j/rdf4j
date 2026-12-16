@@ -18,7 +18,7 @@ After this change the merged pass takes the removals as given. Absent and repeat
 
 - [x] (2026-12-16) Research and design (this document).
 - [x] (2026-12-16 12:40Z) Milestone 0: baseline at 893e619cb5. Per update: 1.000 `statementExists` calls (299,927 for 300,000 removals through the API; the 73 missing ones were not traced, see `Surprises & Discoveries`), one `storedQuadsInInputOrder` call per transaction of 1,000 at 3.05 ms, against 23.1 ms for the whole `storeTriplesAlignedWithRemovals` call (13%, inflated by method timing). Plain update times 44.6, 34.2, 33.8 µs while the load rose to 3.75; not usable. Evidence in `merged-removal-existence-evidence.txt` (untracked, repository root).
-- [ ] Milestone 1: replay reports which removals it applied.
+- [x] (2026-12-16 13:35Z) Milestone 1: replay reports which removals it applied. `ReplayAction.remove` now receives the record number and returns whether it removed the quad; the map-full replay stores that in `replayResults`, and `removeTriples` returns whether its handler saw a removal. Red: 8 compile errors in `TxnMutationJournalTest` at the new signature; green: that class 13/13 and 220 tests in `TxnMutationJournalTest`, `TripleStore*Test`, `LmdbMergedUpdateSinkTest`. The new `replayResults` entries are not read yet; Milestone 2's map-full tests cover them.
 - [ ] Milestone 2: the merged pass takes removals as given.
 - [ ] Milestone 3: measurement and module run.
 
@@ -31,6 +31,9 @@ After this change the merged pass takes the removals as given. Absent and repeat
 
 ## Decision Log
 
+- Decision: `removeTriples`'s replay action (the other implementer of `ReplayAction`) returns whether `removeTriplesByContext` called its handler, by wrapping the handler; every caller passes a non-null handler, and `removeTriplesByContext` already calls it unconditionally.
+  Rationale: the return value should mean the same in every implementation; returning a constant would be wrong.
+  Date/Author: 2026-12-16 / Claude.
 - Decision: keep the pre-check's other caller, `removeQuads` (removals without additions, and the partial-index-maintenance fallback), unchanged.
   Rationale: that path deletes per index from a list it must know in advance; the profile shows only the merged path in the update workload. Changing it would widen the blast radius for no measured gain.
   Date/Author: 2026-12-16 / Claude.
