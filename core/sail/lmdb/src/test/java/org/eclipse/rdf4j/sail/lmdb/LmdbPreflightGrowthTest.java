@@ -194,22 +194,21 @@ class LmdbPreflightGrowthTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 1, 32, 33, 1000 })
-	void smallRepeatedValuesDoNotForceMapGrowth(int count, @TempDir File dataDir) {
+	@CsvSource({ "SNAPSHOT_READ, 1", "SNAPSHOT_READ, 32", "SNAPSHOT_READ, 33", "SNAPSHOT_READ, 1000",
+			"READ_COMMITTED, 1023", "SNAPSHOT_READ, 1024", "SNAPSHOT, 1024", "SERIALIZABLE, 1024" })
+	void smallRepeatedValuesDoNotForceMapGrowth(IsolationLevels isolation, int count, @TempDir File dataDir) {
 		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig());
 		store.init();
 		try (var writer = store.getConnection()) {
 			var values = store.getBackingStore().valueStore();
 			long initialMap = values.mapSizeBytes();
-			writer.begin(IsolationLevels.SNAPSHOT_READ);
+			writer.begin(isolation);
 			for (int i = 0; i < count; i++) {
 				writer.addStatement(VF.createIRI("urn:shared:subject"), VF.createIRI("urn:shared:predicate"),
 						VF.createLiteral(i));
 			}
-			try (var publication = store.getBackingStore().beginPublication(writer)) {
-				writer.prepare();
-			}
 			writer.commit();
+			assertEquals(0, store.preparedReservations.get());
 			assertEquals(initialMap, values.mapSizeBytes());
 			assertEquals(count, writer.size());
 		} finally {

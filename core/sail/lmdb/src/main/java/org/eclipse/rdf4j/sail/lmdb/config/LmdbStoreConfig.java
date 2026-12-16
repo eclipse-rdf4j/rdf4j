@@ -283,9 +283,13 @@ import org.eclipse.rdf4j.sail.config.SailConfigException;
 )
 public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	/**
-	 * The default size of the triple database.
+	 * The original 10 MiB triple database size, retained for clients that require a compile-time constant. Use
+	 * {@link #getTripleDBSize()} for the effective size on this JVM.
 	 */
-	public static final long TRIPLE_DB_SIZE = ValueLayout.ADDRESS.byteSize() == Long.BYTES ? 512L << 20 : 10L << 20;
+	public static final long TRIPLE_DB_SIZE = 10_485_760;
+
+	private static final long DEFAULT_TRIPLE_DB_SIZE = ValueLayout.ADDRESS.byteSize() == Long.BYTES ? 512L << 20
+			: TRIPLE_DB_SIZE;
 
 	/**
 	 * The default size of the value database.
@@ -582,7 +586,7 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	}
 
 	public long getTripleDBSize() {
-		return tripleDBSize >= 0 ? tripleDBSize : TRIPLE_DB_SIZE;
+		return tripleDBSize >= 0 ? tripleDBSize : DEFAULT_TRIPLE_DB_SIZE;
 	}
 
 	public LmdbStoreConfig setValueDBSize(long valueDBSize) {

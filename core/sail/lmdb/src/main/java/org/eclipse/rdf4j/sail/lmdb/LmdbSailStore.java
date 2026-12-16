@@ -5927,6 +5927,7 @@ class LmdbSailStore implements SailStore {
 		private int frozenAdditions;
 		private boolean staging;
 		private StatementInput.Additions additions;
+		private boolean preparedImportCandidate;
 		private long tripleHint;
 		private boolean eligible;
 		private boolean committed;
@@ -6170,17 +6171,18 @@ class LmdbSailStore implements SailStore {
 				} else {
 					long rows = retained.additions.rows();
 					tripleEstimate = retained.tripleHint;
-					long freshEstimate = valueStore.frozenWriteHint(rows, rows >= PREPARED_BATCH_MIN_STATEMENTS,
-							retained.additions.namedContexts());
+					boolean namedContexts = retained.additions.namedContexts();
+					boolean prepared = retained.preparedImportCandidate && !mayHaveInferred;
+					valueEstimate = prepared ? valueStore.frozenWriteHint(rows, true, namedContexts)
+							: valueStore.ordinaryFrozenWriteHint(rows, bulkOperationSize, namedContexts);
 					// Cached high water is advisory. The native writer still checks every reservation.
 					if (reserve == 0 && !tripleStore.growthLikely(tripleEstimate)
-							&& !valueStore.growthLikely(freshEstimate)) {
+							&& !valueStore.growthLikely(valueEstimate)) {
 						return;
 					}
-					valueEstimate = preparedStatementBatchesEnabled && !mayHaveInferred && tripleStore.isEmpty()
-							&& valueStore.canStartFreshValueSession() ? freshEstimate
-									: valueStore.ordinaryFrozenWriteHint(rows, bulkOperationSize,
-											retained.additions.namedContexts());
+					if (prepared && (!tripleStore.isEmpty() || !valueStore.canStartFreshValueSession())) {
+						valueEstimate = valueStore.ordinaryFrozenWriteHint(rows, bulkOperationSize, namedContexts);
+					}
 				}
 			}
 			tripleEstimate = Math.max(tripleEstimate, reserve);
@@ -10547,6 +10549,10 @@ class LmdbSailStore implements SailStore {
 	private static final class SourceWriterOwner {
 	}
 
+	private static boolean freshImportEligible(boolean explicit, IsolationLevel level) {
+		return explicit && (IsolationLevels.NONE.equals(level) || IsolationLevels.READ_COMMITTED.equals(level));
+	}
+
 	private final class LmdbSailSource extends BackingSailSource {
 		@Override
 		public boolean requiresWriteCoordination() {
@@ -10695,6 +10701,12 @@ class LmdbSailStore implements SailStore {
 						&& statementContributors.size() == 1) {
 					RetainedFlushPublication retained = context.retainedFlush;
 					retained.additions = input.knownAdditions();
+					LmdbStoreConnection.WriteAttempt attempt = owner.writeAttempt();
+					retained.preparedImportCandidate = preparedStatementBatchesEnabled
+							&& retained.additions.rows() >= PREPARED_BATCH_MIN_STATEMENTS
+							&& attempt != null && attempt.isolation() != IsolationLevels.NONE
+							&& statementContributors.iterator().next() instanceof LmdbSailSource source
+							&& freshImportEligible(source.explicit, attempt.isolation());
 					// Compute only numeric demand here. The input and its metadata belong to this preflight.
 					SailSource.WritePreflight metadata = input.metadata();
 					retained.tripleHint = tripleStore.estimateWriteBytes(retained.additions.rows(), metadata);
@@ -11151,8 +11163,7 @@ class LmdbSailStore implements SailStore {
 			this.directWriterOwner = sourceWriterOwner;
 			this.explicit = explicit;
 			this.freshImportEligible = !(requestedWriterOwner instanceof PrivateModelWriterOwner)
-					&& explicit && level != null
-					&& (IsolationLevels.NONE.equals(level) || IsolationLevels.READ_COMMITTED.equals(level));
+					&& freshImportEligible(explicit, level);
 			this.adaptiveBulkWrites = bulkOperationSize > 0 && sketchBasedJoinEstimator == null
 					&& level != null && IsolationLevels.NONE.isCompatibleWith(level);
 			this.fixedWriterOwner = requestedWriterOwner;

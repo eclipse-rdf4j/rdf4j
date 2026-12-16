@@ -21,6 +21,8 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_env_info;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_stat;
 
 import java.io.IOException;
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -59,6 +61,23 @@ public final class TripleStoreInitializationTest {
 	private record EnvironmentStats(int pageSize, long mapSize, long lastPageNumber) {
 		long minimumMapSize() {
 			return Math.multiplyExact(Math.addExact(lastPageNumber, 1), pageSize);
+		}
+	}
+
+	@Test
+	void tripleDbSizeRemainsACompileTimeConstant() throws IOException {
+		try (var bytes = LmdbStoreConfig.class.getResourceAsStream("LmdbStoreConfig.class")) {
+			var field = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.fields()
+					.stream()
+					.filter(candidate -> candidate.fieldName().equalsString("TRIPLE_DB_SIZE"))
+					.findFirst()
+					.orElseThrow();
+			// Annotation defaults in client code require a ConstantValue attribute.
+			var constant = field.findAttribute(Attributes.constantValue());
+			assertTrue(constant.isPresent(), "TRIPLE_DB_SIZE must be a compile-time constant");
+			assertEquals(10L << 20, constant.orElseThrow().constant().constantValue());
 		}
 	}
 
