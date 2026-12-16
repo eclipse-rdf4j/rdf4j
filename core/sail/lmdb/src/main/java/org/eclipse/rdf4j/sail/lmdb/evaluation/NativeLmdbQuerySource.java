@@ -1670,6 +1670,12 @@ public interface NativeLmdbQuerySource {
 				return false;
 			}
 
+			/** Header guarantee that every fiber has exactly one graph occurrence. */
+			@InternalUseOnly
+			default boolean hasUnitFiberWeights() {
+				return false;
+			}
+
 			/** Whether every quad on this page has the same context. */
 			default boolean hasCommonContext() {
 				return false;

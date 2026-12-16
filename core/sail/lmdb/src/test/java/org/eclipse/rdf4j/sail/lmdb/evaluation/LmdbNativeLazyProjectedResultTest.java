@@ -43,15 +43,18 @@ import java.util.function.Predicate;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.query.resultio.sparqljson.CompactJsonBatch;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
@@ -59,6 +62,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -82,6 +86,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Native row projection captures lazy handles at Sail and initializes values at the repository boundary. */
 public class LmdbNativeLazyProjectedResultTest {
@@ -1066,6 +1071,64 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
+	void detachedTermsSurviveCacheEvictionGrowthAndEpochChange() {
+		var source = new DetachedStubSource();
+		var scratch = new NativeProjectedBindingSet.CaptureScratch();
+		// Start and end each pass with three conflicting keys, with enough unique terms to grow the cache.
+		long[] leaves = new long[1030];
+		for (int i = 3; i < leaves.length - 3; i++) {
+			leaves[i] = 10000L + i;
+		}
+		leaves[0] = leaves[1027] = 42;
+		leaves[1] = leaves[1028] = 1639;
+		leaves[2] = leaves[1029] = 2626;
+		Value retained = null;
+		for (int pass = 0; pass < 2; pass++) {
+			Object[] rows = aheadRows(source, 8, leaves);
+			scratch.beginReadAhead();
+			assertThat(NativeProjectedBindingSet.captureRepositoryBatch(rows, 0, rows.length, null, scratch))
+					.isEqualTo(rows.length);
+			for (int i = 0; i < rows.length; i++) {
+				var row = (BindingSet) rows[i];
+				assertThat(row.getValue("leaf").stringValue()).isEqualTo("term " + leaves[i]);
+				assertThat(row.getValue("s").stringValue()).isEqualTo("term 8");
+			}
+			Value current = ((BindingSet) rows[0]).getValue("leaf");
+			if (retained != null) {
+				assertThat(current).isEqualTo(retained).isNotSameAs(retained);
+			}
+			retained = current;
+			source.epoch += 2;
+		}
+	}
+
+	@Test
+	void packedNonAdjacentCollisionsReuseBothDetachedValues() {
+		var source = new DetachedStubSource();
+		long[] rows = { 42, 8, 1639, 8, 42, 8, 1639, 8, 42, 8 };
+		try (var producer = packedProducer(source, rows)) {
+			var packed = (NativeProjectedBindingSet.PackedResults) producer.bufferedRowsSource();
+			var scratch = new NativeProjectedBindingSet.CaptureScratch();
+			assertThat(producer.hasNext()).isTrue();
+			var first = packed.prepareCurrent(null, scratch);
+			assertThat(producer.next()).isSameAs(first);
+			assertThat(packed.captureAhead(3, null, scratch)).isEqualTo(3);
+			for (int i = 1; i <= 3; i++) {
+				var row = packed.take();
+				assertThat(row.getValue("leaf").stringValue()).isEqualTo("term " + rows[2 * i]);
+				assertThat(row.getValue("s")).isSameAs(first.getValue("s"));
+			}
+			assertThat(source.detachedLookups).isEqualTo(3);
+			source.epoch += 2;
+			assertThat(producer.hasNext()).isTrue();
+			var rebound = packed.prepareCurrent(null, scratch);
+			assertThat(producer.next()).isSameAs(rebound);
+			assertThat(rebound.getValue("leaf")).isNotSameAs(first.getValue("leaf"));
+			assertThat(source.detachedLookups).isEqualTo(5);
+		}
+	}
+
+	@Test
 	void packedRunsRetainUnchangedColumnsAcrossDictionaryCollisions() {
 		var source = new DetachedStubSource();
 		// 42 and 1639 occupy the same initial direct-mapped dictionary bucket. The varying leaf can
@@ -1120,6 +1183,194 @@ public class LmdbNativeLazyProjectedResultTest {
 			assertThat(second.getValue("subject64")).isSameAs(first.getValue("subject0"));
 			assertThat(second.getValue("leaf").stringValue()).isEqualTo("term 7");
 			assertThat(source.detachedLookups).isEqualTo(3);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void projectedJsonMatchesSnapshotsAfterLateNegotiationAndRefills() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(EX, "p");
+			connection.begin();
+			for (int i = 0; i < 513; i++) {
+				var subject = vf.createIRI(EX + i);
+				connection.add(subject, predicate, vf.createLiteral(123));
+				connection.add(subject, predicate, vf.createLiteral("blå", "nb"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail())).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?o ?s ?p WHERE { ?s ?p ?o . FILTER(isLiteral(?o) && datatype(?o) != xsd:string) }");
+			query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			var snapshots = QueryResults.asList(query.evaluate());
+			assertThat(snapshots).hasSize(1026);
+			for (boolean pretty : List.of(true, false)) {
+				for (int prefix : List.of(0, 1)) {
+					var expected = new ByteArrayOutputStream();
+					var reference = new SPARQLResultsJSONWriter(expected);
+					reference.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, pretty);
+					reference.startQueryResult(List.of("o", "s", "p"));
+					snapshots.stream().skip(prefix).forEach(reference::handleSolution);
+					reference.endQueryResult();
+					var actual = new ByteArrayOutputStream();
+					var writer = new SPARQLResultsJSONWriter(actual);
+					writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, pretty);
+					long before = NativeProjectedBindingSet.WRITER_ROWS.get();
+					if (prefix == 0) {
+						query.evaluate(writer);
+					} else {
+						try (var result = query.evaluate()) {
+							assertThat(result.next()).isEqualTo(snapshots.getFirst());
+							QueryResults.report(result, writer);
+						}
+					}
+					assertThat(NativeProjectedBindingSet.WRITER_ROWS.get()).isGreaterThan(before);
+					assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void certifiedPageEncodesConstantLiteralOnce(boolean pretty) throws Exception {
+		Kernel ir = new Kernel(2, List.of(new EnumerateAdjKeys(0, 1, 0)),
+				new Emit(new int[] { 0, 1 }, false, OutputMods.none()));
+		var kernel = KernelCompilationTestSupport.compile(ir);
+		var factory = kernel.projectionFactory();
+		kernel.close();
+		var source = new DetachedStubSource();
+		var labels = new AtomicInteger();
+		var vf = SimpleValueFactory.getInstance();
+		var constant = new SimpleLiteral("constant", vf.createIRI(EX, "type")) {
+			@Override
+			public String getLabel() {
+				labels.incrementAndGet();
+				return super.getLabel();
+			}
+		};
+		source.lookup = id -> id == 1 ? constant : vf.createIRI(EX + id);
+		String[] names = { "s", "leaf" };
+		long[] rows = new long[256 * 2];
+		var expected = new ByteArrayOutputStream();
+		var reference = new SPARQLResultsJSONWriter(expected);
+		reference.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, pretty);
+		reference.startQueryResult(List.of(names));
+		for (int i = 0; i < rows.length; i += 2) {
+			rows[i] = 1;
+			rows[i + 1] = i + 2;
+			var row = new MapBindingSet();
+			row.addBinding("s", source.lookup.apply(rows[i + 1]));
+			row.addBinding("leaf", constant);
+			reference.handleSolution(row);
+		}
+		reference.endQueryResult();
+		for (long mask : new long[] { 0L, 1L }) {
+			labels.set(0);
+			var actual = new ByteArrayOutputStream();
+			var writer = new SPARQLResultsJSONWriter(actual);
+			writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, pretty);
+			long before = NativeProjectedBindingSet.COMPILED_PROJECTION_ROWS.get();
+			var producer = packedProducer(source, rows, new int[] { 0, 1 }, names, mask,
+					Map.of("s", ValuePosition.SUBJECT, "leaf", ValuePosition.OBJECT), factory);
+			QueryResults.report(new PackedWriterResult(producer), writer);
+			assertThat(NativeProjectedBindingSet.COMPILED_PROJECTION_ROWS.get() - before).isEqualTo(256L);
+			assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+			assertThat(labels.get()).as("constant label renderings with mask %d", mask).isEqualTo(mask == 0 ? 256 : 1);
+		}
+	}
+
+	@Test
+	void writerCertificatesEndAtEpochChangesAndDeclinePartialPages() throws Exception {
+		Kernel ir = new Kernel(2, List.of(new EnumerateAdjKeys(0, 1, 0)),
+				new Emit(new int[] { 0, 1 }, false, OutputMods.none()));
+		var kernel = KernelCompilationTestSupport.compile(ir);
+		var factory = kernel.projectionFactory();
+		kernel.close();
+		for (int limit : List.of(255, 256)) {
+			var source = new DetachedStubSource();
+			long[] rows = new long[256 * 2];
+			for (int i = 0; i < rows.length; i += 2) {
+				rows[i] = 1;
+				rows[i + 1] = i + 2;
+			}
+			var producer = packedProducer(source, rows, new int[] { 0, 1 }, new String[] { "s", "leaf" }, 1L,
+					Map.of("s", ValuePosition.SUBJECT, "leaf", ValuePosition.OBJECT), factory);
+			producer.remainingLimit = limit;
+			var result = new PackedWriterResult(producer);
+			var writer = new SPARQLResultsJSONWriter(new ByteArrayOutputStream());
+			writer.startQueryResult(result.getBindingNames());
+			try (var cursor = WriterBindingSet.forWriter(result, writer, result)) {
+				WriterBindingSet.Run initial = null;
+				for (int i = 0; i < limit; i++) {
+					if (i == 32) {
+						source.epoch += 2;
+					}
+					assertThat(cursor.hasNext()).isTrue();
+					var row = (WriterBindingSet) cursor.next();
+					if (i == 0 && limit == 256) {
+						initial = row.run();
+						assertThat(initial.varyingColumn()).isZero();
+					}
+					assertThat(row.run()).isSameAs(i < 32 ? initial : null);
+				}
+				assertThat(cursor.hasNext()).isFalse();
+			}
+			writer.endQueryResult();
+		}
+	}
+
+	/** A reporting pull captures the head before looking ahead, then lends the same view to the handler. */
+	private static final class PackedWriterResult implements TupleQueryResult, WriterBindingSet.Source {
+		private final NativeRowsIteration producer;
+		private final NativeProjectedBindingSet.PackedResults packed;
+		private final NativeProjectedBindingSet.CaptureScratch scratch = new NativeProjectedBindingSet.CaptureScratch();
+		private WriterBindingSet view;
+		private int pending;
+
+		PackedWriterResult(NativeRowsIteration producer) {
+			this.producer = producer;
+			packed = (NativeProjectedBindingSet.PackedResults) producer.bufferedRowsSource();
+		}
+
+		@Override
+		public void enableWriterRows(WriterBindingSet view) {
+			this.view = view;
+		}
+
+		@Override
+		public List<String> getBindingNames() {
+			return List.of("s", "leaf");
+		}
+
+		@Override
+		public boolean hasNext() {
+			return pending > 0 || producer.hasNext();
+		}
+
+		@Override
+		public BindingSet next() {
+			if (pending > 0) {
+				pending--;
+				return packed.take(view);
+			}
+			assertThat(packed.prepareCurrent(null, scratch, view, null)).isSameAs(view);
+			BindingSet head = producer.next();
+			assertThat(head).isSameAs(view);
+			int ahead = Math.min(31, packed.getAsInt());
+			if (ahead > 0) {
+				pending = packed.captureAhead(ahead, null, scratch);
+				assertThat(pending).isEqualTo(ahead);
+			}
+			return head;
+		}
+
+		@Override
+		public void close() {
+			producer.close();
 		}
 	}
 
@@ -1218,7 +1469,7 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	private static NativeRowsIteration packedProducer(DetachedStubSource source, long[] rows, int[] slots,
-			String[] names, long constantColumns, Map<String, Integer> masks, JaninoKernel.ProjectionFactory factory) {
+			String[] names, long constantMask, Map<String, Integer> masks, JaninoKernel.ProjectionFactory factory) {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "leaf", 1), null);
 		layout.positionMasks(masks, masks);
 		layout.freeze(List.of("s", "leaf"));
@@ -1239,7 +1490,8 @@ public class LmdbNativeLazyProjectedResultTest {
 							@Override
 							void load() {
 								if (!loaded) {
-									borrow(rows, 0, rows.length / 2, constantColumns, factory);
+									borrow(rows, 0, rows.length / 2, constantMask, factory);
+									assertThat(constantColumns).isEqualTo(constantMask);
 									loaded = true;
 								}
 							}

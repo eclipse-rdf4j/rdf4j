@@ -439,8 +439,12 @@ final class LmdbNativeJaninoCodegen {
 	}
 
 	static int fill(JaninoKernel kernel, long[] rowBuffer, int maxRows, String route) {
+		return fill(kernel, rowBuffer, maxRows, route, 0);
+	}
+
+	static int fill(JaninoKernel kernel, long[] rowBuffer, int maxRows, String route, int skipBudget) {
 		try {
-			return kernel.fill(rowBuffer, maxRows);
+			return skipBudget > 0 ? kernel.fillOrSkip(rowBuffer, maxRows, skipBudget) : kernel.fill(rowBuffer, maxRows);
 		} catch (RuntimeException | Error problem) {
 			throwIfStrict("execution", route, problem);
 			throw problem;

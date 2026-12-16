@@ -53,6 +53,12 @@ public class SPARQLResultsJSONWriter extends AbstractSPARQLJSONWriter implements
 	}
 
 	@Override
+	@InternalUseOnly
+	public final boolean acceptsWriterRuns() {
+		return canWriteRuns();
+	}
+
+	@Override
 	public TupleQueryResultFormat getTupleQueryResultFormat() {
 		return TupleQueryResultFormat.JSON;
 	}

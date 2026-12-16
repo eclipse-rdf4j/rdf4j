@@ -152,6 +152,11 @@ public final class KernelWorkCounters {
 		fusedWildcardRows = increment(fusedWildcardRows);
 	}
 
+	/** Count a proven dense continuation without a counter update for every lane. */
+	public void recordFusedWildcardRows(int count) {
+		fusedWildcardRows = add(fusedWildcardRows, count);
+	}
+
 	/** The compiled producer used its ordinary traversal or projection. */
 	public void recordGenericWildcardScan() {
 		genericWildcardScans = increment(genericWildcardScans);

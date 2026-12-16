@@ -411,6 +411,7 @@ final class LmdbNativeKernelEmitter {
 		private int nextProjectionMarginalId;
 		private ProjectionSite activeProjectionSite;
 		private FlatRootExists flatRootExistsShape;
+		private boolean terminalSkip;
 
 		/**
 		 * Keys per key-only root batch. Large enough to amortize dispatch, small enough to stay L1-resident.
@@ -1389,6 +1390,9 @@ final class LmdbNativeKernelEmitter {
 						.append("    public long constantOutputColumns() {\n")
 						.append("        return fwDenseRows == sinkRows ? fwConstantColumns : 0L;\n")
 						.append("    }\n");
+			}
+			if (terminalSkip) {
+				source.append("    private int fwSkipBudget, fwSkipped;\n");
 			}
 			for (ProjectionSite site : projectionSites) {
 				if (site.wildcard != null) {
@@ -2537,6 +2541,21 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private void emitFill(StringBuilder source) {
+			if (terminalSkip) {
+				// Keep ordinary fill row-major and nonnegative. A skip-only pause uses the same failure and
+				// resumption protocol, and cannot leave budget for any future pull.
+				source.append("""
+						    public int fillOrSkip(long[] rowBuffer, int maxRows, int skipBudget) {
+						        fwSkipBudget = Math.min(maxRows, skipBudget);
+						        try {
+						            int count = fill(rowBuffer, maxRows);
+						            return fwSkipped > 0 ? -fwSkipped : count;
+						        } finally {
+						            fwSkipBudget = fwSkipped = 0;
+						        }
+						    }
+						""");
+			}
 			source.append("    public int fill(long[] rowBuffer, int maxRows) {\n")
 					.append("        if (maxRows <= 0) return 0;\n")
 					.append("        try { return fillOpen(rowBuffer, maxRows); }\n")
@@ -4256,6 +4275,7 @@ final class LmdbNativeKernelEmitter {
 					kernel.resumable && !booleanMode, retainOnPause, booleanMode, consumer,
 					(Emit) kernel.terminal,
 					booleanMode ? "1" : kernel.resumable ? sourceDemand() : "KernelRuntime.SCAN_BATCH_ROWS");
+			terminalSkip |= emitter.canSkipDensePrefix();
 			methods.add(emitter.render());
 			body.append("        if (fw").append(id).append(" != null) {\n");
 			boolean scoped = !booleanMode && materializedRowLimit() >= 0L;

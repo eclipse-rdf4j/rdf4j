@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /** Immutable projected native ids that materialize RDF values only when a caller reads a binding. */
@@ -602,19 +603,32 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 
 		private static int bucket(long id, int mask, int shift) {
 			long hash = (id ^ ((long) mask << Integer.SIZE)) * 0x9E3779B97F4A7C15L;
-			return (int) (hash >>> shift);
+			return (int) (hash >>> shift) & ~1;
 		}
 
 		Value value(long id, int mask) {
 			int bucket = bucket(id, mask, shift);
-			return ids[bucket] == id && masks[bucket] == mask ? values[bucket] : null;
+			if (ids[bucket] == id && masks[bucket] == mask && values[bucket] != null) {
+				return values[bucket];
+			}
+			return ids[bucket + 1] == id && masks[bucket + 1] == mask ? values[bucket + 1] : null;
 		}
 
 		void put(long id, int mask, Value value) {
 			if (++stored > values.length && values.length < MAX_CAPACITY) {
 				grow();
 			}
+			place(id, mask, value);
+		}
+
+		/** Keep the last two distinct insertions in each bucket without writing on a hit. */
+		private void place(long id, int mask, Value value) {
 			int bucket = bucket(id, mask, shift);
+			if (values[bucket] != null && (ids[bucket] != id || masks[bucket] != mask)) {
+				ids[bucket + 1] = ids[bucket];
+				masks[bucket + 1] = masks[bucket];
+				values[bucket + 1] = values[bucket];
+			}
 			ids[bucket] = id;
 			masks[bucket] = mask;
 			values[bucket] = value;
@@ -630,13 +644,11 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			values = new Value[capacity];
 			shift = Long.SIZE - Integer.numberOfTrailingZeros(capacity);
 			stored = 1;
-			for (int i = 0; i < oldValues.length; i++) {
+			// Reinsert the older lane first so a conflict after growth keeps the same replacement order.
+			for (int i = oldValues.length - 1; i >= 0; i--) {
 				Value value = oldValues[i];
 				if (value != null) {
-					int bucket = bucket(oldIds[i], oldMasks[i], shift);
-					ids[bucket] = oldIds[i];
-					masks[bucket] = oldMasks[i];
-					values[bucket] = value;
+					place(oldIds[i], oldMasks[i], value);
 				}
 			}
 		}
@@ -683,6 +695,19 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			private int base;
 			private int touchedTerms;
 			private boolean encoded;
+			// The writer's view may still hold the head while this batch is being filled.
+			private WriterBindingSet.Run run;
+			private TerminalPackedPage page;
+			private long borrow;
+			private DetachedProjection cache;
+			private long epoch;
+			private int nextRow;
+
+			void endRun() {
+				run = null;
+				page = null;
+				cache = null;
+			}
 
 			void begin(int length, boolean ahead) {
 				if (!ahead) {
@@ -747,11 +772,15 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				Dictionary utf8) {
 			synchronized (producer) {
 				if (!producer.packedReady || producer.closed || !scratch.batchCapture) {
+					endWriterRun();
 					return null;
 				}
 				if (columns == null) {
 					columns = producer.packedPage.projectionColumns(layout.sourceSlots);
 					previousIds = new long[columns.length];
+				}
+				if (writer != view) {
+					endWriterRun();
 				}
 				writer = view;
 				dictionary = view == null ? null : utf8;
@@ -774,6 +803,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				deferredFailure = null;
 				if (producer.closed || producer.packedReady || producer.next != null || columns == null
 						|| requested <= 0 || requested > producer.readyRows()) {
+					endWriterRun();
 					return 0;
 				}
 				scratch.beginReadAhead();
@@ -781,6 +811,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					return 0;
 				}
 				if (!producer.acceptPackedRows(count)) {
+					endWriterRun();
 					scratch.discardPrevious();
 					scratch.beginReadAhead();
 					Arrays.fill(rows, null);
@@ -799,6 +830,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				boolean ahead) {
 			CaptureState state = scratch.acquire();
 			if (state == null) {
+				endWriterRun();
 				return false;
 			}
 			boolean captured = false;
@@ -822,6 +854,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 									state.detached.packedOwner = null;
 									state.detached.packedValues = null;
 								}
+								buffers.endRun();
 								buffers.encoded = true;
 								first = start;
 								index = 0;
@@ -881,6 +914,9 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					return true;
 				});
 				if (captured) {
+					if (writer != null) {
+						certifyBatch(producer.packedPage, state.detached, start, ahead);
+					}
 					if (compiled != null) {
 						COMPILED_PROJECTION_ROWS.add(count);
 					}
@@ -891,6 +927,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			} finally {
 				// A lookup may have failed after updating just part of the previous ID vector.
 				if (!captured || ahead && deferredFailure != null) {
+					endWriterRun();
 					state.discardDetached();
 				}
 				if (!captured) {
@@ -899,6 +936,53 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				state.flushLookups();
 				scratch.release(state);
 			}
+		}
+
+		void endWriterRun() {
+			if (buffers != null) {
+				buffers.endRun();
+			}
+		}
+
+		/** Admit only complete scan blocks. A separately captured head has already consumed one limit slot. */
+		private void certifyBatch(TerminalPackedPage page, DetachedProjection cache, int start, boolean ahead) {
+			if (start != 0) {
+				if (buffers.run != null && (buffers.page != page || buffers.borrow != page.borrowSequence
+						|| buffers.nextRow != start || buffers.cache != cache || buffers.epoch != cache.epoch)) {
+					buffers.endRun();
+				}
+			} else {
+				buffers.endRun();
+				if (ahead || compiled == null || page.count != KernelRuntime.SCAN_BATCH_ROWS
+						|| producer.remainingLimit < page.count - 1L || (cache.epoch & 1L) != 0L
+						|| columns.length < 2) {
+					return;
+				}
+				// bindProjection already checked that every output belongs to the page and fits the mask.
+				long seen = 0L;
+				int varying = -1;
+				for (int target = 0; target < columns.length; target++) {
+					long bit = 1L << columns[target];
+					if ((seen & bit) != 0) {
+						return;
+					}
+					seen |= bit;
+					if ((page.constantColumns & bit) == 0) {
+						if (varying >= 0) {
+							return;
+						}
+						varying = target;
+					}
+				}
+				if (varying < 0 || (buffers.run = writer.newRun(varying)) == null) {
+					return;
+				}
+				buffers.page = page;
+				buffers.borrow = page.borrowSequence;
+				buffers.cache = cache;
+				buffers.epoch = cache.epoch;
+			}
+			buffers.nextRow = start + count;
 		}
 
 		/** Avoid opening a second dictionary reader for a projection already known to need model values. */
@@ -1114,13 +1198,14 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			preparation = terms == null && needsPreparation[current] ? values : null;
 			if (writer != null) {
 				if (writer == view) {
-					view.bind(layout.names, values, terms, sizes[current]);
+					view.bind(layout.names, values, terms, sizes[current], buffers.run);
 					WRITER_ROWS.increment();
 					if (terms != null) {
 						WRITER_UTF8_ROWS.increment();
 					}
 					return view;
 				}
+				buffers.endRun();
 				if (terms != null) {
 					values = new Value[terms.length];
 					for (int i = 0; i < terms.length; i++) {
@@ -1145,6 +1230,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					throw new NoSuchElementException();
 				}
 				assert index < count;
+				endWriterRun();
 				producer.packedPage.materialize(first + index);
 				rows[index++] = null;
 				return new NativeProjectedBindingSet(producer.source, layout, producer.row.slots);

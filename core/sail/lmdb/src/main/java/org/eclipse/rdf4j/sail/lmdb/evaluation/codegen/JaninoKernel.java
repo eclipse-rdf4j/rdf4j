@@ -37,6 +37,14 @@ public interface JaninoKernel {
 	int fill(long[] rowBuffer, int maxRows);
 
 	/**
+	 * An owning slice may accept a negative result for an exact prefix skipped without producing any rows. The skipped
+	 * count cannot exceed either budget. A producer without this proof delivers a normal terminal page.
+	 */
+	default int fillOrSkip(long[] rowBuffer, int maxRows, int skipBudget) {
+		return fill(rowBuffer, maxRows);
+	}
+
+	/**
 	 * Bit i certifies that output column i is constant throughout the last nonempty fill. Applies only to layouts of at
 	 * most 64 columns. Unannotated producers leave all columns for the consumer to compare.
 	 */

@@ -258,6 +258,10 @@ public class LmdbWildcardLiteralFilterBenchmark {
 				.forEach(System.out::println);
 	}
 
+	SailTupleQuery preparedQuery() {
+		return query;
+	}
+
 	@Benchmark
 	public int evaluate() {
 		int rows = 0;

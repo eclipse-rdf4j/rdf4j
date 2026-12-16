@@ -59,6 +59,10 @@ final class CompactJsonColumns {
 		return column;
 	}
 
+	Column named(String name) {
+		return byName.get(name);
+	}
+
 	Column get(int index) {
 		return positions[index];
 	}

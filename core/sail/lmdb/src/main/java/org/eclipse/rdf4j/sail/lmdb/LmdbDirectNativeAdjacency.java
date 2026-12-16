@@ -963,6 +963,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 
 		@Override
+		public boolean hasUnitFiberWeights() {
+			return delegate.hasUnitFiberWeights();
+		}
+
+		@Override
 		public boolean hasCommonContext() {
 			return delegate.hasCommonContext();
 		}

@@ -48,12 +48,21 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 			    }
 			""";
 
+	private boolean denseSink() {
+		return isolated && resumable && !output.distinct && !scan.producer().ctxActive()
+				&& scan.schedule().programs.get(FIBER).isEmpty() && scan.schedule().programs.get(QUAD).isEmpty();
+	}
+
+	/** Only the terminal consumer owns this slice. A local modifier must run against every mapping itself. */
+	boolean canSkipDensePrefix() {
+		return denseSink() && output.mods.orderKeys == null && output.mods.offset == 0 && output.mods.limit < 0;
+	}
+
 	/** The generated method returns -1 on transfer, 0 on exhaustion, and 1 on a pause or boolean witness. */
 	String render() {
 		StringBuilder out = new StringBuilder();
 		emitPageProof(out);
-		boolean dense = isolated && resumable && !output.distinct && !scan.producer().ctxActive()
-				&& scan.schedule().programs.get(FIBER).isEmpty() && scan.schedule().programs.get(QUAD).isEmpty();
+		boolean dense = denseSink();
 		if (dense) {
 			emitDenseSink(out);
 		}
@@ -284,6 +293,17 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 		line(out, 2, "long[] weights = batch.multiplicities();");
 		line(out, 2, "while (s.fiber < s.fibers) {");
 		line(out, 3, "KernelRuntime.checkCancelled(cancel);");
+		if (canSkipDensePrefix()) {
+			line(out, 3, "if (fwSkipBudget > 0 && sinkRows == 0 && page.hasUnitFiberWeights()) {");
+			line(out, 4, "fwSkipped = Math.min(fwSkipBudget, s.fibers - s.fiber);");
+			if (telemetry) {
+				line(out, 4, "workCounters.recordFusedWildcardRows(fwSkipped);");
+			}
+			line(out, 4, "s.fiber += fwSkipped;");
+			line(out, 4, "full = true;");
+			line(out, 4, "return;");
+			line(out, 3, "}");
+		}
 		line(out, 3, "int n = Math.min(" + demand + ", s.fibers - s.fiber);");
 		line(out, 3, "int count = page.copyRowFibers(s.row, s.fiber, n, neighbors, 0, weights, 0);");
 		line(out, 3, "if (count <= 0 || count > n) throw new IllegalStateException(\"invalid page fiber batch\");");

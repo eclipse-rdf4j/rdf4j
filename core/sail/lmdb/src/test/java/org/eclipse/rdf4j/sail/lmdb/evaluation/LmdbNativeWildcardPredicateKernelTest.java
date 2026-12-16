@@ -189,6 +189,77 @@ class LmdbNativeWildcardPredicateKernelTest {
 	}
 
 	@Test
+	void terminalDenseSkipStopsAtRootAndNeverOvertakesPackedRows() throws Exception {
+		var ir = denseWildcardKernel(emit(2, 1, 0));
+		var source = widePagedFixture();
+		source.unitWeights = true;
+		var kernel = compiledKernel(ir);
+		var output = new long[3 * 256];
+		try {
+			kernel.bind(wildcardContext(source));
+			assertEquals(-256, kernel.fillOrSkip(output, 256, Integer.MAX_VALUE));
+			assertEquals(-256, kernel.fillOrSkip(output, 256, 256));
+			assertEquals(-1, kernel.fillOrSkip(output, 256, 17));
+			assertEquals(0, source.pageNeighborReads[0]);
+			assertEquals(-7, kernel.fillOrSkip(output, 256, 7));
+			assertEquals(1, kernel.fill(output, 256));
+			assertEquals(107L, output[0]);
+			assertEquals(2L, output[2]);
+			assertEquals(1, source.pageNeighborReads[0]);
+			assertEquals(0, kernel.fillOrSkip(output, 256, 1));
+			assertEquals(521L, kernel.workCounters().fusedWildcardRows());
+		} finally {
+			kernel.close();
+		}
+	}
+
+	@Test
+	void uncertifiedPageCannotSkipMalformedWeights() throws Exception {
+		var source = widePagedFixture();
+		source.malformedWeight = true;
+		var kernel = compiledKernel(denseWildcardKernel(emit(1, 0, 2)));
+		try {
+			kernel.bind(wildcardContext(source));
+			assertThrows(IllegalStateException.class, () -> kernel.fillOrSkip(new long[3 * 256], 256, 255));
+		} finally {
+			kernel.close();
+		}
+	}
+
+	@Test
+	void uncertifiedPageStillDecodesAndValidatesOffsetRows() throws Exception {
+		var ir = denseWildcardKernel(emit(0, 1, 2));
+		var source = widePagedFixture();
+		var kernel = compiledKernel(ir);
+		try {
+			kernel.bind(wildcardContext(source));
+			var output = new long[3 * 256];
+			assertEquals(256, kernel.fillOrSkip(output, 256, 254));
+			assertEquals(5, kernel.fill(output, 5));
+			assertEquals(261, source.pageNeighborReads[0]);
+		} finally {
+			kernel.close();
+		}
+	}
+
+	private static Kernel denseWildcardKernel(Emit output) {
+		return new Kernel(3, List.of(new EnumerateWildcard(0, true,
+				LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 0, 1, 2, -1, null, false)), output,
+				Kernel.TelemetryMode.FULL);
+	}
+
+	private static FixtureWildcard widePagedFixture() {
+		long[] roots = { 1, 2 };
+		long[][] neighbors = { new long[513], new long[8] };
+		long[][] contexts = { new long[513], new long[8] };
+		for (long[] row : neighbors) {
+			Arrays.setAll(row, i -> 100L + i);
+		}
+		return new FixtureWildcard(new Plane(10, roots, neighbors, contexts))
+				.withFirstPlanePages(new PageSpec(roots, neighbors, contexts, false, false, false, false));
+	}
+
+	@Test
 	void wildcardTransitionsToRunOnlyPlaneWithoutReplayingAnEarlierPage() throws Exception {
 		Kernel ir = wildcardPayloadKernel();
 		long[][] expected = { { 1, 10, 2, 7 }, { 1, 10, 3, 7 }, { 4, 10, 5, 7 }, { 1, 20, 6, 9 } };
@@ -267,6 +338,39 @@ class LmdbNativeWildcardPredicateKernelTest {
 			assertEquals(1, source.closedPages);
 			assertEquals(0L, ledger.usedBytes());
 			assertEquals(0L, kernel.workCounters().genericWildcardScans());
+		}
+	}
+
+	@Test
+	void denseSkipCannotPassAnUncertifiedPrefixOfASplitRoot() throws Exception {
+		var source = widePagedFixture();
+		var plane = source.planes[0];
+		long[] root = plane.neighbors[0];
+		source.withFirstPlanePages(
+				new PageSpec(new long[] { 1 }, new long[][] { Arrays.copyOf(root, 3) }, new long[][] { new long[3] },
+						false, false, false, false),
+				new PageSpec(plane.keys, new long[][] { Arrays.copyOfRange(root, 3, root.length), plane.neighbors[1] },
+						new long[][] { new long[root.length - 3], plane.contexts[1] }, false, false, false, false));
+		source.unitWeights = true;
+		source.firstUnitPage = 1;
+		var kernel = compiledKernel(denseWildcardKernel(emit(2, 1, 0)));
+		try {
+			kernel.bind(wildcardContext(source));
+			var output = new long[3 * 256];
+			// The second page is certified, but the first three neighbors are already pending in this fill.
+			assertEquals(256, kernel.fillOrSkip(output, 256, 256));
+			for (int i = 0; i < 256; i++) {
+				assertEquals(100L + i, output[3 * i]);
+			}
+			assertEquals(-256, kernel.fillOrSkip(output, 256, 256));
+			assertEquals(-1, kernel.fillOrSkip(output, 256, 2));
+			assertEquals(3, source.pageNeighborReads[0]);
+			assertEquals(253, source.pageNeighborReads[1]);
+			assertEquals(8, kernel.fill(output, 256));
+			assertEquals(2L, output[2]);
+			assertEquals(0, kernel.fill(output, 256));
+		} finally {
+			kernel.close();
 		}
 	}
 
@@ -1539,11 +1643,14 @@ class LmdbNativeWildcardPredicateKernelTest {
 		private PageSpec[] pages;
 		private int closedPages;
 		private IllegalStateException decoderFailure;
+		private boolean unitWeights;
+		private boolean malformedWeight;
 		private int pageHeaderReads;
 		private int[] pageNeighborReads;
 		private int[] pageContextReads;
 		private int[] pageLegacyNeighborReads;
 		private int[] pageLegacyContextReads;
+		private int firstUnitPage;
 
 		private FixtureWildcard(Plane... planes) {
 			this.planes = planes;
@@ -2053,6 +2160,11 @@ class LmdbNativeWildcardPredicateKernelTest {
 		}
 
 		@Override
+		public boolean hasUnitFiberWeights() {
+			return owner.unitWeights && pageIndex() >= owner.firstUnitPage;
+		}
+
+		@Override
 		public int copyRowFibers(int rowIndex, int fromFiber, int length, long[] neighborTarget, int neighborOffset,
 				long[] multiplicityTarget, int multiplicityOffset) {
 			if (owner.decoderFailure != null) {
@@ -2062,7 +2174,7 @@ class LmdbNativeWildcardPredicateKernelTest {
 			int copied = Math.max(0, Math.min(length, pageNeighbors.length - fromFiber));
 			for (int i = 0; i < copied; i++) {
 				neighborTarget[neighborOffset + i] = pageNeighbors[fromFiber + i];
-				multiplicityTarget[multiplicityOffset + i] = 1L;
+				multiplicityTarget[multiplicityOffset + i] = owner.malformedWeight && i == 3 ? 2L : 1L;
 			}
 			owner.pageNeighborReads[pageIndex()] += copied;
 			owner.pageContextReads[pageIndex()] += copied;

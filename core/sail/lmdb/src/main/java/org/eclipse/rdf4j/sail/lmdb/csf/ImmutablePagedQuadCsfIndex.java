@@ -4989,6 +4989,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return UnsafeAccess.getLongLE(headerAddress + CompactCsfPageFormat.FIRST_NEIGHBOR_AT);
 		}
 
+		/** Exposes the validated page weight proof without binding the neighbor payload. */
+		@InternalUseOnly
+		public boolean hasUnitFiberWeights() {
+			ensurePageReady();
+			return headerFlag(CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE);
+		}
+
 		@Override
 		public boolean hasCommonContext() {
 			ensurePageReady();

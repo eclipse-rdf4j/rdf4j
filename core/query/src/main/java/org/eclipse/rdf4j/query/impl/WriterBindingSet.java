@@ -41,15 +41,40 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 	@InternalUseOnly
 	public interface Sink {
 		boolean acceptsWriterRows();
+
+		/** Opt in to constant-column certificates for the current document. */
+		default boolean acceptsWriterRuns() {
+			return false;
+		}
 	}
 
+	/**
+	 * Identity token for consecutive, fully bound model rows with the same names in encounter order. Only the term at
+	 * varyingColumn may change. This conveys no ownership of a row and no promise of another row.
+	 */
+	@InternalUseOnly
+	public static final class Run {
+		private final int varyingColumn;
+
+		private Run(int varyingColumn) {
+			this.varyingColumn = varyingColumn;
+		}
+
+		public int varyingColumn() {
+			return varyingColumn;
+		}
+	}
+
+	private final transient boolean acceptsRuns;
+	private transient Run run;
 	private transient Thread pulling;
 	private String[] names;
 	private Value[] values;
 	private Term[] terms;
 	private int size;
 
-	private WriterBindingSet() {
+	private WriterBindingSet(boolean acceptsRuns) {
+		this.acceptsRuns = acceptsRuns;
 	}
 
 	/** Negotiate after the header. Keep every pull, timeout and interruption check on the original cursor. */
@@ -59,7 +84,7 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 		if (!(result instanceof Source source) || !(handler instanceof Sink sink) || !sink.acceptsWriterRows()) {
 			return rows;
 		}
-		var view = new WriterBindingSet();
+		var view = new WriterBindingSet(sink.acceptsWriterRuns());
 		source.enableWriterRows(view);
 		return new CloseableIteration<>() {
 			@Override
@@ -101,7 +126,24 @@ public final class WriterBindingSet extends AbstractBindingSet implements Utf8Bi
 
 	/** The producer owns both arrays. The writer reads the current slice in projection encounter order. */
 	public void bind(String[] names, Value[] values, Term[] terms, int size) {
+		bind(names, values, terms, size, null);
+	}
+
+	/** Start a fresh interval, even when the producer revisits an earlier page. */
+	public Run newRun(int varyingColumn) {
+		return acceptsRuns ? new Run(varyingColumn) : null;
+	}
+
+	public Run run() {
+		return run;
+	}
+
+	/** The certificate belongs to this row, independently of any read-ahead on the same pull. */
+	public void bind(String[] names, Value[] values, Term[] terms, int size, Run run) {
 		assert isPulling() && (values == null) != (terms == null);
+		assert run == null || acceptsRuns && terms == null && size == names.length
+				&& run.varyingColumn >= 0 && run.varyingColumn < size;
+		this.run = run;
 		this.names = names;
 		this.values = values;
 		this.terms = terms;

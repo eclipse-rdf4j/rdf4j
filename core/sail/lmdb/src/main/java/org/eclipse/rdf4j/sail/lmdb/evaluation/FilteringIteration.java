@@ -4319,13 +4319,21 @@ final class NativeRowsIteration
 			if (packedPage != null) {
 				LmdbNativeCostObservation observing = unorderedInput.observation();
 				long started = observing == null ? 0L : observing.beginPull();
-				boolean advanced = advancePackedRow();
+				int advanced = advancePackedRow();
 				if (observing != null) {
 					observing.endPull(started);
-					observing.emitted(advanced ? 1L : 0L);
+					observing.emitted(Math.abs(advanced));
 				}
-				if (!advanced || closed) {
+				if (advanced == 0 || closed) {
 					return null;
+				}
+				if (advanced < 0) {
+					int skipped = -advanced;
+					remainingOffset -= skipped;
+					row.consumedDemandRows(skipped);
+					row.recordExactValuesMatched(skipped);
+					packedPage.skipped(skipped);
+					continue;
 				}
 				row.recordExactValuesMatched(1L);
 			} else {
@@ -4358,16 +4366,21 @@ final class NativeRowsIteration
 		return null;
 	}
 
-	private boolean advancePackedRow() throws IOException {
+	/** One accepted row, zero at EOF or the negative of an exact skip-only prefix. */
+	private int advancePackedRow() throws IOException {
 		// The iteration checked the query on entry. Refills can start new work and need their own checks.
 		if (batchIndex == packedPage.count) {
 			cancellation.check();
-			boolean filled = packedPage.refill();
+			int filled = packedPage.refill(step.distinct ? 0 : remainingOffset);
 			cancellation.check();
-			if (!filled) {
-				return false;
-			}
 			batchIndex = 0;
+			if (filled <= 0) {
+				if (filled < 0) {
+					packedPage.checkTransfer();
+					cancellation.check();
+				}
+				return filled;
+			}
 		}
 		if (packedResults != null && values.lazyProjection) {
 			packedPage.checkTransfer();
@@ -4377,7 +4390,7 @@ final class NativeRowsIteration
 			packedPage.copyToRow(batchIndex++);
 		}
 		cancellation.check();
-		return true;
+		return 1;
 	}
 
 	/** Accept a certified range within the current page. This never refills or reads another worker page. */
@@ -4564,6 +4577,9 @@ final class NativeRowsIteration
 		NativeUnorderedInput activeInput = unorderedInput;
 		unorderedInput = null;
 		packedPage = null;
+		if (packedResults != null) {
+			packedResults.endWriterRun();
+		}
 		packedReady = false;
 		RowCursor activeCursor = cursor;
 		cursor = null;

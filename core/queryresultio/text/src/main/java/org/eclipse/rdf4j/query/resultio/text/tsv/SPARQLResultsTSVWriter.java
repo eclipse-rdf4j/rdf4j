@@ -50,6 +50,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 	protected Writer writer;
 
 	private List<String> bindingNames;
+	private RunBuffer buffer;
 
 	protected boolean tupleVariablesFound = false;
 
@@ -76,6 +77,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		tupleVariablesFound = true;
 
 		this.bindingNames = bindingNames;
+		buffer = null;
 
 		try {
 			for (int i = 0; i < bindingNames.size(); i++) {
@@ -97,6 +99,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			throw new IllegalStateException("Could not end query result as startQueryResult was not called first.");
 		}
 
+		buffer = null;
 		try {
 			writer.flush();
 		} catch (IOException e) {
@@ -112,12 +115,28 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 	}
 
 	@Override
+	@InternalUseOnly
+	public final boolean acceptsWriterRuns() {
+		return acceptsWriterRows() && tupleVariablesFound;
+	}
+
+	@Override
 	protected void handleSolutionImpl(BindingSet bindingSet) throws TupleQueryResultHandlerException {
 		if (!tupleVariablesFound) {
 			throw new IllegalStateException("Must call startQueryResult before handleSolution");
 		}
 
 		try {
+			if (bindingSet instanceof WriterBindingSet row && row.run() != null && acceptsWriterRuns()) {
+				if (buffer == null) {
+					buffer = new RunBuffer();
+				}
+				if (buffer.writeRow(row)) {
+					return;
+				}
+			} else if (buffer != null) {
+				buffer.run = null;
+			}
 			for (int i = 0; i < bindingNames.size(); i++) {
 				String name = bindingNames.get(i);
 				Value value = bindingSet instanceof WriterBindingSet view ? view.valueAt(i, name)
@@ -132,7 +151,107 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			}
 			writer.write("\n");
 		} catch (IOException e) {
+			buffer = null;
 			throw new TupleQueryResultHandlerException(e);
+		} catch (RuntimeException | Error failure) {
+			buffer = null;
+			throw failure;
+		}
+	}
+
+	/** Header order may differ from the certified binding order. Only retain the encoded characters. */
+	private final class RunBuffer extends Writer {
+		private final char[] chars = new char[16 * 1024];
+		private WriterBindingSet.Run run;
+		private boolean plain;
+		private boolean ready;
+		private int length;
+		private int split;
+
+		private boolean writeRow(WriterBindingSet row) throws IOException {
+			boolean plainStrings = xsdStringToPlainLiteral();
+			if (run != row.run() || plain != plainStrings) {
+				run = row.run();
+				plain = plainStrings;
+				ready = prepare(row);
+			}
+			if (!ready) {
+				return false;
+			}
+			int changing = run.varyingColumn();
+			Value value = row.valueAt(changing, row.columnName(changing));
+			if (split != 0) {
+				writer.write(chars, 0, split);
+			}
+			writeValue(value);
+			writer.write(chars, split, length - split);
+			return true;
+		}
+
+		private boolean prepare(WriterBindingSet row) throws IOException {
+			if (bindingNames.size() != row.size()) {
+				return false;
+			}
+			String changing = row.columnName(run.varyingColumn());
+			length = 0;
+			split = -1;
+			for (int i = 0; i < bindingNames.size(); i++) {
+				String name = bindingNames.get(i);
+				if (bindingNames.indexOf(name) != i) {
+					return false;
+				}
+				if (changing.equals(name)) {
+					split = length;
+				} else {
+					Value value = row.valueAt(i, name);
+					if (value instanceof IRI iri) {
+						writeURI(iri, this);
+					} else if (value instanceof BNode node) {
+						writeBNode(node, this);
+					} else if (value instanceof Literal literal) {
+						writeLiteral(literal, this);
+					} else {
+						return false;
+					}
+				}
+				write(i + 1 == bindingNames.size() ? "\n" : "\t");
+				if (length > chars.length) {
+					return false;
+				}
+			}
+			return split >= 0;
+		}
+
+		private boolean fits(int count) {
+			if (count > chars.length - length) {
+				length = chars.length + 1;
+				return false;
+			}
+			return true;
+		}
+
+		@Override
+		public void write(String text, int offset, int count) {
+			if (fits(count)) {
+				text.getChars(offset, offset + count, chars, length);
+				length += count;
+			}
+		}
+
+		@Override
+		public void write(char[] text, int offset, int count) {
+			if (fits(count)) {
+				System.arraycopy(text, offset, chars, length, count);
+				length += count;
+			}
+		}
+
+		@Override
+		public void flush() {
+		}
+
+		@Override
+		public void close() {
 		}
 	}
 
@@ -158,7 +277,7 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		} else if (val instanceof Resource) {
 			writeResource((Resource) val);
 		} else {
-			writeLiteral((Literal) val);
+			writeLiteral((Literal) val, writer);
 		}
 	}
 
@@ -171,17 +290,31 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 	}
 
 	protected void writeURI(IRI uri) throws IOException {
+		writeURI(uri, writer);
+	}
+
+	private static void writeURI(IRI uri, Writer writer) throws IOException {
 		String uriString = uri.toString();
+		if (writer instanceof RunBuffer scratch && !scratch.fits(uriString.length())) {
+			return;
+		}
 		writer.write("<" + uriString + ">");
 	}
 
 	protected void writeBNode(BNode bNode) throws IOException {
+		writeBNode(bNode, writer);
+	}
+
+	private static void writeBNode(BNode bNode, Writer writer) throws IOException {
 		writer.write("_:");
 		writer.write(bNode.getID());
 	}
 
-	private void writeLiteral(Literal lit) throws IOException {
+	private void writeLiteral(Literal lit, Writer writer) throws IOException {
 		String label = lit.getLabel();
+		if (writer instanceof RunBuffer scratch && !scratch.fits(label.length())) {
+			return;
+		}
 
 		IRI datatype = lit.getDatatype();
 
@@ -215,7 +348,11 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 			// Append the literal's datatype if it's not xsd:string or if xsdStringToPlainLiteral is false
 			if (!XSD.STRING.equals(datatype) || !xsdStringToPlainLiteral()) {
 				writer.write("^^");
-				writeURI(datatype);
+				if (writer == this.writer) {
+					writeURI(datatype);
+				} else {
+					writeURI(datatype, writer);
+				}
 			}
 		}
 	}

@@ -86,7 +86,7 @@ final class CompactJsonIdentifiers {
 	}
 
 	/** Jackson copies this complete, internally escaped JSON value into its current output buffer. */
-	private static final class InlineIdentifier implements SerializableString {
+	private static final class InlineIdentifier extends RawValue {
 		private String lexical;
 		private byte[] prefix;
 
@@ -127,6 +127,10 @@ final class CompactJsonIdentifiers {
 			return bytes;
 		}
 
+	}
+
+	/** The UTF-8 implementations supply the raw bytes. Other Jackson entry points use the same encoded text. */
+	abstract static class RawValue implements SerializableString {
 		@Override
 		public String getValue() {
 			return new String(asUnquotedUTF8(), StandardCharsets.UTF_8);

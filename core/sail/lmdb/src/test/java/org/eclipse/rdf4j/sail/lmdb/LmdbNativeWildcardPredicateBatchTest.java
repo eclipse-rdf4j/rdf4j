@@ -813,6 +813,39 @@ class LmdbNativeWildcardPredicateBatchTest {
 		assertThat(LmdbNativeKernelIrTestAccess.variablePredicateLowerings() - lowerings).isGreaterThanOrEqualTo(2);
 	}
 
+	@Test
+	void orderedInnerSliceStaysLocalToOptionalWithCorrelatedExists(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int leaf = 0; leaf < 513; leaf++) {
+				connection.add(vf.createIRI(NS, "leaf" + leaf), vf.createIRI(NS, "predicate"), vf.createLiteral(1));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = """
+					SELECT ?o ?s WHERE {
+					  VALUES ?o { "1"^^xsd:int "1"^^xsd:int "2"^^xsd:int }
+					  OPTIONAL {
+					    { SELECT ?s ?o WHERE {
+					        ?s ?p ?o . FILTER(isLiteral(?o) && datatype(?o) != xsd:string)
+					      } ORDER BY ?s OFFSET 256 LIMIT 257 }
+					    FILTER EXISTS { ?s ?q ?o }
+					  }
+					} ORDER BY ?o ?s
+					""";
+			System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+			var expected = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			assertThat(expected).hasSize(515);
+			System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+			assertThat(QueryResults.asList(connection.prepareTupleQuery(query).evaluate()))
+					.containsExactlyElementsOf(expected);
+		}
+	}
+
 	private void openCatalog(File dataDir) {
 		open(dataDir, true);
 		try (RepositoryConnection connection = repository.getConnection()) {
@@ -1501,7 +1534,37 @@ class LmdbNativeWildcardPredicateBatchTest {
 					.containsExactlyInAnyOrderElementsOf(expected);
 			assertThat(KernelExecutionTestAccess.projectedRows()).isEqualTo(before);
 			assertThat(KernelExecutionTestAccess.compiledProjectionRows() - compiled).isEqualTo(expected.size());
+			assertWriterParity(query, expected.size(), strategy.equals("irKernelParallel"));
+			var sliced = (SailTupleQuery) connection
+					.prepareTupleQuery(FILTERED_WILDCARD_QUERY + " LIMIT 600 OFFSET 513");
+			sliced.setForcedLmdbExecutionStrategy(strategy);
+			var slicePlan = sliced.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			if (strategy.equals("irKernelParallel")) {
+				assertThat(workMetric(slicePlan, "nativeIrDenseRowsSkippedActual")).isZero();
+				var actual = QueryResults.asList(sliced.evaluate())
+						.stream()
+						.map(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+						.toList();
+				assertThat(actual).hasSize(600).doesNotHaveDuplicates();
+				assertThat(expected).containsAll(actual);
+			} else {
+				assertThat(workMetric(slicePlan, "nativeIrDenseRowsSkippedActual")).isEqualTo(513L);
+				var sequence = QueryResults.asList(query.evaluate());
+				assertThat(QueryResults.asList(sliced.evaluate()))
+						.containsExactlyElementsOf(sequence.subList(513, 1113));
+			}
 		}
+	}
+
+	private static long workMetric(GenericPlanNode node, String name) {
+		Long value = node.getLongMetricActual(name);
+		long total = value == null ? 0L : value;
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				total += workMetric(child, name);
+			}
+		}
+		return total;
 	}
 
 	@ParameterizedTest
@@ -1527,7 +1590,14 @@ class LmdbNativeWildcardPredicateBatchTest {
 			List<String> expected = allRows(query);
 			assertThat(expected).hasSize(521);
 			System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
-			for (int demand : new int[] { 1, 4, 8, 257, 521 }) {
+			var unsliced = (SailTupleQuery) connection.prepareTupleQuery(query);
+			unsliced.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			var sequence = QueryResults.asList(unsliced.evaluate())
+					.stream()
+					.map(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+					.toList();
+			assertThat(sequence).containsExactlyInAnyOrderElementsOf(expected);
+			for (int demand : new int[] { 1, 4, 8, 127, 128, 255, 256, 257, 521 }) {
 				var prepared = (SailTupleQuery) connection.prepareTupleQuery(query + " LIMIT " + demand);
 				prepared.setForcedLmdbExecutionStrategy("irKernelWildcard");
 				var actual = QueryResults.asList(prepared.evaluate())
@@ -1535,7 +1605,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 						.map(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
 						.toList();
 				assertThat(actual).hasSize(demand).doesNotHaveDuplicates();
-				assertThat(expected).containsAll(actual);
+				assertThat(actual).containsExactlyElementsOf(sequence.subList(0, demand));
 				String plan = prepared.explain(Explanation.Level.Telemetry).toString();
 				assertThat(plan).contains("strategy: irKernelWildcard\n",
 						"direction=" + (outgoing ? "subject-to-object" : "object-to-subject"),
@@ -1543,11 +1613,19 @@ class LmdbNativeWildcardPredicateBatchTest {
 						.containsPattern("nativeIrFusedWildcardRowsActual=" + demand + "(?![0-9])")
 						.containsPattern("nativeIrNeighborValuesCopiedActual=" + demand + "(?![0-9])");
 			}
-			var offset = (SailTupleQuery) connection.prepareTupleQuery(query + " LIMIT 7 OFFSET 254");
-			offset.setForcedLmdbExecutionStrategy("irKernelWildcard");
-			assertThat(QueryResults.asList(offset.evaluate())).hasSize(7);
-			assertThat(offset.explain(Explanation.Level.Telemetry).toString())
-					.containsPattern("nativeIrNeighborValuesCopiedActual=261(?![0-9])");
+			for (int skip : new int[] { 254, 1, 255, 256, 257, 511, 512, 513, 520, 521, 522 }) {
+				var offset = (SailTupleQuery) connection.prepareTupleQuery(query + " LIMIT 7 OFFSET " + skip);
+				offset.setForcedLmdbExecutionStrategy("irKernelWildcard");
+				int from = Math.min(skip, sequence.size());
+				var visible = sequence.subList(from, Math.min(sequence.size(), from + 7));
+				assertThat(QueryResults.asList(offset.evaluate()))
+						.extracting(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+						.containsExactlyElementsOf(visible);
+				var offsetPlan = offset.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(workMetric(offsetPlan, "nativeIrNeighborValuesCopiedActual")).as("offset %s", skip)
+						.isEqualTo(visible.size());
+				assertThat(workMetric(offsetPlan, "nativeIrDenseRowsSkippedActual")).isEqualTo(from);
+			}
 			for (String empty : List.of(" LIMIT 0", " LIMIT 7 OFFSET " + Long.MAX_VALUE)) {
 				var sliced = (SailTupleQuery) connection.prepareTupleQuery(query + empty);
 				sliced.setForcedLmdbExecutionStrategy("irKernelWildcard");

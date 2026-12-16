@@ -155,6 +155,7 @@ final class LmdbNativeKernelExecution {
 	/** Per-cursor, or per-worker until the coordinator joins. No counter object is created outside telemetry. */
 	static final class RowWork {
 		long packed;
+		long denseSkipped;
 		long rejected;
 		long enqueued;
 		long consumed;
@@ -194,6 +195,7 @@ final class LmdbNativeKernelExecution {
 				LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsEnqueuedActual", enqueued);
 			}
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsPackedActual", packed);
+			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrDenseRowsSkippedActual", denseSkipped);
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrResidualRowsRejectedActual", rejected);
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsConsumedActual", consumed);
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsFromPagesActual", fromPages);
@@ -2754,6 +2756,7 @@ final class LmdbNativeKernelExecution {
 		private int first;
 		int count;
 		long constantColumns;
+		long borrowSequence;
 		JaninoKernel.ProjectionFactory projectionFactory;
 
 		TerminalPackedPage(TerminalPackedRow output, RowWork work) {
@@ -2763,6 +2766,7 @@ final class LmdbNativeKernelExecution {
 
 		final void borrow(long[] rows, int first, int count, long constantColumns,
 				JaninoKernel.ProjectionFactory projectionFactory) {
+			borrowSequence++;
 			this.rows = rows;
 			this.first = first;
 			this.count = count;
@@ -2772,15 +2776,34 @@ final class LmdbNativeKernelExecution {
 
 		abstract void load() throws IOException;
 
+		int load(int skipBudget) throws IOException {
+			load();
+			return count;
+		}
+
 		final boolean refill() throws IOException {
+			return refill(0L) > 0;
+		}
+
+		/** A negative result acknowledges a skip-only refill, distinct from data and exhaustion. */
+		final int refill(long offset) throws IOException {
 			rows = null;
+			first = 0;
 			count = 0;
 			constantColumns = 0L;
 			projectionFactory = null;
 			try (var ignored = fused == null ? null : LmdbFusedSipFactorizedRuntime.attach(fused.session)) {
-				load();
+				return load((int) Math.min(offset, Integer.MAX_VALUE));
 			}
-			return count > 0;
+		}
+
+		final void skipped(int skipped) {
+			if (fused != null) {
+				fused.emittedRows += skipped;
+			}
+			if (work != null) {
+				work.denseSkipped += skipped;
+			}
 		}
 
 		boolean available() {
@@ -2926,20 +2949,27 @@ final class LmdbNativeKernelExecution {
 			return new TerminalPackedPage(terminalRow, work) {
 				@Override
 				void load() throws IOException {
+					load(0);
+				}
+
+				@Override
+				int load(int skipBudget) throws IOException {
 					row.cancellation.check();
 					LmdbNativeProbeDeadline.poll(0);
-					if (!closed && ensureBuffer()) {
+					int filled = closed ? 0 : ensureBuffer(skipBudget);
+					if (filled > 0) {
 						borrow(buffer, bufferPos, bufferRows - bufferPos, kernel.constantOutputColumns(),
 								kernel.projectionFactory());
 						bufferPos = bufferRows;
 					}
+					return filled;
 				}
 			};
 		}
 
-		private boolean ensureBuffer() throws IOException {
+		private int ensureBuffer(int skipBudget) throws IOException {
 			if (bufferPos < bufferRows) {
-				return true;
+				return bufferRows - bufferPos;
 			}
 			if (terminalRow != null) {
 				terminalRow.clear();
@@ -2948,19 +2978,27 @@ final class LmdbNativeKernelExecution {
 				// The consumer accounts for accepted and offset rows. Residual rejections leave demand intact,
 				// and a subsequent request may still make progress after a planning target has been met.
 				int requested = boundedScanFill(plan, row, fillRows);
-				bufferRows = LmdbNativeJaninoCodegen.fill(kernel, buffer, requested, route);
+				int budget = Math.min(skipBudget, requested);
+				int filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, requested, route, budget);
+				if (filled < 0) {
+					if (budget <= 0 || filled < -budget) {
+						throw new IllegalStateException("invalid terminal skip");
+					}
+					return filled;
+				}
+				bufferRows = filled;
 			} catch (LmdbNativeKernelBindings.PlanFailure problem) {
 				throw problem.ioCause();
 			}
 			bufferPos = 0;
 			if (bufferRows == 0) {
-				return false;
+				return 0;
 			}
 			KERNEL_ROWS.addAndGet(bufferRows);
 			if (work != null) {
 				work.packed += bufferRows;
 			}
-			return true;
+			return bufferRows;
 		}
 
 		@Override
@@ -2974,7 +3012,7 @@ final class LmdbNativeKernelExecution {
 				row.rollback(activeMark);
 				activeMark = -1;
 			}
-			while (ensureBuffer()) {
+			while (ensureBuffer(0) > 0) {
 				while (bufferPos < bufferRows) {
 					row.cancellation.poll(bufferPos);
 					LmdbNativeProbeDeadline.poll(bufferPos);
