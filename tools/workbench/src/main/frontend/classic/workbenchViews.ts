@@ -2583,6 +2583,14 @@ namespace workbench {
             return holder.browseCounts;
         }
 
+        /** How a browse list names a term: a type by its prefixed name where a prefix matches, anything else in full. */
+        function browseName(model: PageModel, list: any, term: any): { full: string; prefixed: string; label: string } {
+            const stream = workbench.queryStream as any;
+            const full = termText(term);
+            const prefixed = list.column === 'type' && term.kind === 'iri' ? stream.abbreviateIri(term.value, exploreNamespaces(model)) : '';
+            return { full, prefixed, label: prefixed && prefixed.charAt(0) !== '<' ? prefixed : full };
+        }
+
         function browseNameCell(runtime: LitRuntime, model: PageModel, list: any, term: any, context?: ViewContext): any {
             const h = runtime.html;
             if (!term) {
@@ -2591,10 +2599,7 @@ namespace workbench {
             if (typeof term !== 'object' || !term.kind) {
                 return h`<td data-label=${list.label}>${text(term)}</td>`;
             }
-            const stream = workbench.queryStream as any;
-            const full = termText(term);
-            const prefixed = list.column === 'type' && term.kind === 'iri' ? stream.abbreviateIri(term.value, exploreNamespaces(model)) : '';
-            const label = prefixed && prefixed.charAt(0) !== '<' ? prefixed : full;
+            const { full, prefixed, label } = browseName(model, list, term);
             // A type adds only its own card (no instances, no statements); a graph adds 200 of its statements.
             // Only an IRI a SPARQL IRIREF can hold as is: anything else would break (or extend) the queued query.
             const iri = term.kind === 'iri' && /^[A-Za-z][A-Za-z0-9+.-]*:[^<>"{}|^`\\\s]+$/.test(term.value)
@@ -2645,6 +2650,128 @@ namespace workbench {
                     aria-label="${'Clear graph ' + name + '…'}" title="Clear graph…">${icon(runtime, 'clear')}</a>` : ''}</td>`;
         }
 
+        /**
+         * The most rows of a list that are copied at once. A longer list is downloaded as a file instead: a clipboard
+         * of that size is slow to fill and slower to paste.
+         */
+        export const LIST_COPY_ROW_LIMIT = 100000;
+
+        /**
+         * The most rows a list table draws whole: as an ordinary table, which the browser selects, copies and searches
+         * as any other. A longer one draws only the rows near the scroll position, between two spacers.
+         */
+        export const LIST_PLAIN_ROWS = 10000;
+
+        /** How many rows are read from the page's rows at a time for a copy or a download. */
+        const LIST_TEXT_CHUNK = 5000;
+
+        /**
+         * What a browse list (Types, Named Graphs) says, cell by cell: the heading of its two columns, the cells of a
+         * row, and the row it ends with that is not among its rows (Graphs' default graph). As the table shows them,
+         * or `full`, for a file: every term in full, a count in digits, and nothing for a count nobody has. Null for a
+         * page that is no browse list.
+         */
+        function listText(model: PageModel, context: ViewContext, full: boolean): any {
+            const list = browseLists[model.viewId];
+            if (!list) {
+                return null;
+            }
+            const counts = browseCounts(model);
+            const nameColumn = model.vars && model.vars.length ? model.vars[0] : list.column;
+            const count = (value: any): string => value !== null && typeof value !== 'undefined'
+                ? (full ? text(value) : formatCount(value, context))
+                : full ? '' : counts.state === 'pending' ? '…' : '—';
+            return {
+                header: [list.label, list.countLabel],
+                cells: (record: any): string[] => {
+                    const term = record[nameColumn];
+                    const value = list.resort ? record[list.count] : counts.values[resultIdentity(term, context)];
+                    const name = !term ? 'Default graph' : typeof term !== 'object' || !term.kind ? text(term)
+                        : full ? termText(term) : browseName(model, list, term).label;
+                    return [name, count(value)];
+                },
+                trailing: (): string[][] => list.actions && !text(pageValue(model, 'filter'))
+                    ? [['Default graph', count(counts.values[''])]] : []
+            };
+        }
+
+        /** Cells as one line of text: a tab between them, as a browser copies a table row. */
+        function listLine(cells: string[]): string {
+            // A tab or a line break inside a cell would start another cell or another row.
+            return cells.map((cell: string) => String(cell).replace(/[\t\r\n]+/g, ' ')).join('\t') + '\n';
+        }
+
+        /** Rows of a browse list (as its row store holds them) as text: a line for each, see listText. */
+        export function listRowsText(model: PageModel, context: ViewContext, rows: any[][], options?: { full?: boolean }): string {
+            const said = listText(model, context, !!(options && options.full));
+            return said ? recordsFromRows(model, rows).map((record: any) => listLine(said.cells(record))).join('') : '';
+        }
+
+        /**
+         * The rows of a browse list from `start` up to `end`, as text, read from the page's rows a few thousand at a
+         * time: the rows of a windowed list that are not drawn are copied from here. With `header` the columns'
+         * heading comes first, with `trailing` the row the list ends with, and `full` writes a file's text.
+         */
+        export function readListText(model: PageModel, context: ViewContext, start: number, end: number,
+                                     options?: { header?: boolean; trailing?: boolean; full?: boolean }): Promise<string> {
+            const said = listText(model, context, !!(options && options.full));
+            if (!said) {
+                return Promise.resolve('');
+            }
+            const store = model.rowStore;
+            const last = Math.min(end, rowCount(model));
+            const parts: string[] = options && options.header ? [listLine(said.header)] : [];
+            const read = (from: number): Promise<string> => {
+                if (from >= last) {
+                    if (options && options.trailing) {
+                        said.trailing().forEach((cells: string[]) => parts.push(listLine(cells)));
+                    }
+                    return Promise.resolve(parts.join(''));
+                }
+                const count = Math.min(LIST_TEXT_CHUNK, last - from);
+                return store.read(from, count).then((rows: any[][]) => {
+                    parts.push(listRowsText(model, context, rows, options));
+                    return read(from + count);
+                });
+            };
+            return read(Math.max(0, start));
+        }
+
+        /**
+         * Which rows a selection stands for in a list that draws only the rows from `rowStart` up to `rowEnd`, between
+         * two spacers that stand for the others. `top` and `bottom` say whether the selection touches the spacer above
+         * and the one below, `first` and `last` which drawn rows it reaches (null where it reaches none). Null when it
+         * touches no spacer: every row it has is on the page, and the browser copies them.
+         */
+        export function listCopySpan(drawn: { rowCount: number; rowStart: number; rowEnd: number; top: boolean;
+            bottom: boolean; first: number | null; last: number | null }): { start: number; end: number } | null {
+            if (!drawn.top && !drawn.bottom) {
+                return null;
+            }
+            const none = typeof drawn.first !== 'number' || typeof drawn.last !== 'number';
+            // A selection that ends in a spacer has the rows that spacer stands for.
+            return { start: drawn.top ? 0 : none ? drawn.rowEnd : drawn.first,
+                end: drawn.bottom ? drawn.rowCount : none ? drawn.rowStart : drawn.last + 1 };
+        }
+
+        /**
+         * The card's way to take a whole list along: "Copy" puts every row on the clipboard, under the heading of the
+         * columns; a list of more rows than are copied at once has "Download" in its place. bindRowWindows binds it.
+         */
+        function listCopyControl(runtime: LitRuntime, model: PageModel, list: any, context: ViewContext): any {
+            const h = runtime.html;
+            const total = rowCount(model);
+            if (!total) {
+                return '';
+            }
+            const all = 'all ' + formatCount(String(total), context) + ' ' + list.noun;
+            return total > LIST_COPY_ROW_LIMIT
+                ? h`<button type="button" class="workbench-action workbench-action--secondary" data-workbench-list-download="true"
+                    title=${'Download ' + all + ' as a tab-separated file'}>${icon(runtime, 'download')}<span>Download</span></button>`
+                : h`<button type="button" class="workbench-action workbench-action--secondary" data-workbench-list-copy="true"
+                    title=${'Copy ' + all} aria-label=${'Copy ' + all}>${icon(runtime, 'copy')}<span>Copy</span></button>`;
+        }
+
         function browseListPage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {
             const h = runtime.html;
             const route = model.viewId;
@@ -2682,7 +2809,9 @@ namespace workbench {
                     class="workbench-island workbench-responsive-records workbench-browse-card" data-table-wrap=${listTableWrap(model)}>
                 <div class="workbench-browse-card__header">
                     <h2>${list.title}</h2><span class="workbench-browse-card__count">${formatCount(String(counts.listed), context)}</span>
+                    <span class="workbench-browse-card__note" data-workbench-list-note="true"></span>
                     ${listTableDisplay(runtime, model)}
+                    ${listCopyControl(runtime, model, list, context)}
                     <form class="workbench-browse-card__filter" action=${route} method="get" role="search">
                         <label class="workbench-visually-hidden" for="${inputId}">${'Filter ' + list.noun}</label>
                         <div class="workbench-search-field">${icon(runtime, 'search', 'workbench-search-field__icon')}<input
@@ -5662,6 +5791,7 @@ namespace workbench {
                 bindExecutionForms();
                 bindPickerControls();
                 bindRowMenus();
+                bindListCopy();
             };
 
             const renderCurrentRows = () => {
@@ -5893,8 +6023,36 @@ namespace workbench {
                 targetWindow.scrollTo(Number(targetWindow.scrollX) || 0, documentElement.scrollHeight);
             };
 
+            /** The rows a list drawn whole was drawn from: it is drawn again only when it has other rows. */
+            let plainDrawn: { store: any; sorted: any; count: number } | null = null;
+            /** Whether the list is a table of few enough rows to be drawn whole (see LIST_PLAIN_ROWS). */
+            const plainList = (target: any): boolean => model.rowCount <= LIST_PLAIN_ROWS
+                && String(target.tagName || '').toUpperCase() === 'TABLE';
+
             const refreshRows = (paint: boolean = true): Promise<void> => {
                 if (!hasRows || disposed) { return Promise.resolve(); }
+                const plainTarget = rowTarget();
+                if (plainTarget && plainList(plainTarget)) {
+                    if (plainDrawn && plainDrawn.store === model.rowStore && plainDrawn.sorted === repositorySortedRows
+                            && plainDrawn.count === model.rowCount) {
+                        // Every row is on the page: scrolling and resizing draw nothing anew.
+                        return Promise.resolve();
+                    }
+                    const drawing = { store: model.rowStore, sorted: repositorySortedRows, count: model.rowCount };
+                    const plainGeneration = ++generation;
+                    const everyRow: Promise<any[][]> = repositorySortedRows ? Promise.resolve(repositorySortedRows.slice())
+                        : model.rowStore.read(0, model.rowCount);
+                    return everyRow.then((rows: any[][]) => {
+                        if (disposed || plainGeneration !== generation) { return; }
+                        plainDrawn = drawing;
+                        model.rows = rows;
+                        model.rowStart = 0;
+                        model.rowTopSpacer = 0;
+                        model.rowBottomSpacer = 0;
+                        if (paint) { renderCurrentRows(); }
+                    });
+                }
+                plainDrawn = null;
                 const activeGeneration = ++generation;
                 heights.resize(model.rowCount);
                 const target = rowTarget();
@@ -6108,6 +6266,257 @@ namespace workbench {
                 return refreshRows();
             };
 
+            /**
+             * Copying a browse list. Its card's button copies every row; a copy of a selection that holds a spacer
+             * copies the rows the spacer stands for, which the page does not draw (see listCopySpan). A browser fills
+             * the clipboard only while it handles the click or the copy, and without a clipboard to write to later (a
+             * page on plain HTTP has none) that is the only time: so the rows are read as text when the button is
+             * pointed at and when the selection changes, to be at hand by then.
+             */
+            const copyList = browseLists[model.viewId];
+            let listNoteTimer: any = null;
+            /** Says what became of a copy: in the card for the eye, on the page's status line for a screen reader. */
+            const sayOfList = (message: string) => {
+                const document = pageDocument();
+                const status = document && typeof document.getElementById === 'function'
+                    ? document.getElementById('workbench-route-status') : null;
+                if (status) { status.textContent = message; }
+                const notes = elements('[data-workbench-list-note]');
+                notes.forEach((note: any) => { note.textContent = message; });
+                if (listNoteTimer !== null && typeof targetWindow.clearTimeout === 'function') {
+                    targetWindow.clearTimeout(listNoteTimer);
+                }
+                listNoteTimer = notes.length && typeof targetWindow.setTimeout === 'function'
+                    ? targetWindow.setTimeout(() => {
+                        listNoteTimer = null;
+                        notes.forEach((note: any) => { if (note.textContent === message) { note.textContent = ''; } });
+                    }, 6000) : null;
+            };
+            const rowsOf = (count: number): string => formatCount(String(count), context) + (count === 1 ? ' row' : ' rows');
+            /** How many rows a text has, without the heading it starts with. */
+            const linesOf = (rowsText: string, header: boolean): number => {
+                let lines = 0;
+                for (let at = rowsText.indexOf('\n'); at >= 0; at = rowsText.indexOf('\n', at + 1)) { lines++; }
+                return Math.max(0, lines - (header ? 1 : 0));
+            };
+
+            /** The text of rows that was asked for last, by what asked: it is read once for the same rows. */
+            const listTexts: { [asked: string]: any } = Object.create(null);
+            const listTextOf = (asked: string, start: number, end: number, options?: any): any => {
+                const state = browseCounts(model).state;
+                const current = listTexts[asked];
+                if (current && current.store === model.rowStore && current.state === state && current.start === start
+                        && current.end === end) {
+                    return current;
+                }
+                const entry: any = { store: model.rowStore, state, start, end, text: null };
+                entry.reading = readListText(model, context, start, end, options).then((rowsText: string) => {
+                    entry.text = rowsText;
+                    return rowsText;
+                });
+                // Whoever copies hears of a failed read; nobody may ask for rows that were only made ready.
+                entry.reading.then(null, (): void => undefined);
+                listTexts[asked] = entry;
+                return entry;
+            };
+
+            const bindListCopy = () => {
+                if (!copyList) { return; }
+                elements('[data-workbench-list-copy]').forEach((button: any) => {
+                    if (button.__rdf4jWorkbenchListCopyBound || !button.addEventListener) { return; }
+                    const everyRow = () => listTextOf('button', 0, model.rowCount, { header: true, trailing: true });
+                    const makeReady = () => { if (!disposed) { everyRow(); } };
+                    const copy = (rowsText: string, late: boolean) => {
+                        const copying = workbench.icons.copying(button, rowsText);
+                        workbench.icons.confirmCopy(button, copying);
+                        copying.then(() => sayOfList('Copied ' + rowsOf(linesOf(rowsText, true)) + '.'),
+                            // Too late for a browser that copies only while it handles the click: the next one is in time.
+                            () => { if (late) { sayOfList('The rows are ready. Press Copy again.'); } });
+                    };
+                    const click = (event: any) => {
+                        if (event && event.preventDefault) { event.preventDefault(); }
+                        if (disposed) { return; }
+                        const entry = everyRow();
+                        if (entry.text !== null) {
+                            copy(entry.text, false);
+                            return;
+                        }
+                        entry.reading.then((rowsText: string) => { if (!disposed) { copy(rowsText, true); } },
+                            () => { if (!disposed) { sayOfList('Could not read the rows.'); } });
+                    };
+                    listenOnce(button, '__rdf4jWorkbenchListCopyBound', click);
+                    ['pointerenter', 'focus'].forEach((name: string) => {
+                        button.addEventListener(name, makeReady);
+                        controlDisposers.push(() => button.removeEventListener(name, makeReady));
+                    });
+                });
+                elements('[data-workbench-list-download]').forEach((button: any) => {
+                    if (button.__rdf4jWorkbenchListDownloadBound || !button.addEventListener) { return; }
+                    let reading = false;
+                    const click = (event: any) => {
+                        if (event && event.preventDefault) { event.preventDefault(); }
+                        if (disposed || reading) { return; }
+                        reading = true;
+                        sayOfList('Reading ' + rowsOf(model.rowCount) + '…');
+                        readListText(model, context, 0, model.rowCount, { header: true, trailing: true, full: true })
+                            .then((rowsText: string) => {
+                                reading = false;
+                                if (disposed) { return; }
+                                saveListFile(rowsText);
+                                sayOfList('Downloaded ' + rowsOf(linesOf(rowsText, true)) + '.');
+                            }, () => {
+                                reading = false;
+                                if (!disposed) { sayOfList('Could not read the rows.'); }
+                            });
+                    };
+                    listenOnce(button, '__rdf4jWorkbenchListDownloadBound', click);
+                });
+            };
+
+            /** Saves text as the list's tab-separated file, named after the list and the repository. */
+            const saveListFile = (rowsText: string) => {
+                const document = pageDocument();
+                const urls: any = targetWindow.URL;
+                if (!document || !document.body || typeof Blob !== 'function' || !urls
+                        || typeof urls.createObjectURL !== 'function') {
+                    return;
+                }
+                const link = document.createElement('a');
+                link.download = (context.repositoryId ? context.repositoryId + '-' : '')
+                    + copyList.noun.replace(/ /g, '-') + '.tsv';
+                link.href = urls.createObjectURL(new Blob([rowsText], { type: 'text/tab-separated-values;charset=utf-8' }));
+                document.body.appendChild(link);
+                link.click();
+                urls.revokeObjectURL(link.href);
+                document.body.removeChild(link);
+            };
+
+            /**
+             * The rows a selection stands for when it holds a spacer whole, or null: a selection among the drawn rows,
+             * or one that only ends at a spacer (as selecting the last drawn row can), is the browser's to copy.
+             */
+            const selectedSpan = (selection: any): { start: number; end: number } | null => {
+                if (!copyList || !hasRows || !selection || selection.isCollapsed || !selection.rangeCount
+                        || typeof selection.containsNode !== 'function') {
+                    return null;
+                }
+                const spacers = elements('tr.workbench-virtual-spacer');
+                if (!spacers.length) {
+                    return null;
+                }
+                const drawn = (model.rows || []).length;
+                const drawnStart = rowStart(model);
+                // One spacer is the one above when rows above are not drawn, else the one below.
+                const above = drawnStart > 0 ? spacers[0] : null;
+                const below = drawnStart + drawn < model.rowCount ? spacers[spacers.length - 1] : null;
+                const top = !!above && selection.containsNode(above, false);
+                const bottom = !!below && selection.containsNode(below, false);
+                if (!top && !bottom) {
+                    return null;
+                }
+                let first: number | null = null;
+                let last: number | null = null;
+                elements('tr[data-workbench-row-index]').forEach((row: any) => {
+                    const index = Number(row.getAttribute('data-workbench-row-index'));
+                    if (isFinite(index) && selection.containsNode(row, true)) {
+                        first = first === null ? index : Math.min(first, index);
+                        last = last === null ? index : Math.max(last, index);
+                    }
+                });
+                return listCopySpan({ rowCount: model.rowCount, rowStart: drawnStart, rowEnd: drawnStart + drawn, top, bottom,
+                    first, last });
+            };
+
+            const pageSelection = (): any => typeof targetWindow.getSelection === 'function' ? targetWindow.getSelection() : null;
+
+            /**
+             * What the browser would copy of the selection before the rows of the list and after them (the page above
+             * the table and its heading, the default graph and the page below): the selection is put on each part in
+             * turn and read, since only a selection says its text as it is copied, and then put back as it was.
+             */
+            const aroundRows = (selection: any): { before: string; after: string } => {
+                const around = { before: '', after: '' };
+                const document = pageDocument();
+                const edges = elements('tr.workbench-virtual-spacer, tr[data-workbench-row-index]');
+                if (!document || typeof document.createRange !== 'function' || !edges.length
+                        || typeof selection.getRangeAt !== 'function' || typeof selection.setBaseAndExtent !== 'function') {
+                    return around;
+                }
+                const selected = selection.getRangeAt(0);
+                const held = { anchor: selection.anchorNode, anchorOffset: selection.anchorOffset,
+                    focus: selection.focusNode, focusOffset: selection.focusOffset };
+                const textOf = (range: any): string => {
+                    if (range.collapsed) { return ''; }
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    return String(selection.toString());
+                };
+                try {
+                    const before = document.createRange();
+                    before.setStart(selected.startContainer, selected.startOffset);
+                    // An end before the start leaves nothing: the selection starts among the rows.
+                    before.setEndBefore(edges[0]);
+                    const after = document.createRange();
+                    after.setEnd(selected.endContainer, selected.endOffset);
+                    after.setStartAfter(edges[edges.length - 1]);
+                    // The rows start on a line of their own, wherever the browser ends the text before them.
+                    around.before = textOf(before).replace(/[^\n]$/, '$&\n');
+                    around.after = textOf(after);
+                } finally {
+                    selection.setBaseAndExtent(held.anchor, held.anchorOffset, held.focus, held.focusOffset);
+                }
+                return around;
+            };
+
+            const onSelectionChange = () => {
+                if (disposed) { return; }
+                const span = selectedSpan(pageSelection());
+                if (span && span.end - span.start <= LIST_COPY_ROW_LIMIT) {
+                    listTextOf('selection', span.start, span.end);
+                }
+            };
+
+            const onCopy = (event: any) => {
+                const target = event && event.target;
+                // Text selected in a field is the field's to copy, whatever is selected on the page.
+                if (disposed || !event || event.defaultPrevented
+                        || /^(?:INPUT|TEXTAREA|SELECT)$/.test(String(target && target.tagName || '').toUpperCase())
+                        || (target && target.isContentEditable)) {
+                    return;
+                }
+                const selection = pageSelection();
+                const span = selectedSpan(selection);
+                if (!span) {
+                    return;
+                }
+                // From here the browser would copy the drawn rows as though they were all of them.
+                event.preventDefault();
+                const count = span.end - span.start;
+                if (count > LIST_COPY_ROW_LIMIT) {
+                    sayOfList('Too many rows to copy at once. Download has them all.');
+                    return;
+                }
+                const entry = listTextOf('selection', span.start, span.end);
+                const around = aroundRows(selection);
+                const whole = (rowsText: string): string => around.before + rowsText + around.after;
+                if (entry.text !== null && event.clipboardData && typeof event.clipboardData.setData === 'function') {
+                    event.clipboardData.setData('text/plain', whole(entry.text));
+                    sayOfList('Copied ' + rowsOf(count) + '.');
+                    return;
+                }
+                sayOfList('Reading ' + rowsOf(count) + '…');
+                entry.reading.then((rowsText: string) => {
+                    if (disposed) { return undefined; }
+                    const host = targetWindow.navigator || (typeof navigator !== 'undefined' ? navigator : null);
+                    const clipboard = host && host.clipboard;
+                    const written = clipboard && typeof clipboard.writeText === 'function'
+                        ? clipboard.writeText(whole(rowsText)) : Promise.reject();
+                    return written.then(() => { if (!disposed) { sayOfList('Copied ' + rowsOf(count) + '.'); } },
+                        // No clipboard to write to after the copy, or it refused: the next copy has the rows at hand.
+                        () => { if (!disposed) { sayOfList('The rows are ready. Copy again.'); } });
+                }, () => { if (!disposed) { sayOfList('Could not read the rows.'); } });
+            };
+
             /** Types and Graphs: request the counts once the list is on screen (M5.2). */
             const loadBrowseCounts = (): void => {
                 const list = browseLists[model.viewId];
@@ -6183,6 +6592,12 @@ namespace workbench {
                 return refreshRows();
             }).then(() => {
                 bindPickerControls();
+                bindListCopy();
+                const copyDocument = copyList && hasRows ? pageDocument() : null;
+                if (copyDocument && typeof copyDocument.addEventListener === 'function') {
+                    copyDocument.addEventListener('selectionchange', onSelectionChange);
+                    copyDocument.addEventListener('copy', onCopy);
+                }
                 loadBrowseCounts();
                 if (repositoryRows && repositoryRows.addEventListener) {
                     repositoryRows.addEventListener('click', onRepositoryRowClick);
@@ -6209,6 +6624,14 @@ namespace workbench {
                     generation++;
                     controlDisposers.forEach((dispose) => dispose());
                     controlDisposers = [];
+                    if (copyDocument && typeof copyDocument.removeEventListener === 'function') {
+                        copyDocument.removeEventListener('selectionchange', onSelectionChange);
+                        copyDocument.removeEventListener('copy', onCopy);
+                    }
+                    if (listNoteTimer !== null && typeof targetWindow.clearTimeout === 'function') {
+                        targetWindow.clearTimeout(listNoteTimer);
+                    }
+                    Object.keys(listTexts).forEach((asked: string) => { delete listTexts[asked]; });
                     disposeExecutionForms();
                     rowMenuDisposers.forEach((dispose) => dispose());
                     rowMenuDisposers = [];

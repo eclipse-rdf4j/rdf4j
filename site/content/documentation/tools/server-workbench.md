@@ -863,6 +863,10 @@ Click on “Types” on the sidebar menu. A list of types is displayed. These ty
 
    SELECT DISTINCT ?type WHERE { ?subj a ?type }
 
+#### Copying the Types and Contexts lists
+
+A list of up to 10,000 rows is an ordinary table: select the rows you want and copy them, and the browser's own search finds any of them. A longer list draws only the rows in view. To copy it, press “Copy” on its card, or select all and copy: either way every row is copied, as the table shows it, with a tab between the columns. A list of more than 100,000 rows has “Download” in place of “Copy”, which saves the list as a tab-separated file.
+
 #### Explore Page
 
 Click on “Explore” in the sidebar menu. You are presented with an “Explore” page. Type a resource value into the empty “Resource” field, and hit Enter. You will be presented with a table listing all triples where your given resource is a part of the statement, or is the context (graph) name. Currently allowable resource values are:

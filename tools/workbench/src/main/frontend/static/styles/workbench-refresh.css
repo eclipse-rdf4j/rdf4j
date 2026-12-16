@@ -3970,6 +3970,32 @@ body.workbench-body .workbench-browse-card__count {
 	text-align: center;
 }
 
+/* What became of copying the list ("Copied 12,000 rows."): a note that hangs under the end of the header, over the
+ * table, so that the header keeps its line; it goes after a moment. */
+body.workbench-body .workbench-browse-card__header:has(.workbench-browse-card__note) {
+	position: relative;
+}
+
+body.workbench-body .workbench-browse-card__note {
+	position: absolute;
+	top: calc(100% + 4px);
+	right: 0;
+	z-index: 5;
+	max-width: 100%;
+	padding: 4px 10px;
+	border: 1px solid var(--workbench-soft-rule);
+	border-radius: var(--workbench-radius);
+	background: var(--workbench-surface);
+	box-shadow: 0 6px 16px rgba(15, 23, 42, .12);
+	color: var(--workbench-ink);
+	font-size: 12px;
+	pointer-events: none;
+}
+
+body.workbench-body .workbench-browse-card__note:empty {
+	display: none;
+}
+
 body.workbench-body .workbench-browse-card__filter {
 	flex: 0 1 280px;
 	min-width: 0;
