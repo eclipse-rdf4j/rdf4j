@@ -160,12 +160,15 @@ final class LmdbNativePackedMorsels {
 			LmdbNativeAttemptMetrics.captureDecline(strategy, "worker task budget unavailable");
 			return null;
 		}
-		Plan rootPlan = plan instanceof MultiJoinPlan join && patternsOnly(join) ? work.packed : null;
-		return new Capacity(reservation, work.roots, rootPlan, work.speedupLimit());
+		boolean patternsOnlyInput = plan instanceof MultiJoinPlan join && patternsOnly(join);
+		Plan rootPlan = patternsOnlyInput ? work.packed : null;
+		// The plan the workers run at the left-spine leaf; a UNION sum or a non-BGP leaf has none.
+		Plan leafPlan = patternsOnlyInput ? null : work.packed;
+		return new Capacity(reservation, work.roots, rootPlan, leafPlan, work.speedupLimit());
 	}
 
 	record Capacity(LmdbNativeParallelPipelines.TaskReservation reservation, double roots, Plan rootPlan,
-			double speedupLimit)
+			Plan leafPlan, double speedupLimit)
 			implements AutoCloseable {
 		int workers() {
 			return reservation.grantedWorkers();
@@ -223,6 +226,10 @@ final class LmdbNativePackedMorsels {
 			return new PartitionWork(1D, 1D, false, null, work, work);
 		}
 
+		PartitionWork withoutPacked() {
+			return new PartitionWork(roots, units, weighted, null, work, largestClaim);
+		}
+
 		PartitionWork plus(PartitionWork other) {
 			return new PartitionWork(roots + other.roots, units + other.units, weighted || other.weighted, null,
 					work + other.work, Math.max(largestClaim, other.largestClaim));
@@ -257,7 +264,9 @@ final class LmdbNativePackedMorsels {
 			return partitionWork(optional.left, row, optionalLeftDemand(optional, reads));
 		if (plan instanceof MultiJoinPlan multi && !patternsOnly(multi)) {
 			SlotPlan[] order = multi.derivedPlan(row).order;
-			return order.length == 0 ? PartitionWork.whole(plan, row) : partitionWork(order[0], row, -1L);
+			// The first pattern's plan is not a plan of the whole input, so it must not be reported as its leaf.
+			return order.length == 0 ? PartitionWork.whole(plan, row)
+					: partitionWork(order[0], row, -1L).withoutPacked();
 		}
 		MultiJoinPlan anchor = plan instanceof MultiJoinPlan multi ? multi
 				: plan instanceof PatternPlan pattern

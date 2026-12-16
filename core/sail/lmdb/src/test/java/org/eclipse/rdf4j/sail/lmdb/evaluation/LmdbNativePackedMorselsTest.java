@@ -536,6 +536,70 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@Test
+	void rerootedCompositeParallelQuoteChargesTheRerootedFactors() {
+		String floorProperty = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition";
+		String priorFloor = System.getProperty(floorProperty);
+		System.setProperty(floorProperty, "1000");
+		long predicate = 1L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(predicate, 1D, 1_000_000L)
+				.predicateByObject(predicate, 200_000D, 5L)
+				.predicate(2L, 1D, 5L)
+				.adjacencyServed(true);
+		// The filter reads both endpoints, so the weighted class-key root cannot be borrowed.
+		SlotPlan left = new FilterPlan(LmdbNativeFactorizedQuoteTest.edge(0, predicate, 1, 1_000_000D),
+				new NativeBooleanFilter() {
+					@Override
+					public boolean accept(RowState input) {
+						return true;
+					}
+
+					@Override
+					public long batchReadMask() {
+						return 0b11L;
+					}
+
+					@Override
+					public boolean parallelWorkerForkable() {
+						return true;
+					}
+				}, 0b11L);
+		SlotPlan input = new LeftJoinPlan(left, LmdbNativeFactorizedQuoteTest.edge(1, 2L, 2, 5D), null, false, null);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("n", 0, false, AggKind.COUNT),
+				AggregateSpec.slot("key", 1, false, AggKind.SAMPLE) };
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		// Grouping by the label keeps the class key (the serial root) unpinned, so the planner may re-root it.
+		int[] groups = { 2 };
+		try {
+			LmdbNativePackedFtree.Plan leafPlan;
+			int workers;
+			// The capacity holds the worker budget, so release it before the proposal quotes its own.
+			try (var capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, groups, specs)) {
+				assertNotNull(capacity);
+				leafPlan = capacity.leafPlan();
+				workers = capacity.workers();
+			}
+			assertNotNull(leafPlan, "a composite input exposes the leaf plan the workers run");
+			assertEquals(0, leafPlan.root.slot, "an ungrouped class key is re-rooted onto ?s");
+			try (var proposal = LmdbNativePackedFtree.proposeParallelAggregate(input, row, groups, specs, null, null)) {
+				assertNotNull(proposal);
+				var quote = proposal.costQuote().streaming();
+				var rerooted = LmdbNativeFactorAlgebra.aggregateQuote(input, row, groups, specs, leafPlan).streaming();
+				for (var feature : LmdbNativeCostVector.Feature.values())
+					assertTrue(quote.expected(feature) >= rerooted.expected(feature) / workers,
+							"parallel " + feature + " must charge the re-rooted plan's " + rerooted.expected(feature)
+									+ " over " + workers + " workers, got " + quote.expected(feature));
+			}
+		} finally {
+			if (priorFloor == null)
+				System.clearProperty(floorProperty);
+			else
+				System.setProperty(floorProperty, priorFloor);
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
 	void weightedUnionArmsKeepTheirOwnCompactRoots() {
 		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:p ?value } UNION { ?s ex:q ?value } "
 				+ "FILTER(?value > 1) BIND(?value + 1 AS ?adjusted) }";
