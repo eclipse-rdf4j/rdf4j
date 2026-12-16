@@ -69,6 +69,8 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import tools.jackson.databind.json.JsonMapper;
+
 /** End-to-end parity checks for row-kernel hash builds that use direct LMDB scans. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeScanBackedHashBuildParityTest {
@@ -259,6 +261,24 @@ class LmdbNativeScanBackedHashBuildParityTest {
 		}
 	}
 
+	// PROBE is the smaller physical build because BUILD also has two named-graph copies per key.
+	// Capture genuine statistics below the cap, then restore the full bag before opening the scan.
+	private Optimized captureBeforeBuildGrowth(String route) {
+		List<Statement> growth = fixtureStatements().stream()
+				.filter(statement -> statement.getPredicate().equals(PROBE))
+				.skip(BOUNDARY_CAP / 2)
+				.toList();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.remove(growth);
+			Optimized captured = optimizeAndRun(QUERY, route, "probe", "build", "key");
+			connection.add(growth);
+			try (var statements = connection.getStatements(null, PROBE, null, false)) {
+				assertThat(statements.stream().count()).isGreaterThan(BOUNDARY_CAP);
+			}
+			return captured;
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void noAdjacencyOverCapScanBuildReturnsTheExactBagAndClosesScans(boolean interpreted) throws Exception {
@@ -273,7 +293,7 @@ class LmdbNativeScanBackedHashBuildParityTest {
 		Optimized optimized = optimizeAndRun(QUERY, route, "probe", "build", "key");
 		assertThat(optimized.bag()).as("ordinary native route before the cap is tightened").isEqualTo(expected);
 
-		set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, Integer.toString(CAP));
+		Optimized captured = captureBeforeBuildGrowth(route);
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			NativeLmdbQuerySource actual = (NativeLmdbQuerySource) dataset;
 			CountedSource counted = new CountedSource(actual);
@@ -281,7 +301,26 @@ class LmdbNativeScanBackedHashBuildParityTest {
 			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false));
 			doReturn(route).when(strategy).forcedExecutionStrategyName();
-			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
+			NativeRowsStep full = compileCountedStep(optimized, route, dataset, counted);
+			RowState current = new RowState(full.source, full.layout, EmptyBindingSet.getInstance());
+			try {
+				assertThat(LmdbNativeAggregateCompiler.initializeRow(current, current.base, current.source,
+						current.layout))
+								.isTrue();
+				MultiJoinPlan join = (MultiJoinPlan) full.arg;
+				var preferred = LmdbNativeKernelLowering.preferredRowHashPlan(join, current);
+				assertThat(preferred).isNotNull();
+				assertThat(preferred.buildRowsEstimate).isGreaterThan(CAP);
+				set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, Integer.toString(CAP));
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, current))
+						.as("a build known to exceed the cap is rejected before opening a scan")
+						.isNull();
+				assertThat(counted.scanOpens).isZero();
+			} finally {
+				current.memoryScope.close();
+			}
+			set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, Integer.toString(BOUNDARY_CAP));
+			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(captured.expression(),
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
 			NativeRowsStep step = (NativeRowsStep) compiled;
@@ -295,9 +334,10 @@ class LmdbNativeScanBackedHashBuildParityTest {
 				assertThat(plan.build.p.constant)
 						.as("real context-inclusive cardinalities reverse the estimated hash build direction")
 						.isEqualTo(actual.idOf(PROBE));
-				assertThat(plan.buildRowsEstimate).isGreaterThan(CAP);
+				assertThat(plan.buildRowsEstimate).isPositive().isLessThanOrEqualTo(BOUNDARY_CAP);
+				counted.trackPreferredBuild(step, row);
 				LmdbNativeKernelLowering.Lowered retried = LmdbNativeKernelLowering
-						.lowerRows(step.arg, row, optimized.expression(), true);
+						.lowerRows(step.arg, row, captured.expression(), true);
 				assertThat(retried).isNotNull();
 				List<LmdbNativeKernelIr.Node> nodes = nodes(retried);
 				List<LmdbNativeKernelIr.HashBuild> builds = nodes.stream()
@@ -305,7 +345,7 @@ class LmdbNativeScanBackedHashBuildParityTest {
 						.map(LmdbNativeKernelIr.HashBuild.class::cast)
 						.toList();
 				assertThat(builds).as("a missing adjacency view retains the selected private build").hasSize(1);
-				assertThat(builds.getFirst().maxRows).isEqualTo(CAP);
+				assertThat(builds.getFirst().maxRows).isEqualTo(BOUNDARY_CAP);
 				assertThat(builds.getFirst().pipeline).anyMatch(LmdbNativeKernelIr.ScanQuad.class::isInstance);
 				assertThat(retried.bindings.scanSites).isNotEmpty();
 			} finally {
@@ -333,6 +373,8 @@ class LmdbNativeScanBackedHashBuildParityTest {
 			} finally {
 				LmdbNativeDispatchLoop.observeSelections(null);
 			}
+			assertThat(counted.buildRowsRead).as("the admitted build actually crossed the cap")
+					.isGreaterThan(BOUNDARY_CAP);
 			assertThat(counted.scanCloses).as("every scan opened before refusal is closed")
 					.isEqualTo(counted.scanOpens);
 			assertThat(failure).as("over-cap hash admission must fall back without aborting the query: %s", failure)
@@ -508,6 +550,10 @@ class LmdbNativeScanBackedHashBuildParityTest {
 				Throwable refusal = catchThrowable(() -> new KernelRuntime.LongRowMap(1, 0, 0)
 						.add(new long[] { 1 }, new long[0]));
 				assertThat(refusal).isInstanceOf(KernelRuntime.HashBuildRefusedException.class);
+				set("rdf4j.lmdb.parallel.enabled", "true");
+				set(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+				set("rdf4j.lmdb.parallel.threads", "2");
+				set("rdf4j.lmdb.parallel.maxTasks", "2");
 				AtomicInteger attempts = new AtomicInteger();
 				try (var ignored = mockStatic(LmdbNativeParallelKernelRows.class, invocation -> {
 					if (invocation.getMethod().getName().equals("tryOpen")) {
@@ -886,7 +932,34 @@ class LmdbNativeScanBackedHashBuildParityTest {
 				row.memoryScope.close();
 			}
 
+			step.originalExpr.setRuntimeTelemetryEnabled(true);
 			Map<List<Value>, Integer> actual = evaluate(step, route, "probe", "build", "key");
+			String trace = step.originalExpr.getStringMetricActual(LmdbNativeExplain.PHYSICAL_ACCESS_TRACE);
+			assertThat(trace).isNotNull();
+			var attempts = JsonMapper.builder().build().readTree(trace).path("attempts");
+			int firstBuild = 0;
+			if ("BIND_DECLINED".equals(attempts.get(0).path("terminal").asString())) {
+				assertThat(attempts.get(0).path("reason").asString()).isEqualTo("ADJACENCY_UNAVAILABLE");
+				firstBuild++;
+			}
+			assertThat(attempts.size()).as(trace).isEqualTo(firstBuild + (oneBeyondCap ? 2 : 1));
+			var initial = attempts.get(firstBuild);
+			assertThat(initial.path("terminal").asString()).isEqualTo(oneBeyondCap ? "BUILD_REFUSED" : "EXHAUSTED");
+			assertThat(initial.path("operators").get(0).path("bound").path("reservedBytes").asLong()).isPositive();
+			if (oneBeyondCap) {
+				assertThat(initial.path("censored").asBoolean()).isTrue();
+				assertThat(attempts.get(firstBuild + 1).path("terminal").asString()).isEqualTo("EXHAUSTED");
+			} else {
+				var hash = initial.path("operators")
+						.valueStream()
+						.filter(operator -> "HASH".equals(operator.path("bound").path("access").asString("")))
+						.findFirst()
+						.orElseThrow();
+				assertThat(hash.path("bound").path("buildSide").asString()).isIn("LEFT", "RIGHT");
+				assertThat(hash.path("observed").path("hashRows").asLong()).isEqualTo(BOUNDARY_CAP);
+				assertThat(hash.path("observed").path("hashBytes").asLong()).isPositive();
+				assertThat(hash.path("observed").path("builds").asLong()).isOne();
+			}
 			assertThat(actual).as(oneBeyondCap ? "cap+1 refusal retains duplicate-key bag" : "exact-cap build succeeds")
 					.isEqualTo(expected);
 			assertThat(counted.scanCloses).as("exact-cap and refused-cap paths close every scan")
@@ -1074,10 +1147,8 @@ class LmdbNativeScanBackedHashBuildParityTest {
 		String route = route(interpreted);
 		set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
 		set(NATIVE, "true");
-		Optimized optimized = optimizeAndRun(QUERY, route, "probe", "build", "key");
-		// Tightened only after the plan capture: a refused build falls back to a full scan of the one index per probe,
-		// too slow for the capture query's time limit.
-		set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, Integer.toString(CAP));
+		Optimized optimized = captureBeforeBuildGrowth(route);
+		set(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, Integer.toString(BOUNDARY_CAP));
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			CountedSource counted = new CountedSource((NativeLmdbQuerySource) dataset);
 			IllegalStateException closeFailure = new IllegalStateException("injected build scan close failure");
@@ -1101,6 +1172,8 @@ class LmdbNativeScanBackedHashBuildParityTest {
 							// No result may escape a failed build.
 						}
 					});
+					assertThat(counted.buildRowsRead).as("the build reached refusal before close")
+							.isGreaterThan(BOUNDARY_CAP);
 					assertThat(counted.scanCloseFailure).as("the build cursor reached the injected close failure")
 							.isNull();
 					assertThat(thrown).as("a cleanup failure during row-cap refusal must not be hidden by retry")
@@ -1430,6 +1503,7 @@ class LmdbNativeScanBackedHashBuildParityTest {
 		int probeCloses;
 		int buildScanOpens;
 		int buildScanReads;
+		long buildRowsRead;
 		RuntimeException scanReadFailure;
 		RuntimeException scanCloseFailure;
 		NativeCancellationToken cancelDuringBuild;
@@ -1551,6 +1625,7 @@ class LmdbNativeScanBackedHashBuildParityTest {
 
 				private void afterBuildRead(int count) {
 					if (buildScan && readInjected && count > 0) {
+						buildRowsRead += count;
 						NativeCancellationToken cancellation = cancelDuringBuild;
 						if (cancellation != null) {
 							cancelDuringBuild = null;

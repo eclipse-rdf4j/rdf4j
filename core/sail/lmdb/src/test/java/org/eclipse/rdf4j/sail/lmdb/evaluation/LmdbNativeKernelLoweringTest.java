@@ -20,9 +20,15 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -30,6 +36,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -37,6 +44,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -44,19 +52,33 @@ import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Slice;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessCapabilities;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyRepresentation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescriptor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
@@ -1041,7 +1063,12 @@ class LmdbNativeKernelLoweringTest {
 				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 1_000_000D);
 		PatternPlan patientEncounter = new PatternPlan(Term.slot(0), Term.constant(PRED + 4), Term.slot(1),
 				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 10D);
-		SlotPlan filteredPatientEncounter = new FilterPlan(patientEncounter, ignored -> true, 1L << 0);
+		var patientBound = new Bound(new Var("patient"));
+		var recipe = NativeScalarPlan.create(patientBound, name -> 0, NativeScalarPlan.ResultKind.BOOLEAN,
+				false, 1L, false, false);
+		var patientFilter = new LmdbNativeCompiledBoolean(1L, ignored -> LmdbNativeTruth.TRUE, recipe);
+		assertTrue(patientFilter.capabilities().replaySafe());
+		SlotPlan filteredPatientEncounter = new FilterPlan(patientEncounter, patientFilter, 1L);
 		SlotPlan plan = new LeftJoinPlan(core,
 				new MultiJoinPlan(new SlotPlan[] { unboundEncounter, filteredPatientEncounter }, new MaskedFilter[0]));
 		String previousBridge = System.getProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY);
@@ -1110,6 +1137,75 @@ class LmdbNativeKernelLoweringTest {
 
 		assertSame(selectiveConstant, ordered.order[0],
 				"a selective constant must beat a high-fanout bound variable by measured chain work");
+	}
+
+	@Test
+	void nestedMultiJoinMatchesAllSmallStreamingOrders() {
+		double[] scanRows = { 20D, 30D, 10D, 40D };
+		SlotPlan[] chain = new SlotPlan[scanRows.length];
+		for (int i = 0; i < chain.length; i++) {
+			chain[i] = new PatternPlan(Term.slot(i), Term.constant(PRED + i), Term.slot(i + 1),
+					Term.unbound(), ContextConstraint.UNRESTRICTED, false, scanRows[i]);
+		}
+		RowState row = freshFiveSlotRow(new StubSource() {
+			@Override
+			public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
+				return OptionalDouble.of(1D);
+			}
+		});
+		long entry = 1L;
+		for (SlotPlan[] compilerOrder : new SlotPlan[][] {
+				{ chain[1], chain[0] },
+				{ chain[0], chain[2], chain[1] },
+				{ chain[0], chain[2], chain[3], chain[1] }
+		}) {
+			MultiJoinPlan plan = new MultiJoinPlan(compilerOrder, new MaskedFilter[0]);
+			SlotPlan[] chosen = plan.derivedPlanForLowering(row, entry).order;
+			assertEquals(leastStreamingWork(compilerOrder, 0, row, entry),
+					LmdbNativeWork.chain(chosen, chosen.length, row, entry).estimatedWork(),
+					"minimum expected work among all " + chosen.length + "-pattern orders");
+		}
+	}
+
+	private static double leastStreamingWork(SlotPlan[] order, int prefix, RowState row, long entry) {
+		if (prefix == order.length) {
+			return LmdbNativeWork.chain(order, order.length, row, entry).estimatedWork();
+		}
+		double minimum = Double.POSITIVE_INFINITY;
+		for (int i = prefix; i < order.length; i++) {
+			SlotPlan[] next = order.clone();
+			next[prefix] = order[i];
+			next[i] = order[prefix];
+			minimum = Math.min(minimum, leastStreamingWork(next, prefix + 1, row, entry));
+		}
+		return minimum;
+	}
+
+	@Test
+	void nestedMultiJoinKeepsOrdersThatCanBeObserved() {
+		PatternPlan sweep = new PatternPlan(Term.slot(2), Term.constant(PRED + 2), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 100D);
+		PatternPlan keyed = new PatternPlan(Term.slot(0), Term.constant(PRED + 4), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 10D);
+		RowState row = freshFiveSlotRow(new FanOutStubSource(PRED + 4, true, 1D));
+		long outerBinding = 1L;
+		MultiJoinPlan reorderable = new MultiJoinPlan(new SlotPlan[] { sweep, keyed }, new MaskedFilter[0]);
+		assertSame(keyed, reorderable.derivedPlanForLowering(row, outerBinding).order[0]);
+
+		assertSame(sweep, reorderable.derivedPlanForLowering(row.forCostingEncounterOrder(), outerBinding).order[0]);
+
+		MaskedFilter callback = new MaskedFilter(ignored -> true, 1L);
+		MultiJoinPlan withCallback = new MultiJoinPlan(new SlotPlan[] { sweep, keyed },
+				new MaskedFilter[] { callback });
+		assertSame(sweep, withCallback.derivedPlanForLowering(row, outerBinding).order[0]);
+		SlotPlan wrappedCallback = new FilterPlan(keyed, callback.filter, callback.mask);
+		MultiJoinPlan withWrappedCallback = new MultiJoinPlan(new SlotPlan[] { sweep, wrappedCallback },
+				new MaskedFilter[0]);
+		assertSame(sweep, withWrappedCallback.derivedPlanForLowering(row, outerBinding).order[0]);
+
+		PatternPlan ordered = sweep.withOrder(StatementOrder.S, "spoc");
+		MultiJoinPlan withIndexOrder = new MultiJoinPlan(new SlotPlan[] { ordered, keyed }, new MaskedFilter[0]);
+		assertSame(ordered, withIndexOrder.derivedPlanForLowering(row, outerBinding).order[0]);
 	}
 
 	@Test
@@ -1488,7 +1584,14 @@ class LmdbNativeKernelLoweringTest {
 					row.boundMask());
 			assertTrue(chain.estimatedPriceable());
 			assertFalse(chain.work().known(), "the sampled fan-out is not a hard work bound");
-			LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(plan, row, null);
+			// A sampled fan-out alone cannot establish the access cost of a bound lookup. Supply the same
+			// patterns with a covering index before asking the physical cost gate to choose a hash table.
+			assertNull(LmdbNativeKernelLowering.preferredRowHashPlan(plan, row));
+			var priced = new MultiJoinPlan(new SlotPlan[] {
+					LmdbNativeFactorizedQuoteTest.edge(0, PRED, 1, 100_000D),
+					LmdbNativeFactorizedQuoteTest.edge(1, PRED + 2, 2, 100D) }, new MaskedFilter[0]);
+			assertNotNull(LmdbNativeKernelLowering.preferredRowHashPlan(priced, row));
+			LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(priced, row, null);
 			assertNotNull(lowered, "the two-pattern join must still lower");
 			String key = lowered.kernel.shapeKey();
 			assertTrue(key.contains("hb0("), "expected a HashBuild preamble in the shape key: " + key);
@@ -1993,6 +2096,106 @@ class LmdbNativeKernelLoweringTest {
 		} finally {
 			restoreProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY, previousBridge);
 		}
+	}
+
+	@Test
+	void samePredicateOppositeDirectionSurvivesEnumerationDecline() throws IOException {
+		var profile = prefixAccessProfile(100_000L);
+		PatternPlan enumeration = patternWithProfile(Term.slot(0), Term.constant(PRED), Term.slot(1), 10_000D, profile);
+		PatternPlan reverseProbe = patternWithProfile(Term.slot(2), Term.constant(PRED), Term.slot(1), 10D, profile);
+		SlotPlan input = new JoinPlan(enumeration, reverseProbe);
+		var row = physicalRow();
+		var selected = AccessAssignment.certifiedSerial(input, row, Set.of());
+		assertEquals(2, selected.requirements().size());
+		var original = lowerAssigned(input, row, selected);
+		assertNotNull(original);
+		assertTrue(java.util.Arrays.stream(original.bindings.adjacencies)
+				.anyMatch(request -> request.predicate == PRED && request.bySubject && request.needsKeyEnum),
+				original.kernel.shapeKey());
+		assertTrue(java.util.Arrays.stream(original.bindings.adjacencies)
+				.anyMatch(request -> request.predicate == PRED && !request.bySubject && !request.needsKeyEnum),
+				original.kernel.shapeKey());
+
+		var probe = mock(NativeProbe.class);
+		var denied = mock(NativeAdjacency.class);
+		when(probe.adjacency(PRED, true)).thenReturn(denied);
+		var refusal = assertThrows(NativeAccessRequirement.Refused.class,
+				() -> original.bindings.preflightAdjacencies(probe, row, selected, null));
+		assertEquals(NativeAccessRequirement.Capability.KEY_ENUMERATION, refusal.requirement().capability());
+		assertTrue(refusal.requirement().bySubject());
+		verify(denied).close();
+		verify(probe, never()).adjacency(PRED, false);
+		var revised = AccessAssignment.certifiedSerial(input, row, Set.of(refusal.requirement()));
+		var replacement = lowerAssigned(input, row, revised);
+
+		assertNotNull(replacement);
+		assertEquals(1, replacement.kernel.requirements.scans, replacement.kernel.shapeKey());
+		assertEquals(1, replacement.bindings.adjacencies.length, replacement.kernel.shapeKey());
+		assertFalse(replacement.bindings.adjacencies[0].bySubject);
+		assertTrue(replacement.bindings.scanSites[0].forceLmdb());
+		var incoming = mock(NativeAdjacency.class);
+		when(probe.adjacency(PRED, false)).thenReturn(incoming);
+		var retained = replacement.bindings.preflightAdjacencies(probe, row, revised, null);
+		assertSame(incoming, retained[0]);
+		assertNull(LmdbNativeKernelBindings.closeAdjacencies(retained, null));
+		verify(incoming).close();
+		row.memoryScope.close();
+	}
+
+	@Test
+	void preflightReleasesEarlierViewsOnFailureAndRejectsAChangedScope() throws IOException {
+		var profile = prefixAccessProfile(100_000L);
+		var input = new JoinPlan(
+				patternWithProfile(Term.slot(0), Term.constant(PRED), Term.slot(1), 10_000D, profile),
+				patternWithProfile(Term.slot(1), Term.constant(PRED), Term.slot(2), 10D, profile));
+		var row = physicalRow();
+		var sibling = physicalRow();
+		try {
+			var selected = AccessAssignment.certifiedSerial(input, row, Set.of());
+			var lowered = lowerAssigned(input, row, selected);
+			var probe = mock(NativeProbe.class);
+			assertThrows(IOException.class,
+					() -> lowered.bindings.preflightAdjacencies(probe, sibling, selected, null));
+			verify(probe, never()).adjacency(PRED, true);
+			var first = mock(NativeAdjacency.class);
+			when(first.supportsKeyEnumeration()).thenReturn(true);
+			var failure = new IOException("second slot failed");
+			when(probe.adjacency(PRED, true)).thenReturn(first).thenThrow(failure);
+			assertSame(failure, assertThrows(IOException.class,
+					() -> lowered.bindings.preflightAdjacencies(probe, row, selected, null)));
+			verify(first).close();
+		} finally {
+			sibling.memoryScope.close();
+			row.memoryScope.close();
+		}
+	}
+
+	private static LmdbNativeKernelLowering.Lowered lowerAssigned(SlotPlan input, RowState row,
+			AccessAssignment assignment) {
+		var lowered = LmdbNativeKernelLowering.lowerRows(input, row, null, false, null, false, false,
+				LmdbNativeHashJoin.KernelSchedule.SERIAL, assignment);
+		assertNotNull(lowered);
+		assertTrue(lowered.bindings.canPreflight(assignment), lowered.kernel.shapeKey());
+		return lowered;
+	}
+
+	private static RowState physicalRow() {
+		var source = spy(new StubSource());
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			private final SnapshotScope scope = new SnapshotScope();
+
+			@Override
+			public SnapshotScope scope() {
+				return scope;
+			}
+
+			@Override
+			public AccessCapabilities capabilities(StorageRequest request) {
+				return new AccessCapabilities(true, true, true, true, false, false,
+						AdjacencyRepresentation.PACKED_OR_DECODED, new IndexDescriptor("posc", 2, null, false));
+			}
+		});
+		return freshRow(source);
 	}
 
 	/**
@@ -3028,6 +3231,117 @@ class LmdbNativeKernelLoweringTest {
 		LmdbNativeKernelLowering.Lowered lowered = lowerCountingWithUnions(SlotPlan.join(anchor, union), 2);
 		assertNotNull(lowered);
 		assertTrue(lowered.kernel.shapeKey().contains("PR(p0->);"), lowered.kernel.shapeKey());
+	}
+
+	@Test
+	void aFailedSilentServiceDoesNotAssureTheProjectedProbeKey() {
+		var context = new QueryEvaluationContext.Minimal((Dataset) null);
+		var strategy = mock(LmdbNativeEvaluationStrategy.class);
+		var source = new StubSource();
+		var planner = new LmdbNativeAggregatePlanner(context, strategy, source);
+		var service = new Service(Var.of("endpoint"), new StatementPattern(Var.of("s"), Var.of("p"), Var.of("a")),
+				"SERVICE SILENT ?endpoint { ?s ?p ?a }", Map.of(), null, true);
+		var slice = new Slice(new Projection(service, new ProjectionElemList(new ProjectionElem("a"))), 0L, 1L);
+		// Isolate the projected boundary from the choice of SERVICE evaluator. SILENT failure returns
+		// the input row, so a subsequent mandatory pattern must be allowed to supply the key.
+		try (var compiler = mockStatic(LmdbNativeAggregateCompiler.class)) {
+			QueryEvaluationStep scope = bindings -> QueryEvaluationStep.EMPTY_ITERATION;
+			compiler.when(() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(slice, context, strategy,
+					source, Set.of(), Set.of())).thenReturn(scope);
+			var root = planner.compileTuple(slice, false);
+			assertTrue(root instanceof NativeSubqueryPlan);
+			assertEquals(1L, root.producedMask());
+			assertEquals(0L, SlotPlan.assuredMask(root));
+		}
+	}
+
+	@Test
+	void automaticSubqueryRowQuoteNeedsABoundedChildPrice() {
+		var root = new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
+				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+				worker -> null, null, true, 2L, 1L);
+		var input = new JoinPlan(root, pattern(Term.slot(0), Term.slot(1)));
+		var row = freshRow(new FanOutStubSource(PRED, true, 80_000D));
+		assertEquals(1D, LmdbNativeParallelKernelRows.composedRootQuote(input, row, 2D, 8, true).speedup());
+	}
+
+	@Test
+	void automaticSubqueryQuoteConsidersEveryMandatoryProbeOnTheLexicalKey() {
+		long wide = PRED + (1L << 7);
+		var source = new StubSource() {
+			@Override
+			public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
+				if (predicate == PRED && bySubject) {
+					return OptionalDouble.of(1D);
+				}
+				return predicate == wide && !bySubject ? OptionalDouble.of(80_000D) : OptionalDouble.empty();
+			}
+		};
+		var row = freshRow(source);
+		var root = spy(new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
+				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+				worker -> null, null, true, 2L, 1L));
+		var selected = mock(NativeSubqueryPlan.class);
+		var evidence = mock(NativePhysicalOutputEvidence.class);
+		when(evidence.supportsSinglePass()).thenReturn(true);
+		when(evidence.validFor(source)).thenReturn(true);
+		when(selected.outputEvidence()).thenReturn(evidence);
+		when(selected.physicalInput()).thenReturn(new NativeAggregateCostQuotes.Input(2D, 2D, 1D, 0D, 2D));
+		doReturn(selected).when(root).withPhysicalPlan(row, true);
+		var small = pattern(Term.slot(0), Term.slot(1));
+		var large = new PatternPlan(Term.slot(2), Term.constant(wide), Term.slot(0), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 80_000D);
+		for (var input : List.of(new JoinPlan(new JoinPlan(root, small), large),
+				new JoinPlan(new JoinPlan(root, large), small))) {
+			var quote = LmdbNativeParallelKernelRows.composedRootQuote(input, row, 2D, 8, true);
+			assertTrue(quote.speedup() > 1D, "a cheap keyed label must not hide a wide reverse type lookup");
+			assertEquals(160_000D, quote.subquery().shape().rootRows());
+		}
+	}
+
+	@Test
+	void automaticSubqueryRowQuoteUsesTheDownstreamRunAndChargesItsSetup() {
+		for (long assured : new long[] { 1L, 0L }) {
+			var root = spy(new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
+					new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+					worker -> null, null, true, 2L, assured));
+			var input = new JoinPlan(root, pattern(Term.slot(0), Term.slot(1)));
+			for (boolean interpreted : List.of(true, false)) {
+				var row = freshRow(new FanOutStubSource(PRED, true, 80_000D));
+				var selected = mock(NativeSubqueryPlan.class);
+				var evidence = mock(NativePhysicalOutputEvidence.class);
+				when(evidence.supportsSinglePass()).thenReturn(true);
+				when(evidence.validFor(row.source)).thenReturn(true);
+				when(selected.outputEvidence()).thenReturn(evidence);
+				doReturn(selected).when(root).withPhysicalPlan(row, true);
+				when(selected.physicalInput()).thenReturn(new NativeAggregateCostQuotes.Input(2D, 0D, 0D, 0D, 0D));
+				assertEquals(1D,
+						LmdbNativeParallelKernelRows.composedRootQuote(input, row, 2D, 8, interpreted).speedup());
+				when(selected.physicalInput()).thenReturn(new NativeAggregateCostQuotes.Input(2D, 137D, 1D, 0D, 2D));
+				var quote = LmdbNativeParallelKernelRows.composedRootQuote(input, row, 2D, 8, interpreted);
+				if (assured != 0L) {
+					assertTrue(quote.speedup() > 1D, "the worker domain is the expanded run, not two rows");
+					assertEquals(8, quote.workerLimit());
+					assertTrue(quote.admission().expected(LmdbNativeCostVector.Feature.OPEN) >= 8D);
+					// Each weight is read from the already bound adjacency view.
+					assertEquals(2D, quote.admission().expected(LmdbNativeCostVector.Feature.ADJACENCY_PROBE));
+					assertEquals(0D, quote.admission().expected(LmdbNativeCostVector.Feature.INDEX_SEEK));
+					var tier = interpreted ? LmdbNativeCostVector.Feature.INTERPRETED_ROW
+							: LmdbNativeCostVector.Feature.GENERATED_ROW;
+					var lexical = LmdbNativePlanExecutionProfile.kernelVector(root, row, row.boundMask(), tier);
+					var phases = quote.subquery().phases(lexical, row, tier);
+					assertEquals(137D, phases.startup().expected(LmdbNativeCostVector.Feature.SCANNED_ROW));
+					assertEquals(0D, phases.streaming().expected(tier));
+				} else {
+					assertEquals(1D, quote.speedup(), "nullable input is not a guaranteed probe key");
+				}
+				var small = freshRow(new FanOutStubSource(PRED, true, 12D));
+				assertEquals(1D, LmdbNativeParallelKernelRows.composedRootQuote(input, small, 2D, 8,
+						interpreted).speedup());
+				assertEquals(1D, LmdbNativeParallelKernelRows.composedRootQuote(input, row.forCostingEncounterOrder(),
+						2D, 8, interpreted).speedup());
+			}
+		}
 	}
 
 	@Test

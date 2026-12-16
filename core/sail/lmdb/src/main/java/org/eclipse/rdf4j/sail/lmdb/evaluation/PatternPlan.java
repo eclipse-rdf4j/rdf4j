@@ -41,6 +41,24 @@ final class PatternPlan implements SlotPlan {
 	final long producedMask;
 	final double staticEstimate;
 	final NativeLmdbQuerySource.IndexAccessProfile accessProfile;
+	final Population population;
+
+	/** Counts from the same snapshot as the access profile. A negative value means unavailable. */
+	record Population(long predicateRows, long subjectDegree, long objectDegree) {
+		static final Population UNKNOWN = new Population(-1, -1, -1);
+
+		boolean empty() {
+			return predicateRows == 0 || subjectDegree == 0 || objectDegree == 0;
+		}
+
+		double ceiling(double sourceRows) {
+			double upper = predicateRows < 0 ? sourceRows : Math.min(sourceRows, predicateRows);
+			if (subjectDegree >= 0) {
+				upper = Math.min(upper, subjectDegree);
+			}
+			return objectDegree < 0 ? upper : Math.min(upper, objectDegree);
+		}
+	}
 
 	PatternPlan(Term s, Term p, Term o, Term c, ContextConstraint contexts, boolean namedContextScope,
 			double staticEstimate) {
@@ -65,6 +83,13 @@ final class PatternPlan implements SlotPlan {
 	PatternPlan(Term s, Term p, Term o, Term c, ContextConstraint contexts, boolean namedContextScope,
 			StatementOrder statementOrder, String indexName, LmdbKeyRange range, double staticEstimate,
 			NativeLmdbQuerySource.IndexAccessProfile accessProfile) {
+		this(s, p, o, c, contexts, namedContextScope, statementOrder, indexName, range, staticEstimate, accessProfile,
+				Population.UNKNOWN);
+	}
+
+	PatternPlan(Term s, Term p, Term o, Term c, ContextConstraint contexts, boolean namedContextScope,
+			StatementOrder statementOrder, String indexName, LmdbKeyRange range, double staticEstimate,
+			NativeLmdbQuerySource.IndexAccessProfile accessProfile, Population population) {
 		this.s = s;
 		this.p = p;
 		this.o = o;
@@ -88,7 +113,14 @@ final class PatternPlan implements SlotPlan {
 			mask |= 1L << c.slot;
 		}
 		this.producedMask = mask;
-		this.staticEstimate = staticEstimate;
+		this.population = population;
+		// A run counts all contexts. A graph, repeated slot, range or second constant can still filter it.
+		long exact = s.isConstant() ? population.subjectDegree()
+				: o.isConstant() ? population.objectDegree() : population.predicateRows();
+		this.staticEstimate = exact >= 0 && range == null && !namedContextScope && !contexts.isFixed()
+				&& !c.isConstant() && !c.hasSlot() && !hasRepeatedSlot() && !(s.isConstant() && o.isConstant())
+						? exact
+						: staticEstimate;
 		this.accessProfile = accessProfile;
 	}
 
@@ -99,7 +131,7 @@ final class PatternPlan implements SlotPlan {
 	 */
 	PatternPlan withOrder(StatementOrder order, String selectedIndex) {
 		return new PatternPlan(s, p, o, c, contexts, namedContextScope, order, selectedIndex, range, staticEstimate,
-				accessProfile);
+				accessProfile, population);
 	}
 
 	@Override
@@ -381,7 +413,7 @@ final class PatternPlan implements SlotPlan {
 		}
 	}
 
-	private NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessObserver(RowState row) {
+	NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessObserver(RowState row) {
 		NativeLmdbQuerySource.AdjacencyAccessObserver telemetry = row.runtimePlan == null ? null
 				: row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(this, row.layout));
 		return combineAccessObservers(telemetry, row.probeWorkObserver);
@@ -510,7 +542,7 @@ final class PatternPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+		if (knownEmpty(row, boundMask)) {
 			return LmdbNativeWork.ZERO;
 		}
 		// Source work and output cardinality are different: bindings after an index prefix are residual filters and
@@ -526,19 +558,18 @@ final class PatternPlan implements SlotPlan {
 		if (accessProfile == null) {
 			return LmdbNativeWork.atLeast(hypotheticalSynthetic ? 0D : LmdbNativeWork.SEEK);
 		}
-		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(this, row.source);
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(this, row);
 		int mask = physicalMask(boundMask);
 		// The entry row supplies concrete bindings; slots added while costing an upstream producer might be
 		// unbound on some of its rows (VALUES UNDEF, UNION, OPTIONAL, and expression errors). Enumerate the
 		// at-most-four physical fields rather than treating the producer's union mask as a guarantee.
 		long hypothetical = boundMask & ~row.boundMask();
-		int varying = (termHypothetical(s, hypothetical) ? 1 : 0) | (termHypothetical(p, hypothetical) ? 2 : 0)
-				| (termHypothetical(o, hypothetical) ? 4 : 0) | (termHypothetical(c, hypothetical) ? 8 : 0);
+		int varying = hypotheticalPhysicalMask(hypothetical);
 		double low = Double.POSITIVE_INFINITY;
 		double high = 0D;
 		int subset = varying;
 		while (true) {
-			LmdbNativeWork alternative = facts.quote((mask & ~varying) | subset).combined();
+			LmdbNativeWork alternative = facts.physicalWork((mask & ~varying) | subset);
 			if (hypotheticalSynthetic) {
 				// a hypothetical synthetic binding can make the probe empty before the source is opened
 				alternative = LmdbNativeWork.between(0D, alternative.high());
@@ -553,6 +584,12 @@ final class PatternPlan implements SlotPlan {
 		return LmdbNativeWork.between(low, high);
 	}
 
+	/** Physical fields supplied only by potentially nullable upstream slots. Constants never vary. */
+	int hypotheticalPhysicalMask(long hypothetical) {
+		return (termHypothetical(s, hypothetical) ? 1 : 0) | (termHypothetical(p, hypothetical) ? 2 : 0)
+				| (termHypothetical(o, hypothetical) ? 4 : 0) | (termHypothetical(c, hypothetical) ? 8 : 0);
+	}
+
 	private boolean termHypothetical(Term term, long hypothetical) {
 		return !term.isConstant() && term.slot >= 0 && (hypothetical & (1L << term.slot)) != 0L;
 	}
@@ -561,6 +598,23 @@ final class PatternPlan implements SlotPlan {
 	int physicalMask(long boundMask) {
 		return (termKnown(s, boundMask) ? 1 : 0) | (termKnown(p, boundMask) ? 2 : 0)
 				| (termKnown(o, boundMask) ? 4 : 0) | (termKnown(c, boundMask) ? 8 : 0);
+	}
+
+	/** Fixed predicate and no graph, range, equality or ordering that needs separate lowering. */
+	boolean plainPredicate() {
+		return p.isConstant() && !p.hasSlot() && !s.bindConstant && !o.bindConstant && !hasRepeatedSlot()
+				&& !namedContextScope && !contexts.isFixed() && !c.isConstant() && !c.hasSlot()
+				&& statementOrder == null && range == null;
+	}
+
+	/** A single bound endpoint drives an IR Probe, with the other endpoint written to a fresh column. */
+	boolean keyedProbe(long mask, long assuredMask) {
+		if (!plainPredicate() || !s.hasSlot() || !o.hasSlot()) {
+			return false;
+		}
+		boolean bySubject = termKnown(s, mask);
+		Term output = bySubject ? o : s;
+		return !termKnown(output, mask) && termKnown(bySubject ? s : o, assuredMask);
 	}
 
 	/** A concrete synthetic term makes this exact probe empty before the backing source is opened. */
@@ -572,6 +626,19 @@ final class PatternPlan implements SlotPlan {
 				|| isKnownSynthetic(o, source, row, boundMask) || isKnownSynthetic(c, source, row, boundMask);
 	}
 
+	/** The source-free empty cases in openRaw, using only bindings concrete in this costing frame. */
+	boolean knownEmpty(RowState row, long boundMask) {
+		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+			return true;
+		}
+		long context = c.isConstant() ? c.constant
+				: row != null && c.hasSlot() && (boundMask & row.boundMask() & (1L << c.slot)) != 0L
+						? row.slots[c.slot]
+						: UNKNOWN;
+		return context != UNKNOWN && (namedContextScope && context == NULL_CONTEXT_ID
+				|| contexts.isFixed() && !contexts.contains(context));
+	}
+
 	private boolean isKnownSynthetic(Term term, SyntheticValueSource source, RowState row, long boundMask) {
 		return (term.isConstant() || term.slot >= 0 && (boundMask & row.boundMask() & (1L << term.slot)) != 0L)
 				&& source.synthetic(term.lookup(row.slots));
@@ -579,14 +646,15 @@ final class PatternPlan implements SlotPlan {
 
 	/** Conservative output bounds for a complete open, independent of sampled result-size estimates. */
 	LmdbNativeWork.RowBounds rowBounds(RowState row, long boundMask) {
-		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+		if (knownEmpty(row, boundMask)) {
 			return LmdbNativeWork.RowBounds.ZERO;
 		}
-		if (accessProfile == null) {
+		int scans = contexts.isFixed() ? contexts.ids.length : 1;
+		double upper = population.ceiling(accessProfile == null ? Double.POSITIVE_INFINITY : accessProfile.entries())
+				* scans;
+		if (!Double.isFinite(upper)) {
 			return LmdbNativeWork.RowBounds.UNKNOWN;
 		}
-		int scans = contexts.isFixed() ? contexts.ids.length : 1;
-		double upper = (double) accessProfile.entries() * scans;
 		// A free, non-repeating quad pattern emits every row of its pinned source. Other patterns can reject
 		// rows through constants, repeated variables, graph scope, ranges, or occupied input cells.
 		int slots = (s.hasSlot() ? 1 : 0) + (p.hasSlot() ? 1 : 0) + (o.hasSlot() ? 1 : 0)

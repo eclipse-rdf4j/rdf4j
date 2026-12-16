@@ -311,9 +311,14 @@ final class NativeGraphPlan implements SlotPlan {
 		return new PartitionCursor(row, synthetic, step);
 	}
 
+	/** Whether this execution shape publishes a lexical replay, without opening or compiling the GRAPH body. */
+	boolean publishesReplay() {
+		return catalogPartition == null || frameInputSlots.length != 0;
+	}
+
 	/** Return the same lexical owner to readers and joins. Exclusive partitions do not publish a replay. */
 	NativeSubqueryPlan replayPlan(RowState row) {
-		if (catalogPartition != null && frameInputSlots.length == 0) {
+		if (!publishesReplay()) {
 			return null;
 		}
 		var execution = evaluationSource(row).executionContext();

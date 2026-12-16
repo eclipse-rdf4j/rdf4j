@@ -311,8 +311,14 @@ final class FactorizedTail {
 
 		LmdbNativeCostVector tailWork(MaskedFilter[] filters, RowState row, boolean grouped, double rowsOut,
 				int workers) {
+			return tailWork(filters, row, grouped, rowsOut, workers, false);
+		}
+
+		LmdbNativeCostVector tailWork(MaskedFilter[] filters, RowState row, boolean grouped, double rowsOut,
+				int workers, boolean externalRoot) {
 			return LmdbNativeCostVectors.factorizedTail(derived, filters, tail.prefixOnlyTailFilters,
-					tail.costBranches(), tail.rowSpecs(), grouped || tail.groupsByTail(), rowsOut, row, workers);
+					tail.costBranches(), tail.rowSpecs(), grouped || tail.groupsByTail(), rowsOut, row, workers,
+					externalRoot, tail);
 		}
 	}
 

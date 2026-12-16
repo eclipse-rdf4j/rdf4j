@@ -73,7 +73,8 @@ class LmdbNativeParallelHashProbeOpenQuoteTest {
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED;
 	private static final String NS = "urn:parallel-hash-probe-open:";
 	private static final int BUILD_ROWS = 512;
-	private static final int PROBE_ROWS = 1024;
+	// A full feature-priced private build needs enough avoided probes to repay every root window.
+	private static final int PROBE_ROWS = 8192;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
@@ -162,7 +163,8 @@ class LmdbNativeParallelHashProbeOpenQuoteTest {
 		Measured measured = measure(limit);
 		double required = limit < 0 ? measured.buildOpens() + measured.probeOpens() : 2D;
 		assertThat(measured.features().expected(Feature.OUTPUT_MATERIALIZATION))
-				.isEqualTo(limit < 0 ? BUILD_ROWS : limit);
+				.as("the probe-first membership point expects one match per probe; the actual bag is checked separately")
+				.isEqualTo(limit < 0 ? PROBE_ROWS : limit);
 		assertThat(measured.features().expected(Feature.INDEX_SEEK))
 				.as("each completed build and its probe window open separate one-source adjacency cursors")
 				.isGreaterThanOrEqualTo(required / measured.speedup());
@@ -183,7 +185,11 @@ class LmdbNativeParallelHashProbeOpenQuoteTest {
 			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false));
 			doReturn(ROUTE).when(strategy).forcedExecutionStrategyName();
-			TupleExpr parsed = optimized.expression();
+			QueryEvaluationStep optimizedCompiled = LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
+			assertThat(optimizedCompiled).isInstanceOf(NativeRowsStep.class);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) optimizedCompiled);
+			TupleExpr parsed = NativeHashQuoteTestFixture.probeFirst(optimized.expression(), PROBE);
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
 			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")

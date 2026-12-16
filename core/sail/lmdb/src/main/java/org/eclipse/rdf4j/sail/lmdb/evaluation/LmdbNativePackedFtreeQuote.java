@@ -176,19 +176,19 @@ final class LmdbNativePackedFtreeQuote {
 		long predicate = seed.pattern.p.constant;
 		if (seed.variableIsKey) {
 			OptionalLong domain = row.source.adjacencyKeyDomainCardinality(predicate, seed.bySubjectForVariableKey);
-			if (domain.isPresent()) {
+			if (knownCount(domain)) {
 				// The adjacency key directory is walked once, lazily in chunks.
-				double keys = Math.max(0D, domain.getAsLong());
+				double keys = domain.getAsLong();
 				return new Roots(keys, new LmdbNativeWork.RowBounds(keys, keys),
 						LmdbNativeCostVectors.perRow(Feature.SCANNED_ROW, keys), false, null);
 			}
 			return null;
 		}
 		OptionalLong degree = row.source.exactDegree(predicate, seed.constantNeighbor, seed.bySubjectForConstantKey);
-		if (degree.isEmpty()) {
+		if (!knownCount(degree)) {
 			return null;
 		}
-		double count = Math.max(0D, degree.getAsLong());
+		double count = degree.getAsLong();
 		// A run's degree counts statements; context restrictions or duplicate neighbors may yield fewer root lanes.
 		return new Roots(count, new LmdbNativeWork.RowBounds(0D, count),
 				LmdbNativeCostVectors.pattern(seed.pattern, row, boundMask), false, seed.pattern);
@@ -208,8 +208,9 @@ final class LmdbNativePackedFtreeQuote {
 			}
 			OptionalLong primaryDomain = source.adjacencyKeyDomainCardinality(primary.pattern.p.constant,
 					primary.keyIsSubject);
-			boolean candidatesPossible = parentPossible && (primaryDomain.isEmpty() || primaryDomain.getAsLong() > 0L);
-			if (primaryDomain.isPresent()) {
+			boolean candidatesPossible = parentPossible
+					&& (!knownCount(primaryDomain) || primaryDomain.getAsLong() > 0L);
+			if (knownCount(primaryDomain)) {
 				total = total.plus(estimated(Feature.MEMBERSHIP_TEST, parentLanes, parentPossible));
 				if ((summarySlots & (1L << child.slot)) != 0L && child.borrowableTerminal()) {
 					// The parent reads the group count directly. No child lanes enter the subtree pass.
@@ -279,8 +280,8 @@ final class LmdbNativePackedFtreeQuote {
 				continue;
 			}
 			long unaryMask = boundMask | (1L << unary.slot);
-			if (row.source.adjacencyKeyDomainCardinality(unary.pattern.p.constant, unary.variableIsSubject)
-					.isPresent()) {
+			if (knownCount(
+					row.source.adjacencyKeyDomainCardinality(unary.pattern.p.constant, unary.variableIsSubject))) {
 				total = total.plus(estimated(Feature.MEMBERSHIP_TEST, lanes, possible))
 						.plus(estimated(Feature.SCANNED_ROW, lanes, possible));
 			} else {
@@ -359,7 +360,12 @@ final class LmdbNativePackedFtreeQuote {
 		return result.build();
 	}
 
+	/** A negative metadata sentinel is unavailable information, never a proof of an empty relation. */
+	private static boolean knownCount(OptionalLong count) {
+		return count.isPresent() && count.getAsLong() >= 0L;
+	}
+
 	private static boolean served(NativeLmdbQuerySource source, EdgePlan edge) {
-		return source.adjacencyKeyDomainCardinality(edge.pattern.p.constant, edge.keyIsSubject).isPresent();
+		return knownCount(source.adjacencyKeyDomainCardinality(edge.pattern.p.constant, edge.keyIsSubject));
 	}
 }

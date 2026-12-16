@@ -12,6 +12,8 @@
 
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -22,6 +24,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.GeneratedBorrowedFtreeCont
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.junit.jupiter.api.Test;
 
 /** Executes Java emitted by the actual IR emitter, not an imitation of its weighted update loop. */
@@ -113,6 +116,12 @@ public class WeightedPlanKernelContractTest {
 				while ((n = kernel.fill(buffer, 2)) > 0)
 					for (int i = 0; i < n; i++)
 						rows.add(Arrays.copyOfRange(buffer, i * width, (i + 1) * width));
+				assertEquals(1L, kernel.workCounters().planRowsOpens());
+				int countColumn = ((LmdbNativeKernelIr.Aggregate) shape.terminal).groupCols.length;
+				assertEquals(rows.stream()
+						.mapToLong(row -> row[countColumn])
+						.reduce(0L, (sum, count) -> sum + Math.min(Long.MAX_VALUE - sum, count)),
+						kernel.workCounters().aggregateInputRows());
 				rows.sort((a, b) -> Long.compareUnsigned(a[0], b[0]));
 				return rows.toArray(long[][]::new);
 			} finally {
@@ -182,6 +191,25 @@ public class WeightedPlanKernelContractTest {
 		equal(new long[][] { { 2 } }, run(shape(2, new int[0], false, false, true), filtered, 1));
 		if (!filtered.weightedRead)
 			throw new AssertionError("factor fallback failed to retain weights");
+	}
+
+	@Test
+	void weightedGroupsCanExceedTheTelemetryRangeInTotal() throws Exception {
+		Bags plan = new Bags(new long[][] { { 11 }, { 47 } }, new long[] { Long.MAX_VALUE, 1L });
+		equal(new long[][] { { 11, Long.MAX_VALUE }, { 47, 1 } },
+				run(shape(1, new int[] { 0 }, false, false, false), plan, 2));
+	}
+
+	@Test
+	void mergingWorkerTelemetrySaturatesAtLongMax() {
+		KernelWorkCounters total = new KernelWorkCounters();
+		KernelWorkCounters worker = new KernelWorkCounters();
+		total.recordAggregateInput(Long.MAX_VALUE);
+		worker.recordAggregateInput(1L);
+		total.add(worker);
+		assertEquals(Long.MAX_VALUE, total.aggregateInputRows());
+		total.add(total);
+		assertEquals(Long.MAX_VALUE, total.aggregateInputRows());
 	}
 
 	@Test

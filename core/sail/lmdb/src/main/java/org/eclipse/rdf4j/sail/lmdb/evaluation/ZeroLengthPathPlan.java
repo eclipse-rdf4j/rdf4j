@@ -119,9 +119,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 				return EmptyCursor.INSTANCE;
 			}
 			long identity = subj != UNKNOWN ? subj : obj;
-			boolean requiresMembership = !constantEndpoint
-					&& !(subj != UNKNOWN && subjectSubstitution)
-					&& !(obj != UNKNOWN && objectSubstitution);
+			boolean requiresMembership = requiresNodeMembership(subj != UNKNOWN, obj != UNKNOWN);
 			if (requiresMembership && !isGraphNode(row, identity)) {
 				return EmptyCursor.INSTANCE;
 			}
@@ -211,12 +209,12 @@ final class ZeroLengthPathPlan implements SlotPlan {
 				|| row.source.has(UNKNOWN, UNKNOWN, id, context, null, cancellation);
 	}
 
-	private static boolean canonicalStoredNodes(NativeLmdbQuerySource source) {
+	static boolean canonicalStoredNodes(NativeLmdbQuerySource source) {
 		// Only IDs emitted by the statement/domain producer are classified here, never plan/runtime bindings.
 		while (source instanceof SyntheticValueSource synthetic) {
 			source = synthetic.delegate;
 		}
-		return source.hasCanonicalIds();
+		return source != null && source.hasCanonicalIds();
 	}
 
 	private static boolean fixedValueCompatible(RowState row, long bound, long fixed, int slot) {
@@ -259,12 +257,19 @@ final class ZeroLengthPathPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		return LmdbNativeWork.exact(estimateRows(row, boundMask));
+		// A variable identity can exhaust graph membership scans; node enumeration also deduplicates terms.
+		return LmdbNativeWork.UNKNOWN;
+	}
+
+	boolean requiresNodeMembership(boolean subjectBound, boolean objectBound) {
+		return !constantEndpoint
+				&& !(subjectSubstitution && subjectBound)
+				&& !(objectSubstitution && objectBound);
 	}
 
 	private boolean boundEndpoint(long boundMask) {
-		boolean subjBound = subjSlot < 0 || (boundMask & (1L << subjSlot)) != 0L;
-		boolean objBound = objSlot < 0 || (boundMask & (1L << objSlot)) != 0L;
+		boolean subjBound = subjConst != UNKNOWN || (subjSlot >= 0 && (boundMask & (1L << subjSlot)) != 0L);
+		boolean objBound = objConst != UNKNOWN || (objSlot >= 0 && (boundMask & (1L << objSlot)) != 0L);
 		return subjBound || objBound;
 	}
 

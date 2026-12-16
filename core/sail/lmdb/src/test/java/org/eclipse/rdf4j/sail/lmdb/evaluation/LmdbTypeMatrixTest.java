@@ -455,6 +455,12 @@ public class LmdbTypeMatrixTest {
 					.toGenericPlanNode(), "irAggregateTypeMatrixParallel");
 		}
 		Map<String, Double> parallel = features.get("irAggregateTypeMatrixParallel");
+		// Both serial implementations traverse the same edge and type planes. The parallel tier
+		// must also price its share of that traversal, independently of the group merge below.
+		Double traversal = features.get("typeMatrix").get("INTERPRETED_ROW");
+		assertThat(traversal).as("estimated matrix traversal: %s", features).isFinite().isPositive();
+		assertThat(features.get("irAggregateTypeMatrix").get("GENERATED_ROW")).isEqualTo(traversal);
+		assertThat(parallel.get("GENERATED_ROW")).isFinite().isPositive();
 		// the workers' partial tables hold at most one group per (type, predicate) pair: ten types (Person, Employee,
 		// Place, T0..T6) by ten predicates, merged from three of the four workers. The merge used to be priced per
 		// joined row (the analytics theme's usage matrix quoted 44 billion group updates and lost to the serial
