@@ -982,7 +982,8 @@ final class LmdbNativeKernelExecution {
 				hooks.orderComparatorStrict(lowered.strictOrderCompare);
 			}
 			scanner = lowered.kernel.requirements.scans > 0
-					? new LmdbNativeKernelScanner(row, lowered.bindings.scanSites)
+					? new LmdbNativeKernelScanner(row, lowered.bindings.scanSites, lowered.kernel,
+							kernel.workCounters())
 					: null;
 			KernelContext kernelContext = lowered.bindings.context(views, domains, row, hooks, scanner, variableViews)
 					.withNodeDomainIntersections(nodeDomainIntersections)
@@ -2115,7 +2116,8 @@ final class LmdbNativeKernelExecution {
 				}
 			}
 			scanner = lowered.kernel.requirements.scans > 0
-					? new LmdbNativeKernelScanner(row, lowered.bindings.scanSites)
+					? new LmdbNativeKernelScanner(row, lowered.bindings.scanSites, lowered.kernel,
+							kernel.workCounters())
 					: null;
 
 			long hashBuildBytes = hashBuildBytesEstimate(lowered.kernel);

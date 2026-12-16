@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
@@ -63,6 +64,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private static final int MATERIALIZE_WINDOW_EDGES = 4096;
 
 	private final LmdbAdjacencyReadView readView;
+	private final LmdbStoreFormat format;
 	private final LmdbInMemoryAdjacencyIndex base;
 	private final LmdbAdjacencyOverlaySet overlays;
 	private final long snapshotRevision;
@@ -140,6 +142,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	LmdbDirectNativeAdjacency(LmdbAdjacencyReadView view, long predicate,
 			long basePredicateOrdinal, int plane, LmdbAdjacencyArenaCatalog[] sources, ContextCatalog contexts,
 			Executor adaptiveExecutor) {
+		this(view, predicate, basePredicateOrdinal, plane, sources, contexts, adaptiveExecutor, null);
+	}
+
+	LmdbDirectNativeAdjacency(LmdbAdjacencyReadView view, long predicate,
+			long basePredicateOrdinal, int plane, LmdbAdjacencyArenaCatalog[] sources, ContextCatalog contexts,
+			Executor adaptiveExecutor, LmdbStoreFormat format) {
+		this.format = format;
 		this.readView = view;
 		this.base = view.state().base();
 		this.overlays = view.state().overlays();
@@ -716,7 +725,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (!baseOnly || baseKeys == null) {
 			return null;
 		}
-		return new DirectPageCursor(baseKeys.pageCursor());
+		return new DirectPageCursor(baseKeys.pageCursor(), format);
 	}
 
 	@Override
@@ -737,7 +746,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (!baseOnly || baseKeys == null) {
 			return null;
 		}
-		return new DirectPageCursor(baseKeys.pageCursor(fromPage, toPage));
+		return new DirectPageCursor(baseKeys.pageCursor(fromPage, toPage), format);
 	}
 
 	@Override
@@ -863,9 +872,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	static final class DirectPageCursor
 			implements NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor {
 		private final ImmutablePagedQuadCsfIndex.PageCursor delegate;
+		private final LmdbStoreFormat format;
 
-		DirectPageCursor(ImmutablePagedQuadCsfIndex.PageCursor delegate) {
+		DirectPageCursor(ImmutablePagedQuadCsfIndex.PageCursor delegate, LmdbStoreFormat format) {
 			this.delegate = delegate;
+			this.format = format;
 		}
 
 		long countContext(long context, boolean existenceOnly) {
@@ -925,6 +936,23 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			return termKind <= ValueIds.TERM_KIND_UNKNOWN || termKind > ValueIds.TERM_KIND_TRIPLE
 					? NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.ALL_TERM_KINDS
 					: 1 << termKind;
+		}
+
+		@Override
+		public int headerLiteralDatatypeTag(TermKindColumn column) {
+			if (format == null || headerTermKindMask(column) != 1 << ValueIds.TERM_KIND_LITERAL) {
+				return 0;
+			}
+			boolean rows = column == TermKindColumn.ROW;
+			if (!(rows ? delegate.rowsHaveUniformLiteralDatatype() : delegate.neighborsHaveUniformLiteralDatatype())) {
+				return 0;
+			}
+			long id = rows ? delegate.firstRoot() : delegate.firstNeighbor();
+			boolean encoded = ValueIds.isCoreLiteralReference(id)
+					? format.usesCoreDatatypeLiteralReferences()
+							&& ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.NONE
+					: format.inlinesLiterals() && ValueIds.isInlined(id);
+			return encoded ? ValueIds.encodedCoreDatatypeTag(id) : 0;
 		}
 
 		@Override

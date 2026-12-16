@@ -66,7 +66,6 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelAdjacencyCursor;
@@ -1326,10 +1325,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		final int[] physicalColumns;
 		final Op[] entry = new Op[LmdbNativeProducerSchedule.GRAINS];
 		final long[][] saved = new long[LmdbNativeProducerSchedule.GRAINS][];
-		final Map<FilterValue, IntUnaryOperator> pageReaders = new IdentityHashMap<>();
+		final Map<FilterValue, KernelTermKindProof.PageReader> pageReaders = new IdentityHashMap<>();
 		final Map<FilterValue, IntUnaryOperator> idReaders = new IdentityHashMap<>();
 		final Map<FilterValue, Integer> pageFacts = new IdentityHashMap<>();
-		AdjacencyPageCursor proofPage;
 		KernelProjectionCursor cursor;
 		KernelProjectionCursor.Owner owner;
 		NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor boundProbe;
@@ -1354,7 +1352,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				}
 			}
 			for (FilterValue filter : schedule.earlyPageProofs) {
-				pageReaders.put(filter, argument -> pageArgumentMask(filter.args[argument]));
+				pageReaders.put(filter, filter.pageProof.pageReader(layout.pageGrains(filter)));
 			}
 			projectionPrograms.add(this);
 		}
@@ -1380,7 +1378,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			return true;
 		}
 
-		private void clearPageFacts() {
+		@Override
+		public void clearPageFacts() {
 			if (!pageFacts.isEmpty()) {
 				pageFacts.clear();
 			}
@@ -1494,9 +1493,6 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 		@Override
 		public boolean enter(int level, long predicate, KernelAdjacencyCursor physical) {
-			if (level == LmdbNativeProducerSchedule.PLANE) {
-				clearPageFacts();
-			}
 			// A bound root and an unobserved coordinate need no physical read. Check the bound layout once,
 			// before dispatching to the accessor for the current grain.
 			int column = physicalColumns[level];
@@ -1551,43 +1547,17 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				v[schedule.layout.predicateCol()] = predicate;
 			}
 			clearPageFacts();
-			proofPage = page;
-			try {
-				for (FilterValue filter : schedule.earlyPageProofs) {
-					int outcomes = filter.pageProof.evaluate(pageReaders.get(filter));
-					pageFacts.put(filter, outcomes);
-					if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
-						return false;
-					}
-					if (outcomes != KernelTermKindProof.TRUE_BIT) {
-						break;
-					}
+			for (FilterValue filter : schedule.earlyPageProofs) {
+				int outcomes = pageReaders.get(filter).evaluate(predicate, page);
+				pageFacts.put(filter, outcomes);
+				if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
+					return false;
 				}
-				return true;
-			} finally {
-				proofPage = null;
+				if (outcomes != KernelTermKindProof.TRUE_BIT) {
+					break;
+				}
 			}
-		}
-
-		private int pageArgumentMask(Operand argument) {
-			if (argument.kind != Operand.COL) {
-				return KernelTermKindProof.ALL_TERM_KINDS;
-			}
-			var layout = schedule.layout;
-			if (argument.index == layout.rootCol()) {
-				return proofPage.headerTermKindMask(TermKindColumn.ROW);
-			}
-			if (argument.index == layout.neighborCol()) {
-				return proofPage.headerTermKindMask(TermKindColumn.NEIGHBOR);
-			}
-			if (argument.index == layout.contextCol()) {
-				return proofPage.hasCommonContext() ? KernelTermKindProof.maskForId(proofPage.commonContext())
-						: KernelTermKindProof.ALL_TERM_KINDS;
-			}
-			if (argument.index == layout.predicateCol()) {
-				return KernelTermKindProof.maskForId(read(argument));
-			}
-			return KernelTermKindProof.ALL_TERM_KINDS;
+			return true;
 		}
 
 		private int idArgumentMask(Operand argument) {

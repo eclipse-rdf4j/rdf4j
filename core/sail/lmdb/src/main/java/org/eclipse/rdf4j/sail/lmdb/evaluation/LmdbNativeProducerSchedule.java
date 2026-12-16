@@ -40,8 +40,10 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeVariable;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ScanQuad;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Terminal;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 /**
  * Dependency schedules for existing physical producers. A schedule owns a contiguous pure continuation, never a
@@ -137,7 +139,44 @@ final class LmdbNativeProducerSchedule {
 	static final class Index {
 		private final Map<List<Node>, Map<Node, LmdbNativeProducerSchedule>> pipelines = new IdentityHashMap<>();
 		private final List<LmdbNativeProducerSchedule> ordered = new ArrayList<>();
+		private ScanProof[] scans;
 		private int nextPipeline;
+
+		/** Keep the original scan instructions intact. Only an actual adjacency reader may use this prefix. */
+		private void indexScan(List<Node> nodes, int position, ScanQuad scan) {
+			if (scans[scan.scan] != null || scan.terms[ScanQuad.SUBJ] != null || scan.terms[ScanQuad.OBJ] != null) {
+				// Shared scan IDs may have different continuations. Bound probes must retain their point lookup.
+				scans[scan.scan] = ScanProof.NONE;
+				return;
+			}
+			int end = position + 1;
+			while (end < nodes.size() && nodes.get(end) instanceof FilterValue filter && filter.reusable) {
+				end++;
+			}
+			List<FilterValue> proofs = proofPrefix(nodes, position + 1, end);
+			scans[scan.scan] = proofs.isEmpty() ? ScanProof.NONE : new ScanProof(scan, proofs);
+		}
+
+		KernelTermKindProof.PageReader[] scanReaders(int site) {
+			if (scans == null || site >= scans.length || scans[site] == null || scans[site] == ScanProof.NONE) {
+				return null;
+			}
+			ScanProof scan = scans[site];
+			int[] columns = scan.producer.outCols;
+			// Unordered full statement scans visit the outgoing plane in predicate-major order.
+			Layout layout = new Layout(columns[ScanQuad.SUBJ], columns[ScanQuad.PRED], columns[ScanQuad.OBJ],
+					columns[ScanQuad.CTX], null, null, null, false);
+			var readers = new KernelTermKindProof.PageReader[scan.filters.size()];
+			for (int i = 0; i < readers.length; i++) {
+				FilterValue filter = scan.filters.get(i);
+				readers[i] = filter.pageProof.pageReader(layout.pageGrains(filter));
+			}
+			return readers;
+		}
+
+		private record ScanProof(ScanQuad producer, List<FilterValue> filters) {
+			static final ScanProof NONE = new ScanProof(null, List.of());
+		}
 
 		LmdbNativeProducerSchedule get(List<Node> pipeline, Node producer) {
 			Map<Node, LmdbNativeProducerSchedule> sites = pipelines.get(pipeline);
@@ -188,6 +227,9 @@ final class LmdbNativeProducerSchedule {
 		if (kernel.countPlan.requiresRowOrder()) {
 			return result;
 		}
+		if (kernel.requirements.scans > 0) {
+			result.scans = new Index.ScanProof[kernel.requirements.scans];
+		}
 		Aggregate terminal = kernel.terminal instanceof Aggregate aggregate
 				&& kernel.aggregateStateMode == Kernel.AggregateStateMode.HASHED ? aggregate : null;
 		visit(result, kernel.pipeline, terminal, kernel.terminal, kernel.columnCount);
@@ -205,6 +247,9 @@ final class LmdbNativeProducerSchedule {
 		Map<Node, LmdbNativeProducerSchedule> sites = Map.of();
 		for (int position = 0; position < nodes.size(); position++) {
 			Node node = nodes.get(position);
+			if (node instanceof ScanQuad scan) {
+				index.indexScan(nodes, position, scan);
+			}
 			Layout layout = Layout.of(node);
 			// Reused nodes in the same pipeline can also have different suffixes.
 			if (previous == null && layout != null && nodes.indexOf(node) == nodes.lastIndexOf(node)) {
@@ -753,6 +798,20 @@ final class LmdbNativeProducerSchedule {
 	record Layout(int rootCol, int predicateCol, int neighborCol, int contextCol,
 			Operand boundRoot, Operand boundPredicate, Operand contextMatch, boolean excludeDefault,
 			int deliveryGrain, boolean additivePageWeights) {
+		int[] pageGrains(FilterValue filter) {
+			int[] grains = new int[filter.args.length];
+			for (int i = 0; i < grains.length; i++) {
+				Operand argument = filter.args[i];
+				if (argument.kind == Operand.COL) {
+					int col = argument.index;
+					grains[i] = col == rootCol ? ROOT
+							: col == neighborCol ? FIBER
+									: col == predicateCol ? PLANE : col == contextCol ? QUAD : INPUT;
+				}
+			}
+			return grains;
+		}
+
 		Layout(int rootCol, int predicateCol, int neighborCol, int contextCol,
 				Operand boundRoot, Operand boundPredicate, Operand contextMatch, boolean excludeDefault) {
 			this(rootCol, predicateCol, neighborCol, contextCol, boundRoot, boundPredicate, contextMatch,

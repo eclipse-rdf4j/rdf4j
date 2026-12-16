@@ -22,9 +22,11 @@ import java.util.TreeSet;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
@@ -314,9 +316,9 @@ final class NativeScalarPlan {
 	 * <p>
 	 * The argument array is the exact order in which the lowering passes row ids to the filter hook. Variable names are
 	 * resolved through this plan's frozen slot mapping, so aliases that bind the same slot share one proof input. A
-	 * scalar expression that is not a direct RDF term-kind predicate becomes an explicit unknown leaf. This preserves
-	 * the distinction between a compiled expression with no useful page proof and a legacy closure with no proof at
-	 * all; both remain on the exact hook path when the result mask is uncertain.
+	 * scalar expression without a known term-kind or datatype test becomes an explicit unknown leaf. This preserves the
+	 * distinction between a compiled expression with no useful page proof and a legacy closure with no proof at all;
+	 * both remain on the exact hook path when the result mask is uncertain.
 	 */
 	KernelTermKindProof termKindProof(int[] argSlots) {
 		Objects.requireNonNull(argSlots, "argSlots");
@@ -341,6 +343,21 @@ final class NativeScalarPlan {
 		if (valueExpr instanceof IsTriple) {
 			return directTermKind(((IsTriple) valueExpr).getArg(), argSlots, 1 << ValueIds.TERM_KIND_TRIPLE);
 		}
+		if (valueExpr instanceof Compare compare && (compare.getOperator() == Compare.CompareOp.EQ
+				|| compare.getOperator() == Compare.CompareOp.NE)) {
+			boolean reversed = compare.getRightArg() instanceof Datatype;
+			ValueExpr operand = reversed ? compare.getRightArg() : compare.getLeftArg();
+			ValueExpr constant = reversed ? compare.getLeftArg() : compare.getRightArg();
+			if (operand instanceof Datatype datatype
+					&& LmdbNativeScalarExpressionCompiler.constantOperand(constant) instanceof IRI iri) {
+				int argument = directArgument(datatype.getArg(), argSlots);
+				if (argument >= 0) {
+					var proof = KernelTermKindProof.forDatatype(argument,
+							ValueIds.coreDatatypeTag(CoreDatatype.from(iri)));
+					return compare.getOperator() == Compare.CompareOp.EQ ? proof : KernelTermKindProof.not(proof);
+				}
+			}
+		}
 		if (valueExpr instanceof And) {
 			And booleanAnd = (And) valueExpr;
 			return KernelTermKindProof.and(termKindProof(booleanAnd.getLeftArg(), argSlots),
@@ -358,23 +375,28 @@ final class NativeScalarPlan {
 	}
 
 	private KernelTermKindProof directTermKind(ValueExpr valueExpr, int[] argSlots, int acceptedKinds) {
+		int argument = directArgument(valueExpr, argSlots);
+		return argument < 0 ? KernelTermKindProof.unknown() : KernelTermKindProof.forKind(argument, acceptedKinds);
+	}
+
+	private int directArgument(ValueExpr valueExpr, int[] argSlots) {
 		if (!(valueExpr instanceof Var)) {
-			return KernelTermKindProof.unknown();
+			return -1;
 		}
 		Var variable = (Var) valueExpr;
 		if (variable.hasValue() || variable.getName() == null) {
-			return KernelTermKindProof.unknown();
+			return -1;
 		}
 		Integer slot = slotMapping.get(variable.getName());
 		if (slot == null) {
-			return KernelTermKindProof.unknown();
+			return -1;
 		}
 		for (int argIndex = 0; argIndex < argSlots.length; argIndex++) {
 			if (argSlots[argIndex] == slot) {
-				return KernelTermKindProof.forKind(argIndex, acceptedKinds);
+				return argIndex;
 			}
 		}
-		return KernelTermKindProof.unknown();
+		return -1;
 	}
 
 	/**

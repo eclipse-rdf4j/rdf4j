@@ -4193,22 +4193,20 @@ final class LmdbNativeKernelEmitter {
 					.append(id)
 					.append(" = new KernelProjectionCursor.Program() {\n");
 			if (!proofs.isEmpty()) {
-				source.append(
-						"                private NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor ppPage")
-						.append(id)
-						.append(";\n\n");
+				source.append("                @Override public void clearPageFacts() {\n");
+				for (int proof = 0; proof < proofs.size(); proof++) {
+					source.append("                    ppFact")
+							.append(id)
+							.append('_')
+							.append(proof)
+							.append(" = KernelTermKindProof.ALL_OUTCOMES;\n");
+				}
+				source.append("                }\n");
 			}
 			source.append("                @Override\n")
 					.append("                public boolean enter(int grain, long predicate, KernelAdjacencyCursor physical) {\n")
 					.append("                    switch (grain) {\n")
 					.append("                    case KernelProjectionCursor.PLANE:\n");
-			for (int proof = 0; proof < proofs.size(); proof++) {
-				source.append("                        ppFact")
-						.append(id)
-						.append('_')
-						.append(proof)
-						.append(" = KernelTermKindProof.ALL_OUTCOMES;\n");
-			}
 			if (schedule.layout.predicateCol() >= 0) {
 				source.append("                        v")
 						.append(schedule.layout.predicateCol())
@@ -4299,27 +4297,16 @@ final class LmdbNativeKernelEmitter {
 			}
 			source.append("                }\n\n");
 			for (int proof = 0; proof < proofs.size(); proof++) {
-				source.append("                private final KernelTermKindProof ppProof")
+				FilterValue filter = proofs.get(proof);
+				source.append("                private final KernelTermKindProof.PageReader ppReader")
 						.append(proof)
-						.append(" = ")
-						.append(proofs.get(proof).pageProof.javaExpression())
-						.append(";\n")
-						.append("                private final java.util.function.IntUnaryOperator ppReader")
+						.append(" = ppIdProof")
+						.append(id)
+						.append('_')
 						.append(proof)
-						.append(" = new java.util.function.IntUnaryOperator() {\n")
-						.append("                    @Override public int applyAsInt(int argument) {\n")
-						.append("                        switch (argument) {\n");
-				for (int argument = 0; argument < proofs.get(proof).args.length; argument++) {
-					source.append("                        case ")
-							.append(argument)
-							.append(": return ")
-							.append(projectionArgumentMask(schedule, proofs.get(proof).args[argument], id))
-							.append(";\n");
-				}
-				source.append("                        default: return KernelTermKindProof.ALL_TERM_KINDS;\n")
-						.append("                        }\n")
-						.append("                    }\n")
-						.append("                };\n");
+						.append(".pageReader(")
+						.append(intArray(schedule.layout.pageGrains(filter)))
+						.append(");\n");
 			}
 			if (!schedule.earlyPageProofs.isEmpty()) {
 				source.append("\n                @Override\n")
@@ -4339,20 +4326,14 @@ final class LmdbNativeKernelEmitter {
 							.append(proof)
 							.append(" = KernelTermKindProof.ALL_OUTCOMES;\n");
 				}
-				source.append("                    ppPage")
-						.append(id)
-						.append(" = page;\n")
-						.append("                    try {\n");
 				for (FilterValue filter : schedule.earlyPageProofs) {
 					int proof = projectionProofIndex(schedule, filter);
 					String fact = "ppFact" + id + "_" + proof;
 					source.append("                        ")
 							.append(fact)
-							.append(" = ppProof")
+							.append(" = ppReader")
 							.append(proof)
-							.append(".evaluate(ppReader")
-							.append(proof)
-							.append(");\n")
+							.append(".evaluate(predicate, page);\n")
 							.append("                        if ((")
 							.append(fact)
 							.append(" & KernelTermKindProof.TRUE_BIT) == 0) return false;\n")
@@ -4360,12 +4341,7 @@ final class LmdbNativeKernelEmitter {
 							.append(fact)
 							.append(" != KernelTermKindProof.TRUE_BIT) return true;\n");
 				}
-				source.append("                        return true;\n")
-						.append("                    } finally {\n")
-						.append("                        ppPage")
-						.append(id)
-						.append(" = null;\n")
-						.append("                    }\n                }\n");
+				source.append("                    return true;\n                }\n");
 			}
 			source.append("            };\n        }\n")
 					.append("        ppCursor")
@@ -4536,29 +4512,6 @@ final class LmdbNativeKernelEmitter {
 			}
 			throw new IllegalStateException("scheduled producer has no physical source: "
 					+ producer.getClass().getSimpleName());
-		}
-
-		private String projectionArgumentMask(LmdbNativeProducerSchedule schedule, Operand argument, int siteId) {
-			LmdbNativeProducerSchedule.Layout layout = schedule.layout;
-			if (argument.kind != Operand.COL) {
-				return "KernelTermKindProof.ALL_TERM_KINDS";
-			}
-			if (argument.index == layout.rootCol()) {
-				return "ppPage" + siteId
-						+ ".headerTermKindMask(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn.ROW)";
-			}
-			if (argument.index == layout.neighborCol()) {
-				return "ppPage" + siteId
-						+ ".headerTermKindMask(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn.NEIGHBOR)";
-			}
-			if (argument.index == layout.contextCol()) {
-				return "(ppPage" + siteId + ".hasCommonContext() ? KernelTermKindProof.maskForId(ppPage" + siteId
-						+ ".commonContext()) : KernelTermKindProof.ALL_TERM_KINDS)";
-			}
-			if (argument.index == layout.predicateCol()) {
-				return "KernelTermKindProof.maskForId(v" + argument.index + ")";
-			}
-			return "KernelTermKindProof.ALL_TERM_KINDS";
 		}
 
 		private String projectionIdArgumentMask(LmdbNativeProducerSchedule schedule, Operand argument, int siteId,

@@ -19,6 +19,8 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.OutcomeMask;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 
 /**
  * An immutable, conservative proof for a Boolean expression whose inputs are described by RDF term kinds.
@@ -46,6 +48,7 @@ public final class KernelTermKindProof {
 
 	private static final String JAVA_TYPE = KernelTermKindProof.class.getName();
 	private static final KernelTermKindProof UNKNOWN = new KernelTermKindProof(UnknownNode.INSTANCE);
+	private static final IntUnaryOperator NO_TAG = ignored -> 0;
 
 	private final Node node;
 
@@ -73,6 +76,14 @@ public final class KernelTermKindProof {
 			throw new IllegalArgumentException("unknown RDF term-kind bits: " + acceptedKinds);
 		}
 		return new KernelTermKindProof(new KindNode(argIndex, acceptedKinds));
+	}
+
+	/** Equality to a constant datatype. Tag zero represents a non-core IRI, distinct from every encoded tag. */
+	public static KernelTermKindProof forDatatype(int argIndex, int expectedTag) {
+		if (argIndex < 0 || expectedTag < 0) {
+			throw new IllegalArgumentException("invalid datatype proof");
+		}
+		return new KernelTermKindProof(new DatatypeNode(argIndex, expectedTag));
 	}
 
 	/** Returns the SPARQL three-valued conjunction of two proofs. */
@@ -110,7 +121,55 @@ public final class KernelTermKindProof {
 	 * that occur in this proof.
 	 */
 	public int evaluate(IntUnaryOperator possibleKindsByArg) {
-		return node.evaluate(Objects.requireNonNull(possibleKindsByArg, "possibleKindsByArg")).bits();
+		return node.evaluate(Objects.requireNonNull(possibleKindsByArg, "possibleKindsByArg"), NO_TAG).bits();
+	}
+
+	/** Binds physical projection grains to the filter's arguments once per worker. */
+	public PageReader pageReader(int[] grains) {
+		return new PageReader(grains);
+	}
+
+	/** Header-only reader shared by the interpreter, generated projections and statement scans. */
+	@InternalUseOnly
+	public final class PageReader {
+		private final int[] grains;
+		private final IntUnaryOperator kinds = this::kindMask;
+		private final IntUnaryOperator tags = this::datatype;
+		private AdjacencyPageCursor page;
+		private long predicate;
+
+		private PageReader(int[] grains) {
+			this.grains = grains.clone();
+		}
+
+		public int evaluate(long predicate, AdjacencyPageCursor page) {
+			this.predicate = predicate;
+			this.page = page;
+			try {
+				return node.evaluate(kinds, tags).bits();
+			} finally {
+				this.page = null;
+			}
+		}
+
+		private int kindMask(int argument) {
+			return switch (grains[argument]) {
+			case KernelProjectionCursor.ROOT -> LmdbNativePageProof.possibleTermKinds(page, TermKindColumn.ROW);
+			case KernelProjectionCursor.FIBER -> LmdbNativePageProof.possibleTermKinds(page, TermKindColumn.NEIGHBOR);
+			case KernelProjectionCursor.PLANE -> maskForId(predicate);
+			case KernelProjectionCursor.QUAD ->
+				page.hasCommonContext() ? maskForId(page.commonContext()) : ALL_TERM_KINDS;
+			default -> ALL_TERM_KINDS;
+			};
+		}
+
+		private int datatype(int argument) {
+			return switch (grains[argument]) {
+			case KernelProjectionCursor.ROOT -> page.headerLiteralDatatypeTag(TermKindColumn.ROW);
+			case KernelProjectionCursor.FIBER -> page.headerLiteralDatatypeTag(TermKindColumn.NEIGHBOR);
+			default -> 0;
+			};
+		}
 	}
 
 	/**
@@ -170,7 +229,7 @@ public final class KernelTermKindProof {
 	}
 
 	private interface Node {
-		OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg);
+		OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg);
 
 		String canonicalKey();
 
@@ -181,7 +240,7 @@ public final class KernelTermKindProof {
 		INSTANCE;
 
 		@Override
-		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg) {
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg) {
 			return OutcomeMask.ofBits(ALL_OUTCOMES);
 		}
 
@@ -206,7 +265,7 @@ public final class KernelTermKindProof {
 		}
 
 		@Override
-		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg) {
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg) {
 			return LmdbNativePageProof.termKindFilterOutcomes(possibleKindsByArg.applyAsInt(argIndex), acceptedKinds);
 		}
 
@@ -232,6 +291,33 @@ public final class KernelTermKindProof {
 		}
 	}
 
+	private record DatatypeNode(int argument, int expectedTag) implements Node {
+		@Override
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg) {
+			var literal = LmdbNativePageProof.termKindFilterOutcomes(possibleKindsByArg.applyAsInt(argument),
+					1 << ValueIds.TERM_KIND_LITERAL);
+			if (literal.bits() == FALSE_BIT) {
+				// DATATYPE on a resource is an error even under negation.
+				return OutcomeMask.ofBits(ERROR_BIT);
+			}
+			if (literal.bits() != TRUE_BIT) {
+				return OutcomeMask.ofBits(ALL_OUTCOMES);
+			}
+			int tag = datatypeByArg.applyAsInt(argument);
+			return OutcomeMask.ofBits(tag <= 0 ? TRUE_BIT | FALSE_BIT : tag == expectedTag ? TRUE_BIT : FALSE_BIT);
+		}
+
+		@Override
+		public String canonicalKey() {
+			return "datatype(" + argument + "," + expectedTag + ")";
+		}
+
+		@Override
+		public String javaExpression() {
+			return JAVA_TYPE + ".forDatatype(" + argument + "," + expectedTag + ")";
+		}
+	}
+
 	private static final class BinaryNode implements Node {
 		private final Node left;
 		private final Node right;
@@ -244,9 +330,9 @@ public final class KernelTermKindProof {
 		}
 
 		@Override
-		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg) {
-			OutcomeMask leftOutcomes = left.evaluate(possibleKindsByArg);
-			OutcomeMask rightOutcomes = right.evaluate(possibleKindsByArg);
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg) {
+			OutcomeMask leftOutcomes = left.evaluate(possibleKindsByArg, datatypeByArg);
+			OutcomeMask rightOutcomes = right.evaluate(possibleKindsByArg, datatypeByArg);
 			return conjunction ? LmdbNativePageProof.and(leftOutcomes, rightOutcomes)
 					: LmdbNativePageProof.or(leftOutcomes, rightOutcomes);
 		}
@@ -285,8 +371,8 @@ public final class KernelTermKindProof {
 		}
 
 		@Override
-		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg) {
-			return LmdbNativePageProof.not(input.evaluate(possibleKindsByArg));
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg) {
+			return LmdbNativePageProof.not(input.evaluate(possibleKindsByArg, datatypeByArg));
 		}
 
 		@Override

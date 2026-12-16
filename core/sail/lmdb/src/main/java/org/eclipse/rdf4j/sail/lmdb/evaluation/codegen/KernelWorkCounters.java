@@ -138,6 +138,22 @@ public final class KernelWorkCounters {
 		scanOpens = increment(scanOpens);
 	}
 
+	/** Actual header and payload work of an adjacency-backed statement scan. */
+	public void recordScanPage(boolean skipped) {
+		pagesVisited = increment(pagesVisited);
+		if (skipped) {
+			pagesSkipped = increment(pagesSkipped);
+		}
+	}
+
+	public void recordScanQuads(boolean firstInRoot, int count) {
+		if (firstInRoot) {
+			rootsVisited = increment(rootsVisited);
+		}
+		neighborValuesCopied = add(neighborValuesCopied, count);
+		contextValuesCopied = add(contextValuesCopied, count);
+	}
+
 	/** A kernel opened one engine-owned plan producer ({@code PlanRows}), independent of its batch count. */
 	public void recordPlanRowsOpen() {
 		planRowsOpens = increment(planRowsOpens);

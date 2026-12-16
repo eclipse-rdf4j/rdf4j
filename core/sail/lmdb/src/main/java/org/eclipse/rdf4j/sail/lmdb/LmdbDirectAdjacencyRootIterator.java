@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 
 /**
  * Predicate-wide {@link RecordIterator} over one complete adjacency plane. Keys and runs are both unsigned ordered, so
@@ -45,6 +47,11 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 	private final long[] quad = new long[4];
 	private long[] neighbors;
 	private long[] contexts;
+	private LmdbDirectNativeAdjacency.DirectPageCursor pages;
+	private KernelTermKindProof.PageReader[] proofs;
+	private KernelWorkCounters work;
+	private int pageRow = -1;
+	private int pageRows;
 
 	LmdbDirectAdjacencyRootIterator(LmdbAdjacencyReadView view, LmdbDirectNativeAdjacency adjacency,
 			long predicate, long boundContext, boolean bySubject, CursorCancellation cancellation) {
@@ -76,6 +83,54 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 	@Override
 	public String getIndexName() {
 		return bySubject ? INDEX_NAME : INCOMING_INDEX_NAME;
+	}
+
+	@Override
+	public void filterOutgoingPages(KernelTermKindProof.PageReader[] proofs, KernelWorkCounters counters) {
+		if (bySubject && !closed) {
+			// A merged view cannot hand out exact base pages. Leave its original logical run cursor in place.
+			pages = adjacency.openPageCursor();
+			this.proofs = proofs;
+			this.work = counters;
+		}
+	}
+
+	private boolean acceptsPage() {
+		if (boundContext >= 0 && pages.hasCommonContext() && pages.commonContext() != boundContext) {
+			return false;
+		}
+		for (var proof : proofs) {
+			int outcomes = proof.evaluate(predicate, pages);
+			if ((outcomes & KernelTermKindProof.TRUE_BIT) == 0) {
+				return false;
+			}
+			if (outcomes != KernelTermKindProof.TRUE_BIT) {
+				break;
+			}
+		}
+		return true;
+	}
+
+	/** A continuation may have a different neighbor datatype from the first fragment of the same logical run. */
+	private boolean advanceFragment() {
+		while (runOffset >= runSize) {
+			while (pageRow + 1 >= pageRows) {
+				pollCancellation();
+				if (!pages.advance()) {
+					return false;
+				}
+				boolean accepted = acceptsPage();
+				if (work != null) {
+					work.recordScanPage(!accepted);
+				}
+				pageRow = -1;
+				pageRows = accepted ? pages.rowCount() : 0;
+			}
+			key = pages.rowAt(++pageRow);
+			runSize = pages.rowQuadCount(pageRow);
+			runOffset = 0L;
+		}
+		return true;
 	}
 
 	private boolean advanceRun() {
@@ -135,6 +190,9 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 		if (closed) {
 			return null;
 		}
+		if (pages != null) {
+			return fill(quad, 1) == 0 ? null : quad;
+		}
 		try {
 			enterCancellation();
 			while (advanceRun()) {
@@ -161,6 +219,10 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 
 	@Override
 	public int fill(long[] buffer, int maxRows) {
+		return fill(buffer, 0, maxRows);
+	}
+
+	int fill(long[] buffer, int startRow, int maxRows) {
 		if (closed) {
 			return 0;
 		}
@@ -169,19 +231,23 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 			int keyIdx = bySubject ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 			int neighborIdx = bySubject ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
 			int rows = 0;
-			while (rows < maxRows && advanceRun()) {
+			while (rows < maxRows && (pages == null ? advanceRun() : advanceFragment())) {
 				int copied = (int) Math.min(Math.min((long) COPY_EDGES, maxRows - rows),
-						cursor.contextCandidateEnd() - runOffset);
+						(pages == null ? cursor.contextCandidateEnd() : runSize) - runOffset);
 				ensureScratch(copied);
-				int pairCount = cursor.copyPairs(runOffset, copied, neighbors, contexts);
+				int pairCount = pages == null ? cursor.copyPairs(runOffset, copied, neighbors, contexts)
+						: pages.copyRowQuads(pageRow, Math.toIntExact(runOffset), copied, neighbors, contexts);
 				if (pairCount != copied) {
 					throw new IllegalStateException("adjacency run ended during root-scan decode");
+				}
+				if (pages != null && work != null) {
+					work.recordScanQuads(runOffset == 0L, copied);
 				}
 				for (int index = 0; index < copied; index++) {
 					if (boundContext >= 0L && contexts[index] != boundContext) {
 						continue;
 					}
-					int base = rows * 4;
+					int base = (startRow + rows) * 4;
 					buffer[base + keyIdx] = key;
 					buffer[base + TripleIndex.PRED_IDX] = predicate;
 					buffer[base + neighborIdx] = neighbors[index];
@@ -226,6 +292,8 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 		adjacency = null;
 		Throwable failure = null;
 		if (ownedAdjacency != null) {
+			failure = KernelRuntime.closeResource(pages, failure);
+			pages = null;
 			failure = KernelRuntime.closeResource(cursor, failure);
 			failure = KernelRuntime.closeResource(ownedAdjacency, failure);
 		}

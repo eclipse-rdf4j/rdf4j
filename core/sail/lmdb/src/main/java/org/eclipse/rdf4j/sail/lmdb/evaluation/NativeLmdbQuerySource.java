@@ -1654,6 +1654,16 @@ public interface NativeLmdbQuerySource {
 				return ALL_TERM_KINDS;
 			}
 
+			/**
+			 * Nonzero encoded core datatype only when the entire column consists of literals of that datatype. This is
+			 * a header-only capability. Even a uniform literal datatype flag alone permits other RDF terms in the same
+			 * column, and generic first-value accessors may decode payload.
+			 */
+			@InternalUseOnly
+			default int headerLiteralDatatypeTag(TermKindColumn column) {
+				return 0;
+			}
+
 			/** Whether every quad on this page has the same context. */
 			default boolean hasCommonContext() {
 				return false;

@@ -44,6 +44,11 @@ public final class KernelProjectionCursor implements AutoCloseable {
 
 		void restore(int grain);
 
+		/** Clear the previous plane before the first page proof, including a transition to a run-only view. */
+		@InternalUseOnly
+		default void clearPageFacts() {
+		}
+
 		default boolean acceptsPage(AdjacencyPageCursor page) {
 			return true;
 		}
@@ -410,6 +415,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 
 	private KernelAdjacencyCursor openPlane() {
 		planePredicate = source.predicate();
+		program.clearPageFacts();
 		if (deliveryGrain < QUAD) {
 			return source.openRoots(contextObserved || contextMatch || excludeDefault, cancellation);
 		}

@@ -23,6 +23,8 @@ import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQuadCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelScanner;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 
 /**
  * Engine-side {@link KernelScanner}: turns a generated kernel's scan requests into real LMDB index scans (plan:
@@ -47,6 +49,8 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 	private final ReusableCursor[] cursors;
 	private final StatementOrder[] scanOrders;
 	private final LmdbNativeKernelBindings.ScanSite[] scanSites;
+	private KernelTermKindProof.PageReader[][] pageReaders;
+	private KernelWorkCounters work;
 	/** Scan site restricted to one planned key range, or -1 when every site scans in full. */
 	private int rootScanId = -1;
 	private LmdbRootScanPartition rootPartition;
@@ -69,6 +73,24 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 
 	LmdbNativeKernelScanner(RowState row, LmdbNativeKernelBindings.ScanSite[] scanSites) {
 		this(row.source, row.runtimePlan, row.cursorCancellation(), scanSites);
+	}
+
+	LmdbNativeKernelScanner(RowState row, LmdbNativeKernelBindings.ScanSite[] scanSites,
+			LmdbNativeKernelIr.Kernel ir, KernelWorkCounters counters) {
+		this(row, scanSites);
+		for (int i = 0; i < scanSites.length; i++) {
+			var site = scanSites[i];
+			if (site.order() == null && site.range() == null && !site.forceLmdb()) {
+				var readers = ir.producerSchedules.scanReaders(i);
+				if (readers != null) {
+					if (pageReaders == null) {
+						pageReaders = new KernelTermKindProof.PageReader[scanSites.length][];
+					}
+					pageReaders[i] = readers;
+				}
+			}
+		}
+		work = ir.telemetryMode == LmdbNativeKernelIr.Kernel.TelemetryMode.FULL ? counters : null;
 	}
 
 	private LmdbNativeKernelScanner(NativeLmdbQuerySource source, LmdbNativeRuntimePlan.Invocation runtimePlan,
@@ -187,7 +209,11 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 					probe = source.newProbe(cancellation);
 					probes[scanId] = probe;
 				}
-				cursor.reset(probe.open(subj, pred, obj, context, observer));
+				RecordIterator current = probe.open(subj, pred, obj, context, observer);
+				if (pageReaders != null && pageReaders[scanId] != null) {
+					current.filterOutgoingPages(pageReaders[scanId], work);
+				}
+				cursor.reset(current);
 			} else {
 				RecordIterator previous = orderedIterators[scanId];
 				if (previous != null) {

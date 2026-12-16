@@ -42,6 +42,7 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	private final ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup;
 	private final ImmutablePagedQuadCsfIndex.KeyDomain keys;
 	private final long quadCount;
+	private final LmdbStoreFormat format;
 
 	/** Lazily allocated only for context/lower-bound consumers; neighbor-only generated kernels never pay for it. */
 	private ImmutablePagedQuadCsfIndex.RowCursor rowCursor;
@@ -52,6 +53,13 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
 			long quadCount) {
+		this(csf, lookup, keys, quadCount, null);
+	}
+
+	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
+			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
+			long quadCount, LmdbStoreFormat format) {
+		this.format = format;
 		this.csf = Objects.requireNonNull(csf, "csf");
 		this.lookup = Objects.requireNonNull(lookup, "lookup");
 		this.keys = Objects.requireNonNull(keys, "keys");
@@ -72,7 +80,7 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 
 	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor openPageCursor() {
-		return new LmdbDirectNativeAdjacency.DirectPageCursor(keys.pageCursor());
+		return new LmdbDirectNativeAdjacency.DirectPageCursor(keys.pageCursor(), format);
 	}
 
 	@Override
@@ -87,7 +95,7 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 
 	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor openPageCursor(long fromPage, long toPage) {
-		return new LmdbDirectNativeAdjacency.DirectPageCursor(keys.pageCursor(fromPage, toPage));
+		return new LmdbDirectNativeAdjacency.DirectPageCursor(keys.pageCursor(fromPage, toPage), format);
 	}
 
 	@Override

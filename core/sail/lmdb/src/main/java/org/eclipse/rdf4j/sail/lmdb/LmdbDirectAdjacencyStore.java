@@ -3476,7 +3476,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					.sharedPartitionLookupIfPresent(basePredicateOrdinal, plane);
 			if (shared != null && shared.neighborsDecoded()) {
 				return new LmdbDecodedNativeAdjacency(csf, shared, base.keyDomain(basePredicateOrdinal, plane),
-						csf.quadCount(basePredicateOrdinal, plane));
+						csf.quadCount(basePredicateOrdinal, plane), valueStore == null ? null : valueStore.getFormat());
 			}
 		}
 		return bindRetainedAdjacency(view, predicate, basePredicateOrdinal, bySubject, explicit);
@@ -3719,7 +3719,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			KERNEL_VIEWS_SERVED.incrementAndGet();
 		}
 		observeWildcardPredicate(observer, true, "WILDCARD_ADJACENCY_VIEW", bySubject);
-		return new LmdbDirectWildcardAdjacency(view, plane(bySubject, explicit), this::scheduleAdaptiveAcceleration);
+		return new LmdbDirectWildcardAdjacency(view, plane(bySubject, explicit), this::scheduleAdaptiveAcceleration,
+				valueStore == null ? null : valueStore.getFormat());
 	}
 
 	private void observeWildcardPredicate(AdjacencyAccessObserver observer, boolean used, String reason,
@@ -3918,7 +3919,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			sources[i + 1] = overlays.generation(i).catalog();
 		}
 		return new LmdbDirectNativeAdjacency(view, predicate, basePredicateOrdinal, plane(bySubject, explicit),
-				sources, state.contextCatalog(), this::scheduleAdaptiveAcceleration);
+				sources, state.contextCatalog(), this::scheduleAdaptiveAcceleration,
+				valueStore == null ? null : valueStore.getFormat());
 	}
 
 	private long completeBasePredicateOrdinal(LmdbAdjacencyReadView view, long predicate) {

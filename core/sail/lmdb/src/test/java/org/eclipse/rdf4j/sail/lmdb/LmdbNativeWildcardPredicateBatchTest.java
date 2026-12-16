@@ -1156,6 +1156,108 @@ class LmdbNativeWildcardPredicateBatchTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted", "irKernelWildcard", "irKernelWildcardInterpreted",
+			"irKernelParallel", "irKernelParallelInterpreted" })
+	void uniformStringPlanesRejectDatatypeFilterBeforeReadingRows(String strategy, @TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY);
+			query.setForcedLmdbExecutionStrategy(strategy);
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("strategy: " + strategy + "\n");
+			assertThat(QueryResults.asList(query.evaluate())).isEmpty();
+			assertThat(plan).contains("nativeIrPagesSkippedActual=2")
+					.doesNotContain("nativeIrRootsVisitedActual=", "nativeIrNeighborValuesCopiedActual=",
+							"nativeIrContextValuesCopiedActual=", "nativeIrRowsPackedActual=");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelWildcardInterpreted", "irKernelParallel",
+			"irKernelParallelInterpreted" })
+	void firstAcceptedPageRetainsItsDatatypeProof(String strategy, @TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT * WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) }");
+			query.setForcedLmdbExecutionStrategy(strategy);
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("strategy: " + strategy + "\n", "nativeIrPagesVisitedActual=2");
+			assertThat(QueryResults.asList(query.evaluate())).hasSize(192);
+			assertThat(plan).doesNotContain("nativeIrValueFilterEvaluationsActual=");
+		}
+	}
+
+	private void openStringPlanes(File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(KERNEL_INTERPRETER_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 96; i++) {
+				var s = vf.createIRI(NS, "s" + i);
+				connection.add(s, vf.createIRI(NS, "p"), vf.createLiteral("short"));
+				connection.add(s, vf.createIRI(NS, "q"), vf.createLiteral("a long dictionary string"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		}
+	}
+
+	@Test
+	void ordinaryScanSkipsResourceFragmentsWithoutLosingLaterLiteralsOrUpdates(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var subject = vf.createIRI(NS, "root");
+			var predicate = vf.createIRI(NS, "p");
+			var graph = vf.createIRI("urn:keep");
+			var other = vf.createIRI("urn:other");
+			var number = vf.createLiteral(123456);
+			var language = vf.createLiteral("bonjour", "fr");
+			var custom = vf.createLiteral("opaque", vf.createIRI("urn:datatype"));
+			connection.begin();
+			// This single logical run exceeds the physical row chunk, leaving a resource-only first page.
+			for (int i = 0; i < 13_000; i++) {
+				connection.add(subject, predicate, vf.createIRI(NS, "o" + i), graph);
+			}
+			connection.add(subject, predicate, number, graph);
+			connection.add(subject, predicate, vf.createLiteral("skip a string"), graph);
+			connection.add(subject, predicate, language, other);
+			connection.add(subject, predicate, custom, graph);
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY);
+			query.setForcedLmdbExecutionStrategy("irKernel");
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("strategy: irKernel\n", "SELECTED_ADJACENCY", "nativeIrPagesSkippedActual=");
+			assertThat(QueryResults.asList(query.evaluate())).extracting(row -> row.getValue("o"))
+					.containsExactlyInAnyOrder(number, language, custom);
+			var restricted = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT * WHERE { GRAPH <urn:keep> { ?s ?p ?o } FILTER(!(datatype(?o) = xsd:string)) }");
+			restricted.setForcedLmdbExecutionStrategy("irKernel");
+			assertThat(QueryResults.asList(restricted.evaluate())).extracting(row -> row.getValue("o"))
+					.containsExactlyInAnyOrder(number, custom);
+			connection.begin();
+			connection.remove(subject, predicate, number, graph);
+			var replacement = vf.createLiteral(789012);
+			connection.add(subject, predicate, replacement, graph);
+			connection.commit();
+			assertThat(QueryResults.asList(query.evaluate())).extracting(row -> row.getValue("o"))
+					.containsExactlyInAnyOrder(replacement, language, custom);
+			assertThat(QueryResults.asList(restricted.evaluate())).extracting(row -> row.getValue("o"))
+					.containsExactlyInAnyOrder(replacement, custom);
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "automatic", "batch", "irKernel", "irKernelInterpreted", "irKernelWildcard",
 			"irKernelWildcardInterpreted", "irKernelParallel", "irKernelParallelInterpreted" })
 	void loweredWildcardFiltersPackOnlySurvivors(String strategy, @TempDir File dataDir) {
