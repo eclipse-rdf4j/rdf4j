@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
@@ -86,7 +87,7 @@ final class PathPlan implements SlotPlan {
 	static final AtomicLong CURSOR_EXPANSIONS = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.nativePath.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.nativePath.enabled"));
 	}
 
 	static final String MEMO_ENABLED_PROPERTY = "rdf4j.lmdb.nativePath.memo.enabled";
@@ -108,11 +109,11 @@ final class PathPlan implements SlotPlan {
 	}
 
 	static boolean adjacencySeedsEnabled() {
-		return Boolean.parseBoolean(System.getProperty(ADJACENCY_SEEDS_ENABLED_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ADJACENCY_SEEDS_ENABLED_PROPERTY, "true"));
 	}
 
 	static boolean bidirectionalEnabled() {
-		return Boolean.parseBoolean(System.getProperty(BIDIRECTIONAL_ENABLED_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(BIDIRECTIONAL_ENABLED_PROPERTY, "true"));
 	}
 
 	final PathStep[] steps;
@@ -424,10 +425,11 @@ final class PathTargetDecision {
 	}
 
 	static PathTargetDecision tryCreate(SlotPlan left, SlotPlan right, RowState row) throws IOException {
-		if (!Boolean.parseBoolean(System.getProperty(PathPlan.TARGETS_ENABLED_PROPERTY, "true"))) {
+		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(PathPlan.TARGETS_ENABLED_PROPERTY, "true"))) {
 			return null;
 		}
-		long configured = Long.getLong(PathPlan.TARGETS_MAX_VALUES_PROPERTY, PathTargetSet.DEFAULT_MAX_VALUES);
+		long configured = LmdbRuntimeProperties.getLong(PathPlan.TARGETS_MAX_VALUES_PROPERTY,
+				PathTargetSet.DEFAULT_MAX_VALUES);
 		long bounded = Math.max(0L, Math.min(configured, FactorizedTail.MEMO_MAX_STORED_VALUES));
 		if (bounded == 0L) {
 			return null;
@@ -740,10 +742,10 @@ final class PathResultMemo {
 	}
 
 	static PathResultMemo tryCreate(PathPlan plan, RowState row) {
-		if (!Boolean.parseBoolean(System.getProperty(PathPlan.MEMO_ENABLED_PROPERTY, "true"))) {
+		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(PathPlan.MEMO_ENABLED_PROPERTY, "true"))) {
 			return null;
 		}
-		long configured = Long.getLong(PathPlan.MEMO_MAX_VALUES_PROPERTY,
+		long configured = LmdbRuntimeProperties.getLong(PathPlan.MEMO_MAX_VALUES_PROPERTY,
 				FactorizedTail.MEMO_MAX_STORED_VALUES);
 		long maxStoredValues = Math.max(0L, Math.min(configured, FactorizedTail.MEMO_MAX_STORED_VALUES));
 		return new PathResultMemo(plan, row, maxStoredValues);
@@ -2653,7 +2655,7 @@ final class PathCursor implements RowCursor {
 		if (workers < 2) {
 			return List.of();
 		}
-		int minimum = Math.max(2, Integer.getInteger(PathPlan.FRONTIER_PARALLEL_MIN_PROPERTY,
+		int minimum = Math.max(2, LmdbRuntimeProperties.getInteger(PathPlan.FRONTIER_PARALLEL_MIN_PROPERTY,
 				PathPlan.DEFAULT_FRONTIER_PARALLEL_MIN));
 		int target = workers * LmdbNativeParallelPipelines.rangePartitionFactor();
 		List<PathParallelExpansion.Slice> slices = new ArrayList<>();

@@ -67,6 +67,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -401,7 +402,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				return decline("lexical evaluation scope changed");
 			}
 			if (!Boolean.parseBoolean(
-					System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true"))) {
+					LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true"))) {
 				return decline("adjacency scan aggregation disabled");
 			}
 			if (quote.unavailable != null) {
@@ -497,7 +498,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		boolean forcedElsewhere = forced != null && !LmdbNativeForceableStrategies.forces(forced, PATH);
 		if (group.getGroupElements().isEmpty() || forcedElsewhere
 				|| !Boolean.parseBoolean(
-						System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true"))) {
+						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled",
+								"true"))) {
 			return null;
 		}
 		Map<String, ValueExpr> aliases = new HashMap<>();
@@ -687,7 +689,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		}
 		if (!bindings.isEmpty()
 				|| !Boolean.parseBoolean(
-						System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true"))) {
+						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled",
+								"true"))) {
 			return NativeExecutionContextCarrier.forEvaluation(fallback().evaluate(bindings), source);
 		}
 		SyntheticValueSource evaluation = SyntheticValueSource.forInvocation(source, bindings);

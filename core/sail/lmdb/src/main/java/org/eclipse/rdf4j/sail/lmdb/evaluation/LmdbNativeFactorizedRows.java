@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -77,17 +78,17 @@ final class LmdbNativeFactorizedRows {
 	static final AtomicLong CACHE_BACKED_MEMO_SKIPS = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedRows.enabled"));
 	}
 
 	/** Separately benchmarkable migration step: batched fills + per-key quad memo for the flat prefix depths. */
 	static boolean chunkedPrefixEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.chunkedPrefix.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedRows.chunkedPrefix.enabled"));
 	}
 
 	/** Kill switch for the keys-only fan-out root (the depth-0 twin of {@code ROLE_EXISTS}). */
 	static boolean keysOnlyRootEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.keysOnlyRoot.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedRows.keysOnlyRoot.enabled"));
 	}
 
 	static final int BATCH_ROWS = 1024;

@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -63,11 +64,11 @@ final class NativeBatch {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
 	}
 
 	static int configuredRows() {
-		int configured = Integer.getInteger(ROWS_PROPERTY, DEFAULT_ROWS);
+		int configured = LmdbRuntimeProperties.getInteger(ROWS_PROPERTY, DEFAULT_ROWS);
 		return Math.max(1, Math.min(MAX_ROWS, configured));
 	}
 
@@ -422,6 +423,7 @@ final class ValuesBatchCursor implements BatchCursor {
 /** Applies a native boolean filter to the child batch by editing only the selection vector. */
 @Experimental
 final class FilterBatchCursor implements WeightedBatchCursor {
+	private final Long threshold = LmdbNativeSpecialization.specializationThreshold();
 	final BatchCursor arg;
 	final NativeBooleanFilter filter;
 	final RowState row;
@@ -459,7 +461,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
 			observedRows += batch.selectedCount;
-			int accepted = LmdbNativeSpecialization.applyFilter(batch, row, filter, observedRows, readMask);
+			int accepted = LmdbNativeSpecialization.applyFilter(batch, row, filter, observedRows, readMask, threshold);
 			NativeBatch.FILTER_BATCHES.incrementAndGet();
 			if (accepted > 0) {
 				return accepted;

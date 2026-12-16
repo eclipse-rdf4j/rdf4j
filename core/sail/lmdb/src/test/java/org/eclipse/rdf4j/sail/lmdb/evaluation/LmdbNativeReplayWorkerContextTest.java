@@ -24,20 +24,31 @@ import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -46,12 +57,14 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -133,9 +146,62 @@ class LmdbNativeReplayWorkerContextTest {
 		}
 	}
 
+	@Test
+	void hostedGenericRootAddsWorkerAdmissionToBareNativePull() {
+		var owner = LmdbRuntimeProperties.forEvaluation();
+		var observed = new AtomicReference<QueryExecutionContext.ReplayContext>();
+		var source = new TripleSource() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subject, IRI predicate, Value object,
+					Resource... contexts) {
+				observed.set(QueryExecutionContext.captureReplayContext());
+				return new EmptyIteration<>();
+			}
+
+			@Override
+			public ValueFactory getValueFactory() {
+				return repository.getValueFactory();
+			}
+		};
+		var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false);
+		var pattern = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));
+		var hosted = new GenericRootPlan(pattern, new QueryEvaluationContext.Minimal((Dataset) null), strategy, null,
+				"generic test");
+		try (var outer = owner.activateNative();
+				var result = hosted.evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(result.hasNext()).isFalse();
+			assertThat(LmdbRuntimeProperties.current()).isSameAs(owner);
+		}
+		assertThat(observed.get()).isNotNull();
+		assertThat(observed.get().get(LmdbRuntimeProperties::current)).isSameAs(owner);
+		assertThat(LmdbRuntimeProperties.current()).isNull();
+	}
+
+	@Test
+	void delayedGenericWorkerCanDispatchAfterTheOriginalPullReturned() throws Exception {
+		String property = "rdf4j.lmdb.directAdjacency.synopsis.enabled";
+		set(property, "true");
+		var first = new AtomicReference<QueryExecutionContext.ReplayContext>();
+		try (var executor = Executors.newSingleThreadExecutor();
+				var result = NativeContextClosingIteration.generic(() -> {
+					assertThat(LmdbRuntimeProperties.adjacencySynopsisEnabled()).isTrue();
+					first.set(QueryExecutionContext.captureReplayContext());
+					return new EmptyIteration<>();
+				})) {
+			System.setProperty(property, "false");
+			var next = executor.submit(() -> first.get().get(QueryExecutionContext::captureReplayContext)).get();
+			assertThat(next).isNotNull();
+			assertThat(next.get(LmdbRuntimeProperties::adjacencySynopsisEnabled)).isTrue();
+			assertThat(LmdbRuntimeProperties.adjacencySynopsisEnabled()).isFalse();
+			assertThat(executor.submit(LmdbRuntimeProperties::adjacencySynopsisEnabled).get()).isFalse();
+		}
+	}
+
 	@ParameterizedTest
 	@EnumSource(Dispatch.class)
 	void nativeDispatchCarriesReplayOwnershipAndRestoresExecutorContext(Dispatch dispatch) throws Exception {
+		String property = "rdf4j.lmdb.directAdjacency.synopsis.enabled";
+		set(property, "true");
 		Thread consumer = Thread.currentThread();
 		Object queryOwner = new Object();
 		AtomicInteger prepared = new AtomicInteger();
@@ -171,7 +237,7 @@ class LmdbNativeReplayWorkerContextTest {
 					}
 					workers.add(Thread.currentThread());
 					workerCalls.incrementAndGet();
-					if (OWNER.get() != queryOwner
+					if (OWNER.get() != queryOwner || !LmdbRuntimeProperties.adjacencySynopsisEnabled()
 							|| QueryExecutionContext.getExternalValueInitializer() != initializer) {
 						missingContext.incrementAndGet();
 					}
@@ -201,7 +267,11 @@ class LmdbNativeReplayWorkerContextTest {
 				try (var initializerScope = QueryExecutionContext.activateExternalValueInitializer(initializer);
 						var replayScope = QueryExecutionContext.activateReplaySafepoint(checkpoints::incrementAndGet,
 								() -> {
-									captures.incrementAndGet();
+									if (captures.getAndIncrement() == 0) {
+										// A worker must see its query's setting even after the JVM default changes.
+										assertThat(LmdbRuntimeProperties.adjacencySynopsisEnabled()).isTrue();
+										System.setProperty(property, "false");
+									}
 									return () -> {
 										Object old = OWNER.get();
 										OWNER.set(queryOwner);
@@ -249,12 +319,14 @@ class LmdbNativeReplayWorkerContextTest {
 				assertThat(checkpoints.get()).isGreaterThanOrEqualTo(workerCalls.get());
 				assertThat(captures.get()).isPositive();
 				assertThat(activations.get()).isPositive().isEqualTo(releases.get());
+				assertThat(LmdbRuntimeProperties.adjacencySynopsisEnabled()).isFalse();
 			}
 		} finally {
 			visitAllWorkers(pool, thread -> {
 				Sentinel sentinel = sentinels.remove(thread);
 				if (sentinel != null) {
 					sentinel.verifyAndClose();
+					assertThat(LmdbRuntimeProperties.adjacencySynopsisEnabled()).isFalse();
 				}
 			});
 			assertThat(sentinels).as("every primed executor thread must be restored and cleaned").isEmpty();

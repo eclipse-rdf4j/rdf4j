@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /**
@@ -52,7 +53,7 @@ final class PatternMembershipProbe {
 		this.varyingSlots = varyingSlots;
 		this.admission = new RuntimeBuildAdmission(
 				Math.max(MINIMUM_PROBES,
-						Integer.getInteger("rdf4j.lmdb.membership.missThreshold", MINIMUM_PROBES)));
+						LmdbRuntimeProperties.getInteger("rdf4j.lmdb.membership.missThreshold", MINIMUM_PROBES)));
 	}
 
 	static PatternMembershipProbe tryCreate(PatternPlan pattern) {
@@ -64,7 +65,7 @@ final class PatternMembershipProbe {
 
 	static PatternMembershipProbe tryCreate(Term s, Term p, Term o, Term c, ContextConstraint contexts,
 			boolean namedContextScope) {
-		if ("off".equals(System.getProperty("rdf4j.lmdb.membership.impl", "hash"))) {
+		if ("off".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.membership.impl", "hash"))) {
 			return null;
 		}
 		Term[] terms = new Term[] { s, p, o, c };
@@ -157,12 +158,12 @@ final class PatternMembershipProbe {
 	}
 
 	boolean build(RowState row) {
-		if (!"hash".equals(System.getProperty("rdf4j.lmdb.membership.impl", "hash"))) {
+		if (!"hash".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.membership.impl", "hash"))) {
 			admission.refuse(RuntimeBuildAdmission.RefusalReason.FAILED);
 			return false;
 		}
 		KeyedMatches set = new KeyedMatches(keySlots.length, 1024);
-		long maxSize = Long.getLong("rdf4j.lmdb.membership.maxSize", 4_000_000L);
+		long maxSize = LmdbRuntimeProperties.getLong("rdf4j.lmdb.membership.maxSize", 4_000_000L);
 		long[] seed = Arrays.copyOf(row.slots, row.slots.length);
 		long keyMask = 0L;
 		for (int slot : keySlots) {
@@ -284,7 +285,7 @@ final class AdjacencyIntersectionProbe implements java.io.Closeable {
 			.synchronizedMap(new java.util.IdentityHashMap<>());
 
 	static boolean trackProbes() {
-		return Boolean.getBoolean("rdf4j.lmdb.adjacencySemijoin.trackProbes");
+		return LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.adjacencySemijoin.trackProbes");
 	}
 
 	private static final long UNRESOLVED_RUN = Long.MIN_VALUE;
@@ -330,11 +331,11 @@ final class AdjacencyIntersectionProbe implements java.io.Closeable {
 		this.p = p;
 		this.o = o;
 		this.c = c;
-		this.streamKeysEnabled = !"false".equalsIgnoreCase(System.getProperty(STREAM_KEYS_PROPERTY));
+		this.streamKeysEnabled = !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(STREAM_KEYS_PROPERTY));
 	}
 
 	static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_PROPERTY));
+		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
 	}
 
 	static void resetMetrics() {

@@ -72,6 +72,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -372,7 +373,7 @@ public final class LmdbNativeExpressionCompiler {
 	}
 
 	private static boolean enabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(ENABLED_PROPERTY));
+		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
 	}
 
 	static void recordCompiledFilter() {

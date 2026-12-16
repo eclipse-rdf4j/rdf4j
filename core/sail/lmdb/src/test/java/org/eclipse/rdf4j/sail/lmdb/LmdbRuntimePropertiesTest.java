@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.lang.reflect.Method;
+import java.util.concurrent.Executors;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIrTestAccess;
 import org.junit.jupiter.api.Test;
@@ -23,6 +24,62 @@ import org.junit.jupiter.api.parallel.Resources;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbRuntimePropertiesTest {
 	private static final String NODE_PREDICATE_KERNELS = "rdf4j.lmdb.janinoCodegen.nodePredicates";
+
+	@Test
+	void nestedAndCrossThreadReadsKeepAbsenceWithoutCachingTheFallback() throws Exception {
+		String property = NODE_PREDICATE_KERNELS;
+		String previous = System.getProperty(property);
+		try (var executor = Executors.newSingleThreadExecutor()) {
+			var outer = new LmdbRuntimeProperties();
+			System.clearProperty(property);
+			try (var scope = outer.activate()) {
+				assertThat(LmdbRuntimeProperties.getProperty(property, "first")).isEqualTo("first");
+				System.setProperty(property, "false");
+				assertThat(LmdbNativeKernelIrTestAccess.nodePredicatesEnabled()).isTrue();
+				try (var nested = new LmdbRuntimeProperties().activate()) {
+					assertThat(LmdbNativeKernelIrTestAccess.nodePredicatesEnabled()).isFalse();
+					System.setProperty(property, "true");
+					assertThat(LmdbNativeKernelIrTestAccess.nodePredicatesEnabled()).isFalse();
+				}
+				assertThat(LmdbRuntimeProperties.getProperty(property, "second")).isEqualTo("second");
+			}
+			assertThat(executor.submit(() -> {
+				try (var scope = outer.activate()) {
+					return LmdbRuntimeProperties.getProperty(property);
+				}
+			}).get()).isNull();
+			assertThat(executor.submit(() -> LmdbRuntimeProperties.getBoolean(property)).get()).isTrue();
+			assertThat(LmdbRuntimeProperties.current()).isNull();
+		} finally {
+			restore(property, previous);
+		}
+	}
+
+	@Test
+	void queryReadsEachKeyOnFirstUseAndPreservesTypedDefaults() {
+		String key = NODE_PREDICATE_KERNELS;
+		String previous = System.getProperty(key);
+		try {
+			for (String configured : new String[] { "", "invalid", "0x20", "-010", "#CAFE", "2147483648", "TrUE" }) {
+				System.clearProperty(key);
+				try (var scope = new LmdbRuntimeProperties().activate()) {
+					System.setProperty(key, configured);
+					Integer integer = Integer.getInteger(key);
+					Long number = Long.getLong(key);
+					boolean flag = Boolean.getBoolean(key);
+					assertThat(LmdbRuntimeProperties.getProperty(key, "absent")).isEqualTo(configured);
+					System.clearProperty(key);
+					assertThat(LmdbRuntimeProperties.getBoolean(key)).isEqualTo(flag);
+					assertThat(LmdbRuntimeProperties.getInteger(key)).isEqualTo(integer);
+					assertThat(LmdbRuntimeProperties.getInteger(key, 11)).isEqualTo(integer == null ? 11 : integer);
+					assertThat(LmdbRuntimeProperties.getLong(key)).isEqualTo(number);
+					assertThat(LmdbRuntimeProperties.getLong(key, 13L)).isEqualTo(number == null ? 13L : number);
+				}
+			}
+		} finally {
+			restore(key, previous);
+		}
+	}
 
 	@Test
 	void retainedAdjacencySynopsesDefaultOffAndAreReadLive() {

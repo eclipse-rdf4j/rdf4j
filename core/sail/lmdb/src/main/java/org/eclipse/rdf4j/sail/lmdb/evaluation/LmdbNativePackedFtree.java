@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -91,7 +92,7 @@ final class LmdbNativePackedFtree {
 	static final int RUN_COPY_WINDOW = 4096;
 
 	static boolean borrowedFactorsEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factor.borrowed.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factor.borrowed.enabled"));
 	}
 
 	private LmdbNativePackedFtree() {
@@ -124,23 +125,23 @@ final class LmdbNativePackedFtree {
 	}
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.packedFtree.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.enabled"));
 	}
 
 	static boolean structuredGroupsEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.packedFtree.structuredGroups.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.structuredGroups.enabled"));
 	}
 
 	static boolean bulkRunsEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.packedFtree.bulkRuns.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.bulkRuns.enabled"));
 	}
 
 	static boolean parallelGroupsEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.packedFtree.parallel.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.parallel.enabled"));
 	}
 
 	static long parallelMinRootsPerPartition() {
-		Long configured = Long.getLong("rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition");
+		Long configured = LmdbRuntimeProperties.getLong("rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition");
 		return configured != null && configured > 0L ? configured : 1024L;
 	}
 
@@ -605,7 +606,7 @@ final class LmdbNativePackedFtree {
 	static boolean projectionAggregateCandidate(MultiJoinPlan join, RowState row, int[] groups,
 			AggregateSpec[] aggregates) {
 		if (!enabled() || row.encounterOrderRequired || !SlotPlan.encounterOrderReplaySafe(join)
-				|| "false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY)))
+				|| "false".equals(LmdbRuntimeProperties.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY)))
 			return false;
 		if (groups.length == 0 && aggregates.length == 1
 				&& aggregates[0].kind == AggKind.COUNT && aggregates[0].distinct)
@@ -1081,7 +1082,7 @@ final class LmdbNativePackedFtree {
 				return collectGroupsStructured(runtime, plan, row, layout, groupSlots, aggregates, context);
 			}
 		}
-		if (!"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY)))
+		if (!"false".equals(LmdbRuntimeProperties.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY)))
 			return collectMarginalGroups(runtime, plan, row, groupSlots, aggregates, context);
 		HashMap<GroupKey, AggState> groups = new HashMap<>();
 		long demandedMask = localDemandedMask(plan, aggregateDemandedSlots(groupSlots, aggregates));
@@ -2837,7 +2838,7 @@ final class LmdbNativePackedFtree {
 		boolean borrowedInput;
 
 		static ProjectionChunkBuilder open(Runtime runtime) {
-			if (!runtime.borrowEnabled || !Boolean.parseBoolean(System.getProperty(ENABLED, "true")))
+			if (!runtime.borrowEnabled || !Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED, "true")))
 				return null;
 			// Admit a single nonterminal spine. Independent nonterminal siblings require
 			// a nested-product continuation; do not silently enumerate their cross-product here.
@@ -2859,9 +2860,9 @@ final class LmdbNativePackedFtree {
 			}
 			if (chain.size() < 2)
 				return null;
-			if (chain.size() > 2 && !Boolean.parseBoolean(System.getProperty(NESTED, "true")))
+			if (chain.size() > 2 && !Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(NESTED, "true")))
 				return null;
-			int maximum = Integer.getInteger(MAX_LANES, 2048);
+			int maximum = LmdbRuntimeProperties.getInteger(MAX_LANES, 2048);
 			if (maximum < 1 || maximum > 65536)
 				throw new IllegalArgumentException("invalid projection lane bound");
 			return new ProjectionChunkBuilder(runtime, chain.toArray(NodePlan[]::new), maximum);
@@ -6906,7 +6907,7 @@ final class LmdbNativePackedFtree {
 		final long[] demands;
 		final long unionDemand;
 		static final int PROJECTION_WINDOW = 256;
-		final boolean windowsEnabled = Boolean.parseBoolean(System.getProperty(
+		final boolean windowsEnabled = Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(
 				"rdf4j.lmdb.packedProjectionWindows.enabled", "true"));
 		final NodePlan[] windowNodes;
 		final long[] windowPrefixes;

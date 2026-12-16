@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
@@ -179,6 +180,10 @@ final class LmdbNativeValueCodec {
 	}
 
 	private DecodedValue decodeKnown(long id, int positionMask) {
+		// A prepared codec can outlive the evaluation. A disabled triple term must neither use nor poison its cache.
+		if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE && !nativeTripleTermsEnabled()) {
+			return DecodedValue.ERROR;
+		}
 		AtomicReferenceArray<CacheEntry> bank = cache[ValuePosition.cacheBank(positionMask)];
 		if (bank.length() == 0) {
 			return decodeUncached(id, positionMask);
@@ -203,10 +208,6 @@ final class LmdbNativeValueCodec {
 			}
 			if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
 				// SPARQL 1.2 triple terms decode to a lazy store-backed TripleTerm; components resolve on demand.
-				// Kill switch restores the pre-plan ERROR posture (triple-term value operations become type errors).
-				if (!nativeTripleTermsEnabled()) {
-					return DecodedValue.ERROR;
-				}
 				Value term = valueStore.getLazyValue(id, positionMask);
 				return term == null ? DecodedValue.ERROR : DecodedValue.triple(term);
 			}
@@ -258,10 +259,8 @@ final class LmdbNativeValueCodec {
 		return null;
 	}
 
-	static final String NATIVE_TRIPLE_TERMS_PROPERTY = "rdf4j.lmdb.nativeTripleTerms.enabled";
-
 	static boolean nativeTripleTermsEnabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(NATIVE_TRIPLE_TERMS_PROPERTY));
+		return LmdbRuntimeProperties.nativeTripleTermsEnabled();
 	}
 
 	static DecodedValue fromValue(Value value) {

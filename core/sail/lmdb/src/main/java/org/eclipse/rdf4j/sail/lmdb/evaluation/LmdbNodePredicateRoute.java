@@ -15,6 +15,8 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+
 /**
  * Snapshot-scoped physical route from a sorted root batch to predicate-major adjacency incidences.
  * <p>
@@ -88,7 +90,7 @@ final class LmdbNodePredicateRoute implements AutoCloseable {
 
 	static LmdbNodePredicateRoute tryBuild(NativeLmdbQuerySource.NodePredicates predicates, long[] sortedRoots,
 			int rootCount, int globalPredicateCount) {
-		long maximumBytes = Long.getLong(MAX_BYTES_PROPERTY, DEFAULT_MAXIMUM_BYTES);
+		long maximumBytes = LmdbRuntimeProperties.getLong(MAX_BYTES_PROPERTY, DEFAULT_MAXIMUM_BYTES);
 		double minimumSavings = doubleProperty(MINIMUM_SAVINGS_PROPERTY, DEFAULT_MINIMUM_SAVINGS);
 		return tryBuild(predicates, sortedRoots, rootCount, globalPredicateCount, maximumBytes, minimumSavings,
 				new NativeCancellationToken());
@@ -96,7 +98,7 @@ final class LmdbNodePredicateRoute implements AutoCloseable {
 
 	static LmdbNodePredicateRoute tryBuild(NativeLmdbQuerySource.NodePredicates predicates, long[] sortedRoots,
 			int rootCount, int globalPredicateCount, NativeCancellationToken cancellation) {
-		long maximumBytes = Long.getLong(MAX_BYTES_PROPERTY, DEFAULT_MAXIMUM_BYTES);
+		long maximumBytes = LmdbRuntimeProperties.getLong(MAX_BYTES_PROPERTY, DEFAULT_MAXIMUM_BYTES);
 		double minimumSavings = doubleProperty(MINIMUM_SAVINGS_PROPERTY, DEFAULT_MINIMUM_SAVINGS);
 		return tryBuild(predicates, sortedRoots, rootCount, globalPredicateCount, maximumBytes, minimumSavings,
 				cancellation);
@@ -438,7 +440,7 @@ final class LmdbNodePredicateRoute implements AutoCloseable {
 	}
 
 	private static double doubleProperty(String property, double fallback) {
-		String value = System.getProperty(property);
+		String value = LmdbRuntimeProperties.getProperty(property);
 		if (value == null) {
 			return fallback;
 		}

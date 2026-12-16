@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.util.OptionalLong;
 
 import org.eclipse.collections.impl.set.mutable.primitive.LongHashSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /** Scalar row cardinality over one exact statement pattern, independent of its surrounding algebra. */
@@ -45,7 +46,7 @@ final class LmdbNativeIndexedCount {
 	static final String ENABLED_PROPERTY = "rdf4j.lmdb.indexedCount.enabled";
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
 	}
 
 	static LmdbNativeIndexedCount tryCreate(SlotPlan arg, int[] groups, AggregateSpec[] aggregates) {

@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Plan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.RootMorsels;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Runtime;
@@ -64,11 +65,12 @@ final class LmdbNativePackedMorsels {
 	}
 
 	static long morselRows() {
-		return Math.max(1L, Long.getLong(ROWS_PROPERTY, LmdbNativePackedFtree.parallelMinRootsPerPartition()));
+		return Math.max(1L,
+				LmdbRuntimeProperties.getLong(ROWS_PROPERTY, LmdbNativePackedFtree.parallelMinRootsPerPartition()));
 	}
 
 	static int outputPageRows() {
-		return Math.max(1, Math.min(4096, Integer.getInteger(OUTPUT_ROWS_PROPERTY, 256)));
+		return Math.max(1, Math.min(4096, LmdbRuntimeProperties.getInteger(OUTPUT_ROWS_PROPERTY, 256)));
 	}
 
 	static boolean eligible(SlotPlan plan, RowState row) {
@@ -103,7 +105,7 @@ final class LmdbNativePackedMorsels {
 	}
 
 	private static int queuePagesPerWorker() {
-		return Math.max(1, Math.min(16, Integer.getInteger(QUEUE_PAGES_PROPERTY, 2)));
+		return Math.max(1, Math.min(16, LmdbRuntimeProperties.getInteger(QUEUE_PAGES_PROPERTY, 2)));
 	}
 
 	private static long countPageBytes(int groups, int aggregates, int rows) {
@@ -819,7 +821,7 @@ final class LmdbNativePackedMorsels {
 							&& !spec.distinct);
 			exchange = bounded ? new NativeReducerExchange(groups, specs) : null;
 			membership = AggregateDistinctChannels.allHash(specs);
-			marginal = !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
+			marginal = !"false".equals(LmdbRuntimeProperties.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
 					&& Arrays.stream(specs).allMatch(spec -> spec.reducer.supportsMarginal());
 			needsWeight = new boolean[specs.length];
 			if (marginal) {

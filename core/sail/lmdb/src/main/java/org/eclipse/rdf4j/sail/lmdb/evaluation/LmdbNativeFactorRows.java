@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorEnvironment;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorProductCursor;
@@ -31,7 +32,7 @@ final class LmdbNativeFactorRows {
 	}
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factor.transport.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factor.transport.enabled"));
 	}
 
 	static LmdbNativeFactorCursor filter(FilterPlan plan, RowState row) throws IOException {
@@ -49,7 +50,8 @@ final class LmdbNativeFactorRows {
 		long reads = plan.groupedReadMask();
 		if (!enabled() || row.encounterOrderRequired || reads < 0L)
 			return null;
-		boolean retainSelection = !"false".equals(System.getProperty("rdf4j.lmdb.factor.selection.enabled"))
+		boolean retainSelection = !"false"
+				.equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factor.selection.enabled"))
 				&& (reads & ~scalarDemand) != 0L;
 		LmdbNativeFactorCursor input = openDemanded(plan.arg, row, scalarDemand);
 		if (input == null)

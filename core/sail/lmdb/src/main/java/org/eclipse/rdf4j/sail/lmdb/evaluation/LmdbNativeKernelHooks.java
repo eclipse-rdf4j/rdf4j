@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -124,7 +125,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	/** Sampled at hook construction, matching the runtime-properties allowlist discipline. */
 	static boolean fragmentsEnabled() {
-		return !"false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.fragments.enabled"));
+		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.fragments.enabled"));
 	}
 
 	LmdbNativeKernelHooks(RowState liveRow, LmdbNativeKernelBindings bindings) {

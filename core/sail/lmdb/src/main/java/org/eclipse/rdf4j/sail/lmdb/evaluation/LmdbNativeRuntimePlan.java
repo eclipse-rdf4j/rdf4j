@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbFusedSipFactorizedRuntime.DomainTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbFusedSipFactorizedRuntime.FactorizationTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbFusedSipFactorizedRuntime.FilterTelemetry;
@@ -346,7 +347,8 @@ final class LmdbNativeRuntimePlan {
 		}
 
 		private static String initialAdaptiveReason(SlotPlan plan) {
-			if (!Boolean.parseBoolean(System.getProperty(LmdbNativeAdaptiveFilterPlacement.ENABLED_PROPERTY, "true"))) {
+			if (!Boolean.parseBoolean(
+					LmdbRuntimeProperties.getProperty(LmdbNativeAdaptiveFilterPlacement.ENABLED_PROPERTY, "true"))) {
 				return "FEATURE_DISABLED[" + LmdbNativeAdaptiveFilterPlacement.ENABLED_PROPERTY + "=false]";
 			}
 			SlotPlan candidate = plan;

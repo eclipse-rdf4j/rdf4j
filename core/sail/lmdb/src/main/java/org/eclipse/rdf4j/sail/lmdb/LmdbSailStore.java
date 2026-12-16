@@ -14642,7 +14642,8 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private static boolean parallelRowPathEnabled() {
-			String configured = System.getProperty(LmdbDirectAdjacencyStore.PARALLEL_ROW_PATH_PROPERTY, "true");
+			String configured = LmdbRuntimeProperties.getProperty(LmdbDirectAdjacencyStore.PARALLEL_ROW_PATH_PROPERTY,
+					"true");
 			return configured == null || Boolean.parseBoolean(configured);
 		}
 

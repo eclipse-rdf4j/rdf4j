@@ -71,6 +71,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -498,6 +500,35 @@ public class LmdbNativeLazyProjectedResultTest {
 			});
 			pointReads.get(20, TimeUnit.SECONDS);
 			viewReads.get(20, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void overlappingEvaluationsKeepTheirOwnLazyProjectionSetting() {
+		String property = NativeProjectedBindingSet.ENABLED_PROPERTY;
+		String previous = System.getProperty(property);
+		var query = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				"SELECT ?s ?value WHERE { ?s <" + EX + "value> ?value }", null);
+		try (var connection = repository.getSail().getConnection()) {
+			System.clearProperty(property);
+			try (var lazy = connection.evaluate(query.getTupleExpr(), null, EmptyBindingSet.getInstance(), false)) {
+				assertThat(lazy.next()).isInstanceOf(NativeProjectedBindingSet.class);
+				System.setProperty(property, "false");
+				try (var eager = connection.evaluate(query.getTupleExpr(), null, EmptyBindingSet.getInstance(),
+						false)) {
+					assertThat(eager.next()).isNotInstanceOf(NativeProjectedBindingSet.class);
+					assertThat(lazy.next()).isInstanceOf(NativeProjectedBindingSet.class);
+					System.setProperty(property, "true");
+					assertThat(eager.next()).isNotInstanceOf(NativeProjectedBindingSet.class);
+				}
+			}
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
 		}
 	}
 

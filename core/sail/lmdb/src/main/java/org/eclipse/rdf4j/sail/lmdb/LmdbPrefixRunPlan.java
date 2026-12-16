@@ -174,7 +174,7 @@ public final class LmdbPrefixRunPlan {
 	}
 
 	static boolean isEnabled() {
-		return !"false".equals(System.getProperty(ENABLED_PROPERTY));
+		return !"false".equals(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
 	}
 
 	static void resetMetrics() {

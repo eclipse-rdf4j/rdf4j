@@ -20,6 +20,7 @@ import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -141,11 +142,11 @@ public final class NativeCountGroupStore implements AutoCloseable {
 	}
 
 	public static boolean enabled() {
-		return !"false".equals(System.getProperty(ENABLED_PROPERTY));
+		return !"false".equals(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
 	}
 
 	public static long configuredMaxBytes() {
-		String setting = System.getProperty(MAX_BYTES_PROPERTY);
+		String setting = LmdbRuntimeProperties.getProperty(MAX_BYTES_PROPERTY);
 		if (setting == null)
 			return Long.MAX_VALUE;
 		try {

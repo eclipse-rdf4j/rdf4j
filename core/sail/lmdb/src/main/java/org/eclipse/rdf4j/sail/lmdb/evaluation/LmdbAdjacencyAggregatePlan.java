@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -149,7 +150,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	private static void debug(String reason) {
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 			System.err.println("[adjacency-aggregate] decline: " + reason);
 		}
 	}
@@ -165,7 +166,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	private static boolean enabled() {
-		String configured = System.getProperty(ENABLED_PROPERTY);
+		String configured = LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY);
 		return configured == null || Boolean.parseBoolean(configured);
 	}
 

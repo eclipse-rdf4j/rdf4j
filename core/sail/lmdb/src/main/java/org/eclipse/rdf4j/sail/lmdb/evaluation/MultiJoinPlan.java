@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
@@ -28,7 +29,7 @@ final class MultiJoinPlan implements SlotPlan {
 
 	/** Kill switch for the factorization-aware sinking reorder used by the factorized strategies. */
 	static boolean sinkEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedSink.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.factorizedSink.enabled"));
 	}
 
 	final SlotPlan[] children;

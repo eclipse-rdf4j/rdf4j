@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 
 /**
@@ -133,7 +134,7 @@ final class GenericEvalPlan implements SlotPlan {
 			}
 		}
 		boolean correlated = correlated(row);
-		String forced = System.getProperty(FORCE_REUSE_MODE);
+		String forced = LmdbRuntimeProperties.getProperty(FORCE_REUSE_MODE);
 		if (!correlated) {
 			// Evaluation-constant input: buffer once per evaluation, replay per open. A forced re-evaluation is
 			// honored only for repeatable subtrees — re-evaluating an uncorrelated volatile per open is illegal
@@ -197,7 +198,7 @@ final class GenericEvalPlan implements SlotPlan {
 		if (!legal) {
 			return false;
 		}
-		return "MEMOIZE_BY_KEY".equals(forced) || !"false".equals(System.getProperty(MEMO_FLAG));
+		return "MEMOIZE_BY_KEY".equals(forced) || !"false".equals(LmdbRuntimeProperties.getProperty(MEMO_FLAG));
 	}
 
 	/**

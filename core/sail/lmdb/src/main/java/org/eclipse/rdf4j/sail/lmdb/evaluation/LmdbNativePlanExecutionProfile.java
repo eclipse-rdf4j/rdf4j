@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeScalarCosts.Execution;
 
@@ -1159,7 +1160,8 @@ final class LmdbNativePlanExecutionProfile {
 				}
 			}
 			return !(generic.descriptor.repeatable()
-					&& "REEVALUATE_PER_INPUT".equals(System.getProperty(GenericEvalPlan.FORCE_REUSE_MODE)));
+					&& "REEVALUATE_PER_INPUT"
+							.equals(LmdbRuntimeProperties.getProperty(GenericEvalPlan.FORCE_REUSE_MODE)));
 		}
 		if (plan instanceof NativeGraphPlan graph) {
 			return graph.publishesReplay() && (graph.frameInputMask() & mask & ~row.boundMask()) == 0L;

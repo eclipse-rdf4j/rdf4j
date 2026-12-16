@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Planner;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -43,7 +44,7 @@ final class LmdbNativeFactorAlgebra {
 
 	static boolean enabled() {
 		return LmdbNativePackedFtree.enabled() && LmdbNativeFactorRows.enabled()
-				&& !"false".equals(System.getProperty("rdf4j.lmdb.packedFtree.algebra.enabled"));
+				&& !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.packedFtree.algebra.enabled"));
 	}
 
 	/** Structural admission only: never opens storage, evaluates an expression or changes the entry row. */

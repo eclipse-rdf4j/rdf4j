@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.UnionWindow;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.KernelGroupLayout;
@@ -159,7 +160,7 @@ final class LmdbNativeParallelKernelAggregate {
 	}
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty(ENABLED_PROPERTY));
+		return !"false".equals(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY));
 	}
 
 	/** A partitioned adjacency still visits its root keys even when few reach the reducer. */
@@ -857,7 +858,7 @@ final class LmdbNativeParallelKernelAggregate {
 		for (NativeLmdbQuerySource.NativeAdjacency edge : queryMatrix.edges) {
 			estimatedWork = Math.addExact(estimatedWork, edge.keyCount());
 		}
-		long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
+		long threshold = LmdbRuntimeProperties.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
 				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
 		boolean forcedTypeMatrix = LmdbNativeForceableStrategies.forces(
 				LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy(),
@@ -2285,7 +2286,7 @@ final class LmdbNativeParallelKernelAggregate {
 
 	private static KeyWindows aggregateDonation(LmdbNativeKernelLowering.Lowered lowered, RowState row,
 			OrdinalWindows ranges, int workers) {
-		int keys = Integer.getInteger(LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS, 0);
+		int keys = LmdbRuntimeProperties.getInteger(LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS, 0);
 		if (keys <= 0 || row.encounterOrderRequired || row.remainingDemand().bounded()
 				|| lowered.bindings.kernelResiduals.length != 0
 				|| !(lowered.kernel.terminal instanceof Aggregate aggregate)
@@ -3665,7 +3666,7 @@ final class LmdbNativeParallelKernelAggregate {
 		if (isMemoryRefusal(problem)) {
 			return debugDecline(explainTarget, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
 		}
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 			System.err.println("[ir-aggregate-parallel] fallback: " + problem);
 		}
 		return null;
@@ -4197,7 +4198,7 @@ final class LmdbNativeParallelKernelAggregate {
 		LmdbNativeAttemptMetrics.recordDecline(explainTarget,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL, reason);
 		LmdbNativeExplain.setRuntimeMetric(explainTarget, DECLINE_REASON_METRIC, reason);
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 			System.err.println("[ir-aggregate-parallel] decline: " + reason);
 		}
 		return null;

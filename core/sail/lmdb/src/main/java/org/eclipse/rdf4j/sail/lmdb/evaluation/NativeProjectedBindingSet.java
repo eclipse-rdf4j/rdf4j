@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
@@ -191,7 +192,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
 	}
 
 	@Override
@@ -777,8 +778,9 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	public static final class CaptureScratch {
 		private static final CaptureState CLOSED = new CaptureState();
 		private final AtomicReference<CaptureState> available = new AtomicReference<>(new CaptureState());
-		private final boolean batchCapture = Boolean.parseBoolean(System.getProperty(BATCH_CAPTURE_ENABLED_PROPERTY,
-				"true"));
+		private final boolean batchCapture = Boolean
+				.parseBoolean(LmdbRuntimeProperties.getProperty(BATCH_CAPTURE_ENABLED_PROPERTY,
+						"true"));
 
 		/** Whether any capture has borrowed the state; until one has, there is nothing to discard. */
 		private volatile boolean used;

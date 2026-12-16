@@ -81,6 +81,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedIntCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedLongCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedShortCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
@@ -180,7 +181,7 @@ final class LmdbNativeFunctionLibrary {
 	private static final String HASHES_PROPERTY = "rdf4j.lmdb.nativeFunctions.hashes.enabled";
 	private static final String RDF_TERM_PROPERTY = "rdf4j.lmdb.nativeFunctions.rdfTerm.enabled";
 	static final String DATE_INLINE_FAST_PATH_PROPERTY = "rdf4j.lmdb.datePart.inlineFastPath.enabled";
-	private static final String TRIPLE_TERMS_PROPERTY = LmdbNativeValueCodec.NATIVE_TRIPLE_TERMS_PROPERTY;
+	private static final String TRIPLE_TERMS_PROPERTY = LmdbRuntimeProperties.TRIPLE_TERMS;
 
 	/** Family kill switch each entry belongs to; {@code null} = always-on core entries (the pre-plan ten). */
 	private static final Map<String, String> FAMILY = new HashMap<>();
@@ -524,8 +525,8 @@ final class LmdbNativeFunctionLibrary {
 		}
 		String family = FAMILY.get(uri);
 		if (family != null) {
-			if ("false".equalsIgnoreCase(System.getProperty(MASTER_PROPERTY))
-					|| "false".equalsIgnoreCase(System.getProperty(family))) {
+			if ("false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(MASTER_PROPERTY))
+					|| "false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(family))) {
 				return null;
 			}
 		}
@@ -546,7 +547,7 @@ final class LmdbNativeFunctionLibrary {
 
 	/** Whether calendar functions can evaluate packed fields directly (default on). */
 	static boolean inlineFastPathEnabled() {
-		return !"false".equalsIgnoreCase(System.getProperty(DATE_INLINE_FAST_PATH_PROPERTY));
+		return !"false".equalsIgnoreCase(LmdbRuntimeProperties.getProperty(DATE_INLINE_FAST_PATH_PROPERTY));
 	}
 
 	/** True when the literal-typed decoded value is a "simple literal" (xsd:string, no language tag). */

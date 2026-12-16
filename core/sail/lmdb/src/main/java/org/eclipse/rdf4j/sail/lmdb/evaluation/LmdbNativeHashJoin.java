@@ -22,6 +22,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostQuote.ChunkedWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
@@ -72,7 +73,7 @@ final class LmdbNativeHashJoin {
 	}
 
 	static boolean byteAdmissionEnabled() {
-		return Boolean.getBoolean(BYTE_ADMISSION_PROPERTY);
+		return LmdbRuntimeProperties.getBoolean(BYTE_ADMISSION_PROPERTY);
 	}
 
 	static org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager queryMemory() {
@@ -195,8 +196,8 @@ final class LmdbNativeHashJoin {
 
 	private static Candidate tryPlanBushy(JoinPlan plan, RowState row, long mask, long assuredMask,
 			boolean recordDeclines) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))
-				|| !Boolean.parseBoolean(System.getProperty(BUSHY_BUILD_PROPERTY, "true"))) {
+		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"))
+				|| !Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(BUSHY_BUILD_PROPERTY, "true"))) {
 			return reject(row, recordDeclines, "bushy-disabled");
 		}
 		if (row.source == null) {
@@ -244,7 +245,7 @@ final class LmdbNativeHashJoin {
 		}
 		double probeRows = probe.estimateForBoundMask(mask, row.source);
 		double buildRows = LmdbNativeWork.rowsOut(build, row, mask);
-		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+		long minimumRows = LmdbRuntimeProperties.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
 		if (probeRows < minimumRows) {
 			return reject(row, recordDeclines, "below-min-rows");
 		}
@@ -470,7 +471,7 @@ final class LmdbNativeHashJoin {
 	}
 
 	private static Candidate eligiblePatternJoin(MultiJoinPlan plan, RowState row, boolean recordDeclines) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
+		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"))) {
 			return reject(row, recordDeclines, "disabled");
 		}
 		if (plan.children.length != 2) {
@@ -512,7 +513,7 @@ final class LmdbNativeHashJoin {
 			probe = left;
 			probeRows = leftRows;
 		}
-		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+		long minimumRows = LmdbRuntimeProperties.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
 		if (probeRows < minimumRows) {
 			return reject(row, recordDeclines, "below-min-rows");
 		}
@@ -530,7 +531,7 @@ final class LmdbNativeHashJoin {
 
 	private static Candidate hashCandidate(PatternPlan probe, SlotPlan build, long keyMask, double buildRows) {
 		return new Candidate(probe, build, slotsOf(keyMask),
-				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), 0D, buildRows);
+				LmdbRuntimeProperties.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), 0D, buildRows);
 	}
 
 	private static Candidate cheaperCandidate(SlotPlan plan, MaskedFilter[] filters, Candidate candidate,
@@ -580,7 +581,7 @@ final class LmdbNativeHashJoin {
 
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row,
 			KernelSchedule schedule) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
+		if (!Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"))) {
 			return null;
 		}
 		if (row.source == null) {
@@ -599,7 +600,7 @@ final class LmdbNativeHashJoin {
 		}
 		double leftRows = left.estimateForBoundMask(row.boundMask(), row.source);
 		double rightRows = right.estimateForBoundMask(row.boundMask(), row.source);
-		if (!(Math.max(leftRows, rightRows) >= Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS))) {
+		if (!(Math.max(leftRows, rightRows) >= LmdbRuntimeProperties.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS))) {
 			return null;
 		}
 		long boundMask = row.boundMask();
@@ -612,7 +613,7 @@ final class LmdbNativeHashJoin {
 			return null;
 		}
 		int[] keys = slotsOf(keyMask);
-		int maxBuildRows = Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS);
+		int maxBuildRows = LmdbRuntimeProperties.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS);
 		boolean serial = schedule.workers() == 1;
 		KernelHashPlan leftBuild = new KernelHashPlan(right, left, keys, maxBuildRows, leftRows);
 		KernelHashPlan rightBuild = new KernelHashPlan(left, right, keys, maxBuildRows, rightRows);

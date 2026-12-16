@@ -34,6 +34,7 @@ import java.util.function.Supplier;
 
 import org.codehaus.janino.SimpleCompiler;
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
@@ -101,15 +102,15 @@ final class LmdbNativeJaninoCodegen {
 
 	static boolean enabled() {
 //		return true;
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
 	}
 
 	static boolean synchronous() {
-		return Boolean.parseBoolean(System.getProperty(SYNCHRONOUS_PROPERTY, "false"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(SYNCHRONOUS_PROPERTY, "false"));
 	}
 
 	static boolean failOnError() {
-		return Boolean.parseBoolean(System.getProperty(FAIL_ON_ERROR_PROPERTY, "false"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(FAIL_ON_ERROR_PROPERTY, "false"));
 	}
 
 	/**
@@ -155,7 +156,8 @@ final class LmdbNativeJaninoCodegen {
 
 	/** A pending or failed entry also suppresses compilation. Do not promote this losing offer in the LRU. */
 	static boolean wouldCompile(String shapeKey, long observedRows) {
-		if (!enabled() || observedRows < Long.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS)) {
+		if (!enabled()
+				|| observedRows < LmdbRuntimeProperties.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS)) {
 			return false;
 		}
 		synchronized (CACHE) {
@@ -174,7 +176,7 @@ final class LmdbNativeJaninoCodegen {
 
 	private static KernelAttempt compiledAttempt(String shapeKey, String className, Supplier<String> sourceSupplier,
 			long observedRows, String route, boolean strict) {
-		long threshold = Long.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
+		long threshold = LmdbRuntimeProperties.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
 		if (!enabled()) {
 			return new KernelAttempt(null, "FEATURE_DISABLED[" + ENABLED_PROPERTY + "=false,route=" + route + "]");
 		}
@@ -239,7 +241,7 @@ final class LmdbNativeJaninoCodegen {
 
 	/** Returns the exact gate/cache state that explains a null result from {@link #kernel}. */
 	static String declineReason(String shapeKey, long observedRows, String route) {
-		long threshold = Long.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
+		long threshold = LmdbRuntimeProperties.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS);
 		if (!enabled()) {
 			return "FEATURE_DISABLED[" + ENABLED_PROPERTY + "=false,route=" + route + "]";
 		}

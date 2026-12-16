@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
@@ -313,7 +314,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	/** ORDER BY over factorized plans: sort flat prefix rows, expand branches lazily in sorted order (Phase 5). */
 	static boolean orderedFactorizedEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.orderedFactorizedRows.enabled"));
+		return !"false".equals(LmdbRuntimeProperties.getProperty("rdf4j.lmdb.orderedFactorizedRows.enabled"));
 	}
 
 	final NativeLmdbQuerySource source;
@@ -2924,7 +2925,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private BindingSet project(long[] slots, AggContext values,
 			NativeProjectedBindingSet.ProjectionLayout activeProjection) {
-		if (NativeProjectedBindingSet.enabled() && values.source != null
+		if (values.lazyProjection && values.source != null
 				&& !containsEvaluationScopedId(values.source, slots, activeProjection.sourceSlots)) {
 			return new NativeProjectedBindingSet(values.source, activeProjection, slots);
 		}

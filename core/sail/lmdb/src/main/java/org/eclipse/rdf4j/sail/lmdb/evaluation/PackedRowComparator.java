@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @FunctionalInterface
@@ -1287,7 +1288,7 @@ final class NativeSpillSort implements AutoCloseable {
 	}
 
 	static long configuredMaxBytes() {
-		String configured = System.getProperty(MAX_BYTES_PROPERTY);
+		String configured = LmdbRuntimeProperties.getProperty(MAX_BYTES_PROPERTY);
 		if (configured == null) {
 			return Long.MAX_VALUE;
 		}

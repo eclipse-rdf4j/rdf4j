@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics.Terminal;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
@@ -807,7 +808,7 @@ final class LmdbNativeKernelExecution {
 			}
 			AGG_PLANNED.incrementAndGet();
 			String shapeKey = lowered.kernel.shapeKey();
-			if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+			if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 				System.err.println("[ir-aggregate] shape " + shapeKey);
 			}
 			long observedRows = 0L;
@@ -921,7 +922,7 @@ final class LmdbNativeKernelExecution {
 							havingCondition, true, scanVariablePredicates, parallelExecution, requestedTier,
 							allowFixedContexts, quotedReservation, accesses);
 				}
-				if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+				if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 					System.err.println("[ir-aggregate] decline: adjacency-unavailable");
 				}
 				LmdbNativeAttemptMetrics.recordDecline(explainTarget, pathTag, "adjacency-unavailable");
@@ -1092,7 +1093,7 @@ final class LmdbNativeKernelExecution {
 				primaryFailure = propagated;
 				throw propagated;
 			}
-			if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+			if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 				System.err.println("[ir-aggregate] decline: exception " + problem);
 			}
 			AGG_DECLINED.incrementAndGet();
@@ -1363,7 +1364,7 @@ final class LmdbNativeKernelExecution {
 	static final String DISTINCT_ENABLED_PROPERTY = "rdf4j.lmdb.kernelDistinct.enabled";
 
 	static boolean distinctKernelEnabled() {
-		return Boolean.parseBoolean(System.getProperty(DISTINCT_ENABLED_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(DISTINCT_ENABLED_PROPERTY, "true"));
 	}
 
 	/**
@@ -1948,7 +1949,7 @@ final class LmdbNativeKernelExecution {
 			// Ask for the compiled kernel BEFORE touching the store: while the shape is below threshold or its compile
 			// is pending, this open must not disturb probe accounting or CSR admission at all.
 			String shapeKey = lowered.kernel.shapeKey();
-			if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+			if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 				// Mirrors the aggregate rung's shape census print; the interpreter parity tests rely on it.
 				System.err.println("[ir-kernel] shape " + shapeKey);
 			}

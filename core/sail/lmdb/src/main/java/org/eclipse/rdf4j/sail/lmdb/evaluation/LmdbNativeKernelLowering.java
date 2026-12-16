@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
@@ -159,7 +160,7 @@ final class LmdbNativeKernelLowering {
 	static final String SCAN_SOURCES_PROPERTY = "rdf4j.lmdb.janinoCodegen.scanSources";
 
 	static boolean scanSourcesEnabled() {
-		return Boolean.parseBoolean(System.getProperty(SCAN_SOURCES_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(SCAN_SOURCES_PROPERTY, "true"));
 	}
 
 	/**
@@ -186,7 +187,7 @@ final class LmdbNativeKernelLowering {
 	static final String UNION_SOURCES_PROPERTY = "rdf4j.lmdb.janinoCodegen.unionSources";
 
 	static boolean unionSourcesEnabled() {
-		return Boolean.parseBoolean(System.getProperty(UNION_SOURCES_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(UNION_SOURCES_PROPERTY, "true"));
 	}
 
 	/**
@@ -198,7 +199,7 @@ final class LmdbNativeKernelLowering {
 	static final String PLAN_BRIDGE_PROPERTY = "rdf4j.lmdb.janinoCodegen.planBridge";
 
 	static boolean planBridgeEnabled() {
-		return Boolean.parseBoolean(System.getProperty(PLAN_BRIDGE_PROPERTY, "false"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(PLAN_BRIDGE_PROPERTY, "false"));
 	}
 
 	/**
@@ -209,7 +210,7 @@ final class LmdbNativeKernelLowering {
 	static final String DISTINCT_NUMERIC_PROPERTY = "rdf4j.lmdb.janinoCodegen.distinctNumericAggregates";
 
 	static boolean distinctNumericAggregatesEnabled() {
-		return Boolean.parseBoolean(System.getProperty(DISTINCT_NUMERIC_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(DISTINCT_NUMERIC_PROPERTY, "true"));
 	}
 
 	/**
@@ -222,7 +223,7 @@ final class LmdbNativeKernelLowering {
 	static final String HAVING_SINK_PROPERTY = "rdf4j.lmdb.irAggregate.having.enabled";
 
 	static boolean havingSinkEnabled() {
-		return Boolean.parseBoolean(System.getProperty(HAVING_SINK_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(HAVING_SINK_PROPERTY, "true"));
 	}
 
 	/** HAVING guards sunk into an aggregate kernel terminal (M7 witness). */
@@ -237,7 +238,7 @@ final class LmdbNativeKernelLowering {
 	static final String BIND_HOOK_PROPERTY = "rdf4j.lmdb.janinoCodegen.bindHooks";
 
 	static boolean bindHooksEnabled() {
-		return Boolean.parseBoolean(System.getProperty(BIND_HOOK_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(BIND_HOOK_PROPERTY, "true"));
 	}
 
 	/** Computed BIND copies lowered through the bind-hook seam (M7 witness; constant folds do not count). */
@@ -252,7 +253,7 @@ final class LmdbNativeKernelLowering {
 	static final String CONTEXT_COLUMNS_PROPERTY = "rdf4j.lmdb.janinoCodegen.contextColumns";
 
 	static boolean contextColumnsEnabled() {
-		return Boolean.parseBoolean(System.getProperty(CONTEXT_COLUMNS_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(CONTEXT_COLUMNS_PROPERTY, "true"));
 	}
 
 	/** Context-bearing producers lowered against adjacency views (M7 witness). */
@@ -269,7 +270,7 @@ final class LmdbNativeKernelLowering {
 	static final String OUTPUT_MODS_PROPERTY = "rdf4j.lmdb.janinoCodegen.outputMods";
 
 	static boolean outputModsEnabled() {
-		return Boolean.parseBoolean(System.getProperty(OUTPUT_MODS_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(OUTPUT_MODS_PROPERTY, "true"));
 	}
 
 	/** Row kernels whose terminal took the consumer's ORDER/LIMIT/OFFSET mods (M7 witness). */
@@ -285,7 +286,7 @@ final class LmdbNativeKernelLowering {
 	static final String HASH_JOIN_PROPERTY = "rdf4j.lmdb.janinoCodegen.hashJoin";
 
 	static boolean hashJoinKernelEnabled() {
-		return Boolean.parseBoolean(System.getProperty(HASH_JOIN_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(HASH_JOIN_PROPERTY, "true"));
 	}
 
 	/**
@@ -391,7 +392,7 @@ final class LmdbNativeKernelLowering {
 	static final String WCOJ_KERNEL_PROPERTY = "rdf4j.lmdb.janinoCodegen.wcoj";
 
 	static boolean wcojKernelEnabled() {
-		return Boolean.parseBoolean(System.getProperty(WCOJ_KERNEL_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(WCOJ_KERNEL_PROPERTY, "true"));
 	}
 
 	/** Simple-cycle cores lowered through the kernel Intersect seam (M9 witness). */
@@ -406,7 +407,7 @@ final class LmdbNativeKernelLowering {
 	static final String ROW_EXISTS_PROPERTY = "rdf4j.lmdb.janinoCodegen.rowExists";
 
 	static boolean rowExistsEnabled() {
-		return Boolean.parseBoolean(System.getProperty(ROW_EXISTS_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ROW_EXISTS_PROPERTY, "true"));
 	}
 
 	/** Row-rung sticky EXISTS filters lowered to in-kernel witnesses (M10 witness). */
@@ -427,7 +428,7 @@ final class LmdbNativeKernelLowering {
 	static final String AGG_RESIDUAL_PROPERTY = "rdf4j.lmdb.janinoCodegen.aggResidual";
 
 	static boolean aggResidualEnabled() {
-		return Boolean.parseBoolean(System.getProperty(AGG_RESIDUAL_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(AGG_RESIDUAL_PROPERTY, "true"));
 	}
 
 	/** Aggregate-rung filters kept in-kernel through the residual tier (M10 witness). */
@@ -442,14 +443,14 @@ final class LmdbNativeKernelLowering {
 	static final String MIXED_BINDING_PROPERTY = "rdf4j.lmdb.janinoCodegen.mixedBinding";
 
 	static boolean mixedBindingEnabled() {
-		return Boolean.parseBoolean(System.getProperty(MIXED_BINDING_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(MIXED_BINDING_PROPERTY, "true"));
 	}
 
 	/** Kill switch for the distinct dead-value demotion (keys-only {@code EnumerateAdjKeys} under DISTINCT). */
 	static final String DISTINCT_DEAD_VALUE_DEMOTION_PROPERTY = "rdf4j.lmdb.janinoCodegen.distinctDeadValueDemotion";
 
 	static boolean distinctDeadValueDemotionEnabled() {
-		return Boolean.parseBoolean(System.getProperty(DISTINCT_DEAD_VALUE_DEMOTION_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(DISTINCT_DEAD_VALUE_DEMOTION_PROPERTY, "true"));
 	}
 
 	/** Patterns lowered as scans because exactly their predicate's views were unavailable (M10 witness). */
@@ -842,7 +843,7 @@ final class LmdbNativeKernelLowering {
 	 * {@code PATH_IR_KERNEL} would double-count in the decline census. Debug visibility only.
 	 */
 	private static void declineQuiet(String reason) {
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 			System.err.println("[ir-lowering] quiet decline: " + reason);
 		}
 	}
@@ -1343,7 +1344,8 @@ final class LmdbNativeKernelLowering {
 			AggregateSpec[] aggregates) {
 		if (row.encounterOrderRequired || groupSlots.length == 0 || aggregates.length == 0
 				|| !LmdbNativeFactorRows.enabled()
-				|| "false".equals(System.getProperty("rdf4j.lmdb.janinoCodegen.weightedComputedGroups", "true"))
+				|| "false".equals(
+						LmdbRuntimeProperties.getProperty("rdf4j.lmdb.janinoCodegen.weightedComputedGroups", "true"))
 				|| !LmdbWildcardPredicateBatch.weightedProjectionCandidate(arg)
 				|| !NativeGroupIteration.containsComputedValueCopy(arg)) {
 			return false;
@@ -1637,8 +1639,8 @@ final class LmdbNativeKernelLowering {
 		// lowering for workload-specific verification. Filter order is unchanged.
 		// A failed speculative lowering is discarded, not partly committed to the fallback builder.
 		if (countsOnly && arg instanceof FilterPlan
-				&& Boolean.getBoolean(LmdbNativeKernelIr.FACTOR_GUARD_PEELING_PROPERTY)
-				&& !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_PLAN_PROPERTY))) {
+				&& LmdbRuntimeProperties.getBoolean(LmdbNativeKernelIr.FACTOR_GUARD_PEELING_PROPERTY)
+				&& !"false".equals(LmdbRuntimeProperties.getProperty(LmdbNativeKernelIr.FACTOR_PLAN_PROPERTY))) {
 			List<FilterPlan> filters = new ArrayList<>();
 			SlotPlan core = arg;
 			long demanded = requiredMask;
@@ -1824,7 +1826,7 @@ final class LmdbNativeKernelLowering {
 	}
 
 	private static void decline(TupleExpr declineTarget, String reason) {
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 			System.err.println("[ir-lowering] decline: " + reason);
 		}
 		LmdbNativeAttemptMetrics.recordDecline(declineTarget, LmdbNativeAttemptMetrics.PATH_IR_KERNEL, reason);

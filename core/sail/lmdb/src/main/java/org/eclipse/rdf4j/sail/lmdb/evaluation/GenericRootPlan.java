@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * The hosted-generic root plan (M-A1a): a classified physical alternative wrapping generic evaluation of a root query
@@ -95,6 +96,10 @@ final class GenericRootPlan implements NativeDemandStep, LmdbNativePhysicalPlan 
 		LmdbNativeDispatchLoop.logDirect(originalExpr, "generic dispatch",
 				LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK, reason);
 		if (structural == null || demand.empty()) {
+			if (!demand.empty() && !LmdbRuntimeProperties.hasWorkerAdmission()) {
+				return NativeContextClosingIteration
+						.generic(() -> NativeResultSteps.evaluate(generic, bindings, demand));
+			}
 			return NativeResultSteps.evaluate(generic, bindings, demand);
 		}
 		var evaluation = source.forInvocation(bindings);

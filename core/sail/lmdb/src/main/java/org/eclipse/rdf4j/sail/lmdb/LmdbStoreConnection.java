@@ -1119,11 +1119,13 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		// The copies above belong to this evaluation alone. The first attempt reads them as they are; a replay gets
 		// containers of its own, as every attempt used to.
 		AtomicBoolean firstAttempt = new AtomicBoolean(true);
+		// A reopened attempt belongs to this evaluation even when another query is active on the calling thread.
+		LmdbRuntimeProperties properties = new LmdbRuntimeProperties();
 		ReplayFactory<BindingSet> factory = valueScope -> {
 			// Replays can start during consumption, after the repository restored the caller's context.
 			SlowQueryContextHolder.SlowQueryContext previous = SlowQueryContextHolder.get();
 			SlowQueryContextHolder.restore(queryContext);
-			try {
+			try (var ignored = properties.activateSail()) {
 				if (!repeatable) {
 					// Every reopen path, including a generation change before registration, must not re-read the input.
 					if (inputsConsumed.getAndSet(true)) {
@@ -1184,6 +1186,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	private static final class QueryValueCaptureIteration extends IterationWrapper<BindingSet> {
+		private final LmdbRuntimeProperties properties = LmdbRuntimeProperties.current();
 		private final ValueResolutionScope valueScope;
 		private final IntSupplier bufferedRows;
 		private final NativeProjectedBindingSet.CaptureScratch scratch = new NativeProjectedBindingSet.CaptureScratch();
@@ -1210,7 +1213,27 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 
 		@Override
+		public boolean hasNext() {
+			try (var ignored = deferCapture ? null : properties.activateSail()) {
+				return super.hasNext();
+			}
+		}
+
+		@Override
+		public void remove() {
+			try (var ignored = properties.activateSail()) {
+				super.remove();
+			}
+		}
+
+		@Override
 		public BindingSet next() {
+			try (var ignored = deferCapture ? null : properties.activateSail()) {
+				return nextInQuery();
+			}
+		}
+
+		private BindingSet nextInQuery() {
 			BindingSet row = super.next();
 			if (row instanceof NativeProjectedBindingSet nativeRow) {
 				if (deferCapture) {
@@ -1280,9 +1303,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 		@Override
 		protected void handleClose() {
-			utf8 = null;
-			scratch.close();
-			super.handleClose();
+			try (var ignored = properties.activateSail()) {
+				utf8 = null;
+				scratch.close();
+				super.handleClose();
+			}
 		}
 	}
 
@@ -3788,6 +3813,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	private final class CapturedReadContext implements QueryExecutionContext.WorkerScope {
+		private final LmdbRuntimeProperties properties = LmdbRuntimeProperties.current();
 		private final CancellationSignal lifecycleCancellation = CancellationSignal.current();
 		private final long cancellationGeneration;
 		private final ValueResolutionScope valueScope;
@@ -3863,6 +3889,24 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 		@Override
 		public QueryExecutionContext.Activation activate() {
+			if (properties == null) {
+				return activateRead();
+			}
+			var scope = properties.activateSail();
+			try {
+				var read = activateRead();
+				return () -> {
+					try (scope) {
+						read.close();
+					}
+				};
+			} catch (RuntimeException | Error failure) {
+				scope.close();
+				throw failure;
+			}
+		}
+
+		private QueryExecutionContext.Activation activateRead() {
 			checkActive();
 			synchronized (readAttemptLock) {
 				if (observationOwner != null && observationOwner.isClosed()) {
@@ -4419,8 +4463,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			buffered.ready = 0;
 			CloseableIteration<? extends T> cursor = currentDelegate();
 			boolean producerStopped = false;
+			// The whole read-ahead loop is one query activation, including every deferred hasNext/next pair.
 			capture.deferCapture = true;
-			try {
+			try (var ignored = capture.properties.activateSail()) {
 				for (int i = 0; i < count && read.canContinueOnThisThread(); i++) {
 					if (Thread.currentThread().isInterrupted()) {
 						break;

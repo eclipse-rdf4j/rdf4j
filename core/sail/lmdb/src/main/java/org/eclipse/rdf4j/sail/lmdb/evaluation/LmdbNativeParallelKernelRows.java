@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.RowWork;
@@ -89,7 +90,7 @@ final class LmdbNativeParallelKernelRows {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return Boolean.parseBoolean(LmdbRuntimeProperties.getProperty(ENABLED_PROPERTY, "true"));
 	}
 
 	/** Number of independent kernel instances for an adjacency root, shared with cost-only DISTINCT merge pricing. */
@@ -573,7 +574,7 @@ final class LmdbNativeParallelKernelRows {
 
 	private static KeyWindows rowDonation(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency,
 			Queue<long[]> windows, RowState row, Emit emit, int workers, NativeParallelRank ranking) {
-		int keys = Integer.getInteger(DONATION_WINDOW_KEYS, 0);
+		int keys = LmdbRuntimeProperties.getInteger(DONATION_WINDOW_KEYS, 0);
 		if (keys <= 0 || rootAdjacency < 0 || windows == null || ranking != null
 				|| emit.distinct || emit.mods.orderKeys != null || emit.mods.offset != 0L || emit.mods.limit >= 0L
 				|| row.encounterOrderRequired || row.remainingDemand().bounded() || lowered.bindings.needsHooks()
@@ -1464,7 +1465,7 @@ final class LmdbNativeParallelKernelRows {
 	private static RowCursor debugDecline(TupleExpr explainTarget, String reason) {
 		LmdbNativeAttemptMetrics.recordDecline(explainTarget,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL, reason);
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 			System.err.println("[ir-kernel-parallel] decline: " + reason);
 		}
 		return null;
