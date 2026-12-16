@@ -454,10 +454,10 @@ function pressed() {
 test('an Explore section with more rows than its page has a button that copies all of them', async () => {
     const { workbench, copied, said } = loadWorkbench();
     const page = explorePage(workbench, 250);
-    const copy = page.button('Copy all');
+    const copy = page.button('Copy 250 rows');
     assert.ok(copy, page.markup());
     assert.match(copy.html, /title=Copy all 250 rows/);
-    assert.equal(page.button('Download all'), null);
+    assert.equal(page.button('Download 250 rows'), null);
 
     copy.click({ preventDefault() {}, currentTarget: pressed() });
     await settle();
@@ -473,8 +473,20 @@ test('an Explore section with more rows than its page has a button that copies a
 test('an Explore section that fits its page has no button: selecting it has every row', () => {
     const { workbench } = loadWorkbench();
     const page = explorePage(workbench, 100);
-    assert.equal(page.button('Copy all'), null);
-    assert.equal(page.button('Download all'), null);
+    assert.doesNotMatch(page.markup(), /<span>(Copy|Download) /);
+});
+
+test('an Explore section that has loaded a part of its statements says how many its button copies', () => {
+    const { workbench } = loadWorkbench();
+    const page = explorePage(workbench, 250);
+    // The section holds the rows it has loaded, the count is of the statements there are.
+    page.model.exploreSections.predicate.totalRows = 10000;
+    page.model.exploreSections.predicate.count = '11000';
+    page.render();
+    const copy = page.button('Copy 10,000 rows');
+    assert.ok(copy, page.markup());
+    assert.match(copy.html, /title=Copy the 10,000 rows that are loaded, of 11,000/);
+    assert.doesNotMatch(page.markup(), /Copy all/);
 });
 
 test('an Explore section too long to copy is downloaded instead', () => {
@@ -483,8 +495,8 @@ test('an Explore section too long to copy is downloaded instead', () => {
     // As long a section as that is not built here: the page takes the section's word for its length.
     page.model.exploreSections.predicate.totalRows = 100001;
     page.render();
-    assert.equal(page.button('Copy all'), null);
-    const download = page.button('Download all');
+    assert.equal(page.button('Copy 100,001 rows'), null);
+    const download = page.button('Download 100,001 rows');
     assert.ok(download, page.markup());
     assert.match(download.html, /title=Download all 100,001 rows as a tab-separated file/);
 });

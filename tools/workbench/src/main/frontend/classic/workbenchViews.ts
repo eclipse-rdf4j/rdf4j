@@ -3019,9 +3019,10 @@ namespace workbench {
         const exploreSectionTexts = new WeakMap<any, any>();
 
         /**
-         * A section's way to take all of its rows along, beside Previous and Next: "Copy all" puts every row of the
-         * section on the clipboard, under the heading of its columns; a section of more rows than are copied at once
-         * has "Download all" in its place. Selecting the page copies the hundred rows that are shown.
+         * A section's way to take all of its rows along, beside Previous and Next: a button that says how many rows it
+         * takes ("Copy 250 rows") puts every row the section has loaded on the clipboard, under the heading of its
+         * columns; a section of more rows than are copied at once has "Download … rows" in its place. Selecting the page
+         * copies the hundred rows that are shown.
          */
         function exploreCopyControl(runtime: LitRuntime, model: PageModel, context: ViewContext, definition: any,
                                     section: any): any {
@@ -3030,7 +3031,6 @@ namespace workbench {
             const limit = stream && typeof stream.RESULT_COPY_ROW_LIMIT === 'number'
                 ? stream.RESULT_COPY_ROW_LIMIT : LIST_COPY_ROW_LIMIT;
             const key = definition.key;
-            const all = 'all ' + formatCount(String(section.totalRows), context) + ' rows';
             const say = (message: string) => {
                 const toast: any = (workbench as any).toast;
                 if (toast && typeof toast.show === 'function') {
@@ -3038,6 +3038,12 @@ namespace workbench {
                 }
             };
             const rowsOf = (count: number): string => formatCount(String(count), context) + (count === 1 ? ' row' : ' rows');
+            const loaded = rowsOf(section.totalRows);
+            // The section has loaded its first rows: where the statements are counted and are more, "all" is not said.
+            const more = section.countStatus === 'ready' && /^\d+$/.test(String(section.count))
+                && Number(section.count) > section.totalRows;
+            const all = more ? 'the ' + loaded + ' that are loaded, of ' + formatCount(String(section.count), context)
+                : 'all ' + loaded;
             /** Whether the section's table shows datatype tags now (Explore's Display pane). */
             const showsDatatypes = (): boolean => {
                 const tables = context.rowRegions && context.rowRegions.tableEntries;
@@ -3058,8 +3064,8 @@ namespace workbench {
                     }, () => say('Could not read the rows.'));
                 };
                 return h`<button type="button" class="workbench-action workbench-action--secondary"
-                    title=${'Download ' + all + ' as a tab-separated file'} aria-label=${'Download ' + all}
-                    @click=${download}>${icon(runtime, 'download')}<span>Download all</span></button>`;
+                    title=${'Download ' + all + ' as a tab-separated file'}
+                    @click=${download}>${icon(runtime, 'download')}<span>${'Download ' + loaded}</span></button>`;
             }
             // A browser without a clipboard copies only while it handles the click: the rows are read when the button
             // is pointed at, to be at hand by then (as the lists' Copy).
@@ -3089,7 +3095,7 @@ namespace workbench {
                     workbench.icons.confirmCopy(button, copying);
                     copying.then(() => say('Copied ' + rowsOf(entry.count) + '.'),
                         // Too late for a browser that copies only while it handles the click: the next one is in time.
-                        () => { if (late) { say('The rows are ready. Press Copy all again.'); } });
+                        () => { if (late) { say('The rows are ready. Press Copy again.'); } });
                 };
                 if (entry.text !== null) {
                     put(entry.text, false);
@@ -3099,8 +3105,8 @@ namespace workbench {
             };
             const makeReady = () => { everyRow(); };
             return h`<button type="button" class="workbench-action workbench-action--secondary"
-                title=${'Copy ' + all} aria-label=${'Copy ' + all} @click=${copy} @pointerenter=${makeReady}
-                @focus=${makeReady}>${icon(runtime, 'copy')}<span>Copy all</span></button>`;
+                title=${'Copy ' + all} @click=${copy} @pointerenter=${makeReady}
+                @focus=${makeReady}>${icon(runtime, 'copy')}<span>${'Copy ' + loaded}</span></button>`;
         }
 
         /** A section renders only its current bounded page; rows and counts arrive independently. */

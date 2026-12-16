@@ -298,8 +298,8 @@ test('an Explore section draws its page of rows whole, and its button copies eve
 
 	// The button of the section's row of pages: every row, under the heading of the columns.
 	await page.evaluate(() => { window.copied.length = 0; getSelection().removeAllRanges(); });
-	const copy = section.getByRole('button', { name: 'Copy all 250 rows' });
-	await expect(copy).toHaveText('Copy all');
+	const copy = section.getByRole('button', { name: 'Copy 250 rows', exact: true });
+	await expect(copy).toHaveAttribute('title', 'Copy all 250 rows');
 	await copy.click();
 	const copied = await copiedText(page);
 	const lines = copied.text.split('\n');
@@ -313,5 +313,5 @@ test('an Explore section draws its page of rows whole, and its button copies eve
 test('an Explore section that fits its page has no button', async ({ page }) => {
 	const section = await openExplore(page, 100);
 	await expect(section.locator('tr[data-query-row-index]')).toHaveCount(100);
-	await expect(section.getByRole('button', { name: /^Copy all/ })).toHaveCount(0);
+	await expect(section.getByRole('button', { name: /^(Copy|Download) [\d,]+ rows?$/ })).toHaveCount(0);
 });

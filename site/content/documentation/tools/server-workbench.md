@@ -879,7 +879,7 @@ Data types expressed with qnames also need to have their namespace defined in th
 
 By using the “Results per page” setting and the “Previous …” and “Next …” buttons, you may page through a long set of results, or display all of the results at once. There is also a “Show data types & language tags” checkbox which, when un-checked, allows a less verbose table view. Explore remembers what you explored in each repository, with its page and “Results per page”, until you close the browser tab: open it again from the sidebar menu (or from another repository and back) and it shows that resource again. Explore an empty “Resource” field to start afresh.
 
-Each section shows 100 statements at a time. Where a section has more, “Copy all” beside “Previous” and “Next” copies every statement the section has loaded, under the names of its columns; past 100,000 statements it is “Download all”, which saves them as a tab-separated file with every term in full. See [Copying results](#copying-results) for what a copy holds.
+Each section shows 100 statements at a time. Where a section has more, a button beside “Previous” and “Next” says how many statements the section has loaded (“Copy 250 rows”) and copies them all, under the names of its columns; past 100,000 statements it is “Download … rows”, which saves them as a tab-separated file with every term in full. See [Copying results](#copying-results) for what a copy holds.
 
 #### Graph Page
 
