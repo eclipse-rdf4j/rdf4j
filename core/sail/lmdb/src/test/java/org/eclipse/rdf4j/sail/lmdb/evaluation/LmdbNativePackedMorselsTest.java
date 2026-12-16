@@ -393,6 +393,64 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "optional", "join" })
+	void optionalAndJoinRightSidesKeepTheWeightedLeftRoot(String kind) {
+		long leftPredicate = 1L;
+		long rightPredicate = 2L;
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(leftPredicate, 1D, 1_000_000L)
+				.predicateByObject(leftPredicate, 200_000D, 5L)
+				.predicate(rightPredicate, 1D, 5L)
+				.adjacencyServed(true);
+		var left = LmdbNativeFactorizedQuoteTest.edge(0, leftPredicate, 1, 1_000_000D);
+		SlotPlan input = "optional".equals(kind)
+				? new LeftJoinPlan(left, LmdbNativeFactorizedQuoteTest.edge(1, rightPredicate, 2, 10D), null, false,
+						null)
+				: new JoinPlan(left, new UnionPlan(LmdbNativeFactorizedQuoteTest.edge(1, rightPredicate, 2, 10D),
+						LmdbNativeFactorizedQuoteTest.edge(1, rightPredicate, 2, 10D)));
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("n", 0, false, AggKind.COUNT),
+				AggregateSpec.slot("label", 2, false, AggKind.SAMPLE) };
+		try (var capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, new int[] { 1 }, specs)) {
+			assertNotNull(capacity);
+			assertEquals(5D, capacity.roots(), "the right side only reads the class key, so ?s can stay weighted");
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"SELECT ?c (COUNT(?s) AS ?n) (COUNT(?l) AS ?labels) WHERE { ?s ex:kind ?c "
+					+ "FILTER(!STRSTARTS(STR(?c), \"urn:\")) OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (SAMPLE(?l) AS ?label) (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c FILTER(?c != ex:k1) "
+					+ "OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c { ?c ex:classLabel ?l } UNION { ?c ex:classLabel ?l } } "
+					+ "GROUP BY ?c" })
+	void optionalClassHistogramPartitionsTheClassKeys(String query) throws Exception {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 128; i++)
+				connection.add(vf.createIRI(EX, "s" + i), vf.createIRI(EX, "kind"), vf.createIRI(EX, "k" + i % 6));
+			for (int k = 0; k < 4; k++)
+				connection.add(vf.createIRI(EX, "k" + k), vf.createIRI(EX, "classLabel"),
+						vf.createLiteral("label" + k));
+			connection.add(vf.createIRI(EX, "k1"), vf.createIRI(EX, "classLabel"), vf.createLiteral("other"));
+			connection.commit();
+		}
+		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > before, "forced aggregate must use packed workers");
+		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
+		assertTrue(partitions >= 2 && partitions <= 6,
+				"partition the six class keys, not the 128 subjects, got " + partitions + " morsels");
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "?s", "?value", "*" })
 	void assuredCountsPartitionTheCompactRoots(String count) {
 		long runs = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();

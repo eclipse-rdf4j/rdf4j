@@ -234,6 +234,13 @@ final class LmdbNativePackedMorsels {
 		}
 	}
 
+	/** Lexical OPTIONALs evaluate in a separate binding frame, so they keep demanding every left binding. */
+	private static long optionalLeftDemand(LeftJoinPlan optional, long reads) {
+		return optional.lexicalSharedSlots == null && optional.lexicalProblemSlots == null
+				? LmdbNativeFactorAlgebra.leftDemand(optional.right, reads)
+				: -1L;
+	}
+
 	/** The same additive left spine as {@link #split}, using metadata rather than opening root producers. */
 	private static PartitionWork partitionWork(SlotPlan plan, RowState row, long reads) {
 		if (plan instanceof UnionPlan union)
@@ -245,9 +252,9 @@ final class LmdbNativePackedMorsels {
 		if (plan instanceof ExtensionPlan extension)
 			return partitionWork(extension.arg, row, LmdbNativeFactorAlgebra.weightedExtensionReads(extension, reads));
 		if (plan instanceof JoinPlan join)
-			return partitionWork(join.left, row, -1L);
+			return partitionWork(join.left, row, LmdbNativeFactorAlgebra.leftDemand(join.right, reads));
 		if (plan instanceof LeftJoinPlan optional)
-			return partitionWork(optional.left, row, -1L);
+			return partitionWork(optional.left, row, optionalLeftDemand(optional, reads));
 		if (plan instanceof MultiJoinPlan multi && !patternsOnly(multi)) {
 			SlotPlan[] order = multi.derivedPlan(row).order;
 			return order.length == 0 ? PartitionWork.whole(plan, row) : partitionWork(order[0], row, -1L);
@@ -550,10 +557,13 @@ final class LmdbNativePackedMorsels {
 			split(extension.arg, row, LmdbNativeFactorAlgebra.weightedExtensionReads(extension, reads),
 					child -> continuation.apply(new ExtensionPlan(child, extension.copies)), jobs);
 		} else if (plan instanceof JoinPlan join) {
-			split(join.left, row, -1L, child -> continuation.apply(new JoinPlan(child, join.right)), jobs);
+			split(join.left, row, LmdbNativeFactorAlgebra.leftDemand(join.right, reads),
+					child -> continuation.apply(new JoinPlan(child, join.right)), jobs);
 		} else if (plan instanceof LeftJoinPlan optional) {
-			split(optional.left, row, -1L, child -> continuation.apply(new LeftJoinPlan(child, optional.right,
-					optional.lexicalSharedSlots, optional.lexicalHashKeys, optional.lexicalProblemSlots)), jobs);
+			split(optional.left, row, optionalLeftDemand(optional, reads),
+					child -> continuation.apply(new LeftJoinPlan(child, optional.right,
+							optional.lexicalSharedSlots, optional.lexicalHashKeys, optional.lexicalProblemSlots)),
+					jobs);
 		} else if (plan instanceof MultiJoinPlan multi && !patternsOnly(multi)) {
 			// This is precisely the algebra leaf fallback's order/filter-depth construction. Never flatten a
 			// nullable branch into a BGP merely to find a root that happens to partition.

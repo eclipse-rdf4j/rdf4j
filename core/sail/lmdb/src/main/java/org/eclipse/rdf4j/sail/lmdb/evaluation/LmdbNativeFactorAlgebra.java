@@ -188,6 +188,17 @@ final class LmdbNativeFactorAlgebra {
 		}
 	}
 
+	/**
+	 * Bindings an inner or optional join observes from its left input, given downstream reads. Unknown downstream
+	 * reads, or a right side that is not encounter-order replay safe (the join then scalarizes its left input), demand
+	 * everything.
+	 */
+	static long leftDemand(SlotPlan right, long reads) {
+		if (reads == -1L || !SlotPlan.encounterOrderReplaySafe(right))
+			return -1L;
+		return reads | memoReadMask(right) | right.producedMask();
+	}
+
 	private static LmdbNativeFactorCursor join(SlotPlan leftPlan, SlotPlan rightPlan, RowState row,
 			boolean optional) throws IOException {
 		boolean replaySafe = SlotPlan.encounterOrderReplaySafe(rightPlan);
@@ -196,7 +207,7 @@ final class LmdbNativeFactorAlgebra {
 		try {
 			// Reads include correlation; writes include compatibility with a nullable UNION/OPTIONAL binding.
 			// Unknown reads expand everything, but do not grant permission to coalesce effectful invocations.
-			long demand = memoReadMask(rightPlan) | rightPlan.producedMask();
+			long demand = replaySafe ? leftDemand(rightPlan, 0L) : memoReadMask(rightPlan) | rightPlan.producedMask();
 			return new Joined(LmdbNativeFactorRows.expand(left, row, demand), rightPlan, row, optional);
 		} catch (RuntimeException | Error failure) {
 			closeSuppressing(left, failure);
