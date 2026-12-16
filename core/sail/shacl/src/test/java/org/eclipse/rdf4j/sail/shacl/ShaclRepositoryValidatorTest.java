@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Value;
@@ -38,6 +39,9 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.eclipse.rdf4j.sail.shacl.ast.ShaclSparqlConstraintFailureException;
 import org.eclipse.rdf4j.sail.shacl.results.ValidationReport;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Bulk validation of existing data that only talks to the Repository API through SPARQL queries.
@@ -116,17 +120,18 @@ class ShaclRepositoryValidatorTest {
 
 	@Test
 	void unsupportedShapesAreSkipped() throws IOException {
-		// sh:minInclusive can not be validated with the generated SPARQL queries, so the shape is skipped
+		// sh:lessThan can not be validated with the generated SPARQL queries, so the shape is skipped
 		Repository shapes = repositoryWith(PREFIXES + """
 				ex:SparqlShape a sh:NodeShape ;
 				  sh:targetClass ex:Person ;
-				  sh:property [ sh:path ex:age ; sh:minInclusive 18 ] .
+				  sh:property [ sh:path ex:age ; sh:lessThan ex:max ] .
 				""");
 		Repository data = repository();
 
 		try (RepositoryConnection conn = data.getConnection()) {
 			conn.add(iri("http://example.com/ns#alice"), RDF.TYPE, iri("http://example.com/ns#Person"));
 			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#age"), literal(5));
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#max"), literal(3));
 		}
 
 		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
@@ -296,7 +301,7 @@ class ShaclRepositoryValidatorTest {
 		Repository shapes = repositoryWith(MIN_COUNT_SHAPE + """
 				ex:SparqlShape a sh:NodeShape ;
 				  sh:targetClass ex:Person ;
-				  sh:property [ sh:path ex:age ; sh:minInclusive 18 ] .
+				  sh:property [ sh:path ex:age ; sh:lessThan ex:max ] .
 				""");
 		Repository data = repository();
 
@@ -710,6 +715,70 @@ class ShaclRepositoryValidatorTest {
 
 		assertEquals(Set.of(EX + "onlyA", EX + "onlyB", EX + "none"), focusNodes(report));
 		assertEquals(3, report.getValidationResult().size());
+	}
+
+	// sh:minInclusive, sh:maxInclusive, sh:minExclusive and sh:maxExclusive: a value that can not be compared with the
+	// bound, e.g. a string and a number, is a violation
+
+	static Stream<Arguments> rangeConstraints() {
+		return Stream.of(
+				Arguments.of("sh:minInclusive 5", Set.of("low", "text")),
+				Arguments.of("sh:maxInclusive 5", Set.of("high", "text")),
+				Arguments.of("sh:minExclusive 5", Set.of("low", "equal", "text")),
+				Arguments.of("sh:maxExclusive 5", Set.of("equal", "high", "text")));
+	}
+
+	@ParameterizedTest
+	@MethodSource("rangeConstraints")
+	void reportsValuesOutsideOfTheRangeOfPropertyShape(String constraint, Set<String> violatingPersons)
+			throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:age ; %s ] .
+				""".formatted(constraint));
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			age(conn, "low", literal(4));
+			age(conn, "equal", literal(5));
+			age(conn, "high", literal(6));
+			age(conn, "text", literal("abc"));
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertEquals(violatingPersons.stream().map(p -> EX + p).collect(Collectors.toSet()), focusNodes(report));
+		assertEquals(violatingPersons.size(), report.getValidationResult().size());
+	}
+
+	@ParameterizedTest
+	@MethodSource("rangeConstraints")
+	void reportsNodesOutsideOfTheRangeOfNodeShape(String constraint, Set<String> violatingPersons)
+			throws IOException {
+		// the focus nodes are the literals themselves, the same persons as above
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:S a sh:NodeShape ;
+				  sh:targetNode 4, 5, 6, "abc" ;
+				  %s .
+				""".formatted(constraint));
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(repository(), shapes);
+
+		Set<String> expected = violatingPersons.stream()
+				.map(p -> switch (p) {
+				case "low" -> "4";
+				case "equal" -> "5";
+				case "high" -> "6";
+				default -> "abc";
+				})
+				.collect(Collectors.toSet());
+		assertEquals(expected, focusNodes(report));
+	}
+
+	private static void age(RepositoryConnection conn, String name, Value age) {
+		conn.add(iri(EX + name), RDF.TYPE, iri(EX + "Person"));
+		conn.add(iri(EX + name), iri(EX + "age"), age);
 	}
 
 	private static final String EX = "http://example.com/ns#";
