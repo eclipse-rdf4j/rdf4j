@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.sail.lmdb.LmdbNativeSubqueryMorselAssertions.assertHeavyRowsSplit;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -50,7 +51,6 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 
 	private static final String ONT = "http://example.org/ontology/";
 	private static final String EX = "http://example.org/";
-	private static final String WORK_METRIC = "nativeIrParallelPhysicalWorkPerWorkerActual";
 	private static final int WORKERS = 8;
 	private static final int LIMIT = 60;
 	/** More matching types than the largest slice, so LIMIT really cuts the subquery. */
@@ -147,11 +147,7 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 			assertThat(groupKeys(rows)).as(strategy + " group keys")
 					.containsExactlyInAnyOrderElementsOf(
 							groupKeys(generic));
-			for (BindingSet row : rows) {
-				String type = row.getValue("t").stringValue();
-				assertThat(row.getValue("ex").stringValue()).as(strategy + " SAMPLE must belong to its group")
-						.startsWith(EX + "s/" + type.substring(ONT.length()) + "/");
-			}
+			assertSamplesBelongToTheirGroups(rows, strategy);
 		}
 	}
 
@@ -168,12 +164,12 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 
 	@Test
 	public void sampleAggregateSpreadsAdjacentBigSubqueryRowsOverWorkers() {
-		assertBalanced(SAMPLE_QUERY, LIMIT);
+		assertBalanced(SAMPLE_QUERY, LIMIT, WORKERS);
 	}
 
 	@Test
 	public void countAggregateSpreadsAdjacentBigSubqueryRowsOverWorkers() {
-		assertBalanced(COUNT_QUERY, LIMIT);
+		assertBalanced(COUNT_QUERY, LIMIT, WORKERS);
 	}
 
 	@Test
@@ -188,14 +184,22 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 				"irAggregateParallelInterpreted" }) {
 			assertThat(counts(evaluate(count, strategy))).as(strategy).containsExactlyInAnyOrderElementsOf(generic);
 		}
-		assertThat(groupKeys(evaluate(sample, "irAggregateParallelInterpreted")))
-				.containsExactlyInAnyOrderElementsOf(groupKeys(evaluateGeneric(sample)));
-		assertBalanced(count, WIDE_LIMIT);
-		assertBalanced(sample, WIDE_LIMIT);
+		List<BindingSet> samples = evaluate(sample, "irAggregateParallelInterpreted");
+		assertThat(groupKeys(samples)).containsExactlyInAnyOrderElementsOf(groupKeys(evaluateGeneric(sample)));
+		assertSamplesBelongToTheirGroups(samples, "irAggregateParallelInterpreted");
+		assertBalanced(count, WIDE_LIMIT, WIDE_WORKERS);
+		assertBalanced(sample, WIDE_LIMIT, WIDE_WORKERS);
 	}
 
-	private void assertBalanced(String query, int limit) {
-		String work;
+	private static void assertSamplesBelongToTheirGroups(List<BindingSet> rows, String strategy) {
+		for (BindingSet row : rows) {
+			String type = row.getValue("t").stringValue();
+			assertThat(row.getValue("ex").stringValue()).as(strategy + " SAMPLE must belong to its group")
+					.startsWith(EX + "s/" + type.substring(ONT.length()) + "/");
+		}
+	}
+
+	private void assertBalanced(String query, int limit, int workers) {
 		try (SailRepositoryConnection c = repository.getConnection()) {
 			SailTupleQuery q = (SailTupleQuery) c.prepareTupleQuery(query);
 			q.setForcedLmdbExecutionStrategy("irAggregateParallelInterpreted");
@@ -205,21 +209,8 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 			GenericPlanNode plan = q.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(path(plan)).as("forced strategy must execute in parallel")
 					.isEqualTo("irAggregateParallelInterpreted");
-			work = metric(plan, WORK_METRIC);
+			assertHeavyRowsSplit(plan, workers, limit, BIG_TYPES.length, BIG_ROWS, SMALL_ROWS);
 		}
-		assertThat(work).as(WORK_METRIC + " must be published").isNotNull();
-		long total = 0;
-		long max = 0;
-		for (String entry : work.split(",")) {
-			long rows = Long.parseLong(entry.substring(entry.indexOf(':') + 1));
-			total += rows;
-			max = Math.max(max, rows);
-		}
-		long expected = (long) BIG_TYPES.length * BIG_ROWS + (long) (limit - BIG_TYPES.length) * SMALL_ROWS;
-		assertThat(total).as("joined rows fed to the aggregate, per worker: %s", work).isEqualTo(expected);
-		double ratio = (double) max / total;
-		assertThat(ratio).as("max per-worker joined rows / total = %d/%d = %.3f (%s=%s)", max, total, ratio,
-				WORK_METRIC, work).isLessThanOrEqualTo(0.5);
 	}
 
 	private void assertSliceHoldsAllBigTypes(List<BindingSet> rows) {
@@ -284,22 +275,6 @@ public class LmdbNativeParallelSubqueryMorselBalanceTest {
 		if (node.getPlans() != null) {
 			for (GenericPlanNode child : node.getPlans()) {
 				String found = path(child);
-				if (found != null) {
-					return found;
-				}
-			}
-		}
-		return null;
-	}
-
-	private static String metric(GenericPlanNode node, String name) {
-		String value = node.getStringMetricActual(name);
-		if (value != null) {
-			return value;
-		}
-		if (node.getPlans() != null) {
-			for (GenericPlanNode child : node.getPlans()) {
-				String found = metric(child, name);
 				if (found != null) {
 					return found;
 				}

@@ -13,6 +13,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.sail.lmdb.LmdbNativeSubqueryMorselAssertions.WORK_METRIC;
+import static org.eclipse.rdf4j.sail.lmdb.LmdbNativeSubqueryMorselAssertions.assertHeavyRowsSplit;
 
 import java.io.File;
 import java.io.IOException;
@@ -56,7 +58,6 @@ public class LmdbNativeParallelSubqueryHeavyRowSplitTest {
 
 	private static final String ONT = "http://example.org/ontology/";
 	private static final String EX = "http://example.org/";
-	private static final String WORK_METRIC = "nativeIrParallelPhysicalWorkPerWorkerActual";
 	private static final int WORKERS = 8;
 	private static final int LIMIT = 60;
 	/** More matching types than the slice, so LIMIT really cuts the subquery. */
@@ -145,7 +146,7 @@ public class LmdbNativeParallelSubqueryHeavyRowSplitTest {
 		assertThat(generic).hasSize(1);
 		assertThat(rows(evaluate(query, "irAggregateParallelInterpreted"), "n"))
 				.containsExactlyElementsOf(generic);
-		assertBalanced(query, "irAggregateParallelInterpreted", GIANT_ROWS);
+		assertBalanced(query, "irAggregateParallelInterpreted", 1);
 	}
 
 	@Test
@@ -156,7 +157,7 @@ public class LmdbNativeParallelSubqueryHeavyRowSplitTest {
 		assertThat(generic).hasSize(2);
 		assertThat(rows(evaluate(query, "irAggregateParallelInterpreted"), "n"))
 				.containsExactlyInAnyOrderElementsOf(generic);
-		assertBalanced(query, "irAggregateParallelInterpreted", GIANT_ROWS + SMALL_ROWS);
+		assertBalanced(query, "irAggregateParallelInterpreted", 2);
 	}
 
 	@Test
@@ -317,34 +318,8 @@ public class LmdbNativeParallelSubqueryHeavyRowSplitTest {
 							.startsWith(EX + "s/" + type.substring(ONT.length()) + "/");
 				}
 			}
-			assertCompiledSplit(query);
+			assertBalanced(query, "irAggregateParallel");
 		}
-	}
-
-	private void assertCompiledSplit(String query) {
-		GenericPlanNode plan;
-		try (SailRepositoryConnection c = repository.getConnection()) {
-			SailTupleQuery q = (SailTupleQuery) c.prepareTupleQuery(query);
-			q.setForcedLmdbExecutionStrategy("irAggregateParallel");
-			QueryResults.asList(q.evaluate());
-			q = (SailTupleQuery) c.prepareTupleQuery(query);
-			q.setForcedLmdbExecutionStrategy("irAggregateParallel");
-			plan = q.explain(Explanation.Level.Telemetry).toGenericPlanNode();
-		}
-		assertThat(path(plan)).as("the compiled tier must execute, not the interpreter")
-				.isEqualTo("irAggregateParallel");
-		assertBalancedWork("irAggregateParallel", metric(plan, WORK_METRIC),
-				(long) GIANT_ROWS + (long) (LIMIT - 1) * SMALL_ROWS);
-		Long partitions = longMetric(plan, "nativeIrParallelPartitionCountActual");
-		String morsels = metric(plan, "nativeIrParallelMorselsPerWorkerActual");
-		assertThat(partitions).as("morsels per worker: %s", morsels).isNotNull().isGreaterThan(2L * WORKERS);
-		int busy = 0;
-		for (String entry : morsels.split(",")) {
-			if (Long.parseLong(entry.substring(entry.indexOf(':') + 1)) > 0) {
-				busy++;
-			}
-		}
-		assertThat(busy).as("workers that ran morsels: %s", morsels).isGreaterThanOrEqualTo(4);
 	}
 
 	private static Long longMetric(GenericPlanNode node, String name) {
@@ -364,11 +339,10 @@ public class LmdbNativeParallelSubqueryHeavyRowSplitTest {
 	}
 
 	private void assertBalanced(String query, String strategy) {
-		assertBalanced(query, strategy, (long) GIANT_ROWS + (long) (LIMIT - 1) * SMALL_ROWS);
+		assertBalanced(query, strategy, LIMIT);
 	}
 
-	private void assertBalanced(String query, String strategy, long expected) {
-		String work;
+	private void assertBalanced(String query, String strategy, int visibleTypes) {
 		try (SailRepositoryConnection c = repository.getConnection()) {
 			SailTupleQuery q = (SailTupleQuery) c.prepareTupleQuery(query);
 			q.setForcedLmdbExecutionStrategy(strategy);
@@ -377,30 +351,8 @@ public class LmdbNativeParallelSubqueryHeavyRowSplitTest {
 			q.setForcedLmdbExecutionStrategy(strategy);
 			GenericPlanNode plan = q.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(path(plan)).as("forced strategy must execute in parallel").isEqualTo(strategy);
-			work = metric(plan, WORK_METRIC);
+			record(strategy, assertHeavyRowsSplit(plan, WORKERS, visibleTypes, 1, GIANT_ROWS, SMALL_ROWS));
 		}
-		assertBalancedWork(strategy, work, expected);
-	}
-
-	private static void assertBalancedWork(String strategy, String work, long expected) {
-		assertThat(work).as(WORK_METRIC + " must be published").isNotNull();
-		record(strategy, work);
-		long total = 0;
-		long max = 0;
-		int busy = 0;
-		for (String entry : work.split(",")) {
-			long rows = Long.parseLong(entry.substring(entry.indexOf(':') + 1));
-			total += rows;
-			max = Math.max(max, rows);
-			if (rows > 0) {
-				busy++;
-			}
-		}
-		assertThat(total).as("joined rows fed to the aggregate, per worker: %s", work).isEqualTo(expected);
-		double ratio = (double) max / total;
-		assertThat(ratio).as("max per-worker joined rows / total = %d/%d = %.3f (%s=%s)", max, total, ratio,
-				WORK_METRIC, work).isLessThanOrEqualTo(0.5);
-		assertThat(busy).as("workers with work (%s=%s)", WORK_METRIC, work).isGreaterThanOrEqualTo(4);
 	}
 
 	/** Keeps the per-worker split next to the build output, since forked test JVM output is not reliably shown. */
