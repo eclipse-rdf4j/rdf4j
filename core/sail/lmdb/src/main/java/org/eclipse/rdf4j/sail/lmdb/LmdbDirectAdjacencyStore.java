@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaGeneration.SearchContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowNode;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlaneStatistics.NodeProfile;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.PendingTable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.SealedDirectDelta;
@@ -4136,52 +4137,32 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	 * {@code view} is an exact, fully covering snapshot and the planner statistics are on; else empty.
 	 */
 	OptionalDouble meanNodeDegree(LmdbAdjacencyReadView view, boolean bySubject, boolean explicit) {
-		double[] profile = nodeProfile(view, bySubject, explicit);
-		return profile == null ? OptionalDouble.empty() : OptionalDouble.of(profile[0] / profile[2]);
+		NodeProfile profile = nodeProfile(view, bySubject, explicit);
+		return profile == null ? OptionalDouble.empty() : OptionalDouble.of(profile.meanDegree());
 	}
 
 	/** The mean distinct predicates one node carries on one side of the planes, under the same conditions. */
 	OptionalDouble meanNodePredicates(LmdbAdjacencyReadView view, boolean bySubject, boolean explicit) {
-		double[] profile = nodeProfile(view, bySubject, explicit);
-		return profile == null ? OptionalDouble.empty() : OptionalDouble.of(profile[1] / profile[2]);
+		NodeProfile profile = nodeProfile(view, bySubject, explicit);
+		return profile == null ? OptionalDouble.empty() : OptionalDouble.of(profile.meanPredicates());
 	}
 
 	/**
-	 * The quads, the (node, predicate) pairs and the estimated nodes of one plane side, or null when unavailable. The
-	 * plane statistics count keys per predicate, so a node under several predicates is one key in each plane and the
-	 * node count is only bounded: by the largest plane's key count from below and by the key counts' sum from above.
-	 * Their geometric mean stands in for it (measured 2026-11-03 on the three-tier FOAF fixtures at 600 and 5000
-	 * people: subjects 5028 and 40828 in truth, estimated 4578 and 36814; objects 10280 and 77480, estimated 4661 and
-	 * 36066). An empty side reports one node and no statements.
+	 * The average degree and predicate count of one plane side, or null when unavailable. The plane statistics count
+	 * keys per predicate, so a node under several predicates is one key in each plane and the node count is only
+	 * bounded: by the largest plane's key count from below and by the key counts' sum from above. Their geometric mean
+	 * stands in for it (measured 2026-11-03 on the three-tier FOAF fixtures at 600 and 5000 people: subjects 5028 and
+	 * 40828 in truth, estimated 4578 and 36814; objects 10280 and 77480, estimated 4661 and 36066). An empty side
+	 * reports one node and no statements.
 	 */
-	private double[] nodeProfile(LmdbAdjacencyReadView view, boolean bySubject, boolean explicit) {
+	private NodeProfile nodeProfile(LmdbAdjacencyReadView view, boolean bySubject, boolean explicit) {
 		if (!plannerStatsEnabled() || view == null || !view.servesSnapshot() || closed
 				|| options.mode() != DirectAdjacencyMode.PREFER || writeTransactionBlocksAdjacency()
 				|| view.snapshotRevision() != view.state().appliedRevision()
 				|| !view.state().base().coverage().isFull()) {
 			return null;
 		}
-		LmdbAdjacencyPlaneStatistics statistics = view.state().planeStatistics();
-		LmdbAdjacencyPlaneStatistics.PredicateDomain domain = statistics.predicateDomain();
-		int plane = plane(bySubject, explicit);
-		double quads = 0D;
-		double pairs = 0D;
-		double largest = 0D;
-		for (int ordinal = 0; ordinal < domain.size(); ordinal++) {
-			long predicate = domain.predicateAt(ordinal);
-			long keys = statistics.keyCount(predicate, plane);
-			quads += statistics.quadCount(predicate, plane);
-			pairs += keys;
-			largest = Math.max(largest, keys);
-		}
-		if (quads <= 0D) {
-			return new double[] { 0D, 0D, 1D };
-		}
-		if (pairs <= 0D) {
-			// counter drift (quads with no keys) declines like every other stats seam
-			return null;
-		}
-		return new double[] { quads, pairs, Math.sqrt(pairs * largest) };
+		return view.state().planeStatistics().predicateDomain().nodeProfile(plane(bySubject, explicit));
 	}
 
 	/** The predicate plane catalog's size when {@code view} is an exact, fully covering snapshot; else empty. */

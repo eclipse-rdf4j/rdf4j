@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
  * Reusable slot-major batch used between native LMDB execution operators. Rows are addressed indirectly through a
@@ -33,6 +34,7 @@ final class NativeBatch {
 	static final String ROWS_PROPERTY = "rdf4j.lmdb.nativeBatch.rows";
 	static final int DEFAULT_ROWS = 1024 * 16;
 	static final int MAX_ROWS = 1 << 16;
+	private static final int FILTER_CANDIDATE_ROWS = 8;
 
 	static final AtomicLong ROOT_ITERATIONS = new AtomicLong();
 	static final AtomicLong DIRECT_PATTERN_FILLS = new AtomicLong();
@@ -45,6 +47,7 @@ final class NativeBatch {
 	final int[] selection;
 	int rowCount;
 	int selectedCount;
+	private int firstFillRows;
 
 	NativeBatch(int slotCount, int capacity) {
 		if (slotCount < 0) {
@@ -71,6 +74,63 @@ final class NativeBatch {
 	static int rowsForDemand(NativeRowDemand demand) {
 		int capacity = configuredRows();
 		return demand.bounded() ? (int) Math.max(1L, Math.min(capacity, demand.rows())) : capacity;
+	}
+
+	/**
+	 * A direct filter can need several reads for one output. A known placement mask alone cannot license read-ahead.
+	 */
+	static int scanCapacity(SlotPlan plan, RowState row) {
+		NativeRowDemand demand = row.remainingDemand();
+		int rows = rowsForDemand(demand);
+		if (!demand.bounded() || demand.empty() || rows >= FILTER_CANDIDATE_ROWS || row.encounterOrderRequired
+				|| (plan.producedMask() & row.boundMask()) != 0L) {
+			return rows;
+		}
+		boolean filtered = false;
+		while (plan instanceof FilterPlan filter) {
+			if (!canReadAhead(filter.filter, filter.groupedReadMask())) {
+				return rows;
+			}
+			filtered = true;
+			plan = filter.arg;
+		}
+		if (plan instanceof MultiJoinPlan join && join.children.length == 1) {
+			for (MaskedFilter filter : join.filters) {
+				if (!canReadAhead(filter.filter,
+						NativePredicateCapabilities.groupedReadMask(filter.filter, filter.mask))) {
+					return rows;
+				}
+				filtered = true;
+			}
+			plan = join.children[0];
+		}
+		// PatternBatchCursor and the unbound predicate-major payload reader accept a smaller first request.
+		if (!filtered || !(plan instanceof PatternPlan pattern) || pattern.statementOrder != null
+				|| !pattern.p.isConstant() && (pattern.s.isConstant() || pattern.o.isConstant())) {
+			return rows;
+		}
+		return Math.min(configuredRows(), FILTER_CANDIDATE_ROWS);
+	}
+
+	private static boolean canReadAhead(NativeBooleanFilter filter, long reads) {
+		var proof = filter.capabilities();
+		return reads >= 0L && proof.replaySafe() && proof.effects() == EffectClass.PURE;
+	}
+
+	void probeFirst(NativeRowDemand demand) {
+		if (demand.bounded() && demand.rows() > 0L && demand.rows() < capacity) {
+			firstFillRows = (int) demand.rows();
+		}
+	}
+
+	/** Keep the slot stride constant. Only the first physical read has a smaller target. */
+	int nextFillRows() {
+		if (firstFillRows == 0) {
+			return capacity;
+		}
+		int rows = firstFillRows;
+		firstFillRows = 0;
+		return rows;
 	}
 
 	void clear() {
@@ -225,10 +285,11 @@ final class PatternBatchCursor implements BatchCursor {
 			return 0;
 		}
 		int outputRows = 0;
-		while (outputRows < batch.capacity) {
+		int requested = batch.nextFillRows();
+		while (outputRows < requested) {
 			long[] quads = this.quads;
 			int rawCapacity = quads.length >> 2;
-			int rawRows = cursor.fill(quads, Math.min(rawCapacity, batch.capacity - outputRows));
+			int rawRows = cursor.fill(quads, Math.min(rawCapacity, requested - outputRows));
 			if (rawRows == 0) {
 				close();
 				break;

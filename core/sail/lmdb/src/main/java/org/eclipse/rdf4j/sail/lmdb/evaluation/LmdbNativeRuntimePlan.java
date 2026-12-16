@@ -284,6 +284,7 @@ final class LmdbNativeRuntimePlan {
 		private String adjacencyWhere;
 		private long adjacencyMembershipChecks;
 		private long adjacencyRowsRejected;
+		private String filteredScanEstimate;
 		private boolean adaptiveUsed;
 		private String adaptiveReason;
 		private String adaptiveEpochs = "[]";
@@ -310,6 +311,7 @@ final class LmdbNativeRuntimePlan {
 			opens = Math.max(opens, adoptedOpens);
 			strategy = completed.strategy;
 			actualOrder = completed.actualOrder;
+			filteredScanEstimate = completed.filteredScanEstimate;
 			lastRenderedOrder = completed.lastRenderedOrder;
 			if (completed.janinoUsed) {
 				janinoUsed = true;
@@ -393,6 +395,18 @@ final class LmdbNativeRuntimePlan {
 			if (publish) {
 				owner.publish();
 			}
+		}
+
+		synchronized void filteredScanEstimate(double candidates, double pass, long inputs, long matches) {
+			filteredScanEstimate = "candidates=" + candidates + ", passFraction="
+					+ (Double.isFinite(pass) ? pass : "unknown") + ", matchOrder="
+					+ (inputs == 0L ? "unknown"
+							: "subject-first prefix[inputs=" + inputs + ",matches=" + matches + "]");
+		}
+
+		synchronized void filteredScanWork(String strategy, double expected, double run) {
+			filteredScanEstimate += ", " + strategy + (run == 1D ? " candidatesToDemand=" : " rootsToDemand=")
+					+ expected + (run == 1D ? "" : " meanRun=" + run) + " upper=full-scan";
 		}
 
 		void activate(String strategy, SlotPlan[] order) {
@@ -480,6 +494,14 @@ final class LmdbNativeRuntimePlan {
 				generatedOrder = actualOrder;
 			}
 			publishIfAllowed();
+		}
+
+		/** A complete wildcard view is opened without term restrictions. The consumer applies any bindings. */
+		void wildcardAccess(String where, boolean bySubject, String operation) {
+			long unbound = NativeLmdbQuerySource.UNKNOWN_ID;
+			adjacencyAccessAt(where).selected(true, "WILDCARD_ADJACENCY[direction="
+					+ (bySubject ? "subject-to-object" : "object-to-subject") + ",operation=" + operation + "]",
+					null, unbound, unbound, unbound, unbound);
 		}
 
 		NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessAt(String where) {
@@ -648,6 +670,9 @@ final class LmdbNativeRuntimePlan {
 						.append('>');
 			} else {
 				appendOrder(out, actualOrder, "      ");
+			}
+			if (filteredScanEstimate != null) {
+				out.append("\n    filteredScanEstimate: ").append(filteredScanEstimate);
 			}
 			out.append("\n    janino:")
 					.append("\n      used: ")

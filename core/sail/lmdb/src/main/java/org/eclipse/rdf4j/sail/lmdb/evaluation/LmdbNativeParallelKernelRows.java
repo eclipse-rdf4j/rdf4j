@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.RowWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
@@ -548,11 +549,12 @@ final class LmdbNativeParallelKernelRows {
 			}
 			LmdbNativeKernelIr.Kernel workerKernelFinal = workerKernel;
 			Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
+			int fillRows = LmdbNativeKernelExecution.boundedScanFill(arg, row, FILL_ROWS);
 			RowCursor cursor = start(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, ranges,
 					scanPartitions,
 					sources, threads, row, workerFactory, composedWork, kernelFactory, reservation, emit,
 					distinctAuthority,
-					workerMemory, rank);
+					workerMemory, rank, fillRows);
 			transferred = cursor != null;
 			return cursor;
 		} finally {
@@ -598,7 +600,7 @@ final class LmdbNativeParallelKernelRows {
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			LmdbNativeParallelPipelines.TaskReservation reservation, Emit emit,
 			NativeTermAuthority distinctAuthority,
-			Reservation workerMemory, NativeParallelRank rank) {
+			Reservation workerMemory, NativeParallelRank rank, int fillRows) {
 		// One work queue either way: key-ordinal windows over an adjacency or domain root, or planned scan ranges.
 		Queue<Morsel> composedQueue = composedWork == null ? null : new ConcurrentLinkedQueue<>(composedWork);
 		var donation = composedQueue == null ? rowDonation(lowered, rootAdjacency, ranges, row, emit, threads, rank)
@@ -621,8 +623,14 @@ final class LmdbNativeParallelKernelRows {
 		LmdbFusedSipFactorizedRuntime.Session fusedParent = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		LmdbNativeProbeDeadline probeParent = LmdbNativeProbeDeadline.currentOrNull();
 		boolean dictionaryInput = rank != null || lowered.bindings.mayReadDictionary();
+		RowWork[] work = rank == null && emit.mods.orderKeys == null && RowWork.enabled(row)
+				? new RowWork[threads]
+				: null;
 		ArrayList<Future<?>> futures = new ArrayList<>(threads);
 		for (int w = 0; w < threads; w++) {
+			if (work != null) {
+				work[w] = new RowWork();
+			}
 			NativeLmdbQuerySource.ParallelSource source = sources[w];
 			Morsel firstArm = composedQueue == null ? null : composedQueue.remove();
 			// Stable rank ties need contiguous input in worker-index order. Assign one range before submitting.
@@ -673,7 +681,8 @@ final class LmdbNativeParallelKernelRows {
 										cancelled,
 										composedQueue, firstArm, morselFactory,
 										startup,
-										startupReported, replayContext, ranking, workerIndex, donation);
+										startupReported, replayContext, ranking, workerIndex, donation, fillRows,
+										work == null ? null : work[workerIndex]);
 								if (failure.get() == null && !cancelled.get()) {
 									inputPhases.complete();
 								}
@@ -765,7 +774,7 @@ final class LmdbNativeParallelKernelRows {
 		PARALLEL_RUNS.incrementAndGet();
 		return new ParallelKernelRowCursor(row, lowered.bindings.columnEngineSlots, sources, reservation, output,
 				failure, ownerCancellation, cancelled, workerCancellation, tasks, threads, first, endedWorkers, emit,
-				distinctAuthority, workerMemory);
+				distinctAuthority, workerMemory, work);
 	}
 
 	private static void activateWorkerContext(NativeExecutionContext.WorkerTasks.Task worker,
@@ -965,7 +974,7 @@ final class LmdbNativeParallelKernelRows {
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			CountDownLatch startup, AtomicBoolean startupReported,
 			NativeExecutionContext.WorkerContext replayContext, NativeParallelRank.Worker ranking, int workerIndex,
-			KeyWindows donation) throws IOException, InterruptedException {
+			KeyWindows donation, int fillRows, RowWork work) throws IOException, InterruptedException {
 		var physical = lowered.trace == null ? null : lowered.trace.worker(workerIndex);
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		RowState workerRow = new RowState(source, consumerRow.layout, consumerRow.base,
@@ -1056,7 +1065,7 @@ final class LmdbNativeParallelKernelRows {
 				return;
 			}
 			int stride = lowered.kernel.stride();
-			long[] buffer = new long[stride * FILL_ROWS];
+			long[] buffer = new long[stride * fillRows];
 			Morsel pendingArm = firstArm;
 			while (!cancelled.get() && failure.get() == null
 					&& !workerRow.cancellation.isCancellationRequested()) {
@@ -1130,21 +1139,30 @@ final class LmdbNativeParallelKernelRows {
 					}
 					LmdbNativeJaninoCodegen.bind(kernel, context, "irKernelParallel");
 					int filled;
-					while ((filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, FILL_ROWS,
+					while ((filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, fillRows,
 							"irKernelParallel")) > 0) {
 						int kept = forkedResiduals == null ? filled
 								: applyResiduals(buffer, filled, stride, bindings.columnEngineSlots, forkedResiduals,
 										residualRow);
+						if (work != null) {
+							work.packed += filled;
+							work.rejected += filled - kept;
+						}
 						if (ranking != null) {
 							ranking.add(buffer, kept, stride, bindings.columnEngineSlots, workerRow);
 						} else if (kept > 0
 								&& !offer(output, new Page(Arrays.copyOf(buffer, kept * stride), kept), failure,
 										cancelled, workerRow.cancellation)) {
 							return;
+						} else if (work != null) {
+							work.enqueued += kept;
 						}
 					}
 				} finally {
 					kernel.close();
+					if (work != null) {
+						work.completed(kernel.workCounters());
+					}
 				}
 				if (keyWindows != null) {
 					// The whole key window has completed, including its continuation and output handoff.
@@ -1485,6 +1503,8 @@ final class LmdbNativeParallelKernelRows {
 		private int endedWorkers;
 		private int activeMark = -1;
 		private boolean closed;
+		private final RowWork[] workers;
+		private final RowWork work;
 
 		private final Reservation workerMemory;
 
@@ -1496,7 +1516,9 @@ final class LmdbNativeParallelKernelRows {
 				int threads,
 				Page first, int endedWorkers, Emit emit,
 				NativeTermAuthority distinctAuthority,
-				Reservation workerMemory) {
+				Reservation workerMemory, RowWork[] workers) {
+			this.workers = workers;
+			this.work = workers == null ? null : new RowWork();
 			this.workerMemory = workerMemory;
 			this.row = row;
 			this.columnSlots = columnSlots;
@@ -1565,6 +1587,9 @@ final class LmdbNativeParallelKernelRows {
 					}
 					if (ok) {
 						activeMark = mark;
+						if (work != null) {
+							work.consumed++;
+						}
 						return true;
 					}
 					row.rollback(mark);
@@ -1678,6 +1703,9 @@ final class LmdbNativeParallelKernelRows {
 			reservation.close();
 			if (workerMemory != null) {
 				workerMemory.close();
+			}
+			if (work != null) {
+				work.publish(row.telemetryTarget, workers);
 			}
 			Throwable workerProblem = failure.get();
 			if (reportWorkerFailure && workerProblem != null) {

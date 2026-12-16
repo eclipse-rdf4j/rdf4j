@@ -625,6 +625,7 @@ class LmdbNativeCensusAggregateTest {
 			assertThat(telemetry(count, LmdbNativeCensusAggregate.PATH)).as(graph)
 					.contains("nativeExecutionPath=adjacencyCensus")
 					.contains("nativeAdjacencyPlaneMetadataReadsActual=1")
+					.doesNotContain("reason: WILDCARD_ADJACENCY[")
 					.doesNotContain("nativeAdjacencyPagesVisitedActual=");
 		}
 	}
@@ -650,6 +651,7 @@ class LmdbNativeCensusAggregateTest {
 			assertThat(prepared.explain(Explanation.Level.Telemetry).toString())
 					.contains("nativeExecutionPath=adjacencyCensus")
 					.doesNotContain("nativeAdjacencyPlaneMetadataReadsActual=1")
+					.contains("reason: WILDCARD_ADJACENCY[direction=subject-to-object,operation=CENSUS]")
 					.contains("nativeAdjacencyPagesVisitedActual=");
 		}
 	}

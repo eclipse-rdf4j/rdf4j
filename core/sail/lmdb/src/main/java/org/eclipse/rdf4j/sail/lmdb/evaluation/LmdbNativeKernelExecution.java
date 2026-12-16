@@ -89,6 +89,18 @@ final class LmdbNativeKernelExecution {
 		return replaySafe ? FILL_ROWS : 1;
 	}
 
+	static boolean wouldCompile(String shapeKey) {
+		return LmdbNativeJaninoCodegen.wouldCompile(shapeKey, SHAPE_OPENS.nextOpen(shapeKey) * ROWS_PER_OPEN_ESTIMATE);
+	}
+
+	/** Limit single-scan read-ahead without imposing a semantic limit on a worker or a residual filter. */
+	static int boundedScanFill(SlotPlan plan, RowState row, int capacity) {
+		NativeRowDemand demand = row.remainingDemand();
+		return demand.bounded() && demand.rows() < capacity && !hasFusionOpportunity(plan)
+				? (int) Math.max(1L, demand.rows())
+				: capacity;
+	}
+
 	/** True when this cursor scopes its buffered input reads. */
 	static boolean scopesDictionaryFills(RowCursor cursor) {
 		while (cursor instanceof FusedRuntimeRowCursor fused) {
@@ -118,6 +130,51 @@ final class LmdbNativeKernelExecution {
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrScanOpensActual", counters.scanOpens());
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrPlanRowsOpensActual", counters.planRowsOpens());
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeIrAggregateInputRowsActual", counters.aggregateInputRows());
+	}
+
+	/** Per-cursor, or per-worker until the coordinator joins. No counter object is created outside telemetry. */
+	static final class RowWork {
+		long packed;
+		long rejected;
+		long enqueued;
+		long consumed;
+		long morsels;
+		private KernelWorkCounters physical;
+
+		static boolean enabled(RowState row) {
+			return row.telemetryTarget != null && row.telemetryTarget.isRuntimeTelemetryEnabled();
+		}
+
+		void completed(KernelWorkCounters counters) {
+			morsels++;
+			if (counters != null) {
+				if (physical == null) {
+					physical = new KernelWorkCounters();
+				}
+				physical.add(counters);
+			}
+		}
+
+		void publish(TupleExpr target, RowWork[] workers) {
+			if (workers != null) {
+				long active = 0L;
+				for (RowWork worker : workers) {
+					if (worker.morsels != 0L) {
+						active++;
+						packed += worker.packed;
+						rejected += worker.rejected;
+						enqueued += worker.enqueued;
+						completed(worker.physical);
+					}
+				}
+				publishKernelWork(target, physical);
+				LmdbNativeExplain.addRuntimeMetric(target, "nativeIrParallelWorkersWithNonZeroWorkActual", active);
+				LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsEnqueuedActual", enqueued);
+			}
+			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsPackedActual", packed);
+			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrResidualRowsRejectedActual", rejected);
+			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsConsumedActual", consumed);
+		}
 	}
 
 	static void resetMetrics() {
@@ -907,11 +964,7 @@ final class LmdbNativeKernelExecution {
 				AGG_ROWS.addAndGet(NativeResultTopK.inputRows(parallel));
 				LmdbNativeExplain.recordExecutionPath(explainTarget, parallelRoute);
 				if (row.runtimePlan != null) {
-					SlotPlan[] actualOrder = arg instanceof MultiJoinPlan
-							? ((MultiJoinPlan) arg).derivedPlan(row).order
-							: new SlotPlan[] { arg };
-					row.runtimePlan.janinoActivated(activationRoute(parallelRoute, lowered), actualOrder);
-					row.runtimePlan.activate(parallelRoute, actualOrder);
+					activateKernel(row, arg, lowered, parallelRoute, parallelRoute);
 				}
 				return retainedResults = parallel;
 			}
@@ -981,11 +1034,7 @@ final class LmdbNativeKernelExecution {
 			publishStructuralOperator(explainTarget, lowered.kernel.requirements);
 			LmdbNativeExplain.recordExecutionPath(explainTarget, pathTag);
 			if (row.runtimePlan != null) {
-				SlotPlan[] actualOrder = arg instanceof MultiJoinPlan
-						? ((MultiJoinPlan) arg).derivedPlan(row).order
-						: new SlotPlan[] { arg };
-				row.runtimePlan.janinoActivated(activationRoute(route, lowered), actualOrder);
-				row.runtimePlan.activate(pathTag, actualOrder);
+				activateKernel(row, arg, lowered, route, pathTag);
 			}
 			if (compilation != null && compilation.interpreted()) {
 				LmdbNativeDispatchLoop.servedByInterpreter(compileRoute, route, compilation.declineReason());
@@ -1188,11 +1237,25 @@ final class LmdbNativeKernelExecution {
 		boolean interpretedTier = requestedTier == KernelTier.INTERPRETED;
 		String tag = parallelExecution == ParallelExecution.REQUIRE ? parallelRowRoute(interpretedTier, false)
 				: rowRoute(interpretedTier, false, wildcard);
-		if (!hasFusionOpportunity(arg)) {
+		boolean singleScan = !hasFusionOpportunity(arg);
+		if (singleScan && !filteredWildcardScan(arg, row)) {
 			LmdbNativeAttemptMetrics.captureDecline(tag, "The compiled input has no operator fusion opportunity");
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
 					"no-fusion-opportunity");
 			return null;
+		}
+		if (singleScan && !LmdbNativeForceableStrategies
+				.forces(LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy(), tag)) {
+			// Keep the ordinary scan available for explicit comparison without letting its dominance edge
+			// remove the wildcard kernel from automatic selection. Buffer width limits read-ahead, not eligibility.
+			if (Boolean.FALSE.equals(wildcardFamily)) {
+				LmdbNativeAttemptMetrics.captureDecline(tag, "Single-pattern scan kernel requires explicit selection");
+				return null;
+			}
+			if (!row.source.mayHaveWildcardViews()) {
+				LmdbNativeAttemptMetrics.captureDecline(tag, "No wildcard view available for parallel enumeration");
+				return null;
+			}
 		}
 		boolean tierAvailable = interpretedTier ? LmdbNativeKernelInterpreter.enabled() : janinoAdmitted(arg);
 		if (!tierAvailable) {
@@ -1213,11 +1276,19 @@ final class LmdbNativeKernelExecution {
 			LmdbNativeAttemptMetrics.captureDecline(tag, "below-threshold");
 			return null;
 		}
-		LmdbNativeParallelPipelines.TaskReservation reservation = parallelExecution == ParallelExecution.REQUIRE
-				? LmdbNativeParallelPipelines.quoteTasks(true, parallelProposalWorkers())
-				: null;
-		if (parallelExecution == ParallelExecution.REQUIRE && reservation == null) {
-			return null;
+		LmdbNativeParallelPipelines.TaskReservation reservation;
+		if (parallelExecution == ParallelExecution.REQUIRE) {
+			int requested = parallelProposalWorkers();
+			if (singleScan) {
+				// Each worker needs a non-overlapping range of predicate ordinals.
+				requested = (int) Math.min(requested, row.source.predicateDomainCardinality().orElse(requested));
+			}
+			reservation = LmdbNativeParallelPipelines.quoteTasks(true, requested);
+			if (reservation == null) {
+				return null;
+			}
+		} else {
+			reservation = null;
 		}
 		int workers = reservation == null ? 1 : reservation.grantedWorkers();
 		long boundMask = row.boundMask();
@@ -1234,7 +1305,7 @@ final class LmdbNativeKernelExecution {
 				: LmdbNativeWork.ZERO;
 		double rows = LmdbNativeWork.rowsOut(arg, row, boundMask);
 		boolean scanVariables = Boolean.FALSE.equals(wildcardFamily)
-				&& (row.source == null || !row.source.mayHaveWildcardViews());
+				&& (singleScan || row.source == null || !row.source.mayHaveWildcardViews());
 		AccessAssignment accesses = parallelExecution == ParallelExecution.DISABLE && !wildcard
 				? AccessAssignment.certifiedRows(arg, row, exclusions)
 				: AccessAssignment.EMPTY;
@@ -1555,6 +1626,23 @@ final class LmdbNativeKernelExecution {
 			return null;
 		}
 		return new FusedRuntimeRowCursor(cursor, session, row.runtimePlan);
+	}
+
+	/** A standalone wildcard payload producer can fuse a filter before emitting its rows. */
+	static boolean filteredWildcardScan(SlotPlan plan, RowState row) {
+		boolean filtered = false;
+		SlotPlan input = plan;
+		while (input instanceof FilterPlan filter) {
+			filtered = true;
+			input = filter.arg;
+		}
+		if (input instanceof MultiJoinPlan join && join.children.length == 1) {
+			filtered |= join.filters.length != 0;
+			input = join.children[0];
+		}
+		return filtered && input instanceof PatternPlan pattern && wildcardIrCandidate(pattern)
+				&& !pattern.s.isConstant() && !pattern.o.isConstant() && !pattern.hasRepeatedSlot()
+				&& (pattern.producedMask() & row.boundMask()) == 0L && SlotPlan.encounterOrderReplaySafe(plan);
 	}
 
 	/**
@@ -2007,13 +2095,8 @@ final class LmdbNativeKernelExecution {
 				// distinguishes a parallel capture from the serial kernel the arbiter actually priced.
 				LmdbNativeExplain.recordExecutionPath(originalExpr, parallelRoute);
 				if (row.runtimePlan != null) {
-					SlotPlan[] actualOrder = arg instanceof MultiJoinPlan
-							? ((MultiJoinPlan) arg).derivedPlan(row).order
-							: new SlotPlan[] { arg };
-					row.runtimePlan.janinoActivated(
-							activationRoute(ordered == null ? parallelRoute : parallelRoute + "TopK", lowered),
-							actualOrder);
-					row.runtimePlan.activate(parallelRoute, actualOrder);
+					activateKernel(row, arg, lowered, ordered == null ? parallelRoute : parallelRoute + "TopK",
+							parallelRoute);
 				}
 				return retainedCursor = parallel;
 			}
@@ -2069,7 +2152,7 @@ final class LmdbNativeKernelExecution {
 			}
 			// Preserve the bound kernel's query/private-probe control before publishing a buffered row owner.
 			KernelRuntime.checkCancelled(kernelContext.cancellation);
-			int fillRows = rowFillSize(SlotPlan.encounterOrderReplaySafe(arg));
+			int fillRows = boundedScanFill(arg, row, rowFillSize(SlotPlan.encounterOrderReplaySafe(arg)));
 			boolean dictionaryInput = lowered.bindings.mayReadDictionary();
 			long[] initialBuffer = null;
 			int initialRows = 0;
@@ -2088,12 +2171,7 @@ final class LmdbNativeKernelExecution {
 			}
 			OPENED.incrementAndGet();
 			if (row.runtimePlan != null) {
-				SlotPlan[] actualOrder = arg instanceof MultiJoinPlan
-						? ((MultiJoinPlan) arg).derivedPlan(row).order
-						: new SlotPlan[] { arg };
-				row.runtimePlan.janinoActivated(
-						activationRoute(ordered == null ? route : route + "TopK", lowered), actualOrder);
-				row.runtimePlan.activate(pathTag, actualOrder);
+				activateKernel(row, arg, lowered, ordered == null ? route : route + "TopK", pathTag);
 			}
 
 			KernelRowCursor cursor = new KernelRowCursor(kernel, lowered.kernel, probe, scanner, hooks, views, row,
@@ -2453,9 +2531,31 @@ final class LmdbNativeKernelExecution {
 		return bytes;
 	}
 
-	private static String activationRoute(String route, LmdbNativeKernelLowering.Lowered lowered) {
-		return lowered.planBridgeReason == null ? route
+	private static void activateKernel(RowState row, SlotPlan arg, LmdbNativeKernelLowering.Lowered lowered,
+			String route, String strategy) {
+		SlotPlan[] actualOrder = arg instanceof MultiJoinPlan join ? join.derivedPlan(row).order
+				: new SlotPlan[] { arg };
+		String activationRoute = lowered.planBridgeReason == null ? route
 				: route + ".enginePlanBridge[directLoweringReason=" + lowered.planBridgeReason + "]";
+		LmdbNativeRuntimePlan.Invocation plan = row.runtimePlan;
+		plan.janinoActivated(activationRoute, actualOrder);
+		plan.activate(strategy, actualOrder);
+
+		// Variable-predicate binding is all-or-nothing. Only the activated kernel survived every bind and retry.
+		LmdbNativeKernelBindings bindings = lowered.bindings;
+		for (int i = 0; i < bindings.wildcardRequests.length; i++) {
+			plan.wildcardAccess(route + ".wildcard[" + i + "]", bindings.wildcardRequests[i].bySubject(), "KERNEL");
+		}
+		for (int i = 0; i < bindings.nodePredicateRequests.length; i++) {
+			plan.wildcardAccess(route + ".nodePredicates[" + i + "]", bindings.nodePredicateRequests[i].bySubject(),
+					"NODE_PREDICATES");
+		}
+		for (int i = 0; i < bindings.dynamicRequests.length; i++) {
+			plan.wildcardAccess(route + ".dynamic[" + i + "]", bindings.dynamicRequests[i].bySubject(), "DYNAMIC");
+		}
+		for (int i = 0; i < bindings.typeMatrixRequests.length; i++) {
+			plan.wildcardAccess(route + ".typeMatrix[" + i + "]", true, "TYPE_MATRIX");
+		}
 	}
 
 	private static void recordAdjacencyBindings(RowState row, LmdbNativeKernelBindings bindings,
@@ -2600,6 +2700,7 @@ final class LmdbNativeKernelExecution {
 		private final int[] columnSlots;
 		private final List<MaskedFilter> residualFilters;
 		private final TerminalPackedRow terminalRow;
+		private final RowWork work;
 		private final long[] buffer;
 		private final int fillRows;
 		private final boolean dictionaryFills;
@@ -2634,6 +2735,10 @@ final class LmdbNativeKernelExecution {
 			this.dictionaryFills = dictionaryFills;
 			this.buffer = initialBuffer == null ? new long[Math.max(columnSlots.length, 1) * fillRows] : initialBuffer;
 			this.bufferRows = initialRows;
+			this.work = RowWork.enabled(row) ? new RowWork() : null;
+			if (work != null) {
+				work.packed = initialRows;
+			}
 		}
 
 		private int distinctPartitionSlot() {
@@ -2689,6 +2794,9 @@ final class LmdbNativeKernelExecution {
 						return false;
 					}
 					KERNEL_ROWS.addAndGet(bufferRows);
+					if (work != null) {
+						work.packed += bufferRows;
+					}
 				}
 				while (bufferPos < bufferRows) {
 					row.cancellation.poll(bufferPos);
@@ -2697,6 +2805,9 @@ final class LmdbNativeKernelExecution {
 					bufferPos++;
 					if (terminalRow != null) {
 						terminalRow.replace(buffer, base);
+						if (work != null) {
+							work.consumed++;
+						}
 						return true;
 					}
 					int mark = row.mark();
@@ -2715,9 +2826,15 @@ final class LmdbNativeKernelExecution {
 						for (int i = 0; i < residualFilters.size() && ok; i++) {
 							ok = residualFilters.get(i).filter.accept(row);
 						}
+						if (work != null && !ok) {
+							work.rejected++;
+						}
 					}
 					if (ok) {
 						activeMark = mark;
+						if (work != null) {
+							work.consumed++;
+						}
 						return true;
 					}
 					row.rollback(mark);
@@ -2758,6 +2875,9 @@ final class LmdbNativeKernelExecution {
 				if (!workPublished) {
 					workPublished = true;
 					publishKernelWork(row.telemetryTarget, kernel.workCounters());
+					if (work != null) {
+						work.publish(row.telemetryTarget, null);
+					}
 				}
 			} catch (RuntimeException | Error problem) {
 				failure = addFailure(failure, problem);

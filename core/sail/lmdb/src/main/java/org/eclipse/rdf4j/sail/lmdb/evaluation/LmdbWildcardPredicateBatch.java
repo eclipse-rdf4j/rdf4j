@@ -465,8 +465,11 @@ final class LmdbWildcardPredicateBatch {
 			return null;
 		}
 		try {
-			return new BatchRowCursor(cursor, row, new NativeBatch(row.slots.length, capacity), row.slots.clone(),
-					memory, claimedBytes);
+			NativeBatch batch = new NativeBatch(row.slots.length, capacity);
+			if (cursor instanceof FilterBatchCursor) {
+				batch.probeFirst(row.remainingDemand());
+			}
+			return new BatchRowCursor(cursor, row, batch, row.slots.clone(), memory, claimedBytes);
 		} catch (RuntimeException | Error failure) {
 			memory.release(claimedBytes);
 			cursor.close();
@@ -1141,6 +1144,26 @@ final class LmdbWildcardPredicateBatch {
 		return slots;
 	}
 
+	/**
+	 * Report one logical access on first use, before serial and parallel work diverge. Neither collecting estimates
+	 * from both directions nor opening a cursor whose input turns out to be empty selects a wildcard scan.
+	 */
+	private abstract static class WildcardExecution {
+		private boolean reported;
+
+		final void recordAccess(RowState row, Shape shape) {
+			recordAccess(row, shape.wildcard, shape.bySubject, shape.demand);
+		}
+
+		final void recordAccess(RowState row, PatternPlan pattern, boolean bySubject, Demand demand) {
+			if (!reported && row.runtimePlan != null) {
+				reported = true;
+				row.runtimePlan.wildcardAccess(LmdbNativeExplain.describe(pattern, row.layout), bySubject,
+						demand.name());
+			}
+		}
+	}
+
 	/** Reusable NODE_ANY kernel for a batched EXISTS/NOT EXISTS statement-pattern filter. */
 	static final class ExistenceBatch implements AutoCloseable {
 		private final ContextSpan contextSpan = new ContextSpan();
@@ -1167,6 +1190,7 @@ final class LmdbWildcardPredicateBatch {
 		private NativeLmdbQuerySource.NodePredicates nodePredicates;
 		private boolean bySubject;
 		private boolean directionBound;
+		private boolean accessReported;
 		private byte globalVerdict;
 		private ParallelPredicateTiles parallel;
 		private boolean disabled;
@@ -1245,6 +1269,7 @@ final class LmdbWildcardPredicateBatch {
 				inputRows[unresolved++] = physical;
 			}
 			sortUnsigned(roots, inputRows, 0, unresolved - 1);
+			recordAccess();
 			int scheduledPredicates = preparePredicateSchedule(adjacency, p, batch, inputRows, unresolved,
 					predicateOrdinals, allowedMask);
 			int predicateCount = scheduledPredicates == ALL_PREDICATES
@@ -1429,6 +1454,7 @@ final class LmdbWildcardPredicateBatch {
 			}
 			BATCHES.incrementAndGet();
 			if (globalVerdict == 0) {
+				recordAccess();
 				byte verdict = 1;
 				for (int predicateOrdinal = 0; predicateOrdinal < adjacency.predicateCount(); predicateOrdinal++) {
 					if (row.cancellation.isCancellationRequested()) {
@@ -1465,6 +1491,13 @@ final class LmdbWildcardPredicateBatch {
 			return subjects ? Boolean.TRUE : objects ? Boolean.FALSE : null;
 		}
 
+		private void recordAccess() {
+			if (!accessReported && row.runtimePlan != null) {
+				accessReported = true;
+				row.runtimePlan.wildcardAccess("ExistenceBatch", bySubject, "MEMBERSHIP");
+			}
+		}
+
 		private boolean ensureAdjacency(boolean requestedDirection) {
 			try {
 				if (probe == null) {
@@ -1486,6 +1519,7 @@ final class LmdbWildcardPredicateBatch {
 					nodePredicates = probe.nodePredicates(requestedDirection);
 					bySubject = requestedDirection;
 					directionBound = true;
+					accessReported = false;
 					LmdbNativeKernelLowering.VARIABLE_PREDICATE_LOWERINGS.incrementAndGet();
 					WORKERS.incrementAndGet();
 				}
@@ -2148,7 +2182,7 @@ final class LmdbWildcardPredicateBatch {
 	 * the round barrier. The byte-per-predicate result is deliberately handle-free: it is safe to retain after the
 	 * worker-owned adjacency views have closed and lets the serial primitive cursor skip empty or rejected planes.
 	 */
-	private static final class PredicateMajorParallelScan implements AutoCloseable {
+	private static final class PredicateMajorParallelScan extends WildcardExecution implements AutoCloseable {
 		private static final byte UNKNOWN_PLANE = 0;
 		private static final byte EMPTY_PLANE = 1;
 		private static final byte QUALIFYING_PLANE = 2;
@@ -2210,6 +2244,7 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		void runRound(NativeLmdbQuerySource.WildcardAdjacency coordinatorAdjacency) throws IOException {
+			recordAccess(row, shape);
 			if (prepared || admission == WildcardParallelAdmission.CLOSED
 					|| admission == WildcardParallelAdmission.STRUCTURAL_REJECTION) {
 				return;
@@ -3142,17 +3177,18 @@ final class LmdbWildcardPredicateBatch {
 			if (keys == null && !rootActive) {
 				parallelScan.runRound(adjacency);
 			}
+			int fillRows = target.nextFillRows();
 			int output = 0;
-			while (output < target.capacity && ensureRoot()) {
+			while (output < fillRows && ensureRoot()) {
 				long predicate = adjacency.predicateAt(adjacency.boundPredicateOrdinal());
 				long runSize = keys.runSize();
-				while (runOffset < runSize && output < target.capacity) {
+				while (runOffset < runSize && output < fillRows) {
 					if (row.cancellation.isCancellationRequested()) {
 						target.clear();
 						close();
 						return 0;
 					}
-					int requested = (int) Math.min((long) target.capacity - output, runSize - runOffset);
+					int requested = (int) Math.min((long) fillRows - output, runSize - runOffset);
 					boolean parallel = parallelScan.runPayloadRound(adjacency.boundPredicateOrdinal(), root, runOffset,
 							requested, neighbors, contexts, accepted);
 					if (row.cancellation.isCancellationRequested()) {
@@ -3497,7 +3533,7 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	/** One-dimensional existence bitmap expressed as an unresolved sorted node vector that shrinks per plane. */
-	private static final class NodeAnyCursor implements BatchCursor {
+	private static final class NodeAnyCursor extends WildcardExecution implements BatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -3734,6 +3770,7 @@ final class LmdbWildcardPredicateBatch {
 					continue;
 				}
 				unresolvedCount = sortUnique(unresolved, count);
+				recordAccess(row, shape);
 				NODE_LANES_PRUNED.addAndGet(count - unresolvedCount);
 				BATCHES.incrementAndGet();
 				BITMAP_TILES.incrementAndGet();
@@ -3770,7 +3807,7 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	/** Predicate-major distinct node-predicate presence without decoding unused neighbor or context payload. */
-	private static final class PairPresenceCursor implements BatchCursor {
+	private static final class PairPresenceCursor extends WildcardExecution implements BatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -4059,6 +4096,7 @@ final class LmdbWildcardPredicateBatch {
 					continue;
 				}
 				nodeCount = sortUnique(nodes, count);
+				recordAccess(row, shape);
 				NODE_LANES_PRUNED.addAndGet(count - nodeCount);
 				route = nodePredicates == null ? null
 						: LmdbNodePredicateRoute.tryBuild(nodePredicates, nodes, nodeCount, adjacency.predicateCount(),
@@ -4112,7 +4150,7 @@ final class LmdbWildcardPredicateBatch {
 	 * One weighted row per input-node/predicate pair. Unrestricted contexts use the exact run size; constrained runs
 	 * are counted in place without retaining or exposing dead neighbor/context payload.
 	 */
-	private static final class PairMultiplicityCursor implements WeightedBatchCursor {
+	private static final class PairMultiplicityCursor extends WildcardExecution implements WeightedBatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -4391,6 +4429,7 @@ final class LmdbWildcardPredicateBatch {
 					continue;
 				}
 				sortUnsigned(roots, inputRows, 0, count - 1);
+				recordAccess(row, shape);
 				int scheduled = prepareBoundPredicateLanes(adjacency, shape.wildcard.p, prefixBatch, roots,
 						inputRows, count, -1L, predicateOrdinals, groupOffsets, runHandles, uniqueRoots,
 						uniqueRunHandles);
@@ -4575,7 +4614,7 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	/** Persistent predicate bitmap plus a batch-at-a-time unsigned merge against every still-unmatched plane. */
-	private static final class PredicateAnyCursor implements BatchCursor {
+	private static final class PredicateAnyCursor extends WildcardExecution implements BatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -4782,6 +4821,7 @@ final class LmdbWildcardPredicateBatch {
 					continue;
 				}
 				sortUnsigned(nodes, 0, count - 1);
+				recordAccess(row, shape);
 				int unique = 1;
 				for (int i = 1; i < count; i++) {
 					if (nodes[i] != nodes[unique - 1]) {
@@ -4858,7 +4898,7 @@ final class LmdbWildcardPredicateBatch {
 	 * Predicate-major payload expansion over one arbitrary prefix batch. Root ids are sorted together with physical
 	 * input-row ordinals, so one plane merge serves duplicate and unordered upstream rows without losing bag identity.
 	 */
-	private static final class PayloadCursor implements WeightedBatchCursor {
+	private static final class PayloadCursor extends WildcardExecution implements WeightedBatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final Shape shape;
 		private final RowState row;
@@ -5365,6 +5405,7 @@ final class LmdbWildcardPredicateBatch {
 					continue;
 				}
 				sortUnsigned(roots, inputRows, 0, count - 1);
+				recordAccess(row, shape);
 				int scheduled = prepareBoundPredicateLanes(adjacency, shape.wildcard.p, prefixBatch, roots,
 						inputRows, count, -1L, predicateOrdinals, groupOffsets, runHandles, uniqueRoots,
 						uniqueRunHandles);
@@ -5685,7 +5726,7 @@ final class LmdbWildcardPredicateBatch {
 	 * ids; in outer mode one bitmap records which left factors matched so null-extension happens only after every
 	 * visible predicate has been checked. Inner mode skips that final null-extension pass.
 	 */
-	private static final class WeightedWildcardPatternCursor implements FactorizedRowCursor {
+	private static final class WeightedWildcardPatternCursor extends WildcardExecution implements FactorizedRowCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
 		private final FactorizedRowCursor left;
 		private final PatternPlan right;
@@ -5912,6 +5953,7 @@ final class LmdbWildcardPredicateBatch {
 				inputRows[physical] = physical;
 			}
 			sortUnsigned(roots, inputRows, 0, count - 1);
+			recordAccess(row, right, bySubject, multiplicityOnly ? Demand.PAIR_MULTIPLICITY : Demand.PAYLOAD);
 			int scheduled = prepareBoundPredicateLanes(adjacency, right.p, leftBatch, roots, inputRows, count,
 					constraintMask, predicateOrdinals, groupOffsets, runHandles, uniqueRoots, uniqueRunHandles);
 			rowCount = count;

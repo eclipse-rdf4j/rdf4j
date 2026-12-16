@@ -2895,6 +2895,19 @@ public interface NativeLmdbQuerySource {
 	/** Identity of a pinned read state, with no reference to its resources. */
 	@InternalUseOnly
 	final class SnapshotScope {
+		final long committedRevision;
+		final boolean explicit;
+
+		public SnapshotScope() {
+			this(-1L, false);
+		}
+
+		/** Same-store advisory observations may span independent read leases only at this committed revision. */
+		@InternalUseOnly
+		public SnapshotScope(long committedRevision, boolean explicit) {
+			this.committedRevision = committedRevision;
+			this.explicit = explicit;
+		}
 	}
 
 	/** Quad requests preserve graph multiplicity. Dataset requests may restrict or merge the graphs. */

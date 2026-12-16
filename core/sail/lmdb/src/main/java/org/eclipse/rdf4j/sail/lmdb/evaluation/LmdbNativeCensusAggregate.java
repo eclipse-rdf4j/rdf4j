@@ -356,10 +356,12 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	private final class PreparedCensus implements Prepared {
 		private final long evaluationId;
 		private final RecipeQuote quote;
+		private final LmdbNativeRuntimePlan.Invocation runtimePlan;
 
 		PreparedCensus(RowState row, RecipeQuote quote) {
 			evaluationId = row.cancellation.evaluationId();
 			this.quote = quote;
+			runtimePlan = row.runtimePlan;
 		}
 
 		@Override
@@ -409,7 +411,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			CloseableIteration<BindingSet> result = null;
 			try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(evaluation)) {
 				NativeCancellationToken cancellation = new NativeCancellationToken(owner);
-				result = evaluateExact(cancellation, evaluation);
+				result = evaluateExact(cancellation, evaluation, runtimePlan);
 				if (result == null) {
 					evaluation.executionContext().close();
 					return null;
@@ -792,24 +794,25 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	private CloseableIteration<BindingSet> evaluateNow(BindingSet bindings, NativeCancellationToken cancellation,
 			SyntheticValueSource evaluation) {
 		try (NativeExecutionPhaseEvent.Span scan = NativeExecutionPhaseEvent.startNested("scan", cancellation)) {
-			CloseableIteration<BindingSet> result = evaluateUnmeasured(bindings, cancellation, evaluation, false);
+			CloseableIteration<BindingSet> result = evaluateUnmeasured(bindings, cancellation, evaluation, false, null);
 			scan.complete();
 			return result;
 		}
 	}
 
 	private CloseableIteration<BindingSet> evaluateExact(NativeCancellationToken cancellation,
-			SyntheticValueSource evaluation) {
+			SyntheticValueSource evaluation, LmdbNativeRuntimePlan.Invocation runtimePlan) {
 		try (NativeExecutionPhaseEvent.Span scan = NativeExecutionPhaseEvent.startNested("scan", cancellation)) {
 			CloseableIteration<BindingSet> result = evaluateUnmeasured(EmptyBindingSet.getInstance(), cancellation,
-					evaluation, true);
+					evaluation, true, runtimePlan);
 			scan.complete();
 			return result;
 		}
 	}
 
 	private CloseableIteration<BindingSet> evaluateUnmeasured(BindingSet bindings,
-			NativeCancellationToken cancellation, SyntheticValueSource evaluation, boolean exact) {
+			NativeCancellationToken cancellation, SyntheticValueSource evaluation, boolean exact,
+			LmdbNativeRuntimePlan.Invocation runtimePlan) {
 		checkCancelled(cancellation);
 		LmdbAdjacencyOptimizationTelemetry telemetry = LmdbAdjacencyOptimizationTelemetry.create(explainTarget,
 				LmdbAdjacencyOptimizationTelemetry.Grain.PLANE, LmdbAdjacencyOptimizationTelemetry.Direction.SOC);
@@ -835,7 +838,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					if (!workspace.tryReserve(bytes)) {
 						throw new QueryEvaluationException("Census page workspace refused by query memory ledger");
 					}
-					rows = collect(probe, wildcard, telemetry, cancellation, evaluation, exact);
+					boolean metadataOnly = metadataCountOnly();
+					rows = collect(probe, wildcard, telemetry, cancellation, evaluation, exact, metadataOnly);
+					if (runtimePlan != null && rows != null && !metadataOnly) {
+						runtimePlan.wildcardAccess(PATH, true, "CENSUS");
+					}
 				}
 			}
 			if (rows == null) {
@@ -858,13 +865,13 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 
 	private NativeResultCursor collect(NativeProbe probe, WildcardAdjacency wildcard,
 			LmdbAdjacencyOptimizationTelemetry telemetry, NativeCancellationToken cancellation,
-			SyntheticValueSource evaluation, boolean exact) throws IOException {
+			SyntheticValueSource evaluation, boolean exact, boolean metadataOnly) throws IOException {
 		Collector collector = null;
 		ExcludedDomains excluded = null;
 		boolean transferred = false;
 		Throwable failure = null;
 		try {
-			if (metadataCountOnly()) {
+			if (metadataOnly) {
 				long count = acceptsContext(constants[C])
 						? source.count(UNKNOWN, UNKNOWN, UNKNOWN, constants[C],
 								NativeLmdbQuerySource.captureCursorCancellation())

@@ -72,6 +72,7 @@ final class LmdbNativeJaninoCodegen {
 	static final int DEFAULT_MAX_ENTRIES = 512;
 
 	static final AtomicLong COMPILATIONS = new AtomicLong();
+	private static final AtomicLong COMPILED_SOURCE_BYTES = new AtomicLong();
 	/** Compiles submitted but not yet finished; {@link #kernelsReady()} gates the cost model's regime key on it. */
 	static final AtomicLong PENDING_COMPILES = new AtomicLong();
 	static final AtomicLong COMPILE_FAILURES = new AtomicLong();
@@ -150,6 +151,25 @@ final class LmdbNativeJaninoCodegen {
 		KernelAttempt attempt = compiledAttempt(shapeKey, className, sourceSupplier, observedRows, route, strict);
 		return attempt.kernel() != null || strict ? attempt
 				: new KernelAttempt(interpreter.get(), attempt.declineReason(), interpreter);
+	}
+
+	/** A pending or failed entry also suppresses compilation. Do not promote this losing offer in the LRU. */
+	static boolean wouldCompile(String shapeKey, long observedRows) {
+		if (!enabled() || observedRows < Long.getLong(THRESHOLD_ROWS_PROPERTY, DEFAULT_THRESHOLD_ROWS)) {
+			return false;
+		}
+		synchronized (CACHE) {
+			return !CACHE.entries.containsKey(shapeKey);
+		}
+	}
+
+	/** Source size prior for a cold shape without generating code for any losing proposal. */
+	static LmdbNativeCostVector compilationWork() {
+		long compiled = COMPILATIONS.get();
+		return compiled == 0L ? LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.OPEN, 0D, 1D,
+				Double.POSITIVE_INFINITY)
+				: LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.GENERATED_SOURCE_BYTE_CACHE_MISS,
+						0D, (double) COMPILED_SOURCE_BYTES.get() / compiled, Double.POSITIVE_INFINITY);
 	}
 
 	private static KernelAttempt compiledAttempt(String shapeKey, String className, Supplier<String> sourceSupplier,
@@ -368,6 +388,8 @@ final class LmdbNativeJaninoCodegen {
 			entry.compileFailure = null;
 			entry.compileProblem = null;
 			entry.constructor = constructor;
+			// The generated Java source contains only ASCII syntax and identifiers.
+			COMPILED_SOURCE_BYTES.addAndGet(source.length());
 			COMPILATIONS.incrementAndGet();
 //				System.out.println("Janino kernel cache: " + CACHE_HITS.get() + " hits, " + CACHE_MISSES.get()
 //						+ " misses, "
@@ -522,6 +544,7 @@ final class LmdbNativeJaninoCodegen {
 				CACHE.entries.clear();
 			}
 			COMPILATIONS.set(0L);
+			COMPILED_SOURCE_BYTES.set(0L);
 			PENDING_COMPILES.set(0L);
 			COMPILE_FAILURES.set(0L);
 			COMPILE_NANOS.set(0L);

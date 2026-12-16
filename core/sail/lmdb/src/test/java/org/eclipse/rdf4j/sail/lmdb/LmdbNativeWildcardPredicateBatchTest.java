@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIrTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPredicateBatchCancellationTestAccess;
 import org.junit.jupiter.api.AfterEach;
@@ -43,9 +44,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeWildcardPredicateBatchTest {
 
 	private static final String NS = "http://example.org/";
+	private static final String FILTERED_WILDCARD_QUERY = "SELECT * WHERE { ?s ?p ?o . FILTER(isLiteral(?o) && datatype(?o) != xsd:string) }";
 	private static final String NATIVE_ENGINE_PROPERTY = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String JANINO_PROPERTY = "rdf4j.lmdb.janinoCodegen.enabled";
 	private static final String JANINO_THRESHOLD_PROPERTY = "rdf4j.lmdb.janinoCodegen.thresholdRows";
+	private static final String JANINO_SYNCHRONOUS_PROPERTY = "rdf4j.lmdb.janinoCodegen.synchronous";
 	private static final String KERNEL_INTERPRETER_PROPERTY = "rdf4j.lmdb.kernelInterpreter.enabled";
 	private static final String PREFIX_RUN_PROPERTY = "rdf4j.lmdb.prefixRun.enabled";
 	private static final String ADJACENCY_AGGREGATE_PROPERTY = "rdf4j.lmdb.directAdjacency.scanAggregates.enabled";
@@ -67,6 +70,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 
 	private SailRepository repository;
 	private LmdbStore store;
+	private final String previousSynchronous = System.getProperty(JANINO_SYNCHRONOUS_PROPERTY);
 
 	@AfterEach
 	void tearDown() {
@@ -78,6 +82,11 @@ class LmdbNativeWildcardPredicateBatchTest {
 		System.clearProperty(NATIVE_ENGINE_PROPERTY);
 		System.clearProperty(JANINO_PROPERTY);
 		System.clearProperty(JANINO_THRESHOLD_PROPERTY);
+		if (previousSynchronous == null) {
+			System.clearProperty(JANINO_SYNCHRONOUS_PROPERTY);
+		} else {
+			System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, previousSynchronous);
+		}
 		System.clearProperty(KERNEL_INTERPRETER_PROPERTY);
 		System.clearProperty(PREFIX_RUN_PROPERTY);
 		System.clearProperty(ADJACENCY_AGGREGATE_PROPERTY);
@@ -1082,6 +1091,356 @@ class LmdbNativeWildcardPredicateBatchTest {
 		assertThat(LmdbNativeKernelIrTestAccess.wildcardWeightedRowsEmitted()).isGreaterThan(weightedBefore);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelWildcard", "irKernelParallel" })
+	void filteredWildcardScanCompilesWithAndWithoutSlice(String strategy, @TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+		List<String> expected = allRows(FILTERED_WILDCARD_QUERY);
+		assertThat(expected).hasSize(57);
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		// The fixture has six predicates. The parallel offer must fit its worker group to the available planes.
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "8");
+		System.setProperty(PARALLEL_MAX_TASKS_PROPERTY, "8");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			for (String slice : List.of("", " LIMIT 10", " LIMIT 10 OFFSET 52", " LIMIT 1")) {
+				SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY + slice);
+				query.setForcedLmdbExecutionStrategy(strategy);
+				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan).contains("strategy: " + strategy + "\n");
+				if (strategy.equals("irKernel")) {
+					assertThat(plan).contains("where: JaninoScan[").doesNotContain("operation=KERNEL]");
+				} else {
+					assertThat(plan).contains("operation=KERNEL]");
+				}
+				long before = KernelExecutionTestAccess.kernelRows();
+				List<String> actual = QueryResults.asList(query.evaluate())
+						.stream()
+						.map(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+						.toList();
+				if (slice.isEmpty()) {
+					assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+				} else if (slice.equals(" LIMIT 1")) {
+					assertThat(actual).hasSize(1);
+					assertThat(expected).containsAll(actual);
+					assertThat(KernelExecutionTestAccess.kernelRows() - before)
+							.as("only the requested first row should reach the consumer buffer")
+							.isEqualTo(1L);
+				} else {
+					assertThat(actual).hasSize(slice.contains("OFFSET") ? 5 : 10).doesNotHaveDuplicates();
+					assertThat(expected).containsAll(actual);
+				}
+			}
+		}
+	}
+
+	@Test
+	void parallelWildcardReportsPackedRowsBeforeResidualFiltering(@TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY);
+			query.setForcedLmdbExecutionStrategy("irKernelParallel");
+			String telemetry = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(telemetry).contains("strategy: irKernelParallel\n", "operation=KERNEL]");
+			assertThat(telemetry).contains("nativeIrRowsPackedActual=57", "nativeIrRowsEnqueuedActual=57",
+					"nativeIrRowsConsumedActual=57");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "automatic", "batch", "irKernel", "irKernelInterpreted", "irKernelWildcard",
+			"irKernelWildcardInterpreted", "irKernelParallel", "irKernelParallelInterpreted" })
+	void loweredWildcardFiltersPackOnlySurvivors(String strategy, @TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(KERNEL_INTERPRETER_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		String reject = "SELECT * WHERE { ?s ?p ?o . FILTER(isBlank(?o)) }";
+		String mixed = "SELECT * WHERE { ?s ?p ?o . FILTER(isIRI(?o)) }";
+		try (RepositoryConnection connection = repository.getConnection()) {
+			for (String input : List.of(reject, mixed, FILTERED_WILDCARD_QUERY, FILTERED_WILDCARD_QUERY + " LIMIT 1")) {
+				System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+				List<String> expected = allRows(input.endsWith(" LIMIT 1") ? FILTERED_WILDCARD_QUERY : input);
+				System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+				var query = (SailTupleQuery) connection.prepareTupleQuery(input);
+				if (!strategy.equals("automatic")) {
+					query.setForcedLmdbExecutionStrategy(strategy);
+				}
+				long workers = KernelExecutionTestAccess.parallelKernelRowRuns();
+				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				if (!strategy.equals("automatic")) {
+					assertThat(plan).contains("strategy: " + strategy + "\n");
+				}
+				boolean parallel = strategy.startsWith("irKernelParallel");
+				if (parallel) {
+					assertThat(KernelExecutionTestAccess.parallelKernelRowRuns()).isGreaterThan(workers);
+					assertThat(plan).contains("nativeIrParallelWorkersWithNonZeroWorkActual=");
+				}
+				if (strategy.startsWith("irKernelWildcard") || parallel) {
+					assertThat(plan).contains("direction=object-to-subject,operation=KERNEL]");
+					if (input.equals(reject)) {
+						assertThat(plan).doesNotContain("nativeIrNeighborValuesCopiedActual=");
+					}
+				} else if (strategy.startsWith("irKernel")) {
+					assertThat(plan).contains("where: JaninoScan[").doesNotContain("operation=KERNEL]");
+				} else if (strategy.equals("batch")) {
+					assertThat(plan).contains("direction=subject-to-object,operation=PAYLOAD]");
+				}
+				var actual = QueryResults.asList(query.evaluate())
+						.stream()
+						.map(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+						.toList();
+				if (input.endsWith(" LIMIT 1")) {
+					assertThat(actual).hasSize(1);
+					assertThat(expected).containsAll(actual);
+				} else {
+					assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+				}
+				if (strategy.startsWith("irKernel")) {
+					assertThat(plan).doesNotContain("nativeIrResidualRowsRejectedActual=");
+					if (input.equals(reject)) {
+						assertThat(expected).isEmpty();
+						assertThat(plan).doesNotContain("nativeIrRowsPackedActual=", "nativeIrRowsEnqueuedActual=",
+								"nativeIrRowsConsumedActual=");
+					} else {
+						assertThat(plan).contains("nativeIrRowsConsumedActual=" + actual.size());
+						if (!parallel || !input.endsWith(" LIMIT 1")) {
+							assertThat(plan).contains("nativeIrRowsPackedActual=" + actual.size());
+							if (parallel) {
+								assertThat(plan).contains("nativeIrRowsEnqueuedActual=" + actual.size());
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void automaticKernelsKeepBareScansOnTheStreamingPath(@TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(KERNEL_INTERPRETER_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			for (String slice : List.of("", " LIMIT 1")) {
+				GenericPlanNode plan = connection.prepareTupleQuery("SELECT * WHERE { ?s ?p ?o }" + slice)
+						.explain(Explanation.Level.Telemetry)
+						.toGenericPlanNode();
+				assertThat(NativeProposalFeatures.costs(plan, "batch"))
+						.doesNotContainKeys("irKernel", "irKernelWildcard", "irKernelParallel",
+								"irKernelInterpreted", "irKernelWildcardInterpreted", "irKernelParallelInterpreted");
+			}
+		}
+	}
+
+	@Test
+	void filteredBatchAmortizesEmptyFillsWithoutIncreasingOutput(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(PARALLEL_PROPERTY, "false");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI predicate = vf.createIRI(NS, "p");
+			connection.begin();
+			for (int i = 0; i < 16; i++) {
+				connection.add(vf.createIRI(NS, "first"), predicate, vf.createIRI(NS, "miss" + i));
+			}
+			connection.commit();
+			connection.begin();
+			for (int i = 0; i < 16; i++) {
+				connection.add(vf.createIRI(NS, "second"), predicate, vf.createLiteral(i));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY + " LIMIT 1");
+			query.setForcedLmdbExecutionStrategy("batch");
+			long fills = LmdbNativeKernelIrTestAccess.wildcardBatches();
+			long decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+			assertThat(QueryResults.asList(query.evaluate())).hasSize(1);
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardBatches() - fills).isEqualTo(3L);
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - decoded).isEqualTo(17L);
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("strategy: batch\n", "prefix[inputs=17,matches=1]", "batch candidatesToDemand=17.0");
+		}
+	}
+
+	@Test
+	void filteredBatchHonorsDemandAndTheConfiguredCandidateCeiling(@TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(PARALLEL_PROPERTY, "false");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			for (int configured : new int[] { 3, 512 }) {
+				System.setProperty(NATIVE_BATCH_ROWS_PROPERTY, Integer.toString(configured));
+				for (int demand : new int[] { 0, 1, 4, 7, 8, 9, 255, 256, 257 }) {
+					String slice = demand == 4 ? " OFFSET 3 LIMIT 1" : " LIMIT " + demand;
+					var query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT * WHERE { ?s ?p ?o . FILTER(isBlank(?o)) }" + slice);
+					query.setForcedLmdbExecutionStrategy("batch");
+					long fills = LmdbNativeKernelIrTestAccess.wildcardBatches();
+					long decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+					assertThat(QueryResults.asList(query.evaluate())).isEmpty();
+					assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - decoded)
+							.as("capacity %s%s", configured, slice)
+							.isEqualTo(demand == 0 ? 0L : 349L);
+					int probe = Math.min(demand, configured);
+					int width = Math.min(Math.max(demand, 8), configured);
+					long expected = demand == 0 ? 0 : 1 + Math.ceilDiv(349 - probe, width);
+					assertThat(LmdbNativeKernelIrTestAccess.wildcardBatches() - fills)
+							.as("capacity %s%s", configured, slice)
+							.isEqualTo(expected);
+				}
+			}
+			for (String projection : List.of("*", "DISTINCT ?s")) {
+				var first = (SailTupleQuery) connection.prepareTupleQuery(
+						"SELECT " + projection + " WHERE { ?s ?p ?o . FILTER(isIRI(?s)) } LIMIT 1");
+				first.setForcedLmdbExecutionStrategy("batch");
+				long before = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+				assertThat(QueryResults.asList(first.evaluate())).hasSize(1);
+				assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - before).isOne();
+			}
+		}
+	}
+
+	@Test
+	void filteredScanPricesARejectedPrefixAtTheSameLimit(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(PARALLEL_PROPERTY, "false");
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI predicate = vf.createIRI(NS, "predicate");
+			connection.begin();
+			for (int i = 0; i < 2048; i++) {
+				connection.add(vf.createIRI(NS, "s" + i), predicate, vf.createIRI(NS, "resource"));
+			}
+			connection.add(vf.createIRI(NS, "last"), predicate, vf.createLiteral(1));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = FILTERED_WILDCARD_QUERY + " LIMIT 1";
+			long before = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+			SailTupleQuery probe = (SailTupleQuery) connection.prepareTupleQuery(query);
+			probe.setForcedLmdbExecutionStrategy("batch");
+			assertThat(QueryResults.asList(probe.evaluate())).hasSize(1);
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - before).isEqualTo(2049L);
+			String report = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			assertThat(report).contains("strategy: irKernelWildcard\n", "subject-first prefix[inputs=2049,matches=1]",
+					"batch candidatesToDemand=2049.0 upper=full-scan");
+			GenericPlanNode plan = connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			Map<String, Double> costs = NativeProposalFeatures.costs(plan, "batch");
+			assertThat(costs.get("irKernelWildcard")).as("quotes %s", costs).isLessThan(costs.get("batch"));
+			assertThat(NativeProposalFeatures.offering(plan, "batch").get("batch").get("BATCH_ROW"))
+					.as("the planning estimate must charge for the rejected candidates")
+					.isGreaterThan(1D);
+
+			connection.add(vf.createIRI(NS, "new"), predicate, vf.createLiteral(2));
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.as("a different statement snapshot cannot reuse the prefix")
+					.contains("matchOrder=unknown");
+			String other = "SELECT * WHERE { ?s ?p ?o . FILTER(isIRI(?o)) } LIMIT 1";
+			String early = connection.prepareTupleQuery(other).explain(Explanation.Level.Telemetry).toString();
+			assertThat(early).contains("strategy: batch\n", "matchOrder=unknown");
+		}
+	}
+
+	@Test
+	void filteredScansCompeteByCostAcrossKernelFillBoundary(@TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(KERNEL_INTERPRETER_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			for (String slice : List.of(" LIMIT 1", " LIMIT 4", " LIMIT 8", " LIMIT 255", " LIMIT 256",
+					" LIMIT 257", " LIMIT 1 OFFSET 3", " LIMIT 1 OFFSET 7", " LIMIT 1 OFFSET 254",
+					" LIMIT 1 OFFSET 255", " LIMIT 1 OFFSET 256", "")) {
+				GenericPlanNode plan = connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY + slice)
+						.explain(Explanation.Level.Telemetry)
+						.toGenericPlanNode();
+				assertThat(NativeProposalFeatures.costs(plan, "batch")).as("slice %s", slice)
+						.containsKeys("irKernelWildcard", "irKernelParallel", "irKernelWildcardInterpreted",
+								"irKernelParallelInterpreted")
+						.doesNotContainKeys("irKernel", "irKernelInterpreted");
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void telemetryReportsWildcardPayloadScan(boolean parallel, @TempDir File dataDir) {
+		open(dataDir);
+		System.setProperty(NATIVE_BATCH_ROWS_PROPERTY, "16");
+		System.setProperty(PARALLEL_PROPERTY, Boolean.toString(parallel));
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		long decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+		long rounds = LmdbNativeKernelIrTestAccess.wildcardParallelPayloadRounds();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			String plan = connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY)
+					.explain(Explanation.Level.Telemetry)
+					.toString();
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded()).isGreaterThan(decoded);
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardParallelPayloadRounds() > rounds).isEqualTo(parallel);
+			assertThat(plan).contains("    adjacencyAccess:\n      used: true\n")
+					.contains("source: IN_MEMORY_ADJACENCY\n          outcome: SELECTED")
+					.containsOnlyOnce("reason: WILDCARD_ADJACENCY[direction=subject-to-object,operation=PAYLOAD]")
+					.contains("where: Pattern(", "          opens: 1\n")
+					.doesNotContain("NO_STATEMENT_ACCESS_REACHED");
+		}
+	}
+
+	@Test
+	void telemetryReportsLmdbFallbackWhenWildcardViewIsUnavailable(@TempDir File dataDir) {
+		openEmpty(dataDir, false, DirectAdjacencyMode.DISABLED);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			connection.add(vf.createIRI("urn:s"), vf.createIRI("urn:p"), vf.createLiteral(42));
+			long decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+			String plan = connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY)
+					.explain(Explanation.Level.Telemetry)
+					.toString();
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded()).isEqualTo(decoded);
+			assertThat(plan).contains("    adjacencyAccess:\n      used: false\n")
+					.contains("source: LMDB\n          outcome: SELECTED")
+					.doesNotContain("reason: WILDCARD_ADJACENCY[");
+		}
+	}
+
+	@Test
+	void telemetryIdentifiesReducedIncomingAndCorrelatedWildcardAccess(@TempDir File dataDir) {
+		open(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			assertThat(wildcardQuery(connection, "SELECT DISTINCT ?p WHERE { ?s ?p ?o }")
+					.explain(Explanation.Level.Telemetry)
+					.toString())
+							.contains("WILDCARD_ADJACENCY[direction=subject-to-object,operation=PREDICATE_ANY]");
+			assertThat(wildcardQuery(connection, "SELECT ?s ?p WHERE { ?s ?p <" + NS + "o1> }")
+					.explain(Explanation.Level.Telemetry)
+					.toString())
+							.contains("WILDCARD_ADJACENCY[direction=object-to-subject,operation=PAYLOAD]");
+			assertThat(wildcardQuery(connection, "SELECT ?s WHERE { ?s a <" + NS
+					+ "SomeClass> . FILTER EXISTS { ?s ?p ?o } }").explain(Explanation.Level.Telemetry).toString())
+							.contains("WILDCARD_ADJACENCY[direction=subject-to-object,operation=MEMBERSHIP]");
+		}
+	}
+
 	@Test
 	void allUnboundWildcardUsesPredicateMajorRuns(@TempDir File dataDir) {
 		open(dataDir);
@@ -1462,6 +1821,10 @@ class LmdbNativeWildcardPredicateBatchTest {
 	}
 
 	private void openEmpty(File dataDir, boolean nodePredicateProjection) {
+		openEmpty(dataDir, nodePredicateProjection, DirectAdjacencyMode.PREFER);
+	}
+
+	private void openEmpty(File dataDir, boolean nodePredicateProjection, DirectAdjacencyMode mode) {
 		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
 		System.setProperty(JANINO_PROPERTY, "false");
 		System.setProperty(JANINO_THRESHOLD_PROPERTY, "0");
@@ -1479,8 +1842,8 @@ class LmdbNativeWildcardPredicateBatchTest {
 
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc,cspo")
 				.setNativeEvaluationEnabled(true)
-				.setDirectAdjacencyEnabled(true)
-				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyEnabled(mode != DirectAdjacencyMode.DISABLED)
+				.setDirectAdjacencyMode(mode)
 				.setDirectAdjacencyMaxBytes(1L << 30);
 		store = new LmdbStore(dataDir, config);
 		repository = new SailRepository(store);

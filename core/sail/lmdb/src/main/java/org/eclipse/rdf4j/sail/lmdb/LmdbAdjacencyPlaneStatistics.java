@@ -39,6 +39,9 @@ final class LmdbAdjacencyPlaneStatistics {
 		this.baseQuadCounts = baseQuadCounts;
 		this.baseKeyCounts = baseKeyCounts;
 		this.summaryLevels = summaryLevels;
+		if (summaryLevels.length == 0) {
+			predicateDomain = new PredicateDomain(basePredicates, baseQuadCounts, baseKeyCounts);
+		}
 	}
 
 	static LmdbAdjacencyPlaneStatistics empty() {
@@ -51,11 +54,6 @@ final class LmdbAdjacencyPlaneStatistics {
 			throw new IllegalArgumentException("plane-statistics columns have different lengths");
 		}
 		validateStrictUnsigned(sortedRawPredicates);
-		for (int i = 0; i < countLength; i++) {
-			if (quadCounts[i] < 0 || keyCounts[i] < 0) {
-				throw new IllegalArgumentException("negative base plane count at " + i);
-			}
-		}
 		if (sortedRawPredicates.length == 0) {
 			return EMPTY;
 		}
@@ -181,18 +179,48 @@ final class LmdbAdjacencyPlaneStatistics {
 		if (cached != null) {
 			return cached;
 		}
-		LmdbAdjacencyPlaneStatistics flat = flattened();
-		PredicateDomain created = new PredicateDomain(flat.basePredicates);
+		// Only retain the catalog and its four summaries, never the flattened per-predicate count columns.
+		PredicateDomain created = flattened().predicateDomain;
 		predicateDomain = created;
 		return created;
+	}
+
+	record NodeProfile(double meanDegree, double meanPredicates) {
 	}
 
 	/** Primitive immutable view; the backing array remains owned by immutable plane statistics. */
 	static final class PredicateDomain {
 		private final long[] predicates;
+		private final NodeProfile[] profiles = new NodeProfile[PLANE_COUNT];
 
-		private PredicateDomain(long[] predicates) {
+		private PredicateDomain(long[] predicates, long[] quadCounts, long[] keyCounts) {
 			this.predicates = predicates;
+			// Accumulate while validating the flat columns. Keep predicate order for both floating-point sums.
+			double[] quads = new double[PLANE_COUNT];
+			double[] pairs = new double[PLANE_COUNT];
+			double[] largest = new double[PLANE_COUNT];
+			for (int i = 0; i < quadCounts.length; i++) {
+				if (quadCounts[i] < 0 || keyCounts[i] < 0) {
+					throw new IllegalArgumentException("negative base plane count at " + i);
+				}
+				int plane = i % PLANE_COUNT;
+				quads[plane] += quadCounts[i];
+				pairs[plane] += keyCounts[i];
+				largest[plane] = Math.max(largest[plane], keyCounts[i]);
+			}
+			for (int plane = 0; plane < PLANE_COUNT; plane++) {
+				if (quads[plane] == 0D) {
+					profiles[plane] = new NodeProfile(0D, 0D);
+				} else if (pairs[plane] > 0D) {
+					double nodes = Math.sqrt(pairs[plane] * largest[plane]);
+					profiles[plane] = new NodeProfile(quads[plane] / nodes, pairs[plane] / nodes);
+				}
+				// A non-empty plane with no keys indicates counter drift. Leave its estimate unavailable.
+			}
+		}
+
+		NodeProfile nodeProfile(int plane) {
+			return profiles[plane];
 		}
 
 		int size() {
