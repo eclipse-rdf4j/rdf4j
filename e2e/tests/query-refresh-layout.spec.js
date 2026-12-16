@@ -763,7 +763,8 @@ test('compare mode uses the full width of a wide window', async ({ page }) => {
         const primary = box('.query-compare-pane--primary');
         const secondary = box('.query-compare-pane--secondary');
         return {
-            window: window.innerWidth,
+            // The width left for the page once a classic scrollbar's stable gutter is reserved.
+            layoutWidth: document.body.clientWidth,
             scroll: document.documentElement.scrollWidth,
             mainLeft: Math.round(main.left),
             mainRight: Math.round(main.right),
@@ -781,10 +782,10 @@ test('compare mode uses the full width of a wide window', async ({ page }) => {
         return Math.abs(settling.primaryWidth - settling.secondaryWidth);
     }).toBeLessThanOrEqual(1);
     const compared = await geometry();
-    expect(compared.scroll).toBe(compared.window);
+    expect(compared.scroll).toBe(compared.layoutWidth);
     expect(compared.surfaceLeft).toBe(compared.mainLeft);
     expect(compared.surfaceRight).toBe(compared.mainRight);
-    expect(compared.window - compared.mainRight).toBeLessThanOrEqual(32);
+    expect(compared.layoutWidth - compared.mainRight).toBeLessThanOrEqual(32);
     expect(Math.abs(compared.primaryWidth - compared.secondaryWidth)).toBeLessThanOrEqual(1);
     expect(compared.primaryWidth).toBeGreaterThan(850);
     expect(compared.mainRight - compared.secondaryRight).toBeLessThanOrEqual(32);
