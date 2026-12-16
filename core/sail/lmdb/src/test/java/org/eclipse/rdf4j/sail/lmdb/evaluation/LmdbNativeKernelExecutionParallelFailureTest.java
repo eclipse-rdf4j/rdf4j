@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedRow;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.TypeMatrixAggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
@@ -589,11 +590,78 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
-	void acceptedRowPagesKeepQueryAndProbeCancellationTerminal(boolean parallel, boolean query) throws Exception {
+	@ValueSource(booleans = { false, true })
+	void parallelKernelTrailsBindingsOnlyForMutableOutput(boolean terminal) throws Exception {
+		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		Scenario scenario = scenario(new ProbeSource(null, false));
+		RowState row = scenario.row;
+		row.terminalKernelOutput = terminal;
+		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
+		int entry = row.mark();
+		long before = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+		try (RowCursor cursor = LmdbNativeKernelExecution.proposeParallelRows(plan, row, null, true).open()) {
+			assertThat(cursor).isNotNull();
+			assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get()).isGreaterThan(before);
+			int rows = 0;
+			while (cursor.next()) {
+				assertThat(row.boundMask()).isEqualTo(3L);
+				assertThat(row.view.size()).isEqualTo(2);
+				assertThat(row.mark()).as("trail after a parallel output row").isEqualTo(terminal ? entry : entry + 2);
+				rows++;
+			}
+			assertThat(rows).isEqualTo(ROOTS);
+			assertThat(row.mark()).isEqualTo(entry);
+			assertThat(row.boundMask()).isZero();
+			assertThat(row.view.size()).isZero();
+			assertThat(row.slots).containsOnly(LmdbNativeAggregateCompiler.UNKNOWN);
+		} finally {
+			scenario.emitter.close();
+		}
+	}
+
+	@Test
+	void terminalTransferPreservesEntryBindingsAcrossNullableOutputs() {
+		Scenario scenario = scenario(new ProbeSource(null, false));
+		RowState row = scenario.row;
+		try {
+			row.terminalKernelOutput = true;
+			assertThat(row.bind(0, 7L)).isTrue();
+			int entry = row.mark();
+			assertThat(TerminalPackedRow.prove(row, new int[] { 0, 1 })).isNull();
+			assertThat(TerminalPackedRow.prove(row, new int[] { 1, 1 })).isNull();
+			assertThat(row.bindSummary(1, NativeResultCell.unbound(NativeResultCell.Kind.LEXICAL_SUMMARY))).isTrue();
+			assertThat(TerminalPackedRow.prove(row, new int[] { 1 })).isNull();
+			row.rollback(entry);
+			TerminalPackedRow transfer = TerminalPackedRow.prove(row, new int[] { 1 });
+			assertThat(transfer).isNotNull();
+			long[] page = { 11L, LmdbNativeAggregateCompiler.UNKNOWN, 13L };
+			transfer.replace(page, 0);
+			assertThat(row.view.getBindingNames()).containsExactlyInAnyOrder("subject", "object");
+			transfer.replace(page, 1);
+			assertThat(row.boundMask()).isEqualTo(1L);
+			assertThat(row.view.getBindingNames()).containsExactly("subject");
+			transfer.replace(page, 2);
+			assertThat(row.slots).containsExactly(7L, 13L);
+			assertThat(row.view.size()).isEqualTo(2);
+			transfer.clear();
+			assertThat(row.mark()).isEqualTo(entry);
+			assertThat(row.boundMask()).isEqualTo(1L);
+			assertThat(row.slots).containsExactly(7L, LmdbNativeAggregateCompiler.UNKNOWN);
+			assertThat(row.view.getBindingNames()).containsExactly("subject");
+		} finally {
+			scenario.emitter.close();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false,false", "false,true,false", "true,false,false", "true,true,false",
+			"true,false,true", "true,true,true" })
+	void acceptedRowPagesKeepQueryAndProbeCancellationTerminal(boolean parallel, boolean query, boolean terminal)
+			throws Exception {
 		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		ProbeSource source = new ProbeSource(null, false);
 		Scenario scenario = scenario(source);
+		scenario.row.terminalKernelOutput = terminal;
 		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
 		LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.trippableOnly();
 		long before = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
@@ -620,6 +688,11 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 				} else {
 					assertThat(problem).isInstanceOfAny(LmdbNativeProbeDeadlineExceeded.class,
 							KernelCancelledException.class);
+				}
+				if (parallel) {
+					assertThat(scenario.row.boundMask()).isZero();
+					assertThat(scenario.row.slots).containsOnly(LmdbNativeAggregateCompiler.UNKNOWN);
+					assertThat(scenario.row.view.size()).isZero();
 				}
 			}
 		} finally {
