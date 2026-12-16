@@ -1237,6 +1237,46 @@ class LmdbNativeWildcardPredicateBatchTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void packedColumnRunsChangeInsideAndAcrossWorkerPages(String strategy, @TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "true");
+		System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		System.setProperty(PARALLEL_MIN_WORK_PROPERTY, "0");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int plane = 0; plane < 3; plane++) {
+				var predicate = vf.createIRI(NS, "predicate" + plane);
+				for (int root = 0; root < 2; root++) {
+					// One more than two complete 256-row pages, followed by a different root on the same page.
+					for (int leaf = 0; leaf < 513; leaf++) {
+						connection.add(vf.createIRI(NS, "leaf" + leaf), predicate, vf.createLiteral(2 * plane + root));
+					}
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+			List<String> expected = allRows(FILTERED_WILDCARD_QUERY);
+			assertThat(expected).hasSize(3 * 2 * 513);
+			System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY);
+			query.setForcedLmdbExecutionStrategy(strategy);
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("strategy: " + strategy + "\n", "direction=object-to-subject")
+					.containsPattern("nativeIrConstantCellsActual=[1-9][0-9]*");
+			long before = KernelExecutionTestAccess.projectedRows();
+			assertThat(QueryResults.asList(query.evaluate()))
+					.extracting(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(KernelExecutionTestAccess.projectedRows()).isEqualTo(before);
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void fusedWildcardBoundsWideFiberCopiesToDemandInBothDirections(boolean outgoing, @TempDir File dataDir) {
 		openEmpty(dataDir, false);

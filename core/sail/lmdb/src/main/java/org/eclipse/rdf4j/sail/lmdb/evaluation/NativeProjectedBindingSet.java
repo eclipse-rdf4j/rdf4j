@@ -485,6 +485,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			cache.clear(epoch);
 		}
 		NativeProjectedBindingSet previous = cache.previous;
+		cache.packedOwner = null;
+		cache.packedValues = null;
 		int first = 0;
 		if (previous != null && positionMasks == previous.positionMasks) {
 			first = Arrays.mismatch(ids, previous.ids);
@@ -568,6 +570,9 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		/** Terms stored since the table was created, cleared or last grown. */
 		private int stored;
 		private NativeProjectedBindingSet previous;
+		/** The last packed projection is reusable only for this exact layout, read scope, snapshot and epoch. */
+		private PackedResults packedOwner;
+		private Value[] packedValues;
 
 		DetachedProjection(NativeLmdbQuerySource source, Object snapshot, ValueResolutionScope scope, long epoch) {
 			this.source = source;
@@ -584,6 +589,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			Arrays.fill(values, null);
 			stored = 0;
 			previous = null;
+			packedOwner = null;
+			packedValues = null;
 			this.epoch = epoch;
 		}
 
@@ -640,6 +647,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		private final NativeRowsIteration producer;
 		private final ProjectionLayout layout;
 		private int[] columns;
+		/** One ID per target for the whole result, never a copy per emitted row. */
+		private long[] previousIds;
 		private Value[][] rows = new Value[1][];
 		private int[] sizes = new int[1];
 		private boolean[] needsPreparation = new boolean[1];
@@ -671,6 +680,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				}
 				if (columns == null) {
 					columns = producer.packedPage.projectionColumns(layout.sourceSlots);
+					previousIds = new long[columns.length];
 				}
 				if (!capture(producer.batchIndex - 1, 1, scope, scratch, false)) {
 					return null;
@@ -764,8 +774,11 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				}
 				return captured;
 			} finally {
-				if (!captured) {
+				// A lookup may have failed after updating just part of the previous ID vector.
+				if (!captured || ahead && deferredFailure != null) {
 					state.discardDetached();
+				}
+				if (!captured) {
 					Arrays.fill(rows, null);
 				}
 				state.flushLookups();
@@ -776,10 +789,25 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		private boolean project(TerminalPackedPage page, int row, int offset, DetachedProjection cache,
 				ProjectedValueAccess access, ValueResolutionScope scope, CaptureState state) {
 			Value[] values = new Value[columns.length];
+			Value[] previous = cache.packedOwner == this ? cache.packedValues : null;
+			// Always compare the first row of each page, including at worker handoff. Within a certified
+			// page we already have the ID and term. For shorter runs compare just the adjacent IDs.
+			long constants = row == 0 ? 0L : page.constantColumns;
 			int bound = 0;
 			boolean prepare = false;
 			for (int target = 0; target < columns.length; target++) {
-				long id = page.id(row, columns[target], layout.sourceSlots[target]);
+				int column = columns[target];
+				boolean constant = previous != null && (column < 0 || column < Long.SIZE
+						&& (constants & 1L << column) != 0L);
+				long id = constant ? previousIds[target] : page.id(row, column, layout.sourceSlots[target]);
+				if (previous != null && id == previousIds[target]) {
+					values[target] = previous[target];
+					if (previous[target] != null) {
+						bound++;
+					}
+					continue;
+				}
+				previousIds[target] = id;
 				if (!isBound(id)) {
 					continue;
 				}
@@ -787,10 +815,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				Value value = cache.value(id, mask);
 				if (value == null) {
 					// A cache collision must not give two occurrences of a term different handles in the same row.
-					for (int prior = 0; prior < target; prior++) {
-						if (mask == layout.positionMasks[prior]
-								&& id == page.id(row, columns[prior], layout.sourceSlots[prior])) {
-							value = values[prior];
+					// Earlier targets hold this row, later ones still hold the preceding row. Both belong
+					// to this same dictionary proof and are reusable only with a matching position mask.
+					int end = previous == null ? target : columns.length;
+					for (int other = 0; other < end; other++) {
+						if (other != target && mask == layout.positionMasks[other] && id == previousIds[other]) {
+							value = other < target ? values[other] : previous[other];
 							break;
 						}
 					}
@@ -808,6 +838,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				bound++;
 			}
 			rows[offset] = values;
+			cache.packedOwner = this;
+			cache.packedValues = values;
 			sizes[offset] = bound;
 			needsPreparation[offset] = prepare;
 			return true;

@@ -1061,6 +1061,64 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
+	void packedRunsRetainUnchangedColumnsAcrossDictionaryCollisions() {
+		var source = new DetachedStubSource();
+		// 42 and 1639 occupy the same initial direct-mapped dictionary bucket. The varying leaf can
+		// evict the subject there, but an unchanged run must retain the subject independently of that cache.
+		long[] rows = { 1639, 42, 8, 42, 9, 42, 10, 42, 10, 43, 10, -1 };
+		try (var producer = packedProducer(source, rows)) {
+			var packed = (NativeProjectedBindingSet.PackedResults) producer.bufferedRowsSource();
+			var scratch = new NativeProjectedBindingSet.CaptureScratch();
+			assertThat(producer.hasNext()).isTrue();
+			MapBindingSet first = packed.prepareCurrent(null, scratch);
+			assertThat(producer.next()).isSameAs(first);
+			assertThat(packed.captureAhead(2, null, scratch)).isEqualTo(2);
+			assertThat(source.detachedLookups).as("one subject and three different leaves").isEqualTo(4);
+			assertThat(packed.take().getValue("s")).isSameAs(first.getValue("s"));
+			assertThat(packed.take().getValue("s")).isSameAs(first.getValue("s"));
+			source.epoch += 2;
+			assertThat(producer.hasNext()).isTrue();
+			MapBindingSet rebound = packed.prepareCurrent(null, scratch);
+			assertThat(producer.next()).isSameAs(rebound);
+			assertThat(rebound.getValue("s")).isNotSameAs(first.getValue("s"));
+			assertThat(packed.captureAhead(2, null, scratch)).isEqualTo(2);
+			MapBindingSet changed = packed.take();
+			assertThat(changed.getValue("s").stringValue()).isEqualTo("term 43");
+			assertThat(changed.getValue("leaf")).isSameAs(rebound.getValue("leaf"));
+			assertThat(packed.take().getBindingNames()).containsExactly("leaf");
+			assertThat(source.detachedLookups).isEqualTo(7);
+		}
+	}
+
+	@Test
+	void packedConstantMaskUsesSourceColumnsAcrossWideAliasesAndDistinctPositionMasks() {
+		var source = new DetachedStubSource();
+		// Column 1 is the constant subject. Target 65 varies with column 0, despite having bit index 1 modulo 64.
+		String[] names = new String[66];
+		int[] slots = new int[names.length];
+		for (int i = 0; i < names.length - 1; i++) {
+			names[i] = "subject" + i;
+		}
+		names[65] = "leaf";
+		slots[65] = 1;
+		try (var producer = packedProducer(source, new long[] { 42, 42, 7, 42 }, slots, names, 1L << 1,
+				Map.of("s", ValuePosition.SUBJECT, "leaf", ValuePosition.OBJECT))) {
+			var packed = (NativeProjectedBindingSet.PackedResults) producer.bufferedRowsSource();
+			var scratch = new NativeProjectedBindingSet.CaptureScratch();
+			assertThat(producer.hasNext()).isTrue();
+			MapBindingSet first = packed.prepareCurrent(null, scratch);
+			assertThat(producer.next()).isSameAs(first);
+			assertThat(first.size()).isEqualTo(names.length);
+			assertThat(first.getValue("leaf")).isNotSameAs(first.getValue("subject0"));
+			assertThat(packed.captureAhead(1, null, scratch)).isOne();
+			var second = packed.take();
+			assertThat(second.getValue("subject64")).isSameAs(first.getValue("subject0"));
+			assertThat(second.getValue("leaf").stringValue()).isEqualTo("term 7");
+			assertThat(source.detachedLookups).isEqualTo(3);
+		}
+	}
+
+	@Test
 	void packedLookupFailureKeepsEarlierNullableRowsAndTheirOrder() {
 		var source = new DetachedStubSource();
 		var failure = new IllegalStateException("failed to read the next dictionary term");
@@ -1106,7 +1164,13 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	private static NativeRowsIteration packedProducer(DetachedStubSource source, long[] rows) {
+		return packedProducer(source, rows, new int[] { 0, 1 }, new String[] { "s", "leaf" }, 0L, Map.of());
+	}
+
+	private static NativeRowsIteration packedProducer(DetachedStubSource source, long[] rows, int[] slots,
+			String[] names, long constantColumns, Map<String, Integer> masks) {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "leaf", 1), null);
+		layout.positionMasks(masks, masks);
 		layout.freeze(List.of("s", "leaf"));
 		SlotPlan plan = new SlotPlan() {
 			@Override
@@ -1125,7 +1189,7 @@ public class LmdbNativeLazyProjectedResultTest {
 							@Override
 							void load() {
 								if (!loaded) {
-									borrow(rows, 0, rows.length / 2);
+									borrow(rows, 0, rows.length / 2, constantColumns);
 									loaded = true;
 								}
 							}
@@ -1143,8 +1207,8 @@ public class LmdbNativeLazyProjectedResultTest {
 				return 3;
 			}
 		};
-		NativeRowsStep step = new NativeRowsStep(source, plan, layout, new int[] { 0, 1 },
-				new String[] { "s", "leaf" }, false, new int[0], new boolean[0], 0L, -1L, false,
+		NativeRowsStep step = new NativeRowsStep(source, plan, layout, slots, names,
+				false, new int[0], new boolean[0], 0L, -1L, false,
 				null, null, null, Set.of(), null, null);
 		step.rootEvaluationScoped = true;
 		return new NativeRowsIteration(step, source, EmptyBindingSet.getInstance());

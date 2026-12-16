@@ -36,6 +36,14 @@ public interface JaninoKernel {
 	 */
 	int fill(long[] rowBuffer, int maxRows);
 
+	/**
+	 * Bit i certifies that output column i is constant throughout the last nonempty fill. Applies only to layouts of at
+	 * most 64 columns. Unannotated producers leave all columns for the consumer to compare.
+	 */
+	default long constantOutputColumns() {
+		return 0L;
+	}
+
 	/** Executes the currently bound structural morsel without draining its accumulated output. */
 	default void runBound() {
 		throw new UnsupportedOperationException("kernel does not support morsel accumulation");

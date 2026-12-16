@@ -159,6 +159,7 @@ final class LmdbNativeKernelExecution {
 		long enqueued;
 		long consumed;
 		long fromPages;
+		long constantCells;
 		long morsels;
 		private KernelWorkCounters physical;
 
@@ -196,6 +197,9 @@ final class LmdbNativeKernelExecution {
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrResidualRowsRejectedActual", rejected);
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsConsumedActual", consumed);
 			LmdbNativeExplain.addRuntimeMetric(target, "nativeIrRowsFromPagesActual", fromPages);
+			if (constantCells > 0) {
+				LmdbNativeExplain.addRuntimeMetric(target, "nativeIrConstantCellsActual", constantCells);
+			}
 		}
 	}
 
@@ -2749,6 +2753,7 @@ final class LmdbNativeKernelExecution {
 		private long[] rows;
 		private int first;
 		int count;
+		long constantColumns;
 
 		TerminalPackedPage(TerminalPackedRow output, RowWork work) {
 			this.output = output;
@@ -2756,9 +2761,14 @@ final class LmdbNativeKernelExecution {
 		}
 
 		final void borrow(long[] rows, int first, int count) {
+			borrow(rows, first, count, 0L);
+		}
+
+		final void borrow(long[] rows, int first, int count, long constantColumns) {
 			this.rows = rows;
 			this.first = first;
 			this.count = count;
+			this.constantColumns = output.columnSlots.length <= Long.SIZE ? constantColumns : 0L;
 		}
 
 		abstract void load() throws IOException;
@@ -2766,6 +2776,7 @@ final class LmdbNativeKernelExecution {
 		final boolean refill() throws IOException {
 			rows = null;
 			count = 0;
+			constantColumns = 0L;
 			try (var ignored = fused == null ? null : LmdbFusedSipFactorizedRuntime.attach(fused.session)) {
 				load();
 			}
@@ -2814,6 +2825,7 @@ final class LmdbNativeKernelExecution {
 			if (work != null) {
 				work.consumed += count;
 				work.fromPages += count;
+				work.constantCells += (long) count * Long.bitCount(constantColumns);
 			}
 		}
 	}
@@ -2912,7 +2924,7 @@ final class LmdbNativeKernelExecution {
 					row.cancellation.check();
 					LmdbNativeProbeDeadline.poll(0);
 					if (!closed && ensureBuffer()) {
-						borrow(buffer, bufferPos, bufferRows - bufferPos);
+						borrow(buffer, bufferPos, bufferRows - bufferPos, kernel.constantOutputColumns());
 						bufferPos = bufferRows;
 					}
 				}

@@ -1380,6 +1380,13 @@ final class LmdbNativeKernelEmitter {
 			if (projectionSites.stream().anyMatch(site -> site.wildcard != null)) {
 				source.append(LmdbNativeWildcardScanEmitter.STATE);
 			}
+			if (reportsConstantColumns()) {
+				source.append("    private long fwConstantColumns;\n")
+						.append("    private int fwDenseRows;\n")
+						.append("    public long constantOutputColumns() {\n")
+						.append("        return fwDenseRows == sinkRows ? fwConstantColumns : 0L;\n")
+						.append("    }\n");
+			}
 			for (ProjectionSite site : projectionSites) {
 				if (site.wildcard != null) {
 					source.append("    private WildcardState fw").append(site.id).append(";\n");
@@ -2453,6 +2460,11 @@ final class LmdbNativeKernelEmitter {
 					.append(" = null;\n");
 		}
 
+		private boolean reportsConstantColumns() {
+			return kernel.resumable && stride <= Long.SIZE
+					&& projectionSites.stream().anyMatch(site -> site.isolatedScan);
+		}
+
 		private void emitFill(StringBuilder source) {
 			source.append("    public int fill(long[] rowBuffer, int maxRows) {\n")
 					.append("        if (maxRows <= 0) return 0;\n")
@@ -2505,6 +2517,7 @@ final class LmdbNativeKernelEmitter {
 						.append("        sink = rowBuffer;\n")
 						.append("        cap = maxRows;\n")
 						.append("        sinkRows = 0;\n")
+						.append(reportsConstantColumns() ? "        fwDenseRows = 0; fwConstantColumns = 0L;\n" : "")
 						.append("        full = false;\n")
 						.append("        run();\n")
 						.append("        if (!full) {\n")

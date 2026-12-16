@@ -308,6 +308,7 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 		line(out, 3, "}");
 		line(out, 3, "s.fiber += count;");
 		line(out, 3, "int written = " + (output.mods.offset > 0 ? "count - skip" : "count") + ";");
+		emitConstantColumns(out);
 		line(out, 3, "sinkRows += written;");
 		if (output.mods.limit >= 0) {
 			line(out, 3, "streamReturned += written;");
@@ -316,6 +317,35 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 		line(out, 3, "if (sinkRows >= cap) { full = true; return; }");
 		line(out, 2, "}");
 		line(out, 1, "}");
+	}
+
+	/**
+	 * The dense loop only changes the neighbor. Intersect the other columns across contributing root batches, comparing
+	 * once per batch with the first emitted row. The fill publishes the mask only if every output row came through this
+	 * loop, excluding a generic continuation or a weighted fiber in the same page.
+	 */
+	private void emitConstantColumns(StringBuilder out) {
+		if (output.cols.length > Long.SIZE) {
+			return;
+		}
+		long candidates = 0;
+		for (int i = 0; i < output.cols.length; i++) {
+			if (output.cols[i] != scan.producer().valueCol) {
+				candidates |= 1L << i;
+			}
+		}
+		line(out, 3, "if (written > 0) {");
+		line(out, 4, "if (sinkRows == 0) fwConstantColumns = 0x" + Long.toHexString(candidates) + "L;");
+		line(out, 4, "else {");
+		for (int i = 0; i < output.cols.length; i++) {
+			if ((candidates & 1L << i) != 0L) {
+				line(out, 5,
+						"if (v" + output.cols[i] + " != sink[" + i + "]) fwConstantColumns &= ~(1L << " + i + ");");
+			}
+		}
+		line(out, 4, "}");
+		line(out, 4, "fwDenseRows += written;");
+		line(out, 3, "}");
 	}
 
 	private boolean restricted() {
