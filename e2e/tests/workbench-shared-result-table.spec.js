@@ -231,7 +231,7 @@ test('Explore groups stay inside a phone screen', async ({ page }) => {
 	expectContained(await overflowMetrics(page, '#explore-results'), 'Explore 390px, scrolled');
 });
 
-test('a long Explore section uses a shared table with windowed rows', async ({ page }) => {
+test('a long Explore section uses a shared table that draws its page of rows whole', async ({ page }) => {
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await page.goto(exploreUrl(LARGE), { waitUntil: 'domcontentloaded' });
 	await waitForRoute(page, 'explore');
@@ -244,7 +244,9 @@ test('a long Explore section uses a shared table with windowed rows', async ({ p
 	await expect(rows.first()).toContainText('large value 000');
 	const indices = await rows.evaluateAll(elements => elements.map(row => Number(row.getAttribute('data-workbench-row-index'))));
 	expect(indices[0]).toBe(0);
-	expect(indices.length, 'only a window of the 100 rows is in the page').toBeLessThanOrEqual(80);
+	// A page of a section is short enough to be an ordinary table, which the browser selects, copies and finds in.
+	expect(indices.length, 'the section\'s page of 100 rows is in the page, of its 120').toBe(100);
+	await expect(outgoing.locator('.query-result-virtual-spacer')).toHaveCount(0);
 	expectContained(await overflowMetrics(page, '#explore-results'), 'Explore flat table');
 	await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
 	await expect.poll(async () => {

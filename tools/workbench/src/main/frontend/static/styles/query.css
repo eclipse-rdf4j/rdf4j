@@ -1130,6 +1130,11 @@ body.workbench-body .query-results:not([data-fullscreen="true"]) .query-result-t
     font-family: var(--workbench-code-font);
 }
 
+/* The ^^ between a value and its datatype tag: it takes no room, and a copy of the cell reads 2026-12-16^^xsd:date. */
+.query-result-layout .rdf-tag-separator {
+    font-size: 0;
+}
+
 /* A literal with line breaks (or XML) keeps them, in the cell's font, and wraps its long lines like any other value;
  * with wrapping off each of its lines stays one line (C27). */
 .query-result-layout .rdf-preformatted {
@@ -1157,6 +1162,9 @@ body.workbench-body .query-results:not([data-fullscreen="true"]) .query-result-t
     top: var(--workbench-contextbar-height, 0px);
     z-index: 3;
     height: 0;
+    /* A copy of the table's heading for the eye: a selection of the page has the heading once. */
+    -webkit-user-select: none;
+    user-select: none;
 }
 
 .query-result-floating-head[hidden] {
@@ -1314,9 +1322,16 @@ body.query-result-embedded-body .query-result-embedded .query-result-layout[data
     transition: opacity 120ms ease;
 }
 
-.query-result-embedded div.resource:hover > a.resourceURL,
-.query-result-embedded div.resource:focus-within > a.resourceURL {
+.query-result-embedded .resource:hover > a.resourceURL,
+.query-result-embedded :is(td, dd):hover > .resource > a.resourceURL,
+.query-result-embedded .resource:focus-within > a.resourceURL {
     opacity: 1;
+}
+
+/* The arrow is a control, not part of the value: a copy of the row leaves it out. */
+.query-result-layout a.resourceURL {
+    -webkit-user-select: none;
+    user-select: none;
 }
 
 @media (hover: none) {

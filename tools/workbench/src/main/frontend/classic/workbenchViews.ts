@@ -1643,7 +1643,6 @@ namespace workbench {
                     layout: presentation.layout,
                     wrap: presentation.wrap,
                     label: spec.label,
-                    renderAllRows: true,
                     columnLabel: statementColumnLabel,
                     cellLabel: statementColumnLabel,
                     unboundLabel: (name: string) => name === 'context' ? 'Default graph' : '',
@@ -2701,6 +2700,22 @@ namespace workbench {
             return cells.map((cell: string) => String(cell).replace(/[\t\r\n]+/g, ' ')).join('\t') + '\n';
         }
 
+        /** Saves text as a tab-separated file that the browser downloads under `name`. */
+        function saveTsvFile(document: any, view: any, name: string, rowsText: string): void {
+            const urls: any = view && view.URL;
+            if (!document || !document.body || typeof Blob !== 'function' || !urls
+                    || typeof urls.createObjectURL !== 'function') {
+                return;
+            }
+            const link = document.createElement('a');
+            link.download = name;
+            link.href = urls.createObjectURL(new Blob([rowsText], { type: 'text/tab-separated-values;charset=utf-8' }));
+            document.body.appendChild(link);
+            link.click();
+            urls.revokeObjectURL(link.href);
+            document.body.removeChild(link);
+        }
+
         /** Rows of a browse list (as its row store holds them) as text: a line for each, see listText. */
         export function listRowsText(model: PageModel, context: ViewContext, rows: any[][], options?: { full?: boolean }): string {
             const said = listText(model, context, !!(options && options.full));
@@ -2961,6 +2976,133 @@ namespace workbench {
             { key: 'domain', title: 'Domain' }, { key: 'range', title: 'Range' }
         ];
 
+        /** The columns of an Explore section of statements: the terms it shows, and the graph where it is not one graph's. */
+        function exploreRoleColumns(definition: any): string[] {
+            return definition.columns.concat(definition.key === 'graph' ? [] : ['context']);
+        }
+
+        /**
+         * Every row an Explore section of statements holds (the rows of all its pages), as text: a line for each, a tab
+         * between its cells, as the section's table shows them (the datatypes when `showDatatypes` is not false). With
+         * `header` the columns' heading comes first; `full` writes a file's text, every term in full. Read from the
+         * section's rows a few thousand at a time.
+         */
+        export function exploreSectionText(model: PageModel, key: string,
+                options?: { header?: boolean; full?: boolean; showDatatypes?: boolean }): Promise<string> {
+            const definition = exploreRoles.filter((role: any) => role.key === key)[0];
+            const section = ((model as any).exploreSections || {})[key];
+            const stream: any = (workbench as any).queryStream;
+            if (!definition || !section || !section.store || !stream || typeof stream.resultRowsText !== 'function') {
+                return Promise.resolve('');
+            }
+            const columns = exploreRoleColumns(definition);
+            const source = { vars: section.vars } as PageModel;
+            const said = { namespaces: exploreNamespaces(model), full: !!(options && options.full),
+                showDatatypes: !options || options.showDatatypes !== false,
+                unbound: (column: number) => columns[column] === 'context' ? 'Default graph' : '' };
+            const store = section.store;
+            const last = section.totalRows;
+            const parts: string[] = options && options.header ? [listLine(columns.map(statementColumnLabel))] : [];
+            const read = (from: number): Promise<string> => {
+                if (from >= last) {
+                    return Promise.resolve(parts.join(''));
+                }
+                return store.read(from, Math.min(LIST_TEXT_CHUNK, last - from)).then((rows: any[][]) => {
+                    parts.push(stream.resultRowsText(projectRows(source, rows, columns), said));
+                    return rows.length ? read(from + rows.length) : parts.join('');
+                });
+            };
+            return Promise.resolve().then(() => read(0));
+        }
+
+        /** The text of all rows of an Explore section that was asked for last: read once for the same rows. */
+        const exploreSectionTexts = new WeakMap<any, any>();
+
+        /**
+         * A section's way to take all of its rows along, beside Previous and Next: "Copy all" puts every row of the
+         * section on the clipboard, under the heading of its columns; a section of more rows than are copied at once
+         * has "Download all" in its place. Selecting the page copies the hundred rows that are shown.
+         */
+        function exploreCopyControl(runtime: LitRuntime, model: PageModel, context: ViewContext, definition: any,
+                                    section: any): any {
+            const h = runtime.html;
+            const stream: any = (workbench as any).queryStream;
+            const limit = stream && typeof stream.RESULT_COPY_ROW_LIMIT === 'number'
+                ? stream.RESULT_COPY_ROW_LIMIT : LIST_COPY_ROW_LIMIT;
+            const key = definition.key;
+            const all = 'all ' + formatCount(String(section.totalRows), context) + ' rows';
+            const say = (message: string) => {
+                const toast: any = (workbench as any).toast;
+                if (toast && typeof toast.show === 'function') {
+                    toast.show({ message, timeout: 6000 });
+                }
+            };
+            const rowsOf = (count: number): string => formatCount(String(count), context) + (count === 1 ? ' row' : ' rows');
+            /** Whether the section's table shows datatype tags now (Explore's Display pane). */
+            const showsDatatypes = (): boolean => {
+                const tables = context.rowRegions && context.rowRegions.tableEntries;
+                const entry = tables && tables['explore-' + key];
+                return !entry || entry.table.showDatatypes !== false;
+            };
+            if (section.totalRows > limit) {
+                const download = (event: any) => {
+                    if (event && event.preventDefault) { event.preventDefault(); }
+                    const button = event && event.currentTarget;
+                    const document = button && button.ownerDocument;
+                    const count = section.totalRows;
+                    say('Reading ' + rowsOf(count) + '…');
+                    exploreSectionText(model, key, { header: true, full: true }).then((rowsText: string) => {
+                        saveTsvFile(document, document && document.defaultView,
+                            (context.repositoryId ? context.repositoryId + '-' : '') + 'explore-' + key + '.tsv', rowsText);
+                        say('Downloaded ' + rowsOf(count) + '.');
+                    }, () => say('Could not read the rows.'));
+                };
+                return h`<button type="button" class="workbench-action workbench-action--secondary"
+                    title=${'Download ' + all + ' as a tab-separated file'} aria-label=${'Download ' + all}
+                    @click=${download}>${icon(runtime, 'download')}<span>Download all</span></button>`;
+            }
+            // A browser without a clipboard copies only while it handles the click: the rows are read when the button
+            // is pointed at, to be at hand by then (as the lists' Copy).
+            const everyRow = (): any => {
+                const datatypes = showsDatatypes();
+                const current = exploreSectionTexts.get(section);
+                if (current && current.store === section.store && current.count === section.totalRows
+                        && current.datatypes === datatypes) {
+                    return current;
+                }
+                const entry: any = { store: section.store, count: section.totalRows, datatypes, text: null };
+                entry.reading = exploreSectionText(model, key, { header: true, showDatatypes: datatypes })
+                    .then((rowsText: string) => {
+                        entry.text = rowsText;
+                        return rowsText;
+                    });
+                entry.reading.then(null, (): void => undefined);
+                exploreSectionTexts.set(section, entry);
+                return entry;
+            };
+            const copy = (event: any) => {
+                if (event && event.preventDefault) { event.preventDefault(); }
+                const button = event && event.currentTarget;
+                const entry = everyRow();
+                const put = (rowsText: string, late: boolean) => {
+                    const copying = workbench.icons.copying(button, rowsText);
+                    workbench.icons.confirmCopy(button, copying);
+                    copying.then(() => say('Copied ' + rowsOf(entry.count) + '.'),
+                        // Too late for a browser that copies only while it handles the click: the next one is in time.
+                        () => { if (late) { say('The rows are ready. Press Copy all again.'); } });
+                };
+                if (entry.text !== null) {
+                    put(entry.text, false);
+                    return;
+                }
+                entry.reading.then((rowsText: string) => put(rowsText, true), () => say('Could not read the rows.'));
+            };
+            const makeReady = () => { everyRow(); };
+            return h`<button type="button" class="workbench-action workbench-action--secondary"
+                title=${'Copy ' + all} aria-label=${'Copy ' + all} @click=${copy} @pointerenter=${makeReady}
+                @focus=${makeReady}>${icon(runtime, 'copy')}<span>Copy all</span></button>`;
+        }
+
         /** A section renders only its current bounded page; rows and counts arrive independently. */
         function exploreSection(runtime: LitRuntime, model: PageModel, context: ViewContext,
                                 definition: any, section: any, role: boolean): any {
@@ -2986,7 +3128,7 @@ namespace workbench {
             } else if (section.status === 'ready' && !section.totalRows) {
                 content = h`<p class="workbench-empty">No results.</p>`;
             } else if (section.status === 'ready' && role) {
-                const columns = definition.columns.concat(definition.key === 'graph' ? [] : ['context']);
+                const columns = exploreRoleColumns(definition);
                 const source = { vars: section.vars } as PageModel;
                 const rows = section.rows || [];
                 content = resultTable(runtime, model, context, {
@@ -3015,7 +3157,8 @@ namespace workbench {
                     ?disabled=${section.start === 0} @click=${() => controller.page(definition.key, 'previous')}>Previous</button>
                 <button type="button" class="workbench-action workbench-action--secondary"
                     ?disabled=${section.start + section.rows.length >= section.totalRows}
-                    @click=${() => controller.page(definition.key, 'next')}>Next</button></div>` : '';
+                    @click=${() => controller.page(definition.key, 'next')}>Next</button>${
+                    role && section.status === 'ready' ? exploreCopyControl(runtime, model, context, definition, section) : ''}</div>` : '';
             const explore: any = (workbench as any).explore;
             const more = explore && explore.canExpandSection(section) ? h`<button type="button"
                 class="workbench-action workbench-action--secondary" ?disabled=${section.loadingMore}
@@ -6374,22 +6517,8 @@ namespace workbench {
             };
 
             /** Saves text as the list's tab-separated file, named after the list and the repository. */
-            const saveListFile = (rowsText: string) => {
-                const document = pageDocument();
-                const urls: any = targetWindow.URL;
-                if (!document || !document.body || typeof Blob !== 'function' || !urls
-                        || typeof urls.createObjectURL !== 'function') {
-                    return;
-                }
-                const link = document.createElement('a');
-                link.download = (context.repositoryId ? context.repositoryId + '-' : '')
-                    + copyList.noun.replace(/ /g, '-') + '.tsv';
-                link.href = urls.createObjectURL(new Blob([rowsText], { type: 'text/tab-separated-values;charset=utf-8' }));
-                document.body.appendChild(link);
-                link.click();
-                urls.revokeObjectURL(link.href);
-                document.body.removeChild(link);
-            };
+            const saveListFile = (rowsText: string) => saveTsvFile(pageDocument(), targetWindow,
+                (context.repositoryId ? context.repositoryId + '-' : '') + copyList.noun.replace(/ /g, '-') + '.tsv', rowsText);
 
             /**
              * The rows a selection stands for when it holds a spacer whole, or null: a selection among the drawn rows,
