@@ -191,6 +191,35 @@ test('every Add to graph on the other pages confirms the addition and offers the
     await expect(page.locator('#workbench-toast-region .workbench-toast')).toHaveCount(0);
 });
 
+// The additions are drawn one after the other, each on top of the graph as it is. A page that is slow to draw (WebKit on
+// a busy machine) hears the repository's answer for the next addition before it has drawn the one before it, and that
+// one has to be in the graph all the same.
+test('additions that wait together are all drawn by a page that is slow to draw', async ({ page }) => {
+    await addAliceFromExplore(page);
+    await page.getByRole('button', { name: /^Add .*bob.* to graph$/i }).first().click();
+    await page.goto(repositoryPageUrl(REPOSITORY_ID, 'types'));
+    await waitForRoute(page, 'types');
+    await page.waitForLoadState('networkidle');
+    await page.getByRole('button', { name: /^Add .*Organization to the graph$/ }).click();
+    await openQueryPage(page, REPOSITORY_ID, { viewport: false });
+    await runQuery(page, 'PREFIX ex: <http://example.org/store/> CONSTRUCT { ?s ex:worksFor ?o } WHERE { ?s ex:worksFor ?o }');
+    await page.getByRole('button', { name: 'Add the results to the graph' }).click();
+    await expect(page.locator('#workbench-toast-region .workbench-toast')).toContainText('4 additions are waiting there.');
+
+    // The Graph page draws when a message it posted to itself arrives: each one is held back, as a busy page's is.
+    await page.addInitScript(() => {
+        const post = MessagePort.prototype.postMessage;
+        MessagePort.prototype.postMessage = function (...args) {
+            if (args[0] === null) setTimeout(() => post.apply(this, args), 150);
+            else post.apply(this, args);
+        };
+    });
+    const explorer = await openGraphPage(page);
+    await expect(node(explorer, 'Acme')).toBeAttached({ timeout: 30000 });
+    await expect(node(explorer, 'Alice')).toBeAttached();
+    await expect(node(explorer, 'Organization')).toBeAttached();
+});
+
 test('Add to graph on the Query page adds the statements of a CONSTRUCT query', async ({ page }) => {
     await openQueryPage(page, REPOSITORY_ID, { viewport: false });
     await runQuery(page, 'PREFIX ex: <http://example.org/store/> CONSTRUCT { ?s ex:worksFor ?o } WHERE { ?s ex:worksFor ?o }');

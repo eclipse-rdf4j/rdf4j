@@ -419,6 +419,15 @@ export function GraphExplorerApp({
   } | null>(null);
   const contextMenuNodeId = menu?.node.id;
   const graphRef = useRef(graph);
+  /**
+   * Shows the graph an addition made and makes it, at once, the graph the next addition starts from. What the other
+   * pages queued is added one after the other, and the next one can hear its answer before React has drawn this one:
+   * merged into the graph as it was last drawn, it would take this one out again.
+   */
+  const showAddedGraph = useCallback((next: Graph) => {
+    graphRef.current = next;
+    setGraph(next);
+  }, []);
   const drawnGraphRef = useRef(drawnGraph);
   const showValuesRef = useRef(showValues);
   const layoutJobRef = useRef<ReturnType<typeof startGraphLayout> | null>(null);
@@ -2922,7 +2931,7 @@ export function GraphExplorerApp({
         }
         // Where drawing and laying out a query's answer starts (User Timing; the scale tests measure from here).
         performance.mark?.("graph-explorer:answer-shown", { detail: { revision: merged.revision, nodes: merged.nodes.length } });
-        setGraph(merged);
+        showAddedGraph(merged);
         // The statements the query answered: the lists loaded whole with them are no part of its count.
         const answeredCount = lists.bindings.length ? bindingsToTriples(answered).length : triples.length;
         setStatus(loadedStatus(answeredCount + links.length, cut, performance.now() - started) + listCompletionNote(lists));
@@ -3366,7 +3375,7 @@ export function GraphExplorerApp({
             pushHistory();
             setProvenanceBatches((current) => settledBatches([...current, { ...batch, tripleCount: adopted }], merged));
             skipLayoutRevisionRef.current = merged.revision;
-            setGraph(merged);
+            showAddedGraph(merged);
           }
           setStatus(`${subject[0].toUpperCase()}${subject.slice(1)} has no more links to load.`);
           return true;
@@ -3377,7 +3386,7 @@ export function GraphExplorerApp({
         const revealed = revealExpansion(seeded, intent, showValuesRef.current);
         pushHistory();
         setProvenanceBatches((current) => settledBatches([...current, batch], merged));
-        setGraph(revealed);
+        showAddedGraph(revealed);
         const drawnBefore = drawCollections(currentGraph, showValuesRef.current).nodes.length;
         const drawnAfter = drawCollections(seeded, showValuesRef.current).nodes.length;
         setStatus(
@@ -3469,7 +3478,7 @@ export function GraphExplorerApp({
               pushHistory();
               setProvenanceBatches((current) => settledBatches([...current, { ...batch, tripleCount: adopted }], merged));
               skipLayoutRevisionRef.current = merged.revision;
-              setGraph(merged);
+              showAddedGraph(merged);
             }
             return report(true, ALREADY_IN_GRAPH);
           }
@@ -3497,7 +3506,7 @@ export function GraphExplorerApp({
           } else {
             placeOnlyNewNodes(currentGraph, merged);
           }
-          setGraph(next);
+          showAddedGraph(next);
           if (resourceIds.length === 1) setFocusedNodeId(resourceIds[0]);
           // Of several resources, the ones the repository says nothing about are named.
           const loadedIds = new Set(merged.nodes.map((node) => node.id));
@@ -3896,7 +3905,7 @@ export function GraphExplorerApp({
         } else {
           placeOnlyNewNodes(currentGraph, next);
         }
-        setGraph(next);
+        showAddedGraph(next);
         if (ids.length === 1) setFocusedNodeId(ids[0]);
         const count = next.nodes.length - currentGraph.nodes.length;
         setStatus(count === 1 && ids.length === 1 ? `Added ${subject}.` : `Added ${count.toLocaleString()} ${count === 1 ? "node" : "nodes"}.`);
