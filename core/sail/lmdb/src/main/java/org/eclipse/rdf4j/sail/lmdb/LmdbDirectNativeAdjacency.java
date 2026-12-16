@@ -1004,6 +1004,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		private final long fromOrdinal;
 		private final long toOrdinal;
 		private final boolean merged;
+		private final long[] changeKeys;
+		private final long[] changeRuns;
 		private final long boundContext;
 		private final LmdbAdjacencyRunCodec.RunCursor contextRun;
 		private long emittedOrdinal;
@@ -1032,6 +1034,10 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			this.fromOrdinal = fromOrdinal;
 			this.toOrdinal = toOrdinal;
 			this.merged = merged;
+			// A wildcard view can bind another predicate while this cursor is suspended. Keep the immutable merge
+			// inputs with the cursor, just as the base key cursor already retains its own predicate domain.
+			this.changeKeys = merged ? domainChangeKeys : NO_KEYS;
+			this.changeRuns = merged ? domainChangeRuns : NO_KEYS;
 			this.boundContext = boundContext;
 			this.contextRun = boundContext < 0 ? null : new LmdbAdjacencyRunCodec.RunCursor(cancellationPoll);
 			this.emittedOrdinal = emittedOrdinal;
@@ -1105,7 +1111,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				if (!baseReady && baseCursor != null) {
 					baseReady = baseCursor.advance();
 				}
-				boolean hasChange = changeIndex < domainChangeKeys.length;
+				boolean hasChange = changeIndex < changeKeys.length;
 				if (!baseReady && !hasChange) {
 					return false;
 				}
@@ -1114,9 +1120,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 					baseReady = false;
 					return true;
 				}
-				long changedKey = domainChangeKeys[changeIndex];
+				long changedKey = changeKeys[changeIndex];
 				if (!baseReady) {
-					long changedRun = domainChangeRuns[changeIndex++];
+					long changedRun = changeRuns[changeIndex++];
 					if (changedRun > 0) {
 						bindChangedCandidate(changedKey, changedRun);
 						return true;
@@ -1131,7 +1137,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 					return true;
 				}
 				if (comparison > 0) {
-					long changedRun = domainChangeRuns[changeIndex++];
+					long changedRun = changeRuns[changeIndex++];
 					if (changedRun > 0) {
 						bindChangedCandidate(changedKey, changedRun);
 						return true;
@@ -1140,7 +1146,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				}
 				// Replacement or tombstone consumes the matching base coordinate.
 				baseReady = false;
-				long changedRun = domainChangeRuns[changeIndex++];
+				long changedRun = changeRuns[changeIndex++];
 				if (changedRun > 0) {
 					bindChangedCandidate(changedKey, changedRun);
 					return true;

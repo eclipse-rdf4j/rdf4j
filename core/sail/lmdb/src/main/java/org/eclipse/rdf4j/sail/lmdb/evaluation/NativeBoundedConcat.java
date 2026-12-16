@@ -20,7 +20,6 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.Arrays;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -36,9 +35,23 @@ final class NativeBoundedConcat implements AutoCloseable {
 	private final KernelRuntime.AggregateMemory memory;
 	private final boolean allowSpill;
 	private final long residentLimit;
-	private long[] ids, weights;
-	private int size;
-	private long segments, characters;
+	private Page first, last;
+	private long pageBytes, diskSegments, characters;
+
+	private static final class Page {
+		final long[] pairs;
+		Page next;
+		int used;
+
+		Page(int capacity) {
+			pairs = new long[capacity * 2];
+		}
+
+		static long bytes(int capacity) {
+			return 64L + 2L * Long.BYTES * capacity;
+		}
+	}
+
 	private boolean hasValue, closed, materialized;
 	private Path path;
 
@@ -53,12 +66,13 @@ final class NativeBoundedConcat implements AutoCloseable {
 		this.spec = spec;
 		this.cancellation = cancellation;
 		this.allowSpill = allowSpill;
-		this.residentLimit = allowSpill ? 0L : NativeCountGroupStore.configuredMaxBytes();
+		long ownerBytes = allowSpill ? 4096L : 256L;
+		this.residentLimit = NativeCountGroupStore.configuredMaxBytes() - ownerBytes;
 		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
 		try {
-			memory.reserve((allowSpill ? 4096L : 256L) + 2L * PAIRS * Long.BYTES);
-			ids = new long[PAIRS];
-			weights = new long[PAIRS];
+			pageBytes = Page.bytes(PAIRS);
+			memory.reserve(ownerBytes + pageBytes);
+			first = last = new Page(PAIRS);
 		} catch (Throwable failure) {
 			NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(memory, failure));
 		}
@@ -84,16 +98,11 @@ final class NativeBoundedConcat implements AutoCloseable {
 			if (nextLength > Integer.MAX_VALUE - 8L) {
 				throw new QueryEvaluationException("GROUP_CONCAT exceeds the JVM string length");
 			}
-			if (size == ids.length) {
-				if (allowSpill) {
-					flushPage();
-				} else {
-					growResident();
-				}
+			if (last.used == last.pairs.length && !tryAddPage()) {
+				spillPages();
 			}
-			ids[size] = id;
-			weights[size++] = copies;
-			segments = Math.addExact(segments, 1L);
+			last.pairs[last.used++] = id;
+			last.pairs[last.used++] = copies;
 			characters = nextLength;
 			hasValue = true;
 		} catch (IOException failure) {
@@ -103,38 +112,46 @@ final class NativeBoundedConcat implements AutoCloseable {
 		}
 	}
 
-	private void growResident() {
-		long originalBytes = 2L * ids.length * Long.BYTES;
-		long maxPairs = Math.min(Integer.MAX_VALUE - 8L,
-				(residentLimit - 256L - originalBytes) / (2L * Long.BYTES));
-		int capacity = (int) Math.min(2L * ids.length, maxPairs);
-		if (capacity <= ids.length) {
-			throw new KernelRuntime.AllocationDeniedException();
+	private boolean tryAddPage() {
+		// Keep full pages in place. Each new allocation charges only the additional capacity.
+		int capacity = Math.min(last.pairs.length, 4096);
+		for (; capacity > 0; capacity /= 2) {
+			long bytes = Page.bytes(capacity);
+			if (bytes <= residentLimit - pageBytes && memory.tryReserve(bytes)) {
+				last.next = new Page(capacity);
+				last = last.next;
+				pageBytes += bytes;
+				return true;
+			}
 		}
-		memory.reserve(2L * capacity * Long.BYTES);
-		ids = Arrays.copyOf(ids, capacity);
-		weights = Arrays.copyOf(weights, capacity);
-		memory.release(originalBytes);
+		return false;
 	}
 
-	/** Retain the bounded page after spilling: idle groups own paths, never open descriptors. */
-	private void flushPage() throws IOException {
-		if (size == 0) {
-			return;
+	private void spillPages() throws IOException {
+		if (!allowSpill) {
+			throw new KernelRuntime.AllocationDeniedException();
 		}
+		NativeExecutionContext.checkAggregateSpillAllowed();
 		if (path == null) {
 			path = Files.createTempFile("rdf4j-lmdb-concat-", ".spill");
 		}
 		try (DataOutputStream output = new DataOutputStream(new BufferedOutputStream(
 				Files.newOutputStream(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND), 1024))) {
-			for (int index = 0; index < size; index++) {
-				cancellation.poll(index);
-				LmdbNativeProbeDeadline.poll(index);
-				output.writeLong(ids[index]);
-				output.writeLong(weights[index]);
+			for (Page page = first; page != null; page = page.next) {
+				for (int cell = 0; cell < page.used; cell += 2) {
+					cancellation.poll(cell);
+					LmdbNativeProbeDeadline.poll(cell);
+					output.writeLong(page.pairs[cell]);
+					output.writeLong(page.pairs[cell + 1]);
+				}
+				diskSegments += page.used / 2;
 			}
 		}
-		size = 0;
+		first.used = 0;
+		first.next = null;
+		last = first;
+		memory.release(pageBytes - Page.bytes(PAIRS));
+		pageBytes = Page.bytes(PAIRS);
 	}
 
 	String materialize() {
@@ -148,27 +165,39 @@ final class NativeBoundedConcat implements AutoCloseable {
 		// A UTF-16 builder and its immutable result can coexist. Reserve their worst-case payload before either
 		// allocation, including object/array headers. The receiving term/replay owner accounts subsequent retention.
 		long materializationBytes = Math.addExact(128L, Math.multiplyExact(4L, characters));
-		memory.reserve(materializationBytes);
-		try {
-			if (path != null) {
-				flushPage();
+		if (!memory.tryReserve(materializationBytes)) {
+			if (first == null || !allowSpill || materializationBytes > memory.regularBudgetBytes()) {
+				throw new KernelRuntime.AllocationDeniedException();
 			}
+			// Release the ID and weight pages before retrying the mandatory final string allocation.
+			try {
+				spillPages();
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+			first = last = null;
+			memory.release(pageBytes);
+			pageBytes = 0L;
+			memory.reserve(materializationBytes);
+		}
+		try {
 			// The requested RDF value itself needs one complete JVM string. No running text survives its consumer.
 			StringBuilder result = new StringBuilder((int) characters);
-			if (path == null) {
-				for (int index = 0; index < size; index++) {
-					cancellation.poll(index);
-					LmdbNativeProbeDeadline.poll(index);
-					append(result, ids[index], weights[index]);
-				}
-			} else {
+			if (path != null) {
 				try (DataInputStream input = new DataInputStream(
 						new BufferedInputStream(Files.newInputStream(path), 1024))) {
-					for (long index = 0L; index < segments; index++) {
+					for (long index = 0L; index < diskSegments; index++) {
 						cancellation.poll((int) index);
 						LmdbNativeProbeDeadline.poll((int) index);
 						append(result, input.readLong(), input.readLong());
 					}
+				}
+			}
+			for (Page page = first; page != null; page = page.next) {
+				for (int cell = 0; cell < page.used; cell += 2) {
+					cancellation.poll(cell);
+					LmdbNativeProbeDeadline.poll(cell);
+					append(result, page.pairs[cell], page.pairs[cell + 1]);
 				}
 			}
 			cancellation.check();
@@ -214,7 +243,7 @@ final class NativeBoundedConcat implements AutoCloseable {
 				path = null;
 			}
 		}, null);
-		ids = weights = null;
+		first = last = null;
 		failure = KernelRuntime.closeResource(memory, failure);
 		if (failure != null) {
 			NativeContextClosingIteration.throwFailure(failure);

@@ -16,6 +16,7 @@ import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -72,10 +73,10 @@ final class NativeScalarCosts {
 	}
 
 	/** Typed leaf work can be composed without copying the algebra of a boolean subtree. */
-	record ScalarWork(double operators, long decodedSlots, boolean variableWork) {
+	record ScalarWork(double operators, long decodedSlots, boolean variableWork, long textSlots) {
 		ScalarWork booleanCombination(ScalarWork right) {
 			return new ScalarWork(1D + operators + right.operators, decodedSlots | right.decodedSlots,
-					variableWork || right.variableWork);
+					variableWork || right.variableWork, textSlots | right.textSlots);
 		}
 
 		LmdbNativeCostVector features() {
@@ -101,6 +102,7 @@ final class NativeScalarCosts {
 		class Operations extends AbstractQueryModelVisitor<RuntimeException> {
 			double operators;
 			long decodedSlots;
+			long textSlots;
 			boolean variableWork;
 			int lexicalDepth;
 
@@ -125,6 +127,9 @@ final class NativeScalarCosts {
 					Integer slot = scalar.slotMapping().get(variable.getName());
 					if (slot != null) {
 						decodedSlots |= 1L << slot;
+						if (readsText(variable.getParentNode())) {
+							textSlots |= 1L << slot;
+						}
 					}
 				}
 				super.meetNode(node);
@@ -142,7 +147,23 @@ final class NativeScalarCosts {
 		}
 		Operations operations = new Operations();
 		scalar.expression().visit(operations);
-		return new ScalarWork(operations.operators, operations.decodedSlots, operations.variableWork);
+		return new ScalarWork(operations.operators, operations.decodedSlots, operations.variableWork,
+				operations.textSlots);
+	}
+
+	/** The decode estimate also includes numeric functions. Only a direct lexical operand justifies finer scans. */
+	private static boolean readsText(QueryModelNode parent) {
+		if (parent instanceof Str || parent instanceof Regex) {
+			return true;
+		}
+		if (!(parent instanceof FunctionCall call)) {
+			return false;
+		}
+		// The scheduler separately requires a pure plan, which rejects unrecognized and replaced functions.
+		String uri = call.getURI();
+		return FN.CONTAINS.stringValue().equals(uri) || FN.STARTS_WITH.stringValue().equals(uri)
+				|| FN.ENDS_WITH.stringValue().equals(uri) || FN.STRING_LENGTH.stringValue().equals(uri)
+				|| FN.LOWER_CASE.stringValue().equals(uri) || FN.UPPER_CASE.stringValue().equals(uri);
 	}
 
 	static LmdbNativeCostVector forInput(LmdbNativeCostVector work, SlotPlan input, RowState row, long mask) {

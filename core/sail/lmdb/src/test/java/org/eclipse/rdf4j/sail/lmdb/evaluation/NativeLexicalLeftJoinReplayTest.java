@@ -29,18 +29,22 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import jdk.jfr.Recording;
-import jdk.jfr.consumer.RecordingFile;
 
 /** Lifecycle and exact compatibility contracts for the materialized lexical OPTIONAL arm. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -50,14 +54,59 @@ class NativeLexicalLeftJoinReplayTest {
 	private static final int LEFT = 2;
 	private static final int SUMMARY = 3;
 	private static final long UNKNOWN = NativeLmdbQuerySource.UNKNOWN_ID;
-	private static final long REPLAY_LIMIT = 16_384L;
+	private static final long GROUP_LIMIT = 16_384L;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void optionalReusesAnIndependentSubqueryWithoutCopyingItsRows(boolean factorized) throws IOException {
+		try (Fixture fixture = new Fixture("key", "right", "left")) {
+			var vf = SimpleValueFactory.getInstance();
+			Value key = vf.createIRI("urn:report:buyer");
+			Value right = vf.createLiteral("credit rating");
+			long keyId = fixture.term(key);
+			long rightId = fixture.term(right);
+			long other = fixture.term(vf.createIRI("urn:report:other"));
+			var binding = new MapBindingSet();
+			binding.addBinding("key", key);
+			binding.addBinding("right", right);
+			var opens = new AtomicInteger();
+			var subquery = new NativeSubqueryPlan(input -> {
+				opens.incrementAndGet();
+				return new CloseableIteratorIteration<>(List.<BindingSet>of(binding, binding).iterator());
+			}, new int[] { RIGHT, KEY }, new String[] { "right", "key" }, new int[0], new String[0]);
+			try (var cursor = subquery.openSolutions(fixture.row)) {
+				assertThat(cursor.next()).isNotNull();
+				assertThat(cursor.next()).isNotNull();
+				assertThat(cursor.next()).isNull();
+			}
+			var ledger = fixture.source.executionContext().memoryLedger();
+			long retained = ledger.usedBytes();
+			var left = SlotPlan.values(new ValuesRow[] {
+					new ValuesRow(new int[] { KEY }, new long[] { keyId }),
+					new ValuesRow(new int[] { KEY }, new long[] { other }),
+					new ValuesRow(new int[] { KEY }, new long[] { keyId }) });
+			var plan = new LeftJoinPlan(left, subquery, new int[] { KEY });
+			try (RowCursor cursor = factorized
+					? LmdbNativeFactorRows.asRows(LmdbNativeFactorAlgebra.open(plan, fixture.row), fixture.row)
+					: new LexicalLeftJoinCursor(left, subquery, new int[] { KEY }, fixture.row)) {
+				assertThat(ledger.usedBytes()).as("one owner for the independent right relation").isEqualTo(retained);
+				for (long value : new long[] { rightId, rightId, UNKNOWN, rightId, rightId }) {
+					assertThat(cursor.next()).isTrue();
+					assertThat(fixture.row.id(RIGHT)).isEqualTo(value);
+				}
+				assertThat(cursor.next()).isFalse();
+			}
+			assertThat(opens).hasValue(1);
+			assertThat(fixture.row.boundMask()).isZero();
+		}
+	}
 
 	@Test
-	void lexicalRightRowsUseBoundedSpillReplayAndReleaseAfterExactFanout(@TempDir Path directory) throws Exception {
+	void lexicalRightRowsStayInMemoryAndReleaseAfterExactFanout(@TempDir Path directory) throws Exception {
 		String previousBudget = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager previousManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4L << 20, 4L << 20);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(REPLAY_LIMIT));
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(GROUP_LIMIT));
 		LmdbNativeHashJoin.queryMemoryOverride = manager;
 		Path recordingPath = directory.resolve("lexical-left-replay.jfr");
 		try (Fixture fixture = new Fixture("key", "right", "left")) {
@@ -78,16 +127,14 @@ class NativeLexicalLeftJoinReplayTest {
 					new ValuesRow(new int[] { KEY, LEFT }, new long[] { key, left }) }), leftCounts, null);
 			long baseline = manager.usedBytes();
 			try (Recording recording = new Recording()) {
-				recording.enable("org.eclipse.rdf4j.lmdb.NativeExecutionPhase")
-						.withThreshold(Duration.ZERO)
-						.withStackTrace();
+				recording.enable("jdk.FileWrite").withThreshold(Duration.ZERO).withStackTrace();
 				recording.start();
 				try (LexicalLeftJoinCursor cursor = new LexicalLeftJoinCursor(leftPlan, right, new int[] { KEY },
 						fixture.row)) {
 					long retained = manager.usedBytes() - baseline;
 					assertThat(retained).as("the materialized right side must have a query-ledger owner")
-							.isPositive()
-							.isLessThanOrEqualTo(REPLAY_LIMIT);
+							.isGreaterThan(GROUP_LIMIT)
+							.isLessThanOrEqualTo(manager.perQueryMaxBytes() - baseline);
 					List<Long> actual = new ArrayList<>();
 					while (cursor.next()) {
 						assertThat(fixture.row.id(KEY)).isEqualTo(key);
@@ -109,9 +156,7 @@ class NativeLexicalLeftJoinReplayTest {
 			assertThat(manager.usedBytes())
 					.as("closing the lexical result releases its replay reservation without touching the term owner")
 					.isEqualTo(baseline);
-			assertThat(hasReplaySpill(recordingPath))
-					.as("the large right relation must use the bounded spill replay")
-					.isTrue();
+			assertThat(NativeResultReplayTest.hasReplayFileWrite(recordingPath)).isFalse();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
 			restoreProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previousBudget);
@@ -357,7 +402,7 @@ class NativeLexicalLeftJoinReplayTest {
 		String previousBudget = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager previousManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4L << 20, 4L << 20);
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(REPLAY_LIMIT));
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(GROUP_LIMIT));
 		LmdbNativeHashJoin.queryMemoryOverride = manager;
 		Path recordingPath = directory.resolve("lexical-left-open-failure.jfr");
 		try (Fixture fixture = new Fixture("key", "right", "left")) {
@@ -388,9 +433,7 @@ class NativeLexicalLeftJoinReplayTest {
 				}
 			};
 			try (Recording recording = new Recording()) {
-				recording.enable("org.eclipse.rdf4j.lmdb.NativeExecutionPhase")
-						.withThreshold(Duration.ZERO)
-						.withStackTrace();
+				recording.enable("jdk.FileWrite").withThreshold(Duration.ZERO).withStackTrace();
 				recording.start();
 				try {
 					Throwable failure = catchThrowable(
@@ -409,7 +452,7 @@ class NativeLexicalLeftJoinReplayTest {
 					.isEqualTo(baseline);
 			assertThat(memoryAtLeftOpen.get()).as("right replay ownership must be acquired before opening left")
 					.isGreaterThan(baseline);
-			assertThat(hasReplaySpill(recordingPath)).isTrue();
+			assertThat(NativeResultReplayTest.hasReplayFileWrite(recordingPath)).isFalse();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
 			restoreProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previousBudget);
@@ -582,21 +625,6 @@ class NativeLexicalLeftJoinReplayTest {
 				return delegate.producedMask();
 			}
 		};
-	}
-
-	private static boolean hasReplaySpill(Path path) throws IOException {
-		return RecordingFile.readAllEvents(path)
-				.stream()
-				.anyMatch(event -> event.getEventType().getName().equals("org.eclipse.rdf4j.lmdb.NativeExecutionPhase")
-						&& event.getString("phase").equals("spill")
-						&& event.getStackTrace() != null
-						&& event.getStackTrace()
-								.getFrames()
-								.stream()
-								.anyMatch(frame -> frame.getMethod()
-										.getType()
-										.getName()
-										.equals(NativeResultReplay.class.getName())));
 	}
 
 	private static void restoreProperty(String property, String previous) {

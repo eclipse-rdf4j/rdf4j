@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAcces
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -467,6 +468,109 @@ class LmdbNativePackedFtreeStructuredGroupsTest {
 	}
 
 	@Test
+	void aWitnessLocalEndpointDoesNotRequireAnOuterRow() throws Exception {
+		TestGraph graph = witnessStar();
+		RowState row = row(graph.source(), "s", "a", "b", "local");
+		try {
+			for (boolean inverse : new boolean[] { false, true }) {
+				Term s = inverse ? Term.slot(3) : Term.slot(0);
+				Term o = inverse ? Term.slot(0) : Term.slot(3);
+				NativeBooleanFilter exists = new StatementPatternExistsFilter(row.source, s, Term.constant(P3), o,
+						Term.unbound(), ContextConstraint.UNRESTRICTED, false);
+				MultiJoinPlan input = join(pattern(0, P1, 1), pattern(0, P2, 2)).withFilter(exists, 1L);
+				LmdbNativePackedFtree.Plan plan = LmdbNativePackedFtree.Planner.plan(input, row, new int[0]);
+				assertNotNull(plan);
+				assertEquals(1, plan.bySlot.get(0).witnesses.length);
+				assertEquals(0, plan.bySlot.get(0).filters.length);
+				try (LmdbNativePackedFtree.Runtime runtime = LmdbNativePackedFtree.Runtime.open(plan, row)) {
+					assertNotNull(runtime);
+					assertEquals(inverse ? 1L : 2L, runtime.nextChunk().computeSubtreeCountsInterpreted(false));
+				}
+				assertEquals(NativeLmdbQuerySource.UNKNOWN_ID, row.slots[3]);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void workerOwnershipPreservesPackedWitnessShape() {
+		TestGraph graph = witnessStar();
+		RowState row = row(graph.source(), "s", "a", "b");
+		NativeFilterLease lease = new NativeFilterLease();
+		try {
+			NativeBooleanFilter exists = new StatementPatternExistsFilter(row.source, Term.slot(0), Term.constant(P3),
+					Term.unbound(), Term.unbound(), ContextConstraint.UNRESTRICTED, false);
+			MultiJoinPlan base = join(pattern(0, P1, 1), pattern(0, P2, 2));
+			var parent = LmdbNativePackedFtree.Planner.plan(base.withFilter(exists, 1L), row, new int[0]);
+			assertNotNull(parent);
+			assertEquals(1, parent.bySlot.get(0).witnesses.length);
+			NativeBooleanFilter fork = exists.forkForParallelWorker();
+			NativeBooleanFilter worker = lease.borrow(new CloseOnceNativeBooleanFilter(fork));
+			var rebound = LmdbNativePackedFtree.Planner.rebindForWorker(parent, base.withFilter(worker, 1L), row);
+			assertNotNull(rebound);
+			assertEquals(1, rebound.bySlot.get(0).witnesses.length);
+			assertSame(fork, rebound.bySlot.get(0).witnesses[0].fallback);
+		} finally {
+			lease.discard();
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void correlatedAndFixedEndpointsStayOnTheRowPath() {
+		TestGraph graph = witnessStar();
+		RowState row = row(graph.source(), "s", "a", "b", "local");
+		try {
+			NativeBooleanFilter exists = new StatementPatternExistsFilter(row.source, Term.slot(0), Term.constant(P3),
+					Term.slot(3), Term.unbound(), ContextConstraint.UNRESTRICTED, false);
+			MultiJoinPlan base = join(pattern(0, P1, 1), pattern(0, P2, 2));
+			assertRowWitness(base.withFilter(exists, 1L | (1L << 3)), row);
+			PatternPlan fixed = new PatternPlan(Term.slot(0), Term.constantSlot(3, P1), Term.slot(1), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, 2D);
+			assertRowWitness(join(fixed, pattern(0, P2, 2)).withFilter(exists, 1L), row);
+			for (int endpoint : new int[] { 0, 1 }) {
+				var pair = new StatementPatternExistsFilter(row.source, Term.slot(0), Term.constant(P3),
+						Term.slot(endpoint), Term.unbound(), ContextConstraint.UNRESTRICTED, false);
+				assertRowWitness(base.withFilter(pair, 1L), row);
+			}
+			var named = new StatementPatternExistsFilter(row.source, Term.slot(0), Term.constant(P3),
+					Term.slot(3), Term.unbound(), ContextConstraint.UNRESTRICTED, true);
+			assertRowWitness(base.withFilter(named, 1L), row);
+			var input = base.withFilter(exists, 1L);
+			var parent = LmdbNativePackedFtree.Planner.plan(input, row, new int[0]);
+			assertNotNull(parent);
+			assertEquals(1, parent.bySlot.get(0).witnesses.length);
+			assertTrue(row.bind(3, 30L));
+			assertRowWitness(input, row);
+			var rebound = LmdbNativePackedFtree.Planner.rebindForWorker(parent, input, row);
+			assertNotNull(rebound);
+			assertEquals(1, rebound.bySlot.get(0).filters.length);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private static void assertRowWitness(MultiJoinPlan input, RowState row) {
+		var plan = LmdbNativePackedFtree.Planner.plan(input, row, new int[0]);
+		assertNotNull(plan);
+		assertEquals(1, plan.bySlot.get(0).filters.length);
+		assertEquals(0, plan.bySlot.get(0).witnesses.length);
+	}
+
+	private static TestGraph witnessStar() {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1, 10, 0);
+		graph.add(P1, 1, 11, 0);
+		graph.add(P1, 2, 12, 0);
+		graph.add(P2, 1, 20, 0);
+		graph.add(P2, 2, 21, 0);
+		graph.add(P3, 1, 30, 0);
+		graph.add(P3, 31, 2, 0);
+		return graph;
+	}
+
+	@Test
 	void workerPlanRebindPreservesParentTopologyAndSeeds() {
 		TestGraph graph = new TestGraph();
 		graph.add(P1, 1, 10, 0);
@@ -478,7 +582,7 @@ class LmdbNativePackedFtreeStructuredGroupsTest {
 		LmdbNativePackedFtree.Plan parent = LmdbNativePackedFtree.Planner.plan(join, row,
 				new int[] { 0, 1, 2 });
 		assertNotNull(parent);
-		LmdbNativePackedFtree.Plan rebound = LmdbNativePackedFtree.Planner.rebindForWorker(parent, join);
+		LmdbNativePackedFtree.Plan rebound = LmdbNativePackedFtree.Planner.rebindForWorker(parent, join, row);
 		assertNotNull(rebound);
 		assertTrue(parent.root != rebound.root);
 		assertEquals(parent.root.slot, rebound.root.slot);

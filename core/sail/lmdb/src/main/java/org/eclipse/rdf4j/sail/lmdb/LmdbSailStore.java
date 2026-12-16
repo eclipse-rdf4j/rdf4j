@@ -4658,6 +4658,7 @@ class LmdbSailStore implements SailStore {
 	final class ReadView implements AutoCloseable {
 		private final Txn tripleTxn;
 		private final long tripleTxnVersion;
+		private final Object contextCatalogVersion;
 		private final ValueStore.ReadSnapshot valueSnapshot;
 		private final Function<Value, Value> valuePreparer;
 		private final Function<Value, Value> valueCapturer;
@@ -4684,6 +4685,8 @@ class LmdbSailStore implements SailStore {
 				long capturedNamespaceGeneration, long capturedPublicationVersion, ReadViewLease growthLease) {
 			this.tripleTxn = tripleTxn;
 			this.tripleTxnVersion = tripleTxn.version();
+			long revision = tripleTxn.snapshotRevision();
+			this.contextCatalogVersion = revision < 0L ? this : new ContextCatalogVersion(tripleStore, revision);
 			this.valueSnapshot = valueSnapshot;
 			this.valuePreparer = valueStore.valuePreparer(valueSnapshot);
 			this.valueCapturer = valueStore.valueCapturer(valueSnapshot);
@@ -13970,6 +13973,9 @@ class LmdbSailStore implements SailStore {
 		throw new IllegalArgumentException("Unsupported RDF value: " + type.getName());
 	}
 
+	private record ContextCatalogVersion(TripleStore store, long statementRevision) {
+	}
+
 	/** Holds the transaction-manager read lock until every source in one parallel snapshot family has closed. */
 	private final class ParallelSnapshotLease {
 
@@ -14378,6 +14384,20 @@ class LmdbSailStore implements SailStore {
 			if (closed.get()) {
 				throw new QueryInterruptedException("Parallel source has been closed");
 			}
+		}
+
+		@Override
+		public ContextCatalog contextCatalog() {
+			checkOpen();
+			return new ContextCatalog(lease.readView.contextCatalogVersion, () -> {
+				checkOpen();
+				try {
+					return new LmdbContextIterator(tripleStore.getContexts(txn), valueStore,
+							lease.readView.valueSnapshot());
+				} catch (IOException e) {
+					throw new SailException("Unable to get contexts", e);
+				}
+			});
 		}
 
 		@Override
@@ -15446,6 +15466,11 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return directAdjacency != null;
+		}
+
+		@Override
 		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 			checkOpen();
 			if (!hasStatementsInSource()) {
@@ -16374,6 +16399,15 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public Value lazyValue(long id) throws QueryEvaluationException {
 			return lazyValue(id, ValuePosition.NONE);
+		}
+
+		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			if (closed.get() || storeTxnStarted.get()) {
+				return null;
+			}
+			// The read snapshot reserves its epoch independently, including when the dataset retires mid-scan.
+			return readView.valueSnapshot().openWorkerDictionaryReader();
 		}
 
 		@Override
@@ -17609,6 +17643,11 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return directAdjacency != null;
+		}
+
+		@Override
 		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 			return withNativeSourceRead(() -> {
 				if (!hasStatementsInSource() || !directEligible()) {
@@ -18563,6 +18602,15 @@ class LmdbSailStore implements SailStore {
 			} catch (IOException e) {
 				throw new SailException("Unable to get contexts", e);
 			}
+		}
+
+		@Override
+		public ContextCatalog contextCatalog() {
+			if (!txn.isReadOnly() || storeTxnStarted.get()) {
+				return null;
+			}
+			ensureSnapshot();
+			return new ContextCatalog(readView.contextCatalogVersion, this::getContextIDs);
 		}
 
 		@Override

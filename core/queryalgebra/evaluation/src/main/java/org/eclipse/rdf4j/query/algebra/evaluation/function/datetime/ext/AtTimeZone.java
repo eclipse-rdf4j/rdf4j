@@ -50,8 +50,12 @@ public class AtTimeZone extends DateTimeFunction {
 		} catch (DateTimeException e) {
 			throw new ValueExprEvaluationException("Unknown time zone for " + getURI() + ": " + args[1], e);
 		}
-		ZonedDateTime zoned = t.hasOffset() ? t.toOffsetDateTime().atZoneSameInstant(zone)
-				: ZonedDateTime.of(t.local(), zone);
+		ZonedDateTime zoned;
+		try {
+			zoned = t.hasOffset() ? t.toOffsetDateTime().atZoneSameInstant(zone) : ZonedDateTime.of(t.local(), zone);
+		} catch (DateTimeException | ArithmeticException e) {
+			throw new ValueExprEvaluationException("Cannot convert " + args[0] + " to time zone " + zone, e);
+		}
 		// the result is an xsd:dateTime for every input with a date part (including xsd:dateTimeStamp), as documented
 		Kind kind = t.kind() == Kind.TIME ? Kind.TIME : Kind.DATE_TIME;
 		return DateTimeSupport.toLiteral(valueFactory, kind, zoned.toLocalDateTime(), zoned.getOffset());

@@ -268,7 +268,7 @@ final class LmdbNativePlanExecutionProfile {
 			return quotedChild(exclusive.lexical().physicalInput().operations());
 		}
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.physicalInput() != null) {
-			return quotedChild(lexical.physicalInput().replayed(lexical.outNames().length).operations());
+			return quotedChild(lexical.physicalInput().replayed().operations());
 		}
 		if (isIsland(plan)) {
 			return island(plan, mask);
@@ -346,6 +346,9 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** An island's own work estimate, or the sweep where it has none. */
 	private LmdbNativeCostVector island(SlotPlan plan, long mask) {
+		if (plan instanceof NativeGraphPlan graph) {
+			return LmdbNativeCostVectors.unpriced(plan, row, mask, rowFeature()).plus(graph.bodyWork(row, mask));
+		}
 		LmdbNativeWork work = plan.estimateWork(row, mask);
 		return work.known() ? LmdbNativeCostQuote.ofWork(work, Double.NaN).total()
 				: LmdbNativeCostVectors.unpriced(plan, row, mask, rowFeature());
@@ -379,12 +382,11 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()
 				&& lexical.physicalInput() != null) {
 			NativeAggregateCostQuotes.Input input = lexical.physicalInput();
-			int columns = lexical.outNames().length;
-			LmdbNativeCostVector first = quotedChild(input.replayed(columns).operations());
+			LmdbNativeCostVector first = quotedChild(input.replayed().operations());
 			var firstOpen = new LmdbNativeWork.RowBounds(Math.min(1D, prefixBounds.low()),
 					Math.min(1D, prefixBounds.high()));
 			return LmdbNativeCostVectors.repeated(first, Math.min(1D, prefixRows), firstOpen)
-					.plus(input.reread(columns, prefixRows, prefixBounds));
+					.plus(input.reread(prefixRows, prefixBounds));
 		}
 		if (isIsland(plan) && !correlated(plan, mask)) {
 			double replayed = rows(plan, mask);
@@ -454,6 +456,18 @@ final class LmdbNativePlanExecutionProfile {
 			double runs) {
 		// This filter runs on the prefix cursor's representative, with its lexical slots already bound.
 		return new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL).filter(guard, runs, available, available);
+	}
+
+	/** Native predicates executed outside a general cursor or kernel, with a separately established input size. */
+	static LmdbNativeCostVector nativeFilter(NativeBooleanFilter filter, RowState row, long available,
+			double rows, LmdbNativeWork.RowBounds bounds) {
+		LmdbNativePlanExecutionProfile profile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL);
+		if (bounds.high() == 0D) {
+			return LmdbNativeCostVector.zero();
+		}
+		double expected = Double.isNaN(rows) ? LmdbNativeCostVectors.perRow(Feature.INTERPRETED_ROW, rows, row)
+				.expected(Feature.INTERPRETED_ROW) : rows;
+		return LmdbNativeCostVectors.repeated(profile.filter(filter, 1D, available, 0L), expected, bounds);
 	}
 
 	/** The access work an EXISTS witness in {@code filter} does over {@code rows} rows bound by {@code mask}. */

@@ -20,8 +20,6 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Featur
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.OPEN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW;
-import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.REPLAY_READ_CELL;
-import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.REPLAY_WRITE_CELL;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SCANNED_ROW;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SORT_N_LOG2_N;
 
@@ -49,6 +47,13 @@ final class NativeAggregateCostQuotes {
 	private final long recordBytes;
 	private final StringBuilder telemetry;
 	private final List<SnapshotRow> snapshotRows;
+
+	private long groupWorkspaceEstimate(int simultaneousArenas) {
+		var manager = LmdbNativeHashJoin.queryMemory();
+		var ledger = row.memoryScope.ledger(manager);
+		long available = Math.min(ledger.regularRemainingBytes(), manager.maxBytes() - manager.usedBytes());
+		return Math.max(4096L, Math.min(available, NativeCountGroupStore.configuredMaxBytes()) / simultaneousArenas);
+	}
 
 	private record SnapshotRow(String strategy, NativePhysicalWorkQuote physical, NativePhysicalWorkQuote estimate,
 			String representation) {
@@ -294,7 +299,7 @@ final class NativeAggregateCostQuotes {
 			if (!projectedDomain) {
 				double comparisons = sortComparisons(rows);
 				double maximumComparisons = upperSortComparisons(description.highRows);
-				long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 2L);
+				long arenaBytes = groupWorkspaceEstimate(2);
 				double runs = Math.max(1D,
 						Math.ceil(LmdbNativeCostVector.upperMultiply(description.highRows, recordBytes) / arenaBytes));
 				// Two bounded sorts restore exact membership and encounter order. External runs add merge passes.
@@ -340,7 +345,7 @@ final class NativeAggregateCostQuotes {
 				}
 			}
 			eventWidth += membershipWidth;
-			long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 3L);
+			long arenaBytes = groupWorkspaceEstimate(3);
 			double runs = Math.max(1D, Math.ceil(LmdbNativeCostVector.upperMultiply(maximumEventsHigh,
 					8D * eventWidth) / arenaBytes));
 			double passes = Math.ceil(Math.log(runs) / Math.log(2D));
@@ -364,7 +369,7 @@ final class NativeAggregateCostQuotes {
 					? Math.min(description.highRows, producerWork.retainedRows())
 					: description.highRows;
 			double maximumComparisons = upperSortComparisons(maximumRetained);
-			long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes());
+			long arenaBytes = groupWorkspaceEstimate(1);
 			double runs = Math.max(1D, Math.ceil(multiply(retainedRows, recordBytes) / arenaBytes));
 			double maximumRuns = Math.max(1D,
 					Math.ceil(LmdbNativeCostVector.upperMultiply(maximumRetained, recordBytes) / arenaBytes));
@@ -448,7 +453,7 @@ final class NativeAggregateCostQuotes {
 		long entryBytes = 8L * (2L * owner.groupSlots.length + 4L + lanes);
 		double rows = multiply(input.rows, 1D + memberships);
 		double maximum = LmdbNativeCostVector.upperMultiply(input.highRows, 1D + memberships);
-		long arena = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 3L);
+		long arena = groupWorkspaceEstimate(3);
 		double runs = Math.max(1D, Math.ceil(multiply(rows, entryBytes) / arena));
 		double maxRuns = Math.max(1D,
 				Math.ceil(LmdbNativeCostVector.upperMultiply(maximum, entryBytes) / arena));
@@ -484,7 +489,7 @@ final class NativeAggregateCostQuotes {
 		}
 		if (plan instanceof NativeSubqueryPlan subquery) {
 			Input child = subquery.physicalInput();
-			return child == null ? null : child.replayed(subquery.outNames().length);
+			return child == null ? null : child.replayed();
 		}
 		if (plan instanceof PatternPlan pattern) {
 			double rows = pattern.estimateForBoundMask(boundMask, row.source);
@@ -634,40 +639,16 @@ final class NativeAggregateCostQuotes {
 					operations().plus(membership), evidence);
 		}
 
-		Input replayed(int columns) {
-			long minimumWidth = NativeLazyResultReplay.minimumRetainedBytes(columns);
-			long capacity = NativeLazyResultReplay.residentCapacity();
-			double lowWrites = lowRows > capacity / minimumWidth ? multiply(lowRows, columns) : 0D;
-			double expectedWrites = rows > capacity / minimumWidth ? multiply(rows, columns) : 0D;
-			double highWrites = LmdbNativeCostVector.upperMultiply(highRows, columns);
-			// Subsequent readers are priced at the operator that reopens the subquery. The initial reader may
-			// read the primed first row from disk, and directly receives every row it advances the producer for.
-			double highReads = Math.min(1D, highRows) * columns;
-			LmdbNativeCostVector replay = LmdbNativeCostVector.builder()
-					.add(REPLAY_PUBLICATION_ROW, lowRows, rows, highRows)
-					.add(REPLAY_WRITE_CELL, lowWrites, expectedWrites, highWrites)
-					.add(REPLAY_READ_CELL, capacity < minimumWidth ? Math.min(1D, lowRows) * columns : 0D,
-							capacity < minimumWidth ? Math.min(1D, rows) * columns : 0D, highReads)
-					.build();
-			long changed = NativePhysicalWorkEvidence.bit(REPLAY_PUBLICATION_ROW)
-					| NativePhysicalWorkEvidence.bit(REPLAY_WRITE_CELL)
-					| NativePhysicalWorkEvidence.bit(REPLAY_READ_CELL);
+		Input replayed() {
+			// Publish each occurrence once. The shared pages have no external write or read phase.
+			LmdbNativeCostVector replay = LmdbNativeCostVector.bounds(REPLAY_PUBLICATION_ROW, lowRows, rows, highRows);
 			return new Input(rows, scanned, seeks, expressions, decoded, lowRows, highRows, inherited.plus(replay),
-					withoutOwnedTotals(workEvidence, changed));
+					withoutOwnedTotals(workEvidence, NativePhysicalWorkEvidence.bit(REPLAY_PUBLICATION_ROW)));
 		}
 
-		LmdbNativeCostVector reread(int columns, double opens, LmdbNativeWork.RowBounds bounds) {
-			long fittingRows = NativeLazyResultReplay.residentCapacity()
-					/ NativeLazyResultReplay.minimumRetainedBytes(columns);
-			// Every later opener visits the already-published rows. Each visit may read encoded cells from
-			// disk, but an in-memory replay still pays for cursor traversal and adapting the replayed row.
-			LmdbNativeCostVector reader = LmdbNativeCostVector.builder()
-					.add(INTERPRETED_ROW, lowRows, rows, highRows)
-					.add(REPLAY_READ_CELL,
-							lowRows > fittingRows ? multiply(lowRows, columns) : 0D,
-							rows > fittingRows ? multiply(rows, columns) : 0D,
-							LmdbNativeCostVector.upperMultiply(highRows, columns))
-					.build();
+		LmdbNativeCostVector reread(double opens, LmdbNativeWork.RowBounds bounds) {
+			// The first consumer receives produced rows directly. Later readers traverse the retained rows.
+			LmdbNativeCostVector reader = LmdbNativeCostVector.bounds(INTERPRETED_ROW, lowRows, rows, highRows);
 			return LmdbNativeCostVectors.repeated(reader, Math.max(0D, opens - 1D),
 					new LmdbNativeWork.RowBounds(Math.max(0D, bounds.low() - 1D),
 							Math.max(0D, bounds.high() - 1D)));

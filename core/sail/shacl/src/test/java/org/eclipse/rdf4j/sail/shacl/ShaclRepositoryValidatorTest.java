@@ -21,8 +21,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.Model;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -35,6 +39,9 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.eclipse.rdf4j.sail.shacl.ast.ShaclSparqlConstraintFailureException;
 import org.eclipse.rdf4j.sail.shacl.results.ValidationReport;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Bulk validation of existing data that only talks to the Repository API through SPARQL queries.
@@ -113,17 +120,18 @@ class ShaclRepositoryValidatorTest {
 
 	@Test
 	void unsupportedShapesAreSkipped() throws IOException {
-		// sh:minInclusive can not be validated with the generated SPARQL queries, so the shape is skipped
+		// sh:lessThan can not be validated with the generated SPARQL queries, so the shape is skipped
 		Repository shapes = repositoryWith(PREFIXES + """
 				ex:SparqlShape a sh:NodeShape ;
 				  sh:targetClass ex:Person ;
-				  sh:property [ sh:path ex:age ; sh:minInclusive 18 ] .
+				  sh:property [ sh:path ex:age ; sh:lessThan ex:max ] .
 				""");
 		Repository data = repository();
 
 		try (RepositoryConnection conn = data.getConnection()) {
 			conn.add(iri("http://example.com/ns#alice"), RDF.TYPE, iri("http://example.com/ns#Person"));
 			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#age"), literal(5));
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#max"), literal(3));
 		}
 
 		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
@@ -293,7 +301,7 @@ class ShaclRepositoryValidatorTest {
 		Repository shapes = repositoryWith(MIN_COUNT_SHAPE + """
 				ex:SparqlShape a sh:NodeShape ;
 				  sh:targetClass ex:Person ;
-				  sh:property [ sh:path ex:age ; sh:minInclusive 18 ] .
+				  sh:property [ sh:path ex:age ; sh:lessThan ex:max ] .
 				""");
 		Repository data = repository();
 
@@ -336,6 +344,459 @@ class ShaclRepositoryValidatorTest {
 		}
 
 		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	@Test
+	void reportsNodesThatViolateAllAlternativesOfShOr() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:or (
+				    [ sh:property [ sh:path ex:height ; sh:minCount 1 ] ;
+				      sh:property [ sh:path ex:width ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:area ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "invalid1", "height");
+			person(conn, "invalid2");
+			person(conn, "valid1", "height", "width");
+			person(conn, "valid2", "area", "height", "width");
+			person(conn, "valid3", "area", "height");
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertFalse(report.conforms());
+		assertEquals(2, report.getValidationResult().size());
+		assertEquals(Set.of(EX + "invalid1", EX + "invalid2"), focusNodes(report));
+		assertEquals(Set.of(SHACL.OR_CONSTRAINT_COMPONENT),
+				report.asModel().filter(null, SHACL.SOURCE_CONSTRAINT_COMPONENT, null).objects());
+		assertEquals(focusNodes(report), report.asModel()
+				.filter(null, SHACL.VALUE, null)
+				.objects()
+				.stream()
+				.map(Value::stringValue)
+				.collect(Collectors.toSet()));
+	}
+
+	@Test
+	void alternativeOfShOrCanContainShOr() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:or (
+				    [ sh:or (
+				      [ sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				      [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				    ) ]
+				    [ sh:property [ sh:path ex:c ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "invalid");
+			person(conn, "validA", "a");
+			person(conn, "validB", "b");
+			person(conn, "validC", "c");
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertEquals(Set.of(EX + "invalid"), focusNodes(report));
+	}
+
+	@Test
+	void shOrWithDeactivatedAlternativeIsNeverViolated() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:or (
+				    [ sh:deactivated true ; sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "withoutProperties");
+		}
+
+		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	@Test
+	void shOrInPropertyShapeIsSkipped() throws IOException {
+		// sh:or is only supported on node shapes for now, so the shape is skipped
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:child ; sh:or (
+				    [ sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				  ) ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "parent");
+			person(conn, "child");
+			conn.add(iri(EX + "parent"), iri(EX + "child"), iri(EX + "child"));
+		}
+
+		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	@Test
+	void reportsNodesThatViolateAnyMemberOfShAndOnce() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:and (
+				    [ sh:property [ sh:path ex:height ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:width ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "onlyHeight", "height");
+			person(conn, "onlyWidth", "width");
+			person(conn, "neither");
+			person(conn, "valid", "height", "width");
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertFalse(report.conforms());
+		// "neither" violates both members and is still reported once
+		assertEquals(3, report.getValidationResult().size());
+		assertEquals(Set.of(EX + "onlyHeight", EX + "onlyWidth", EX + "neither"), focusNodes(report));
+		assertEquals(Set.of(SHACL.AND_CONSTRAINT_COMPONENT),
+				report.asModel().filter(null, SHACL.SOURCE_CONSTRAINT_COMPONENT, null).objects());
+	}
+
+	@Test
+	void shAndIgnoresDeactivatedMembers() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:and (
+				    [ sh:deactivated true ; sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "withoutB", "a");
+			person(conn, "withB", "b");
+		}
+
+		assertEquals(Set.of(EX + "withoutB"), focusNodes(new ShaclRepositoryValidator().validate(data, shapes)));
+	}
+
+	@Test
+	void shAndCanBeUsedInAlternativeOfShOr() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:or (
+				    [ sh:and (
+				      [ sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				      [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				    ) ]
+				    [ sh:property [ sh:path ex:c ; sh:minCount 1 ] ]
+				  ) .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "none");
+			person(conn, "onlyA", "a");
+			person(conn, "aAndB", "a", "b");
+			person(conn, "onlyC", "c");
+		}
+
+		assertEquals(Set.of(EX + "none", EX + "onlyA"),
+				focusNodes(new ShaclRepositoryValidator().validate(data, shapes)));
+	}
+
+	@Test
+	void shAndInPropertyShapeIsSkipped() throws IOException {
+		// sh:and is only supported on node shapes for now, so the shape is skipped
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:child ; sh:and (
+				    [ sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				    [ sh:property [ sh:path ex:b ; sh:minCount 1 ] ]
+				  ) ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "parent");
+			person(conn, "child");
+			conn.add(iri(EX + "parent"), iri(EX + "child"), iri(EX + "child"));
+		}
+
+		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	// SHACL 2.1.3.3: a shape that is also an rdfs:Class targets all instances of that class
+	@Test
+	void validatesInstancesOfShapeThatIsAlsoAClass() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:Person a <http://www.w3.org/2000/01/rdf-schema#Class>, sh:NodeShape ;
+				  sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "alice");
+			person(conn, "bob", "name");
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertFalse(report.conforms());
+		assertEquals(1, report.getValidationResult().size());
+		assertEquals(Set.of(EX + "alice"), focusNodes(report));
+	}
+
+	@Test
+	void implicitClassTargetIsNotReportedTwiceWithExplicitTarget() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:Person a <http://www.w3.org/2000/01/rdf-schema#Class>, sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "alice");
+		}
+
+		assertEquals(1, new ShaclRepositoryValidator().validate(data, shapes).getValidationResult().size());
+	}
+
+	@Test
+	void classWithoutShapeTypeIsNotAShape() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:Person a <http://www.w3.org/2000/01/rdf-schema#Class> .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "alice");
+		}
+
+		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	// the members of sh:and and the alternatives of sh:or that are always satisfied (deactivated or without any
+	// constraint) must not prevent the validation of the other constraints, even if the other members contain
+	// constraints that can not be validated on a repository
+
+	@Test
+	void shAndWithUnconstrainedMemberValidatesTheOtherMembers() throws IOException {
+		assertShapeReportsOnlyNodesWithoutName("""
+				sh:and (
+				  []
+				  [ sh:property [ sh:path ex:name ; sh:minCount 1 ] ]
+				) .
+				""");
+	}
+
+	@Test
+	void shAndWithDeactivatedUnsupportedMemberValidatesTheOtherMembers() throws IOException {
+		assertShapeReportsOnlyNodesWithoutName("""
+				sh:and (
+				  [ sh:deactivated true ; sh:property [ sh:path ex:age ; sh:minInclusive 18 ] ]
+				  [ sh:property [ sh:path ex:name ; sh:minCount 1 ] ]
+				) .
+				""");
+	}
+
+	@Test
+	void shOrWithDeactivatedAlternativeDoesNotHideOtherMembersOfShAnd() throws IOException {
+		// the sh:or is always satisfied because of the deactivated alternative, the unsupported alternative in front of
+		// it does not matter
+		assertShapeReportsOnlyNodesWithoutName("""
+				sh:and (
+				  [ sh:or (
+				    [ sh:property [ sh:path ex:age ; sh:minInclusive 18 ] ]
+				    [ sh:deactivated true ; sh:property [ sh:path ex:a ; sh:minCount 1 ] ]
+				  ) ]
+				  [ sh:property [ sh:path ex:name ; sh:minCount 1 ] ]
+				) .
+				""");
+	}
+
+	@Test
+	void shOrWithUnconstrainedAlternativeDoesNotHideOtherMembersOfShAnd() throws IOException {
+		assertShapeReportsOnlyNodesWithoutName("""
+				sh:and (
+				  [ sh:or (
+				    [ sh:property [ sh:path ex:age ; sh:minInclusive 18 ] ]
+				    []
+				  ) ]
+				  [ sh:property [ sh:path ex:name ; sh:minCount 1 ] ]
+				) .
+				""");
+	}
+
+	private void assertShapeReportsOnlyNodesWithoutName(String constraint) throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				""" + constraint);
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "withoutName");
+			person(conn, "withName", "name");
+		}
+
+		assertEquals(Set.of(EX + "withoutName"), focusNodes(new ShaclRepositoryValidator().validate(data, shapes)));
+	}
+
+	// the violation pattern of a member must be checked for every focus node, also if the target of the shape contains
+	// a
+	// subquery like sh:SPARQLTarget does
+
+	@Test
+	void shOrWithSparqlTargetChecksEveryFocusNode() throws IOException {
+		Repository shapes = repositoryWith(
+				PREFIXES + """
+						ex:S a sh:NodeShape ;
+						  sh:target [ a sh:SPARQLTarget ; sh:select "SELECT ?this WHERE { ?this a <http://example.com/ns#Person> }" ] ;
+						  sh:or ( [ sh:class ex:A ] [ sh:class ex:B ] ) .
+						""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "goodA");
+			person(conn, "goodB");
+			person(conn, "bad");
+			conn.add(iri(EX + "goodA"), RDF.TYPE, iri(EX + "A"));
+			conn.add(iri(EX + "goodB"), RDF.TYPE, iri(EX + "B"));
+		}
+
+		assertEquals(Set.of(EX + "bad"), focusNodes(new ShaclRepositoryValidator().validate(data, shapes)));
+	}
+
+	@Test
+	void shAndWithSparqlTargetChecksEveryFocusNode() throws IOException {
+		Repository shapes = repositoryWith(
+				PREFIXES + """
+						ex:S a sh:NodeShape ;
+						  sh:target [ a sh:SPARQLTarget ; sh:select "SELECT ?this WHERE { ?this a <http://example.com/ns#Person> }" ] ;
+						  sh:and ( [ sh:class ex:A ] [ sh:class ex:B ] ) .
+						""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "both");
+			person(conn, "onlyA");
+			person(conn, "onlyB");
+			person(conn, "none");
+			conn.add(iri(EX + "both"), RDF.TYPE, iri(EX + "A"));
+			conn.add(iri(EX + "both"), RDF.TYPE, iri(EX + "B"));
+			conn.add(iri(EX + "onlyA"), RDF.TYPE, iri(EX + "A"));
+			conn.add(iri(EX + "onlyB"), RDF.TYPE, iri(EX + "B"));
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertEquals(Set.of(EX + "onlyA", EX + "onlyB", EX + "none"), focusNodes(report));
+		assertEquals(3, report.getValidationResult().size());
+	}
+
+	// sh:minInclusive, sh:maxInclusive, sh:minExclusive and sh:maxExclusive: a value that can not be compared with the
+	// bound, e.g. a string and a number, is a violation
+
+	static Stream<Arguments> rangeConstraints() {
+		return Stream.of(
+				Arguments.of("sh:minInclusive 5", Set.of("low", "text")),
+				Arguments.of("sh:maxInclusive 5", Set.of("high", "text")),
+				Arguments.of("sh:minExclusive 5", Set.of("low", "equal", "text")),
+				Arguments.of("sh:maxExclusive 5", Set.of("equal", "high", "text")));
+	}
+
+	@ParameterizedTest
+	@MethodSource("rangeConstraints")
+	void reportsValuesOutsideOfTheRangeOfPropertyShape(String constraint, Set<String> violatingPersons)
+			throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:age ; %s ] .
+				""".formatted(constraint));
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			age(conn, "low", literal(4));
+			age(conn, "equal", literal(5));
+			age(conn, "high", literal(6));
+			age(conn, "text", literal("abc"));
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertEquals(violatingPersons.stream().map(p -> EX + p).collect(Collectors.toSet()), focusNodes(report));
+		assertEquals(violatingPersons.size(), report.getValidationResult().size());
+	}
+
+	@ParameterizedTest
+	@MethodSource("rangeConstraints")
+	void reportsNodesOutsideOfTheRangeOfNodeShape(String constraint, Set<String> violatingPersons)
+			throws IOException {
+		// the focus nodes are the literals themselves, the same persons as above
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:S a sh:NodeShape ;
+				  sh:targetNode 4, 5, 6, "abc" ;
+				  %s .
+				""".formatted(constraint));
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(repository(), shapes);
+
+		Set<String> expected = violatingPersons.stream()
+				.map(p -> switch (p) {
+				case "low" -> "4";
+				case "equal" -> "5";
+				case "high" -> "6";
+				default -> "abc";
+				})
+				.collect(Collectors.toSet());
+		assertEquals(expected, focusNodes(report));
+	}
+
+	private static void age(RepositoryConnection conn, String name, Value age) {
+		conn.add(iri(EX + name), RDF.TYPE, iri(EX + "Person"));
+		conn.add(iri(EX + name), iri(EX + "age"), age);
+	}
+
+	private static final String EX = "http://example.com/ns#";
+
+	private static void person(RepositoryConnection conn, String name, String... properties) {
+		conn.add(iri(EX + name), RDF.TYPE, iri(EX + "Person"));
+		for (String property : properties) {
+			conn.add(iri(EX + name), iri(EX + property), literal(1));
+		}
+	}
+
+	private static Set<String> focusNodes(ValidationReport report) {
+		return report.asModel()
+				.filter(null, SHACL.FOCUS_NODE, null)
+				.objects()
+				.stream()
+				.map(Value::stringValue)
+				.collect(Collectors.toSet());
 	}
 
 	private static Repository repositoryWith(String turtle) throws IOException {

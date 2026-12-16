@@ -94,7 +94,7 @@ if [[ "${JFR_OUTPUT}" != *"-f 1"* ]]; then
         exit 1
 fi
 
-if [[ "${JFR_OUTPUT}" != *"-XX:StartFlightRecording=settings=profile\\,dumponexit=true"* ]]; then
+if [[ "${JFR_OUTPUT}" != *"-XX:StartFlightRecording:settings=profile\\,dumponexit=true"* ]]; then
         echo "Expected JFR run to enable JFR profiling" >&2
         exit 1
 fi
@@ -155,5 +155,92 @@ if [[ "${JMH_JFR_OUTPUT}" != *"-Drdf4j.benchmark.profiling=true"* ]]; then
         echo "Expected JMH JFR run to mark benchmark profiling mode" >&2
         exit 1
 fi
+
+# Supply two real JARs. The decoy contains the JMH class and a named-section
+# Main-Class attribute, but java -jar can only launch the second archive.
+fixture="$(mktemp -d)"
+trap 'rm -rf -- "$fixture"' EXIT
+mkdir -p "$fixture/scripts" "$fixture/module/target" "$fixture/bin" "$fixture/unzip-bin" "$fixture/META-INF"
+cp "$SCRIPT" "$fixture/scripts/"
+cat > "$fixture/Main.java" <<'JAVA'
+package org.openjdk.jmh;
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("fixture benchmark launched");
+    }
+}
+JAVA
+javac -d "$fixture/classes" "$fixture/Main.java"
+write_jar() {
+    printf '%b' "$2" > "$fixture/META-INF/MANIFEST.MF"
+    jar --create --no-manifest --file "$fixture/module/target/$1" \
+        -C "$fixture" META-INF/MANIFEST.MF -C "$fixture/classes" .
+}
+decoy_manifest='Manifest-Version: 1.0\r\n\r\nName: example\r\nMain-Class: org.openjdk.jmh.Main\r\n\r\n'
+write_jar a-benchmark.jar "$decoy_manifest"
+write_jar b-benchmark.jar 'Manifest-Version: 1.0\r\nMain-Class: org.openjdk.jmh.\r\n Main\r\nClass-Path: custom-main.jar\r\n\r\n'
+cat > "$fixture/CustomMain.java" <<'JAVA'
+package example;
+public class CustomMain {
+    public static void main(String[] args) { System.out.println("custom main launched"); }
+}
+JAVA
+javac -d "$fixture/custom" "$fixture/CustomMain.java"
+jar --update --file "$fixture/module/target/a-benchmark.jar" -C "$fixture/custom" example/CustomMain.class
+for tool in awk bash cat dirname find jar java javap mkdir mktemp rm sort tee; do
+    ln -s "$(command -v "$tool")" "$fixture/bin/$tool"
+    if [[ "$tool" != jar ]]; then
+        ln -s "$(command -v "$tool")" "$fixture/unzip-bin/$tool"
+    fi
+done
+archive_paths=("$fixture/bin" "$PATH")
+if command -v unzip >/dev/null 2>&1; then
+    ln -s "$(command -v unzip)" "$fixture/unzip-bin/unzip"
+    archive_paths+=("$fixture/unzip-bin")
+fi
+runner="$fixture/scripts/run-single-benchmark.sh"
+export RDF4J_BENCHMARK_PLAN_GUARD=false
+selection=(--no-build --module module --class Example --method selected --forks 0)
+for tool_path in "${archive_paths[@]}"; do
+    if ! output="$(PATH="$tool_path" bash "$runner" "${selection[@]}" 2>&1)"; then
+        printf '%s\n' "$output" >&2
+        exit 1
+    fi
+    if [[ "$output" != *"b-benchmark.jar"* || "$output" != *"fixture benchmark launched"* ]]; then
+        printf 'Expected the executable benchmark JAR. Got %s\n' "$output" >&2
+        exit 1
+    fi
+    if ! output="$(PATH="$tool_path" bash "$runner" --no-build --module module --main-class example.CustomMain 2>&1)"; then
+        printf '%s\n' "$output" >&2
+        exit 1
+    fi
+    [[ "$output" == *"a-benchmark.jar"* && "$output" == *"custom main launched"* ]]
+    output="$(PATH="$tool_path" bash "$runner" --no-build --module module --main-class org.openjdk.jmh.Main)"
+    [[ "$output" == *"b-benchmark.jar"* && "$output" == *"fixture benchmark launched"* ]]
+done
+# Once neither candidate contains the main, the executable archive can still supply it on its manifest Class-Path.
+write_jar a-benchmark.jar "$decoy_manifest"
+jar --create --file "$fixture/module/target/custom-main.jar" -C "$fixture/custom" example/CustomMain.class
+if ! output="$(bash "$runner" --no-build --module module --main-class example.CustomMain 2>&1)"; then
+    printf 'Expected manifest class path to launch the custom main. Got %s\n' "$output" >&2
+    exit 1
+fi
+[[ "$output" == *"b-benchmark.jar"* && "$output" == *"custom main launched"* ]]
+write_jar a-benchmark.jar 'Manifest-Version: 1.0\r\nClass-Path: custom-main.jar\r\n\r\n'
+write_jar b-benchmark.jar 'Manifest-Version: 1.0\r\nMain-Class: org.openjdk.jmh.Main\r\n\r\n'
+for tool_path in "${archive_paths[@]}"; do
+    if ! output="$(PATH="$tool_path" bash "$runner" --no-build --module module --main-class example.CustomMain 2>&1)"; then
+        printf 'Expected the manifest class path candidate. Got %s\n' "$output" >&2
+        exit 1
+    fi
+    [[ "$output" == *"a-benchmark.jar"* && "$output" == *"custom main launched"* ]]
+done
+mv "$fixture/module/target/b-benchmark.jar" "$fixture/outside.jar"
+if output="$(bash "$runner" "${selection[@]}" 2>&1)" || [[ "$output" != *"$fixture/module/target"* || "$output" == *"Running benchmark with jar"* ]]; then
+    printf 'Expected archive selection to diagnose the missing executable. Got %s\n' "$output" >&2
+    exit 1
+fi
+output="$(bash "$runner" --no-build --module module --main-class org.openjdk.jmh.Main)"
+[[ "$output" == *"fixture benchmark launched"* ]]
 
 exit 0

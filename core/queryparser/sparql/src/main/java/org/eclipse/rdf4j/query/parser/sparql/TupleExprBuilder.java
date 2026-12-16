@@ -2719,6 +2719,9 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		ValueConstant uriNode = (ValueConstant) node.jjtGetChild(0).jjtAccept(this, null);
 		IRI functionURI = (IRI) uriNode.getValue();
 		String functionIri = functionURI.stringValue();
+		if (node.isDistinct() && functionIri.startsWith(WINF.NAMESPACE)) {
+			throw new VisitorException("DISTINCT is not allowed in window function or marker " + functionIri);
+		}
 		var nAryFactory = CustomAggregateNAryFunctionRegistry.getInstance().get(functionIri);
 		boolean hasNAryFactory = nAryFactory.isPresent();
 		boolean hasUnaryFactory = CustomAggregateFunctionRegistry.getInstance().has(functionIri);
@@ -2740,10 +2743,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 
 			return aggregateCall;
 		} else {
-			if (node.isDistinct()) {
-				throw new IllegalArgumentException("Custom function calls cannot apply distinct iteration to args");
-			}
-			FunctionCall functionCall = new FunctionCall(functionURI.stringValue());
+			FunctionCall functionCall = new FunctionCall(functionIri);
 			for (int i = 1; i < node.jjtGetNumChildren(); i++) {
 				Node argNode = node.jjtGetChild(i);
 				functionCall.addArg(castToValueExpr(argNode.jjtAccept(this, null)));
@@ -3438,6 +3438,8 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 
 		if (node.jjtGetNumChildren() > 1) {
 			ValueExpr separator = (ValueExpr) node.jjtGetChild(1).jjtAccept(this, data);
+			// GroupConcat.visitChildren only visits the aggregate argument.
+			rejectNestedWindowFunctions(separator, "a GROUP_CONCAT separator");
 			gc.setSeparator(separator);
 		}
 

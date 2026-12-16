@@ -4372,7 +4372,7 @@ final class LmdbNativeKernelLowering {
 				return true;
 			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
-					delegate.pageProof(argSlots)), filterDepth);
+					delegate.pageProof(argSlots), filterHooks.get(filterId).scalar), filterDepth);
 			return true;
 		}
 
@@ -4483,14 +4483,7 @@ final class LmdbNativeKernelLowering {
 								consumer, enumerate.sortedKeys));
 					} else {
 						LmdbNativeKernelIr.EnumerateAdjKeys enumerate = (LmdbNativeKernelIr.EnumerateAdjKeys) node;
-						pipeline.set(at, enumerate.wildcard
-								? new LmdbNativeKernelIr.EnumerateAdjKeys(enumerate.adjacency,
-										enumerate.bySubject, enumerate.runtimePredicate, enumerate.keyCol,
-										enumerate.valueCol, enumerate.ctxCol, enumerate.ctxMatch,
-										enumerate.ctxExcludeDefault, true, consumer)
-								: new LmdbNativeKernelIr.EnumerateAdjKeys(enumerate.adjacency,
-										enumerate.keyCol, enumerate.valueCol, enumerate.ctxCol,
-										enumerate.ctxMatch, enumerate.ctxExcludeDefault, true, consumer));
+						pipeline.set(at, enumerate.withSipConsumer(consumer));
 					}
 				}
 			}
@@ -5999,7 +5992,7 @@ final class LmdbNativeKernelLowering {
 			NativeBooleanFilter delegate = inspectFilter(masked.filter);
 			filterHooks.add(new LmdbNativeKernelBindings.FilterHook(masked, argSlots));
 			pipeline.add(new LmdbNativeKernelIr.FilterValue(filterHooks.size() - 1, args,
-					filterReusable(delegate), delegate.pageProof(argSlots)));
+					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar));
 			return true;
 		}
 
@@ -6430,7 +6423,13 @@ final class LmdbNativeKernelLowering {
 			// sub-millisecond path.
 			if (!row.encounterOrderRequired && Arrays.stream(outputs)
 					.noneMatch(output -> output.kind == LmdbNativeKernelIr.AGG_ROW_STATE)) {
-				pipeline = orientReusableProducers(pipeline, columnCount);
+				int unionKey = groupCols.length == 1 && LmdbNativeComposedKernelPartitions.isLeadingUnion(pipeline)
+						&& Arrays.stream(outputs).allMatch(output -> output.isCountKind() && output.orderedDomain < 0)
+								? groupCols[0]
+								: -1;
+				pipeline = orientReusableProducers(pipeline, columnCount, unionKey,
+						LmdbNativeWeightedPipeline.plainCounts(terminal));
+				pipeline = orientObjectExtrema(pipeline, terminal);
 			}
 			Kernel semanticKernel = new Kernel(columnCount, pipeline, terminal);
 			List<Node> sipPipeline = new ArrayList<>(semanticKernel.pipeline);
@@ -6438,6 +6437,17 @@ final class LmdbNativeKernelLowering {
 			sipPipeline = fuseSipBatchProbes(sipPipeline);
 			Kernel kernel = sipPipeline.equals(semanticKernel.pipeline) ? semanticKernel
 					: new Kernel(columnCount, sipPipeline, semanticKernel.terminal);
+			if (bindHooks.stream().anyMatch(bind -> bind.booleanIntegerIds() != null)) {
+				var aggregate = (LmdbNativeKernelIr.Aggregate) kernel.terminal;
+				for (int i = 0; i < outs.length; i++) {
+					if (aggregate.outputs[i].kind == LmdbNativeKernelIr.AGG_SUM) {
+						int producer = booleanIntegerBind(kernel, aggregate.outputs[i].col);
+						if (producer >= 0) {
+							outs[i] = new LmdbNativeKernelBindings.AggOut(outs[i].spec, outs[i].encoding, producer);
+						}
+					}
+				}
+			}
 			long[] constantArray = new long[constants.size()];
 			for (int i = 0; i < constantArray.length; i++) {
 				constantArray[i] = constants.get(i);
@@ -6459,18 +6469,85 @@ final class LmdbNativeKernelLowering {
 			return new Lowered(kernel, withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots())));
 		}
 
+		/** Follow exact aliases in the final program. Any other write must have its own producer proof. */
+		private int booleanIntegerBind(Kernel kernel, int column) {
+			BitSet writes = new BitSet();
+			for (int index = kernel.pipeline.size() - 1; index >= 0; index--) {
+				Node node = kernel.pipeline.get(index);
+				writes.clear();
+				kernel.addNodeWrites(node, writes);
+				if (!writes.get(column)) {
+					continue;
+				}
+				if (node instanceof LmdbNativeKernelIr.BindAlias alias && alias.source.kind == Operand.COL) {
+					column = alias.source.index;
+					continue;
+				}
+				if (node instanceof LmdbNativeKernelIr.BindHook hook) {
+					var binding = bindHooks.get(hook.bindId);
+					if (binding.normalizesNullableInput() && hook.args[0].kind == Operand.COL) {
+						column = hook.args[0].index;
+						continue;
+					}
+					return binding.booleanIntegerIds() == null ? -1 : hook.bindId;
+				}
+				return -1;
+			}
+			return -1;
+		}
+
 		// ------------------------------------------------------------------
 		// Assembly
 		// ------------------------------------------------------------------
 
-		private List<Node> orientReusableProducers(List<Node> pipeline, int columns) {
+		private List<Node> orientReusableProducers(List<Node> pipeline, int columns, int unionKey) {
+			return orientReusableProducers(pipeline, columns, unionKey, false);
+		}
+
+		private List<Node> orientReusableProducers(List<Node> pipeline, int columns, int unionKey,
+				boolean weightedCount) {
 			if (!orientationReplaySafe(pipeline)) {
 				return pipeline;
 			}
 			int[] fixedReferences = new int[adjacencies.size()];
 			int[] wildcardReferences = new int[wildcardRequests.size()];
 			countOrientationViews(pipeline, fixedReferences, wildcardReferences);
-			return orientRegion(pipeline, columns, fixedReferences, wildcardReferences);
+			return orientRegion(pipeline, columns, fixedReferences, wildcardReferences, unionKey, weightedCount);
+		}
+
+		/** A simple global extrema can compare each object key once when the incoming plane is covered. */
+		private List<Node> orientObjectExtrema(List<Node> pipeline, LmdbNativeKernelIr.Aggregate aggregate) {
+			if (aggregate.groupCols.length != 0 || pipeline.size() != 1 || row.source == null
+					|| !(pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys)
+					|| keys.wildcard || keys.sipDriven || keys.valueCol < 0 || keys.ctxActive()
+					|| !LmdbNativeParallelKernelAggregate.enabled() || !LmdbNativeParallelPipelines.enabled()) {
+				return pipeline;
+			}
+			var request = adjacencies.get(keys.adjacency);
+			if (!request.bySubject) {
+				return pipeline;
+			}
+			boolean objectExtrema = false;
+			for (var output : aggregate.outputs) {
+				if ((output.kind == LmdbNativeKernelIr.AGG_MIN_ID || output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
+						&& output.col == keys.valueCol) {
+					objectExtrema = true;
+				} else if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR) {
+					return pipeline;
+				}
+			}
+			if (!objectExtrema) {
+				return pipeline;
+			}
+			long incoming = row.source.adjacencyKeyDomainCardinality(request.predicate, false).orElse(-1L);
+			if (!LmdbNativeParallelKernelAggregate.dictionaryRangeSplitWorthwhile(incoming,
+					LmdbNativeParallelPipelines.configuredThreads())
+					|| incoming > row.source.adjacencyKeyDomainCardinality(request.predicate, true).orElse(-1L)) {
+				return pipeline;
+			}
+			adjacencies.set(keys.adjacency, new LmdbNativeKernelBindings.AdjacencyRequest(request.predicate, false,
+					request.needsKeyEnum, request.needsNonEmptyKeys));
+			return List.of(keys.reversed());
 		}
 
 		private static boolean orientationReplaySafe(List<Node> nodes) {
@@ -6529,12 +6606,29 @@ final class LmdbNativeKernelLowering {
 			}
 		}
 
-		private List<Node> orientRegion(List<Node> nodes, int columns, int[] fixed, int[] wildcard) {
+		private boolean preferGroupedNeighbor(Node node, int groupColumn) {
+			if (groupColumn < 0 || row.source == null || !(node instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys)
+					|| keys.wildcard || keys.valueCol != groupColumn || keys.sipDriven) {
+				return false;
+			}
+			// Each UNION arm can deliver complete groups when it enumerates the same GROUP BY column.
+			var request = adjacencies.get(keys.adjacency);
+			return row.source.adjacencyKeyDomainCardinality(request.predicate, !request.bySubject).isPresent();
+		}
+
+		private List<Node> orientRegion(List<Node> nodes, int columns, int[] fixed, int[] wildcard, int unionKey) {
+			return orientRegion(nodes, columns, fixed, wildcard, unionKey, false);
+		}
+
+		private List<Node> orientRegion(List<Node> nodes, int columns, int[] fixed, int[] wildcard, int unionKey,
+				boolean weightedCount) {
 			List<Node> result = new ArrayList<>(nodes);
 			for (int position = 0; position < nodes.size(); position++) {
 				Node node = nodes.get(position);
 				Node replacement = node;
-				if (LmdbNativeProducerSchedule.preferNeighborRoot(nodes, position, columns)) {
+				if (nodes.size() == 1 && preferGroupedNeighbor(node, unionKey)
+						|| weightedCount && LmdbNativeWeightedPipeline.preferNeighborRoot(nodes, position)
+						|| LmdbNativeProducerSchedule.preferNeighborRoot(nodes, position, columns)) {
 					if (node instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && !keys.sipDriven) {
 						if (keys.wildcard && wildcard[keys.adjacency] == 1) {
 							wildcardRequests.set(keys.adjacency,
@@ -6558,22 +6652,23 @@ final class LmdbNativeKernelLowering {
 				}
 				if (node instanceof LmdbNativeKernelIr.Exists exists) {
 					replacement = new LmdbNativeKernelIr.Exists(exists.negated,
-							orientRegion(exists.pipeline, columns, fixed, wildcard));
+							orientRegion(exists.pipeline, columns, fixed, wildcard, -1));
 				} else if (node instanceof LmdbNativeKernelIr.Union union) {
 					List<List<Node>> branches = new ArrayList<>();
 					for (List<Node> branch : union.branches) {
-						branches.add(orientRegion(branch, columns, fixed, wildcard));
+						branches.add(orientRegion(branch, columns, fixed, wildcard, position == 0 ? unionKey : -1));
 					}
 					replacement = new LmdbNativeKernelIr.Union(branches);
 				} else if (node instanceof LmdbNativeKernelIr.LeftGroup optional) {
-					replacement = optional.withArm(orientRegion(optional.arm, columns, fixed, wildcard));
+					replacement = optional.withArm(orientRegion(optional.arm, columns, fixed, wildcard, -1));
 				} else if (node instanceof LmdbNativeKernelIr.LexicalFrameLeftJoin optional) {
 					replacement = new LmdbNativeKernelIr.LexicalFrameLeftJoin(
-							orientRegion(optional.left, columns, fixed, wildcard),
-							orientRegion(optional.right, columns, fixed, wildcard), optional.problemCols);
+							orientRegion(optional.left, columns, fixed, wildcard, -1),
+							orientRegion(optional.right, columns, fixed, wildcard, -1), optional.problemCols);
 				} else if (node instanceof LmdbNativeKernelIr.HashBuild hash) {
 					replacement = new LmdbNativeKernelIr.HashBuild(hash.tableId, hash.keyCols, hash.payloadCols,
-							orientRegion(hash.pipeline, columns, fixed, wildcard), hash.maxRows, hash.estimatedRows);
+							orientRegion(hash.pipeline, columns, fixed, wildcard, -1), hash.maxRows,
+							hash.estimatedRows);
 				}
 				result.set(position, replacement);
 			}
@@ -6602,14 +6697,15 @@ final class LmdbNativeKernelLowering {
 						columnDomain(), d, barrierCountBefore(d, 0));
 			}
 			pipeline.addAll(terminalCompatibility);
-			markDomainDrivenEnumerations(pipeline);
-			pipeline = new ArrayList<>(fuseSipBatchProbes(pipeline));
 			int[] emitColumns = IntStream.range(0, columnDomain())
 					.filter(column -> columnEngineSlots.get(column) >= 0)
 					.toArray();
 			if (!row.encounterOrderRequired) {
-				pipeline = orientReusableProducers(pipeline, columnDomain());
+				pipeline = orientReusableProducers(pipeline, columnDomain(), -1);
 			}
+			// The domain-to-probe relationship depends on which endpoint is the final root.
+			markDomainDrivenEnumerations(pipeline);
+			pipeline = fuseSipBatchProbes(pipeline);
 			Kernel kernel = new Kernel(columnDomain(), pipeline,
 					new LmdbNativeKernelIr.Emit(emitColumns, false, LmdbNativeKernelIr.OutputMods.none()));
 

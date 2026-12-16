@@ -11,6 +11,8 @@
 
 package org.eclipse.rdf4j.sail.shacl.ast.constraintcomponents;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
@@ -19,6 +21,7 @@ import java.util.stream.Collectors;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
+import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
@@ -40,6 +43,7 @@ import org.eclipse.rdf4j.sail.shacl.ast.planNodes.PlanNode;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.PlanNodeProvider;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.UnionNode;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.Unique;
+import org.eclipse.rdf4j.sail.shacl.ast.targets.EffectiveTarget;
 import org.eclipse.rdf4j.sail.shacl.ast.targets.TargetChain;
 import org.eclipse.rdf4j.sail.shacl.wrapper.data.ConnectionsGroup;
 import org.eclipse.rdf4j.sail.shacl.wrapper.data.RdfsSubClassOfReasoner;
@@ -102,7 +106,58 @@ public class AndConstraintComponent extends LogicalOperatorConstraintComponent {
 	public ValidationQuery generateSparqlValidationQuery(ConnectionsGroup connectionsGroup,
 			ValidationSettings validationSettings,
 			boolean negatePlan, boolean negateChildren, Scope scope) {
-		throw new ShaclUnsupportedException();
+		if (negatePlan || negateChildren) {
+			throw new ShaclUnsupportedException("A negated sh:and can not be validated with SPARQL");
+		}
+		if (scope != Scope.nodeShape) {
+			throw new ShaclUnsupportedException("sh:and can only be validated with SPARQL on node shapes");
+		}
+
+		// a focus node violates sh:and if it violates any member. The members have the same target chain as this
+		// constraint, so the violation query of a member can be used as is.
+		List<String> memberPatterns = new ArrayList<>();
+		Set<Namespace> namespaces = new HashSet<>(getTargetChain().getNamespaces());
+
+		for (Shape member : and) {
+			if (member.isAlwaysSatisfied()) {
+				// a member that is deactivated or has no constraints is satisfied by every node
+				continue;
+			}
+
+			ValidationQuery memberQuery = member.generateSparqlValidationQuery(connectionsGroup, validationSettings,
+					false, false, scope);
+
+			if (memberQuery == ValidationQuery.Deactivated.getInstance()) {
+				// a deactivated member is always satisfied
+				continue;
+			}
+
+			memberPatterns.add("{\n" + memberQuery.getPatternBody() + "\n}");
+			namespaces.addAll(memberQuery.getNamespaces());
+		}
+
+		if (memberPatterns.isEmpty()) {
+			return ValidationQuery.Deactivated.getInstance();
+		}
+
+		StatementMatcher.StableRandomVariableProvider stableRandomVariableProvider = new StatementMatcher.StableRandomVariableProvider();
+
+		EffectiveTarget effectiveTarget = getTargetChain().getEffectiveTarget(scope,
+				connectionsGroup.getRdfsSubClassOfReasoner(), stableRandomVariableProvider);
+
+		// The violation patterns of the members already select the focus nodes with the target of the shape, so the
+		// union of them selects all focus nodes that violate any member. A focus node that violates several members is
+		// selected only once because the query selects distinct focus nodes. A correlated EXISTS would not work if
+		// the target is a subquery itself, like sh:SPARQLTarget.
+		String query = String.join("\nUNION\n", memberPatterns);
+
+		return new ValidationQuery(namespaces, query, effectiveTarget.getAllTargetVariables(), null, scope, this,
+				null, null);
+	}
+
+	@Override
+	public boolean canValidateOnRepository() {
+		return and.stream().filter(member -> !member.isAlwaysSatisfied()).allMatch(Shape::canValidateOnRepository);
 	}
 
 	@Override

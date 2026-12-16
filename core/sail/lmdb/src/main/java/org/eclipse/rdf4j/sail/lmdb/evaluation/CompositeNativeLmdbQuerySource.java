@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -101,6 +102,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public Object valueLookupScope() {
 		return sources.get(0).valueLookupScope();
+	}
+
+	@Override
+	public SailClosable openWorkerDictionaryReader() {
+		// Only a single contributing statement source can certify the committed ID association.
+		NativeLmdbQuerySource active = onlyActiveSource();
+		return active == null ? null : active.openWorkerDictionaryReader();
 	}
 
 	@Override
@@ -727,6 +735,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public boolean supportsBorrowedFactorCounts() {
+		NativeLmdbQuerySource active = onlyActiveSource();
+		return active != null && active.supportsBorrowedFactorCounts();
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		if (activeSources.isEmpty()) {
 			return OptionalLong.of(0L);
@@ -1226,6 +1240,19 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public ContextCatalog contextCatalog() {
+		ContextCatalog shared = null;
+		for (NativeLmdbQuerySource source : activeSources) {
+			ContextCatalog catalog = source.contextCatalog();
+			if (catalog == null || shared != null && !shared.snapshot().equals(catalog.snapshot())) {
+				return null;
+			}
+			shared = catalog;
+		}
+		return shared;
+	}
+
+	@Override
 	public ParallelSource[] openParallelSources(int count) throws IOException {
 		NativeLmdbQuerySource active = onlyActiveSource();
 		if (active != null) {
@@ -1359,6 +1386,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public ContextCatalog contextCatalog() {
+			return delegate.contextCatalog();
+		}
+
+		@Override
 		public synchronized void close() {
 			if (closed) {
 				return;
@@ -1427,6 +1459,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public LmdbNativeValueCodec nativeValueCodec() {
 			return delegate.nativeValueCodec();
+		}
+
+		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			return delegate.openWorkerDictionaryReader();
 		}
 
 		@Override
@@ -1680,6 +1717,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public OptionalDouble matchProbability(long predicate, boolean bySubject, double candidateKeys) {
 			return delegate.matchProbability(predicate, bySubject, candidateKeys);
+		}
+
+		@Override
+		public boolean supportsBorrowedFactorCounts() {
+			return delegate.supportsBorrowedFactorCounts();
 		}
 
 		@Override

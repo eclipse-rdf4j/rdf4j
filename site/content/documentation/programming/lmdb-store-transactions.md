@@ -76,8 +76,8 @@ preserves an absent or historical one-byte marker. If a previous opener wrote re
 disabled mode removes that metadata without declaring the counts repaired, so an earlier repair reader sees an absent
 marker and performs its own atomic reconstruction. Unknown metadata schemas are rejected.
 
-Format-7 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
-this setting. This option does not change the persisted format or let RDF4J 6.1.0 open a format-7 store.
+Format-8 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
+this setting. This option does not change the persisted format or let RDF4J 6.1.0 open a format-8 store.
 
 ## Map sizing and reader lifetime
 

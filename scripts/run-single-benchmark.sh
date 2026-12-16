@@ -52,6 +52,8 @@ dry_run=false
 warmup_iterations=1
 measurement_iterations=3
 forks=1
+# Bash 3.2 treats an empty array as unset under nounset. Use the conditional expansion
+# ${args[@]+"${args[@]}"} for optional argument arrays to preserve both zero and empty arguments.
 benchmark_params=()
 jmh_extra_args=()
 jvm_args=()
@@ -190,7 +192,7 @@ done
 has_jvm_property() {
         local property="$1"
         local arg
-        for arg in "${jvm_args[@]}"; do
+        for arg in ${jvm_args[@]+"${jvm_args[@]}"}; do
                 if [[ "${arg}" == "-D${property}="* ]]; then
                         return 0
                 fi
@@ -201,7 +203,7 @@ has_jvm_property() {
 has_jvm_arg_prefix() {
         local prefix="$1"
         local arg
-        for arg in "${jvm_args[@]}"; do
+        for arg in ${jvm_args[@]+"${jvm_args[@]}"}; do
                 if [[ "${arg}" == "${prefix}"* ]]; then
                         return 0
                 fi
@@ -312,7 +314,7 @@ if ${clean_build} && ${no_build}; then
         exit 1
 fi
 
-for param in "${benchmark_params[@]}"; do
+for param in ${benchmark_params[@]+"${benchmark_params[@]}"}; do
         if [[ "${param}" != *=* ]]; then
                 echo "Error: --param expects name=value." >&2
                 exit 1
@@ -470,34 +472,112 @@ if [[ -z "${main_class}" ]]; then
         if [[ -n "${measurement_time}" ]]; then
                 jmh_args+=(-r "${measurement_time}")
         fi
-        for param in "${benchmark_params[@]}"; do
+        for param in ${benchmark_params[@]+"${benchmark_params[@]}"}; do
                 jmh_args+=(-p "${param}")
         done
-        for arg in "${jvm_args[@]}"; do
+        for arg in ${jvm_args[@]+"${jvm_args[@]}"}; do
                 jmh_args+=("-jvmArgsAppend" "${arg}")
         done
-        for arg in "${profiling_jvm_args[@]}"; do
+        for arg in ${profiling_jvm_args[@]+"${profiling_jvm_args[@]}"}; do
                 jmh_args+=("-jvmArgsAppend" "${arg}")
         done
-        for arg in "${jmh_extra_args[@]}"; do
+        for arg in ${jmh_extra_args[@]+"${jmh_extra_args[@]}"}; do
                 jmh_args+=("${arg}")
         done
 fi
+
+read_manifest() (
+        if command -v unzip >/dev/null 2>&1; then
+                unzip -p "$1" META-INF/MANIFEST.MF 2>/dev/null
+        else
+                local directory
+                directory="$(mktemp -d)" || return 1
+                trap 'rm -rf -- "$directory"' EXIT
+                jar --extract --file "$1" --dir "$directory" META-INF/MANIFEST.MF 2>/dev/null || return 1
+                cat "$directory/META-INF/MANIFEST.MF" 2>/dev/null
+        fi
+)
+
+is_jmh_jar() {
+        # Attributes can be folded over several lines. Only the main section supplies the entry point.
+        read_manifest "$1" | awk '
+                function attribute() {
+                        if (tolower(substr(line, 1, 12)) == "main-class: ") main = substr(line, 13)
+                }
+                !done {
+                        sub(/\r$/, "")
+                        if (/^ /) {
+                                line = line substr($0, 2)
+                        } else {
+                                attribute()
+                                line = $0
+                                if (line == "") done = 1
+                        }
+                }
+                END { attribute(); exit main != "org.openjdk.jmh.Main" }'
+}
+
+contains_class_entry() {
+        if command -v unzip >/dev/null 2>&1; then
+                unzip -p "$1" "$2" >/dev/null 2>&1
+        else
+                jar --list --file "$1" "$2" 2>/dev/null \
+                        | awk -v entry="$2" '$0 == entry { found = 1 } END { exit !found }'
+        fi
+}
 
 find_benchmark_jar() {
         local module_path="$1"
         local require_existing="$2"
         local target_dir="${module_path}/target"
-        mapfile -t candidates < <(find "${target_dir}" -maxdepth 2 -type f \( -name '*jmh*.jar' -o -name '*benchmark*.jar' \) 2>/dev/null | sort)
+        local fallback=""
+        local jar
+        local -a candidates=()
+        while IFS= read -r jar; do
+                candidates+=("${jar}")
+        done < <(find "${target_dir}" -maxdepth 2 -type f \( -name '*jmh*.jar' -o -name '*benchmark*.jar' \) 2>/dev/null | sort)
         if [[ ${#candidates[@]} -gt 0 ]]; then
+                if [[ -n "${main_class}" ]]; then
+                        local entry="${main_class//.//}.class"
+                        local -a matching=()
+                        for jar in "${candidates[@]}"; do
+                                if [[ "${jar##*/}" != original-* ]] && contains_class_entry "${jar}" "${entry}"; then
+                                        matching+=("${jar}")
+                                fi
+                        done
+                        # The JDK resolves transitive manifest Class-Path entries for each candidate.
+                        if [[ ${#matching[@]} -eq 0 ]]; then
+                                if ! command -v javap >/dev/null 2>&1; then
+                                        echo "Error: javap is required to resolve a main class from a benchmark jar manifest." >&2
+                                        return 1
+                                fi
+                                for jar in "${candidates[@]}"; do
+                                        if [[ "${jar##*/}" != original-* ]] \
+                                                && javap -classpath "${jar}" "${main_class}" >/dev/null 2>&1; then
+                                                matching+=("${jar}")
+                                        fi
+                                done
+                        fi
+                        if [[ ${#matching[@]} -gt 0 ]]; then
+                                candidates=("${matching[@]}")
+                        fi
+                fi
                 for jar in "${candidates[@]}"; do
-                        if [[ "$(basename "${jar}")" != original-* ]]; then
+                        if [[ "${jar##*/}" == original-* ]]; then
+                                continue
+                        fi
+                        fallback="${fallback:-${jar}}"
+                        if is_jmh_jar "${jar}"; then
                                 printf '%s\n' "${jar}"
                                 return 0
                         fi
                 done
-                printf '%s\n' "${candidates[0]}"
-                return 0
+                if [[ -n "${main_class}" || "${require_existing}" == "false" ]]; then
+                        printf '%s\n' "${fallback:-${candidates[0]}}"
+                        return 0
+                fi
+                echo "Error: No executable JMH benchmark jar in '${target_dir}'." >&2
+                return 1
         fi
 
         if [[ "${require_existing}" == "true" ]]; then
@@ -658,7 +738,7 @@ run_maven_packaging_command() {
         fi
 
         set +e
-        "$@" 2>&1 | tee "${tee_args[@]}" "${log_path}" | awk '
+        "$@" 2>&1 | tee ${tee_args[@]+"${tee_args[@]}"} "${log_path}" | awk '
                 /\[WARNING\]/ { next }
                 /\[ERROR\]/ { print; next }
                 /Reactor Summary/ { summary=1 }
@@ -672,7 +752,9 @@ run_maven_packaging_command() {
 build_java_command() {
         local benchmark_jar="$1"
         if [[ -n "${main_class}" ]]; then
-                java_cmd=(java "${jvm_args[@]}" "${profiling_jvm_args[@]}" -cp "${benchmark_jar}" "${main_class}" "${main_args[@]}")
+                java_cmd=(java ${jvm_args[@]+"${jvm_args[@]}"}
+                        ${profiling_jvm_args[@]+"${profiling_jvm_args[@]}"}
+                        -cp "${benchmark_jar}" "${main_class}" ${main_args[@]+"${main_args[@]}"})
         else
                 java_cmd=(java -jar "${benchmark_jar}" "${jmh_args[@]}" "${benchmark_pattern}")
         fi

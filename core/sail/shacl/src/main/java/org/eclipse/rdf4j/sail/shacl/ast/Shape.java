@@ -494,6 +494,13 @@ abstract public class Shape implements ConstraintComponent, Identifiable {
 		return deactivated;
 	}
 
+	/**
+	 * @return true if every node conforms to this shape because it is deactivated or does not have any constraint
+	 */
+	public boolean isAlwaysSatisfied() {
+		return deactivated || constraintComponents.stream().allMatch(c -> c instanceof VoidConstraintComponent);
+	}
+
 	public Boolean getRdfsSubClassReasoningOverride() {
 		return rdfsSubClassReasoningOverride;
 	}

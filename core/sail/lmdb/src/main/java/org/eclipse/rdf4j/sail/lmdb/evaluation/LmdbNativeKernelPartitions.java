@@ -12,9 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -28,6 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipDomainProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipDomainWildcard;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.SipKeyWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
@@ -87,6 +90,17 @@ final class LmdbNativeKernelPartitions {
 				skippedRoot[0] = true;
 				return;
 			}
+			// SIP enumerates its driving keys. Its other adjacency is only a point lookup.
+			if (kind == RequirementKind.ADJACENCY) {
+				if (node instanceof SipKeyProbe probe) {
+					found[0] |= probe.domainAdjacency == resource;
+					return;
+				}
+				if (node instanceof SipKeyWildcard wildcard) {
+					found[0] |= wildcard.domainAdjacency == resource;
+					return;
+				}
+			}
 			if (!isPartitionedResourceReader(node, kind)) {
 				return;
 			}
@@ -121,6 +135,29 @@ final class LmdbNativeKernelPartitions {
 			});
 		});
 		return found[0];
+	}
+
+	/** Columns that still carry the producer's exact key when the terminal consumes a row. */
+	static BitSet preservedKeyColumns(List<Node> pipeline, Node root, int keyColumn) {
+		BitSet rootAliases = new BitSet();
+		rootAliases.set(keyColumn);
+		BitSet produced = new BitSet();
+		for (int index = pipeline.indexOf(root) + 1; index < pipeline.size(); index++) {
+			Node node = pipeline.get(index);
+			boolean copiesRoot = node instanceof LmdbNativeKernelIr.BindAlias alias
+					&& alias.source.kind == LmdbNativeKernelIr.Operand.COL && rootAliases.get(alias.source.index);
+			produced.clear();
+			node.produced(produced);
+			rootAliases.andNot(produced);
+			if (copiesRoot) {
+				rootAliases.set(((LmdbNativeKernelIr.BindAlias) node).dstCol);
+			}
+		}
+		return rootAliases;
+	}
+
+	static boolean enumeratesAdjacencyElsewhere(List<Node> pipeline, Node root, int adjacency) {
+		return readsResourceElsewhere(pipeline, root, adjacency, RequirementKind.ADJACENCY);
 	}
 
 	/**
@@ -160,7 +197,7 @@ final class LmdbNativeKernelPartitions {
 			return -1;
 		}
 		EnumerateAdjKeys root = (EnumerateAdjKeys) pipeline.get(start);
-		return readsResourceElsewhere(pipeline, root, root.adjacency, RequirementKind.ADJACENCY) ? -1 : root.adjacency;
+		return enumeratesAdjacencyElsewhere(pipeline, root, root.adjacency) ? -1 : root.adjacency;
 	}
 
 	/**
@@ -862,6 +899,44 @@ final class LmdbNativeKernelPartitions {
 			throw new IllegalArgumentException("range workers and ranges-per-worker must be positive");
 		}
 		return Math.min(total, (long) threads * rangesPerWorker);
+	}
+
+	/**
+	 * Same quotient/remainder split as {@link #ranges}, with one reusable pair of endpoints per admitted worker. Owning
+	 * the next ordinal is enough to reconstruct a window, even for a domain ending at Long.MAX_VALUE.
+	 */
+	static final class OrdinalWindows {
+		private final int count;
+		private final long width;
+		private final long remainder;
+		private final AtomicInteger next = new AtomicInteger();
+
+		OrdinalWindows(long units, int count) {
+			if (count < 0 || count > units || (count == 0 && units != 0L)) {
+				throw new IllegalArgumentException("invalid number of windows for traversal domain");
+			}
+			this.count = count;
+			width = count == 0 ? 0L : units / count;
+			remainder = count == 0 ? 0L : units % count;
+		}
+
+		int count() {
+			return count;
+		}
+
+		boolean claim(long[] target) {
+			int ordinal;
+			do {
+				ordinal = next.get();
+				if (ordinal == count) {
+					return false;
+				}
+			} while (!next.compareAndSet(ordinal, ordinal + 1));
+			long from = width * ordinal + Math.min(remainder, ordinal);
+			target[0] = from;
+			target[1] = from + width + (ordinal < remainder ? 1L : 0L);
+			return true;
+		}
 	}
 
 	/** Contiguous ordinal windows {@code [from, to)} covering {@code [0, total)}, over-partitioned for stealing. */

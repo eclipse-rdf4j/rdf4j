@@ -1249,6 +1249,9 @@ class TripleStore implements Closeable {
 				long predicate = batch[offset + predicatePosition];
 				long object = batch[offset + objectPosition];
 				long context = batch[offset + contextPosition];
+				if (valueStore != null) {
+					valueStore.requireValidBulkObject(object);
+				}
 				index.toEntry(tuple, subject, predicate, object, context);
 				if (previousTuple[0] != 0 && compareUnsignedTuple(previousTuple, tuple) >= 0) {
 					throw new IOException("Unsigned tuple order does not match encoded LMDB key order for "

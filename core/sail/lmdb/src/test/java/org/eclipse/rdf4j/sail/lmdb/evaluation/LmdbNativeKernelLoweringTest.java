@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -38,20 +40,27 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.If;
+import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.junit.jupiter.api.Test;
 
@@ -405,6 +414,48 @@ class LmdbNativeKernelLoweringTest {
 				System.setProperty(LmdbNativeKernelLowering.SCAN_SOURCES_PROPERTY, previous);
 			}
 		}
+	}
+
+	@Test
+	void loweringOmitsAlwaysUnknownKindProofsAndRetainsUsefulUnknownConjuncts() {
+		KernelTermKindProof unknown = KernelTermKindProof.unknown();
+		KernelTermKindProof allUnknown = KernelTermKindProof.not(
+				KernelTermKindProof.and(unknown, KernelTermKindProof.or(unknown, unknown)));
+		int iriKind = 1 << ValueIds.TERM_KIND_IRI;
+		KernelTermKindProof partial = KernelTermKindProof.and(allUnknown, KernelTermKindProof.forKind(0, iriKind));
+		var absent = lowerWithKindProof(null);
+		var useless = lowerWithKindProof(allUnknown);
+		var useful = lowerWithKindProof(partial);
+
+		assertEquals(1, useless.bindings.filterHooks.length, "the value filter still executes normally");
+		assertEquals(absent.kernel.shapeKey(), useless.kernel.shapeKey());
+		assertEquals(LmdbNativeKernelEmitter.emit(absent.kernel), LmdbNativeKernelEmitter.emit(useless.kernel));
+		var filter = useful.kernel.pipeline.stream()
+				.filter(LmdbNativeKernelIr.FilterValue.class::isInstance)
+				.map(LmdbNativeKernelIr.FilterValue.class::cast)
+				.findFirst()
+				.orElseThrow();
+		assertNotNull(filter.pageProof);
+		assertEquals(KernelTermKindProof.ALL_OUTCOMES, filter.pageProof.evaluate(ignored -> iriKind));
+		assertEquals(KernelTermKindProof.FALSE_BIT,
+				filter.pageProof.evaluate(ignored -> 1 << ValueIds.TERM_KIND_LITERAL));
+	}
+
+	private static LmdbNativeKernelLowering.Lowered lowerWithKindProof(KernelTermKindProof proof) {
+		NativeBooleanFilter filter = new NativeBooleanFilter() {
+			@Override
+			public boolean accept(RowState row) {
+				return true;
+			}
+
+			@Override
+			public KernelTermKindProof pageProof(int[] argSlots) {
+				return proof;
+			}
+		};
+		var lowered = lowerWithScans(new FilterPlan(pattern(Term.slot(0), Term.slot(1)), filter, 1L));
+		assertNotNull(lowered);
+		return lowered;
 	}
 
 	@Test
@@ -2422,6 +2473,128 @@ class LmdbNativeKernelLoweringTest {
 		assertNotNull(compiled, "the compiler-produced STRLEN(STR(?b)) plan must be a real pure expression");
 		assertNotNull(compiled.scalarPlan());
 		return compiled;
+	}
+
+	private static LmdbNativeKernelLowering.Lowered scalarFilter(ValueExpr expression,
+			LmdbNativeTruthEvaluator evaluator) {
+		NativeScalarPlan recipe = NativeScalarPlan.create(expression, name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, evaluator, recipe);
+		var lowered = LmdbNativeKernelLowering.lowerRows(
+				new FilterPlan(pattern(Term.slot(0), Term.slot(1)), filter, 2L), freshRow(), null);
+		assertNotNull(lowered);
+		return lowered;
+	}
+
+	@Test
+	void pureKernelScalarsReadOperandsWithoutInstallingScratchSlots() throws Exception {
+		var expression = new FunctionCall(FN.CONTAINS.stringValue(), new Str(new Var("b")),
+				new ValueConstant(SimpleValueFactory.getInstance().createLiteral("1")));
+		AtomicInteger evaluations = new AtomicInteger();
+		var lowered = scalarFilter(expression, input -> {
+			assertFalse(input instanceof RowState, "generic scratch row used for pure scalar");
+			evaluations.incrementAndGet();
+			return input.id(1) < 200 ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
+		});
+		assertTrue(lowered.kernel.shapeKey().contains("CONTAINS"), lowered.kernel.shapeKey());
+		assertEquals(3, runLoweredRows(lowered, new CseAdjacency(lowered.bindings.adjacencies[0].bySubject),
+				evaluations).size());
+		assertTrue(evaluations.get() > 0);
+		var opaque = LmdbNativeKernelLowering.lowerRows(new FilterPlan(pattern(Term.slot(0), Term.slot(1)),
+				new LmdbNativeCompiledBoolean(2L, row -> LmdbNativeTruth.TRUE), 2L), freshRow(), null);
+		assertNotNull(opaque);
+		assertFalse(opaque.kernel.shapeKey().contains("CONTAINS"));
+	}
+
+	@Test
+	void generatedBoundGuardNeedsNoValueCallback() throws Exception {
+		var lowered = scalarFilter(new Bound(new Var("b")), input -> {
+			throw new AssertionError("BOUND should be evaluated in the kernel");
+		});
+		String source = LmdbNativeKernelEmitter.emit(lowered.kernel);
+		assertTrue(source.contains("IdCapability.BOUND.test("), lowered.kernel.shapeKey());
+		for (JaninoKernel execution : List.of(KernelCompilationTestSupport.compile(lowered.kernel),
+				LmdbNativeKernelInterpreter.forRows(lowered.kernel))) {
+			var hooks = new LmdbNativeKernelHooks(freshRow(), lowered.bindings);
+			try {
+				var adjacency = new CseAdjacency(lowered.bindings.adjacencies[0].bySubject);
+				execution.bind(new KernelContext(new NativeAdjacency[] { adjacency }, lowered.bindings.constants,
+						new long[0], new long[0][], hooks));
+				int rows = 0;
+				long[] output = new long[lowered.kernel.stride()];
+				while (execution.fill(output, 1) > 0) {
+					rows++;
+				}
+				assertEquals(5, rows);
+			} finally {
+				execution.close();
+				hooks.closeFilters();
+			}
+		}
+	}
+
+	@Test
+	void leasedDirectPredicatesRetainOutcomeFeedbackAndErrorPolarity() throws Exception {
+		for (boolean compiled : List.of(false, true)) {
+			var expression = new Not(new SameTerm(Var.of("a"), Var.of("b")));
+			var recipe = NativeScalarPlan.create(expression, name -> name.equals("a") ? 0 : 1,
+					NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+			var predicate = new LmdbNativeCompiledBoolean(3L, input -> {
+				throw new AssertionError("direct predicate returned to the evaluator");
+			}, recipe);
+			var statistics = mock(EvaluationStatistics.class);
+			var filter = new Filter(new SingletonSet(), expression);
+			var lease = new NativeFilterLease();
+			var observed = lease.borrow(new RecordingNativeBooleanFilter(predicate, filter, statistics));
+			var lowered = LmdbNativeKernelLowering.lowerRows(
+					new FilterPlan(pattern(Term.slot(0), Term.slot(1)), observed, 3L), freshRow(), null);
+			assertNotNull(lowered);
+			assertTrue(lowered.kernel.shapeKey().contains("fragment="), lowered.kernel.shapeKey());
+			var direct = recipe.directPredicate();
+			assertNotNull(direct);
+			assertFalse(direct.test(-1L, 3L, -1L));
+			assertFalse(direct.test(3L, 0L, -1L));
+			assertFalse(direct.test(3L, 3L, -1L));
+			assertTrue(direct.test(3L, 4L, -1L));
+			var execution = compiled ? KernelCompilationTestSupport.compile(lowered.kernel)
+					: LmdbNativeKernelInterpreter.forRows(lowered.kernel);
+			var hooks = new LmdbNativeKernelHooks(freshRow(), lowered.bindings);
+			try {
+				var adjacency = new CseAdjacency(lowered.bindings.adjacencies[0].bySubject);
+				execution.bind(new KernelContext(new NativeAdjacency[] { adjacency }, lowered.bindings.constants,
+						new long[0], new long[0][], hooks));
+				long[] buffer = new long[lowered.kernel.stride()];
+				int rows = 0;
+				while (execution.fill(buffer, 1) > 0) {
+					rows++;
+				}
+				assertEquals(5, rows);
+				// The producer visits three unique pairs and emits two of them twice. Feedback counts tests.
+				assertEquals(3L, execution.workCounters().valueFilterEvaluations());
+			} finally {
+				execution.close();
+				hooks.closeFilters();
+				lease.commit();
+			}
+			verify(statistics).recordFilterOutcome(filter, 3L, 0L);
+		}
+	}
+
+	@Test
+	void pureBindBypassesScratchRowAndRetainsDuplicates() throws Exception {
+		var recipe = pureComputedInlineId(1);
+		var computed = new LmdbNativeCompiledInlineId(2L, true, input -> {
+			assertFalse(input instanceof RowState, "scratch row used by pure inline BIND");
+			return input.id(1);
+		}, recipe.scalarPlan());
+		var extension = new ExtensionPlan(pattern(Term.slot(0), Term.slot(1)),
+				new CopyBinding[] { CopyBinding.computed(2, computed) });
+		var lowered = LmdbNativeKernelLowering.lowerRows(extension, freshRow(), null);
+		assertNotNull(lowered);
+		var rows = runLoweredRows(lowered, new CseAdjacency(lowered.bindings.adjacencies[0].bySubject),
+				new AtomicInteger());
+		assertEquals(List.of("[10, 100, 100]", "[10, 100, 100]", "[10, 101, 101]",
+				"[20, 200, 200]", "[20, 200, 200]"), rows);
 	}
 
 	private static LmdbNativeCompiledInlineId countedPureComputedInlineId(int sourceSlot, AtomicInteger evaluations) {

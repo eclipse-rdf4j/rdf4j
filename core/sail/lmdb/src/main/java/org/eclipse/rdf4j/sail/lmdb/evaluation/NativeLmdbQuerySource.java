@@ -19,11 +19,14 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CancellationSignal;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -40,6 +43,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 
 /**
@@ -55,8 +59,7 @@ public interface NativeLmdbQuerySource {
 
 	/** Poll the current native evaluation and speculative probe from an LMDB source operation. */
 	static void checkpointCancellation() {
-		NativeCancellationToken.checkCurrent();
-		LmdbNativeProbeDeadline.poll(0);
+		NativeCancellationToken.checkpoint();
 	}
 
 	/** Capture the active owner once when entering a native scan session. */
@@ -79,7 +82,8 @@ public interface NativeLmdbQuerySource {
 		LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.currentOrNull();
 		return token == null && deadline == null && countCancellation == CancellationSignal.NONE
 				? null
-				: new CursorCancellation(token, deadline, countCancellation);
+				: new CursorCancellation(token, deadline, countCancellation,
+						token == null ? null : token.memoryScope());
 	}
 
 	/** Delivers a wrapper's already-published local stop on the consuming thread. */
@@ -102,6 +106,7 @@ public interface NativeLmdbQuerySource {
 	/** Cancellation for native work and synchronous counts, including any private probe deadline. */
 	final class CursorCancellation {
 		private final NativeCancellationToken token;
+		private final LmdbNativeQueryMemoryScope memoryScope;
 		private final Thread workThread;
 		private final NativeCancellationToken.CursorWork work;
 		private final LmdbNativeProbeDeadline deadline;
@@ -110,14 +115,26 @@ public interface NativeLmdbQuerySource {
 		private volatile Runnable graphContinuationPoll;
 
 		private CursorCancellation(NativeCancellationToken token, LmdbNativeProbeDeadline deadline,
-				CancellationSignal countCancellation) {
+				CancellationSignal countCancellation, LmdbNativeQueryMemoryScope memoryScope) {
 			this.token = token;
+			this.memoryScope = memoryScope;
 			this.workThread = Thread.currentThread();
 			this.countCancellation = countCancellation;
 			this.work = token != null ? token.cursorWork(workThread)
 					: countCancellation == CancellationSignal.NONE ? null : new NativeCancellationToken.CursorWork();
 			this.deadline = deadline;
 			this.deadlineWork = deadline == null ? null : deadline.cursorWork(workThread);
+		}
+
+		static CursorCancellation forRow(RowState row) {
+			return new CursorCancellation(row.cancellation, LmdbNativeProbeDeadline.currentOrNull(),
+					CancellationSignal.NONE, row.memoryScope);
+		}
+
+		/** Shared memory owner for statement cursors that must sort their input. */
+		@InternalUseOnly
+		public LmdbQueryMemoryManager.QueryLedger queryMemoryLedger() {
+			return memoryScope == null ? null : memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 		}
 
 		/** Returns the count signal when it can be polled on its own, or null when native polling is needed. */
@@ -202,7 +219,7 @@ public interface NativeLmdbQuerySource {
 		/** The same signals, with a work budget belonging to the worker that opens this scan. */
 		public CursorCancellation forWorker() {
 			return workThread == Thread.currentThread() ? this
-					: new CursorCancellation(token, deadline, countCancellation);
+					: new CursorCancellation(token, deadline, countCancellation, memoryScope);
 		}
 
 		/** Checks both signals on transfer of an already-open cursor, preserving both workers' countdowns. */
@@ -239,6 +256,19 @@ public interface NativeLmdbQuerySource {
 		return null;
 	}
 
+	/**
+	 * An exact store catalog and its immutable snapshot identity. Equal snapshots enumerate the same context index in
+	 * the same order, so a reader can resume by ordinal on its own transaction after a shared cache is reclaimed.
+	 */
+	@InternalUseOnly
+	record ContextCatalog(Object snapshot, Supplier<CloseableIteration<? extends Resource>> open) {
+	}
+
+	/** Returns null when the source cannot supply the same named contexts as ordinary GRAPH enumeration. */
+	default ContextCatalog contextCatalog() {
+		return null;
+	}
+
 	/** Resolves a spelling with its destination role; the mask affects cache retention, never RDF identity. */
 	default long idOf(Value value, int positionMask) throws QueryEvaluationException {
 		ValuePosition.validateMask(positionMask);
@@ -264,6 +294,17 @@ public interface NativeLmdbQuerySource {
 	}
 
 	Value lazyValue(long id) throws QueryEvaluationException;
+
+	/**
+	 * Installs a thread-confined dictionary reader scope for synchronous input evaluation. A null result leaves
+	 * ordinary access in place, as does the default no-op scope. Close the scope on the calling thread before handing
+	 * control to the consumer.
+	 */
+	@InternalUseOnly
+	default SailClosable openWorkerDictionaryReader() {
+		return () -> {
+		};
+	}
 
 	/** Materializes a value using the complete static position mask of its lexical binding. */
 	default Value lazyValue(long id, int positionMask) throws QueryEvaluationException {
@@ -2587,7 +2628,8 @@ public interface NativeLmdbQuerySource {
 		 * Opens a key-and-run cursor. The fallback is intentionally only one object per enumeration, not per key;
 		 * native implementations override it to preserve their physical row coordinates and avoid every
 		 * {@code keyAt -> find} round trip. It still emits every logical key when a fallback lookup returns no run,
-		 * exposing a zero-sized run so key-only consumers retain complete domain semantics.
+		 * exposing a zero-sized run for a known miss. An uncovered run allows key-only traversal but cannot supply a
+		 * multiplicity.
 		 */
 		default KeyRunCursor openKeyRunCursor() {
 			if (!supportsKeyEnumeration()) {
@@ -2624,6 +2666,7 @@ public interface NativeLmdbQuerySource {
 
 				@Override
 				public long runSize() {
+					KernelRuntime.requireCovered(handle);
 					return size;
 				}
 
@@ -2744,6 +2787,15 @@ public interface NativeLmdbQuerySource {
 		return OptionalDouble.of(Math.min(1D, distinct / candidateKeys));
 	}
 
+	/**
+	 * Whether a covered, fixed-predicate adjacency view supports borrowing terminal counts for planning. This does not
+	 * establish coverage or guarantee that a particular run will export a descriptor.
+	 */
+	@InternalUseOnly
+	default boolean supportsBorrowedFactorCounts() {
+		return false;
+	}
+
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */
 	default OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return OptionalLong.empty();
@@ -2857,13 +2909,6 @@ public interface NativeLmdbQuerySource {
 	interface ParallelSource extends NativeLmdbQuerySource, java.io.Closeable {
 
 		long UNKNOWN_SNAPSHOT_ID = Long.MIN_VALUE;
-
-		/** Borrows a dictionary reader on the calling worker thread while it evaluates this source. */
-		@InternalUseOnly
-		default SailClosable openWorkerDictionaryReader() {
-			return () -> {
-			};
-		}
 
 		/**
 		 * Internal snapshot token used to reject mixed-epoch composite sibling families when available. Tokens are
