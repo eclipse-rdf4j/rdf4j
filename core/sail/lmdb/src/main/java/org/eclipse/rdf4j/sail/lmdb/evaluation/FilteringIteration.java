@@ -4346,9 +4346,7 @@ final class NativeRowsIteration
 						continue;
 					}
 				}
-				int physicalRow = batch.selection[batchIndex++];
-				batch.copyToRow(physicalRow, row.slots);
-				row.recomputeBoundMask();
+				batchIndex++;
 			}
 			if (remainingOffset > 0) {
 				remainingOffset--;
@@ -4356,10 +4354,13 @@ final class NativeRowsIteration
 				continue;
 			}
 			consumeLimitSlot();
-			if (packedPage != null && packedResults != null && values.lazyProjection) {
+			if (packedResults != null && values.lazyProjection) {
 				// The consuming next() determines whether this is a repository projection or an ordinary Sail row.
 				packedReady = true;
 				return null;
+			}
+			if (batch != null) {
+				materialize(batchIndex - 1);
 			}
 			return step.emit(row.slots, values, base);
 		}
@@ -4393,10 +4394,33 @@ final class NativeRowsIteration
 		return 1;
 	}
 
-	/** Accept a certified range within the current page. This never refills or reads another worker page. */
+	/** Reconstruct one selected row only if its consumer needs the ordinary projection or a stale row recaptured. */
+	void materialize(int logicalRow) {
+		assert Thread.holdsLock(this);
+		if (batch != null) {
+			batch.copyToRow(batch.selection[logicalRow], row.slots);
+			row.recomputeBoundMask();
+		} else {
+			packedPage.materialize(logicalRow);
+		}
+	}
+
+	/** Accept a certified range within the current page or selection. This never asks the input for more rows. */
 	boolean acceptPackedRows(int count) {
-		assert Thread.holdsLock(this) && count > 0 && count <= packedPage.count - batchIndex && count <= remainingLimit;
+		assert Thread.holdsLock(this) && count > 0 && count <= remainingLimit;
+		assert count <= (batch == null ? packedPage.count : batch.selectedCount) - batchIndex;
 		try (NativeExecutionPhaseEvent.InputScope inputScope = inputPhases.enter()) {
+			if (batch != null) {
+				// fillBatch already observed the fill and counted its matches before DISTINCT selection.
+				cancellation.check();
+				if (closed) {
+					return false;
+				}
+				batchIndex += count;
+				remainingLimit -= count;
+				row.consumedDemandRows(count);
+				return true;
+			}
 			LmdbNativeCostObservation observing = unorderedInput.observation();
 			long started = observing == null ? 0L : observing.beginPull();
 			cancellation.check();
@@ -4526,7 +4550,7 @@ final class NativeRowsIteration
 		}
 		if (packedReady) {
 			packedReady = false;
-			packedPage.materialize(batchIndex - 1);
+			materialize(batchIndex - 1);
 			return step.emit(row.slots, values, base);
 		}
 		BindingSet result = next;

@@ -33,10 +33,12 @@ import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriter;
@@ -1191,6 +1193,64 @@ class LmdbNativeWildcardPredicateBatchTest {
 	}
 
 	@Test
+	void compactJsonDrainsPreparedRowsTogether(@TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?o ?p ?s WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) } LIMIT 189 OFFSET 3");
+			query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			var expected = new ByteArrayOutputStream();
+			var ordinary = new SPARQLResultsJSONWriter(expected) {
+			};
+			ordinary.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(ordinary);
+			var actual = new ByteArrayOutputStream();
+			var writer = new SPARQLResultsJSONWriter(actual);
+			writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			try (var result = query.evaluate()) {
+				class CountingResult implements TupleQueryResult, WriterBindingSet.Source, Utf8BindingSet.Source {
+					int pulls;
+
+					@Override
+					public List<String> getBindingNames() {
+						return result.getBindingNames();
+					}
+
+					@Override
+					public void enableWriterRows(WriterBindingSet view) {
+						((WriterBindingSet.Source) result).enableWriterRows(view);
+					}
+
+					@Override
+					public void enableUtf8Results() {
+						((Utf8BindingSet.Source) result).enableUtf8Results();
+					}
+
+					@Override
+					public boolean hasNext() {
+						return result.hasNext();
+					}
+
+					@Override
+					public BindingSet next() {
+						pulls++;
+						return result.next();
+					}
+
+					@Override
+					public void close() {
+						result.close();
+					}
+				}
+				var counting = new CountingResult();
+				QueryResults.report(counting, writer);
+				assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+				assertThat(counting.pulls).as("scalar pulls for 189 prepared solutions").isBetween(1, 188);
+			}
+		}
+	}
+
+	@Test
 	void compactJsonConsumesPackedKernelPagesDirectly(@TempDir File dataDir) {
 		openStringPlanes(dataDir);
 		try (RepositoryConnection connection = repository.getConnection()) {
@@ -1312,6 +1372,55 @@ class LmdbNativeWildcardPredicateBatchTest {
 			direct.endQueryResult();
 		}
 		assertThat(reference).isEmpty();
+	}
+
+	@Test
+	void partialWriterBatchesRespectPreparedRowsAndInterrupts(@TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?o ?s ?p WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) } LIMIT 189 OFFSET 3");
+			query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			var expected = QueryResults.asList(query.evaluate());
+			var result = query.evaluate();
+			var writer = new SPARQLResultsJSONWriter(OutputStream.nullOutputStream());
+			writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			writer.startQueryResult(result.getBindingNames());
+			var batch = new WriterBindingSet.Batch();
+			int position = 0;
+			int transferred = 0;
+			try (var cursor = WriterBindingSet.forWriter(result, writer, QueryResults.reportingIterator(result))) {
+				assertThat(WriterBindingSet.pullBatch(cursor, batch, 3)).isZero();
+				while (cursor.hasNext()) {
+					assertThat(cursor.next()).isEqualTo(expected.get(position++));
+					if (position == 1) {
+						assertThat(result.hasNext()).isTrue();
+						assertThat(WriterBindingSet.pullBatch(cursor, batch, 3)).isZero();
+						assertThat(result.next()).isEqualTo(expected.get(position++));
+						continue;
+					}
+					Thread.currentThread().interrupt();
+					try {
+						assertThat(WriterBindingSet.pullBatch(cursor, batch, 3)).isZero();
+					} finally {
+						assertThat(Thread.interrupted()).isTrue();
+					}
+					int count = WriterBindingSet.pullBatch(cursor, batch, 3);
+					assertThat(count).isBetween(0, 3);
+					transferred += count;
+					for (int row = 0; row < count; row++) {
+						var reference = expected.get(position++);
+						assertThat(batch.bindingCount(row)).isEqualTo(reference.size());
+						for (int i = 0; i < batch.names().length; i++) {
+							assertThat(batch.terms(row)[i].toValue()).isEqualTo(reference.getValue(batch.names()[i]));
+						}
+					}
+				}
+			}
+			assertThat(position).isEqualTo(expected.size());
+			assertThat(transferred).isPositive();
+			writer.endQueryResult();
+		}
 	}
 
 	@Test

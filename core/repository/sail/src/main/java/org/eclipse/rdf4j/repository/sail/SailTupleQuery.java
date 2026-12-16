@@ -18,6 +18,7 @@ import java.util.List;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.InterruptingTimeLimit;
+import org.eclipse.rdf4j.common.iteration.TimeLimitIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -102,18 +103,23 @@ public class SailTupleQuery extends SailQuery implements TupleQuery {
 			WriterBindingSet.Source {
 		private final Utf8BindingSet.Source source;
 		private final boolean transparent;
+		private final TimeLimitIteration<?> limit;
 
 		ProjectedResult(List<String> names, CloseableIteration<? extends BindingSet> rows,
 				Utf8BindingSet.Source source, boolean transparent) {
 			super(names, rows);
 			this.source = source;
-			this.transparent = transparent;
+			this.limit = rows instanceof TimeLimitIteration<?> timed ? timed : null;
+			this.transparent = transparent && (rows == source || limit != null);
 		}
 
 		@Override
 		public void enableWriterRows(WriterBindingSet view) {
 			if (transparent && source instanceof WriterBindingSet.Source writer) {
 				writer.enableWriterRows(view);
+				if (limit != null) {
+					view.guardBatches(limit);
+				}
 			}
 		}
 

@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.MutableTupleQueryResult;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet.Term;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.BasicQueryWriterSettings;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONParser;
@@ -377,6 +378,80 @@ class ParallelJsonTupleResponseTest {
 			assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
 		} finally {
 			restoreWorkers(previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "0", "2", "4", "auto" })
+	void drainsPrefetchedUtf8RowsAndRetainsTheTailAfterAnOversizedRow(String workers) {
+		String previous = System.setProperty(WORKERS, workers);
+		try {
+			int prefix = workers.equals("auto") ? 65_536 : 0;
+			var rows = new DetachedRows(prefix);
+			var expected = new ByteArrayOutputStream();
+			var actual = new BatchOutput();
+			QueryResults.report(
+					new IteratingTupleQueryResult(rows.getBindingNames(), new DetachedRows(prefix).iterator()),
+					writer(expected, false, false, false));
+			ParallelJsonTupleResult.report(PrefetchedQueryResults.tuple(rows), writer(actual, false, false, false),
+					() -> 16, () -> 0);
+			assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+			assertThat(rows.transferred).isGreaterThan(prefix + 3_900);
+			assertThat(rows.oversizedTransferred).isTrue();
+			assertThat(actual.batchStarts.isEmpty()).isEqualTo(workers.equals("0"));
+			assertThat(rows.isClosed()).isTrue();
+		} finally {
+			restoreWorkers(previous);
+		}
+	}
+
+	private static final class DetachedRows extends IteratingTupleQueryResult implements WriterBindingSet.Source {
+		private static final String[] NAMES = { "label", "id" };
+		private final int prefix;
+		private int position;
+		private int transferred;
+		private boolean oversizedTransferred;
+		private WriterBindingSet view;
+
+		DetachedRows(int prefix) {
+			super(List.of("id", "label"), List.of());
+			this.prefix = prefix;
+		}
+
+		@Override
+		public void enableWriterRows(WriterBindingSet view) {
+			this.view = view;
+			view.enableBatch((batch, maximum) -> {
+				for (int i = 0; i < maximum && hasNext(); i++) {
+					oversizedTransferred |= position == prefix + 1_141;
+					batch.add(NAMES, terms(position++), 2);
+					transferred++;
+				}
+			});
+		}
+
+		@Override
+		public boolean hasNext() {
+			return position < prefix + 4_099;
+		}
+
+		@Override
+		public BindingSet next() {
+			var terms = terms(position++);
+			if (view != null) {
+				view.bind(NAMES, null, terms, terms.length);
+				return view;
+			}
+			var row = new MapBindingSet();
+			row.addBinding(NAMES[0], terms[0].toValue());
+			row.addBinding(NAMES[1], terms[1].toValue());
+			return row;
+		}
+
+		private Term[] terms(int ordinal) {
+			String label = ordinal == prefix + 1_141 ? "x".repeat(190_000) : "naïve\"\n" + ordinal;
+			return new Term[] { new Term(Value.Type.Literal, label.getBytes(StandardCharsets.UTF_8)),
+					new Term(Value.Type.IRI, ("urn:id:" + ordinal).getBytes(StandardCharsets.UTF_8)) };
 		}
 	}
 

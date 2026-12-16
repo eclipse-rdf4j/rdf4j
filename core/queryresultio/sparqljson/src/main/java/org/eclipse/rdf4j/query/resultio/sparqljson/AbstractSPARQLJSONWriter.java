@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactBindingTraversal;
@@ -282,7 +283,8 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 				for (int i = 0; i < terms.length; i++) {
 					if (terms[i] != null) {
 						writeBindingName(row.columnName(i));
-						writeUtf8Value(jg, terms[i], xsdStringToPlainLiteral());
+						writeUtf8Value(jg, compactIdentifiers, terms[i],
+								terms[i].type() != Value.Type.Literal || xsdStringToPlainLiteral());
 					}
 				}
 				jg.writeEndObject();
@@ -304,6 +306,45 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		} catch (RuntimeException | Error e) {
 			template = null;
 			throw e;
+		}
+	}
+
+	/** Keep the live generator's separators, buffering and flush policy for the whole detached tail. */
+	final void writeDetachedRows(WriterBindingSet.Batch batch, int from, int to) {
+		Objects.checkFromToIndex(from, to, batch.size());
+		if (from == to) {
+			return;
+		}
+		if (template != null) {
+			template.clear();
+		}
+		try {
+			startSolution();
+			var names = batch.names();
+			var projection = columns.project(names);
+			boolean plain = xsdStringToPlainLiteral();
+			for (int row = from; row < to; row++) {
+				if (Thread.currentThread().isInterrupted()) {
+					throw new QueryInterruptedException();
+				}
+				var terms = batch.terms(row);
+				jg.writeStartObject();
+				for (int field = 0; field < terms.length; field++) {
+					var term = terms[field];
+					if (term != null) {
+						var column = projection[field];
+						if (column == null) {
+							jg.writeName(outputString(names[field]));
+						} else {
+							jg.writeName(column.token());
+						}
+						writeUtf8Value(jg, compactIdentifiers, term, plain);
+					}
+				}
+				jg.writeEndObject();
+			}
+		} catch (JacksonException | QueryResultHandlerException e) {
+			throw new TupleQueryResultHandlerException(e);
 		}
 	}
 
@@ -447,7 +488,12 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		generator.writeEndObject();
 	}
 
-	static void writeUtf8Value(JsonGenerator generator, Utf8BindingSet.Term term, boolean plainStrings) {
+	static void writeUtf8Value(JsonGenerator generator, CompactJsonIdentifiers identifiers, Utf8BindingSet.Term term,
+			boolean plainStrings) {
+		if (identifiers != null && (term.type() == Value.Type.IRI || term.type() == Value.Type.BNode)
+				&& identifiers.writeAscii(generator, term.lexical(), term.type() == Value.Type.BNode)) {
+			return;
+		}
 		generator.writeStartObject();
 		if (term.type() == Value.Type.Literal && !plainStrings) {
 			generator.writeName(DATATYPE);

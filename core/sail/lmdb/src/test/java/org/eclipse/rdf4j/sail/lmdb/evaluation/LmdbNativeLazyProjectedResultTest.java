@@ -146,6 +146,100 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
+	void compactJsonProjectsSelectedBatchRowsWithoutNativeRowCopies() {
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?value ?s WHERE { ?s <" + EX + "value> ?value } OFFSET 3 LIMIT 53");
+			query.setForcedLmdbExecutionStrategy("batch");
+			var expected = new ByteArrayOutputStream();
+			var reference = new SPARQLResultsJSONWriter(new OutputStreamWriter(expected, StandardCharsets.UTF_8));
+			reference.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(reference);
+
+			var bytes = new ByteArrayOutputStream();
+			var compact = new SPARQLResultsJSONWriter(bytes);
+			compact.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			long before = NativeProjectedBindingSet.WRITER_UTF8_ROWS.get();
+			NativeProjectedBindingSet.CREATED.set(0);
+			NativeProjectedBindingSet.MATERIALIZED_VALUES.set(0);
+			query.evaluate(compact);
+			assertThat(bytes.toByteArray()).isEqualTo(expected.toByteArray());
+			assertThat(NativeProjectedBindingSet.WRITER_UTF8_ROWS.get() - before).isEqualTo(53L);
+			assertThat(NativeProjectedBindingSet.CREATED.get()).isZero();
+			assertThat(NativeProjectedBindingSet.MATERIALIZED_VALUES.get()).isZero();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "7")
+	void selectedBatchProjectionPreservesDistinctOrderAndNullableColumnsAcrossFills() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(EX, "kind");
+			connection.begin();
+			for (int i = 0; i < 97; i++) {
+				var subject = vf.createIRI(EX, "item" + i);
+				connection.add(subject, predicate, vf.createIRI(EX, "kind" + (i % 37)));
+				connection.add(subject, predicate, vf.createLiteral(i));
+			}
+			connection.commit();
+
+			var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT DISTINCT ?missing ?kind WHERE { ?s <"
+					+ predicate + "> ?kind . FILTER(isIRI(?kind)) } OFFSET 4 LIMIT 29");
+			query.setForcedLmdbExecutionStrategy("batch");
+			var snapshots = QueryResults.asList(query.evaluate());
+			assertThat(snapshots).hasSize(29).doesNotHaveDuplicates();
+			assertThat(snapshots).allMatch(row -> !row.hasBinding("missing") && row.getValue("kind").isIRI());
+			var expected = new ByteArrayOutputStream();
+			var reference = new SPARQLResultsJSONWriter(expected);
+			reference.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			reference.startQueryResult(List.of("missing", "kind"));
+			snapshots.forEach(reference::handleSolution);
+			reference.endQueryResult();
+
+			var bytes = new ByteArrayOutputStream();
+			var compact = new SPARQLResultsJSONWriter(bytes);
+			compact.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			long before = NativeProjectedBindingSet.WRITER_UTF8_ROWS.get();
+			query.evaluate(compact);
+			assertThat(bytes.toByteArray()).isEqualTo(expected.toByteArray());
+			assertThat(NativeProjectedBindingSet.WRITER_UTF8_ROWS.get() - before).isEqualTo(29L);
+		}
+	}
+
+	@Test
+	void compactJsonDecodesColdDictionaryRecordsWithChangingNamespaces() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(EX, "cold");
+			connection.begin();
+			for (int i = 0; i < 100; i++) {
+				var subject = vf.createIRI("https://example.org/å/" + i + "/", "subject");
+				connection.add(subject, predicate, vf.createIRI("urn:other:" + i + ":", "水🍎"));
+				connection.add(subject, predicate, vf.createBNode("node" + i));
+				connection.add(subject, predicate, vf.createLiteral("lexical 🍎 " + i));
+			}
+			connection.commit();
+
+			var query = (SailTupleQuery) connection
+					.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <" + predicate + "> ?o }");
+			query.setForcedLmdbExecutionStrategy("batch");
+			var actual = new ByteArrayOutputStream();
+			var compact = new SPARQLResultsJSONWriter(actual);
+			compact.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			long before = NativeProjectedBindingSet.WRITER_UTF8_ROWS.get();
+			query.evaluate(compact);
+			assertThat(NativeProjectedBindingSet.WRITER_UTF8_ROWS.get() - before).isEqualTo(300L);
+
+			var expected = new ByteArrayOutputStream();
+			var reference = new SPARQLResultsJSONWriter(new OutputStreamWriter(expected, StandardCharsets.UTF_8));
+			reference.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(reference);
+			assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+		}
+	}
+
+	@Test
 	void compactJsonPreservesEscapesAndFallbackRowsAcrossBatches() {
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();

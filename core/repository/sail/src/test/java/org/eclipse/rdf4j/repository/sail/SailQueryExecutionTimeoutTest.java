@@ -46,9 +46,12 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BooleanQuery;
 import org.eclipse.rdf4j.query.GraphQuery;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.junit.jupiter.api.BeforeEach;
@@ -71,6 +74,60 @@ class SailQueryExecutionTimeoutTest {
 	void setUp() {
 		sailConnection = mock(SailConnection.class);
 		repositoryConnection = new SailRepositoryConnection(mock(SailRepository.class), sailConnection);
+	}
+
+	@Test
+	void bufferedWriterPullObservesExpiredQuery() throws InterruptedException {
+		var closed = new CountDownLatch(1);
+		class Source extends AbstractCloseableIteration<BindingSet>
+				implements WriterBindingSet.Source, Utf8BindingSet.Source {
+			private WriterBindingSet view;
+
+			@Override
+			public void enableUtf8Results() {
+			}
+
+			@Override
+			public void enableWriterRows(WriterBindingSet view) {
+				this.view = view;
+				view.enableBatch((destination, maximumRows) -> {
+					throw new AssertionError("A timed-out query must not drain buffered rows");
+				});
+			}
+
+			@Override
+			public boolean hasNext() {
+				return !isClosed();
+			}
+
+			@Override
+			public BindingSet next() {
+				view.bind(new String[0], null, new Utf8BindingSet.Term[0], 0);
+				return view;
+			}
+
+			@Override
+			protected void handleClose() {
+				closed.countDown();
+			}
+		}
+		class Handler extends AbstractTupleQueryResultHandler implements WriterBindingSet.Sink {
+			@Override
+			public boolean acceptsWriterRows() {
+				return true;
+			}
+		}
+		when(sailConnection.evaluate(any(), any(), any(), anyBoolean())).thenAnswer(invocation -> new Source());
+		var query = repositoryConnection.prepareTupleQuery("SELECT * WHERE { ?s ?p ?o }");
+		query.setMaxExecutionTime(MAX_EXECUTION_TIME_SECONDS);
+		try (var result = query.evaluate();
+				var cursor = WriterBindingSet.forWriter(result, new Handler(),
+						QueryResults.reportingIterator(result))) {
+			assertThat(cursor.next()).isInstanceOf(WriterBindingSet.class);
+			assertThat(closed.await(10, TimeUnit.SECONDS)).isTrue();
+			assertThatThrownBy(() -> WriterBindingSet.pullBatch(cursor, new WriterBindingSet.Batch(), 1))
+					.isInstanceOf(QueryInterruptedException.class);
+		}
 	}
 
 	@ParameterizedTest

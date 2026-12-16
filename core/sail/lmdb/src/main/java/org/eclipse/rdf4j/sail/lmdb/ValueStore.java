@@ -68,6 +68,7 @@ import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.ref.WeakReference;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
@@ -6836,14 +6837,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						}
 					}
 				}
-				ByteBuffer data = record(id);
-				if (data == null || data.remaining() > remaining) {
+				int length = record(id);
+				if (length < 0 || length > remaining) {
 					return null;
 				}
-				Term term = switch (data.get()) {
-				case URI_VALUE -> iri(data);
-				case BNODE_VALUE -> new Term(Value.Type.BNode, copy(data));
-				case LITERAL_VALUE -> string(id, data);
+				long data = LmdbUtil.mdbValDataAddress(value);
+				Term term = switch (LmdbUtil.getByte(data)) {
+				case URI_VALUE -> iri(data + 1, length - 1);
+				case BNODE_VALUE -> new Term(Value.Type.BNode, copy(data + 1, length - 1));
+				case LITERAL_VALUE -> string(id, data + 1, length - 1);
 				default -> null;
 				};
 				if (slot >= 0 && term != null && term.lexical().length <= Utf8Entry.MAX_BYTES) {
@@ -6852,11 +6854,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				return term;
 			}
 
-			private ByteBuffer record(long id) {
-				key.mv_data(store.id2data(buffer.clear(), id).flip());
+			/** Borrow the record only inside the snapshot transaction, without allocating a buffer per miss. */
+			private int record(long id) {
+				LmdbUtil.setMDBValData(key, store.id2data(buffer.clear(), id).flip());
 				int rc = mdb_get(txn, store.dbi, key, value);
 				if (rc == MDB_NOTFOUND) {
-					return null;
+					return -1;
 				}
 				if (rc != MDB_SUCCESS) {
 					try {
@@ -6865,41 +6868,67 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						throw new SailException(e);
 					}
 				}
-				return value.mv_data();
+				int length = LmdbUtil.mdbValSize(value);
+				if (length == 0) {
+					throw new BufferUnderflowException();
+				}
+				return length;
 			}
 
-			private Term iri(ByteBuffer local) {
-				long ns = Varint.readUnsignedHeap(local);
+			private int checkedVarintLength(long data, int length) {
+				if (length == 0) {
+					throw new BufferUnderflowException();
+				}
+				int width = Varint.lengthAt(data);
+				if (width > length) {
+					throw new BufferUnderflowException();
+				}
+				return width;
+			}
+
+			private Term iri(long data, int length) {
+				int width = checkedVarintLength(data, length);
+				long ns = Varint.readUnsigned(data);
+				// Reading the namespace replaces the MDBVal, but the transaction still owns the local name.
 				if (namespace == null || namespaceId != ns) {
-					ByteBuffer prefix = record(ns);
-					if (prefix == null || prefix.get() != NAMESPACE_VALUE || prefix.remaining() > MAX_CACHED_BYTES) {
+					int prefixLength = record(ns);
+					if (prefixLength < 0 || prefixLength - 1 > MAX_CACHED_BYTES) {
 						return null;
 					}
-					namespace = copy(prefix);
+					long prefix = LmdbUtil.mdbValDataAddress(value);
+					if (LmdbUtil.getByte(prefix) != NAMESPACE_VALUE) {
+						return null;
+					}
+					namespace = copy(prefix + 1, prefixLength - 1);
 					namespaceId = ns;
 				}
-				if (local.remaining() > remaining - namespace.length) {
+				int localLength = length - width;
+				if (localLength > remaining - namespace.length) {
 					return null;
 				}
-				byte[] bytes = Arrays.copyOf(namespace, namespace.length + local.remaining());
-				local.get(bytes, namespace.length, local.remaining());
+				byte[] bytes = Arrays.copyOf(namespace, namespace.length + localLength);
+				LmdbUtil.copyMemoryToByteArray(data + width, bytes, namespace.length, localLength);
 				return new Term(Value.Type.IRI, bytes);
 			}
 
-			private Term string(long id, ByteBuffer data) {
-				long datatype = Varint.readUnsignedHeap(data);
+			private Term string(long id, long data, int length) {
+				int width = checkedVarintLength(data, length);
+				if (width == length) {
+					throw new BufferUnderflowException();
+				}
+				long datatype = Varint.readUnsigned(data);
 				CoreDatatype core = ValueIds.coreDatatypeOfCoreLiteral(id);
 				// Language and direction share the next byte. Let normal resolution handle all qualified literals.
-				if (data.get() != 0
+				if (LmdbUtil.getByte(data + width) != 0
 						|| !(core == CoreDatatype.XSD.STRING || core == CoreDatatype.NONE && datatype <= 0)) {
 					return null;
 				}
-				return new Term(Value.Type.Literal, copy(data));
+				return new Term(Value.Type.Literal, copy(data + width + 1, length - width - 1));
 			}
 
-			private byte[] copy(ByteBuffer data) {
-				byte[] bytes = new byte[data.remaining()];
-				data.get(bytes);
+			private byte[] copy(long data, int length) {
+				byte[] bytes = new byte[length];
+				LmdbUtil.copyMemoryToByteArray(data, bytes, length);
 				return bytes;
 			}
 		}

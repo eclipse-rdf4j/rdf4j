@@ -28,7 +28,7 @@ import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
  * Query Results JSON Format</a>.
  */
 public class SPARQLResultsJSONWriter extends AbstractSPARQLJSONWriter implements TupleQueryResultWriter,
-		WriterBindingSet.Sink {
+		WriterBindingSet.BatchSink {
 
 	/*--------------*
 	 * Constructors *
@@ -56,6 +56,27 @@ public class SPARQLResultsJSONWriter extends AbstractSPARQLJSONWriter implements
 	@InternalUseOnly
 	public final boolean acceptsWriterRuns() {
 		return canWriteRuns();
+	}
+
+	@Override
+	@InternalUseOnly
+	public final boolean acceptsWriterBatches() {
+		return acceptsUtf8Results() && documentOpen && tupleVariablesFound;
+	}
+
+	@Override
+	@InternalUseOnly
+	public final void handleBatch(WriterBindingSet.Batch batch) {
+		handleBatch(batch, 0, batch.size());
+	}
+
+	/** Serial fallback for detached rows that cannot enter an HTTP encoder's bounded batch. */
+	@InternalUseOnly
+	public final void handleBatch(WriterBindingSet.Batch batch, int from, int to) {
+		if (!acceptsWriterBatches()) {
+			throw new IllegalStateException("Detached rows require an open compact JSON result");
+		}
+		writeDetachedRows(batch, from, to);
 	}
 
 	@Override

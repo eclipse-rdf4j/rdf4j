@@ -67,6 +67,8 @@ final class RepositoryValueIteration<T>
 		 *         {@link #PULL_UNAVAILABLE} when this pull has to go through {@code hasNext()} and {@code next()}
 		 */
 		Object pullRepositoryRow();
+
+		void drainWriterRows(WriterBindingSet view, WriterBindingSet.Batch destination, int maximumRows);
 	}
 
 	static final Object PULL_UNAVAILABLE = new Object();
@@ -339,6 +341,26 @@ final class RepositoryValueIteration<T>
 		// A nested report from the output stream must not overwrite the row the outer writer is still reading.
 		if (writerView == null && !closed.get()) {
 			writerView = view;
+			view.enableBatch(this::drainWriterRows);
+		}
+	}
+
+	private synchronized void drainWriterRows(WriterBindingSet.Batch destination, int maximumRows) {
+		DirectSource direct = directSource;
+		if (direct == null || rowReady || sourceEnded || activeCalls != 0 || sourcePull.inUse || !beginCall()) {
+			return;
+		}
+		Throwable failure = null;
+		try {
+			checkActive();
+			direct.drainWriterRows(writerView, destination, maximumRows);
+			checkActive();
+		} catch (RuntimeException | Error caught) {
+			failure = caught;
+			closeAfterFailure(caught);
+			throw caught;
+		} finally {
+			endCall(failure);
 		}
 	}
 

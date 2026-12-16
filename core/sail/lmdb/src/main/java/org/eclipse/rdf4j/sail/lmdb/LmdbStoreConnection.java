@@ -4328,6 +4328,45 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			}
 		}
 
+		private ReadThreadRegistration directPullThread(QueryValueCaptureIteration capture) {
+			CancellationSignal creator = creatorSignal;
+			if (creator != null && creator.isCancelled()) {
+				throw new SailException("The workload that created this result is shutting down");
+			}
+			if (repositoryPullActive || !observed || operationAttempt == null || !operationAttempt.sealed
+					|| rowPrefetched || capture == null || isClosed()) {
+				return null;
+			}
+			ReadThreadRegistration thread = repositoryPullThread;
+			if (thread == null || thread.owner != Thread.currentThread()) {
+				thread = readThreadRegistration.get();
+				repositoryPullThread = thread;
+			}
+			return thread.scopeDepth > 0 || thread.exposure != null ? null : thread;
+		}
+
+		/** Transfer only detached terms. Keep any deferred failure for the next ordinary availability check. */
+		@Override
+		public void drainWriterRows(WriterBindingSet view, WriterBindingSet.Batch destination, int maximumRows) {
+			ObservedScanBuffer<T> buffered = observedScanBuffer;
+			if (buffered == null || buffered.packed == null || buffered.ready == 0
+					|| directPullThread(queryCapture) == null) {
+				return;
+			}
+			try {
+				validateBufferedScan();
+				int taken = buffered.packed.drain(view, destination, Math.min(maximumRows, buffered.ready));
+				buffered.ready -= taken;
+				if (buffered.ready == 0) {
+					buffered.packed = null;
+				}
+			} catch (SailException failure) {
+				closeResources(failure, this::close);
+				throw queryResult ? new QueryEvaluationException("Unable to read from an LMDB iteration", failure)
+						: failure;
+			}
+		}
+
 		/**
 		 * One row for the repository iteration bound to this result, in one observed read activation and one call:
 		 * availability, the row, and the rows its producer has already fetched. This is what {@link #hasNext()}
@@ -4338,13 +4377,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		 */
 		@Override
 		public Object pullRepositoryRow() {
-			CancellationSignal creator = creatorSignal;
-			if (creator != null && creator.isCancelled()) {
-				throw new SailException("The workload that created this result is shutting down");
-			}
 			QueryValueCaptureIteration capture = queryCapture;
-			if (repositoryPullActive || !observed || operationAttempt == null || !operationAttempt.sealed
-					|| rowPrefetched || capture == null || isClosed()) {
+			ReadThreadRegistration thread = directPullThread(capture);
+			if (thread == null) {
 				return RepositoryValueIteration.PULL_UNAVAILABLE;
 			}
 			RepositoryValueIteration<?> projectionOwner = null;
@@ -4354,14 +4389,6 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				if (projectionOwner == null) {
 					return RepositoryValueIteration.PULL_UNAVAILABLE;
 				}
-			}
-			ReadThreadRegistration thread = repositoryPullThread;
-			if (thread == null || thread.owner != Thread.currentThread()) {
-				thread = readThreadRegistration.get();
-				repositoryPullThread = thread;
-			}
-			if (thread.scopeDepth > 0 || thread.exposure != null) {
-				return RepositoryValueIteration.PULL_UNAVAILABLE;
 			}
 			try {
 				ObservedScanBuffer<T> buffered = observedScanBuffer;

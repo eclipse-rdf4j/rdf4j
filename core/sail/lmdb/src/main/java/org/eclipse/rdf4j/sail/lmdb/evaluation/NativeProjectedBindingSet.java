@@ -655,7 +655,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	}
 
 	/**
-	 * A root kernel's buffered row count and its optional repository transfer. Only the exact consuming iteration may
+	 * A root producer's buffered row count and its optional repository transfer. Only the exact consuming iteration may
 	 * request the latter. A pull takes a bounded range of the current page under the producer's monitor and dictionary
 	 * authority. The page stays put until the range drains, including if its terms need recapturing. Ordinary callers
 	 * receive independent snapshots. A synchronous writer can instead read detached terms from reusable storage.
@@ -771,12 +771,15 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		public BindingSet prepareCurrent(ValueResolutionScope scope, CaptureScratch scratch, WriterBindingSet view,
 				Dictionary utf8) {
 			synchronized (producer) {
-				if (!producer.packedReady || producer.closed || !scratch.batchCapture) {
+				if (!producer.packedReady || producer.closed || !scratch.batchCapture
+						|| producer.batch != null && view == null) {
 					endWriterRun();
 					return null;
 				}
 				if (columns == null) {
-					columns = producer.packedPage.projectionColumns(layout.sourceSlots);
+					// Native batches expose the complete slot layout. Only a packed page needs a permutation.
+					columns = producer.batch != null ? layout.sourceSlots
+							: producer.packedPage.projectionColumns(layout.sourceSlots);
 					previousIds = new long[columns.length];
 				}
 				if (writer != view) {
@@ -843,7 +846,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				NativeLmdbQuerySource source = producer.source;
 				if (writer != null) {
 					buffers.begin(length, ahead);
-					if (dictionary != null && mayEncode(producer.packedPage, start)) {
+					if (dictionary != null && mayEncode(start)) {
 						Object snapshot = source.projectedValueSnapshot();
 						if (snapshot != null && source.withProjectedValueAccess(scope,
 								access -> access.snapshot() == snapshot && access.detachedProjectionEpoch() >= 0)) {
@@ -879,7 +882,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					}
 					cache.previous = null;
 					TerminalPackedPage page = producer.packedPage;
-					if (factory != page.projectionFactory) {
+					if (page != null && factory != page.projectionFactory) {
 						compiled = bindProjection(page.projectionFactory);
 						factory = page.projectionFactory;
 					}
@@ -914,7 +917,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					return true;
 				});
 				if (captured) {
-					if (writer != null) {
+					if (writer != null && producer.packedPage != null) {
 						certifyBatch(producer.packedPage, state.detached, start, ahead);
 					}
 					if (compiled != null) {
@@ -985,10 +988,23 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			buffers.nextRow = start + count;
 		}
 
+		/** Selection is applied exactly once, after filters and DISTINCT, using the current fill's stride. */
+		private int physicalRow(int row) {
+			NativeBatch batch = producer.batch;
+			return batch == null ? row : batch.selection[row];
+		}
+
+		private long id(int physicalRow, int target) {
+			NativeBatch batch = producer.batch;
+			return batch == null ? producer.packedPage.id(physicalRow, columns[target], layout.sourceSlots[target])
+					: batch.get(columns[target], physicalRow);
+		}
+
 		/** Avoid opening a second dictionary reader for a projection already known to need model values. */
-		private boolean mayEncode(TerminalPackedPage page, int row) {
+		private boolean mayEncode(int row) {
+			int physicalRow = physicalRow(row);
 			for (int i = 0; i < columns.length; i++) {
-				long id = page.id(row, columns[i], layout.sourceSlots[i]);
+				long id = id(physicalRow, i);
 				if (isBound(id) && (!ValueIds.isReference(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE
 						|| ValueIds.isCoreLiteralReference(id)
 								&& ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.XSD.STRING)) {
@@ -1002,11 +1018,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		public int captureTerms(int start, int length, LongFunction<Term> resolve) {
 			assert Thread.holdsLock(producer);
 			for (int offset = 0; offset < length; offset++) {
+				int physicalRow = physicalRow(start + offset);
 				Term[] terms = buffers.terms(offset, columns.length);
 				int bound = 0;
 				try {
 					for (int i = 0; i < columns.length; i++) {
-						long id = producer.packedPage.id(start + offset, columns[i], layout.sourceSlots[i]);
+						long id = id(physicalRow, i);
 						if (!isBound(id)) {
 							terms[i] = null;
 						} else {
@@ -1116,7 +1133,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					: buffers.target(offset, columns.length, previous);
 			// Always compare the first row of each page, including at worker handoff. Within a certified
 			// page we already have the ID and term. For shorter runs compare just the adjacent IDs.
-			long constants = row == 0 || previous == null ? 0L : page.constantColumns;
+			long constants = page == null || row == 0 || previous == null ? 0L : page.constantColumns;
 			if (compiled != null) {
 				compiled.previous = previous;
 				compiled.values = values;
@@ -1129,11 +1146,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			}
 			int bound = 0;
 			boolean prepare = false;
+			int physicalRow = physicalRow(row);
 			for (int target = 0; target < columns.length; target++) {
 				int column = columns[target];
 				boolean constant = previous != null && (column < 0 || column < Long.SIZE
 						&& (constants & 1L << column) != 0L);
-				long id = constant ? previousIds[target] : page.id(row, column, layout.sourceSlots[target]);
+				long id = constant ? previousIds[target] : id(physicalRow, target);
 				if (previous != null && id == previousIds[target]) {
 					values[target] = previous[target];
 					if (previous[target] != null) {
@@ -1189,6 +1207,23 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			return (MapBindingSet) take(null);
 		}
 
+		/** The owning reporting cursor can drain only already detached UTF-8 rows from this pull. */
+		@InternalUseOnly
+		public int drain(WriterBindingSet view, WriterBindingSet.Batch destination, int maximumRows) {
+			if (view == null || view != writer || !buffers.encoded || maximumRows <= 0) {
+				return 0;
+			}
+			int drained = Math.min(maximumRows, count - index);
+			for (int i = index; i < index + drained; i++) {
+				destination.add(layout.names, buffers.terms[i + buffers.base], sizes[i]);
+			}
+			index += drained;
+			preparation = null;
+			WRITER_ROWS.add(drained);
+			WRITER_UTF8_ROWS.add(drained);
+			return drained;
+		}
+
 		/** A pull from outside the reporting loop always gets independent storage, even within a writer batch. */
 		public BindingSet take(WriterBindingSet view) {
 			int current = index++;
@@ -1231,7 +1266,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				}
 				assert index < count;
 				endWriterRun();
-				producer.packedPage.materialize(first + index);
+				producer.materialize(first + index);
 				rows[index++] = null;
 				return new NativeProjectedBindingSet(producer.source, layout, producer.row.slots);
 			}

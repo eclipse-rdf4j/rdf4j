@@ -299,8 +299,16 @@ public class QueryResults extends Iterations {
 			handler.startQueryResult(tqr.getBindingNames());
 			var rows = WriterBindingSet.forWriter(tqr, handler, cursor);
 
+			var sink = handler instanceof WriterBindingSet.BatchSink candidate && candidate.acceptsWriterBatches()
+					? candidate
+					: null;
+			var batch = sink == null ? null : new WriterBindingSet.Batch();
 			while (rows.hasNext()) {
 				handler.handleSolution(rows.next());
+				if (sink != null && WriterBindingSet.pullBatch(rows, batch, 1024) > 0) {
+					checkTupleReportInterrupted();
+					sink.handleBatch(batch);
+				}
 			}
 		}
 		checkTupleReportInterrupted();
