@@ -18,7 +18,6 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.Serial;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -37,13 +36,16 @@ import java.util.function.Predicate;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.AbstractBindingSet;
 import org.eclipse.rdf4j.query.Binding;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
@@ -66,6 +68,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	static final NativeTelemetryCounter CREATED = new NativeTelemetryCounter();
 	static final NativeTelemetryCounter MATERIALIZED_VALUES = new NativeTelemetryCounter();
 	static final NativeTelemetryCounter COMPILED_PROJECTION_ROWS = new NativeTelemetryCounter();
+	static final NativeTelemetryCounter WRITER_ROWS = new NativeTelemetryCounter();
+	static final NativeTelemetryCounter WRITER_UTF8_ROWS = new NativeTelemetryCounter();
 	private static final Consumer<Value> IGNORE_VALUE = ignored -> {
 	};
 	private static final int[] CAPTURING_WITHOUT_INDEX = new int[0];
@@ -641,8 +645,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	/**
 	 * A root kernel's buffered row count and its optional repository transfer. Only the exact consuming iteration may
 	 * request the latter. A pull takes a bounded range of the current page under the producer's monitor and dictionary
-	 * authority. The page stays put until the range drains, including if its terms need recapturing. Only independent,
-	 * final snapshot arrays leave the producer.
+	 * authority. The page stays put until the range drains, including if its terms need recapturing. Ordinary callers
+	 * receive independent snapshots. A synchronous writer can instead read detached terms from reusable storage.
 	 */
 	@InternalUseOnly
 	public static final class PackedResults implements IntSupplier {
@@ -661,6 +665,63 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		private int count;
 		private Value[] preparation;
 		private RuntimeException deferredFailure;
+		private WriterBuffers buffers;
+		private WriterBindingSet writer;
+		private Dictionary dictionary;
+
+		/** Only the value store may open a dictionary transaction for this certified page. */
+		@InternalUseOnly
+		public interface Dictionary {
+			int capture(Object snapshot, PackedResults page, int start, int length);
+		}
+
+		/** Slot zero remains live until the head is written, even while the following rows are captured. */
+		private static final class WriterBuffers {
+			private Value[][] values = new Value[1][];
+			private Term[][] terms = new Term[1][];
+			private Value[] spare;
+			private int base;
+			private int touchedTerms;
+			private boolean encoded;
+
+			void begin(int length, boolean ahead) {
+				if (!ahead) {
+					// Release the previous pull's byte budget, including any partially decoded rejected row.
+					for (int slot = 0; slot < touchedTerms; slot++) {
+						if (terms[slot] != null) {
+							Arrays.fill(terms[slot], null);
+						}
+					}
+					touchedTerms = 0;
+				}
+				base = ahead ? 1 : 0;
+				encoded = false;
+				if (values.length < base + length) {
+					values = Arrays.copyOf(values, base + length);
+					terms = Arrays.copyOf(terms, base + length);
+				}
+			}
+
+			Value[] target(int offset, int width, Value[] previous) {
+				int slot = base + offset;
+				Value[] result = values[slot];
+				if (result != null && result == previous) {
+					// Two consecutive heads without read-ahead must not overwrite the previous projection.
+					result = spare;
+					spare = previous;
+				}
+				return values[slot] = result == null ? new Value[width] : result;
+			}
+
+			Term[] terms(int offset, int width) {
+				int slot = base + offset;
+				touchedTerms = slot + 1;
+				if (terms[slot] == null) {
+					terms[slot] = new Term[width];
+				}
+				return terms[slot];
+			}
+		}
 
 		PackedResults(NativeRowsIteration producer) {
 			this.producer = producer;
@@ -678,6 +739,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 
 		/** Keep the ordinary next() chain, including its ownership, replay and cancellation checks. */
 		public MapBindingSet prepareCurrent(ValueResolutionScope scope, CaptureScratch scratch) {
+			return (MapBindingSet) prepareCurrent(scope, scratch, null, null);
+		}
+
+		/** The exact repository owner supplies a writer view only for a synchronous reporting pull. */
+		public BindingSet prepareCurrent(ValueResolutionScope scope, CaptureScratch scratch, WriterBindingSet view,
+				Dictionary utf8) {
 			synchronized (producer) {
 				if (!producer.packedReady || producer.closed || !scratch.batchCapture) {
 					return null;
@@ -686,11 +753,16 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					columns = producer.packedPage.projectionColumns(layout.sourceSlots);
 					previousIds = new long[columns.length];
 				}
+				writer = view;
+				dictionary = view == null ? null : utf8;
+				if (view != null && buffers == null) {
+					buffers = new WriterBuffers();
+				}
 				if (!capture(producer.batchIndex - 1, 1, scope, scratch, false)) {
 					return null;
 				}
 				producer.packedReady = false;
-				MapBindingSet result = take();
+				BindingSet result = take(view);
 				producer.next = result;
 				return result;
 			}
@@ -737,6 +809,28 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					needsPreparation = new boolean[length];
 				}
 				NativeLmdbQuerySource source = producer.source;
+				if (writer != null) {
+					buffers.begin(length, ahead);
+					if (dictionary != null && mayEncode(producer.packedPage, start)) {
+						Object snapshot = source.projectedValueSnapshot();
+						if (snapshot != null && source.withProjectedValueAccess(scope,
+								access -> access.snapshot() == snapshot && access.detachedProjectionEpoch() >= 0)) {
+							count = dictionary.capture(snapshot, this, start, length);
+							if (count > 0) {
+								// The next value projection may start partway through a different page.
+								if (state.detached != null) {
+									state.detached.packedOwner = null;
+									state.detached.packedValues = null;
+								}
+								buffers.encoded = true;
+								first = start;
+								index = 0;
+								captured = true;
+								return true;
+							}
+						}
+					}
+				}
 				captured = source.withProjectedValueAccess(scope, access -> {
 					Object snapshot = access.snapshot();
 					long epoch = access.detachedProjectionEpoch();
@@ -805,6 +899,50 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				state.flushLookups();
 				scratch.release(state);
 			}
+		}
+
+		/** Avoid opening a second dictionary reader for a projection already known to need model values. */
+		private boolean mayEncode(TerminalPackedPage page, int row) {
+			for (int i = 0; i < columns.length; i++) {
+				long id = page.id(row, columns[i], layout.sourceSlots[i]);
+				if (isBound(id) && (!ValueIds.isReference(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE
+						|| ValueIds.isCoreLiteralReference(id)
+								&& ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.XSD.STRING)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/** Called only while the dictionary reader is active. Retain complete, independently owned terms only. */
+		public int captureTerms(int start, int length, LongFunction<Term> resolve) {
+			assert Thread.holdsLock(producer);
+			for (int offset = 0; offset < length; offset++) {
+				Term[] terms = buffers.terms(offset, columns.length);
+				int bound = 0;
+				try {
+					for (int i = 0; i < columns.length; i++) {
+						long id = producer.packedPage.id(start + offset, columns[i], layout.sourceSlots[i]);
+						if (!isBound(id)) {
+							terms[i] = null;
+						} else {
+							terms[i] = resolve.apply(id);
+							if (terms[i] == null) {
+								return offset;
+							}
+							bound++;
+						}
+					}
+				} catch (RuntimeException failure) {
+					if (offset == 0) {
+						throw failure;
+					}
+					deferredFailure = failure;
+					return offset;
+				}
+				sizes[offset] = bound;
+			}
+			return length;
 		}
 
 		private BoundCapture bindProjection(JaninoKernel.ProjectionFactory candidate) {
@@ -889,8 +1027,9 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 
 		private boolean project(TerminalPackedPage page, int row, int offset, DetachedProjection cache,
 				ProjectedValueAccess access, ValueResolutionScope scope, CaptureState state) {
-			Value[] values = new Value[columns.length];
 			Value[] previous = cache.packedOwner == this ? cache.packedValues : null;
+			Value[] values = writer == null ? new Value[columns.length]
+					: buffers.target(offset, columns.length, previous);
 			// Always compare the first row of each page, including at worker handoff. Within a certified
 			// page we already have the ID and term. For shorter runs compare just the adjacent IDs.
 			long constants = row == 0 || previous == null ? 0L : page.constantColumns;
@@ -920,6 +1059,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				}
 				previousIds[target] = id;
 				if (!isBound(id)) {
+					values[target] = null;
 					continue;
 				}
 				int mask = layout.positionMasks[target];
@@ -962,10 +1102,34 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 
 		/** The caller takes the snapshot before the next row can be pulled. */
 		public MapBindingSet take() {
+			return (MapBindingSet) take(null);
+		}
+
+		/** A pull from outside the reporting loop always gets independent storage, even within a writer batch. */
+		public BindingSet take(WriterBindingSet view) {
 			int current = index++;
-			Value[] values = rows[current];
+			Term[] terms = writer != null && buffers.encoded ? buffers.terms[current + buffers.base] : null;
+			Value[] values = terms == null ? rows[current] : null;
 			rows[current] = null;
-			preparation = needsPreparation[current] ? values : null;
+			preparation = terms == null && needsPreparation[current] ? values : null;
+			if (writer != null) {
+				if (writer == view) {
+					view.bind(layout.names, values, terms, sizes[current]);
+					WRITER_ROWS.increment();
+					if (terms != null) {
+						WRITER_UTF8_ROWS.increment();
+					}
+					return view;
+				}
+				if (terms != null) {
+					values = new Value[terms.length];
+					for (int i = 0; i < terms.length; i++) {
+						values[i] = terms[i] == null ? null : terms[i].toValue();
+					}
+				} else {
+					values = values.clone();
+				}
+			}
 			return layout.snapshotLayout.snapshot(values, sizes[current]);
 		}
 
@@ -1454,15 +1618,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	private synchronized Value utf8Value(int index) {
 		Value value = values[index];
 		if (value == null) {
-			var factory = SimpleValueFactory.getInstance();
-			Term term = utf8[index];
-			String lexical = new String(term.lexical(), StandardCharsets.UTF_8);
-			value = switch (term.type()) {
-			case IRI -> factory.createIRI(lexical);
-			case BNode -> factory.createBNode(lexical);
-			case Literal -> factory.createLiteral(lexical);
-			default -> throw new IllegalStateException("Unexpected UTF-8 projection");
-			};
+			value = utf8[index].toValue();
 			values[index] = value;
 			MATERIALIZED_VALUES.increment();
 		}

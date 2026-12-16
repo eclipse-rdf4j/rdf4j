@@ -12,11 +12,17 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -25,12 +31,20 @@ import org.eclipse.rdf4j.model.vocabulary.DCTERMS;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
+import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
+import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriter;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
+import org.eclipse.rdf4j.query.resultio.text.csv.SPARQLResultsCSVWriter;
+import org.eclipse.rdf4j.query.resultio.text.tsv.SPARQLResultsTSVWriter;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
@@ -1138,6 +1152,212 @@ class LmdbNativeWildcardPredicateBatchTest {
 					assertThat(expected).containsAll(actual);
 				}
 			}
+		}
+	}
+
+	@Test
+	void compactJsonConsumesPackedKernelPagesDirectly(@TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?o ?p ?s WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) } LIMIT 189 OFFSET 3");
+			query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			var expected = new ByteArrayOutputStream();
+			var ordinary = new SPARQLResultsJSONWriter(expected) {
+			};
+			ordinary.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			query.evaluate(ordinary);
+			var actual = new ByteArrayOutputStream();
+			var writer = new SPARQLResultsJSONWriter(actual);
+			writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			long before = KernelExecutionTestAccess.projectedRows();
+			long encoded = KernelExecutionTestAccess.utf8WriterRows();
+			query.evaluate(writer);
+			assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+			assertThat(KernelExecutionTestAccess.projectedRows() - before)
+					.as("compact JSON must read packed UTF-8 terms without intermediate projected binding sets")
+					.isZero();
+			assertThat(KernelExecutionTestAccess.utf8WriterRows() - encoded).isPositive();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelWildcard", "irKernelParallel" })
+	void projectedWritersPreserveHeaderAndEncounterOrder(String strategy, @TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			boolean parallel = strategy.equals("irKernelParallel");
+			String slice = parallel ? "" : " LIMIT 189 OFFSET 3";
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?o ?p ?s WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) }" + slice);
+			query.setForcedLmdbExecutionStrategy(strategy);
+			query.setMaxExecutionTime(60);
+			assertWriterParity(query, parallel ? 192 : 189, parallel);
+		}
+	}
+
+	@Test
+	void projectedWritersPreserveMixedTermsAndEscapes(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 96; i++) {
+				var s = i % 2 == 0 ? vf.createBNode("b" + i) : vf.createIRI(NS, "s," + i);
+				var p = vf.createIRI(NS, "p" + i % 3);
+				connection.add(s, p, vf.createLiteral(i));
+				connection.add(s, p, vf.createLiteral("雪,🥝\t\r\n\"\\" + i));
+				connection.add(s, p, vf.createLiteral("français " + i, "fr"));
+				connection.add(s, p, vf.createLiteral("custom " + i, vf.createIRI(NS, "datatype")));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT * WHERE { ?s ?p ?o . FILTER(isLiteral(?o)) }");
+			query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			assertWriterParity(query, 384, false);
+		}
+	}
+
+	private static void assertWriterParity(SailTupleQuery query, int count, boolean parallel) {
+		List<Function<OutputStream, TupleQueryResultWriter>> writers = List.of(SPARQLResultsCSVWriter::new,
+				SPARQLResultsTSVWriter::new, BinaryQueryResultWriter::new, SPARQLResultsJSONWriter::new);
+		for (var factory : writers) {
+			for (boolean pretty : new boolean[] { false, true }) {
+				var expected = new ByteArrayOutputStream();
+				var actual = new ByteArrayOutputStream();
+				var ordinary = factory.apply(expected);
+				var direct = factory.apply(actual);
+				for (var writer : List.of(ordinary, direct)) {
+					writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, pretty);
+					writer.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, !pretty);
+				}
+				long before = KernelExecutionTestAccess.writerRows();
+				if (parallel) {
+					assertParallelOutput(query, ordinary, direct);
+				} else {
+					try (var rows = query.evaluate()) {
+						ordinary.startQueryResult(rows.getBindingNames());
+						while (rows.hasNext()) {
+							ordinary.handleSolution(rows.next());
+						}
+						ordinary.endQueryResult();
+					}
+					query.evaluate(direct);
+				}
+				assertThat(KernelExecutionTestAccess.writerRows() - before)
+						.as("packed rows in %s", direct.getClass().getSimpleName())
+						.isEqualTo(count);
+				assertThat(actual.toByteArray()).as(direct.getClass().getSimpleName())
+						.isEqualTo(expected.toByteArray());
+			}
+		}
+	}
+
+	// Workers may finish in either order. Match each row once, then serialize the independent reference in
+	// this run's encounter order so even the stateful binary writer can be checked byte for byte.
+	private static void assertParallelOutput(SailTupleQuery query, TupleQueryResultWriter ordinary,
+			TupleQueryResultWriter direct) {
+		var reference = new ArrayList<>(QueryResults.asList(query.evaluate()));
+		try (var rows = query.evaluate()) {
+			ordinary.startQueryResult(rows.getBindingNames());
+			direct.startQueryResult(rows.getBindingNames());
+			try (var cursor = WriterBindingSet.forWriter(rows, direct, QueryResults.reportingIterator(rows))) {
+				while (cursor.hasNext()) {
+					BindingSet row = cursor.next();
+					int index = reference.indexOf(row);
+					assertThat(index).as("unmatched parallel row %s", row).isNotNegative();
+					ordinary.handleSolution(reference.remove(index));
+					direct.handleSolution(row);
+				}
+			}
+			ordinary.endQueryResult();
+			direct.endQueryResult();
+		}
+		assertThat(reference).isEmpty();
+	}
+
+	@Test
+	void preparedWriterRowTakenOutsideReportingIsIndependent(@TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT * WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) }");
+			query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			var expected = QueryResults.asList(query.evaluate());
+			var result = query.evaluate();
+			var writer = new SPARQLResultsJSONWriter(OutputStream.nullOutputStream());
+			writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, false);
+			writer.startQueryResult(result.getBindingNames());
+			try (var cursor = WriterBindingSet.forWriter(result, writer, QueryResults.reportingIterator(result))) {
+				assertThat(cursor.hasNext()).isTrue();
+				BindingSet retained = result.next();
+				assertThat(retained).isExactlyInstanceOf(MapBindingSet.class);
+				BindingSet outer = cursor.next();
+				assertThat(outer).isInstanceOf(WriterBindingSet.class);
+				try (var nested = WriterBindingSet.forWriter(result, writer, QueryResults.reportingIterator(result))) {
+					BindingSet other = nested.next();
+					assertThat(other).isNotInstanceOf(WriterBindingSet.class);
+					assertThat(outer).isEqualTo(expected.get(1));
+					writer.handleSolution(outer);
+					while (cursor.hasNext()) {
+						BindingSet next = cursor.next();
+						assertThat(next).isSameAs(outer);
+						writer.handleSolution(next);
+					}
+					assertThat(other).isEqualTo(expected.get(2));
+				}
+				assertThat(retained).isEqualTo(expected.getFirst());
+			}
+			writer.endQueryResult();
+		}
+	}
+
+	@Test
+	void outputCallbacksGetDurableRowsAndCloseOnFailure(@TempDir File dataDir) {
+		openStringPlanes(dataDir);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT * WHERE { ?s ?p ?o . FILTER(xsd:string = datatype(?o)) }");
+			query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+			var expected = QueryResults.asList(query.evaluate());
+			var rows = query.evaluate();
+			var consumed = new ArrayList<BindingSet>();
+			var output = new StringWriter() {
+				int lines;
+
+				@Override
+				public void write(String text) {
+					if ("\r\n".equals(text) && ++lines == 3) {
+						consumed.add(rows.next());
+					}
+					super.write(text);
+				}
+			};
+			QueryResults.report(rows, new SPARQLResultsCSVWriter(output));
+			assertThat(consumed).containsExactly(expected.get(2));
+			assertThat(consumed.getFirst()).isExactlyInstanceOf(MapBindingSet.class);
+			assertThat(output.toString().lines().count()).isEqualTo(expected.size());
+
+			var failing = query.evaluate();
+			var failure = new IOException("client disconnected");
+			var target = new OutputStream() {
+				@Override
+				public void write(int value) throws IOException {
+					throw failure;
+				}
+
+				@Override
+				public void close() {
+					throw new AssertionError("the caller owns the stream");
+				}
+			};
+			assertThatThrownBy(() -> QueryResults.report(failing, new SPARQLResultsTSVWriter(target)))
+					.isInstanceOf(TupleQueryResultHandlerException.class)
+					.hasRootCause(failure);
+			assertThat(failing.hasNext()).isFalse();
 		}
 	}
 

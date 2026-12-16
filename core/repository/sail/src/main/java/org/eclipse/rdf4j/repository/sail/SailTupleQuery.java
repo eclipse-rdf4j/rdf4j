@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
@@ -73,7 +74,8 @@ public class SailTupleQuery extends SailQuery implements TupleQuery {
 			bindingsIter = enforceMaxQueryTime(bindingsIter, timeLimit);
 			var names = new ArrayList<>(tupleExpr.getBindingNames());
 			if (exposed instanceof Utf8BindingSet.Source source) {
-				return new ProjectedResult(names, bindingsIter, source);
+				// A custom time-limit hook may retain or transform rows, even when its input is a packed source.
+				return new ProjectedResult(names, bindingsIter, source, getClass() == SailTupleQuery.class);
 			}
 			return new IteratingTupleQueryResult(names, bindingsIter);
 		} catch (Throwable e) {
@@ -96,13 +98,23 @@ public class SailTupleQuery extends SailQuery implements TupleQuery {
 	}
 
 	/** Forward only the delivery preference. All pulls and cleanup still go through the time limit. */
-	private static final class ProjectedResult extends IteratingTupleQueryResult implements Utf8BindingSet.Source {
+	private static final class ProjectedResult extends IteratingTupleQueryResult implements Utf8BindingSet.Source,
+			WriterBindingSet.Source {
 		private final Utf8BindingSet.Source source;
+		private final boolean transparent;
 
 		ProjectedResult(List<String> names, CloseableIteration<? extends BindingSet> rows,
-				Utf8BindingSet.Source source) {
+				Utf8BindingSet.Source source, boolean transparent) {
 			super(names, rows);
 			this.source = source;
+			this.transparent = transparent;
+		}
+
+		@Override
+		public void enableWriterRows(WriterBindingSet view) {
+			if (transparent && source instanceof WriterBindingSet.Source writer) {
+				writer.enableWriterRows(view);
+			}
 		}
 
 		@Override

@@ -19,6 +19,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.io.CharSink;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.AbstractQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
@@ -42,7 +44,8 @@ import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
  * @author Jeen Broekstra
  * @see <a href="http://www.w3.org/TR/sparql12-results-csv-tsv/#tsv">SPARQL 1.2 Query Results TSV Format</a>
  */
-public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements TupleQueryResultWriter, CharSink {
+public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements TupleQueryResultWriter, CharSink,
+		WriterBindingSet.Sink {
 
 	protected Writer writer;
 
@@ -103,6 +106,12 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 	}
 
 	@Override
+	@InternalUseOnly
+	public final boolean acceptsWriterRows() {
+		return getClass() == SPARQLResultsTSVWriter.class;
+	}
+
+	@Override
 	protected void handleSolutionImpl(BindingSet bindingSet) throws TupleQueryResultHandlerException {
 		if (!tupleVariablesFound) {
 			throw new IllegalStateException("Must call startQueryResult before handleSolution");
@@ -111,7 +120,8 @@ public class SPARQLResultsTSVWriter extends AbstractQueryResultWriter implements
 		try {
 			for (int i = 0; i < bindingNames.size(); i++) {
 				String name = bindingNames.get(i);
-				Value value = bindingSet.getValue(name);
+				Value value = bindingSet instanceof WriterBindingSet view ? view.valueAt(i, name)
+						: bindingSet.getValue(name);
 				if (value != null) {
 					writeValue(value);
 				}

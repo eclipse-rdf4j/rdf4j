@@ -116,6 +116,7 @@ import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
 import java.util.zip.CRC32;
 
@@ -162,6 +163,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet.PackedResults;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbBNode;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
@@ -6720,7 +6722,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/** Result-local, direct-mapped cache. Never retain a transaction, a native buffer or a borrowed record. */
-	static final class Utf8Projection {
+	static final class Utf8Projection implements PackedResults.Dictionary {
 		private static final int SLOTS = 1024;
 		private static final int BYTE_BUDGET = 1 << 20;
 		private static final int MAX_CACHED_BYTES = BYTE_BUDGET / SLOTS;
@@ -6733,9 +6735,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private int remaining;
 
 		/** One pull and all rows it takes ahead share the budget, independently of the bounded ID cache. */
-		boolean capture(NativeProjectedBindingSet row, ValueResolutionScope scope) {
+		void beginPull() {
 			remaining = BYTE_BUDGET;
+		}
+
+		boolean capture(NativeProjectedBindingSet row, ValueResolutionScope scope) {
+			beginPull();
 			return capture(row, null, 0, 1, scope) == 1;
+		}
+
+		@Override
+		public int capture(Object owner, PackedResults page, int start, int length) {
+			return owner instanceof ReadSnapshot snapshot
+					? read(snapshot, reader -> page.captureTerms(start, length, reader::resolve))
+					: 0;
 		}
 
 		int capture(NativeProjectedBindingSet first, Object[] rows, int from, int to, ValueResolutionScope scope) {
@@ -6745,6 +6758,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (!(first.utf8Snapshot(scope) instanceof ReadSnapshot snapshot)) {
 				return 0;
 			}
+			return read(snapshot, reader -> first.captureUtf8(rows, from, to, reader::resolve));
+		}
+
+		private int read(ReadSnapshot snapshot, ToIntFunction<Reader> capture) {
 			if (owner != snapshot) {
 				Arrays.fill(terms, null);
 				namespace = null;
@@ -6760,7 +6777,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			try {
 				return store.withSnapshotDictionary(snapshot, (stack, txn) -> {
 					var reader = new Reader(store, stack, txn);
-					return first.captureUtf8(rows, from, to, reader::resolve);
+					return capture.applyAsInt(reader);
 				});
 			} catch (IOException e) {
 				throw new SailException(e);

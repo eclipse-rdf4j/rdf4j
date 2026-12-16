@@ -861,6 +861,10 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		 */
 		public <T, E extends Exception> Iterator<Binding> visitCompactBindings(BindingSet source, T target,
 				BindingVisitor<T, E> visitor) throws E {
+			if (source instanceof WriterBindingSet view) {
+				view.visit(target, visitor);
+				return null;
+			}
 			if (source.getClass() != MapBindingSet.class) {
 				return source.iterator();
 			}

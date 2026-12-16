@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.sparqljson.CompactJsonBatch;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
@@ -70,7 +71,7 @@ final class ParallelJsonTupleResult {
 			return;
 		}
 		var json = (SPARQLResultsJSONWriter) writer;
-		try (var rows = QueryResults.reportingIterator(result)) {
+		try (var cursor = QueryResults.reportingIterator(result)) {
 			boolean automatic = "auto".equals(System.getProperty(WORKERS_PROPERTY, "auto"));
 			int workers = automatic ? MAX_WORKERS : Integer.getInteger(WORKERS_PROPERTY, 0);
 			int processors = automatic ? availableProcessors.getAsInt() : 0;
@@ -80,7 +81,7 @@ final class ParallelJsonTupleResult {
 			}
 			List<String> names = result.getBindingNames();
 			json.startQueryResult(names);
-			Utf8BindingSet.enable(result, json);
+			var rows = WriterBindingSet.forWriter(result, json, cursor);
 			if (workers == 0) {
 				writeSerialTail(rows, json);
 			} else {

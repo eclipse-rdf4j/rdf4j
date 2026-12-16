@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 
@@ -26,7 +27,8 @@ import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
  * A TupleQueryResultWriter that writes query results in the <a href="http://www.w3.org/TR/rdf-sparql-json-res/">SPARQL
  * Query Results JSON Format</a>.
  */
-public class SPARQLResultsJSONWriter extends AbstractSPARQLJSONWriter implements TupleQueryResultWriter {
+public class SPARQLResultsJSONWriter extends AbstractSPARQLJSONWriter implements TupleQueryResultWriter,
+		WriterBindingSet.Sink {
 
 	/*--------------*
 	 * Constructors *
@@ -43,6 +45,12 @@ public class SPARQLResultsJSONWriter extends AbstractSPARQLJSONWriter implements
 	/*---------*
 	 * Methods *
 	 *---------*/
+
+	@Override
+	@InternalUseOnly
+	public final boolean acceptsWriterRows() {
+		return getClass() == SPARQLResultsJSONWriter.class;
+	}
 
 	@Override
 	public TupleQueryResultFormat getTupleQueryResultFormat() {

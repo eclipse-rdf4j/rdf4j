@@ -65,6 +65,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -321,12 +322,18 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	/** The registered iteration remains responsible for connection shutdown and abandoned-result cleanup. */
-	private static final class ProjectedIteration<T> extends IterationWrapper<T> implements Utf8BindingSet.Source {
+	private static final class ProjectedIteration<T> extends IterationWrapper<T> implements Utf8BindingSet.Source,
+			WriterBindingSet.Source {
 		private final RepositoryValueIteration<T> exposure;
 
 		ProjectedIteration(CloseableIteration<T> registered, RepositoryValueIteration<T> exposure) {
 			super(registered);
 			this.exposure = exposure;
+		}
+
+		@Override
+		public void enableWriterRows(WriterBindingSet view) {
+			exposure.enableWriterRows(view);
 		}
 
 		@Override
@@ -1245,9 +1252,19 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			packedProjection = false;
 			var owner = deferCapture ? null
 					: directPull != null ? directPull : RepositoryValueIteration.projectionOwner(this);
-			MapBindingSet prepared = packed != null && owner != null && !owner.isClosed() && !owner.utf8Results()
-					? packed.prepareCurrent(valueScope, scratch)
-					: null;
+			BindingSet prepared = null;
+			if (packed != null && owner != null && !owner.isClosed()) {
+				WriterBindingSet writer = owner.writerView();
+				if (!owner.utf8Results()) {
+					prepared = packed.prepareCurrent(valueScope, scratch, writer, null);
+				} else if (writer != null && packed.hasCurrent()) {
+					if (utf8 == null) {
+						utf8 = new ValueStore.Utf8Projection();
+					}
+					utf8.beginPull();
+					prepared = packed.prepareCurrent(valueScope, scratch, writer, utf8);
+				}
+			}
 			BindingSet row = super.next();
 			if (prepared != null && prepared == row) {
 				packedProjection = true;
@@ -4611,9 +4628,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			}
 			PackedResults packed = buffered.packed;
 			if (packed != null) {
-				MapBindingSet snapshot = packed.take();
 				WeakReference<RepositoryValueIteration<?>> owner = repositoryExposure;
 				RepositoryValueIteration<?> exposure = owner == null ? null : owner.get();
+				BindingSet snapshot = packed.take(exposure == null ? null : exposure.writerView());
 				if (exposure != null) {
 					exposure.packedSnapshot(snapshot, packed.preparation());
 				}
