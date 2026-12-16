@@ -133,6 +133,11 @@ class GraphExplorerBlankNodeTest {
 							.allSatisfy(row -> assertThat(row.getValue("at").stringValue()).isEqualTo("1"));
 					// And what points at it: urn:incoming, and the classic reification's rdf:subject.
 					assertThat(rows(connection, queries, "mentions")).hasSize(2);
+					// Asked for both nodes at once: this node and the classic reification's rdf:object point at
+					// the other one (asked first), and the two above at this one.
+					assertThat(rows(connection, queries, "pointers"))
+							.extracting(row -> row.getValue("at").stringValue())
+							.containsExactlyInAnyOrder("0", "0", "1", "1");
 				} finally {
 					repository.shutDown();
 				}

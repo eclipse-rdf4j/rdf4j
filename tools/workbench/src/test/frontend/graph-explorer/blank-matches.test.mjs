@@ -14,7 +14,7 @@ import test from "node:test";
 import {
   LABELS_PER_QUERY, chosen, compareNode, describeMatching, findNamesakes, indexBlankNodes, matchingOf, pageDetails, referTo,
 } from "../../../main/frontend/graph-explorer/blank-matches.ts";
-import { glimpseQuery, mentionsQuery, presenceQuery } from "../../../main/frontend/graph-explorer/rdf-vocabulary.ts";
+import { glimpseQuery, mentionsQuery, pointersQuery, presenceQuery } from "../../../main/frontend/graph-explorer/rdf-vocabulary.ts";
 
 // A blank node of pasted RDF is the text's own. Where the repository has a blank node with the same ID, "Add to graph"
 // asks whether the two are the same node, a pair to a row. Everything it asks the repository starts from the nodes it
@@ -190,6 +190,7 @@ function repository() {
       return rows;
     }
     if (query.startsWith("SELECT ?s ?p")) return query.includes("<_:b1>") ? [{ s: ada, p: knows }] : [];
+    if (query.startsWith("SELECT ?at ?s ?p")) return [];
     throw new Error(`Unexpected query: ${query}`);
   };
   return { asked, ask };
@@ -202,21 +203,107 @@ const contextOf = (ask) => ({
 test("a row says what each node is and how many of the text's statements about it the repository has", async () => {
   const { asked, ask } = repository();
   const details = await pageDetails(contextOf(ask), ["b1", "b2", "x9"]);
-  // Bob: his type, name and age, and that he knows b2. The repository has the first two.
-  assert.deepEqual(details.get("b1"), { text: "foaf:Person · Bob", repository: "foaf:Person · Bob", both: 2, of: 4, total: 4 });
+  // Bob: his type, name and age, and that he knows b2. The repository has the first two. The name comes first: it is
+  // what is read where a row has no room for both.
+  assert.deepEqual(details.get("b1"), { text: "Bob · foaf:Person", repository: "Bob · foaf:Person", both: 2, of: 4, total: 4 });
   // b2 is somebody else there: none of what the text says of it is in the repository.
   assert.deepEqual(details.get("b2"), { text: "Carol", repository: "Somebody else", both: 0, of: 2, total: 2 });
-  // No node has the ID x9: nothing was asked about it.
-  assert.deepEqual(details.get("x9"), { text: "", total: 1 });
+  // No node has the ID x9: nothing was asked about it. The text gives it no name, so it is what points at it.
+  assert.deepEqual(details.get("x9"), { text: "knows of ex:ada", total: 1 });
   assert.ok(asked.every((query) => !query.includes("x9")), asked.join("\n"));
   // One lookup for what the repository's nodes are, and the statements are asked about whole: b1 and b2 as references.
   assert.equal(asked.filter((query) => query.startsWith("SELECT ?at ?p ?o")).length, 1);
   assert.ok(asked.some((query) => query.includes(`(<_:b1> <${knows.value}> <_:b2>)`)), asked.join("\n"));
+  // Both of the repository's nodes have a name: nobody is asked what points at them.
+  assert.equal(asked.filter((query) => query.startsWith("SELECT ?at ?s ?p")).length, 0);
 });
 
 test("a page without namesakes asks the repository nothing", async () => {
   const details = await pageDetails(contextOf(async () => assert.fail("asked")), ["x9"]);
-  assert.deepEqual(details.get("x9"), { text: "", total: 1 });
+  assert.deepEqual(details.get("x9"), { text: "knows of ex:ada", total: 1 });
+});
+
+test("a node of the text that has no name or value is what points at it", async () => {
+  const address = iri("http://schema.org/address");
+  const PostalAddress = iri("http://schema.org/PostalAddress");
+  const partOf = iri("http://example.org/terms#partOf");
+  const rows = [
+    // Pointed at before anything is said of it, and it has a type only: the type follows.
+    row(ada, address, blank("t1")),
+    row(blank("t1"), RDF_TYPE, PostalAddress),
+    // Pointed at by another blank node of the text, and by ada after it: the first one is said.
+    row(blank("t1"), partOf, blank("t2")),
+    row(ada, knows, blank("t2")),
+    // It has a name: that is what it is, whatever points at it.
+    row(ada, knows, blank("t3")),
+    row(blank("t3"), name, literal("Carol")),
+    // A value that is no name is still its own.
+    row(ada, knows, blank("t4")),
+    row(blank("t4"), age, literal("7")),
+    // A statement of a node about itself does not say what it is.
+    row(blank("t5"), knows, blank("t5")),
+  ];
+  const short = (value) => compact(value).replace("http://schema.org/", "schema:");
+  const details = await pageDetails({
+    rows, index: indexBlankNodes(rows), namesakes: new Set(), ask: async () => assert.fail("asked"), scope: "default",
+    compact: short, isLabelProperty,
+  }, ["t1", "t2", "t3", "t4", "t5"]);
+  assert.equal(details.get("t1").text, "address of ex:ada · schema:PostalAddress");
+  assert.equal(details.get("t2").text, "partOf of _:t1");
+  assert.equal(details.get("t3").text, "Carol");
+  assert.equal(details.get("t4").text, "7");
+  assert.equal(details.get("t5").text, "");
+});
+
+test("a node of the repository that has no name or value is what points at it, asked in one more lookup", async () => {
+  const address = iri("http://schema.org/address");
+  const PostalAddress = iri("http://schema.org/PostalAddress");
+  const partOf = iri("http://example.org/terms#partOf");
+  const rows = ["r1", "r2", "r3", "r4", "r5"].map((label) => row(ada, knows, blank(label)));
+  // What the repository says of each node, and what it has pointing at each.
+  const about = {
+    // A type only: the type follows what points at it.
+    r1: [[RDF_TYPE, PostalAddress]],
+    // Nothing at all, and another blank node of the repository points at it.
+    r2: [],
+    // A name: that is what it is, and nobody is asked what points at it.
+    r3: [[name, literal("Carol")]],
+    // It points at itself, which does not say what it is; ada points at it too.
+    r4: [[knows, stored("r4")]],
+    // Nothing is said of it and nothing points at it.
+    r5: [],
+  };
+  const pointing = {
+    r1: [[ada, address]], r2: [[stored("n7"), partOf]], r3: [[ada, knows]], r4: [[stored("r4"), knows], [ada, address]], r5: [],
+  };
+  const asked = [];
+  const ask = async (query) => {
+    asked.push(query);
+    if (query.startsWith("SELECT DISTINCT ?source")) return [];
+    const nodes = (pattern) => [...query.matchAll(pattern)].map(([, at, id]) => [literal(at), id]);
+    if (query.startsWith("SELECT ?at ?p ?o")) {
+      return nodes(/SELECT \((\d+) AS \?at\) \?p \?o WHERE \{[^}]*VALUES \?s \{ <_:(\w+)> \}/g)
+        .flatMap(([at, id]) => about[id].map(([p, o]) => ({ at, p, o })));
+    }
+    if (query.startsWith("SELECT ?at ?s ?p")) {
+      return nodes(/SELECT \((\d+) AS \?at\) \?s \?p WHERE \{[^}]*VALUES \?o \{ <_:(\w+)> \}/g)
+        .flatMap(([at, id]) => pointing[id].map(([s, p]) => ({ at, s, p })));
+    }
+    throw new Error(`Unexpected query: ${query}`);
+  };
+  const short = (value) => compact(value).replace("http://schema.org/", "schema:");
+  const details = await pageDetails({
+    rows, index: indexBlankNodes(rows), namesakes: new Set(["r1", "r2", "r3", "r4", "r5"]), ask, scope: "default",
+    compact: short, isLabelProperty,
+  }, ["r1", "r2", "r3", "r4", "r5"]);
+  assert.equal(details.get("r1").repository, "address of ex:ada · schema:PostalAddress");
+  assert.equal(details.get("r2").repository, "partOf of <_:n7>");
+  assert.equal(details.get("r3").repository, "Carol");
+  assert.equal(details.get("r4").repository, "address of ex:ada");
+  assert.equal(details.get("r5").repository, "");
+  // One lookup, for the nodes that have neither name nor value: the first two statements that point at each.
+  assert.deepEqual(asked.filter((query) => query.startsWith("SELECT ?at ?s ?p")),
+    [pointersQuery(["<_:r1>", "<_:r2>", "<_:r4>", "<_:r5>"], "default", 2)]);
 });
 
 test("both nodes of a pair are compared statement by statement, what they share first", async () => {
@@ -258,6 +345,18 @@ test("the lookups for one node start from that node", () => {
 } LIMIT 13`);
   assert.match(mentionsQuery("<_:b1>", "http://example.org/g", 13), /GRAPH <http:\/\/example\.org\/g> \{ VALUES \?o \{ <_:b1> \} \?s \?p \?o \. \}/);
   assert.throws(() => glimpseQuery([], "default", 6));
+  // What points at each of several nodes is asked like what each of them is.
+  assert.equal(pointersQuery(["<_:b1>", "<_:b2>"], "default", 2), `SELECT ?at ?s ?p WHERE { {
+ SELECT (0 AS ?at) ?s ?p WHERE {
+ VALUES ?o { <_:b1> } ?s ?p ?o .
+ } LIMIT 2
+ } UNION {
+ SELECT (1 AS ?at) ?s ?p WHERE {
+ VALUES ?o { <_:b2> } ?s ?p ?o .
+ } LIMIT 2
+ } }`);
+  assert.match(pointersQuery(["<_:b1>"], "http://example.org/g", 2), /GRAPH <http:\/\/example\.org\/g> \{ VALUES \?o \{ <_:b1> \} \?s \?p \?o \. \}/);
+  assert.throws(() => pointersQuery([], "default", 2));
 });
 
 test("the dialog is told which nodes have a namesake and which have none, and says so in one line", () => {

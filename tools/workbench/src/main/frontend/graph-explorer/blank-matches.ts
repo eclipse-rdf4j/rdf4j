@@ -12,7 +12,7 @@
 import { checkStatements, isTextBlankNode, statementIdentity, writtenTerm } from "./add-document.ts";
 import type { Binding } from "./explorer-types.ts";
 import { fixedBlankNodeReference, sparqlNodeId, type SparqlTerm } from "./rdf-terms.ts";
-import { glimpseQuery, mentionsQuery, presenceQuery, type GraphScope } from "./rdf-vocabulary.ts";
+import { glimpseQuery, mentionsQuery, pointersQuery, presenceQuery, type GraphScope } from "./rdf-vocabulary.ts";
 
 /**
  * The blank nodes of RDF that was pasted into "Add to graph", and the blank nodes of the repository that have their
@@ -208,11 +208,18 @@ const SAID_LENGTH = 40;
 
 const isValue = (term: SparqlTerm) => term.type === "literal" || term.type === "typed-literal";
 
-/** What a node is, from the first statements about it: its types and its name, or its first value. "" when unknown. */
-function describe(
-  statements: readonly (readonly [SparqlTerm | undefined, SparqlTerm | undefined])[],
-  { compact, isLabelProperty }: Pick<MatchContext, "compact" | "isLabelProperty">,
-): string {
+/** What a property is called without its vocabulary: "address" for schema:address. */
+const localName = (iri: string) => iri.split(/[#/:]/).filter(Boolean).at(-1) ?? iri;
+
+/** A property and the other end of a statement: a value of a node, or (with its subject) what points at it. */
+type Half = readonly [SparqlTerm | undefined, SparqlTerm | undefined];
+/** What a node says of itself: its name or else its first value ("" where it has neither), and its types. */
+type Glimpse = { own: string; types: string[] };
+
+/** What the first statements about a node say of it. */
+function glimpseOf(
+  statements: readonly Half[], { compact, isLabelProperty }: Pick<MatchContext, "compact" | "isLabelProperty">,
+): Glimpse {
   const types: string[] = [];
   let name: string | undefined;
   let first: string | undefined;
@@ -225,23 +232,38 @@ function describe(
       first ??= value.value;
     }
   }
-  const said = (name ?? first ?? "").replace(/\s+/g, " ").trim();
-  return [types.join(", "), said.length > SAID_LENGTH ? `${said.slice(0, SAID_LENGTH - 1)}…` : said].filter(Boolean).join(" · ");
+  return { own: (name ?? first ?? "").replace(/\s+/g, " ").trim(), types };
+}
+
+/**
+ * What a node is, in the words of a row: its name, or its first value, and its types. "" when unknown. The name is
+ * first: a row that has no room for both cuts the end off. A node that has neither name nor value is what points at
+ * it, where `pointing` (a property and the resource that has the node as its value) says so: "address of ex:ada".
+ */
+function describe({ own, types }: Glimpse, compact: MatchContext["compact"], pointing?: Half): string {
+  const said = own || (pointing?.[0]?.type === "uri" && pointing[1]
+    ? `${localName(pointing[0].value)} of ${writtenTerm(pointing[1], compact)}` : "");
+  const cut = said.length > SAID_LENGTH ? `${said.slice(0, SAID_LENGTH - 1)}…` : said;
+  return [cut, types.join(", ")].filter(Boolean).join(" · ");
 }
 
 /** The most statements of the text about one node that a row asks the repository about. */
 const COUNTED = 20;
 
+/** How many statements that point at a node are read to say what it is: the first may be the node's own. */
+const POINTING = 2;
+
 /**
- * What a row of the table says of a pair: what each node is, and how many of the text's statements about the node the
- * repository has (`both` of the `of` that were asked about; `total` is how many the text has). The repository's side
- * is absent for a node without a namesake.
+ * What a row of the table says of a pair: what each node is (by what points at it, where it has no name or value of
+ * its own), and how many of the text's statements about the node the repository has (`both` of the `of` that were
+ * asked about; `total` is how many the text has). The repository's side is absent for a node without a namesake.
  */
 export type MatchDetail = { text: string; repository?: string; both?: number; of?: number; total: number };
 
 /**
  * The details of the rows in view. One lookup reads the first statements of the repository's nodes (glimpseQuery), and
- * the text's statements about the nodes are asked about whole (checkStatements), every namesake read as the
+ * one more what points at those of them that have no name or value (pointersQuery), which is asked only where there
+ * are any. The text's statements about the nodes are asked about whole (checkStatements), every namesake read as the
  * repository's node: a statement between two of them is in the repository only as a statement between its two nodes.
  * At most twenty statements of each node are asked about. Nothing is asked for a page without namesakes.
  */
@@ -254,26 +276,47 @@ export async function pageDetails(
   const sample = new Set<number>();
   for (const label of labels) {
     const mentions = index.rowsOf(label);
-    const own: [SparqlTerm | undefined, SparqlTerm | undefined][] = [];
+    const own: Half[] = [];
+    // The first statement of the text that has the node as its value, for a node the text gives no name.
+    let pointing: Half | undefined;
     for (let at = 0; at < mentions.length && own.length < GLIMPSED; at++) {
       const row = rows[mentions[at]];
       if (isTextBlankNode(row.source) && row.source.value === label) own.push([row.predicate, row.target]);
+      else pointing ??= [row.predicate, row.source];
     }
-    details.set(label, { text: describe(own, context), total: mentions.length });
+    details.set(label, { text: describe(glimpseOf(own, context), context.compact, pointing), total: mentions.length });
     if (!namesakes.has(label)) continue;
     paired.push(label);
     for (let at = 0; at < Math.min(mentions.length, COUNTED); at++) sample.add(mentions[at]);
   }
   if (!paired.length) return details;
   const asked = referTo([...sample].map((at) => rows[at]), (label) => namesakes.has(label));
-  const [glimpse, check] = await Promise.all([
-    ask(glimpseQuery(paired.map(fixedBlankNodeReference), scope, GLIMPSED), signal),
+  /** What the repository's nodes are, in the order of `paired`. */
+  const describeNamesakes = async () => {
+    const ids = paired.map(fixedBlankNodeReference);
+    const seen: Half[][] = paired.map(() => []);
+    const glimpsed = await ask(glimpseQuery(ids, scope, GLIMPSED), signal);
+    for (const row of glimpsed) seen[Number(row.at?.value)]?.push([row.p, row.o]);
+    const glimpses = seen.map((statements) => glimpseOf(statements, context));
+    // The nodes that have no name or value are asked what points at them: one lookup for them all.
+    const unnamed = paired.flatMap((_, at) => (glimpses[at].own ? [] : [at]));
+    const pointing = new Map<number, Half>();
+    if (unnamed.length) {
+      for (const row of await ask(pointersQuery(unnamed.map((at) => ids[at]), scope, POINTING), signal)) {
+        const at = unnamed[Number(row.at?.value)];
+        // A statement of a node about itself does not say what it is.
+        if (at === undefined || pointing.has(at) || (row.s?.type === "bnode" && row.s.value === paired[at])) continue;
+        pointing.set(at, [row.p, row.s]);
+      }
+    }
+    return glimpses.map((glimpse, at) => describe(glimpse, context.compact, pointing.get(at)));
+  };
+  const [said, check] = await Promise.all([
+    describeNamesakes(),
     checkStatements(asked, ask, scope, signal, context.maxQueryLength),
   ]);
-  const seen: [SparqlTerm | undefined, SparqlTerm | undefined][][] = paired.map(() => []);
-  for (const row of glimpse) seen[Number(row.at?.value)]?.push([row.p, row.o]);
   paired.forEach((label, at) => {
-    Object.assign(details.get(label)!, { repository: describe(seen[at], context), both: 0, of: 0 });
+    Object.assign(details.get(label)!, { repository: said[at], both: 0, of: 0 });
   });
   const count = (list: readonly Binding[], known: boolean) => {
     for (const row of list) {

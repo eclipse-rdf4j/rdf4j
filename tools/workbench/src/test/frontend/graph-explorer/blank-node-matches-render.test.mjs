@@ -15,9 +15,10 @@ import { createServer } from "vite";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-// Where the repository has blank nodes with the IDs of blank nodes of pasted RDF, "Add to graph" shows the pairs in a
-// table before it adds anything: the text's node, the repository's node, and what they share. What a row says beyond
-// the two IDs is looked up once the table is on the page, so the first rendering is the table as it opens.
+// Where the repository has blank nodes with the IDs of blank nodes of pasted RDF, "Add to graph" asks about them before
+// it adds anything: a notice with the question, and a pair to a row: the text's node, the repository's node, and a
+// tick that says they are the same node. What a row says beyond the two IDs is looked up once the rows are on the page,
+// so the first rendering is the question as it opens.
 let server;
 let BlankNodeMatches;
 let MATCH_PAGE;
@@ -40,39 +41,61 @@ const rows = (html) => [...(/<tbody>(.*?)<\/tbody>/s.exec(html)?.[1] ?? "").matc
 const buttons = (html) => [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map(([, label]) => label);
 const button = (html, label) => new RegExp(`<button[^>]*>${label}</button>`).exec(html)?.[0] ?? "";
 
-test("the columns say which node is the text's and which the repository's", () => {
+const ticks = (html) => [...html.matchAll(/<input[^>]*type="checkbox"[^>]*>/g)].map(([input]) => input);
+
+test("a notice asks, and the captions say which node is the text's and which the repository's", () => {
   const html = render({ shared: ["b1", "b2"], others: ["x9"] });
   assert.match(html, /role="group" aria-label="Blank nodes the repository already has"/);
-  assert.match(html, /2 of the 3 blank nodes in this text have the IDs of blank nodes in ada-repo\./);
-  // The two nodes come first and what they share after them; the tick that answers is last, on the right.
-  assert.deepEqual(headings(html), ["In this text", "In ada-repo", "In both", "Same node"]);
-  assert.match(rows(html)[0], /^<tr[^>]*><td[^>]*><button[^>]*>_:b1<\/button>.*<input[^>]*type="checkbox"[^>]*><\/td><\/tr>$/s);
-  // A pair to a row: the node as the text writes it, and the repository's node as a query does.
+  // The question is a notice across the dialog, behind a warning mark.
+  assert.match(html, /<p[^>]*class="add-dialog-match-notice"[^>]*><svg[^>]*>.*?<\/svg><span>2 of the 3 blank nodes in this text have the IDs of blank nodes in ada-repo\. Are they the same nodes\?<\/span><\/p>/);
+  assert.match(render({ shared: ["b1"], others: [] }),
+    /<span>The blank node in this text has the ID of a blank node in ada-repo\. Is it the same node\?<\/span>/);
+  // The two nodes come first; the tick that answers is last, on the right, and each row labels its own. Over them is
+  // the tick that answers for every pair.
+  assert.deepEqual(headings(html), ["In this text", "In ada-repo", "All"]);
+  assert.match(html, /<th scope="col"><label class="add-dialog-match-all"><input[^>]*type="checkbox"[^>]*aria-label="Same node: all 2 pairs"[^>]*><span>All<\/span><\/label><\/th>/);
+  // One pair has its own tick and no other.
+  const one = render({ shared: ["b1"], others: [] });
+  assert.match(one, /<th scope="col"><span class="workbench-visually-hidden">Same node<\/span><\/th>/);
+  assert.equal(ticks(one).length, 1);
+  // A pair to a row: the node as the text writes it and the repository's node as a query does, each on a chip.
   const [first, second, ...others] = rows(html);
   assert.deepEqual(others, [], "the node without a namesake is not listed");
-  assert.match(first, />_:b1<\/button>/);
-  assert.match(first, /&lt;_:b1&gt;/);
+  assert.match(first, /^<tr[^>]*><td[^>]*><button[^>]*class="add-dialog-match-node add-dialog-match-chip add-dialog-match-chip--text"[^>]*>_:b1<\/button>/);
+  assert.match(first, /<code class="add-dialog-match-chip">&lt;_:b1&gt;<\/code>/);
+  assert.match(first, /<label class="add-dialog-match-same"><input[^>]*type="checkbox"[^>]*><span[^>]*>Same node<\/span><\/label><\/td><\/tr>$/);
   assert.match(second, />_:b2<\/button>/);
   assert.doesNotMatch(html, /x9/);
 });
 
-test("every pair is ticked, and Apply and Skip are the two answers", () => {
-  const html = render({ shared: ["b1", "b2"], others: [] });
-  const ticks = [...html.matchAll(/<input[^>]*type="checkbox"[^>]*>/g)].map(([input]) => input);
-  assert.equal(ticks.length, 3, "one for all of them and one for each pair");
-  assert.ok(ticks.every((input) => / checked=""/.test(input)), ticks.join("\n"));
-  assert.match(ticks[1], / aria-label="_:b1 is &lt;_:b1&gt;"/);
-  assert.deepEqual(buttons(html).filter((label) => !label.startsWith("_:")), ["Skip", "Apply"]);
+test("no pair is ticked to begin with, and Apply waits for a tick while Skip goes on", () => {
+  const html = render({ shared: ["b1", "b2"], others: ["x9"] });
+  const [all, ...pairs] = ticks(html);
+  assert.equal(pairs.length, 2, "one for each pair");
+  assert.ok(ticks(html).every((input) => !/ checked/.test(input)), ticks(html).join("\n"));
+  assert.match(all, / aria-label="Same node: all 2 pairs"/);
+  assert.match(pairs[0], / aria-label="Same node: _:b1 is &lt;_:b1&gt;"/);
+  // The tick over the pairs answers for them all, and no button does; the answers come last, under what they will do.
+  assert.deepEqual(buttons(html).filter((label) => !label.startsWith("_:")), ["Show the other 1", "Skip", "Apply"]);
+  assert.doesNotMatch(html, /All the same|All new/);
+  // Until a pair is ticked every blank node is a new one, which is what Skip goes on with: it has the focus, and there
+  // is nothing to apply. The foot is the two answers: the ticks say what they come to.
+  assert.match(html, /<div class="add-dialog-rest-actions add-dialog-match-foot"><button[^>]*>Skip<\/button><button[^>]*>Apply<\/button><\/div>/);
+  assert.doesNotMatch(html, /add-dialog-match-summary|already in the repository/);
   assert.match(button(html, "Apply"), /workbench-action--primary/);
-  assert.match(button(html, "Apply"), / data-first=""/);
-  assert.doesNotMatch(button(html, "Apply"), / disabled/);
+  assert.match(button(html, "Apply"), / disabled=""/);
+  assert.match(button(html, "Skip"), / data-first=""/);
+  assert.doesNotMatch(button(html, "Skip"), / disabled/);
+  assert.doesNotMatch(button(html, "Apply"), / data-first/);
   assert.doesNotMatch(html, /Show them/);
   // Nothing is compared until a row is pointed at.
   assert.match(html, /Point at a row to compare the two nodes\./);
-  // While the answer is carried out neither button answers again.
+  // While the answer is carried out nothing answers again.
   const working = render({ shared: ["b1"], others: [] }, { working: true });
-  assert.match(button(working, "Applying…"), / disabled=""/);
-  assert.match(button(working, "Skip"), / disabled=""/);
+  for (const label of ["Applying…", "Skip"]) assert.match(button(working, label), / disabled=""/, label);
+  const held = ticks(render({ shared: ["b1", "b2"], others: [] }, { working: true }));
+  assert.equal(held.length, 3);
+  assert.ok(held.every((input) => / disabled=""/.test(input)), held.join("\n"));
 });
 
 test("the nodes without a namesake are behind a button that says how many they are", () => {
@@ -86,13 +109,14 @@ test("a million pairs are a page of fifty rows and a line that says where it is"
   const shared = Array.from({ length: 1_000_000 }, (_, index) => `n${index}`);
   const started = performance.now();
   const html = render({ shared, others: [] });
-  assert.ok(performance.now() - started < 2_000, "the table does not take longer for more pairs");
+  assert.ok(performance.now() - started < 2_000, "the rows do not take longer for more pairs");
   assert.equal(rows(html).length, MATCH_PAGE);
   assert.equal(MATCH_PAGE, 50);
   assert.match(html, /1–50 of 1,000,000/);
   assert.match(button(html, "Previous"), / disabled=""/);
   assert.doesNotMatch(button(html, "Next"), / disabled/);
-  assert.match(html, /All 1,000,000 blank nodes in this text have the IDs of blank nodes in ada-repo\./);
+  assert.match(html, /All 1,000,000 blank nodes in this text have the IDs of blank nodes in ada-repo\. Are they the same nodes\?/);
+  assert.match(ticks(html)[0], / aria-label="Same node: all 1,000,000 pairs"/);
   // A few pairs need no pages.
   assert.doesNotMatch(render({ shared: ["b1"], others: [] }), /Previous|Next/);
 });

@@ -199,7 +199,7 @@ class GraphExplorerQueryTest {
 	@ValueSource(strings = { "search", "search-named", "label-match",
 			"label-match-named", "resource-preview", "resource-preview-named", "label-parts", "label-parts-named",
 			"label-rule", "label-rule-named", "statement-check", "statement-check-named", "glimpse", "glimpse-named",
-			"mentions", "mentions-named" })
+			"mentions", "mentions-named", "pointers", "pointers-named" })
 	void labelSearchReadsOnlyTheStatementsThatHaveItsLabel(String name) throws IOException {
 		// A search that compares labels reads every label of the repository. This one names the labels it looks for
 		// (the text as typed, plain and in each label language), so every pattern starts from a term it was given and

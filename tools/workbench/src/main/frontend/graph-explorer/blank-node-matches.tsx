@@ -13,9 +13,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   describeMatching, type AddMatching, type ComparedStatement, type MatchChoice, type MatchDetail, type NodeComparison, type NodeSide,
 } from "./blank-matches.ts";
+import { Icon } from "./icons.tsx";
 import { fixedBlankNodeReference } from "./rdf-terms.ts";
 
-/** How many pairs the table shows at a time: what a row says is looked up for the rows in view. */
+/** How many pairs are shown at a time: what a row says is looked up for the rows in view. */
 export const MATCH_PAGE = 50;
 /** How long the pointer rests on a row before its two nodes are read for the comparison. */
 const COMPARE_DELAY_MS = 150;
@@ -32,14 +33,20 @@ function repositoryNode(label: string) {
   }
 }
 
-/** "3 of 3": how many of the text's statements about a node the repository has, of the ones that were asked about. */
+/**
+ * "3 of 3 statements already there": how many of the text's statements about a node the repository has, of the ones
+ * that were asked about.
+ */
 function describeShared(detail: MatchDetail | undefined) {
   if (detail?.both === undefined || detail.of === undefined) return "";
-  return `${counted(detail.both)} of ${counted(detail.of)}${detail.total > detail.of ? "+" : ""}`;
+  const more = detail.total > detail.of;
+  return `${counted(detail.both)} of ${counted(detail.of)}${more ? "+" : ""} ${detail.of === 1 && !more ? "statement" : "statements"} already there`;
 }
 
 /** One side of the comparison: the node, and its first statements with the ones both nodes have marked. */
-function Side({ heading, node, side, empty }: { heading: string; node: string; side: NodeSide | null | undefined; empty: string }) {
+function Side({ heading, node, own, side, empty }: {
+  heading: string; node: string; own?: boolean; side: NodeSide | null | undefined; empty: string;
+}) {
   const line = (statement: ComparedStatement, index: number) => (
     <li key={index} data-both={statement.both ? "" : undefined}>
       <span className="add-dialog-match-mark" aria-hidden="true">{statement.both ? "✓" : ""}</span>
@@ -52,7 +59,7 @@ function Side({ heading, node, side, empty }: { heading: string; node: string; s
     <section className="add-dialog-match-side">
       <h3>
         {heading}
-        <code>{node}</code>
+        {node ? <code className={own ? "add-dialog-match-chip add-dialog-match-chip--text" : "add-dialog-match-chip"}>{node}</code> : null}
       </h3>
       {side === undefined ? <p className="add-dialog-rest-note">Reading…</p>
         : side === null || !side.statements.length ? <p className="add-dialog-rest-note">{empty}</p>
@@ -68,19 +75,22 @@ function Side({ heading, node, side, empty }: { heading: string; node: string; s
 
 /**
  * The question about the blank nodes of pasted RDF, which takes the dialog's place under its title where the
- * repository has blank nodes with their IDs (blank-matches.ts; add-dialog.tsx shows it before anything is added). One
- * line says how many there are. Under it a table has a pair to a row: the text's node, the repository's node of that
- * ID, and how many of the text's statements about the node the repository has. The column headings say which side is
- * the text and which the repository.
+ * repository has blank nodes with their IDs (blank-matches.ts; add-dialog.tsx shows it before anything is added). A
+ * notice says how many there are and asks whether they are the same nodes. Under it a pair has a row: the text's node
+ * on a chip in the notice's colour with what it is under it, the repository's node of that ID on a grey chip with what
+ * that is beside it, and under that how many of the text's statements about the node the repository has. A caption
+ * over each side says which is the text and which the repository.
  *
- * The tick that answers is the last column, after what it is decided by. Every pair is ticked as the same node, and
- * the heading's tick ticks or unticks them all. A row that is pointed at,
- * or whose node has the focus, puts both nodes side by side under the table, statement by statement, with the ones
- * both have marked; a click keeps that row there. "Apply" reads the ticked nodes as the repository's and goes on;
- * "Skip" goes on with every blank node as the text's own, as the page did before it asked.
+ * The tick that answers is last in the row, after what it is decided by, and says "Same node". No pair is ticked to
+ * begin with: a blank node of a text is the text's own until the user says otherwise. Where there is more than one
+ * pair, a tick over them ("All") ticks and unticks every pair, whichever page is in view, and shows a dash while some
+ * are ticked and some are not. A row that is pointed at, or whose node has the focus, puts both nodes side by side
+ * under the rows, statement by statement, with the ones both have marked; a click keeps that row there. At the foot
+ * "Skip" goes on with every blank node as the text's own, as the page did before it asked, and has the focus; "Apply"
+ * reads the ticked nodes as the repository's and goes on, once a pair is ticked.
  *
- * The nodes without a namesake are not listed until a button brings them into the same table. Fifty rows are shown at
- * a time and only they are asked about, so the table is the same for three pairs and for a million.
+ * The nodes without a namesake are not listed until a button brings them into the same rows. Fifty rows are shown at
+ * a time and only they are asked about, so the question is the same for three pairs and for a million.
  */
 export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }: {
   matching: AddMatching;
@@ -93,15 +103,15 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
   const { shared, others, repository } = matching;
   const groupRef = useRef<HTMLDivElement>(null);
   const allRef = useRef<HTMLInputElement>(null);
-  // The ticks: every pair but `except`, or no pair but `except`.
-  const [all, setAll] = useState(true);
+  // The ticks: no pair but `except`, or every pair but `except`.
+  const [all, setAll] = useState(false);
   const [except, setExcept] = useState<ReadonlySet<string>>(() => new Set());
   const [page, setPage] = useState(0);
   const [othersShown, setOthersShown] = useState(false);
   // What the rows in view say, and the comparisons that were read: kept while the question is asked.
   const [details, setDetails] = useState<ReadonlyMap<string, MatchDetail>>(() => new Map());
   const [comparisons, setComparisons] = useState<ReadonlyMap<string, NodeComparison | null>>(() => new Map());
-  // The row whose two nodes are side by side under the table: `pair` when its node has a namesake, `kept` once a click
+  // The row whose two nodes are side by side under the rows: `pair` when its node has a namesake, `kept` once a click
   // holds it there while other rows are pointed at.
   const [compared, setCompared] = useState<{ label: string; pair: boolean; kept: boolean } | null>(null);
 
@@ -161,6 +171,7 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
 
   const same = (label: string) => all !== except.has(label);
   const ticked = all ? shared.length - except.size : except.size;
+  // The tick over the pairs is neither ticked nor unticked while some of them are.
   useEffect(() => {
     if (allRef.current) allRef.current.indeterminate = ticked > 0 && ticked < shared.length;
   }, [ticked, shared.length]);
@@ -178,23 +189,29 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
   const from = current * MATCH_PAGE;
   return (
     <div ref={groupRef} className="add-dialog-rest add-dialog-match" role="group" aria-label="Blank nodes the repository already has">
-      <p id={lineId} className="add-dialog-rest-line" aria-live="polite">{describeMatching(matching)}</p>
-      <div className="add-dialog-rest-view">
-        <table className="add-dialog-rest-table add-dialog-match-table">
+      <p id={lineId} className="add-dialog-match-notice" aria-live="polite">
+        <Icon name="warning" />
+        <span>{`${describeMatching(matching)} ${shared.length === 1 ? "Is it the same node?" : "Are they the same nodes?"}`}</span>
+      </p>
+      <div className="add-dialog-match-view">
+        <table className="add-dialog-match-table">
           <thead>
             <tr>
               <th scope="col">In this text</th>
               <th scope="col">{`In ${repository}`}</th>
-              <th scope="col">In both</th>
+              {/* Every row labels its own tick; the one over them answers for every pair, on every page. */}
               <th scope="col">
-                <label className="add-dialog-match-all">
-                  <input ref={allRef} type="checkbox" checked={ticked === shared.length && ticked > 0} disabled={working}
-                    onChange={(event) => {
-                      setAll(event.target.checked);
-                      setExcept(new Set());
-                    }} />
-                  Same node
-                </label>
+                {shared.length > 1 ? (
+                  <label className="add-dialog-match-all">
+                    <input ref={allRef} type="checkbox" checked={ticked === shared.length} disabled={working}
+                      aria-label={`Same node: all ${counted(shared.length)} pairs`}
+                      onChange={(event) => {
+                        setAll(event.target.checked);
+                        setExcept(new Set());
+                      }} />
+                    <span>All</span>
+                  </label>
+                ) : <span className="workbench-visually-hidden">Same node</span>}
               </th>
             </tr>
           </thead>
@@ -207,7 +224,8 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
                 <tr key={label} data-pair={pair ? "" : undefined} data-compared={shownHere ? (compared.kept ? "kept" : "") : undefined}
                   onMouseEnter={() => point(label, pair)} onClick={() => keep(label, pair)}>
                   <td title={[textNode(label), detail?.text].filter(Boolean).join(" · ")}>
-                    <button type="button" className="add-dialog-match-node" aria-pressed={shownHere && compared.kept}
+                    <button type="button" className="add-dialog-match-node add-dialog-match-chip add-dialog-match-chip--text"
+                      aria-pressed={shownHere && compared.kept}
                       aria-label={`Compare ${textNode(label)} with what ${repository} has`}
                       onFocus={() => point(label, pair)}
                       onClick={(event) => {
@@ -220,21 +238,26 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
                   </td>
                   {pair ? (
                     <td title={[repositoryNode(label), detail?.repository].filter(Boolean).join(" · ")}>
-                      {repositoryNode(label)}
-                      <span className="add-dialog-match-says">{detail ? detail.repository : "…"}</span>
+                      <span className="add-dialog-match-id">
+                        <code className="add-dialog-match-chip">{repositoryNode(label)}</code>
+                        <span className="add-dialog-match-name">{detail ? detail.repository : "…"}</span>
+                      </span>
+                      <span className="add-dialog-match-says" title="Statements of the text about this node that the repository has"
+                        data-share={detail?.both === undefined ? undefined : detail.both === 0 ? "none" : detail.both === detail.of ? "all" : "some"}>
+                        {describeShared(detail)}
+                      </span>
                     </td>
                   ) : (
-                    <td className="add-dialog-match-none" title={`${repository} has no blank node with this ID`}>No node with this ID</td>
+                    <td className="add-dialog-match-none" title={`${repository} has no blank node with this ID`}>No blank node with this ID</td>
                   )}
-                  <td title={pair ? "Statements of the text about this node that the repository has" : undefined}
-                    data-share={detail?.both === undefined ? undefined : detail.both === 0 ? "none" : detail.both === detail.of ? "all" : "some"}>
-                    {pair ? (detail ? describeShared(detail) : "…") : ""}
-                  </td>
                   <td onClick={(event) => event.stopPropagation()}>
                     {pair ? (
-                      <input type="checkbox" checked={same(label)} disabled={working}
-                        aria-label={`${textNode(label)} is ${repositoryNode(label)}`} onChange={() => tick(label)} />
-                    ) : null}
+                      <label className="add-dialog-match-same">
+                        <input type="checkbox" checked={same(label)} disabled={working}
+                          aria-label={`Same node: ${textNode(label)} is ${repositoryNode(label)}`} onChange={() => tick(label)} />
+                        <span className="add-dialog-match-same-says">Same node</span>
+                      </label>
+                    ) : <span className="add-dialog-match-none">New node</span>}
                   </td>
                 </tr>
               );
@@ -242,22 +265,37 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
           </tbody>
         </table>
       </div>
-      {pages > 1 ? (
+      {others.length || pages > 1 ? (
         <div className="add-dialog-match-pages">
-          <button type="button" className="workbench-action workbench-action--ghost" disabled={current === 0}
-            onClick={() => setPage(current - 1)}>
-            Previous
-          </button>
-          <span aria-live="polite">{`${counted(from + 1)}–${counted(from + labels.length)} of ${counted(total)}`}</span>
-          <button type="button" className="workbench-action workbench-action--ghost" disabled={current >= pages - 1}
-            onClick={() => setPage(current + 1)}>
-            Next
-          </button>
+          {others.length ? (
+            <button type="button" className="workbench-action workbench-action--ghost add-dialog-match-others" aria-pressed={othersShown}
+              onClick={() => {
+                // The button is under the rows, where the pointer was on one of them: a node that is no longer listed
+                // is no longer compared.
+                if (othersShown && compared && !compared.pair) setCompared(null);
+                setOthersShown(!othersShown);
+              }}>
+              {`${othersShown ? "Hide" : "Show"} the other ${counted(others.length)}`}
+            </button>
+          ) : null}
+          {pages > 1 ? (
+            <>
+              <button type="button" className="workbench-action workbench-action--ghost" disabled={current === 0}
+                onClick={() => setPage(current - 1)}>
+                Previous
+              </button>
+              <span aria-live="polite">{`${counted(from + 1)}–${counted(from + labels.length)} of ${counted(total)}`}</span>
+              <button type="button" className="workbench-action workbench-action--ghost" disabled={current >= pages - 1}
+                onClick={() => setPage(current + 1)}>
+                Next
+              </button>
+            </>
+          ) : null}
         </div>
       ) : null}
       {compared ? (
         <div className="add-dialog-match-compare" aria-live="polite">
-          <Side heading="In this text" node={textNode(compared.label)} side={comparison === null ? null : comparison?.text}
+          <Side heading="In this text" node={textNode(compared.label)} own side={comparison === null ? null : comparison?.text}
             empty={comparison === null ? "Could not be read." : "The text says nothing about it."} />
           <Side heading={`In ${repository}`} node={comparedPair ? repositoryNode(compared.label) : ""}
             side={!comparedPair || comparison === null ? null : comparison?.repository}
@@ -266,17 +304,11 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
       ) : (
         <p className="add-dialog-rest-note">Point at a row to compare the two nodes.</p>
       )}
-      <div className="add-dialog-rest-actions">
-        {others.length ? (
-          <button type="button" className="workbench-action workbench-action--ghost add-dialog-match-others" aria-pressed={othersShown}
-            onClick={() => setOthersShown(!othersShown)}>
-            {`${othersShown ? "Hide" : "Show"} the other ${counted(others.length)}`}
-          </button>
-        ) : null}
-        <button type="button" className="workbench-action workbench-action--ghost" disabled={working} onClick={onSkip}>
+      <div className="add-dialog-rest-actions add-dialog-match-foot">
+        <button type="button" className="workbench-action workbench-action--ghost" data-first="" disabled={working} onClick={onSkip}>
           Skip
         </button>
-        <button type="button" className="workbench-action workbench-action--primary" data-first="" disabled={working || ticked === 0}
+        <button type="button" className="workbench-action workbench-action--primary" disabled={working || ticked === 0}
           onClick={() => onApply({ all, except: [...except] })}>
           {working ? "Applying…" : "Apply"}
         </button>

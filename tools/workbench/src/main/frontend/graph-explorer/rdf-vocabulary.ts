@@ -887,6 +887,22 @@ export function mentionsQuery(id: string, scope: GraphScope, cap: number) {
 } LIMIT ${checkedCap(cap, 1000)}`;
 }
 
+/**
+ * The first `cap` statements that have each of the nodes as their value, `?at` saying which of `ids` a statement points
+ * at: what a node that says nothing of itself is known by. One lookup for each node, with its value bound.
+ */
+export function pointersQuery(ids: readonly string[], scope: GraphScope, cap: number) {
+  if (!ids.length) throw new Error("No nodes to look up.");
+  const limit = checkedCap(cap, 1000);
+  return `SELECT ?at ?s ?p WHERE { ${ids
+    .map((id, at) => `{
+ SELECT (${at} AS ?at) ?s ?p WHERE {
+ ${scoped(`VALUES ?o { ${resourceToken(id)} } ?s ?p ?o .`, scope)}
+ } LIMIT ${limit}
+ }`)
+    .join(" UNION ")} }`;
+}
+
 export function seedQuery(ids: string[], scope: GraphScope, fence = false) {
   // Each branch binds its resource independently, including nodes that occur only as objects.
   return `SELECT DISTINCT ?source ?predicate ?target WHERE {

@@ -1,0 +1,13 @@
+SELECT ?at ?s ?p WHERE { {
+ SELECT (0 AS ?at) ?s ?p WHERE {
+ VALUES ?o { <urn:ex:one> } ?s ?p ?o .
+ } LIMIT 1
+ } UNION {
+ SELECT (1 AS ?at) ?s ?p WHERE {
+ VALUES ?o { <urn:ex:seven> } ?s ?p ?o .
+ } LIMIT 1
+ } UNION {
+ SELECT (2 AS ?at) ?s ?p WHERE {
+ VALUES ?o { <urn:ex:nobody> } ?s ?p ?o .
+ } LIMIT 1
+ } }

@@ -47,6 +47,7 @@ import {
   presenceQuery,
   glimpseQuery,
   mentionsQuery,
+  pointersQuery,
   seedQuery,
   statementsQuery,
   predicateCensusQuery,
@@ -175,6 +176,10 @@ export function queryFixtures() {
     ["glimpse-named", glimpseQuery(["urn:ex:named", "urn:ex:two"], "urn:ex:graph", 6), 2],
     ["mentions", mentionsQuery("urn:ex:one", "default", 13), 2],
     ["mentions-named", mentionsQuery("urn:ex:one", "urn:ex:graph", 13), 1],
+    // What points at each of several nodes, the first statement only: ex:one and ex:seven have one, ex:nobody none. In
+    // urn:ex:graph ex:named points at ex:one and nothing points at ex:named.
+    ["pointers", pointersQuery(["urn:ex:one", "urn:ex:seven", "urn:ex:nobody"], "default", 1), 2],
+    ["pointers-named", pointersQuery(["urn:ex:named", "urn:ex:one"], "urn:ex:graph", 2), 1],
     ["seed", seedQuery(["urn:ex:named"], "urn:ex:graph", true), 2],
     ["statement-annotations", statementAnnotationsQuery(MENTIONS, "default", true), 4],
     ["statement-annotations-classic", statementAnnotationsQuery(MENTIONS, "default", false), 1],
