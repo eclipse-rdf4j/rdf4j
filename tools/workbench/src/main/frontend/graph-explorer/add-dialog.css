@@ -546,22 +546,23 @@
 
 /*
  * The blank nodes of pasted RDF beside the repository's nodes of the same IDs (blank-node-matches.tsx): a pair to a
- * row. The tick, the text's node, the repository's node, and how many statements both have. The row that is compared
+ * row. The text's node, the repository's node, how many statements both have, and last the tick. The row that is compared
  * under the table takes a tint, the one that is kept there an edge in the accent.
  */
-.graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(1) {
-  width: 7.25rem;
-}
-
+.graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(1),
 .graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(2) {
   width: auto;
 }
 
-.graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(4) {
+.graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(3) {
   width: 5.5rem;
 }
 
-.graph-explorer #graph-explorer-app .add-dialog-match-table :is(th, td):nth-child(4) {
+.graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(4) {
+  width: 7.5rem;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table :is(th, td):nth-child(3) {
   font-family: var(--sans);
   font-variant-numeric: tabular-nums;
   text-align: right;

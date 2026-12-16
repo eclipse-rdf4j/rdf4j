@@ -89,6 +89,10 @@ const titleOf = (page) => dialogOf(page).getByRole('heading', { level: 2 });
 /** The question about the text's blank nodes: the pairs table, the comparison under it, Apply and Skip. */
 const pairsOf = (page) => dialogOf(page).getByRole('group', { name: 'Blank nodes the repository already has' });
 const pairRows = (page) => pairsOf(page).locator('tbody tr');
+/** The cells of a pair's row: the text's node, the repository's node, what they share; the tick comes last. */
+const TEXT_CELL = 0;
+const REPOSITORY_CELL = 1;
+const BOTH_CELL = 2;
 /** The question about the statements the repository does not have, which follows it. */
 const choicesOf = (page) => dialogOf(page).getByRole('group', { name: 'Statements the repository does not have' });
 const restLineOf = (page) => choicesOf(page).locator('.add-dialog-rest-line');
@@ -139,7 +143,7 @@ test('blank nodes whose IDs the repository has are shown as pairs before anythin
 	const pairs = pairsOf(page);
 	await expect(pairs.locator('.add-dialog-rest-line'))
 		.toHaveText(`2 of the 3 blank nodes in this text have the IDs of blank nodes in ${REPOSITORY_ID}.`);
-	await expect(pairs.getByRole('columnheader')).toHaveText(['Same node', 'In this text', `In ${REPOSITORY_ID}`, 'In both']);
+	await expect(pairs.getByRole('columnheader')).toHaveText(['In this text', `In ${REPOSITORY_ID}`, 'In both', 'Same node']);
 	await expect(fieldOf(page)).toBeHidden();
 	await expect(titleOf(page)).toHaveText('Add to graph');
 	await expect(graph.locator('.graph-node')).toHaveCount(0);
@@ -149,12 +153,12 @@ test('blank nodes whose IDs the repository has are shown as pairs before anythin
 	await expect(pairRows(page)).toHaveCount(2);
 	const bob = pairRows(page).nth(0);
 	const other = pairRows(page).nth(1);
-	await expect(bob.getByRole('cell').nth(1)).toHaveText(/^_:b1\s*foaf:Person · Bob$/);
-	await expect(bob.getByRole('cell').nth(2)).toHaveText(/^<_:b1>\s*foaf:Person · Bob$/);
-	await expect(bob.getByRole('cell').nth(3)).toHaveText('2 of 4');
-	await expect(other.getByRole('cell').nth(1)).toHaveText(/^_:b2\s*Carol$/);
-	await expect(other.getByRole('cell').nth(2)).toHaveText(/^<_:b2>\s*Somebody else$/);
-	await expect(other.getByRole('cell').nth(3)).toHaveText('0 of 2');
+	await expect(bob.getByRole('cell').nth(TEXT_CELL)).toHaveText(/^_:b1\s*foaf:Person · Bob$/);
+	await expect(bob.getByRole('cell').nth(REPOSITORY_CELL)).toHaveText(/^<_:b1>\s*foaf:Person · Bob$/);
+	await expect(bob.getByRole('cell').nth(BOTH_CELL)).toHaveText('2 of 4');
+	await expect(other.getByRole('cell').nth(TEXT_CELL)).toHaveText(/^_:b2\s*Carol$/);
+	await expect(other.getByRole('cell').nth(REPOSITORY_CELL)).toHaveText(/^<_:b2>\s*Somebody else$/);
+	await expect(other.getByRole('cell').nth(BOTH_CELL)).toHaveText('0 of 2');
 	await expect(pairs).not.toContainText('x9');
 
 	// Every pair is ticked. The answers are Apply, which is in focus, and Skip.
@@ -178,8 +182,8 @@ test('blank nodes whose IDs the repository has are shown as pairs before anythin
 	// The node that has no namesake comes into the same table on request.
 	await pairs.getByRole('button', { name: 'Show the other 1' }).click();
 	await expect(pairRows(page)).toHaveCount(3);
-	await expect(pairRows(page).nth(2).getByRole('cell').nth(1)).toHaveText('_:x9');
-	await expect(pairRows(page).nth(2).getByRole('cell').nth(2)).toHaveText('No node with this ID');
+	await expect(pairRows(page).nth(2).getByRole('cell').nth(TEXT_CELL)).toHaveText('_:x9');
+	await expect(pairRows(page).nth(2).getByRole('cell').nth(REPOSITORY_CELL)).toHaveText('No node with this ID');
 	await expect(pairRows(page).nth(2).getByRole('checkbox')).toHaveCount(0);
 	await pairs.getByRole('button', { name: 'Hide the other 1' }).click();
 	await expect(pairRows(page)).toHaveCount(2);
@@ -269,8 +273,8 @@ test('more than fifty pairs come a page at a time, and only the page in view is 
 	await expect(pairs.locator('.add-dialog-match-pages')).toContainText('1–50 of 60');
 	await expect(pairs.getByRole('button', { name: 'Previous' })).toBeDisabled();
 	// n0 has a second statement in the text, which the repository does not have.
-	await expect(pairRows(page).nth(0).getByRole('cell').nth(3)).toHaveText('1 of 2');
-	await expect(pairRows(page).nth(49).getByRole('cell').nth(3)).toHaveText('1 of 1');
+	await expect(pairRows(page).nth(0).getByRole('cell').nth(BOTH_CELL)).toHaveText('1 of 2');
+	await expect(pairRows(page).nth(49).getByRole('cell').nth(BOTH_CELL)).toHaveText('1 of 1');
 	// What the repository's nodes are was read for those fifty, in one query.
 	const glimpses = () => queries.filter((query) => query.startsWith('SELECT ?at ?p ?o'));
 	expect(glimpses()).toHaveLength(1);
@@ -280,8 +284,8 @@ test('more than fifty pairs come a page at a time, and only the page in view is 
 	await pairs.getByRole('button', { name: 'Next' }).click();
 	await expect(pairRows(page)).toHaveCount(10);
 	await expect(pairs.locator('.add-dialog-match-pages')).toContainText('51–60 of 60');
-	await expect(pairRows(page).nth(0).getByRole('cell').nth(2)).toHaveText(/^<_:n50>\s*N50$/);
-	await expect(pairRows(page).nth(9).getByRole('cell').nth(3)).toHaveText('1 of 1');
+	await expect(pairRows(page).nth(0).getByRole('cell').nth(REPOSITORY_CELL)).toHaveText(/^<_:n50>\s*N50$/);
+	await expect(pairRows(page).nth(9).getByRole('cell').nth(BOTH_CELL)).toHaveText('1 of 1');
 	expect(glimpses()).toHaveLength(2);
 
 	// The tick in the heading is for all sixty, whichever page is in view. With none ticked there is nothing to apply.

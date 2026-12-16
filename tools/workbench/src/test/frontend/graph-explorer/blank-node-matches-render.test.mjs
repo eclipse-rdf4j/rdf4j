@@ -44,7 +44,9 @@ test("the columns say which node is the text's and which the repository's", () =
   const html = render({ shared: ["b1", "b2"], others: ["x9"] });
   assert.match(html, /role="group" aria-label="Blank nodes the repository already has"/);
   assert.match(html, /2 of the 3 blank nodes in this text have the IDs of blank nodes in ada-repo\./);
-  assert.deepEqual(headings(html), ["Same node", "In this text", "In ada-repo", "In both"]);
+  // The two nodes come first and what they share after them; the tick that answers is last, on the right.
+  assert.deepEqual(headings(html), ["In this text", "In ada-repo", "In both", "Same node"]);
+  assert.match(rows(html)[0], /^<tr[^>]*><td[^>]*><button[^>]*>_:b1<\/button>.*<input[^>]*type="checkbox"[^>]*><\/td><\/tr>$/s);
   // A pair to a row: the node as the text writes it, and the repository's node as a query does.
   const [first, second, ...others] = rows(html);
   assert.deepEqual(others, [], "the node without a namesake is not listed");

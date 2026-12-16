@@ -73,7 +73,8 @@ function Side({ heading, node, side, empty }: { heading: string; node: string; s
  * ID, and how many of the text's statements about the node the repository has. The column headings say which side is
  * the text and which the repository.
  *
- * Every pair is ticked as the same node, and the heading's tick ticks or unticks them all. A row that is pointed at,
+ * The tick that answers is the last column, after what it is decided by. Every pair is ticked as the same node, and
+ * the heading's tick ticks or unticks them all. A row that is pointed at,
  * or whose node has the focus, puts both nodes side by side under the table, statement by statement, with the ones
  * both have marked; a click keeps that row there. "Apply" reads the ticked nodes as the repository's and goes on;
  * "Skip" goes on with every blank node as the text's own, as the page did before it asked.
@@ -182,6 +183,9 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
         <table className="add-dialog-rest-table add-dialog-match-table">
           <thead>
             <tr>
+              <th scope="col">In this text</th>
+              <th scope="col">{`In ${repository}`}</th>
+              <th scope="col">In both</th>
               <th scope="col">
                 <label className="add-dialog-match-all">
                   <input ref={allRef} type="checkbox" checked={ticked === shared.length && ticked > 0} disabled={working}
@@ -192,9 +196,6 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
                   Same node
                 </label>
               </th>
-              <th scope="col">In this text</th>
-              <th scope="col">{`In ${repository}`}</th>
-              <th scope="col">In both</th>
             </tr>
           </thead>
           <tbody>
@@ -205,12 +206,6 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
               return (
                 <tr key={label} data-pair={pair ? "" : undefined} data-compared={shownHere ? (compared.kept ? "kept" : "") : undefined}
                   onMouseEnter={() => point(label, pair)} onClick={() => keep(label, pair)}>
-                  <td onClick={(event) => event.stopPropagation()}>
-                    {pair ? (
-                      <input type="checkbox" checked={same(label)} disabled={working}
-                        aria-label={`${textNode(label)} is ${repositoryNode(label)}`} onChange={() => tick(label)} />
-                    ) : null}
-                  </td>
                   <td title={[textNode(label), detail?.text].filter(Boolean).join(" · ")}>
                     <button type="button" className="add-dialog-match-node" aria-pressed={shownHere && compared.kept}
                       aria-label={`Compare ${textNode(label)} with what ${repository} has`}
@@ -234,6 +229,12 @@ export function BlankNodeMatches({ matching, working, lineId, onApply, onSkip }:
                   <td title={pair ? "Statements of the text about this node that the repository has" : undefined}
                     data-share={detail?.both === undefined ? undefined : detail.both === 0 ? "none" : detail.both === detail.of ? "all" : "some"}>
                     {pair ? (detail ? describeShared(detail) : "…") : ""}
+                  </td>
+                  <td onClick={(event) => event.stopPropagation()}>
+                    {pair ? (
+                      <input type="checkbox" checked={same(label)} disabled={working}
+                        aria-label={`${textNode(label)} is ${repositoryNode(label)}`} onChange={() => tick(label)} />
+                    ) : null}
                   </td>
                 </tr>
               );
