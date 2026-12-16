@@ -83,7 +83,7 @@ class LmdbNativePackedFtreeRootUnaryQuoteTest {
 			var serial = LmdbNativePackedFtree.Planner.plan(join, row, outputs);
 			assertThat(serial).isNotNull();
 			assertThat(LmdbNativePackedFtreeQuote.rootCount(serial, row)).isEqualTo(1D);
-			var parallel = LmdbNativePackedFtree.Planner.planForMorsels(join, row, outputs, 4_000L);
+			var parallel = LmdbNativePackedFtree.Planner.planForMorsels(join, row, outputs, 4_000L, 0L);
 			assertThat(parallel).isNotNull();
 			assertThat(parallel.root.slot).isZero();
 			assertThat(LmdbNativePackedFtreeQuote.rootCount(parallel, row)).isEqualTo(30_000D);

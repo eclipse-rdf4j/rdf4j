@@ -1956,14 +1956,20 @@ final class LmdbNativePackedFtree {
 		}
 
 		static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots) {
-			return plan(multiJoin, row, demandedSlots, 0L);
+			return plan(multiJoin, row, demandedSlots, 0L, 0L);
 		}
 
-		static Plan planForMorsels(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots) {
-			return plan(multiJoin, row, demandedSlots, minimumRoots);
+		/**
+		 * Plans for at least {@code minimumRoots} root values by re-rooting, unless the preferred root slot is in
+		 * {@code pinnedRootMask}: a GROUP BY key is never traded for a variable the query does not group on.
+		 */
+		static Plan planForMorsels(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots,
+				long pinnedRootMask) {
+			return plan(multiJoin, row, demandedSlots, minimumRoots, pinnedRootMask);
 		}
 
-		private static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots) {
+		private static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots,
+				long pinnedRootMask) {
 			if (multiJoin.children.length == 0 || row.layout.slotNames().length > Long.SIZE) {
 				return null;
 			}
@@ -2043,7 +2049,7 @@ final class LmdbNativePackedFtree {
 			}
 
 			TreeChoice choice = chooseFtree(graph, unary, edgesByPair, row.source, -1L);
-			if (choice != null && minimumRoots > 0L) {
+			if (choice != null && minimumRoots > 0L && (pinnedRootMask & 1L << choice.order[0]) == 0L) {
 				OptionalLong roots = morselRootCount(choice.order[0], graph, edgesByPair, unary, row.source);
 				if (roots.isPresent() && roots.getAsLong() > 0L && roots.getAsLong() < minimumRoots) {
 					long splittable = 0L;

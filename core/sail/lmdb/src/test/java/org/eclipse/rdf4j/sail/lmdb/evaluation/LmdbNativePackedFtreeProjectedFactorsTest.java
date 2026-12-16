@@ -48,11 +48,27 @@ class LmdbNativePackedFtreeProjectedFactorsTest {
 		try {
 			MultiJoinPlan join = new MultiJoinPlan(new PatternPlan[] { edge(0, 1L, 1, 1_000_000D) },
 					new MaskedFilter[0]);
-			var rerooted = LmdbNativePackedFtree.Planner.planForMorsels(join, row, new int[] { 0, 1 }, 4_000L);
+			var rerooted = LmdbNativePackedFtree.Planner.planForMorsels(join, row, new int[] { 0, 1 }, 4_000L, 0L);
 			assertThat(rerooted).isNotNull();
 			assertThat(rerooted.root.slot).isZero();
 			assertThat(LmdbNativePackedFtreeQuote.projectedFactors(rerooted, row, 1L << 1))
 					.isGreaterThanOrEqualTo(500_000D);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void aPinnedRootIsKeptEvenWhenItHasTooFewValuesToSplit() {
+		RowState row = row(compactObjectKeys());
+		try {
+			MultiJoinPlan join = new MultiJoinPlan(new PatternPlan[] { edge(0, 1L, 1, 1_000_000D) },
+					new MaskedFilter[0]);
+			var kept = LmdbNativePackedFtree.Planner.planForMorsels(join, row, new int[] { 0, 1 }, 4_000L, 1L << 1);
+			assertThat(kept).isNotNull();
+			assertThat(kept.root.slot).as("the pinned class-key root must not be re-rooted").isEqualTo(1);
+			var free = LmdbNativePackedFtree.Planner.planForMorsels(join, row, new int[] { 0, 1 }, 4_000L, 0L);
+			assertThat(free.root.slot).as("without a pin the planner still re-roots").isZero();
 		} finally {
 			row.memoryScope.close();
 		}

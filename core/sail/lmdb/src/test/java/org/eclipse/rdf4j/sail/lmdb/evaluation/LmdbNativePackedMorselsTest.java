@@ -275,7 +275,7 @@ class LmdbNativePackedMorselsTest {
 					null, false, null);
 			try (owner) {
 				assertTrue(LmdbNativePackedMorsels.eligible(input, row));
-				var plan = LmdbNativePackedFtree.Planner.planForMorsels(input, row, groups, 2);
+				var plan = LmdbNativePackedFtree.Planner.planForMorsels(input, row, groups, 2, 0L);
 				assertNotNull(plan);
 				try (var runtime = LmdbNativePackedFtree.Runtime.open(plan, row)) {
 					assertNotNull(runtime);
@@ -419,16 +419,8 @@ class LmdbNativePackedMorselsTest {
 		}
 	}
 
-	@ParameterizedTest
-	@ValueSource(strings = {
-			"SELECT ?c (COUNT(?s) AS ?n) (COUNT(?l) AS ?labels) WHERE { ?s ex:kind ?c "
-					+ "FILTER(!STRSTARTS(STR(?c), \"urn:\")) OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
-			"SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
-			"SELECT ?c (SAMPLE(?l) AS ?label) (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c FILTER(?c != ex:k1) "
-					+ "OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
-			"SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c { ?c ex:classLabel ?l } UNION { ?c ex:classLabel ?l } } "
-					+ "GROUP BY ?c" })
-	void optionalClassHistogramPartitionsTheClassKeys(String query) throws Exception {
+	/** Six class keys over the 128 subjects; classes k0..k3 are labelled and k1 has two labels. */
+	private void addClassKinds() throws Exception {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();
 			connection.begin();
@@ -441,6 +433,19 @@ class LmdbNativePackedMorselsTest {
 			connection.commit();
 		}
 		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"SELECT ?c (COUNT(?s) AS ?n) (COUNT(?l) AS ?labels) WHERE { ?s ex:kind ?c "
+					+ "FILTER(!STRSTARTS(STR(?c), \"urn:\")) OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (SAMPLE(?l) AS ?label) (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c FILTER(?c != ex:k1) "
+					+ "OPTIONAL { ?c ex:classLabel ?l } } GROUP BY ?c",
+			"SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s ex:kind ?c { ?c ex:classLabel ?l } UNION { ?c ex:classLabel ?l } } "
+					+ "GROUP BY ?c" })
+	void optionalClassHistogramPartitionsTheClassKeys(String query) throws Exception {
+		addClassKinds();
 		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
 		long morsels = LmdbNativePackedMorsels.MORSELS.get();
 		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
@@ -597,6 +602,42 @@ class LmdbNativePackedMorselsTest {
 				System.setProperty(floorProperty, priorFloor);
 			row.memoryScope.close();
 		}
+	}
+
+	@Test
+	void groupedBasicGraphPatternKeepsTheGroupKeyRoot() {
+		String floorProperty = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition";
+		System.setProperty(floorProperty, "1000");
+		var stats = new LmdbNativeFanOutFactsTest.StatsSource(1_000_000L)
+				.predicate(1L, 1D, 1_000_000L)
+				.predicateByObject(1L, 200_000D, 5L)
+				.predicate(2L, 1D, 1_000_000L)
+				.adjacencyServed(true);
+		var input = new MultiJoinPlan(new PatternPlan[] { LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 1_000_000D),
+				LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 1_000_000D) }, new MaskedFilter[0]);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("t", 2, false, AggKind.SUM) };
+		var row = LmdbNativeFactorizedQuoteTest.row(stats);
+		try (var capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, new int[] { 1 }, specs)) {
+			assertNotNull(capacity, "the five class keys are split into morsels even below the floor");
+			assertEquals(5D, capacity.roots(), "the GROUP BY key stays the root instead of the million subjects");
+			assertEquals(1, capacity.rootPlan().root.slot);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void groupedBasicGraphPatternPartitionsTheGroupKeys() throws Exception {
+		addClassKinds();
+		System.setProperty("rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "16");
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long morsels = LmdbNativePackedMorsels.MORSELS.get();
+		assertSameBag("SELECT ?c (SUM(?x) AS ?t) WHERE { ?s ex:kind ?c . ?s ex:p ?x } GROUP BY ?c",
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > before, "forced aggregate must use packed workers");
+		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
+		assertTrue(partitions >= 2 && partitions <= 6,
+				"partition the six class keys, not the 128 subjects, got " + partitions + " morsels");
 	}
 
 	@Test
