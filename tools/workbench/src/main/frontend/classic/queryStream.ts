@@ -5416,7 +5416,12 @@ namespace workbench {
         }
 
         function rowsText(count: number): string {
-            return formatCount(count) + (count === 1 ? ' row' : ' rows');
+            return countedText(count, 'row');
+        }
+
+        /** A count of what a layout shows a row as: "1 record", "5,000 statements". */
+        function countedText(count: number, noun: string): string {
+            return formatCount(count) + ' ' + noun + (count === 1 ? '' : 's');
         }
 
 
@@ -10062,6 +10067,12 @@ namespace workbench {
                 }
             }
 
+            /** What the layout shows a row as, for a notice of a copy: a row, a record or a statement. */
+            private copiedNoun(): string {
+                var layout = this.root.getAttribute('data-effective-layout');
+                return layout === 'records' ? 'record' : layout === 'nquads' ? 'statement' : 'row';
+            }
+
             private onSelectionChange(): void {
                 var span = this.copySpan(this.pageSelection());
                 if (span && span.end - span.start <= RESULT_COPY_ROW_LIMIT) {
@@ -10089,9 +10100,12 @@ namespace workbench {
                 // From here the browser would copy the drawn rows as though they were all of them.
                 event.preventDefault();
                 var count = span.end - span.start;
+                // The layout of the copy: the notices that come after it name what was copied.
+                var noun = this.copiedNoun();
+                var counted = countedText(count, noun);
                 if (count > RESULT_COPY_ROW_LIMIT) {
                     var hint = this.options.copyLimitHint ? this.options.copyLimitHint() : '';
-                    this.sayOfCopy('Too many rows to copy at once.' + (hint ? ' ' + hint : ''));
+                    this.sayOfCopy('Too many ' + noun + 's to copy at once.' + (hint ? ' ' + hint : ''));
                     return;
                 }
                 var entry = this.copyTextOf(span);
@@ -10099,10 +10113,10 @@ namespace workbench {
                 var whole = (text: string): string => around.before + text + around.after;
                 if (entry.text !== null && event.clipboardData && typeof event.clipboardData.setData === 'function') {
                     event.clipboardData.setData('text/plain', whole(entry.text));
-                    this.sayOfCopy('Copied ' + rowsText(count) + '.');
+                    this.sayOfCopy('Copied ' + counted + '.');
                     return;
                 }
-                this.sayOfCopy('Reading ' + rowsText(count) + '…');
+                this.sayOfCopy('Reading ' + counted + '…');
                 entry.awaited = true;
                 entry.reading.then(text => {
                     if (this.disposed) {
@@ -10115,17 +10129,17 @@ namespace workbench {
                         ? clipboard.writeText(whole(text)) : Promise.reject();
                     return written.then(() => {
                         if (!this.disposed) {
-                            this.sayOfCopy('Copied ' + rowsText(count) + '.');
+                            this.sayOfCopy('Copied ' + counted + '.');
                         }
                     }, () => {
                         // No clipboard to write to after the copy, or it refused: the next copy has the rows at hand.
                         if (!this.disposed) {
-                            this.sayOfCopy('The rows are ready. Copy again.');
+                            this.sayOfCopy('The ' + noun + 's are ready. Copy again.');
                         }
                     });
                 }, () => {
                     if (!this.disposed) {
-                        this.sayOfCopy('Could not read the rows.');
+                        this.sayOfCopy('Could not read the ' + noun + 's.');
                     }
                 });
             }

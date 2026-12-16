@@ -746,7 +746,9 @@ test('paths use RDF endpoints for both a row relationship and a path through the
     await expect(page.locator('.edge.is-on-path')).toHaveCount(1);
     await expect(card(page)).toHaveClass(/\bcollection\b/);
 
-    await page.getByRole('button', { name: /Clear the selection of 2 nodes/ }).click();
+    const clear = page.getByRole('button', { name: 'Clear selection of 2 nodes', exact: true });
+    await expect(clear).toHaveText('Clear selection');
+    await clear.click();
     await node(page, EX + 'owner').click();
     await node(page, EX + 'project').click({ modifiers: ['Shift'] });
     await page.getByRole('button', { name: 'Find shortest path' }).click();

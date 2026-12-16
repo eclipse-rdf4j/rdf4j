@@ -336,6 +336,7 @@ test('the records layout copies records, the N-Quads layout statements', async (
     const text = records.pressCopy().data['text/plain'];
     assert.ok(text.startsWith('Record 1\n?s\nex:s0\n?p\nrdfs:label\n?o\nValue 0\nRecord 2\n?s\nex:s1\n'), text.slice(0, 120));
     assert.ok(text.endsWith('Record 5000\n?s\nex:s4999\n?p\nrdfs:label\n?o\nValue 4999\n'), text.slice(-120));
+    assert.equal(loaded.said[loaded.said.length - 1], 'Copied 5,000 records.');
     records.table.dispose();
 
     const quad = index => [iri(EX + 's' + index), iri(RDFS + 'label'), literal('Value ' + index, { language: 'en' }),
@@ -348,7 +349,27 @@ test('the records layout copies records, the N-Quads layout statements', async (
     assert.equal(lines.length, 5001);
     assert.equal(lines[0], `<${EX}s0> <${RDFS}label> "Value 0"@en .`);
     assert.equal(lines[1], `<${EX}s1> <${RDFS}label> "Value 1"@en <${EX}g> .`);
+    assert.equal(loaded.said[loaded.said.length - 1], 'Copied 5,000 statements.');
     nquads.table.dispose();
+});
+
+test('a notice of a copy names what the layout shows: rows, records or statements', async () => {
+    const loaded = loadWorkbench();
+    const many = await resultTable(loaded, 100001, { layout: 'records', copyLimitHint: () => 'Download has them all.' });
+    many.select(everything);
+    await settle();
+    many.pressCopy();
+    assert.deepEqual(loaded.said, ['Too many records to copy at once. Download has them all.']);
+    many.table.dispose();
+
+    // The records are read when the copy is pressed: the notice of the wait and the one of the copy name them too.
+    const late = await resultTable(loaded, 5000, { layout: 'records' });
+    late.select(everything);
+    late.pressCopy();
+    assert.equal(loaded.said[loaded.said.length - 1], 'Reading 5,000 records…');
+    await settle();
+    assert.equal(loaded.said[loaded.said.length - 1], 'Copied 5,000 records.');
+    late.table.dispose();
 });
 
 test('a table listens for copies only while it is on the page', async () => {

@@ -5520,14 +5520,14 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                     <button
                       className="workbench-action workbench-action--secondary"
                       type="button"
-                      aria-label={filters.hasActive ? `Clear the filters that select ${selectedNodeIds.size} ${selectedNodeIds.size === 1 ? "node" : "nodes"}` : `Clear the selection of ${selectedNodeIds.size} ${selectedNodeIds.size === 1 ? "node" : "nodes"}`}
+                      aria-label={filters.hasActive ? `Clear selection and the filters that select ${selectedNodeIds.size} ${selectedNodeIds.size === 1 ? "node" : "nodes"}` : `Clear selection of ${selectedNodeIds.size} ${selectedNodeIds.size === 1 ? "node" : "nodes"}`}
                       onClick={() => {
                         clearFacetFilters();
                         setManualSelectedNodeIds(new Set());
                       }}
                     >
                       <Icon name="clear" />
-                      Clear
+                      Clear selection
                     </button>
                     <button
                       className="workbench-action workbench-action--secondary"

@@ -213,6 +213,7 @@ test('the records layout copies every record', async ({ page }) => {
 
 	expect(copied.by).not.toBe('browser');
 	const lines = copied.text.split('\n').map(line => line.trim()).filter(line => line);
+	await expect(page.locator('.workbench-toast__message')).toHaveText('Copied 5,000 records.');
 	const first = lines.indexOf('Record 1');
 	expect(lines.slice(first, first + 7)).toEqual(['Record 1', '?s', 'ex:resource/0', '?p', 'rdfs:label', '?o', 'Value number 0@en']);
 	const last = lines.indexOf('Record 5000');
@@ -231,6 +232,7 @@ test('the N-Quads layout copies every statement', async ({ page }) => {
 	expect(copied.by).not.toBe('browser');
 	const statements = copied.text.split('\n').filter(line => line.startsWith('<http://example.org/resource/'));
 	expect(statements.length).toBe(5000);
+	await expect(page.locator('.workbench-toast__message')).toHaveText('Copied 5,000 statements.');
 	expect(statements[0]).toBe('<http://example.org/resource/0> <http://www.w3.org/2000/01/rdf-schema#label> "Value number 0"@en .');
 	expect(statements[4999]).toBe('<http://example.org/resource/4999> <http://www.w3.org/2000/01/rdf-schema#label> '
 		+ '"2026-12-16"^^<http://www.w3.org/2001/XMLSchema#date> .');
