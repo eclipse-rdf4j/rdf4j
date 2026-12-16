@@ -20,7 +20,7 @@ After this change the merged pass takes the removals as given. Absent and repeat
 - [x] (2026-12-16 12:40Z) Milestone 0: baseline at 893e619cb5. Per update: 1.000 `statementExists` calls (299,927 for 300,000 removals through the API; the 73 missing ones were not traced, see `Surprises & Discoveries`), one `storedQuadsInInputOrder` call per transaction of 1,000 at 3.05 ms, against 23.1 ms for the whole `storeTriplesAlignedWithRemovals` call (13%, inflated by method timing). Plain update times 44.6, 34.2, 33.8 µs while the load rose to 3.75; not usable. Evidence in `merged-removal-existence-evidence.txt` (untracked, repository root).
 - [x] (2026-12-16 13:35Z) Milestone 1: replay reports which removals it applied. `ReplayAction.remove` now receives the record number and returns whether it removed the quad; the map-full replay stores that in `replayResults`, and `removeTriples` returns whether its handler saw a removal. Red: 8 compile errors in `TxnMutationJournalTest` at the new signature; green: that class 13/13 and 220 tests in `TxnMutationJournalTest`, `TripleStore*Test`, `LmdbMergedUpdateSinkTest`. The new `replayResults` entries are not read yet; Milestone 2's map-full tests cover them.
 - [x] (2026-12-16 14:30Z) Milestone 2: the merged pass takes removals as given. Red: `aMergedUpdateLooksUpNoRemovalBeforeItsPass` saw 1,600 lookups; the two guard tests passed before and after. Green: `TripleStoreMergedUpdateTest` 11/11, and 293 tests in the journal, `TripleStore*`, sink, chunk, `QueryBenchmarkTest` and `ScratchQuery3LossTest` selection.
-- [ ] Milestone 3: measurement and module run.
+- [x] (2026-12-16 15:25Z) Milestone 3: measurement and module run. Sixteen harness runs in balanced order (four old-new-new-old blocks, two of them after the module run) and one timed run per side; the module run (15,288 tests) fails only in known tests.
 
 
 ## Surprises & Discoveries
@@ -30,6 +30,8 @@ After this change the merged pass takes the removals as given. Absent and repeat
 - Observation (Milestone 0): `statementExists` runs 299,927 times for 300,000 removals through the API. Not traced; the likely cause is a statement picked twice in one transaction, whose second removal targets the replacement added earlier in that transaction and only cancels that addition, so it never reaches the store. If so, the harness does not exercise repeated removals at the store level, and the unit tests must.
 - Observation (Milestone 2): the counter for the test went into the lookup loop of `storedQuadsInInputOrder`, not into `statementExists`, because `statementExists` has a second caller (an existence query) that the test must not count.
 - Observation (Milestone 2): `reportMergedRemovals` used to set the store's "changed" flags (`nativeMutation`, `tripleMutation`) for every merged batch with removals; it now sets them only when a removal was applied. That matches `removeQuads`, which sets them in `removeSelectedBatch` and calls it only when its pre-check found a stored quad. A batch whose removals were all absent and whose additions were all stored no longer marks the transaction as changed.
+- Observation (Milestone 3): 725 of the 299,927 removals that reach the store per harness run are absent; the pre-check used to filter them out, now the main index's pass finds them, so `ChunkUpdater.remove` runs 599,129 instead of 598,404 times. Why the harness produces absent removals was not traced.
+- Observation (Milestone 3): the harness keeps this machine's load average near 2.5 by itself (forked test JVM and Maven), so a "calm" machine still shows that load during runs.
 
 ## Decision Log
 
@@ -49,7 +51,11 @@ After this change the merged pass takes the removals as given. Absent and repeat
 
 ## Outcomes & Retrospective
 
-(To be written at the end of Milestone 3.)
+The merged pass no longer looks up every removal in the main index before it starts. In the update harness (200,000 statements, 300,000 single-object replacements in transactions of 1,000, indexes `spoc,posc`) `statementExists` calls fell from 1.0 per update to none, and `storedQuadsInInputOrder` is no longer called from the merged path. The main index's pass, which already recorded which removals it applied, now reports them, and after a map-full replay the replay itself says which removals it applied (Milestone 1). Results, counts and callbacks are unchanged; the new randomized model test (30 batches with absent, repeated and re-added quads, every fifth one replayed after a forced map-full) checks that against a model, and the module run (15,288 tests) fails only in `LmdbReflexivePathTest` and the untracked `ScratchFlatVocabLayoutTest`.
+
+The time saved is not measurable on this machine. The profile gave the pre-check 5.6% of the update phase's CPU time, and method timing put it at 2.03 ms per transaction of 1,000; the timed pair showed the merged write call falling from 14.9 to 14.2 ms per transaction. Over sixteen order-balanced plain runs the update median fell from 34.54 to 33.42 µs (−3.2%), but the insert phase, which this change does not touch, fell by 2.8% as well, and the paired differences range from −0.8 to +0.6 µs apart from one outlier. So the gain is at most about 1 µs per update and within noise.
+
+What went well: closing the replay gap first (Milestone 1) made the change itself small, and the guard tests written before the change passed unchanged after it. Lesson: a share of CPU time from a profile is an upper bound for what removing the work saves in wall time; the 5.6% did not show up as a measurable gain, so the next candidates from the profile (the transaction's statement bookkeeping, about 12%, and the write-size estimate, about 4%) should be weighed with that in mind.
 
 
 ## Context and Orientation
