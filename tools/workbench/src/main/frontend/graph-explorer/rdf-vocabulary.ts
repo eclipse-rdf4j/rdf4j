@@ -849,6 +849,44 @@ export function resourcePreviewQuery(id: string, scope: GraphScope, cap = 51) {
 } LIMIT ${checkedCap(cap, 1000)}`;
 }
 
+/**
+ * Which of the nodes the scope has anything about, as a subject or as a value: `?at` is where each of them is in
+ * `ids`. "Add to graph" asks it for the blank nodes of pasted RDF, by the IDs the text gives them (blank-matches.ts).
+ * Each node is looked up by itself and the lookup stops at its first statement: the filter is asked about rows that
+ * name their node, so nothing is scanned, and a node with a million statements costs what a node with one does.
+ */
+export function presenceQuery(ids: readonly string[], scope: GraphScope) {
+  if (!ids.length) throw new Error("No nodes to look up.");
+  const rows = ids.map((id, at) => `(${resourceToken(id)} ${at})`).join(" ");
+  return `SELECT ?at WHERE {
+ VALUES (?node ?at) { ${rows} }
+ FILTER(EXISTS { ${scoped("?node ?p ?o .", scope)} } || EXISTS { ${scoped("?s ?p ?node .", scope)} })
+}`;
+}
+
+/**
+ * The first `cap` statements about each of the nodes, `?at` saying which of `ids` a statement is about: enough to say
+ * what a node is, however much there is about it. One lookup for each node, with its subject bound.
+ */
+export function glimpseQuery(ids: readonly string[], scope: GraphScope, cap: number) {
+  if (!ids.length) throw new Error("No nodes to look up.");
+  const limit = checkedCap(cap, 1000);
+  return `SELECT ?at ?p ?o WHERE { ${ids
+    .map((id, at) => `{
+ SELECT (${at} AS ?at) ?p ?o WHERE {
+ ${scoped(`VALUES ?s { ${resourceToken(id)} } ?s ?p ?o .`, scope)}
+ } LIMIT ${limit}
+ }`)
+    .join(" UNION ")} }`;
+}
+
+/** The first `cap` statements that have the node as their value: what points at it. One lookup, the value bound. */
+export function mentionsQuery(id: string, scope: GraphScope, cap: number) {
+  return `SELECT ?s ?p WHERE {
+ ${scoped(`VALUES ?o { ${resourceToken(id)} } ?s ?p ?o .`, scope)}
+} LIMIT ${checkedCap(cap, 1000)}`;
+}
+
 export function seedQuery(ids: string[], scope: GraphScope, fence = false) {
   // Each branch binds its resource independently, including nodes that occur only as objects.
   return `SELECT DISTINCT ?source ?predicate ?target WHERE {

@@ -35,6 +35,8 @@ import {
   type PrefixResolver,
 } from "./add-input.ts";
 import { AddDocumentChoices, describeAdded, type AddDecision, type AddQuestion } from "./add-document-choices.tsx";
+import type { AddMatching, MatchChoice } from "./blank-matches.ts";
+import { BlankNodeMatches } from "./blank-node-matches.tsx";
 import { describePreview, previewIsEmpty, type AddPreview } from "./add-preview.ts";
 import { suggestAdditions, type AddSuggestion } from "./add-suggestions.ts";
 import { isApplePlatform } from "./graph-viewport.ts";
@@ -49,11 +51,13 @@ import "./add-dialog.css";
  */
 /**
  * What became of an addition. A failure may come with a question (about RDF of which the repository lacks a part), or
- * say that the text was read as RDF (`readAsRdf`): it is then not offered as a label to look up instead.
+ * say that the text was read as RDF (`readAsRdf`): it is then not offered as a label to look up instead. Before
+ * anything of RDF is added it may come with `matching`: the repository has blank nodes with the IDs of blank nodes of
+ * the text, and the user says which of them are the same nodes (blank-node-matches.tsx).
  */
 export type AddOutcome =
   | { ok: true; message?: string }
-  | { ok: false; message: string; question?: AddQuestion; readAsRdf?: true };
+  | { ok: false; message: string; question?: AddQuestion; matching?: AddMatching; readAsRdf?: true };
 
 export type AddDialogProps = {
   /** What the dialog opens with: a paste, a dropped file, or what was typed before it was closed. */
@@ -64,10 +68,10 @@ export type AddDialogProps = {
   compact: (iri: string) => string;
   /**
    * Adds the input to the graph; resolves once it is there, with the reason it is not, or with a question. The answer
-   * to a question comes back as `decision`, with the input it was asked about. `signal` is given up when the dialog is
-   * closed: nothing is added after that.
+   * to a question comes back as `decision`, with the input it was asked about, and the answer about its blank nodes as
+   * `matched`. `signal` is given up when the dialog is closed: nothing is added after that.
    */
-  onAdd: (input: AddInput, decision?: AddDecision, signal?: AbortSignal) => Promise<AddOutcome>;
+  onAdd: (input: AddInput, decision?: AddDecision, signal?: AbortSignal, matched?: MatchChoice) => Promise<AddOutcome>;
   /** The text as it is typed, so that closing the dialog does not lose it. */
   onDraft: (text: string) => void;
   onClose: () => void;
@@ -161,6 +165,8 @@ export function AddDialog({
   const [question, setQuestion] = useState<{ question: AddQuestion; text: string } | null>(null);
   const [choice, setChoice] = useState<AddDecision>("leave");
   const [confirming, setConfirming] = useState(false);
+  // The blank nodes of the RDF in the field that the repository has namesakes of: asked about before anything is added.
+  const [matching, setMatching] = useState<{ matching: AddMatching; text: string } | null>(null);
   const [dropping, setDropping] = useState(false);
   // How much of the dialog there is. It opens as a line for one resource or label, and has grown once what it holds
   // needs more than that (add-input.ts, needsRoom: a second line, several resources, RDF, a query) or a file was put
@@ -199,9 +205,11 @@ export function AddDialog({
   // While it is asked the question has the dialog: the field is put away, and the title says what was added.
   const asked = question && question.text === text ? question.question : null;
   const addedTitle = asked ? describeAdded(asked) : null;
-  const roomy = grown || needs || asked !== null;
+  // Which of its blank nodes are the repository's is asked first, in the same place.
+  const matchAsked = !asked && matching && matching.text === text ? matching.matching : null;
+  const roomy = grown || needs || asked !== null || matchAsked !== null;
   // The field is back when the question is answered and the dialog stays open, and takes the caret again.
-  const asking = asked !== null;
+  const asking = asked !== null || matchAsked !== null;
   useEffect(() => {
     if (!asking) textRef.current?.focus();
   }, [asking]);
@@ -308,6 +316,7 @@ export function AddDialog({
   /** What was in the field is in the graph: the dialog closes, or is ready for the next addition where it is kept. */
   const finish = (added: string, message?: string) => {
     setQuestion(null);
+    setMatching(null);
     setChoice("leave");
     setConfirming(false);
     onAdded?.(added);
@@ -329,7 +338,7 @@ export function AddDialog({
    * Adds `given`, or with none what the field holds. The field's text is read here, once the page has its prefixes,
    * and not as it was rendered: a name typed while they were on their way would have been read as a label.
    */
-  const add = async (given: AddInput | null, decision?: AddDecision) => {
+  const add = async (given: AddInput | null, decision?: AddDecision, matched?: MatchChoice) => {
     if (working) return;
     const attempted = text;
     let what = given;
@@ -352,7 +361,7 @@ export function AddDialog({
     setFailure(null);
     let outcome: AddOutcome;
     try {
-      outcome = await onAdd(what, decision, closed.current?.signal);
+      outcome = await onAdd(what, decision, closed.current?.signal, matched);
     } catch (error) {
       outcome = { ok: false, message: error instanceof Error ? error.message : "Adding failed." };
     }
@@ -360,13 +369,19 @@ export function AddDialog({
     setWorking(false);
     if (outcome.ok) {
       finish(attempted, outcome.message);
+    } else if (outcome.matching) {
+      // Nothing is added yet: which of the text's blank nodes are the repository's comes first.
+      setMatching({ matching: outcome.matching, text: attempted });
     } else if (outcome.question) {
       // What the repository has is in the graph; the question is about the rest, with nothing ticked.
+      setMatching(null);
       setQuestion({ question: outcome.question, text: attempted });
       setChoice("leave");
       setConfirming(false);
     } else {
-      // A choice that failed (a refused upload, say) leaves the other choices where they were.
+      // A choice that failed (a refused upload, say) leaves the other choices where they were. The blank nodes were
+      // answered about: what went wrong after that is said over the field, and Add asks about them again.
+      if (matched) setMatching(null);
       setConfirming(false);
       setFailure({ message: outcome.message, text: attempted, ...(outcome.readAsRdf ? { readAsRdf: true as const } : {}) });
       textRef.current?.focus();
@@ -379,7 +394,7 @@ export function AddDialog({
   const submit = (event: FormEvent) => {
     event.preventDefault();
     // A question is answered with its button: Enter on a switch does not add the text a second time.
-    if (asked) return;
+    if (asking) return;
     void add(null);
   };
 
@@ -604,8 +619,18 @@ export function AddDialog({
             onConfirming={setConfirming}
           />
         ) : null}
+        {matchAsked ? (
+          <BlankNodeMatches
+            matching={matchAsked}
+            working={working}
+            lineId={readingId}
+            onApply={(choice) => void add(input, undefined, choice)}
+            // Every blank node stays the text's own, as it was before the page asked.
+            onSkip={() => void add(input, undefined, { all: false, except: [] })}
+          />
+        ) : null}
         {/* An answer that could not be carried out (a refused upload, say) leaves the question where it was. */}
-        {asked && failed ? (
+        {asking && failed ? (
           <div className="workspace-library-error add-dialog-failure" role="alert">
             <p>{failed.message}</p>
           </div>
@@ -637,7 +662,7 @@ export function AddDialog({
           </p>
         ) : null}
         {variantButtons.length && !failed ? <div className="add-dialog-alternatives">{variantButtons}</div> : null}
-        {failed && !asked ? (
+        {failed && !asking ? (
           <div className="workspace-library-error add-dialog-failure" role="alert">
             <p>{failed.message}</p>
             {mentions.length || searchable || stoppedRange || variantButtons.length ? (
@@ -688,7 +713,7 @@ export function AddDialog({
             if (files?.length) void take({ files, getData: () => "" }).finally(() => { chosen.value = ""; });
           }}
         />
-        {roomy && !asked ? (
+        {roomy && !asking ? (
           <div className="workspace-library-actions add-dialog-actions">
             <button
               type="button"

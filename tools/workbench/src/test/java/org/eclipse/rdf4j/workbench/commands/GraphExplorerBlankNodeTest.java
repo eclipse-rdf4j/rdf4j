@@ -123,6 +123,16 @@ class GraphExplorerBlankNodeTest {
 					// The classic rdf:subject statement also points to this node.
 					assertThat(links.getFirst().getValue("links").stringValue()).isEqualTo("3");
 					assertThat(rows(connection, queries, "expand")).hasSize(5);
+					// "Add to graph" asks whether the repository has blank nodes under the IDs of pasted RDF: this
+					// node (asked first) and the other one (second) are there, and nothing has the third ID.
+					assertThat(rows(connection, queries, "presence"))
+							.extracting(row -> row.getValue("at").stringValue())
+							.containsExactlyInAnyOrder("0", "1");
+					// What a node is: nothing is said about the other one (asked first), three things about this one.
+					assertThat(rows(connection, queries, "glimpse")).hasSize(3)
+							.allSatisfy(row -> assertThat(row.getValue("at").stringValue()).isEqualTo("1"));
+					// And what points at it: urn:incoming, and the classic reification's rdf:subject.
+					assertThat(rows(connection, queries, "mentions")).hasSize(2);
 				} finally {
 					repository.shutDown();
 				}

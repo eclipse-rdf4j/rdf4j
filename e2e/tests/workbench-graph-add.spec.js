@@ -546,6 +546,8 @@ test('RDF the repository has entirely is added without a question, and every sta
 });
 
 test('Add adds what the repository has of RDF, then asks what to do with the rest', async ({ page }) => {
+	// In a deployment that lets the Graph page upload: the question has both switches.
+	await allowUpload(page);
 	const graph = await openGraph(page);
 	await page.keyboard.press('a');
 	const field = fieldOf(page);
@@ -683,6 +685,7 @@ test('RDF can be uploaded to the repository, after a second question that says w
 		+ `&pred=${encodeURIComponent('<http://example.org/wrote>')}`;
 	const stored = async (url) => (await request.get(url, { headers: { Accept: 'application/n-quads' } })).text();
 	try {
+		await allowUpload(page);
 		const graph = await openGraph(page);
 		await page.keyboard.press('a');
 		const field = fieldOf(page);
@@ -767,6 +770,7 @@ test('an upload writes the statements the repository lacks, not the ones it has 
 			data: '<http://example.org/ada> <http://example.org/met> <http://example.org/grace> .'
 		});
 		expect([200, 204]).toContain(diary.status());
+		await allowUpload(page);
 		await openGraph(page);
 		await page.keyboard.press('a');
 		const field = fieldOf(page);
@@ -950,11 +954,12 @@ test('a dialog that the browser closed by itself opens again', async ({ page }) 
 });
 
 /**
- * Serves the Graph page as a deployment does that has switched Graph features off in workbench.properties
- * (graph.feature.<name>.enabled=false). The Graph servlet's page data says each switch; this turns the named ones off
- * on its way to the page, and with the upload what follows from it (can-add).
+ * Serves the Graph page as a deployment does that has set Graph switches in workbench.properties
+ * (graph.feature.<name>.enabled): `switches` says each by name, true or false. The Graph servlet's page data says each
+ * switch; this sets the named ones on its way to the page, and with the upload what follows from it (can-add: a
+ * writable repository, as this deployment shows its Add RDF page).
  */
-async function switchOff(page, ...features) {
+async function switchGraph(page, switches) {
 	await page.route(/\/repositories\/[^/]+\/graph(\?.*)?$/, async (route) => {
 		const request = route.request();
 		if (request.method() !== 'GET' || !/ndjson/.test(request.headers().accept ?? '')) {
@@ -965,18 +970,25 @@ async function switchOff(page, ...features) {
 		const records = (await response.text()).split('\n').filter(Boolean).map((line) => JSON.parse(line));
 		const names = records.find((record) => record.type === 'vars')?.values ?? [];
 		const row = records.find((record) => record.type === 'rows')?.values?.[0] ?? [];
-		const off = features.includes('upload-missing-statements') ? [...features, 'can-add'] : features;
-		for (const name of off) {
-			if (names.includes(name)) row[names.indexOf(name)].value = 'false';
-		}
+		const set = (name, value) => {
+			if (names.includes(name)) row[names.indexOf(name)].value = String(value);
+		};
+		for (const [name, value] of Object.entries(switches)) set(name, value);
+		const upload = switches['upload-missing-statements'];
+		if (upload !== undefined) set('can-add', upload && row[names.indexOf('writeable')]?.value === 'true');
 		await route.fulfill({ response, body: `${records.map((record) => JSON.stringify(record)).join('\n')}\n` });
 	});
 }
+/**
+ * A deployment that lets the Graph page upload what the repository lacks
+ * (graph.feature.upload-missing-statements.enabled=true): it does not unless that is set.
+ */
+const allowUpload = (page) => switchGraph(page, { 'upload-missing-statements': true });
 /** The Graph page's mount, which carries the switches to the explorer. */
 const mountOf = (page) => page.locator('[data-graph-explorer-mount]');
 
-test('where showing what the repository lacks is switched off, it can be uploaded or left out', async ({ page }) => {
-	await switchOff(page, 'show-missing-statements');
+test('where showing what the repository lacks is switched off and uploading on, it can be uploaded or left out', async ({ page }) => {
+	await switchGraph(page, { 'show-missing-statements': false, 'upload-missing-statements': true });
 	const graph = await openGraph(page);
 	await expect(mountOf(page)).toHaveAttribute('data-show-missing-statements', 'false');
 	await expect(mountOf(page)).toHaveAttribute('data-upload-missing-statements', 'true');
@@ -1012,10 +1024,12 @@ test('where showing what the repository lacks is switched off, it can be uploade
 	await expect(dashedLinks(graph)).toHaveCount(0);
 });
 
-test('where uploading from the Graph page is switched off, what the repository lacks can only be shown', async ({ page }) => {
-	await switchOff(page, 'upload-missing-statements');
+test('unless a deployment switches the upload on, what the repository lacks can only be shown', async ({ page }) => {
+	// Nothing is switched here: this is the Workbench as it is packaged.
 	const graph = await openGraph(page);
 	await expect(mountOf(page)).toHaveAttribute('data-upload-missing-statements', 'false');
+	await expect(mountOf(page)).toHaveAttribute('data-can-add', 'false');
+	await expect(mountOf(page)).toHaveAttribute('data-writeable', 'true');
 	await expect(mountOf(page)).toHaveAttribute('data-show-missing-statements', 'true');
 	await page.keyboard.press('a');
 	const field = fieldOf(page);
@@ -1033,8 +1047,8 @@ test('where uploading from the Graph page is switched off, what the repository l
 	await expect(dashedLinks(graph)).toHaveCount(1);
 });
 
-test('with both switched off, Add adds what the repository has and says what it left out', async ({ page }) => {
-	await switchOff(page, 'show-missing-statements', 'upload-missing-statements');
+test('with showing switched off and the upload not switched on, Add adds what the repository has and says what it left out', async ({ page }) => {
+	await switchGraph(page, { 'show-missing-statements': false });
 	const graph = await openGraph(page);
 	await expect(mountOf(page)).toHaveAttribute('data-show-missing-statements', 'false');
 	await expect(mountOf(page)).toHaveAttribute('data-upload-missing-statements', 'false');

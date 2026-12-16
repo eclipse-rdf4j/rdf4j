@@ -50,8 +50,8 @@ export type AddQuestion = {
   /**
    * The repository an upload writes to. `unavailable` says why this text cannot be uploaded from here, or why nothing
    * can (a read-only repository); `addPage` is the page that takes a text this dialog cannot. Null where the Workbench
-   * does not offer uploads (its Add RDF page is hidden, or the deployment has switched
-   * graph.feature.upload-missing-statements off).
+   * does not offer uploads (its Add RDF page is hidden, or the deployment has not switched
+   * graph.feature.upload-missing-statements on).
    */
   upload: { repository: string; unavailable?: string; addPage?: string } | null;
 };

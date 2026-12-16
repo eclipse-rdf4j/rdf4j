@@ -2951,7 +2951,8 @@ namespace workbench {
             // can-add: whether pasted RDF may be uploaded (a writable repository, and the Add RDF page is allowed).
             // writeable: whether the repository can be written to at all, so that the explorer can say why it cannot.
             // show-missing-statements, upload-missing-statements: the deployment's switches (graph.feature.* in
-            // workbench.properties) for statements of pasted RDF that the repository does not have.
+            // workbench.properties) for statements of pasted RDF that the repository does not have. The upload is off
+            // unless the deployment switches it on.
             return runtime.html`<div id="graph-explorer-mount" class="graph-explorer-mount" data-graph-explorer-mount
                 data-repository-id="${context.repositoryId || ''}"
                 data-max-query-length="${text(pageValue(model, 'max-query-length'))}"

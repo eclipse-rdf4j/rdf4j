@@ -107,9 +107,13 @@ public final class WorkbenchPolicy {
 	private static final String GRAPH_FEATURE_PREFIX = "graph.feature.";
 	/**
 	 * What the Graph page may do with statements of pasted or dropped RDF that the repository does not have: show them
-	 * on the graph, and upload them to the repository. IDs are configuration contracts, like the query features'.
+	 * on the graph, and upload them to the repository. IDs are configuration contracts, like the query features'. Each
+	 * comes with what it is where the policy does not say: showing only draws and is on; uploading writes to the
+	 * repository and is off until a deployment switches it on.
 	 */
-	private static final Set<String> GRAPH_FEATURE_IDS = Set.of("show-missing-statements", "upload-missing-statements");
+	private static final Map<String, Boolean> GRAPH_FEATURE_DEFAULTS = Map.of("show-missing-statements", true,
+			"upload-missing-statements", false);
+	private static final Set<String> GRAPH_FEATURE_IDS = GRAPH_FEATURE_DEFAULTS.keySet();
 	private static final Set<String> BUILT_IN_GROUP_IDS = Set.copyOf(DEFAULT_GROUP_IDS);
 	private static final Map<String, PageDefinition> BUILT_IN_PAGES = builtInPages();
 	private static final Map<String, String> BUILT_IN_ROUTE_IDS = builtInRouteIds();
@@ -392,7 +396,8 @@ public final class WorkbenchPolicy {
 	/**
 	 * Returns whether a capability of the Graph page is enabled ({@code graph.feature.<id>.enabled}): showing
 	 * statements of pasted RDF that the repository does not have ({@code show-missing-statements}), and uploading them
-	 * from the page ({@code upload-missing-statements}). Capabilities are enabled unless the policy switches them off.
+	 * from the page ({@code upload-missing-statements}). Showing is enabled unless the policy switches it off;
+	 * uploading writes to the repository and is enabled only where the policy switches it on.
 	 *
 	 * @param featureId stable Graph feature ID
 	 * @return whether the capability is enabled
@@ -402,7 +407,8 @@ public final class WorkbenchPolicy {
 		if (!GRAPH_FEATURE_IDS.contains(featureId)) {
 			throw new IllegalArgumentException("Workbench graph feature is not built in: " + featureId);
 		}
-		return parseBoolean(properties, GRAPH_FEATURE_PREFIX + featureId + ".enabled", true);
+		return parseBoolean(properties, GRAPH_FEATURE_PREFIX + featureId + ".enabled",
+				GRAPH_FEATURE_DEFAULTS.get(featureId));
 	}
 
 	/** Returns the fixed result-download default, with zero meaning all results. */

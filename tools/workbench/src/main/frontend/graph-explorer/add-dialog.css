@@ -543,3 +543,192 @@
     width: 100%;
   }
 }
+
+/*
+ * The blank nodes of pasted RDF beside the repository's nodes of the same IDs (blank-node-matches.tsx): a pair to a
+ * row. The tick, the text's node, the repository's node, and how many statements both have. The row that is compared
+ * under the table takes a tint, the one that is kept there an edge in the accent.
+ */
+.graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(1) {
+  width: 7.25rem;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(2) {
+  width: auto;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table thead th:nth-child(4) {
+  width: 5.5rem;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table :is(th, td):nth-child(4) {
+  font-family: var(--sans);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table tbody tr {
+  cursor: pointer;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table tbody tr[data-compared] > td {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table tbody tr[data-compared="kept"] > td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table td[data-share="none"],
+.graph-explorer #graph-explorer-app .add-dialog-match-none {
+  color: var(--muted);
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-none {
+  font-family: var(--sans);
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table td[data-share="all"] {
+  font-weight: 600;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-table input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--accent);
+}
+
+/* The node is the row's handle for the keyboard: it reads as the text it is. */
+.graph-explorer #graph-explorer-app .add-dialog-match-node {
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-node:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* What a node is, after its ID: its types and its name. */
+.graph-explorer #graph-explorer-app .add-dialog-match-says {
+  margin-left: 10px;
+  color: var(--muted);
+  font-family: var(--sans);
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-pages {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The two nodes of the row that is pointed at, side by side under the columns they are in. */
+.graph-explorer #graph-explorer-app .add-dialog-match-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  min-height: 7.5rem;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-side {
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--control-radius);
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-side h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-side h3 code {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-side ul {
+  max-height: 11rem;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+  color: var(--body);
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-side li {
+  display: flex;
+  gap: 6px;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-side li[data-both] {
+  color: var(--ink);
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-mark {
+  flex: none;
+  width: 1em;
+  color: var(--accent);
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-statement {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.graph-explorer #graph-explorer-app .add-dialog-match-more {
+  padding-left: calc(1em + 6px);
+  color: var(--muted);
+  font-family: var(--sans);
+}
+
+/* The button that brings the nodes without a namesake into the table keeps to the left, away from the answers. */
+.graph-explorer #graph-explorer-app .add-dialog-rest-actions > .add-dialog-match-others {
+  margin-right: auto;
+}
+
+@media (max-width: 520px) {
+  .graph-explorer #graph-explorer-app .add-dialog-match-compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .graph-explorer #graph-explorer-app .add-dialog-rest-actions > .add-dialog-match-others {
+    margin-right: 0;
+  }
+}
+
+/* The question about blank nodes has more parts than the one about statements: a little more air between them. */
+.graph-explorer #graph-explorer-app .add-dialog-match {
+  gap: 10px;
+}

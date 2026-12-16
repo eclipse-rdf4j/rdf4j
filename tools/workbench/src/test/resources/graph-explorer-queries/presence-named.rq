@@ -1,0 +1,4 @@
+SELECT ?at WHERE {
+ VALUES (?node ?at) { (<urn:ex:named> 0) (<urn:ex:one> 1) (<urn:ex:two> 2) }
+ FILTER(EXISTS { GRAPH <urn:ex:graph> { ?node ?p ?o . } } || EXISTS { GRAPH <urn:ex:graph> { ?s ?p ?node . } })
+}

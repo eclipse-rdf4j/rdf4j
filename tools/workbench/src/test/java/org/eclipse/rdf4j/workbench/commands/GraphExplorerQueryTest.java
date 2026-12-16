@@ -198,20 +198,38 @@ class GraphExplorerQueryTest {
 	@ParameterizedTest(name = "{0} asks for its labels as terms")
 	@ValueSource(strings = { "search", "search-named", "label-match",
 			"label-match-named", "resource-preview", "resource-preview-named", "label-parts", "label-parts-named",
-			"label-rule", "label-rule-named", "statement-check", "statement-check-named" })
+			"label-rule", "label-rule-named", "statement-check", "statement-check-named", "glimpse", "glimpse-named",
+			"mentions", "mentions-named" })
 	void labelSearchReadsOnlyTheStatementsThatHaveItsLabel(String name) throws IOException {
 		// A search that compares labels reads every label of the repository. This one names the labels it looks for
 		// (the text as typed, plain and in each label language), so every pattern starts from a term it was given and
 		// nothing is filtered afterwards. In a named graph that holds for the statements of what was found as well.
 		// The lookups "Add to graph" runs while a label or a name is typed are held to the same, and so are the
 		// queries of label rules, which start from the resources they name, and the lookup of the statements of
-		// pasted RDF, which gives every term of every statement it asks about.
+		// pasted RDF, which gives every term of every statement it asks about. What "Add to graph" reads of the
+		// blank nodes the repository has under the IDs of a text starts from those nodes as well.
 		try (RepositoryConnection connection = repository.getConnection()) {
 			TupleQuery query = connection.prepareTupleQuery(QueryLanguage.SPARQL, fixture(name + ".rq"));
 			Explanation explanation = query.explain(Explanation.Level.Executed);
 			String plan = explanation.toString();
 			assertThat(unrestrictedScans(explanation.toGenericPlanNode(), new ArrayList<>())).as(plan).isEmpty();
 			assertThat(plan).as(plan).doesNotContain("HashJoinIteration").doesNotContain("Filter");
+		}
+	}
+
+	@ParameterizedTest(name = "{0} looks each node up and reads none of them through")
+	@ValueSource(strings = { "presence", "presence-named" })
+	void whetherTheRepositoryHasANodeIsOneLookupThatStopsAtItsFirstStatement(String name) throws IOException {
+		// "Add to graph" asks which blank nodes of pasted RDF the repository has, a thousand IDs to a query. The filter
+		// of that query is asked about rows that name their node: each EXISTS starts from the node, as subject or as
+		// value, and stops at the first statement it finds. No statement pattern runs with both ends free, and nothing
+		// is joined against a scan.
+		try (RepositoryConnection connection = repository.getConnection()) {
+			TupleQuery query = connection.prepareTupleQuery(QueryLanguage.SPARQL, fixture(name + ".rq"));
+			Explanation explanation = query.explain(Explanation.Level.Executed);
+			String plan = explanation.toString();
+			assertThat(unrestrictedScans(explanation.toGenericPlanNode(), new ArrayList<>())).as(plan).isEmpty();
+			assertThat(plan).as(plan).doesNotContain("HashJoinIteration");
 		}
 	}
 

@@ -1,0 +1,4 @@
+SELECT ?at WHERE {
+ VALUES (?node ?at) { (<urn:ex:one> 0) (<urn:ex:seven> 1) (<urn:ex:nobody> 2) }
+ FILTER(EXISTS { ?node ?p ?o . } || EXISTS { ?s ?p ?node . })
+}

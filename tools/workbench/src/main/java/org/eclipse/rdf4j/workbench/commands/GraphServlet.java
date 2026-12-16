@@ -182,7 +182,8 @@ public class GraphServlet extends TransformationServlet {
 		// Results stop at max-result-rows (saying so with rdf4j:truncated); the explorer sizes its batches below it.
 		// can-add: whether the explorer may offer to upload pasted RDF, which it sends to the Add RDF page's servlet.
 		// The last two are the deployment's switches for statements of pasted RDF that the repository does not have:
-		// whether they may be shown on the graph, and whether the page offers to upload them at all.
+		// whether they may be shown on the graph, and whether the page offers to upload them at all (off unless the
+		// deployment switches it on).
 		builder.start("id", "readable", "writeable", "max-query-length", "max-result-rows", "can-add",
 				SHOW_MISSING_STATEMENTS_FEATURE, UPLOAD_MISSING_STATEMENTS_FEATURE);
 		builder.link(List.of(INFO));
@@ -194,7 +195,7 @@ public class GraphServlet extends TransformationServlet {
 
 	/**
 	 * Whether RDF can be added to this repository from the Graph page: the repository is writable, and the deployment
-	 * has neither switched the upload off nor hidden the Add RDF page, whose servlet does the writing (this one writes
+	 * has switched the upload on and has not hidden the Add RDF page, whose servlet does the writing (this one writes
 	 * nothing).
 	 */
 	private boolean mayAddRdf() {
@@ -205,9 +206,17 @@ public class GraphServlet extends TransformationServlet {
 		return policy == null || policy.isRouteAllowed("add", AddServlet.class);
 	}
 
+	/**
+	 * Whether the deployment's policy enables a capability of the Graph page. Without a policy, statements the
+	 * repository does not have may be shown, and are not uploaded: that writes to the repository, which only a policy
+	 * switches on.
+	 */
 	private boolean isGraphFeatureEnabled(String featureId) {
 		WorkbenchPolicy policy = getWorkbenchPolicy();
-		return policy == null || policy.isGraphFeatureEnabled(featureId);
+		if (policy == null) {
+			return !UPLOAD_MISSING_STATEMENTS_FEATURE.equals(featureId);
+		}
+		return policy.isGraphFeatureEnabled(featureId);
 	}
 
 	@Override

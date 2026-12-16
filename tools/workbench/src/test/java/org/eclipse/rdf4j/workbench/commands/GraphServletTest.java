@@ -723,65 +723,71 @@ class GraphServletTest {
 		return Boolean.parseBoolean(cell.path("value").asText());
 	}
 
-	@Test
-	void pageDataSaysWhetherRdfMayBeAdded() throws Exception {
-		// The explorer uploads pasted RDF through the Add RDF page's servlet: only to a writable repository, and
-		// only where the deployment has not hidden that page.
-		assertThat(canAdd(false)).as("a read-only repository").isFalse();
-		assertThat(canAdd(true)).as("a writable repository").isTrue();
-
-		Properties hidden = new Properties();
-		try (InputStream input = GraphServletTest.class
-				.getResourceAsStream("/org/eclipse/rdf4j/common/app/config/defaults/workbench.properties")) {
-			assertThat(input).as("packaged Workbench defaults").isNotNull();
-			hidden.load(input);
-		}
-		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
-				WorkbenchPolicy.fromProperties(hidden, Set.of()));
-		assertThat(canAdd(true)).as("the packaged policy shows Add RDF").isTrue();
-		hidden.setProperty("menu.item.add.visible", "false");
-		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
-				WorkbenchPolicy.fromProperties(hidden, Set.of()));
-		assertThat(canAdd(true)).as("Add RDF is hidden").isFalse();
-	}
-
-	@Test
-	void pageDataSaysWhatMayBecomeOfStatementsTheRepositoryLacks() throws Exception {
-		// "Add to graph" may show pasted statements that the repository does not have, and may upload them. A
-		// deployment switches either off in workbench.properties; the page is told, and offers what is left.
-		String show = "show-missing-statements";
-		String upload = "upload-missing-statements";
-		assertThat(pageFlag(show, true)).as("shown, with no policy").isTrue();
-		assertThat(pageFlag(upload, true)).as("uploaded, with no policy").isTrue();
-
+	/** The packaged Workbench defaults, with the Graph page's upload switched on where {@code uploading} says so. */
+	private static Properties packagedPolicy(boolean uploading) throws Exception {
 		Properties properties = new Properties();
 		try (InputStream input = GraphServletTest.class
 				.getResourceAsStream("/org/eclipse/rdf4j/common/app/config/defaults/workbench.properties")) {
 			assertThat(input).as("packaged Workbench defaults").isNotNull();
 			properties.load(input);
 		}
+		if (uploading) {
+			properties.setProperty("graph.feature.upload-missing-statements.enabled", "true");
+		}
+		return properties;
+	}
+
+	private void usePolicy(Properties properties) {
 		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
 				WorkbenchPolicy.fromProperties(properties, Set.of()));
+	}
+
+	@Test
+	void pageDataSaysWhetherRdfMayBeAdded() throws Exception {
+		// The explorer uploads pasted RDF through the Add RDF page's servlet: only where the deployment has switched
+		// that on, only to a writable repository, and only where the deployment has not hidden that page.
+		assertThat(canAdd(true)).as("a writable repository, with no policy").isFalse();
+		usePolicy(packagedPolicy(false));
+		assertThat(canAdd(true)).as("a writable repository, by the packaged policy").isFalse();
+
+		Properties uploading = packagedPolicy(true);
+		usePolicy(uploading);
+		assertThat(canAdd(false)).as("a read-only repository, with the upload switched on").isFalse();
+		assertThat(canAdd(true)).as("a writable repository, with the upload switched on").isTrue();
+		uploading.setProperty("menu.item.add.visible", "false");
+		usePolicy(uploading);
+		assertThat(canAdd(true)).as("Add RDF is hidden").isFalse();
+	}
+
+	@Test
+	void pageDataSaysWhatMayBecomeOfStatementsTheRepositoryLacks() throws Exception {
+		// "Add to graph" may show pasted statements that the repository does not have; a deployment switches that
+		// off in workbench.properties. Uploading them writes to the repository: it is off until a deployment
+		// switches it on. The page is told both, and offers what there is.
+		String show = "show-missing-statements";
+		String upload = "upload-missing-statements";
+		assertThat(pageFlag(show, true)).as("shown, with no policy").isTrue();
+		assertThat(pageFlag(upload, true)).as("not uploaded, with no policy").isFalse();
+
+		usePolicy(packagedPolicy(false));
 		assertThat(pageFlag(show, true)).as("shown, by the packaged policy").isTrue();
-		assertThat(pageFlag(upload, true)).as("uploaded, by the packaged policy").isTrue();
+		assertThat(pageFlag(upload, true)).as("not uploaded, by the packaged policy").isFalse();
+		assertThat(canAdd(true)).as("so nothing can be uploaded from the Graph page").isFalse();
+
+		Properties properties = packagedPolicy(true);
+		usePolicy(properties);
+		assertThat(pageFlag(show, true)).as("showing has its own switch").isTrue();
+		assertThat(pageFlag(upload, true)).as("uploading is switched on").isTrue();
+		assertThat(canAdd(true)).as("uploading is switched on").isTrue();
 		// The switch is the deployment's, whatever the repository: a read-only one says so by writeable and can-add.
 		assertThat(pageFlag(upload, false)).as("the upload switch, for a read-only repository").isTrue();
 		assertThat(canAdd(false)).as("a read-only repository").isFalse();
 
 		properties.setProperty("graph.feature.show-missing-statements.enabled", "false");
-		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
-				WorkbenchPolicy.fromProperties(properties, Set.of()));
+		usePolicy(properties);
 		assertThat(pageFlag(show, true)).as("showing is switched off").isFalse();
 		assertThat(pageFlag(upload, true)).as("uploading has its own switch").isTrue();
 		assertThat(canAdd(true)).as("uploading has its own switch").isTrue();
-
-		properties.setProperty("graph.feature.show-missing-statements.enabled", "true");
-		properties.setProperty("graph.feature.upload-missing-statements.enabled", "false");
-		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
-				WorkbenchPolicy.fromProperties(properties, Set.of()));
-		assertThat(pageFlag(show, true)).as("showing has its own switch").isTrue();
-		assertThat(pageFlag(upload, true)).as("uploading is switched off").isFalse();
-		assertThat(canAdd(true)).as("so nothing can be uploaded from the Graph page").isFalse();
 	}
 
 	@Test

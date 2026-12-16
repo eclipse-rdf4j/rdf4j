@@ -41,7 +41,8 @@ import { useUndoHistory } from "./use-undo-history.ts";
 import { restoredIds } from "./history-stack.ts";
 import { additionsKey, bindingsQuery, parseNTriplesTerm, returnAdditions, statementBinding, statementsQuery, takeAdditions, type GraphAddition } from "./graph-additions.ts";
 import { AddDialog, droppedText, type AddOutcome } from "./add-dialog.tsx";
-import { checkStatements, rowsToUpload, shownAsLocal, summarizeRest, toNQuads, uploadOnce, type StatementCheck } from "./add-document.ts";
+import { checkStatements, isTextBlankNode, rowsToUpload, shownAsLocal, summarizeRest, toNQuads, uploadOnce, type StatementCheck } from "./add-document.ts";
+import { LABELS_PER_QUERY, chosen, describeMatching, findNamesakes, indexBlankNodes, matchingOf, referTo, type MatchChoice, type MatchContext } from "./blank-matches.ts";
 import { canAnswer, describeAdded, describeAnswer, describeLeftOut, describeQuestion, type AddDecision, type AddQuestion } from "./add-document-choices.tsx";
 import { takesTextItself, type AddInput } from "./add-input.ts";
 import { dataRevisionKey, writeDataRevision } from "./data-revision.ts";
@@ -166,7 +167,8 @@ export type GraphExplorerProps = {
   /**
    * The deployment's switches for statements of pasted RDF that the repository does not have (workbench.properties,
    * graph.feature.show-missing-statements and graph.feature.upload-missing-statements): whether "Add to graph" may show
-   * them on the graph, and whether it offers to upload them at all. Both are on unless the page data says otherwise.
+   * them on the graph, and whether it offers to upload them at all. Showing is on unless the page data says off;
+   * uploading is off unless it says on (missingStatementSwitches).
    */
   showMissingStatements?: boolean;
   uploadMissingStatements?: boolean;
@@ -227,7 +229,7 @@ function browserStorage() {
 
 export function GraphExplorerApp({
   basePath, repositoryId, serverIdentity, serverUser = "", limits, canUpload = false, repositoryWritable,
-  showMissingStatements = true, uploadMissingStatements = true,
+  showMissingStatements = true, uploadMissingStatements = false,
 }: GraphExplorerProps) {
   const workspaceScope = repositoryScope(basePath, repositoryId, serverIdentity, serverUser);
   // This browser session's graph from before graphs were kept per user, brought along once.
@@ -3526,6 +3528,10 @@ export function GraphExplorerApp({
     drawn?: number;
     /** The text was uploaded: an answer given again (the drawing failed) does not upload it again (uploadOnce). */
     uploaded?: boolean;
+    /** Its blank nodes that the repository has namesakes of, while the user is asked which are the same nodes. */
+    blanks?: MatchContext;
+    /** Its statements once that is answered: the nodes that are the repository's as references to them (referTo). */
+    rows?: Binding[];
   } | null>(null);
   const refreshRepositoryFacets = repositoryFacets.refresh;
 
@@ -3534,14 +3540,18 @@ export function GraphExplorerApp({
    * with their links, a query with the statements it returns, a document with the statements it states (read by the
    * Workbench in whichever RDF syntax it is), and words with the resources that have exactly them as a label.
    *
+   * A document's blank nodes come first: where the repository has blank nodes with their IDs, the outcome is the
+   * question which of them are the same nodes (blank-matches.ts), and the answer comes back as `matched` with the same
+   * input. Nothing is asked where no ID is shared, and nothing is added before the answer.
+   *
    * Of a document, the statements the repository has are added (add-document.ts says which). Where it does not have
    * them all the outcome is a question about the rest, and the user's `decision` comes back with the same input: leave
    * them out, show them on the graph, or upload them to the repository and show them. A deployment can switch showing
-   * and uploading off (showMissingStatements, uploadMissingStatements): the question offers what is left, and where
-   * nothing is, there is no question and the rest is left out.
+   * off and uploading on (showMissingStatements, uploadMissingStatements): the question offers what there is, and
+   * where there is nothing, there is no question and the rest is left out.
    */
   const addInput = useCallback(
-    async (input: AddInput, decision?: AddDecision, signal?: AbortSignal): Promise<AddOutcome> => {
+    async (input: AddInput, decision?: AddDecision, signal?: AbortSignal, matched?: MatchChoice): Promise<AddOutcome> => {
       const outcomeOf = (result: false | { ok: boolean; message: string }): AddOutcome =>
         result === false
           ? { ok: false, message: "Something else started before this was added. Add it again." }
@@ -3559,7 +3569,7 @@ export function GraphExplorerApp({
           const held = new Set(graphRef.current.edges.map((edge) => tripleEdgeId(edge.source, edge.predicate, edge.target)));
           return [...ids].filter((id) => !held.has(id)).length;
         };
-        let read = decision && readDocumentRef.current?.text === input.text ? readDocumentRef.current : null;
+        let read = (decision || matched) && readDocumentRef.current?.text === input.text ? readDocumentRef.current : null;
         if (!read) {
           setStatus("Reading the text as RDF…");
           try {
@@ -3572,16 +3582,57 @@ export function GraphExplorerApp({
           }
         }
         const { document } = read;
-        const rows = document.bindings as Binding[];
+        const ask = async (query: string, signal?: AbortSignal) =>
+          (await backgroundQuery(endpoint, query, signal)).results.bindings as Binding[];
+        if (!decision && !matched) {
+          // Does the repository have blank nodes with the IDs of the text's? Each ID is looked up by itself.
+          const index = indexBlankNodes(document.bindings as Binding[]);
+          let namesakes: Set<string> | null = null;
+          if (index.labels.length) {
+            const looking = "Looking for the text's blank nodes in the repository";
+            setStatus(`${looking}…`);
+            try {
+              namesakes = await findNamesakes(index.labels, ask, graphScope, {
+                signal,
+                maxQueryLength: limits?.maxQueryLength,
+                onProgress: (asked, total) => {
+                  if (total > LABELS_PER_QUERY) setStatus(`${looking}: ${asked.toLocaleString()} of ${total.toLocaleString()}…`);
+                },
+              });
+            } catch {
+              // The repository could not say: every blank node stays the text's own, as it was before the page asked.
+            }
+            if (signal?.aborted) return { ok: false, message: ADDING_STOPPED };
+          }
+          if (namesakes?.size) {
+            const labelProperties = new Set([...explorer.preferredProperties, ...explorer.properties]);
+            read.blanks = {
+              rows: document.bindings as Binding[], index, namesakes, ask, scope: graphScope,
+              maxQueryLength: limits?.maxQueryLength, compact: compactForAdd,
+              isLabelProperty: (property) => labelProperties.has(property),
+            };
+            readDocumentRef.current = read;
+            const matching = matchingOf(read.blanks, repositoryId);
+            const message = describeMatching(matching);
+            setStatus(message);
+            return { ok: false, message, matching };
+          }
+        }
+        if (matched && read.blanks) {
+          // The answer: the ticked nodes are the repository's nodes of those IDs from here on.
+          const same = chosen(matched);
+          const { namesakes } = read.blanks;
+          read.rows = referTo(document.bindings as Binding[], (label) => namesakes.has(label) && same(label));
+          read.blanks = undefined;
+        }
+        const rows = read.rows ?? (document.bindings as Binding[]);
         const cut = document.truncated ? ` Only its first ${rows.length.toLocaleString()} statements were read.` : "";
         if (!decision) {
           // Which of the statements does the repository have? Each is looked up whole; nothing is filtered.
           setStatus("Asking the repository which of the statements it has…");
           let reason: string | undefined;
           try {
-            read.check = await checkStatements(rows, async (query, signal) =>
-              (await backgroundQuery(endpoint, query, signal)).results.bindings as Binding[], graphScope, signal,
-              limits?.maxQueryLength);
+            read.check = await checkStatements(rows, ask, graphScope, signal, limits?.maxQueryLength);
           } catch (error) {
             read.check = null;
             reason = error instanceof Error ? error.message : "the lookup failed.";
@@ -3608,6 +3659,10 @@ export function GraphExplorerApp({
             // How many nodes the rest would add to the graph as it is with what was just added (the graph itself may
             // not have been rendered with it yet).
             const withKnown = mergeTriples(graphRef.current, bindingsToTriples(known));
+            // A statement about a blank node of the repository cannot be uploaded from here: the Add RDF servlet gives
+            // every blank node it reads a new ID (toNQuads).
+            const refers = rest.some((row) =>
+              [row.source, row.target, row.graph].some((term) => term?.type === "bnode" && !isTextBlankNode(term)));
             const question: AddQuestion = {
               total: read.check?.total ?? rows.length,
               known: read.check ? read.check.known.length : null,
@@ -3619,11 +3674,12 @@ export function GraphExplorerApp({
               ...(document.truncated ? { cut: rows.length } : {}),
               ...(showMissingStatements ? {} : { show: false }),
               // A text that was cut would upload a part while it looks like all of it: the Add RDF page takes it whole.
-              // Where the deployment has switched the upload off, it is not mentioned.
+              // Where the deployment has not switched the upload on, it is not mentioned.
               upload: !uploadMissingStatements ? null : canUpload
                 ? document.truncated
                   ? { repository: repositoryId, unavailable: "too long to upload here", addPage: addEndpoint(basePath, repositoryId) }
-                  : { repository: repositoryId }
+                  : refers ? { repository: repositoryId, unavailable: "not to the repository's blank nodes" }
+                    : { repository: repositoryId }
                 : repositoryWritable === false ? { repository: repositoryId, unavailable: `${repositoryId} is read-only` } : null,
             };
             if (!canAnswer(question)) {
@@ -3748,14 +3804,14 @@ export function GraphExplorerApp({
       }
       return { ok: false, message: input.kind === "unsupported" ? input.reason : "There is nothing to add." };
     },
-    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, graphScope, limits?.maxQueryLength, refreshRepositoryFacets, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus, showMissingStatements, uploadMissingStatements],
+    [addToGraph, backgroundQuery, basePath, canUpload, compactForAdd, endpoint, execute, explorer, graphScope, limits?.maxQueryLength, refreshRepositoryFacets, repositoryId, repositoryWritable, searchForSeed, serverIdentity, setStatus, showMissingStatements, uploadMissingStatements],
   );
   /**
    * addInput for the dialog, which gives up `signal` when it is closed while this is on its way: what is being read or
    * asked is given up with it, and what this has started to draw is dropped, as it is when something else starts.
    */
   const addFromInput = useCallback(
-    async (input: AddInput, decision?: AddDecision, signal?: AbortSignal): Promise<AddOutcome> => {
+    async (input: AddInput, decision?: AddDecision, signal?: AbortSignal, matched?: MatchChoice): Promise<AddOutcome> => {
       const run = queryRunRef.current;
       const stop = () => {
         if (queryRunRef.current !== run) invalidateAsyncRequests();
@@ -3763,7 +3819,7 @@ export function GraphExplorerApp({
       };
       signal?.addEventListener("abort", stop, { once: true });
       try {
-        return await addInput(input, decision, signal);
+        return await addInput(input, decision, signal, matched);
       } finally {
         signal?.removeEventListener("abort", stop);
       }

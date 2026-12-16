@@ -17,6 +17,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.InputStream;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 
@@ -331,26 +332,26 @@ class WorkbenchPolicyTest {
 	private static final List<String> GRAPH_FEATURE_IDS = List.of("show-missing-statements",
 			"upload-missing-statements");
 
+	/** What each is where the policy does not say: showing is on; uploading writes to the repository and is off. */
+	private static final Map<String, Boolean> GRAPH_FEATURE_DEFAULTS = Map.of("show-missing-statements", true,
+			"upload-missing-statements", false);
+
 	@Test
-	void graphFeaturesAreOnUntilEachIsSwitchedOff() {
+	void showingIsOnAndUploadingIsOffUntilThePolicySaysOtherwise() {
 		WorkbenchPolicy defaults = WorkbenchPolicy.fromProperties(new Properties(), Set.of());
-		for (String id : GRAPH_FEATURE_IDS) {
-			assertThat(defaults.isGraphFeatureEnabled(id)).as(id).isTrue();
-		}
+		assertThat(defaults.isGraphFeatureEnabled("show-missing-statements")).as("showing, unconfigured").isTrue();
+		assertThat(defaults.isGraphFeatureEnabled("upload-missing-statements")).as("uploading, unconfigured")
+				.isFalse();
 
 		for (String id : GRAPH_FEATURE_IDS) {
-			for (String value : List.of("true", "false")) {
+			for (boolean value : List.of(true, false)) {
 				Properties properties = new Properties();
-				properties.setProperty("graph.feature." + id + ".enabled", value);
-				assertThatCode(() -> WorkbenchPolicy.fromProperties(properties, Set.of())).as(id + "=" + value)
-						.doesNotThrowAnyException();
-			}
-			Properties properties = new Properties();
-			properties.setProperty("graph.feature." + id + ".enabled", "false");
-			WorkbenchPolicy policy = WorkbenchPolicy.fromProperties(properties, Set.of());
-			for (String other : GRAPH_FEATURE_IDS) {
-				assertThat(policy.isGraphFeatureEnabled(other)).as(other + " with " + id + " off")
-						.isEqualTo(!other.equals(id));
+				properties.setProperty("graph.feature." + id + ".enabled", Boolean.toString(value));
+				WorkbenchPolicy policy = WorkbenchPolicy.fromProperties(properties, Set.of());
+				for (String other : GRAPH_FEATURE_IDS) {
+					assertThat(policy.isGraphFeatureEnabled(other)).as(other + " with " + id + "=" + value)
+							.isEqualTo(other.equals(id) ? value : GRAPH_FEATURE_DEFAULTS.get(other));
+				}
 			}
 		}
 	}
@@ -365,7 +366,8 @@ class WorkbenchPolicyTest {
 		}
 
 		for (String id : GRAPH_FEATURE_IDS) {
-			assertThat(packagedDefaults.getProperty("graph.feature." + id + ".enabled")).as(id).isEqualTo("true");
+			assertThat(packagedDefaults.getProperty("graph.feature." + id + ".enabled")).as(id)
+					.isEqualTo(GRAPH_FEATURE_DEFAULTS.get(id).toString());
 		}
 	}
 

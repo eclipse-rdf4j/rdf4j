@@ -275,6 +275,17 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   works. Before its statements are drawn the repository is asked which of them it has (`add-document.ts`,
   `statementCheckQuery`: a `VALUES` lookup of whole statements, a hundred per query, held to the no-filter plan rule
   by `GraphExplorerQueryTest`; a statement with a blank node of the text cannot be looked up and counts as missing).
+  Before that, the text's blank nodes are looked for in the repository by their IDs (`blank-matches.ts`:
+  `indexBlankNodes`, then `findNamesakes` with `presenceQuery`, a thousand IDs to a query, each an `EXISTS` on a row
+  that names its node; `GraphExplorerQueryTest` checks that plan too). Only where some ID is shared does the dialog
+  ask, before anything is added (`blank-node-matches.tsx`): a table with a pair to a row, the text's node and the
+  repository's node of that ID, every pair ticked, with Apply and Skip. The rows in view are the only ones asked
+  about (`pageDetails`: `glimpseQuery` for what the repository's nodes are, `checkStatements` for how many of the
+  text's statements about a node the repository has), fifty at a time, and a row that is pointed at shows both nodes
+  statement by statement (`compareNode`). The ticks are kept as "all but these" (`MatchChoice`), so a million pairs
+  cost what three do. Apply rewrites the ticked nodes as fixed references (`referTo`), and from there on the text is
+  handled as if it had written `<_:id>`; a statement about such a node is never uploaded (`toNQuads` refuses it,
+  since the Add RDF servlet gives every blank node a new ID).
   The ones it has are drawn as stated, like a queued statement. Where some are missing the dialog then says what
   it added and asks about the rest (`add-document-choices.tsx`): the statements are in view (up to ten listed, more
   counted by property, `summarizeRest`), and two switches say where they go: shown on the graph, and, only together
@@ -287,10 +298,14 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   it. The upload is offered when the Graph servlet's
   page data says `can-add` (a writable repository whose Add RDF page the policy allows) and the text was read
   whole; a read-only repository (`writeable`) and a text that was cut say so beside the switch.
-  A deployment switches showing and uploading off in `workbench.properties`
-  (`graph.feature.show-missing-statements.enabled`, `graph.feature.upload-missing-statements.enabled`;
-  `WorkbenchPolicy.isGraphFeatureEnabled`). The Graph servlet's page data carries both switches to the mount
-  (`data-show-missing-statements`, `data-upload-missing-statements`), and `can-add` is false where the upload is off.
+  A deployment switches showing off and uploading on in `workbench.properties`
+  (`graph.feature.show-missing-statements.enabled`, on unless `false`;
+  `graph.feature.upload-missing-statements.enabled`, off unless `true`, because it writes to the repository and has
+  the limits the documentation lists under "Before you switch the upload on"; `WorkbenchPolicy.isGraphFeatureEnabled`).
+  The Graph servlet's page data carries both switches to the mount
+  (`data-show-missing-statements`, `data-upload-missing-statements`; `missingStatementSwitches` in `add-document.ts`
+  reads them, and takes the upload to be off where the page does not say), and `can-add` is false where the upload
+  is off.
   Without showing, the question has one switch, which uploads and shows. With neither there is nothing to ask
   (`canAnswer`): what the repository has is added and the line under the graph says what was left out
   (`describeLeftOut`).
@@ -348,7 +363,8 @@ deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
   stored graph, "Add to graph" from other pages, Find and the downloads (`…-store`), "+N" paging (`…-paging`), the Map (`…-map`),
   statement cards (`…-statements`) and features used together (`…-combinations`: reloads, other tabs, undo, RDF 1.2
   data, selection-scoped views, dragging without lag). `workbench-graph-add.spec.js` covers the Graph page's own
-  "Add to graph" against a real repository, and `workbench-graph-label-rules.spec.js` label rules and profiles.
+  "Add to graph" against a real repository, `workbench-graph-blank-matching.spec.js` the question about blank nodes
+  whose IDs the repository has, and `workbench-graph-label-rules.spec.js` label rules and profiles.
 
 ## Run the Workbench
 

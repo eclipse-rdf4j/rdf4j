@@ -44,6 +44,9 @@ import {
   classPredicatesQuery,
   resourcePreviewQuery,
   statementCheckQuery,
+  presenceQuery,
+  glimpseQuery,
+  mentionsQuery,
   seedQuery,
   statementsQuery,
   predicateCensusQuery,
@@ -163,6 +166,15 @@ export function queryFixtures() {
       ["<urn:ex:named>", "<urn:ex:relation>", "<urn:ex:one>"],
       ["<urn:ex:named>", "<urn:ex:relation>", "<urn:ex:nobody>"],
     ], "urn:ex:graph"), 1],
+    // "Add to graph" asks which blank nodes of pasted RDF the repository has by their IDs (blank-matches.ts), and what
+    // those are. IRIs stand in for the IDs here: ex:one is a subject, ex:seven only a value, and nothing is said of
+    // ex:nobody. In urn:ex:graph ex:named is a subject and ex:one a value.
+    ["presence", presenceQuery(["urn:ex:one", "urn:ex:seven", "urn:ex:nobody"], "default"), 2],
+    ["presence-named", presenceQuery(["urn:ex:named", "urn:ex:one", "urn:ex:two"], "urn:ex:graph"), 2],
+    ["glimpse", glimpseQuery(["urn:ex:one", "urn:ex:hub"], "default", 6), 12],
+    ["glimpse-named", glimpseQuery(["urn:ex:named", "urn:ex:two"], "urn:ex:graph", 6), 2],
+    ["mentions", mentionsQuery("urn:ex:one", "default", 13), 2],
+    ["mentions-named", mentionsQuery("urn:ex:one", "urn:ex:graph", 13), 1],
     ["seed", seedQuery(["urn:ex:named"], "urn:ex:graph", true), 2],
     ["statement-annotations", statementAnnotationsQuery(MENTIONS, "default", true), 4],
     ["statement-annotations-classic", statementAnnotationsQuery(MENTIONS, "default", false), 1],
