@@ -725,6 +725,7 @@ final class LmdbNativeKernelEmitter {
 							: " implements JaninoKernel, KernelFactorPredicate {\n");
 
 			emitFields(source);
+			emitBoundProjection(source);
 			if (usesRunCounts) {
 				source.append("    private final KernelRunCounts runCounts = new KernelRunCounts();\n");
 			}
@@ -2458,6 +2459,98 @@ final class LmdbNativeKernelEmitter {
 					.append(", closeFailure); ")
 					.append(field)
 					.append(" = null;\n");
+		}
+
+		/**
+		 * Prove the emitted tuple, not just the producer's writes. An optional arm, computed value or external plan may
+		 * write UNKNOWN. A context may contain the default graph sentinel. The kernel cache key already includes the
+		 * producer kinds, context restrictions, demand and emitted column order used by this proof.
+		 */
+		private boolean guaranteedBoundEmit() {
+			if (!(kernel.terminal instanceof Emit emit) || stride == 0 || stride > Long.SIZE) {
+				return false;
+			}
+			BitSet bound = new BitSet();
+			for (Node node : kernel.pipeline) {
+				if (LmdbNativeKernelIr.isFilter(node)) {
+					continue;
+				}
+				int nullable;
+				switch (node) {
+				case EnumerateWildcard scan -> nullable = scan.ctxExcludeDefault ? -1 : scan.ctxCol;
+				case EnumerateAdjKeys scan -> nullable = scan.ctxExcludeDefault ? -1 : scan.ctxCol;
+				case EnumeratePredicates scan -> nullable = scan.ctxExcludeDefault ? -1 : scan.ctxCol;
+				case Probe probe -> nullable = probe.ctxExcludeDefault ? -1 : probe.ctxCol;
+				case ProbeVariable probe -> nullable = probe.ctxExcludeDefault ? -1 : probe.ctxCol;
+				case ScanQuad scan -> nullable = scan.outCols[ScanQuad.CTX];
+				case EnumerateTerms terms -> nullable = -1;
+				default -> {
+					return false;
+				}
+				}
+				node.produced(bound);
+				if (nullable >= 0) {
+					bound.clear(nullable);
+				}
+			}
+			for (int column : emit.cols) {
+				if (!bound.get(column)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/**
+		 * The IR fixes the stride and the binding proof. The consuming query owns projection order and RDF position
+		 * masks, which may differ for two uses of this compiled kernel. Bind those to final fields once per result.
+		 */
+		private void emitBoundProjection(StringBuilder source) {
+			if (!guaranteedBoundEmit()) {
+				return;
+			}
+			source.append("""
+					    private static final class ProjectionFactoryImpl implements JaninoKernel.ProjectionFactory {
+					        public JaninoKernel.Projection bind(int[] columns, int[] masks) {
+					            return columns.length == %s ? new BoundProjection(columns, masks) : null;
+					        }
+					    }
+					    private static final JaninoKernel.ProjectionFactory FACTORY = new ProjectionFactoryImpl();
+					    public JaninoKernel.ProjectionFactory projectionFactory() { return FACTORY; }
+					    private static final class BoundProjection implements JaninoKernel.Projection {
+					""".formatted(Integer.toString(stride)));
+			for (int i = 0; i < stride; i++) {
+				source.append("        private final int col").append(i).append(", mask").append(i).append(";\n");
+			}
+			source.append("        BoundProjection(int[] columns, int[] masks) {\n");
+			for (int i = 0; i < stride; i++) {
+				source.append("            col")
+						.append(i)
+						.append(" = columns[")
+						.append(i)
+						.append("]; mask")
+						.append(i)
+						.append(" = masks[")
+						.append(i)
+						.append("];\n");
+			}
+			source.append("        }\n")
+					.append("        public boolean projectBound(JaninoKernel.Capture c, long[] ids, int start, long constants) {\n");
+			for (int i = 0; i < stride; i++) {
+				source.append("            if ((constants & (1L << col")
+						.append(i)
+						.append(")) != 0L) c.repeatBound(")
+						.append(i)
+						.append(");\n")
+						.append("            else if (!c.captureBound(")
+						.append(i)
+						.append(", ids[start + col")
+						.append(i)
+						.append("], mask")
+						.append(i)
+						.append(")) return false;\n");
+			}
+			source.append("            return true;\n        }\n    }\n");
 		}
 
 		private boolean reportsConstantColumns() {

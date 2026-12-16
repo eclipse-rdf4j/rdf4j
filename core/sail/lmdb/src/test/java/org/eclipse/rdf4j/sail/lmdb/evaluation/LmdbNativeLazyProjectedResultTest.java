@@ -68,6 +68,11 @@ import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedRow;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -1119,6 +1124,46 @@ public class LmdbNativeLazyProjectedResultTest {
 	}
 
 	@Test
+	void generatedProjectionBindsEachPermutationOnceAndDeclinesDuplicateKeys() throws Exception {
+		Kernel ir = new Kernel(2, List.of(new EnumerateAdjKeys(0, 1, 0)),
+				new Emit(new int[] { 0, 1 }, false, OutputMods.none()));
+		var kernel = KernelCompilationTestSupport.compile(ir);
+		JaninoKernel.ProjectionFactory factory = kernel.projectionFactory();
+		kernel.close();
+		assertThat(factory).isNotNull();
+		for (boolean distinct : List.of(true, false)) {
+			var source = new DetachedStubSource();
+			var failure = new IllegalStateException("leaf lookup failed");
+			source.lookup = id -> {
+				if (id == 9L) {
+					throw failure;
+				}
+				return SimpleValueFactory.getInstance().createLiteral("term " + id);
+			};
+			long before = NativeProjectedBindingSet.COMPILED_PROJECTION_ROWS.get();
+			Map<String, Integer> masks = distinct ? Map.of("s", ValuePosition.SUBJECT, "leaf", ValuePosition.OBJECT)
+					: Map.of();
+			try (var producer = packedProducer(source, new long[] { 42, 42, 7, 42, 8, 42, 9, 42 },
+					new int[] { 0, 1 }, new String[] { "s", "leaf" }, 1L << 1, masks, factory)) {
+				var packed = (NativeProjectedBindingSet.PackedResults) producer.bufferedRowsSource();
+				var scratch = new NativeProjectedBindingSet.CaptureScratch();
+				assertThat(producer.hasNext()).isTrue();
+				MapBindingSet first = packed.prepareCurrent(null, scratch);
+				assertThat(producer.next()).isSameAs(first);
+				assertThat(first.getValue("s") == first.getValue("leaf")).isEqualTo(!distinct);
+				assertThat(packed.captureAhead(3, null, scratch)).isEqualTo(2);
+				assertThat(packed.take().getValue("leaf").stringValue()).isEqualTo("term 7");
+				var third = packed.take();
+				assertThat(third.getValue("s")).isSameAs(first.getValue("s"));
+				assertThat(third.getValue("leaf").stringValue()).isEqualTo("term 8");
+				assertThat(packed.deferredFailure()).isSameAs(failure);
+				assertThat(NativeProjectedBindingSet.COMPILED_PROJECTION_ROWS.get() - before)
+						.isEqualTo(distinct ? 3L : 0L);
+			}
+		}
+	}
+
+	@Test
 	void packedLookupFailureKeepsEarlierNullableRowsAndTheirOrder() {
 		var source = new DetachedStubSource();
 		var failure = new IllegalStateException("failed to read the next dictionary term");
@@ -1169,6 +1214,11 @@ public class LmdbNativeLazyProjectedResultTest {
 
 	private static NativeRowsIteration packedProducer(DetachedStubSource source, long[] rows, int[] slots,
 			String[] names, long constantColumns, Map<String, Integer> masks) {
+		return packedProducer(source, rows, slots, names, constantColumns, masks, null);
+	}
+
+	private static NativeRowsIteration packedProducer(DetachedStubSource source, long[] rows, int[] slots,
+			String[] names, long constantColumns, Map<String, Integer> masks, JaninoKernel.ProjectionFactory factory) {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "leaf", 1), null);
 		layout.positionMasks(masks, masks);
 		layout.freeze(List.of("s", "leaf"));
@@ -1189,7 +1239,7 @@ public class LmdbNativeLazyProjectedResultTest {
 							@Override
 							void load() {
 								if (!loaded) {
-									borrow(rows, 0, rows.length / 2, constantColumns);
+									borrow(rows, 0, rows.length / 2, constantColumns, factory);
 									loaded = true;
 								}
 							}

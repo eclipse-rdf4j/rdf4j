@@ -83,6 +83,35 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeProducerScheduleTest {
 	@Test
+	void generatedProjectionCapturesGuaranteedWildcardColumnsDirectly() {
+		var producer = new EnumerateWildcard(0, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				1, 0, 2, -1, null, false);
+		var filter = new FilterValue(0, new Operand[] { Operand.col(1) }, true);
+		String source = LmdbNativeKernelEmitter.emit(new Kernel(3, List.of(producer, filter), emit(2, 0, 1)));
+		int start = source.indexOf("public boolean projectBound(");
+		assertTrue(start >= 0, "a fully bound filtered wildcard must emit its result projection");
+		String projection = source.substring(start, source.indexOf("\n        }", start));
+		for (int target = 0; target < 3; target++) {
+			assertTrue(projection.contains("captureBound(" + target + ","), "missing projection target " + target);
+		}
+		assertFalse(projection.contains("isBound("));
+		assertFalse(projection.contains("for ("));
+		assertFalse(projection.contains("while ("));
+	}
+
+	@Test
+	void generatedProjectionRequiresNamedGraphProofForAContextColumn() {
+		for (boolean named : List.of(false, true)) {
+			var producer = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+					0, 1, 2, 3, null, named);
+			String context = LmdbNativeKernelEmitter.emit(new Kernel(4, List.of(producer), emit(3, 1, 2)));
+			assertEquals(named, context.contains("public boolean projectBound("));
+			String terms = LmdbNativeKernelEmitter.emit(new Kernel(4, List.of(producer), emit(2, 0)));
+			assertTrue(terms.contains("public boolean projectBound("));
+		}
+	}
+
+	@Test
 	void generatedWildcardCompilesHeaderProofAtThePageBoundary() {
 		var proof = KernelTermKindProof.and(KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_LITERAL),
 				KernelTermKindProof.not(KernelTermKindProof.forDatatype(0, 1)));

@@ -44,6 +44,34 @@ public interface JaninoKernel {
 		return 0L;
 	}
 
+	/**
+	 * A stateless projection factory may accompany a packed page across worker boundaries. It retains neither the
+	 * kernel nor any store, query or dictionary state. An unproven layout keeps the ordinary projection.
+	 */
+	default ProjectionFactory projectionFactory() {
+		return null;
+	}
+
+	/** Bind output column offsets and position masks once, in the consuming result's target order. */
+	@InternalUseOnly
+	interface ProjectionFactory {
+		Projection bind(int[] columns, int[] positionMasks);
+	}
+
+	/** Generated for a fully bound emit. A false result declines the entire capture attempt. */
+	@InternalUseOnly
+	interface Projection {
+		boolean projectBound(Capture capture, long[] ids, int offset, long constants);
+	}
+
+	/** The consumer owns its current dictionary access and the storage for each independent result. */
+	@InternalUseOnly
+	interface Capture {
+		boolean captureBound(int target, long id, int positionMask);
+
+		void repeatBound(int target);
+	}
+
 	/** Executes the currently bound structural morsel without draining its accumulated output. */
 	default void runBound() {
 		throw new UnsupportedOperationException("kernel does not support morsel accumulation");

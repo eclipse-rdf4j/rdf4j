@@ -1162,7 +1162,8 @@ final class LmdbNativeParallelKernelRows {
 							ranking.add(buffer, kept, stride, bindings.columnEngineSlots, workerRow);
 						} else if (kept > 0
 								&& !output.offer(workerIndex, new Page(Arrays.copyOf(buffer, kept * stride), kept,
-										rangeStart, kernel.constantOutputColumns()), failure, cancelled,
+										rangeStart, kernel.constantOutputColumns(), kernel.projectionFactory()),
+										failure, cancelled,
 										workerRow.cancellation)) {
 							return;
 						} else if (work != null) {
@@ -1474,19 +1475,22 @@ final class LmdbNativeParallelKernelRows {
 
 	/** One worker's packed output batch: {@code count} rows of {@code rows.length / count} columns each. */
 	private static final class Page {
-		static final Page END = new Page(new long[0], 0, Long.MAX_VALUE, 0L);
+		static final Page END = new Page(new long[0], 0, Long.MAX_VALUE, 0L, null);
 
 		final long[] rows;
 		final int count;
 		final long rangeStart;
 		// One word per queued page. Residual filtering retains a subsequence, preserving constant columns.
 		final long constantColumns;
+		final JaninoKernel.ProjectionFactory projectionFactory;
 
-		Page(long[] rows, int count, long rangeStart, long constantColumns) {
+		Page(long[] rows, int count, long rangeStart, long constantColumns,
+				JaninoKernel.ProjectionFactory projectionFactory) {
 			this.rows = rows;
 			this.count = count;
 			this.rangeStart = rangeStart;
 			this.constantColumns = constantColumns;
+			this.projectionFactory = projectionFactory;
 		}
 	}
 
@@ -1671,7 +1675,7 @@ final class LmdbNativeParallelKernelRows {
 						return;
 					}
 					int available = availableRows(active);
-					borrow(active.rows, activeIndex, available, active.constantColumns);
+					borrow(active.rows, activeIndex, available, active.constantColumns, active.projectionFactory);
 					activeIndex += available;
 					if (remaining > 0L) {
 						remaining -= available;

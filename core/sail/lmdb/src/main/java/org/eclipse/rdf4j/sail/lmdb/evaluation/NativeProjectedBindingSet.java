@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRevision;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /** Immutable projected native ids that materialize RDF values only when a caller reads a binding. */
@@ -64,6 +65,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	static final String BATCH_CAPTURE_ENABLED_PROPERTY = "rdf4j.lmdb.nativeLazyResults.batchCapture.enabled";
 	static final NativeTelemetryCounter CREATED = new NativeTelemetryCounter();
 	static final NativeTelemetryCounter MATERIALIZED_VALUES = new NativeTelemetryCounter();
+	static final NativeTelemetryCounter COMPILED_PROJECTION_ROWS = new NativeTelemetryCounter();
 	private static final Consumer<Value> IGNORE_VALUE = ignored -> {
 	};
 	private static final int[] CAPTURING_WITHOUT_INDEX = new int[0];
@@ -649,6 +651,8 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		private int[] columns;
 		/** One ID per target for the whole result, never a copy per emitted row. */
 		private long[] previousIds;
+		private JaninoKernel.ProjectionFactory factory;
+		private BoundCapture compiled;
 		private Value[][] rows = new Value[1][];
 		private int[] sizes = new int[1];
 		private boolean[] needsPreparation = new boolean[1];
@@ -747,17 +751,31 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 						cache.clear(epoch);
 					}
 					cache.previous = null;
-					for (count = 0; count < length; count++) {
-						try {
-							if (!project(producer.packedPage, start + count, count, cache, access, scope, state)) {
-								return false;
+					TerminalPackedPage page = producer.packedPage;
+					if (factory != page.projectionFactory) {
+						compiled = bindProjection(page.projectionFactory);
+						factory = page.projectionFactory;
+					}
+					if (compiled != null) {
+						compiled.open(cache, access, scope, state);
+					}
+					try {
+						for (count = 0; count < length; count++) {
+							try {
+								if (!project(page, start + count, count, cache, access, scope, state)) {
+									return false;
+								}
+							} catch (RuntimeException failure) {
+								if (!ahead || count == 0) {
+									throw failure;
+								}
+								deferredFailure = failure;
+								break;
 							}
-						} catch (RuntimeException failure) {
-							if (!ahead || count == 0) {
-								throw failure;
-							}
-							deferredFailure = failure;
-							break;
+						}
+					} finally {
+						if (compiled != null) {
+							compiled.clear();
 						}
 					}
 					if (epoch != access.detachedProjectionEpoch()) {
@@ -769,6 +787,9 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					return true;
 				});
 				if (captured) {
+					if (compiled != null) {
+						COMPILED_PROJECTION_ROWS.add(count);
+					}
 					first = start;
 					index = 0;
 				}
@@ -786,13 +807,103 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			}
 		}
 
+		private BoundCapture bindProjection(JaninoKernel.ProjectionFactory candidate) {
+			if (candidate == null || columns.length > Long.SIZE) {
+				return null;
+			}
+			// Only page-owned columns carry the kernel's boundness proof. With distinct position masks
+			// no two targets can have the same (ID, mask) key, even for a self-loop in the data.
+			for (int target = 0; target < columns.length; target++) {
+				if (columns[target] < 0 || columns[target] >= Long.SIZE) {
+					return null;
+				}
+				for (int prior = 0; prior < target; prior++) {
+					if (layout.positionMasks[target] == layout.positionMasks[prior]) {
+						return null;
+					}
+				}
+			}
+			JaninoKernel.Projection projection = candidate.bind(columns, layout.positionMasks);
+			return projection == null ? null : new BoundCapture(projection);
+		}
+
+		/** A result-local destination. Never let the generated class or a worker retain dictionary access. */
+		private final class BoundCapture implements JaninoKernel.Capture {
+			private final JaninoKernel.Projection projection;
+			private DetachedProjection cache;
+			private ProjectedValueAccess access;
+			private ValueResolutionScope scope;
+			private CaptureState state;
+			private Value[] previous;
+			private Value[] values;
+			private boolean prepare;
+
+			BoundCapture(JaninoKernel.Projection projection) {
+				this.projection = projection;
+			}
+
+			private void open(DetachedProjection cache, ProjectedValueAccess access, ValueResolutionScope scope,
+					CaptureState state) {
+				this.cache = cache;
+				this.access = access;
+				this.scope = scope;
+				this.state = state;
+			}
+
+			private void clear() {
+				cache = null;
+				access = null;
+				scope = null;
+				state = null;
+				previous = null;
+				values = null;
+			}
+
+			@Override
+			public void repeatBound(int target) {
+				values[target] = previous[target];
+			}
+
+			@Override
+			public boolean captureBound(int target, long id, int positionMask) {
+				assert isBound(id);
+				if (previous != null && previousIds[target] == id) {
+					repeatBound(target);
+					return true;
+				}
+				previousIds[target] = id;
+				Value value = cache.value(id, positionMask);
+				if (value == null) {
+					value = access.lookupDetached(id, positionMask, scope);
+					if (value == null) {
+						return false;
+					}
+					state.lookups++;
+					prepare |= requiresPreparation(value);
+					cache.put(id, positionMask, value);
+				}
+				values[target] = value;
+				return true;
+			}
+		}
+
 		private boolean project(TerminalPackedPage page, int row, int offset, DetachedProjection cache,
 				ProjectedValueAccess access, ValueResolutionScope scope, CaptureState state) {
 			Value[] values = new Value[columns.length];
 			Value[] previous = cache.packedOwner == this ? cache.packedValues : null;
 			// Always compare the first row of each page, including at worker handoff. Within a certified
 			// page we already have the ID and term. For shorter runs compare just the adjacent IDs.
-			long constants = row == 0 ? 0L : page.constantColumns;
+			long constants = row == 0 || previous == null ? 0L : page.constantColumns;
+			if (compiled != null) {
+				compiled.previous = previous;
+				compiled.values = values;
+				compiled.prepare = false;
+				if (!page.projectBound(compiled.projection, compiled, row, constants)) {
+					return false;
+				}
+				publish(offset, cache, values, values.length, compiled.prepare);
+				return true;
+			}
 			int bound = 0;
 			boolean prepare = false;
 			for (int target = 0; target < columns.length; target++) {
@@ -837,12 +948,16 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 				values[target] = value;
 				bound++;
 			}
+			publish(offset, cache, values, bound, prepare);
+			return true;
+		}
+
+		private void publish(int offset, DetachedProjection cache, Value[] values, int bound, boolean prepare) {
 			rows[offset] = values;
 			cache.packedOwner = this;
 			cache.packedValues = values;
 			sizes[offset] = bound;
 			needsPreparation[offset] = prepare;
-			return true;
 		}
 
 		/** The caller takes the snapshot before the next row can be pulled. */

@@ -1160,10 +1160,14 @@ class LmdbNativeWildcardPredicateBatchTest {
 			assertThat(query.explain(Explanation.Level.Telemetry).toString())
 					.contains("strategy: " + strategy + "\n", "nativeIrRowsConsumedActual=57");
 			long before = KernelExecutionTestAccess.projectedRows();
+			long compiled = KernelExecutionTestAccess.compiledProjectionRows();
 			retained = QueryResults.asList(query.evaluate());
 			assertThat(KernelExecutionTestAccess.projectedRows() - before)
 					.as("intermediate native projections, including the first row")
 					.isZero();
+			assertThat(KernelExecutionTestAccess.compiledProjectionRows() - compiled)
+					.as("all projected rows, including the head, used generated capture")
+					.isEqualTo(expected.size());
 		}
 		repository.shutDown();
 		assertThat(retained).allSatisfy(row -> assertThat(row).isExactlyInstanceOf(MapBindingSet.class))
@@ -1269,10 +1273,12 @@ class LmdbNativeWildcardPredicateBatchTest {
 					.contains("strategy: " + strategy + "\n", "direction=object-to-subject")
 					.containsPattern("nativeIrConstantCellsActual=[1-9][0-9]*");
 			long before = KernelExecutionTestAccess.projectedRows();
+			long compiled = KernelExecutionTestAccess.compiledProjectionRows();
 			assertThat(QueryResults.asList(query.evaluate()))
 					.extracting(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
 					.containsExactlyInAnyOrderElementsOf(expected);
 			assertThat(KernelExecutionTestAccess.projectedRows()).isEqualTo(before);
+			assertThat(KernelExecutionTestAccess.compiledProjectionRows() - compiled).isEqualTo(expected.size());
 		}
 	}
 

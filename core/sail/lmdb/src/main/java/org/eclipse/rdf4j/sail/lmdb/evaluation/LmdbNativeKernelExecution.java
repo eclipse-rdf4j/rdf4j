@@ -2754,21 +2754,20 @@ final class LmdbNativeKernelExecution {
 		private int first;
 		int count;
 		long constantColumns;
+		JaninoKernel.ProjectionFactory projectionFactory;
 
 		TerminalPackedPage(TerminalPackedRow output, RowWork work) {
 			this.output = output;
 			this.work = work;
 		}
 
-		final void borrow(long[] rows, int first, int count) {
-			borrow(rows, first, count, 0L);
-		}
-
-		final void borrow(long[] rows, int first, int count, long constantColumns) {
+		final void borrow(long[] rows, int first, int count, long constantColumns,
+				JaninoKernel.ProjectionFactory projectionFactory) {
 			this.rows = rows;
 			this.first = first;
 			this.count = count;
 			this.constantColumns = output.columnSlots.length <= Long.SIZE ? constantColumns : 0L;
+			this.projectionFactory = projectionFactory;
 		}
 
 		abstract void load() throws IOException;
@@ -2777,6 +2776,7 @@ final class LmdbNativeKernelExecution {
 			rows = null;
 			count = 0;
 			constantColumns = 0L;
+			projectionFactory = null;
 			try (var ignored = fused == null ? null : LmdbFusedSipFactorizedRuntime.attach(fused.session)) {
 				load();
 			}
@@ -2816,6 +2816,11 @@ final class LmdbNativeKernelExecution {
 
 		final long id(int index, int column, int slot) {
 			return column < 0 ? output.row.slots[slot] : rows[(first + index) * output.columnSlots.length + column];
+		}
+
+		final boolean projectBound(JaninoKernel.Projection projection, JaninoKernel.Capture capture, int row,
+				long constants) {
+			return projection.projectBound(capture, rows, (first + row) * output.columnSlots.length, constants);
 		}
 
 		final void transferred(int count) {
@@ -2924,7 +2929,8 @@ final class LmdbNativeKernelExecution {
 					row.cancellation.check();
 					LmdbNativeProbeDeadline.poll(0);
 					if (!closed && ensureBuffer()) {
-						borrow(buffer, bufferPos, bufferRows - bufferPos, kernel.constantOutputColumns());
+						borrow(buffer, bufferPos, bufferRows - bufferPos, kernel.constantOutputColumns(),
+								kernel.projectionFactory());
 						bufferPos = bufferRows;
 					}
 				}

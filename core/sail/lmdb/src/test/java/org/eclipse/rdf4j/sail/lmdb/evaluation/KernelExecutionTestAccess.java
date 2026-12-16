@@ -45,6 +45,10 @@ public final class KernelExecutionTestAccess {
 		return NativeProjectedBindingSet.CREATED.get();
 	}
 
+	public static long compiledProjectionRows() {
+		return NativeProjectedBindingSet.COMPILED_PROJECTION_ROWS.get();
+	}
+
 	public static long declined() {
 		return LmdbNativeKernelExecution.DECLINED.get();
 	}
