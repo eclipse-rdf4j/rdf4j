@@ -161,7 +161,7 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 			this.baseIndex = 0;
 			this.pos = 0;
 			this.end = 0;
-			if (boundContext > 0 && contextCatalog.ordinalForRaw(boundContext) < 0) {
+			if (boundContext > 0 && view.missingContext(boundContext)) {
 				// a bound context absent from the catalog proves no row can match anywhere
 				this.baseIndex = baseGroupCount;
 				for (int i = 0; i < applicable; i++) {
