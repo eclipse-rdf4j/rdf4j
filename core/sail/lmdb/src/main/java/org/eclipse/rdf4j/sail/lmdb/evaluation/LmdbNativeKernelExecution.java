@@ -2616,6 +2616,15 @@ final class LmdbNativeKernelExecution {
 		}
 
 		@Override
+		public boolean tryAdvanceBuffered(NativeCancellationToken checked) throws IOException {
+			if (closed || !delegate.tryAdvanceBuffered(checked)) {
+				return false;
+			}
+			emittedRows++;
+			return true;
+		}
+
+		@Override
 		public boolean next() throws IOException {
 			boolean hasNext;
 			if (delegate.bufferedRows() > 0) {
@@ -2789,6 +2798,23 @@ final class LmdbNativeKernelExecution {
 		}
 
 		@Override
+		public boolean tryAdvanceBuffered(NativeCancellationToken checked) {
+			if (checked != row.cancellation || bufferedRows() <= 0) {
+				return false;
+			}
+			LmdbNativeProbeDeadline.poll(0);
+			transferTerminalRow();
+			return true;
+		}
+
+		private void transferTerminalRow() {
+			terminalRow.replace(buffer, bufferPos++ * columnSlots.length);
+			if (work != null) {
+				work.consumed++;
+			}
+		}
+
+		@Override
 		public boolean next() throws IOException {
 			if (closed) {
 				return false;
@@ -2821,15 +2847,11 @@ final class LmdbNativeKernelExecution {
 				while (bufferPos < bufferRows) {
 					row.cancellation.poll(bufferPos);
 					LmdbNativeProbeDeadline.poll(bufferPos);
-					int base = bufferPos * columnSlots.length;
-					bufferPos++;
 					if (terminalRow != null) {
-						terminalRow.replace(buffer, base);
-						if (work != null) {
-							work.consumed++;
-						}
+						transferTerminalRow();
 						return true;
 					}
+					int base = bufferPos++ * columnSlots.length;
 					int mark = row.mark();
 					boolean ok = true;
 					for (int i = 0; i < columnSlots.length; i++) {

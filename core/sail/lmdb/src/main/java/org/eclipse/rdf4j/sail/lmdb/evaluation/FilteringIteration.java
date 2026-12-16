@@ -3847,6 +3847,11 @@ final class NativeUnorderedInput implements AutoCloseable {
 		this.observation = observation;
 	}
 
+	boolean tryAdvanceBuffered(NativeCancellationToken checked) throws IOException {
+		// An observed pull must retain its timing, failure and emission accounting in advance().
+		return observation == null && cursor.tryAdvanceBuffered(checked);
+	}
+
 	boolean advance() throws IOException {
 		LmdbNativeCostObservation observing = observation;
 		try {
@@ -4240,6 +4245,9 @@ final class NativeRowsIteration
 			consumeLimitSlot();
 			return repeated;
 		}
+		// Only the first pull on an already open cursor can share the entry check. Initialization and skipped rows
+		// may run arbitrary producer work before the next attempt.
+		boolean buffered = cursor != null && unorderedInput.tryAdvanceBuffered(cancellation);
 		if (!initialized && !initialize()) {
 			return null;
 		}
@@ -4248,8 +4256,12 @@ final class NativeRowsIteration
 		}
 
 		while (!closed) {
-			cancellation.check();
-			boolean advanced = unorderedInput.advance();
+			boolean advanced = buffered;
+			buffered = false;
+			if (!advanced) {
+				cancellation.check();
+				advanced = unorderedInput.advance();
+			}
 			cancellation.check();
 			if (unorderedInput != null) {
 				unorderedInput.commitFactorizedAttemptIfEngaged();

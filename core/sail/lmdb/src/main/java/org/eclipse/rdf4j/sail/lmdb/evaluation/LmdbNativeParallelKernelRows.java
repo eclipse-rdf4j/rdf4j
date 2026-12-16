@@ -1559,6 +1559,26 @@ final class LmdbNativeParallelKernelRows {
 		}
 
 		@Override
+		public boolean tryAdvanceBuffered(NativeCancellationToken checked) throws IOException {
+			if (checked != row.cancellation || bufferedRows() <= 0) {
+				return false;
+			}
+			checkCancellation(true);
+			transferTerminalRow(activeIndex++ * columnSlots.length);
+			return true;
+		}
+
+		private void transferTerminalRow(int base) {
+			if (remaining > 0L) {
+				remaining--;
+			}
+			terminalRow.replace(active.rows, base);
+			if (work != null) {
+				work.consumed++;
+			}
+		}
+
+		@Override
 		public boolean next() throws IOException {
 			if (closed) {
 				return false;
@@ -1587,15 +1607,12 @@ final class LmdbNativeParallelKernelRows {
 						close();
 						return false;
 					}
+					if (terminalRow != null) {
+						transferTerminalRow(base);
+						return true;
+					}
 					if (remaining > 0L) {
 						remaining--;
-					}
-					if (terminalRow != null) {
-						terminalRow.replace(active.rows, base);
-						if (work != null) {
-							work.consumed++;
-						}
-						return true;
 					}
 					int mark = row.mark();
 					boolean ok = true;
@@ -1658,8 +1675,14 @@ final class LmdbNativeParallelKernelRows {
 		}
 
 		private void checkCancellation() throws IOException {
+			checkCancellation(false);
+		}
+
+		private void checkCancellation(boolean queryChecked) throws IOException {
 			try {
-				row.cancellation.check();
+				if (!queryChecked) {
+					row.cancellation.check();
+				}
 				RuntimeException scopeStop = ownerCancellation.get();
 				if (scopeStop != null) {
 					throw scopeStop;

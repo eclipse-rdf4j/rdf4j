@@ -591,6 +591,47 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void bufferedKernelRequiresTheCheckedOwnerAndStopsAtEachPage(boolean parallel) throws Exception {
+		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		Scenario scenario = scenario(new ProbeSource(null, false));
+		RowState row = scenario.row;
+		row.terminalKernelOutput = true;
+		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
+		var proposal = parallel ? LmdbNativeKernelExecution.proposeParallelRows(plan, row, null, true)
+				: LmdbNativeKernelExecution.proposeRows(plan, row, null, true);
+		try (RowCursor cursor = proposal.open()) {
+			// Parallel workers hand off a first page on open, which can contain just one root in this fixture.
+			int count = 0;
+			if (cursor.bufferedRows() == 0) {
+				assertThat(cursor.next()).isTrue();
+				count++;
+			}
+			int pending = cursor.bufferedRows();
+			assertThat(pending).isPositive();
+			NativeCancellationToken nested = new NativeCancellationToken(row.cancellation);
+			nested.check();
+			assertThat(cursor.tryAdvanceBuffered(nested)).isFalse();
+			assertThat(cursor.bufferedRows()).isEqualTo(pending);
+			for (int i = 0; i < pending; i++) {
+				row.cancellation.check();
+				assertThat(cursor.tryAdvanceBuffered(row.cancellation)).isTrue();
+				row.cancellation.check();
+				count++;
+				assertThat(cursor.bufferedRows()).isEqualTo(pending - i - 1);
+			}
+			row.cancellation.check();
+			assertThat(cursor.tryAdvanceBuffered(row.cancellation)).isFalse();
+			while (cursor.next()) {
+				count++;
+			}
+			assertThat(count).isEqualTo(ROOTS);
+		} finally {
+			scenario.emitter.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void parallelKernelTrailsBindingsOnlyForMutableOutput(boolean terminal) throws Exception {
 		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		Scenario scenario = scenario(new ProbeSource(null, false));

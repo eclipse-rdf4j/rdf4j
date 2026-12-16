@@ -21,9 +21,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -34,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.IntSupplier;
 
@@ -293,6 +298,42 @@ public class LmdbNativeKernelScanPartitionTest {
 			assertTrue(CooperativeCancellation.forward(rows));
 			assertEquals(0, ready.getAsInt());
 		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void bufferedTerminalTransferChecksCancellationAtEntryAndBeforeEmission(String route) throws Exception {
+		List<NativeCancellationToken> owners = new ArrayList<>();
+		AtomicReference<NativeCancellationToken> cancelOnNextCheck = new AtomicReference<>();
+		Thread consumer = Thread.currentThread();
+		try (var tokens = mockStatic(NativeCancellationToken.class, CALLS_REAL_METHODS)) {
+			tokens.when(() -> NativeCancellationToken.forSource(any())).thenAnswer(call -> {
+				NativeCancellationToken owner = spy((NativeCancellationToken) call.callRealMethod());
+				doAnswer(check -> {
+					boolean stopped = (boolean) check.callRealMethod();
+					if (Thread.currentThread() == consumer && cancelOnNextCheck.compareAndSet(owner, null)) {
+						owner.requestCancellation();
+					}
+					return stopped;
+				}).when(owner).isCancellationRequested();
+				owners.add(owner);
+				return owner;
+			});
+			withKernelRows(ROWS_SCAN_JOIN, route, (rows, ready) -> {
+				NativeCancellationToken owner = owners.getLast();
+				rows.next();
+				assertTrue(ready.getAsInt() > 0);
+				clearInvocations(owner);
+				assertTrue(rows.hasNext());
+				verify(owner, times(2)).isCancellationRequested();
+				rows.next();
+				assertTrue(ready.getAsInt() > 0);
+				// Publish a stop immediately after the entry poll. The post-transfer check must suppress this row.
+				cancelOnNextCheck.set(owner);
+				assertFalse(rows.hasNext());
+				assertEquals(0, ready.getAsInt());
+			});
+		}
 	}
 
 	@ParameterizedTest

@@ -680,6 +680,15 @@ interface RowCursor extends AutoCloseable {
 		return 0;
 	}
 
+	/**
+	 * Transfers a single buffered row when the caller just checked this cursor's cancellation token and will check it
+	 * again before emission. The cursor still owns its probe and worker checks. Return false without advancing if the
+	 * token differs or the pull would require any producer work.
+	 */
+	default boolean tryAdvanceBuffered(NativeCancellationToken checked) throws IOException {
+		return false;
+	}
+
 	/** Facts belong to this actual producer, not to a logical plan that another strategy may lower differently. */
 	default NativeExpressionDomainPolicy.Input expressionInput() {
 		return null;
