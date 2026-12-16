@@ -9107,6 +9107,22 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return saturatedEstimateAdd(structural, estimateAdvisoryWriteBytes(rows));
 	}
 
+	/** Ordinary writes resolve one native batch at a time, even when the frozen input is much larger. */
+	long ordinaryFrozenWriteHint(long rows, int batchSize, boolean namedContexts) {
+		long lexical = estimateAdvisoryWriteBytes(rows);
+		if (!growthLikely(lexical)) {
+			return lexical;
+		}
+		// When growing anyway, budget one native batch plus the earlier leaves and their two copies
+		// in preparedDatabaseReservation. Cap the earlier leaves at one current map before counting
+		// copies. A larger payload forecast can already cover that reservation.
+		long batch = Math.min(rows, Math.max(1, batchSize));
+		long earlier = Math.min(mapSize, estimateAdvisoryWriteBytes(rows - batch));
+		long reservation = saturatedEstimateAdd(saturatedEstimateMultiply(earlier, 3L),
+				frozenWriteHint(batch, false, namedContexts));
+		return Math.max(lexical, reservation);
+	}
+
 	/**
 	 * Returns the dictionary ID of a value this store already holds under its current revision, or
 	 * {@link LmdbValue#UNKNOWN_ID} when writing the value may add a record. Mirrors the own-value fast path of
@@ -9307,9 +9323,24 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		Statement statement = statements.next();
 		boolean moreStatements = statements.hasNext();
-		DictionaryByteEstimate estimate = new DictionaryByteEstimate(moreStatements, storedId);
-		long index = 0L;
-		long run = 0L;
+		DictionaryByteEstimate prefix = new DictionaryByteEstimate(moreStatements, storedId);
+		for (int index = 0; index < EXACT_PREFIX_STATEMENTS; index++) {
+			observer.accept(statement);
+			prefix.add(statement.getSubject());
+			prefix.add(statement.getPredicate());
+			prefix.add(statement.getObject());
+			prefix.add(statement.getContext());
+			if (!moreStatements) {
+				return prefix;
+			}
+			statement = statements.next();
+			moreStatements = statements.hasNext();
+		}
+
+		// Start with a sample even for a short tail. The fully inspected prefix can have a completely
+		// different distinct fraction, so it must not influence the extrapolation of the remaining records.
+		DictionaryByteEstimate estimate = new DictionaryByteEstimate(prefix);
+		long run = -1L;
 		int runLength = 0;
 		Resource previousSubject = null;
 		do {
@@ -9323,7 +9354,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				previousSubject = subject;
 			}
 			runLength++;
-			if (index < EXACT_PREFIX_STATEMENTS || run % SAMPLE_INTERVAL == 0L) {
+			if (run % SAMPLE_INTERVAL == 0L) {
 				estimate.add(subject);
 				estimate.add(statement.getPredicate());
 				estimate.add(statement.getObject());
@@ -9334,7 +9365,6 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				estimate.skip(statement.getObject());
 				estimate.skip(statement.getContext());
 			}
-			index++;
 			if (!moreStatements) {
 				break;
 			}

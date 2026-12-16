@@ -6179,7 +6179,8 @@ class LmdbSailStore implements SailStore {
 					}
 					valueEstimate = preparedStatementBatchesEnabled && !mayHaveInferred && tripleStore.isEmpty()
 							&& valueStore.canStartFreshValueSession() ? freshEstimate
-									: valueStore.estimateAdvisoryWriteBytes(rows);
+									: valueStore.ordinaryFrozenWriteHint(rows, bulkOperationSize,
+											retained.additions.namedContexts());
 				}
 			}
 			tripleEstimate = Math.max(tripleEstimate, reserve);

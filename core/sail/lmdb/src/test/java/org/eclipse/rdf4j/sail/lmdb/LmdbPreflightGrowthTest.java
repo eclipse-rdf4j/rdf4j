@@ -439,6 +439,65 @@ class LmdbPreflightGrowthTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 32, 1024 })
+	void repeatedPrefixDoesNotHideDistinctTailFromPreflight(int batchSize, @TempDir File dataDir) {
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueDBSize(10L << 20)
+				.setBulkOperationSize(batchSize)
+				.setForceSync(false);
+		ProbeStore store = new ProbeStore(dataDir, config);
+		store.init();
+		try (var connection = store.getConnection()) {
+			IRI predicate = VF.createIRI("urn:description");
+			IRI group = VF.createIRI("urn:group");
+			// Use an existing dictionary so a fresh import's separate capacity projection cannot mask the estimate.
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			connection.addStatement(predicate, predicate, VF.createLiteral("seed"));
+			connection.commit();
+			MapGrowthMetrics.Snapshot before = store.getBackingStore().growthMetricsSnapshot();
+			store.firstNativeValueMap.set(0L);
+			store.streamedValueEstimates.set(0);
+			store.sampleCandidates.set(0);
+
+			// All labels occupy the same size bucket below the threshold for mandatory fingerprinting.
+			String label = "雪".repeat(1030);
+			Value common = VF.createLiteral(label + "0000");
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			for (int i = 0; i < 1024; i++) {
+				connection.addStatement(VF.createIRI("urn:entry:" + i), predicate, common);
+			}
+			for (int i = 0; i < 2950; i++) {
+				connection.addStatement(group, predicate, VF.createLiteral(label + (1000 + i)));
+			}
+			connection.commit();
+
+			MapGrowthMetrics.Snapshot after = store.getBackingStore().growthMetricsSnapshot();
+			assertEquals(3975, connection.size());
+			assertTrue(after.valueStoreResizes() > before.valueStoreResizes());
+			assertTrue(store.firstNativeValueMap.get() > config.getValueDBSize());
+			assertEquals(0, store.streamedValueEstimates.get(), "certified writes must not scan the input");
+			assertEquals(0, store.sampleCandidates.get(), "the row count alone should suffice");
+			assertEquals(before.statementReplays(), after.statementReplays(),
+					"the distinct tail must fit without aborting and replaying the buffered write");
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void largeOrdinaryWriteUsesItsExistingPayloadBudgetForGrowth(@TempDir File dataDir) throws IOException {
+		ValueStore values = new ValueStore(dataDir, new LmdbStoreConfig().setValueDBSize(10L << 20));
+		try {
+			// The payload already covers a whole map of prior leaves and one native batch.
+			long rows = 200_000;
+			long payload = values.estimateAdvisoryWriteBytes(rows);
+			assertEquals(payload, values.ordinaryFrozenWriteHint(rows, 1024, false));
+			assertEquals(payload, values.ordinaryFrozenWriteHint(rows, 1024, true));
+		} finally {
+			values.close();
+		}
+	}
+
 	@Test
 	void nonFreshBulkKeepsOrdinaryNativeDispatch(@TempDir File dataDir) {
 		long initialMap = 64L << 20;

@@ -259,6 +259,65 @@ class ValueStoreByteEstimateTest {
 	}
 
 	@Test
+	void repeatedPrefixDoesNotDiluteDistinctTail() {
+		List<Statement> input = new ArrayList<>();
+		String label = "雪".repeat(1000);
+		Value repeated = VF.createLiteral(label + "shared");
+		for (int i = 0; i < ValueStore.EXACT_PREFIX_STATEMENTS; i++) {
+			input.add(VF.createStatement(VF.createIRI("urn:entry:" + i), PREDICATE, repeated));
+		}
+		for (int i = 0; i < 8192; i++) {
+			input.add(statement(VF.createLiteral(label + i)));
+		}
+		assertTracksFullyFingerprintedEstimate(input);
+	}
+
+	@Test
+	void distinctPrefixIsNotExtrapolatedOverRepeatedTail() {
+		List<Statement> input = new ArrayList<>();
+		String label = "雪".repeat(1000);
+		for (int i = 0; i < ValueStore.EXACT_PREFIX_STATEMENTS; i++) {
+			input.add(statement(VF.createLiteral(label + i)));
+		}
+		Value repeated = VF.createLiteral(label + "shared");
+		for (int i = 0; i < 8192; i++) {
+			input.add(VF.createStatement(VF.createIRI("urn:entry:" + i), PREDICATE, repeated));
+		}
+		assertTracksFullyFingerprintedEstimate(input);
+	}
+
+	@Test
+	void largeDatatypeIsSharedAcrossNestedPrefixAndSampledTail() {
+		IRI datatype = VF.createIRI("urn:datatype:" + "x".repeat(64 * 1024));
+		Value literal = VF.createLiteral("value", datatype);
+		Statement nested = statement(chain(literal, 2, SUBJECT));
+		List<Statement> input = new ArrayList<>();
+		for (int i = 0; i < ValueStore.EXACT_PREFIX_STATEMENTS; i++) {
+			input.add(nested);
+		}
+		// A sampled scalar and a skipped scalar both refer to the large datatype in the exact prefix.
+		input.add(statement(literal));
+		input.add(VF.createStatement(VF.createIRI("urn:other"), PREDICATE, literal));
+		assertTracksFullyFingerprintedEstimate(input);
+	}
+
+	private static void assertTracksFullyFingerprintedEstimate(List<Statement> input) {
+		DictionaryByteEstimate exact = new DictionaryByteEstimate(true);
+		for (Statement statement : input) {
+			exact.add(statement.getSubject());
+			exact.add(statement.getPredicate());
+			exact.add(statement.getObject());
+			exact.add(statement.getContext());
+		}
+		DictionaryByteEstimate sampled = ValueStore.estimateStatements(input.iterator(), statement -> {
+		});
+		long sampledBytes = sampled.bytes();
+		long exactBytes = exact.bytes();
+		assertTrue(sampledBytes >= exactBytes * 95 / 100, () -> "sampled=" + sampledBytes + " exact=" + exactBytes);
+		assertTrue(sampledBytes <= exactBytes * 3 / 2, () -> "sampled=" + sampledBytes + " exact=" + exactBytes);
+	}
+
+	@Test
 	void sampledEstimateScalesSmallRecordsAndKeepsLargeRecordsExact() {
 		int statementCount = 100_000;
 		int runLength = 10;
@@ -266,10 +325,11 @@ class ValueStoreByteEstimateTest {
 		for (int i = 0; i < predicates.length; i++) {
 			predicates[i] = VF.createIRI("urn:estimate:predicate:" + i);
 		}
-		// Beyond the exact prefix and inside a subject run that the sampler skips (run 5001 for an interval of 8).
+		// The tail starts with a partial subject run. The outlier lies in a later, unsampled run.
 		int outlierIndex = 50_013;
 		assertTrue(outlierIndex >= ValueStore.EXACT_PREFIX_STATEMENTS);
-		assertTrue((outlierIndex / runLength + 1) % ValueStore.SAMPLE_INTERVAL != 0);
+		int tailRun = outlierIndex / runLength - ValueStore.EXACT_PREFIX_STATEMENTS / runLength;
+		assertTrue(tailRun % ValueStore.SAMPLE_INTERVAL != 0);
 		String outlierLabel = "x".repeat(64 * 1024);
 		List<Statement> input = new ArrayList<>(statementCount);
 		Resource subject = null;
