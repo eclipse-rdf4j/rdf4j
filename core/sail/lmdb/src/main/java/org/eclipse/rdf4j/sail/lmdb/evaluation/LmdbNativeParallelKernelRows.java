@@ -774,7 +774,7 @@ final class LmdbNativeParallelKernelRows {
 		PARALLEL_RUNS.incrementAndGet();
 		return new ParallelKernelRowCursor(row, lowered.bindings.columnEngineSlots, sources, reservation, output,
 				failure, ownerCancellation, cancelled, workerCancellation, tasks, threads, first, endedWorkers, emit,
-				distinctAuthority, workerMemory, work);
+				distinctAuthority, workerMemory, work, fusedParent);
 	}
 
 	private static void activateWorkerContext(NativeExecutionContext.WorkerTasks.Task worker,
@@ -1494,6 +1494,7 @@ final class LmdbNativeParallelKernelRows {
 		private final AtomicBoolean cancelled;
 		private final NativeCancellationToken workerCancellation;
 		private final NativeExecutionContext.WorkerTasks tasks;
+		private final LmdbFusedSipFactorizedRuntime.Session fusedParent;
 		private final int threads;
 		private final DistinctRows distinct;
 		private final boolean terminalOutput;
@@ -1517,7 +1518,8 @@ final class LmdbNativeParallelKernelRows {
 				int threads,
 				Page first, int endedWorkers, Emit emit,
 				NativeTermAuthority distinctAuthority,
-				Reservation workerMemory, RowWork[] workers) {
+				Reservation workerMemory, RowWork[] workers, LmdbFusedSipFactorizedRuntime.Session fusedParent) {
+			this.fusedParent = fusedParent;
 			this.workers = workers;
 			this.work = workers == null ? null : new RowWork();
 			this.workerMemory = workerMemory;
@@ -1653,7 +1655,7 @@ final class LmdbNativeParallelKernelRows {
 				}
 				LmdbNativeProbeDeadline.poll(0);
 			} catch (RuntimeException | Error problem) {
-				Throwable cancellation = KernelRuntime.closeResource((AutoCloseable) () -> close(false), problem);
+				Throwable cancellation = KernelRuntime.closeResource(this::closeAfterCancellation, problem);
 				Throwable workerProblem = failure.get();
 				if (workerProblem != null) {
 					Throwable workerFailure = workerFailure(workerProblem);
@@ -1669,6 +1671,15 @@ final class LmdbNativeParallelKernelRows {
 					throwFailure(workerFailure);
 				}
 				throwFailure(cancellation);
+			}
+		}
+
+		private void closeAfterCancellation() {
+			// Cancellation can interrupt a buffered transfer before it returns to the fused runtime wrapper.
+			try (var ignored = fusedParent == null || LmdbFusedSipFactorizedRuntime.currentOrNull() == fusedParent
+					? null
+					: LmdbFusedSipFactorizedRuntime.attach(fusedParent)) {
+				close(false);
 			}
 		}
 

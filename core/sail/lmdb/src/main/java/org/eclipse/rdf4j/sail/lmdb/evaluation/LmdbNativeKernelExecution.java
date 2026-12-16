@@ -2595,7 +2595,7 @@ final class LmdbNativeKernelExecution {
 		}
 	}
 
-	/** Keeps the query-local fused runtime attached for every cursor pull and publishes it exactly once on close. */
+	/** Attaches the query-local fused runtime for producer work and publishes it exactly once on close. */
 	private static final class FusedRuntimeRowCursor implements RowCursor {
 		private final RowCursor delegate;
 		private final LmdbFusedSipFactorizedRuntime.Session session;
@@ -2618,9 +2618,9 @@ final class LmdbNativeKernelExecution {
 		@Override
 		public boolean next() throws IOException {
 			boolean hasNext;
-			if (delegate instanceof KernelRowCursor kernel && kernel.hasBufferedTerminalRow()) {
-				// This row is already packed and its terminal transfer cannot run a fused program or filter.
-				hasNext = kernel.next();
+			if (delegate.bufferedRows() > 0) {
+				// The next terminal transfer cannot refill the kernel or run a filter.
+				hasNext = delegate.next();
 			} else {
 				try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {
 					hasNext = delegate.next();
@@ -2786,13 +2786,9 @@ final class LmdbNativeKernelExecution {
 			return backing.hasCanonicalIds() ? slot : -1;
 		}
 
-		private boolean hasBufferedTerminalRow() {
-			return terminalRow != null && bufferPos < bufferRows;
-		}
-
 		@Override
 		public int bufferedRows() {
-			return !closed && hasBufferedTerminalRow() ? bufferRows - bufferPos : 0;
+			return !closed && terminalRow != null ? bufferRows - bufferPos : 0;
 		}
 
 		@Override

@@ -673,6 +673,8 @@ interface RowCursor extends AutoCloseable {
 	/**
 	 * A lower bound on successful pulls from the current buffer without a refill, exhaustion check or callback.
 	 * Inspecting it must not advance the cursor. Each pull still performs its normal cancellation and failure checks.
+	 * Kernel cursors must be able to transfer these rows without the fused runtime attached, restoring it if a
+	 * cancellation requires cleanup.
 	 */
 	default int bufferedRows() {
 		return 0;

@@ -15,7 +15,15 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -67,6 +75,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 /**
  * The partitioning contract for scan-rooted kernels (plan:
@@ -288,6 +297,27 @@ public class LmdbNativeKernelScanPartitionTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "irKernel", "irKernelParallel" })
+	void bufferedTerminalPullsOnlyAttachTheFusedRuntimeOnRefillAndClose(String route) throws Exception {
+		withKernelRows(ROWS_SCAN_JOIN, route, (rows, ready) -> {
+			rows.next();
+			int buffered = ready.getAsInt();
+			assertTrue(buffered > 0);
+			try (var runtime = mockStatic(LmdbFusedSipFactorizedRuntime.class, CALLS_REAL_METHODS)) {
+				for (int i = 0; i < buffered; i++) {
+					rows.next();
+				}
+				runtime.verify(() -> LmdbFusedSipFactorizedRuntime.attach(any()), never());
+				assertEquals(0, ready.getAsInt());
+				rows.next();
+				runtime.verify(() -> LmdbFusedSipFactorizedRuntime.attach(any()));
+				rows.close();
+				runtime.verify(() -> LmdbFusedSipFactorizedRuntime.attach(any()), times(2));
+			}
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelParallel" })
 	void bufferedKernelCountsRespectSliceAndPendingDistinct(String route) throws Exception {
 		withKernelRows(ROWS_SCAN_JOIN + " OFFSET 3 LIMIT 2", route, (rows, ready) -> {
 			assertTrue(rows.hasNext());
@@ -303,6 +333,29 @@ public class LmdbNativeKernelScanPartitionTest {
 			rows.next();
 			assertEquals(0, ready.getAsInt(), "the consumer must still reject duplicate subjects");
 			assertTrue(rows.hasNext());
+		});
+	}
+
+	@Test
+	void cancelledParallelTransferClosesInItsOwnFusedSessionAndRestoresTheCaller() throws Exception {
+		withKernelRows(ROWS_SCAN_JOIN, "irKernelParallel", (rows, ready) -> {
+			rows.next();
+			assertTrue(ready.getAsInt() > 0);
+			var deadline = LmdbNativeProbeDeadline.trippableOnly();
+			try (var caller = LmdbFusedSipFactorizedRuntime.enter(1L, 1024L);
+					var ignored = LmdbNativeProbeDeadline.enter(deadline);
+					var runtime = mockStatic(LmdbFusedSipFactorizedRuntime.class, CALLS_REAL_METHODS)) {
+				deadline.trip();
+				assertSame(LmdbNativeProbeDeadlineExceeded.INSTANCE,
+						assertThrows(LmdbNativeProbeDeadlineExceeded.class, rows::next));
+				// The coordinator drains its workers before the wrapper closes the session.
+				var session = ArgumentCaptor.forClass(LmdbFusedSipFactorizedRuntime.Session.class);
+				runtime.verify(() -> LmdbFusedSipFactorizedRuntime.attach(session.capture()), times(2));
+				assertNotNull(session.getValue());
+				assertSame(session.getAllValues().getFirst(), session.getAllValues().getLast());
+				assertNotSame(caller.session(), session.getValue());
+				assertSame(caller.session(), LmdbFusedSipFactorizedRuntime.currentOrNull());
+			}
 		});
 	}
 
