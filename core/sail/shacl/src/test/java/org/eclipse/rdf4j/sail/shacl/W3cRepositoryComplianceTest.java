@@ -36,10 +36,7 @@ import org.eclipse.rdf4j.sail.shacl.ast.Shape;
 public class W3cRepositoryComplianceTest extends AbstractW3cComplianceTest {
 
 	private static final Set<String> TESTS_FAILING_DUE_TO_MISSING_FEATURES = Set.of(
-			"/core/complex/personexample.ttl",
 			"/core/complex/shacl-shacl.ttl",
-			"/core/node/closed-001.ttl",
-			"/core/node/closed-002.ttl",
 			"/core/node/disjoint-001.ttl",
 			"/core/node/equals-001.ttl",
 			"/core/node/not-001.ttl",
@@ -58,7 +55,6 @@ public class W3cRepositoryComplianceTest extends AbstractW3cComplianceTest {
 			"/core/property/lessThan-001.ttl",
 			"/core/property/lessThan-002.ttl",
 			"/core/property/lessThanOrEquals-001.ttl",
-			"/core/property/node-001.ttl",
 			"/core/property/not-001.ttl",
 			"/core/property/or-001.ttl",
 			"/core/property/or-datatypes-001.ttl",

@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -37,6 +39,7 @@ import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.eclipse.rdf4j.sail.shacl.ast.ShaclSparqlConstraintFailureException;
+import org.eclipse.rdf4j.sail.shacl.ast.Shape;
 import org.eclipse.rdf4j.sail.shacl.results.ValidationReport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -779,6 +782,73 @@ class ShaclRepositoryValidatorTest {
 	private static void age(RepositoryConnection conn, String name, Value age) {
 		conn.add(iri(EX + name), RDF.TYPE, iri(EX + "Person"));
 		conn.add(iri(EX + name), iri(EX + "age"), age);
+	}
+
+	// shapes without constraints can not be violated, they are not skipped
+
+	@Test
+	void closedShapeWithConstraintFreePropertyShapeIsValidated() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:S a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:closed true ;
+				  sh:ignoredProperties ( <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ) ;
+				  sh:property [ sh:path ex:name ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "closed", "name");
+			person(conn, "open", "name", "other");
+		}
+
+		List<Shape> skipped = new ArrayList<>();
+		ValidationReport report = new ShaclRepositoryValidator(skipped::add).validate(data, shapes);
+
+		assertEquals(Set.of(EX + "open"), focusNodes(report));
+		assertEquals(List.of(), skipped);
+	}
+
+	@Test
+	void shapeWithoutConstraintsIsNotSkipped() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:S a sh:NodeShape ;
+				  sh:targetClass ex:Person .
+				ex:P a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:name ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "alice");
+		}
+
+		List<Shape> skipped = new ArrayList<>();
+		ValidationReport report = new ShaclRepositoryValidator(skipped::add).validate(data, shapes);
+
+		assertTrue(report.conforms());
+		assertEquals(List.of(), skipped);
+	}
+
+	@Test
+	void shapeWithUnsupportedConstraintIsStillSkipped() throws IOException {
+		// guard: only shapes that are always satisfied are not counted as skipped
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:S a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:name ; sh:lessThan ex:other ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			person(conn, "alice", "name");
+		}
+
+		List<Shape> skipped = new ArrayList<>();
+		new ShaclRepositoryValidator(skipped::add).validate(data, shapes);
+
+		assertEquals(1, skipped.size());
 	}
 
 	private static final String EX = "http://example.com/ns#";
