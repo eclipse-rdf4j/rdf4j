@@ -27,7 +27,7 @@ interface FrozenFlush {
 	}
 
 	static void checkFreezeSupport(SailSource source) {
-		checkFreezeSupport(source, Collections.newSetFromMap(new IdentityHashMap<>(8)));
+		checkFreezeSupport(source, Collections.newSetFromMap(new IdentityHashMap<>(6)));
 	}
 
 	static void checkFreezeSupport(SailSource source, Set<FrozenFlush> visited) {
@@ -67,6 +67,14 @@ interface FrozenFlush {
 		default void releaseAttemptCleanup() {
 		}
 
+		default Object directWriter() {
+			return null;
+		}
+
+		default List<Changeset> frozenChanges() {
+			return List.of();
+		}
+
 		default StreamingWritePreflight preflight() {
 			return null;
 		}
@@ -94,12 +102,14 @@ interface FrozenFlush {
 
 	/** One graph of retained branches, including shared ancestors, staged before any terminal application. */
 	final class Context {
-		private final Set<Batch> batches = new LinkedHashSet<>(8);
-		private final Set<Batch> terminals = new LinkedHashSet<>(4);
-		private final Set<SailSink> validationCarriers = Collections.newSetFromMap(new IdentityHashMap<>(2));
-		private final Map<SailSink, Set<PreparationOwner>> preparationOwners = new IdentityHashMap<>(2);
-		private final Set<FrozenFlush> discovered = Collections.newSetFromMap(new IdentityHashMap<>(2));
-		private final Map<Object, AttemptCleanup> attemptCleanups = new IdentityHashMap<>(2);
+		private final LinkedHashSet<Batch> batches = new LinkedHashSet<>();
+		private Set<Batch> terminals;
+		private List<Batch> stagedTerminals;
+		// A graph cancelled before staging need not allocate the discovery and validation tables.
+		private Set<SailSink> validationCarriers = Collections.emptySet();
+		private Map<SailSink, Set<PreparationOwner>> preparationOwners = Map.of();
+		private Set<FrozenFlush> discovered;
+		private Map<Object, AttemptCleanup> attemptCleanups = Map.of();
 
 		private record AttemptCleanup(Batch batch, SailClosable cleanup) {
 		}
@@ -107,6 +117,8 @@ interface FrozenFlush {
 		// Native stores can retain this identity without retaining the graph, its branches, or its models.
 		private final Object owner = new Object();
 		private boolean staged;
+		private Object directWriter;
+		private SailSource.NumericWriteEstimate.Deferred directAdmission;
 		private boolean flushed;
 		private boolean running;
 		private boolean released;
@@ -124,6 +136,9 @@ interface FrozenFlush {
 		}
 
 		synchronized void terminal(Batch batch) {
+			if (terminals == null) {
+				terminals = new LinkedHashSet<>();
+			}
 			terminals.add(batch);
 		}
 
@@ -134,6 +149,9 @@ interface FrozenFlush {
 		synchronized void attemptCleanup(Batch batch, Object owner, SailClosable cleanup) {
 			if (released) {
 				throw new IllegalStateException("The retained flush graph has been released");
+			}
+			if (attemptCleanups.isEmpty()) {
+				attemptCleanups = new IdentityHashMap<>(4);
 			}
 			attemptCleanups.putIfAbsent(owner, new AttemptCleanup(batch, cleanup));
 		}
@@ -173,12 +191,12 @@ interface FrozenFlush {
 				for (AttemptCleanup attempt : attemptCleanups.values()) {
 					cleanup.add(attempt.cleanup());
 				}
-				attemptCleanups.clear();
+				attemptCleanups = Map.of();
 				return cleanup;
 			}
 		}
 
-		private static Throwable closeAttemptCleanups(List<SailClosable> cleanups, Throwable failure) {
+		private static Throwable closeAttemptCleanups(List<? extends SailClosable> cleanups, Throwable failure) {
 			for (SailClosable cleanup : cleanups) {
 				try {
 					cleanup.close();
@@ -194,7 +212,9 @@ interface FrozenFlush {
 		}
 
 		synchronized void forwarded(Batch batch) {
-			terminals.remove(batch);
+			if (terminals != null) {
+				terminals.remove(batch);
+			}
 		}
 
 		void validationCarrier(SailSink carrier) {
@@ -204,6 +224,10 @@ interface FrozenFlush {
 		void validationCarrier(SailSink carrier, PreparationOwner preparationOwner) {
 			if (carrier != null) {
 				synchronized (this) {
+					if (validationCarriers.isEmpty()) {
+						validationCarriers = Collections.newSetFromMap(new IdentityHashMap<>(4));
+						preparationOwners = new IdentityHashMap<>(4);
+					}
 					validationCarriers.add(carrier);
 					if (preparationOwner != null) {
 						preparationOwners.computeIfAbsent(carrier,
@@ -221,6 +245,9 @@ interface FrozenFlush {
 		void discover(SailSource source) {
 			if (source instanceof FrozenFlush buffered) {
 				synchronized (this) {
+					if (discovered == null) {
+						discovered = Collections.newSetFromMap(new IdentityHashMap<>(4));
+					}
 					if (!discovered.add(buffered)) {
 						return;
 					}
@@ -266,11 +293,29 @@ interface FrozenFlush {
 				StreamingWritePreflight streaming = root.preflight();
 				try {
 					if (needsStaging || !apply) {
-						try (SailClosable preflight = streaming == null ? null : streaming.enter()) {
+						// Only the backend staging a retained publication may supply the bound writer.
+						Object writer = needsStaging && !apply ? root.directWriter() : null;
+						try (SailClosable preflight = streaming == null || writer != null ? null : streaming.enter()) {
 							if (needsStaging) {
 								try {
 									root.discoverValidationCarriers(this);
 									root.stage(this);
+									synchronized (this) {
+										// Certification and every attempt consume the same ordered terminal set.
+										stagedTerminals = terminals == null ? List.of() : List.copyOf(terminals);
+										terminals = null;
+										staged = true;
+									}
+									if (writer != null) {
+										directAdmission = frozenAdmission(writer);
+										directWriter = writer;
+										if (directAdmission == null) {
+											// Mixed dictionary contributors and foreign prefixes need normal admission.
+											try (SailClosable fallback = streaming.enter()) {
+												// Retain the registration for application.
+											}
+										}
+									}
 								} catch (RuntimeException | Error failure) {
 									if (streaming != null) {
 										streaming.failedForRoot(failure);
@@ -282,19 +327,19 @@ interface FrozenFlush {
 									throw failure;
 								}
 							}
-							synchronized (this) {
-								staged = true;
-							}
 						}
 					}
 					if (apply) {
-						// Staging has made every native-facing ancestor immutable. Admit that complete graph before
-						// opening a terminal sink; the logical publication and writer reservation remain retained.
-						try (SailClosable preflight = streaming == null ? null : streaming.enter()) {
+						// The backend may have certified this exact staged graph. Otherwise re-admit
+						// the complete frozen ancestry before opening the first terminal sink.
+						boolean direct = directAdmission != null && streaming.idleForFrozenWrite()
+								&& directAdmission.coversFrozenApplication(owner, directWriter);
+						try (SailClosable preflight = streaming == null || direct ? null
+								: streaming.enterApplication(owner)) {
 							try {
 								List<Batch> toApply;
 								synchronized (this) {
-									toApply = List.copyOf(terminals);
+									toApply = stagedTerminals;
 								}
 								for (Batch terminal : toApply) {
 									terminal.apply();
@@ -323,6 +368,62 @@ interface FrozenFlush {
 			}
 		}
 
+		/** The staged terminals include any older parent prefix. Only frozen models participate here. */
+		private SailSource.NumericWriteEstimate.Deferred frozenAdmission(Object writer) {
+			SailSource contributor = null;
+			List<Changeset> changes = new ArrayList<>();
+			for (Batch terminal : stagedTerminals) {
+				if (!terminal.acceptsReplayOwner(writer)) {
+					return null;
+				}
+				if (terminal.hasStatementWork()) {
+					if (contributor != null && contributor != terminal.replayTarget()) {
+						return null;
+					}
+					contributor = terminal.replayTarget();
+				}
+				changes.addAll(terminal.frozenChanges());
+			}
+			if (contributor == null || changes.isEmpty()) {
+				return null;
+			}
+			if (changes.size() == 1) {
+				try (StatementInput input = changes.getFirst().statementInput()) {
+					return deferredHint(contributor, input);
+				}
+			}
+			List<StatementInput> inputs = new ArrayList<>(changes.size());
+			try (SailClosable cleanup = () -> {
+				Throwable failure = closeAttemptCleanups(inputs, null);
+				if (failure instanceof Error error) {
+					throw error;
+				}
+				if (failure instanceof RuntimeException runtime) {
+					throw runtime;
+				}
+			}) {
+				for (Changeset change : changes) {
+					StatementInput input = change.statementInput();
+					if (input == null) {
+						return null;
+					}
+					inputs.add(input);
+				}
+				try (var combined = new StreamingWritePreflight.CombinedInput(inputs)) {
+					return deferredHint(contributor, combined);
+				}
+			}
+		}
+
+		private static SailSource.NumericWriteEstimate.Deferred deferredHint(SailSource contributor,
+				StatementInput input) {
+			if (input != null && contributor
+					.estimateWritePreflight(input) instanceof SailSource.NumericWriteEstimate.Deferred hint) {
+				return hint;
+			}
+			return null;
+		}
+
 		synchronized void validateReplayCoverage() {
 			checkActive();
 			if (!staged || stagingFailure != null) {
@@ -333,7 +434,7 @@ interface FrozenFlush {
 		List<Batch> replayTerminals() {
 			synchronized (this) {
 				validateReplayCoverage();
-				return List.copyOf(terminals);
+				return stagedTerminals;
 			}
 		}
 
@@ -386,7 +487,6 @@ interface FrozenFlush {
 
 		void release(boolean acknowledged) {
 			try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
-				List<Batch> reverse;
 				List<SailSink> carriers;
 				Map<SailSink, Set<PreparationOwner>> owners;
 				synchronized (this) {
@@ -399,9 +499,8 @@ interface FrozenFlush {
 					}
 					// Commit acknowledgement is irrevocable even if any subsequent resource cleanup throws.
 					released = true;
-					reverse = new ArrayList<>(batches);
-					carriers = List.copyOf(validationCarriers);
-					owners = carriers.isEmpty() ? Map.of() : new IdentityHashMap<>(preparationOwners);
+					carriers = validationCarriers.isEmpty() ? List.of() : List.copyOf(validationCarriers);
+					owners = preparationOwners.isEmpty() ? Map.of() : new IdentityHashMap<>(preparationOwners);
 				}
 				Throwable failure = null;
 				// Include discovered ancestors whose staging failed before a batch could be registered for them.
@@ -432,10 +531,11 @@ interface FrozenFlush {
 						}
 					}
 				}
+				// register() rejects additions after release, so reverse traversal needs no snapshot.
 				// Delegate cleanup may need branch locks also used by a reader. Never retain the graph monitor here.
-				for (int i = reverse.size() - 1; i >= 0; i--) {
+				for (Batch batch : batches.reversed()) {
 					try {
-						reverse.get(i).releaseLocal(acknowledged);
+						batch.releaseLocal(acknowledged);
 					} catch (RuntimeException | Error cleanupFailure) {
 						if (failure == null) {
 							failure = cleanupFailure;

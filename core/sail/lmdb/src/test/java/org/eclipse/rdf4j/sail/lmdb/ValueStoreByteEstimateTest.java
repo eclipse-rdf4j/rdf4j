@@ -242,6 +242,23 @@ class ValueStoreByteEstimateTest {
 	}
 
 	@Test
+	void longSubjectRunsCannotConsumeTheWholeFingerprintBudget() {
+		int count = 65_536;
+		List<Statement> input = new ArrayList<>(count);
+		for (int i = 0; i < count; i++) {
+			// Start a long run on a sampled boundary, with a different object in every statement.
+			int subject = Math.min(i + 1, ValueStore.SAMPLE_INTERVAL);
+			input.add(VF.createStatement(VF.createIRI("urn:group:" + subject), PREDICATE, VF.createLiteral(i)));
+		}
+		AtomicInteger observed = new AtomicInteger();
+		DictionaryByteEstimate estimate = ValueStore.estimateStatements(input.iterator(),
+				statement -> observed.incrementAndGet());
+		assertEquals(count, observed.get());
+		assertTrue(estimate.exactRecords() < count / 8, () -> "fingerprinted " + estimate.exactRecords());
+		assertTrue(estimate.bytes() >= count * 256L, "unique objects still need capacity");
+	}
+
+	@Test
 	void sampledEstimateScalesSmallRecordsAndKeepsLargeRecordsExact() {
 		int statementCount = 100_000;
 		int runLength = 10;

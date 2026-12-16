@@ -125,9 +125,15 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	private boolean noneCheckpointAdded;
 	private boolean noneCheckpointRemoved;
 	private SailSource.FlushBatch flushBatch;
+	private Supplier<SailSource.FlushBatch> privateCommit;
 	private Boolean frozenTransaction;
 	private boolean frozenCommitConfirmed;
 	private DefaultSailChangedEvent frozenCommittedEvent;
+
+	boolean hasFrozenWriteBatch() {
+		WriteAttempt attempt = writeAttempt;
+		return flushBatch != null && attempt != null && attempt.isolation() != IsolationLevels.NONE;
+	}
 
 	/** Consume the event before acknowledgement can invoke cleanup delegates or reentrant user callbacks. */
 	void recordFrozenCommit(SailSource.FlushBatch batch) {
@@ -224,7 +230,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	}
 
 	private boolean replayTransactionStart;
-	private boolean transactionWriteAttempted;
+	private volatile boolean transactionWriteAttempted;
 	private boolean transactionObserved;
 	private boolean transactionReplayable = true;
 	private boolean transactionFinished;
@@ -444,6 +450,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				}
 			}
 			super.startTransactionInternal();
+			privateCommit = null;
 			frozenTransaction = null;
 			transactionReadView = null;
 			noneCheckpointPublished = false;
@@ -521,6 +528,14 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					&& FrozenReplayCoverage.supports(getTransactionInferredRoot());
 		}
 		if (frozenTransaction && flushBatch == null) {
+			LmdbSailStore backing = lmdbStore.getBackingStore();
+			if (writeAttempt != null && writeAttempt.isolation() != IsolationLevels.NONE
+					&& backing.getTripleStore().hasPrivateWriteCapacity() && source.writePreflightGroup() == backing) {
+				privateCommit = preparePrivateAdditions(source, 999, () -> backing.canBorrowAdditions(this));
+				if (privateCommit != null) {
+					return;
+				}
+			}
 			flushBatch = source.freezeForFlush();
 		}
 		super.prepareTransaction(source);
@@ -536,7 +551,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			return;
 		}
 		if (flushBatch == null) {
-			flushBatch = source.freezeForFlush();
+			flushBatch = privateCommit == null ? source.freezeForFlush() : privateCommit.get();
 		}
 		flushAndCommitWithRetry(flushBatch);
 	}
@@ -624,8 +639,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		finishReadAttempt();
 		try {
 			// Decided once: nothing can be buffered between this check and the branches being closed below.
-			commitWithoutPublication = flushBatch == null && transactionHasNothingToPublish();
-			if (flushBatch != null || commitWithoutPublication) {
+			commitWithoutPublication = privateCommit == null && flushBatch == null && transactionHasNothingToPublish();
+			if (privateCommit != null || flushBatch != null || commitWithoutPublication) {
 				super.commitInternal();
 			} else {
 				// NONE uses its existing checkpoint publication rather than a frozen statement graph.
@@ -651,6 +666,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			frozenCommitConfirmed = false;
 			frozenCommittedEvent = null;
 			flushBatch = null;
+			privateCommit = null;
 			frozenTransaction = null;
 			commitWithoutPublication = false;
 			// Base isActive remains true until commitInternal returns; queued aliases must already be revoked.
@@ -695,26 +711,34 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		lmdbStore.notifySailChanged(committedEvent);
 	}
 
+	private static final Runnable NO_CLEANUP = () -> {
+	};
+
 	@Override
 	protected void rollbackInternal() throws SailException {
 		WriteAttempt rollbackAttempt = writeAttempt != null ? writeAttempt
 				: lmdbStore.getBackingStore().failedWriterAttempt(this);
+		// Only a logical NONE attempt can own checkpoint state, even when an internal sink uses NONE.
+		// A failed commit can already have cleared the attempt, so keep all cleanup when it is unknown.
+		boolean cleanupNone = rollbackAttempt == null || rollbackAttempt.isolation() == IsolationLevels.NONE;
 		try (SailClosable writerOwner = lmdbStore.getBackingStore().enterWriterOwner(this)) {
 			// Every cleanup step, including notification of an already committed NONE prefix, must run even
 			// when native abort or branch retirement fails. Preserve the first failure and suppress later ones.
 			closeResources(null, this::finishReadAttempt, () -> {
 				SailSource.FlushBatch batch = flushBatch;
 				flushBatch = null;
+				privateCommit = null;
 				frozenTransaction = null;
 				if (batch != null) {
 					batch.close();
 				}
 			},
-					() -> lmdbStore.getBackingStore().rollbackInitialRunImport(this),
-					() -> lmdbStore.getBackingStore().discardNonePending(this),
+					cleanupNone ? () -> lmdbStore.getBackingStore().rollbackInitialRunImport(this) : NO_CLEANUP,
+					cleanupNone ? () -> lmdbStore.getBackingStore().discardNonePending(this) : NO_CLEANUP,
 					() -> lmdbStore.getBackingStore().rollback(this), super::rollbackInternal,
 					() -> lmdbStore.getBackingStore().completeWriterRollback(this),
-					() -> lmdbStore.getBackingStore().finishInitialNoneImport(this, rollbackAttempt),
+					cleanupNone ? () -> lmdbStore.getBackingStore().finishInitialNoneImport(this, rollbackAttempt)
+							: NO_CLEANUP,
 					this::releaseTransactionReadView,
 					() -> {
 						if (txnLock != null && txnLock.isActive()) {
@@ -3442,8 +3466,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		if (admission != null) {
 			admission.markWriteIntent();
 		}
-		synchronized (readAttemptLock) {
-			transactionWriteAttempted = true;
+		// Only the first transition must serialize with the read replay decision. Admission above
+		// still runs on every mutation, including after a growth episode or a concurrent close.
+		if (!transactionWriteAttempted) {
+			synchronized (readAttemptLock) {
+				transactionWriteAttempted = true;
+			}
 		}
 	}
 

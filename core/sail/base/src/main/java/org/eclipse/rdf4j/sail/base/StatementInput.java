@@ -33,11 +33,27 @@ public interface StatementInput extends SailClosable {
 	boolean hasStatements();
 
 	/**
-	 * Cardinality of a frozen add-only input without a statement traversal. A negative result means unknown;
-	 * callers must not infer a cardinality from the number of attempted writes (e.g. duplicates).
+	 * Cardinality of a frozen add-only input without a statement traversal. A negative result means unknown; callers
+	 * must not infer a cardinality from the number of attempted writes (e.g. duplicates).
 	 */
 	default int frozenAdditionCount() {
 		return -1;
+	}
+
+	/** Opt-in for models whose size can be read without opening a statement cursor. */
+	@InternalUseOnly
+	interface CachedSize {
+		long knownSize();
+	}
+
+	/** Cheap, advisory cardinality of frozen additions. Unknown sizes contribute zero. */
+	@InternalUseOnly
+	record Additions(long rows, boolean namedContexts) {
+		static final Additions UNKNOWN = new Additions(0L, false);
+	}
+
+	default Additions knownAdditions() {
+		return Additions.UNKNOWN;
 	}
 
 	boolean isCurrent();

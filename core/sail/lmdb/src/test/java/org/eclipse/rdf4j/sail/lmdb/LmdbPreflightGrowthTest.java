@@ -50,6 +50,43 @@ class LmdbPreflightGrowthTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
+	@Test
+	void tinyWritesWithDictionaryRunwayDoNotDrainReaders(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setTripleDBSize(128L << 20)
+				.setValueDBSize(64L << 20)
+				.setMapGrowthThreshold(0.125)
+				.setForceSync(false);
+		LmdbStore store = new LmdbStore(dataDir, config);
+		store.init();
+		try (var connection = store.getConnection()) {
+			LmdbSailStore backing = store.getBackingStore();
+			ValueStore values = backing.valueStore();
+			IRI predicate = VF.createIRI("urn:runway:price");
+			long watermark = (long) (values.mapSizeBytes() * config.getMapGrowthThreshold());
+			int row = 0;
+			while (values.occupiedBytes() < watermark * 2 / 3) {
+				assertTrue(row < watermark, "Unique rows must advance the dictionary high water");
+				connection.begin(IsolationLevels.SNAPSHOT_READ);
+				for (int i = 0; i < 10; i++) {
+					connection.addStatement(VF.createIRI("urn:runway:item:" + row), predicate, VF.createLiteral(row++));
+				}
+				connection.commit();
+			}
+			long before = backing.growthMetricsSnapshot().growthEpisodes();
+			for (int i = 0; i < 10; i++) {
+				connection.begin(IsolationLevels.SNAPSHOT_READ);
+				connection.addStatement(VF.createIRI("urn:runway:item:" + row), predicate, VF.createLiteral(row++));
+				connection.commit();
+			}
+			assertEquals(row, connection.size());
+			assertTrue(values.occupiedBytes() < watermark);
+			assertEquals(before, backing.growthMetricsSnapshot().growthEpisodes(),
+					"An ordinary dictionary insertion must not project a copy of the entire tree");
+		} finally {
+			store.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@CsvSource({ "16, false", "1023, false", "16, true" })
 	void smallFrozenWritesNeedNoDistinctSketchUnlessRecordsAreLarge(int count, boolean oversized,
@@ -71,7 +108,7 @@ class LmdbPreflightGrowthTest {
 				expected.add(row);
 			}
 			writer.add(expected.iterator().next());
-			writer.prepare();
+			prepareWithinPublication(store, writer);
 			assertEquals(count, store.estimatedTripleRows.get(), "count the frozen rows, not the add calls");
 			assertEquals(oversized, store.streamedValueEstimates.get() > 0, "reserve sketches for outliers");
 			writer.commit();
@@ -217,12 +254,13 @@ class LmdbPreflightGrowthTest {
 				IRI subject = VF.createIRI("urn:sample:s:" + row);
 				IRI object = VF.createIRI("urn:sample:o:" + row);
 				if (distinctQuads) {
-					writer.add(subject, VF.createIRI("urn:sample:p:" + row), object, VF.createIRI("urn:sample:g:" + row));
+					writer.add(subject, VF.createIRI("urn:sample:p:" + row), object,
+							VF.createIRI("urn:sample:g:" + row));
 				} else {
 					writer.add(subject, predicate, object);
 				}
 			}
-			writer.prepare();
+			prepareWithinPublication(store, writer);
 			assertEquals(count, store.estimatedTripleRows.get(), "the triple forecast must still cover all rows");
 			writer.commit();
 			assertEquals(0, store.preparedReservations.get(), "ordinary batches, not the fresh prepared route");
@@ -248,7 +286,7 @@ class LmdbPreflightGrowthTest {
 		IRI predicate = VF.createIRI("urn:sample:predicate");
 		IRI graph = VF.createIRI("urn:sample:graph");
 		Set<Statement> expected = new HashSet<>();
-		int count = ValueStore.EXACT_PREFIX_STATEMENTS;
+		int count = 8192;
 		int oversizedRow = oversizedPrefix ? 0 : count - 1;
 		repository.init();
 		TripleStore triples = store.getBackingStore().getTripleStore();
@@ -266,7 +304,7 @@ class LmdbPreflightGrowthTest {
 				expected.add(statement);
 			}
 			writer.add(expected.iterator().next());
-			writer.prepare();
+			prepareWithinPublication(store, writer);
 			assertEquals(count, store.sampleCandidates.get(), "size is deduplicated, not the number of calls");
 			assertEquals(!oversizedPrefix, store.sampleForecast.get() >= 0L);
 			assertEquals(oversizedPrefix, store.streamedValueEstimates.get() > 0);
@@ -292,6 +330,14 @@ class LmdbPreflightGrowthTest {
 			assertTrue(expected.isEmpty(), "missing committed quads");
 		} finally {
 			reopened.shutDown();
+		}
+	}
+
+	// Standalone certified prepares defer advisory work. An existing publication requires
+	// the ordinary preflight path, so exercise the estimator under that admission scope.
+	private static void prepareWithinPublication(ProbeStore store, SailRepositoryConnection writer) {
+		try (var publication = store.getBackingStore().beginPublication(writer.getSailConnection())) {
+			writer.prepare();
 		}
 	}
 

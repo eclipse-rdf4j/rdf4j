@@ -62,6 +62,29 @@ public final class TripleStoreInitializationTest {
 		}
 	}
 
+	@Test
+	void newStoreUsesArchitectureSpecificTripleDefault(@TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig();
+		long expected = (Pointer.POINTER_SIZE == 8 ? 512L : 10L) << 20;
+		assertEquals(10L << 20, config.getValueDBSize());
+		try (TripleStore store = new TripleStore(directory.toFile(), config, null)) {
+			assertEquals(expected, environmentStats(store).mapSize());
+			assertEquals(expected, config.getTripleDBSize());
+		}
+	}
+
+	@Test
+	void fixedMapHonorsDefaultAndExplicitSize(@TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setAutoGrow(false);
+		try (TripleStore store = new TripleStore(directory.toFile(), config, null)) {
+			assertEquals((Pointer.POINTER_SIZE == 8 ? 512L : 10L) << 20, environmentStats(store).mapSize());
+		}
+		config.setTripleDBSize(INITIAL_MAP_SIZE);
+		try (TripleStore store = new TripleStore(directory.resolve("explicit").toFile(), config, null)) {
+			assertEquals(INITIAL_MAP_SIZE, environmentStats(store).mapSize());
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void emptyInitializationReportsNativeMapSizeAndAlignment(boolean estimatorEnabled, @TempDir Path directory)

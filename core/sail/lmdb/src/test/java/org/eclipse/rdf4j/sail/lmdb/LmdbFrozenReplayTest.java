@@ -79,6 +79,7 @@ import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
+import org.eclipse.rdf4j.sail.base.StatementInput;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -689,6 +690,248 @@ class LmdbFrozenReplayTest {
 			store.probe.nativeAdmissionEntered.compareAndSet(entered, null);
 			store.probe.nativeAdmissionRegistrationMethod.set(null);
 			store.probe.nativeAdmissionWaitMethod.set(null);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 999, 1000 })
+	void smallAdditionRunway(int count, @TempDir Path directory) throws Exception {
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(),
+				smallMapConfig().setTripleDBSize(512L << 20));
+		try {
+			store.init();
+			store.probe.reset();
+			try (var writer = (LmdbStoreConnection) store.getConnection()) {
+				for (boolean commit : new boolean[] { false, true }) {
+					writer.begin(IsolationLevels.SNAPSHOT_READ);
+					for (int i = 0; i < count; i++) {
+						writer.addStatement(SUBJECT, PREDICATE, store.getValueFactory().createLiteral(i));
+					}
+					writer.prepare();
+					assertEquals(count >= 1000, writer.hasFrozenWriteBatch());
+					if (commit) {
+						writer.commit();
+					} else {
+						writer.rollback();
+					}
+					assertEquals(commit ? count : 0, writer.size());
+				}
+				assertEquals(0, store.probe.journalAllocations.get());
+				assertEquals(0, store.probe.estimatedStatements.get());
+			}
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 999, 1000 })
+	void privateLimitIncludesInferredAdditions(int count, @TempDir Path directory) throws Exception {
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(),
+				smallMapConfig().setTripleDBSize(512L << 20));
+		try {
+			store.init();
+			try (var writer = (LmdbStoreConnection) store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				for (int i = 1; i < count; i++) {
+					writer.addStatement(SUBJECT, PREDICATE, store.getValueFactory().createLiteral(i));
+				}
+				assertTrue(writer.addInferredStatement(SUBJECT, PREDICATE, OBJECT));
+				writer.prepare();
+				assertEquals(count >= 1000, writer.hasFrozenWriteBatch());
+				writer.commit();
+				assertEquals(count - 1, writer.size());
+				assertTrue(writer.hasStatement(SUBJECT, PREDICATE, OBJECT, true));
+				assertFalse(writer.hasStatement(SUBJECT, PREDICATE, OBJECT, false));
+			}
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void privateCommitRetriesMapFullWithNoDuplicatePublication(@TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = smallMapConfig().setTripleDBSize(512L << 20);
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(), config);
+		try {
+			store.init();
+			store.probe.reset();
+			store.probe.failNextCommit.set(true);
+			AtomicInteger notifications = new AtomicInteger();
+			store.addSailChangedListener(event -> notifications.incrementAndGet());
+			try (var writer = (LmdbStoreConnection) store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+				writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+				writer.prepare();
+				assertFalse(writer.hasFrozenWriteBatch());
+				writer.commit();
+				assertEquals(1, writer.size());
+			}
+			assertEquals(1, notifications.get());
+			assertEquals(2, store.probe.transactionStarts.get());
+			assertEquals(1, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+			assertEquals(0, store.probe.journalAllocations.get());
+		} finally {
+			store.shutDown();
+		}
+		LmdbStore reopened = new LmdbStore(directory.toFile(), config);
+		try {
+			reopened.init();
+			try (var reader = reopened.getConnection()) {
+				assertEquals(1, reader.size());
+				assertTrue(reader.hasStatement(SUBJECT, PREDICATE, OBJECT, false));
+			}
+		} finally {
+			reopened.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void reserveForSixIndexesHonorsAutoGrow(boolean grow, @TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = smallMapConfig().setTripleDBSize(512L << 20)
+				.setAutoGrow(grow)
+				.setTripleIndexes("spoc,posc,ospc,psoc,cspo,sopc");
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(), config);
+		try {
+			store.init();
+			TripleStore triples = store.getBackingStore().getTripleStore();
+			long initial = triples.mapSizeBytes();
+			try (var writer = (LmdbStoreConnection) store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+				writer.prepare();
+				assertTrue(writer.hasFrozenWriteBatch());
+				writer.commit();
+				assertEquals(1, writer.size());
+			}
+			assertEquals(grow, triples.mapSizeBytes() > initial);
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 499, 500, 511, 512, 551 })
+	void reserveScalesWithIndexes(int mib, @TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = smallMapConfig().setTripleDBSize((long) mib << 20);
+		config.setTripleIndexes("spoc,posc,ospc,psoc,cspo");
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(), config);
+		try {
+			store.init();
+			TripleStore triples = store.getBackingStore().getTripleStore();
+			long initial = triples.mapSizeBytes();
+			try (var writer = (LmdbStoreConnection) store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				writer.addStatement(SUBJECT, PREDICATE, OBJECT);
+				writer.prepare();
+				assertEquals(mib <= 500, writer.hasFrozenWriteBatch());
+				writer.commit();
+				assertEquals(1, writer.size());
+			}
+			assertEquals(mib == 512, triples.mapSizeBytes() > initial);
+			if (mib == 512) {
+				assertTrue(triples.mapSizeBytes() - triples.committedHighWaterBytes() >= (550L << 20));
+			}
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void coveredPrepareSkipsStatementEstimation(boolean commit, @TempDir Path directory) throws Exception {
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(), smallMapConfig());
+		SailRepository repository = new SailRepository(store);
+		try {
+			repository.init();
+			store.probe.reset();
+			try (RepositoryConnection writer = repository.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				writer.add(SUBJECT, PREDICATE, OBJECT);
+				writer.prepare();
+				if (commit) {
+					writer.commit();
+				} else {
+					writer.rollback();
+				}
+				assertEquals(commit, writer.hasStatement(SUBJECT, PREDICATE, OBJECT, false));
+				assertEquals(0, store.probe.journalAllocations.get());
+				assertEquals(0, store.probe.estimatedStatements.get());
+				assertEquals(0, store.probe.adaptiveDecisions.get());
+				assertEquals(commit ? 1 : 0, store.probe.transactionStarts.get());
+				assertEquals(0, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void coveredBulkCommitUsesCardinalityWithoutVisitingValues(@TempDir Path directory) throws Exception {
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(), smallMapConfig());
+		SailRepository repository = new SailRepository(store);
+		try {
+			repository.init();
+			store.probe.reset();
+			try (RepositoryConnection writer = repository.getConnection()) {
+				writer.begin(IsolationLevels.READ_COMMITTED);
+				for (int i = 0; i < 2048; i++) {
+					writer.add(SUBJECT, PREDICATE, writer.getValueFactory().createLiteral(i));
+				}
+				writer.commit();
+				assertEquals(2048, writer.size());
+			}
+			assertEquals(0, store.probe.estimatedStatements.get());
+			assertEquals(0, store.probe.adaptiveDecisions.get());
+			assertEquals(0, store.probe.journalAllocations.get());
+			assertEquals(1, store.probe.transactionStarts.get());
+			assertEquals(0, store.getBackingStore().growthMetricsSnapshot().statementReplays());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 8, 512 })
+	void lateOversizedValueGrowsOnlyDictionaryAndReplaysFrozenRows(int mib, @TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = smallMapConfig().setTripleDBSize((long) mib << 20);
+		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(), config);
+		SailRepository repository = new SailRepository(store);
+		Value outlier = SimpleValueFactory.getInstance().createLiteral("x".repeat(9 * 1024 * 1024));
+		try {
+			repository.init();
+			store.probe.reset();
+			try (RepositoryConnection writer = repository.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT_READ);
+				writer.add(SUBJECT, PREDICATE, OBJECT);
+				writer.add(SUBJECT, PREDICATE, outlier);
+				writer.prepare();
+				var connection = (LmdbStoreConnection) ((SailRepositoryConnection) writer).getSailConnection();
+				assertEquals(mib == 8, connection.hasFrozenWriteBatch());
+				writer.commit();
+			}
+			MapGrowthMetrics.Snapshot growth = store.getBackingStore().growthMetricsSnapshot();
+			assertTrue(growth.statementReplays() > 0);
+			assertTrue(growth.valueStoreResizes() > 0);
+			assertEquals(0, growth.tripleStoreResizes());
+			assertEquals(0, store.probe.estimatedStatements.get());
+			assertEquals(0, store.probe.journalAllocations.get());
+			assertEquals(0, store.probe.adaptiveDecisions.get());
+		} finally {
+			repository.shutDown();
+		}
+		SailRepository reopened = new SailRepository(new LmdbStore(directory.toFile(), config));
+		try {
+			reopened.init();
+			try (RepositoryConnection reader = reopened.getConnection()) {
+				assertEquals(2, reader.size());
+				assertTrue(reader.hasStatement(SUBJECT, PREDICATE, OBJECT, false));
+				assertTrue(reader.hasStatement(SUBJECT, PREDICATE, outlier, false));
+			}
+		} finally {
+			reopened.shutDown();
 		}
 	}
 
@@ -1612,10 +1855,12 @@ class LmdbFrozenReplayTest {
 						"the rejected namespace must remain absent after reopen"));
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(ints = { 8, 512 })
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
-	void serializableNegativeReadBeforePrepareConflictsWithLaterPublication(@TempDir Path directory) throws Exception {
-		LmdbStoreConfig config = smallMapConfig();
+	void serializableNegativeReadBeforePrepareConflictsWithLaterPublication(int mib, @TempDir Path directory)
+			throws Exception {
+		LmdbStoreConfig config = smallMapConfig().setTripleDBSize((long) mib << 20);
 		CountingLmdbStore store = new CountingLmdbStore(directory.toFile(), config);
 		SailRepository repository = new SailRepository(store);
 		Statement seedOne = SimpleValueFactory.getInstance()
@@ -3536,6 +3781,7 @@ class LmdbFrozenReplayTest {
 				writer.add(buffered);
 				writer.setNamespace("m3-uncovered", "urn:m3:uncovered:");
 				writer.commit();
+				assertTrue(store.probe.estimatedStatements.get() > 0, "An uncovered prefix requires normal sizing");
 				try (RepositoryConnection observer = repository.getConnection()) {
 					immediatelyVisibleStatements = readAllStatements(observer);
 					immediatelyVisibleNamespace = observer.getNamespace("m3-uncovered");
@@ -5125,6 +5371,14 @@ class LmdbFrozenReplayTest {
 		}
 
 		@Override
+		long estimateWriteBytes(StatementInput input, Consumer<Statement> observer) {
+			return super.estimateWriteBytes(input, statement -> {
+				probe.estimatedStatements.incrementAndGet();
+				observer.accept(statement);
+			});
+		}
+
+		@Override
 		boolean requiresResizeForEstimatedWrite(long estimatedWriteBytes) throws IOException {
 			Runnable before = probe == null ? null : probe.beforeProjectedResizeCheck.get();
 			if (before != null && StackWalker.getInstance()
@@ -5253,6 +5507,8 @@ class LmdbFrozenReplayTest {
 		private final AtomicReference<CountDownLatch> requireNativeFailurePublication = new AtomicReference<>();
 		private final AtomicBoolean failAfterValueAllocation = new AtomicBoolean();
 		private final AtomicInteger valueAllocationCapacityFailures = new AtomicInteger();
+		private final AtomicInteger adaptiveDecisions = new AtomicInteger();
+		private final AtomicInteger estimatedStatements = new AtomicInteger();
 		private final AtomicInteger journalAllocations = new AtomicInteger();
 		private final AtomicInteger transactionStarts = new AtomicInteger();
 		private final AtomicInteger ordinaryDecisionStarts = new AtomicInteger();
@@ -5333,6 +5589,8 @@ class LmdbFrozenReplayTest {
 			requireNativeFailurePublication.set(null);
 			failAfterValueAllocation.set(false);
 			valueAllocationCapacityFailures.set(0);
+			adaptiveDecisions.set(0);
+			estimatedStatements.set(0);
 			journalAllocations.set(0);
 			transactionStarts.set(0);
 			ordinaryDecisionStarts.set(0);
@@ -5465,6 +5723,14 @@ class LmdbFrozenReplayTest {
 			this.probe = probe;
 			this.valueStore = valueStore;
 			probe.tripleStore.set(this);
+		}
+
+		@Override
+		TxnReplayPolicy.Decision prepareReplayDecision() {
+			if (probe != null) {
+				probe.adaptiveDecisions.incrementAndGet();
+			}
+			return super.prepareReplayDecision();
 		}
 
 		@Override

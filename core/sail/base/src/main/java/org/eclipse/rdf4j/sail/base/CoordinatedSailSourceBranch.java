@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.DynamicModelFactory;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.base.Changeset.PreparedGeneration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,6 +65,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	private final BiFunction<IsolationLevel, Boolean, SailDataset> snapshotAcquisition;
 	/** Signalled under {@code semaphore} when a suspended write continuation resumes. */
 	private final Condition writesResumed;
+	// A transaction branch normally has one carrier and one pending sink. Shared roots grow as needed.
 	private final Map<Changeset, SailWriteContinuation.Scope> preparedContinuations = new IdentityHashMap<>(2);
 	private int suspendedWrites;
 
@@ -233,7 +235,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			SailSink toClosePrepared;
 			SailClosable toClosePreflight;
 			List<WriteIntent> discardedPendingIntents = new ArrayList<>();
-			Set<Changeset> discardedChanges = Collections.newSetFromMap(new IdentityHashMap<>(2));
+			Collection<Changeset> discardedChanges;
 			semaphore.lock();
 			try {
 				awaitWriteResumption();
@@ -259,8 +261,10 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 				toClosePrepared = prepared;
 				prepared = null;
 				preparedObservations = null;
-				preparations.values().forEach(Preparation::close);
-				preparations.clear();
+				if (!preparations.isEmpty()) {
+					preparations.values().forEach(Preparation::close);
+					preparations.clear();
+				}
 				toClosePreflight = detachWritePreflights();
 				failure = closeBufferedWriteIntents(failure);
 				for (Changeset change : pending) {
@@ -269,8 +273,14 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 						discardedPendingIntents.add(intent);
 					}
 				}
-				discardedChanges.addAll(changes);
-				discardedChanges.addAll(pending);
+				if (pending.isEmpty() && changes.size() <= 1) {
+					discardedChanges = changes.isEmpty() ? List.of() : List.of(changes.getFirst());
+				} else {
+					// A flushed sink can still be pending. Close each shared instance only once.
+					discardedChanges = Collections.newSetFromMap(new IdentityHashMap<>());
+					discardedChanges.addAll(changes);
+					discardedChanges.addAll(pending);
+				}
 				changes.clear();
 				pending.clear();
 			} finally {
@@ -410,15 +420,23 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		}
 	}
 
+	/** A reservation carrier created by this branch, never an arbitrary backend sink. */
+	private abstract static class BranchSink extends Changeset {
+		boolean buffered;
+
+		abstract void prepareCarrier(StatementInput.Generation empty);
+	}
+
 	@Override
 	public SailSink sink(IsolationLevel level) throws SailException {
 		checkWriteContinuationAdmission();
-		Changeset changeset = new Changeset() {
+		Changeset changeset = new BranchSink() {
 
 			@Override
 			protected List<Statement> bufferStatements(Iterable<? extends Statement> statements,
 					int expectedSize, Consumer<Resource> contextConsumer) {
-				return statementBufferSource == null ? super.bufferStatements(statements, expectedSize, contextConsumer)
+				return buffered || statementBufferSource == null
+						? super.bufferStatements(statements, expectedSize, contextConsumer)
 						: statementBufferSource.bufferStatementsForBranch(statements, expectedSize, contextConsumer);
 			}
 
@@ -470,7 +488,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 			@Override
 			protected boolean tracksWriteIntent() {
-				return backingSource.tracksWriteIntent();
+				return !buffered && backingSource.tracksWriteIntent();
 			}
 
 			@Override
@@ -480,13 +498,26 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 			@Override
 			public void prepare() throws SailException {
+				prepareCarrier(null);
+			}
+
+			private void validateCarrier(StatementInput.Generation empty) {
+				if (empty == null) {
+					StreamingWritePreflight.validate(CoordinatedSailSourceBranch.this);
+				} else if (!empty.equals(emptyWriteGeneration())) {
+					throw new SailConflictException("The frozen validation carrier changed during preparation");
+				}
+			}
+
+			@Override
+			void prepareCarrier(StatementInput.Generation empty) {
 				try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter();
-						SailClosable preflight = streamingPreflight.enter(this)) {
+						SailClosable preflight = empty == null ? streamingPreflight.enter(this) : null) {
 					try {
 						if (prepared) {
 							try (SailClosable publication = CoordinatedSailSourceBranch.this
 									.beginPublication(pendingWriteOwner())) {
-								StreamingWritePreflight.validate(CoordinatedSailSourceBranch.this);
+								validateCarrier(empty);
 								super.prepare();
 							}
 							return;
@@ -496,7 +527,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 						SailModelCleanup.Retained retainedCleanup = null;
 						boolean branchLockHeld = false;
 						try {
-							if (hasWriteChanges()) {
+							if (empty == null && hasWriteChanges()) {
 								// Snapshot all pending and already-flushed branch intents before acquiring either
 								// prepared-write or
 								// publication reservations. Growth coordination may need the branch's complete write
@@ -512,7 +543,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 							reservation = CoordinatedSailSourceBranch.this.beginPreparedWrite(pendingWriteOwner());
 							try (SailClosable publication = CoordinatedSailSourceBranch.this
 									.beginPublication(pendingWriteOwner())) {
-								StreamingWritePreflight.validate(CoordinatedSailSourceBranch.this);
+								validateCarrier(empty);
 								preparedChangeset(this);
 								branchLockHeld = true;
 								super.prepare();
@@ -574,6 +605,10 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 			@Override
 			public void close() throws SailException {
+				if (buffered) {
+					super.close();
+					return;
+				}
 				try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 					Throwable failure = null;
 					synchronized (this) {
@@ -1629,18 +1664,24 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 	@Override
 	public void prepare() throws SailException {
+		prepareFrozen(null);
+	}
+
+	void prepareFrozen(Object membership) {
 		publishReaderObservations();
 		if (hasNothingToPublish()) {
 			return;
 		}
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter();
-				SailClosable preflight = streamingPreflight.enter()) {
+				SailClosable preflight = membership == null ? streamingPreflight.enter() : null) {
 			try {
 				checkWriteContinuationAdmission();
-				ensureWritePreflight();
+				if (membership == null) {
+					ensureWritePreflight();
+				}
 				try (SailClosable publication = beginPublication()) {
-					StreamingWritePreflight.validate(this);
-					prepareForPublication(true, false);
+					validatePreparation(membership);
+					prepareForPublication(true, false, membership);
 				}
 			} catch (Throwable failure) {
 				StreamingWritePreflight.failed(CoordinatedSailSourceBranch.this, failure);
@@ -1829,6 +1870,29 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		return backingSource.supportsStreamingWritePreflight();
 	}
 
+	/** Only a private transaction fork directly above a store root can omit advisory capture. */
+	Object frozenPreflightOwner(FrozenFlush.Context context) {
+		BranchFlushBatch batch = frozenBatch;
+		if (batch == null || batch.context != context || writePreflightOwner == null
+				|| !(backingSource instanceof CoordinatedSailSourceBranch parent)
+				|| parent.writePreflightOwner != null || parent.frozenBatch != null
+				|| !(parent.backingSource instanceof BackingSailSource terminal)
+				|| !terminal.canDeferFrozenPreflight(writePreflightOwner)
+				|| !batch.acceptsReplayOwner(writePreflightOwner)) {
+			return null;
+		}
+		return writePreflightOwner;
+	}
+
+	boolean supportsDirectFrozenWrite() {
+		return supportsStreamingWritePreflight() && streamingPreflight.idleForFrozenWrite();
+	}
+
+	Object frozenMembership(FrozenFlush.Context context) {
+		BranchFlushBatch batch = frozenBatch;
+		return batch != null && batch.context == context ? batch.membership : null;
+	}
+
 	SailSource streamingBacking() {
 		return backingSource;
 	}
@@ -1837,7 +1901,101 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	}
 
 	record StreamingSnapshot(List<StreamingChange> changes, boolean forwarded, Object owner,
-			boolean publicationFrontier) {
+			boolean publicationFrontier, Object frozenMembership) {
+	}
+
+	record PrivateAdditions(long count, List<Changeset.PreparedGeneration> generations) {
+	}
+
+	PrivateAdditions privateAdditions(Object owner, long limit) {
+		if (writePreflightOwner != owner || autoFlush || !supportsDirectFrozenWrite()
+				|| !(backingSource instanceof CoordinatedSailSourceBranch parent)
+				|| parent.writePreflightOwner != null || parent.frozenBatch != null
+				|| !(parent.backingSource instanceof BackingSailSource) || !semaphore.tryLock()) {
+			return null;
+		}
+		try {
+			if (!privateBranchReady()) {
+				return null;
+			}
+			long count = 0;
+			List<Changeset.PreparedGeneration> generations = changes.isEmpty() ? List.of() : new ArrayList<>();
+			for (Changeset change : changes) {
+				long added = change.privateAdditionCount();
+				if (added < 0 || added > limit - count) {
+					return null;
+				}
+				count += added;
+				Changeset.PreparedGeneration generation = change.preparedGeneration();
+				if (generation.observations() != -1) {
+					return null;
+				}
+				generations.add(generation);
+			}
+			return new PrivateAdditions(count, generations);
+		} finally {
+			semaphore.unlock();
+		}
+	}
+
+	/** Caller holds the branch guard. Observed reads still require the full validation carrier. */
+	private boolean privateBranchReady() {
+		return !closed && suspendedWrites == 0 && frozenBatch == null && prepared == null && serializable == null
+				&& pending.isEmpty() && observers.isEmpty();
+	}
+
+	boolean admitsPrivateAdditions(PrivateAdditions input) {
+		semaphore.lock();
+		try {
+			if (!privateMembership(input)) {
+				return false;
+			}
+		} finally {
+			semaphore.unlock();
+		}
+		// Never wait on a parent while guarding the child. Commit checks admission again in stageFrozen.
+		CoordinatedSailSourceBranch parent = (CoordinatedSailSourceBranch) backingSource;
+		if (!parent.semaphore.tryLock()) {
+			return false;
+		}
+		try {
+			return !parent.closed && parent.suspendedWrites == 0 && parent.frozenBatch == null;
+		} finally {
+			parent.semaphore.unlock();
+		}
+	}
+
+	private boolean privateMembership(PrivateAdditions input) {
+		if (!privateBranchReady() || changes.size() != input.generations.size()) {
+			return false;
+		}
+		int index = 0;
+		for (Changeset change : changes) {
+			if (!change.matchesPreparation(input.generations.get(index++))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	FlushBatch retainForCommit(PrivateAdditions input) {
+		semaphore.lock();
+		try {
+			if (!privateMembership(input)) {
+				throw new SailConflictException("Private transaction changed after prepare");
+			}
+			for (Changeset.PreparedGeneration generation : input.generations) {
+				generation.change().sealForCommit(generation);
+			}
+			return retainLocked(List.of());
+		} finally {
+			semaphore.unlock();
+		}
+	}
+
+	boolean retainsFrozenMembership(Object membership) {
+		BranchFlushBatch batch = frozenBatch;
+		return membership != null && batch != null && batch.membership == membership;
 	}
 
 	FrozenFlush.Context streamingFrozenContext(boolean nonblocking) {
@@ -1860,7 +2018,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 				&& (observedContext == null || !frozenContexts.contains(observedContext))) {
 			// No buffered input belongs to this operation here. Preserve its route and inherited owner; another
 			// child's publication, private intents, or prepared guard cannot add obligations to this frame.
-			return new StreamingSnapshot(List.of(), false, owner(inherited), false);
+			return new StreamingSnapshot(List.of(), false, owner(inherited), false, null);
 		}
 		// Resolve callbacks before the short guard. Retain exact holders before any pending sink can retire.
 		Object effectiveOwner = owner(inherited);
@@ -1887,7 +2045,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 						}
 					}
 					return new StreamingSnapshot(List.copyOf(retained),
-							ownedFrozen && frozenBatch.forwarded, effectiveOwner, effectiveFrontier);
+							ownedFrozen && frozenBatch.forwarded, effectiveOwner, effectiveFrontier,
+							ownedFrozen && retained.size() == frozenBatch.captured.size() ? frozenBatch.membership
+									: null);
 				} finally {
 					semaphore.unlock();
 				}
@@ -2057,13 +2217,25 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	}
 
 	/** Backing preparation can validate an ancestor and must not wait while retaining this child's guard. */
-	private PublicationPreparation prepareForPublication(boolean explicitPreparation, boolean nonblocking)
+	private PublicationPreparation prepareForPublication(boolean explicitPreparation, boolean nonblocking) {
+		return prepareForPublication(explicitPreparation, nonblocking, null);
+	}
+
+	private void validatePreparation(Object membership) {
+		if (membership == null) {
+			StreamingWritePreflight.validate(this);
+		} else if (!retainsFrozenMembership(membership)) {
+			throw new SailConflictException("The frozen transaction changed during preparation");
+		}
+	}
+
+	private PublicationPreparation prepareForPublication(boolean explicitPreparation, boolean nonblocking,
+			Object membership)
 			throws SailException {
 		SailSink carrier;
 		Preparation ownership;
 		PublicationPreparation publication;
 		boolean newlyOwned;
-		Map<Changeset, Long> observations = new IdentityHashMap<>(2);
 		lockStreamingSnapshot(nonblocking);
 		try {
 			// Explicit validation also prepares frozen transactions. Implicit preparation must not open a losing
@@ -2085,12 +2257,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 				prepared = serializable == null ? backingSource.sink(backingSinkIsolationLevel()) : serializable;
 			}
 			carrier = prepared;
-			prepare(carrier);
+			// The branch guard is already held. Forward observations before capturing the preparation point.
 			for (Changeset change : changes) {
-				long revision = change.observationRevision();
-				if (revision >= 0) {
-					observations.put(change, revision);
-				}
+				prepare(change, carrier);
 			}
 			ownership = preparations.get(carrier);
 			newlyOwned = ownership == null || ownership.isRetired();
@@ -2104,16 +2273,29 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			semaphore.unlock();
 		}
 		try {
-			carrier.prepare();
+			if (membership != null && carrier instanceof BranchSink sink) {
+				StatementInput.Generation empty = sink.emptyWriteGeneration();
+				if (empty == null) {
+					throw new StreamingWritePreflight.InputGenerationConflictException(
+							"Uncovered logical changes arrived during write publication");
+				}
+				sink.prepareCarrier(empty);
+				if (!empty.equals(sink.emptyWriteGeneration())) {
+					throw new SailConflictException("The frozen validation carrier changed during preparation");
+				}
+			} else {
+				carrier.prepare();
+			}
 			ownership.finished(true);
 			lockStreamingSnapshot(nonblocking);
 			try {
-				StreamingWritePreflight.validate(this);
+				validatePreparation(membership);
 				if (prepared != carrier || !ownership.isActive()) {
 					throw new SailConflictException("The buffered preparation changed during backing validation");
 				}
 				publication.validate();
-				preparedObservations = observations;
+				// Changeset carriers validate their own read boundary during staging.
+				preparedObservations = carrier instanceof Changeset ? null : publication.observations();
 			} finally {
 				semaphore.unlock();
 			}
@@ -2141,14 +2323,14 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 	/** Caller holds the branch guard; capture only generation metadata, never statement contents. */
 	private PublicationPreparation capturePublicationPreparation(SailSink carrier, Preparation acquired) {
+		if (changes.size() == 1) {
+			return new PublicationPreparation(carrier, List.of(changes.getFirst().preparedGeneration()), acquired);
+		}
 		List<PreparedGeneration> generations = new ArrayList<>(changes.size());
 		for (Changeset change : changes) {
-			generations.add(new PreparedGeneration(change, change.statementGeneration(), change.observationRevision()));
+			generations.add(change.preparedGeneration());
 		}
-		return new PublicationPreparation(carrier, List.copyOf(generations), acquired);
-	}
-
-	private record PreparedGeneration(Changeset change, StatementInput.Generation statements, long observations) {
+		return new PublicationPreparation(carrier, generations, acquired);
 	}
 
 	/** One preparation point, independent of generations another child may subsequently publish. */
@@ -2167,6 +2349,16 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			return generations.isEmpty();
 		}
 
+		private Map<Changeset, Long> observations() {
+			Map<Changeset, Long> revisions = new IdentityHashMap<>(2);
+			for (PreparedGeneration generation : generations) {
+				if (generation.observations() >= 0) {
+					revisions.put(generation.change(), generation.observations());
+				}
+			}
+			return revisions;
+		}
+
 		/** Caller holds the branch guard through validation and application. */
 		private void validate() {
 			if (prepared != carrier || !ownsPreparation(carrier) || changes.size() != generations.size()) {
@@ -2174,9 +2366,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			}
 			Iterator<Changeset> current = changes.iterator();
 			for (PreparedGeneration generation : generations) {
-				Changeset change = current.next();
-				if (change != generation.change() || !change.statementGeneration().equals(generation.statements())
-						|| change.observationRevision() != generation.observations()) {
+				if (!current.next().matchesPreparation(generation)) {
 					throw new SailConflictException("Buffered generations changed after publication preparation");
 				}
 			}
@@ -2484,7 +2674,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			semaphore.lock();
 			try {
-				return freezeLocked(List.of());
+				return retainLocked(List.of());
 			} finally {
 				semaphore.unlock();
 			}
@@ -2497,15 +2687,17 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		FrozenFlush.checkFreezeSupport(backingSource, visited);
 	}
 
-	private BranchFlushBatch freezeLocked(List<Changeset> staged) {
+	private BranchFlushBatch retainLocked(List<Changeset> staged) {
 		checkWriteNotSuspended();
 		if (closed || frozenBatch != null) {
 			throw new IllegalStateException("This branch is closed or already frozen");
 		}
 		BranchFlushBatch batch = new BranchFlushBatch(List.copyOf(changes), staged,
 				List.copyOf(bufferedWriteIntents));
-		for (Preparation ownership : preparations.values()) {
-			ownership.adopt();
+		if (!preparations.isEmpty()) {
+			for (Preparation ownership : preparations.values()) {
+				ownership.adopt();
+			}
 		}
 		frozenBatch = batch;
 		return batch;
@@ -2552,7 +2744,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 				changes.addAll(staged);
 				BranchFlushBatch batch = frozenBatch;
 				if (batch == null) {
-					batch = freezeLocked(staged);
+					batch = retainLocked(staged);
 				} else {
 					batch.appendStaged(staged);
 				}
@@ -2597,6 +2789,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		private final ArrayList<SailClosable> models;
 		// A matching identity only claims ownership; streamingSnapshot rechecks it under the branch guard.
 		private volatile FrozenFlush.Context context;
+		// Each captured model is sealed or has a freeze lease. Invalidate the witness before changing membership or
+		// releasing any lease, including during reentrant cleanup.
+		private volatile Object membership = new Object();
 		private boolean stagedOnce;
 		private boolean forwarded;
 		private boolean released;
@@ -2608,7 +2803,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			models = new ArrayList<>(captured.size());
 			try {
 				for (Changeset change : captured) {
-					models.add(change.freezeModel());
+					if (!change.sealedForCommit()) {
+						models.add(change.freezeModel());
+					}
 				}
 			} catch (RuntimeException | Error failure) {
 				for (SailClosable model : models) {
@@ -2629,6 +2826,11 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 				enlist(new FrozenFlush.Context());
 			}
 			return context;
+		}
+
+		@Override
+		public List<Changeset> frozenChanges() {
+			return captured;
 		}
 
 		@Override
@@ -2688,7 +2890,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			List<SailClosable> acquired = new ArrayList<>(additions.size());
 			try {
 				for (Changeset change : additions) {
-					acquired.add(change.freezeModel());
+					if (!change.sealedForCommit()) {
+						acquired.add(change.freezeModel());
+					}
 				}
 			} catch (RuntimeException | Error failure) {
 				for (SailClosable lease : acquired) {
@@ -2696,11 +2900,10 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 				}
 				throw failure;
 			}
-			for (int i = 0; i < additions.size(); i++) {
-				models.add(acquired.get(i));
-				captured.add(additions.get(i));
-				staged.add(additions.get(i));
-			}
+			membership = new Object();
+			models.addAll(acquired);
+			captured.addAll(additions);
+			staged.addAll(additions);
 		}
 
 		@Override
@@ -2843,6 +3046,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 						return;
 					}
 					released = true;
+					membership = null;
 					preparedObservations = null;
 					Throwable failure = releaseValidationPreparation(null, context);
 					if (acknowledged) {
@@ -2875,15 +3079,13 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 							failure = addFailure(failure, cleanupFailure);
 						}
 						failure = closeWritePreflight(failure);
-					} else {
+					} else if (!staged.isEmpty()) {
 						changes.removeAll(staged);
 						for (Changeset other : pending) {
 							for (Changeset change : staged) {
 								other.removePrepend(change);
 							}
 						}
-					}
-					if (!acknowledged) {
 						for (Changeset change : staged) {
 							failure = closeResource(failure, change);
 						}
@@ -3040,6 +3242,39 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		} catch (RuntimeException | Error failure) {
 			semaphore.unlock();
 			throw failure;
+		}
+	}
+
+	/**
+	 * End the connection's only private update by moving its sink into the branch. No other sink needs history, no
+	 * earlier change needs compression and the writer will never be reused. Later updates can still merge into this
+	 * change, so it must behave like a plain buffered changeset from here on.
+	 */
+	boolean adoptPrivateUpdate(SailSourceConnection owner, SailSink sink) {
+		if (writePreflightOwner != owner || autoFlush || !(sink instanceof BranchSink writer)
+				|| !streamingPreflight.idleForFrozenWrite()) {
+			return false;
+		}
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+			semaphore.lock();
+			try {
+				checkWriteNotSuspended();
+				if (closed || frozenBatch != null || prepared != null || serializable != null || !changes.isEmpty()
+						|| !observers.isEmpty() || pending.size() != 1 || !pending.contains(writer)
+						|| preparedContinuations.containsKey(writer) || !writer.canAdoptPrivateUpdate()) {
+					return false;
+				}
+				changes.add(writer);
+				pending.remove(writer);
+				writer.buffered = true;
+				WriteIntent intent = writer.takeWriteIntent();
+				if (intent != null) {
+					bufferedWriteIntents.addLast(intent);
+				}
+				return true;
+			} finally {
+				semaphore.unlock();
+			}
 		}
 	}
 
@@ -3400,17 +3635,6 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 	private boolean isChanged(Changeset change) {
 		return change.isChanged();
-	}
-
-	private void prepare(SailSink sink) throws SailException {
-		try {
-			semaphore.lock();
-			for (Changeset change : changes) {
-				prepare(change, sink);
-			}
-		} finally {
-			semaphore.unlock();
-		}
 	}
 
 	private void prepare(Changeset change, SailSink sink) throws SailException {

@@ -15,8 +15,11 @@ package org.eclipse.rdf4j.sail.base;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
+import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
 
 /**
@@ -336,25 +339,106 @@ class CoordinatedUnionSailSource implements SailSource, FrozenFlush {
 		additional.validateObservations();
 	}
 
+	/** Only the two private connection forks can validate their frozen memberships directly. */
+	private record FrozenPair(CoordinatedSailSourceBranch left, Object leftMembership,
+			CoordinatedSailSourceBranch right, Object rightMembership, Object writer) {
+		void validate() {
+			if (!left.retainsFrozenMembership(leftMembership) || !right.retainsFrozenMembership(rightMembership)) {
+				throw new SailConflictException("The frozen transaction changed during preparation");
+			}
+		}
+	}
+
+	private FrozenPair directPair(UnionFlushBatch batch) {
+		if (batch == null || batch.stagingStarted || !(primary instanceof CoordinatedSailSourceBranch left)
+				|| !(additional instanceof CoordinatedSailSourceBranch right)
+				|| !streamingPreflight.idleForFrozenWrite() || !left.supportsDirectFrozenWrite()
+				|| !right.supportsDirectFrozenWrite()) {
+			return null;
+		}
+		Object writer = left.frozenPreflightOwner(batch.context);
+		if (writer == null || right.frozenPreflightOwner(batch.context) != writer
+				|| left.writePreflightGroup() != right.writePreflightGroup()) {
+			return null;
+		}
+		return new FrozenPair(left, left.frozenMembership(batch.context), right,
+				right.frozenMembership(batch.context), writer);
+	}
+
 	@Override
 	public void prepare() throws SailException {
 		publishReaderObservations();
 		if (hasNothingToPublish()) {
 			return;
 		}
-		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter();
-				SailClosable preflight = streamingPreflight.enter()) {
+		preparePair(directPair(frozenBatch));
+	}
+
+	Supplier<FlushBatch> preparePrivateAdditions(Object owner, long limit, BooleanSupplier capacity) {
+		if (preparedWrite != null || frozenBatch != null || !(primary instanceof CoordinatedSailSourceBranch left)
+				|| !(additional instanceof CoordinatedSailSourceBranch right)
+				|| !streamingPreflight.idleForFrozenWrite()
+				|| left.writePreflightGroup() != right.writePreflightGroup()) {
+			return null;
+		}
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+			// The explicit branch is normally the larger one. Reject oversized writes before probing inference.
+			var second = right.privateAdditions(owner, limit);
+			if (second == null) {
+				return null;
+			}
+			var first = left.privateAdditions(owner, limit - second.count());
+			if (first == null || first.count() + second.count() == 0) {
+				return null;
+			}
+			retainPreparedWrite();
 			try {
-				preflightWrite();
+				// The writer reservation orders publication. Without observations there is no read boundary
+				// to forward to a parent sink. Recheck both generations after possibly waiting for the writer.
+				if (preparedWrite == null || !capacity.getAsBoolean()
+						|| !left.admitsPrivateAdditions(first) || !right.admitsPrivateAdditions(second)) {
+					Throwable failure = releasePreparedWrite(null);
+					if (failure != null) {
+						rethrow(failure);
+					}
+					return null;
+				}
+				return () -> retainForPublication(() -> left.retainForCommit(first),
+						() -> right.retainForCommit(second));
+			} catch (RuntimeException | Error failure) {
+				releasePreparedWrite(failure);
+				throw failure;
+			}
+		}
+	}
+
+	private void preparePair(FrozenPair pair) {
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter();
+				SailClosable preflight = pair != null ? null
+						: streamingPreflight.enterPreparation(
+								frozenBatch == null || frozenBatch.stagingStarted ? null : frozenBatch.context)) {
+			try {
+				if (pair == null) {
+					preflightWrite();
+				} else {
+					pair.validate();
+				}
 				if (preparedWrite == null && hasPendingWriteChanges()) {
 					retainPreparedWrite();
 				}
 				try (SailClosable publication = beginPublication()) {
-					StreamingWritePreflight.validate(primary);
-					StreamingWritePreflight.validate(additional);
 					try {
-						primary.prepare();
-						additional.prepare();
+						if (pair != null) {
+							pair.validate();
+							pair.left.prepareFrozen(pair.leftMembership);
+							pair.right.prepareFrozen(pair.rightMembership);
+							pair.validate();
+						} else {
+							StreamingWritePreflight.validate(primary);
+							StreamingWritePreflight.validate(additional);
+							primary.prepare();
+							additional.prepare();
+						}
 					} catch (RuntimeException | Error prepareFailure) {
 						StreamingWritePreflight.failed(this, prepareFailure);
 						SailSource.failPublication(publication);
@@ -417,13 +501,17 @@ class CoordinatedUnionSailSource implements SailSource, FrozenFlush {
 	@Override
 	public FlushBatch freezeForFlush() {
 		FrozenFlush.checkFreezeSupport(this);
+		return retainForPublication(primary::freezeForFlush, additional::freezeForFlush);
+	}
+
+	private FlushBatch retainForPublication(Supplier<FlushBatch> left, Supplier<FlushBatch> right) {
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			if (frozenBatch != null) {
 				throw new IllegalStateException("This union is already frozen");
 			}
-			FlushBatch first = primary.freezeForFlush();
+			FlushBatch first = left.get();
 			try {
-				FlushBatch second = additional.freezeForFlush();
+				FlushBatch second = right.get();
 				if (!(first instanceof FrozenFlush.Batch retainedFirst)
 						|| !(second instanceof FrozenFlush.Batch retainedSecond)) {
 					second.close();
@@ -494,6 +582,16 @@ class CoordinatedUnionSailSource implements SailSource, FrozenFlush {
 			this.first = first;
 			this.second = second;
 			enlist(context);
+		}
+
+		@Override
+		public Object directWriter() {
+			FrozenPair pair = directPair(this);
+			if (pair == null) {
+				return null;
+			}
+			pair.validate();
+			return pair.writer;
 		}
 
 		@Override

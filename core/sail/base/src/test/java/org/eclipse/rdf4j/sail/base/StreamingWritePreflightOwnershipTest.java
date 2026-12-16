@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.ModelFactory;
 import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Resource;
@@ -68,6 +69,249 @@ import org.junit.jupiter.api.Timeout;
 class StreamingWritePreflightOwnershipTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void validationCarrierChecksGenerationWithoutRetainingAnInput() {
+		AtomicInteger inputs = new AtomicInteger();
+		class Carrier extends Changeset {
+			@Override
+			StatementInput statementInput(AtomicReference<Throwable> failure) {
+				inputs.incrementAndGet();
+				return super.statementInput(failure);
+			}
+
+			@Override
+			public void flush() {
+			}
+
+			@Override
+			public Model createEmptyModel() {
+				return new LinkedHashModel();
+			}
+		}
+		List<Consumer<Carrier>> writes = List.of(c -> c.approve(statement("unexpected")),
+				c -> c.setNamespace("p", "urn:p:"), c -> c.clearNamespaces(), c -> c.clear());
+		for (Consumer<Carrier> write : writes) {
+			try (var branch = branch(new RecordingStreamingSource());
+					var carrier = new Carrier();
+					var preflight = new StreamingWritePreflight(branch);
+					var scope = preflight.enter()) {
+				AtomicInteger actions = new AtomicInteger();
+				StreamingWritePreflight.apply(branch, carrier, carrier, actions::incrementAndGet);
+				assertThat(actions.get()).isOne();
+				try (var unseen = new Carrier()) {
+					write.accept(unseen);
+					assertThatThrownBy(() -> StreamingWritePreflight.apply(branch, carrier, unseen,
+							actions::incrementAndGet))
+									.isInstanceOf(StreamingWritePreflight.InputGenerationConflictException.class);
+					assertThat(actions.get()).isOne();
+				}
+			}
+		}
+		assertThat(inputs.get()).isZero();
+	}
+
+	@Test
+	void frozenConnectionUsesNoStreamingFrameForPreparationOrCertifiedReplay() {
+		Object owner = new Object();
+		Object capacity = new Object();
+		AtomicReference<Object> certificate = new AtomicReference<>();
+		class Terminal extends RecordingStreamingSource {
+			Terminal() {
+				super(capacity, owner);
+			}
+
+			@Override
+			protected boolean canDeferFrozenPreflight(Object writer) {
+				return writer == owner;
+			}
+
+			@Override
+			public NumericWriteEstimate estimateWritePreflight(StatementInput input) {
+				input.validate();
+				return (NumericWriteEstimate.Deferred) (publication, writer) -> certificate.get() == publication
+						&& owner == writer;
+			}
+		}
+		for (boolean commit : List.of(false, true)) {
+			RecordingStreamingSource left = new Terminal();
+			RecordingStreamingSource right = new Terminal();
+			try (var first = branch(left);
+					var second = branch(right);
+					var union = new CoordinatedUnionSailSource(first.fork(owner), second.fork(owner))) {
+				Statement row = statement("direct");
+				add((CoordinatedSailSourceBranch) union.streamingPrimary(), row);
+				AtomicInteger checks = new AtomicInteger();
+				left.onPreparedWriteOpen = () -> {
+					checks.incrementAndGet();
+					assertThat(StreamingWritePreflight.covers(union)).isFalse();
+					assertThat(StreamingWritePreflight.covers(first)).isFalse();
+				};
+				try (SailSource.FlushBatch batch = union.freezeForFlush()) {
+					union.prepare();
+					assertThat(checks.get()).isPositive();
+					if (commit) {
+						FrozenReplayCoverage coverage = FrozenReplayCoverage.stage(batch);
+						certificate.set(coverage.publicationOwner());
+						batch.flush();
+						batch.flush();
+						batch.unFreezeAndDiscardFlushed();
+					}
+				}
+				assertThat(left.preflightScopeOpens.get() + right.preflightScopeOpens.get()).isZero();
+				assertThat(left.committed).isEqualTo(commit ? Set.of(row) : Set.of());
+				assertThat(left.liveWriteReservations.get() + right.liveWriteReservations.get()).isZero();
+			}
+		}
+	}
+
+	@Test
+	void rejectedDirectCertificateRestoresAdmissionBeforeOpeningTerminal() {
+		Object capacity = new Object();
+		Object owner = new Object();
+		class Terminal extends RecordingStreamingSource {
+			Terminal() {
+				super(capacity, owner);
+			}
+
+			@Override
+			protected boolean canDeferFrozenPreflight(Object writer) {
+				return writer == owner;
+			}
+
+			@Override
+			public NumericWriteEstimate estimateWritePreflight(StatementInput input) {
+				input.validate();
+				return NumericWriteEstimate.DEFERRED;
+			}
+		}
+		RecordingStreamingSource left = new Terminal();
+		RecordingStreamingSource right = new Terminal();
+		try (var first = branch(left);
+				var second = branch(right);
+				var union = new CoordinatedUnionSailSource(first.fork(owner), second.fork(owner))) {
+			Statement row = statement("fallback");
+			add((CoordinatedSailSourceBranch) union.streamingPrimary(), row);
+			try (SailSource.FlushBatch batch = union.freezeForFlush()) {
+				union.prepare();
+				FrozenReplayCoverage.stage(batch);
+				assertThat(left.preflightScopeOpens.get() + right.preflightScopeOpens.get()).isZero();
+				left.onSinkOpen = (thread, isolation) -> assertThat(
+						left.preflightScopeOpens.get() + right.preflightScopeOpens.get()).isPositive();
+				batch.flush();
+				batch.unFreezeAndDiscardFlushed();
+			}
+			assertThat(left.committed).containsExactly(row);
+			assertThat(left.preflightScopeOpens.get()).isEqualTo(left.preflightScopeCloses.get());
+		}
+	}
+
+	@Test
+	void frozenConnectionDefersInputCaptureUntilStagingOnlyForMatchingOwners() {
+		Object owner = new Object();
+		Object capacity = new Object();
+		class Terminal extends RecordingStreamingSource {
+			Terminal() {
+				super(capacity, owner);
+			}
+
+			@Override
+			protected boolean canDeferFrozenPreflight(Object writer) {
+				return writer == owner;
+			}
+		}
+		for (boolean matching : List.of(false, true)) {
+			RecordingStreamingSource left = new Terminal();
+			RecordingStreamingSource right = new Terminal();
+			try (var first = branch(left);
+					var second = branch(right);
+					var union = new CoordinatedUnionSailSource(first.fork(owner),
+							second.fork(matching ? owner : new Object()))) {
+				add((CoordinatedSailSourceBranch) union.streamingPrimary(), statement("frozen-owner"));
+				int before = left.estimateCalls.get() + right.estimateCalls.get();
+				try (SailSource.FlushBatch batch = union.freezeForFlush()) {
+					union.prepare();
+					int prepared = left.estimateCalls.get() + right.estimateCalls.get();
+					assertThat(prepared - before).isEqualTo(matching ? 0 : 1);
+					FrozenReplayCoverage.stage(batch);
+					assertThat(left.estimateCalls.get() + right.estimateCalls.get()).isGreaterThan(before);
+				}
+			}
+		}
+	}
+
+	@Test
+	void onlyCertifiedFrozenApplicationsReuseStagingAdmission() {
+		AtomicReference<Object> certificate = new AtomicReference<>();
+		AtomicInteger estimates = new AtomicInteger();
+		RecordingStreamingSource terminal = new RecordingStreamingSource() {
+			@Override
+			public NumericWriteEstimate estimateWritePreflight(StatementInput input) {
+				estimates.incrementAndGet();
+				return (NumericWriteEstimate.Deferred) (publication, writer) -> publication == certificate.get();
+			}
+		};
+		try (CoordinatedSailSourceBranch branch = branch(terminal)) {
+			Statement row = statement("admitted");
+			add(branch, row);
+			try (SailSource.FlushBatch batch = branch.freezeForFlush()) {
+				FrozenReplayCoverage coverage = FrozenReplayCoverage.stage(batch);
+				int staged = estimates.get();
+				int admissions = terminal.preflightScopeOpens.get();
+				assertThat(staged).isPositive();
+				certificate.set(coverage.publicationOwner());
+				batch.flush();
+				batch.flush();
+				assertThat(estimates.get()).isEqualTo(staged);
+				assertThat(terminal.preflightScopeOpens.get()).isEqualTo(admissions);
+				certificate.set(null);
+				batch.flush();
+				assertThat(estimates.get()).isEqualTo(staged + 1);
+				batch.unFreezeAndDiscardFlushed();
+				assertThat(terminal.committed).containsExactly(row);
+			}
+		}
+	}
+
+	@Test
+	void frozenSingletonUsesRetainedInputAndStableMembership() {
+		RecordingStreamingSource terminal = new RecordingStreamingSource();
+		AtomicReference<StatementInput> retained = new AtomicReference<>();
+		AtomicReference<StatementInput> estimated = new AtomicReference<>();
+		AtomicInteger scans = new AtomicInteger();
+		terminal.onEstimate = estimated::set;
+		try (CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(terminal,
+				new DynamicModelFactory(), false) {
+			@Override
+			StreamingSnapshot streamingSnapshot(boolean nonblocking, Object inherited, boolean retainInputs,
+					boolean frontier, Set<FrozenFlush.Context> contexts, Set<Changeset> preparing,
+					AtomicReference<Throwable> failure) {
+				StreamingSnapshot snapshot = super.streamingSnapshot(nonblocking, inherited, retainInputs, frontier,
+						contexts, preparing, failure);
+				if (snapshot.changes().size() == 1) {
+					retained.set(snapshot.changes().getFirst().input());
+				}
+				return snapshot;
+			}
+
+			@Override
+			void validateStreamingChanges(boolean nonblocking, boolean frontier, Set<Changeset> preparing,
+					Consumer<List<Changeset>> validation) {
+				scans.incrementAndGet();
+				super.validateStreamingChanges(nonblocking, frontier, preparing, validation);
+			}
+		}) {
+			add(branch, statement("frozen-singleton"));
+			scans.set(0);
+			try (SailSource.FlushBatch batch = branch.freezeForFlush()) {
+				branch.prepare();
+				assertThat(estimated.get()).isNotNull().isSameAs(retained.get());
+				assertThat(scans.get()).isZero();
+				batch.flush();
+				batch.unFreezeAndDiscardFlushed();
+			}
+		}
+	}
 
 	@Test
 	void capacityContextIncludesOnlyContributingSourcesInEitherOrder() {

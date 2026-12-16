@@ -26,6 +26,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
@@ -962,6 +963,15 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		}
 	}
 
+	/** Only the owning connection can borrow its private additions. Commit obtains retained replay ownership. */
+	@InternalUseOnly
+	protected final Supplier<SailSource.FlushBatch> preparePrivateAdditions(SailSource source, long limit,
+			BooleanSupplier capacity) {
+		return source == includeInferredBranch && source instanceof CoordinatedUnionSailSource union
+				? union.preparePrivateAdditions(this, limit, capacity)
+				: null;
+	}
+
 	/** Prepares the still-attached logical transaction source. */
 	@InternalUseOnly
 	protected void prepareTransaction(SailSource source) throws SailException {
@@ -1347,9 +1357,12 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	@Override
 	protected void endUpdateInternal(UpdateContext op) throws SailException {
+		// A callback from an in-flight add may end its own update and then resume using the old sink.
+		boolean reentrant = Thread.holdsLock(datasets);
 		synchronized (datasets) {
-			if (inferredOnlySink == null && explicitOnlyDataset == null && inferredOnlyDataset == null
-					&& datasets.isEmpty() && explicitSinks.isEmpty()) {
+			boolean explicitOnly = inferredOnlySink == null && explicitOnlyDataset == null
+					&& inferredOnlyDataset == null && datasets.isEmpty();
+			if (explicitOnly && explicitSinks.isEmpty()) {
 				return;
 			}
 
@@ -1380,31 +1393,37 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 								toCloseInferredDataset.close();
 							}
 						} finally {
-							SailSink explicit = null;
 							try {
-								explicit = explicitSinks.remove(op);
-								if (explicit != null) {
-									explicit.flush();
-								}
+								finishExplicitUpdate(op, explicitOnly && !reentrant);
 							} finally {
-								try {
-									if (explicit != null) {
-										explicit.close();
-									}
-								} finally {
-									SailDataset toCloseDataset = null;
-									try {
-										toCloseDataset = datasets.remove(op);
-									} finally {
-										if (toCloseDataset != null) {
-											toCloseDataset.close();
-										}
-									}
+								SailDataset dataset = datasets.remove(op);
+								if (dataset != null) {
+									dataset.close();
 								}
 							}
 						}
 					}
 				}
+			}
+		}
+	}
+
+	private void finishExplicitUpdate(UpdateContext op, boolean privateUpdate) {
+		SailSink sink = explicitSinks.remove(op);
+		if (sink == null) {
+			return;
+		}
+		boolean adopted = false;
+		try {
+			adopted = privateUpdate && op == null && explicitSinks.isEmpty()
+					&& explicitOnlyBranch instanceof CoordinatedSailSourceBranch branch
+					&& branch.adoptPrivateUpdate(this, sink);
+			if (!adopted) {
+				sink.flush();
+			}
+		} finally {
+			if (!adopted) {
+				sink.close();
 			}
 		}
 	}
