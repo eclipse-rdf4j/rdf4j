@@ -23,7 +23,7 @@ import org.junit.jupiter.api.Test;
 public class LmdbNativeSubqueryMorselPlannerTest {
 
 	private static final int PER_WORKER = 16;
-	private static final int[] WORKERS = { 2, 8, 16 };
+	private static final int[] WORKERS = { 2, 4, 8, 16 };
 
 	private static long[] giant() {
 		long[] w = new long[59 + 1 + 200];
@@ -54,6 +54,10 @@ public class LmdbNativeSubqueryMorselPlannerTest {
 					.filter(g -> g.weight() >= 1_000_000)
 					.toList();
 			assertThat(heavy).as("workers=%d", workers).hasSize(3);
+			if (workers >= 4) {
+				assertThat(heavy).as("each adjacent row exceeds one worker's share, workers=%d", workers)
+						.allMatch(SubqueryMorselGroup::heavy);
+			}
 		}
 	}
 
