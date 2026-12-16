@@ -15,6 +15,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterSelectivityKeys;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateWildcard;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 
@@ -74,7 +75,7 @@ final class LmdbNativeFilteredScanQuote {
 
 	static Observation observation(NativeRowsStep step, RowState row, FilterBatchCursor filter) {
 		if (step.distinct || step.orderSlots.length > 0 || step.limit <= 0
-				|| !LmdbWildcardPredicateBatch.isWildcardBatch(filter.arg)
+				|| !LmdbWildcardPredicateBatch.observesSubjectPrefix(filter.arg)
 				|| !LmdbNativeKernelExecution.filteredWildcardScan(step.arg, row)) {
 			return null;
 		}
@@ -100,12 +101,15 @@ final class LmdbNativeFilteredScanQuote {
 	private final double pass;
 	private final double populationScale;
 	private final Prefix prefix;
+	final LmdbNativeFilteredScan direction;
 	private boolean inspected;
 	private boolean residual;
 	private Kernel kernel;
 	private double run = 1D;
 
-	private LmdbNativeFilteredScanQuote(SlotPlan plan, RowState row, double candidates, double pass, Prefix prefix) {
+	private LmdbNativeFilteredScanQuote(SlotPlan plan, RowState row, double candidates, double pass, Prefix prefix,
+			LmdbNativeFilteredScan direction) {
+		this.direction = direction;
 		this.plan = plan;
 		this.row = row;
 		this.candidates = prefix == null ? candidates : Math.max(candidates, prefix.inputs);
@@ -119,7 +123,15 @@ final class LmdbNativeFilteredScanQuote {
 				&& !(plan instanceof MultiJoinPlan join && join.children.length == 1 && join.filters.length > 0)) {
 			return null;
 		}
-		if (!(LmdbNativeKernelExecution.filteredWildcardScan(plan, row) && row.source.mayHaveWildcardViews())
+		Object store = row.source.costModelIdentity();
+		Prefix prefix = store == null || !row.remainingDemand().bounded() ? null : PREFIXES.getIfPresent(store);
+		if (prefix != null && !prefix.key.equals(key(plan, row))) {
+			prefix = null;
+		}
+		var direction = LmdbNativeFilteredScan.choose(plan, row, prefix == null ? 0L : prefix.inputs,
+				prefix == null ? 0L : prefix.matches);
+		if (direction == null
+				&& !(LmdbNativeKernelExecution.filteredWildcardScan(plan, row) && row.source.mayHaveWildcardViews())
 				&& NativeBatch.scanCapacity(plan, row) <= NativeBatch.rowsForDemand(row.remainingDemand())) {
 			return null;
 		}
@@ -136,18 +148,13 @@ final class LmdbNativeFilteredScanQuote {
 			input = join.children[0];
 		}
 		double rows = LmdbNativeWork.rowsOut(input, row, row.boundMask());
-		Object store = row.source.costModelIdentity();
-		Prefix prefix = store == null || !row.remainingDemand().bounded() ? null : PREFIXES.getIfPresent(store);
-		if (prefix != null && !prefix.key.equals(key(plan, row))) {
-			prefix = null;
-		}
 		if (row.runtimePlan != null) {
 			row.runtimePlan.filteredScanEstimate(prefix == null ? rows : Math.max(rows, prefix.inputs), pass,
 					prefix == null ? 0L : prefix.inputs,
 					prefix == null ? 0L : prefix.matches);
 		}
 		return Double.isFinite(rows) && rows > 0D && (prefix == null || Double.isFinite(prefix.inputs / rows))
-				? new LmdbNativeFilteredScanQuote(plan, row, rows, pass, prefix)
+				? new LmdbNativeFilteredScanQuote(plan, row, rows, pass, prefix, direction)
 				: null;
 	}
 
@@ -180,9 +187,13 @@ final class LmdbNativeFilteredScanQuote {
 			return;
 		}
 		inspected = true;
-		var lowered = LmdbNativeKernelLowering.lowerRows(plan, row, null);
-		if (lowered == null || lowered.kernel.pipeline.isEmpty()
-				|| !(lowered.kernel.pipeline.getFirst() instanceof EnumerateWildcard producer)) {
+		var lowered = LmdbNativeKernelLowering.lowerRows(plan, row, null, false, null, false, false,
+				LmdbNativeHashJoin.KernelSchedule.SERIAL, AccessAssignment.standalone(direction));
+		if (lowered == null || lowered.kernel.pipeline.isEmpty()) {
+			return;
+		}
+		var producer = lowered.kernel.pipeline.getFirst();
+		if (!(producer instanceof EnumerateWildcard || producer instanceof EnumerateAdjKeys)) {
 			return;
 		}
 		kernel = lowered.kernel
@@ -193,9 +204,17 @@ final class LmdbNativeFilteredScanQuote {
 				&& !schedule.programs.get(LmdbNativeProducerSchedule.ROOT).isEmpty()
 				&& schedule.programs.get(LmdbNativeProducerSchedule.FIBER).isEmpty()
 				&& schedule.programs.get(LmdbNativeProducerSchedule.QUAD).isEmpty()) {
-			// The two means use the same estimated node population. Their ratio is edges per occupied (p,root).
-			double degree = row.source.meanNodeDegree(producer.bySubject).orElse(Double.NaN);
-			double predicates = row.source.meanNodePredicates(producer.bySubject).orElse(Double.NaN);
+			boolean bySubject = producer instanceof EnumerateWildcard wildcard ? wildcard.bySubject
+					: ((EnumerateAdjKeys) producer).bySubject;
+			if (direction != null && direction.bySubject() == bySubject) {
+				run = direction.run();
+				return;
+			}
+			if (!(producer instanceof EnumerateWildcard)) {
+				return;
+			}
+			double degree = row.source.meanNodeDegree(bySubject).orElse(Double.NaN);
+			double predicates = row.source.meanNodePredicates(bySubject).orElse(Double.NaN);
 			if (predicates > 0D && degree > predicates && Double.isFinite(degree)) {
 				run = Math.max(1D, Math.min(candidates, degree / predicates));
 			}
@@ -214,8 +233,13 @@ final class LmdbNativeFilteredScanQuote {
 			int first = batch ? NativeBatch.rowsForDemand(row.remainingDemand()) : 1;
 			// Cursor alternatives without traversal evidence use the observed prefix as an advisory prior for
 			// this limited request only. They never adopt its local match rate as a whole-dataset statistic.
+			boolean oriented = batch && direction != null
+					&& (direction.pattern().p.isConstant() || LmdbWildcardPredicateBatch.enabled());
+			boolean fused = oriented && direction.rootFilters() == direction.filters().size();
+			boolean same = !oriented || direction.bySubject() && direction.rootFilters() == 0;
 			proposal.withCostQuote(quote(original.startup(), scaled(original.streaming()), candidates, pass,
-					width, 1, 1D, batch, false, prefix, first, Feature.GENERATED_ROW,
+					fused ? 1 : width, fused ? first : 1, fused ? direction.run() : 1D, batch, fused,
+					same ? prefix : null, first, Feature.GENERATED_ROW,
 					LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero()));
 		}
 		if (row.runtimePlan != null) {
@@ -252,7 +276,7 @@ final class LmdbNativeFilteredScanQuote {
 			startup = startup.plus(LmdbNativeJaninoCodegen.compilationWork());
 		}
 		boolean sameTraversal = workers == 1 && kernel != null
-				&& ((EnumerateWildcard) kernel.pipeline.getFirst()).bySubject && run == 1D;
+				&& kernel.pipeline.getFirst() instanceof EnumerateWildcard wildcard && wildcard.bySubject && run == 1D;
 		return quote(startup, scaled(work), candidates, pass, fused ? 1 : wave, fused ? wave : 1, fused ? run : 1D,
 				false, fused, sameTraversal ? prefix : null, 0, rowFeature, scaled(copies), scaled(consumer));
 	}
@@ -285,7 +309,8 @@ final class LmdbNativeFilteredScanQuote {
 			double expected = streaming.expected(feature);
 			if (feature == Feature.OUTPUT_MATERIALIZATION || feature == Feature.DISTINCT_UPDATE) {
 				consumer.add(feature, 0D, expected * fraction, high);
-			} else if (fused && (feature == Feature.GENERATED_ROW || feature == Feature.DECODED_ROW && run > 1D)) {
+			} else if (fused && (feature == Feature.GENERATED_ROW || feature == Feature.BATCH_ROW
+					|| feature == Feature.DECODED_ROW && run > 1D)) {
 				packed.add(feature == Feature.GENERATED_ROW ? rowFeature : feature, 0D, expected * fraction, high);
 			} else {
 				raw.add(feature == Feature.GENERATED_ROW ? rowFeature : feature, 0D, expected / run, high);
@@ -303,14 +328,19 @@ final class LmdbNativeFilteredScanQuote {
 		// run, so the first matching edge requires finding one productive root even when its average run is huge.
 		double units = Math.ceil(candidates / run);
 		var reads = new LmdbNativeCostQuote.ChunkedWork(raw.build(), units, inputWidth);
-		if (batch) {
+		if (batch && !fused) {
 			reads = reads.withChunkSetup(LmdbNativeCostVector.bounds(Feature.BRANCH_OPEN, 0D, 1D,
 					Double.POSITIVE_INFINITY), inputWidth);
 		}
 		reads = reads.withFilteredConsumer(outputWidth, run, seenInputs, seenMatches, firstFillRows);
 		var writes = packed.build();
 		if (!writes.isZero()) {
-			reads = reads.withIndependentPhase(new LmdbNativeCostQuote.ChunkedWork(writes, outputs, outputWidth));
+			var output = new LmdbNativeCostQuote.ChunkedWork(writes, outputs, outputWidth);
+			if (batch) {
+				output = output.withChunkSetup(LmdbNativeCostVector.bounds(Feature.BRANCH_OPEN, 0D, 1D,
+						Double.POSITIVE_INFINITY), outputWidth);
+			}
+			reads = reads.withIndependentPhase(output);
 		}
 		return new LmdbNativeCostQuote(startup, consumer.build(), outputs, false, false, reads);
 	}

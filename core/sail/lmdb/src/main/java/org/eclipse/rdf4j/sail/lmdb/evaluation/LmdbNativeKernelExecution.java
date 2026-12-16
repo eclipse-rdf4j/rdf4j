@@ -1187,20 +1187,30 @@ final class LmdbNativeKernelExecution {
 
 	static LmdbNativeStrategyProposal<RowCursor> proposeRows(SlotPlan arg, RowState row, TupleExpr originalExpr,
 			boolean interpreted, Set<NativeAccessRequirement> exclusions) {
+		return proposeRows(arg, row, originalExpr, interpreted, exclusions, null);
+	}
+
+	static LmdbNativeStrategyProposal<RowCursor> proposeRows(SlotPlan arg, RowState row, TupleExpr originalExpr,
+			boolean interpreted, Set<NativeAccessRequirement> exclusions, LmdbNativeFilteredScan scan) {
 		return proposeRows(arg, row, originalExpr, ParallelExecution.DISABLE,
-				interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, false, null, exclusions);
+				interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, false, null, exclusions, scan);
 	}
 
 	/** A wildcard-view peer owns only kernels that retain that physical family after every bind retry. */
 	static LmdbNativeStrategyProposal<RowCursor> proposeWildcardRows(SlotPlan arg, RowState row,
 			TupleExpr originalExpr, boolean interpreted) {
+		return proposeWildcardRows(arg, row, originalExpr, interpreted, null);
+	}
+
+	static LmdbNativeStrategyProposal<RowCursor> proposeWildcardRows(SlotPlan arg, RowState row,
+			TupleExpr originalExpr, boolean interpreted, LmdbNativeFilteredScan scan) {
 		if (!wildcardIrCandidate(arg) || !row.source.mayHaveWildcardViews()) {
 			LmdbNativeAttemptMetrics.captureDecline(rowRoute(interpreted, false, true),
 					"No eligible wildcard-view input for this source and shape");
 			return null;
 		}
 		return proposeRows(arg, row, originalExpr, ParallelExecution.DISABLE,
-				interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, true, null);
+				interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, true, null, Set.of(), scan);
 	}
 
 	static LmdbNativeStrategyProposal<RowCursor> proposeParallelRows(SlotPlan arg, RowState row,
@@ -1210,6 +1220,11 @@ final class LmdbNativeKernelExecution {
 
 	static LmdbNativeStrategyProposal<RowCursor> proposeParallelRows(SlotPlan arg, RowState row,
 			TupleExpr originalExpr, boolean interpreted, NativeParallelRank rank) {
+		return proposeParallelRows(arg, row, originalExpr, interpreted, rank, null);
+	}
+
+	static LmdbNativeStrategyProposal<RowCursor> proposeParallelRows(SlotPlan arg, RowState row,
+			TupleExpr originalExpr, boolean interpreted, NativeParallelRank rank, LmdbNativeFilteredScan scan) {
 		if (!rowParallelProposalEnabled()) {
 			LmdbNativeAttemptMetrics.captureDecline(parallelRowRoute(interpreted, false),
 					"Parallel row kernels require enabled pipelines and at least two configured workers");
@@ -1222,30 +1237,26 @@ final class LmdbNativeKernelExecution {
 			return null;
 		}
 		return proposeRows(arg, row, originalExpr, ParallelExecution.REQUIRE,
-				interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, null, rank);
+				interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, null, rank, Set.of(), scan);
 	}
 
 	private static LmdbNativeStrategyProposal<RowCursor> proposeRows(SlotPlan arg, RowState row,
 			TupleExpr originalExpr, ParallelExecution parallelExecution, KernelTier requestedTier,
-			Boolean wildcardFamily, NativeParallelRank rank) {
-		return proposeRows(arg, row, originalExpr, parallelExecution, requestedTier, wildcardFamily, rank, Set.of());
-	}
-
-	private static LmdbNativeStrategyProposal<RowCursor> proposeRows(SlotPlan arg, RowState row,
-			TupleExpr originalExpr, ParallelExecution parallelExecution, KernelTier requestedTier,
-			Boolean wildcardFamily, NativeParallelRank rank, Set<NativeAccessRequirement> exclusions) {
+			Boolean wildcardFamily, NativeParallelRank rank, Set<NativeAccessRequirement> exclusions,
+			LmdbNativeFilteredScan scan) {
 		boolean wildcard = Boolean.TRUE.equals(wildcardFamily);
 		boolean interpretedTier = requestedTier == KernelTier.INTERPRETED;
 		String tag = parallelExecution == ParallelExecution.REQUIRE ? parallelRowRoute(interpretedTier, false)
 				: rowRoute(interpretedTier, false, wildcard);
 		boolean singleScan = !hasFusionOpportunity(arg);
-		if (singleScan && !filteredWildcardScan(arg, row)) {
+		boolean fixed = singleScan && scan != null && scan.pattern().p.isConstant();
+		if (singleScan && !fixed && !filteredWildcardScan(arg, row)) {
 			LmdbNativeAttemptMetrics.captureDecline(tag, "The compiled input has no operator fusion opportunity");
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
 					"no-fusion-opportunity");
 			return null;
 		}
-		if (singleScan && !LmdbNativeForceableStrategies
+		if (singleScan && !fixed && !LmdbNativeForceableStrategies
 				.forces(LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy(), tag)) {
 			// Keep the ordinary scan available for explicit comparison without letting its dominance edge
 			// remove the wildcard kernel from automatic selection. Buffer width limits read-ahead, not eligibility.
@@ -1280,7 +1291,7 @@ final class LmdbNativeKernelExecution {
 		LmdbNativeParallelPipelines.TaskReservation reservation;
 		if (parallelExecution == ParallelExecution.REQUIRE) {
 			int requested = parallelProposalWorkers();
-			if (singleScan) {
+			if (singleScan && !fixed) {
 				// Each worker needs a non-overlapping range of predicate ordinals.
 				requested = (int) Math.min(requested, row.source.predicateDomainCardinality().orElse(requested));
 			}
@@ -1305,11 +1316,12 @@ final class LmdbNativeKernelExecution {
 				? parallelStartupWork()
 				: LmdbNativeWork.ZERO;
 		double rows = LmdbNativeWork.rowsOut(arg, row, boundMask);
-		boolean scanVariables = Boolean.FALSE.equals(wildcardFamily)
+		boolean scanVariables = !fixed && Boolean.FALSE.equals(wildcardFamily)
 				&& (singleScan || row.source == null || !row.source.mayHaveWildcardViews());
-		AccessAssignment accesses = parallelExecution == ParallelExecution.DISABLE && !wildcard
-				? AccessAssignment.certifiedRows(arg, row, exclusions)
-				: AccessAssignment.EMPTY;
+		AccessAssignment accesses = singleScan && scan != null ? AccessAssignment.standalone(scan)
+				: parallelExecution == ParallelExecution.DISABLE && !wildcard
+						? AccessAssignment.certifiedRows(arg, row, exclusions)
+						: AccessAssignment.EMPTY;
 		if (!exclusions.isEmpty() && accesses.plans().isEmpty()) {
 			return null;
 		}

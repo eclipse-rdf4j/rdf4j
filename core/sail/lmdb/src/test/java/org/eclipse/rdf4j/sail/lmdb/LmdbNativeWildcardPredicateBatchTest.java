@@ -45,6 +45,8 @@ class LmdbNativeWildcardPredicateBatchTest {
 
 	private static final String NS = "http://example.org/";
 	private static final String FILTERED_WILDCARD_QUERY = "SELECT * WHERE { ?s ?p ?o . FILTER(isLiteral(?o) && datatype(?o) != xsd:string) }";
+	private static final String BOTH_ENDPOINTS_QUERY = "SELECT * WHERE { ?s ?p ?o . FILTER(isBlank(?s)"
+			+ " || (isLiteral(?o) && datatype(?o) != xsd:string)) }";
 	private static final String NATIVE_ENGINE_PROPERTY = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String JANINO_PROPERTY = "rdf4j.lmdb.janinoCodegen.enabled";
 	private static final String JANINO_THRESHOLD_PROPERTY = "rdf4j.lmdb.janinoCodegen.thresholdRows";
@@ -1297,7 +1299,8 @@ class LmdbNativeWildcardPredicateBatchTest {
 				} else if (strategy.startsWith("irKernel")) {
 					assertThat(plan).contains("where: JaninoScan[").doesNotContain("operation=KERNEL]");
 				} else if (strategy.equals("batch")) {
-					assertThat(plan).contains("direction=subject-to-object,operation=PAYLOAD]");
+					String direction = input.endsWith(" LIMIT 1") ? "subject-to-object" : "object-to-subject";
+					assertThat(plan).contains("direction=" + direction + ",operation=PAYLOAD]");
 				}
 				var actual = QueryResults.asList(query.evaluate())
 						.stream()
@@ -1350,6 +1353,85 @@ class LmdbNativeWildcardPredicateBatchTest {
 	}
 
 	@Test
+	void standaloneScansChooseTheCheaperRootBeforeReadingNeighbors(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(KERNEL_INTERPRETER_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "false");
+		System.setProperty(NATIVE_BATCH_ROWS_PROPERTY, "7");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(NS, "p");
+			connection.begin();
+			for (int i = 0; i < 96; i++) {
+				var subject = vf.createIRI(NS, "s" + i);
+				connection.add(subject, predicate, vf.createIRI(NS, "resource"));
+				connection.add(subject, predicate, vf.createLiteral(1));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (boolean wildcard : new boolean[] { true, false }) {
+				String query = "SELECT * WHERE { ?s " + (wildcard ? "?p" : "<" + predicate + ">")
+						+ " ?o . FILTER(isLiteral(?o)) }";
+				System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
+				List<String> expected = allRows(query);
+				assertThat(expected).hasSize(96);
+				System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+				String kernel = wildcard ? "irKernelWildcard" : "irKernel";
+				for (String strategy : List.of("batch", kernel, kernel + "Interpreted")) {
+					var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+					prepared.setForcedLmdbExecutionStrategy(strategy);
+					long before = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+					assertThat(QueryResults.asList(prepared.evaluate()))
+							.extracting(LmdbNativeWildcardPredicateBatchTest::canonicalRow)
+							.containsExactlyInAnyOrderElementsOf(expected);
+					if (strategy.equals("batch") && wildcard) {
+						assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - before)
+								.as("only the accepted object run needs payload")
+								.isEqualTo(96L);
+					}
+					String plan = prepared.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).contains("strategy: " + strategy + "\n", "direction=object-to-subject",
+							strategy + " rootsToDemand=2.0");
+					if (!strategy.equals("batch")) {
+						assertThat(plan).contains("nativeIrRootsVisitedActual=2");
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void oneWideSubjectCostsLessThanManySingleEdgeObjects(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(JANINO_PROPERTY, "true");
+		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(PARALLEL_PROPERTY, "false");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(NS, "p");
+			connection.begin();
+			for (int i = 0; i < 192; i++) {
+				connection.add(vf.createIRI(NS, "s"), predicate, vf.createIRI(NS, "object" + i));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (boolean wildcard : new boolean[] { true, false }) {
+				for (String strategy : List.of("batch", wildcard ? "irKernelWildcard" : "irKernel")) {
+					String query = "SELECT * WHERE { ?s " + (wildcard ? "?p" : "<" + predicate + ">")
+							+ " ?o . FILTER(isIRI(?o)) }";
+					var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+					prepared.setForcedLmdbExecutionStrategy(strategy);
+					assertThat(QueryResults.asList(prepared.evaluate())).hasSize(192);
+					assertThat(prepared.explain(Explanation.Level.Telemetry).toString())
+							.contains("strategy: " + strategy + "\n", "direction=subject-to-object");
+				}
+			}
+		}
+	}
+
+	@Test
 	void filteredBatchAmortizesEmptyFillsWithoutIncreasingOutput(@TempDir File dataDir) {
 		openEmpty(dataDir, false);
 		System.setProperty(PARALLEL_PROPERTY, "false");
@@ -1375,7 +1457,11 @@ class LmdbNativeWildcardPredicateBatchTest {
 			assertThat(LmdbNativeKernelIrTestAccess.wildcardBatches() - fills).isEqualTo(3L);
 			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - decoded).isEqualTo(17L);
 			assertThat(query.explain(Explanation.Level.Telemetry).toString())
-					.contains("strategy: batch\n", "prefix[inputs=17,matches=1]", "batch candidatesToDemand=17.0");
+					.contains("strategy: batch\n", "prefix[inputs=17,matches=1]", "direction=object-to-subject",
+							"batch candidatesToDemand=1.0");
+			decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+			assertThat(QueryResults.asList(query.evaluate())).hasSize(1);
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - decoded).isOne();
 		}
 	}
 
@@ -1388,8 +1474,18 @@ class LmdbNativeWildcardPredicateBatchTest {
 				System.setProperty(NATIVE_BATCH_ROWS_PROPERTY, Integer.toString(configured));
 				for (int demand : new int[] { 0, 1, 4, 7, 8, 9, 255, 256, 257 }) {
 					String slice = demand == 4 ? " OFFSET 3 LIMIT 1" : " LIMIT " + demand;
-					var query = (SailTupleQuery) connection.prepareTupleQuery(
+					var rooted = (SailTupleQuery) connection.prepareTupleQuery(
 							"SELECT * WHERE { ?s ?p ?o . FILTER(isBlank(?o)) }" + slice);
+					rooted.setForcedLmdbExecutionStrategy("batch");
+					long before = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+					assertThat(QueryResults.asList(rooted.evaluate())).isEmpty();
+					assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - before)
+							.as("rooted capacity %s%s", configured, slice)
+							.isEqualTo(demand == 1 ? 349L : 0L);
+
+					// Requiring both endpoints keeps the scalar batch control on the original traversal.
+					var query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT * WHERE { ?s ?p ?o . FILTER(isBlank(?o) || isBlank(?s)) }" + slice);
 					query.setForcedLmdbExecutionStrategy("batch");
 					long fills = LmdbNativeKernelIrTestAccess.wildcardBatches();
 					long decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
@@ -1439,20 +1535,36 @@ class LmdbNativeWildcardPredicateBatchTest {
 			assertThat(QueryResults.asList(probe.evaluate())).hasSize(1);
 			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - before).isEqualTo(2049L);
 			String report = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
-			assertThat(report).contains("strategy: irKernelWildcard\n", "subject-first prefix[inputs=2049,matches=1]",
-					"batch candidatesToDemand=2049.0 upper=full-scan");
+			assertThat(report).contains("subject-first prefix[inputs=2049,matches=1]", "direction=object-to-subject",
+					"batch rootsToDemand=1.0");
+			before = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+			assertThat(QueryResults.asList(probe.evaluate())).hasSize(1);
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - before).isOne();
 			GenericPlanNode plan = connection.prepareTupleQuery(query)
 					.explain(Explanation.Level.Telemetry)
 					.toGenericPlanNode();
 			Map<String, Double> costs = NativeProposalFeatures.costs(plan, "batch");
-			assertThat(costs.get("irKernelWildcard")).as("quotes %s", costs).isLessThan(costs.get("batch"));
+			assertThat(costs).containsKeys("irKernelWildcard", "batch");
 			assertThat(NativeProposalFeatures.offering(plan, "batch").get("batch").get("BATCH_ROW"))
-					.as("the planning estimate must charge for the rejected candidates")
-					.isGreaterThan(1D);
+					.as("the reverse batch packs just the requested survivor")
+					.isEqualTo(1D);
 
+			// A filter that needs both endpoints cannot move to either root. Its forward price must still
+			// reflect every measured rejection, including those before the first output batch.
+			String both = BOTH_ENDPOINTS_QUERY + " LIMIT 1";
+			SailTupleQuery control = (SailTupleQuery) connection.prepareTupleQuery(both);
+			control.setForcedLmdbExecutionStrategy("batch");
+			assertThat(QueryResults.asList(control.evaluate())).hasSize(1);
+			String controlPlan = control.explain(Explanation.Level.Telemetry).toString();
+			assertThat(controlPlan).contains("subject-first prefix[inputs=2049,matches=1]",
+					"batch candidatesToDemand=2049.0 upper=full-scan");
+			assertThat(NativeProposalFeatures.offering(control.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+					"batch").get("batch").get("BATCH_ROW")).isGreaterThan(1D);
+
+			assertThat(controlPlan).doesNotContain("direction=object-to-subject,operation=PAYLOAD]");
 			connection.add(vf.createIRI(NS, "new"), predicate, vf.createLiteral(2));
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+			assertThat(connection.prepareTupleQuery(both).explain(Explanation.Level.Telemetry).toString())
 					.as("a different statement snapshot cannot reuse the prefix")
 					.contains("matchOrder=unknown");
 			String other = "SELECT * WHERE { ?s ?p ?o . FILTER(isIRI(?o)) } LIMIT 1";
@@ -1495,7 +1607,19 @@ class LmdbNativeWildcardPredicateBatchTest {
 		long decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
 		long rounds = LmdbNativeKernelIrTestAccess.wildcardParallelPayloadRounds();
 		try (RepositoryConnection connection = repository.getConnection()) {
-			String plan = connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY)
+			String incoming = connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY)
+					.explain(Explanation.Level.Telemetry)
+					.toString();
+			assertThat(incoming)
+					.containsOnlyOnce("reason: WILDCARD_ADJACENCY[direction=object-to-subject,operation=PAYLOAD]")
+					.contains("where: Pattern(", "          opens: 1\n")
+					.doesNotContain("NO_STATEMENT_ACCESS_REACHED");
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded()).isGreaterThan(decoded);
+			// The surviving literals here are singletons. Force the same filter to read both endpoints so
+			// that the original wide subject runs still exercise parallel payload copying.
+			decoded = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+			rounds = LmdbNativeKernelIrTestAccess.wildcardParallelPayloadRounds();
+			String plan = connection.prepareTupleQuery(BOTH_ENDPOINTS_QUERY)
 					.explain(Explanation.Level.Telemetry)
 					.toString();
 			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded()).isGreaterThan(decoded);

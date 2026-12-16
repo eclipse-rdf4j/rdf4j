@@ -1989,29 +1989,37 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 							originalExpr));
 		}
 		arbiter.offer(() -> proposeFactorized(row, multiJoin, correlatedEntry, retainedSlots));
-		arbiter.offer(() -> proposeBatch(row, multiJoin, correlatedEntry));
+		var direction = scan == null ? null : scan.direction;
+		arbiter.offer(() -> proposeBatch(row, multiJoin, correlatedEntry, direction));
 		if (!row.encounterOrderRequired) {
 			arbiter.offer(() -> wrapCursorProposal(row, LmdbNativeParallelPipelines.propose(this, row),
 					this::acceptParallel));
 			arbiter.offer(() -> wrapCursorProposal(row,
-					LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, false), this::acceptKernel,
+					LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, false, null, direction),
+					this::acceptKernel,
 					arg, scan));
 			arbiter.offer(() -> wrapCursorProposal(row,
-					LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, true), this::acceptKernel,
+					LmdbNativeKernelExecution.proposeParallelRows(arg, row, originalExpr, true, null, direction),
+					this::acceptKernel,
 					arg, scan));
 		}
 		arbiter.offer(() -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeWildcardRows(arg, row, originalExpr, false), this::acceptKernel, arg,
+				LmdbNativeKernelExecution.proposeWildcardRows(arg, row, originalExpr, false, direction),
+				this::acceptKernel, arg,
 				scan));
 		arbiter.offer(() -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeWildcardRows(arg, row, originalExpr, true), this::acceptKernel, arg,
+				LmdbNativeKernelExecution.proposeWildcardRows(arg, row, originalExpr, true, direction),
+				this::acceptKernel, arg,
 				scan));
+		var fixedScan = direction != null && direction.pattern().p.isConstant() ? scan : null;
 		arbiter.offerScoped(exclusions -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, false, exclusions),
-				this::acceptKernel, serialInput, null));
+				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, false, exclusions,
+						fixedScan == null ? null : direction),
+				this::acceptKernel, serialInput, fixedScan));
 		arbiter.offerScoped(exclusions -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, true, exclusions),
-				this::acceptKernel, serialInput, null));
+				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, true, exclusions,
+						fixedScan == null ? null : direction),
+				this::acceptKernel, serialInput, fixedScan));
 		if (distinct && orderSlots.length == 0) {
 			// The DISTINCT-sinking kernel replaces input AND dedup in one cursor; it competes here instead of
 			// capturing by ladder position (which starved factorized/batch and generated no cost evidence). The
@@ -2214,6 +2222,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeBatch(RowState row, MultiJoinPlan multiJoin,
 			boolean correlatedEntry) throws IOException {
+		return proposeBatch(row, multiJoin, correlatedEntry, null);
+	}
+
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeBatch(RowState row, MultiJoinPlan multiJoin,
+			boolean correlatedEntry, LmdbNativeFilteredScan scan) throws IOException {
 		if (correlatedEntry) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_BATCH,
 					"correlated-entry");
@@ -2224,18 +2237,21 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return null;
 		}
 		// Effectful expressions must follow pull demand, including early close and short-circuit consumers.
-		int capacity = replaySafe ? NativeBatch.scanCapacity(arg, row) : 1;
-		MultiJoinPlan batchJoin = multiJoin;
+		boolean fused = scan != null && scan.rootFilters() == scan.filters().size();
+		int capacity = !replaySafe ? 1
+				: fused ? NativeBatch.rowsForDemand(row.remainingDemand())
+						: NativeBatch.scanCapacity(arg, row);
+		MultiJoinPlan batchJoin = scan != null && !distinct ? null : multiJoin;
 		if (batchJoin == null && distinct && arg instanceof PatternPlan pattern) {
 			batchJoin = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
 		}
 		LmdbNativeStrategyProposal<BatchCursor> proposal = batchJoin == null ? null
 				: LmdbWildcardPredicateBatch.propose(batchJoin,
 						row, capacity, distinct, sourceSlots, orderSlots);
-		if (proposal == null && multiJoin == null) {
+		if (proposal == null && (multiJoin == null || batchJoin == null)) {
 			boolean directPatternBatch = arg instanceof PatternPlan pattern && pattern.p.isConstant();
 			LmdbNativeStrategyProposal<NativeUnorderedInput> direct = planProposal(
-					() -> openDirectBatch(row, capacity), LmdbNativeAttemptMetrics.PATH_BATCH, arg,
+					() -> openDirectBatch(row, capacity, scan), LmdbNativeAttemptMetrics.PATH_BATCH, arg,
 					row, LmdbNativeCostVector.Feature.BATCH_ROW, capacity);
 			// Composed wildcard batches can be exposed as scalar cursors. Only this plain fixed-predicate
 			// pattern proves that the consumer filters a complete selected batch before returning its first key.
@@ -2386,8 +2402,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return Math.min(inputRows, keys);
 	}
 
-	private NativeUnorderedInput openDirectBatch(RowState row, int capacity) throws IOException {
-		NativeUnorderedInput input = acceptBatch(row, arg.openBatch(row, capacity), capacity,
+	private NativeUnorderedInput openDirectBatch(RowState row, int capacity, LmdbNativeFilteredScan scan)
+			throws IOException {
+		BatchCursor candidate = scan == null ? null : LmdbWildcardPredicateBatch.tryOpenFiltered(scan, row, capacity);
+		NativeUnorderedInput input = acceptBatch(row, candidate == null ? arg.openBatch(row, capacity) : candidate,
+				capacity,
 				LmdbNativeAttemptMetrics.PATH_BATCH);
 		if (input == null) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_BATCH,
@@ -2676,7 +2695,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 		}
 		// Only ordinary serial row lowering owns a single private build across the complete producer tree.
-		var phases = ordinarySerial && resumableRows
+		var phases = ordinarySerial && resumableRows && scan == null
 				? LmdbNativePlanExecutionProfile.serialRowPhases(input, row, rowFeature, rows,
 						proposal == null ? AccessAssignment.EMPTY : proposal.accesses)
 				: LmdbNativePlanExecutionProfile.phases(input, row, boundMask,
@@ -2862,11 +2881,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				|| LmdbWildcardPredicateBatch.STRATEGY.equals(strategy)
 				|| LmdbWildcardPredicateBatch.REDUCED_STRATEGY.equals(strategy))
 				&& !LmdbWildcardPredicateBatch.handlesDistinct(candidate)) {
-			RowCursor rows = LmdbWildcardPredicateBatch.asRows(candidate, row, capacity);
+			RowCursor rows = LmdbWildcardPredicateBatch.asRows(candidate, row, capacity, row.remainingDemand());
 			return rows == null ? null : NativeUnorderedInput.rows(row, rows);
 		}
 		NativeUnorderedInput input = NativeUnorderedInput.batch(row, candidate, capacity);
-		if (candidate instanceof FilterBatchCursor) {
+		if (candidate instanceof FilterBatchCursor || LmdbWildcardPredicateBatch.filtersRoots(candidate)) {
 			input.batch.probeFirst(row.remainingDemand());
 		}
 		if (LmdbWildcardPredicateBatch.handlesDistinct(candidate)) {

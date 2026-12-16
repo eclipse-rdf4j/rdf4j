@@ -12,15 +12,105 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeFilteredScanQuoteTest {
 
 	private static final double INPUT = 10_000D;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void skewedRunsEvaluateOnceAndKeepRowFeedbackAndCancellation(boolean cancel) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+		var keys = mock(NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11L, false)).thenReturn(view);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.openKeyRunCursor()).thenReturn(keys);
+		var position = new AtomicInteger();
+		when(keys.advance()).thenAnswer(invocation -> position.incrementAndGet() <= 2);
+		when(keys.key()).thenAnswer(invocation -> position.get() == 1 ? 23L : 25L);
+		when(keys.runSize()).thenAnswer(invocation -> position.get() == 1 ? 7L : 1L);
+		when(keys.copyNeighbors(anyLong(), anyInt(), any(), anyInt()))
+				.thenAnswer(invocation -> invocation.getArgument(1));
+		when(keys.copyContexts(anyLong(), anyInt(), any(), anyInt()))
+				.thenAnswer(invocation -> invocation.getArgument(1));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 8D);
+		var stats = mock(EvaluationStatistics.class);
+		var algebra = mock(Filter.class);
+		var calls = new AtomicInteger();
+		var lease = new NativeFilterLease();
+		var recorder = lease.borrow(new RecordingNativeBooleanFilter(input -> {
+			calls.incrementAndGet();
+			if (cancel && input.id(1) == 25L) {
+				input.cancellation.requestCancellation();
+			}
+			return input.id(1) == 23L;
+		}, algebra, stats));
+		var scan = new LmdbNativeFilteredScan(pattern, List.of(new MaskedFilter(recorder, 2L)), false, 1, 7D);
+		try (var cursor = LmdbWildcardPredicateBatch.tryOpenFiltered(scan, row, 4)) {
+			var batch = new NativeBatch(2, 4);
+			assertThat(cursor.fill(batch)).isEqualTo(4);
+			assertThat(cursor.fill(batch)).isEqualTo(cancel ? 0 : 3);
+			assertThat(calls.get()).isEqualTo(2);
+			assertThat(row.boundMask()).isZero();
+		}
+		if (cancel) {
+			lease.discard();
+		} else {
+			lease.commit();
+			verify(stats).recordFilterOutcome(algebra, 7L, 1L);
+		}
+		verify(keys).close();
+		verify(probe).close();
+	}
+
+	@Test
+	void anOpaqueCallbackWithAFixedReadMaskNeverLicensesReadAhead() {
+		var layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "o", 2), null);
+		layout.freeze(List.of("s", "p", "o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		row.demand = NativeRowDemand.FIRST;
+		var callback = new NativeBooleanFilter() {
+			@Override
+			public boolean accept(RowState input) {
+				throw new AssertionError("pricing must not invoke the callback");
+			}
+
+			@Override
+			public long batchReadMask() {
+				return 4L;
+			}
+		};
+		var pattern = new PatternPlan(Term.slot(0), Term.slot(1), Term.slot(2), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, INPUT);
+		assertThat(NativeBatch.scanCapacity(new FilterPlan(pattern, callback, 4L), row)).isOne();
+	}
 
 	private static LmdbNativeCostQuote scan(double pass, int candidates, int outputs, double run, boolean batch,
 			int workers) {

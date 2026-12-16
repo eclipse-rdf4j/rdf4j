@@ -6774,9 +6774,19 @@ final class LmdbNativeKernelLowering {
 			for (int position = 0; position < nodes.size(); position++) {
 				Node node = nodes.get(position);
 				Node replacement = node;
-				if (nodes.size() == 1 && preferGroupedNeighbor(node, unionKey)
-						|| weightedCount && LmdbNativeWeightedPipeline.preferNeighborRoot(nodes, position)
-						|| LmdbNativeProducerSchedule.preferNeighborRoot(nodes, position, columns)) {
+				boolean reverse;
+				if (accesses.standaloneBySubject() != null
+						&& node instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys) {
+					reverse = keys.bySubject != accesses.standaloneBySubject();
+				} else if (accesses.standaloneBySubject() != null
+						&& node instanceof LmdbNativeKernelIr.EnumerateWildcard enumeration) {
+					reverse = enumeration.bySubject != accesses.standaloneBySubject();
+				} else {
+					reverse = nodes.size() == 1 && preferGroupedNeighbor(node, unionKey)
+							|| weightedCount && LmdbNativeWeightedPipeline.preferNeighborRoot(nodes, position)
+							|| LmdbNativeProducerSchedule.preferNeighborRoot(nodes, position, columns);
+				}
+				if (reverse) {
 					if (node instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && !keys.sipDriven) {
 						if (keys.wildcard && wildcard[keys.adjacency] == 1) {
 							wildcardRequests.set(keys.adjacency,
