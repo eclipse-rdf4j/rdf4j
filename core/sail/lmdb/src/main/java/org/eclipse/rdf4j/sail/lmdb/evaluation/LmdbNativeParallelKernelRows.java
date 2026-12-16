@@ -23,6 +23,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -613,7 +614,12 @@ final class LmdbNativeParallelKernelRows {
 		ConcurrentLinkedQueue<LmdbRootScanPartition> scanQueue = rootScan >= 0
 				? new ConcurrentLinkedQueue<>(java.util.Arrays.asList(scanPartitions))
 				: null;
-		ArrayBlockingQueue<Page> output = new ArrayBlockingQueue<>(threads * 2);
+		// Only independent, finite ordinal windows of a full terminal stream can prefer locality. In particular
+		// a short demand must retain the shared queue's ability to accept a burst from any one worker.
+		boolean preferRanges = ranges != null && donation == null && rank == null && row.terminalKernelOutput
+				&& !row.encounterOrderRequired && !row.remainingDemand().bounded() && !emit.distinct
+				&& emit.mods.orderKeys == null && emit.mods.offset == 0L && emit.mods.limit < 0L;
+		PageOutput output = new PageOutput(threads, preferRanges);
 		AtomicReference<Throwable> failure = new AtomicReference<>();
 		AtomicReference<RuntimeException> ownerCancellation = new AtomicReference<>();
 		AtomicReference<Throwable> activationFailure = new AtomicReference<>();
@@ -864,7 +870,7 @@ final class LmdbNativeParallelKernelRows {
 	private static RowCursor startOrdered(LmdbNativeKernelLowering.Lowered lowered,
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			LmdbNativeParallelPipelines.TaskReservation reservation, Emit emit, NativeTermAuthority distinctAuthority,
-			ArrayBlockingQueue<Page> output,
+			PageOutput output,
 			AtomicReference<Throwable> failure, AtomicReference<RuntimeException> ownerCancellation,
 			AtomicBoolean cancelled, NativeCancellationToken workerCancellation,
 			NativeExecutionContext.WorkerTasks tasks,
@@ -970,7 +976,7 @@ final class LmdbNativeParallelKernelRows {
 			NativeLmdbQuerySource source, RowState consumerRow, NativeCancellationToken workerCancellation,
 			Queue<long[]> ranges,
 			Queue<LmdbRootScanPartition> scanQueue,
-			ArrayBlockingQueue<Page> output, Supplier<JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
+			PageOutput output, Supplier<JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
 			AtomicReference<RuntimeException> ownerCancellation, AtomicBoolean cancelled,
 			Queue<Morsel> composedQueue, Morsel firstArm,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
@@ -1140,6 +1146,7 @@ final class LmdbNativeParallelKernelRows {
 						physical.bind(kernel.workCounters(), scanner);
 					}
 					LmdbNativeJaninoCodegen.bind(kernel, context, "irKernelParallel");
+					long rangeStart = range == null ? 0L : range[0];
 					int filled;
 					while ((filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, fillRows,
 							"irKernelParallel")) > 0) {
@@ -1153,8 +1160,8 @@ final class LmdbNativeParallelKernelRows {
 						if (ranking != null) {
 							ranking.add(buffer, kept, stride, bindings.columnEngineSlots, workerRow);
 						} else if (kept > 0
-								&& !offer(output, new Page(Arrays.copyOf(buffer, kept * stride), kept), failure,
-										cancelled, workerRow.cancellation)) {
+								&& !output.offer(workerIndex, new Page(Arrays.copyOf(buffer, kept * stride), kept,
+										rangeStart), failure, cancelled, workerRow.cancellation)) {
 							return;
 						} else if (work != null) {
 							work.enqueued += kept;
@@ -1178,7 +1185,7 @@ final class LmdbNativeParallelKernelRows {
 				if (ranking != null) {
 					ranking.finish();
 				}
-				offer(output, Page.END, failure, cancelled, workerRow.cancellation);
+				output.offer(workerIndex, Page.END, failure, cancelled, workerRow.cancellation);
 			}
 		} catch (KernelQueryCancelledException cancelledByQuery) {
 			boolean scopeOwned = replayContext.ownsCancellation(cancelledByQuery.origin());
@@ -1348,17 +1355,91 @@ final class LmdbNativeParallelKernelRows {
 		return kept;
 	}
 
-	/** Bounded hand-off with abort checks; false means the group is shutting down and the worker should stop. */
-	private static boolean offer(ArrayBlockingQueue<Page> output, Page page, AtomicReference<Throwable> failure,
-			AtomicBoolean cancelled, NativeCancellationToken cancellation) throws InterruptedException {
-		while (!output.offer(page, 50, TimeUnit.MILLISECONDS)) {
-			if (cancelled.get() || failure.get() != null) {
-				return false;
+	/**
+	 * One consumer, two queued pages per worker in total. Independent queues let a full scan keep adjacent predicate
+	 * and key runs together while bounding a fast producer's share of the buffer. An empty queue never holds up a ready
+	 * peer. A preference ends with the current window, so a worker claiming another window must compete again with the
+	 * older windows. This is a locality preference, not an ordering guarantee.
+	 */
+	private static final class PageOutput {
+		private final List<ArrayBlockingQueue<Page>> queues;
+		private final Semaphore ready;
+		// Only the consumer chooses a preferred queue or removes a page, including during shutdown.
+		private ArrayBlockingQueue<Page> preferred;
+		private long rangeStart;
+
+		PageOutput(int workers, boolean preferRanges) {
+			if (preferRanges) {
+				queues = new ArrayList<>(workers);
+				for (int i = 0; i < workers; i++) {
+					queues.add(new ArrayBlockingQueue<>(2));
+				}
+				ready = new Semaphore(0);
+			} else {
+				queues = List.of(new ArrayBlockingQueue<>(workers * 2));
+				ready = null;
 			}
-			// The repository may wait for this worker's read operation before closing the delegate.
-			cancellation.check();
 		}
-		return true;
+
+		boolean offer(int worker, Page page, AtomicReference<Throwable> failure, AtomicBoolean cancelled,
+				NativeCancellationToken cancellation) throws InterruptedException {
+			var queue = queues.get(ready == null ? 0 : worker);
+			while (!queue.offer(page, 50, TimeUnit.MILLISECONDS)) {
+				if (cancelled.get() || failure.get() != null) {
+					return false;
+				}
+				// Repository close may wait for this worker's read operation before closing the delegate.
+				cancellation.check();
+			}
+			if (ready != null) {
+				ready.release();
+			}
+			return true;
+		}
+
+		Page poll() {
+			if (ready == null) {
+				return queues.getFirst().poll();
+			}
+			return ready.tryAcquire() ? removeReady() : null;
+		}
+
+		Page poll(long timeout, TimeUnit unit) throws InterruptedException {
+			if (ready == null) {
+				return queues.getFirst().poll(timeout, unit);
+			}
+			return ready.tryAcquire(timeout, unit) ? removeReady() : null;
+		}
+
+		private Page removeReady() {
+			if (preferred != null) {
+				Page next = preferred.peek();
+				if (next != null && next.rangeStart == rangeStart) {
+					return preferred.remove();
+				}
+			}
+			preferred = null;
+			for (int i = 0; i < queues.size(); i++) {
+				var queue = queues.get(i);
+				Page next = queue.peek();
+				if (next != null && (preferred == null || next.rangeStart < rangeStart)) {
+					preferred = queue;
+					rangeStart = next.rangeStart;
+				}
+			}
+			// Each successful offer publishes one permit, including END behind the worker's last data page.
+			assert preferred != null;
+			return preferred.remove();
+		}
+
+		void clear() {
+			for (var queue : queues) {
+				queue.clear();
+			}
+			if (ready != null) {
+				ready.drainPermits();
+			}
+		}
 	}
 
 	private static void awaitTasks(NativeExecutionContext.WorkerTasks tasks) {
@@ -1391,14 +1472,16 @@ final class LmdbNativeParallelKernelRows {
 
 	/** One worker's packed output batch: {@code count} rows of {@code rows.length / count} columns each. */
 	private static final class Page {
-		static final Page END = new Page(new long[0], 0);
+		static final Page END = new Page(new long[0], 0, Long.MAX_VALUE);
 
 		final long[] rows;
 		final int count;
+		final long rangeStart;
 
-		Page(long[] rows, int count) {
+		Page(long[] rows, int count, long rangeStart) {
 			this.rows = rows;
 			this.count = count;
+			this.rangeStart = rangeStart;
 		}
 	}
 
@@ -1490,7 +1573,7 @@ final class LmdbNativeParallelKernelRows {
 		private final int[] columnSlots;
 		private final NativeLmdbQuerySource.ParallelSource[] sources;
 		private final LmdbNativeParallelPipelines.TaskReservation reservation;
-		private final ArrayBlockingQueue<Page> output;
+		private final PageOutput output;
 		private final AtomicReference<Throwable> failure;
 		private final AtomicReference<RuntimeException> ownerCancellation;
 		private final AtomicBoolean cancelled;
@@ -1513,7 +1596,7 @@ final class LmdbNativeParallelKernelRows {
 		private final Reservation workerMemory;
 
 		ParallelKernelRowCursor(RowState row, int[] columnSlots, NativeLmdbQuerySource.ParallelSource[] sources,
-				LmdbNativeParallelPipelines.TaskReservation reservation, ArrayBlockingQueue<Page> output,
+				LmdbNativeParallelPipelines.TaskReservation reservation, PageOutput output,
 				AtomicReference<Throwable> failure, AtomicReference<RuntimeException> ownerCancellation,
 				AtomicBoolean cancelled, NativeCancellationToken workerCancellation,
 				NativeExecutionContext.WorkerTasks tasks,
