@@ -19,7 +19,7 @@ After this change the merged pass takes the removals as given. Absent and repeat
 - [x] (2026-12-16) Research and design (this document).
 - [x] (2026-12-16 12:40Z) Milestone 0: baseline at 893e619cb5. Per update: 1.000 `statementExists` calls (299,927 for 300,000 removals through the API; the 73 missing ones were not traced, see `Surprises & Discoveries`), one `storedQuadsInInputOrder` call per transaction of 1,000 at 3.05 ms, against 23.1 ms for the whole `storeTriplesAlignedWithRemovals` call (13%, inflated by method timing). Plain update times 44.6, 34.2, 33.8 µs while the load rose to 3.75; not usable. Evidence in `merged-removal-existence-evidence.txt` (untracked, repository root).
 - [x] (2026-12-16 13:35Z) Milestone 1: replay reports which removals it applied. `ReplayAction.remove` now receives the record number and returns whether it removed the quad; the map-full replay stores that in `replayResults`, and `removeTriples` returns whether its handler saw a removal. Red: 8 compile errors in `TxnMutationJournalTest` at the new signature; green: that class 13/13 and 220 tests in `TxnMutationJournalTest`, `TripleStore*Test`, `LmdbMergedUpdateSinkTest`. The new `replayResults` entries are not read yet; Milestone 2's map-full tests cover them.
-- [ ] Milestone 2: the merged pass takes removals as given.
+- [x] (2026-12-16 14:30Z) Milestone 2: the merged pass takes removals as given. Red: `aMergedUpdateLooksUpNoRemovalBeforeItsPass` saw 1,600 lookups; the two guard tests passed before and after. Green: `TripleStoreMergedUpdateTest` 11/11, and 293 tests in the journal, `TripleStore*`, sink, chunk, `QueryBenchmarkTest` and `ScratchQuery3LossTest` selection.
 - [ ] Milestone 3: measurement and module run.
 
 
@@ -28,6 +28,8 @@ After this change the merged pass takes the removals as given. Absent and repeat
 - Observation (design): the pre-check is not only a lookup. Its comment says "The batch journals and reports what it is given, so it must only see quads that are there", and the reason is the map-full path: when LMDB's map is full, the batch is undone and replayed from the replay journal, and the replay's `remove` callback (`TxnMutationJournal.ReplayAction.remove`) returns nothing. After a replay, therefore, only the pre-check knows which removals existed. Milestone 1 closes that gap first.
 
 - Observation (Milestone 0): `statementExists` runs 299,927 times for 300,000 removals through the API. Not traced; the likely cause is a statement picked twice in one transaction, whose second removal targets the replacement added earlier in that transaction and only cancels that addition, so it never reaches the store. If so, the harness does not exercise repeated removals at the store level, and the unit tests must.
+- Observation (Milestone 2): the counter for the test went into the lookup loop of `storedQuadsInInputOrder`, not into `statementExists`, because `statementExists` has a second caller (an existence query) that the test must not count.
+- Observation (Milestone 2): `reportMergedRemovals` used to set the store's "changed" flags (`nativeMutation`, `tripleMutation`) for every merged batch with removals; it now sets them only when a removal was applied. That matches `removeQuads`, which sets them in `removeSelectedBatch` and calls it only when its pre-check found a stored quad. A batch whose removals were all absent and whose additions were all stored no longer marks the transaction as changed.
 
 ## Decision Log
 

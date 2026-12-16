@@ -22,7 +22,10 @@ import static org.mockito.Mockito.mockStatic;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Random;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -285,6 +288,167 @@ class TripleStoreMergedUpdateTest {
 			assertThat(rows(store, -1, REPLACED, -1, -1)).containsExactlyInAnyOrderElementsOf(
 					asStrings(replacedQuads(50)));
 		}
+	}
+
+	@Test
+	void aMergedUpdateLooksUpNoRemovalBeforeItsPass() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			seed(store);
+			long checks = store.removalExistenceChecks();
+			List<long[]> reported = new ArrayList<>();
+
+			merged(store, replacedQuads(50), replacedQuads(60), reported::add, index -> {
+			});
+
+			// the main index's own pass finds every removal
+			assertThat(store.removalExistenceChecks() - checks).isZero();
+			assertThat(asStrings(reported)).containsExactlyElementsOf(asStrings(replacedQuads(50)));
+		}
+	}
+
+	@Test
+	void mapFullReplayReportsOnlyStoredRemovalsOnce() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			seed(store);
+			List<long[]> stored = replacedQuads(50);
+			List<long[]> removals = new ArrayList<>();
+			for (int i = 0; i < stored.size(); i++) {
+				removals.add(stored.get(i));
+				if (i % 4 == 0) {
+					long[] quad = stored.get(i);
+					removals.add(new long[] { quad[0], REPLACED, 99, quad[3] }); // absent
+				}
+				if (i % 5 == 3) {
+					removals.add(stored.get(i - 3).clone()); // repeat of an earlier removal
+				}
+			}
+			List<long[]> reported = new ArrayList<>();
+			List<Integer> added = new ArrayList<>();
+			int[] injected = { 0 };
+			boolean[] armed = { false };
+
+			store.startTransaction();
+			try (MockedStatic<LMDB> lmdb = mockStatic(LMDB.class, invocation -> {
+				if (armed[0] && invocation.getMethod().getName().equals("mdb_cursor_put")) {
+					armed[0] = false;
+					injected[0]++;
+					return MDB_MAP_FULL;
+				}
+				return invocation.callRealMethod();
+			})) {
+				armed[0] = true;
+				apply(store, removals, replacedQuads(60), reported::add, added::add);
+			}
+			store.commit();
+
+			assertThat(injected[0]).as("map-full injected").isEqualTo(1);
+			assertThat(asStrings(reported)).containsExactlyElementsOf(asStrings(stored));
+			assertThat(added).hasSize(SUBJECTS * 8);
+			assertThat(rows(store, -1, REPLACED, -1, -1)).containsExactlyInAnyOrderElementsOf(
+					asStrings(replacedQuads(60)));
+			try (Txn txn = store.getTxnManager().createReadTxn()) {
+				assertThat(store.countTriples(txn, -1, -1, -1, -1, true)).isEqualTo(SUBJECTS * 32L);
+			}
+		}
+	}
+
+	@Test
+	void randomMergedUpdatesMatchAModel() throws Exception {
+		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			Random random = new Random(41);
+			TreeMap<String, long[]> model = new TreeMap<>();
+			List<long[]> initial = new ArrayList<>();
+			while (model.size() < 400) {
+				long[] quad = randomQuad(random);
+				if (model.putIfAbsent(Arrays.toString(quad), quad) == null) {
+					initial.add(quad);
+				}
+			}
+			merged(store, List.of(), initial, quad -> {
+			}, index -> {
+			});
+
+			for (int batch = 0; batch < 30; batch++) {
+				List<long[]> stored = new ArrayList<>(model.values());
+				List<long[]> removals = new ArrayList<>();
+				int removalCount = 1 + random.nextInt(120);
+				for (int i = 0; i < removalCount; i++) {
+					int kind = random.nextInt(10);
+					if (kind < 6) {
+						removals.add(stored.get(random.nextInt(stored.size())).clone());
+					} else if (kind < 8 && !removals.isEmpty()) {
+						removals.add(removals.get(random.nextInt(removals.size())).clone()); // repeat
+					} else {
+						removals.add(randomQuad(random)); // usually absent
+					}
+				}
+				// distinct additions: new quads, already stored ones, and quads removed in this batch
+				TreeMap<String, long[]> additionSet = new TreeMap<>();
+				int additionCount = 1 + random.nextInt(120);
+				while (additionSet.size() < additionCount) {
+					long[] quad = random.nextInt(5) == 0 ? removals.get(random.nextInt(removals.size())).clone()
+							: randomQuad(random);
+					additionSet.putIfAbsent(Arrays.toString(quad), quad);
+				}
+				List<long[]> additions = new ArrayList<>(additionSet.values());
+				Collections.shuffle(additions, random);
+
+				// expected: removals first, each stored one reported once in input order; then the additions
+				List<String> expectedRemoved = new ArrayList<>();
+				for (long[] removal : removals) {
+					String key = Arrays.toString(removal);
+					if (model.remove(key) != null) {
+						expectedRemoved.add(key);
+					}
+				}
+				List<Integer> expectedAdded = new ArrayList<>();
+				for (int i = 0; i < additions.size(); i++) {
+					if (model.putIfAbsent(Arrays.toString(additions.get(i)), additions.get(i)) == null) {
+						expectedAdded.add(i);
+					}
+				}
+
+				List<long[]> reported = new ArrayList<>();
+				List<Integer> added = new ArrayList<>();
+				boolean mapFull = batch % 5 == 4;
+				int[] injected = { 0 };
+				boolean[] armed = { false };
+				store.startTransaction();
+				try (MockedStatic<LMDB> lmdb = mapFull ? mockStatic(LMDB.class, invocation -> {
+					if (armed[0] && invocation.getMethod().getName().equals("mdb_cursor_put")) {
+						armed[0] = false;
+						injected[0]++;
+						return MDB_MAP_FULL;
+					}
+					return invocation.callRealMethod();
+				}) : null) {
+					armed[0] = mapFull;
+					apply(store, removals, additions, reported::add, added::add);
+				}
+				store.commit();
+
+				String label = "batch " + batch + (mapFull ? " (map full)" : "");
+				assertThat(injected[0]).as(label).isEqualTo(mapFull ? 1 : 0);
+				assertThat(asStrings(reported)).as(label).containsExactlyElementsOf(expectedRemoved);
+				assertThat(added).as(label).containsExactlyElementsOf(expectedAdded);
+				List<String> expectedRows = new ArrayList<>(model.keySet());
+				Collections.sort(expectedRows);
+				assertThat(rows(store, -1, -1, -1, -1)).as(label + " spoc").containsExactlyElementsOf(expectedRows);
+				List<String> byPredicate = new ArrayList<>(rows(store, -1, 1, -1, -1));
+				byPredicate.addAll(rows(store, -1, 2, -1, -1));
+				assertThat(byPredicate).as(label + " posc").containsExactlyInAnyOrderElementsOf(expectedRows);
+				try (Txn txn = store.getTxnManager().createReadTxn()) {
+					assertThat(store.countTriples(txn, -1, -1, -1, -1, true)).as(label + " count")
+							.isEqualTo(model.size());
+				}
+			}
+		}
+	}
+
+	/** A quad over a small value space, so that removals and additions often meet. */
+	private static long[] randomQuad(Random random) {
+		return new long[] { 1 + random.nextInt(20), 1 + random.nextInt(2), 1 + random.nextInt(30),
+				random.nextInt(3) == 0 ? 5 : 0 };
 	}
 
 	/** A replay decision that keeps no journal: map-full makes the caller retry the whole transaction. */
