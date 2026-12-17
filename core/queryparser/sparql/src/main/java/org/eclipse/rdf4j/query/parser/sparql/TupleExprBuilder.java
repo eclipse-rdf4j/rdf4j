@@ -597,6 +597,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		reserveVariableNames(node);
 
 		queryHints = new QueryHintCollector(true);
+		queryHints.declareQueryPragmas(node.getPragmas());
 
 		// Skip the prolog, any information it contains should already have been
 		// processed
@@ -1872,6 +1873,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	public TupleExpr visit(ASTGraphPatternGroup node, Object data) throws VisitorException {
 		GraphPattern parentGP = graphPattern;
 		QueryHintCollector.GroupScope hints = queryHints.newGroup();
+		hints.declarePragmas(node.getPragmas());
 		graphPattern = new GraphPattern(parentGP);
 		graphPattern.setHintScope(hints);
 
@@ -1964,6 +1966,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	public Object visit(ASTOptionalGraphPattern node, Object data) throws VisitorException {
 		GraphPattern parentGP = graphPattern;
 		QueryHintCollector.GroupScope hints = queryHints.newGroup();
+		hints.declarePragmas(node.getPragmas());
 		graphPattern = new GraphPattern(parentGP);
 		graphPattern.setHintScope(hints);
 
@@ -3848,6 +3851,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 
 		// Build the right argument in a new graph pattern (inherits context/scope)
 		QueryHintCollector.GroupScope rightHints = queryHints.newGroup();
+		rightHints.declarePragmas(node.getPragmas());
 		graphPattern = new GraphPattern(parentGP);
 		graphPattern.setHintScope(rightHints);
 		boolean directSubSelect = node.jjtGetNumChildren() == 1 && isDirectSubSelect(node.jjtGetChild(0));

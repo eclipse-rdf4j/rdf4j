@@ -45,6 +45,8 @@ class QueryHintJoinOrderTest {
 	private static final String PLAIN = "SELECT * WHERE { " + PATTERNS + " }";
 	private static final String HINT_TRIPLE = "PREFIX hint: <" + QueryHints.NAMESPACE + ">\n"
 			+ "SELECT * WHERE { hint:Group hint:joinOrder \"fixed\" . " + PATTERNS + " }";
+	private static final String GROUP_PRAGMA = "SELECT * WHERE { #pragma rdf4j.joinOrder fixed\n" + PATTERNS + " }";
+	private static final String QUERY_PRAGMA = "#pragma rdf4j.joinOrder fixed\n" + PLAIN;
 
 	private static final Pattern PREDICATE = Pattern.compile("value=urn:([pqr])\\b");
 
@@ -108,10 +110,22 @@ class QueryHintJoinOrderTest {
 	}
 
 	@Test
-	void hintTripleDoesNotChangeTheResults() {
+	void groupPragmaKeepsTheWrittenJoinOrder() {
+		assertThat(predicatesInOptimizedPlan(GROUP_PRAGMA)).containsExactly("p", "q", "r");
+	}
+
+	@Test
+	void queryPragmaKeepsTheWrittenJoinOrder() {
+		assertThat(predicatesInOptimizedPlan(QUERY_PRAGMA)).containsExactly("p", "q", "r");
+	}
+
+	@Test
+	void hintsDoNotChangeTheResults() {
 		Set<Map<String, String>> expected = results(PLAIN);
 
 		assertThat(expected).hasSize(1);
 		assertThat(results(HINT_TRIPLE)).isEqualTo(expected);
+		assertThat(results(GROUP_PRAGMA)).isEqualTo(expected);
+		assertThat(results(QUERY_PRAGMA)).isEqualTo(expected);
 	}
 }
