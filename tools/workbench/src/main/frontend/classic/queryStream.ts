@@ -3847,6 +3847,9 @@ namespace workbench {
             try {
                 worker = createRowStoreWorker(config);
             } catch (error) {
+                if (reopened) {
+                    reopened.releaseLock();
+                }
                 return Promise.reject(error);
             }
 
@@ -6645,7 +6648,7 @@ namespace workbench {
                 var message = this.errorMessageForDisplay();
                 var classified = this.appendFailure || !error || error.status === 403
                     || ['timeout', 'cancelled', 'circuit-breaker', 'incomplete', 'empty-query', 'saved-result-busy',
-                        'saved-result-gone'].indexOf(error.code) >= 0
+                        'saved-result-gone', 'saved-result-unavailable'].indexOf(error.code) >= 0
                     || message !== error.message;
                 var location = classified ? null : errorLocation(message);
                 this.errorResult.textContent = '';
@@ -7179,11 +7182,17 @@ namespace workbench {
                     }
                     if (!this.disposed) {
                         this.batchContexts = [];
-                        var busy = error && error.code === 'busy';
-                        this.fail(busy
-                            ? 'This saved result is open in another window. Close it there, or execute the query again.'
-                            : 'The saved result is no longer stored in this browser. Execute the query again to see it.',
-                            busy ? 'saved-result-busy' : 'saved-result-gone');
+                        if (error && error.code === 'busy') {
+                            this.fail('This saved result is open in another window. Close it there, or execute the query again.',
+                                'saved-result-busy');
+                        } else if (error && error.code === 'gone') {
+                            this.fail('The saved result is no longer stored in this browser. Execute the query again to see it.',
+                                'saved-result-gone');
+                        } else {
+                            // A cancelled worker load can leave the stored rows intact. Keep the tab's reference.
+                            this.fail('The saved result could not be opened. Reload the page to try again.',
+                                'saved-result-unavailable');
+                        }
                     }
                     return 0;
                 });
@@ -7301,7 +7310,7 @@ namespace workbench {
                     total: state.complete && Number.isSafeInteger(total) ? total : null,
                     complete: !!state.complete,
                     error: !!state.error,
-                    // Why it failed, when it says (saved-result-busy, saved-result-gone: a saved result did not open).
+                    // The tab only forgets a saved result when the store reports it gone.
                     errorCode: state.error && state.error.code || null
                 };
                 var key = JSON.stringify(detail);
