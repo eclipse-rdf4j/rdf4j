@@ -450,10 +450,8 @@ test('mixed blank and IRI selections query together and paged expansion yields e
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-response.txt`), responseText);
 			expansionEvidence.afterResponse = await graphDiagnosticSnapshot(graphPage);
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-diagnostics.json`), JSON.stringify(expansionEvidence, null, 2));
-			await expect.poll(async () => {
-				const current = aliceNode.locator('.node-more');
-				return (await current.count()) === 0 || (await current.first().textContent()) !== before;
-			}, { timeout: 15000 }).toBe(true);
+			// Read presence and text together. The last page removes the badge as soon as it renders.
+			await expect.poll(() => badge.allTextContents(), { timeout: 15000 }).not.toEqual([before]);
 			expansionEvidence.settled = await graphDiagnosticSnapshot(graphPage);
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-diagnostics.json`), JSON.stringify(expansionEvidence, null, 2));
 		} catch (error) {
