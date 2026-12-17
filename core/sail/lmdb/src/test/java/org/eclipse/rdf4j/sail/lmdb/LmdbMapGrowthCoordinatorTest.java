@@ -683,6 +683,9 @@ class LmdbMapGrowthCoordinatorTest {
 		LmdbStore store = newStore(dataDir, 100);
 		store.init();
 		try {
+			// A standalone replay cannot take over a startup maintenance writer's continuation.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 10, TimeUnit.SECONDS);
+			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS));
 			LmdbSailStore backing = store.getBackingStore();
 			Object owner = new Object();
 			try (var outer = backing.beginMapGrowthAttempt(owner)) {

@@ -1324,6 +1324,25 @@ class LmdbSailStore implements SailStore {
 			return begin(requestedOwner, 0L);
 		}
 
+		private MapGrowthAttempt beginStatementReplay(Object owner, long generation) throws IOException {
+			lock.lock();
+			try {
+				// A frozen batch can hit hard capacity without an earlier growth warning. Readers still
+				// need classification after grace expires and replacement snapshots before admission reopens.
+				// A buffered writer alone has no snapshot to replace and must not hold admission closed.
+				if (episode == null && views.keySet()
+						.stream()
+						.anyMatch(view -> view.observer != null
+								&& view.attempt != null && !view.attempt.closed && !ownedBy(view, owner))) {
+					certifyEmergency(owner);
+					startManagedGrowth();
+				}
+				return begin(owner, generation);
+			} finally {
+				lock.unlock();
+			}
+		}
+
 		/** Projected growth has no replay certificate: its sole-participant proof and freeze must be atomic. */
 		private MapGrowthAttempt beginProjectedWrite(Object owner) throws IOException {
 			lock.lock();
@@ -1613,6 +1632,15 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		private void startManagedGrowth() throws IOException {
+			GrowthEpisode requestedEpisode = createEpisode(new Object(), true);
+			episode = requestedEpisode;
+			requestedEpisode.managed = true;
+			requestedEpisode.deadlineNanos = Long.MAX_VALUE;
+			changePhase(requestedEpisode, GrowthPhase.DRAIN_WRITERS);
+			growthExecutor.execute(() -> driveGrowth(requestedEpisode));
+		}
+
 		private MapGrowthAttempt beginWarning(Object requestedOwner, long tripleDemand, long valueDemand,
 				boolean exhausted)
 				throws IOException {
@@ -1630,12 +1658,7 @@ class LmdbSailStore implements SailStore {
 					return null;
 				}
 				if (episode == null) {
-					episode = createEpisode(new Object(), true);
-					episode.managed = true;
-					episode.deadlineNanos = Long.MAX_VALUE;
-					changePhase(episode, GrowthPhase.DRAIN_WRITERS);
-					GrowthEpisode requestedEpisode = episode;
-					growthExecutor.execute(() -> driveGrowth(requestedEpisode));
+					startManagedGrowth();
 				}
 				if (!episode.managed) {
 					return null;
@@ -6225,7 +6248,7 @@ class LmdbSailStore implements SailStore {
 		retained.checkActive();
 		try {
 			if (retained.growth == null) {
-				retained.growth = mapGrowthCoordinator.begin(owner, certificate.generation());
+				retained.growth = mapGrowthCoordinator.beginStatementReplay(owner, certificate.generation());
 			}
 			MapGrowthAttempt growth = retained.growth;
 			growth.startStatementReplay(certificate.generation());

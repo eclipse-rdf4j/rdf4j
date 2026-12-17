@@ -354,6 +354,7 @@ class LmdbFrozenReplayTest {
 		Set<Statement> expected = commitPeer ? Set.copyOf(rows) : Set.of(rows.getFirst());
 		try {
 			repository.init();
+			awaitStartupMaintenance(store);
 			store.probe.reset();
 			try (SailRepositoryConnection writer = repository.getConnection();
 					SailRepositoryConnection peer = repository.getConnection()) {
@@ -368,6 +369,10 @@ class LmdbFrozenReplayTest {
 						? store.getBackingStore().beginMapGrowthWarning(writer.getSailConnection())
 						: null) {
 					writer.commit();
+				}
+				if (!managed) {
+					assertFalse(store.getBackingStore().growthAdmissionClosed(),
+							"A buffered peer without an open read must not hold admission after statement replay");
 				}
 				if (commitPeer) {
 					peer.commit();

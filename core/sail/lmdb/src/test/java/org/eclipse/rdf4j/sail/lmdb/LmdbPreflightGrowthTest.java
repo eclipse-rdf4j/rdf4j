@@ -243,10 +243,15 @@ class LmdbPreflightGrowthTest {
 		}
 	}
 
-	@Test
-	void repeatedPrefixCanUnderestimateTheTailWithoutPublishingRolledBackRows(@TempDir File dataDir) {
-		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig().setValueDBSize(4L << 20));
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void repeatedPrefixCanUnderestimateTheTailWithoutPublishingRolledBackRows(boolean oversized,
+			@TempDir File dataDir) {
+		long valueMap = (oversized ? 8L : 4L) << 20;
+		ProbeStore store = new ProbeStore(dataDir, new LmdbStoreConfig().setValueDBSize(valueMap));
 		IRI predicate = VF.createIRI("urn:tail:p");
+		// Split reservations let short IRIs fit. Make the unsampled tail itself exceed the map to require replay.
+		String suffix = oversized ? "x".repeat(Math.toIntExact(valueMap / (1000 - 64) + 1)) : "";
 		store.init();
 		try (var writer = store.getConnection()) {
 			var backing = store.getBackingStore();
@@ -260,22 +265,30 @@ class LmdbPreflightGrowthTest {
 						writer.addStatement(shared, predicate, VF.createLiteral(i));
 					} else {
 						writer.addStatement(VF.createIRI("urn:s:" + batch + ":" + i), predicate,
-								VF.createIRI("urn:o:" + batch + ":" + i));
+								VF.createIRI("urn:o:" + batch + ":" + i + suffix));
 					}
 				}
 				try (var publication = store.getBackingStore().beginPublication(writer)) {
 					writer.prepare();
 				}
+				assertEquals(1000, store.sampleCandidates.get());
+				assertTrue(store.sampleForecast.get() >= 0);
 				if (batch == 1) {
 					writer.commit();
-					assertTrue(backing.growthMetricsSnapshot().statementReplays() > replays);
+					if (oversized) {
+						assertEquals(valueMap, store.firstNativeValueMap.get());
+						assertTrue(backing.growthMetricsSnapshot().statementReplays() > replays);
+					} else {
+						assertEquals(replays, backing.growthMetricsSnapshot().statementReplays());
+					}
 				} else {
 					writer.rollback();
 				}
 				assertEquals(batch == 0 ? 0 : 1000, writer.size());
 				assertEquals(batch == 1, writer.hasStatement(shared, predicate, VF.createLiteral(0), false));
 			}
-			assertTrue(writer.hasStatement(VF.createIRI("urn:s:1:999"), predicate, VF.createIRI("urn:o:1:999"), false));
+			assertTrue(writer.hasStatement(VF.createIRI("urn:s:1:999"), predicate, VF.createIRI("urn:o:1:999" + suffix),
+					false));
 		} finally {
 			store.shutDown();
 		}
