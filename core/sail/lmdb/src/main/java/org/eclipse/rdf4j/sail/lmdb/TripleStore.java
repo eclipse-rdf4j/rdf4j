@@ -5600,6 +5600,13 @@ class TripleStore implements Closeable {
 		return updater.removedRows();
 	}
 
+	/** Number of quads looked up in the main index to filter a removal batch, for tests. */
+	long removalExistenceChecks() {
+		return removalExistenceChecks;
+	}
+
+	private long removalExistenceChecks;
+
 	private final ChunkRemover chunkRemover = new ChunkRemover();
 
 	/** Number of chunks the batched index remover has read from LMDB, for tests. */
@@ -6183,9 +6190,14 @@ class TripleStore implements Closeable {
 						}
 
 						@Override
-						public void remove(long subj, long pred, long obj, long context, boolean explicit)
-								throws IOException {
-							removeQuadDirect(subj, pred, obj, context, explicit);
+						public boolean remove(long subj, long pred, long obj, long context, boolean explicit,
+								long record) throws IOException {
+							boolean removed = removeQuadDirect(subj, pred, obj, context, explicit);
+							if (replayResults != null && record >= captureStart
+									&& record - captureStart < replayResults.length) {
+								replayResults[(int) (record - captureStart)] = removed;
+							}
+							return removed;
 						}
 
 						@Override
@@ -6660,7 +6672,11 @@ class TripleStore implements Closeable {
 
 	@FunctionalInterface
 	private interface PhysicalAlignedWrite {
-		void execute(boolean[] added) throws IOException;
+		/**
+		 * @param added   set per addition, in input order, when it was stored
+		 * @param removed set per removal, in input order, when it was removed; {@code null} without removals
+		 */
+		void execute(boolean[] added, boolean[] removed) throws IOException;
 	}
 
 	/**
@@ -6707,24 +6723,26 @@ class TripleStore implements Closeable {
 			}
 		}
 		boolean[] added = new boolean[count];
-		// replay reports store results by record, counted from the first (removal) record of this batch
+		boolean[] removed = removalCount == 0 ? null : new boolean[removalCount];
+		// replay reports results by record, counted from the first (removal) record of this batch
 		boolean[] replayResults = removalCount == 0 ? added : new boolean[removalCount + count];
 		capturedDerivedEventCount = 0;
 		captureDerivedMutations = true;
 		try {
 			try {
-				physical.execute(added);
+				physical.execute(added, removed);
 			} catch (MapFullException capacity) {
 				if (!usesReplayJournal()) {
 					growForTransactionRetry(0L, capacity);
 				}
 				resizeAndReplay(firstRecord, replayResults);
 				if (replayResults != added) {
+					System.arraycopy(replayResults, 0, removed, 0, removalCount);
 					System.arraycopy(replayResults, removalCount, added, 0, count);
 				}
 			}
 			if (removalCount > 0) {
-				reportMergedRemovals(removals, explicit);
+				reportMergedRemovals(removals, removed, explicit);
 			}
 			int addedCount = 0;
 			for (boolean result : added) {
@@ -6759,8 +6777,8 @@ class TripleStore implements Closeable {
 			boolean explicit, boolean mayHaveInferred, IntConsumer addedConsumer, SortedIndexEntries main,
 			PreparedSecondaryIndexesSupplier secondary) throws IOException {
 		writeLogicalAlignedBatch(new AlignedInput(subject, predicate, object, context), count, explicit, addedConsumer,
-				null, added -> storeTriplesAlignedOptimized(subject, predicate, object, context, count, explicit,
-						mayHaveInferred, index -> added[index] = true, main, secondary, null));
+				null, (added, removed) -> storeTriplesAlignedOptimized(subject, predicate, object, context, count,
+						explicit, mayHaveInferred, index -> added[index] = true, main, secondary, null, null));
 	}
 
 	/**
@@ -6780,61 +6798,44 @@ class TripleStore implements Closeable {
 			removeQuads(removeSubj, removePred, removeObj, removeContext, removeCount, explicit, removedHandler);
 			removeCount = 0;
 		}
-		List<long[]> stored = List.of();
-		if (removeCount > 0) {
-			checkReplayFailure();
-			if (writeTxn == 0) {
-				throw new IllegalStateException("Mutation requires an active TripleStore write transaction");
-			}
-			stored = storedQuadsInInputOrder(removeSubj, removePred, removeObj, removeContext, removeCount,
-					explicit);
-		}
-		if (stored.isEmpty()) {
+		if (removeCount == 0) {
 			if (count > 0) {
 				storeTriplesAligned(subj, pred, obj, context, count, explicit, mayHaveInferred, addedIndexConsumer,
 						preparedMainIndex, preparedSecondaryIndexesSupplier);
 			}
 			return;
 		}
-		MergedRemovals removals = MergedRemovals.of(stored, removedHandler);
+		// absent and repeated removals are found by the main index's own pass
+		MergedRemovals removals = new MergedRemovals(removeSubj, removePred, removeObj, removeContext, removeCount,
+				removedHandler);
 		writeLogicalAlignedBatch(new AlignedInput(subj, pred, obj, context), count, explicit, addedIndexConsumer,
-				removals, added -> storeTriplesAlignedOptimized(subj, pred, obj, context, count, explicit,
-						mayHaveInferred, index -> added[index] = true, preparedMainIndex,
-						preparedSecondaryIndexesSupplier, removals));
+				removals, (added, removed) -> storeTriplesAlignedOptimized(subj, pred, obj, context, count,
+						explicit, mayHaveInferred, index -> added[index] = true, preparedMainIndex,
+						preparedSecondaryIndexesSupplier, removals, removed));
 	}
 
-	/** Stored quads to remove in a merged update, as parallel arrays in input order, and their callback. */
+	/**
+	 * Quads to remove in a merged update, as parallel arrays in input order (the first {@code count} entries), and
+	 * their callback. Some may be absent or repeated; the main index's pass decides which are removed.
+	 */
 	private record MergedRemovals(long[] subj, long[] pred, long[] obj, long[] context, int count,
 			Consumer<long[]> handler) {
-
-		static MergedRemovals of(List<long[]> quads, Consumer<long[]> handler) {
-			int count = quads.size();
-			long[] subj = new long[count];
-			long[] pred = new long[count];
-			long[] obj = new long[count];
-			long[] context = new long[count];
-			for (int i = 0; i < count; i++) {
-				long[] quad = quads.get(i);
-				subj[i] = quad[TripleIndex.SUBJ_IDX];
-				pred[i] = quad[TripleIndex.PRED_IDX];
-				obj[i] = quad[TripleIndex.OBJ_IDX];
-				context[i] = quad[TripleIndex.CONTEXT_IDX];
-			}
-			return new MergedRemovals(subj, pred, obj, context, count, handler);
-		}
 	}
 
 	/**
 	 * Reports the removals of a merged update as {@link #removeSelectedBatch} does: derived statistics and the handler
-	 * per quad in input order. Removals are never replayed with derived events, so they are recorded directly, ahead of
-	 * the additions' captured events.
+	 * per removed quad in input order; {@code removed} marks the rows the main index's pass removed. Removals are never
+	 * replayed with derived events, so they are recorded directly, ahead of the additions' captured events.
 	 */
-	private void reportMergedRemovals(MergedRemovals removals, boolean explicit) {
-		nativeMutation = true;
-		tripleMutation = true;
+	private void reportMergedRemovals(MergedRemovals removals, boolean[] removed, boolean explicit) {
 		captureDerivedMutations = false;
 		try {
 			for (int i = 0; i < removals.count(); i++) {
+				if (!removed[i]) {
+					continue;
+				}
+				nativeMutation = true;
+				tripleMutation = true;
 				long[] quad = { removals.subj()[i], removals.pred()[i], removals.obj()[i], removals.context()[i] };
 				recordFanOutRemoved(quad[0], quad[1], quad[2], quad[3], explicit);
 				removals.handler().accept(quad);
@@ -7361,8 +7362,8 @@ class TripleStore implements Closeable {
 	private void storeTriplesAlignedOptimized(long[] subj, long[] pred, long[] obj, long[] context, int count,
 			boolean explicit, boolean mayHaveInferred, IntConsumer addedIndexConsumer,
 			SortedIndexEntries preparedMainIndex,
-			PreparedSecondaryIndexesSupplier preparedSecondaryIndexesSupplier, MergedRemovals removals)
-			throws IOException {
+			PreparedSecondaryIndexesSupplier preparedSecondaryIndexesSupplier, MergedRemovals removals,
+			boolean[] removedRows) throws IOException {
 		if (count == 0) {
 			return;
 		}
@@ -7430,7 +7431,6 @@ class TripleStore implements Closeable {
 			updater.reset(4, mainIndex.getIndexSplitPosition());
 			updater.setSortedInsertion(true);
 			int removalCount = removals == null ? 0 : removals.count();
-			boolean[] removedRows = removalCount == 0 ? null : new boolean[removalCount];
 			int[] removalMainOrder = null;
 			MergedRemovalFeed mainRemovals = null;
 			if (removalCount > 0) {
@@ -8037,6 +8037,7 @@ class TripleStore implements Closeable {
 					}
 					System.arraycopy(tuple, 0, previous, 0, 4);
 					hasPrevious = true;
+					removalExistenceChecks++;
 					if (statementExists(tuple, splitPoint, cursor, keyVal, dataVal, keyScratch)) {
 						stored[storedCount++] = position;
 					}
@@ -8183,9 +8184,14 @@ class TripleStore implements Closeable {
 				}
 
 				@Override
-				public void remove(long subj, long pred, long obj, long context, boolean removedExplicit)
-						throws IOException {
-					removeTriplesByContext(subj, pred, obj, context, removedExplicit, handler);
+				public boolean remove(long subj, long pred, long obj, long context, boolean removedExplicit,
+						long record) throws IOException {
+					boolean[] removed = { false };
+					removeTriplesByContext(subj, pred, obj, context, removedExplicit, quad -> {
+						removed[0] = true;
+						handler.accept(quad);
+					});
+					return removed[0];
 				}
 
 				@Override
