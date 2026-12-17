@@ -334,6 +334,8 @@ jobs:
         run: |
           # Tomcat uses only public base images. Keep pull configuration local to this job.
           if [[ "${{ matrix.runtime.argument }}" == docker-tomcat ]]; then
+            # Test the freshly pulled Tomcat base without relying on Ubuntu mirrors during index updates.
+            export SKIP_TOMCAT_APT_UPGRADE=true
             DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/docker.XXXXXXXX")"
             export DOCKER_CONFIG
           fi
