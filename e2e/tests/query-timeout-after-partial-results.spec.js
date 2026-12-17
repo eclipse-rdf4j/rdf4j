@@ -73,7 +73,8 @@ test('shows partial rows on a real query timeout, cleans up, then executes again
 	});
 	page.on('requestfailed', request => {
 		if (/\/query(?:[?#]|$)/.test(request.url())) {
-			monitor.errors.push(`Query request failed: ${request.failure()?.errorText || 'unknown error'}`);
+			const failure = request.failure()?.errorText || 'unknown error';
+			monitor.errors.push(`Query request failed: ${request.method()} ${request.url()} (${request.resourceType()}) ${failure}`);
 		}
 	});
 	// The compact stream sends several hundred thousand rows in the one second before the timeout (about 100 MB),
