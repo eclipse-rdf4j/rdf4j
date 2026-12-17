@@ -665,10 +665,10 @@ final class LmdbBtreeRangeCounter {
 	}
 
 	/**
-	 * A slot covers 1/(product of fanouts along its path) of the rank axis. Its logical density is therefore
-	 * rows/slot width, not just rows per chunk. A region of full chunks can occupy very little of the axis
-	 * beside a region of singletons. Bisect the largest observed mass discontinuities under a fixed budget.
-	 * Only the choice of cuts is approximate: every cut is still a real key in the pinned snapshot.
+	 * A slot covers 1/(product of fanouts along its path) of the rank axis. Its logical density is therefore rows/slot
+	 * width, not just rows per chunk. A region of full chunks can occupy very little of the axis beside a region of
+	 * singletons. Bisect the largest observed mass discontinuities under a fixed budget. Only the choice of cuts is
+	 * approximate: every cut is still a real key in the pinned snapshot.
 	 */
 	private Density[] sampleChunkDensities(LmdbDb db, double start, double end, ChunkRowMeasure chunks,
 			BooleanSupplier cancelled, boolean expectPacked) throws IOException {

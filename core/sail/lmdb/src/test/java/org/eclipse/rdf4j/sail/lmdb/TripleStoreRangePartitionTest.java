@@ -131,9 +131,15 @@ public class TripleStoreRangePartitionTest {
 			store(subject, 10, 51, 0, true);
 		}
 		tripleStore.commit();
-		var index = tripleStore.getIndexes().stream().filter(i -> i.toString().equals("posc")).findFirst().orElseThrow();
-		try (Txn txn = tripleStore.getTxnManager().createReadTxn(); MemoryStack stack = MemoryStack.stackPush();
-				var cursor = new LogicalIndexCursor(stack, txn.get(), index.getDB(true), index.getIndexSplitPosition())) {
+		var index = tripleStore.getIndexes()
+				.stream()
+				.filter(i -> i.toString().equals("posc"))
+				.findFirst()
+				.orElseThrow();
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn();
+				MemoryStack stack = MemoryStack.stackPush();
+				var cursor = new LogicalIndexCursor(stack, txn.get(), index.getDB(true),
+						index.getIndexSplitPosition())) {
 			long[] low = { 10, 51, 7, 0 };
 			long[] high = { 10, 51, 4093, 0 };
 			var ranges = cursor.partitionByRank(low, high, 8, () -> false);
@@ -209,7 +215,8 @@ public class TripleStoreRangePartitionTest {
 					for (long[] row; (row = rows.next()) != null; next++) {
 						assertThat(row).containsExactly(next, 10, next > total - 32 ? 9_000_000 : 51, 0);
 					}
-					assertThat(rows.getSourceRowsScannedActual()).isBetween((long) next - start, (long) next - start + 1);
+					assertThat(rows.getSourceRowsScannedActual()).isBetween((long) next - start,
+							(long) next - start + 1);
 				}
 				assertThat(next - start).isBetween(1, total / 4);
 			}

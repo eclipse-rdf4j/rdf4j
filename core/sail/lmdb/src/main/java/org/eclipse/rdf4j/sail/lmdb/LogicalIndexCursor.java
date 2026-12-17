@@ -102,9 +102,9 @@ final class LogicalIndexCursor implements AutoCloseable {
 	}
 
 	/**
-	 * Rank existing inclusive endpoints on one pinned read cursor. Count whole chunks by footer, clipping the first
-	 * and last chunks to their actual row offsets. On the second pass decode only chunks that contain a cut, once
-	 * even if several cuts land in the same chunk. Return null if a wider range requires bounded anchor hints.
+	 * Rank existing inclusive endpoints on one pinned read cursor. Count whole chunks by footer, clipping the first and
+	 * last chunks to their actual row offsets. On the second pass decode only chunks that contain a cut, once even if
+	 * several cuts land in the same chunk. Return null if a wider range requires bounded anchor hints.
 	 */
 	List<RankedRange> partitionByRank(long[] first, long[] last, int partitions, BooleanSupplier cancelled)
 			throws IOException {
