@@ -1597,6 +1597,17 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (existsIntersection != null && !LmdbNativeStrategyPreview.active()) {
 			existsIntersection.prepare(source, row);
 		}
+		if (replaySafe && !typeMatrixOwned && havingCondition == null && LmdbNativePackedFtree.enabled()) {
+			var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
+			var structural = plan == null ? null : LmdbNativeStructuralCount.prepare(plan, row.source);
+			if (structural != null) {
+				offerStructuralCount(arbiter, row, metrics, structural, 1);
+				int workers = structural.workers(row);
+				if (workers > 1 && LmdbNativePackedFtree.parallelGroupsEnabled()) {
+					offerStructuralCount(arbiter, row, metrics, structural, workers);
+				}
+			}
+		}
 		if (indexedCount != null) {
 			LmdbNativeIndexedCount.PreparedCount preparedCount = indexedCount.prepare(row);
 			LmdbNativeWork indexedCountWork = indexedCount.estimateWork(row, preparedCount);
@@ -2275,6 +2286,24 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			return proposal.withCostQuote(kernelQuote(arg, row, tag, workers, admission, shape, subquery));
 		}
 		return withKernelQuote(proposal, arg, row, tag, workers, admission);
+	}
+
+	private void offerStructuralCount(LmdbNativeCandidateOffers<List<BindingSet>> arbiter, RowState row,
+			LmdbNativeAttemptMetrics metrics, LmdbNativeStructuralCount structural, int workers) throws IOException {
+		String tag = workers == 1 ? LmdbNativeStructuralCount.SERIAL : LmdbNativeStructuralCount.PARALLEL;
+		arbiter.offer(tag, () -> estimatedProposal(() -> {
+			BigInteger count = structural.execute(row, workers, tag);
+			if (count == null) {
+				return null;
+			}
+			if (row.runtimePlan != null) {
+				row.runtimePlan.activate(tag, new SlotPlan[0]);
+			}
+			metrics.deferStrategy(explainTarget, tag);
+			QueryBindingSet result = new QueryBindingSet(1);
+			result.addBinding(aggregates[0].name, SimpleValueFactory.getInstance().createLiteral(count));
+			return List.of(result);
+		}, tag, LmdbNativeWork.exact(structural.work())).withCostQuote(structural.quote(workers)));
 	}
 
 	private LmdbNativeStrategyProposal<List<BindingSet>> estimatedProposal(
