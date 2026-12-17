@@ -342,6 +342,9 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 
 	private final Deque<LateralScope> lateralScopes = new ArrayDeque<>();
 
+	/** Query hints of the operation being built; only queries have a query scope. */
+	private QueryHintCollector queryHints = new QueryHintCollector(false);
+
 	private static final class LateralScope {
 
 		private final Set<String> inputBindingNames;
@@ -593,10 +596,13 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	public TupleExpr visit(ASTQueryContainer node, Object data) throws VisitorException {
 		reserveVariableNames(node);
 
+		queryHints = new QueryHintCollector(true);
+
 		// Skip the prolog, any information it contains should already have been
 		// processed
 		TupleExpr result = (TupleExpr) node.getQuery().jjtAccept(this, null);
 		rejectStrayWindowFunctions(result);
+		queryHints.applyQueryHints(result);
 		return result;
 	}
 
@@ -1865,7 +1871,9 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	@Override
 	public TupleExpr visit(ASTGraphPatternGroup node, Object data) throws VisitorException {
 		GraphPattern parentGP = graphPattern;
+		QueryHintCollector.GroupScope hints = queryHints.newGroup();
 		graphPattern = new GraphPattern(parentGP);
+		graphPattern.setHintScope(hints);
 
 		boolean optionalPatternInGroup = false;
 		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
@@ -1873,6 +1881,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 				// building the LeftJoin and resetting the graphPattern.
 				TupleExpr te = graphPattern.buildTupleExpr();
 				graphPattern = new GraphPattern(parentGP);
+				graphPattern.setHintScope(hints);
 				graphPattern.addRequiredTE(te);
 				optionalPatternInGroup = false;
 			}
@@ -1886,6 +1895,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		}
 
 		TupleExpr te = graphPattern.buildTupleExpr();
+		hints.apply(te);
 		if (node.isScopeChange()) {
 			OriginalPathDescriptor.setParsedGroupScope(te, true);
 		}
@@ -1953,13 +1963,16 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	@Override
 	public Object visit(ASTOptionalGraphPattern node, Object data) throws VisitorException {
 		GraphPattern parentGP = graphPattern;
+		QueryHintCollector.GroupScope hints = queryHints.newGroup();
 		graphPattern = new GraphPattern(parentGP);
+		graphPattern.setHintScope(hints);
 
 		super.visit(node, null);
 
 		// remove filter conditions from graph pattern for inclusion as conditions in the OptionalTE
 		List<ValueExpr> optionalConstraints = graphPattern.removeAllConstraints();
 		TupleExpr optional = graphPattern.buildTupleExpr();
+		hints.apply(optional);
 
 		graphPattern = parentGP;
 		graphPattern.addOptionalTE(optional, optionalConstraints);
@@ -2028,7 +2041,9 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		node.jjtGetChild(0).jjtAccept(this, null);
 		TupleExpr rightArg = graphPattern.buildTupleExpr();
 
+		QueryHintCollector.GroupScope hints = parentGP.getHintScope();
 		parentGP = new GraphPattern();
+		parentGP.setHintScope(hints);
 		parentGP.addRequiredTE(new Difference(leftArg, rightArg));
 		graphPattern = parentGP;
 
@@ -3832,13 +3847,16 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		rightInputBindingNames.addAll(leftBindingNames);
 
 		// Build the right argument in a new graph pattern (inherits context/scope)
+		QueryHintCollector.GroupScope rightHints = queryHints.newGroup();
 		graphPattern = new GraphPattern(parentGP);
+		graphPattern.setHintScope(rightHints);
 		boolean directSubSelect = node.jjtGetNumChildren() == 1 && isDirectSubSelect(node.jjtGetChild(0));
 		lateralScopes.push(new LateralScope(rightInputBindingNames, rightInputBindingNames, verifyAssignments));
 		TupleExpr rightArg;
 		try {
 			node.childrenAccept(this, null);
 			rightArg = graphPattern.buildTupleExpr();
+			rightHints.apply(rightArg);
 		} finally {
 			lateralScopes.pop();
 		}
@@ -3848,7 +3866,9 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 		}
 
 		// Reset: subsequent patterns should join with the LATERAL result, not re-join the left arg again
+		QueryHintCollector.GroupScope hints = parentGP.getHintScope();
 		parentGP = new GraphPattern(parentGP);
+		parentGP.setHintScope(hints);
 		parentGP.addRequiredTE(new Lateral(leftArg, rightArg, rightInputBindingNames));
 		parentGP.addConstraints(lateralConstraints);
 		graphPattern = parentGP;
