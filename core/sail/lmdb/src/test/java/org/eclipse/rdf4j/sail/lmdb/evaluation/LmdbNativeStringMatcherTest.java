@@ -316,6 +316,12 @@ final class LmdbNativeStringMatcherTest {
 				long largeAddress = MemoryUtil.memAddress(large);
 				int smallLength = small.remaining();
 				int largeLength = large.remaining();
+				// Warm both the single-chunk and multi-chunk scans before sampling either. Otherwise HotSpot
+				// can resolve the record type or compile the per-chunk cancellation checks in a measured loop.
+				for (int i = 0; i < 16_384; i++) {
+					consumed = matcher.match(smallAddress, smallLength);
+					consumed = matcher.match(largeAddress, largeLength);
+				}
 				long smallLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(smallAddress, smallLength));
 				long largeLoop = allocatedBytes(bean, thread, i -> consumed = matcher.match(largeAddress, largeLength));
 				System.out.printf("ASCII_MATCH_LOOP_ALLOCATION small=%d B, large=%d B%n", smallLoop, largeLoop);
