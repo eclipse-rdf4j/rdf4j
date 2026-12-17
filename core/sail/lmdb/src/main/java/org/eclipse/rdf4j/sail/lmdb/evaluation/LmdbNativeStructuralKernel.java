@@ -78,7 +78,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		if (!LmdbNativeJaninoCodegen.enabled()) {
 			return this;
 		}
-		String shape = "structural-count-v1:" + this;
+		String shape = "structural-count-v2:" + this;
 		String name = "StructuralCount_" + Integer.toUnsignedString(shape.hashCode(), 36);
 		var attempt = LmdbNativeJaninoCodegen.kernelAttempt(shape,
 				StructuralCountKernel.class.getPackageName() + "." + name, () -> source(name), rows, route, () -> this);
@@ -142,7 +142,8 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 	}
 
 	@Override
-	public BigInteger count(StructuralCountCursor[] cursors, Function<long[], BigInteger> overflow) {
+	public BigInteger count(StructuralCountCursor[] cursors, Function<long[], BigInteger> overflow,
+			GroupConsumer groups) {
 		int[] code = new int[32];
 		int length = emit(expression, code, 0);
 		long[] stack = new long[32];
@@ -170,7 +171,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 					if (!driving.refill()) {
 						break;
 					}
-					if (simpleStar) {
+					if (groups == null && simpleStar) {
 						long batch = StructuralCountKernel.alignedStar(cursors, driving, distinct);
 						if (batch >= 0) {
 							if (total > Long.MAX_VALUE - batch) {
@@ -201,8 +202,8 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 					}
 				}
 			}
+			long value;
 			try {
-				long value;
 				if (simpleStar && inputs == 3) {
 					value = Math.multiplyExact(Math.multiplyExact(degrees[0], degrees[1]), degrees[2]);
 				} else if (simpleStar && inputs == 2) {
@@ -216,9 +217,16 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 				} else {
 					value = evaluate(code, length, stack, degrees);
 				}
-				total = Math.addExact(total, distinct && value > 0 ? 1L : value);
+				if (groups == null) {
+					total = Math.addExact(total, distinct && value > 0 ? 1L : value);
+					continue;
+				}
 			} catch (ArithmeticException excess) {
-				high = high.add(overflow.apply(degrees));
+				high = StructuralCountKernel.promote(groups, key, high, overflow.apply(degrees));
+				continue;
+			}
+			if (value > 0L) {
+				groups.accept(key, distinct ? 1L : value, null);
 			}
 		}
 		return high.add(BigInteger.valueOf(total));
@@ -230,7 +238,8 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 				package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 				import java.math.BigInteger;
 				public final class CLASS implements StructuralCountKernel {
-				public BigInteger count(StructuralCountCursor[] inputs, java.util.function.Function overflow) {
+				public BigInteger count(StructuralCountCursor[] inputs, java.util.function.Function overflow,
+				        StructuralCountKernel.GroupConsumer groups) {
 				BigInteger high = BigInteger.ZERO;
 				long total = 0L;
 				""".replace("CLASS", name));
@@ -240,7 +249,7 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		if (driver >= 0) {
 			out.append("StructuralCountCursor root = c").append(driver).append(";\nwhile (root.refill()) {\n");
 			if (star()) {
-				out.append("long batch = StructuralCountKernel.alignedStar(inputs, root, ")
+				out.append("long batch = groups != null ? -1L : StructuralCountKernel.alignedStar(inputs, root, ")
 						.append(distinct)
 						.append(");\n")
 						.append("""
@@ -280,17 +289,19 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 						""".formatted(c, i));
 			}
 		}
-		out.append("try {\nlong value = ")
+		out.append("long value;\ntry {\nvalue = ")
 				.append(javaExpression(expression))
 				.append(";\n")
-				.append("total = Math.addExact(total, ")
+				.append("if (groups == null) { total = Math.addExact(total, ")
 				.append(distinct ? "value == 0L ? 0L : 1L" : "value")
-				.append(");\n} catch (ArithmeticException excess) {\n")
-				.append("high = high.add((BigInteger)overflow.apply(new long[] {");
+				.append("); continue; }\n} catch (ArithmeticException excess) {\n")
+				.append("high = StructuralCountKernel.promote(groups, key, high, (BigInteger)overflow.apply(new long[] {");
 		for (int i = 0; i < inputs; i++) {
 			out.append("d").append(i).append(',');
 		}
-		out.append("}));\n}\n}\n");
+		out.append("})); continue;\n}\nif (value > 0L) { groups.accept(key, ")
+				.append(distinct ? "1L" : "value")
+				.append(", null); }\n}\n");
 		if (driver >= 0) {
 			out.append("}\n");
 		}

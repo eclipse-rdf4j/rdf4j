@@ -26,7 +26,11 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 	// Every internal node is binary. Sixteen leaf occurrences give at most 31 nodes, even with shared inputs.
 	private static final int MAX_LEAF_OCCURRENCES = 16;
 
-	record Leaf(long predicate, boolean bySubject, boolean diagonal) {
+	record Leaf(long predicate, boolean bySubject, boolean diagonal, boolean complement,
+			LmdbNativeStructuralFilter filter, boolean filterRoot) {
+		Leaf(long predicate, boolean bySubject, boolean diagonal) {
+			this(predicate, bySubject, diagonal, false, null, false);
+		}
 	}
 
 	sealed interface Expr permits Input, Binary {
@@ -46,18 +50,40 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 	record Binary(Op op, Expr left, Expr right) implements Expr {
 	}
 
+	static boolean cleanInput(RowState row) {
+		if (row.source == null || !row.base.isEmpty() || row.boundMask() != 0 || row.lexicalInputMask != 0
+				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+			return false;
+		}
+		for (long id : row.slots) {
+			if (id != LmdbNativeAggregateCompiler.UNKNOWN) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	static LmdbNativeStructuralPlan tryCreateRoot(SlotPlan input, int root, RowState row) {
+		if (root < 0 || !cleanInput(row) || (SlotPlan.assuredMask(input) & (1L << root)) == 0) {
+			return null;
+		}
+		return compileRoot(input, row, root, false);
+	}
+
+	private static LmdbNativeStructuralPlan compileRoot(SlotPlan input, RowState row, int root, boolean distinct) {
+		Builder builder = new Builder(root, row);
+		Part part = builder.compile(input, -1);
+		return part == null ? null
+				: new LmdbNativeStructuralPlan(root,
+						List.copyOf(builder.leaves.keySet()), part.expression, distinct);
+	}
+
 	static LmdbNativeStructuralPlan tryCreate(SlotPlan input, int[] groupSlots, AggregateSpec[] aggregates,
 			RowState row) {
 		if (groupSlots.length != 0 || aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT
 				|| input instanceof PatternPlan pattern && pattern.s.slot != pattern.o.slot
-				|| row.source == null || !row.base.isEmpty() || row.boundMask() != 0 || row.lexicalInputMask != 0
-				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+				|| !cleanInput(row)) {
 			return null;
-		}
-		for (long id : row.slots) {
-			if (id != LmdbNativeAggregateCompiler.UNKNOWN) {
-				return null;
-			}
 		}
 		AggregateSpec count = aggregates[0];
 		long roots = SlotPlan.assuredMask(input);
@@ -71,12 +97,15 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 			// A single contribution per root is exact only when the distinct value is the root itself.
 			roots = 1L << count.slot;
 		}
+		// If a filter reads just one endpoint, scan that direction to test each dictionary ID once.
+		if (input instanceof FilterPlan filter && filter.arg instanceof PatternPlan
+				&& Long.bitCount(filter.filterMask) == 1 && (filter.filterMask & roots) != 0) {
+			roots = filter.filterMask;
+		}
 		for (; roots != 0; roots &= roots - 1) {
-			Builder builder = new Builder(Long.numberOfTrailingZeros(roots), row);
-			Part part = builder.compile(input, -1);
-			if (part != null) {
-				return new LmdbNativeStructuralPlan(builder.root, List.copyOf(builder.leaves.keySet()), part.expression,
-						count.distinct);
+			var plan = compileRoot(input, row, Long.numberOfTrailingZeros(roots), count.distinct);
+			if (plan != null) {
+				return plan;
 			}
 		}
 		return null;
@@ -98,6 +127,8 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 		private final RowState row;
 		private final Map<Leaf, Integer> leaves = new LinkedHashMap<>();
 		private int occurrences;
+		private boolean complement;
+		private final Map<Integer, LmdbNativeStructuralFilter> filters = new LinkedHashMap<>();
 
 		private Builder(int root, RowState row) {
 			this.root = root;
@@ -125,6 +156,15 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 			if (equalToRoot >= 0) {
 				return null;
 			}
+			if (input instanceof MinusPlan minus) {
+				// MINUS requires a nonempty domain intersection on every compatible pair.
+				long shared = 1L << root;
+				if (minus.sharedMask != shared || (SlotPlan.assuredMask(minus.left)
+						& SlotPlan.assuredMask(minus.right) & shared) == 0) {
+					return null;
+				}
+				return Part.combine(Op.NOT_EXISTS, compile(minus.left, -1), compile(minus.right, -1));
+			}
 			if (input instanceof JoinPlan join) {
 				return Part.combine(Op.JOIN, compile(join.left, -1), compile(join.right, -1));
 			}
@@ -136,6 +176,11 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 				return compile(merge.join, -1);
 			}
 			if (input instanceof MultiJoinPlan join) {
+				for (MaskedFilter filter : join.filters) {
+					if (!isWitness(filter) && !register(join, filter.mask, inspect(filter.filter))) {
+						return null;
+					}
+				}
 				Part result = null;
 				for (SlotPlan child : join.children) {
 					Part next = compile(child, -1);
@@ -145,23 +190,55 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 					}
 				}
 				for (MaskedFilter filter : join.filters) {
-					if ((filter.mask & (1L << root)) == 0) {
-						return null;
+					if (isWitness(filter)) {
+						result = witness(result, inspect(filter.filter));
+					} else {
+						filters.remove(Long.numberOfTrailingZeros(filter.mask));
 					}
-					result = witness(result, inspect(filter.filter));
 				}
 				return result;
 			}
 			if (input instanceof FilterPlan filter) {
 				NativeBooleanFilter condition = inspect(filter.filter);
-				if (condition instanceof OrderedSlotCompareFilter compare && compare.op == CompareOp.EQ) {
+				if (condition instanceof OrderedSlotCompareFilter compare
+						&& (compare.op == CompareOp.EQ || compare.op == CompareOp.NE)) {
 					int other = compare.leftSlot == root ? compare.rightSlot
 							: compare.rightSlot == root ? compare.leftSlot : -1;
-					return other < 0 || other == root ? null : compile(filter.arg, other);
+					complement = compare.op == CompareOp.NE;
+					Part result = other < 0 || other == root ? null : compile(filter.arg, other);
+					complement = false;
+					return result;
+				}
+				if (register(filter.arg, filter.filterMask, condition)) {
+					Part result = compile(filter.arg, -1);
+					filters.remove(Long.numberOfTrailingZeros(filter.filterMask));
+					return result;
 				}
 				return witness(compile(filter.arg, -1), condition);
 			}
 			return null;
+		}
+
+		// A filter may descend through independent products only on an assured endpoint. In particular a
+		// nullable OPTIONAL binding cannot be filtered by deleting right-hand matches before the left join.
+		private boolean register(SlotPlan input, long mask, NativeBooleanFilter condition) {
+			if (Long.bitCount(mask) != 1 || (SlotPlan.assuredMask(input) & mask) == 0) {
+				return false;
+			}
+			int slot = Long.numberOfTrailingZeros(mask);
+			var filter = LmdbNativeStructuralFilter.tryCreate(condition, slot);
+			return filter != null && filters.putIfAbsent(slot, filter) == null;
+		}
+
+		private boolean isWitness(MaskedFilter filter) {
+			if ((filter.mask & (1L << root)) == 0) {
+				return false;
+			}
+			NativeBooleanFilter condition = inspect(filter.filter);
+			if (condition instanceof NegatedNativeBooleanFilter negated) {
+				condition = inspect(negated.delegate);
+			}
+			return condition instanceof StatementPatternExistsFilter || condition instanceof ExistsFilter;
 		}
 
 		private static NativeBooleanFilter inspect(NativeBooleanFilter filter) {
@@ -203,7 +280,13 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 			}
 			// One operand is a statement subject, so '=' cannot use literal value promotion. The canonical backing
 			// proves term equality by ID. An absent other slot is an uncorrelated wildcard in a direct EXISTS.
-			Leaf leaf = new Leaf(p.constant, bySubject, equalToRoot >= 0 || other == root);
+			boolean diagonal = equalToRoot >= 0 || other == root;
+			boolean filterRoot = filters.containsKey(root);
+			var filter = filters.get(filterRoot ? root : other);
+			if (filter != null && (diagonal || filterRoot && filters.containsKey(other))) {
+				return null;
+			}
+			Leaf leaf = new Leaf(p.constant, bySubject, diagonal, complement, filter, filterRoot);
 			int index = leaves.computeIfAbsent(leaf, ignored -> leaves.size());
 			return new Part(new Input(index), other < 0 || other == root ? 0L : 1L << other);
 		}

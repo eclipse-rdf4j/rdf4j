@@ -88,6 +88,9 @@ class LmdbNativeStructuralKernelTest {
 		var program = new LmdbNativeStructuralKernel(expr, inputs.length, driver, distinct);
 		String sync = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY;
 		String previous = System.setProperty(sync, "true");
+		// This test explicitly exercises both implementations, even in an interpreted-only test run.
+		String enabled = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
+		String previousEnabled = System.setProperty(enabled, "true");
 		try {
 			var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.SERIAL);
 			assertThat(compiled).isNotSameAs(program);
@@ -99,6 +102,7 @@ class LmdbNativeStructuralKernelTest {
 						.toArray(StructuralCountCursor[]::new);
 				try {
 					assertThat(kernel.count(cursors, program::wide)).isEqualTo(expected);
+					checkGroups(program, kernel, inputs);
 				} finally {
 					for (var cursor : cursors) {
 						cursor.close();
@@ -107,10 +111,40 @@ class LmdbNativeStructuralKernelTest {
 				}
 			}
 		} finally {
+			if (previousEnabled == null) {
+				System.clearProperty(enabled);
+			} else {
+				System.setProperty(enabled, previousEnabled);
+			}
 			if (previous == null) {
 				System.clearProperty(sync);
 			} else {
 				System.setProperty(sync, previous);
+			}
+		}
+	}
+
+	private static void checkGroups(LmdbNativeStructuralKernel program, StructuralCountKernel kernel, long[][] inputs) {
+		var cursors = Arrays.stream(inputs)
+				.map(LmdbNativeStructuralKernelTest::cursor)
+				.toArray(StructuralCountCursor[]::new);
+		var expected = new BigInteger[inputs[0].length];
+		for (int i = 0; i < expected.length; i++) {
+			int lane = i;
+			var weight = program.wide(Arrays.stream(inputs).mapToLong(input -> input[lane]).toArray());
+			expected[i] = weight.signum() == 0 ? null : weight;
+		}
+		var actual = new BigInteger[expected.length];
+		try {
+			kernel.count(cursors, program::wide, (key, weight, wide) -> {
+				int lane = Math.toIntExact(key - 1);
+				assertThat(actual[lane]).isNull();
+				actual[lane] = wide == null ? BigInteger.valueOf(weight) : wide;
+			});
+			assertThat(actual).containsExactly(expected);
+		} finally {
+			for (var cursor : cursors) {
+				cursor.close();
 			}
 		}
 	}

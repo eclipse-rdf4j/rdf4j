@@ -18,12 +18,35 @@ import java.util.function.Function;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
- * Stateless scalar terminal. Generated classes are loaded by Janino in a child class loader, so the entry point and the
- * shared batch operations have to be public. All data is borrowed for the duration of count().
+ * Stateless structural terminal. Generated classes are loaded by Janino in a child class loader, so the entry point and
+ * the shared batch operations have to be public. All data is borrowed for the duration of count().
  */
 @InternalUseOnly
 public interface StructuralCountKernel extends JaninoKernel {
-	BigInteger count(StructuralCountCursor[] inputs, Function<long[], BigInteger> overflow);
+	/** Receives each surviving root once in unsigned order. A non-null wide weight replaces the primitive value. */
+	@FunctionalInterface
+	@InternalUseOnly
+	interface GroupConsumer {
+		void accept(long key, long weight, BigInteger wide);
+	}
+
+	default BigInteger count(StructuralCountCursor[] inputs, Function<long[], BigInteger> overflow) {
+		return count(inputs, overflow, null);
+	}
+
+	/** A non-null consumer receives every positive contribution instead of reducing the stream to a scalar. */
+	BigInteger count(StructuralCountCursor[] inputs, Function<long[], BigInteger> overflow, GroupConsumer groups);
+
+	/** Overflow can occur before multiplication by zero, so check the exact weight before publishing a group. */
+	static BigInteger promote(GroupConsumer groups, long key, BigInteger high, BigInteger weight) {
+		if (groups == null) {
+			return high.add(weight);
+		}
+		if (weight.signum() > 0) {
+			groups.accept(key, 0L, weight);
+		}
+		return high;
+	}
 
 	@Override
 	default void bind(KernelContext context) {

@@ -96,7 +96,10 @@ final class NativeTopKSelection<T> {
 
 		private Value value(int key, LongFunction<Value> resolver) {
 			if (spilled != null) {
-				return spilled.key(key);
+				// A primitive COUNT key has no RDF spill block. A promoted integer can still require a mixed
+				// comparison with it after its payload spills.
+				Value value = spilled.key(key);
+				return value == null && kinds[key] == INTEGER ? AggContext.integerLiteral(primitives[key]) : value;
 			}
 			return switch (kinds[key]) {
 			case INTEGER -> terms[key] == null ? AggContext.integerLiteral(primitives[key]) : terms[key];

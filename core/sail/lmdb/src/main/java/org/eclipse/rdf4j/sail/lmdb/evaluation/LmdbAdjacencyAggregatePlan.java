@@ -613,8 +613,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		int position = row.positionMask(groupSlot);
 		var best = new NativeTopKSelection<DirectionalGroup>(retained, ascending, comparator,
 				id -> owner.source.lazyValue(id, position), row.cancellation::check);
-		// A visible overlay can combine base and delta inside one root. Read exact (root, neighbor) runs when needed.
-		boolean scanned = scanDirectional(owner, predicate, outgoing, false, (root, rows, distinct) -> {
+		DirectionalGroupConsumer rank = (root, rows, distinct) -> {
 			var candidate = best.candidate();
 			for (int index = 0; index < columns.length; index++) {
 				int column = columns[index];
@@ -631,8 +630,17 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				best.releaseEvictedPayload();
 				accepted.payload = new DirectionalGroup(root, rows, distinct);
 			}
-		});
-		return scanned ? best.results(offset, group -> group) : null;
+		};
+		// A complete immutable plane has one logical degree per key. Unsupported views and DISTINCT neighbours
+		// still use exact (root, neighbour) runs. The structural scan declines before publishing any key.
+		if (owner.arg == pattern && !needsDistinct(neighbor) && LmdbNativePackedFtree.enabled()) {
+			var roots = LmdbNativeStructuralPlan.tryCreateRoot(pattern, groupSlot, row);
+			var producer = roots == null ? null : LmdbNativeStructuralCount.prepare(roots, row.source);
+			if (producer != null && producer.executeGroups(row, (root, rows, wide) -> rank.accept(root, rows, 0L))) {
+				return best.results(offset, group -> group);
+			}
+		}
+		return scanDirectional(owner, predicate, outgoing, false, rank) ? best.results(offset, group -> group) : null;
 	}
 
 	private final class DirectionalTopKResult implements CloseableIteration<BindingSet> {

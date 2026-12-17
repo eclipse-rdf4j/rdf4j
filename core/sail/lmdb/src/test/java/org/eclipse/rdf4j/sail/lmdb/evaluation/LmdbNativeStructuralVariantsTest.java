@@ -51,6 +51,9 @@ class LmdbNativeStructuralVariantsTest {
 				check(connection, "*", "?s :p ?x OPTIONAL { ?s :q ?y }", 7);
 				check(connection, "*", "?s :p ?x FILTER EXISTS { ?s :q ?y }", 2);
 				check(connection, "*", "?s :p ?x FILTER NOT EXISTS { ?s :q ?y }", 1);
+				check(connection, "*", "?s :p ?x MINUS { ?s :q ?y }", 1);
+				check(connection, "*", "?s :p ?x FILTER (?s != ?x)", 2);
+				check(connection, "*", "{ ?s :p ?x } UNION { ?s :q ?x } FILTER (?x != ?s)", 6);
 				check(connection, "*", "?x :p ?s . ?s :q ?y", 6);
 				check(connection, "?y", "?s :p ?x ; :q ?y", 6);
 				check(connection, "DISTINCT ?s", "?s :p ?x ; :q ?y", 1);

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,12 +24,14 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.WeightedTreeKernel;
 
 /** The proposal is metadata-only. A selected terminal opens the complete snapshot or declines before publication. */
-record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStructuralKernel program, int partition,
+record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, JaninoKernel program, int partition,
 		long partitionKeys, double work) {
 	static final String SERIAL = "structuralCount(serial)";
 	static final String PARALLEL = "structuralCount(parallel)";
@@ -54,7 +57,7 @@ record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStruct
 		}
 		var program = new LmdbNativeStructuralKernel(plan.expression(), plan.leaves().size(),
 				mandatory == 0 ? -1 : partition, plan.distinctRoot());
-		return new LmdbNativeStructuralCount(plan, program, partition, size, work);
+		return new LmdbNativeStructuralCount(plan.leaves(), program, partition, size, work);
 	}
 
 	int workers(RowState row) {
@@ -68,29 +71,66 @@ record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStruct
 	}
 
 	LmdbNativeCostQuote quote(int workers) {
+		// Each input is scanned once in batches. Only non-driver inputs are probed per driver key.
+		// An additive root may visit every key in the union. Charge one merge per input lane there.
+		boolean tree = program instanceof LmdbNativeWeightedTree;
+		double probes = program instanceof LmdbNativeStructuralKernel scalar && scalar.driver() >= 0
+				? (double) partitionKeys * (leaves.size() - 1)
+				: work;
 		double rows = work / workers;
-		var cost = LmdbNativeCostVector.point(Feature.OPEN, plan.leaves().size())
+		// Pages decode two primitive lanes per key. No row binding or row-batch materialization is performed.
+		var cost = LmdbNativeCostVector.point(Feature.OPEN, leaves.size())
 				.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers == 1 ? 0 : workers))
-				.plus(LmdbNativeCostVector.bounds(Feature.BATCH_ROW, 0D, rows, work))
-				.plus(LmdbNativeCostVector.bounds(Feature.MEMBERSHIP_TEST, 0D, rows, work));
+				.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, rows, work))
+				.plus(LmdbNativeCostVector.bounds(Feature.DECODED_ROW, 0D, 2 * rows, 2 * work))
+				.plus(LmdbNativeCostVector.bounds(tree ? Feature.ADJACENCY_PROBE : Feature.MEMBERSHIP_TEST,
+						0D, probes / workers, probes));
+		for (var leaf : leaves) {
+			if (leaf.filter() != null && leaf.filter().lexical()) {
+				// Dictionary access and decoding contend across readers. DBLP label scans showed little
+				// scaling for the exact scalar evaluator. Charge the lookup and the scalar expression
+				// separately, retaining an open upper bound for variable-width text.
+				double reads = work / Math.min(workers, 2);
+				cost = cost.plus(NativeScalarCosts.expression(leaf.filter().plan()).scale(reads))
+						.plus(LmdbNativeCostVector.bounds(Feature.INDEX_SEEK, 0D, reads, work));
+			} else if (leaf.diagonal()) {
+				cost = cost.plus(LmdbNativeCostVector.bounds(Feature.MEMBERSHIP_TEST, 0D, rows, work));
+			}
+		}
 		return new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), 1D, true, true);
 	}
 
 	BigInteger execute(RowState row, int workers, String route) throws IOException {
+		return execute(row, workers, route, null);
+	}
+
+	boolean executeGroups(RowState row, StructuralCountKernel.GroupConsumer groups) throws IOException {
+		return execute(row, 1, SERIAL, groups) != null;
+	}
+
+	private BigInteger execute(RowState row, int workers, String route, StructuralCountKernel.GroupConsumer groups)
+			throws IOException {
 		row.cancellation.check();
 		// Include sibling transactions, probes, retained views, range boundaries and primitive batches.
-		long bytes = 65536L + plan.leaves().size() * (4096L + StructuralCountCursor.WORKSPACE_BYTES);
+		long bytes = 65536L + leaves.size() * (4096L + StructuralCountCursor.WORKSPACE_BYTES);
+		for (var leaf : leaves) {
+			if (leaf.filter() != null) {
+				bytes += LmdbNativeStructuralFilter.WORKSPACE_BYTES;
+			}
+		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
 				.reserveIfAvailable(Math.multiplyExact(bytes, workers))) {
 			if (memory == null) {
 				return null;
 			}
 			// Both implementations are stateless. Only the expression and driver survive asynchronous compilation.
-			var kernel = program.select((long) work, route);
+			JaninoKernel kernel = program instanceof LmdbNativeWeightedTree tree ? tree.select((long) work, route)
+					: ((LmdbNativeStructuralKernel) program).select((long) work, route);
 			try {
 				if (workers == 1) {
-					return scan(row.source.newProbe(row.cursorCancellation()), kernel, row.cancellation,
-							new long[] { 0L, -1L }, new AtomicInteger(), row.telemetryTarget);
+					return scan(row, row.source, row.source.newProbe(row.cursorCancellation()), kernel,
+							row.cancellation,
+							new long[] { 0L, -1L }, new AtomicInteger(), row.telemetryTarget, groups);
 				}
 				try (var tasks = LmdbNativeParallelPipelines.tryReserveTasks(true, workers)) {
 					if (tasks == null) {
@@ -107,7 +147,7 @@ record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStruct
 	}
 
 	private long[] cuts(RowState row, int workers) throws IOException {
-		var leaf = plan.leaves().get(partition);
+		var leaf = leaves.get(partition);
 		var probe = row.source.newProbe(row.cursorCancellation());
 		NativeAdjacency input = null;
 		Throwable failure = null;
@@ -133,7 +173,7 @@ record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStruct
 		}
 	}
 
-	private BigInteger parallel(RowState row, StructuralCountKernel kernel, long[] cuts, int workers)
+	private BigInteger parallel(RowState row, JaninoKernel kernel, long[] cuts, int workers)
 			throws IOException {
 		var stop = new NativeCancellationToken(row.cancellation);
 		var owner = NativeLmdbQuerySource.captureCursorCancellation(stop);
@@ -160,7 +200,8 @@ record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStruct
 				futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 					try (var scope = context.activate();
 							var inherited = LmdbNativeProbeDeadline.inherit(deadline)) {
-						return scan(source.newProbe(owner.forWorker()), kernel, stop, cuts, next, row.telemetryTarget);
+						return scan(row, source, source.newProbe(owner.forWorker()), kernel, stop, cuts, next,
+								row.telemetryTarget, null);
 					} catch (Throwable problem) {
 						stop.requestCancellation();
 						throw problem;
@@ -198,10 +239,14 @@ record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStruct
 		}
 	}
 
-	private BigInteger scan(NativeProbe probe, StructuralCountKernel kernel, NativeCancellationToken cancellation,
-			long[] cuts, AtomicInteger next, TupleExpr target) throws IOException {
-		var views = new NativeAdjacency[plan.leaves().size()];
+	private BigInteger scan(RowState owner, NativeLmdbQuerySource source, NativeProbe probe, JaninoKernel kernel,
+			NativeCancellationToken cancellation,
+			long[] cuts, AtomicInteger next, TupleExpr target, StructuralCountKernel.GroupConsumer groups)
+			throws IOException {
+		var views = new NativeAdjacency[leaves.size()];
 		var cursors = new StructuralCountCursor[views.length];
+		var edges = new WeightedTreeCursor[views.length];
+		var filters = new LmdbNativeStructuralFilter.Bound[views.length];
 		Throwable failure = null;
 		try {
 			var signal = LmdbNativeProbeDeadline.currentKernelCancellation(cancellation);
@@ -217,18 +262,51 @@ record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStruct
 						}
 						continue;
 					}
-					var leaf = plan.leaves().get(i);
-					views[i] = probe.adjacency(leaf.predicate(), leaf.bySubject());
-					// Overlay key directories may require materializing all changed keys. Never request them.
-					if (views[i] == null || views[i].pageCount() < 0) {
-						return null;
+					var leaf = leaves.get(i);
+					if (views[i] == null) {
+						views[i] = probe.adjacency(leaf.predicate(), leaf.bySubject());
+						// Overlay key directories may require materializing all changed keys. Never request them.
+						if (views[i] == null || views[i].pageCount() < 0) {
+							return null;
+						}
 					}
-					cursors[i] = StructuralCountCursor.open(views[i], lower, upper, leaf.diagonal(), signal);
+					var filter = leaf.filter();
+					if (filter != null && filters[i] == null) {
+						filters[i] = filter.bind(owner, source, cancellation);
+						if (filters[i] == null) {
+							return null;
+						}
+					}
+					if (program instanceof LmdbNativeWeightedTree tree) {
+						if (edges[i] == null) {
+							if (!LmdbNativeDistinctRootCount.eligible(views[i]) || !views[i].runsNeighborOrdered()) {
+								return null;
+							}
+							edges[i] = new WeightedTreeCursor(views[i], signal);
+						}
+						if ((tree.ordered() & (1 << i)) != 0 && !edges[i].range(lower, upper)) {
+							return null;
+						}
+						continue;
+					}
+					cursors[i] = StructuralCountCursor.open(views[i], lower, upper, leaf.diagonal(),
+							leaf.complement(), filters[i], leaf.filterRoot(),
+							filter == null ? -1 : filter.acceptedKinds(), signal);
 					if (cursors[i] == null) {
 						return null;
 					}
 				}
-				partial = partial.add(kernel.count(cursors, program::wide));
+				if (program instanceof LmdbNativeWeightedTree tree) {
+					try {
+						partial = partial.add(
+								tree.count(edges, partition, (WeightedTreeKernel) kernel, filters[partition], groups));
+					} catch (WeightedTreeCursor.Uncovered unavailable) {
+						return null;
+					}
+				} else {
+					var scalar = (LmdbNativeStructuralKernel) program;
+					partial = partial.add(((StructuralCountKernel) kernel).count(cursors, scalar::wide, groups));
+				}
 			}
 			if (LmdbNativeExplain.recordsRuntimeTelemetry(target)) {
 				LmdbNativeExplain.addRuntimeMetric(target, kernel == program
@@ -251,7 +329,9 @@ record LmdbNativeStructuralCount(LmdbNativeStructuralPlan plan, LmdbNativeStruct
 		} finally {
 			Throwable retained = failure;
 			for (int i = views.length - 1; i >= 0; i--) {
+				retained = KernelRuntime.closeResource(edges[i], retained);
 				retained = KernelRuntime.closeResource(cursors[i], retained);
+				retained = KernelRuntime.closeResource(filters[i], retained);
 				retained = KernelRuntime.closeResource(views[i], retained);
 			}
 			closeProbe(probe, failure, retained);

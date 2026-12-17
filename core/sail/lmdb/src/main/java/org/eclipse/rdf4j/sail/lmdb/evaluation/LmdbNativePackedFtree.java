@@ -1956,14 +1956,20 @@ final class LmdbNativePackedFtree {
 		}
 
 		static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots) {
-			return plan(multiJoin, row, demandedSlots, 0L);
+			return plan(multiJoin, row, demandedSlots, 0L, -1L);
 		}
 
 		static Plan planForMorsels(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots) {
-			return plan(multiJoin, row, demandedSlots, minimumRoots);
+			return plan(multiJoin, row, demandedSlots, minimumRoots, -1L);
 		}
 
-		private static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots) {
+		/** A weighted branch is keyed on its one assured attachment to the containing tree. */
+		static Plan planRooted(MultiJoinPlan multiJoin, RowState row, long rootSlots) {
+			return plan(multiJoin, row, EMPTY_INT_ARRAY, 0L, rootSlots);
+		}
+
+		private static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots,
+				long rootSlots) {
 			if (multiJoin.children.length == 0 || row.layout.slotNames().length > Long.SIZE) {
 				return null;
 			}
@@ -2042,7 +2048,7 @@ final class LmdbNativePackedFtree {
 				return null;
 			}
 
-			TreeChoice choice = chooseFtree(graph, unary, edgesByPair, row.source, -1L);
+			TreeChoice choice = chooseFtree(graph, unary, edgesByPair, row.source, rootSlots);
 			if (choice != null && minimumRoots > 0L) {
 				OptionalLong roots = morselRootCount(choice.order[0], graph, edgesByPair, unary, row.source);
 				if (roots.isPresent() && roots.getAsLong() > 0L && roots.getAsLong() < minimumRoots) {

@@ -1599,7 +1599,16 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 		if (replaySafe && !typeMatrixOwned && havingCondition == null && LmdbNativePackedFtree.enabled()) {
 			var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
-			var structural = plan == null ? null : LmdbNativeStructuralCount.prepare(plan, row.source);
+			var structural = plan == null ? LmdbNativeWeightedTree.tryCreate(arg, groupSlots, aggregates, row)
+					: LmdbNativeStructuralCount.prepare(plan, row.source);
+			if (groupSlots.length == 1) {
+				var groups = LmdbNativeStructuralGroups.prepare(arg, groupSlots, aggregates, row);
+				if (groups != null) {
+					String tag = LmdbNativeStructuralCount.SERIAL;
+					arbiter.offer(tag, () -> estimatedProposal(() -> groups.execute(this, row, metrics),
+							tag, LmdbNativeWork.exact(groups.work())).withCostQuote(groups.quote()));
+				}
+			}
 			if (structural != null) {
 				offerStructuralCount(arbiter, row, metrics, structural, 1);
 				int workers = structural.workers(row);

@@ -119,6 +119,18 @@ class LmdbNativeStructuralPlanTest {
 	}
 
 	@Test
+	void minusRequiresExactlyOneAssuredSharedVariable() {
+		var left = edge(0, 9, 1);
+		var right = edge(0, 10, 2);
+		assertThat(plan(SlotPlan.minus(left, right), STAR).expression())
+				.isEqualTo(new Binary(Op.NOT_EXISTS, new Input(0), new Input(1)));
+		assertThat(plan(SlotPlan.minus(left, right, 0L), STAR)).isNull();
+		assertThat(plan(SlotPlan.minus(left, edge(2, 10, 3)), STAR)).isNull();
+		assertThat(plan(SlotPlan.minus(left, edge(0, 10, 1)), STAR)).isNull();
+		assertThat(plan(SlotPlan.minus(left, SlotPlan.union(right, edge(2, 11, 3))), STAR)).isNull();
+	}
+
+	@Test
 	void equalityNeedsTheActualEndpointsInEveryArm() {
 		var union = SlotPlan.union(edge(0, 9, 1), edge(0, 10, 1));
 		var equality = new OrderedSlotCompareFilter(1, 0, CompareOp.EQ, null, false, false);
