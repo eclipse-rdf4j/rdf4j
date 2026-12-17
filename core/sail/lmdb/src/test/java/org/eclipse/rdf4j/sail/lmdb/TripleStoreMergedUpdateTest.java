@@ -354,9 +354,9 @@ class TripleStoreMergedUpdateTest {
 
 	@Test
 	void randomMergedUpdatesMatchAModel() throws Exception {
+		TreeMap<String, long[]> model = new TreeMap<>();
 		try (TripleStore store = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
 			Random random = new Random(41);
-			TreeMap<String, long[]> model = new TreeMap<>();
 			List<long[]> initial = new ArrayList<>();
 			while (model.size() < 400) {
 				long[] quad = randomQuad(random);
@@ -442,6 +442,12 @@ class TripleStoreMergedUpdateTest {
 							.isEqualTo(model.size());
 				}
 			}
+		}
+		try (TripleStore reopened = new TripleStore(dir, new LmdbStoreConfig("spoc,posc"), null)) {
+			assertThat(rows(reopened, -1, -1, -1, -1)).as("reopened spoc").containsExactlyElementsOf(model.keySet());
+			List<String> byPredicate = new ArrayList<>(rows(reopened, -1, 1, -1, -1));
+			byPredicate.addAll(rows(reopened, -1, 2, -1, -1));
+			assertThat(byPredicate).as("reopened posc").containsExactlyInAnyOrderElementsOf(model.keySet());
 		}
 	}
 

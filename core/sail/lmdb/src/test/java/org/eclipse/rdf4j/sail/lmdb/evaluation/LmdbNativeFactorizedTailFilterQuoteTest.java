@@ -101,10 +101,12 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 	}
 
 	@Test
-	void aNegatedPrefixWitnessHasTheSameDispatchGrain() throws Exception {
+	void aNegatedPrefixWitnessAddsOneScalarNotPerPrefixRow() throws Exception {
 		Captured filtered = quote("FILTER NOT EXISTS { ?category ex:parent ?parent }",
 				(long) DOCUMENTS / 2 * REFERENCES);
-		assertThat(filtered.expectedFeatures()[Feature.INTERPRETED_ROW.ordinal()]).isEqualTo(DOCUMENTS);
+		assertThat(filtered.expectedFeatures()[Feature.INTERPRETED_ROW.ordinal()])
+				.as("one filter dispatch and one boolean negation per category row")
+				.isEqualTo(2D * DOCUMENTS);
 	}
 
 	@Test

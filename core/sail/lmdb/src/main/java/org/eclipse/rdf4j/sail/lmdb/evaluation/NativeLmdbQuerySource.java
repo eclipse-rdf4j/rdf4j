@@ -14,7 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
@@ -2597,6 +2599,14 @@ public interface NativeLmdbQuerySource {
 			return -1L;
 		}
 
+		/**
+		 * Monotone cumulative scan work for keys in [0, ordinal), in the same snapshot as {@link #keyCount()}. The end
+		 * ordinal is valid. Returns -1 when a cheap estimate is unavailable.
+		 */
+		default long estimatedWorkBeforeKey(long ordinal) {
+			return -1L;
+		}
+
 		/** The key at the given ordinal; only valid when {@link #supportsKeyEnumeration()} is true. */
 		default long keyAt(long keyOrdinal) {
 			throw new UnsupportedOperationException("key enumeration is not supported by this adjacency view");
@@ -2761,7 +2771,7 @@ public interface NativeLmdbQuerySource {
 		return OptionalDouble.empty();
 	}
 
-	/** Sampled distinct probe-key estimate for a predicate side — the cardinality behind {@link #meanFanOut}. */
+	/** Distinct probe-key evidence for a predicate side, from exact metadata or samples. */
 	default OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 		return OptionalDouble.empty();
 	}
@@ -2847,6 +2857,132 @@ public interface NativeLmdbQuerySource {
 	/** Exact statement count across all contexts, available only from bounded, snapshot-valid predicate metadata. */
 	default OptionalLong exactPredicateCount(long predicate) {
 		return OptionalLong.empty();
+	}
+
+	/** Planning evidence from the same read state that will serve the access. */
+	@InternalUseOnly
+	default AccessMetadata accessMetadata() {
+		return AccessMetadata.UNAVAILABLE;
+	}
+
+	@InternalUseOnly
+	interface AccessMetadata {
+		AccessMetadata UNAVAILABLE = new AccessMetadata() {
+		};
+
+		/** Shared by verified reader forks. Null means the reader cannot certify reuse. */
+		default SnapshotScope scope() {
+			return null;
+		}
+
+		default AccessStatistics statistics(StorageRequest request) {
+			return AccessStatistics.UNKNOWN;
+		}
+
+		default AccessCapabilities capabilities(StorageRequest request) {
+			return AccessCapabilities.UNKNOWN;
+		}
+
+		default DegreeFact degree(StorageRequest request, long key) {
+			return DegreeFact.UNKNOWN;
+		}
+
+		default Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+			return Optional.empty();
+		}
+	}
+
+	/** Identity of a pinned read state, with no reference to its resources. */
+	@InternalUseOnly
+	final class SnapshotScope {
+	}
+
+	/** Quad requests preserve graph multiplicity. Dataset requests may restrict or merge the graphs. */
+	@InternalUseOnly
+	enum GraphScope {
+		QUADS,
+		NAMED,
+		DATASET
+	}
+
+	/** Storage constraints shared by quote and bind. An unbound field uses {@link #UNKNOWN_ID}. */
+	@InternalUseOnly
+	record StorageRequest(long subject, long predicate, long object, long context, boolean bySubject,
+			GraphScope graphScope, StatementOrder order, LmdbKeyRange range) {
+		public StorageRequest {
+			Objects.requireNonNull(graphScope, "graph scope");
+		}
+	}
+
+	@InternalUseOnly
+	enum AccessEvidence {
+		SNAPSHOT_EXACT,
+		SAMPLED,
+		UNKNOWN
+	}
+
+	/** Row and distinct counts are exact when present. Sampled quantities retain their own provenance. */
+	@InternalUseOnly
+	record AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
+			OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
+		static final AccessStatistics UNKNOWN = new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(),
+				OptionalDouble.empty(), OptionalDouble.empty(), AccessEvidence.UNKNOWN);
+	}
+
+	@InternalUseOnly
+	record KeyDegree(long key, long degree) {
+	}
+
+	/** A complete Bernoulli sample from the positive degrees covered by one read scope. */
+	@InternalUseOnly
+	record DegreeSynopsis(SnapshotScope scope, long seed, int hashVersion, double probability, long keys, long rows,
+			long largest, List<KeyDegree> sample, List<KeyDegree> heavy) {
+		public static final int HASH_VERSION = 1;
+
+		public DegreeSynopsis {
+			Objects.requireNonNull(scope, "scope");
+			if (!(probability > 0D && probability <= 1D) || keys < 0L || rows < keys || largest < 0L
+					|| probability == 1D && sample.size() != keys) {
+				throw new IllegalArgumentException("invalid degree synopsis population");
+			}
+			sample = List.copyOf(sample);
+			heavy = List.copyOf(heavy);
+		}
+
+		/** Stable sampling coordinate derived from a dictionary-local key. */
+		public static double inclusion(long seed, long key) {
+			long value = key ^ seed;
+			value = (value ^ value >>> 30) * 0xbf58476d1ce4e5b9L;
+			value = (value ^ value >>> 27) * 0x94d049bb133111ebL;
+			value ^= value >>> 31;
+			return (value >>> 11) * 0x1.0p-53;
+		}
+	}
+
+	/** Absence of a degree differs from an exact, covered miss with degree zero. */
+	@InternalUseOnly
+	record DegreeFact(OptionalLong exact, OptionalDouble estimated, AccessEvidence evidence) {
+		static final DegreeFact UNKNOWN = new DegreeFact(OptionalLong.empty(), OptionalDouble.empty(),
+				AccessEvidence.UNKNOWN);
+	}
+
+	@InternalUseOnly
+	enum AdjacencyRepresentation {
+		NONE,
+		PACKED_OR_DECODED
+	}
+
+	/** The pinned index chooser supplies one scan descriptor for this request. */
+	@InternalUseOnly
+	record IndexDescriptor(String name, int prefixMask, StatementOrder order, boolean appliesRange) {
+	}
+
+	/** Each capability is independent of the availability of population evidence. */
+	@InternalUseOnly
+	record AccessCapabilities(boolean knownKey, boolean allKeys, boolean enumerateKeys, boolean nonemptyKeys,
+			boolean windows, boolean aggregateCount, AdjacencyRepresentation representation, IndexDescriptor index) {
+		static final AccessCapabilities UNKNOWN = new AccessCapabilities(false, false, false, false, false, false,
+				AdjacencyRepresentation.NONE, null);
 	}
 
 	/**

@@ -54,7 +54,9 @@ final class LmdbAdjacencyMemoryAccount {
 		/** Bit-packed fixed-predicate root-to-label-pattern synopses and their routing metadata. */
 		LABEL_SYNOPSIS,
 		/** Bit-packed all-predicate root-domain synopses and their exact quad multiplicities. */
-		DOMAIN_SYNOPSIS
+		DOMAIN_SYNOPSIS,
+		/** Optional directional degree histograms and coordinated key samples. */
+		DEGREE_SYNOPSIS
 	}
 
 	private final long maxBytes;

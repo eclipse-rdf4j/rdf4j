@@ -239,6 +239,14 @@ public final class LmdbKeyRange {
 			this.highPrefixExclusive = highPrefixExclusive;
 		}
 
+		/** Clamp a decoder seek in index order; a shorter prefix is followed by zeroes. */
+		void clampLowerBound(long[] target) {
+			if (lowPrefix != null && Arrays.compareUnsigned(target, lowPrefix) < 0) {
+				System.arraycopy(lowPrefix, 0, target, 0, lowPrefix.length);
+				Arrays.fill(target, lowPrefix.length, target.length, 0L);
+			}
+		}
+
 		private boolean includes(String fieldSequence, long[] quad, int offset) {
 			return (lowPrefix == null || compareQuadToPrefix(fieldSequence, quad, offset, lowPrefix) >= 0)
 					&& (highPrefixExclusive == null

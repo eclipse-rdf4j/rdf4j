@@ -164,6 +164,7 @@ class LmdbNativeProducerScheduleTest {
 						OutputMods.none()));
 		KernelWorkCounters work = executeWithWork(ir, source, new PredicateHooks(ignored -> !rejected), compiled,
 				List.of(rejected ? "[0]" : "[10]"));
+		assertEquals(rejected ? 0L : 10L, work.aggregateInputRows());
 		assertEquals(0, source.physicalNeighborCopies.get());
 		assertEquals(0, source.physicalContextCopies.get());
 		assertEquals(0L, work.neighborValuesCopied());

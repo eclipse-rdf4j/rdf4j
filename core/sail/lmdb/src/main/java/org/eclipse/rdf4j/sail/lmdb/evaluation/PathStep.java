@@ -17,19 +17,23 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.OptionalDouble;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
@@ -170,22 +174,30 @@ final class PathPlan implements SlotPlan {
 
 	@Override
 	public double estimate(RowState row) {
+		return estimateRows(row, row == null ? 0L : row.boundMask());
+	}
+
+	@Override
+	public double estimateRows(RowState row, long boundMask) {
 		// Fan-out statistics are maintained on heap; this remains an I/O-free physical-planning estimate.
-		boolean subjKnown = subjConst != UNKNOWN || (subjSlot >= 0 && row.slots[subjSlot] != UNKNOWN);
-		boolean objKnown = objConst != UNKNOWN || (objSlot >= 0 && row.slots[objSlot] != UNKNOWN);
+		boolean subjKnown = subjConst != UNKNOWN || (subjSlot >= 0 && (boundMask & (1L << subjSlot)) != 0L);
+		boolean objKnown = objConst != UNKNOWN || (objSlot >= 0 && (boundMask & (1L << objSlot)) != 0L);
 		if (subjKnown && objKnown) {
 			return 1D;
 		}
 		boolean backward = objKnown;
-		if (subjKnown || objKnown) {
+		if (row != null && (subjKnown || objKnown)) {
 			long sourceId = backward ? endpointId(objSlot, objConst, row) : endpointId(subjSlot, subjConst, row);
-			int observed = row.observedPathEstimate(this,
-					backward ? PathCursor.MODE_BACKWARD : PathCursor.MODE_FORWARD, sourceId);
-			if (observed >= 0) {
-				return observed;
+			// A hypothetical prefix binding chooses the traversal direction, but supplies no concrete memo key.
+			if (sourceId != UNKNOWN) {
+				int observed = row.observedPathEstimate(this,
+						backward ? PathCursor.MODE_BACKWARD : PathCursor.MODE_FORWARD, sourceId);
+				if (observed >= 0) {
+					return observed;
+				}
 			}
 		}
-		OptionalDouble meanFanOut = meanFanOut(row.source, backward);
+		OptionalDouble meanFanOut = meanFanOut(row == null ? null : row.source, backward);
 		if (meanFanOut.isEmpty()) {
 			return subjKnown || objKnown ? 64D
 					: Double.isFinite(staticEstimate) ? staticEstimate * 4D : Double.POSITIVE_INFINITY;
@@ -200,7 +212,7 @@ final class PathPlan implements SlotPlan {
 		return Math.min(reachableUpperBound, closure);
 	}
 
-	private OptionalDouble meanFanOut(NativeLmdbQuerySource source, boolean backward) {
+	OptionalDouble meanFanOut(NativeLmdbQuerySource source, boolean backward) {
 		if (source == null) {
 			return OptionalDouble.empty();
 		}
@@ -328,12 +340,17 @@ final class PathPlan implements SlotPlan {
 	 */
 	static int copyRunBatch(NativeLmdbQuerySource.NativeAdjacency view, long run, long offset, int length,
 			long[] scratch, PathPlan plan, ContextSpan span) {
+		return copyRunBatch(view, run, offset, length, scratch, plan, span, Long.MAX_VALUE);
+	}
+
+	static int copyRunBatch(NativeLmdbQuerySource.NativeAdjacency view, long run, long offset, int length,
+			long[] scratch, PathPlan plan, ContextSpan span, long endExclusive) {
 		if (plan.acceptsAllContexts()) {
 			int copied = view.copyNeighbors(run, offset, length, scratch, 0);
 			span.set(offset + copied, -1L);
 			return copied;
 		}
-		long size = view.size(run);
+		long size = Math.min(endExclusive, view.size(run));
 		int skipped = 0;
 		while (offset < size) {
 			view.contextSpan(run, offset, span);
@@ -342,7 +359,7 @@ final class PathPlan implements SlotPlan {
 				LmdbNativeProbeDeadline.poll(skipped++);
 				continue;
 			}
-			int requested = (int) Math.min(length, span.end() - offset);
+			int requested = (int) Math.min(length, Math.min(size, span.end()) - offset);
 			boolean contextsNeeded = !plan.acceptsAllContexts() && !span.hasCommonContext();
 			int copied = view.copyContextSpan(run, offset, requested, scratch, 0,
 					contextsNeeded ? scratch : null, BATCH_ROWS);
@@ -1045,7 +1062,7 @@ final class PathFrontierSweep implements AutoCloseable {
 @Experimental
 final class PathParallelExpansion implements AutoCloseable {
 
-	private static final PathLevelTask STOP = new PathLevelTask(null, null, 0);
+	private static final PathLevelTask STOP = new PathLevelTask(null, null, 0, List.of());
 
 	private final PathPlan plan;
 	private final boolean backward;
@@ -1055,6 +1072,8 @@ final class PathParallelExpansion implements AutoCloseable {
 	private final Future<?>[] futures;
 	private final CountDownLatch ready;
 	private final AtomicReference<Throwable> terminalFailure = new AtomicReference<>();
+	/** Already propagated by expand. Later cleanup failures stay suppressed on this same object. */
+	private Throwable reportedFailure;
 	private boolean closed;
 
 	private PathParallelExpansion(PathPlan plan, boolean backward, LmdbNativeRuntimePlan.Invocation runtimePlan,
@@ -1079,10 +1098,8 @@ final class PathParallelExpansion implements AutoCloseable {
 		if (!LmdbNativeParallelPipelines.enabled()) {
 			return null;
 		}
-		int minimum = Math.max(2,
-				Integer.getInteger(PathPlan.FRONTIER_PARALLEL_MIN_PROPERTY, PathPlan.DEFAULT_FRONTIER_PARALLEL_MIN));
 		int desiredWorkers = Math.min(frontierWidth, LmdbNativeParallelPipelines.configuredThreads());
-		if (frontierWidth < minimum || desiredWorkers < 2) {
+		if (desiredWorkers < 2) {
 			return null;
 		}
 		LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
@@ -1195,16 +1212,22 @@ final class PathParallelExpansion implements AutoCloseable {
 		return false;
 	}
 
-	ParallelLevel expand(long[] frontier, PathDiscoveredRuns discovered) throws IOException {
+	// Keys are portable between same-snapshot readers. Run handles and cursors are not.
+	record Slice(int step, int from, int to, long firstOffset, long lastLimit) {
+	}
+
+	ParallelLevel expand(long[] frontier, PathDiscoveredRuns discovered, List<Slice> slices) throws IOException {
 		if (closed) {
 			throw new IllegalStateException("Native path frontier workers are closed");
 		}
-		throwFailure(terminalFailure.get());
-		PathLevelTask task = new PathLevelTask(frontier, discovered, workers.length);
-		for (PathWorker worker : workers) {
-			worker.input.add(task);
+		reportedFailure = terminalFailure.get();
+		throwFailure(reportedFailure);
+		int active = Math.min(workers.length, slices.size());
+		PathLevelTask task = new PathLevelTask(frontier, discovered, active, slices);
+		for (int i = 0; i < active; i++) {
+			workers[i].input.add(task);
 		}
-		boolean interrupted = false;
+		InterruptedException interrupted = null;
 		while (task.done.getCount() != 0L) {
 			try {
 				if (task.done.await(50L, TimeUnit.MILLISECONDS)) {
@@ -1212,7 +1235,7 @@ final class PathParallelExpansion implements AutoCloseable {
 				}
 			} catch (InterruptedException failure) {
 				// the caller's cancellation must escape: re-awaiting here is an uninterruptible wait (S4)
-				interrupted = true;
+				interrupted = failure;
 				break;
 			}
 			if (anyWorkerFinished()) {
@@ -1226,12 +1249,14 @@ final class PathParallelExpansion implements AutoCloseable {
 				failure = workerFailure;
 			}
 		}
-		if (failure == null && task.done.getCount() != 0L) {
+		if (interrupted == null && failure == null && task.done.getCount() != 0L) {
 			failure = new IOException("native path frontier worker exited before completing its slice");
 		}
-		if (interrupted) {
+		reportedFailure = failure;
+		if (interrupted != null) {
 			Thread.currentThread().interrupt();
-			IOException interruption = new IOException("Interrupted while awaiting native path frontier workers");
+			IOException interruption = new IOException("Interrupted while awaiting native path frontier workers",
+					interrupted);
 			if (failure != null) {
 				interruption.addSuppressed(failure);
 			}
@@ -1241,6 +1266,10 @@ final class PathParallelExpansion implements AutoCloseable {
 		long[][] deltas = new long[task.results.length][];
 		boolean allCsr = true;
 		for (int i = 0; i < task.results.length; i++) {
+			if (task.results[i] == null) {
+				// A sibling could not bind the same adjacency. Nothing from this level is visible yet.
+				return null;
+			}
 			deltas[i] = task.results[i].ids;
 			allCsr &= task.results[i].csr;
 		}
@@ -1307,7 +1336,7 @@ final class PathParallelExpansion implements AutoCloseable {
 		closed = true;
 		for (int i = 0; i < workers.length; i++) {
 			if (futures[i] != null && !futures[i].isDone()) {
-				workers[i].input.offer(STOP);
+				workers[i].input.add(STOP);
 			}
 		}
 		boolean interrupted = false;
@@ -1346,7 +1375,8 @@ final class PathParallelExpansion implements AutoCloseable {
 				failure = new IOException("Interrupted while closing native path frontier workers");
 			}
 		}
-		if (reportFailure && failure != null) {
+		// A try-with-resources owner would attempt to suppress a repeated failure onto itself.
+		if (reportFailure && failure != null && failure != reportedFailure) {
 			if (failure instanceof Error) {
 				throw (Error) failure;
 			}
@@ -1374,7 +1404,11 @@ final class PathParallelExpansion implements AutoCloseable {
 		final Throwable[] failures;
 		final CountDownLatch done;
 
-		PathLevelTask(long[] frontier, PathDiscoveredRuns discovered, int workers) {
+		final List<Slice> slices;
+		final AtomicInteger next = new AtomicInteger();
+
+		PathLevelTask(long[] frontier, PathDiscoveredRuns discovered, int workers, List<Slice> slices) {
+			this.slices = slices;
 			this.frontier = frontier;
 			this.discovered = discovered;
 			this.results = new PathWorkerDelta[workers];
@@ -1398,7 +1432,9 @@ final class PathParallelExpansion implements AutoCloseable {
 		final int index;
 		final NativeLmdbQuerySource.ParallelSource source;
 		private NativeLmdbQuerySource.CursorCancellation cursorCancellation;
-		final ArrayBlockingQueue<PathLevelTask> input = new ArrayBlockingQueue<>(1);
+		// Only one level is in flight. Keep a second slot for STOP if the coordinator is interrupted
+		// before this worker takes its level. A dropped STOP would leave close() joining input.take().
+		final ArrayBlockingQueue<PathLevelTask> input = new ArrayBlockingQueue<>(2);
 		final long[] buffer = new long[4 * PathPlan.BATCH_ROWS];
 		NativeLmdbQuerySource.NativeProbe probe;
 		final NativeLmdbQuerySource.NativeAdjacency[] adjacencies = new NativeLmdbQuerySource.NativeAdjacency[plan.steps.length];
@@ -1481,17 +1517,23 @@ final class PathParallelExpansion implements AutoCloseable {
 		}
 
 		private PathWorkerDelta expandSlice(PathLevelTask task) throws IOException {
-			int from = (int) ((long) task.frontier.length * index / workers.length);
-			int to = (int) ((long) task.frontier.length * (index + 1) / workers.length);
-			long[] delta = new long[Math.max(16, (to - from) * 2)];
+			long[] delta = new long[Math.max(16, task.frontier.length / workers.length)];
 			int size = 0;
 			boolean allCsr = true;
-			for (int stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
+			for (int ordinal; (ordinal = task.next.getAndIncrement()) < task.slices.size();) {
+				cursorCancellation.checkpointNow();
+				Slice slice = task.slices.get(ordinal);
+				int from = slice.from;
+				int to = slice.to;
+				int stepIndex = slice.step;
 				PathStep step = plan.steps[stepIndex];
 				int nearPos = step.nearPos(backward);
 				int farPos = step.farPos(backward);
 				NativeLmdbQuerySource.NativeAdjacency cached = adjacency(stepIndex);
 				if (cached == null) {
+					if (slice.firstOffset != 0L || slice.lastLimit != Long.MAX_VALUE) {
+						return null;
+					}
 					allCsr = false;
 					try (PathFrontierSweep sweep = PathFrontierSweep.tryOpen(plan, source, step, backward,
 							cursorCancellation)) {
@@ -1519,6 +1561,7 @@ final class PathParallelExpansion implements AutoCloseable {
 					ContextSpan span = new ContextSpan();
 					int handleOffset = 3 * PathPlan.BATCH_ROWS;
 					for (int keyBase = from; keyBase < to;) {
+						cursorCancellation.checkpointNow();
 						int keys = Math.min(PathPlan.BATCH_ROWS, to - keyBase);
 						cached.findBatch(task.frontier, keyBase, keys, buffer, handleOffset);
 						for (int keyIndex = 0; keyIndex < keys; keyIndex++) {
@@ -1526,10 +1569,16 @@ final class PathParallelExpansion implements AutoCloseable {
 							if (run <= 0L) {
 								continue;
 							}
+							int position = keyBase + keyIndex;
 							long runSize = cached.size(run);
-							for (long offset = 0L; offset < runSize;) {
+							if (position == to - 1) {
+								runSize = Math.min(slice.lastLimit, runSize);
+							}
+							for (long offset = position == from ? slice.firstOffset : 0L; offset < runSize;) {
+								cursorCancellation.checkpointNow();
 								int batch = (int) Math.min(PathPlan.BATCH_ROWS, runSize - offset);
-								int copied = PathPlan.copyRunBatch(cached, run, offset, batch, buffer, plan, span);
+								int copied = PathPlan.copyRunBatch(cached, run, offset, batch, buffer, plan, span,
+										runSize);
 								if (copied <= 0) {
 									break;
 								}
@@ -2393,12 +2442,13 @@ final class PathCursor implements RowCursor {
 		frontierLevels++;
 		maximumFrontierWidth = Math.max(maximumFrontierWidth, currentLevel.length);
 		long[] next;
-		PathParallelExpansion parallel = currentLevel.length >= 2 ? parallelExpansion(currentLevel.length) : null;
-		if (parallel != null) {
-			PathParallelExpansion.ParallelLevel level = parallel.expand(currentLevel, discovered);
+		List<PathParallelExpansion.Slice> slices = planFrontier(currentLevel);
+		PathParallelExpansion parallel = slices.size() >= 2 ? parallelExpansion(slices.size()) : null;
+		var level = parallel == null ? null : parallel.expand(currentLevel, discovered, slices);
+		if (level != null) {
 			expansions += currentLevel.length;
 			parallelFrontierLevels++;
-			parallelWorkers = Math.max(parallelWorkers, parallel.workerCount());
+			parallelWorkers = Math.max(parallelWorkers, Math.min(parallel.workerCount(), slices.size()));
 			if (level.csr) {
 				csrFrontierLevels++;
 			}
@@ -2588,6 +2638,95 @@ final class PathCursor implements RowCursor {
 		row.runtimePlan.adjacencyAccessAt(where)
 				.access(used, reason, bySubject ? StatementOrder.S : StatementOrder.O,
 						UNKNOWN, step.predicate, UNKNOWN, UNKNOWN);
+	}
+
+	/**
+	 * Divide each step by incident edges. Only large runs can be shared across claims. The discovery set stays
+	 * immutable until the whole breadth level has completed, including all parts of a split run.
+	 */
+	private List<PathParallelExpansion.Slice> planFrontier(long[] keys) throws IOException {
+		if (mode == MODE_EXISTENCE || !LmdbNativeParallelPipelines.enabled()) {
+			return List.of();
+		}
+		int workers = parallelExpansion == null ? LmdbNativeParallelPipelines.configuredThreads()
+				: parallelExpansion.workerCount();
+		if (workers < 2) {
+			return List.of();
+		}
+		int minimum = Math.max(2, Integer.getInteger(PathPlan.FRONTIER_PARALLEL_MIN_PROPERTY,
+				PathPlan.DEFAULT_FRONTIER_PARALLEL_MIN));
+		int target = workers * LmdbNativeParallelPipelines.rangePartitionFactor();
+		List<PathParallelExpansion.Slice> slices = new ArrayList<>();
+		long[] prefix = null;
+		long largest = keys.length;
+		var cancellation = row.cursorCancellation();
+		Reservation scratch = null;
+		try {
+			for (int step = 0; step < plan.steps.length; step++) {
+				var view = frontierAdjacency(step);
+				if (view == null) {
+					int count = Math.min(keys.length, target);
+					for (int i = 0; i < count; i++) {
+						slices.add(new PathParallelExpansion.Slice(step, (int) ((long) i * keys.length / count),
+								(int) ((long) (i + 1) * keys.length / count), 0L, Long.MAX_VALUE));
+					}
+					continue;
+				}
+				if (prefix == null) {
+					// Optional scheduling scratch must not evict any active query state.
+					scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+							.reserveIfAvailable(16L + (long) Long.BYTES * keys.length);
+					if (scratch == null) {
+						return List.of();
+					}
+					prefix = new long[keys.length];
+				}
+				long total = 0L;
+				for (int base = 0; base < keys.length;) {
+					cancellation.checkpointNow();
+					int count = Math.min(PathPlan.BATCH_ROWS, keys.length - base);
+					view.findBatch(keys, base, count, buffer, 0);
+					for (int i = 0; i < count; i++) {
+						long degree = buffer[i] > 0L ? view.size(buffer[i]) : 0L;
+						total = Math.addExact(total, Math.max(1L, degree));
+						prefix[base + i] = total;
+					}
+					base += count;
+				}
+				largest = Math.max(largest, total);
+				long grain = Math.ceilDiv(total, target);
+				int first = 0;
+				long offset = 0L;
+				for (int i = 0; i < prefix.length; i++) {
+					if (i % PathPlan.BATCH_ROWS == 0) {
+						cancellation.checkpointNow();
+					}
+					long start = i == 0 ? 0L : prefix[i - 1];
+					long degree = prefix[i] - start;
+					long sliceStart = (first == 0 ? 0L : prefix[first - 1]) + offset;
+					if (degree > PathPlan.BATCH_ROWS) {
+						long share = Math.max(grain, PathPlan.BATCH_ROWS);
+						while (prefix[i] - sliceStart > share) {
+							long end = sliceStart + share - start;
+							slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, end));
+							first = i;
+							offset = end;
+							sliceStart += share;
+						}
+					}
+					if (prefix[i] - sliceStart >= grain || i == prefix.length - 1) {
+						slices.add(new PathParallelExpansion.Slice(step, first, i + 1, offset, Long.MAX_VALUE));
+						first = i + 1;
+						offset = 0L;
+					}
+				}
+			}
+			return largest >= minimum ? slices : List.of();
+		} finally {
+			if (scratch != null) {
+				scratch.close();
+			}
+		}
 	}
 
 	PathParallelExpansion parallelExpansion(int frontierWidth) throws IOException {

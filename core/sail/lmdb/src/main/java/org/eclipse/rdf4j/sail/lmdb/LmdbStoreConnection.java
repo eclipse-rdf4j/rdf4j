@@ -3435,31 +3435,37 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	private void markTransactionWriteAttempted() {
 		verifyMutationAdmission();
-		LmdbSailStore backing = lmdbStore.getBackingStore();
-		if (valueCleanupAdmissionGate != null && !backing.hasValueCleanupProducer(this)) {
-			lockValueCleanupAdmission();
-			try {
-				boolean mayWait;
-				synchronized (readAttemptLock) {
-					mayWait = !transactionObserved && activeReadOperations == 0 && activeReadCreations == 0
-							&& operationReadAttempts.isEmpty() && replayableIterations.isEmpty();
-				}
-				synchronized (readViewLock) {
-					mayWait &= transactionReadView == null;
-				}
-				// Keep concurrent reads on this same connection from opening a new native view during the wait.
-				// Existing views require nonblocking admission; no writer/publication ownership is acquired here.
-				backing.admitValueCleanupProducer(this, mayWait);
-			} finally {
-				valueCleanupAdmissionGate.unlock();
-			}
-		}
 		LmdbSailStore.ReadAttemptLease admission = transactionAdmissionLease;
+		if (valueCleanupAdmissionGate != null && (admission == null || !admission.cleanupProducerAdmitted())) {
+			admitValueCleanupProducer(admission);
+		}
 		if (admission != null) {
 			admission.markWriteIntent();
 		}
 		synchronized (readAttemptLock) {
 			transactionWriteAttempted = true;
+		}
+	}
+
+	private void admitValueCleanupProducer(LmdbSailStore.ReadAttemptLease admission) {
+		lockValueCleanupAdmission();
+		try {
+			if (admission != null && admission.cleanupProducerAdmitted()) {
+				return;
+			}
+			boolean mayWait;
+			synchronized (readAttemptLock) {
+				mayWait = !transactionObserved && activeReadOperations == 0 && activeReadCreations == 0
+						&& operationReadAttempts.isEmpty() && replayableIterations.isEmpty();
+			}
+			synchronized (readViewLock) {
+				mayWait &= transactionReadView == null;
+			}
+			// Keep concurrent reads on this same connection from opening a new native view during the wait.
+			// Existing views require nonblocking admission; no writer/publication ownership is acquired here.
+			lmdbStore.getBackingStore().admitValueCleanupProducer(this, mayWait);
+		} finally {
+			valueCleanupAdmissionGate.unlock();
 		}
 	}
 

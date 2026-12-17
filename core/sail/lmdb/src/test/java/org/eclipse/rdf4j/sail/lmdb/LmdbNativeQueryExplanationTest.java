@@ -587,14 +587,14 @@ public class LmdbNativeQueryExplanationTest {
 		String accesses = planSection(rendered, "    adjacencyAccess:\n", "    adjacencySIP:\n");
 
 		assertThat(accesses)
-				.as("two physical shapes should each report the two candidates, selected arm, and outranked arm")
-				.contains("0:")
-				.contains("7:")
-				.contains("opens: 4")
-				.contains("outcome: CANDIDATE")
-				.contains("outcome: SELECTED")
-				.contains("outcome: OUTRANKED")
-				.doesNotContain("outcome: INELIGIBLE");
+				.as("the root and the four correlated direct probes are reported separately")
+				.contains("bindingValues: exact\nopens: 1")
+				.contains("bindingValues: representative (aggregated by bound/unbound shape)\nopens: 4")
+				.contains("outcome: CANDIDATE\nreason: CANDIDATE_ADJACENCY")
+				.contains("outcome: SELECTED\nreason: SELECTED_ADJACENCY")
+				.doesNotContain("outcome: INELIGIBLE", "source: LMDB");
+		assertThat(accesses.split("outcome: CANDIDATE", -1)).hasSize(3);
+		assertThat(accesses.split("outcome: SELECTED", -1)).hasSize(3);
 	}
 
 	@Test

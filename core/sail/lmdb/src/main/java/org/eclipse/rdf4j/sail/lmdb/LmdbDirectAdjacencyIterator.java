@@ -120,11 +120,9 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 				pos = 0;
 				LmdbAdjacencyRunCodec.resolve(arenaCatalog, runHandle, runCursor, boundContext);
 				end = runCursor.edgeCount();
-				if (boundContext > 0) {
-					// a bound context absent from the read view's catalog proves no row can match
-					if (contextCatalog.ordinalForRaw(boundContext) < 0) {
-						end = 0;
-					}
+				if (boundContext > 0 && (view == null ? contextCatalog.ordinalForRaw(boundContext) < 0
+						: view.missingContext(boundContext))) {
+					end = 0;
 				}
 				if (boundNeighbor > 0 && end > 0) {
 					positionOnBoundNeighbor(boundNeighbor);

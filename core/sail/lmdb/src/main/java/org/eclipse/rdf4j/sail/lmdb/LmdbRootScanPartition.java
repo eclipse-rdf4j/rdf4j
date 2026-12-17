@@ -28,8 +28,14 @@ public final class LmdbRootScanPartition {
 
 	private final int member;
 	private final LmdbKeyRange range;
+	private final long estimatedRows;
 
 	public LmdbRootScanPartition(int member, LmdbKeyRange range) {
+		this(member, range, -1L);
+	}
+
+	LmdbRootScanPartition(int member, LmdbKeyRange range, long estimatedRows) {
+		this.estimatedRows = estimatedRows;
 		this.member = member;
 		this.range = Objects.requireNonNull(range, "range");
 	}
@@ -44,12 +50,17 @@ public final class LmdbRootScanPartition {
 		return range;
 	}
 
+	/** Estimated physical index entries before residual filtering, or -1 if unavailable. */
+	public long estimatedRows() {
+		return estimatedRows;
+	}
+
 	/** Returns the same partition payload addressed to another composite-source member. */
 	public LmdbRootScanPartition withMember(int newMember) {
 		if (newMember == member) {
 			return this;
 		}
-		return new LmdbRootScanPartition(newMember, range);
+		return new LmdbRootScanPartition(newMember, range, estimatedRows);
 	}
 
 	@Override

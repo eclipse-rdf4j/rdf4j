@@ -153,6 +153,25 @@ class LmdbDirectGraphOpenCancellationTest {
 		});
 	}
 
+	@Test
+	void wildcardEstimateBorrowsThePinButReturnedCursorOwnsItsLease() throws IOException {
+		try (var arena = new LmdbAdjacencyArena(1L << 16);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena, index);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[] { COMMON, LAST, ABSENT });
+				var view = LmdbAdjacencyReadView.exact(1L, exactState(arena, catalog, contexts, index, 1L), null)) {
+			var pinned = mock(LmdbAdjacencyReadView.class, delegatesTo(view));
+			assertEquals(FRAGMENTS, direct.estimateResultRows(pinned, ROOT, -1L, -1L, -1L, true));
+			verify(pinned, never()).retainLease();
+			verify(pinned, never()).releaseLease();
+			try (var cursor = Route.VARIABLE_PREDICATE.open(pinned, ROOT, COMMON, null)) {
+				assertEquals("direct-node", cursor.getIndexName());
+				verify(pinned).retainLease();
+				assertNotNull(cursor.next());
+			}
+			verify(pinned).releaseLease();
+		}
+	}
+
 	@ParameterizedTest
 	@MethodSource("arbitrationCases")
 	void fullArbitrationStopsInEstimateBeforeChoosingAccess(ArbitratedRoute route, Signal signal, Timing timing)
@@ -386,6 +405,7 @@ class LmdbDirectGraphOpenCancellationTest {
 				when(generation.revision()).thenReturn(2L);
 				when(generation.find(SHORT_ROOT, 0, PREDICATE)).thenReturn(overlayVersion);
 				overlays = mock(LmdbAdjacencyOverlaySet.class);
+				when(overlays.contextCatalog()).thenReturn(contexts);
 				when(overlays.generationCount()).thenReturn(1);
 				when(overlays.generation(0)).thenReturn(generation);
 			}
@@ -482,6 +502,17 @@ class LmdbDirectGraphOpenCancellationTest {
 			case NATIVE_ADJACENCY -> direct.adjacency(view, PREDICATE, true, true, observer);
 			}
 		}
+	}
+
+	@Test
+	void missingCatalogEntrySkipsEveryStatementOrder() throws Exception {
+		withFullSource(index, source -> {
+			for (StatementOrder order : StatementOrder.values()) {
+				try (var rows = source.statements(order, ROOT, PREDICATE, -1, UNKNOWN)) {
+					assertSame(EmptyRecordIterator.INSTANCE, rows, order.name());
+				}
+			}
+		});
 	}
 
 	private static void withFullSource(ImmutablePagedQuadCsfIndex lookup, SourceRead operation) throws Exception {

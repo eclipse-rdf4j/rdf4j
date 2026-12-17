@@ -69,6 +69,7 @@ import java.io.Serializable;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
@@ -258,11 +259,28 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private final ArrayList<Long> provisionalFirstLargeHashes = new ArrayList<>();
 		private final LongLongHashMap provisionalReferenceDeltas = new LongLongHashMap();
 		private final long[] nextIdValueByType = new long[ValueIds.T_TRIPLE + 1];
+		private final long[] writerFirstIdByType = new long[nextIdValueByType.length];
 		private long nextPredicateIdValue = 1;
+		private long writerFirstPredicateId;
 		private boolean predicateIdWindowEnabled;
 
 		private FreshValueSession() {
 			Arrays.fill(nextIdValueByType, 1L);
+			startWriter();
+		}
+
+		// Each fresh sequence can still allocate below the dictionary's global high-water mark.
+		private void startWriter() {
+			System.arraycopy(nextIdValueByType, 0, writerFirstIdByType, 0, nextIdValueByType.length);
+			writerFirstPredicateId = nextPredicateIdValue;
+		}
+
+		private boolean isWriterAssigned(int family, long ordinal) {
+			if (family == ValueIds.T_URI && predicateIdWindowEnabled && ordinal <= RESERVED_PREDICATE_ID_COUNT) {
+				return ordinal >= writerFirstPredicateId && ordinal < nextPredicateIdValue;
+			}
+			return family >= 0 && family < nextIdValueByType.length
+					&& ordinal >= writerFirstIdByType[family] && ordinal < nextIdValueByType[family];
 		}
 	}
 
@@ -950,6 +968,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private final int valueHashCacheMask;
 
 	private volatile ValueCacheEpoch valueCaches;
+	private BoundedConcurrentCache<SpillPayloadKey, SpillPayload> spillPayloads;
 	private final int snapshotLookupCacheCapacity;
 	/**
 	 * Committed statement-index identities of recently resolved lookup constants, shared by the snapshots of one
@@ -5197,8 +5216,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private boolean isWriterAssigned(long id) {
-		return id != LmdbValue.UNKNOWN_ID && !ValueIds.isInlined(id) && (writerReusedIds.contains(id)
-				|| ValueIds.getValue(id) >= writerFirstAppendedId && ValueIds.getValue(id) < nextId);
+		if (id == LmdbValue.UNKNOWN_ID || ValueIds.isInlined(id)) {
+			return false;
+		}
+		// The append range counts allocations. A stored core literal also packs a datatype tag into its ID.
+		long ordinal = ValueIds.referenceOrdinal(id);
+		if (writerReusedIds.contains(id) || ordinal >= writerFirstAppendedId && ordinal < nextId) {
+			return true;
+		}
+		FreshValueSession session = activeFreshValueSession;
+		return session != null && session.isWriterAssigned(referenceFamily(ValueIds.getIdType(id)), ordinal);
 	}
 
 	/** Called only by the owning writer, before reclaiming records or exposing an unresolved writer-assigned ID. */
@@ -7319,8 +7346,62 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		cacheValue(id, decoded, sourceRevision);
 	}
 
+	/**
+	 * A spill has no strong value cache. Share decoded fields between live shells, including those initialized by
+	 * shutdown, without making a scan retain its discarded results. Called before the spill store is published.
+	 */
+	void enableSpillPayloadSharing() {
+		spillPayloads = new BoundedConcurrentCache<>(MIN_DEFAULT_VALUE_CACHE_SIZE);
+	}
+
+	private record SpillPayloadKey(long revisionId, long id, int bank) {
+	}
+
+	private static final class SpillPayload extends WeakReference<LmdbValue> {
+		private final long semanticVersion;
+
+		private SpillPayload(LmdbValue value) {
+			super(value);
+			semanticVersion = value.getSemanticVersion();
+		}
+
+		private LmdbValue current() {
+			LmdbValue value = get();
+			return value != null && semanticVersion != LmdbValue.UNKNOWN_ID
+					&& semanticVersion == value.getSemanticVersion() ? value : null;
+		}
+	}
+
+	private SpillPayloadKey spillPayloadKey(long id, ValueStoreRevision source) {
+		// A result may outlive several dictionary revisions. Do not retain its scope or share with a later
+		// association of the same ID. Share a triple's lazy children too: its semantic version covers
+		// descendant mutations, and expanding a separate tree for every retained row can exhaust the heap.
+		if (!(source instanceof ValueStoreRevision.Lazy lazy) || lazy.getValueStore() != this
+				|| !(lazy.unwrapped() instanceof ValueStoreRevision.Default) || !reusableAssociation(lazy)
+				|| ValueIds.isInlined(id)) {
+			return null;
+		}
+		return new SpillPayloadKey(lazy.getRevisionId(), id, ValuePosition.cacheBank(lazy.getPositionMask()));
+	}
+
+	private LmdbValue cachedPayload(long id, ValueStoreRevision source) {
+		if (spillPayloads == null) {
+			return cachedValue(id, source);
+		}
+		SpillPayloadKey key = spillPayloadKey(id, source);
+		SpillPayload entry = key == null ? null : spillPayloads.get(key);
+		return entry == null ? null : entry.current();
+	}
+
 	void cacheValue(long id, LmdbValue value, ValueStoreRevision sourceRevision) {
 		if (value == null || !value.isInitialized() || value instanceof PreparedLmdbValue.Prepared) {
+			return;
+		}
+		if (spillPayloads != null) {
+			SpillPayloadKey key = spillPayloadKey(id, sourceRevision);
+			if (key != null && value.getInternalID() == id) {
+				spillPayloads.put(key, new SpillPayload(value));
+			}
 			return;
 		}
 		ValueCacheEpoch caches = valueCaches;
@@ -8067,7 +8148,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		ensureAssociationReadable(valueRevision);
 		// Try to get from cache
-		LmdbValue cached = cachedValue(id, valueRevision);
+		LmdbValue cached = cachedPayload(id, valueRevision);
 		if (cached != null) {
 			value.setFromInitializedValue(cached);
 			return true;
@@ -8285,7 +8366,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		ensureAssociationReadable(valueRevision);
-		LmdbValue cached = cachedValue(id, valueRevision);
+		LmdbValue cached = cachedPayload(id, valueRevision);
 		if (cached != null && sameRevision(cached.getValueStoreRevision(), expectedRevision)) {
 			value.setFromInitializedValue(cached);
 			finishBatchDecode(value, id, valueRevision, resolvedRevision != null);
@@ -13502,6 +13583,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
+	 * A stream of duplicate spill rows can probe an open writer indefinitely without advancing its byte budget. Resolve
+	 * the complete term against that writer without admitting it or its components to the transaction caches.
+	 */
+	long getIdForSpillProbe(Value value) throws IOException {
+		SnapshotValueLookup lookup = captureSnapshotLookup(null, value);
+		return readTransaction(env, (stack, txn) -> {
+			if (txn != writeTxn || !isWriteTransactionOwner()) {
+				throw new IllegalStateException("Spill probes require the active dictionary writer");
+			}
+			return getId(null, txn, lookup);
+		});
+	}
+
+	/**
 	 * Identity of this store's committed dictionary payloads for an already-owned value ID. The token retains no store
 	 * resources. Writers and explicit borrowed transactions do not participate. Capture it before a payload read and
 	 * retain the result only if the same non-null token is visible afterward. A worker-retained dictionary reader has
@@ -15578,6 +15673,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				replayDecision = transaction.replayDecision;
 				writerFirstAppendedId = nextId;
 				writerReusedIds.clear();
+				FreshValueSession session = activeFreshValueSession;
+				if (session != null) {
+					session.startWriter();
+				}
 			}
 			validateNativeWriterTransaction(writeTxn, startupInitializationInProgress
 					? startupExpectedLastTransactionId
@@ -16893,6 +16992,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				} finally {
 					try {
 						sharedLazyValues.finishMaterialization();
+						if (spillPayloads != null) {
+							spillPayloads.clear();
+						}
 					} catch (Throwable closeFailure) {
 						failure = appendFailure(failure, closeFailure);
 					}
@@ -16973,12 +17075,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			try {
 				Throwable failure = null;
 				while (true) {
-					List<LmdbValue> liveValues = sharedLazyValues.drainLiveValues();
-					if (liveValues.isEmpty()) {
+					var pending = sharedLazyValues.drainReferences();
+					if (pending.length == 0) {
 						rethrowFailure(failure);
 						return null;
 					}
-					for (LmdbValue value : liveValues) {
+					for (var reference : pending) {
+						if (reference == null || !(reference.get() instanceof LmdbValue value)) {
+							continue;
+						}
 						try {
 							materializeSharedLazyValue(value);
 						} catch (Throwable materializationFailure) {

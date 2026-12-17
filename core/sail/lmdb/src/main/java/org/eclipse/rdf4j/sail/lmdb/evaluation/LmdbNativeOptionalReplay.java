@@ -39,20 +39,17 @@ final class LmdbNativeOptionalReplay {
 	 * A provable site: the columns the arm reads, the columns it writes, and whether any node reads through a direct
 	 * quad scan (such sites get the bounded, self-disabling cache; adjacency-only sites keep the original behaviour).
 	 */
-	record Plan(int[] inputs, int[] outputs, boolean scanBacked) {
+	record Plan(int[] inputs, int[] outputs, boolean scanBacked, int ordinal) {
+		KernelOptionalReplay create(KernelOptionalReplay.Budget budget) {
+			return KernelOptionalReplay.create(budget, inputs, outputs, scanBacked);
+		}
+
+		long singleKey(long[] row) {
+			return inputs.length == 1 ? row[inputs[0]] : 0L;
+		}
 	}
 
 	private LmdbNativeOptionalReplay() {
-	}
-
-	/** The cache of one site, or null when there is no budget or the arm cannot be proven cacheable. */
-	static KernelOptionalReplay create(LeftGroup group, Kernel kernel, KernelOptionalReplay.Budget budget) {
-		if (budget == null) {
-			return null;
-		}
-		Plan plan = plan(group, kernel);
-		return plan == null ? null
-				: KernelOptionalReplay.create(budget, plan.inputs(), plan.outputs(), plan.scanBacked());
 	}
 
 	static Plan plan(LeftGroup group, Kernel kernel) {
@@ -64,7 +61,8 @@ final class LmdbNativeOptionalReplay {
 		boolean[] scanBacked = new boolean[1];
 		BitSet outputs = proveGroup(group, kernel, new BitSet(kernel.columnCount), inputs, scanBacked);
 		return outputs == null || outputs.isEmpty() ? null
-				: new Plan(inputs.stream().toArray(), outputs.stream().toArray(), scanBacked[0]);
+				: new Plan(inputs.stream().toArray(), outputs.stream().toArray(), scanBacked[0],
+						kernel.telemetryMode == Kernel.TelemetryMode.FULL ? kernel.operatorOrdinal(group) : -1);
 	}
 
 	private static BitSet proveGroup(LeftGroup group, Kernel kernel, BitSet inherited, BitSet inputs,

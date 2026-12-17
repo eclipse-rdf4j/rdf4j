@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
 import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
@@ -25,6 +26,88 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 /** No finite operation count, however large, is the representation of an absent ceiling. */
 class LmdbNativeUnknownUpperBoundContractTest {
+
+	@Test
+	void raisingOnlyTheRegularUpperBoundCannotAdmitHash() {
+		var hash = LmdbNativeCandidate.of("hashJoin",
+				LmdbNativeCostQuote.ofWork(LmdbNativeWork.between(100D, 100D), 1D), () -> "hash");
+		for (double ceiling : new double[] { 1_000D, 1_000_000D, Double.POSITIVE_INFINITY }) {
+			var regular = LmdbNativeCandidate.of("nestedLoop",
+					LmdbNativeCostQuote.ofWork(LmdbNativeWork.between(10D, ceiling), 1D), () -> "regular");
+			var ranking = LmdbNativeSelector.rank(List.of(regular, hash), unitPrior(), -1D);
+			assertThat(ranking.expectedNanos()[0])
+					.as("only a floor and a ceiling were supplied for regular work")
+					.isNaN();
+			assertThat(ranking.eliminatedBy()[0]).isNull();
+			assertThat(ranking.winner()).isZero();
+		}
+	}
+
+	@Test
+	void anUnknownHashBuildRetainsAStreamingAlternative() {
+		var hash = LmdbNativeCandidate.of("hashJoin",
+				new LmdbNativeCostQuote(LmdbNativeCostVector.bounds(Feature.HASH_BUILD_ROW, 1D, Double.NaN, 100D),
+						LmdbNativeCostVector.point(Feature.SCANNED_ROW, 1D), 1D, false, false),
+				() -> "hash");
+		var regular = LmdbNativeCandidate.of("nestedLoop",
+				LmdbNativeCostQuote.ofWork(LmdbNativeWork.exact(10D), 1D), () -> "regular");
+		var ranking = LmdbNativeSelector.rank(List.of(hash, regular), unitPrior(), -1D);
+		assertThat(ranking.expectedNanos()[0]).isNaN();
+		assertThat(ranking.expectedNanos()[1]).isEqualTo(10D);
+		assertThat(ranking.winner()).isEqualTo(1);
+	}
+
+	@Test
+	void uncertainFrontierUsesOnePolicyAcrossAllRegistryOrders() {
+		var blocking = LmdbNativeCandidate.of("blocking",
+				LmdbNativeCostQuote.ofWork(LmdbNativeWork.exact(10D), LmdbNativeWork.between(0D, 200D), 15D, 1D),
+				() -> "blocking");
+		var streaming = LmdbNativeCandidate.of("streaming",
+				LmdbNativeCostQuote.ofWork(LmdbNativeWork.ZERO, LmdbNativeWork.between(0D, 200D), 50D, 1D),
+				() -> "streaming");
+		var partial = LmdbNativeCandidate.of("partial",
+				LmdbNativeCostQuote.ofWork(LmdbNativeWork.exact(5D), LmdbNativeWork.between(0D, 200D), 1D),
+				() -> "partial");
+		for (var candidates : List.of(List.of(blocking, streaming, partial), List.of(streaming, partial, blocking),
+				List.of(partial, blocking, streaming))) {
+			var ranking = LmdbNativeSelector.rank(candidates, unitPrior(), -1D);
+			assertThat(candidates.get(ranking.winner())).isSameAs(streaming);
+		}
+	}
+
+	@Test
+	void repetitionRetainsAbsenceUnlessItsWorkIsProvenZero() {
+		assertThat(LmdbNativeCostVectors.perRowProduct(Feature.SCANNED_ROW, Double.NaN, 0D, null).isZero()).isTrue();
+		var missing = LmdbNativeCostVectors.perRowProduct(Feature.SCANNED_ROW,
+				Double.POSITIVE_INFINITY, 2D, null);
+		assertThat(missing.expected(Feature.SCANNED_ROW)).isNaN();
+		assertThat(missing.high(Feature.SCANNED_ROW)).isPositive().isInfinite();
+	}
+
+	@Test
+	void internalGroupingCanCompareKnownWorkWithoutAPublishedRowCount() {
+		var candidate = LmdbNativeCandidate.of("internal",
+				LmdbNativeCostQuote.ofWork(LmdbNativeWork.exact(10D), Double.NaN), () -> "internal");
+		assertThat(candidate.consumed(-1D, false).expected(Feature.OUTPUT_MATERIALIZATION)).isNaN();
+		assertThat(LmdbNativeSelector.rank(List.of(candidate), unitPrior(), -1D).expectedNanos()[0]).isNaN();
+		assertThat(LmdbNativeSelector.rankPhysicalGroup(List.of(candidate), unitPrior(), -1D, false, null)
+				.expectedNanos()[0]).isEqualTo(10D);
+	}
+
+	@Test
+	void fractionalModelAndExactZeroRetainDifferentEvidence() {
+		var fractional = CardinalityEstimate.modeled(0D, 0.25D, 1D);
+		assertThat(fractional.expected()).hasValue(0.25D);
+		assertThat(fractional.hard().exact()).isFalse();
+		assertThat(fractional.evidence()).isEqualTo(CardinalityEstimate.EstimateEvidence.MODELED);
+		var empty = CardinalityEstimate.modeled(0D, Double.NaN, 0D);
+		assertThat(empty.expected()).hasValue(0D);
+		assertThat(empty.hard().exact()).isTrue();
+		assertThat(empty.evidence()).isEqualTo(CardinalityEstimate.EstimateEvidence.EXACT);
+		var overflow = CardinalityEstimate.modeled(1D, Double.NaN, 0x1p63);
+		assertThat(overflow.hard().upper()).isEmpty();
+		assertThat(overflow.expected()).isEmpty();
+	}
 
 	@Test
 	void onlyTheUpperAxisMayExplicitlyBeInfinite() {
@@ -44,7 +127,10 @@ class LmdbNativeUnknownUpperBoundContractTest {
 
 	@Test
 	void unknownWorkRetainsItsFiniteLargeFloor() {
-		assertUnknown(LmdbNativeCostQuote.ofWork(LmdbNativeWork.atLeast(2e15D), 1D).total(), 2e15D, 2e15D);
+		var work = LmdbNativeCostQuote.ofWork(LmdbNativeWork.atLeast(2e15D), 1D).total();
+		assertThat(work.low(Feature.SCANNED_ROW)).isEqualTo(2e15D);
+		assertThat(work.expected(Feature.SCANNED_ROW)).isNaN();
+		assertThat(work.high(Feature.SCANNED_ROW)).isPositive().isInfinite();
 	}
 
 	@Test
@@ -153,7 +239,7 @@ class LmdbNativeUnknownUpperBoundContractTest {
 	}
 
 	private static LmdbNativeCostVector unknown() {
-		return LmdbNativeCostQuote.ofWork(LmdbNativeWork.atLeast(3D), Double.NaN).total();
+		return LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 3D, 3D, Double.POSITIVE_INFINITY);
 	}
 
 	private static LmdbNativeStaticPrior unitPrior() {

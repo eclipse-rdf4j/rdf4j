@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceRes
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -186,13 +187,15 @@ class LmdbNativeLabeledBNodeScopeTest {
 		repository.init();
 		try {
 			load(repository);
-			long nativeRowsBefore = NativeBatch.ROOT_ITERATIONS.get();
 			try (var connection = repository.getConnection()) {
-				var rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+				var prepared = connection.prepareTupleQuery(query);
+				var rows = QueryResults.asList(prepared.evaluate());
 				assertThat(rowNumbers(rows)).containsExactlyElementsOf(expectedOrder);
 				check.accept(rows);
+				assertThat(prepared.explain(Explanation.Level.Telemetry).toString())
+						.as("the ordered query actually opens a native row producer")
+						.contains("nativeInvocationsActual=1");
 			}
-			assertThat(NativeBatch.ROOT_ITERATIONS.get()).isGreaterThan(nativeRowsBefore);
 		} finally {
 			repository.shutDown();
 		}

@@ -38,6 +38,51 @@ import org.junit.jupiter.api.Test;
 class LmdbNativeKernelPartitionsPageTest {
 
 	@Test
+	void skewedRootWindowsCoverEveryKeyAndSharePhysicalRows() {
+		int workers = 4;
+		var directory = new PageAdjacency(-1, 1600, false) {
+			@Override
+			public long estimatedWorkBeforeKey(long ordinal) {
+				return ordinal + Math.max(0, ordinal - 1500L) * 99;
+			}
+		};
+		var windows = LmdbNativeParallelKernelAggregate.aggregateWindows(directory.keyCount(), workers, 0, directory);
+		long total = directory.estimatedWorkBeforeKey(directory.keyCount());
+		long expected = (total + windows.count() - 1) / windows.count();
+		long[] pair = new long[2];
+		long next = 0;
+		long largest = 0;
+		while (windows.claim(pair)) {
+			assertEquals(next, pair[0]);
+			assertTrue(pair[1] > pair[0]);
+			long rows = directory.estimatedWorkBeforeKey(pair[1]) - directory.estimatedWorkBeforeKey(pair[0]);
+			largest = Math.max(largest, rows);
+			next = pair[1];
+		}
+		assertEquals(directory.keyCount(), next);
+		// At most one indivisible key of rounding in addition to the ideal window.
+		assertTrue(largest <= expected + 100, "largest window holds " + largest + " rows, target " + expected);
+	}
+
+	@Test
+	void incompleteDirectoryEstimatesUseOriginalCutsEvenAtTheLongLimit() {
+		var directory = new PageAdjacency(-1, Long.MAX_VALUE / 2, false) {
+			@Override
+			public long estimatedWorkBeforeKey(long ordinal) {
+				return ordinal == keyCount() ? Long.MAX_VALUE : ordinal == 0 ? 0L : -1L;
+			}
+		};
+		long[] pair = new long[2];
+		var windows = LmdbNativeParallelKernelAggregate.aggregateWindows(directory.keyCount(), 4, 0, directory);
+		for (var expected : LmdbNativeKernelPartitions.ranges(directory.keyCount(), 4, 4)) {
+			assertTrue(windows.claim(pair));
+			assertEquals(expected[0], pair[0]);
+			assertEquals(expected[1], pair[1]);
+		}
+		assertFalse(windows.claim(pair));
+	}
+
+	@Test
 	void dictionaryWindowsCoverSkewedRangesExactlyOnce() {
 		int workers = 4;
 		long roots = 64 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS;
@@ -406,7 +451,7 @@ class LmdbNativeKernelPartitionsPageTest {
 		return segments;
 	}
 
-	private static final class PageAdjacency implements NativeAdjacency {
+	private static class PageAdjacency implements NativeAdjacency {
 		private final long pageCount;
 		private final long keyCount;
 		private final boolean contexts;
