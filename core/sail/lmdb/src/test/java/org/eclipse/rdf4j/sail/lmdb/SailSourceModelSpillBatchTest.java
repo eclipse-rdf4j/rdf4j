@@ -244,7 +244,9 @@ class SailSourceModelSpillBatchTest {
 			var open = model.iterator();
 			try {
 				assertTrue(open.hasNext());
-				for (int i = 0; i < 20000; i++) {
+				// Force triple-map growth even with chunk-compressed indexes and leave a partial batch
+				// pending for the oversized value to flush.
+				for (int i = 0; i < 120_001; i++) {
 					Statement row = row(i);
 					assertTrue(model.add(row));
 					expected.add(row);
