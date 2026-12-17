@@ -4583,8 +4583,9 @@ class LmdbSailStore implements SailStore {
 			if (activeWriterLeases.isEmpty()) {
 				return;
 			}
-			if (storeTxnStarted.get() && storeTransactionOwner == attempt.owner) {
-				// A failed cleanup still owns native state. Keep its reservation until that native owner retires.
+			if ((storeTxnStarted.get() && storeTransactionOwner == attempt.owner)
+					|| namespaceTransactionOwner == attempt.owner) {
+				// The outer publication may still have to commit or roll back native work or staged namespaces.
 				return;
 			}
 			retired = activeWriterLeases.keySet()
@@ -4638,7 +4639,7 @@ class LmdbSailStore implements SailStore {
 
 	private final class PublicationContext {
 		private final Object owner;
-		private final WriterLease writerLease;
+		private WriterLease writerLease;
 		private final boolean ownsOwner;
 		private int depth = 1;
 		private boolean changed;
@@ -13013,6 +13014,12 @@ class LmdbSailStore implements SailStore {
 					awaitGrowthEnd(token);
 					// Reacquire physical ownership before restoring Java locks needed by competing publications.
 					controller.acquireMutationLease();
+					// Parking also retired the outer publication's lease. The sink releases its own at flush,
+					// but no other owner may finalize the resumed work before the outer scope closes.
+					PublicationContext publication = publicationContext.get();
+					if (publication != null && publication.owner == state.owner && publication.writerLease.closed) {
+						publication.writerLease = acquireWriterLease(state.owner);
+					}
 				}
 			} finally {
 				state.parked = false;
