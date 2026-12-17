@@ -16,6 +16,9 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -35,6 +38,8 @@ import java.util.function.IntConsumer;
 final class ResolvedIdQuadSpool {
 
 	private static final int COMPONENTS = 4;
+	private static final VarHandle LONG_BE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+	private static final VarHandle INT_BE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
 	private static final int MAX_KEY_BYTES = 1024 * 1024 * 1024;
 
 	private final Path path;
@@ -85,12 +90,10 @@ final class ResolvedIdQuadSpool {
 								dictionary.partitionCount(), BulkLz4.openConcatenated(staged.componentPath(partition),
 										staged.componentCodec()),
 								null)) {
-					ComponentRecord record;
-					while ((record = cursor.next()) != null) {
+					while (cursor.peekNextRecordRetainedBytes() >= 0L) {
 						checkCancelled(cancellationSignal);
-						long id = lookup(reader, cache, record.routeHash(), record.key(), record.ordinal(),
-								record.component());
-						sorter.add3(record.ordinal(), record.component(), id);
+						long id = cursor.resolve(reader, cache);
+						sorter.add3(cursor.ordinal, cursor.component, id);
 						resolved++;
 					}
 				}
@@ -206,12 +209,6 @@ final class ResolvedIdQuadSpool {
 		return directory.resolve(String.format(Locale.ROOT, "run-%020d.lz4", runId));
 	}
 
-	private record ComponentRecord(long ordinal, int component, long routeHash, byte[] key) {
-		long retainedBytes() {
-			return 64L + (key == null ? 0L : key.length);
-		}
-	}
-
 	private record ComponentRunResult(PartitionWork partition, long rows, boolean exhausted,
 			PartitionConcurrencyController.ChunkStart startedAt) {
 	}
@@ -230,6 +227,7 @@ final class ResolvedIdQuadSpool {
 		private final ComponentBucketCursor cursor;
 		private final Path runPath;
 		private final LookupCache cache;
+		private final byte[] row = new byte[3 * Long.BYTES];
 		private final MessageDigest digest;
 		private DataOutputStream output;
 		private long rows;
@@ -266,12 +264,11 @@ final class ResolvedIdQuadSpool {
 				if (chunkRows > 0L && nextBytes > recordAllowanceBytes) {
 					break;
 				}
-				ComponentRecord record = cursor.next();
-				long id = lookup(reader, cache, record.routeHash(), record.key(), record.ordinal(),
-						record.component());
-				output.writeLong(record.ordinal());
-				output.writeLong(record.component());
-				output.writeLong(id);
+				long id = cursor.resolve(reader, cache);
+				LONG_BE.set(row, 0, cursor.ordinal);
+				LONG_BE.set(row, Long.BYTES, (long) cursor.component);
+				LONG_BE.set(row, 2 * Long.BYTES, id);
+				output.write(row);
 				chunkRows++;
 				retained = Math.addExact(retained, nextBytes);
 				if (retained >= workBytes) {
@@ -350,7 +347,9 @@ final class ResolvedIdQuadSpool {
 		private static final int LOOKUP_CACHE_ENTRIES = 1024;
 		private static final long LOOKUP_CACHE_BYTES = 32L * 1024L;
 		private static final long TASK_FIXED_BYTES = 64L;
-		private static final long CURSOR_HEADER_BYTES = 64L;
+		// Header and output row, plus one reusable key per short length, including array overhead.
+		private static final long CURSOR_HEADER_BYTES = 256L + ComponentBucketCursor.MAX_REUSABLE_LENGTH
+				* (ComponentBucketCursor.MAX_REUSABLE_LENGTH + 32L);
 		private static final int PARTITION_FILE_DESCRIPTORS = 2;
 
 		private final CanonicalStagedInput staged;
@@ -660,19 +659,18 @@ final class ResolvedIdQuadSpool {
 		}
 	}
 
-	private record ComponentBucketHeader(long ordinal, int component, int keyLength) {
-		long retainedBytes() {
-			return 64L + keyLength;
-		}
-	}
-
 	private static final class ComponentBucketCursor implements AutoCloseable {
 		private final int partition;
 		private final int partitionCount;
 		private final BulkLz4.ConcatenatedFrames frames;
 		private final BulkTaskScheduler.ResourceLease lease;
 		private DataInputStream frame;
-		private ComponentBucketHeader pending;
+		private static final int MAX_REUSABLE_LENGTH = 128;
+		private final byte[][] scratch = new byte[MAX_REUSABLE_LENGTH + 1][];
+		private final byte[] header = new byte[StagedComponentBuckets.RECORD_HEADER_BYTES];
+		private long ordinal = -1L;
+		private int component;
+		private int pendingLength;
 		private boolean exhausted;
 		private boolean inputClosed;
 		private boolean closed;
@@ -691,8 +689,8 @@ final class ResolvedIdQuadSpool {
 
 		private long peekNextRecordRetainedBytes() throws IOException {
 			ensureOpen();
-			if (pending != null) {
-				return pending.retainedBytes();
+			if (pendingLength != 0) {
+				return 64L + pendingLength;
 			}
 			int first = readRecordStartByte();
 			if (first < 0) {
@@ -700,37 +698,63 @@ final class ResolvedIdQuadSpool {
 				return -1L;
 			}
 			try {
-				long ordinal = readLongWithFirstByte(first);
-				int component = frame.readUnsignedByte();
-				int keyLength = frame.readInt();
-				if (component >= COMPONENTS || keyLength <= 0 || keyLength > MAX_KEY_BYTES) {
+				header[0] = (byte) first;
+				frame.readFully(header, 1, header.length - 1);
+				long nextOrdinal = (long) LONG_BE.get(header, 0);
+				int nextComponent = Byte.toUnsignedInt(header[Long.BYTES]);
+				int length = (int) INT_BE.get(header, Long.BYTES + 1);
+				if (nextComponent >= COMPONENTS || length <= 0 || length > MAX_KEY_BYTES) {
 					throw new IOException("Malformed staged component record in partition " + partition);
 				}
-				pending = new ComponentBucketHeader(ordinal, component, keyLength);
-				return pending.retainedBytes();
+				// Validate in source order before the serial sorter can conceal a swapped component.
+				if (nextOrdinal < 0 || nextOrdinal < ordinal
+						|| (nextOrdinal == ordinal && nextComponent <= component)) {
+					throw new IOException("Out-of-order staged component in partition " + partition
+							+ " at statement " + nextOrdinal + " component " + nextComponent);
+				}
+				ordinal = nextOrdinal;
+				component = nextComponent;
+				pendingLength = length;
+				return 64L + length;
 			} catch (EOFException truncated) {
 				throw new IOException("Truncated component bucket record in partition " + partition, truncated);
 			}
 		}
 
-		private ComponentRecord next() throws IOException {
-			if (peekNextRecordRetainedBytes() < 0L) {
-				return null;
+		/** Consume the pending key only after the worker has reserved enough space for it. */
+		private long resolve(PartitionValueDictionary.PartitionReader reader, LookupCache cache) throws IOException {
+			int length = pendingLength;
+			byte[] key = length <= MAX_REUSABLE_LENGTH ? scratch[length] : null;
+			if (key == null) {
+				key = new byte[length];
 			}
-			ComponentBucketHeader header = pending;
-			byte[] key = new byte[header.keyLength()];
-			long routeHash;
 			try {
 				frame.readFully(key);
-				routeHash = CanonicalTermCodec.routeHash64(key);
-				if (((int) routeHash & (partitionCount - 1)) != partition) {
-					throw new IOException("Staged component route hash mismatch in partition " + partition);
-				}
 			} catch (EOFException truncated) {
 				throw new IOException("Truncated staged component key in partition " + partition, truncated);
 			}
-			pending = null;
-			return new ComponentRecord(header.ordinal(), header.component(), routeHash, key);
+			pendingLength = 0;
+			long routeHash = CanonicalTermCodec.routeHash64(key);
+			if (((int) routeHash & (partitionCount - 1)) != partition) {
+				throw new IOException("Staged component route hash mismatch in partition " + partition);
+			}
+			long id = cache.lookup(routeHash, key);
+			if (id == 0L) {
+				id = reader.lookup(key);
+				if (id == 0L) {
+					throw new IOException("Missing value-ID mapping for statement " + ordinal + " component "
+							+ component);
+				}
+				// The cache now owns this key. Only the displaced key can be reused.
+				if (length <= MAX_REUSABLE_LENGTH) {
+					scratch[length] = null;
+				}
+				key = cache.put(routeHash, key, id);
+			}
+			if (key != null && key.length <= MAX_REUSABLE_LENGTH) {
+				scratch[key.length] = key;
+			}
+			return id;
 		}
 
 		private void closeInput() throws IOException {
@@ -757,7 +781,7 @@ final class ResolvedIdQuadSpool {
 				}
 			}
 			frame = null;
-			pending = null;
+			pendingLength = 0;
 			if (failure != null) {
 				throw failure;
 			}
@@ -779,14 +803,6 @@ final class ResolvedIdQuadSpool {
 				frame = frames.frame();
 			}
 			return -1;
-		}
-
-		private long readLongWithFirstByte(int first) throws IOException {
-			long value = (long) first << 56;
-			for (int shift = 48; shift >= 0; shift -= 8) {
-				value |= (long) frame.readUnsignedByte() << shift;
-			}
-			return value;
 		}
 
 		private void ensureOpen() throws IOException {
@@ -845,20 +861,6 @@ final class ResolvedIdQuadSpool {
 		}
 	}
 
-	private static long lookup(PartitionValueDictionary.PartitionReader reader, LookupCache cache, long routeHash,
-			byte[] key, long ordinal, int component) throws IOException {
-		long id = cache.lookup(routeHash, key);
-		if (id == 0L) {
-			id = reader.lookup(key);
-			if (id == 0L) {
-				throw new IOException(
-						"Missing value-ID mapping for statement " + ordinal + " component " + component);
-			}
-			cache.put(routeHash, key, id);
-		}
-		return id;
-	}
-
 	Path path() {
 		return path;
 	}
@@ -901,7 +903,7 @@ final class ResolvedIdQuadSpool {
 		private final MessageDigest digest = BulkArtifactIntegrity.newDigest();
 		private final long statements;
 		private final BooleanSupplier cancellationSignal;
-		private final long[] ids = new long[COMPONENTS];
+		private final byte[] row = new byte[(COMPONENTS + 1) * Long.BYTES];
 		private long currentOrdinal = -1L;
 		private long previousOrdinal = -1L;
 		private int nextComponent;
@@ -931,7 +933,7 @@ final class ResolvedIdQuadSpool {
 				throw new IOException("Resolved component sequence expected statement " + ordinal + " component "
 						+ nextComponent + " but got statement " + ordinal + " component " + component);
 			}
-			ids[component] = tuple[2];
+			LONG_BE.set(row, (component + 1) * Long.BYTES, tuple[2]);
 			nextComponent++;
 		}
 
@@ -944,12 +946,10 @@ final class ResolvedIdQuadSpool {
 						"Resolved statement " + currentOrdinal + " is missing component " + nextComponent);
 			}
 			if (nextComponent == COMPONENTS - 1) {
-				ids[COMPONENTS - 1] = 0L;
+				LONG_BE.set(row, COMPONENTS * Long.BYTES, 0L);
 			}
-			output.writeLong(assembled);
-			for (long id : ids) {
-				output.writeLong(id);
-			}
+			LONG_BE.set(row, 0, assembled);
+			output.write(row);
 			assembled++;
 			previousOrdinal = currentOrdinal;
 			currentOrdinal = -1L;
@@ -1003,14 +1003,16 @@ final class ResolvedIdQuadSpool {
 			return keys[slot] != null && hashes[slot] == hash && Arrays.equals(keys[slot], key) ? ids[slot] : 0L;
 		}
 
-		private void put(long hash, byte[] key, long id) {
+		private byte[] put(long hash, byte[] key, long id) {
 			if (key.length > 1024) {
-				return;
+				return null;
 			}
 			int slot = slot(hash);
+			byte[] displaced = keys[slot];
 			hashes[slot] = hash;
 			keys[slot] = key;
 			ids[slot] = id;
+			return displaced;
 		}
 	}
 }

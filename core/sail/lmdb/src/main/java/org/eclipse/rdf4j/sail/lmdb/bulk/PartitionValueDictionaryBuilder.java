@@ -109,6 +109,9 @@ final class PartitionValueDictionaryBuilder {
 	private final int partitionCount;
 	private final long memoryBudgetBytes;
 	private final long configuredMemoryBudgetBytes;
+	private final int literalBucketCount;
+	private final long literalBucketBytes;
+	private long[] literalBuckets;
 	private final int maxOpenFiles;
 	private final LmdbStoreFormat config;
 	private final BooleanSupplier cancellationSignal;
@@ -192,7 +195,11 @@ final class PartitionValueDictionaryBuilder {
 		this.runDirectory = workspace.resolve("dictionary-runs");
 		this.partitionCount = partitionCount;
 		this.configuredMemoryBudgetBytes = memoryBudgetBytes;
-		this.memoryBudgetBytes = Math.max(16 * 1024L, memoryBudgetBytes);
+		// Spend at most 1/16 of the budget on global prefixes. Small loads keep the local order.
+		this.literalBucketCount = partitionCount == 1 || memoryBudgetBytes < 64 * 1024L ? 0
+				: memoryBudgetBytes >= 16 * 1024 * 1024L ? 65536 : 256;
+		this.literalBucketBytes = literalBucketCount == 0 ? 0L : 32L + Long.BYTES * literalBucketCount;
+		this.memoryBudgetBytes = Math.max(16 * 1024L, memoryBudgetBytes - literalBucketBytes);
 		this.maxOpenFiles = maxOpenFiles;
 		this.config = config;
 		this.cancellationSignal = cancellationSignal;
@@ -286,6 +293,25 @@ final class PartitionValueDictionaryBuilder {
 		return startsByPartition;
 	}
 
+	// Both final merges and ID assignment visit hash partitions serially, in partition order.
+	// Reuse the histogram as global cursors, avoiding a bucket table per partition or a second sort.
+	private long[][] planDictionaryRanges(long[][] countsByPartition) throws IOException {
+		long[][] starts = planRanges(countsByPartition);
+		if (literalBuckets != null) {
+			long next = 1L;
+			for (int i = 0; i < literalBuckets.length; i++) {
+				long count = literalBuckets[i];
+				literalBuckets[i] = next;
+				next = Math.addExact(next, count);
+			}
+		}
+		return starts;
+	}
+
+	private int literalBucket(byte[] key) {
+		return CanonicalTermCodec.literalPrefix(key) >>> (literalBucketCount == 65536 ? 16 : 24);
+	}
+
 	private PartitionValueDictionary build() throws IOException {
 		Throwable failure = null;
 		try {
@@ -298,7 +324,7 @@ final class PartitionValueDictionaryBuilder {
 			for (PreparedPartition partition : prepared) {
 				countsByPartition[partition.partition()] = partition.countsByType();
 			}
-			long[][] startsByPartition = planRanges(countsByPartition);
+			long[][] startsByPartition = planDictionaryRanges(countsByPartition);
 			for (PreparedPartition partition : prepared) {
 				checkCancelled();
 				writePartition(partition, startsByPartition[partition.partition()]);
@@ -352,7 +378,7 @@ final class PartitionValueDictionaryBuilder {
 					prepared.add(prepareAdaptivePartition(partition, source.runCounts[partition],
 							source.maximumKeyBytes[partition], scheduler, countsByPartition[partition]));
 				}
-				startsByPartition = planRanges(countsByPartition);
+				startsByPartition = planDictionaryRanges(countsByPartition);
 				for (PreparedPartition partition : prepared) {
 					checkCancelled();
 					writePartition(partition, startsByPartition[partition.partition()], scheduler);
@@ -424,7 +450,7 @@ final class PartitionValueDictionaryBuilder {
 			int estimatedRunCount = (int) Math.min(Integer.MAX_VALUE, passRunCount);
 			long retainedPathCount = Math.min((long) maxOpenFiles + 1L, passRunCount + 1L);
 			finalPlan = planMergeFanIn(estimatedRunCount, retainedPathCount, maxOpenFiles,
-					configuredMemoryBudgetBytes, codec, maximumKeyBytes);
+					configuredMemoryBudgetBytes - literalBucketBytes, codec, maximumKeyBytes);
 			int fanIn = finalPlan.inputFanIn();
 			if (passRunCount <= fanIn) {
 				break;
@@ -450,16 +476,14 @@ final class PartitionValueDictionaryBuilder {
 			finalRuns.add(adaptiveRunPath(partition, pass, run));
 		}
 		long[] entryCount = { 0L };
-		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(finalPlan.estimatedMemoryBytes(),
+		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(
+				saturatedAdd(finalPlan.estimatedMemoryBytes(), literalBucketBytes),
 				finalPlan.fileDescriptorCount(), finalPlan.requiresSerialMemoryFloor());
 				BulkTaskScheduler.FileDescriptorScope scope = scheduler.bindResourceLease(lease);
 				DataOutputStream output = BulkLz4.output(preparedPath, codec, scheduler)) {
 			merge(finalRuns, entry -> {
 				writeRunEntry(output, entry);
-				int type = rangeType(entry);
-				if (type >= 0) {
-					countsByType[type] = Math.addExact(countsByType[type], 1L);
-				}
+				countRanges(entry, countsByType);
 				entryCount[0] = Math.addExact(entryCount[0], 1L);
 			}, scheduler);
 		} finally {
@@ -474,7 +498,8 @@ final class PartitionValueDictionaryBuilder {
 		for (int index = 0; index < inputCount; index++) {
 			inputs.add(adaptiveRunPath(partition, pass, firstInput + index));
 		}
-		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(plan.estimatedMemoryBytes(),
+		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(
+				saturatedAdd(plan.estimatedMemoryBytes(), literalBucketBytes),
 				plan.fileDescriptorCount(), plan.requiresSerialMemoryFloor());
 				BulkTaskScheduler.FileDescriptorScope scope = scheduler.bindResourceLease(lease);
 				DataOutputStream output = BulkLz4.output(destination, compression.codecFor(BulkArtifact.DICTIONARY),
@@ -938,7 +963,7 @@ final class PartitionValueDictionaryBuilder {
 		CanonicalStagedInput.ValueRecord[] records = chunk.records()
 				.toArray(CanonicalStagedInput.ValueRecord[]::new);
 		Arrays.sort(records, Comparator.comparing(CanonicalStagedInput.ValueRecord::canonicalKey,
-				Arrays::compareUnsigned));
+				CanonicalTermCodec::compareForDictionary));
 		long maximumKeyBytes = 0L;
 		try (DataOutputStream output = BulkLz4.output(path, compression.codecFor(BulkArtifact.DICTIONARY), scheduler)) {
 			CanonicalStagedInput.ValueRecord first = records[0];
@@ -1002,10 +1027,7 @@ final class PartitionValueDictionaryBuilder {
 				compression.codecFor(BulkArtifact.DICTIONARY))) {
 			merge(runs, entry -> {
 				writeRunEntry(output, entry);
-				int type = rangeType(entry);
-				if (type >= 0) {
-					countsByType[type] = Math.addExact(countsByType[type], 1L);
-				}
+				countRanges(entry, countsByType);
 				entryCount[0] = Math.addExact(entryCount[0], 1L);
 			});
 		} finally {
@@ -1036,7 +1058,8 @@ final class PartitionValueDictionaryBuilder {
 			}
 		} else {
 			BulkCodec preparedCodec = compression.codecFor(BulkArtifact.DICTIONARY);
-			long operationMemory = dictionaryAssignmentMemoryBytes(prepared, preparedCodec);
+			long operationMemory = saturatedAdd(dictionaryAssignmentMemoryBytes(prepared, preparedCodec),
+					literalBucketBytes);
 			try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(operationMemory, 2,
 					operationMemory > configuredMemoryBudgetBytes);
 					BulkTaskScheduler.FileDescriptorScope scope = scheduler.bindResourceLease(lease);
@@ -1163,7 +1186,7 @@ final class PartitionValueDictionaryBuilder {
 	private Path flushRun(int partition, int runNumber, Map<ByteKey, MutableEntry> distinct) throws IOException {
 		checkCancelled();
 		List<MutableEntry> entries = new ArrayList<>(distinct.values());
-		entries.sort(Comparator.comparing((MutableEntry entry) -> entry.key, Arrays::compareUnsigned));
+		entries.sort(Comparator.comparing((MutableEntry entry) -> entry.key, CanonicalTermCodec::compareForDictionary));
 		Path run = runDirectory.resolve(String.format(java.util.Locale.ROOT, "partition-%05d-run-%08d.bin",
 				partition, runNumber));
 		try (DataOutputStream output = BulkLz4.output(run, compression.codecFor(BulkArtifact.DICTIONARY))) {
@@ -1301,7 +1324,8 @@ final class PartitionValueDictionaryBuilder {
 			if (right < 0) {
 				return left;
 			}
-			int comparison = Arrays.compareUnsigned(cursors[left].current.key, cursors[right].current.key);
+			int comparison = CanonicalTermCodec.compareForDictionary(cursors[left].current.key,
+					cursors[right].current.key);
 			return comparison < 0 || comparison == 0 && left < right ? left : right;
 		}
 	}
@@ -1338,6 +1362,20 @@ final class PartitionValueDictionaryBuilder {
 		output.write(entry.key);
 	}
 
+	private void countRanges(MutableEntry entry, long[] countsByType) throws IOException {
+		int type = rangeType(entry);
+		if (type >= 0) {
+			countsByType[type] = Math.incrementExact(countsByType[type]);
+		}
+		if (type == ValueIds.T_LITERAL && literalBucketCount != 0) {
+			if (literalBuckets == null) {
+				literalBuckets = new long[literalBucketCount];
+			}
+			int bucket = literalBucket(entry.key);
+			literalBuckets[bucket] = Math.incrementExact(literalBuckets[bucket]);
+		}
+	}
+
 	private int rangeType(MutableEntry entry) throws IOException {
 		if (CanonicalTermCodec.isNamespace(entry.key)) {
 			return ValueIds.T_PTR;
@@ -1366,7 +1404,7 @@ final class PartitionValueDictionaryBuilder {
 			long plannedId = predicateIdPlan.idFor(canonicalKey);
 			yield plannedId == 0L ? idRanges.next(ValueIds.T_URI) : plannedId;
 		}
-		case Literal literal -> idRanges.nextLiteral(literal, config);
+		case Literal literal -> idRanges.nextLiteral(literal, canonicalKey);
 		case BNode ignored -> idRanges.next(ValueIds.T_BNODE);
 		case TripleTerm ignored -> idRanges.next(ValueIds.T_TRIPLE);
 		default -> throw new IOException("Unsupported RDF value type " + value.getClass().getName());
@@ -1498,7 +1536,7 @@ final class PartitionValueDictionaryBuilder {
 		}
 	}
 
-	private static final class IdRangeCursor {
+	private final class IdRangeCursor {
 
 		private final long[] startsByType;
 		private final long[] nextByType = new long[ValueIds.T_TRIPLE + 1];
@@ -1526,16 +1564,17 @@ final class PartitionValueDictionaryBuilder {
 			return ValueIds.createId(type, ordinal);
 		}
 
-		private long nextLiteral(Literal literal, LmdbStoreFormat format) throws IOException {
-			long ordinal = nextByType[ValueIds.T_LITERAL];
-			long limit = format.usesCoreDatatypeLiteralReferences()
+		private long nextLiteral(Literal literal, byte[] key) throws IOException {
+			// Retain the per-partition counter for verifyCounts even when allocating globally.
+			long local = nextByType[ValueIds.T_LITERAL]++;
+			long ordinal = literalBuckets == null ? local : literalBuckets[literalBucket(key)]++;
+			long limit = config.usesCoreDatatypeLiteralReferences()
 					? ValueIds.MAX_CORE_LITERAL_REFERENCE_ORDINAL
 					: MAX_ID_ORDINAL;
 			if (ordinal <= 0L || ordinal > limit) {
 				throw new IOException("Partition dictionary ID range exhausted for T_LITERAL");
 			}
-			nextByType[ValueIds.T_LITERAL] = ordinal + 1L;
-			return format.referenceId(ValueIds.T_LITERAL, ordinal, literal.getCoreDatatype());
+			return config.referenceId(ValueIds.T_LITERAL, ordinal, literal.getCoreDatatype());
 		}
 	}
 

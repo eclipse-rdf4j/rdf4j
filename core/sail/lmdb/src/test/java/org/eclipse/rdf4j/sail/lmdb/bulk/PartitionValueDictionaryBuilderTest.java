@@ -46,6 +46,109 @@ class PartitionValueDictionaryBuilderTest {
 	Path temporaryDirectory;
 
 	@ParameterizedTest
+	@ValueSource(ints = { 1, 16 })
+	void dictionaryClustersLiteralPrefixesAcrossHashPartitions(int budgetMiB) throws Exception {
+		long budget = budgetMiB * 1024L * 1024L;
+		var prefixes = budgetMiB == 1 ? List.of("A", "C", "東京") : List.of("Ca", "Co", "東京");
+		var config = new LmdbStoreConfig("spoc,psoc").setInlineLiterals(true);
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:subject");
+		var predicate = vf.createIRI("urn:label");
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("staged"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(workspace, config, 4, 8, budget, BulkCompression.NONE)) {
+			for (int i = 0; i < 512; i++) {
+				for (String prefix : prefixes) {
+					var label = vf.createLiteral(prefix + " dictionary-backed label " + i);
+					stager.writeStatement(vf.createStatement(subject, predicate, label));
+				}
+				stager.writeStatement(vf.createStatement(subject, predicate, vf.createLiteral(i)));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, workspace, 4, 8, config, BulkCompression.NONE,
+				() -> false);
+		var plan = PredicateIdPlan.build(staged, workspace,
+				BulkCompression.NONE.codecFor(BulkArtifact.PREDICATE_ID_PLAN), () -> false);
+		var serial = PartitionValueDictionaryBuilder.build(staged, dependencies,
+				Files.createDirectory(temporaryDirectory.resolve("serial")), 4, budget, 8, config,
+				BulkCompression.NONE, () -> false, plan);
+		try (var scheduler = new BulkTaskScheduler(3, budget, 8)) {
+			var adaptive = PartitionValueDictionaryBuilder.build(staged, dependencies,
+					Files.createDirectory(temporaryDirectory.resolve("adaptive")), 4, budget, 8, config,
+					BulkCompression.NONE, () -> false, plan, scheduler,
+					new PartitionConcurrencyController(System::nanoTime));
+			assertThat(dictionaryEntries(adaptive)).isEqualTo(dictionaryEntries(serial));
+		}
+		var ordinals = new ArrayList<Long>();
+		for (String prefix : prefixes) {
+			var group = new ArrayList<Long>();
+			for (int partition = 0; partition < 4; partition++) {
+				try (var reader = serial.openPartition(partition)) {
+					for (int i = 0; i < 512; i++) {
+						byte[] key = CanonicalTermCodec
+								.encode(vf.createLiteral(prefix + " dictionary-backed label " + i));
+						if (((int) CanonicalTermCodec.routeHash64(key) & 3) == partition) {
+							group.add(ValueIds.referenceOrdinal(reader.lookup(key)));
+						}
+					}
+				}
+			}
+			group.sort(null);
+			ordinals.addAll(group);
+		}
+		assertThat(ordinals).hasSize(512 * prefixes.size());
+		for (int i = 0; i < ordinals.size(); i++) {
+			assertThat(ordinals.get(i)).as("literal ordinal at %s", i).isEqualTo(i + 1L);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 3 })
+	void dictionaryOrdersLiteralPrefixesAcrossRunsWithoutLosingTies(int workers) throws Exception {
+		long budget = 1024L * 1024L;
+		var config = new LmdbStoreConfig("spoc,psoc").setInlineLiterals(false);
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:subject");
+		var predicate = vf.createIRI("urn:label");
+		var literals = List.of(vf.createLiteral(""), vf.createLiteral("A"), vf.createLiteral("A\u0000"),
+				vf.createLiteral("Alfred is a longer label"), vf.createLiteral("Bob"),
+				vf.createLiteral("Carl"), vf.createLiteral("Carl", "en"), vf.createLiteral("Carl", "no"),
+				vf.createLiteral("Caroline"), vf.createLiteral("Éva"), vf.createLiteral("東京"), vf.createLiteral("😀"));
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("staged"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(workspace, config, 1, 8, budget, BulkCompression.NONE)) {
+			for (int i = 0; i < 5000; i++) {
+				stager.writeStatement(vf.createStatement(subject, predicate, literals.get(i % literals.size())));
+				stager.writeStatement(vf.createStatement(subject, predicate, vf.createLiteral("Z".repeat(128) + i)));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, workspace, 1, 8, config, BulkCompression.NONE,
+				() -> false);
+		var plan = PredicateIdPlan.build(staged, workspace,
+				BulkCompression.NONE.codecFor(BulkArtifact.PREDICATE_ID_PLAN),
+				() -> false);
+		var directory = Files.createDirectory(temporaryDirectory.resolve("dictionary"));
+		try (var scheduler = new BulkTaskScheduler(workers, budget, 8)) {
+			var dictionary = workers == 1
+					? PartitionValueDictionaryBuilder.build(staged, dependencies, directory, 1, budget, 8, config,
+							BulkCompression.NONE, () -> false, plan)
+					: PartitionValueDictionaryBuilder.build(staged, dependencies, directory, 1, budget, 8, config,
+							BulkCompression.NONE, () -> false, plan, scheduler,
+							new PartitionConcurrencyController(System::nanoTime));
+			try (var reader = dictionary.openPartition(0)) {
+				long previous = 0;
+				for (var literal : literals) {
+					long id = reader.lookup(CanonicalTermCodec.encode(literal));
+					assertThat(ValueIds.referenceOrdinal(id)).as("ordinal of %s", literal).isGreaterThan(previous);
+					previous = ValueIds.referenceOrdinal(id);
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(ints = { 2, 3 })
 	void adaptiveLeafPreparationOverlapsAndKeepsIdsAndMergedRolesDeterministic(int workers) throws Exception {
 		long memoryBudgetBytes = 1024L * 1024L;
