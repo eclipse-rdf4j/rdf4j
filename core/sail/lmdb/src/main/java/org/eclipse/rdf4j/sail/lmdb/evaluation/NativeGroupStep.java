@@ -1586,7 +1586,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 		}
 		if (replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
-				&& groupSlots.length == 0 && havingCondition == null && arg instanceof PatternPlan) {
+				&& groupSlots.length == 0 && havingCondition == null
+				&& (arg instanceof PatternPlan || arg instanceof ExtensionPlan)) {
 			var extrema = LmdbNativeLexicalExtrema.prepare(arg, aggregates, row);
 			if (extrema != null) {
 				long[] winners = extrema.lookup();

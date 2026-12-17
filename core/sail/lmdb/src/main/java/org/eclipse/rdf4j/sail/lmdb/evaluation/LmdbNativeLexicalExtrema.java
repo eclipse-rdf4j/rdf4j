@@ -15,7 +15,10 @@ import java.io.IOException;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
@@ -23,17 +26,25 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 
 /**
- * Reuse extrema from a completed reduction on the exact incoming key domain. A cold query keeps its normal interpreted
- * or generated reducer, including parallel execution. Only all-string domains have the same order and unique winners
- * across comparison modes. Retain store IDs only, never a query, term or transaction.
+ * Reduce an entire IRI domain from immutable page winners. STR preserves the order of IRIs and changes only the result
+ * type. For incoming strings, reuse winners learned by a completed reduction on the same key domain.
  */
-record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, AggregateSpec[] aggregates) {
+record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, AggregateSpec[] aggregates,
+		boolean bySubject, int iriSlot) {
 
 	static final String PATH = "adjacencyLexicalExtrema";
 	private static final long WHOLE_DOMAIN = -1;
 	private static final long PROBE_BYTES = 65536L + 4096L;
 
 	static LmdbNativeLexicalExtrema prepare(SlotPlan arg, AggregateSpec[] aggregates, RowState row) {
+		ExtensionPlan extension = arg instanceof ExtensionPlan e ? e : null;
+		if (!((extension == null ? arg : extension.arg) instanceof PatternPlan pattern)
+				|| aggregates.length == 0) {
+			return null;
+		}
+		if (extension != null || pattern.s.hasSlot() && aggregates[0].slot == pattern.s.slot) {
+			return prepareIri(pattern, extension, aggregates, row);
+		}
 		var domain = LmdbNativeValueRunExtrema.fullDomain(arg, aggregates, row);
 		if (domain == null || domain.keys() <= LmdbNativeValueRunExtrema.SERIAL_LIMIT) {
 			return null;
@@ -43,7 +54,58 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 				return null;
 			}
 		}
-		return new LmdbNativeLexicalExtrema(domain, row, aggregates);
+		return new LmdbNativeLexicalExtrema(domain, row, aggregates, false, -1);
+	}
+
+	private static LmdbNativeLexicalExtrema prepareIri(PatternPlan pattern, ExtensionPlan extension,
+			AggregateSpec[] aggregates, RowState row) {
+		if (!LmdbNativeValueRunExtrema.unrestricted(pattern) || !pattern.s.hasSlot()
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		int root = aggregates[0].slot;
+		if (extension != null) {
+			root = -1;
+			for (var copy : extension.copies) {
+				var scalar = copy.scalarPlan();
+				if (scalar == null || !copy.encounterOrderReplaySafe || !(scalar.expression() instanceof Str str)
+						|| !(str.getArg() instanceof Var var) || var.hasValue()
+						|| copy.targetSlot == pattern.s.slot || copy.targetSlot == pattern.o.slot) {
+					return null;
+				}
+				int slot = scalar.frozenSlotResolver().slot(var.getName());
+				if (slot < 0 || root >= 0 && root != slot || scalar.dependencyMask() != 1L << slot) {
+					return null;
+				}
+				root = slot;
+			}
+		}
+		boolean bySubject = root == pattern.s.slot;
+		if (!bySubject && root != pattern.o.slot) {
+			return null;
+		}
+		for (var aggregate : aggregates) {
+			if (aggregate.kind != AggKind.MIN && aggregate.kind != AggKind.MAX
+					|| aggregate.resultDemand != NativeAggregateResultDemand.FULL_VALUE
+					|| aggregate.slot != root && !computed(extension, aggregate.slot)) {
+				return null;
+			}
+		}
+		long keys = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, bySubject).orElse(-1L);
+		return keys <= 0 ? null
+				: new LmdbNativeLexicalExtrema(
+						new LmdbNativeValueRunExtrema(pattern.p.constant, keys), row, aggregates, bySubject, root);
+	}
+
+	private static boolean computed(ExtensionPlan extension, int slot) {
+		if (extension != null) {
+			for (var copy : extension.copies) {
+				if (copy.targetSlot == slot) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	long[] lookup() throws IOException {
@@ -52,10 +114,13 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 				return null;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
-					var view = probe.adjacency(domain.predicate(), false)) {
+					var view = probe.adjacency(domain.predicate(), bySubject)) {
 				long[] ids = new long[2];
 				if (!eligible(view)) {
 					return null;
+				}
+				if (iriSlot >= 0) {
+					return LmdbNativeValueRunExtrema.iriHeaders(view, row, bySubject);
 				}
 				if (!view.readLexicalBounds(WHOLE_DOMAIN, ids)) {
 					return LmdbNativeValueRunExtrema.headers(view, row);
@@ -74,13 +139,17 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 	List<BindingSet> result(long[] ids) {
 		var result = new QueryBindingSet(aggregates.length);
 		for (var aggregate : aggregates) {
-			result.addBinding(aggregate.name, row.source.lazyValue(ids[index(aggregate)], ValuePosition.OBJECT));
+			var value = row.source.lazyValue(ids[index(aggregate)],
+					bySubject ? ValuePosition.SUBJECT : ValuePosition.OBJECT);
+			result.addBinding(aggregate.name, iriSlot >= 0 && aggregate.slot != iriSlot
+					? SimpleValueFactory.getInstance().createLiteral(value.stringValue())
+					: value);
 		}
 		return List.of(result);
 	}
 
 	void learn(List<BindingSet> results) throws IOException {
-		if (results.size() != 1) {
+		if (iriSlot >= 0 || results.size() != 1) {
 			return;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(PROBE_BYTES)) {
@@ -88,7 +157,7 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 				return;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
-					var view = probe.adjacency(domain.predicate(), false)) {
+					var view = probe.adjacency(domain.predicate(), bySubject)) {
 				if (!eligible(view) || !allStrings(view)) {
 					return;
 				}

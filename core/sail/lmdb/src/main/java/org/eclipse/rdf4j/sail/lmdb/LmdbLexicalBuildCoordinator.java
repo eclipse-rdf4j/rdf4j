@@ -27,14 +27,14 @@ import org.slf4j.LoggerFactory;
 
 /**
  * One optional work queue per build. Range workers donate capacity only once the mandatory queue is empty. Each
- * fragment has one incoming plane and retains its own physical pages through merge. The merge concatenates shards in
+ * fragment has one adjacency plane and retains its own physical pages through merge. The merge concatenates shards in
  * logical range order within each partition, including continuation pages.
  */
 final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private static final Logger logger = LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 	private static final ThreadMXBean CPU = ManagementFactory.getThreadMXBean();
-	private static final long MAX_SCRATCH = 20L << 20;
-	private static final int WORDS = 6;
+	private static final long MAX_SCRATCH = 96L << 20;
+	private static final int WORDS = LmdbInMemoryAdjacencyIndex.IRI_WORDS;
 	private static final int CHUNK = 64;
 	private final ValueStore.LexicalBuildSnapshot snapshot;
 	private final LmdbAdjacencyMemoryAccount account;
@@ -150,7 +150,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					estimated, visits, pairs, index.pageCount(), first, last, account.highWaterBytes(), idle,
 					completedRanges);
 		}
-		if (discarded || stop || LmdbAdjacencyPlane.isOutgoing(plane) || index.pageCount() == 0) {
+		if (discarded || stop || index.pageCount() == 0) {
 			return;
 		}
 		long bytes = 64L + (long) index.pageCount() * WORDS * Long.BYTES;
@@ -236,6 +236,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long nanos;
 		int predicate;
 		int offset;
+		boolean secondPass;
 		long page;
 
 		Fragment(ImmutablePagedQuadCsfIndex index, int plane, Charge charge) {
@@ -245,12 +246,20 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			data = new long[index.pageCount() * WORDS];
 		}
 
-		Chunk next() {
+		Chunk next(boolean incomingIris) {
+			if (incomingIris && !secondPass) {
+				secondPass = true;
+				predicate = offset = 0;
+				page = 0;
+			}
+			if (secondPass != incomingIris) {
+				return null;
+			}
 			while (predicate < index.predicateCount()) {
 				var domain = index.keyDomain(predicate, plane);
 				long end = Math.min(page + CHUNK, domain.pageCount());
 				if (page < end) {
-					Chunk chunk = new Chunk(domain.pageCursor(page, end), this, offset);
+					Chunk chunk = new Chunk(domain.pageCursor(page, end), this, offset, incomingIris);
 					offset += (int) (end - page) * WORDS;
 					page = end;
 					return chunk;
@@ -262,23 +271,28 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
-	private record Chunk(ImmutablePagedQuadCsfIndex.PageCursor cursor, Fragment fragment, int offset) {
+	private record Chunk(ImmutablePagedQuadCsfIndex.PageCursor cursor, Fragment fragment, int offset,
+			boolean incomingIris) {
 	}
 
 	private synchronized Chunk claim() throws InterruptedException {
 		while (!stop) {
 			int capacity = Math.min(limit, idle);
 			if (active < controller.target(System.nanoTime(), keys, capacity, account.availableBytes())) {
-				for (Fragment fragment : fragments) {
-					if (fragment != null) {
-						Chunk next = fragment.next();
-						if (next != null) {
-							active++;
-							peakActive = Math.max(peakActive, active);
-							if (firstWork == 0) {
-								firstWork = System.nanoTime();
+				// Finish the existing incoming work first, so a large outgoing domain cannot
+				// consume the entire optional construction window.
+				for (int pass = 0; pass < 3; pass++) {
+					for (Fragment fragment : fragments) {
+						if (fragment != null && LmdbAdjacencyPlane.isOutgoing(fragment.plane) == (pass == 1)) {
+							Chunk next = fragment.next(pass == 2);
+							if (next != null) {
+								active++;
+								peakActive = Math.max(peakActive, active);
+								if (firstWork == 0) {
+									firstWork = System.nanoTime();
+								}
+								return next;
 							}
-							return next;
 						}
 					}
 				}
@@ -311,19 +325,32 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				long beforeDictionary = acc.dictionaryReads();
 				long beforeInline = acc.inlineReads();
 				long physicalRoots = 0;
+				long visited = 0;
 				long roots = 0;
 				long valid = 0;
 				var cursor = chunk.cursor;
 				while (!stop && cursor.advance()) {
+					long iris = cursor.kindQuads(true, ValueIds.TERM_KIND_IRI);
+					boolean resources = iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads();
+					boolean iri = iris > 0 || resources;
+					// The passes write disjoint pages even when two workers share a fragment.
+					if ((iri && !LmdbAdjacencyPlane.isOutgoing(fragment.plane)) != chunk.incomingIris) {
+						offset += WORDS;
+						continue;
+					}
 					physicalRoots += cursor.roots();
-					boolean compatible = cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads();
+					boolean compatible = iri || cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads();
 					boolean missing = false;
 					if (compatible) {
 						acc.reset();
 						int rows = cursor.roots();
 						for (int i = 0; i < rows; i++) {
 							roots++;
-							if (!acc.accept(cursor.rootAt(i), cursor.rootQuadCount(i))) {
+							long id = cursor.rootAt(i);
+							if (iri && ValueIds.termKind(id) != ValueIds.TERM_KIND_IRI) {
+								continue;
+							}
+							if (!(iri ? acc.acceptIri(id) : acc.accept(id, cursor.rootQuadCount(i)))) {
 								compatible = false;
 								missing = acc.missingRecord();
 								break;
@@ -334,16 +361,27 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						break;
 					}
 					if (compatible) {
-						acc.write(fragment.data, offset);
+						if (iri) {
+							if (iris > 0) {
+								acc.writeIri(fragment.data, offset);
+							}
+							// Compact pages have positive int-sized counts. A negative tag disallows
+							// whole-page prefix arithmetic when other RDF terms are present.
+							fragment.data[offset + WORDS - 1] = (resources ? 0L : Long.MIN_VALUE)
+									| (iris << 32) | cursor.quads();
+						} else {
+							acc.write(fragment.data, offset);
+						}
 						valid++;
 					} else if (!missing) {
 						fragment.data[offset + 5] = -1;
 					}
+					visited++;
 					offset += WORDS;
 				}
 				synchronized (this) {
 					active--;
-					processed += (offset - chunk.offset) / WORDS;
+					processed += visited;
 					keys += roots;
 					eligible += valid;
 					lastWork = System.nanoTime();
@@ -353,7 +391,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					fragment.dictionary += acc.dictionaryReads() - beforeDictionary;
 					fragment.inline += acc.inlineReads() - beforeInline;
 					fragment.roots += physicalRoots;
-					fragment.completed += (offset - chunk.offset) / WORDS;
+					fragment.completed += visited;
 					planes[fragment.plane].eligible += valid;
 					notifyAll();
 				}
@@ -410,7 +448,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					int end = f.offset + WORDS * Math.toIntExact(f.index.keyDomain(predicate, plane).pageCount());
 					for (int i = f.offset; i < end && exact; i += WORDS) {
 						any = true;
-						exact = f.data[i] != 0 && acc.accept(f.data[i], 0) && acc.accept(f.data[i + 1], 0);
+						exact = f.data[i + WORDS - 1] == 0 && f.data[i] != 0 && acc.accept(f.data[i], 0)
+								&& acc.accept(f.data[i + 1], 0);
 					}
 					f.offset = end;
 				}
@@ -432,7 +471,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			workerFinished();
 		}
 		synchronized (draining) {
-			drain(pages <= 64 ? 250 : 10);
+			drain(pages <= 1024 ? 250 : 10);
 		}
 		if (failure instanceof Error error) {
 			throw error;
@@ -458,7 +497,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 		}
 		for (int p = 0; !discarded && !mapIncomplete && p < predicates.length; p++) {
-			for (int plane = 1; plane < 4; plane += 2) {
+			for (int plane = 0; plane < 4; plane++) {
 				long page = 0;
 				boolean complete = true;
 				for (Fragment f : fragments) {
@@ -471,7 +510,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 							throw new CancellationException("lexical publication interrupted");
 						}
 						int i = f.offset;
-						if ((f.data[i] | f.data[i + 1] | f.data[i + 5]) == 0
+						if (f.data[i + WORDS - 1] != 0) {
+							complete = false;
+							if (base.installIriPage(predicates[p], plane, page, f.data, i)) {
+								installed++;
+								installedEligible++;
+							}
+						} else if ((f.data[i] | f.data[i + 1] | f.data[i + 5]) == 0
 								|| !base.installLexicalPage(predicates[p], plane, page, f.data, i)) {
 							complete = false;
 						} else {
@@ -483,8 +528,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					}
 				}
 				int at = p * 4 + plane - 1;
-				if (complete && winners[at] != 0 && base.installLexicalWinners(predicates[p], plane,
-						winners[at], winners[at + 1])) {
+				if (!LmdbAdjacencyPlane.isOutgoing(plane) && complete && winners[at] != 0
+						&& base.installLexicalWinners(predicates[p], plane,
+								winners[at], winners[at + 1])) {
 					domains++;
 				}
 			}

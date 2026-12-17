@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -123,8 +124,52 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 		}
 	}
 
+	static boolean iriBounds(NativeAdjacency view, AdjacencyPageCursor page, long ordinal, long[] ids) {
+		// Prefix facts can cover just the IRIs of a mixed page. Ranking requires every row.
+		return (page.headerTermKindMask(TermKindColumn.ROW) == 1 << ValueIds.TERM_KIND_IRI
+				|| page.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI) == page.quadCount())
+				&& view.readIriBounds(ordinal, ids);
+	}
+
+	static long[] iriHeaders(NativeAdjacency view, RowState row, boolean bySubject) throws IOException {
+		var codec = row.source.nativeValueCodec();
+		if (codec == null || view.pageCount() <= 0) {
+			return null;
+		}
+		int position = bySubject ? ValuePosition.SUBJECT : ValuePosition.OBJECT;
+		try (var pages = view.openPageCursor(); var reader = row.source.openWorkerDictionaryReader()) {
+			if (pages == null) {
+				return null;
+			}
+			long[] ids = new long[2];
+			long[] winners = new long[2];
+			String min = null, max = null;
+			for (long page = 0; page < view.pageCount(); page++) {
+				row.cancellation.check();
+				if (!pages.advance() || !iriBounds(view, pages, page, ids)) {
+					return null;
+				}
+				String low = codec.decode(ids[0], position).label();
+				String high = codec.decode(ids[1], position).label();
+				if (low == null || high == null) {
+					return null;
+				}
+				if (min == null || low.compareTo(min) < 0) {
+					min = low;
+					winners[0] = ids[0];
+				}
+				if (max == null || high.compareTo(max) > 0) {
+					max = high;
+					winners[1] = ids[1];
+				}
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaPagesActual", view.pageCount());
+			return winners;
+		}
+	}
+
 	// Each page proves a single comparison family. Across pages, preserve subtype, timezone and lexical ties.
-	static long[] headers(NativeAdjacency view, RowState row) {
+	static long[] headers(NativeAdjacency view, RowState row) throws IOException {
 		try (var pages = view.openPageCursor()) {
 			if (pages == null) {
 				return null;
@@ -134,7 +179,9 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 				row.cancellation.check();
 				int family = pages.headerValueType(TermKindColumn.ROW);
 				if (family == 0) {
-					return null;
+					return visited == 0 && pages.headerTermKindMask(TermKindColumn.ROW) == 1 << ValueIds.TERM_KIND_IRI
+							? iriHeaders(view, row, false)
+							: null;
 				}
 				long low = pages.headerMinimumValueId();
 				long high = pages.headerMaximumValueId();

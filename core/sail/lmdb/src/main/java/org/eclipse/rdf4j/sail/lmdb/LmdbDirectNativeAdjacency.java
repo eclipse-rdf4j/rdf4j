@@ -732,6 +732,19 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public boolean readIriBounds(long page, long[] target) {
+		ensureOpen();
+		return baseOnly && baseKeys != null && base.iriBounds(basePredicateOrdinal, plane, page, target);
+	}
+
+	@Override
+	public boolean iriPrefixGroup(long page, String prefix, long[] counts) {
+		ensureOpen();
+		return baseOnly && baseKeys != null
+				&& base.iriGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, counts);
+	}
+
+	@Override
 	public boolean hasIriPrefix(String prefix) {
 		ensureOpen();
 		return baseOnly && baseKeys != null && base.hasIriPrefix(basePredicateOrdinal, plane, prefix);

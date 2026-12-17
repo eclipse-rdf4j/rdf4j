@@ -27,6 +27,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private AdjacencyPageCursor learning;
 	private AdjacencyPageCursor iriPage;
 	private long iriWeight;
+	private boolean onlyIris;
+	private LmdbNativeValueCodec endpointCodec;
+
+	boolean onlyIris() {
+		return onlyIris;
+	}
+
 	private long iriHits;
 	private long ordinal;
 	private int next;
@@ -82,6 +89,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	public int decision(long pageOrdinal, AdjacencyPageCursor page) {
 		learning = null;
 		iriPage = null;
+		onlyIris = false;
 		lengthSum = reduceLengths ? view.lexicalLengthSum(pageOrdinal) : -1;
 		int result = lengthSum >= 0 ? 1 : classify(pageOrdinal, page);
 		if (lengthSum >= 0) {
@@ -106,6 +114,26 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			if (proof != 0) {
 				iriHits++;
 				return proof;
+			}
+			long weight = view.iriPrefixWeight(pageOrdinal, predicate.iriPrefix());
+			long iris = page.headerTermKindCount(AdjacencyPageCursor.TermKindColumn.ROW, ValueIds.TERM_KIND_IRI);
+			if (weight > 0 && weight == iris) {
+				onlyIris = true;
+				iriHits++;
+				return 0;
+			}
+			if (weight < 0 && iris > 0 && view.readIriBounds(pageOrdinal, bounds)) {
+				int exact = endpointProof(predicate.iriPrefix());
+				if (exact != 0) {
+					iriHits++;
+					if (exact > 0 && iris != page.quadCount()) {
+						view.publishIriPrefixWeight(pageOrdinal, predicate.iriPrefix(), iris);
+						onlyIris = true;
+						return 0;
+					}
+					view.publishIriPrefixDecision(pageOrdinal, predicate.iriPrefix(), exact);
+					return exact;
+				}
 			}
 			iriPage = page;
 			ordinal = pageOrdinal;
@@ -145,6 +173,25 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		bounds[3] = 0;
 		bounds[4] = (long) Integer.MAX_VALUE << 32;
 		return 0;
+	}
+
+	// Truncated endpoint prefixes may be ambiguous even when the full extrema are decisive.
+	private int endpointProof(String prefix) {
+		if (endpointCodec == null) {
+			endpointCodec = row.source.nativeValueCodec();
+		}
+		if (endpointCodec == null) {
+			return 0;
+		}
+		String low = endpointCodec.decode(bounds[0]).label();
+		String high = endpointCodec.decode(bounds[1]).label();
+		if (low == null || high == null) {
+			return 0;
+		}
+		if (low.startsWith(prefix) && high.startsWith(prefix)) {
+			return 1;
+		}
+		return high.compareTo(prefix) < 0 || low.compareTo(prefix) > 0 && !low.startsWith(prefix) ? -1 : 0;
 	}
 
 	// Mixed matches are only reusable for unrestricted, non-distinct COUNT with exactly the same prefix.

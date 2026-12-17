@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
@@ -164,7 +165,13 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			row.cancellation.poll(tick++);
 			int index = nextRow++;
 			root = pages.rowAt(index);
-			if (!all) {
+			if (program.onlyIris()) {
+				boolean accepted = ValueIds.termKind(root) == ValueIds.TERM_KIND_IRI;
+				filter.recordPageOutcome(accepted, pages.rowQuadCount(index));
+				if (!accepted) {
+					continue;
+				}
+			} else if (!all) {
 				int saved = row.mark();
 				try {
 					boolean accepted = row.bind(bySubject ? pattern.s.slot : pattern.o.slot, root)

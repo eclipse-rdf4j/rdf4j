@@ -1289,6 +1289,17 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public boolean readIriBounds(long page, long[] target) {
+			return page >= 0 && page < pageCount() && delegate.readIriBounds(fromPage + page, target);
+		}
+
+		@Override
+		public boolean iriPrefixGroup(long page, String prefix, long[] counts) {
+			return page >= 0 && page <= pageCount() - LEXICAL_GROUP_PAGES
+					&& delegate.iriPrefixGroup(fromPage + page, prefix, counts);
+		}
+
+		@Override
 		public boolean hasIriPrefix(String prefix) {
 			return pageCount() > 0 && delegate.hasIriPrefix(prefix);
 		}

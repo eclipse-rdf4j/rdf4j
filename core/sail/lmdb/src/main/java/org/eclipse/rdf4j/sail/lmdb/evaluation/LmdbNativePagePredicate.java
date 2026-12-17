@@ -15,9 +15,13 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
+import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.IsBNode;
+import org.eclipse.rdf4j.query.algebra.IsURI;
+import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Str;
@@ -78,6 +82,65 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			// Padded prefixes cannot distinguish a short string from one followed by NULs.
 			return needle.length() <= 4 && low == target && high == target && b[4] >>> 32 >= length ? 1 : 0;
 		});
+	}
+
+	// Truth on matching IRIs, nonmatching IRIs and blank nodes, respectively.
+	// False < error < true makes conjunction/min and disjunction/max exact for SPARQL EBV.
+	record ResourceFilter(String prefix, int matching, int other, int blank) {
+		private ResourceFilter combine(ResourceFilter right, boolean and) {
+			if (right == null || prefix != null && right.prefix != null && !prefix.equals(right.prefix)) {
+				return null;
+			}
+			return new ResourceFilter(prefix == null ? right.prefix : prefix,
+					and ? Math.min(matching, right.matching) : Math.max(matching, right.matching),
+					and ? Math.min(other, right.other) : Math.max(other, right.other),
+					and ? Math.min(blank, right.blank) : Math.max(blank, right.blank));
+		}
+
+		long weight(long matches, long iris, long total) {
+			return (matching > 0 ? matches : 0) + (other > 0 ? iris - matches : 0)
+					+ (blank > 0 ? total - iris : 0);
+		}
+	}
+
+	static ResourceFilter resources(NativeBooleanFilter filter, int slot) {
+		filter = LmdbNativeStructuralPlan.inspect(filter);
+		if (filter instanceof FragmentTruthFilter fragment) {
+			filter = fragment.exactFilter();
+		}
+		if (filter instanceof BooleanCombinationFilter both) {
+			var left = resources(both.left, slot);
+			return left == null ? null : left.combine(resources(both.right, slot), both.conjunction);
+		}
+		if (!(filter instanceof LmdbNativeCompiledBoolean scalar) || scalar.requiredMask() != 1L << slot) {
+			return null;
+		}
+		var plan = scalar.scalarPlan();
+		return plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != scalar.requiredMask()
+				? null
+				: resources(plan.expression(), plan.frozenSlotResolver(), slot);
+	}
+
+	private static ResourceFilter resources(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
+		if (expr instanceof Not not) {
+			var input = resources(not.getArg(), slots, slot);
+			return input == null ? null : new ResourceFilter(input.prefix, -input.matching, -input.other, -input.blank);
+		}
+		if (expr instanceof And || expr instanceof Or) {
+			var binary = (BinaryValueOperator) expr;
+			var left = resources(binary.getLeftArg(), slots, slot);
+			return left == null ? null
+					: left.combine(resources(binary.getRightArg(), slots, slot), expr instanceof And);
+		}
+		if (expr instanceof IsURI iri && input(iri.getArg(), slots, slot)) {
+			return new ResourceFilter(null, 1, 1, -1);
+		}
+		if (expr instanceof IsBNode bnode && input(bnode.getArg(), slots, slot)) {
+			return new ResourceFilter(null, -1, -1, 1);
+		}
+		var predicate = compile(expr, slots, slot);
+		return predicate == null || predicate.iriPrefix == null ? null
+				: new ResourceFilter(predicate.iriPrefix, 1, -1, 0);
 	}
 
 	static LmdbNativePagePredicate compile(NativeBooleanFilter filter, int slot) {

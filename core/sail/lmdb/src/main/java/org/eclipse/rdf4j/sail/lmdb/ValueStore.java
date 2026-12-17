@@ -12433,6 +12433,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							if (lexicalOverlay.visitRecord(id, visitor)) {
 								return visitor.result;
 							}
+						} catch (UncheckedIOException failure) {
+							throw failure.getCause();
 						} finally {
 							visitor.reader = null;
 							visitor.result = null;
@@ -12445,6 +12447,22 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				return readNative(id, accumulator);
 			} finally {
 				finishRead(stamp);
+			}
+		}
+
+		// Called synchronously from the IRI callback. Use the same transaction and leave the ordered
+		// cursor at the local-name record, including when that record came from the overlay.
+		boolean readLexicalNamespace(long id, LmdbLexicalAccumulator accumulator) throws IOException {
+			assert ownership.isHeldByCurrentThread() && build != null;
+			try (MemoryStack stack = stackPush()) {
+				MDBVal namespaceKey = MDBVal.calloc(stack);
+				MDBVal namespaceValue = MDBVal.calloc(stack);
+				LmdbUtil.setMDBValData(namespaceKey, id2data(idBuffer(stack), id).flip());
+				if (E(mdb_get(reader.get(), dbi, namespaceKey, namespaceValue)) != MDB_SUCCESS) {
+					throw new MissingRetainedValueException(id);
+				}
+				return accumulator.readNamespace(LmdbUtil.mdbValDataAddress(namespaceValue),
+						LmdbUtil.mdbValSize(namespaceValue));
 			}
 		}
 

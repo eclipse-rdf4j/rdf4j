@@ -14,8 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigInteger;
 
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 
 /**
  * Learn only while reducing plain strings. The five words encode winner IDs, UTF-16 prefixes and code point lengths.
@@ -141,6 +143,15 @@ final class LmdbNativeLexicalPageBounds {
 		boolean bySubject = pattern.s.hasSlot() && input.filterMask == (1L << pattern.s.slot);
 		int slot = bySubject ? pattern.s.slot : pattern.o.slot;
 		var predicate = LmdbNativePagePredicate.compile(input.filter, slot);
+		var compound = predicate == null || predicate.iriPrefix() == null
+				? LmdbNativePagePredicate.resources(input.filter, slot)
+				: null;
+		if (compound != null && compound.prefix() != null) {
+			// Never publish the outcome of a compound expression under its raw prefix.
+			predicate = new LmdbNativePagePredicate(true, (bounds, page) -> 0, compound.prefix());
+		} else {
+			compound = null;
+		}
 		if (predicate == null || bySubject && predicate.iriPrefix() == null || row.pageProgram != null) {
 			return null;
 		}
@@ -159,9 +170,41 @@ final class LmdbNativeLexicalPageBounds {
 						return null;
 					}
 					long ordinal = 0, total = 0;
+					long[] group = new long[2];
 					while (pages.advance()) {
 						row.cancellation.check();
+						if (compound == null && predicate.iriPrefix() != null
+								&& ordinal % NativeAdjacency.LEXICAL_GROUP_PAGES == 0
+								&& view.iriPrefixGroup(ordinal, predicate.iriPrefix(), group)) {
+							input.filter.recordPageOutcome(true, group[0]);
+							input.filter.recordPageOutcome(false, group[1] - group[0]);
+							total = Math.addExact(total, group[0]);
+							for (int i = 1; i < NativeAdjacency.LEXICAL_GROUP_PAGES; i++) {
+								if (!pages.advance()) {
+									return null;
+								}
+							}
+							ordinal += NativeAdjacency.LEXICAL_GROUP_PAGES;
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixGroupsResolvedActual", 1);
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixPagesResolvedActual",
+									NativeAdjacency.LEXICAL_GROUP_PAGES);
+							continue;
+						}
 						long matched = program.mixedIriWeight(ordinal);
+						if (compound != null) {
+							long iris = pages.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI);
+							if (iris < 0 || !LmdbNativePageProof.iriPrefixRoots(pages)) {
+								return null;
+							}
+							if (matched < 0) {
+								int result = program.decision(ordinal, pages);
+								if (result == 0 && !program.onlyIris()) {
+									return null;
+								}
+								matched = result > 0 || program.onlyIris() ? iris : 0;
+							}
+							matched = compound.weight(matched, iris, pages.quadCount());
+						}
 						if (matched >= 0) {
 							input.filter.recordPageOutcome(true, matched);
 							input.filter.recordPageOutcome(false, pages.quadCount() - matched);
@@ -170,6 +213,13 @@ final class LmdbNativeLexicalPageBounds {
 							continue;
 						}
 						int decision = program.decision(ordinal++, pages);
+						if (program.onlyIris()) {
+							long iris = pages.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI);
+							input.filter.recordPageOutcome(true, iris);
+							input.filter.recordPageOutcome(false, pages.quadCount() - iris);
+							total = Math.addExact(total, iris);
+							continue;
+						}
 						if (decision != 0) {
 							input.filter.recordPageOutcome(decision > 0, pages.quadCount());
 							if (decision > 0) {
@@ -213,11 +263,13 @@ final class LmdbNativeLexicalPageBounds {
 		long n = view.pageCount();
 		if (predicate.iriPrefix() != null && view.hasIriPrefix(predicate.iriPrefix())) {
 			int sample = (int) Math.min(16, n);
+			long[] ids = new long[2];
 			int hits = 0;
 			for (int i = 0; i < sample; i++) {
 				long page = n / sample * i + n % sample * i / sample;
 				if (view.iriPrefixDecision(page, predicate.iriPrefix()) != 0
-						|| view.iriPrefixWeight(page, predicate.iriPrefix()) >= 0) {
+						|| view.iriPrefixWeight(page, predicate.iriPrefix()) >= 0
+						|| predicate.iriPrefix().length() > 18 && view.readIriBounds(page, ids)) {
 					hits++;
 				}
 			}

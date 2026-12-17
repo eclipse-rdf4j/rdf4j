@@ -26,10 +26,10 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 
-/** A hidden ORDER BY cell whose value depends only on the incoming adjacency key. */
+/** A hidden ORDER BY cell whose value depends only on the adjacency root. */
 final class LmdbNativeTopKExpression {
 	final SlotPlan input;
-	final int objectSlot;
+	final int rootSlot;
 	private final NativeRowsStep step;
 	private final CopyBinding copy;
 	private final Operand operand;
@@ -91,7 +91,8 @@ final class LmdbNativeTopKExpression {
 
 	private static boolean driver(TupleExpr input, String name) {
 		var candidate = unwrap(input);
-		return simple(candidate) && ((StatementPattern) candidate).getObjectVar().getName().equals(name);
+		return simple(candidate) && candidate instanceof StatementPattern pattern
+				&& (pattern.getObjectVar().getName().equals(name) || pattern.getSubjectVar().getName().equals(name));
 	}
 
 	private static boolean simple(TupleExpr input) {
@@ -102,11 +103,11 @@ final class LmdbNativeTopKExpression {
 				&& !pattern.getSubjectVar().getName().equals(pattern.getObjectVar().getName());
 	}
 
-	private LmdbNativeTopKExpression(NativeRowsStep step, ExtensionPlan extension, int objectSlot, Operand operand) {
+	private LmdbNativeTopKExpression(NativeRowsStep step, ExtensionPlan extension, int rootSlot, Operand operand) {
 		this.step = step;
 		this.input = extension.arg;
 		this.copy = extension.copies[0];
-		this.objectSlot = objectSlot;
+		this.rootSlot = rootSlot;
 		this.operand = operand;
 	}
 
@@ -137,12 +138,12 @@ final class LmdbNativeTopKExpression {
 		return operand.length;
 	}
 
-	long key(RowState row, long object) {
+	long key(RowState row, long root) {
 		// Use the regular scalar evaluator and its query-budgeted runtime IDs. In particular, STR of a
 		// language literal or IRI must put a plain string into the comparator, not the original store ID.
 		int mark = row.mark();
 		try {
-			if (!row.bind(objectSlot, object)) {
+			if (!row.bind(rootSlot, root)) {
 				throw new IllegalStateException("Conflicting lexical order input");
 			}
 			return copy.value(row);

@@ -28,7 +28,9 @@ final class LmdbNativeLexicalTopK {
 	private final LmdbNativeValueCodec codec;
 	private final RowState row;
 	private final AggContext values;
-	private final PatternPlan driver;
+	private final boolean bySubject;
+	private final boolean iri;
+	private final int rootSlot;
 	private final LmdbNativeTopKExpression expression;
 	private final LmdbNativeTopKJoin join;
 	private final NativeBooleanFilter filter;
@@ -37,8 +39,8 @@ final class LmdbNativeLexicalTopK {
 	private final boolean lengthOrder;
 	private final long[] bounds = new long[5];
 	private final long[] packed;
-	private final int subjectIndex;
-	private final int objectIndex;
+	private final int neighborIndex;
+	private final int rootIndex;
 
 	private String cutoff;
 	private long cutoffPrefix;
@@ -50,21 +52,24 @@ final class LmdbNativeLexicalTopK {
 	private long ordinal;
 
 	private LmdbNativeLexicalTopK(NativeRowsStep step, RowState row, AggContext values, PatternPlan driver,
-			LmdbNativeTopKExpression expression, LmdbNativeTopKJoin join, FilterPlan condition) {
+			LmdbNativeTopKExpression expression, LmdbNativeTopKJoin join, FilterPlan condition, boolean bySubject,
+			boolean iri) {
 		this.step = step;
 		this.row = row;
 		this.codec = row.source.nativeValueCodec();
 		this.values = values;
-		this.driver = driver;
+		this.bySubject = bySubject;
+		this.iri = iri;
+		rootSlot = bySubject ? driver.s.slot : driver.o.slot;
 		this.expression = expression;
 		this.join = join;
 		filter = condition == null ? null : condition.filter;
-		predicate = filter == null ? null : LmdbNativePagePredicate.compile(filter, driver.o.slot);
+		predicate = filter == null ? null : LmdbNativePagePredicate.compile(filter, rootSlot);
 		ascending = step.orderAscending[0];
 		lengthOrder = expression != null && expression.lengthOrder();
 		packed = new long[step.sortLayout.liveToPlan.length];
-		subjectIndex = step.sortLayout.planToLive[driver.s.slot];
-		objectIndex = step.sortLayout.planToLive[driver.o.slot];
+		neighborIndex = step.sortLayout.planToLive[bySubject ? driver.o.slot : driver.s.slot];
+		rootIndex = step.sortLayout.planToLive[rootSlot];
 	}
 
 	static List<BindingSet> tryRank(NativeRowsStep step, RowState row, AggContext values,
@@ -75,7 +80,7 @@ final class LmdbNativeLexicalTopK {
 		}
 		var layout = step.sortLayout;
 		var expression = LmdbNativeTopKExpression.match(step);
-		int slot = expression == null ? step.orderSlots[0] : expression.objectSlot;
+		int slot = expression == null ? step.orderSlots[0] : expression.rootSlot;
 		SlotPlan input = expression == null ? step.arg : expression.input;
 		FilterPlan condition = input instanceof FilterPlan f ? f : null;
 		if (condition != null) {
@@ -95,7 +100,7 @@ final class LmdbNativeLexicalTopK {
 		}
 		PatternPlan pattern = join != null ? join.driver : input instanceof PatternPlan p ? p : null;
 		if (pattern == null || !pattern.s.hasSlot() || pattern.statementOrder != null
-				|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || pattern.o.slot != slot
+				|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || pattern.o.slot != slot && pattern.s.slot != slot
 				|| step.distinct && (join != null || expression != null || layout.liveToPlan.length != 1
 						|| layout.sourceSlots.length == 0)) {
 			return null;
@@ -107,19 +112,24 @@ final class LmdbNativeLexicalTopK {
 				}
 			}
 		}
+		boolean bySubject = pattern.s.slot == slot;
 		long allowance = (65536L + 4096L) * (join == null ? 1 : 2);
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(allowance)) {
 			if (memory == null) {
 				return null;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
-					var view = probe.adjacency(pattern.p.constant, false)) {
-				if (!LmdbNativeDistinctRootCount.eligible(view) || view.pageCount() < 2
-						|| view.lexicalPageCount() != view.pageCount()) {
+					var view = probe.adjacency(pattern.p.constant, bySubject)) {
+				if (!LmdbNativeDistinctRootCount.eligible(view) || view.pageCount() < 2) {
 					return null;
 				}
-				return new LmdbNativeLexicalTopK(step, row, values, pattern, expression, join, condition)
-						.rank(view, comparator, capacity);
+				boolean iri = bySubject || view.lexicalPageCount() != view.pageCount();
+				if (iri && expression != null && expression.lengthOrder()) {
+					return null;
+				}
+				return new LmdbNativeLexicalTopK(step, row, values, pattern, expression, join, condition, bySubject,
+						iri)
+								.rank(view, comparator, capacity);
 			}
 		}
 	}
@@ -129,7 +139,7 @@ final class LmdbNativeLexicalTopK {
 		try (var reader = row.source.openWorkerDictionaryReader();
 				var dependent = join == null ? null : row.source.newProbe(row.cursorCancellation())) {
 			// Only an unconditional driver can seed an order threshold without probing its join.
-			if (join == null && !visit(view, capacity, null, null)) {
+			if ((join == null || iri) && !visit(view, capacity, null, null)) {
 				return null;
 			}
 			var metrics = step.explainSortMetrics();
@@ -160,7 +170,7 @@ final class LmdbNativeLexicalTopK {
 		for (long start = 0; start < count; start += LEXICAL_GROUP_PAGES) {
 			row.cancellation.check();
 			long end = Math.min(count, start + LEXICAL_GROUP_PAGES);
-			if (end - start == LEXICAL_GROUP_PAGES && view.readLexicalGroup(start, bounds)
+			if (!iri && end - start == LEXICAL_GROUP_PAGES && view.readLexicalGroup(start, bounds)
 					&& (outside() || decision(null) < 0)) {
 				if (sort != null) {
 					skippedGroups++;
@@ -174,12 +184,20 @@ final class LmdbNativeLexicalTopK {
 				}
 				for (long page = start; page < end; page++) {
 					row.cancellation.check();
-					if (!pages.advance() || !view.readLexicalBounds(page, bounds)) {
+					if (!pages.advance()) {
 						throw new IllegalStateException("Incomplete lexical Top-K page traversal");
 					}
-					int match = decision(pages);
+					if (iri) {
+						if (!LmdbNativeValueRunExtrema.iriBounds(view, pages, page, bounds)) {
+							return false;
+						}
+					} else if (!view.readLexicalBounds(page, bounds)) {
+						throw new IllegalStateException("Incomplete lexical Top-K bounds");
+					}
+					int match = iri ? iriDecision(view, page) : decision(pages);
 					if (sort == null) {
-						if (match > 0 && (step.distinct ? pages.rowCount() : pages.quadCount()) >= capacity) {
+						if (join == null && match > 0
+								&& (step.distinct ? pages.rowCount() : pages.quadCount()) >= capacity) {
 							seed();
 						}
 						continue;
@@ -198,13 +216,24 @@ final class LmdbNativeLexicalTopK {
 		return true;
 	}
 
+	private int iriDecision(NativeAdjacency view, long page) {
+		if (filter == null) {
+			return 1;
+		}
+		return predicate != null && predicate.iriPrefix() != null
+				? view.iriPrefixDecision(page, predicate.iriPrefix())
+				: 0;
+	}
+
 	private int decision(AdjacencyPageCursor page) {
 		return filter == null ? 1 : predicate == null ? 0 : predicate.test().evaluate(bounds, page);
 	}
 
 	private void seed() {
 		int worst = ascending ? 1 : 0;
-		if (lengthOrder) {
+		if (iri) {
+			tightenLabel(label(bounds[worst]));
+		} else if (lengthOrder) {
 			tightenLength(length(worst));
 		} else if (bounds[0] != 0 && (cutoff == null
 				|| !worse(Long.compareUnsigned(bounds[2 + worst], cutoffPrefix)))) {
@@ -223,8 +252,8 @@ final class LmdbNativeLexicalTopK {
 	}
 
 	private String label(long id) {
-		var decoded = codec.decode(id, ValuePosition.OBJECT);
-		return decoded.plainStringLiteral() ? decoded.label() : null;
+		var decoded = codec.decode(id, bySubject ? ValuePosition.SUBJECT : ValuePosition.OBJECT);
+		return (iri ? decoded.iri() : decoded.plainStringLiteral()) ? decoded.label() : null;
 	}
 
 	private void tightenLabel(String label) {
@@ -247,6 +276,9 @@ final class LmdbNativeLexicalTopK {
 		if (cutoff == null || expression == null && bounds[0] == 0 && bounds[1] != -1) {
 			return false;
 		}
+		if (iri) {
+			return worse(label(bounds[best]).compareTo(cutoff));
+		}
 		int prefix = Long.compareUnsigned(bounds[2 + best], cutoffPrefix);
 		if (prefix != 0) {
 			return worse(prefix);
@@ -258,7 +290,7 @@ final class LmdbNativeLexicalTopK {
 	private boolean accepts(long object, long weight) {
 		int mark = row.mark();
 		try {
-			return row.bind(driver.o.slot, object) && filter.acceptRun(row, weight);
+			return row.bind(rootSlot, object) && filter.acceptRun(row, weight);
 		} finally {
 			row.rollback(mark);
 		}
@@ -268,30 +300,30 @@ final class LmdbNativeLexicalTopK {
 			throws IOException {
 		for (int i = 0; i < pages.rowCount(); i++) {
 			row.cancellation.check();
-			long object = pages.rowAt(i);
-			if (!all && !accepts(object, pages.rowQuadCount(i))) {
+			long root = pages.rowAt(i);
+			if (!all && !accepts(root, pages.rowQuadCount(i))) {
 				continue;
 			}
-			packed[0] = expression == null ? object : expression.key(row, object);
-			if (objectIndex >= 0) {
-				packed[objectIndex] = object;
+			packed[0] = expression == null ? root : expression.key(row, root);
+			if (rootIndex >= 0) {
+				packed[rootIndex] = root;
 			}
 			if (step.distinct) {
-				if (object != previous) {
+				if (root != previous) {
 					sort.add(packed, ordinal++);
-					previous = object;
+					previous = root;
 				}
 				continue;
 			}
 			for (int fiber = 0; fiber < pages.rowFiberCount(i); fiber++) {
 				long copies = pages.fiberContextCount(i, fiber);
 				if (join != null) {
-					ordinal = join.emit(row, sort, packed, ordinal, pages.neighborAt(i, fiber), object, copies,
+					ordinal = join.emit(row, sort, packed, ordinal, pages.neighborAt(i, fiber), root, copies,
 							dependent);
 					continue;
 				}
-				if (subjectIndex >= 0) {
-					packed[subjectIndex] = pages.neighborAt(i, fiber);
+				if (neighborIndex >= 0) {
+					packed[neighborIndex] = pages.neighborAt(i, fiber);
 				}
 				for (long n = 0; n < copies; n++) {
 					if ((ordinal & 255) == 0) {

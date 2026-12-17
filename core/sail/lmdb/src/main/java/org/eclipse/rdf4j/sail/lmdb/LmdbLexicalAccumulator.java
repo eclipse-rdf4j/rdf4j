@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -42,6 +43,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private long dictionaryReads, inlineReads, repeats;
 	private boolean unavailable, missingRecord;
 	private long lastId;
+	private boolean iri;
+	// The leading namespaceUnits in current remain intact while reading consecutive local names.
+	private long namespaceId;
+	private int namespaceUnits;
 	private CoreDatatype datatype;
 	private boolean language;
 	private int units, points;
@@ -68,22 +73,41 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		maxPrefix = 0;
 	}
 
-	boolean accept(long id, long weight) throws IOException {
+	boolean acceptIri(long id) throws IOException {
+		if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI || !prepare(id, true) || units > MAX_UNITS) {
+			return false;
+		}
+		reduce(id, minId == 0);
+		return true;
+	}
+
+	private boolean prepare(long id, boolean asIri) throws IOException {
 		missingRecord = false;
 		if (unavailable || ((dictionaryReads + inlineReads + repeats) & 127) == 0 && stopped()) {
 			return false;
 		}
-		if (id == 0 || weight < 0) {
+		if (id == 0) {
 			return false;
 		}
-		if (id == lastId) {
+		if (id == lastId && asIri == iri) {
 			repeats++;
 		} else {
 			lastId = 0;
-			if (!load(id)) {
+			iri = asIri;
+			if (!iri) {
+				namespaceId = 0;
+			}
+			if (!(iri ? loadDictionary(id) : load(id))) {
 				return false;
 			}
 			lastId = id;
+		}
+		return true;
+	}
+
+	boolean accept(long id, long weight) throws IOException {
+		if (weight < 0 || !prepare(id, false)) {
+			return false;
 		}
 		boolean first = shortest == Integer.MAX_VALUE;
 		shortest = Math.min(shortest, points);
@@ -104,6 +128,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			}
 			return true;
 		}
+		reduce(id, first);
+		return true;
+	}
+
+	private void reduce(long id, boolean first) {
 		if (first || id != minId && compare(minPrefix, minimum, minUnits) < 0) {
 			minId = id;
 			minPrefix = prefix;
@@ -116,7 +145,6 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			maxUnits = units;
 			System.arraycopy(current, 0, maximum, 0, units);
 		}
-		return true;
 	}
 
 	private int compare(long bound, char[] winner, int length) {
@@ -138,6 +166,69 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		target[offset + 5] = sum;
 	}
 
+	// Store both extrema with their common UTF-16 prefix only once. An end marker distinguishes a
+	// complete endpoint from a truncated prefix, including when the last retained unit is a surrogate.
+	private static final int IRI_UNITS = 36;
+	private static final long MIN_COMPLETE = 1L << 63;
+	private static final long MAX_COMPLETE = 1L << 62;
+
+	void writeIri(long[] target, int offset) {
+		int common = 0;
+		while (common < IRI_UNITS && common < minUnits && common < maxUnits && minimum[common] == maximum[common]) {
+			common++;
+		}
+		int available = IRI_UNITS - common;
+		int low = Math.min(minUnits - common, (available + 1) / 2);
+		int high = Math.min(maxUnits - common, available - low);
+		low = Math.min(minUnits - common, available - high);
+		target[offset] = minId;
+		target[offset + 1] = maxId;
+		target[offset + 2] = (long) common << 32 | (long) low << 16 | high
+				| (common + low == minUnits ? MIN_COMPLETE : 0)
+				| (common + high == maxUnits ? MAX_COMPLETE : 0);
+		Arrays.fill(target, offset + 3, offset + 12, 0L);
+		for (int i = 0; i < common + low + high; i++) {
+			char unit = i < common + low ? minimum[i] : maximum[i - low];
+			target[offset + 3 + i / 4] |= (long) unit << (48 - 16 * (i & 3));
+		}
+	}
+
+	/** Returns 1 when every IRI starts with prefix, -1 when none can, and 0 when a scan is required. */
+	static int classifyIri(long[] data, int offset, String prefix) {
+		if (data[offset] == 0 || data[offset + 1] == 0) {
+			return 0;
+		}
+		long sizes = data[offset + 2];
+		int common = (int) (sizes >>> 32) & 0xffff;
+		int low = (int) (sizes >>> 16) & 0xffff;
+		int high = (int) sizes & 0xffff;
+		int min = comparePrefix(data, offset + 3, prefix, common, 0, low, (sizes & MIN_COMPLETE) != 0);
+		int max = comparePrefix(data, offset + 3, prefix, common, low, high, (sizes & MAX_COMPLETE) != 0);
+		if (min != max) {
+			return 0;
+		}
+		return switch (min) {
+		case 0 -> 1;
+		case -1, 1 -> -1;
+		default -> 0;
+		};
+	}
+
+	private static int comparePrefix(long[] data, int start, String prefix, int common, int skip, int retained,
+			boolean complete) {
+		for (int i = 0; i < prefix.length(); i++) {
+			if (i == common + retained) {
+				return complete ? -1 : 2; // Inconclusive when the query extends beyond a truncated endpoint.
+			}
+			int index = i < common ? i : i + skip;
+			char unit = (char) (data[start + index / 4] >>> (48 - 16 * (index & 3)));
+			if (unit != prefix.charAt(i)) {
+				return unit < prefix.charAt(i) ? -1 : 1;
+			}
+		}
+		return 0;
+	}
+
 	private boolean load(long id) throws IOException {
 		if (format.inlinesLiterals() && ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING) {
 			inlineReads++;
@@ -154,6 +245,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 						&& datatype != CoreDatatype.RDF.DIRLANGSTRING)) {
 			return false;
 		}
+		return loadDictionary(id);
+	}
+
+	private boolean loadDictionary(long id) throws IOException {
 		dictionaryReads++;
 		try {
 			Boolean valid = reader.readLexical(id, this);
@@ -170,13 +265,28 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	@Override
 	public Boolean apply(ValueStoreRecordVisitor.Record record) {
+		if (iri) {
+			try {
+				return record.kind() == ValueStoreRecordView.Kind.IRI
+						&& readIri(record.namespaceId(), 0, record.lexicalByteLength(), record);
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+		}
 		return record.kind() == ValueStoreRecordView.Kind.LITERAL
 				&& eligible(record.referenceId(), record.direction(), record.languageByteLength())
 				&& scan(0, record.lexicalByteLength(), record, 0);
 	}
 
 	@Override
-	public Boolean read(long address, int length) {
+	public Boolean read(long address, int length) throws IOException {
+		if (iri) {
+			if (length < 2 || LmdbUtil.getByte(address) != ValueStoreRecordCodec.URI_VALUE) {
+				return false;
+			}
+			int local = 1 + Varint.lengthAt(address + 1);
+			return local <= length && readIri(Varint.readUnsigned(address + 1), address + local, length - local, null);
+		}
 		if (length < 3 || LmdbUtil.getByte(address) != ValueStoreRecordCodec.LITERAL_VALUE) {
 			return false;
 		}
@@ -211,6 +321,27 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return scan(address + offset, length - offset, null, 0);
 	}
 
+	private boolean readIri(long namespace, long address, int size, ValueStoreRecordVisitor.Record record)
+			throws IOException {
+		if (namespace <= 0 || ValueIds.getIdType(namespace) != ValueIds.T_PTR) {
+			return false;
+		}
+		if (namespace != namespaceId) {
+			namespaceId = 0;
+			if (!reader.readLexicalNamespace(namespace, this)) {
+				return false;
+			}
+			namespaceId = namespace;
+			namespaceUnits = units;
+		}
+		return scan(address, size, record, 0, namespaceUnits);
+	}
+
+	boolean readNamespace(long address, int size) {
+		return size > 0 && LmdbUtil.getByte(address) == ValueStoreRecordCodec.NAMESPACE_VALUE
+				&& scan(address + 1, size - 1, null, 0) && units <= MAX_UNITS;
+	}
+
 	private boolean eligible(long reference, int direction, int tag) {
 		if (reference < 0 || reference != 0 && ValueIds.getIdType(reference) != ValueIds.T_URI || direction > 2) {
 			return false;
@@ -226,8 +357,14 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	/** Same scalar and overlong checks as NativeLexicalOps, with decoder state preserved across overlay chunks. */
 	private boolean scan(long address, int size, ValueStoreRecordVisitor.Record record, long packed) {
+		return scan(address, size, record, packed, 0);
+	}
+
+	private boolean scan(long address, int size, ValueStoreRecordVisitor.Record record, long packed, int length) {
+		if (iri && size > (MAX_UNITS - length) * 3) {
+			return false;
+		}
 		int count = 0;
-		int length = 0;
 		int point = 0;
 		int pending = 0;
 		int minimum = 0;

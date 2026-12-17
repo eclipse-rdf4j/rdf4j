@@ -1538,6 +1538,18 @@ public interface NativeLmdbQuerySource {
 			return false;
 		}
 
+		/** Exact IRI-only lexical winner IDs for a page, independent of other term kinds. */
+		@InternalUseOnly
+		default boolean readIriBounds(long page, long[] target) {
+			return false;
+		}
+
+		/** Matched and total quad counts for a complete aligned resource group. */
+		@InternalUseOnly
+		default boolean iriPrefixGroup(long page, String prefix, long[] counts) {
+			return false;
+		}
+
 		/** Whether the immutable plane has any reusable STRSTARTS(STR(IRI), prefix) page proofs. */
 		@InternalUseOnly
 		default boolean hasIriPrefix(String prefix) {

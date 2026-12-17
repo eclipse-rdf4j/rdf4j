@@ -33,6 +33,91 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void reducesIrisInJavaStringOrder(@TempDir File dir) throws Exception {
+		ValueStore store = newDictionary(dir);
+		try {
+			String[] iris = { "urn:a:\ue000", "urn:a:😀", "urn:a:🐾", "urn:a:", "urn:a:abc", "urn:a/λ", "urn:a0",
+					"https://example.org/ø#z", "https://example.org/ø#a", "x:b" };
+			long[] ids = new long[iris.length];
+			store.startTransaction(true);
+			for (int i = 0; i < iris.length; i++) {
+				ids[i] = store.storeValue(store.createIRI(iris[i]));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var worker = snapshot.openWorker(() -> false)) {
+				long[] actual = new long[12];
+				for (int first = 0; first < iris.length; first++) {
+					worker.reset();
+					int min = first;
+					int max = first;
+					for (int i = first; i < iris.length; i++) {
+						assertTrue(worker.acceptIri(ids[i]));
+						min = iris[i].compareTo(iris[min]) < 0 ? i : min;
+						max = iris[i].compareTo(iris[max]) > 0 ? i : max;
+						worker.writeIri(actual, 0);
+						assertEquals(ids[min], actual[0]);
+						assertEquals(ids[max], actual[1]);
+						for (String candidate : iris) {
+							for (int n = 0; n <= candidate.length(); n++) {
+								String prefix = candidate.substring(0, n);
+								int proof = LmdbLexicalAccumulator.classifyIri(actual, 0, prefix);
+								if (proof != 0) {
+									for (int j = first; j <= i; j++) {
+										assertEquals(iris[j].startsWith(prefix), proof == 1);
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void classifiesOnlyProvenIriPrefixesAcrossOverlayChunks(@TempDir File dir) throws Exception {
+		ValueStore store = newDictionary(dir, true);
+		try {
+			String base = "https://example.org/ø#";
+			String common = base + "a".repeat(4095) + "🐾";
+			store.startTransaction(true);
+			long low = store.storeValue(store.createIRI(common + "a"));
+			long high = store.storeValue(store.createIRI(common + "b"));
+			long shortId = store.storeValue(store.createIRI(base));
+			long oversized = store.storeValue(store.createIRI(base + "a".repeat(16384)));
+			store.commit();
+			var options = new CompressedValueOverlay.Options(32L << 20, 8192, 16, 64 << 10, 1 << 20, true, true);
+			assertTrue(store.warmCompressedValueOverlay(options).records() >= 2);
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var worker = snapshot.openWorker(() -> false)) {
+				long[] data = new long[13];
+				assertTrue(worker.acceptIri(high));
+				assertTrue(worker.acceptIri(low));
+				worker.writeIri(data, 1);
+				assertEquals(low, data[1]);
+				assertEquals(high, data[2]);
+				assertEquals(1, LmdbLexicalAccumulator.classifyIri(data, 1, common.substring(0, 36)));
+				assertEquals(0, LmdbLexicalAccumulator.classifyIri(data, 1, common.substring(0, 37)));
+				assertEquals(-1, LmdbLexicalAccumulator.classifyIri(data, 1, base + "b"));
+				worker.reset();
+				assertTrue(worker.acceptIri(low));
+				assertTrue(worker.acceptIri(shortId));
+				worker.writeIri(data, 1);
+				assertEquals(1, LmdbLexicalAccumulator.classifyIri(data, 1, base));
+				assertEquals(0, LmdbLexicalAccumulator.classifyIri(data, 1, base + "a"));
+				worker.reset();
+				assertTrue(worker.acceptIri(shortId));
+				worker.writeIri(data, 1);
+				assertEquals(-1, LmdbLexicalAccumulator.classifyIri(data, 1, base + "a"));
+				assertFalse(worker.acceptIri(oversized));
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void reducesInJavaStringOrderAcrossInlineAndDictionaryValues(@TempDir File dir) throws Exception {
 		ValueStore store = newDictionary(dir);
 		try {

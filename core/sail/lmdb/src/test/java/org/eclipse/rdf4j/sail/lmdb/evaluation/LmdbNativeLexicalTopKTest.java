@@ -47,10 +47,13 @@ class LmdbNativeLexicalTopKTest {
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			var label = vf.createIRI("urn:label");
+			var iri = vf.createIRI("urn:iri");
+			var mixed = vf.createIRI("urn:mixed");
 			var link = vf.createIRI("urn:link");
 			var bulk = vf.createIRI("urn:bulk");
 			var subject = vf.createIRI("urn:common");
 			connection.begin();
+			connection.add(vf.createBNode("blank"), mixed, subject);
 			for (int i = 0; i < 68000; i++) {
 				var s = vf.createIRI("urn:s:" + i);
 				String prefix = i < 2048 ? "A" : i < 4096 ? "Middle" : i < 65536 ? "Z-longest-🌲" : "ZZZZ";
@@ -58,6 +61,8 @@ class LmdbNativeLexicalTopKTest {
 				connection.add(subject, bulk, value);
 				if (i < 8192) {
 					connection.add(s, label, value);
+					connection.add(s, mixed, subject);
+					connection.add(s, iri, vf.createIRI("urn:shared:🌲" + (200000 - i)));
 					if (i % 5 == 0) {
 						connection.add(s, label, value, vf.createIRI("urn:g"));
 					}
@@ -77,6 +82,67 @@ class LmdbNativeLexicalTopKTest {
 	void close() {
 		restore("rdf4j.lmdb.adjacency.lexicalWorkers", workers);
 		repository.shutDown();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void mixedSubjects(boolean generated) {
+		check(generated, "?s", "?s <urn:mixed> ?o", "?s", null);
+		check(generated, "?s", "?s <urn:mixed> ?o", "STR(?s)", null);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void iriOrder(boolean generated) {
+		check(generated, "?s ?o", "?s <urn:iri> ?o", "?s", "Pages");
+		check(generated, "?s ?o", "?s <urn:iri> ?o", "DESC(STR(?s))", "Pages");
+		check(generated, "?s ?o", "?s <urn:iri> ?o FILTER STRSTARTS(STR(?s), 'urn:s:7')", "?s", "Pages");
+		check(generated, "?s ?o", "?s <urn:iri> ?o", "?o", "Pages");
+		check(generated, "?s ?o", "?s <urn:iri> ?o", "DESC(STR(?o))", "Pages");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void iriExtrema(boolean generated) {
+		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
+		String previous = System.setProperty(key, Boolean.toString(generated));
+		String interpreter = System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				Boolean.toString(!generated));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var mixed = connection.prepareTupleQuery("SELECT (MIN(?s) AS ?low) WHERE { ?s <urn:mixed> ?o }");
+			try (var result = mixed.evaluate()) {
+				assertThat(result.next().getValue("low").isBNode()).isTrue();
+			}
+			assertThat(mixed.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("adjacencyExtremaPagesActual=");
+			var subjects = connection.prepareTupleQuery(
+					"SELECT (MIN(?s) AS ?low) (MAX(?s) AS ?high) "
+							+ "(MIN(STR(?s)) AS ?first) (MAX(STR(?s)) AS ?last) WHERE { ?s <urn:iri> ?o }");
+			try (var result = subjects.evaluate()) {
+				var row = result.next();
+				assertThat(row.getValue("low")).isEqualTo(vf.createIRI("urn:s:0"));
+				assertThat(row.getValue("high")).isEqualTo(vf.createIRI("urn:s:999"));
+				assertThat(row.getValue("first")).isEqualTo(vf.createLiteral("urn:s:0"));
+				assertThat(row.getValue("last")).isEqualTo(vf.createLiteral("urn:s:999"));
+				assertThat(result.hasNext()).isFalse();
+			}
+			assertThat(subjects.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("adjacencyExtremaPagesActual=[1-9]");
+			var query = connection.prepareTupleQuery(
+					"SELECT (MIN(?o) AS ?low) (MAX(?o) AS ?high) WHERE { ?s <urn:iri> ?o }");
+			try (var result = query.evaluate()) {
+				var row = result.next();
+				assertThat(row.getValue("low")).isEqualTo(vf.createIRI("urn:shared:🌲191809"));
+				assertThat(row.getValue("high")).isEqualTo(vf.createIRI("urn:shared:🌲200000"));
+				assertThat(result.hasNext()).isFalse();
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("adjacencyExtremaPagesActual=[1-9]");
+		} finally {
+			restore(key, previous);
+			restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);
+		}
 	}
 
 	@ParameterizedTest
@@ -144,8 +210,12 @@ class LmdbNativeLexicalTopKTest {
 				}
 				assertThat(actual.hasNext()).isFalse();
 			}
-			assertThat(connection.prepareTupleQuery(bounded).explain(Explanation.Level.Telemetry).toString())
-					.containsPattern("lexicalTopK" + metric + "SkippedActual=[1-9]");
+			var explanation = connection.prepareTupleQuery(bounded).explain(Explanation.Level.Telemetry).toString();
+			if (metric == null) {
+				assertThat(explanation).doesNotContain("lexicalTopKPagesSkippedActual=");
+			} else {
+				assertThat(explanation).containsPattern("lexicalTopK" + metric + "SkippedActual=[1-9]");
+			}
 		} finally {
 			restore(key, previous);
 			restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, interpreter);

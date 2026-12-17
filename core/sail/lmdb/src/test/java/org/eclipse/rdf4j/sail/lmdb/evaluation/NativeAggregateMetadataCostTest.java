@@ -251,6 +251,12 @@ class NativeAggregateMetadataCostTest {
 			String body = " WHERE { ?s <urn:mixed> ?o FILTER STRSTARTS(STR(?s), '" + prefix + "') }";
 			String query = "SELECT (COUNT(*) AS ?c)" + body;
 			var expected = genericRows(query);
+			if (!prefix.endsWith("/1")) {
+				var first = explain(query, null);
+				assertNotNull(longMetric(first, "iriPrefixPagesResolvedActual"), first::toString);
+				assertEquals(longMetric(first, "lexicalCountPagesActual"),
+						longMetric(first, "iriPrefixPagesResolvedActual"), first::toString);
+			}
 			assertEquals(expected, rows(query, LmdbNativeStructuralCount.SERIAL));
 			var plan = explain(query, null);
 			assertNotNull(longMetric(plan, "iriPrefixPagesResolvedActual"), plan::toString);
@@ -260,6 +266,47 @@ class NativeAggregateMetadataCostTest {
 			assertEquals(expected, rows(query, LmdbNativeStructuralCount.SERIAL));
 			assertEquals(genericRows("SELECT ?s" + body), rows("SELECT ?s" + body, null));
 		}
+		String starts = "STRSTARTS(STR(?s), 'https://documents.example/')";
+		for (String expression : List.of("!" + starts, "isBlank(?s) || " + starts, "isIRI(?s) && " + starts,
+				"!(isBlank(?s) || " + starts + ")")) {
+			String query = "SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:mixed> ?o FILTER(" + expression + ") }";
+			assertEquals(genericRows(query), rows(query, null), expression);
+			var plan = explain(query, null);
+			assertNotNull(longMetric(plan, "iriPrefixPagesResolvedActual"), () -> expression + plan);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void iriGroupSummariesClassifySharedPrefixesAndRespectUpdates(boolean interpreted) throws Exception {
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+		System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+		var vf = SimpleValueFactory.getInstance();
+		String stem = "https://documents.example/common/long-path/";
+		var links = vf.createIRI("urn:grouped");
+		var object = vf.createIRI("urn:object");
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 67000; i++) {
+				connection.add(vf.createIRI(stem + i), links, object);
+			}
+			connection.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String pattern = "SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:grouped> ?o FILTER STRSTARTS(STR(?s), '%s') }";
+		for (String prefix : List.of("https://documents.", "urn:absent", stem, stem + "2")) {
+			String query = pattern.formatted(prefix);
+			var plan = explain(query, null);
+			if (prefix.length() < 36) {
+				assertNotNull(longMetric(plan, "iriPrefixGroupsResolvedActual"), plan::toString);
+			}
+			assertEquals(genericRows(query), rows(query, null), prefix);
+		}
+		try (var connection = repository.getConnection()) {
+			connection.add(vf.createIRI("urn:absent:new"), links, object);
+		}
+		String changed = pattern.formatted("urn:absent");
+		assertEquals(genericRows(changed), rows(changed, null));
 	}
 
 	@ParameterizedTest
