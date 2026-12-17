@@ -980,6 +980,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	 * been restored and the thread-local that carried the request is gone.
 	 */
 	final String forcedExecutionStrategy;
+	private LmdbNativeLexicalExtrema lexicalExtrema;
 	/** Runtime-only query scope supplied to worker-bound scalar compilers; never retained in the lowered plan. */
 	final QueryEvaluationContext evaluationContext;
 	Iterator<BindingSet> resultIterator;
@@ -1568,6 +1569,36 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				arbiter.offer(tag, () -> estimatedProposal(() -> structuralResult(BigInteger.ZERO, row, metrics, tag),
 						tag, LmdbNativeWork.ZERO));
 				return;
+			}
+		}
+		lexicalExtrema = null;
+		if (replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
+				&& groupSlots.length == 0 && havingCondition == null && arg instanceof FilterPlan filter) {
+			var total = LmdbNativeLexicalPageBounds.count(filter, aggregates, row);
+			if (total != null) {
+				String tag = LmdbNativeStructuralCount.SERIAL;
+				arbiter.offer(tag, () -> estimatedProposal(() -> structuralResult(total, row, metrics, tag), tag,
+						LmdbNativeWork.ZERO));
+				return;
+			}
+		}
+		if (replaySafe && !opaque && forcedExecutionStrategy == null && !LmdbNativeStrategyPreview.active()
+				&& groupSlots.length == 0 && havingCondition == null && arg instanceof PatternPlan) {
+			var extrema = LmdbNativeLexicalExtrema.prepare(arg, aggregates, row);
+			if (extrema != null) {
+				long[] winners = extrema.lookup();
+				if (winners != null) {
+					String tag = LmdbNativeLexicalExtrema.PATH;
+					arbiter.offer(tag, () -> estimatedProposal(() -> {
+						if (row.runtimePlan != null) {
+							row.runtimePlan.activate(tag, new SlotPlan[0]);
+						}
+						metrics.deferStrategy(explainTarget, tag);
+						return extrema.result(winners);
+					}, tag, LmdbNativeWork.ZERO));
+					return;
+				}
+				lexicalExtrema = extrema;
 			}
 		}
 		NativeAggregateDistinctPlan orderedDistinct = replaySafe && !opaque
@@ -2407,6 +2438,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			cancellation.check();
 			List<BindingSet> result = opener.open();
 			cancellation.check();
+			if (result != null && lexicalExtrema != null) {
+				lexicalExtrema.learn(result);
+			}
 			return result;
 		};
 	}

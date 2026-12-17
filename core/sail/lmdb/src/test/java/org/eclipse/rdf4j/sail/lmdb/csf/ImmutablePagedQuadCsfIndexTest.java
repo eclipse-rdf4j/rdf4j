@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -45,6 +46,19 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(pages.fibers()).isEqualTo(2);
 			assertThat(pages.quads()).isEqualTo(3);
 			assertThat(pages.firstRoot()).isEqualTo(rows.get(0).row);
+			assertThat(pages.lastRoot()).isEqualTo(rows.get(1).row);
+			assertThat(pages.minNeighbor()).isEqualTo(id(ValueIds.T_URI, 101));
+			assertThat(pages.maxNeighbor()).isEqualTo(id(ValueIds.T_URI, 102));
+			assertThat(pages.minRowDegree()).isEqualTo(1);
+			assertThat(pages.maxRowDegree()).isEqualTo(2);
+			assertThat(pages.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).isEqualTo(3);
+			assertThat(pages.kindQuads(false, ValueIds.TERM_KIND_IRI)).isEqualTo(3);
+			assertThat(pages.kindQuads(false, ValueIds.TERM_KIND_BNODE)).isZero();
+			assertThat(pages.kindQuads(false, ValueIds.TERM_KIND_TRIPLE)).isEqualTo(-1);
+			assertThat(pages.valueType(true)).isEqualTo(ValueIds.T_SHORTSTRING);
+			assertThat(pages.valueType(false)).isZero();
+			assertThat(pages.minValueId()).isEqualTo(rows.get(0).row);
+			assertThat(pages.maxValueId()).isEqualTo(rows.get(1).row);
 			assertThat(pages.rowsHaveUniformTermKind()).isTrue();
 			assertThat(pages.rowsHaveUniformLiteralDatatype()).isTrue();
 			assertThat(pages.neighborsHaveUniformTermKind()).isTrue();
@@ -69,8 +83,54 @@ class ImmutablePagedQuadCsfIndexTest {
 				var pages = index.keyDomain(0, 0).pageCursor();
 				assertThat(pages.advance()).isTrue();
 				assertThat(pages.neighborsAreOrderedIntegers()).isEqualTo(ordered);
+				assertThat(pages.valueType(false)).as("mixed subtypes").isZero();
 				assertThat(pages.advance()).isFalse();
 			}
+		}
+	}
+
+	@Test
+	void typedBoundsUseValueOrderAndDeclineUnprovenDomains() {
+		long low = id(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 2);
+		long high = id(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 3);
+		checkBounds(ValueIds.T_ORD_INTEGER, low, high, high, low);
+		checkBounds(ValueIds.T_SHORTSTRING, packed("ab"), packed("z"), packed("z"), packed("ab"));
+		checkBounds(ValueIds.T_SHORTSTRING, packed("a"), packed("a\0"), packed("a\0"), packed("a"));
+		checkBounds(ValueIds.T_SHORTSTRING, packed("😀"), packed("\ue000"), packed("\ue000"), packed("😀"));
+		checkBounds(0, 0, 0, packed("abc"), id(ValueIds.T_SHORTSTRING, 0x8001));
+
+		long utc = 64L << 49;
+		long january = utc | 2024L | 1L << 13 | 1L << 17;
+		long december = utc | 2023L | 12L << 13 | 31L << 17;
+		long a = id(ValueIds.T_DATETIME, january);
+		long b = id(ValueIds.T_DATETIME, december);
+		checkBounds(ValueIds.T_DATETIME, b, a, a, b);
+		checkBounds(0, 0, 0, a, id(ValueIds.T_DATETIME, december + (1L << 49)));
+		checkBounds(0, 0, 0, a, id(ValueIds.T_DATETIME, january | 1000L << 39));
+		checkBounds(0, 0, 0, a, id(ValueIds.T_DATETIME, utc | 2023L | 2L << 13 | 29L << 17));
+		checkBounds(0, 0, 0, a, id(ValueIds.T_DATETIMESTAMP, december));
+	}
+
+	private static long packed(String text) {
+		byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+		long payload = 0;
+		for (byte b : bytes) {
+			payload = payload << 8 | b & 0xffL;
+		}
+		return id(ValueIds.T_SHORTSTRING, payload << 8 | bytes.length);
+	}
+
+	private static void checkBounds(int type, long min, long max, long first, long second) {
+		var rows = List.of(new Row(id(ValueIds.T_URI, 1), new long[] { first }, new long[] { 0 }),
+				new Row(id(ValueIds.T_URI, 2), new long[] { second }, new long[] { 0 }));
+		try (var index = build(1, 0, 0, rows)) {
+			var pages = index.keyDomain(0, 0).pageCursor();
+			assertThat(pages.advance()).isTrue();
+			assertThat(pages.valueType(true)).isZero();
+			assertThat(pages.valueType(false)).isEqualTo(type);
+			assertThat(pages.minValueId()).isEqualTo(min);
+			assertThat(pages.maxValueId()).isEqualTo(max);
+			assertThat(pages.advance()).isFalse();
 		}
 	}
 

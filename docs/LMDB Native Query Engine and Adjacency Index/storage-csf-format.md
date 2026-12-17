@@ -98,7 +98,7 @@ The builder's workspace can exceed its final base footprint: source batches, pla
 
 ## `PCSF` page header (version 4)
 
-`CompactCsfPageFormat` defines numeric magic `0x50435346` (the `PCSF` mnemonic when read most-significant byte first; the page contains bytes `46 53 43 50`, or ASCII `FSCP`, because the integer is written little-endian), page format version `4`, format hash `0x2dc970b6`, and a fixed 160-byte header. All multi-byte header/vector/block fields use little-endian accessors. IDs are 64-bit bit patterns compared unsigned; the compressed representation below can use fewer bits per value. Every offset in this table is a decimal offset from the beginning of the page.
+`CompactCsfPageFormat` defines numeric magic `0x50435346` (the `PCSF` mnemonic when read most-significant byte first; the page contains bytes `46 53 43 50`, or ASCII `FSCP`, because the integer is written little-endian), page format version `5`, format hash `0x5c42a19d`, and a fixed 224-byte header. All multi-byte header/vector/block fields use little-endian accessors. IDs are 64-bit bit patterns compared unsigned; the compressed representation below can use fewer bits per value. Every offset in this table is a decimal offset from the beginning of the page.
 
 | Offset | Width | Field |
 | ---: | ---: | --- |
@@ -114,6 +114,11 @@ The builder's workspace can exceed its final base footprint: source batches, pla
 | 80–143 | Eight pairs of 4-byte offset/length | Row IDs; row-to-fiber starts; per-row quad counts; first neighbors; neighbor tails; per-neighbor context counts; first contexts; context tails |
 | 144 | 4 | Format hash |
 | 148, 152, 156 | 4 each | Optional slack accelerator offset, length, and descriptor |
+| 160, 168 | 8 each | Unsigned minimum and maximum neighbor ID across all rows |
+| 176, 184 | 8 each | IDs of the minimum and maximum by value, or zero without an extrema flag |
+| 192, 196 | 4 each | Smallest and largest physical row degree in quads |
+| 200, 204, 208 | 4 each | Quads with IRI, literal and blank node roots |
+| 212, 216, 220 | 4 each | Quads with IRI, literal and blank node neighbors |
 
 Each present section starts at an 8-byte-aligned page offset. Its recorded length is the exact packed-vector byte length, which may not be a multiple of eight. The next section starts after alignment padding. An omitted section has both offset and length zero; its meaning is inferred from flags or terminal counts. `CompactCsfPageReader.validatePage` checks header invariants, section bounds/counts, packed layout and accelerator descriptors before binding an untrusted page; shard-owned validated pages can subsequently use `bindTrusted`.
 
@@ -135,6 +140,12 @@ Header page IDs and physical navigation also need to be distinguished. The curre
 | 7 | Uniform row literal datatype | All literal rows have the same established datatype; other row kinds may coexist. |
 | 8 | Uniform neighbor term kind | All neighbors have the same RDF term kind. |
 | 9 | Uniform neighbor literal datatype | All literal neighbors have the same established datatype; other neighbor kinds may coexist. |
+| 10 | Row extrema | The IDs at offsets 176 and 184 describe the row column. |
+| 11 | Neighbor extrema | The IDs at offsets 176 and 184 describe the neighbor column. |
+
+The two extrema flags are mutually exclusive. The encoder can establish value order directly for one ordered integer subtype, short strings in UTF-16 order, or valid packed calendar values sharing a type and timezone field. It declines mixed encodings of zero fractional seconds. Consumers must also verify store format, operator semantics and comparability between pages.
+
+The counts include duplicate terms in different graphs. Subtracting the three kind counts from the physical quad count gives the total for all remaining kinds together. A split row contributes its page-local degree on each page. Logical degree tests must account for the continuation chain.
 
 These are whole-physical-page properties. `COMMON_CONTEXT` requires `CONTEXT_COUNT_ONE`; a neighbor with two contexts cannot use the common-context shortcut. `neighborTails` is omitted when `fiberCount==rowCount`, and `contextTails` is omitted when `quadCount==fiberCount`. `rowIds` and `firstNeighbors` are always present. Thus a singleton edge in one graph needs only two vectors. Mixed datatypes or unresolved legacy literal datatype lookups prevent the applicable datatype flag; a literal-datatype flag alone does not mean the entire axis contains literals. See `columnTraitFlags` in the encoder and the uniformity tests in [`CompactCsfPageTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/csf/CompactCsfPageTest.java).
 
@@ -232,31 +243,35 @@ Take one synthetic IRI edge: row `130`, neighbor `258`, context `0`, with encode
 
 | Page offsets | Content | Byte count |
 | --- | --- | ---: |
-| `[0,160)` | Header | 160 |
-| `[160,188)` | `rowIds=[130]` | 28 |
-| `[188,192)` | Zeroed section alignment | 4 |
-| `[192,220)` | `firstNeighbors=[258]` | 28 |
-| `[220,224)` | Zeroed final alignment | 4 |
-| `[224,256)` | Unused capacity; outside the encoded image | 32 |
+| `[0,224)` | Header | 224 |
+| `[224,252)` | `rowIds=[130]` | 28 |
+| `[252,256)` | Zeroed section alignment | 4 |
+| `[256,284)` | `firstNeighbors=[258]` | 28 |
+| `[284,288)` | Zeroed final alignment | 4 |
+| `[288,512)` | Unused capacity outside the encoded image | 224 |
 
-The complete 160-byte header below uses **hexadecimal offsets** in its left column. Every row contains 16 bytes:
+The complete 224-byte header below uses **hexadecimal offsets** in its left column. Every row contains 16 bytes:
 
 ```text
-000  46 53 43 50 04 00 5e 01 00 01 00 00 e0 00 00 00
+000  46 53 43 50 05 00 5e 01 00 02 00 00 20 01 00 00
 010  07 00 00 00 ff ff ff ff 01 00 00 00 01 00 00 00
 020  01 00 00 00 00 00 00 00 82 00 00 00 00 00 00 00
 030  82 00 00 00 00 00 00 00 02 01 00 00 00 00 00 00
 040  02 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-050  a0 00 00 00 1c 00 00 00 00 00 00 00 00 00 00 00
-060  00 00 00 00 00 00 00 00 c0 00 00 00 1c 00 00 00
+050  e0 00 00 00 1c 00 00 00 00 00 00 00 00 00 00 00
+060  00 00 00 00 00 00 00 00 00 01 00 00 1c 00 00 00
 070  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 080  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-090  b6 70 c9 2d 00 00 00 00 00 00 00 00 00 00 00 00
+090  9d a1 42 5c 00 00 00 00 00 00 00 00 00 00 00 00
+0a0  02 01 00 00 00 00 00 00 02 01 00 00 00 00 00 00
+0b0  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+0c0  01 00 00 00 01 00 00 00 01 00 00 00 00 00 00 00
+0d0  00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00
 ```
 
-At decimal offsets 8 and 12, `00 01 00 00` means capacity `256` and `e0 00 00 00` means used `224`. Offset 20 contains `ff ff ff ff`, the `NO_PAGE=-1` sentinel. The row/neighbor/quad counts are all one. Section descriptors at 80 and 104 hold `(160,28)` and `(192,28)`; all omitted descriptors are zero. Offset 144 holds the little-endian format hash. Accelerator offset, length and descriptor are zero.
+At decimal offsets 8 and 12, `00 02 00 00` means capacity `512` and `20 01 00 00` means used `288`. Offset 20 contains `ff ff ff ff`, the `NO_PAGE=-1` sentinel. The row/neighbor/quad counts are all one. Section descriptors at 80 and 104 hold `(224,28)` and `(256,28)`; all omitted descriptors are zero. Offset 144 holds the little-endian format hash. Accelerator offset, length and descriptor are zero.
 
-The vector at page offset 160 is:
+The vector at page offset 224 is:
 
 ```text
 vector offset 00: 01 00 00 00 01 00 00 00    count 1, block count 1
@@ -265,7 +280,7 @@ vector offset 16: 00 00 01 00                raw FOR, width 0, count 1
 vector offset 20: 82 00 00 00 00 00 00 00    base 130
 ```
 
-The vector at 192 is identical except for its base bytes `02 01 00 00 00 00 00 00`, representing neighbor `258`. The context is recovered directly from header `commonContext=0`. Reading this row needs no context vector, no row-start vector, and no residual payload.
+The vector at 256 is identical except for its base bytes `02 01 00 00 00 00 00 00`, representing neighbor `258`. The context is recovered directly from header `commonContext=0`. Reading this row needs no context vector, no row-start vector, and no residual payload.
 
 ### Exact section sizes for the two-row page
 
@@ -273,22 +288,22 @@ The earlier two-row/all-column example illustrates more than the singleton short
 
 | Section | Page offset | Length | Mode, base, width | Packed residual bytes |
 | --- | ---: | ---: | --- | --- |
-| `rowIds` | 160 | 29 | Typed FOR, payload base 1, width 1 | `02` |
-| `rowFiberStarts` | 192 | 29 | Raw FOR, base 0, width 2 | `0c` |
-| `rowQuadCounts` | 224 | 29 | Raw FOR, base 3, width 1 | `01` |
-| `firstNeighbors` | 256 | 29 | Typed FOR, payload base 1, width 2 | `02` |
-| `neighborTails` | 288 | 29 | Typed FOR, type 0, payload base 1, width 2 | `20` |
-| `contextCounts` | 320 | 29 | Raw FOR, base 1, width 1 | `11` |
-| `firstContexts` | 352 | 35 | Raw FOR, base 0, width 10 | `00 00 20 38 00 00 00` |
-| `contextTails` | 392 | 28 | Raw FOR, base 770, width 0 | No payload |
+| `rowIds` | 224 | 29 | Typed FOR, payload base 1, width 1 | `02` |
+| `rowFiberStarts` | 256 | 29 | Raw FOR, base 0, width 2 | `0c` |
+| `rowQuadCounts` | 288 | 29 | Raw FOR, base 3, width 1 | `01` |
+| `firstNeighbors` | 320 | 29 | Typed FOR, payload base 1, width 2 | `02` |
+| `neighborTails` | 352 | 29 | Typed FOR, type 0, payload base 1, width 2 | `20` |
+| `contextCounts` | 384 | 29 | Raw FOR, base 1, width 1 | `11` |
+| `firstContexts` | 416 | 35 | Raw FOR, base 0, width 10 | `00 00 20 38 00 00 00` |
+| `contextTails` | 456 | 28 | Raw FOR, base 770, width 0 | No payload |
 
-For `firstContexts`, the nonzero value `898=0x382` occupies bits 20 through 29, giving `00 00 20 38 00 00 00`. `neighborTails` can use typed mode because its numeric differences share seven zero low bits; type 0 here describes compression of numbers, not RDF terms in the neighbor axis. Alignment advances the final cursor from 420 to `used=424`; capacity rounds to `512`. The page has 88 unused capacity bytes. None of its vectors has more than one block, and it has fewer than 64 rows, so current accelerator admission adds no bytes.
+For `firstContexts`, the nonzero value `898=0x382` occupies bits 20 through 29, giving `00 00 20 38 00 00 00`. `neighborTails` can use typed mode because its numeric differences share seven zero low bits; type 0 here describes compression of numbers, not RDF terms in the neighbor axis. Alignment advances the final cursor from 484 to `used=488`; capacity rounds to `512`. The page has 24 unused capacity bytes. None of its vectors has more than one block, and it has fewer than 64 rows, so current accelerator admission adds no bytes.
 
 ### Capacity slack and readable tail padding
 
-`used` includes the 160-byte header, vector images, alignment and any admitted page accelerators. Capacity is the first 256-byte class that holds the aligned baseline image, through a maximum of 65,536 bytes. `selectFreeAccelerators` spends only slack in that already-selected class. It cannot move a page to a larger class.
+`used` includes the 224-byte header, vector images, alignment and any admitted page accelerators. Capacity is the first 256-byte class that holds the aligned baseline image, through a maximum of 65,536 bytes. `selectFreeAccelerators` spends only slack in that already-selected class. It cannot move a page to a larger class.
 
-For a concrete accelerator example, a page with 64 rows `[IRI(1),...,IRI(64)]`, each with singleton neighbor `258` and context zero, has a 76-byte typed row vector at 160 and a 28-byte constant neighbor vector at 240. Baseline used is `272`, capacity is `512`, and slack is `240`. The row radix can grow to 7 bits, using 128 bytes; there are no cumulative columns to index. Header accelerator fields are therefore offset `272`, length `128`, descriptor `4`, and used becomes `400`. Capacity remains `512`; the remaining 112 bytes are still unused.
+For a concrete accelerator example, a page with 64 rows `[IRI(1),...,IRI(64)]`, each with singleton neighbor `258` and context zero, has a 76-byte typed row vector at 224 and a 28-byte constant neighbor vector at 304. Baseline used is `336`, capacity is `512`, and slack is `176`. The row radix can grow to 7 bits, using 128 bytes; there are no cumulative columns to index. Header accelerator fields are therefore offset `336`, length `128`, descriptor `4`, and used becomes `464`. Capacity remains `512`; the remaining 48 bytes are still unused.
 
 The descriptor has four three-bit codes, at shifts 0, 3, 6 and 9: row radix, neighbor-tail prefix, context-count prefix, and context-tail prefix. Row-radix code zero means absent; codes 1 through 4 mean 4 through 7 radix bits. Prefix code zero means absent; codes 1 through 7 mean stride shifts 0 through 6, with an anchor every `2^shift` blocks. Row radix is eligible from 64 rows; prefix provisioning requires at least two blocks. The accelerator payload follows that same order. See [`CompactCsfPageAccelerators`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/CompactCsfPageAccelerators.java) and `selectFreeAccelerators` in the encoder.
 
@@ -320,14 +335,14 @@ The byte representation of the page-41 fragment can be calculated independently 
 
 | Section | Page offset | Base value stored at vector offset 20 |
 | --- | ---: | --- |
-| `rowIds` | 160 | `130`: `82 00 00 00 00 00 00 00` |
-| `rowQuadCounts` | 192 | `2`: `02 00 00 00 00 00 00 00` |
-| `firstNeighbors` | 224 | `642`: `82 02 00 00 00 00 00 00` |
-| `contextCounts` | 256 | `2`: `02 00 00 00 00 00 00 00` |
-| `firstContexts` | 288 | `0`: `00 00 00 00 00 00 00 00` |
-| `contextTails` | 320 | `770`: `02 03 00 00 00 00 00 00` |
+| `rowIds` | 224 | `130`: `82 00 00 00 00 00 00 00` |
+| `rowQuadCounts` | 256 | `2`: `02 00 00 00 00 00 00 00` |
+| `firstNeighbors` | 288 | `642`: `82 02 00 00 00 00 00 00` |
+| `contextCounts` | 320 | `2`: `02 00 00 00 00 00 00 00` |
+| `firstContexts` | 352 | `0`: `00 00 00 00 00 00 00 00` |
+| `contextTails` | 384 | `770`: `02 03 00 00 00 00 00 00` |
 
-Each vector has the same 16-byte header/directory and four-byte block prefix as the singleton-page example. Alignment rounds the last vector's end from 348 to `used=352`; capacity is `512`. `rowFiberStarts` and `neighborTails` are omitted. The next-extent field still contains `ff ff ff ff`. Nothing in these bytes requires page 40's previous neighbor or context; the root supplies the continuation relationship. For page 42, flags change to `0x014d`, or `4d 01`, because its two physical fibers each have one context and quad count equals fiber count.
+Each vector has the same 16-byte header/directory and four-byte block prefix as the singleton-page example. Alignment rounds the last vector's end from 412 to `used=416`; capacity is `512`. `rowFiberStarts` and `neighborTails` are omitted. The next-extent field still contains `ff ff ff ff`. Nothing in these bytes requires page 40's previous neighbor or context; the root supplies the continuation relationship. For page 42, flags change to `0x014d`, or `4d 01`, because its two physical fibers each have one context and quad count equals fiber count.
 
 ### Finding the first extent and locating an edge
 
@@ -355,7 +370,7 @@ Resolving a `RowCursor` for the example walks its extents once and records page 
 
 `NativeSlabAllocator.classForUsedBytes` and `capacityForClass` define deterministic page size classes: 256-byte granularity from 256 bytes to 64 KiB (256 classes). Current materialization uses `CsfShard.Writer`: it allocates one contiguous shard image containing the aligned directory/routing area and the sum of its page capacities, plus the trailing 8-byte decoder allowance. The composer likewise allocates its own directory and newly owned page slots, while shared entries point directly to retained earlier allocations. These pages are not independently allocated LMDB pages. `NativeSlabAllocator` also contains a class-slab allocation implementation, but the current root builder does not instantiate that allocator. Capacity selection and shard allocation should therefore be read as separate steps.
 
-For the singleton byte example, the encoded page occupies 224 bytes within its 256-byte slot. That slot is part of a shard allocation which also holds routing metadata and any other page slots. Reporting 224 encoded bytes, 256 referenced page-capacity bytes, or total owned shard bytes answers three different questions. A shard models 192 Java bytes for its own persistent object/accounting; this is not a claim about total Java heap/RSS per page.
+For the singleton byte example, the encoded page occupies 288 bytes within its 512-byte slot. That slot is part of a shard allocation which also holds routing metadata and any other page slots. Reporting 224 encoded bytes, 256 referenced page-capacity bytes, or total owned shard bytes answers three different questions. A shard models 192 Java bytes for its own persistent object/accounting; this is not a claim about total Java heap/RSS per page.
 
 Optional cursor-owned heap accelerators are not part of retained CSF. `CsfAdaptiveMemory` starts enabled unless `rdf4j.lmdb.csf.adaptiveAccelerators.enabled=false`; defaults are minimum heap headroom `max(32 MiB, maxHeap/64)`, maximum one object 1 MiB and aggregate claimed bytes `max(64 MiB, min(1 GiB, maxHeap/32))`. It resolves these static properties on first class initialization. A cursor builds an accelerator only after repeated work; failed admission or allocation abandons this optional fast path. Some accelerators reserve an aggregate claim with `tryClaim`; their optional arrays also pass per-object and sampled-headroom admission. Cursor-local arrays can use per-object admission alone. Concurrent per-array admissions can exceed the sampled headroom threshold, although each array still observes the per-object cap. These are safeguards, not a hard JVM heap or RSS limit.
 
@@ -369,6 +384,6 @@ This document describes the base portion of that path. Committed overlays and tr
 
 Construction performs source scans, sizing, encoding and native allocations proportional to rows/fibers/quads and selected coverage; on-demand cursor materialization allocates reusable row/block buffers rather than one RDF `Statement` per edge. A high-degree row can touch multiple continuation pages. These are algorithm/data-layout observations, not measured speedup claims.
 
-Page-format version `4` is in-memory derived-state compatibility only. If the encoder or vectors change, update version/hash validation and the structural tests together. Do not change field offsets/flag meaning while leaving `FORMAT_HASH` the same. Changing durable statement IDs, index keys or store metadata is a separate migration topic covered in [value IDs and record formats](storage-values-and-records.md).
+Page-format version `5` is in-memory derived-state compatibility only. If the encoder or vectors change, update version/hash validation and the structural tests together. Do not change field offsets/flag meaning while leaving `FORMAT_HASH` the same. Changing durable statement IDs, index keys or store metadata is a separate migration topic covered in [value IDs and record formats](storage-values-and-records.md).
 
 Source tests that specify these contracts include [`CompactCsfPageTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/csf/CompactCsfPageTest.java), particularly `variableCardinalitiesStoreRandomAccessPrefixOffsetsAndRoundTrip` and `pageSlackAcceleratorsNeverChangeTheSelectedNativeCapacityClass`; [`ImmutablePagedQuadCsfIndexTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/csf/ImmutablePagedQuadCsfIndexTest.java), particularly `splitsOneSupernodeIntoLinkedFibreExtents`, `splitsOneNeighborFibreAtContextCoordinateBoundaries` and `keyCursorCountsDistinctNeighborsAcrossContinuationPages`; and [`PackedLongVectorTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/csf/PackedLongVectorTest.java), particularly `blockBoundariesRoundTripAt255256And257Values` and `newlyEncodedVectorsNeverCarryDatasetSizedInternalSidecars`. These are static source anchors for this documentation change; no code, tests or builds were run.

@@ -309,14 +309,6 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 			return condition instanceof StatementPatternExistsFilter || condition instanceof ExistsFilter;
 		}
 
-		private static NativeBooleanFilter inspect(NativeBooleanFilter filter) {
-			filter = NativeFilterLease.inspect(filter);
-			if (filter instanceof RecordingNativeBooleanFilter recording) {
-				filter = NativeFilterLease.inspect(recording.delegate);
-			}
-			return filter;
-		}
-
 		private Part witness(Part outer, NativeBooleanFilter condition) {
 			Op op = Op.EXISTS;
 			if (condition instanceof NegatedNativeBooleanFilter negated) {
@@ -358,5 +350,13 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 			int index = leaves.computeIfAbsent(leaf, ignored -> leaves.size());
 			return new Part(new Input(index), other < 0 || other == root ? 0L : 1L << other);
 		}
+	}
+
+	static NativeBooleanFilter inspect(NativeBooleanFilter filter) {
+		filter = NativeFilterLease.inspect(filter);
+		if (filter instanceof RecordingNativeBooleanFilter recording) {
+			filter = NativeFilterLease.inspect(recording.delegate);
+		}
+		return filter;
 	}
 }

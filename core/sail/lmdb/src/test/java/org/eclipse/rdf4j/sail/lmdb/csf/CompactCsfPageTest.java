@@ -23,6 +23,27 @@ import org.junit.jupiter.api.Test;
 class CompactCsfPageTest {
 
 	@Test
+	void extendedHeaderTracksInteriorNeighborExtremaAndWeightedKinds() {
+		CsfPageData data = new CsfPageData();
+		long minimum = id(ValueIds.T_URI, 1);
+		long maximum = id(ValueIds.T_BNODE, 99);
+		data.appendRow(id(ValueIds.T_URI, 1), new long[] { id(ValueIds.T_LITERAL, 5) }, new int[] { 0 },
+				new int[] { 1 }, new long[] { 0 }, 1, 1);
+		data.appendRow(id(ValueIds.T_BNODE, 2), new long[] { minimum, maximum }, new int[] { 0, 1 },
+				new int[] { 1, 2 }, new long[] { 0, 0, 1 }, 2, 3);
+		data.appendRow(id(ValueIds.T_URI, 3), new long[] { id(ValueIds.T_URI, 6) }, new int[] { 0 },
+				new int[] { 1 }, new long[] { 0 }, 1, 1);
+
+		byte[] image = new CompactCsfPageEncoder().tryEncode(data, false, 23).bytes();
+		assertThat(LeBytes.getLong(image, 160)).as("minimum neighbor ID").isEqualTo(minimum);
+		assertThat(LeBytes.getLong(image, 168)).as("maximum neighbor ID").isEqualTo(maximum);
+		assertThat(LeBytes.getInt(image, 192)).as("minimum degree").isEqualTo(1);
+		assertThat(LeBytes.getInt(image, 196)).as("maximum degree").isEqualTo(3);
+		assertThat(LeBytes.getInt(image, 208)).as("blank node root quads").isEqualTo(3);
+		assertThat(LeBytes.getInt(image, 220)).as("blank node neighbor quads").isEqualTo(2);
+	}
+
+	@Test
 	void pageTraitsDescribeRootAndNeighborKindsAndLiteralDatatypesIndependently() {
 		CsfPageData data = new CsfPageData();
 		data.appendRow(id(ValueIds.T_URI, 1), new long[] { id(ValueIds.T_URI, 101) }, new int[] { 0 },
@@ -75,7 +96,7 @@ class CompactCsfPageTest {
 	void fixedHeaderOmitsRedundantColumnsAndUsesCapacityClasses() {
 		CompactCsfPageEncoder.PageImage image = encodeRows(1);
 
-		assertThat(CompactCsfPageFormat.HEADER_BYTES).isEqualTo(160);
+		assertThat(CompactCsfPageFormat.HEADER_BYTES).isEqualTo(224);
 		assertThat(image.capacity()).isBetween(256, 64 * 1024);
 		assertThat(image.capacity() % 256).isZero();
 		int flags = LeBytes.getUnsignedShort(image.bytes(), CompactCsfPageFormat.FLAGS_AT);

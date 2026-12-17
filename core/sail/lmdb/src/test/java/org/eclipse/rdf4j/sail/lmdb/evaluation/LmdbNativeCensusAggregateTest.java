@@ -187,8 +187,12 @@ class LmdbNativeCensusAggregateTest {
 		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 		String query = "SELECT (COUNT(?s) AS ?n) WHERE { ?s ?p ?o FILTER(isBlank(?s)) }";
 		assertParity(query, LmdbNativeCensusAggregate.PATH);
-		assertThat(telemetry(query, LmdbNativeCensusAggregate.PATH)).containsPattern("rootKindBatches=[1-9]")
-				.contains("neighbor:0,context:0");
+		assertThat(telemetry(query, LmdbNativeCensusAggregate.PATH)).containsPattern("kindCountHeaders=[1-9]")
+				.contains("decoded=root:0,neighbor:0,context:0");
+		String objects = "SELECT (COUNT(?o) AS ?n) WHERE { ?s ?p ?o FILTER(isLiteral(?o)) }";
+		assertParity(objects, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(objects, LmdbNativeCensusAggregate.PATH)).containsPattern("kindCountHeaders=[1-9]")
+				.contains("decoded=root:0,neighbor:0,context:0");
 		String both = "SELECT ?p (COUNT(*) AS ?n) (SUM(IF(isBlank(?s), 3, -1)) AS ?sum) "
 				+ "WHERE { ?s ?p ?o FILTER(isIRI(?o) || isBlank(?s)) } GROUP BY ?p";
 		assertParity(both, LmdbNativeCensusAggregate.PATH);
@@ -196,6 +200,27 @@ class LmdbNativeCensusAggregateTest {
 		String distinct = query.replace("COUNT(?s)", "COUNT(DISTINCT ?s)");
 		assertParity(distinct, LmdbNativeCensusAggregate.PATH);
 		assertThat(telemetry(distinct, LmdbNativeCensusAggregate.PATH)).doesNotContain("rootKindBatches=");
+	}
+
+	@Test
+	void partialKindHistogramsRetainTripleTermContributions() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var s = vf.createIRI(EX + "s");
+			var p = vf.createIRI(EX + "p");
+			connection.begin();
+			connection.clear();
+			connection.add(s, p, vf.createLiteral(1));
+			connection.add(s, p, vf.createIRI(EX + "object"));
+			connection.add(s, p, vf.createTripleTerm(s, p, vf.createLiteral("embedded")));
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String query = "SELECT (COUNT(*) AS ?n) (SUM(IF(isTriple(?o), 3, 0)) AS ?sum) WHERE { ?s ?p ?o }";
+		assertParity(query, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(query, LmdbNativeCensusAggregate.PATH))
+				.containsPattern("decoded=root:[0-9]+,neighbor:[1-9]")
+				.doesNotContain("kindCountHeaders=");
 	}
 
 	@Test

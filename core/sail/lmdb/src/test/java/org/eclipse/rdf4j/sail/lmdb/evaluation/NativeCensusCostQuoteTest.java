@@ -107,7 +107,7 @@ class NativeCensusCostQuoteTest {
 						: values.createIRI("urn:census:b");
 				connection.begin();
 				// Three predicate planes, each with two roots and three quads. Mixed values belong
-				// to the same root so its page must decode neighbors or contexts.
+				// to the same root, so the mixed neighbor case requires a histogram even if roots split.
 				for (int predicate = 0; predicate < 3; predicate++) {
 					IRI p = values.createIRI("urn:census:p" + predicate);
 					connection.add(firstSubject, p, values.createIRI("urn:census:a"), firstGraph);
@@ -150,15 +150,21 @@ class NativeCensusCostQuoteTest {
 				for (long count : new long[] { pages, headers, roots, neighbors, contexts }) {
 					assertThat(count).as("the census execution counter is present").isNotNegative();
 				}
-				// These fixtures have either header/root reduction or neighbor expansion, with no
-				// mixture of root-only and expanded pages. Derive counts from execution, not an assumed
-				// number of rows per storage page.
-				double contributions = headers + (neighbors == 0L ? roots : neighbors);
+				// A mixed page contributes one update per populated term kind. A mixed graph still
+				// needs individual quads. Derive counts from execution, independent of page boundaries.
+				long kinds = countMetric(plan, "nativeAdjacencyKindCountContributionsActual");
+				assertThat(kinds).isNotNegative();
+				double contributions = headers + kinds + (neighbors == 0L ? roots : neighbors);
 				double decoded = roots + neighbors + contexts
 						+ (recipe.extraChannel.isEmpty() ? 0D : contributions);
 				assertThat(contributions).isPositive();
-				if (recipe == Recipe.NEIGHBOR || recipe == Recipe.MIXED_CONTEXT) {
-					assertThat(neighbors).as("the fixture actually opens the payload").isPositive();
+				if (recipe == Recipe.MIXED_CONTEXT) {
+					assertThat(neighbors).as("mixed contexts require payload access").isPositive();
+				} else {
+					assertThat(roots + neighbors + contexts).as("header reductions skip payload").isZero();
+					if (recipe == Recipe.NEIGHBOR) {
+						assertThat(kinds).as("mixed neighbor kinds share a root").isPositive();
+					}
 				}
 				assertAll("physical operations are counted before the legacy scalar work weighting",
 						() -> assertThat(total.path("GROUP_UPDATE").path("expected").asDouble())

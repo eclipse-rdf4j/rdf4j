@@ -114,26 +114,33 @@ test('compact columns factor first values and omit page-wide invariants', () => 
     assert.equal(singleton.commonContext, 514n);
 });
 
-test('embedded v4 pages decode through vector directories and packed lanes', () => {
+test('embedded v5 pages decode through vector directories and packed lanes', () => {
     const pageFixtures = fixtures(core);
     assert.deepEqual(Array.from(pageFixtures.keys()), ['0:0', '0:1', '0:2', '0:3', '1:0', '1:1', 'scale']);
     const expectedSizes = new Map([
-        ['0:0', [432, 512]],
-        ['0:1', [424, 512]],
-        ['0:2', [224, 256]],
-        ['0:3', [224, 256]],
-        ['1:0', [224, 256]],
-        ['1:1', [224, 256]],
-        ['scale', [1520, 1536]]
+        ['0:0', [496, 512]],
+        ['0:1', [488, 512]],
+        ['0:2', [288, 512]],
+        ['0:3', [288, 512]],
+        ['1:0', [288, 512]],
+        ['1:1', [288, 512]],
+        ['scale', [1536, 1536]]
     ]);
 
     // Deliberate tripwires: when the fixtures are regenerated for a new format revision, update both
-    // literals below AND the "v4" strings rendered in the tutorial masthead and physical-page lesson.
+    // literals below AND the "v5" strings rendered in the tutorial masthead and physical-page lesson.
     for (const [key, bytes] of pageFixtures) {
         const page = core.decodePage(bytes);
-        assert.equal(page.header.version, 4);
-        assert.equal(page.header.formatHash, 0x2dc970b6);
+        assert.equal(page.header.version, 5);
+        assert.equal(page.header.formatHash, 0x5c42a19d);
         assert.deepEqual([page.header.usedBytes, page.header.capacity], expectedSizes.get(key));
+
+        if (key === '0:0') {
+            assert.deepEqual([page.header.minNeighbor, page.header.maxNeighbor], [130n, 642n]);
+            assert.deepEqual([page.header.minRowDegree, page.header.maxRowDegree], [1, 3]);
+            assert.deepEqual([page.header.rootIriQuads, page.header.rootBlankQuads], [4, 1]);
+            assert.equal(page.header.neighborIriQuads, 6);
+        }
 
         // Whatever the real encoder recorded in the header must agree with the columns the tutorial
         // derives in JavaScript, for every flag bit the tutorial knows how to derive. The synthetic
@@ -229,13 +236,13 @@ test('readRow reports which columns were omitted and rebuilt', () => {
 
 test('the scale fixture demonstrates what the six statement pages are too small to show', () => {
     const page = core.decodePage(fixtures(core).get('scale'));
-    assert.equal(page.header.rowCount, 600);
+    assert.equal(page.header.rowCount, 577);
 
     const rowIds = page.sections.find((section) => section.name === 'rowIds');
     // The whole point of this fixture: more than one 256-value block, behind a real multi-entry directory.
-    assert.equal(rowIds.vector.count, 600);
+    assert.equal(rowIds.vector.count, 577);
     assert.equal(rowIds.vector.blockCount, 3);
-    assert.deepEqual(numbers(rowIds.vector.blocks.map((block) => block.count)), [256, 256, 88]);
+    assert.deepEqual(numbers(rowIds.vector.blocks.map((block) => block.count)), [256, 256, 65]);
     assert.equal(rowIds.vector.directory.length, rowIds.vector.blockCount + 1);
 
     // Each block chooses its own width, so a lane's cost depends on which block it lands in.

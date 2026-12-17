@@ -15,9 +15,9 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 final class CompactCsfPageFormat {
 
 	static final int MAGIC = 0x50435346; // PCSF
-	static final int VERSION = 4;
-	static final int FORMAT_HASH = 0x2dc970b6;
-	static final int HEADER_BYTES = 160;
+	static final int VERSION = 5;
+	static final int FORMAT_HASH = 0x5c42a19d;
+	static final int HEADER_BYTES = 224;
 
 	static final int FLAG_CONTINUATION = 1;
 	static final int FLAG_ROW_NEIGHBOR_ONE = 1 << 1;
@@ -29,10 +29,13 @@ final class CompactCsfPageFormat {
 	static final int FLAG_UNIFORM_ROW_LITERAL_DATATYPE = 1 << 7;
 	static final int FLAG_UNIFORM_NEIGHBOR_TERM_KIND = 1 << 8;
 	static final int FLAG_UNIFORM_NEIGHBOR_LITERAL_DATATYPE = 1 << 9;
+	static final int FLAG_ROW_EXTREMA = 1 << 10;
+	static final int FLAG_NEIGHBOR_EXTREMA = 1 << 11;
 	static final int KNOWN_FLAGS = FLAG_CONTINUATION | FLAG_ROW_NEIGHBOR_ONE | FLAG_ROW_QUAD_EQUALS_NEIGHBOR
 			| FLAG_CONTEXT_COUNT_ONE | FLAG_COMMON_CONTEXT | FLAG_ALL_ORDERED_INTEGER_NEIGHBORS
 			| FLAG_UNIFORM_ROW_TERM_KIND | FLAG_UNIFORM_ROW_LITERAL_DATATYPE
-			| FLAG_UNIFORM_NEIGHBOR_TERM_KIND | FLAG_UNIFORM_NEIGHBOR_LITERAL_DATATYPE;
+			| FLAG_UNIFORM_NEIGHBOR_TERM_KIND | FLAG_UNIFORM_NEIGHBOR_LITERAL_DATATYPE
+			| FLAG_ROW_EXTREMA | FLAG_NEIGHBOR_EXTREMA;
 
 	static final int MAGIC_AT = 0;
 	static final int VERSION_AT = 4; // u16
@@ -72,6 +75,17 @@ final class CompactCsfPageFormat {
 	static final int ACCELERATOR_OFFSET_AT = 148;
 	static final int ACCELERATOR_LENGTH_AT = 152;
 	static final int ACCELERATOR_DESCRIPTOR_AT = 156;
+
+	// Endpoint neighbors at 56/64 delimit rows, and need not be the page-wide extrema.
+	static final int MIN_NEIGHBOR_AT = 160;
+	static final int MAX_NEIGHBOR_AT = 168;
+	static final int MIN_VALUE_ID_AT = 176;
+	static final int MAX_VALUE_ID_AT = 184;
+	static final int MIN_ROW_DEGREE_AT = 192;
+	static final int MAX_ROW_DEGREE_AT = 196;
+	// Three quad-weighted counts per column in ValueIds kind order (IRI, literal, blank node).
+	static final int ROW_KIND_QUADS_AT = 200;
+	static final int NEIGHBOR_KIND_QUADS_AT = 212;
 
 	static final int NO_PAGE = -1;
 	static final int MAX_ROWS_PER_PAGE = 1024;

@@ -53,6 +53,10 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final LmdbAdjacencySharedCharge sharedBaseCharge;
 	private final Charge[] ownedNativeCharges;
 	private final Charge metadataCharge;
+	private static final long MAX_LEXICAL_BYTES = 32L << 20;
+	private static final int PAGE_BOUND_WORDS = 5;
+	private long[][] lexicalBounds;
+	private long lexicalBytes;
 	private final long statementCount;
 	private final long incidenceCount;
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
@@ -193,6 +197,70 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	LmdbAdjacencyArenaCatalog arenaCatalog() {
 		return arenaCatalog;
+	}
+
+	/**
+	 * Lazily retain independent page and whole-domain summaries per incoming plane. The pinned base owns both the data
+	 * and its memory charge. Base replacement starts with neither, including when underlying arenas are shared. Publish
+	 * and copy under the same lock so concurrent readers can never see a partially learned page.
+	 */
+	synchronized boolean lexicalBounds(long ordinal, int plane, long pages, long page, long[] bounds, boolean publish) {
+		boolean whole = page == -1;
+		if (ordinal < 0 || ordinal >= predicateCatalog.size() || page < -1 || page >= pages || pages <= 0
+				|| bounds.length < (whole ? 2 : PAGE_BOUND_WORDS)
+				|| (!whole && pages > MAX_LEXICAL_BYTES / (PAGE_BOUND_WORDS * Long.BYTES))) {
+			return false;
+		}
+		// Two slots per incoming direction: learning a global winner must never allocate page storage.
+		long slots = predicateCatalog.size() * 4L;
+		if (slots > MAX_LEXICAL_BYTES / Long.BYTES) {
+			return false;
+		}
+		int index = (int) (ordinal * 4 + (LmdbAdjacencyPlane.isExplicit(plane) ? 0 : 2) + (whole ? 0 : 1));
+		long[] data = lexicalBounds == null ? null : lexicalBounds[index];
+		int offset = whole ? 0 : (int) page * PAGE_BOUND_WORDS;
+		if (!publish) {
+			if (data == null || (data[offset] == 0 && data[offset + 1] == 0)) {
+				return false;
+			}
+			System.arraycopy(data, offset, bounds, 0, whole ? 2 : PAGE_BOUND_WORDS);
+			return true;
+		}
+		if (whole ? bounds[0] == 0 && bounds[1] == 0 : bounds[0] == 0 || bounds[1] == 0) {
+			return false;
+		}
+		if (data == null) {
+			int length = whole ? 2 : (int) pages * PAGE_BOUND_WORDS;
+			long growth = LmdbPredicateLabelSynopsis.arrayBytes(length, Long.BYTES)
+					+ (lexicalBounds == null ? LmdbPredicateLabelSynopsis.arrayBytes(slots, Long.BYTES) : 0);
+			long original = metadataCharge.bytes();
+			if (growth > MAX_LEXICAL_BYTES - lexicalBytes || !metadataCharge.adjustTo(original + growth)) {
+				return false;
+			}
+			try {
+				data = new long[length];
+				if (lexicalBounds == null) {
+					lexicalBounds = new long[(int) slots][];
+				}
+				lexicalBounds[index] = data;
+				lexicalBytes += growth;
+			} catch (RuntimeException | Error failure) {
+				metadataCharge.adjustTo(original);
+				throw failure;
+			}
+		}
+		if (whole) {
+			// MIN and MAX can arrive independently and concurrently.
+			if (bounds[0] != 0) {
+				data[0] = bounds[0];
+			}
+			if (bounds[1] != 0) {
+				data[1] = bounds[1];
+			}
+		} else {
+			System.arraycopy(bounds, 0, data, offset, PAGE_BOUND_WORDS);
+		}
+		return true;
 	}
 
 	LmdbAdjacencyPredicateCatalog predicateCatalog() {
@@ -658,6 +726,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			for (Charge nativeCharge : ownedNativeCharges) {
 				nativeCharge.close();
 			}
+			lexicalBounds = null;
 			metadataCharge.close();
 		}
 	}

@@ -61,6 +61,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
@@ -4059,6 +4060,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		String indexName = tripleStore.getIndexName(subject, predicate, object, context);
 		try (var incoming = bindCompleteAdjacency(view, predicate, false, explicit)) {
 			if (incoming != null && incoming.pageCount() >= 0 && incoming.keysImplyNonEmptyRuns()) {
+				OrderedIntegerDomain domain = orderedIntegerPageDomain(indexName, incoming);
+				if (domain != null) {
+					return domain;
+				}
 				long count = incoming.keyCount();
 				if (count > 0 && count <= 4096) {
 					long minimum = Long.MAX_VALUE;
@@ -4084,6 +4089,29 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			return adjacency.orderedIntegerDomain(indexName);
 		} finally {
 			adjacency.close();
+		}
+	}
+
+	private static OrderedIntegerDomain orderedIntegerPageDomain(String indexName, LmdbDirectNativeAdjacency incoming) {
+		long pageCount = incoming.pageCount();
+		if (pageCount <= 0 || pageCount > 4096) {
+			return null;
+		}
+		try (var pages = incoming.openPageCursor()) {
+			if (pages == null) {
+				return null;
+			}
+			long minimum = Long.MAX_VALUE;
+			long maximum = Long.MIN_VALUE;
+			long seen = 0;
+			while (pages.advance()) {
+				if (++seen > pageCount || pages.headerValueType(TermKindColumn.ROW) != ValueIds.T_ORD_INTEGER) {
+					return null;
+				}
+				minimum = Math.min(minimum, ValueIds.orderedIntegerValue(pages.headerMinimumValueId()));
+				maximum = Math.max(maximum, ValueIds.orderedIntegerValue(pages.headerMaximumValueId()));
+			}
+			return seen == pageCount ? new OrderedIntegerDomain(indexName, minimum, maximum) : null;
 		}
 	}
 

@@ -30,6 +30,7 @@ final class CompactCsfPageEncoder {
 
 	private final PackedLongVector.WriteScratch vectorScratch = new PackedLongVector.WriteScratch();
 	private final VectorValues vectorValues = new VectorValues();
+	private final CompactCsfPageStatistics statistics = new CompactCsfPageStatistics();
 	private final CsfPageData.View wholeView = new CsfPageData.View();
 	private final ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup;
 	private long[] legacyLiteralIds = new long[0];
@@ -164,10 +165,13 @@ final class CompactCsfPageEncoder {
 			throw new IllegalStateException("page data changed after native layout measurement");
 		}
 
+		// Compute once at emission, after all candidate page sizes and split points have been tried.
+		int valueFlag = statistics.measure(data, layout.flags);
 		UnsafeAccess.clear(address, layout.usedBytes);
+		statistics.write(address);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.MAGIC_AT, CompactCsfPageFormat.MAGIC);
 		UnsafeAccess.putShortLE(address + CompactCsfPageFormat.VERSION_AT, (short) CompactCsfPageFormat.VERSION);
-		UnsafeAccess.putShortLE(address + CompactCsfPageFormat.FLAGS_AT, (short) layout.flags);
+		UnsafeAccess.putShortLE(address + CompactCsfPageFormat.FLAGS_AT, (short) (layout.flags | valueFlag));
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.CAPACITY_AT, layout.capacity);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.USED_AT, layout.usedBytes);
 		UnsafeAccess.putIntLE(address + CompactCsfPageFormat.PAGE_ID_AT, layout.pageId);
@@ -369,6 +373,9 @@ final class CompactCsfPageEncoder {
 				| (allOrderedIntegers ? CompactCsfPageFormat.FLAG_ALL_ORDERED_INTEGER_NEIGHBORS : 0)
 				| rowTraitFlags | neighborTraitFlags;
 
+		wholeView.whole(data);
+		flags |= statistics.measure(wholeView, flags);
+		statistics.write(page);
 		LeBytes.putInt(page, CompactCsfPageFormat.MAGIC_AT, CompactCsfPageFormat.MAGIC);
 		LeBytes.putShort(page, CompactCsfPageFormat.VERSION_AT, CompactCsfPageFormat.VERSION);
 		LeBytes.putShort(page, CompactCsfPageFormat.FLAGS_AT, flags);

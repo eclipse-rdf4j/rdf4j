@@ -53,6 +53,7 @@ class LmdbNativeStructuralCountTest {
 					    :b :p 1 ; :q :a, :b, :c ; :r 1,2 .
 					    :c :p 1 ; :q :c ; :r 1 .
 					    :d :p 1 ; :r 1 .
+					    :a :far :target . :b :far :target .
 					    GRAPH :g1 { :a :self :a . _:node :self _:node . }
 					    GRAPH :g2 { :a :self :a . :b :self :a . }
 					}
@@ -157,6 +158,22 @@ class LmdbNativeStructuralCountTest {
 	@Test
 	void unionJoin() {
 		check("{ ?s :p ?x } UNION { ?s :q ?x } ?s :r ?y", 14);
+	}
+
+	@Test
+	void disjointIriRangesSkipDiagonalPages() {
+		try (var connection = repository.getConnection()) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery("""
+					PREFIX : <urn:ex:>
+					SELECT (COUNT(*) AS ?c) WHERE { ?s :far ?x FILTER (?s = ?x) }
+					""");
+			query.setForcedLmdbExecutionStrategy("structuralCount(serial)");
+			try (var rows = query.evaluate()) {
+				assertThat(rows.next().getValue("c").stringValue()).isEqualTo("0");
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("structuralCountPagesSkippedActual=1");
+		}
 	}
 
 	@Test

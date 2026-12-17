@@ -384,15 +384,16 @@ class CompactCsfPageReader {
 		if (length == 0) {
 			return;
 		}
+		// Page fragments may share a non-unit degree even when their context counts differ.
+		int minDegree = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.MIN_ROW_DEGREE_AT);
+		if (minDegree == UnsafeAccess.getIntLE(address + CompactCsfPageFormat.MAX_ROW_DEGREE_AT)) {
+			Arrays.fill(target, targetOffset, targetOffset + length, minDegree);
+			return;
+		}
 		if (!flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)) {
 			PackedLongVector.nativeCopy(rowQuadCountsAddress(), rowCount, fromRow, length, target, targetOffset);
 			return;
 		}
-		if (flag(CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE)) {
-			Arrays.fill(target, targetOffset, targetOffset + length, 1L);
-			return;
-		}
-
 		PackedLongVector.nativeCopy(rowFiberStartsAddress(), rowCount, fromRow, length, target, targetOffset);
 		long next = fromRow + length == rowCount ? fiberCount
 				: PackedLongVector.nativeGet(rowFiberStartsAddress(), fromRow + length);
@@ -982,6 +983,7 @@ class CompactCsfPageReader {
 						.getLongLE(address + CompactCsfPageFormat.LAST_ROW_AT))) {
 			throw new IllegalStateException("a continuation page must contain one logical row");
 		}
+		validateStatistics(address, flags, rowCount, quadCount);
 		validateVectorSections(address, flags, usedBytes, rowCount, fiberCount, quadCount);
 		if (!hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE)) {
 			int offset = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
@@ -990,6 +992,40 @@ class CompactCsfPageReader {
 					|| PackedLongVector.nativeGet(vectorAddress, rowCount - 1) >= fiberCount) {
 				throw new IllegalStateException("row-fibre starts do not span the page fibre count");
 			}
+		}
+	}
+
+	private static void validateStatistics(long address, int flags, int rowCount, int quadCount) {
+		int min = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.MIN_ROW_DEGREE_AT);
+		int max = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.MAX_ROW_DEGREE_AT);
+		long low = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.MIN_NEIGHBOR_AT);
+		long high = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.MAX_NEIGHBOR_AT);
+		if (min < 1 || min > max || (long) min * (rowCount - 1) + max > quadCount
+				|| (long) max * (rowCount - 1) + min < quadCount || Long.compareUnsigned(low, high) > 0) {
+			throw new IllegalStateException("malformed CSF page bounds");
+		}
+		validateKindCounts(address + CompactCsfPageFormat.ROW_KIND_QUADS_AT, quadCount);
+		validateKindCounts(address + CompactCsfPageFormat.NEIGHBOR_KIND_QUADS_AT, quadCount);
+		boolean rows = hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_EXTREMA);
+		boolean neighbors = hasFlag(flags, CompactCsfPageFormat.FLAG_NEIGHBOR_EXTREMA);
+		long first = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.MIN_VALUE_ID_AT);
+		long last = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.MAX_VALUE_ID_AT);
+		if (rows || neighbors) {
+			int type = CompactCsfPageStatistics.valueType(first);
+			if (rows && neighbors || type == 0 || type != CompactCsfPageStatistics.valueType(last)) {
+				throw new IllegalStateException("malformed CSF value extrema");
+			}
+		} else if (first != 0 || last != 0) {
+			throw new IllegalStateException("unmarked CSF value extrema");
+		}
+	}
+
+	private static void validateKindCounts(long address, int quadCount) {
+		long iri = Integer.toUnsignedLong(UnsafeAccess.getIntLE(address));
+		long literal = Integer.toUnsignedLong(UnsafeAccess.getIntLE(address + Integer.BYTES));
+		long blank = Integer.toUnsignedLong(UnsafeAccess.getIntLE(address + 2 * Integer.BYTES));
+		if (iri + literal + blank > quadCount) {
+			throw new IllegalStateException("malformed CSF term counts");
 		}
 	}
 

@@ -38,6 +38,8 @@ final class LmdbAdjacencyOptimizationTelemetry {
 	private Long pagesVisited;
 	private Long rootKindHeaderChecks;
 	private Long rootKindHeaderHits;
+	private Long kindCountHeaders;
+	private Long kindCountContributions;
 	private Long rootKindBatches;
 	private Long neighborKindPages;
 	private Long rootDatatypeHeaderChecks;
@@ -152,6 +154,7 @@ final class LmdbAdjacencyOptimizationTelemetry {
 	void trackPageHeaderFastPaths() {
 		headerRejectedPages = zeroIfUnset(headerRejectedPages);
 		headerBulkCountPages = zeroIfUnset(headerBulkCountPages);
+		kindCountContributions = zeroIfUnset(kindCountContributions);
 	}
 
 	void trackPayloadDecodes() {
@@ -202,6 +205,11 @@ final class LmdbAdjacencyOptimizationTelemetry {
 
 	void rootIdsDecoded(long count) {
 		rootIdsDecoded = add(rootIdsDecoded, count);
+	}
+
+	void kindCountHeader(int contributions) {
+		kindCountHeaders = add(kindCountHeaders, 1L);
+		kindCountContributions = add(kindCountContributions, contributions);
 	}
 
 	void rootKindBatch() {
@@ -284,6 +292,8 @@ final class LmdbAdjacencyOptimizationTelemetry {
 		pagesVisited = mergeAdd(pagesVisited, other.pagesVisited);
 		rootKindHeaderChecks = mergeAdd(rootKindHeaderChecks, other.rootKindHeaderChecks);
 		rootKindHeaderHits = mergeAdd(rootKindHeaderHits, other.rootKindHeaderHits);
+		kindCountHeaders = mergeAdd(kindCountHeaders, other.kindCountHeaders);
+		kindCountContributions = mergeAdd(kindCountContributions, other.kindCountContributions);
 		rootKindBatches = mergeAdd(rootKindBatches, other.rootKindBatches);
 		neighborKindPages = mergeAdd(neighborKindPages, other.neighborKindPages);
 		rootDatatypeHeaderChecks = mergeAdd(rootDatatypeHeaderChecks, other.rootDatatypeHeaderChecks);
@@ -318,6 +328,8 @@ final class LmdbAdjacencyOptimizationTelemetry {
 		publishMetric(expression, "nativeAdjacencyPagesVisitedActual", pagesVisited);
 		publishMetric(expression, "nativeAdjacencyRootKindHeaderChecksActual", rootKindHeaderChecks);
 		publishMetric(expression, "nativeAdjacencyRootKindHeaderHitsActual", rootKindHeaderHits);
+		publishMetric(expression, "nativeAdjacencyKindCountHeadersActual", kindCountHeaders);
+		publishMetric(expression, "nativeAdjacencyKindCountContributionsActual", kindCountContributions);
 		publishMetric(expression, "nativeAdjacencyRootKindBatchesActual", rootKindBatches);
 		publishMetric(expression, "nativeAdjacencyNeighborKindPagesActual", neighborKindPages);
 		publishMetric(expression, "nativeAdjacencyRootDatatypeHeaderChecksActual", rootDatatypeHeaderChecks);
@@ -356,6 +368,7 @@ final class LmdbAdjacencyOptimizationTelemetry {
 				+ ";pageHeaders=" + (pageHeaderChecks() == 0L ? "NOT_USED" : "USED")
 				+ ";source=" + render(source)
 				+ ";rootKindHeaders=" + render(rootKindHeaderHits) + "/" + render(rootKindHeaderChecks)
+				+ (kindCountHeaders == null ? "" : ";kindCountHeaders=" + kindCountHeaders)
 				+ (rootKindBatches == null ? "" : ";rootKindBatches=" + rootKindBatches)
 				+ (neighborKindPages == null ? "" : ";neighborKindPages=" + neighborKindPages)
 				+ ";rootDatatypeHeaders=" + render(rootDatatypeHeaderHits) + "/"
@@ -378,7 +391,8 @@ final class LmdbAdjacencyOptimizationTelemetry {
 	}
 
 	private long pageHeaderChecks() {
-		return value(rootKindHeaderChecks) + value(rootDatatypeHeaderChecks) + value(neighborKindHeaderChecks)
+		return value(kindCountHeaders) + value(rootKindHeaderChecks) + value(rootDatatypeHeaderChecks)
+				+ value(neighborKindHeaderChecks)
 				+ value(neighborDatatypeHeaderChecks);
 	}
 

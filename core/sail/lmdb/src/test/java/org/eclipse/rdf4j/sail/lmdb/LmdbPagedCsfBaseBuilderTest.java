@@ -23,6 +23,40 @@ import org.junit.jupiter.api.Test;
 class LmdbPagedCsfBaseBuilderTest {
 
 	@Test
+	void lazyLexicalBoundsRespectTheBaseBudgetAndLifetime() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long[] page = { 1, 2, 3, 4, 5 };
+			long[] copy = new long[5];
+			long initial = account.totalChargedBytes();
+			long retained = base.retainedBytes();
+			assertThat(base.lexicalBounds(0, plane, 1, 0, copy, false)).isFalse();
+			assertThat(account.totalChargedBytes()).isEqualTo(initial);
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+			assertThat(base.lexicalBounds(0, plane, 1, 0, page, true)).isFalse();
+			assertThat(base.lexicalBounds(0, plane, 1, 0, copy, false)).isFalse();
+			assertThat(account.totalChargedBytes()).isEqualTo(initial);
+			account.clearRefusalForTest();
+			assertThat(base.lexicalBounds(0, plane, Long.MAX_VALUE, 0, page, true)).isFalse();
+			assertThat(base.lexicalBounds(0, plane, 1, 0, page, true)).isTrue();
+			assertThat(base.lexicalBounds(0, plane, 1, -1, new long[] { 1, 0 }, true)).isTrue();
+			long learned = account.totalChargedBytes();
+			assertThat(learned).isGreaterThan(initial);
+			assertThat(base.retainedBytes() - retained).isEqualTo(learned - initial);
+			assertThat(base.lexicalBounds(0, plane, 1, -1, new long[] { 0, 2 }, true)).isTrue();
+			assertThat(base.lexicalBounds(0, plane, 1, -1, copy, false)).isTrue();
+			assertThat(copy).startsWith(1L, 2L);
+			page[0] = 42;
+			assertThat(base.lexicalBounds(0, plane, 1, 0, copy, false)).isTrue();
+			assertThat(copy).containsExactly(1L, 2L, 3L, 4L, 5L);
+			assertThat(account.totalChargedBytes()).isEqualTo(learned);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void refusesBeforeNativeAllocationWhenBuildScratchExceedsTheHardLimit() {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		assertThatThrownBy(() -> LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(),

@@ -720,6 +720,23 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public boolean readLexicalBounds(long page, long[] target) {
+		return lexicalBounds(page, target, false);
+	}
+
+	@Override
+	public boolean publishLexicalBounds(long page, long[] bounds) {
+		return lexicalBounds(page, bounds, true);
+	}
+
+	private boolean lexicalBounds(long page, long[] bounds, boolean publish) {
+		ensureOpen();
+		// An overlay (including this transaction's writes) invalidates even the predicate-wide summary.
+		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& base.lexicalBounds(basePredicateOrdinal, plane, baseKeys.pageCount(), page, bounds, publish);
+	}
+
+	@Override
 	public DirectPageCursor openPageCursor() {
 		ensureOpen();
 		if (!baseOnly || baseKeys == null) {
@@ -936,6 +953,36 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			return termKind <= ValueIds.TERM_KIND_UNKNOWN || termKind > ValueIds.TERM_KIND_TRIPLE
 					? NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.ALL_TERM_KINDS
 					: 1 << termKind;
+		}
+
+		@Override
+		public long headerTermKindCount(TermKindColumn column, int kind) {
+			return delegate.kindQuads(column == TermKindColumn.ROW, kind);
+		}
+
+		@Override
+		public boolean headerDisjointIds() {
+			return Long.compareUnsigned(delegate.maxNeighbor(), delegate.firstRoot()) < 0
+					|| Long.compareUnsigned(delegate.minNeighbor(), delegate.lastRoot()) > 0;
+		}
+
+		@Override
+		public int headerValueType(TermKindColumn column) {
+			if (format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION || !format.inlinesLiterals()) {
+				return 0;
+			}
+			int type = delegate.valueType(column == TermKindColumn.ROW);
+			return type == ValueIds.T_ORD_INTEGER && !format.usesOrderedNumericIds() ? 0 : type;
+		}
+
+		@Override
+		public long headerMinimumValueId() {
+			return delegate.minValueId();
+		}
+
+		@Override
+		public long headerMaximumValueId() {
+			return delegate.maxValueId();
 		}
 
 		@Override

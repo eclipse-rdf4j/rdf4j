@@ -4983,6 +4983,66 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return UnsafeAccess.getLongLE(headerAddress + CompactCsfPageFormat.FIRST_ROW_AT);
 		}
 
+		@InternalUseOnly
+		public long lastRoot() {
+			ensurePageReady();
+			return UnsafeAccess.getLongLE(headerAddress + CompactCsfPageFormat.LAST_ROW_AT);
+		}
+
+		@InternalUseOnly
+		public long minNeighbor() {
+			ensurePageReady();
+			return UnsafeAccess.getLongLE(headerAddress + CompactCsfPageFormat.MIN_NEIGHBOR_AT);
+		}
+
+		@InternalUseOnly
+		public long maxNeighbor() {
+			ensurePageReady();
+			return UnsafeAccess.getLongLE(headerAddress + CompactCsfPageFormat.MAX_NEIGHBOR_AT);
+		}
+
+		/** Physical degrees include only the quads on this page, even for a continued row. */
+		@InternalUseOnly
+		public int minRowDegree() {
+			ensurePageReady();
+			return UnsafeAccess.getIntLE(headerAddress + CompactCsfPageFormat.MIN_ROW_DEGREE_AT);
+		}
+
+		@InternalUseOnly
+		public int maxRowDegree() {
+			ensurePageReady();
+			return UnsafeAccess.getIntLE(headerAddress + CompactCsfPageFormat.MAX_ROW_DEGREE_AT);
+		}
+
+		/** Number of quads with the given root or neighbor term kind, or -1 for an untracked kind. */
+		@InternalUseOnly
+		public long kindQuads(boolean rows, int kind) {
+			ensurePageReady();
+			int offset = CompactCsfPageStatistics.kindOffset(rows, kind);
+			return offset < 0 ? -1L : UnsafeAccess.getIntLE(headerAddress + offset);
+		}
+
+		/** Value ordering family of the two winning IDs, or zero if this column has no such proof. */
+		@InternalUseOnly
+		public int valueType(boolean rows) {
+			ensurePageReady();
+			return headerFlag(rows ? CompactCsfPageFormat.FLAG_ROW_EXTREMA : CompactCsfPageFormat.FLAG_NEIGHBOR_EXTREMA)
+					? CompactCsfPageStatistics.valueType(minValueId())
+					: 0;
+		}
+
+		@InternalUseOnly
+		public long minValueId() {
+			ensurePageReady();
+			return UnsafeAccess.getLongLE(headerAddress + CompactCsfPageFormat.MIN_VALUE_ID_AT);
+		}
+
+		@InternalUseOnly
+		public long maxValueId() {
+			ensurePageReady();
+			return UnsafeAccess.getLongLE(headerAddress + CompactCsfPageFormat.MAX_VALUE_ID_AT);
+		}
+
 		@Override
 		public long firstNeighbor() {
 			ensurePageReady();

@@ -95,6 +95,31 @@ public final class KernelRuntime {
 		return size - Long.bitCount(continuation);
 	}
 
+	/**
+	 * Returns a nonnegative sort key in Java string order for a short string payload, or -1 for invalid UTF-8. The
+	 * encoder and page reducers compare these keys without materializing labels.
+	 */
+	@InternalUseOnly
+	public static long packedStringOrderKey(long bits) {
+		if (packedStringLength(bits) < 0) {
+			return -1L;
+		}
+		// Left-align big-endian UTF-8. Length breaks ties between a prefix and that prefix followed by NUL.
+		int length = (int) bits & 255;
+		long bytes = bits >>> 8;
+		long key = bytes << (7 - length) * 8 | length;
+		if ((bytes & 0x808080808080L) != 0) {
+			// Match String.compareTo: UTF-16 surrogate pairs precede U+E000..U+FFFF.
+			for (int lane = 48; lane >= 8; lane -= 8) {
+				long lead = key >>> lane & 255;
+				if (lead >= 0xee) {
+					key += (lead >= 0xf0 ? -2L : 5L) << lane;
+				}
+			}
+		}
+		return key;
+	}
+
 	// Thresholds are in 0x81..0xff. Adding at most 127 to each low seven bits cannot carry across lanes.
 	private static long atLeast(long bytes, int threshold) {
 		return bytes & BYTE_HIGH & ((bytes & ~BYTE_HIGH) + (256 - threshold) * BYTE_ONES);

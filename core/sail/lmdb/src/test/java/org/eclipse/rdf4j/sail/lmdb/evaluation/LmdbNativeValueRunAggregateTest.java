@@ -32,6 +32,117 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbNativeValueRunAggregateTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
+	void learnedPagesProvePrefixCounts(boolean generated, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
+		String previous = System.setProperty(key, Boolean.toString(generated));
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.prepareUpdate("""
+						PREFIX : <urn:ex:>
+						INSERT DATA {
+							:a :label "shared-A", "shared-B" .
+							:b :label "shared-B" .
+							GRAPH :g { :a :label "shared-A" }
+						}
+						""").execute();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				try (var result = connection.prepareTupleQuery(
+						"SELECT (MIN(?o) AS ?c) WHERE { ?s <urn:ex:label> ?o }").evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("shared-A");
+				}
+				check(connection, "COUNT(*)", ":label ?o FILTER STRSTARTS(?o, 'sha')", "4", "lexicalCountPagesActual");
+				check(connection, "COUNT(?s)", ":label ?o FILTER REGEX(?o, '^zzz')", "0", "lexicalCountPagesActual");
+				check(connection, "COUNT(*)", ":label ?o FILTER STRSTARTS(?o, 'shared-ABC')", "0",
+						"lexicalCountPagesActual");
+				try (var result = connection.prepareTupleQuery("""
+						SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:ex:label> ?o FILTER STRSTARTS(?o, 'shared-A') }
+						""").evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("2");
+				}
+			}
+		} finally {
+			repository.shutDown();
+			if (previous == null) {
+				System.clearProperty(key);
+			} else {
+				System.setProperty(key, previous);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void lexicalExtremaSurviveOnlyTheirIncomingDomain(boolean generated, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		String key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY;
+		String previous = System.setProperty(key, Boolean.toString(generated));
+		try {
+			try (var connection = repository.getConnection()) {
+				var vf = connection.getValueFactory();
+				var name = vf.createIRI("urn:ex:name");
+				var mixed = vf.createIRI("urn:ex:mixed");
+				connection.begin();
+				for (int i = 0; i < 5000; i++) {
+					var subject = vf.createIRI("urn:ex:" + i);
+					var label = vf.createLiteral("label-" + (10000 - i));
+					connection.add(subject, name, label);
+					connection.add(subject, mixed, i == 4999 ? vf.createLiteral("other", "en") : label);
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				check(connection, "MIN(?o)", ":name ?o", "label-10000", "adjacencyLexicalExtremaHitsActual");
+				check(connection, "MAX(?o)", ":name ?o", "label-9999", "adjacencyLexicalExtremaHitsActual");
+				connection.begin();
+				connection.prepareUpdate("INSERT DATA { <urn:ex:z> <urn:ex:name> 'AAA-uncached' }").execute();
+				try (var result = connection.prepareTupleQuery(
+						"SELECT (MIN(?o) AS ?c) WHERE { ?s <urn:ex:name> ?o }").evaluate()) {
+					assertThat(result.next().getValue("c").stringValue()).isEqualTo("AAA-uncached");
+				}
+				connection.rollback();
+				check(connection, "MIN(?o)", ":name ?o", "label-10000", "adjacencyLexicalExtremaHitsActual");
+				String pair = "SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) WHERE { ?s <urn:ex:name> ?o }";
+				try (var result = connection.prepareTupleQuery(pair).evaluate()) {
+					var row = result.next();
+					assertThat(row.getValue("lo").stringValue()).isEqualTo("label-10000");
+					assertThat(row.getValue("hi").stringValue()).isEqualTo("label-9999");
+				}
+				assertThat(connection.prepareTupleQuery(pair).explain(Explanation.Level.Telemetry).toString())
+						.contains("adjacencyLexicalExtremaHitsActual=");
+				assertThat(connection.prepareTupleQuery(pair.replace("urn:ex:name", "urn:ex:mixed"))
+						.explain(Explanation.Level.Telemetry)
+						.toString())
+								.doesNotContain("adjacencyLexicalExtremaHitsActual=",
+										"adjacencyLexicalExtremaLearnedActual=");
+				connection.prepareUpdate("INSERT DATA { <urn:ex:z> <urn:ex:name> 'ZZZ-committed' }").execute();
+				try (var result = connection.prepareTupleQuery(pair).evaluate()) {
+					assertThat(result.next().getValue("lo").stringValue()).isEqualTo("ZZZ-committed");
+				}
+			}
+		} finally {
+			repository.shutDown();
+			if (previous == null) {
+				System.clearProperty(key);
+			} else {
+				System.setProperty(key, previous);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
 	void countsRestrictedRunsAndReducesExtrema(boolean generated, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -49,6 +160,9 @@ class LmdbNativeValueRunAggregateTest {
 						  :b :p 2 ; :name "Åre", "Alice" .
 						  GRAPH :g { :b :p 9 }
 						  :c :mixed 1, 1.5, 2 .
+						  :a :short "z", "a", "aa" .
+						  :a :dates "2025-01-02"^^<http://www.w3.org/2001/XMLSchema#date>,
+						      "2024-11-23"^^<http://www.w3.org/2001/XMLSchema#date> .
 						}
 						""").execute();
 			}
@@ -60,6 +174,9 @@ class LmdbNativeValueRunAggregateTest {
 				check(connection, "COUNT(?o)", ":p ?o FILTER (2 >= ?o)", "3", "adjacencyRangeRunsActual");
 				check(connection, "MIN(?o)", ":p ?o", "-3", "adjacencyExtremaActual");
 				check(connection, "MAX(?o)", ":p ?o", "9", "adjacencyExtremaActual");
+				check(connection, "MIN(?o)", ":p ?o", "-3", "adjacencyExtremaPagesActual");
+				check(connection, "MIN(?o)", ":dates ?o", "2024-11-23", "adjacencyExtremaPagesActual");
+				check(connection, "MAX(?o)", ":short ?o", "z", "adjacencyExtremaPagesActual");
 				check(connection, "MIN(?o)", ":name ?o", "Alice", "adjacencyExtremaActual");
 				check(connection, "MAX(?o)", ":name ?o", "Åre", "adjacencyExtremaActual");
 				try (var result = connection.prepareTupleQuery("""

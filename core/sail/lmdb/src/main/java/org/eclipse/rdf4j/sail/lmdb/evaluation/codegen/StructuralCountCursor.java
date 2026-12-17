@@ -209,8 +209,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 			if (Long.compareUnsigned(pages.firstRow(), upper) >= 0) {
 				break;
 			}
-			disjoint = diagonal && (LmdbNativePageProof.possibleTermKinds(pages, TermKindColumn.ROW)
-					& LmdbNativePageProof.possibleTermKinds(pages, TermKindColumn.NEIGHBOR)) == 0;
+			disjoint = diagonal
+					&& (pages.headerDisjointIds() || (LmdbNativePageProof.possibleTermKinds(pages, TermKindColumn.ROW)
+							& LmdbNativePageProof.possibleTermKinds(pages, TermKindColumn.NEIGHBOR)) == 0);
 			unfilteredPage = filter == null;
 			if (filter != null && acceptedKinds >= 0) {
 				var column = filterRoot ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR;

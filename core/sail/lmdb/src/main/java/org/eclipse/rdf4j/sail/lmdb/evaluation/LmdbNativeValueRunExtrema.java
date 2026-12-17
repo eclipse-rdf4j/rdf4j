@@ -20,6 +20,9 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * All rows of a nonempty incoming run have the same aggregate operand. Reduce the object keys directly, preserving the
@@ -29,13 +32,15 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 record LmdbNativeValueRunExtrema(long predicate, long keys) {
 
 	static final String PATH = "adjacencyExtrema";
+	static final int SERIAL_LIMIT = 4096;
 
 	static LmdbNativeValueRunExtrema prepare(SlotPlan input, AggregateSpec[] aggregates, RowState row) {
-		if (!(input instanceof PatternPlan pattern) || aggregates.length == 0 || pattern.range != null
-				|| pattern.namedContextScope || pattern.contexts.isFixed() || pattern.c.isConstant()
-				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0 || pattern.p.hasSlot()
-				|| pattern.s.isConstant() || pattern.o.isConstant() || !pattern.o.hasSlot()
-				|| pattern.hasRepeatedSlot()) {
+		var domain = fullDomain(input, aggregates, row);
+		return domain != null && domain.keys <= SERIAL_LIMIT ? domain : null;
+	}
+
+	static LmdbNativeValueRunExtrema fullDomain(SlotPlan input, AggregateSpec[] aggregates, RowState row) {
+		if (!(input instanceof PatternPlan pattern) || aggregates.length == 0 || !unrestricted(pattern)) {
 			return null;
 		}
 		for (var aggregate : aggregates) {
@@ -47,7 +52,18 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 			return null;
 		}
 		long keys = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, false).orElse(-1L);
-		return keys > 0 && keys <= 4096 ? new LmdbNativeValueRunExtrema(pattern.p.constant, keys) : null;
+		return keys > 0 ? new LmdbNativeValueRunExtrema(pattern.p.constant, keys) : null;
+	}
+
+	static boolean unrestricted(PatternPlan pattern) {
+		if (pattern.range != null
+				|| pattern.namedContextScope || pattern.contexts.isFixed() || pattern.c.isConstant()
+				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0 || pattern.p.hasSlot()
+				|| pattern.s.isConstant() || pattern.o.isConstant() || !pattern.o.hasSlot()
+				|| pattern.hasRepeatedSlot()) {
+			return false;
+		}
+		return true;
 	}
 
 	LmdbNativeCostQuote quote() {
@@ -75,50 +91,21 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 			if (!LmdbNativeDistinctRootCount.eligible(incoming) || incoming.keyCount() != keys) {
 				return null;
 			}
-			while (source instanceof SyntheticValueSource synthetic) {
-				source = synthetic.delegate;
-			}
-			if (!(source.idSpace() instanceof ValueStore store)) {
-				return null;
-			}
-			long min = incoming.keyAt(0);
-			long max = min;
-			boolean integer = ValueIds.isOrderedInteger(min);
-			int type = ValueIds.getIdType(min);
-			// The domain is unique, so a decode cache cannot produce hits here.
-			var codec = integer ? null : new LmdbNativeValueCodec(store, 0);
-			String minimum = null;
-			String maximum = null;
-			for (long ordinal = 0; ordinal < keys; ordinal++) {
-				row.cancellation.check();
-				long id = incoming.keyAt(ordinal);
-				if (integer) {
-					// Do not reorder equal numeric values with different RDF datatypes.
-					if (ValueIds.getIdType(id) != type) {
-						return null;
-					}
-					if (ValueIds.compareOrderedIntegers(id, min) < 0) {
-						min = id;
-					}
-					if (ValueIds.compareOrderedIntegers(id, max) > 0) {
-						max = id;
-					}
-				} else {
-					var decoded = codec.decode(id, ValuePosition.OBJECT);
-					if (!decoded.plainStringLiteral()) {
-						return null;
-					}
-					String label = decoded.label();
-					if (minimum == null || label.compareTo(minimum) < 0) {
-						min = id;
-						minimum = label;
-					}
-					if (maximum == null || label.compareTo(maximum) > 0) {
-						max = id;
-						maximum = label;
-					}
+			long[] bounds = headers(incoming, row);
+			if (bounds == null) {
+				while (source instanceof SyntheticValueSource synthetic) {
+					source = synthetic.delegate;
+				}
+				if (!(source.idSpace() instanceof ValueStore store)) {
+					return null;
+				}
+				bounds = LmdbNativeLexicalPageBounds.learn(incoming, row, new LmdbNativeValueCodec(store, 0));
+				if (bounds == null) {
+					return null;
 				}
 			}
+			long min = bounds[0];
+			long max = bounds[1];
 			var result = new QueryBindingSet(aggregates.length);
 			for (var aggregate : aggregates) {
 				result.addBinding(aggregate.name, row.source.lazyValue(aggregate.kind == AggKind.MIN ? min : max,
@@ -127,5 +114,77 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaActual", keys);
 			return List.of(result);
 		}
+	}
+
+	// Each page proves a single comparison family. Across pages, preserve subtype, timezone and lexical ties.
+	static long[] headers(NativeAdjacency view, RowState row) {
+		try (var pages = view.openPageCursor()) {
+			if (pages == null) {
+				return null;
+			}
+			long min = 0, max = 0, visited = 0;
+			while (pages.advance()) {
+				row.cancellation.check();
+				int family = pages.headerValueType(TermKindColumn.ROW);
+				if (family == 0) {
+					return null;
+				}
+				long low = pages.headerMinimumValueId();
+				long high = pages.headerMaximumValueId();
+				if (visited++ == 0) {
+					min = low;
+					max = high;
+					continue;
+				}
+				int type = ValueIds.getIdType(min);
+				if (type != ValueIds.getIdType(low)) {
+					return null;
+				}
+				if (family == ValueIds.T_ORD_INTEGER) {
+					if (ValueIds.compareOrderedIntegers(low, min) < 0) {
+						min = low;
+					}
+					if (ValueIds.compareOrderedIntegers(high, max) > 0) {
+						max = high;
+					}
+				} else if (family == ValueIds.T_SHORTSTRING) {
+					if (stringKey(low) < stringKey(min)) {
+						min = low;
+					}
+					if (stringKey(high) > stringKey(max)) {
+						max = high;
+					}
+				} else {
+					if (LmdbNativePackedCalendar.timezoneBits(ValueIds.getValue(min)) != LmdbNativePackedCalendar
+							.timezoneBits(ValueIds.getValue(low))) {
+						return null;
+					}
+					int a = Long.compare(calendarKey(type, low), calendarKey(type, min));
+					int b = Long.compare(calendarKey(type, high), calendarKey(type, max));
+					if (a == 0 && low != min || b == 0 && high != max) {
+						return null;
+					}
+					if (a < 0) {
+						min = low;
+					}
+					if (b > 0) {
+						max = high;
+					}
+				}
+			}
+			if (visited == 0 || visited != view.pageCount()) {
+				return null;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaPagesActual", visited);
+			return new long[] { min, max };
+		}
+	}
+
+	private static long stringKey(long id) {
+		return KernelRuntime.packedStringOrderKey(ValueIds.getValue(id));
+	}
+
+	private static long calendarKey(int type, long id) {
+		return LmdbNativePackedCalendar.orderKey(type, ValueIds.getValue(id));
 	}
 }

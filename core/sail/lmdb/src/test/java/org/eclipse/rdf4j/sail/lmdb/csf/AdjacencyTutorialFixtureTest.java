@@ -56,7 +56,7 @@ class AdjacencyTutorialFixtureTest {
 
 	/** Key of the synthetic multi-block fixture; deliberately not a "predicateOrdinal:plane" string. */
 	private static final String SCALE_KEY = "scale";
-	private static final int SCALE_ROWS = 600;
+	private static final int SCALE_ROWS = 577;
 
 	private static final Pattern FIXTURE_BLOCK = Pattern.compile(
 			"<script\\s+id=\"csf-page-fixtures\"\\s+type=\"text/plain\">\\s*(.*?)\\s*</script>",
@@ -93,7 +93,8 @@ class AdjacencyTutorialFixtureTest {
 				.contains("CONTINUATION", "ROW_NEIGHBOR_ONE", "ROW_QUAD_EQUALS_NEIGHBOR",
 						"CONTEXT_COUNT_ONE", "COMMON_CONTEXT", "ALL_ORDERED_INTEGER_NEIGHBORS",
 						"UNIFORM_ROW_TERM_KIND", "UNIFORM_ROW_LITERAL_DATATYPE",
-						"UNIFORM_NEIGHBOR_TERM_KIND", "UNIFORM_NEIGHBOR_LITERAL_DATATYPE");
+						"UNIFORM_NEIGHBOR_TERM_KIND", "UNIFORM_NEIGHBOR_LITERAL_DATATYPE", "ROW_EXTREMA",
+						"NEIGHBOR_EXTREMA");
 
 		assertThat(html)
 				.contains("FIXTURE:SCALE_LOOKUP_DIAGRAM_V1")
@@ -197,7 +198,7 @@ class AdjacencyTutorialFixtureTest {
 	}
 
 	/**
-	 * One neighbour and one default-graph context per row: 600 rows, which makes each packed vector span three
+	 * One neighbour and one default-graph context per row: 577 rows, which makes each packed vector span three
 	 * 256-value blocks. To regenerate the Base64 after changing this shape, temporarily print
 	 * {@code Base64.getEncoder().encodeToString(scaleImage.bytes())} from {@link #expectedPages()} and replace the
 	 * {@code scale|...} line in the tutorial's {@code csf-page-fixtures} block. The page id must stay in step with the

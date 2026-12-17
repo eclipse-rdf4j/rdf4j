@@ -73,6 +73,7 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NodePredicates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.WildcardAdjacency;
@@ -277,6 +278,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					long rows = pages.rowCount();
 					boolean rootKind = (kindMask & 1 << S) != 0 && !pages.uniformRowTermKind();
 					boolean neighborKind = (kindMask & 1 << O) != 0 && !pages.uniformNeighborTermKind();
+					int kindUpdates = common ? headerKindWeights(pages, domainIds, rootKind, neighborKind, null) : 0;
 					for (int hypothesis = 0; hypothesis < 2; hypothesis++) {
 						int ids = hypothesis == 0 ? requiredIds : domainIds;
 						boolean roots = (ids & 1 << S) != 0 || rootKind;
@@ -288,6 +290,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 							updates = 1D; // header bulk count
 							payload = false;
 							reduced = true;
+						} else if (kindUpdates > 0 && (ids & ((1 << S) | (1 << O))) == 0) {
+							decoded = 0D;
+							updates = kindUpdates;
+							payload = false;
+							reduced = updates < quads;
 						} else if (common && !neighbors) {
 							decoded = rows;
 							int buckets = kindBuckets(ids, true, false, rows);
@@ -1011,6 +1018,16 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 							}
 							continue;
 						}
+						int kindUpdates = common
+								? headerKindWeights(pages, requiredIds, mixedRoots, mixedNeighbors, graphIds)
+								: 0;
+						if (kindUpdates > 0) {
+							collector.acceptHeaderKinds(ids, mixedRoots, graphIds);
+							if (telemetry != null) {
+								telemetry.kindCountHeader(kindUpdates);
+							}
+							continue;
+						}
 						// On a common-context page graphIds is free. Use it for the finite histogram and
 						// representatives, reusing the other two page buffers for roots when possible.
 						int buckets = common ? kindBuckets(requiredIds, mixedRoots, needNeighbors,
@@ -1130,6 +1147,35 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				NativeContextClosingIteration.throwFailure(cleanup);
 			}
 		}
+	}
+
+	/**
+	 * A marginal histogram determines the joint distribution only when the other column's kind is fixed or irrelevant.
+	 * Require complete coverage before contributing any weight. Unclassified terms (e.g. triples), missing counts and
+	 * consumers of individual node IDs retain the payload path. Costing passes no buffer.
+	 */
+	private static int headerKindWeights(AdjacencyPageCursor pages, int ids, boolean mixedRoots, boolean mixedNeighbors,
+			long[] weights) {
+		if (mixedRoots == mixedNeighbors || (ids & ((1 << S) | (1 << O))) != 0) {
+			return 0;
+		}
+		TermKindColumn column = mixedRoots ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR;
+		long remaining = pages.quadCount();
+		int updates = 0;
+		for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_BNODE; kind++) {
+			long count = pages.headerTermKindCount(column, kind);
+			if (count < 0 || count > remaining) {
+				return 0;
+			}
+			remaining -= count;
+			if (weights != null) {
+				weights[kind] = count;
+			}
+			if (count > 0) {
+				updates++;
+			}
+		}
+		return remaining == 0 ? updates : 0;
 	}
 
 	/** Grouping, constants and unresolved DISTINCT domains require actual IDs. Tiny pages cost less directly. */
@@ -1469,13 +1515,26 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			}
 		}
 
+		private void acceptHeaderKinds(long[] ids, boolean roots, long[] weights) {
+			int other = ValueIds.termKind(ids[roots ? O : S]);
+			for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_BNODE; kind++) {
+				if (weights[kind] != 0) {
+					accept(ids, weights[kind], roots ? kind : other, roots ? other : kind);
+				}
+			}
+		}
+
 		void accept(long[] ids, long multiplicity) {
+			accept(ids, multiplicity, ValueIds.termKind(ids[S]), ValueIds.termKind(ids[O]));
+		}
+
+		private void accept(long[] ids, long multiplicity, int subjectKind, int objectKind) {
 			if (multiplicity == 0L || constants[O] != UNKNOWN && constants[O] != ids[O]) {
 				return;
 			}
 			// The default-graph sentinel is not an RDF term, even though its bit pattern has a storage type tag.
 			int contextKind = ids[C] == NULL_CONTEXT_ID ? ValueIds.TERM_KIND_UNKNOWN : ValueIds.termKind(ids[C]);
-			int kind = kindIndex(ValueIds.termKind(ids[S]), ValueIds.termKind(ids[O]), contextKind);
+			int kind = kindIndex(subjectKind, objectKind, contextKind);
 			if (!acceptedKinds[kind]) {
 				return;
 			}

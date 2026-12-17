@@ -1518,6 +1518,22 @@ public interface NativeLmdbQuerySource {
 		/** This view cannot answer for the key; the caller must use the store path. */
 		long NOT_COVERED = -2L;
 
+		/**
+		 * Copies an exact lexical summary of an immutable incoming page into five longs (minimum and maximum term IDs,
+		 * lower and upper lexical prefixes, packed length bounds). Page -1 addresses the whole incoming domain and
+		 * supplies only the two winner IDs, either of which may still be unknown (zero).
+		 */
+		@InternalUseOnly
+		default boolean readLexicalBounds(long page, long[] target) {
+			return false;
+		}
+
+		/** Retain proven bounds for a completed page or a whole-domain extremum if the base budget permits. */
+		@InternalUseOnly
+		default boolean publishLexicalBounds(long page, long[] bounds) {
+			return false;
+		}
+
 		static KeyRunCursor boundedKeyRunCursor(KeyRunCursor delegate, long fromOrdinal, long toOrdinal) {
 			return new KeyRunCursor() {
 				@Override
@@ -1662,6 +1678,36 @@ public interface NativeLmdbQuerySource {
 			@InternalUseOnly
 			default int headerLiteralDatatypeTag(TermKindColumn column) {
 				return 0;
+			}
+
+			/** Quad-weighted count for one kind, or -1 when unknown. */
+			@InternalUseOnly
+			default long headerTermKindCount(TermKindColumn column, int kind) {
+				return -1L;
+			}
+
+			/** True only for provably disjoint row and neighbor ID intervals. */
+			@InternalUseOnly
+			default boolean headerDisjointIds() {
+				return false;
+			}
+
+			/** Comparison family for the page extrema in this column, or zero when unproved. */
+			@InternalUseOnly
+			default int headerValueType(TermKindColumn column) {
+				return 0;
+			}
+
+			/** Original minimum term ID, valid only with a nonzero headerValueType. */
+			@InternalUseOnly
+			default long headerMinimumValueId() {
+				return 0L;
+			}
+
+			/** Original maximum term ID, valid only with a nonzero headerValueType. */
+			@InternalUseOnly
+			default long headerMaximumValueId() {
+				return 0L;
 			}
 
 			/** Header-only guarantee that all neighbors are valid, store-encoded ordered integers. */
